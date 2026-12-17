@@ -195,25 +195,16 @@ pub(super) fn assert_recorded_response_excludes(scenario: &str, needles: &[&str]
     }
 }
 
-async fn gemini_cassette(spec: impl Into<CassetteSpec>) -> (ProviderCassette, GeminiConfig) {
-    let cassette = ProviderCassette::start(
-        &crate::cassettes::cassette_root(),
-        "gemini",
-        spec,
-        "https://generativelanguage.googleapis.com",
-    )
-    .await;
-    let gemini =
-        GeminiConfig::new(cassette.api_key("GEMINI_API_KEY")).with_base_url(cassette.base_url());
+const GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 
-    (cassette, gemini)
+fn gemini_config(c: &ProviderCassette) -> GeminiConfig {
+    GeminiConfig::new(c.api_key("GEMINI_API_KEY")).with_base_url(c.base_url())
 }
 
-/// Automatic-caching long runs
-/// (`crates/rig-cassette/fixtures/cassettes/gemini/auto_caching/`). The body
-/// gets the client and the session's recorded clock, which the cache book
-/// reads so its time-dependent decisions replay; it returns whatever the
-/// test wants to assert on after the session is finished.
+fn gemini_models(c: &ProviderCassette) -> GeminiModels {
+    GeminiModels::new(gemini_config(c), rig_test_support::cassettes::local_http())
+}
+
 pub(super) async fn with_gemini_auto_caching_cassette<F, Fut, R>(
     spec: impl Into<CassetteSpec>,
     test_body: F,
@@ -222,24 +213,15 @@ where
     F: FnOnce(rig::providers::gemini::Gemini, crate::cassettes::CassetteClock) -> Fut,
     Fut: Future<Output = R>,
 {
-    let spec = spec.into();
-    let (cassette, config) = gemini_cassette(spec).await;
-    let client = config.connect(rig_test_support::cassettes::local_http());
-    let clock = cassette.clock();
-    let result = AssertUnwindSafe(test_body(client, clock))
-        .catch_unwind()
-        .await;
-    crate::cassettes::checkpoint_attempt(&cassette, "gemini", spec.scenario()).await;
-    match result {
-        Ok(value) => {
-            cassette.finish_after_test(Ok(())).await;
-            value
-        }
-        Err(payload) => {
-            cassette.finish_after_test(Err(payload)).await;
-            unreachable!("finishing a failed session resumes its panic")
-        }
-    }
+    crate::provider_support::run_cassette_returning(
+        "gemini",
+        spec,
+        GEMINI_BASE_URL,
+        true,
+        |c| gemini_config(c).connect(rig_test_support::cassettes::local_http()),
+        test_body,
+    )
+    .await
 }
 
 pub(super) async fn with_gemini_cassette<F, Fut>(spec: impl Into<CassetteSpec>, test_body: F)
@@ -247,20 +229,17 @@ where
     F: FnOnce(GeminiModels) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let spec = spec.into();
-    let (cassette, client) = gemini_cassette(spec).await;
-    let result = AssertUnwindSafe(test_body(GeminiModels::new(
-        client,
-        rig_test_support::cassettes::local_http(),
-    )))
-    .catch_unwind()
+    crate::provider_support::run_cassette(
+        "gemini",
+        spec,
+        GEMINI_BASE_URL,
+        true,
+        gemini_models,
+        test_body,
+    )
     .await;
-    crate::cassettes::checkpoint_attempt(&cassette, "gemini", spec.scenario()).await;
-    cassette.finish_after_test(result).await;
 }
 
-/// [`with_gemini_cassette`], with `check` run on what the session
-/// recorded before the recording is written (`cassettes::finish_checked`).
 pub(super) async fn with_gemini_checked_cassette<F, Fut>(
     spec: impl Into<CassetteSpec>,
     test_body: F,
@@ -269,19 +248,17 @@ pub(super) async fn with_gemini_checked_cassette<F, Fut>(
     F: FnOnce(GeminiModels) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let spec = spec.into();
-    let (cassette, bound) = gemini_cassette(spec).await;
-    let result = AssertUnwindSafe(test_body(GeminiModels::new(
-        bound,
-        rig_test_support::cassettes::local_http(),
-    )))
-    .catch_unwind()
+    crate::provider_support::run_cassette_checked(
+        "gemini",
+        spec,
+        GEMINI_BASE_URL,
+        gemini_models,
+        test_body,
+        check,
+    )
     .await;
-    crate::cassettes::checkpoint_attempt(&cassette, "gemini", spec.scenario()).await;
-    crate::cassettes::finish_checked(cassette, "gemini", spec.scenario(), result, check).await;
 }
 
-/// Bogus-key variant for recording real 401/403s for the error matrix.
 pub(super) async fn with_gemini_cassette_bogus_key<F, Fut>(
     spec: impl Into<CassetteSpec>,
     test_body: F,
@@ -289,23 +266,13 @@ pub(super) async fn with_gemini_cassette_bogus_key<F, Fut>(
     F: FnOnce(GeminiModels) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let cassette = ProviderCassette::start(
-        &crate::cassettes::cassette_root(),
-        "gemini",
-        spec,
-        "https://generativelanguage.googleapis.com",
-    )
-    .await;
-    // The rejected credential is this wrapper's subject.
+    let cassette = crate::provider_support::start_cassette("gemini", spec, GEMINI_BASE_URL).await;
     cassette.expect_account_failure(crate::cassettes::AccountFailure::Auth);
-    let client = GeminiConfig::new(cassette.bogus_api_key()).with_base_url(cassette.base_url());
-    let result = AssertUnwindSafe(test_body(GeminiModels::new(
-        client,
+    let models = GeminiModels::new(
+        GeminiConfig::new(cassette.bogus_api_key()).with_base_url(cassette.base_url()),
         rig_test_support::cassettes::local_http(),
-    )))
-    .catch_unwind()
-    .await;
-    cassette.finish_after_test(result).await;
+    );
+    crate::provider_support::finish_started(cassette, models, test_body).await;
 }
 
 /// Run `body`, then delete `handles` — including when `body` panics.

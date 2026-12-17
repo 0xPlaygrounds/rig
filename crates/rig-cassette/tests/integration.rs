@@ -30,6 +30,13 @@ mod corpus;
 #[cfg(all(feature = "http", feature = "agent"))]
 #[allow(
     dead_code,
+    reason = "each provider uses part of the shared chat matrices"
+)]
+#[path = "common/chat_matrices.rs"]
+mod chat_matrices;
+#[cfg(all(feature = "http", feature = "agent"))]
+#[allow(
+    dead_code,
     reason = "each provider and the runtime scenarios exercise their own subset of matrix cells"
 )]
 #[path = "common/corpus_matrix.rs"]
@@ -45,11 +52,32 @@ mod peer;
 #[path = "common/permission_control.rs"]
 mod permission_control;
 #[cfg(all(feature = "http", feature = "agent"))]
+#[allow(
+    dead_code,
+    reason = "each provider uses part of the shared runner plumbing"
+)]
+#[path = "common/provider_support.rs"]
+mod provider_support;
+#[cfg(all(feature = "http", feature = "agent"))]
+#[allow(
+    dead_code,
+    reason = "each provider uses part of the shared raw capture suites"
+)]
+#[path = "common/raw_capture_suites.rs"]
+mod raw_capture_suites;
+#[cfg(all(feature = "http", feature = "agent"))]
 #[path = "common/request_identity.rs"]
 mod request_identity;
 #[cfg(all(feature = "http", feature = "agent"))]
 #[path = "common/responses_route.rs"]
 mod responses_route;
+#[cfg(all(feature = "http", feature = "agent"))]
+#[allow(
+    dead_code,
+    reason = "each provider uses part of the shared smoke runners"
+)]
+#[path = "common/smoke_suites.rs"]
+mod smoke_suites;
 #[path = "common/voice.rs"]
 mod voice;
 #[cfg(all(feature = "http", feature = "agent"))]

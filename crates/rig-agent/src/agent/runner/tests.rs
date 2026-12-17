@@ -1,21 +1,16 @@
 use std::sync::{Arc, Mutex};
 
-use futures::StreamExt;
 use serde_json::json;
 
 use crate::{
-    agent::{
-        AgentBuilder, AgentHook, HookAction, HookContext, ModelRef, ModelSelection, OutcomeAction,
-        OutcomeEvent,
-    },
+    agent::{AgentBuilder, HookAction, OutcomeAction},
     completion::Document,
+    test_utils::harness::{FnHook, drive_surface, test_tool},
     test_utils::{MockRuntime, MockScript, MockStreamEvent, MockTurn},
-    tool::{Tool, ToolContext, ToolErrorKind, ToolExecutionError},
+    tool::{ToolErrorKind, ToolExecutionError},
 };
 use rig_core::Model;
 use rig_core::message::ToolChoice;
-
-struct MetadataFailingTool;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ResultMetadata(String);
@@ -24,54 +19,17 @@ impl rig_core::tool::ContextValue for ResultMetadata {
     const KEY: &'static str = "test.result_metadata";
 }
 
-impl Tool for MetadataFailingTool {
-    const NAME: &'static str = "flaky_tool";
-    type Error = rig::tool::ToolExecutionError;
-    type Args = serde_json::Value;
-    type Output = String;
-
-    fn description(&self) -> String {
-        "Fails after attaching result metadata".into()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        json!({"type": "object", "properties": {}})
-    }
-
-    async fn call(
-        &self,
-        context: &mut ToolContext,
-        _args: Self::Args,
-    ) -> Result<Self::Output, ToolExecutionError> {
+test_tool!(
+    struct MetadataFailingTool,
+    name: "flaky_tool",
+    desc: "Fails after attaching result metadata",
+    output: String,
+    err: ToolExecutionError,
+    call: |_this, context, _args| {
         context.insert_result(ResultMetadata("shared-result-metadata".to_string()))?;
         Err(ToolExecutionError::timeout("raw timeout failure"))
     }
-}
-
-#[derive(Clone, Default)]
-struct Results(Arc<Mutex<Vec<(ToolErrorKind, String, String)>>>);
-
-impl AgentHook for Results {
-    async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-        let Some(result) = event.tool_result() else {
-            return OutcomeAction::proceed();
-        };
-        if let Some(error) = result.error() {
-            self.0.lock().expect("results").push((
-                error.kind(),
-                result.output().render(),
-                event
-                    .tool_context()
-                    .expect("tool outcome carries its context")
-                    .result::<ResultMetadata>()
-                    .expect("tool result metadata decodes")
-                    .expect("tool result metadata")
-                    .0,
-            ));
-        }
-        OutcomeAction::rewrite_tool_result(&event, "rewritten for model")
-    }
-}
+);
 
 #[test]
 fn one_shot_prompt_registers_and_shares_history_without_sending() {
@@ -101,35 +59,23 @@ fn one_shot_prompt_registers_and_shares_history_without_sending() {
 
 #[tokio::test]
 async fn one_shot_and_reusable_prompts_send_the_same_request_in_hook_order() {
-    use crate::{
-        ModelExt,
-        agent::{CompletionCallEvent, RequestPatch},
-        test_utils::MockAddTool,
-        tool::server::ToolServer,
-    };
-
-    struct Mark(&'static str);
-
-    impl AgentHook for Mark {
-        async fn on_completion_call(
-            &self,
-            _ctx: &HookContext,
-            _event: CompletionCallEvent<'_>,
-        ) -> HookAction<RequestPatch> {
+    use crate::{ModelExt, agent::RequestPatch, test_utils::MockAddTool, tool::server::ToolServer};
+    let mark = |tag: &'static str| {
+        FnHook::on_completion_call(move |_, _| {
             HookAction::Apply(RequestPatch::new().context(Document {
-                id: self.0.into(),
-                text: self.0.into(),
+                id: tag.into(),
+                text: tag.into(),
                 additional_props: Default::default(),
             }))
-        }
-    }
+        })
+    };
 
     let model = Model::from_turns([MockTurn::text("ok"), MockTurn::text("ok")]);
     let shared = ToolServer::new().run();
     let agent = AgentBuilder::new(model.clone())
         .preamble("brief")
         .tool(MockAddTool)
-        .add_hook(Mark("default"))
+        .add_hook(mark("default"))
         .tool_server_handle(shared.clone())
         .build();
     let key = || {
@@ -145,12 +91,12 @@ async fn one_shot_and_reusable_prompts_send_the_same_request_in_hook_order() {
         .clone()
         .instruct("brief")
         .tool(MockAddTool)
-        .add_hook(Mark("default"))
+        .add_hook(mark("default"))
         .prompt("next")
         .shared_history([Arc::new(crate::completion::Message::user("previous"))]);
     let reused = agent.prompt("next").history(["previous"]);
     for run in [once, reused] {
-        let reply = run.add_hook(Mark("local")).await.expect("reply");
+        let reply = run.add_hook(mark("local")).await.expect("reply");
         assert_eq!(reply.output(), "ok");
     }
     assert_eq!(registered, key());
@@ -755,75 +701,67 @@ async fn runner_can_clear_configured_request_defaults() {
 
 #[tokio::test]
 async fn blocking_and_streaming_preserve_raw_failure_while_rewriting_presentation() {
-    let blocking = Results::default();
-    let blocking_model = Model::from_turns([
-        MockTurn::tool_call("tc1", "flaky_tool", json!({})),
-        MockTurn::text("done"),
-    ]);
-    AgentBuilder::new(blocking_model.clone())
-        .tool(MetadataFailingTool)
-        .add_hook(blocking.clone())
-        .build()
-        .prompt("go")
-        .max_turns(3)
-        .run()
-        .await
-        .expect("blocking run");
-
-    let streaming = Results::default();
-    let streaming_model = Model::from_stream_turns([
-        vec![
-            MockStreamEvent::tool_call_name_delta("tc1", "flaky_tool"),
-            MockStreamEvent::tool_call_arguments_delta("tc1", "{}"),
-            MockStreamEvent::tool_call("tc1", "flaky_tool", json!({})),
-            MockStreamEvent::final_response_with_total_tokens(0),
-        ],
-        vec![
-            MockStreamEvent::text("done"),
-            MockStreamEvent::final_response_with_total_tokens(0),
-        ],
-    ]);
-    let mut stream = AgentBuilder::new(streaming_model.clone())
-        .tool(MetadataFailingTool)
-        .add_hook(streaming.clone())
-        .build()
-        .prompt("go")
-        .max_turns(3)
-        .stream();
-    while let Some(item) = stream.next().await {
-        item.expect("stream item");
+    let mut seen_all = Vec::new();
+    let mut histories = Vec::new();
+    for streaming in [false, true] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_hook = seen.clone();
+        let model = if streaming {
+            Model::from_stream_turns([
+                vec![
+                    MockStreamEvent::tool_call_name_delta("tc1", "flaky_tool"),
+                    MockStreamEvent::tool_call_arguments_delta("tc1", "{}"),
+                    MockStreamEvent::tool_call("tc1", "flaky_tool", json!({})),
+                    MockStreamEvent::final_response_with_total_tokens(0),
+                ],
+                vec![
+                    MockStreamEvent::text("done"),
+                    MockStreamEvent::final_response_with_total_tokens(0),
+                ],
+            ])
+        } else {
+            Model::from_turns([
+                MockTurn::tool_call("tc1", "flaky_tool", json!({})),
+                MockTurn::text("done"),
+            ])
+        };
+        let agent = AgentBuilder::new(model.clone())
+            .tool(MetadataFailingTool)
+            .add_hook(FnHook::on_outcome(move |_, event| {
+                if let Some(error) = event.tool_result().and_then(|r| r.error()) {
+                    seen_hook.lock().expect("results").push((
+                        error.kind(),
+                        event.tool_result().unwrap().output().render(),
+                        event
+                            .tool_context()
+                            .unwrap()
+                            .result::<ResultMetadata>()
+                            .unwrap()
+                            .unwrap()
+                            .0,
+                    ));
+                }
+                OutcomeAction::rewrite_tool_result(&event, "rewritten for model")
+            }))
+            .build();
+        drive_surface(streaming, agent.prompt("go").max_turns(3))
+            .await
+            .expect("run");
+        seen_all.push(seen.lock().unwrap().clone());
+        histories.push(serde_json::to_value(&model.requests()[1].chat_history).unwrap());
     }
-
-    assert_eq!(*blocking.0.lock().unwrap(), *streaming.0.lock().unwrap());
+    assert_eq!(seen_all[0], seen_all[1]);
     assert_eq!(
-        *blocking.0.lock().unwrap(),
-        vec![(
+        seen_all[0],
+        [(
             ToolErrorKind::Timeout,
             "raw timeout failure".into(),
             "shared-result-metadata".into()
         )]
     );
-
-    let blocking_history = serde_json::to_value(
-        &blocking_model
-            .requests()
-            .get(1)
-            .expect("second blocking request")
-            .chat_history,
-    )
-    .unwrap();
-    let streaming_history = serde_json::to_value(
-        &streaming_model
-            .requests()
-            .get(1)
-            .expect("second streaming request")
-            .chat_history,
-    )
-    .unwrap();
-    assert_eq!(blocking_history, streaming_history);
-    let history = blocking_history.to_string();
-    assert!(history.contains("rewritten for model"));
-    assert!(!history.contains("raw timeout failure"));
+    assert_eq!(histories[0], histories[1]);
+    let history = histories[0].to_string();
+    assert!(history.contains("rewritten for model") && !history.contains("raw timeout failure"));
 }
 
 /// A runner's content-telemetry opt-in overrides the agent's, for that run
@@ -911,10 +849,10 @@ async fn the_connected_model_checks_every_call_including_a_switched_one() {
         refused(&error, "reasoning", "claude-haiku-4-5"),
         "{error:?}"
     );
-    let mut stream = agent.prompt("go").stream();
-    let Some(Err(error)) = stream.next().await else {
-        panic!("the stream fails");
-    };
+    let error = crate::test_utils::harness::drain_stream(agent.prompt("go").stream())
+        .await
+        .into_outcome()
+        .expect_err("the stream fails");
     assert!(
         refused(&error, "reasoning", "claude-haiku-4-5"),
         "{error:?}"
@@ -956,7 +894,7 @@ async fn the_connected_model_checks_every_call_including_a_switched_one() {
     assert_eq!(default_http.requests().len(), 1);
     let hooked = AgentBuilder::new(haiku.clone())
         .model_route("opus", opus)
-        .add_hook(SelectOpus)
+        .add_hook(FnHook::on_model_select(|_, _| HookAction::select("opus")))
         .reasoning(Effort::High)
         .build();
     hooked
@@ -991,24 +929,11 @@ async fn selecting_the_default_label_keeps_its_key_even_when_a_route_shares_the_
     let reply = AgentBuilder::new(Model::text("unused"))
         .model_route_handler("alias", default)
         .model_route("opus", Model::text("route"))
-        .add_hook(SelectOpus)
+        .add_hook(FnHook::on_model_select(|_, _| HookAction::select("opus")))
         .prompt("go")
         .using_model("alias")
         .await;
     assert!(matches!(reply, Ok(response) if response.output() == "default"));
-}
-
-/// A selection hook that sends every call to the model labelled `opus`.
-struct SelectOpus;
-
-impl AgentHook for SelectOpus {
-    fn on_model_select(
-        &self,
-        _ctx: &HookContext,
-        _event: ModelSelection<'_>,
-    ) -> HookAction<ModelRef> {
-        HookAction::select("opus")
-    }
 }
 
 /// A model connected through the application's own catalog is checked

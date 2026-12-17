@@ -379,35 +379,59 @@ fn reasoning(effort: Option<Value>, summary: Option<Value>) -> Option<Value> {
     }
 }
 
-fn encode_responses_backend(backend: &ResponsesBackend) -> Result<Value, SetupError> {
-    let tools = (!backend.tools.is_empty())
-        .then(|| encode_backend_tools(&backend.tools, "delegation.tools"))
-        .transpose()?
-        .map(Value::Array);
-    let choice = backend
-        .tool_choice
-        .as_ref()
-        .map(encode_backend_choice)
-        .transpose()?;
-    let effort = backend.reasoning.as_ref().map(backend_effort).transpose()?;
-    let summary = backend.reasoning_summary.clone().map(Value::String);
-    let instructions = backend.instructions.clone().map(Value::String);
-    let parallel = backend.parallel_tool_calls.map(Value::Bool);
-    let tokens = backend.max_output_tokens.map(|n| n.get().into());
-    let tier = backend.service_tier.map(|tier| tier.as_str().into());
-    let text = backend.verbosity.map(|v| object! {"verbosity": v.as_str()});
-    let fields = set_fields([
-        ("type", Some("responses".into())),
-        ("model", Some(backend.model.clone().into())),
+fn delegation_fields(
+    [
+        instructions,
+        tools,
+        tool_choice,
+        parallel_tool_calls,
+        max_output_tokens,
+        service_tier,
+        effort,
+        summary,
+        verbosity,
+    ]: [Option<Value>; 9],
+) -> Map<String, Value> {
+    set_fields([
         ("instructions", instructions),
         ("tools", tools),
-        ("tool_choice", choice),
-        ("parallel_tool_calls", parallel),
-        ("max_output_tokens", tokens),
-        ("service_tier", tier),
-        ("reasoning", reasoning(effort.map(Value::from), summary)),
-        ("text", text),
+        ("tool_choice", tool_choice),
+        ("parallel_tool_calls", parallel_tool_calls),
+        ("max_output_tokens", max_output_tokens),
+        ("service_tier", service_tier),
+        ("reasoning", reasoning(effort, summary)),
+        ("text", verbosity.map(|v| object! {"verbosity": v})),
+    ])
+}
+
+fn encode_responses_backend(backend: &ResponsesBackend) -> Result<Value, SetupError> {
+    let mut fields = set_fields([
+        ("type", Some("responses".into())),
+        ("model", Some(backend.model.clone().into())),
     ]);
+    fields.extend(delegation_fields([
+        backend.instructions.clone().map(Value::String),
+        (!backend.tools.is_empty())
+            .then(|| encode_backend_tools(&backend.tools, "delegation.tools"))
+            .transpose()?
+            .map(Value::Array),
+        backend
+            .tool_choice
+            .as_ref()
+            .map(encode_backend_choice)
+            .transpose()?,
+        backend.parallel_tool_calls.map(Value::Bool),
+        backend.max_output_tokens.map(|n| n.get().into()),
+        backend.service_tier.map(|tier| tier.as_str().into()),
+        backend
+            .reasoning
+            .as_ref()
+            .map(backend_effort)
+            .transpose()?
+            .map(Value::from),
+        backend.reasoning_summary.clone().map(Value::String),
+        backend.verbosity.map(|v| v.as_str().into()),
+    ]));
     Ok(merged(Value::Object(fields), backend.extra.clone()))
 }
 
@@ -812,31 +836,23 @@ pub(super) fn encode_session_patch(patch: &SessionPatch) -> Result<Value, LiveEr
             .tool_choice(choice)
             .map_err(|err| SetupError::new(field, format!("{choice:?}"), err.to_string()).into())
     })?;
-    let effort = patch.reasoning.encode(|r| {
-        encode_reasoning_effort(r)
-            .map(Value::from)
-            .map_err(LiveError::Unsupported)
-    })?;
-    let summary = patch.reasoning_summary.encode(|s| {
-        validate_summary(s, "session_update.reasoning_summary")?;
-        Ok(Value::String(s.clone()))
-    })?;
-    let instructions = patch
-        .instructions
-        .encode(|s| Ok(Value::String(s.clone())))?;
-    let parallel = patch.parallel_tool_calls.encode(|&p| Ok(p.into()))?;
-    let tokens = patch.max_output_tokens.encode(|n| Ok(n.get().into()))?;
-    let tier = patch.service_tier.encode(|tier| Ok(tier.as_str().into()))?;
-    let verbosity = patch.verbosity.encode(|v| Ok(v.as_str().into()))?;
-    let obj = set_fields([
-        ("instructions", instructions),
-        ("tools", tools),
-        ("tool_choice", choice),
-        ("parallel_tool_calls", parallel),
-        ("max_output_tokens", tokens),
-        ("service_tier", tier),
-        ("reasoning", reasoning(effort, summary)),
-        ("text", verbosity.map(|v| object! {"verbosity": v})),
+    let obj = delegation_fields([
+        patch.instructions.encode(|s| Ok(s.clone().into()))?,
+        tools,
+        choice,
+        patch.parallel_tool_calls.encode(|&p| Ok(p.into()))?,
+        patch.max_output_tokens.encode(|n| Ok(n.get().into()))?,
+        patch.service_tier.encode(|t| Ok(t.as_str().into()))?,
+        patch.reasoning.encode(|r| {
+            encode_reasoning_effort(r)
+                .map(Value::from)
+                .map_err(LiveError::Unsupported)
+        })?,
+        patch.reasoning_summary.encode(|s| {
+            validate_summary(s, "session_update.reasoning_summary")?;
+            Ok(s.clone().into())
+        })?,
+        patch.verbosity.encode(|v| Ok(v.as_str().into()))?,
     ]);
     let session = set_fields([
         (

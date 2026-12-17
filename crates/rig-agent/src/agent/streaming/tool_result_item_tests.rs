@@ -12,12 +12,10 @@ use serde_json::json;
 use tokio::sync::Notify;
 
 use super::MultiTurnStreamItem;
-use crate::agent::hook::{AgentHook, HookContext};
-use crate::agent::{AgentBuilder, DispatchAction, DispatchEvent, OutcomeAction, OutcomeEvent};
-use crate::test_utils::{
-    MockAddTool, MockOperationArgs, MockRuntime, MockScript, MockStreamEvent, MockToolError,
-};
-use crate::tool::{Tool, ToolContext, ToolOutput, ToolResult};
+use crate::agent::{AgentBuilder, DispatchAction, OutcomeAction};
+use crate::test_utils::harness::{FnHook, drain_stream, test_tool};
+use crate::test_utils::{MockAddTool, MockOperationArgs, MockRuntime, MockScript, MockStreamEvent};
+use crate::tool::{ToolOutput, ToolResult};
 use rig_core::Model;
 
 /// One reported item: call id, tool name, its content, index and count.
@@ -52,36 +50,18 @@ fn json_block(value: serde_json::Value) -> Vec<ToolResultContent> {
 /// notified.
 macro_rules! fixed_tool {
     ($ty:ident, $name:literal, $out:ty, $value:expr) => {
-        #[derive(Clone, Default)]
-        struct $ty {
-            gate: Option<Arc<Notify>>,
-        }
-
-        impl Tool for $ty {
-            const NAME: &'static str = $name;
-            type Error = MockToolError;
-            type Args = MockOperationArgs;
-            type Output = $out;
-
-            fn description(&self) -> String {
-                $name.to_string()
-            }
-
-            fn parameters(&self) -> serde_json::Value {
-                MockAddTool.parameters()
-            }
-
-            async fn call(
-                &self,
-                _context: &mut ToolContext,
-                _args: Self::Args,
-            ) -> Result<Self::Output, Self::Error> {
-                if let Some(gate) = &self.gate {
-                    gate.notified().await;
-                }
+        test_tool!(
+            #[derive(Clone, Default)]
+            struct $ty { gate: Option<Arc<Notify>> },
+            name: $name,
+            args: MockOperationArgs,
+            output: $out,
+            params: MockAddTool.parameters(),
+            call: |this, _ctx, _args| {
+                if let Some(gate) = &this.gate { gate.notified().await; }
                 Ok($value)
             }
-        }
+        );
     };
 }
 
@@ -196,12 +176,9 @@ async fn only_a_returned_json_array_is_split_into_items() {
         .tool(EmptyTool::default())
         .tool(TextTool::default())
         .build();
-    let mut stream = agent.prompt("use tools").max_turns(3).stream();
-
-    let mut reported = Vec::new();
-    while let Some(item) = stream.next().await {
-        reported.extend(seen(&item.expect("the run succeeds")));
-    }
+    let cap = drain_stream(agent.prompt("use tools").max_turns(3).stream()).await;
+    assert!(cap.error.is_none());
+    let reported: Vec<_> = cap.items.iter().filter_map(seen).collect();
     assert_eq!(
         reported,
         [
@@ -223,160 +200,110 @@ async fn only_a_returned_json_array_is_split_into_items() {
     );
 }
 
-/// Rewrites `list`'s output to `["z"]` and skips `object` before it runs.
-struct RewriteAndSkip;
-
-impl AgentHook for RewriteAndSkip {
-    async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
-        match event.tool_name() {
-            Some("object") => DispatchAction::skip("blocked by policy"),
-            _ => DispatchAction::proceed(),
-        }
-    }
-
-    async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-        match event.tool_result() {
-            Some(result) if result.output().as_json() == Some(&json!(["a", "b"])) => {
-                OutcomeAction::replace(Ok(Answered::ToolResult {
-                    result: ToolResult::success(ToolOutput::json(json!(["z"]))),
-                }))
-            }
-            _ => OutcomeAction::proceed(),
-        }
-    }
-}
-
-/// The items are what the outcome hooks accepted, the same content the
-/// committed result carries; a hook-skipped call reports its skip reason as
-/// one error item.
 #[tokio::test]
 async fn items_carry_the_output_the_hooks_accepted() {
     let agent = AgentBuilder::new(calls_model(&["list", "object"]))
         .tool(ListTool::default())
         .tool(ObjectTool::default())
         .build();
-    let mut stream = agent
-        .prompt("use tools")
-        .max_turns(3)
-        .add_hook(RewriteAndSkip)
-        .stream();
-
-    let (mut items, mut results) = (Vec::new(), Vec::new());
-    while let Some(item) = stream.next().await {
-        match item.expect("the run succeeds") {
-            MultiTurnStreamItem::ToolResultItem { tool_result, .. } => items.push(tool_result),
-            MultiTurnStreamItem::ToolResult { tool_result } => results.push(tool_result),
-            _ => {}
-        }
-    }
-    assert_eq!(items.len(), 2);
-    assert_eq!(
-        items.first().map(|item| &item.content),
-        Some(&json_block(json!("z")))
-    );
-    assert_eq!(
-        results.first().map(|result| &result.content),
-        Some(&json_block(json!(["z"])))
-    );
-    let skipped = items.get(1).expect("the skipped call reports an item");
+    let cap = drain_stream(
+        agent
+            .prompt("use tools")
+            .max_turns(3)
+            .add_hook(FnHook::on_dispatch(|_, ev| {
+                if ev.tool_name() == Some("object") {
+                    DispatchAction::skip("blocked by policy")
+                } else {
+                    DispatchAction::proceed()
+                }
+            }))
+            .add_hook(FnHook::on_outcome(|_, ev| {
+                if ev
+                    .tool_result()
+                    .is_some_and(|r| r.output().as_json() == Some(&json!(["a", "b"])))
+                {
+                    OutcomeAction::replace(Ok(Answered::ToolResult {
+                        result: ToolResult::success(ToolOutput::json(json!(["z"]))),
+                    }))
+                } else {
+                    OutcomeAction::proceed()
+                }
+            }))
+            .stream(),
+    )
+    .await;
+    assert!(cap.error.is_none());
+    assert_eq!(cap.tool_result_items.len(), 2);
+    assert_eq!(cap.tool_result_items[0].0.content, json_block(json!("z")));
+    assert_eq!(cap.tool_results[0].content, json_block(json!(["z"])));
+    let skipped = &cap.tool_result_items[1].0;
     assert!(skipped.is_error);
     assert_eq!(
         skipped.content,
         vec![ToolResultContent::text("blocked by policy")]
     );
-    assert_eq!(results.get(1), Some(skipped));
+    assert_eq!(&cap.tool_results[1], skipped);
 }
 
-/// Stops the run at the call to `object`.
-struct StopObject;
-
-impl AgentHook for StopObject {
-    async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
-        match event.tool_name() {
-            Some("object") => DispatchAction::stop("stop the run"),
-            _ => DispatchAction::proceed(),
-        }
-    }
-}
-
-/// An item already reported stays reported when a later call of its batch
-/// ends the run; the failed batch commits no result.
 #[tokio::test]
 async fn an_item_reported_before_a_sibling_ends_the_run_stays_reported() {
     let agent = AgentBuilder::new(calls_model(&["list", "object"]))
         .tool(ListTool::default())
         .tool(ObjectTool::default())
         .build();
-    let mut stream = agent
-        .prompt("use tools")
-        .max_turns(3)
-        .add_hook(StopObject)
-        .stream();
-
-    let (mut items, mut results, mut failed) = (0, 0, false);
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::ToolResultItem { .. }) => items += 1,
-            Ok(MultiTurnStreamItem::ToolResult { .. }) => results += 1,
-            Ok(_) => {}
-            Err(_) => failed = true,
-        }
-    }
-    assert!(failed, "the hook ends the run");
-    assert_eq!((items, results), (2, 0));
+    let cap = drain_stream(
+        agent
+            .prompt("use tools")
+            .max_turns(3)
+            .add_hook(FnHook::on_dispatch(|_, ev| {
+                if ev.tool_name() == Some("object") {
+                    DispatchAction::stop("stop the run")
+                } else {
+                    DispatchAction::proceed()
+                }
+            }))
+            .stream(),
+    )
+    .await;
+    assert!(cap.error.is_some(), "the hook ends the run");
+    assert_eq!(
+        (cap.tool_result_items.len(), cap.tool_results.len()),
+        (2, 0)
+    );
 }
 
-/// Lets `wait` finish once the call to `object` was stopped.
-struct StopObjectThenRelease(Arc<Notify>);
-
-impl AgentHook for StopObjectThenRelease {
-    async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
-        match event.tool_name() {
-            Some("object") => {
-                self.0.notify_one();
-                DispatchAction::stop("stop the run")
-            }
-            _ => DispatchAction::proceed(),
-        }
-    }
-}
-
-/// A call already running when a sibling ends the run is drained, and it
-/// reports its output as it finishes; the failed batch commits no result.
 #[tokio::test]
 async fn a_call_running_when_a_sibling_ends_the_run_still_reports_its_output() {
     let gate = Arc::new(Notify::new());
+    let release = gate.clone();
     let agent = AgentBuilder::new(calls_model(&["wait", "object"]))
-        .tool(WaitTool {
-            gate: Some(gate.clone()),
-        })
+        .tool(WaitTool { gate: Some(gate) })
         .tool(ObjectTool::default())
         .build();
-    let mut stream = agent
-        .prompt("use tools")
-        .max_turns(3)
-        .tool_concurrency(2)
-        .add_hook(StopObjectThenRelease(gate))
-        .stream();
-
-    let (mut items, mut results, mut failed) = (Vec::new(), 0, false);
-    let drained = tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(item) = stream.next().await {
-            match item {
-                Ok(item) => {
-                    items.extend(seen(&item));
-                    results += usize::from(matches!(item, MultiTurnStreamItem::ToolResult { .. }));
-                }
-                Err(_) => failed = true,
-            }
-        }
-    })
-    .await;
-    assert!(drained.is_ok(), "the stop must release `wait`");
-    assert!(failed, "the hook ends the run");
-    assert_eq!(results, 0);
+    let cap = tokio::time::timeout(
+        Duration::from_secs(5),
+        drain_stream(
+            agent
+                .prompt("use tools")
+                .max_turns(3)
+                .tool_concurrency(2)
+                .add_hook(FnHook::on_dispatch(move |_, ev| {
+                    if ev.tool_name() == Some("object") {
+                        release.notify_one();
+                        DispatchAction::stop("stop the run")
+                    } else {
+                        DispatchAction::proceed()
+                    }
+                }))
+                .stream(),
+        ),
+    )
+    .await
+    .expect("the stop must release `wait`");
+    assert!(cap.error.is_some(), "the hook ends the run");
+    assert_eq!(cap.tool_results.len(), 0);
     assert_eq!(
-        items,
+        cap.items.iter().filter_map(seen).collect::<Vec<_>>(),
         [(id("call_1"), "wait".to_string(), json_block(json!(7)), 0, 1)]
     );
 }

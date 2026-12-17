@@ -34,6 +34,18 @@ pub struct AgentBuilder<S = Building> {
     pub(crate) stage: S,
 }
 
+macro_rules! option_setter {
+    ($($(#[$doc:meta])* $name:ident($arg:ident: $ty:ty) => $($path:ident).+;)*) => {
+        $(
+            $(#[$doc])*
+            pub fn $name(mut self, $arg: $ty) -> Self {
+                self.config.spec_mut().$($path).+ = Some($arg);
+                self
+            }
+        )*
+    };
+}
+
 impl<S> AgentBuilder<S> {
     /// Set the system prompt.
     pub fn preamble(mut self, preamble: impl Into<String>) -> Self {
@@ -44,34 +56,6 @@ impl<S> AgentBuilder<S> {
     /// Remove the system prompt.
     pub fn without_preamble(mut self) -> Self {
         self.config.spec_mut().preamble = None;
-        self
-    }
-
-    /// Set the tool-choice policy.
-    pub fn tool_choice(mut self, tool_choice: ToolChoice) -> Self {
-        self.config.spec_mut().tool_choice = Some(tool_choice);
-        self
-    }
-
-    /// Set the sampling temperature.
-    pub fn temperature(mut self, temperature: f64) -> Self {
-        self.config.spec_mut().temperature = Some(temperature);
-        self
-    }
-
-    /// Set the output-token cap.
-    pub fn max_tokens(mut self, max_tokens: u64) -> Self {
-        self.config.spec_mut().max_tokens = Some(max_tokens);
-        self
-    }
-
-    /// Set the total model-call budget, including the initial call and every
-    /// retry or continuation. Zero emits no model calls; one permits only the
-    /// initial call. Exceeding the budget returns [`PromptError::MaxTurns`](crate::completion::PromptError::MaxTurns),
-    /// which a typed run wraps in
-    /// [`StructuredOutputError::Prompt`](crate::completion::StructuredOutputError::Prompt).
-    pub fn max_turns(mut self, max_turns: usize) -> Self {
-        self.config.spec_mut().max_turns = Some(max_turns);
         self
     }
 
@@ -87,50 +71,37 @@ impl<S> AgentBuilder<S> {
         self
     }
 
-    /// Set the cache retention, keeping other generation options.
-    pub fn cache(mut self, cache: rig_core::completion::CacheRetention) -> Self {
-        self.config.spec_mut().options.cache = Some(cache);
-        self
-    }
-
-    /// Set the service tier, keeping other generation options.
-    pub fn service_tier(mut self, tier: rig_core::completion::ServiceTier) -> Self {
-        self.config.spec_mut().options.service_tier = Some(tier);
-        self
-    }
-
-    /// Set the answer verbosity, keeping other generation options.
-    pub fn verbosity(mut self, verbosity: rig_core::completion::Verbosity) -> Self {
-        self.config.spec_mut().options.verbosity = Some(verbosity);
-        self
-    }
-
-    /// Set whether the model may call several tools in one turn, keeping other generation options.
-    pub fn parallel_tool_calls(mut self, parallel: bool) -> Self {
-        self.config.spec_mut().options.parallel_tool_calls = Some(parallel);
-        self
-    }
-
-    /// Set the nucleus sampling probability mass, keeping other generation options.
-    pub fn top_p(mut self, top_p: f64) -> Self {
-        self.config.spec_mut().options.top_p = Some(top_p);
-        self
-    }
-
-    /// Set the sampling seed, keeping other generation options.
-    pub fn seed(mut self, seed: u64) -> Self {
-        self.config.spec_mut().options.seed = Some(seed);
-        self
-    }
-
-    /// Set what happens to an option the wire or model cannot honour, keeping other generation options.
-    /// Each model checks its calls at encode time, including after a route
-    /// change. `Error` refuses the call before sending it. `Ignore` drops
-    /// unsupported fields with a warning. Use [`DynModel::check`](rig_core::DynModel::check)
-    /// to inspect all refusals before starting a run.
-    pub fn on_unsupported(mut self, policy: rig_core::completion::OnUnsupported) -> Self {
-        self.config.spec_mut().options.on_unsupported = Some(policy);
-        self
+    option_setter! {
+        /// Set the tool-choice policy.
+        tool_choice(tool_choice: ToolChoice) => tool_choice;
+        /// Set the sampling temperature.
+        temperature(temperature: f64) => temperature;
+        /// Set the output-token cap.
+        max_tokens(max_tokens: u64) => max_tokens;
+        /// Set the total model-call budget, including the initial call and every
+        /// retry or continuation. Zero emits no model calls; one permits only the
+        /// initial call. Exceeding the budget returns [`PromptError::MaxTurns`](crate::completion::PromptError::MaxTurns),
+        /// which a typed run wraps in
+        /// [`StructuredOutputError::Prompt`](crate::completion::StructuredOutputError::Prompt).
+        max_turns(max_turns: usize) => max_turns;
+        /// Set the cache retention, keeping other generation options.
+        cache(cache: rig_core::completion::CacheRetention) => options.cache;
+        /// Set the service tier, keeping other generation options.
+        service_tier(tier: rig_core::completion::ServiceTier) => options.service_tier;
+        /// Set the answer verbosity, keeping other generation options.
+        verbosity(verbosity: rig_core::completion::Verbosity) => options.verbosity;
+        /// Set whether the model may call several tools in one turn, keeping other generation options.
+        parallel_tool_calls(parallel: bool) => options.parallel_tool_calls;
+        /// Set the nucleus sampling probability mass, keeping other generation options.
+        top_p(top_p: f64) => options.top_p;
+        /// Set the sampling seed, keeping other generation options.
+        seed(seed: u64) => options.seed;
+        /// Set what happens to an option the wire or model cannot honour, keeping other generation options.
+        /// Each model checks its calls at encode time, including after a route
+        /// change. `Error` refuses the call before sending it. `Ignore` drops
+        /// unsupported fields with a warning. Use [`DynModel::check`](rig_core::DynModel::check)
+        /// to inspect all refusals before starting a run.
+        on_unsupported(policy: rig_core::completion::OnUnsupported) => options.on_unsupported;
     }
 
     /// Set the typed provider option `key` to `value`, replacing the value

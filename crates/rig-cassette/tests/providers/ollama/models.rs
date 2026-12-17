@@ -10,15 +10,12 @@ async fn list_models_smoke() {
         OllamaConfig::new(),
         rig_test_support::cassettes::local_http(),
     );
-    let models = match ollama.list_models().await {
-        Ok(models) => models,
-        Err(error) => {
-            panic!("listing Ollama models should succeed\nDisplay: {error}\nDebug: {error:#?}")
-        }
-    };
-
+    let models = ollama
+        .list_models()
+        .await
+        .expect("listing Ollama models should succeed");
     assert!(
         !models.is_empty(),
-        "expected Ollama to return at least one model\nModel list: {models:#?}"
+        "expected Ollama to return at least one model"
     );
 }

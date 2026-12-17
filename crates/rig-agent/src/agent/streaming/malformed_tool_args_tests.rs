@@ -9,7 +9,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use super::MultiTurnStreamItem;
 use crate::AgentRun;
 use crate::agent::hook::{AgentHook, CompletionCallEvent, HookAction, HookContext, RequestPatch};
 use crate::agent::{
@@ -20,7 +19,6 @@ use crate::run::{
     UnhandledInvalidToolCall,
 };
 use crate::test_utils::{MockAddTool, MockRuntime, MockScript, MockStreamEvent, MockTurn};
-use futures::StreamExt;
 use rig_core::Model;
 use rig_core::completion::{CompletionRequest, Usage};
 use rig_core::message::{
@@ -154,27 +152,10 @@ impl AgentHook for Decide {
 
 /// The run's output, or its error as text.
 async fn drive(surface: Surface, runner: AgentBuilder<Running>) -> Result<String, String> {
-    match surface {
-        Surface::Blocking => runner
-            .run()
-            .await
-            .map(|response| response.output())
-            .map_err(|error| error.to_string()),
-        Surface::Streamed => {
-            let mut stream = runner.stream();
-            let mut output = None;
-            while let Some(item) = stream.next().await {
-                match item {
-                    Ok(MultiTurnStreamItem::FinalResponse(response)) => {
-                        output = Some(response.output());
-                    }
-                    Ok(_) => {}
-                    Err(error) => return Err(error.to_string()),
-                }
-            }
-            output.ok_or_else(|| "no final response".to_owned())
-        }
-    }
+    crate::test_utils::harness::drive_surface(matches!(surface, Surface::Streamed), runner)
+        .await
+        .map(|response| response.output())
+        .map_err(|error| error.to_string())
 }
 
 /// Run `script` on `surface` with `configure` applied to the runner.
@@ -796,33 +777,20 @@ async fn drive_mixed(
                 }
             },
             Surface::Streamed => {
-                let mut stream = runner.stream();
-                let mut surfaced = 0;
-                let mut error = None;
-                let mut kept = 0;
-                while let Some(item) = stream.next().await {
-                    match item {
-                        Ok(
-                            MultiTurnStreamItem::ToolResult { .. }
-                            | MultiTurnStreamItem::ToolExecutionCommitted { .. },
-                        ) => surfaced += 1,
-                        Ok(MultiTurnStreamItem::FinalResponse(response)) => {
-                            panic!("the batch ends the run, got {}", response.output())
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            if let crate::completion::PromptError::Cancelled {
-                                chat_history, ..
-                            } = &err
-                            {
-                                kept = committed(chat_history);
-                            }
-                            error = Some(err.to_string());
-                        }
-                    }
+                let cap = crate::test_utils::harness::drain_stream(runner.stream()).await;
+                if let Some(response) = cap.final_response {
+                    panic!("the batch ends the run, got {}", response.output());
                 }
+                let surfaced = cap.tool_results.len() + cap.tool_commits.len();
+                let kept = match &cap.error {
+                    Some(crate::completion::PromptError::Cancelled { chat_history, .. }) => {
+                        committed(chat_history)
+                    }
+                    _ => 0,
+                };
                 (
-                    error.unwrap_or_else(|| "no error".to_owned()),
+                    cap.error
+                        .map_or_else(|| "no error".to_owned(), |e| e.to_string()),
                     surfaced,
                     kept,
                 )

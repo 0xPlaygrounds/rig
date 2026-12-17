@@ -1,29 +1,15 @@
 //! Perplexity prompt-caching cassette suite.
-//!
-//! Perplexity does no meaningful prefix caching: a long prompt re-sent byte-identically reads
-//! zero cached tokens on every turn, and its search-grounded API documents no prompt cache. The
-//! cells assert that absence through `assert_no_meaningful_prefix_cache`, which fails the day
-//! the provider ships real prefix caching, so the suite can move to `assert_cache_conformance`.
-//! Perplexity streams the shared chat-completions usage, so rig has a slot for cached tokens
-//! regardless.
-//!
-//! There is no `agent_loop` cell: the search-grounded model answers the probe's prompt directly
-//! and never calls the tool, and a one-call run leaves `assert_prefix_stable` no pair to
-//! compare. The corpus-wide scan in `tests/cassette_cache_prefix.rs` covers the loop-level
-//! guarantee instead.
 
 use rig::providers::perplexity;
 
-use crate::cache_conformance::{
-    CacheProbe, CacheSupport, assert_no_meaningful_prefix_cache, assert_prefix_stable,
-    run_cache_probe, run_cache_probe_streaming,
+use super::super::support::with_perplexity_cassette;
+use crate::cache_conformance::{CacheProbe, CacheSupport};
+use crate::smoke_suites::{
+    CacheExpect, assert_cache_prefix, run_cache_probe_blocking, run_cache_probe_stream,
 };
 
-use super::super::support::with_perplexity_cassette;
-
 const CACHE_MODEL: &str = perplexity::SONAR;
-
-const PERPLEXITY_CACHE_SUPPORT: CacheSupport = CacheSupport {
+const SUPPORT: CacheSupport = CacheSupport {
     provider: "perplexity",
     explicit_breakpoints: false,
     reports_writes: false,
@@ -38,36 +24,32 @@ fn probe() -> CacheProbe {
 
 #[tokio::test]
 async fn blocking_probe_observes_no_meaningful_prefix_cache() {
-    const SCENARIO: &str = "prompt_caching/blocking_probe";
-
-    with_perplexity_cassette("prompt_caching/blocking_probe", |client| async move {
-        let model = client.completion(CACHE_MODEL);
-        let observation = run_cache_probe(model, &probe()).await;
-        assert_no_meaningful_prefix_cache(
-            &observation,
-            &PERPLEXITY_CACHE_SUPPORT,
+    with_perplexity_cassette("prompt_caching/blocking_probe", |c| async move {
+        run_cache_probe_blocking(
+            c.completion(CACHE_MODEL),
+            &probe(),
+            &SUPPORT,
+            CacheExpect::NoMeaningfulCache,
             "blocking probe",
-        );
+        )
+        .await;
     })
     .await;
-
-    assert_prefix_stable("perplexity", SCENARIO);
+    assert_cache_prefix("perplexity", "prompt_caching/blocking_probe", None);
 }
 
 #[tokio::test]
 async fn streaming_probe_observes_no_meaningful_prefix_cache() {
-    const SCENARIO: &str = "prompt_caching/streaming_probe";
-
-    with_perplexity_cassette("prompt_caching/streaming_probe", |client| async move {
-        let model = client.completion(CACHE_MODEL);
-        let observation = run_cache_probe_streaming(model, &probe()).await;
-        assert_no_meaningful_prefix_cache(
-            &observation,
-            &PERPLEXITY_CACHE_SUPPORT,
+    with_perplexity_cassette("prompt_caching/streaming_probe", |c| async move {
+        run_cache_probe_stream(
+            c.completion(CACHE_MODEL),
+            &probe(),
+            &SUPPORT,
+            CacheExpect::NoMeaningfulCache,
             "streaming probe",
-        );
+        )
+        .await;
     })
     .await;
-
-    assert_prefix_stable("perplexity", SCENARIO);
+    assert_cache_prefix("perplexity", "prompt_caching/streaming_probe", None);
 }

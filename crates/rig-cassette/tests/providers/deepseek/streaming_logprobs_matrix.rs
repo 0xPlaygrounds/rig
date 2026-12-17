@@ -1,51 +1,22 @@
 //! Matrix for streamed Chat Completions log probabilities on DeepSeek.
-//!
-//! `StreamingChoice` models `logprobs`, so a streamed reply carries the same per-token objects
-//! a blocking reply's captured `raw` keeps on its choice. The space is transport, thinking
-//! (disabled or `reasoning_effort: low`), termination (`stop` or a one-token `length`) and
-//! `top_logprobs` (absent, `0`, `2`).
-//!
-//! Each recorded cell re-derives the exact expected log-probability object from its fixture and
-//! compares it with the captured `raw` view of the reply it rode on. Streaming cells
-//! concatenate token arrays in wire order, including DeepSeek's `reasoning_content` probability
-//! array.
 
-use rig_test_support::cassette_models::OpenAiModels;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result};
-use futures::StreamExt as _;
+use anyhow::Result;
+use rig::completion::{CompletionRequest, GenerationOptions, Reasoning};
 use rig::providers::deepseek;
-use serde_json::{Value, json};
+use rig_test_support::cassette_models::OpenAiModels;
+use serde_json::json;
 
 use super::support::with_deepseek_cassette_result;
-use rig::completion::{CompletionRequest, GenerationOptions, Reasoning};
-
-const MODEL: &str = deepseek::DEEPSEEK_V4_FLASH;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Transport {
-    Blocking,
-    Streaming,
-}
+use crate::chat_matrices::{
+    LogprobsObservation, Termination, Top, Transport, assert_logprobs_cell, run_logprobs_cell,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Thinking {
     Disabled,
     Low,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Termination {
-    Stop,
-    Length,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Top {
-    Absent,
-    Zero,
-    Two,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -54,231 +25,6 @@ struct Cell {
     thinking: Thinking,
     termination: Termination,
     top: Top,
-}
-
-#[derive(Debug)]
-struct Observation {
-    logprobs: Value,
-    finish_reason: Value,
-}
-
-/// The typed half of a cell's settings: thinking off on the disabled cells.
-/// `reasoning_effort` alone and the logprobs keys have no typed form.
-fn options(cell: Cell) -> GenerationOptions {
-    match cell.thinking {
-        Thinking::Disabled => GenerationOptions::default().reasoning(Reasoning::Off),
-        Thinking::Low => GenerationOptions::default(),
-    }
-}
-
-fn params(cell: Cell) -> Value {
-    let mut params = match cell.thinking {
-        Thinking::Disabled => json!({
-            "logprobs": true
-        }),
-        Thinking::Low => json!({
-            "reasoning_effort": "low",
-            "logprobs": true
-        }),
-    };
-    if let Some(top) = match cell.top {
-        Top::Absent => None,
-        Top::Zero => Some(0),
-        Top::Two => Some(2),
-    } {
-        params["top_logprobs"] = json!(top);
-    }
-    params
-}
-
-fn prompt(cell: Cell) -> &'static str {
-    match (cell.thinking, cell.termination) {
-        (Thinking::Disabled, Termination::Stop) => "Reply with exactly: cobalt",
-        (Thinking::Disabled, Termination::Length) => {
-            "Write the English alphabet in order without spaces."
-        }
-        (Thinking::Low, Termination::Stop) => "What is 17 + 25? Answer with only the number.",
-        (Thinking::Low, Termination::Length) => {
-            "Work out 17 + 25 carefully, then answer with only the number."
-        }
-    }
-}
-
-fn max_tokens(cell: Cell) -> u64 {
-    match (cell.thinking, cell.termination) {
-        (_, Termination::Length) => 1,
-        (Thinking::Disabled, Termination::Stop) => 8,
-        (Thinking::Low, Termination::Stop) => 64,
-    }
-}
-
-async fn run_cell(
-    client: OpenAiModels,
-    cell: Cell,
-    observed: Arc<Mutex<Option<Observation>>>,
-) -> Result<()> {
-    let model = client.completion(MODEL);
-    let request = CompletionRequest::new(prompt(cell))
-        .options(options(cell))
-        .additional_params(params(cell))
-        .max_tokens(max_tokens(cell));
-
-    let observation = match cell.transport {
-        Transport::Blocking => {
-            let response = model.call(request).await?;
-            let choice = response.raw["choices"]
-                .as_array()
-                .and_then(|choices| choices.first())
-                .context("blocking response should carry a choice")?;
-            Observation {
-                logprobs: choice["logprobs"].clone(),
-                finish_reason: choice["finish_reason"].clone(),
-            }
-        }
-        Transport::Streaming => {
-            let mut stream = model.stream(request)?;
-            while let Some(item) = stream.next().await {
-                item?;
-            }
-            let terminal = stream
-                .finish()
-                .await
-                .context("raw stream should carry a terminal response")?;
-            // The rebuilt document states them where a unary body does.
-            let choice = &terminal.raw["choices"][0];
-            Observation {
-                logprobs: choice["logprobs"].clone(),
-                finish_reason: choice["finish_reason"].clone(),
-            }
-        }
-    };
-
-    *observed.lock().expect("observation mutex poisoned") = Some(observation);
-    Ok(())
-}
-
-fn merge_json(existing: &mut Value, incoming: Value) {
-    match (existing, incoming) {
-        (Value::Object(existing), Value::Object(incoming)) => {
-            for (key, incoming) in incoming {
-                match existing.get_mut(&key) {
-                    Some(existing) => merge_json(existing, incoming),
-                    None => {
-                        existing.insert(key, incoming);
-                    }
-                }
-            }
-        }
-        (Value::Array(existing), Value::Array(mut incoming)) => existing.append(&mut incoming),
-        (existing, incoming) => *existing = incoming,
-    }
-}
-
-fn recorded_stream_logprobs(scenario: &str) -> Value {
-    let mut accumulated = Value::Null;
-    for chunk in crate::cassettes::recorded_sse_json_frames("deepseek", scenario) {
-        let Some(choice) = chunk["choices"].as_array().and_then(|choices| {
-            choices
-                .iter()
-                .find(|choice| choice["index"].as_u64() == Some(0))
-        }) else {
-            continue;
-        };
-        let logprobs = &choice["logprobs"];
-        if logprobs.is_null() {
-            continue;
-        }
-        if accumulated.is_null() {
-            accumulated = logprobs.clone();
-        } else {
-            merge_json(&mut accumulated, logprobs.clone());
-        }
-    }
-    accumulated
-}
-
-fn recorded_finish_reason(scenario: &str, transport: Transport) -> Value {
-    match transport {
-        Transport::Blocking => crate::cassettes::recorded_json_response("deepseek", scenario)["choices"][0]["finish_reason"].clone(),
-        Transport::Streaming => crate::cassettes::recorded_sse_json_frames("deepseek", scenario)
-            .into_iter()
-            .filter_map(|chunk| {
-                chunk["choices"]
-                    .as_array()?
-                    .iter()
-                    .find(|choice| choice["index"].as_u64() == Some(0))?
-                    .get("finish_reason")
-                    .filter(|reason| !reason.is_null())
-                    .cloned()
-            })
-            .next_back()
-            .unwrap_or(Value::Null),
-    }
-}
-
-fn assert_cell(scenario: &str, cell: Cell, observed: Arc<Mutex<Option<Observation>>>) {
-    let request = crate::cassettes::recorded_json_request("deepseek", scenario);
-    assert_eq!(request["logprobs"], true, "{scenario}: request premise");
-    match cell.top {
-        Top::Absent => assert!(
-            request.get("top_logprobs").is_none(),
-            "{scenario}: top_logprobs should be absent"
-        ),
-        Top::Zero => assert_eq!(request["top_logprobs"], 0, "{scenario}"),
-        Top::Two => assert_eq!(request["top_logprobs"], 2, "{scenario}"),
-    }
-    match cell.thinking {
-        Thinking::Disabled => assert_eq!(request["thinking"]["type"], "disabled", "{scenario}"),
-        Thinking::Low => assert_eq!(request["reasoning_effort"], "low", "{scenario}"),
-    }
-    match cell.transport {
-        Transport::Blocking => assert!(request.get("stream").is_none(), "{scenario}"),
-        Transport::Streaming => assert_eq!(request["stream"], true, "{scenario}"),
-    }
-
-    let expected_logprobs = match cell.transport {
-        Transport::Blocking => {
-            crate::cassettes::recorded_json_response("deepseek", scenario)["choices"][0]["logprobs"]
-                .clone()
-        }
-        Transport::Streaming => recorded_stream_logprobs(scenario),
-    };
-    assert!(
-        expected_logprobs.is_object(),
-        "{scenario}: recorded response must exercise logprobs"
-    );
-    let token_count = expected_logprobs
-        .as_object()
-        .expect("checked object")
-        .values()
-        .filter_map(Value::as_array)
-        .map(Vec::len)
-        .sum::<usize>();
-    assert!(token_count > 0, "{scenario}: premise must contain tokens");
-
-    let expected_finish = match cell.termination {
-        Termination::Stop => json!("stop"),
-        Termination::Length => json!("length"),
-    };
-    assert_eq!(
-        recorded_finish_reason(scenario, cell.transport),
-        expected_finish,
-        "{scenario}: recorded termination premise"
-    );
-
-    let observation = observed
-        .lock()
-        .expect("observation mutex poisoned")
-        .take()
-        .expect("test body should save an observation");
-    assert_eq!(
-        observation.logprobs, expected_logprobs,
-        "{scenario}: native response must retain every recorded probability"
-    );
-    assert_eq!(
-        observation.finish_reason, expected_finish,
-        "{scenario}: terminal reason"
-    );
 }
 
 fn cell(transport: Transport, thinking: Thinking, termination: Termination, top: Top) -> Cell {
@@ -290,25 +36,84 @@ fn cell(transport: Transport, thinking: Thinking, termination: Termination, top:
     }
 }
 
-// Blocking controls: 2 thinking modes × 2 termination classes × 3 top-N
-// configurations. The matching streaming half below traverses the fixed path.
+async fn run_cell(
+    client: OpenAiModels,
+    c: Cell,
+    observed: Arc<Mutex<Option<LogprobsObservation>>>,
+) -> Result<()> {
+    let options = match c.thinking {
+        Thinking::Disabled => GenerationOptions::default().reasoning(Reasoning::Off),
+        Thinking::Low => GenerationOptions::default(),
+    };
+    let mut params = match c.thinking {
+        Thinking::Disabled => json!({ "logprobs": true }),
+        Thinking::Low => json!({ "reasoning_effort": "low", "logprobs": true }),
+    };
+    match c.top {
+        Top::Absent => {}
+        Top::Zero => params["top_logprobs"] = json!(0),
+        Top::Two => params["top_logprobs"] = json!(2),
+    }
+    let prompt = match (c.thinking, c.termination) {
+        (Thinking::Disabled, Termination::Stop) => "Reply with exactly: cobalt",
+        (Thinking::Disabled, Termination::Length) => {
+            "Write the English alphabet in order without spaces."
+        }
+        (Thinking::Low, Termination::Stop) => "What is 17 + 25? Answer with only the number.",
+        (Thinking::Low, Termination::Length) => {
+            "Work out 17 + 25 carefully, then answer with only the number."
+        }
+    };
+    let max_tokens = match (c.thinking, c.termination) {
+        (_, Termination::Length) => 1,
+        (Thinking::Disabled, Termination::Stop) => 8,
+        (Thinking::Low, Termination::Stop) => 64,
+    };
+    let req = CompletionRequest::new(prompt)
+        .options(options)
+        .additional_params(params)
+        .max_tokens(max_tokens);
+    run_logprobs_cell(
+        client.completion(deepseek::DEEPSEEK_V4_FLASH),
+        req,
+        c.transport,
+        observed,
+    )
+    .await
+}
+
+fn assert_cell(scenario: &str, c: Cell, observed: Arc<Mutex<Option<LogprobsObservation>>>) {
+    let request = crate::cassettes::recorded_json_request("deepseek", scenario);
+    match c.thinking {
+        Thinking::Disabled => assert_eq!(request["thinking"]["type"], "disabled", "{scenario}"),
+        Thinking::Low => assert_eq!(request["reasoning_effort"], "low", "{scenario}"),
+    }
+    assert_logprobs_cell(
+        "deepseek",
+        scenario,
+        c.transport,
+        c.termination,
+        c.top,
+        observed,
+    );
+}
 
 crate::matrix::case_matrix! {
     wrapper: with_deepseek_cassette_result, family: streaming_logprobs_matrix_case;
-    # [tokio :: test]
-    blocking_disabled_stop_top_zero: ("streaming_logprobs_matrix/blocking_disabled_stop_top_zero", configured, cell (Transport :: Blocking , Thinking :: Disabled , Termination :: Stop , Top :: Zero ,));
-    # [tokio :: test]
-    blocking_disabled_length_top_absent: ("streaming_logprobs_matrix/blocking_disabled_length_top_absent", configured, cell (Transport :: Blocking , Thinking :: Disabled , Termination :: Length , Top :: Absent ,));
-    # [tokio :: test]
-    blocking_low_length_top_absent: ("streaming_logprobs_matrix/blocking_low_length_top_absent", configured, cell (Transport :: Blocking , Thinking :: Low , Termination :: Length , Top :: Absent ,));
-    # [tokio :: test]
-    blocking_low_length_top_two: ("streaming_logprobs_matrix/blocking_low_length_top_two", configured, cell (Transport :: Blocking , Thinking :: Low , Termination :: Length , Top :: Two ,));
-    # [tokio :: test]
-    streaming_disabled_length_top_absent: ("streaming_logprobs_matrix/streaming_disabled_length_top_absent", configured, cell (Transport :: Streaming , Thinking :: Disabled , Termination :: Length , Top :: Absent ,));
-    # [tokio :: test]
-    streaming_disabled_length_top_two: ("streaming_logprobs_matrix/streaming_disabled_length_top_two", configured, cell (Transport :: Streaming , Thinking :: Disabled , Termination :: Length , Top :: Two ,));
-    # [tokio :: test]
-    streaming_low_length_top_absent: ("streaming_logprobs_matrix/streaming_low_length_top_absent", configured, cell (Transport :: Streaming , Thinking :: Low , Termination :: Length , Top :: Absent ,));
-    # [tokio :: test]
-    streaming_low_length_top_two: ("streaming_logprobs_matrix/streaming_low_length_top_two", configured, cell (Transport :: Streaming , Thinking :: Low , Termination :: Length , Top :: Two ,));
+    #[tokio::test]
+    blocking_disabled_stop_top_zero: ("streaming_logprobs_matrix/blocking_disabled_stop_top_zero", configured, cell(Transport::Blocking, Thinking::Disabled, Termination::Stop, Top::Zero));
+    #[tokio::test]
+    blocking_disabled_length_top_absent: ("streaming_logprobs_matrix/blocking_disabled_length_top_absent", configured, cell(Transport::Blocking, Thinking::Disabled, Termination::Length, Top::Absent));
+    #[tokio::test]
+    blocking_low_length_top_absent: ("streaming_logprobs_matrix/blocking_low_length_top_absent", configured, cell(Transport::Blocking, Thinking::Low, Termination::Length, Top::Absent));
+    #[tokio::test]
+    blocking_low_length_top_two: ("streaming_logprobs_matrix/blocking_low_length_top_two", configured, cell(Transport::Blocking, Thinking::Low, Termination::Length, Top::Two));
+    #[tokio::test]
+    streaming_disabled_length_top_absent: ("streaming_logprobs_matrix/streaming_disabled_length_top_absent", configured, cell(Transport::Streaming, Thinking::Disabled, Termination::Length, Top::Absent));
+    #[tokio::test]
+    streaming_disabled_length_top_two: ("streaming_logprobs_matrix/streaming_disabled_length_top_two", configured, cell(Transport::Streaming, Thinking::Disabled, Termination::Length, Top::Two));
+    #[tokio::test]
+    streaming_low_length_top_absent: ("streaming_logprobs_matrix/streaming_low_length_top_absent", configured, cell(Transport::Streaming, Thinking::Low, Termination::Length, Top::Absent));
+    #[tokio::test]
+    streaming_low_length_top_two: ("streaming_logprobs_matrix/streaming_low_length_top_two", configured, cell(Transport::Streaming, Thinking::Low, Termination::Length, Top::Two));
 }

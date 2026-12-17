@@ -10,14 +10,9 @@ use rig_core::message::{CallId, ToolCall};
 use tokio::sync::Notify;
 
 use super::MultiTurnStreamItem;
-use crate::agent::hook::{AgentHook, HookContext};
-use crate::agent::{
-    AgentBuilder, DispatchAction, DispatchEvent, InvalidToolCallAction, InvalidToolCallContext,
-};
-use crate::test_utils::{
-    MockAddTool, MockOperationArgs, MockRuntime, MockScript, MockStreamEvent, MockToolError,
-};
-use crate::tool::{Tool, ToolContext};
+use crate::agent::{AgentBuilder, DispatchAction, InvalidToolCallAction};
+use crate::test_utils::harness::{FnHook, drain_stream, test_tool};
+use crate::test_utils::{MockAddTool, MockOperationArgs, MockRuntime, MockScript, MockStreamEvent};
 use rig_core::Model;
 
 /// The call a start item reports.
@@ -28,72 +23,38 @@ fn started(item: &MultiTurnStreamItem) -> Option<&ToolCall> {
     }
 }
 
-/// A tool named `wait` that returns only once `gate` is notified.
-#[derive(Clone)]
-struct WaitTool {
-    gate: Arc<Notify>,
-}
+// A tool named `wait` that returns only once `gate` is notified.
+test_tool!(
+    #[derive(Clone)]
+    struct WaitTool { gate: Arc<Notify> },
+    name: "wait",
+    desc: "Wait for a signal",
+    args: MockOperationArgs,
+    output: i32,
+    params: MockAddTool.parameters(),
+    call: |this, _ctx, _args| { this.gate.notified().await; Ok(0) }
+);
 
-impl Tool for WaitTool {
-    const NAME: &'static str = "wait";
-    type Error = MockToolError;
-    type Args = MockOperationArgs;
-    type Output = i32;
-
-    fn description(&self) -> String {
-        "Wait for a signal".to_string()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        MockAddTool.parameters()
-    }
-
-    async fn call(
-        &self,
-        _context: &mut ToolContext,
-        _args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        self.gate.notified().await;
-        Ok(0)
-    }
-}
-
-/// A tool named `add` that counts its runs and records whether, every time
-/// its body ran, the consumer had taken one more start than there were
-/// earlier runs.
-#[derive(Clone)]
-struct ObservedAdd {
-    starts_taken: Arc<AtomicUsize>,
-    runs: Arc<AtomicUsize>,
-    late: Arc<AtomicBool>,
-}
-
-impl Tool for ObservedAdd {
-    const NAME: &'static str = "add";
-    type Error = MockToolError;
-    type Args = MockOperationArgs;
-    type Output = i32;
-
-    fn description(&self) -> String {
-        MockAddTool.description()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        MockAddTool.parameters()
-    }
-
-    async fn call(
-        &self,
-        _context: &mut ToolContext,
-        _args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        let earlier_runs = self.runs.fetch_add(1, Ordering::SeqCst);
-        if self.starts_taken.load(Ordering::SeqCst) <= earlier_runs {
-            self.late.store(true, Ordering::SeqCst);
+test_tool!(
+    #[derive(Clone)]
+    struct ObservedAdd {
+        starts_taken: Arc<AtomicUsize>,
+        runs: Arc<AtomicUsize>,
+        late: Arc<AtomicBool>,
+    },
+    name: "add",
+    desc: MockAddTool.description(),
+    args: MockOperationArgs,
+    output: i32,
+    params: MockAddTool.parameters(),
+    call: |this, _ctx, _args| {
+        let earlier_runs = this.runs.fetch_add(1, Ordering::SeqCst);
+        if this.starts_taken.load(Ordering::SeqCst) <= earlier_runs {
+            this.late.store(true, Ordering::SeqCst);
         }
         Ok(0)
     }
-}
+);
 
 fn two_call_model(first: &str, second: &str) -> Model<MockScript, MockRuntime> {
     Model::from_stream_turns([
@@ -205,62 +166,36 @@ async fn a_sequential_call_start_arrives_before_its_body_runs() {
     );
 }
 
-struct StopFirstToolCall;
-
-impl AgentHook for StopFirstToolCall {
-    async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
-        match event.tool_args() {
-            Some(args) if args.contains("\"x\":1") => DispatchAction::stop("stop the run"),
-            _ => DispatchAction::proceed(),
-        }
-    }
-}
-
-/// When a call's hook ends the run, the call after it never starts: the run
-/// reports the first call's start only, then fails with no commit or result.
 #[tokio::test]
 async fn a_call_dropped_by_a_sibling_ending_the_run_reports_no_start() {
     let agent = AgentBuilder::new(two_call_model("add", "add"))
         .tool(MockAddTool)
         .build();
-    let mut stream = agent
-        .prompt("use tools")
-        .max_turns(3)
-        .add_hook(StopFirstToolCall)
-        .stream();
-
-    let (mut started_ids, mut settled, mut failed) = (Vec::new(), 0, false);
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::ToolExecutionStarted { tool_call }) => {
-                started_ids.push(tool_call.id.to_string());
-            }
-            Ok(
-                MultiTurnStreamItem::ToolExecutionCommitted { .. }
-                | MultiTurnStreamItem::ToolResult { .. },
-            ) => settled += 1,
-            Ok(_) => {}
-            Err(_) => failed = true,
-        }
-    }
-    assert!(failed, "the hook ends the run");
-    assert_eq!(started_ids, [CallId::from_wire("call_1").to_string()]);
-    assert_eq!(settled, 0, "a failed batch surfaces no commit or result");
+    let cap = drain_stream(
+        agent
+            .prompt("use tools")
+            .max_turns(3)
+            .add_hook(FnHook::on_dispatch(|_, ev| {
+                if ev.tool_args().is_some_and(|a| a.contains("\"x\":1")) {
+                    DispatchAction::stop("stop the run")
+                } else {
+                    DispatchAction::proceed()
+                }
+            }))
+            .stream(),
+    )
+    .await;
+    assert!(cap.error.is_some(), "the hook ends the run");
+    assert_eq!(
+        cap.tool_starts
+            .iter()
+            .map(|c| c.id.to_string())
+            .collect::<Vec<_>>(),
+        [CallId::from_wire("call_1").to_string()]
+    );
+    assert_eq!(cap.tool_commits.len() + cap.tool_results.len(), 0);
 }
 
-struct SkipEveryToolCall;
-
-impl AgentHook for SkipEveryToolCall {
-    async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
-        match event.tool_args() {
-            Some(_) => DispatchAction::skip("blocked by policy"),
-            None => DispatchAction::proceed(),
-        }
-    }
-}
-
-/// A call a dispatch hook skips still started: its hooks ran. It reports a
-/// start and a result, but no execution commit.
 #[tokio::test]
 async fn a_hook_skipped_call_reports_a_start_but_no_commit() {
     let model = Model::from_stream_turns([
@@ -274,58 +209,48 @@ async fn a_hook_skipped_call_reports_a_start_but_no_commit() {
             MockStreamEvent::final_response_with_total_tokens(6),
         ],
     ]);
-    let agent = AgentBuilder::new(model).tool(MockAddTool).build();
-    let mut stream = agent
-        .prompt("use tools")
-        .max_turns(3)
-        .add_hook(SkipEveryToolCall)
-        .stream();
-
-    let (mut starts, mut commits, mut results) = (0, 0, 0);
-    while let Some(item) = stream.next().await {
-        match item.expect("the run succeeds") {
-            MultiTurnStreamItem::ToolExecutionStarted { .. } => starts += 1,
-            MultiTurnStreamItem::ToolExecutionCommitted { .. } => commits += 1,
-            MultiTurnStreamItem::ToolResult { .. } => results += 1,
-            _ => {}
-        }
-    }
-    assert_eq!((starts, commits, results), (1, 0, 1));
+    let cap = drain_stream(
+        AgentBuilder::new(model)
+            .tool(MockAddTool)
+            .build()
+            .prompt("use tools")
+            .max_turns(3)
+            .add_hook(FnHook::on_dispatch(|_, ev| {
+                if ev.tool_args().is_some() {
+                    DispatchAction::skip("blocked by policy")
+                } else {
+                    DispatchAction::proceed()
+                }
+            }))
+            .stream(),
+    )
+    .await;
+    assert!(cap.error.is_none());
+    assert_eq!(
+        (
+            cap.tool_starts.len(),
+            cap.tool_commits.len(),
+            cap.tool_results.len()
+        ),
+        (1, 0, 1)
+    );
 }
 
-struct SkipUnknownTool;
-
-impl AgentHook for SkipUnknownTool {
-    async fn on_invalid_tool_call(
-        &self,
-        _ctx: &HookContext,
-        _context: &InvalidToolCallContext,
-    ) -> Option<InvalidToolCallAction> {
-        Some(InvalidToolCallAction::skip("no such tool"))
-    }
-}
-
-/// A turn whose invalid call is answered by recovery dispatches none of its
-/// calls, so it reports no start, though it is still answered.
 #[tokio::test]
 async fn a_turn_answered_by_invalid_call_recovery_reports_no_start() {
-    let agent = AgentBuilder::new(two_call_model("missing", "add"))
-        .tool(MockAddTool)
-        .build();
-    let mut stream = agent
-        .prompt("use tools")
-        .max_turns(3)
-        .add_hook(SkipUnknownTool)
-        .stream();
-
-    let (mut starts, mut results) = (0, 0);
-    while let Some(item) = stream.next().await {
-        match item.expect("the run succeeds") {
-            MultiTurnStreamItem::ToolExecutionStarted { .. } => starts += 1,
-            MultiTurnStreamItem::ToolResult { .. } => results += 1,
-            _ => {}
-        }
-    }
-    assert_eq!(starts, 0, "no call of the recovered turn is dispatched");
-    assert!(results > 0, "the recovered turn is still answered");
+    let cap = drain_stream(
+        AgentBuilder::new(two_call_model("missing", "add"))
+            .tool(MockAddTool)
+            .build()
+            .prompt("use tools")
+            .max_turns(3)
+            .add_hook(FnHook::on_invalid_tool_call(|_, _| {
+                Some(InvalidToolCallAction::skip("no such tool"))
+            }))
+            .stream(),
+    )
+    .await;
+    assert!(cap.error.is_none());
+    assert_eq!(cap.tool_starts.len(), 0);
+    assert!(!cap.tool_results.is_empty());
 }

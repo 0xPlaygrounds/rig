@@ -95,13 +95,7 @@ pub fn validate_unknown_tool_failure(
     // A rejected repair target is never written back into history; diagnostics
     // retain the model's original call while `tool_name` names the rejected
     // target. Requiring a call-bearing assistant turn covers both paths.
-    let history_has_call = chat_history.iter().any(|message| {
-        matches!(
-            message,
-            Message::Assistant(rig_core::message::AssistantMessage { content, .. })
-                if content.iter().any(|item| matches!(item, AssistantContent::ToolCall(_)))
-        )
-    });
+    let history_has_call = has_tool_call(chat_history, None);
     if tool_name != expected_tool || allowed_tools != &expected_allowed || !history_has_call {
         return Err(ScenarioError::contract(
             SCENARIO,
@@ -131,16 +125,7 @@ pub fn validate_cancelled_failure(
             format!("expected Cancelled, observed {error:?}"),
         ));
     };
-    let history_has_call = chat_history.iter().any(|message| {
-        matches!(
-            message,
-            Message::Assistant(rig_core::message::AssistantMessage { content, .. })
-                if content.iter().any(|item| matches!(
-                    item,
-                    AssistantContent::ToolCall(call) if call.function.name == expected_tool
-                ))
-        )
-    });
+    let history_has_call = has_tool_call(chat_history, Some(expected_tool));
     if reason != expected_reason || !history_has_call {
         return Err(ScenarioError::contract(
             SCENARIO,
@@ -396,312 +381,87 @@ fn validate_tool_correlation(
     Ok(())
 }
 
+fn op_params() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "x": { "type": "number", "description": "The first operand" },
+            "y": { "type": "number", "description": "The second operand" }
+        },
+        "required": ["x", "y"]
+    })
+}
+
+fn empty_params() -> serde_json::Value {
+    serde_json::json!({ "type": "object", "properties": {}, "required": [] })
+}
+
+macro_rules! conformance_tool {
+    (
+        $ty:ident, name: $name:expr, desc: $desc:expr, args: $args:ty, output: $out:ty,
+        params: $params:expr, call: |$arg:pat_param| $body:expr
+    ) => {
+        #[derive(Clone)]
+        struct $ty(Arc<AtomicUsize>);
+        impl Tool for $ty {
+            const NAME: &'static str = $name;
+            type Error = ConformanceToolError;
+            type Args = $args;
+            type Output = $out;
+            fn description(&self) -> String { $desc.to_string() }
+            fn parameters(&self) -> serde_json::Value { $params }
+            async fn call(&self, _: &mut ToolContext, $arg: Self::Args) -> Result<Self::Output, Self::Error> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok($body)
+            }
+        }
+    };
+    (
+        $ty:ident { $($field:ident: $fty:ty),+ }, name: $name:expr, desc: $desc:expr,
+        args: $args:ty, output: $out:ty, params: $params:expr,
+        call: |$this:ident, $arg:pat_param| $body:block
+    ) => {
+        #[derive(Clone)]
+        struct $ty { calls: Arc<AtomicUsize>, $($field: $fty),+ }
+        impl Tool for $ty {
+            const NAME: &'static str = $name;
+            type Error = ConformanceToolError;
+            type Args = $args;
+            type Output = $out;
+            fn description(&self) -> String { $desc.to_string() }
+            fn parameters(&self) -> serde_json::Value { $params }
+            async fn call(&self, _: &mut ToolContext, $arg: Self::Args) -> Result<Self::Output, Self::Error> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let $this = self;
+                $body
+            }
+        }
+    };
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 struct OperationArgs {
     x: i64,
     y: i64,
 }
-
-#[derive(Clone)]
-struct CountingAdd(Arc<AtomicUsize>);
-
-impl Tool for CountingAdd {
-    const NAME: &'static str = "add";
-    type Error = ConformanceToolError;
-    type Args = OperationArgs;
-    type Output = i64;
-
-    fn description(&self) -> String {
-        "Add x and y together".to_string()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "x": { "type": "number", "description": "The first operand" },
-                "y": { "type": "number", "description": "The second operand" }
-            },
-            "required": ["x", "y"]
-        })
-    }
-
-    async fn call(
-        &self,
-        _context: &mut ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(args.x + args.y)
-    }
-}
-
-#[derive(Clone)]
-struct CountingSum(Arc<AtomicUsize>);
-
-impl Tool for CountingSum {
-    const NAME: &'static str = "sum";
-    type Error = ConformanceToolError;
-    type Args = OperationArgs;
-    type Output = i64;
-
-    fn description(&self) -> String {
-        "Add x and y together (alias of add)".to_string()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        CountingAdd(Arc::new(AtomicUsize::new(0))).parameters()
-    }
-
-    async fn call(
-        &self,
-        _context: &mut ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(args.x + args.y)
-    }
-}
-
-#[derive(Clone)]
-struct CountingSubtract(Arc<AtomicUsize>);
-
-impl Tool for CountingSubtract {
-    const NAME: &'static str = "subtract";
-    type Error = ConformanceToolError;
-    type Args = OperationArgs;
-    type Output = i64;
-
-    fn description(&self) -> String {
-        "Subtract y from x (i.e. x - y)".to_string()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "x": { "type": "number", "description": "The first operand" },
-                "y": { "type": "number", "description": "The second operand" }
-            },
-            "required": ["x", "y"]
-        })
-    }
-
-    async fn call(
-        &self,
-        _context: &mut ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(args.x - args.y)
-    }
-}
-
-#[derive(Clone)]
-struct RewriteArgument {
-    key: &'static str,
-    value: serde_json::Value,
-}
-
-impl AgentHook for RewriteArgument {
-    async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
-        let (Some(name), Some(args)) = (event.tool_name(), event.tool_args()) else {
-            return DispatchAction::proceed();
-        };
-        if name != CountingAdd::NAME {
-            return DispatchAction::proceed();
-        }
-        let Ok(mut arguments) = serde_json::from_str::<serde_json::Value>(args) else {
-            return DispatchAction::proceed();
-        };
-        let Some(object) = arguments.as_object_mut() else {
-            return DispatchAction::proceed();
-        };
-        object.insert(self.key.to_string(), self.value.clone());
-        DispatchAction::rewrite_tool_args(event.kind, arguments)
-    }
-}
-
-#[derive(Clone, Default)]
-struct ObserveArguments(Arc<Mutex<Vec<serde_json::Value>>>);
-
-impl AgentHook for ObserveArguments {
-    async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
-        if let Some(args) = event.tool_args() {
-            let value = serde_json::from_str(args)
-                .unwrap_or_else(|_| serde_json::Value::String(args.to_string()));
-            crate::lock(&self.0).push(value);
-        }
-        DispatchAction::proceed()
-    }
-}
-
-#[derive(Clone)]
-struct ReplaceResult(&'static str);
-
-impl AgentHook for ReplaceResult {
-    async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-        if event.tool_name() == Some(CountingAdd::NAME) {
-            OutcomeAction::rewrite_tool_result(&event, self.0)
-        } else {
-            OutcomeAction::proceed()
-        }
-    }
-}
-
-#[derive(Clone)]
-struct WrapResult;
-
-impl AgentHook for WrapResult {
-    async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-        match (event.tool_name(), event.tool_result()) {
-            (Some(name), Some(result)) if name == CountingAdd::NAME => {
-                OutcomeAction::rewrite_tool_result(
-                    &event,
-                    format!("[{}]", result.output().render()),
-                )
-            }
-            _ => OutcomeAction::proceed(),
-        }
-    }
-}
-
-#[derive(Clone)]
-struct FirstTurnPatch(RequestPatch);
-
-impl AgentHook for FirstTurnPatch {
-    async fn on_completion_call(
-        &self,
-        ctx: &HookContext,
-        _event: CompletionCallEvent<'_>,
-    ) -> HookAction<RequestPatch> {
-        if ctx.turn() == 1 {
-            HookAction::Apply(self.0.clone())
-        } else {
-            HookAction::Continue
-        }
-    }
-}
-
-#[derive(Clone)]
-struct StopAfterResult(&'static str);
-
-impl AgentHook for StopAfterResult {
-    async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-        if event.tool_name() == Some(CountingAdd::NAME) {
-            OutcomeAction::stop(self.0)
-        } else {
-            OutcomeAction::proceed()
-        }
-    }
-}
-
 #[derive(Debug, Deserialize, JsonSchema)]
 struct EmptyArgs {}
-
-#[derive(Clone)]
-struct PingTool(Arc<AtomicUsize>);
-
-impl Tool for PingTool {
-    const NAME: &'static str = "ping";
-    type Error = ConformanceToolError;
-    type Args = EmptyArgs;
-    type Output = String;
-
-    fn description(&self) -> String {
-        "Return the current ping marker. Takes no arguments.".to_string()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({ "type": "object", "properties": {}, "required": [] })
-    }
-
-    async fn call(
-        &self,
-        _context: &mut ToolContext,
-        _args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(PING_OUTPUT.to_string())
-    }
-}
-
-#[derive(Clone)]
-struct MottoTool(Arc<AtomicUsize>);
-
-impl Tool for MottoTool {
-    const NAME: &'static str = "fetch_motto";
-    type Error = ConformanceToolError;
-    type Args = EmptyArgs;
-    type Output = String;
-
-    fn description(&self) -> String {
-        "Fetch the two-line workshop motto.".to_string()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({ "type": "object", "properties": {}, "required": [] })
-    }
-
-    async fn call(
-        &self,
-        _context: &mut ToolContext,
-        _args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(MOTTO_OUTPUT.to_string())
-    }
-}
-
 #[derive(Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 struct ConfigOutput {
     service: String,
     max_retries: u64,
 }
-
-#[derive(Clone)]
-struct ConfigTool(Arc<AtomicUsize>);
-
-impl Tool for ConfigTool {
-    const NAME: &'static str = "fetch_config";
-    type Error = ConformanceToolError;
-    type Args = EmptyArgs;
-    type Output = ConfigOutput;
-
-    fn description(&self) -> String {
-        "Fetch the service configuration object.".to_string()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({ "type": "object", "properties": {}, "required": [] })
-    }
-
-    async fn call(
-        &self,
-        _context: &mut ToolContext,
-        _args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(ConfigOutput {
-            service: "cassette-lab".to_string(),
-            max_retries: 3,
-        })
-    }
-}
-
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum ComplexMode {
     Careful,
     Fast,
 }
-
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 struct ComplexProfile {
     name: String,
     tags: Vec<String>,
 }
-
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 struct ComplexArgs {
     profile: ComplexProfile,
@@ -709,7 +469,6 @@ struct ComplexArgs {
     note: Option<String>,
     quote: String,
 }
-
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 struct ExtractedPerson {
     #[schemars(required)]
@@ -719,57 +478,6 @@ struct ExtractedPerson {
     #[schemars(required)]
     job: Option<String>,
 }
-
-#[derive(Clone)]
-struct CaptureComplexTool {
-    calls: Arc<AtomicUsize>,
-    captured: Arc<Mutex<Option<ComplexArgs>>>,
-}
-
-impl Tool for CaptureComplexTool {
-    const NAME: &'static str = "store_profile";
-    type Error = ConformanceToolError;
-    type Args = ComplexArgs;
-    type Output = ComplexArgs;
-
-    fn description(&self) -> String {
-        "Store one profile with its nested tags, mode, optional note, and exact quoted text."
-            .to_string()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::to_value(schemars::schema_for!(ComplexArgs)).unwrap_or_default()
-    }
-
-    async fn call(
-        &self,
-        _context: &mut ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        *crate::lock(&self.captured) = Some(args.clone());
-        Ok(args)
-    }
-}
-
-fn has_tool_roundtrip(messages: &[Message]) -> bool {
-    let saw_call = messages.iter().any(|message| {
-        matches!(
-            message,
-            Message::Assistant(rig_core::message::AssistantMessage { content, .. })
-                if content.iter().any(|item| matches!(item, AssistantContent::ToolCall(_)))
-        )
-    });
-    let saw_result = messages.iter().any(|message| {
-        matches!(
-            message,
-            Message::User { content }
-                if content.iter().any(|item| matches!(item, UserContent::ToolResult(_)))
-        )
-    });
-    saw_call && saw_result
-}
-
 #[derive(Debug, Deserialize, JsonSchema)]
 struct RepeatArgs {
     /// The text to repeat.
@@ -777,100 +485,186 @@ struct RepeatArgs {
     /// Number of repetitions; defaults to 2 when omitted.
     times: Option<u32>,
 }
-
-#[derive(Clone)]
-struct RepeatTool {
-    calls: Arc<AtomicUsize>,
-}
-
-impl Tool for RepeatTool {
-    const NAME: &'static str = "repeat_text";
-    type Error = ConformanceToolError;
-    type Args = RepeatArgs;
-    type Output = String;
-
-    fn description(&self) -> String {
-        "Repeat `text`. `times` is optional and defaults to 2.".to_string()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::to_value(schemars::schema_for!(RepeatArgs)).unwrap_or_default()
-    }
-
-    async fn call(
-        &self,
-        _context: &mut ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(vec![args.text.as_str(); args.times.unwrap_or(2) as usize].join(" "))
-    }
-}
-
 #[derive(Debug, Deserialize, JsonSchema)]
 struct BinOpArgs {
     a: i64,
     b: i64,
 }
-
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ArithmeticResult {
     answer: i64,
     explanation: Option<String>,
 }
 
+conformance_tool!(CountingAdd, name: "add", desc: "Add x and y together", args: OperationArgs, output: i64, params: op_params(), call: |a| a.x + a.y);
+conformance_tool!(CountingSum, name: "sum", desc: "Add x and y together (alias of add)", args: OperationArgs, output: i64, params: op_params(), call: |a| a.x + a.y);
+conformance_tool!(CountingSubtract, name: "subtract", desc: "Subtract y from x (i.e. x - y)", args: OperationArgs, output: i64, params: op_params(), call: |a| a.x - a.y);
+conformance_tool!(PingTool, name: "ping", desc: "Return the current ping marker. Takes no arguments.", args: EmptyArgs, output: String, params: empty_params(), call: |_| PING_OUTPUT.to_string());
+conformance_tool!(MottoTool, name: "fetch_motto", desc: "Fetch the two-line workshop motto.", args: EmptyArgs, output: String, params: empty_params(), call: |_| MOTTO_OUTPUT.to_string());
+conformance_tool!(ConfigTool, name: "fetch_config", desc: "Fetch the service configuration object.", args: EmptyArgs, output: ConfigOutput, params: empty_params(), call: |_| ConfigOutput { service: "cassette-lab".to_string(), max_retries: 3 });
+conformance_tool!(CaptureComplexTool { captured: Arc<Mutex<Option<ComplexArgs>>> }, name: "store_profile", desc: "Store one profile with its nested tags, mode, optional note, and exact quoted text.", args: ComplexArgs, output: ComplexArgs, params: serde_json::to_value(schemars::schema_for!(ComplexArgs)).unwrap_or_default(), call: |this, args| { *crate::lock(&this.captured) = Some(args.clone()); Ok(args) });
+conformance_tool!(RepeatTool, name: "repeat_text", desc: "Repeat `text`. `times` is optional and defaults to 2.", args: RepeatArgs, output: String, params: serde_json::to_value(schemars::schema_for!(RepeatArgs)).unwrap_or_default(), call: |a| vec![a.text.as_str(); a.times.unwrap_or(2) as usize].join(" "));
+conformance_tool!(AddTool, name: "add", desc: "Add two integers a and b.", args: BinOpArgs, output: i64, params: serde_json::to_value(schemars::schema_for!(BinOpArgs)).unwrap_or_default(), call: |a| a.a + a.b);
+conformance_tool!(MultiplyTool, name: "multiply", desc: "Multiply two integers a and b.", args: BinOpArgs, output: i64, params: serde_json::to_value(schemars::schema_for!(BinOpArgs)).unwrap_or_default(), call: |a| a.a * a.b);
+
 #[derive(Clone)]
-struct AddTool(Arc<AtomicUsize>);
+enum ConformanceHook {
+    RewriteArg {
+        key: &'static str,
+        value: serde_json::Value,
+    },
+    ObserveArgs(Arc<Mutex<Vec<serde_json::Value>>>),
+    ReplaceResult(&'static str),
+    WrapResult,
+    FirstTurnPatch(RequestPatch),
+    StopAfterResult(&'static str),
+    CaptureTurn(Arc<Mutex<Option<ModelTurn>>>),
+}
 
-impl Tool for AddTool {
-    const NAME: &'static str = "add";
-    type Error = ConformanceToolError;
-    type Args = BinOpArgs;
-    type Output = i64;
-
-    fn description(&self) -> String {
-        "Add two integers a and b.".to_string()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::to_value(schemars::schema_for!(BinOpArgs)).unwrap_or_default()
-    }
-
-    async fn call(
+impl AgentHook for ConformanceHook {
+    async fn on_completion_call(
         &self,
-        _context: &mut ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(args.a + args.b)
+        ctx: &HookContext,
+        _: CompletionCallEvent<'_>,
+    ) -> HookAction<RequestPatch> {
+        match self {
+            Self::FirstTurnPatch(patch) if ctx.turn() == 1 => HookAction::Apply(patch.clone()),
+            _ => HookAction::Continue,
+        }
+    }
+    async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
+        match self {
+            Self::RewriteArg { key, value } => {
+                if let (Some(CountingAdd::NAME), Some(args)) =
+                    (event.tool_name(), event.tool_args())
+                    && let Ok(mut arguments) = serde_json::from_str::<serde_json::Value>(args)
+                    && let Some(object) = arguments.as_object_mut()
+                {
+                    object.insert((*key).to_string(), value.clone());
+                    return DispatchAction::rewrite_tool_args(event.kind, arguments);
+                }
+                DispatchAction::proceed()
+            }
+            Self::ObserveArgs(seen) => {
+                if let Some(args) = event.tool_args() {
+                    let value = serde_json::from_str(args)
+                        .unwrap_or_else(|_| serde_json::Value::String(args.to_string()));
+                    crate::lock(seen).push(value);
+                }
+                DispatchAction::proceed()
+            }
+            _ => DispatchAction::proceed(),
+        }
+    }
+    async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
+        match self {
+            Self::ReplaceResult(text) if event.tool_name() == Some(CountingAdd::NAME) => {
+                OutcomeAction::rewrite_tool_result(&event, *text)
+            }
+            Self::WrapResult => match (event.tool_name(), event.tool_result()) {
+                (Some(CountingAdd::NAME), Some(result)) => OutcomeAction::rewrite_tool_result(
+                    &event,
+                    format!("[{}]", result.output().render()),
+                ),
+                _ => OutcomeAction::proceed(),
+            },
+            Self::StopAfterResult(reason) if event.tool_name() == Some(CountingAdd::NAME) => {
+                OutcomeAction::stop(*reason)
+            }
+            Self::CaptureTurn(slot) => {
+                if let Some(response) = event.completion() {
+                    *crate::lock(slot) =
+                        Some(ModelTurn::from_policy(response, TurnPolicy::default()));
+                    OutcomeAction::stop("captured conformance model turn")
+                } else {
+                    OutcomeAction::proceed()
+                }
+            }
+            _ => OutcomeAction::proceed(),
+        }
     }
 }
 
-#[derive(Clone)]
-struct MultiplyTool(Arc<AtomicUsize>);
+fn has_tool_call(messages: &[Message], tool_name: Option<&str>) -> bool {
+    messages.iter().any(|message| {
+        matches!(
+            message,
+            Message::Assistant(rig_core::message::AssistantMessage { content, .. })
+                if content.iter().any(|item| matches!(
+                    item,
+                    AssistantContent::ToolCall(call) if tool_name.is_none_or(|name| call.function.name == name)
+                ))
+        )
+    })
+}
 
-impl Tool for MultiplyTool {
-    const NAME: &'static str = "multiply";
-    type Error = ConformanceToolError;
-    type Args = BinOpArgs;
-    type Output = i64;
+fn has_tool_roundtrip(messages: &[Message]) -> bool {
+    has_tool_call(messages, None)
+        && messages.iter().any(|message| {
+            matches!(
+                message,
+                Message::User { content }
+                    if content.iter().any(|item| matches!(item, UserContent::ToolResult(_)))
+            )
+        })
+}
 
-    fn description(&self) -> String {
-        "Multiply two integers a and b.".to_string()
+fn expect_err<T: std::fmt::Debug, E>(
+    scenario: &'static str,
+    result: Result<T, E>,
+    what: &str,
+) -> Result<E, ScenarioError> {
+    match result {
+        Err(error) => Ok(error),
+        Ok(value) => Err(ScenarioError::contract(
+            scenario,
+            format!("{what} unexpectedly returned {value:?}"),
+        )),
     }
+}
 
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::to_value(schemars::schema_for!(BinOpArgs)).unwrap_or_default()
-    }
+struct DrainedStream {
+    response: crate::agent::PromptResponse,
+    final_count: usize,
+    completion_usage: crate::completion::Usage,
+    call_ids: Vec<rig_core::message::CallId>,
+    result_ids: Vec<rig_core::message::CallId>,
+}
 
-    async fn call(
-        &self,
-        _context: &mut ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(args.a * args.b)
+async fn drain_conformance_stream(
+    scenario: &'static str,
+    mut stream: impl futures::Stream<Item = Result<MultiTurnStreamItem, PromptError>> + Unpin,
+) -> Result<DrainedStream, ScenarioError> {
+    let mut final_response = None;
+    let mut final_count = 0_usize;
+    let mut completion_usage = crate::completion::Usage::default();
+    let mut call_ids = Vec::new();
+    let mut result_ids = Vec::new();
+    while let Some(item) = stream.next().await {
+        match item? {
+            MultiTurnStreamItem::ToolCall { tool_call } => call_ids.push(tool_call.id),
+            MultiTurnStreamItem::ToolResult { tool_result } => result_ids.push(tool_result.call),
+            MultiTurnStreamItem::CompletionCall(call) => completion_usage += call.usage,
+            MultiTurnStreamItem::FinalResponse(response) => {
+                final_count += 1;
+                final_response = Some(response);
+            }
+            MultiTurnStreamItem::StreamAssistantItem(_)
+            | MultiTurnStreamItem::ToolExecutionStarted { .. }
+            | MultiTurnStreamItem::ToolResultItem { .. }
+            | MultiTurnStreamItem::ToolExecutionCommitted { .. }
+            | MultiTurnStreamItem::ModelTurnRetried { .. } => {}
+        }
     }
+    let response = final_response
+        .ok_or_else(|| ScenarioError::contract(scenario, "stream produced no final response"))?;
+    Ok(DrainedStream {
+        response,
+        final_count,
+        completion_usage,
+        call_ids,
+        result_ids,
+    })
 }
 
 fn report_from_response(
@@ -1389,23 +1183,10 @@ where
         .tool(CountingSum(sum_calls.clone()))
         .tool_choice(tool_choice)
         .build();
-    #[derive(Clone)]
-    struct CaptureTurn(Arc<Mutex<Option<ModelTurn>>>);
-
-    impl AgentHook for CaptureTurn {
-        async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-            let Some(response) = event.completion() else {
-                return OutcomeAction::proceed();
-            };
-            *crate::lock(&self.0) = Some(ModelTurn::from_policy(response, TurnPolicy::default()));
-            OutcomeAction::stop("captured conformance model turn")
-        }
-    }
-
     let captured = Arc::new(Mutex::new(None));
     let stopped = agent
         .prompt(PROMPT)
-        .add_hook(CaptureTurn(captured.clone()))
+        .add_hook(ConformanceHook::CaptureTurn(captured.clone()))
         .run()
         .await;
     if !matches!(stopped, Err(PromptError::Cancelled { .. })) {
@@ -1445,42 +1226,27 @@ where
     let turn = ModelTurn { policy, ..response };
 
     let mut fail = restricted_recovery_run(PROMPT, turn.clone(), 0)?;
-    let error = match fail.resolve_invalid_tool_call(InvalidToolCallAction::fail()) {
-        Err(error) => error,
-        Ok(outcome) => {
-            return Err(ScenarioError::contract(
-                SCENARIO,
-                format!("fail action unexpectedly returned {outcome:?}"),
-            ));
-        }
-    };
+    let error = expect_err(
+        SCENARIO,
+        fail.resolve_invalid_tool_call(InvalidToolCallAction::fail()),
+        "fail action",
+    )?;
     validate_unknown_tool_failure(&error, CountingAdd::NAME, &[CountingSum::NAME])?;
 
     let mut retry = restricted_recovery_run(PROMPT, turn.clone(), 0)?;
-    let error = match retry
-        .resolve_invalid_tool_call(InvalidToolCallAction::retry("choose an allowed tool"))
-    {
-        Err(error) => error,
-        Ok(outcome) => {
-            return Err(ScenarioError::contract(
-                SCENARIO,
-                format!("exhausted retry unexpectedly returned {outcome:?}"),
-            ));
-        }
-    };
+    let error = expect_err(
+        SCENARIO,
+        retry.resolve_invalid_tool_call(InvalidToolCallAction::retry("choose an allowed tool")),
+        "exhausted retry",
+    )?;
     validate_unknown_tool_failure(&error, CountingAdd::NAME, &[CountingSum::NAME])?;
 
     let mut rejected_repair = restricted_recovery_run(PROMPT, turn.clone(), 0)?;
-    let error =
-        match rejected_repair.resolve_invalid_tool_call(InvalidToolCallAction::repair("missing")) {
-            Err(error) => error,
-            Ok(outcome) => {
-                return Err(ScenarioError::contract(
-                    SCENARIO,
-                    format!("disallowed repair unexpectedly returned {outcome:?}"),
-                ));
-            }
-        };
+    let error = expect_err(
+        SCENARIO,
+        rejected_repair.resolve_invalid_tool_call(InvalidToolCallAction::repair("missing")),
+        "disallowed repair",
+    )?;
     validate_unknown_tool_failure(&error, "missing", &[CountingSum::NAME])?;
 
     let mut repaired = restricted_recovery_run(PROMPT, turn.clone(), 0)?;
@@ -1578,8 +1344,7 @@ where
     const SCENARIO: &str = "hook_rewrites_and_request_patch";
     let started = Instant::now();
     let calls = Arc::new(AtomicUsize::new(0));
-    let observed = ObserveArguments::default();
-    let observed_probe = observed.clone();
+    let observed = Arc::new(Mutex::new(Vec::new()));
     let agent = configure(AgentBuilder::new(model).temperature(0.0))
         .preamble("Use add for arithmetic and report only the tool result.")
         .tool(CountingAdd(calls.clone()))
@@ -1588,24 +1353,24 @@ where
     let response = agent
         .prompt("Use add once for x=1 and y=1, then report what the tool returns.")
         .max_turns(3)
-        .add_hook(FirstTurnPatch(
+        .add_hook(ConformanceHook::FirstTurnPatch(
             RequestPatch::new()
                 .active_tools([CountingAdd::NAME])
                 .tool_choice(first_turn_choice),
         ))
-        .add_hook(RewriteArgument {
+        .add_hook(ConformanceHook::RewriteArg {
             key: "x",
             value: serde_json::json!(7),
         })
-        .add_hook(RewriteArgument {
+        .add_hook(ConformanceHook::RewriteArg {
             key: "y",
             value: serde_json::json!(8),
         })
-        .add_hook(observed)
-        .add_hook(ReplaceResult("portable-redacted"))
-        .add_hook(WrapResult)
+        .add_hook(ConformanceHook::ObserveArgs(observed.clone()))
+        .add_hook(ConformanceHook::ReplaceResult("portable-redacted"))
+        .add_hook(ConformanceHook::WrapResult)
         .await?;
-    let observations = crate::lock(&observed_probe.0).clone();
+    let observations = crate::lock(&observed).clone();
     validate_rewritten_arguments(
         SCENARIO,
         &observations,
@@ -1660,20 +1425,15 @@ where
         .preamble("Use add for arithmetic; never calculate by hand.")
         .tool(CountingAdd(cancelled_calls.clone()))
         .build();
-    let cancelled = match cancelled_agent
-        .prompt("Use add once to compute x=20 plus y=22.")
-        .max_turns(2)
-        .add_hook(StopAfterResult(REASON))
-        .await
-    {
-        Err(error) => error,
-        Ok(output) => {
-            return Err(ScenarioError::contract(
-                SCENARIO,
-                format!("result cancellation unexpectedly completed: {output:?}"),
-            ));
-        }
-    };
+    let cancelled = expect_err(
+        SCENARIO,
+        cancelled_agent
+            .prompt("Use add once to compute x=20 plus y=22.")
+            .max_turns(2)
+            .add_hook(ConformanceHook::StopAfterResult(REASON))
+            .await,
+        "result cancellation",
+    )?;
     validate_cancelled_failure(&cancelled, REASON, CountingAdd::NAME)?;
 
     let max_turn_calls = Arc::new(AtomicUsize::new(0));
@@ -1681,19 +1441,14 @@ where
         .preamble("Use add for arithmetic; never calculate by hand.")
         .tool(CountingAdd(max_turn_calls.clone()))
         .build();
-    let max_turn = match max_turn_agent
-        .prompt("Use add once to compute x=20 plus y=22, then report the result.")
-        .max_turns(1)
-        .await
-    {
-        Err(error) => error,
-        Ok(output) => {
-            return Err(ScenarioError::contract(
-                SCENARIO,
-                format!("one-turn budget unexpectedly completed: {output:?}"),
-            ));
-        }
-    };
+    let max_turn = expect_err(
+        SCENARIO,
+        max_turn_agent
+            .prompt("Use add once to compute x=20 plus y=22, then report the result.")
+            .max_turns(1)
+            .await,
+        "one-turn budget",
+    )?;
     validate_max_turns_failure(&max_turn, 1)?;
     let cancelled_count = cancelled_calls.load(Ordering::SeqCst);
     let max_turn_count = max_turn_calls.load(Ordering::SeqCst);
@@ -1732,9 +1487,7 @@ where
     let started = Instant::now();
     let agent = configure(AgentBuilder::new(model))
         .preamble("Use the repeat_text tool whenever asked to repeat text.")
-        .tool(RepeatTool {
-            calls: calls.clone(),
-        })
+        .tool(RepeatTool(calls.clone()))
         .max_turns(4)
         .build();
     let result = agent
@@ -1815,82 +1568,51 @@ where
         .tool(AddTool(calls.clone()))
         .max_turns(4)
         .build();
-    let mut stream = agent
-        .prompt("Use add to calculate 17 + 25, then state the final number.")
-        .max_turns(4)
-        .stream();
-    let mut final_response = None;
-    let mut final_count = 0_usize;
-    let mut completion_usage = crate::completion::Usage::default();
-    let mut streamed_call_ids = Vec::new();
-    let mut streamed_result_ids = Vec::new();
-    while let Some(item) = stream.next().await {
-        match item? {
-            MultiTurnStreamItem::ToolCall { tool_call } => streamed_call_ids.push(tool_call.id),
-            MultiTurnStreamItem::ToolResult { tool_result } => {
-                streamed_result_ids.push(tool_result.call)
-            }
-            MultiTurnStreamItem::CompletionCall(call) => completion_usage += call.usage,
-            MultiTurnStreamItem::FinalResponse(response) => {
-                final_count += 1;
-                final_response = Some(response);
-            }
-            MultiTurnStreamItem::StreamAssistantItem(_)
-            | MultiTurnStreamItem::ToolExecutionStarted { .. }
-            | MultiTurnStreamItem::ToolResultItem { .. }
-            | MultiTurnStreamItem::ToolExecutionCommitted { .. }
-            | MultiTurnStreamItem::ModelTurnRetried { .. } => {}
-        }
-    }
-    let result = final_response.ok_or_else(|| {
-        ScenarioError::contract("streaming_tool", "stream produced no final response")
-    })?;
+    let mut drained = drain_conformance_stream(
+        "streaming_tool",
+        agent
+            .prompt("Use add to calculate 17 + 25, then state the final number.")
+            .max_turns(4)
+            .stream(),
+    )
+    .await?;
+    let result = drained.response;
     let response = result.output();
     let history_messages = result.messages.len();
     let tool_calls = calls.load(Ordering::SeqCst);
-    streamed_call_ids.sort();
-    streamed_result_ids.sort();
-    let correlated_stream =
-        !streamed_call_ids.is_empty() && streamed_call_ids == streamed_result_ids;
+    drained.call_ids.sort();
+    drained.result_ids.sort();
+    let correlated_stream = !drained.call_ids.is_empty() && drained.call_ids == drained.result_ids;
     let correlated_history = validate_tool_correlation("streaming_tool", &result.messages).is_ok();
     if tool_calls == 0
         || !response.contains("42")
         || history_messages < 4
-        || final_count != 1
+        || drained.final_count != 1
         || !correlated_stream
         || !correlated_history
-        || completion_usage != result.usage
+        || drained.completion_usage != result.usage
         || result.completion_calls.is_empty()
     {
         return Err(ScenarioError::contract(
             "streaming_tool",
             format!(
-                "calls={tool_calls}, final_count={final_count}, streamed_call_ids={streamed_call_ids:?}, streamed_result_ids={streamed_result_ids:?}, completion_usage={completion_usage:?}, final_usage={:?}, history_messages={history_messages}, response={response:?}",
+                "calls={tool_calls}, final_count={}, streamed_call_ids={:?}, streamed_result_ids={:?}, completion_usage={:?}, final_usage={:?}, history_messages={history_messages}, response={response:?}",
+                drained.final_count,
+                drained.call_ids,
+                drained.result_ids,
+                drained.completion_usage,
                 result.usage
             ),
         ));
     }
-    validate_protocol_hygiene(
-        "streaming_tool",
-        &response,
-        &result.messages,
-        &["<tool_call>", "</tool_call>", "<think>", "</think>"],
-    )?;
-    Ok(ScenarioReport {
-        name: "streaming_tool",
-        tool_calls,
-        prompt_tokens: result.usage.input_tokens.unwrap_or(0),
-        generated_tokens: result.usage.output_tokens.unwrap_or(0),
-        history_messages,
-        duration: started.elapsed(),
-        response,
-    })
+    report_from_response("streaming_tool", started, tool_calls, result)
 }
 
-/// Runs a normal tool followed by Rig's synthetic structured-output tool.
-pub async fn structured_after_tool<W, T, F>(
+async fn run_structured_after_tool<W, T, F>(
+    scenario: &'static str,
     model: rig_core::driver::Model<W, T>,
     configure: F,
+    streaming: bool,
 ) -> Result<ScenarioReport, ScenarioError>
 where
     W: rig_core::wire::Wire<Op = rig_core::operation::Completion>,
@@ -1908,20 +1630,43 @@ where
         .tool(AddTool(calls.clone()))
         .max_turns(5)
         .build();
-    let result = agent
+    let prompt = agent
         .prompt("Use add to calculate 19 + 23. Return answer=42 and a short optional explanation.")
-        .await?;
+        .max_turns(5);
+    let (result, final_count) = if streaming {
+        let drained = drain_conformance_stream(scenario, prompt.stream()).await?;
+        (drained.response, drained.final_count)
+    } else {
+        (prompt.await?, 1)
+    };
     let response = result.output();
     let parsed: ArithmeticResult = serde_json::from_str(&response)?;
     let tool_calls = calls.load(Ordering::SeqCst);
-    if tool_calls == 0 || parsed.answer != 42 || !has_tool_roundtrip(&result.messages) {
+    if tool_calls == 0
+        || final_count != 1
+        || parsed.answer != 42
+        || !has_tool_roundtrip(&result.messages)
+    {
         return Err(ScenarioError::contract(
-            "structured_after_tool",
-            format!("calls={tool_calls}, response={response:?}"),
+            scenario,
+            format!("calls={tool_calls}, final_count={final_count}, response={response:?}"),
         ));
     }
     let _ = parsed.explanation;
-    report_from_response("structured_after_tool", started, tool_calls + 1, result)
+    report_from_response(scenario, started, tool_calls + 1, result)
+}
+
+/// Runs a normal tool followed by Rig's synthetic structured-output tool.
+pub async fn structured_after_tool<W, T, F>(
+    model: rig_core::driver::Model<W, T>,
+    configure: F,
+) -> Result<ScenarioReport, ScenarioError>
+where
+    W: rig_core::wire::Wire<Op = rig_core::operation::Completion>,
+    T: rig_core::driver::Transport<W>,
+    F: FnOnce(AgentBuilder) -> AgentBuilder,
+{
+    run_structured_after_tool("structured_after_tool", model, configure, false).await
 }
 
 /// Runs all portable tool-choice modes directly against a completion model.
@@ -2048,56 +1793,7 @@ where
     T: rig_core::driver::Transport<W>,
     F: FnOnce(AgentBuilder) -> AgentBuilder,
 {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let started = Instant::now();
-    let agent = configure(AgentBuilder::new(model))
-        .preamble(
-            "Use add for arithmetic, then finish by calling the structured output tool exactly once.",
-        )
-        .output_schema::<ArithmeticResult>()
-        .output_mode(OutputMode::Tool)
-        .tool(AddTool(calls.clone()))
-        .max_turns(5)
-        .build();
-    let mut stream = agent
-        .prompt("Use add to calculate 19 + 23. Return answer=42 and a short optional explanation.")
-        .max_turns(5)
-        .stream();
-    let mut final_response = None;
-    let mut final_count = 0_usize;
-    while let Some(item) = stream.next().await {
-        if let MultiTurnStreamItem::FinalResponse(response) = item? {
-            final_count += 1;
-            final_response = Some(response);
-        }
-    }
-    let result = final_response.ok_or_else(|| {
-        ScenarioError::contract(
-            "streaming_structured_after_tool",
-            "stream produced no final response",
-        )
-    })?;
-    let parsed: ArithmeticResult = serde_json::from_str(&result.output())?;
-    let calls = calls.load(Ordering::SeqCst);
-    if calls == 0
-        || final_count != 1
-        || parsed.answer != 42
-        || !has_tool_roundtrip(&result.messages)
-    {
-        return Err(ScenarioError::contract(
-            "streaming_structured_after_tool",
-            format!(
-                "calls={calls}, final_count={final_count}, response={:?}",
-                result.output()
-            ),
-        ));
-    }
-    report_from_response(
-        "streaming_structured_after_tool",
-        started,
-        calls + 1,
-        result,
-    )
+    run_structured_after_tool("streaming_structured_after_tool", model, configure, true).await
 }
 
 #[cfg(test)]

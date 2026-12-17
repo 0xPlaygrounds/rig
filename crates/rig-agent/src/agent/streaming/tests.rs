@@ -1,8 +1,4 @@
-use crate::agent::{
-    DispatchAction, DispatchEvent, HookAction, InvalidToolCallAction, InvalidToolCallContext,
-    ModelTurnFinished, OutcomeAction, OutcomeEvent, ReasoningDelta, RetryRequest, TextDelta,
-    ToolCallDelta,
-};
+use crate::agent::{DispatchAction, HookAction, InvalidToolCallAction, InvalidToolCallContext};
 
 use super::*;
 use crate::agent::AgentBuilder;
@@ -12,6 +8,10 @@ use crate::agent::runner::prompt_tests::PatchChoiceThenSkip;
 use crate::completion::{CompletionRequest, FinishReason, PromptError, ToolDefinition, Usage};
 use crate::run::{AgentRun, AgentRunStep};
 use crate::streaming::{Item, StreamEvent};
+use crate::test_utils::harness::{
+    FnHook, PanicOnUnknownToolHook, RepairDefaultApiHook, RetryDefaultApiHook, drain_stream,
+    history_contains_text, history_contains_tool_call, usage,
+};
 use crate::test_utils::{
     CapturedSpan, Counted, MockAddTool, MockContextProbeTool, MockRuntime, MockScript,
     MockStreamEvent, MockSubtractTool, SessionId, TraceCapture, drive_to_final_response,
@@ -173,57 +173,17 @@ async fn text_only_stream_without_terminal_record_is_rejected_as_truncated() {
     let model = Model::from_stream_turns([[MockStreamEvent::text("partial answer")]]);
     let agent = Arc::new(AgentBuilder::new(model.clone()).build());
 
-    let mut stream = agent.prompt("go").stream();
-    let mut saw_error = false;
-    let mut saw_completion_call = false;
-    while let Some(item) = stream.next().await {
-        match item {
-            Err(error) => {
-                assert!(
-                    error
-                        .to_string()
-                        .contains("the reply ended before the provider ended it"),
-                    "truncation should surface as a truncated reply, got: {error}"
-                );
-                saw_error = true;
-                break;
-            }
-            Ok(MultiTurnStreamItem::CompletionCall(_)) => saw_completion_call = true,
-            Ok(_) => {}
-        }
-    }
+    let cap = drain_stream(agent.prompt("go").stream()).await;
     assert!(
-        saw_error,
-        "a stream ending without a terminal record must be rejected, not \
-             treated as a successful completion"
-    );
-    // The rejection happens before any usage fallback records the call, so
-    // the runner never produces a `CompletionCall` whose `raw` is `Null`:
-    // a `Null` payload can only come from a hand-driven `AgentRun`.
-    assert!(
-        !saw_completion_call,
+        cap.completion_calls.is_empty(),
         "no completion call may be recorded for a truncated stream"
     );
-}
-
-fn history_contains_tool_call(
-    history: &[impl std::borrow::Borrow<Message>],
-    tool_name: &str,
-) -> bool {
-    history
-        .iter()
-        .map(std::borrow::Borrow::<Message>::borrow)
-        .any(|message| {
-            matches!(
-                message,
-                Message::Assistant(rig_core::message::AssistantMessage { content, .. })
-                    if content.iter().any(|item| matches!(
-                        item,
-                        AssistantContent::ToolCall(tool_call)
-                            if tool_call.function.name == tool_name
-                    ))
-            )
-        })
+    let err = cap.expect_err();
+    assert!(
+        err.to_string()
+            .contains("the reply ended before the provider ended it"),
+        "truncation should surface as a truncated reply, got: {err}"
+    );
 }
 
 /// The invalid-call retry transcript pairs 1:1 by construction: every tool
@@ -267,22 +227,6 @@ fn assert_retry_transcript_ids_pair(assistant: &Message, results: &Message) {
         unique_calls, unique_results,
         "retry results must answer exactly the turn's tool calls"
     );
-}
-
-fn history_contains_text(history: &[impl std::borrow::Borrow<Message>], expected: &str) -> bool {
-    history
-        .iter()
-        .map(std::borrow::Borrow::<Message>::borrow)
-        .any(|message| {
-            matches!(
-                message,
-                Message::Assistant(rig_core::message::AssistantMessage { content, .. })
-                    if content.iter().any(|item| matches!(
-                        item,
-                        AssistantContent::Text(text) if text.text == expected
-                    ))
-            )
-        })
 }
 
 fn assistant_reasoning_precedes_tool_call(
@@ -358,32 +302,6 @@ fn assistant_reasoning_precedes_text_and_tool_call(
         })
 }
 
-#[derive(Clone)]
-struct PanicOnUnknownToolHook;
-
-impl AgentHook for PanicOnUnknownToolHook {
-    /// A call to a known tool streams its arguments; an unknown one's are
-    /// held for its end and never reach the hook.
-    async fn on_tool_call_delta(&self, _: &HookContext, event: ToolCallDelta<'_>) -> HookAction {
-        if !["add", "subtract"].contains(&event.tool_name) {
-            panic!("unknown tool call delta should fail before delta hooks run")
-        }
-        HookAction::Continue
-    }
-    async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
-        if event.tool_name().is_some() {
-            panic!("unknown tool call should fail before tool hooks run")
-        }
-        DispatchAction::proceed()
-    }
-    async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-        if event.completion().is_some() {
-            panic!("unknown tool call should fail before completion outcome hooks run")
-        }
-        OutcomeAction::proceed()
-    }
-}
-
 fn arithmetic_tool_definition(name: &str, description: &str) -> ToolDefinition {
     ToolDefinition {
         name: rig_core::message::ToolName::new(name).expect("tool name"),
@@ -434,13 +352,6 @@ fn streamed_call(call_index: usize, usage: Usage) -> CompletionCall {
         usage,
         serde_json::to_value(&terminal).expect("mock terminal serializes"),
     )
-}
-
-fn usage(input_tokens: u64, output_tokens: u64) -> Usage {
-    Usage::new()
-        .input_tokens(input_tokens)
-        .output_tokens(output_tokens)
-        .total_tokens(input_tokens + output_tokens)
 }
 
 #[tokio::test]
@@ -514,65 +425,49 @@ async fn execution_commit_items_are_not_emitted_when_run_commit_fails() {
     );
 }
 
+async fn warm_stream_tracing(spans: &TraceCapture) {
+    // Warm the streaming driver path under this thread's subscriber, then
+    // rebuild the interest cache to heal callsites cached by parallel tests.
+    let warmup_model = Model::from_stream_turns([[
+        MockStreamEvent::text("warmup"),
+        MockStreamEvent::final_response(Usage::default()),
+    ]]);
+    let _ = drain_stream(
+        AgentBuilder::new(warmup_model)
+            .build()
+            .prompt("warmup")
+            .max_turns(1)
+            .stream(),
+    )
+    .await
+    .expect_final();
+    tracing::callsite::rebuild_interest_cache();
+    spans.clear();
+}
+
 async fn assert_stream_usage_recorded_on_chat_spans(
     agent: crate::agent::Agent,
     prompt: &str,
     max_turns: usize,
     expected_usages: &[Usage],
 ) {
-    // Scoped-subscriber tests must not run concurrently; the warm-up below
-    // explains the callsite-interest hazard this guards against. The
-    // guard's own docs carry that recipe plus the rule it cannot enforce:
-    // an absence assertion needs a positive anchor, or it passes vacuously.
     let _isolation = crate::test_utils::scoped_tracing_subscriber_guard().await;
     let spans = TraceCapture::default();
     let _default = tracing::subscriber::set_default(spans.subscriber());
-
-    // Span callsites in the driver are shared with every other test in
-    // this binary. The FIRST thread to hit a callsite caches its interest
-    // from that thread's dispatcher (`Dispatchers::Rebuilder::JustOne`
-    // consults `dispatcher::get_default`), so a parallel test without a
-    // subscriber can permanently cache `Interest::never` for the very
-    // spans this harness asserts on. Defend in two steps, both under the
-    // isolation guard: (1) warm the whole driver path from THIS thread so
-    // unregistered callsites first-register against this subscriber, then
-    // (2) rebuild the interest cache to heal callsites a foreign thread
-    // already poisoned.
-    let warmup_model = Model::from_stream_turns([[
-        MockStreamEvent::text("warmup"),
-        MockStreamEvent::final_response(Usage::default()),
-    ]]);
-    let warmup_agent = crate::agent::AgentBuilder::new(warmup_model).build();
-    let mut warmup_stream = warmup_agent.prompt("warmup").max_turns(1).stream();
-    while let Some(item) = warmup_stream
-        .try_next()
-        .await
-        .expect("warmup stream should not error")
-    {
-        if matches!(item, MultiTurnStreamItem::FinalResponse(_)) {
-            break;
-        }
-    }
-    tracing::callsite::rebuild_interest_cache();
-    spans.clear();
+    warm_stream_tracing(&spans).await;
 
     let empty_history: &[Message] = &[];
-    // Declare the fields the guard protects so a regression (recording onto
-    // a caller span) is actually observable, not silently a no-op.
     let outer_span = tracing::info_span!("outer", gen_ai.completion = tracing::field::Empty);
-
     async {
-        let mut stream = agent
-            .prompt(prompt)
-            .history(empty_history)
-            .max_turns(max_turns)
-            .stream();
-
-        while let Some(item) = stream.try_next().await.expect("stream should not error") {
-            if matches!(item, MultiTurnStreamItem::FinalResponse(_)) {
-                break;
-            }
-        }
+        let _ = drain_stream(
+            agent
+                .prompt(prompt)
+                .history(empty_history)
+                .max_turns(max_turns)
+                .stream(),
+        )
+        .await
+        .expect_final();
     }
     .instrument(outer_span)
     .await;
@@ -660,45 +555,20 @@ async fn capture_stream_message_telemetry(
     let spans = TraceCapture::default();
     let _default = tracing::subscriber::set_default(spans.subscriber());
 
-    let warmup_model = Model::from_stream_turns([[
-        MockStreamEvent::text("warmup"),
-        MockStreamEvent::final_response(Usage::default()),
-    ]]);
-    let warmup_agent = crate::agent::AgentBuilder::new(warmup_model).build();
-    let mut warmup_stream = warmup_agent.prompt("warmup").max_turns(1).stream();
-    while let Some(item) = warmup_stream
-        .try_next()
-        .await
-        .expect("warmup stream should not error")
-    {
-        if matches!(item, MultiTurnStreamItem::FinalResponse(_)) {
-            break;
-        }
-    }
-    tracing::callsite::rebuild_interest_cache();
-    spans.clear();
+    warm_stream_tracing(&spans).await;
 
     let model = Model::from_stream_turns([[
         MockStreamEvent::text("stream response secret"),
         MockStreamEvent::final_response(Usage::default()),
     ]]);
     let recorded_model = model.clone();
-    let builder = AgentBuilder::new(model);
-    let agent = if record_telemetry_content {
-        builder
-            .record_content_telemetry(true)
-            .context("static stream context secret")
-            .build()
-    } else {
-        builder.context("static stream context secret").build()
-    };
-
-    let mut stream = agent.prompt("stream prompt secret").max_turns(1).stream();
-    while let Some(item) = stream.try_next().await.expect("stream should not error") {
-        if matches!(item, MultiTurnStreamItem::FinalResponse(_)) {
-            break;
-        }
-    }
+    let agent = AgentBuilder::new(model)
+        .record_content_telemetry(record_telemetry_content)
+        .context("static stream context secret")
+        .build();
+    let _ = drain_stream(agent.prompt("stream prompt secret").max_turns(1).stream())
+        .await
+        .expect_final();
 
     let span = spans
         .spans()
@@ -853,17 +723,6 @@ async fn unary_prompt_message_telemetry_records_accepted_output_when_opted_in() 
 /// `on_model_turn_finished` stops the run, as a blocking run does.
 #[tokio::test]
 async fn streamed_run_records_its_completion_once_at_the_end() {
-    struct StopAfterTurn;
-    impl AgentHook for StopAfterTurn {
-        async fn on_model_turn_finished(
-            &self,
-            _: &HookContext,
-            _: ModelTurnFinished<'_>,
-        ) -> HookAction<RetryRequest> {
-            HookAction::Stop("enough".to_owned())
-        }
-    }
-
     let _isolation = crate::test_utils::scoped_tracing_subscriber_guard().await;
     let spans = TraceCapture::default();
     let _default = tracing::subscriber::set_default(spans.subscriber());
@@ -877,24 +736,28 @@ async fn streamed_run_records_its_completion_once_at_the_end() {
             MockStreamEvent::final_response(Usage::default()),
         ]])
     };
-    // (agent, the recorded completion: `None` for a stopped run)
     let cases = [
         (AgentBuilder::new(one_turn()), Some("streamed answer")),
         (
             AgentBuilder::new(streaming_tool_then_text_model()).tool(MockAddTool),
             Some("done"),
         ),
-        (AgentBuilder::new(one_turn()).add_hook(StopAfterTurn), None),
+        (
+            AgentBuilder::new(one_turn()).add_hook(FnHook::on_model_turn_finished(|_, _| {
+                HookAction::Stop("enough".to_owned())
+            })),
+            None,
+        ),
     ];
     for (builder, expected) in cases {
         spans.clear();
         let agent = builder.record_content_telemetry(true).build();
-        let mut stream = agent.prompt("question").max_turns(2).stream();
-        let mut failed = false;
-        while let Some(item) = stream.next().await {
-            failed |= item.is_err();
-        }
-        assert_eq!(failed, expected.is_none(), "only the stopped run fails");
+        let cap = drain_stream(agent.prompt("question").max_turns(2).stream()).await;
+        assert_eq!(
+            cap.error.is_some(),
+            expected.is_none(),
+            "only the stopped run fails"
+        );
 
         let agent_span = spans
             .spans()
@@ -913,23 +776,7 @@ async fn streaming_rejected_message_telemetry_does_not_record_output() {
     let spans = TraceCapture::default();
     let _default = tracing::subscriber::set_default(spans.subscriber());
 
-    let warmup_model = Model::from_stream_turns([[
-        MockStreamEvent::text("warmup"),
-        MockStreamEvent::final_response(Usage::default()),
-    ]]);
-    let warmup_agent = crate::agent::AgentBuilder::new(warmup_model).build();
-    let mut warmup_stream = warmup_agent.prompt("warmup").max_turns(1).stream();
-    while let Some(item) = warmup_stream
-        .try_next()
-        .await
-        .expect("warmup stream should not error")
-    {
-        if matches!(item, MultiTurnStreamItem::FinalResponse(_)) {
-            break;
-        }
-    }
-    tracing::callsite::rebuild_interest_cache();
-    spans.clear();
+    warm_stream_tracing(&spans).await;
 
     let model = Model::from_stream_turns([[
         MockStreamEvent::text("rejected stream output secret"),
@@ -943,18 +790,14 @@ async fn streaming_rejected_message_telemetry_does_not_record_output() {
     let agent = AgentBuilder::new(model)
         .record_content_telemetry(true)
         .build();
-
-    let mut stream = agent
-        .prompt("stream rejection prompt")
-        .max_turns(1)
-        .stream();
-    let err = loop {
-        match stream.try_next().await {
-            Ok(Some(_)) => continue,
-            Ok(None) => panic!("rejected stream should error"),
-            Err(err) => break err,
-        }
-    };
+    let err = drain_stream(
+        agent
+            .prompt("stream rejection prompt")
+            .max_turns(1)
+            .stream(),
+    )
+    .await
+    .expect_err();
     assert!(
         err.to_string().contains("default_api"),
         "expected invalid tool error, got {err}"
@@ -1092,7 +935,16 @@ async fn a_streamed_run_reads_back_item_by_item() {
     let agent = AgentBuilder::new(model).tool(MockAddTool).build();
     let items: Vec<MultiTurnStreamItem> = agent
         .prompt("add 2 and 3")
-        .add_hook(RetryFirstReasoningTurnHook::default())
+        .add_hook(FnHook::on_model_turn_finished({
+            let retried = AtomicBool::new(false);
+            move |_, _| {
+                if retried.swap(true, Ordering::SeqCst) {
+                    HookAction::Continue
+                } else {
+                    HookAction::repeat()
+                }
+            }
+        }))
         .max_turns(3)
         .stream()
         .try_collect()
@@ -1156,186 +1008,57 @@ fn streaming_final_only_model() -> Model<MockScript, MockRuntime> {
     Model::from_stream_turns([[MockStreamEvent::final_response_with_total_tokens(1)]])
 }
 
-#[derive(Clone)]
-struct RepairDefaultApiHook;
-
-impl AgentHook for RepairDefaultApiHook {
-    async fn on_invalid_tool_call(
-        &self,
-        _ctx: &HookContext,
-        context: &InvalidToolCallContext,
-    ) -> Option<InvalidToolCallAction> {
-        assert_eq!(context.tool_name, "default_api");
-        Some(InvalidToolCallAction::repair("add"))
-    }
-}
-
-#[derive(Clone)]
-struct RetryDefaultApiHook;
-
-impl AgentHook for RetryDefaultApiHook {
-    async fn on_invalid_tool_call(
-        &self,
-        _ctx: &HookContext,
-        context: &InvalidToolCallContext,
-    ) -> Option<InvalidToolCallAction> {
-        assert_eq!(context.tool_name, "default_api");
-        if let Some(args) = context.args.as_deref() {
-            assert!(!args.is_empty());
-        }
-        Some(InvalidToolCallAction::retry("Use the add tool instead"))
-    }
-}
-
-#[derive(Clone)]
-struct SkipDefaultApiHook;
-
-impl AgentHook for SkipDefaultApiHook {
-    async fn on_invalid_tool_call(
-        &self,
-        _ctx: &HookContext,
-        context: &InvalidToolCallContext,
-    ) -> Option<InvalidToolCallAction> {
-        assert_eq!(context.tool_name, "default_api");
+fn skip_default_api_hook() -> impl AgentHook + Clone + 'static {
+    FnHook::on_invalid_tool_call(|_, ctx| {
+        assert_eq!(ctx.tool_name, "default_api");
         Some(InvalidToolCallAction::skip("default_api was skipped"))
-    }
+    })
 }
 
-#[derive(Clone, Default)]
-struct RecordingToolCallDeltaHook {
-    /// Each part's position, the tool it names, and the fragment.
-    deltas: Arc<Mutex<Vec<(usize, String, String)>>>,
-    /// Stop the run at the first delta instead of continuing.
+fn tool_call_delta_recorder(
     stop: bool,
-}
-
-impl RecordingToolCallDeltaHook {
-    fn observed(&self) -> Vec<(usize, String, String)> {
-        self.deltas
-            .lock()
-            .expect("tool call delta hook records mutex was poisoned")
-            .clone()
-    }
-}
-
-impl AgentHook for RecordingToolCallDeltaHook {
-    async fn on_tool_call_delta(&self, _ctx: &HookContext, event: ToolCallDelta<'_>) -> HookAction {
-        let record = (
-            event.part.index(),
-            event.tool_name.to_string(),
-            event.delta.to_string(),
-        );
-        self.deltas
-            .lock()
-            .expect("tool call delta hook records mutex was poisoned")
-            .push(record);
-        if self.stop {
+) -> (
+    Arc<Mutex<Vec<(usize, String, String)>>>,
+    impl AgentHook + Clone + 'static,
+) {
+    let deltas = Arc::new(Mutex::new(Vec::new()));
+    let out = deltas.clone();
+    let hook = FnHook::on_tool_call_delta(move |_, ev| {
+        deltas.lock().expect("deltas").push((
+            ev.part.index(),
+            ev.tool_name.to_string(),
+            ev.delta.to_string(),
+        ));
+        if stop {
             HookAction::stop("stop on tool call delta")
         } else {
             HookAction::Continue
         }
-    }
+    });
+    (out, hook)
 }
 
-#[derive(Clone, Default)]
-struct RecordingTextDeltaHook {
-    deltas: Arc<Mutex<Vec<(String, String)>>>,
-}
-
-impl RecordingTextDeltaHook {
-    fn observed(&self) -> Vec<(String, String)> {
-        self.deltas
-            .lock()
-            .expect("text delta hook records mutex was poisoned")
-            .clone()
-    }
-}
-
-impl AgentHook for RecordingTextDeltaHook {
-    async fn on_text_delta(&self, _ctx: &HookContext, event: TextDelta<'_>) -> HookAction {
-        let TextDelta { delta, aggregated } = event;
-        let record = (delta.to_string(), aggregated.to_string());
-        self.deltas
-            .lock()
-            .expect("text delta hook records mutex was poisoned")
-            .push(record);
-        HookAction::Continue
-    }
-}
-
-#[derive(Clone, Default)]
-struct RecordingReasoningDeltaHook {
-    deltas: Arc<Mutex<Vec<(usize, String, String)>>>,
-}
-
-impl RecordingReasoningDeltaHook {
-    fn observed(&self) -> Vec<(usize, String, String)> {
-        self.deltas
-            .lock()
-            .expect("reasoning delta hook records mutex was poisoned")
-            .clone()
-    }
-}
-
-impl AgentHook for RecordingReasoningDeltaHook {
-    async fn on_reasoning_delta(
-        &self,
-        _ctx: &HookContext,
-        event: ReasoningDelta<'_>,
-    ) -> HookAction {
-        let record = (
-            event.part.index(),
-            event.delta.to_string(),
-            event.aggregated.to_string(),
-        );
-        self.deltas
-            .lock()
-            .expect("reasoning delta hook records mutex was poisoned")
-            .push(record);
-        HookAction::Continue
-    }
-}
-
-#[derive(Clone, Default)]
-struct TerminatingReasoningDeltaHook {
-    recorder: RecordingReasoningDeltaHook,
-}
-
-impl TerminatingReasoningDeltaHook {
-    fn observed(&self) -> Vec<(usize, String, String)> {
-        self.recorder.observed()
-    }
-}
-
-impl AgentHook for TerminatingReasoningDeltaHook {
-    async fn on_reasoning_delta(&self, ctx: &HookContext, event: ReasoningDelta<'_>) -> HookAction {
-        self.recorder.on_reasoning_delta(ctx, event).await;
-        HookAction::stop("stop on reasoning delta")
-    }
-}
-
-#[derive(Clone, Default)]
-struct RetryFirstReasoningTurnHook {
-    recorder: RecordingReasoningDeltaHook,
-    retried: Arc<AtomicBool>,
-}
-
-impl AgentHook for RetryFirstReasoningTurnHook {
-    async fn on_reasoning_delta(&self, ctx: &HookContext, event: ReasoningDelta<'_>) -> HookAction {
-        self.recorder.on_reasoning_delta(ctx, event).await
-    }
-
-    async fn on_model_turn_finished(
-        &self,
-        _ctx: &HookContext,
-        _event: ModelTurnFinished<'_>,
-    ) -> HookAction<RetryRequest> {
-        if self.retried.swap(true, Ordering::SeqCst) {
-            HookAction::Continue
+fn reasoning_delta_recorder(
+    stop: bool,
+) -> (
+    Arc<Mutex<Vec<(usize, String, String)>>>,
+    impl AgentHook + Clone + 'static,
+) {
+    let deltas = Arc::new(Mutex::new(Vec::new()));
+    let out = deltas.clone();
+    let hook = FnHook::on_reasoning_delta(move |_, ev| {
+        deltas.lock().expect("deltas").push((
+            ev.part.index(),
+            ev.delta.to_string(),
+            ev.aggregated.to_string(),
+        ));
+        if stop {
+            HookAction::stop("stop on reasoning delta")
         } else {
-            HookAction::repeat()
+            HookAction::Continue
         }
-    }
+    });
+    (out, hook)
 }
 
 /// The streaming driver threads the per-call `ToolContext` to executed
@@ -1374,6 +1097,160 @@ async fn tool_context_reaches_tool_through_streaming_loop() {
     assert_eq!(probe.observed().as_deref(), Some("session:xyz-789"));
 }
 
+fn tool_result_has_text(result: &rig_core::message::ToolResult, expected: &str) -> bool {
+    result
+        .content
+        .iter()
+        .any(|c| matches!(c, ToolResultContent::Text(t) if t.text == expected))
+}
+
+async fn assert_mixed_invalid_turn_recovery(is_delta: bool, is_retry: bool) {
+    let add_calls = Arc::new(AtomicU32::new(0));
+    let (valid_id, invalid_id) = if is_delta {
+        ("call_0", "tool_call_1")
+    } else {
+        ("call_1", "call_2")
+    };
+    let mut first = vec![MockStreamEvent::text("checking ")];
+    if is_delta {
+        if is_retry {
+            first.push(MockStreamEvent::reasoning_delta_with_id(
+                "rs_1",
+                "diagnostic reason",
+            ));
+        }
+        first.extend([
+            MockStreamEvent::tool_call("tool_call_0", "add", serde_json::json!({"x": 1, "y": 2}))
+                .with_call_id("call_0"),
+            MockStreamEvent::tool_call_arguments_delta("tool_call_1", r#"{"x":2,"y":3}"#),
+            MockStreamEvent::tool_call_name_delta("tool_call_1", "default_api"),
+            MockStreamEvent::final_response_with_total_tokens(4),
+        ]);
+    } else {
+        first.extend([
+            MockStreamEvent::tool_call("tool_call_1", "add", serde_json::json!({"x": 2, "y": 3}))
+                .with_call_id("call_1"),
+            MockStreamEvent::tool_call(
+                "tool_call_2",
+                "default_api",
+                serde_json::json!({"x": 4, "y": 5}),
+            )
+            .with_call_id("call_2"),
+            MockStreamEvent::final_response_with_total_tokens(4),
+        ]);
+    }
+    let reply_text = if is_retry { "retried" } else { "continued" };
+    let model = Model::from_stream_turns([
+        first,
+        vec![
+            MockStreamEvent::text(reply_text),
+            MockStreamEvent::final_response_with_total_tokens(6),
+        ],
+    ]);
+    let recorded = model.clone();
+    let agent = AgentBuilder::new(model)
+        .tool(Counted(MockAddTool, add_calls.clone()))
+        .build();
+    let (delta_log, delta_hook) = tool_call_delta_recorder(false);
+    let mut run = agent
+        .prompt("use the tool")
+        .max_turns(3)
+        .history(Vec::<Message>::new());
+    if is_delta {
+        run = run.add_hook(delta_hook);
+    }
+    run = if is_retry {
+        run.add_hook(RetryDefaultApiHook)
+            .max_invalid_tool_call_retries(1)
+    } else {
+        run.add_hook(skip_default_api_hook())
+    };
+    let cap = drain_stream(run.stream()).await;
+    if is_delta {
+        assert!(!cap.ended_parts.iter().any(|(_, c)| matches!(c, AssistantContent::ToolCall(tc) if tc.function.name == "default_api")));
+        assert!(
+            delta_log
+                .lock()
+                .expect("deltas")
+                .iter()
+                .all(|(_, n, _)| n == "add")
+        );
+    }
+    if is_retry {
+        let expected = vec![
+            streamed_call(0, Usage::new().total_tokens(4)),
+            streamed_call(1, Usage::new().total_tokens(6)),
+        ];
+        assert_eq!(cap.completion_calls, expected);
+        let resp = cap.expect_final();
+        assert_eq!(resp.output(), reply_text);
+        assert_eq!(resp.completion_calls(), expected);
+        assert_eq!(resp.usage().total_tokens, Some(10));
+    } else {
+        let skipped = cap
+            .tool_results
+            .last()
+            .expect("skip recovery emits synthetic tool result");
+        assert_eq!(
+            skipped.call.provider().map(|p| p.as_str()),
+            Some(invalid_id)
+        );
+        if is_delta {
+            assert_eq!(
+                skipped.call,
+                rig_core::message::CallId::from_wire(invalid_id)
+            );
+            assert_eq!(skipped.name, "default_api");
+            assert!(tool_result_has_text(skipped, "default_api was skipped"));
+        }
+        assert_eq!(cap.expect_final().output(), reply_text);
+    }
+    assert_eq!(add_calls.load(Ordering::SeqCst), 0);
+    let requests = recorded.requests();
+    assert_eq!(requests.len(), 2);
+    let history = &requests[1].chat_history;
+    assert_eq!(history.len(), 3);
+    let Message::Assistant(assistant) = &*history[1] else {
+        panic!("expected assistant turn")
+    };
+    assert!(
+        assistant
+            .content
+            .iter()
+            .any(|c| matches!(c, AssistantContent::Text(t) if t.text == "checking "))
+    );
+    assert!(assistant.content.iter().any(|c| matches!(c, AssistantContent::ToolCall(tc) if tc.id.provider().map(|p| p.as_str()) == Some(valid_id) && tc.function.name == "add")));
+    assert!(assistant.content.iter().any(|c| matches!(c, AssistantContent::ToolCall(tc) if tc.id.provider().map(|p| p.as_str()) == Some(invalid_id) && tc.function.name == "default_api" && (!is_delta || tc.function.arguments_value() == serde_json::json!({"x": 2, "y": 3})))));
+    let Message::User { content } = &*history[2] else {
+        panic!("expected user results")
+    };
+    let results: Vec<_> = content
+        .iter()
+        .filter_map(|c| match c {
+            UserContent::ToolResult(r) => Some(r),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 2);
+    let expected_feedback = if is_retry {
+        "Use the add tool instead"
+    } else {
+        "default_api was skipped"
+    };
+    assert!(
+        results
+            .iter()
+            .any(|r| r.call.provider().map(|p| p.as_str()) == Some(valid_id)
+                && tool_result_has_text(r, TOOL_NOT_EXECUTED_DUE_TO_INVALID_PEER))
+    );
+    assert!(results.iter().any(
+        |r| r.call.provider().map(|p| p.as_str()) == Some(invalid_id)
+            && (!is_delta || r.name == "default_api")
+            && tool_result_has_text(r, expected_feedback)
+    ));
+    assert_retry_transcript_ids_pair(&history[1], &history[2]);
+}
+
 #[tokio::test]
 async fn invalid_tool_call_hook_can_repair_streaming_tool_name() {
     let model = Model::from_stream_turns([
@@ -1392,45 +1269,21 @@ async fn invalid_tool_call_hook_can_repair_streaming_tool_name() {
     ]);
     let recorded = model.clone();
     let agent = AgentBuilder::new(model).tool(MockAddTool).build();
-
-    let mut stream = agent
-        .prompt("use the tool")
-        .add_hook(RepairDefaultApiHook)
-        .max_turns(3)
-        .history(Vec::<Message>::new())
-        .stream();
-    let mut saw_repaired_tool_call = false;
-    let mut saw_tool_result = false;
-    let mut final_response_text = None;
-
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::ToolCall { tool_call, .. }) => {
-                assert_eq!(tool_call.function.name, "add");
-                saw_repaired_tool_call = true;
-            }
-            Ok(MultiTurnStreamItem::ToolResult { tool_result, .. }) => {
-                assert!(tool_result.content.iter().any(|content| {
-                    matches!(
-                        content,
-                        ToolResultContent::Json { value }
-                            if value == &serde_json::json!(5)
-                    )
-                }));
-                saw_tool_result = true;
-            }
-            Ok(MultiTurnStreamItem::FinalResponse(response)) => {
-                final_response_text = Some(response.output().to_string());
-                break;
-            }
-            Ok(_) => {}
-            Err(err) => panic!("unexpected streaming error: {err:?}"),
-        }
-    }
-
-    assert!(saw_repaired_tool_call);
-    assert!(saw_tool_result);
-    assert_eq!(final_response_text.as_deref(), Some("done"));
+    let cap = drain_stream(
+        agent
+            .prompt("use the tool")
+            .add_hook(RepairDefaultApiHook)
+            .max_turns(3)
+            .history(Vec::<Message>::new())
+            .stream(),
+    )
+    .await;
+    assert_eq!(cap.tool_calls.len(), 1);
+    assert_eq!(cap.tool_calls[0].function.name, "add");
+    assert!(cap.tool_results.iter().any(|r| r.content.iter().any(
+        |c| matches!(c, ToolResultContent::Json { value } if value == &serde_json::json!(5))
+    )));
+    assert_eq!(cap.expect_final().output(), "done");
     assert_eq!(recorded.request_count(), 2);
 }
 
@@ -1456,324 +1309,41 @@ async fn invalid_tool_call_hook_skip_emits_streaming_tool_result() {
     let agent = AgentBuilder::new(model)
         .tool(Counted(MockAddTool, add_calls.clone()))
         .build();
-
-    let mut stream = agent
-        .prompt("use the tool")
-        .add_hook(SkipDefaultApiHook)
-        .max_turns(3)
-        .history(Vec::<Message>::new())
-        .stream();
-    let mut skipped_tool_result = None;
-    let mut final_response_text = None;
-
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::ToolResult { tool_result }) => {
-                skipped_tool_result = Some(tool_result);
-            }
-            Ok(MultiTurnStreamItem::FinalResponse(response)) => {
-                final_response_text = Some(response.output().to_string());
-                break;
-            }
-            Ok(_) => {}
-            Err(err) => panic!("unexpected streaming error: {err:?}"),
-        }
-    }
-
-    let skipped_tool_result =
-        skipped_tool_result.expect("skip recovery should emit a synthetic tool result");
-    // The correlator ("call_1") is the durable id; the wire's item id
-    // ("tool_call_1") travels on `provider`.
-    assert_eq!(
-        skipped_tool_result
-            .call
-            .provider()
-            .map(|provider| provider.as_str()),
-        Some("call_1")
-    );
-    assert!(
-        skipped_tool_result
-            .call
-            .provider()
-            .as_ref()
-            .is_some_and(|provider| { provider.as_str() == "call_1" })
-    );
-    assert!(skipped_tool_result.content.iter().any(|content| matches!(
-        content,
-        ToolResultContent::Text(text) if text.text == "default_api was skipped"
-    )));
-    assert_eq!(final_response_text.as_deref(), Some("continued"));
+    let cap = drain_stream(
+        agent
+            .prompt("use the tool")
+            .add_hook(skip_default_api_hook())
+            .max_turns(3)
+            .history(Vec::<Message>::new())
+            .stream(),
+    )
+    .await;
+    let skipped = cap
+        .tool_results
+        .last()
+        .expect("skip recovery emits synthetic tool result");
+    assert_eq!(skipped.call.provider().map(|p| p.as_str()), Some("call_1"));
+    assert!(tool_result_has_text(skipped, "default_api was skipped"));
+    assert_eq!(cap.expect_final().output(), "continued");
     assert_eq!(add_calls.load(Ordering::SeqCst), 0);
-
     let requests = recorded.requests();
     assert_eq!(requests.len(), 2);
-    let follow_up_history = requests[1].chat_history.clone();
     assert!(matches!(
-        follow_up_history.get(2).map(|message| &**message),
-        Some(Message::User { content })
-            if content.iter().any(|item| matches!(
-                item,
-                UserContent::ToolResult(result)
-                    if result.call.provider().map(|provider| provider.as_str()) == Some("call_1")
-                        && result.content.iter().any(|content| matches!(
-                            content,
-                            ToolResultContent::Text(text)
-                                if text.text == "default_api was skipped"
-                        ))
-            ))
+        requests[1].chat_history.get(2).map(|m| &**m),
+        Some(Message::User { content }) if content.iter().any(|item| matches!(
+            item, UserContent::ToolResult(r) if r.call.provider().map(|p| p.as_str()) == Some("call_1") && tool_result_has_text(r, "default_api was skipped")
+        ))
     ));
 }
 
 #[tokio::test]
 async fn invalid_tool_call_hook_retries_mixed_streaming_turn_without_executing_valid_call() {
-    let add_calls = Arc::new(AtomicU32::new(0));
-    let model = Model::from_stream_turns([
-        vec![
-            MockStreamEvent::text("checking "),
-            MockStreamEvent::tool_call("tool_call_1", "add", serde_json::json!({"x": 2, "y": 3}))
-                .with_call_id("call_1"),
-            MockStreamEvent::tool_call(
-                "tool_call_2",
-                "default_api",
-                serde_json::json!({"x": 4, "y": 5}),
-            )
-            .with_call_id("call_2"),
-            MockStreamEvent::final_response_with_total_tokens(4),
-        ],
-        vec![
-            MockStreamEvent::text("retried"),
-            MockStreamEvent::final_response_with_total_tokens(6),
-        ],
-    ]);
-    let recorded = model.clone();
-    let agent = AgentBuilder::new(model)
-        .tool(Counted(MockAddTool, add_calls.clone()))
-        .build();
-
-    let mut stream = agent
-        .prompt("use the tool")
-        .add_hook(RetryDefaultApiHook)
-        .max_turns(3)
-        .history(Vec::<Message>::new())
-        .max_invalid_tool_call_retries(1)
-        .stream();
-    let mut completion_call_events = Vec::new();
-    let mut final_response_text = None;
-    let mut final_response_usage = Usage::default();
-    let mut final_completion_calls = Vec::new();
-
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::CompletionCall(completion_call)) => {
-                completion_call_events.push(completion_call);
-            }
-            Ok(MultiTurnStreamItem::FinalResponse(response)) => {
-                final_response_text = Some(response.output().to_string());
-                final_response_usage = response.usage();
-                final_completion_calls = response.completion_calls().to_vec();
-                break;
-            }
-            Ok(_) => {}
-            Err(err) => panic!("unexpected streaming error: {err:?}"),
-        }
-    }
-
-    assert_eq!(final_response_text.as_deref(), Some("retried"));
-    assert_eq!(add_calls.load(Ordering::SeqCst), 0);
-    let first_usage = Usage::new().total_tokens(4);
-    let second_usage = Usage::new().total_tokens(6);
-    let expected_completion_calls = vec![
-        streamed_call(0, first_usage),
-        streamed_call(1, second_usage),
-    ];
-    assert_eq!(completion_call_events, expected_completion_calls);
-    assert_eq!(final_completion_calls, expected_completion_calls);
-    assert_eq!(final_response_usage.total_tokens, Some(10));
-
-    let requests = recorded.requests();
-    assert_eq!(requests.len(), 2);
-    let retry_history = requests[1].chat_history.clone();
-    assert_eq!(retry_history.len(), 3);
-    assert!(matches!(
-        retry_history.get(1).map(|message| &**message),
-        Some(Message::Assistant(rig_core::message::AssistantMessage { content, .. }))
-            if content.iter().any(|item| matches!(
-                item,
-                AssistantContent::Text(text) if text.text == "checking "
-            ))
-                && content.iter().any(|item| matches!(
-                    item,
-                    AssistantContent::ToolCall(tool_call)
-                        if tool_call.id.provider().map(|provider| provider.as_str()) == Some("call_1")
-                            && tool_call.function.name == "add"
-                ))
-                && content.iter().any(|item| matches!(
-                    item,
-                    AssistantContent::ToolCall(tool_call)
-                        if tool_call.id.provider().map(|provider| provider.as_str()) == Some("call_2")
-                            && tool_call.function.name == "default_api"
-                ))
-    ));
-    assert!(matches!(
-        retry_history.get(2).map(|message| &**message),
-        Some(Message::User { content })
-            if content.iter().filter(|item| matches!(item, UserContent::ToolResult(_))).count() == 2
-                && content.iter().any(|item| matches!(
-                    item,
-                    UserContent::ToolResult(result)
-                        if result.call.provider().map(|provider| provider.as_str()) == Some("call_1")
-                            && result.content.iter().any(|content| matches!(
-                                content,
-                                ToolResultContent::Text(text)
-                                    if text.text == TOOL_NOT_EXECUTED_DUE_TO_INVALID_PEER
-                            ))
-                ))
-                && content.iter().any(|item| matches!(
-                    item,
-                    UserContent::ToolResult(result)
-                        if result.call.provider().map(|provider| provider.as_str()) == Some("call_2")
-                            && result.content.iter().any(|content| matches!(
-                                content,
-                                ToolResultContent::Text(text)
-                                    if text.text == "Use the add tool instead"
-                            ))
-                ))
-    ));
-    assert_retry_transcript_ids_pair(
-        retry_history.get(1).expect("assistant tool-call turn"),
-        retry_history.get(2).expect("retry-result turn"),
-    );
+    assert_mixed_invalid_turn_recovery(false, true).await;
 }
 
 #[tokio::test]
 async fn invalid_tool_call_hook_skips_mixed_streaming_turn_without_executing_valid_call() {
-    let add_calls = Arc::new(AtomicU32::new(0));
-    let model = Model::from_stream_turns([
-        vec![
-            MockStreamEvent::text("checking "),
-            MockStreamEvent::tool_call("tool_call_1", "add", serde_json::json!({"x": 2, "y": 3}))
-                .with_call_id("call_1"),
-            MockStreamEvent::tool_call(
-                "tool_call_2",
-                "default_api",
-                serde_json::json!({"x": 4, "y": 5}),
-            )
-            .with_call_id("call_2"),
-            MockStreamEvent::final_response_with_total_tokens(4),
-        ],
-        vec![
-            MockStreamEvent::text("continued"),
-            MockStreamEvent::final_response_with_total_tokens(6),
-        ],
-    ]);
-    let recorded = model.clone();
-    let agent = AgentBuilder::new(model)
-        .tool(Counted(MockAddTool, add_calls.clone()))
-        .build();
-
-    let mut stream = agent
-        .prompt("use the tool")
-        .add_hook(SkipDefaultApiHook)
-        .max_turns(3)
-        .history(Vec::<Message>::new())
-        .stream();
-    let mut skipped_tool_result = None;
-    let mut final_response_text = None;
-
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::ToolResult { tool_result, .. }) => {
-                skipped_tool_result = Some(tool_result);
-            }
-            Ok(MultiTurnStreamItem::FinalResponse(response)) => {
-                final_response_text = Some(response.output().to_string());
-                break;
-            }
-            Ok(_) => {}
-            Err(err) => panic!("unexpected streaming error: {err:?}"),
-        }
-    }
-
-    let skipped_tool_result =
-        skipped_tool_result.expect("skip recovery should emit a synthetic tool result");
-    // The correlator ("call_2") is the durable id; the wire's item id
-    // ("tool_call_2") travels on `provider`.
-    assert_eq!(
-        skipped_tool_result
-            .call
-            .provider()
-            .map(|provider| provider.as_str()),
-        Some("call_2")
-    );
-    assert!(
-        skipped_tool_result
-            .call
-            .provider()
-            .as_ref()
-            .is_some_and(|provider| { provider.as_str() == "call_2" })
-    );
-    assert_eq!(final_response_text.as_deref(), Some("continued"));
-    assert_eq!(add_calls.load(Ordering::SeqCst), 0);
-
-    let requests = recorded.requests();
-    assert_eq!(requests.len(), 2);
-    let follow_up_history = requests[1].chat_history.clone();
-    assert_eq!(follow_up_history.len(), 3);
-    assert!(matches!(
-        follow_up_history.get(1).map(|message| &**message),
-        Some(Message::Assistant(rig_core::message::AssistantMessage { content, .. }))
-            if content.iter().any(|item| matches!(
-                item,
-                AssistantContent::Text(text) if text.text == "checking "
-            ))
-                && content.iter().any(|item| matches!(
-                    item,
-                    AssistantContent::ToolCall(tool_call)
-                        if tool_call.id.provider().map(|provider| provider.as_str()) == Some("call_1")
-                            && tool_call.function.name == "add"
-                ))
-                && content.iter().any(|item| matches!(
-                    item,
-                    AssistantContent::ToolCall(tool_call)
-                        if tool_call.id.provider().map(|provider| provider.as_str()) == Some("call_2")
-                            && tool_call.function.name == "default_api"
-                ))
-    ));
-    assert!(matches!(
-        follow_up_history.get(2).map(|message| &**message),
-        Some(Message::User { content })
-            if content.iter().filter(|item| matches!(item, UserContent::ToolResult(_))).count() == 2
-                && content.iter().any(|item| matches!(
-                    item,
-                    UserContent::ToolResult(result)
-                        if result.call.provider().map(|provider| provider.as_str()) == Some("call_1")
-                            && result.call.provider().as_ref().is_some_and(
-                                |provider| provider.as_str() == "call_1"
-                            )
-                            && result.content.iter().any(|content| matches!(
-                                content,
-                                ToolResultContent::Text(text)
-                                    if text.text == TOOL_NOT_EXECUTED_DUE_TO_INVALID_PEER
-                            ))
-                ))
-                && content.iter().any(|item| matches!(
-                    item,
-                    UserContent::ToolResult(result)
-                        if result.call.provider().map(|provider| provider.as_str()) == Some("call_2")
-                            && result.call.provider().as_ref().is_some_and(
-                                |provider| provider.as_str() == "call_2"
-                            )
-                            && result.content.iter().any(|content| matches!(
-                                content,
-                                ToolResultContent::Text(text)
-                                    if text.text == "default_api was skipped"
-                            ))
-        ))
-    ));
-    assert_retry_transcript_ids_pair(
-        follow_up_history.get(1).expect("assistant tool-call turn"),
-        follow_up_history.get(2).expect("skip-result turn"),
-    );
+    assert_mixed_invalid_turn_recovery(false, false).await;
 }
 
 #[tokio::test]
@@ -1799,7 +1369,7 @@ async fn invalid_completed_tool_call_skip_preserves_streaming_reasoning_history(
 
     let mut stream = agent
         .prompt("use the tool")
-        .add_hook(SkipDefaultApiHook)
+        .add_hook(skip_default_api_hook())
         .max_turns(3)
         .history(Vec::<Message>::new())
         .stream();
@@ -1991,147 +1561,13 @@ async fn replay_repeated_id(earlier_rejection: bool) {
 
 #[tokio::test]
 async fn invalid_tool_call_delta_retry_uses_structured_tool_feedback() {
-    let delta_hook = RecordingToolCallDeltaHook::default();
-    let add_calls = Arc::new(AtomicU32::new(0));
-    let model = Model::from_stream_turns([
-        vec![
-            MockStreamEvent::text("checking "),
-            MockStreamEvent::reasoning_delta_with_id("rs_1", "diagnostic reason"),
-            MockStreamEvent::tool_call("tool_call_0", "add", serde_json::json!({"x": 1, "y": 2}))
-                .with_call_id("call_0"),
-            MockStreamEvent::tool_call_arguments_delta("tool_call_1", r#"{"x":2,"y":3}"#),
-            MockStreamEvent::tool_call_name_delta("tool_call_1", "default_api"),
-            MockStreamEvent::final_response_with_total_tokens(4),
-        ],
-        vec![
-            MockStreamEvent::text("retried"),
-            MockStreamEvent::final_response_with_total_tokens(6),
-        ],
-    ]);
-    let recorded = model.clone();
-    let agent = AgentBuilder::new(model)
-        .tool(Counted(MockAddTool, add_calls.clone()))
-        .build();
-
-    let mut stream = agent
-        .prompt("use the tool")
-        .add_hook(delta_hook.clone())
-        .add_hook(RetryDefaultApiHook)
-        .max_turns(3)
-        .history(Vec::<Message>::new())
-        .max_invalid_tool_call_retries(1)
-        .stream();
-    let mut completion_call_events = Vec::new();
-    let mut final_response_text = None;
-    let mut final_response_usage = Usage::default();
-    let mut final_completion_calls = Vec::new();
-
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::CompletionCall(completion_call)) => {
-                completion_call_events.push(completion_call);
-            }
-            Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::End {
-                content: rig_core::message::AssistantContent::ToolCall(call),
-                ..
-            }))) if call.function.name == "default_api" => {
-                panic!("an invalid tool call should not be emitted")
-            }
-            Ok(MultiTurnStreamItem::FinalResponse(response)) => {
-                final_response_text = Some(response.output().to_string());
-                final_response_usage = response.usage();
-                final_completion_calls = response.completion_calls().to_vec();
-                break;
-            }
-            Ok(_) => {}
-            Err(err) => panic!("unexpected streaming error: {err:?}"),
-        }
-    }
-
-    assert_eq!(final_response_text.as_deref(), Some("retried"));
-    // Only the valid call's arguments stream; the invalid call's never do.
-    assert!(
-        delta_hook
-            .observed()
-            .iter()
-            .all(|(_, name, _)| name == "add"),
-        "{:?}",
-        delta_hook.observed()
-    );
-    assert_eq!(add_calls.load(Ordering::SeqCst), 0);
-    let first_usage = Usage::new().total_tokens(4);
-    let second_usage = Usage::new().total_tokens(6);
-    let expected_completion_calls = vec![
-        streamed_call(0, first_usage),
-        streamed_call(1, second_usage),
-    ];
-    assert_eq!(completion_call_events, expected_completion_calls);
-    assert_eq!(final_completion_calls, expected_completion_calls);
-    assert_eq!(final_response_usage.total_tokens, Some(10));
-
-    let requests = recorded.requests();
-    assert_eq!(requests.len(), 2);
-    let retry_history = requests[1].chat_history.clone();
-    assert!(matches!(
-        retry_history.get(1).map(|message| &**message),
-        Some(Message::Assistant(rig_core::message::AssistantMessage { content, .. }))
-            if content.iter().any(|item| matches!(
-                item,
-                AssistantContent::Text(text) if text.text == "checking "
-            ))
-                && content.iter().any(|item| matches!(
-                    item,
-                    AssistantContent::ToolCall(tool_call)
-                        if tool_call.id.provider().map(|provider| provider.as_str()) == Some("call_0")
-                            && tool_call.function.name == "add"
-                ))
-                && content.iter().any(|item| matches!(
-                item,
-                // The invalid call keeps the id the provider named it.
-                AssistantContent::ToolCall(tool_call)
-                    if tool_call.id == rig_core::message::CallId::from_wire("tool_call_1")
-                        && tool_call.function.name == "default_api"
-                        && tool_call.function.arguments_value() == serde_json::json!({"x": 2, "y": 3})
-            ))
-    ));
-    assert!(matches!(
-        retry_history.get(2).map(|message| &**message),
-        Some(Message::User { content })
-            if content.iter().filter(|item| matches!(item, UserContent::ToolResult(_))).count() == 2
-                && content.iter().any(|item| matches!(
-                    item,
-                    UserContent::ToolResult(result)
-                        if result.call.provider().map(|provider| provider.as_str()) == Some("call_0")
-                            && result.call.provider().as_ref().is_some_and(
-                                |provider| provider.as_str() == "call_0"
-                            )
-                            && result.content.iter().any(|content| matches!(
-                                content,
-                                ToolResultContent::Text(text)
-                                    if text.text == TOOL_NOT_EXECUTED_DUE_TO_INVALID_PEER
-                            ))
-                ))
-                && content.iter().any(|item| matches!(
-                item,
-                UserContent::ToolResult(result)
-                    if result.call == rig_core::message::CallId::from_wire("tool_call_1")
-                        && result.name == "default_api"
-                        && result.content.iter().any(|content| matches!(
-                            content,
-                            ToolResultContent::Text(text)
-                                if text.text == "Use the add tool instead"
-                        ))
-            ))
-    ));
-    assert_retry_transcript_ids_pair(
-        retry_history.get(1).expect("assistant tool-call turn"),
-        retry_history.get(2).expect("retry-result turn"),
-    );
+    assert_mixed_invalid_turn_recovery(true, true).await;
 }
 
 #[tokio::test]
 async fn invalid_tool_call_delta_retry_resets_streaming_text_delta_state() {
-    let text_hook = RecordingTextDeltaHook::default();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_hook = seen.clone();
     let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::text("stale "),
@@ -2145,163 +1581,35 @@ async fn invalid_tool_call_delta_retry_resets_streaming_text_delta_state() {
         ],
     ]);
     let agent = AgentBuilder::new(model).tool(MockAddTool).build();
-
-    let mut stream = agent
-        .prompt("use the tool")
-        .add_hook(text_hook.clone())
-        .add_hook(RetryDefaultApiHook)
-        .max_turns(3)
-        .history(Vec::<Message>::new())
-        .max_invalid_tool_call_retries(1)
-        .stream();
-
-    drive_to_final_response(&mut stream).await;
-
+    drive_to_final_response(
+        agent
+            .prompt("use the tool")
+            .add_hook(FnHook::on_text_delta(move |_, ev| {
+                seen_hook
+                    .lock()
+                    .expect("deltas")
+                    .push((ev.delta.to_string(), ev.aggregated.to_string()));
+                HookAction::Continue
+            }))
+            .add_hook(RetryDefaultApiHook)
+            .max_turns(3)
+            .history(Vec::<Message>::new())
+            .max_invalid_tool_call_retries(1)
+            .stream(),
+    )
+    .await;
     assert_eq!(
-        text_hook.observed(),
-        vec![
-            ("stale ".to_string(), "stale ".to_string()),
-            ("fresh".to_string(), "fresh".to_string()),
+        *seen.lock().expect("deltas"),
+        [
+            ("stale ".into(), "stale ".into()),
+            ("fresh".into(), "fresh".into())
         ]
     );
 }
 
 #[tokio::test]
 async fn invalid_tool_call_delta_skip_uses_structured_tool_feedback() {
-    let delta_hook = RecordingToolCallDeltaHook::default();
-    let add_calls = Arc::new(AtomicU32::new(0));
-    let model = Model::from_stream_turns([
-        vec![
-            MockStreamEvent::text("checking "),
-            MockStreamEvent::tool_call("tool_call_0", "add", serde_json::json!({"x": 1, "y": 2}))
-                .with_call_id("call_0"),
-            MockStreamEvent::tool_call_arguments_delta("tool_call_1", r#"{"x":2,"y":3}"#),
-            MockStreamEvent::tool_call_name_delta("tool_call_1", "default_api"),
-            MockStreamEvent::final_response_with_total_tokens(4),
-        ],
-        vec![
-            MockStreamEvent::text("continued"),
-            MockStreamEvent::final_response_with_total_tokens(6),
-        ],
-    ]);
-    let recorded = model.clone();
-    let agent = AgentBuilder::new(model)
-        .tool(Counted(MockAddTool, add_calls.clone()))
-        .build();
-
-    let mut stream = agent
-        .prompt("use the tool")
-        .add_hook(delta_hook.clone())
-        .add_hook(SkipDefaultApiHook)
-        .max_turns(3)
-        .history(Vec::<Message>::new())
-        .stream();
-    let mut skipped_tool_result = None;
-    let mut final_response_text = None;
-
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::End {
-                content: rig_core::message::AssistantContent::ToolCall(call),
-                ..
-            }))) if call.function.name == "default_api" => {
-                panic!("an invalid tool call should not be emitted")
-            }
-            Ok(MultiTurnStreamItem::ToolResult { tool_result }) => {
-                skipped_tool_result = Some(tool_result);
-            }
-            Ok(MultiTurnStreamItem::FinalResponse(response)) => {
-                final_response_text = Some(response.output().to_string());
-                break;
-            }
-            Ok(_) => {}
-            Err(err) => panic!("unexpected streaming error: {err:?}"),
-        }
-    }
-
-    let skipped_tool_result =
-        skipped_tool_result.expect("skip recovery should emit a synthetic tool result");
-    // The synthetic result answers the call under the id the provider
-    // named it.
-    assert_eq!(
-        skipped_tool_result.call,
-        rig_core::message::CallId::from_wire("tool_call_1")
-    );
-    assert_eq!(skipped_tool_result.name, "default_api");
-    assert!(skipped_tool_result.content.iter().any(|content| matches!(
-        content,
-        ToolResultContent::Text(text) if text.text == "default_api was skipped"
-    )));
-    assert_eq!(final_response_text.as_deref(), Some("continued"));
-    // Only the valid call's arguments stream; the invalid call's never do.
-    assert!(
-        delta_hook
-            .observed()
-            .iter()
-            .all(|(_, name, _)| name == "add"),
-        "{:?}",
-        delta_hook.observed()
-    );
-    assert_eq!(add_calls.load(Ordering::SeqCst), 0);
-
-    let requests = recorded.requests();
-    assert_eq!(requests.len(), 2);
-    let follow_up_history = requests[1].chat_history.clone();
-    assert!(matches!(
-        follow_up_history.get(1).map(|message| &**message),
-        Some(Message::Assistant(rig_core::message::AssistantMessage { content, .. }))
-            if content.iter().any(|item| matches!(
-                item,
-                AssistantContent::Text(text) if text.text == "checking "
-            ))
-                && content.iter().any(|item| matches!(
-                    item,
-                    AssistantContent::ToolCall(tool_call)
-                        if tool_call.id.provider().map(|provider| provider.as_str()) == Some("call_0")
-                            && tool_call.function.name == "add"
-                ))
-                && content.iter().any(|item| matches!(
-                item,
-                // The invalid call keeps the id the provider named it.
-                AssistantContent::ToolCall(tool_call)
-                    if tool_call.id == rig_core::message::CallId::from_wire("tool_call_1")
-                        && tool_call.function.name == "default_api"
-                        && tool_call.function.arguments_value() == serde_json::json!({"x": 2, "y": 3})
-            ))
-    ));
-    assert!(matches!(
-        follow_up_history.get(2).map(|message| &**message),
-        Some(Message::User { content })
-            if content.iter().filter(|item| matches!(item, UserContent::ToolResult(_))).count() == 2
-                && content.iter().any(|item| matches!(
-                    item,
-                    UserContent::ToolResult(result)
-                        if result.call.provider().map(|provider| provider.as_str()) == Some("call_0")
-                            && result.call.provider().as_ref().is_some_and(
-                                |provider| provider.as_str() == "call_0"
-                            )
-                            && result.content.iter().any(|content| matches!(
-                                content,
-                                ToolResultContent::Text(text)
-                                    if text.text == TOOL_NOT_EXECUTED_DUE_TO_INVALID_PEER
-                            ))
-                ))
-                && content.iter().any(|item| matches!(
-                item,
-                UserContent::ToolResult(result)
-                    if result.call == rig_core::message::CallId::from_wire("tool_call_1")
-                        && result.name == "default_api"
-                        && result.content.iter().any(|content| matches!(
-                            content,
-                            ToolResultContent::Text(text)
-                                if text.text == "default_api was skipped"
-                        ))
-            ))
-    ));
-    assert_retry_transcript_ids_pair(
-        follow_up_history.get(1).expect("assistant tool-call turn"),
-        follow_up_history.get(2).expect("skip-result turn"),
-    );
+    assert_mixed_invalid_turn_recovery(true, false).await;
 }
 
 #[tokio::test]
@@ -2331,47 +1639,24 @@ async fn multiple_valid_streaming_tool_calls_execute_after_batch_validation() {
         .tool(Counted(MockSubtractTool, subtract_calls.clone()))
         .build();
 
-    let mut stream = agent.prompt("use tools").max_turns(3).stream();
-    let mut tool_call_names = Vec::new();
-    let mut tool_result_ids = Vec::new();
-    let mut final_response_text = None;
-
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::ToolCall { tool_call, .. }) => {
-                tool_call_names.push(tool_call.function.name);
-            }
-            Ok(MultiTurnStreamItem::ToolResult { tool_result, .. }) => {
-                tool_result_ids.push(
-                    tool_result
-                        .call
-                        .provider()
-                        .map(|provider| provider.as_str())
-                        .expect("explicit provider ID")
-                        .to_owned(),
-                );
-            }
-            Ok(MultiTurnStreamItem::FinalResponse(response)) => {
-                final_response_text = Some(response.output().to_owned());
-                break;
-            }
-            Ok(_) => {}
-            Err(err) => panic!("unexpected streaming error: {err:?}"),
-        }
-    }
-
+    let cap = drain_stream(agent.prompt("use tools").max_turns(3).stream()).await;
     assert_eq!(
-        tool_call_names,
-        vec!["add".to_string(), "subtract".to_string()]
+        cap.tool_calls
+            .iter()
+            .map(|c| c.function.name.as_str())
+            .collect::<Vec<_>>(),
+        ["add", "subtract"]
     );
-    // The correlators drive the durable ids the results answer with.
     assert_eq!(
-        tool_result_ids,
-        vec!["call_1".to_string(), "call_2".to_string()]
+        cap.tool_results
+            .iter()
+            .map(|r| r.call.provider().expect("id").as_str())
+            .collect::<Vec<_>>(),
+        ["call_1", "call_2"]
     );
     assert_eq!(add_calls.load(Ordering::SeqCst), 1);
     assert_eq!(subtract_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(final_response_text.as_deref(), Some("done"));
+    assert_eq!(cap.expect_final().output(), "done");
     assert_eq!(recorded.request_count(), 2);
 }
 
@@ -2400,29 +1685,16 @@ async fn disallowed_specific_tool_call_fails_before_streaming_second_request() {
         })
         .build();
 
-    let mut stream = agent
-        .prompt("use the allowed tool")
-        .add_hook(PanicOnUnknownToolHook)
-        .max_turns(3)
-        .stream();
-    let mut saw_tool_call = false;
-    let mut error = None;
-
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::ToolCall { .. }) => {
-                saw_tool_call = true;
-            }
-            Ok(_) => {}
-            Err(err) => {
-                error = Some(err);
-                break;
-            }
-        }
-    }
-
-    assert!(!saw_tool_call);
-    let error = error.expect("disallowed model-emitted tool should fail");
+    let cap = drain_stream(
+        agent
+            .prompt("use the allowed tool")
+            .add_hook(PanicOnUnknownToolHook::streaming())
+            .max_turns(3)
+            .stream(),
+    )
+    .await;
+    assert!(cap.tool_calls.is_empty());
+    let error = cap.expect_err();
     match error {
         PromptError::UnknownToolCall {
             tool_name,
@@ -2457,49 +1729,44 @@ async fn tool_call_fragments_before_the_name_stream_once_the_call_is_named() {
             MockStreamEvent::final_response_with_total_tokens(1),
         ],
     ]);
-    let hook = RecordingToolCallDeltaHook::default();
+    let (observed, hook) = tool_call_delta_recorder(false);
     let agent = AgentBuilder::new(model).tool(MockAddTool).build();
-
-    let mut stream = agent
-        .prompt("stream a tool call")
-        .add_hook(hook.clone())
-        .max_turns(2)
-        .stream();
-    let mut arguments = Vec::new();
-    let mut ended = Vec::new();
-
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Arguments {
-                json,
-                ..
-            }))) => arguments.push(json),
-            Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::End {
-                content: rig_core::message::AssistantContent::ToolCall(call),
-                ..
-            }))) => ended.push(call),
-            Ok(MultiTurnStreamItem::FinalResponse(_)) => break,
-            Ok(_) => {}
-            Err(err) => panic!("unexpected streaming error: {err:?}"),
-        }
-    }
-
-    // The fragment sent before the name waits for it, then each fragment
-    // streams as it arrives, ahead of the call's end.
+    let cap = drain_stream(
+        agent
+            .prompt("stream a tool call")
+            .add_hook(hook)
+            .max_turns(2)
+            .stream(),
+    )
+    .await;
+    let ended: Vec<_> = cap
+        .ended_parts
+        .iter()
+        .filter_map(|(_, c)| match c {
+            AssistantContent::ToolCall(tc) => Some(tc),
+            _ => None,
+        })
+        .collect();
     let [call] = ended.as_slice() else {
-        panic!("one call: {ended:?}");
+        panic!("one call: {ended:?}")
     };
     assert_eq!(call.function.name, "add");
     assert_eq!(
         call.function.arguments_value(),
         serde_json::json!({"x": 1, "y": 2})
     );
-    assert_eq!(arguments, vec!["{\"x\":1,", "\"y\":2}"]);
     assert_eq!(
-        hook.observed(),
-        vec![
-            (0, "add".to_string(), "{\"x\":1,".to_string()),
-            (0, "add".to_string(), "\"y\":2}".to_string()),
+        cap.arg_deltas
+            .iter()
+            .map(|(_, s)| s.as_str())
+            .collect::<Vec<_>>(),
+        ["{\"x\":1,", "\"y\":2}"]
+    );
+    assert_eq!(
+        *observed.lock().expect("deltas"),
+        [
+            (0, "add".into(), "{\"x\":1,".into()),
+            (0, "add".into(), "\"y\":2}".into())
         ]
     );
 }
@@ -2513,61 +1780,47 @@ async fn stream_prompt_observes_interleaved_reasoning_deltas_before_unchanged_em
         MockStreamEvent::reasoning("first second"),
         MockStreamEvent::final_response_with_total_tokens(3),
     ]]);
-    let hook = RecordingReasoningDeltaHook::default();
-    let agent = AgentBuilder::new(model).build();
-
-    let mut stream = agent
-        .prompt("reason about this")
-        .add_hook(hook.clone())
-        .stream();
-    let mut stream_deltas = Vec::new();
-    let mut completed = Vec::new();
-
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Reasoning {
-                part,
-                text,
-            }))) => stream_deltas.push((part.index(), text)),
-            Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::End {
-                part,
-                content: rig_core::message::AssistantContent::Reasoning(reasoning),
-            }))) => completed.push((part.index(), reasoning)),
-            Ok(MultiTurnStreamItem::FinalResponse(_)) => break,
-            Ok(_) => {}
-            Err(err) => panic!("unexpected streaming error: {err:?}"),
-        }
-    }
-
-    // Interleaved parts stay apart; each delta names its part.
+    let (observed, hook) = reasoning_delta_recorder(false);
+    let cap = drain_stream(
+        AgentBuilder::new(model)
+            .build()
+            .prompt("reason about this")
+            .add_hook(hook)
+            .stream(),
+    )
+    .await;
     assert_eq!(
-        stream_deltas,
-        vec![
-            (0, "first ".to_string()),
-            (1, "beta".to_string()),
-            (0, "second".to_string()),
+        cap.reasoning_deltas,
+        [
+            (0, "first ".into()),
+            (1, "beta".into()),
+            (0, "second".into())
         ]
     );
-    // `rs_b`, which the script never ends, is closed at the provider's end
-    // like the restated first part, and carries its provider id.
+    let completed: Vec<_> = cap
+        .ended_parts
+        .iter()
+        .filter_map(|(i, c)| match c {
+            AssistantContent::Reasoning(r) => Some((*i, r)),
+            _ => None,
+        })
+        .collect();
     assert_eq!(completed.len(), 2, "{completed:?}");
     let rs_b = completed
         .iter()
-        .find(|(part, _)| *part == 1)
-        .map(|(_, reasoning)| reasoning)
-        .expect("the second part ends");
+        .find(|(p, _)| *p == 1)
+        .map(|(_, r)| r)
+        .expect("second part ends");
     assert_eq!(
-        rs_b.native
-            .as_ref()
-            .and_then(|native| native.item.get("id")),
+        rs_b.native.as_ref().and_then(|n| n.item.get("id")),
         Some(&serde_json::json!("rs_b"))
     );
     assert_eq!(
-        hook.observed(),
-        vec![
-            (0, "first ".to_string(), "first ".to_string()),
-            (1, "beta".to_string(), "beta".to_string()),
-            (0, "second".to_string(), "first second".to_string()),
+        *observed.lock().expect("deltas"),
+        [
+            (0, "first ".into(), "first ".into()),
+            (1, "beta".into(), "beta".into()),
+            (0, "second".into(), "first second".into())
         ]
     );
 }
@@ -2579,46 +1832,27 @@ async fn stream_prompt_reasoning_delta_stop_prevents_emit_and_later_hook_dispatc
         MockStreamEvent::reasoning_delta_with_id("rs_1", "later"),
         MockStreamEvent::final_response_with_total_tokens(2),
     ]]);
-    let stopping = TerminatingReasoningDeltaHook::default();
-    let later = RecordingReasoningDeltaHook::default();
-    let agent = AgentBuilder::new(model).build();
-
-    let mut stream = agent
-        .prompt("reason about this")
-        .add_hook(stopping.clone())
-        .add_hook(later.clone())
-        .stream();
-    let mut saw_delta = false;
-    let mut saw_final_response = false;
-    let mut error_message = None;
-
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Reasoning {
-                ..
-            }))) => saw_delta = true,
-            Ok(MultiTurnStreamItem::FinalResponse(_)) => saw_final_response = true,
-            Ok(_) => {}
-            Err(err) => {
-                error_message = Some(err.to_string());
-                break;
-            }
-        }
-    }
-
-    let observed = stopping.observed();
+    let (stopping_log, stopping) = reasoning_delta_recorder(true);
+    let (later_log, later) = reasoning_delta_recorder(false);
+    let cap = drain_stream(
+        AgentBuilder::new(model)
+            .build()
+            .prompt("reason about this")
+            .add_hook(stopping)
+            .add_hook(later)
+            .stream(),
+    )
+    .await;
     assert_eq!(
-        observed,
-        vec![(0, "blocked".to_string(), "blocked".to_string())]
+        *stopping_log.lock().expect("deltas"),
+        [(0, "blocked".into(), "blocked".into())]
     );
-    assert!(later.observed().is_empty());
-    assert!(!saw_delta);
-    assert!(!saw_final_response);
+    assert!(later_log.lock().expect("deltas").is_empty());
+    assert!(cap.reasoning_deltas.is_empty());
     assert!(
-        error_message.as_deref().is_some_and(
-            |message| message.contains("the run was cancelled: stop on reasoning delta")
-        ),
-        "expected hook termination error, got {error_message:?}"
+        cap.expect_err()
+            .to_string()
+            .contains("the run was cancelled: stop on reasoning delta")
     );
 }
 
@@ -2634,38 +1868,47 @@ async fn stream_prompt_reasoning_delta_hook_observes_retried_turns_as_provisiona
             MockStreamEvent::final_response_with_total_tokens(1),
         ],
     ]);
-    let hook = RetryFirstReasoningTurnHook::default();
-    let agent = AgentBuilder::new(model).build();
-
-    let mut stream = agent
-        .prompt("reason about this")
-        .add_hook(hook.clone())
-        .max_turns(2)
-        .stream();
-    let mut order = Vec::new();
-
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Reasoning {
-                text: reasoning,
+    let (observed, recorder) = reasoning_delta_recorder(false);
+    let retried = Arc::new(AtomicBool::new(false));
+    let cap = drain_stream(
+        AgentBuilder::new(model)
+            .build()
+            .prompt("reason about this")
+            .add_hook(recorder)
+            .add_hook(FnHook::on_model_turn_finished(move |_, _| {
+                if retried.swap(true, Ordering::SeqCst) {
+                    HookAction::Continue
+                } else {
+                    HookAction::repeat()
+                }
+            }))
+            .max_turns(2)
+            .stream(),
+    )
+    .await;
+    let order: Vec<String> = cap
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Reasoning {
+                text,
                 ..
-            }))) => order.push(reasoning),
-            Ok(MultiTurnStreamItem::ModelTurnRetried { turn }) => {
-                order.push(format!("retry:{turn}"));
-            }
-            Ok(MultiTurnStreamItem::FinalResponse(_)) => break,
-            Ok(_) => {}
-            Err(err) => panic!("unexpected streaming error: {err:?}"),
-        }
-    }
-
-    assert_eq!(order, vec!["rejected", "retry:1", "accepted"]);
-    let observed = hook.recorder.observed();
-    assert_eq!(observed.len(), 2);
-    assert_eq!(observed[0].1, "rejected");
-    assert_eq!(observed[0].2, "rejected");
-    assert_eq!(observed[1].1, "accepted");
-    assert_eq!(observed[1].2, "accepted");
+            })) => Some(text.clone()),
+            MultiTurnStreamItem::ModelTurnRetried { turn } => Some(format!("retry:{turn}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, ["rejected", "retry:1", "accepted"]);
+    let obs = observed.lock().expect("deltas");
+    assert_eq!(obs.len(), 2);
+    assert_eq!(
+        (obs[0].1.as_str(), obs[0].2.as_str()),
+        ("rejected", "rejected")
+    );
+    assert_eq!(
+        (obs[1].1.as_str(), obs[1].2.as_str()),
+        ("accepted", "accepted")
+    );
 }
 
 #[tokio::test]
@@ -2682,39 +1925,32 @@ async fn stream_prompt_emits_tool_call_deltas_after_hook_continue() {
             MockStreamEvent::final_response_with_total_tokens(1),
         ],
     ]);
-    let hook = RecordingToolCallDeltaHook::default();
-    let agent = AgentBuilder::new(model).tool(MockAddTool).build();
-
-    let mut stream = agent
-        .prompt("stream a tool call")
-        .add_hook(hook.clone())
-        .max_turns(2)
-        .stream();
-    let mut arguments = Vec::new();
-    let mut call_ids = Vec::new();
-
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Arguments {
-                json,
-                ..
-            }))) => arguments.push(json),
-            Ok(MultiTurnStreamItem::ToolCall { tool_call, .. }) => call_ids.push(tool_call.id),
-            Ok(MultiTurnStreamItem::FinalResponse(_)) => break,
-            Ok(_) => {}
-            Err(err) => panic!("unexpected streaming error: {err:?}"),
-        }
-    }
-
-    assert_eq!(call_ids.len(), 1, "one call: {call_ids:?}");
+    let (observed, hook) = tool_call_delta_recorder(false);
+    let cap = drain_stream(
+        AgentBuilder::new(model)
+            .tool(MockAddTool)
+            .build()
+            .prompt("stream a tool call")
+            .add_hook(hook)
+            .max_turns(2)
+            .stream(),
+    )
+    .await;
+    assert_eq!(cap.tool_calls.len(), 1);
     assert_eq!(
-        hook.observed(),
-        vec![
-            (0, "add".to_string(), "{\"x\":1,".to_string()),
-            (0, "add".to_string(), "\"y\":2}".to_string()),
+        *observed.lock().expect("deltas"),
+        [
+            (0, "add".into(), "{\"x\":1,".into()),
+            (0, "add".into(), "\"y\":2}".into())
         ]
     );
-    assert_eq!(arguments, vec!["{\"x\":1,", "\"y\":2}"]);
+    assert_eq!(
+        cap.arg_deltas
+            .iter()
+            .map(|(_, s)| s.as_str())
+            .collect::<Vec<_>>(),
+        ["{\"x\":1,", "\"y\":2}"]
+    );
 }
 
 #[tokio::test]
@@ -2724,51 +1960,24 @@ async fn stream_prompt_tool_call_deltas_hook_termination_prevents_delta_emit() {
         MockStreamEvent::tool_call_arguments_delta("tool_1", "{\"x\":1}"),
         MockStreamEvent::final_response_with_total_tokens(3),
     ]]);
-    let hook = RecordingToolCallDeltaHook {
-        stop: true,
-        ..Default::default()
-    };
-    let agent = AgentBuilder::new(model).tool(MockAddTool).build();
-
-    let mut stream = agent
-        .prompt("stream a tool call")
-        .add_hook(hook.clone())
-        .stream();
-    let mut saw_delta = false;
-    let mut saw_final_response = false;
-    let mut error_message = None;
-
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Arguments {
-                ..
-            }))) => {
-                saw_delta = true;
-            }
-            Ok(MultiTurnStreamItem::FinalResponse(_)) => {
-                saw_final_response = true;
-            }
-            Ok(_) => {}
-            Err(err) => {
-                error_message = Some(err.to_string());
-                break;
-            }
-        }
-    }
-
-    let observed = hook.observed();
-    assert_eq!(observed.len(), 1);
-    let first = observed.first().expect("one observed delta");
-
-    assert_eq!(first.1, "add");
-    assert_eq!(first.2, "{\"x\":1}");
-    assert!(!saw_delta);
-    assert!(!saw_final_response);
+    let (observed, hook) = tool_call_delta_recorder(true);
+    let cap = drain_stream(
+        AgentBuilder::new(model)
+            .tool(MockAddTool)
+            .build()
+            .prompt("stream a tool call")
+            .add_hook(hook)
+            .stream(),
+    )
+    .await;
+    let obs = observed.lock().expect("deltas");
+    assert_eq!(obs.len(), 1);
+    assert_eq!((obs[0].1.as_str(), obs[0].2.as_str()), ("add", "{\"x\":1}"));
+    assert!(cap.arg_deltas.is_empty());
     assert!(
-        error_message.as_deref().is_some_and(
-            |message| message.contains("the run was cancelled: stop on tool call delta")
-        ),
-        "expected hook termination error, got {error_message:?}"
+        cap.expect_err()
+            .to_string()
+            .contains("the run was cancelled: stop on tool call delta")
     );
 }
 
@@ -2810,357 +2019,163 @@ async fn stream_prompt_records_multi_turn_usage_on_chat_spans_under_outer_span()
     .await;
 }
 
+async fn stream_with_finish(
+    events: Vec<MockStreamEvent>,
+    reason: FinishReason,
+) -> crate::test_utils::harness::StreamCapture {
+    let mut turn = events;
+    turn.push(MockStreamEvent::FinalResponse(Finish {
+        reason: Some(reason),
+        ..mock_final(Usage::default())
+    }));
+    drain_stream(
+        AgentBuilder::new(Model::from_stream_turns([turn]))
+            .build()
+            .prompt("go")
+            .stream(),
+    )
+    .await
+}
+
 #[tokio::test]
 async fn final_response_can_remain_empty_for_truly_textless_turns() {
-    let agent = AgentBuilder::new(streaming_final_only_model()).build();
-
-    let mut stream = agent.prompt("say nothing").stream();
-    let mut streamed_text = String::new();
-    let mut final_response_text = None;
-
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Text {
-                text,
-                ..
-            }))) => streamed_text.push_str(&text),
-            Ok(MultiTurnStreamItem::FinalResponse(res)) => {
-                final_response_text = Some(res.output().to_owned());
-                break;
-            }
-            Ok(_) => {}
-            Err(err) => panic!("unexpected streaming error: {err:?}"),
-        }
-    }
-
-    assert!(streamed_text.is_empty());
-    assert_eq!(final_response_text.as_deref(), Some(""));
+    let cap = drain_stream(
+        AgentBuilder::new(streaming_final_only_model())
+            .build()
+            .prompt("say nothing")
+            .stream(),
+    )
+    .await;
+    assert!(cap.text.is_empty());
+    assert_eq!(cap.expect_final().output(), "");
 }
 
-/// A turn that produced nothing and was cut short at the output-token limit
-/// fails instead of finalizing as a successful empty answer. Scripted because
-/// a provider cannot be made to emit an exactly-empty `MAX_TOKENS` turn.
 #[tokio::test]
 async fn empty_turn_truncated_at_max_tokens_is_an_error_not_an_empty_answer() {
-    let model = Model::from_stream_turns([[MockStreamEvent::FinalResponse(Finish {
-        reason: Some(FinishReason::Length),
-        ..mock_final(Usage::default())
-    })]]);
-    let agent = AgentBuilder::new(model).build();
-
-    let mut stream = agent.prompt("write a long essay").stream();
-    let mut error = None;
-    let mut final_response_text = None;
-
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::FinalResponse(res)) => {
-                final_response_text = Some(res.output().to_owned());
-                break;
-            }
-            Ok(_) => {}
-            Err(err) => {
-                error = Some(err);
-                break;
-            }
-        }
-    }
-
-    assert!(
-        final_response_text.is_none(),
-        "a truncated, content-less turn must not finalize as a successful \
-             answer — it did, yielding {final_response_text:?}"
-    );
-    let error = error.expect("the truncated turn should surface an error");
-    let rendered = format!("{error:?}");
-    assert!(
-        rendered.contains("Length"),
-        "the error must name the terminal reason so the cause is diagnosable, got: {rendered}"
-    );
-    assert!(
-        rendered.contains("max_tokens"),
-        "a budget truncation must point at the setting that fixes it: {rendered}"
-    );
-}
-
-/// A turn that streamed real output before hitting the limit stays a valid
-/// answer: only a turn that delivered nothing is an error.
-#[tokio::test]
-async fn partial_output_truncated_at_max_tokens_stays_a_valid_answer() {
-    let model = Model::from_stream_turns([[
-        MockStreamEvent::Text("a partial ans".to_string()),
-        MockStreamEvent::FinalResponse(Finish {
-            reason: Some(FinishReason::Length),
-            ..mock_final(Usage::default())
-        }),
-    ]]);
-    let agent = AgentBuilder::new(model).build();
-
-    let mut stream = agent.prompt("write a long essay").stream();
-    let mut final_response = None;
-
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::FinalResponse(res)) => {
-                final_response = Some(res);
-                break;
-            }
-            Ok(_) => {}
-            Err(err) => panic!("a truncated turn that produced text must not error: {err:?}"),
-        }
-    }
-
-    let final_response = final_response.expect("a turn with partial output should still finalize");
-    assert_eq!(final_response.output(), "a partial ans");
-
-    // ...and the reason is preserved, so a caller can tell this answer was
-    // cut short rather than complete.
-    let truncated = final_response
-        .completion_calls
-        .iter()
-        .any(|call| call.finish_reason == Some(FinishReason::Length));
-    assert!(
-        truncated,
-        "the terminal reason must reach the caller on completion_calls; \
-             without it a truncated answer is indistinguishable from a complete \
-             one — calls: {:?}",
-        final_response.completion_calls
-    );
-}
-
-/// A content-filtered turn that delivered nothing fails like a truncated one.
-#[tokio::test]
-async fn empty_content_filtered_turn_is_an_error_not_an_empty_answer() {
-    let model = Model::from_stream_turns([[MockStreamEvent::FinalResponse(Finish {
-        reason: Some(FinishReason::ContentFilter),
-        ..mock_final(Usage::default())
-    })]]);
-    let agent = AgentBuilder::new(model).build();
-
-    let mut stream = agent.prompt("something the filter rejects").stream();
-    let mut errored = None;
-
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::FinalResponse(res)) => panic!(
-                "a content-filtered, content-less turn must not finalize as a \
-                     successful answer, got {:?}",
-                res.output()
-            ),
-            Ok(_) => {}
-            Err(err) => {
-                errored = Some(err);
-                break;
-            }
-        }
-    }
-
-    let rendered = format!("{:?}", errored.expect("the filtered turn should error"));
-    assert!(
-        rendered.contains("ContentFilter"),
-        "the error must name the terminal reason, got: {rendered}"
-    );
-    assert!(
-        !rendered.contains("max_tokens"),
-        "a safety block must not advise raising max_tokens — that setting \
-             cannot fix a filtered response: {rendered}"
-    );
-}
-
-/// A finish reason the wire does not map is a failure (stops fail closed;
-/// each wire maps its benign reasons to `Stop` itself), so an answerless
-/// turn ending in one fails the run instead of finishing with `""`.
-#[tokio::test]
-async fn empty_turn_with_an_unknown_finish_reason_fails_the_run() {
-    let model = Model::from_stream_turns([[MockStreamEvent::FinalResponse(Finish {
-        reason: Some(FinishReason::Other("PROVIDER_SPECIFIC".to_string())),
-        ..mock_final(Usage::default())
-    })]]);
-    let agent = AgentBuilder::new(model).build();
-
-    let mut stream = agent.prompt("say nothing").stream();
-    let mut failure = None;
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::FinalResponse(res)) => {
-                panic!(
-                    "a failed, answerless turn must not finish: {:?}",
-                    res.output()
-                );
-            }
-            Ok(_) => {}
-            Err(err) => {
-                failure = Some(err.to_string());
-                break;
-            }
-        }
-    }
-    assert!(
-        failure
-            .as_deref()
-            .is_some_and(|error| error.contains("PROVIDER_SPECIFIC")),
-        "{failure:?}"
-    );
-}
-
-/// A turn that spent its whole budget thinking and was cut off before
-/// answering fails instead of reporting success with `""`. Reasoning alone is
-/// not an answer, since providers count thinking tokens against the cap.
-#[tokio::test]
-async fn reasoning_only_turn_truncated_at_max_tokens_is_an_error() {
-    let model = Model::from_stream_turns([[
-        MockStreamEvent::reasoning("thinking hard and never reaching an answer"),
-        MockStreamEvent::FinalResponse(Finish {
-            reason: Some(FinishReason::Length),
-            ..mock_final(Usage::default())
-        }),
-    ]]);
-    let agent = AgentBuilder::new(model).build();
-
-    let mut stream = agent.prompt("solve this carefully").stream();
-    let mut error = None;
-
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::FinalResponse(res)) => panic!(
-                "a turn that only produced reasoning before being truncated must \
-                     not finalize as a successful answer, got {:?}",
-                res.output()
-            ),
-            Ok(_) => {}
-            Err(err) => {
-                error = Some(err);
-                break;
-            }
-        }
-    }
-
-    let rendered = format!("{:?}", error.expect("the truncated turn should error"));
-    assert!(
-        rendered.contains("Length"),
-        "the error must name the terminal reason, got: {rendered}"
-    );
-}
-
-/// A reasoning-only turn stopped by a content filter fails the same way.
-#[tokio::test]
-async fn reasoning_only_turn_content_filtered_is_an_error() {
-    let model = Model::from_stream_turns([[
-        MockStreamEvent::reasoning("considering something the filter rejects"),
-        MockStreamEvent::FinalResponse(Finish {
-            reason: Some(FinishReason::ContentFilter),
-            ..mock_final(Usage::default())
-        }),
-    ]]);
-    let agent = AgentBuilder::new(model).build();
-
-    let mut stream = agent.prompt("something borderline").stream();
-    let mut errored = None;
-
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::FinalResponse(res)) => panic!(
-                "a reasoning-only filtered turn must not finalize successfully, \
-                     got {:?}",
-                res.output()
-            ),
-            Ok(_) => {}
-            Err(err) => {
-                errored = Some(err);
-                break;
-            }
-        }
-    }
-
     let rendered = format!(
         "{:?}",
-        errored.expect("the filtered reasoning-only turn should error")
+        stream_with_finish(vec![], FinishReason::Length)
+            .await
+            .expect_err()
+    );
+    assert!(
+        rendered.contains("Length") && rendered.contains("max_tokens"),
+        "{rendered}"
+    );
+}
+
+#[tokio::test]
+async fn partial_output_truncated_at_max_tokens_stays_a_valid_answer() {
+    let resp = stream_with_finish(
+        vec![MockStreamEvent::Text("a partial ans".into())],
+        FinishReason::Length,
+    )
+    .await
+    .expect_final();
+    assert_eq!(resp.output(), "a partial ans");
+    assert!(
+        resp.completion_calls
+            .iter()
+            .any(|c| c.finish_reason == Some(FinishReason::Length))
+    );
+}
+
+#[tokio::test]
+async fn empty_content_filtered_turn_is_an_error_not_an_empty_answer() {
+    let rendered = format!(
+        "{:?}",
+        stream_with_finish(vec![], FinishReason::ContentFilter)
+            .await
+            .expect_err()
     );
     assert!(
         rendered.contains("ContentFilter") && !rendered.contains("max_tokens"),
-        "a filtered turn must name its reason and must not advise raising \
-             max_tokens: {rendered}"
+        "{rendered}"
     );
 }
 
-/// A turn that thought and then answered before being truncated is a valid
-/// answer.
+#[tokio::test]
+async fn empty_turn_with_an_unknown_finish_reason_fails_the_run() {
+    let err = stream_with_finish(vec![], FinishReason::Other("PROVIDER_SPECIFIC".into()))
+        .await
+        .expect_err();
+    assert!(err.to_string().contains("PROVIDER_SPECIFIC"), "{err}");
+}
+
+#[tokio::test]
+async fn reasoning_only_turn_truncated_at_max_tokens_is_an_error() {
+    let rendered = format!(
+        "{:?}",
+        stream_with_finish(
+            vec![MockStreamEvent::reasoning(
+                "thinking hard and never reaching an answer"
+            )],
+            FinishReason::Length
+        )
+        .await
+        .expect_err()
+    );
+    assert!(rendered.contains("Length"), "{rendered}");
+}
+
+#[tokio::test]
+async fn reasoning_only_turn_content_filtered_is_an_error() {
+    let rendered = format!(
+        "{:?}",
+        stream_with_finish(
+            vec![MockStreamEvent::reasoning(
+                "considering something the filter rejects"
+            )],
+            FinishReason::ContentFilter
+        )
+        .await
+        .expect_err()
+    );
+    assert!(
+        rendered.contains("ContentFilter") && !rendered.contains("max_tokens"),
+        "{rendered}"
+    );
+}
+
 #[tokio::test]
 async fn reasoning_then_text_truncated_stays_a_valid_answer() {
-    let model = Model::from_stream_turns([[
-        MockStreamEvent::reasoning("weighing the options"),
-        MockStreamEvent::Text("the answer so f".to_string()),
-        MockStreamEvent::FinalResponse(Finish {
-            reason: Some(FinishReason::Length),
-            ..mock_final(Usage::default())
-        }),
-    ]]);
-    let agent = AgentBuilder::new(model).build();
-
-    let mut stream = agent.prompt("solve this").stream();
-    let mut final_response = None;
-
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::FinalResponse(res)) => {
-                final_response = Some(res);
-                break;
-            }
-            Ok(_) => {}
-            Err(err) => panic!("a truncated turn that produced text must not error: {err:?}"),
-        }
-    }
-
-    let final_response = final_response.expect("a turn with text should finalize");
-    assert_eq!(final_response.output(), "the answer so f");
+    let resp = stream_with_finish(
+        vec![
+            MockStreamEvent::reasoning("weighing the options"),
+            MockStreamEvent::Text("the answer so f".into()),
+        ],
+        FinishReason::Length,
+    )
+    .await
+    .expect_final();
+    assert_eq!(resp.output(), "the answer so f");
     assert!(
-        final_response
-            .completion_calls
+        resp.completion_calls
             .iter()
-            .any(|call| call.finish_reason == Some(FinishReason::Length)),
-        "the terminal reason must still reach the caller on a valid truncated turn"
+            .any(|c| c.finish_reason == Some(FinishReason::Length))
     );
 }
 
-/// The partial reasoning of a truncated turn that errors reaches the stream
-/// consumer, because every part's end is delivered before the run reads the
-/// finish reason. History keeps nothing: the truncation guard runs before the
-/// push (CONTRACT §4).
 #[tokio::test]
 async fn partial_reasoning_reaches_the_consumer_when_the_truncated_turn_errors() {
-    let model = Model::from_stream_turns([[
-        MockStreamEvent::reasoning("partial thinking worth keeping"),
-        MockStreamEvent::FinalResponse(Finish {
-            reason: Some(FinishReason::Length),
-            ..mock_final(Usage::default())
-        }),
-    ]]);
-    let agent = AgentBuilder::new(model).build();
-
-    let mut stream = agent.prompt("solve this").stream();
-    let mut streamed_reasoning = String::new();
-
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::End {
-                content: rig_core::message::AssistantContent::Reasoning(reasoning),
-                ..
-            }))) => {
-                streamed_reasoning.push_str(&reasoning.text);
-            }
-            Ok(MultiTurnStreamItem::FinalResponse(_)) => {
-                panic!("the truncated reasoning-only turn should error")
-            }
-            Ok(_) => {}
-            Err(_) => break,
-        }
-    }
-
+    let cap = stream_with_finish(
+        vec![MockStreamEvent::reasoning("partial thinking worth keeping")],
+        FinishReason::Length,
+    )
+    .await;
+    let streamed: String = cap
+        .ended_parts
+        .iter()
+        .filter_map(|(_, c)| match c {
+            AssistantContent::Reasoning(r) => Some(r.text.as_str()),
+            _ => None,
+        })
+        .collect();
     assert!(
-        streamed_reasoning.contains("partial thinking worth keeping"),
-        "the partial reasoning must reach the consumer before the error, so a \
-             truncated thinking turn is debuggable — got {streamed_reasoning:?}"
+        streamed.contains("partial thinking worth keeping"),
+        "{streamed:?}"
     );
+    cap.expect_err();
 }
 
 /// Background task that logs periodically to detect span leakage.
@@ -3225,29 +2240,11 @@ async fn test_span_context_isolation() -> anyhow::Result<()> {
     .max_tokens(100)
     .build();
 
-    let mut stream = agent.prompt("Say 'hello world' and nothing else.").stream();
-
-    let mut full_content = String::new();
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Text {
-                text,
-                ..
-            }))) => {
-                full_content.push_str(&text);
-            }
-            Ok(MultiTurnStreamItem::FinalResponse(_)) => {
-                break;
-            }
-            Err(e) => {
-                tracing::warn!("Error: {:?}", e);
-                break;
-            }
-            _ => {}
-        }
+    let cap = drain_stream(agent.prompt("Say 'hello world' and nothing else.").stream()).await;
+    if let Some(e) = &cap.error {
+        tracing::warn!("Error: {:?}", e);
     }
-
-    tracing::info!("Got response: {:?}", full_content);
+    tracing::info!("Got response: {:?}", cap.text);
 
     // Stop background logger
     stop.store(true, Ordering::Relaxed);
@@ -3284,37 +2281,23 @@ async fn test_chat_history_in_final_response() -> anyhow::Result<()> {
     .max_tokens(50)
     .build();
 
-    // Send streaming request with history
     let empty_history: &[Message] = &[];
-    let mut stream = agent
-        .prompt("Say 'hello' and nothing else.")
-        .history(empty_history)
-        .stream();
-
-    // Consume the stream and collect FinalResponse
-    let mut response_text = String::new();
-    let mut final_history = None;
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Text {
-                text,
-                ..
-            }))) => {
-                response_text.push_str(&text);
-            }
-            Ok(MultiTurnStreamItem::FinalResponse(res)) => {
-                final_history = Some(res.messages().to_vec());
-                break;
-            }
-            Err(e) => {
-                return Err(e.into());
-            }
-            _ => {}
-        }
+    let cap = drain_stream(
+        agent
+            .prompt("Say 'hello' and nothing else.")
+            .history(empty_history)
+            .stream(),
+    )
+    .await;
+    if let Some(e) = cap.error {
+        return Err(e.into());
     }
-
-    let history =
-        final_history.ok_or_else(|| anyhow::anyhow!("final response should include history"))?;
+    let response_text = cap.text;
+    let history = cap
+        .final_response
+        .ok_or_else(|| anyhow::anyhow!("final response should include history"))?
+        .messages()
+        .to_vec();
 
     // Should contain at least the user message
     anyhow::ensure!(
@@ -3478,21 +2461,13 @@ async fn a_blocking_run_belongs_to_the_span_it_was_started_in() {
 /// The argument fragments a streamed run forwarded, and the error that
 /// ended it, if any.
 async fn forwarded_arguments(
-    mut stream: WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
+    stream: WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
 ) -> (Vec<String>, Option<PromptError>) {
-    let mut arguments = Vec::new();
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Arguments {
-                json,
-                ..
-            }))) => arguments.push(json),
-            Ok(MultiTurnStreamItem::FinalResponse(_)) => break,
-            Ok(_) => {}
-            Err(err) => return (arguments, Some(err)),
-        }
-    }
-    (arguments, None)
+    let cap = drain_stream(stream).await;
+    (
+        cap.arg_deltas.into_iter().map(|(_, s)| s).collect(),
+        cap.error,
+    )
 }
 
 #[tokio::test]
@@ -3537,48 +2512,49 @@ async fn interleaved_tool_calls_stream_under_their_own_parts() {
             MockStreamEvent::final_response_with_total_tokens(1),
         ],
     ]);
-    let hook = RecordingToolCallDeltaHook::default();
-    let agent = AgentBuilder::new(model).tool(MockAddTool).build();
-
-    let mut stream = agent
-        .prompt("stream two tool calls")
-        .add_hook(hook.clone())
-        .max_turns(2)
-        .stream();
-    let mut fragments: Vec<(usize, String)> = Vec::new();
-    let mut results = 0;
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Arguments {
-                part,
-                json,
-            }))) => fragments.push((part.index(), json)),
-            Ok(MultiTurnStreamItem::ToolResult { .. }) => {
-                // Every fragment of the turn arrived before any tool ran.
-                assert_eq!(fragments.len(), 4);
-                results += 1;
-            }
-            Ok(MultiTurnStreamItem::FinalResponse(_)) => break,
-            Ok(_) => {}
-            Err(err) => panic!("unexpected streaming error: {err:?}"),
-        }
-    }
-
+    let (observed, hook) = tool_call_delta_recorder(false);
+    let cap = drain_stream(
+        AgentBuilder::new(model)
+            .tool(MockAddTool)
+            .build()
+            .prompt("stream two tool calls")
+            .add_hook(hook)
+            .max_turns(2)
+            .stream(),
+    )
+    .await;
     let expected = [
         (0, "{\"x\":1,".to_string()),
         (1, "{\"x\":3,".to_string()),
         (0, "\"y\":2}".to_string()),
         (1, "\"y\":4}".to_string()),
     ];
-    assert_eq!(fragments, expected);
+    assert_eq!(cap.arg_deltas, expected);
     assert_eq!(
-        hook.observed(),
+        *observed.lock().expect("deltas"),
         expected
             .iter()
-            .map(|(part, delta)| (*part, "add".to_string(), delta.clone()))
+            .map(|(p, d)| (*p, "add".to_string(), d.clone()))
             .collect::<Vec<_>>()
     );
-    assert_eq!(results, 2);
+    assert_eq!(cap.tool_results.len(), 2);
+    let first_result = cap
+        .items
+        .iter()
+        .position(|i| matches!(i, MultiTurnStreamItem::ToolResult { .. }))
+        .expect("tool result");
+    let args_before = cap.items[..first_result]
+        .iter()
+        .filter(|i| {
+            matches!(
+                i,
+                MultiTurnStreamItem::StreamAssistantItem(Item::Event(
+                    StreamEvent::Arguments { .. }
+                ))
+            )
+        })
+        .count();
+    assert_eq!(args_before, 4);
 }
 
 #[tokio::test]
@@ -3600,7 +2576,7 @@ async fn unknown_tool_call_name_delta_fails_before_streaming_delta_hook_or_emit(
     let (arguments, error) = forwarded_arguments(
         agent
             .prompt("stream a bad tool call")
-            .add_hook(PanicOnUnknownToolHook)
+            .add_hook(PanicOnUnknownToolHook::streaming())
             .max_turns(3)
             .stream(),
     )
@@ -3643,7 +2619,7 @@ async fn tool_call_args_delta_before_unknown_name_fails_before_hook_or_emit() {
     let (arguments, error) = forwarded_arguments(
         agent
             .prompt("stream a bad tool call")
-            .add_hook(PanicOnUnknownToolHook)
+            .add_hook(PanicOnUnknownToolHook::streaming())
             .max_turns(3)
             .stream(),
     )
@@ -3683,18 +2659,18 @@ async fn tool_choice_none_holds_args_then_rejects_name_without_emit() {
         .tool_choice(ToolChoice::None)
         .build();
 
-    let hook = RecordingToolCallDeltaHook::default();
+    let (observed, hook) = tool_call_delta_recorder(false);
     let (arguments, error) = forwarded_arguments(
         agent
             .prompt("do not use tools")
-            .add_hook(hook.clone())
+            .add_hook(hook)
             .max_turns(3)
             .stream(),
     )
     .await;
 
     assert!(arguments.is_empty(), "{arguments:?}");
-    assert!(hook.observed().is_empty(), "{:?}", hook.observed());
+    assert!(observed.lock().expect("deltas").is_empty());
     match error.expect("ToolChoice::None rejects a streamed call") {
         PromptError::UnknownToolCall {
             tool_name,
@@ -3725,38 +2701,34 @@ async fn a_repaired_call_streams_its_held_fragments_under_the_repaired_name() {
             MockStreamEvent::final_response_with_total_tokens(1),
         ],
     ]);
-    let delta = RecordingToolCallDeltaHook::default();
-    let agent = AgentBuilder::new(model).tool(MockAddTool).build();
-
-    let mut stream = agent
-        .prompt("stream a misnamed tool call")
-        .add_hook(RepairDefaultApiHook)
-        .add_hook(delta.clone())
-        .max_turns(2)
-        .stream();
-    let mut events = Vec::new();
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(event))) => {
-                events.push(event);
-            }
-            Ok(MultiTurnStreamItem::FinalResponse(_)) => break,
-            Ok(_) => {}
-            Err(err) => panic!("unexpected streaming error: {err:?}"),
-        }
-    }
-
-    let call_events: Vec<String> = events
+    let (observed, delta) = tool_call_delta_recorder(false);
+    let cap = drain_stream(
+        AgentBuilder::new(model)
+            .tool(MockAddTool)
+            .build()
+            .prompt("stream a misnamed tool call")
+            .add_hook(RepairDefaultApiHook)
+            .add_hook(delta)
+            .max_turns(2)
+            .stream(),
+    )
+    .await;
+    let call_events: Vec<String> = cap
+        .items
         .iter()
-        .filter_map(|event| match event {
-            StreamEvent::Start {
-                name: Some(name), ..
-            } => Some(format!("start:{}", name.as_str())),
-            StreamEvent::Arguments { json, .. } => Some(format!("args:{json}")),
-            StreamEvent::End {
-                content: AssistantContent::ToolCall(call),
+        .filter_map(|item| match item {
+            MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Start {
+                name: Some(n),
                 ..
-            } => Some(format!("end:{}", call.function.name)),
+            })) => Some(format!("start:{}", n.as_str())),
+            MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Arguments {
+                json,
+                ..
+            })) => Some(format!("args:{json}")),
+            MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::End {
+                content: AssistantContent::ToolCall(c),
+                ..
+            })) => Some(format!("end:{}", c.function.name)),
             _ => None,
         })
         .collect();
@@ -3765,10 +2737,10 @@ async fn a_repaired_call_streams_its_held_fragments_under_the_repaired_name() {
         ["start:add", "args:{\"x\":1,", "args:\"y\":2}", "end:add"]
     );
     assert_eq!(
-        delta.observed(),
+        *observed.lock().expect("deltas"),
         [
-            (0, "add".to_string(), "{\"x\":1,".to_string()),
-            (0, "add".to_string(), "\"y\":2}".to_string()),
+            (0, "add".into(), "{\"x\":1,".into()),
+            (0, "add".into(), "\"y\":2}".into())
         ]
     );
 }
@@ -3788,28 +2760,17 @@ async fn a_streamed_answer_with_an_unknown_finish_reason_needs_acceptance() {
         let agent = AgentBuilder::new(model)
             .accept_unknown_finish_reasons(accept)
             .build();
-        let mut stream = agent.prompt("hello").stream();
-        let mut outcome = None;
-        while let Some(item) = stream.next().await {
-            match item {
-                Ok(MultiTurnStreamItem::FinalResponse(res)) => {
-                    outcome = Some(Ok(res.output().to_owned()));
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    outcome = Some(Err(err.to_string()));
-                    break;
-                }
-            }
-        }
-        match outcome.expect("the run ends") {
-            Ok(answer) => {
+        match drain_stream(agent.prompt("hello").stream())
+            .await
+            .into_outcome()
+        {
+            Ok(res) => {
                 assert!(accept, "only an accepted reason answers");
-                assert_eq!(answer, "answer");
+                assert_eq!(res.output(), "answer");
             }
-            Err(error) => {
-                assert!(!accept, "an accepted reason does not fail: {error}");
-                assert!(error.contains("weird"), "{error}");
+            Err(err) => {
+                assert!(!accept, "an accepted reason does not fail: {err}");
+                assert!(err.to_string().contains("weird"), "{err}");
             }
         }
     }
@@ -3898,47 +2859,38 @@ struct StreamedToolLedger {
 }
 
 async fn collect_streamed_tool_ledger(
-    mut stream: impl futures::Stream<Item = Result<MultiTurnStreamItem, PromptError>> + Unpin,
+    stream: impl futures::Stream<Item = Result<MultiTurnStreamItem, PromptError>> + Unpin,
 ) -> StreamedToolLedger {
+    let cap = drain_stream(stream).await;
     let mut ledger = StreamedToolLedger::default();
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::End {
-                content: AssistantContent::ToolCall(call),
-                ..
-            }))) => {
-                ledger.announced.insert(call.id);
-            }
-            Ok(MultiTurnStreamItem::ToolCall { tool_call }) => {
-                ledger.announced.insert(tool_call.id);
-            }
-            Ok(MultiTurnStreamItem::ToolResult { tool_result }) => {
-                ledger.streamed_results.insert(tool_result.call);
-            }
-            Ok(MultiTurnStreamItem::FinalResponse(response)) => {
-                for message in response.messages() {
-                    match message {
-                        Message::User { content } => {
-                            for item in content.iter() {
-                                if let UserContent::ToolResult(result) = item {
-                                    ledger.committed_results.insert(result.call.clone());
-                                }
-                            }
-                        }
-                        Message::Assistant(assistant) => {
-                            for item in assistant.content.iter() {
-                                if let AssistantContent::ToolCall(call) = item {
-                                    ledger.committed_calls.insert(call.id.clone());
-                                }
-                            }
-                        }
-                        _ => {}
+    for (_, content) in &cap.ended_parts {
+        if let AssistantContent::ToolCall(call) = content {
+            ledger.announced.insert(call.id.clone());
+        }
+    }
+    for call in &cap.tool_calls {
+        ledger.announced.insert(call.id.clone());
+    }
+    for res in &cap.tool_results {
+        ledger.streamed_results.insert(res.call.clone());
+    }
+    for msg in cap.expect_final().messages() {
+        match msg {
+            Message::User { content } => {
+                for item in content {
+                    if let UserContent::ToolResult(r) = item {
+                        ledger.committed_results.insert(r.call.clone());
                     }
                 }
-                break;
             }
-            Ok(_) => {}
-            Err(err) => panic!("unexpected streaming error: {err:?}"),
+            Message::Assistant(a) => {
+                for item in &a.content {
+                    if let AssistantContent::ToolCall(c) = item {
+                        ledger.committed_calls.insert(c.id.clone());
+                    }
+                }
+            }
+            _ => {}
         }
     }
     ledger
@@ -4006,7 +2958,7 @@ async fn invalid_tool_call_skip_streams_the_tool_results_history_commits() {
         .build();
     let stream = agent
         .prompt("use the tool")
-        .add_hook(SkipDefaultApiHook)
+        .add_hook(skip_default_api_hook())
         .max_turns(3)
         .history(Vec::<Message>::new())
         .stream();
@@ -4034,106 +2986,85 @@ async fn invalid_tool_call_retry_streams_the_tool_results_history_commits() {
     assert_stream_projects_history(&ledger);
 }
 
-/// A unary-recovered turn parks preresolved results; a host resumes it on
-/// the streaming surface. Each committed result streams once, from history,
-/// and none claims its body ran.
-#[tokio::test]
-async fn a_preresolved_result_streams_exactly_once() {
+fn resumed_turn_run(
+    calls: impl IntoIterator<Item = (&'static str, &'static str, serde_json::Value)>,
+) -> (AgentRun, crate::run::ModelTurnOutcome) {
     let mut run = AgentRun::new("use the tool").max_turns(3);
     assert!(matches!(
         run.next_step(),
         Ok(AgentRunStep::CallModel { .. })
     ));
-    let call = |id: &str, name: &str| {
-        AssistantContent::ToolCall(rig_core::message::ToolCall::from_wire(
-            id,
-            rig_core::message::ToolFunction::new(
-                rig_core::message::ToolName::new(name).expect("tool name"),
-                serde_json::json!({"x": 2, "y": 3}),
-            ),
-        ))
-    };
+    let choice = calls
+        .into_iter()
+        .map(|(id, name, args)| {
+            AssistantContent::ToolCall(rig_core::message::ToolCall::from_wire(
+                id,
+                rig_core::message::ToolFunction::new(
+                    rig_core::message::ToolName::new(name).expect("tool name"),
+                    args,
+                ),
+            ))
+        })
+        .collect();
     let outcome = run
         .model_response(crate::run::ModelTurn::new(
             rig_core::message::AssistantMessage::default(),
-            vec![call("call_1", "add"), call("call_2", "default_api")],
+            choice,
             Usage::default(),
             crate::run::TurnPolicy::new(["add".to_owned()].into(), None, None).expect("policy"),
             serde_json::json!({}),
         ))
         .expect("the turn is ingested");
+    run.advertise_tools(1, vec![arithmetic_tool_definition("add", "Add").into()]);
+    (run, outcome)
+}
+
+fn continued_add_agent() -> AgentBuilder {
+    AgentBuilder::new(Model::from_stream_turns([[
+        MockStreamEvent::text("continued"),
+        MockStreamEvent::final_response_with_total_tokens(6),
+    ]]))
+    .tool(MockAddTool)
+}
+
+#[tokio::test]
+async fn a_preresolved_result_streams_exactly_once() {
+    let (mut run, outcome) = resumed_turn_run([
+        ("call_1", "add", serde_json::json!({"x": 2, "y": 3})),
+        ("call_2", "default_api", serde_json::json!({"x": 2, "y": 3})),
+    ]);
     assert!(matches!(
         outcome,
         crate::run::ModelTurnOutcome::NeedsResolution(_)
     ));
     run.resolve_invalid_tool_call(InvalidToolCallAction::skip("default_api was skipped"))
         .expect("the skip is accepted");
-    // Every call is answered, so the next step commits the batch at once and
-    // never offers it as `CallTools`: the host persists before taking it.
     assert_eq!(run.projection_start(), run.messages().len());
-    run.advertise_tools(1, vec![arithmetic_tool_definition("add", "Add").into()]);
-    let saved = serde_json::to_string(&run).expect("run serializes");
-    let restored: AgentRun = serde_json::from_str(&saved).expect("run restores");
-
-    let agent = AgentBuilder::new(Model::from_stream_turns([[
-        MockStreamEvent::text("continued"),
-        MockStreamEvent::final_response_with_total_tokens(6),
-    ]]))
-    .tool(MockAddTool)
-    .build();
-    let items: Vec<MultiTurnStreamItem> = agent
-        .resume(restored)
-        .stream()
-        .try_collect()
-        .await
-        .expect("the resumed run streams");
-
+    let restored: AgentRun =
+        serde_json::from_str(&serde_json::to_string(&run).expect("run serializes"))
+            .expect("run restores");
+    let cap = drain_stream(continued_add_agent().build().resume(restored).stream()).await;
+    assert!(cap.error.is_none());
     let ledger =
-        collect_streamed_tool_ledger(futures::stream::iter(items.iter().cloned().map(Ok))).await;
+        collect_streamed_tool_ledger(futures::stream::iter(cap.items.iter().cloned().map(Ok)))
+            .await;
     assert_stream_projects_history(&ledger);
-    let streamed: Vec<_> = items
+    let streamed: Vec<_> = cap
+        .tool_results
         .iter()
-        .filter_map(|item| match item {
-            MultiTurnStreamItem::ToolResult { tool_result } => Some(tool_result.call.to_string()),
-            _ => None,
-        })
+        .map(|r| r.call.to_string())
         .collect();
     assert_eq!(streamed, ["call_1", "call_2"]);
     assert!(
-        !items
-            .iter()
-            .any(|item| matches!(item, MultiTurnStreamItem::ToolExecutionCommitted { .. })),
+        cap.tool_commits.is_empty(),
         "a preresolved result ran no tool body"
     );
 }
 
-/// A host persists a run while an ordinary tool batch is pending and resumes
-/// it on the streaming surface: the stream re-announces the pending call
-/// before its result, and the result is tagged as executed.
 #[tokio::test]
 async fn a_run_resumed_mid_batch_announces_the_calls_it_answers() {
-    let mut run = AgentRun::new("use the tool").max_turns(3);
-    assert!(matches!(
-        run.next_step(),
-        Ok(AgentRunStep::CallModel { .. })
-    ));
-    let outcome = run
-        .model_response(crate::run::ModelTurn::new(
-            rig_core::message::AssistantMessage::default(),
-            vec![AssistantContent::ToolCall(
-                rig_core::message::ToolCall::from_wire(
-                    "call_1",
-                    rig_core::message::ToolFunction::new(
-                        rig_core::message::ToolName::new("add").expect("tool name"),
-                        serde_json::json!({"x": 2, "y": 3}),
-                    ),
-                ),
-            )],
-            Usage::default(),
-            crate::run::TurnPolicy::new(["add".to_owned()].into(), None, None).expect("policy"),
-            serde_json::json!({}),
-        ))
-        .expect("the turn is ingested");
+    let (mut run, outcome) =
+        resumed_turn_run([("call_1", "add", serde_json::json!({"x": 2, "y": 3}))]);
     assert!(matches!(
         outcome,
         crate::run::ModelTurnOutcome::Continue { .. }
@@ -4144,30 +3075,20 @@ async fn a_run_resumed_mid_batch_announces_the_calls_it_answers() {
     assert!(
         calls
             .iter()
-            .all(|call| matches!(call, crate::run::PendingToolCall::Execute(_)))
+            .all(|c| matches!(c, crate::run::PendingToolCall::Execute(_)))
     );
     assert_eq!(run.projection_start(), run.messages().len() - 1);
-    run.advertise_tools(1, vec![arithmetic_tool_definition("add", "Add").into()]);
-    let saved = serde_json::to_string(&run).expect("run serializes");
-    let restored: AgentRun = serde_json::from_str(&saved).expect("run restores");
-
-    let agent = AgentBuilder::new(Model::from_stream_turns([[
-        MockStreamEvent::text("continued"),
-        MockStreamEvent::final_response_with_total_tokens(6),
-    ]]))
-    .tool(MockAddTool)
-    .build();
-    let items: Vec<MultiTurnStreamItem> = agent
-        .resume(restored)
-        .stream()
-        .try_collect()
-        .await
-        .expect("the resumed run streams");
-
+    let restored: AgentRun =
+        serde_json::from_str(&serde_json::to_string(&run).expect("run serializes"))
+            .expect("run restores");
+    let cap = drain_stream(continued_add_agent().build().resume(restored).stream()).await;
+    assert!(cap.error.is_none());
     let ledger =
-        collect_streamed_tool_ledger(futures::stream::iter(items.iter().cloned().map(Ok))).await;
+        collect_streamed_tool_ledger(futures::stream::iter(cap.items.iter().cloned().map(Ok)))
+            .await;
     assert_stream_projects_history(&ledger);
-    let tool_items: Vec<_> = items
+    let tool_items: Vec<_> = cap
+        .items
         .iter()
         .filter_map(|item| match item {
             MultiTurnStreamItem::ToolCall { tool_call } => Some(format!("call:{}", tool_call.id)),
@@ -4183,69 +3104,26 @@ async fn a_run_resumed_mid_batch_announces_the_calls_it_answers() {
     assert_eq!(tool_items, ["call:call_1", "ran:call_1", "result:call_1"]);
 }
 
-/// Skips any dispatch whose arguments name `100`.
-struct SkipHundredHook;
-
-impl AgentHook for SkipHundredHook {
-    async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
-        match event.tool_args() {
-            Some(args) if args.contains("100") => DispatchAction::skip("blocked by policy"),
-            _ => DispatchAction::proceed(),
-        }
-    }
-}
-
-/// A host-built turn may repeat a provider id; `AgentRun::tool_results`
-/// answers such a batch as a multiset. Resumed mid-batch, the first `x` is
-/// hook-skipped and the second runs: the execution commit must tag the
-/// second result, with that call's arguments, not the first result that
-/// merely shares its id.
 #[tokio::test]
 async fn a_repeated_call_id_tags_the_result_whose_body_ran() {
-    let add = |args: serde_json::Value| {
-        AssistantContent::ToolCall(rig_core::message::ToolCall::from_wire(
-            "x",
-            rig_core::message::ToolFunction::new(
-                rig_core::message::ToolName::new("add").expect("tool name"),
-                args,
-            ),
-        ))
-    };
-    let mut run = AgentRun::new("use the tool").max_turns(3);
-    assert!(matches!(
-        run.next_step(),
-        Ok(AgentRunStep::CallModel { .. })
-    ));
-    run.model_response(crate::run::ModelTurn::new(
-        rig_core::message::AssistantMessage::default(),
-        vec![
-            add(serde_json::json!({"x": 100, "y": 0})),
-            add(serde_json::json!({"x": 1, "y": 2})),
-        ],
-        Usage::default(),
-        crate::run::TurnPolicy::new(["add".to_owned()].into(), None, None).expect("policy"),
-        serde_json::json!({}),
-    ))
-    .expect("the turn is ingested");
+    let (mut run, _) = resumed_turn_run([
+        ("x", "add", serde_json::json!({"x": 100, "y": 0})),
+        ("x", "add", serde_json::json!({"x": 1, "y": 2})),
+    ]);
     assert!(matches!(
         run.next_step(),
         Ok(AgentRunStep::CallTools { .. })
     ));
-    run.advertise_tools(1, vec![arithmetic_tool_definition("add", "Add").into()]);
-
-    let agent = AgentBuilder::new(Model::from_stream_turns([[
-        MockStreamEvent::text("continued"),
-        MockStreamEvent::final_response_with_total_tokens(6),
-    ]]))
-    .tool(MockAddTool)
-    .add_hook(SkipHundredHook)
-    .build();
-    let items: Vec<MultiTurnStreamItem> = agent
-        .resume(run)
-        .stream()
-        .try_collect()
-        .await
-        .expect("the resumed run streams");
+    let agent = continued_add_agent()
+        .add_hook(FnHook::on_dispatch(|_, ev| {
+            if ev.tool_args().is_some_and(|a| a.contains("100")) {
+                DispatchAction::skip("blocked by policy")
+            } else {
+                DispatchAction::proceed()
+            }
+        }))
+        .build();
+    let items = drain_stream(agent.resume(run).stream()).await.items;
 
     let tool_items: Vec<String> = items
         .iter()

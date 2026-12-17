@@ -1,45 +1,33 @@
-use futures::FutureExt;
+use std::future::Future;
+
 use rig::providers::cohere::wire::CohereConfig;
 use rig::tool::Tool;
 use rig_test_support::cassette_models::CohereModels;
 use serde::{Deserialize, Serialize};
-use std::future::Future;
-use std::panic::AssertUnwindSafe;
 
-use crate::cassettes::{CassetteSpec, ProviderCassette};
+use crate::cassettes::CassetteSpec;
+use crate::provider_support::run_cassette;
 use crate::support::{MathError, OperationArgs};
-
-const COHERE_BASE_URL: &str = "https://api.cohere.ai";
-
-async fn cohere_cassette(spec: impl Into<CassetteSpec>) -> (ProviderCassette, CohereConfig) {
-    let cassette = ProviderCassette::start(
-        &crate::cassettes::cassette_root(),
-        "cohere",
-        spec,
-        COHERE_BASE_URL,
-    )
-    .await;
-    let cohere =
-        CohereConfig::new(cassette.api_key("COHERE_API_KEY")).with_base_url(cassette.base_url());
-
-    (cassette, cohere)
-}
 
 pub(super) async fn with_cohere_cassette<F, Fut>(spec: impl Into<CassetteSpec>, test_body: F)
 where
     F: FnOnce(CohereModels) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let spec = spec.into();
-    let (cassette, client) = cohere_cassette(spec).await;
-    let result = AssertUnwindSafe(test_body(CohereModels::new(
-        client,
-        rig_test_support::cassettes::local_http(),
-    )))
-    .catch_unwind()
+    run_cassette(
+        "cohere",
+        spec,
+        "https://api.cohere.ai",
+        true,
+        |c| {
+            CohereModels::new(
+                CohereConfig::new(c.api_key("COHERE_API_KEY")).with_base_url(c.base_url()),
+                rig_test_support::cassettes::local_http(),
+            )
+        },
+        test_body,
+    )
     .await;
-    crate::cassettes::checkpoint_attempt(&cassette, "cohere", spec.scenario()).await;
-    cassette.finish_after_test(result).await;
 }
 
 // The shared `Adder`/`Subtract` fixtures advertise `"type": "number"` while

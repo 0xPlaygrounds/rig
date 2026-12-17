@@ -1231,6 +1231,32 @@ pub(crate) fn send_mic_frame<W: LiveWire, E>(
     send_mic_frame_until(out, Some(now.saturating_add(MIC_STALE)), frame)
 }
 
+/// Append `entry` to a bounded `VecDeque` ring buffer of capacity `cap`.
+pub(crate) fn remember_bounded<T>(
+    recent: &mut std::collections::VecDeque<T>,
+    cap: usize,
+    entry: T,
+) {
+    if recent.len() == cap {
+        recent.pop_front();
+    }
+    recent.push_back(entry);
+}
+
+/// Remember a new `id` in a bounded ring buffer of capacity `cap`, or report a
+/// repeat without refreshing its place.
+pub(crate) fn repeated_bounded(
+    recent: &mut std::collections::VecDeque<String>,
+    cap: usize,
+    id: &str,
+) -> bool {
+    if recent.iter().any(|seen| seen == id) {
+        return true;
+    }
+    remember_bounded(recent, cap, id.to_owned());
+    false
+}
+
 /// The link's close as the end of the session: a close frame with a status
 /// other than a normal end is told as [`LiveEvent::Error`] first. A close
 /// with no frame is told as no error.

@@ -11,7 +11,6 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst},
 };
 
-use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{Barrier, Notify};
@@ -21,7 +20,10 @@ use crate::agent::hook::{AgentHook, HookContext, RequestPatch};
 use crate::agent::streaming::MultiTurnStreamItem;
 use crate::completion::{Message, PromptError, Usage};
 use crate::run::OutputMode;
-use crate::streaming::{Item, StreamEvent};
+use crate::streaming::Item;
+use crate::test_utils::harness::{
+    FnHook, drain_stream as drain_capture, drive_surface, test_tool, usage,
+};
 use crate::test_utils::{
     Counted, MockAddTool, MockOperationArgs, MockRuntime, MockScript, MockStreamEvent,
     MockSubtractTool, MockToolError, MockTurn, drive_to_final_response,
@@ -228,10 +230,7 @@ impl AgentHook for FinishLifecycleHook {
 }
 
 fn canonical_usage() -> Usage {
-    Usage::new()
-        .input_tokens(11)
-        .output_tokens(7)
-        .total_tokens(18)
+    usage(11, 7)
 }
 
 /// One hook observation per completed model call carries the attempt's
@@ -240,28 +239,20 @@ fn canonical_usage() -> Usage {
 /// cassette-tested per provider).
 #[tokio::test]
 async fn completion_response_hook_and_calls_carry_identity_metadata() {
-    #[derive(Clone, Default)]
-    struct IdentityHook {
-        seen: Arc<Mutex<Vec<(Option<String>, Option<String>)>>>,
-    }
-
-    impl AgentHook for IdentityHook {
-        async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-            if let Some(response) = event.completion() {
-                self.seen.lock().expect("identity snapshots").push((
-                    response.response_id().map(str::to_owned),
-                    response.provider_request_id.clone(),
-                ));
-            }
-            OutcomeAction::proceed()
-        }
-    }
-
-    let hook = IdentityHook::default();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_hook = seen.clone();
     let response = AgentBuilder::new(Model::from_turns([MockTurn::text("reply")
         .with_response_id("resp_1")
         .with_provider_request_id("req_1")]))
-    .add_hook(hook.clone())
+    .add_hook(FnHook::on_outcome(move |_, event| {
+        if let Some(r) = event.completion() {
+            seen_hook.lock().expect("identity snapshots").push((
+                r.response_id().map(str::to_owned),
+                r.provider_request_id.clone(),
+            ));
+        }
+        OutcomeAction::proceed()
+    }))
     .build()
     .prompt(Message::user("prompt"))
     .run()
@@ -269,8 +260,8 @@ async fn completion_response_hook_and_calls_carry_identity_metadata() {
     .expect("blocking response");
 
     assert_eq!(
-        *hook.seen.lock().expect("identity snapshots"),
-        [(Some("resp_1".to_string()), Some("req_1".to_string()),)]
+        *seen.lock().expect("identity snapshots"),
+        [(Some("resp_1".to_string()), Some("req_1".to_string()))]
     );
     let call = &response.completion_calls[0];
     assert_eq!(call.identity.response_id.as_deref(), Some("resp_1"));
@@ -474,33 +465,21 @@ async fn model_turn_finished_identity_streamed_tool_only_and_text() {
 /// identity — the first attempt's ids never leak into the second event.
 #[tokio::test]
 async fn retried_turn_reports_the_retried_attempts_own_identity() {
-    #[derive(Clone, Default)]
-    struct RetryOnceCapturingIdentity {
-        seen: Arc<Mutex<Vec<Option<String>>>>,
-    }
-
-    impl AgentHook for RetryOnceCapturingIdentity {
-        async fn on_model_turn_finished(
-            &self,
-            _ctx: &HookContext,
-            event: ModelTurnFinished<'_>,
-        ) -> HookAction<RetryRequest> {
-            let mut seen = self.seen.lock().expect("retry identities");
-            seen.push(event.identity.provider_request_id.clone());
-            if seen.len() == 1 {
-                HookAction::repeat()
-            } else {
-                HookAction::Continue
-            }
-        }
-    }
-
-    let hook = RetryOnceCapturingIdentity::default();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_hook = seen.clone();
     AgentBuilder::new(Model::from_turns([
         MockTurn::text("first attempt").with_provider_request_id("req-attempt-1"),
         MockTurn::text("second attempt").with_provider_request_id("req-attempt-2"),
     ]))
-    .add_hook(hook.clone())
+    .add_hook(FnHook::on_model_turn_finished(move |_, event| {
+        let mut seen = seen_hook.lock().expect("retry identities");
+        seen.push(event.identity.provider_request_id.clone());
+        if seen.len() == 1 {
+            HookAction::repeat()
+        } else {
+            HookAction::Continue
+        }
+    }))
     .build()
     .prompt(Message::user("prompt"))
     .max_turns(3)
@@ -509,7 +488,7 @@ async fn retried_turn_reports_the_retried_attempts_own_identity() {
     .expect("retried run");
 
     assert_eq!(
-        *hook.seen.lock().expect("retry identities"),
+        *seen.lock().expect("retry identities"),
         [
             Some("req-attempt-1".to_string()),
             Some("req-attempt-2".to_string())
@@ -572,42 +551,26 @@ async fn frames_after_the_providers_end_are_not_read() {
 
     for (case, late) in cases {
         let hook = FinishLifecycleHook::default();
-        let mut stream = relayed([vec![
-            MockStreamEvent::text("canonical response"),
-            MockStreamEvent::final_response(canonical_usage()),
-            late,
-        ]])
-        .add_hook(hook.clone())
-        .build()
-        .prompt("canonical prompt")
-        .stream();
-        let mut texts = String::new();
-        let mut completion_calls = 0;
-        let mut response = None;
-        while let Some(item) = stream.next().await {
-            match item.unwrap_or_else(|error| panic!("{case}: {error:?}")) {
-                MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Text {
-                    text,
-                    ..
-                })) => texts.push_str(&text),
-                MultiTurnStreamItem::StreamAssistantItem(Item::Unknown(payload)) => {
-                    panic!("{case}: a late item was read: {payload:?}")
-                }
-                MultiTurnStreamItem::CompletionCall(_) => completion_calls += 1,
-                MultiTurnStreamItem::FinalResponse(final_response) => {
-                    response = Some(final_response)
-                }
-                _ => {}
+        let cap = drain_capture(
+            relayed([vec![
+                MockStreamEvent::text("canonical response"),
+                MockStreamEvent::final_response(canonical_usage()),
+                late,
+            ]])
+            .add_hook(hook.clone())
+            .build()
+            .prompt("canonical prompt")
+            .stream(),
+        )
+        .await;
+        for item in &cap.items {
+            if let MultiTurnStreamItem::StreamAssistantItem(Item::Unknown(payload)) = item {
+                panic!("{case}: a late item was read: {payload:?}");
             }
         }
-
-        assert_eq!(texts, "canonical response", "{case}");
-        assert_eq!(completion_calls, 1, "{case}");
-        assert_eq!(
-            response.expect("the run completes").output(),
-            "canonical response",
-            "{case}"
-        );
+        assert_eq!(cap.text, "canonical response", "{case}");
+        assert_eq!(cap.completion_calls.len(), 1, "{case}");
+        assert_eq!(cap.expect_final().output(), "canonical response", "{case}");
         assert_eq!(
             hook.snapshots.lock().expect("finish snapshots").len(),
             1,
@@ -647,36 +610,23 @@ fn streaming_model() -> Model<MockScript, MockRuntime> {
 /// boundary identically after executing a tool-producing first turn.
 #[tokio::test]
 async fn prompt_surfaces_reject_second_tool_roundtrip_request_at_budget_one() {
-    let blocking_model = blocking_model();
-    let blocking_recorded = blocking_model.clone();
-    let blocking_agent = AgentBuilder::new(blocking_model).tool(MockAddTool).build();
-    let blocking_err = blocking_agent
-        .prompt("add 2 and 3")
-        .max_turns(1)
-        .await
-        .expect_err("blocking prompt should reject request two");
-    assert!(matches!(
-        blocking_err,
-        PromptError::MaxTurns { max_turns: 1, .. }
-    ));
-    assert_eq!(blocking_recorded.request_count(), 1);
-
-    let streaming_model = streaming_model();
-    let streaming_recorded = streaming_model.clone();
-    let streaming_agent = AgentBuilder::new(streaming_model).tool(MockAddTool).build();
-    let mut stream = streaming_agent.prompt("add 2 and 3").max_turns(1).stream();
-    let mut streaming_err = None;
-    while let Some(item) = stream.next().await {
-        if let Err(err) = item {
-            streaming_err = Some(err);
-            break;
-        }
+    for streaming in [false, true] {
+        let model = if streaming {
+            streaming_model()
+        } else {
+            blocking_model()
+        };
+        let recorded = model.clone();
+        let agent = AgentBuilder::new(model).tool(MockAddTool).build();
+        let err = drive_surface(streaming, agent.prompt("add 2 and 3").max_turns(1))
+            .await
+            .expect_err("prompt should reject request two");
+        assert!(
+            matches!(err, PromptError::MaxTurns { max_turns: 1, .. }),
+            "streaming={streaming}: {err:?}"
+        );
+        assert_eq!(recorded.request_count(), 1, "streaming={streaming}");
     }
-    match streaming_err {
-        Some(err) => assert!(matches!(err, PromptError::MaxTurns { max_turns: 1, .. })),
-        other => panic!("expected streaming max-turns error, got {other:?}"),
-    }
-    assert_eq!(streaming_recorded.request_count(), 1);
 }
 
 /// Structured tool-execution results reach the tool `OutcomeEvent` as machine
@@ -688,303 +638,215 @@ mod structured_tool_results {
 
     use serde_json::json;
 
-    use crate::agent::{
-        AgentBuilder, AgentHook, DispatchAction, DispatchEvent, HookContext, HookStack,
-        OutcomeAction, OutcomeEvent,
-    };
+    use crate::agent::{AgentBuilder, AgentHook, DispatchAction, HookStack, OutcomeAction};
+    use crate::test_utils::harness::{FnHook, drive_surface};
     use crate::test_utils::{
         MockAddTool, MockDeniedTool, MockFailingTool, MockHandledFailureTool, MockMetadataTool,
-        MockRequestId, MockRuntime, MockScript, MockStreamEvent, MockTurn, drive_to_final_response,
+        MockRequestId, MockRuntime, MockScript, MockStreamEvent, MockTurn,
     };
-    use crate::tool::{ToolErrorKind, ToolResult};
+    use crate::tool::{Tool, ToolErrorKind, ToolResult};
     use rig_core::Model;
 
-    /// Records, for every `ToolResult` event, a compact outcome label and the
-    /// model-visible result string — the machine metadata a policy reads.
     #[derive(Clone, Default)]
-    struct OutcomeHook {
+    struct OutcomeLog {
         outcomes: Arc<Mutex<Vec<String>>>,
         results: Arc<Mutex<Vec<String>>>,
     }
 
-    impl OutcomeHook {
+    impl OutcomeLog {
+        fn hook(&self) -> impl AgentHook + Clone + 'static {
+            let (outcomes, results) = (self.outcomes.clone(), self.results.clone());
+            FnHook::on_outcome(move |_, event| {
+                if let Some(result) = event.tool_result() {
+                    outcomes
+                        .lock()
+                        .expect("outcomes")
+                        .push(outcome_label(result));
+                    results
+                        .lock()
+                        .expect("results")
+                        .push(result.output().render());
+                }
+                OutcomeAction::proceed()
+            })
+        }
         fn outcomes(&self) -> Vec<String> {
             self.outcomes.lock().expect("outcomes").clone()
         }
-
         fn results(&self) -> Vec<String> {
             self.results.lock().expect("results").clone()
         }
     }
 
-    /// A compact string label for an outcome, e.g. `error:timeout`.
     fn outcome_label(result: &ToolResult) -> String {
         if result.is_skipped() {
-            "skipped".to_string()
+            "skipped".into()
         } else if result.is_refused() {
-            "denied".to_string()
+            "denied".into()
         } else if let Some(error) = result.error() {
             format!("error:{}", error.kind().as_str())
         } else {
-            "success".to_string()
+            "success".into()
         }
     }
 
-    impl AgentHook for OutcomeHook {
-        async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-            if let Some(result) = event.tool_result() {
-                self.outcomes
-                    .lock()
-                    .expect("outcomes")
-                    .push(outcome_label(result));
-                self.results
-                    .lock()
-                    .expect("results")
-                    .push(result.output().render());
-            }
-            OutcomeAction::proceed()
+    fn one_tool_model(streaming: bool, tool: &str) -> Model<MockScript, MockRuntime> {
+        if streaming {
+            Model::from_stream_turns([
+                vec![
+                    MockStreamEvent::tool_call_name_delta("tc1", tool),
+                    MockStreamEvent::tool_call_arguments_delta("tc1", "{}"),
+                    MockStreamEvent::tool_call("tc1", tool, json!({})),
+                    MockStreamEvent::final_response_with_total_tokens(0),
+                ],
+                vec![
+                    MockStreamEvent::text("done"),
+                    MockStreamEvent::final_response_with_total_tokens(0),
+                ],
+            ])
+        } else {
+            Model::from_turns([
+                MockTurn::tool_call("tc1", tool, json!({})),
+                MockTurn::text("done"),
+            ])
         }
     }
 
-    /// A blocking model that calls `tool` once, then answers.
-    fn model_one_tool_then_text(tool: &str) -> Model<MockScript, MockRuntime> {
-        Model::from_turns([
-            MockTurn::tool_call("tc1", tool, json!({})),
-            MockTurn::text("done"),
-        ])
-    }
-
-    /// A streaming model that calls `tool` once, then answers.
-    fn stream_model_one_tool_then_text(tool: &str) -> Model<MockScript, MockRuntime> {
-        Model::from_stream_turns([
-            vec![
-                MockStreamEvent::tool_call_name_delta("tc1", tool),
-                MockStreamEvent::tool_call_arguments_delta("tc1", "{}"),
-                MockStreamEvent::tool_call("tc1", tool, json!({})),
-                MockStreamEvent::final_response_with_total_tokens(0),
-            ],
-            vec![
-                MockStreamEvent::text("done"),
-                MockStreamEvent::final_response_with_total_tokens(0),
-            ],
-        ])
-    }
-
-    // (1) A `Timeout` failure reaches the tool `OutcomeEvent` as structured
-    // metadata (not just a string), with the model-visible feedback intact.
-    #[tokio::test]
-    async fn timeout_failure_surfaces_structured_outcome() {
-        let hook = OutcomeHook::default();
-        AgentBuilder::new(model_one_tool_then_text("flaky_tool"))
-            .tool(MockFailingTool::new(ToolErrorKind::Timeout))
-            .add_hook(hook.clone())
+    async fn run_one_tool<T: Tool + 'static>(
+        tool_name: &str,
+        tool: T,
+        before_hook: impl AgentHook + 'static,
+    ) -> OutcomeLog {
+        let log = OutcomeLog::default();
+        AgentBuilder::new(one_tool_model(false, tool_name))
+            .tool(tool)
+            .add_hook(before_hook)
+            .add_hook(log.hook())
             .build()
             .prompt("go")
             .max_turns(3)
             .run()
             .await
-            .expect("run should succeed; a tool timeout is model-visible feedback, not fatal");
-
-        assert_eq!(hook.outcomes(), vec!["error:timeout".to_string()]);
-        // (4) The model still receives useful text for the handled failure.
-        assert_eq!(hook.results(), vec!["mock tool call failed".to_string()]);
+            .expect("handled tool outcome is not fatal");
+        log
     }
 
-    // (2) A hook counts timeout failures in the run scratchpad and terminates
-    // the run after a threshold — the motivating use case.
+    #[tokio::test]
+    async fn timeout_failure_surfaces_structured_outcome() {
+        let log = run_one_tool(
+            "flaky_tool",
+            MockFailingTool::new(ToolErrorKind::Timeout),
+            (),
+        )
+        .await;
+        assert_eq!(log.outcomes(), ["error:timeout"]);
+        assert_eq!(log.results(), ["mock tool call failed"]);
+    }
+
     #[tokio::test]
     async fn hook_terminates_after_repeated_timeouts() {
         #[derive(Clone, Default)]
         struct TimeoutCount(usize);
-
-        struct TimeoutTerminator;
-        impl AgentHook for TimeoutTerminator {
-            async fn on_outcome(
-                &self,
-                ctx: &HookContext,
-                event: OutcomeEvent<'_>,
-            ) -> OutcomeAction {
-                if let Some(result) = event.tool_result()
-                    && result.is_error_kind(ToolErrorKind::Timeout)
-                {
-                    let count = ctx.scratchpad().update(|c: &mut TimeoutCount| {
-                        c.0 += 1;
-                        c.0
-                    });
-                    if count >= 2 {
-                        return OutcomeAction::stop("aborting after repeated tool timeouts");
-                    }
-                }
-                OutcomeAction::proceed()
-            }
-        }
-
-        let observer = OutcomeHook::default();
+        let observer = OutcomeLog::default();
         let err = AgentBuilder::new(Model::from_turns([
             MockTurn::tool_call("tc1", "flaky_tool", json!({})),
             MockTurn::tool_call("tc2", "flaky_tool", json!({})),
             MockTurn::text("unreachable"),
         ]))
         .tool(MockFailingTool::new(ToolErrorKind::Timeout))
-        // Observer first so it records both timeouts before the terminator fires.
-        .add_hook(observer.clone())
-        .add_hook(TimeoutTerminator)
+        .add_hook(observer.hook())
+        .add_hook(FnHook::on_outcome(|ctx, event| {
+            if event
+                .tool_result()
+                .is_some_and(|r| r.is_error_kind(ToolErrorKind::Timeout))
+            {
+                let count = ctx.scratchpad().update(|c: &mut TimeoutCount| {
+                    c.0 += 1;
+                    c.0
+                });
+                if count >= 2 {
+                    return OutcomeAction::stop("aborting after repeated tool timeouts");
+                }
+            }
+            OutcomeAction::proceed()
+        }))
         .build()
         .prompt("go")
         .max_turns(5)
         .run()
         .await
         .expect_err("the run must terminate after two timeouts");
-
         assert!(
             err.to_string()
                 .contains("aborting after repeated tool timeouts"),
-            "unexpected error: {err}"
+            "{err}"
         );
-        assert_eq!(
-            observer.outcomes(),
-            vec!["error:timeout".to_string(), "error:timeout".to_string()],
-            "both timeout outcomes must be observed before termination"
-        );
+        assert_eq!(observer.outcomes(), ["error:timeout", "error:timeout"]);
     }
 
-    // (3) A not-found (404) failure surfaces as structured `NotFound` metadata
-    // but does not terminate the run by default — the model may try another path.
     #[tokio::test]
     async fn not_found_outcome_is_structured_and_non_fatal() {
-        let hook = OutcomeHook::default();
-        let status: Arc<Mutex<Option<u16>>> = Arc::new(Mutex::new(None));
-
-        struct StatusProbe(Arc<Mutex<Option<u16>>>);
-        impl AgentHook for StatusProbe {
-            async fn on_outcome(
-                &self,
-                _ctx: &HookContext,
-                event: OutcomeEvent<'_>,
-            ) -> OutcomeAction {
-                if let Some(error) = event.tool_result().and_then(|result| result.error()) {
-                    *self.0.lock().expect("status") = error.http_status();
+        let status = Arc::new(Mutex::new(None));
+        let status_hook = status.clone();
+        let log = run_one_tool(
+            "flaky_tool",
+            MockFailingTool::new(ToolErrorKind::NotFound),
+            FnHook::on_outcome(move |_, event| {
+                if let Some(error) = event.tool_result().and_then(|r| r.error()) {
+                    *status_hook.lock().expect("status") = error.http_status();
                 }
                 OutcomeAction::proceed()
-            }
-        }
-
-        AgentBuilder::new(model_one_tool_then_text("flaky_tool"))
-            .tool(MockFailingTool::new(ToolErrorKind::NotFound))
-            .add_hook(hook.clone())
-            .add_hook(StatusProbe(status.clone()))
-            .build()
-            .prompt("go")
-            .max_turns(3)
-            .run()
-            .await
-            .expect("a 404 must not terminate the run by default");
-
-        assert_eq!(hook.outcomes(), vec!["error:not_found".to_string()]);
-        assert_eq!(
-            *status.lock().expect("status"),
-            Some(404),
-            "the structured failure must carry the HTTP status"
-        );
+            }),
+        )
+        .await;
+        assert_eq!(log.outcomes(), ["error:not_found"]);
+        assert_eq!(*status.lock().expect("status"), Some(404));
     }
 
-    // (4) A tool that returns a handled failure via ordinary `Result` shows the
-    // model useful output while the outcome is a classified error.
     #[tokio::test]
     async fn handled_failure_delivers_model_output_and_error_outcome() {
-        let hook = OutcomeHook::default();
-        AgentBuilder::new(model_one_tool_then_text("lookup"))
-            .tool(MockHandledFailureTool)
-            .add_hook(hook.clone())
-            .build()
-            .prompt("go")
-            .max_turns(3)
-            .run()
-            .await
-            .expect("a handled failure is not fatal");
-
-        assert_eq!(hook.outcomes(), vec!["error:not_found".to_string()]);
+        let log = run_one_tool("lookup", MockHandledFailureTool, ()).await;
+        assert_eq!(log.outcomes(), ["error:not_found"]);
         assert_eq!(
-            hook.results(),
-            vec!["no record found for id 42; try a different id".to_string()],
-            "the tool's model-visible output must survive alongside the error outcome"
+            log.results(),
+            ["no record found for id 42; try a different id"]
         );
     }
 
-    // (7) `DispatchAction::skip` on the tool-call dispatch produces a structured `Skipped`
-    // outcome that the result hook observes.
     #[tokio::test]
     async fn flow_skip_produces_skipped_outcome() {
-        struct SkipHook;
-        impl AgentHook for SkipHook {
-            async fn on_dispatch(
-                &self,
-                _ctx: &HookContext,
-                event: DispatchEvent<'_>,
-            ) -> DispatchAction {
+        let log = run_one_tool(
+            "flaky_tool",
+            MockFailingTool::new(ToolErrorKind::Timeout),
+            FnHook::on_dispatch(|_, event| {
                 if event.tool_name().is_some() {
                     DispatchAction::skip("not executed (denied by policy); do not retry")
                 } else {
                     DispatchAction::proceed()
                 }
-            }
-        }
-
-        let observer = OutcomeHook::default();
-        AgentBuilder::new(model_one_tool_then_text("flaky_tool"))
-            .tool(MockFailingTool::new(ToolErrorKind::Timeout))
-            .add_hook(SkipHook)
-            .add_hook(observer.clone())
-            .build()
-            .prompt("go")
-            .max_turns(3)
-            .run()
-            .await
-            .expect("run should succeed after skipping the tool");
-
-        assert_eq!(observer.outcomes(), vec!["skipped".to_string()]);
+            }),
+        )
+        .await;
+        assert_eq!(log.outcomes(), ["skipped"]);
         assert_eq!(
-            observer.results(),
-            vec!["not executed (denied by policy); do not retry".to_string()]
+            log.results(),
+            ["not executed (denied by policy); do not retry"]
         );
     }
 
-    // A *tool-authored* refusal surfaces as a `Denied`
-    // outcome — distinct from a hook `DispatchAction::skip`, which is `Skipped`. This
-    // pins the documented `Skipped` vs `Denied` split: `Denied` comes from the
-    // tool or a `Denied` report, never from a hook skip.
     #[tokio::test]
     async fn tool_authored_denial_produces_denied_outcome() {
-        let hook = OutcomeHook::default();
-        AgentBuilder::new(model_one_tool_then_text("guarded"))
-            .tool(MockDeniedTool)
-            .add_hook(hook.clone())
-            .build()
-            .prompt("go")
-            .max_turns(3)
-            .run()
-            .await
-            .expect("a tool-authored denial is not fatal");
-
-        assert_eq!(hook.outcomes(), vec!["denied".to_string()]);
-        assert_eq!(
-            hook.results(),
-            vec!["access to this resource is not permitted".to_string()],
-            "the model still receives the tool's denial message"
-        );
+        let log = run_one_tool("guarded", MockDeniedTool, ()).await;
+        assert_eq!(log.outcomes(), ["denied"]);
+        assert_eq!(log.results(), ["access to this resource is not permitted"]);
     }
 
-    // A hook's denial with a `Denied` report is a refusal the model sees as
-    // the tool's, as the kernel answers one: not a skip.
     #[tokio::test]
     async fn hook_denial_produces_denied_outcome() {
-        struct DenyHook;
-        impl AgentHook for DenyHook {
-            async fn on_dispatch(
-                &self,
-                _ctx: &HookContext,
-                event: DispatchEvent<'_>,
-            ) -> DispatchAction {
+        let log = run_one_tool(
+            "add",
+            MockAddTool,
+            FnHook::on_dispatch(|_, event| {
                 if event.tool_name().is_some() {
                     DispatchAction::deny(rig_core::error::ErrorReport::new(
                         rig_core::error::ErrorKind::Denied,
@@ -993,424 +855,161 @@ mod structured_tool_results {
                 } else {
                     DispatchAction::proceed()
                 }
-            }
-        }
-
-        let observer = OutcomeHook::default();
-        AgentBuilder::new(model_one_tool_then_text("add"))
-            .tool(MockAddTool)
-            .add_hook(DenyHook)
-            .add_hook(observer.clone())
-            .build()
-            .prompt("go")
-            .max_turns(3)
-            .run()
-            .await
-            .expect("a denial is not fatal");
-
-        assert_eq!(observer.outcomes(), vec!["denied".to_string()]);
-        assert_eq!(observer.results(), vec!["not allowed".to_string()]);
+            }),
+        )
+        .await;
+        assert_eq!(log.outcomes(), ["denied"]);
+        assert_eq!(log.results(), ["not allowed"]);
     }
 
     #[tokio::test]
     async fn permission_denied_failure_is_not_a_tool_refusal() {
-        let hook = OutcomeHook::default();
-        AgentBuilder::new(model_one_tool_then_text("flaky_tool"))
-            .tool(MockFailingTool::new(ToolErrorKind::PermissionDenied))
-            .add_hook(hook.clone())
-            .build()
-            .prompt("go")
-            .max_turns(3)
-            .run()
-            .await
-            .expect("a permission failure is model-visible feedback, not fatal");
-
-        assert_eq!(hook.outcomes(), vec!["error:permission_denied".to_string()]);
-        assert_eq!(hook.results(), vec!["mock tool call failed".to_string()]);
+        let log = run_one_tool(
+            "flaky_tool",
+            MockFailingTool::new(ToolErrorKind::PermissionDenied),
+            (),
+        )
+        .await;
+        assert_eq!(log.outcomes(), ["error:permission_denied"]);
+        assert_eq!(log.results(), ["mock tool call failed"]);
     }
 
-    // A `DispatchAction::Patch` hook followed by a skip hook: the tool must not run,
-    // the `ToolResult` reports the *rewritten* args (not the model's
-    // original), and the outcome is `Skipped` — the rewrite (e.g. a
-    // redaction) is not lost when a later hook short-circuits. Verified on
-    // both the blocking and streaming surfaces.
-    #[tokio::test]
-    async fn rewrite_args_then_skip_reports_rewritten_args() {
-        // Rewrites the tool args, replacing whatever the model emitted.
-        struct RewriteHook;
-        impl AgentHook for RewriteHook {
-            async fn on_dispatch(
-                &self,
-                _ctx: &HookContext,
-                event: DispatchEvent<'_>,
-            ) -> DispatchAction {
+    async fn assert_rewrite_then_skip(nested: bool) {
+        for streaming in [false, true] {
+            let seen = Arc::new(Mutex::new((None::<String>, None::<String>)));
+            let seen_hook = seen.clone();
+            let rewrite = FnHook::on_dispatch(|_, event| {
                 DispatchAction::rewrite_tool_args(event.kind, json!({ "x": 41, "y": 1 }))
-            }
-        }
-        // Skips *after* the rewrite (registered second).
-        struct SkipHook;
-        impl AgentHook for SkipHook {
-            async fn on_dispatch(
-                &self,
-                _ctx: &HookContext,
-                event: DispatchEvent<'_>,
-            ) -> DispatchAction {
+            });
+            let skip = FnHook::on_dispatch(|_, event| {
                 if event.tool_name().is_some() {
                     DispatchAction::skip("denied after rewrite")
                 } else {
                     DispatchAction::proceed()
                 }
-            }
-        }
-        // Records the args + outcome seen on the `ToolResult` event.
-        #[derive(Clone, Default)]
-        struct ArgsProbe {
-            args: Arc<Mutex<Option<String>>>,
-            outcome: Arc<Mutex<Option<String>>>,
-        }
-        impl AgentHook for ArgsProbe {
-            async fn on_outcome(
-                &self,
-                _ctx: &HookContext,
-                event: OutcomeEvent<'_>,
-            ) -> OutcomeAction {
+            });
+            let probe = FnHook::on_outcome(move |_, event| {
                 if let (Some(args), Some(result)) = (event.tool_args(), event.tool_result()) {
-                    *self.args.lock().expect("args") = Some(args.to_string());
-                    *self.outcome.lock().expect("outcome") = Some(outcome_label(result));
+                    *seen_hook.lock().expect("seen") =
+                        (Some(args.to_string()), Some(outcome_label(result)));
                 }
                 OutcomeAction::proceed()
-            }
-        }
-
-        async fn run_surface(streaming: bool) -> (String, String) {
-            let probe = ArgsProbe::default();
-            // The tool must never execute; `MockAddTool` would produce a
-            // `Success` outcome with result "42" if it (wrongly) ran.
-            if streaming {
-                let mut stream = AgentBuilder::new(stream_model_one_tool_then_text("add"))
-                    .tool(MockAddTool)
-                    .add_hook(RewriteHook)
-                    .add_hook(SkipHook)
-                    .add_hook(probe.clone())
-                    .build()
-                    .prompt("go")
-                    .max_turns(3)
-                    .stream();
-                drive_to_final_response(&mut stream).await;
+            });
+            let mut builder = AgentBuilder::new(one_tool_model(streaming, "add")).tool(MockAddTool);
+            builder = if nested {
+                let mut stack = HookStack::new();
+                stack.push(rewrite);
+                stack.push(skip);
+                builder.add_hook(stack)
             } else {
-                AgentBuilder::new(model_one_tool_then_text("add"))
-                    .tool(MockAddTool)
-                    .add_hook(RewriteHook)
-                    .add_hook(SkipHook)
-                    .add_hook(probe.clone())
-                    .build()
-                    .prompt("go")
-                    .max_turns(3)
-                    .run()
-                    .await
-                    .expect("run should succeed after skipping the tool");
-            }
-            let args = probe.args.lock().expect("args").clone().expect("args seen");
-            let outcome = probe
-                .outcome
-                .lock()
-                .expect("outcome")
-                .clone()
-                .expect("outcome seen");
-            (args, outcome)
-        }
-
-        for streaming in [false, true] {
-            let (args, outcome) = run_surface(streaming).await;
-            assert_eq!(
-                outcome, "skipped",
-                "the skipped tool must produce a Skipped outcome (streaming={streaming})"
-            );
+                builder.add_hook(rewrite).add_hook(skip)
+            };
+            drive_surface(
+                streaming,
+                builder.add_hook(probe).build().prompt("go").max_turns(3),
+            )
+            .await
+            .expect("run should succeed after skipping the tool");
+            let (args, outcome) = seen.lock().expect("seen").clone();
+            assert_eq!(outcome.as_deref(), Some("skipped"), "streaming={streaming}");
             let parsed: serde_json::Value =
-                serde_json::from_str(&args).expect("ToolResult args are valid JSON");
-            assert_eq!(
-                parsed,
-                json!({ "x": 41, "y": 1 }),
-                "the skipped ToolResult must report the rewritten args, not the model's \
-                     original {{}} (streaming={streaming}); got {args}"
-            );
+                serde_json::from_str(&args.expect("args seen")).expect("valid JSON args");
+            assert_eq!(parsed, json!({ "x": 41, "y": 1 }), "streaming={streaming}");
         }
     }
 
-    // End-to-end nesting: a *nested* `HookStack` that rewrites args then skips
-    // must still report the rewritten args on the skipped `ToolResult` — the
-    // inner rewrite is not lost behind the inner skip when the stack is added
-    // as a single composed hook. Guards the nested-composition fix.
+    #[tokio::test]
+    async fn rewrite_args_then_skip_reports_rewritten_args() {
+        assert_rewrite_then_skip(false).await;
+    }
+
     #[tokio::test]
     async fn nested_hook_stack_rewrite_then_skip_reports_rewritten_args() {
-        struct RewriteHook;
-        impl AgentHook for RewriteHook {
-            async fn on_dispatch(
-                &self,
-                _ctx: &HookContext,
-                event: DispatchEvent<'_>,
-            ) -> DispatchAction {
-                DispatchAction::rewrite_tool_args(event.kind, json!({ "x": 41, "y": 1 }))
-            }
-        }
-        struct SkipHook;
-        impl AgentHook for SkipHook {
-            async fn on_dispatch(
-                &self,
-                _ctx: &HookContext,
-                event: DispatchEvent<'_>,
-            ) -> DispatchAction {
-                if event.tool_name().is_some() {
-                    DispatchAction::skip("denied after nested rewrite")
-                } else {
-                    DispatchAction::proceed()
-                }
-            }
-        }
-        #[derive(Clone, Default)]
-        struct ArgsProbe {
-            args: Arc<Mutex<Option<String>>>,
-            outcome: Arc<Mutex<Option<String>>>,
-        }
-        impl AgentHook for ArgsProbe {
-            async fn on_outcome(
-                &self,
-                _ctx: &HookContext,
-                event: OutcomeEvent<'_>,
-            ) -> OutcomeAction {
-                if let (Some(args), Some(result)) = (event.tool_args(), event.tool_result()) {
-                    *self.args.lock().expect("args") = Some(args.to_string());
-                    *self.outcome.lock().expect("outcome") = Some(outcome_label(result));
-                }
-                OutcomeAction::proceed()
-            }
-        }
-
-        // The rewrite + skip live inside a *nested* stack added as one hook.
-        fn nested_stack() -> HookStack {
-            let mut nested = HookStack::new();
-            nested.push(RewriteHook);
-            nested.push(SkipHook);
-            nested
-        }
-
-        // Verified on both surfaces: run_single_tool (shared) drives the same
-        // nested resolution, so blocking and streaming must agree.
-        for streaming in [false, true] {
-            let probe = ArgsProbe::default();
-            if streaming {
-                let mut stream = AgentBuilder::new(stream_model_one_tool_then_text("add"))
-                    .tool(MockAddTool)
-                    .add_hook(nested_stack())
-                    .add_hook(probe.clone())
-                    .build()
-                    .prompt("go")
-                    .max_turns(3)
-                    .stream();
-                drive_to_final_response(&mut stream).await;
-            } else {
-                AgentBuilder::new(model_one_tool_then_text("add"))
-                    .tool(MockAddTool)
-                    .add_hook(nested_stack())
-                    .add_hook(probe.clone())
-                    .build()
-                    .prompt("go")
-                    .max_turns(3)
-                    .run()
-                    .await
-                    .expect("run should succeed after the nested stack skips the tool");
-            }
-
-            assert_eq!(
-                probe.outcome.lock().expect("outcome").clone(),
-                Some("skipped".to_string()),
-                "streaming={streaming}"
-            );
-            let args = probe.args.lock().expect("args").clone().expect("args seen");
-            let parsed: serde_json::Value = serde_json::from_str(&args).expect("valid JSON args");
-            assert_eq!(
-                parsed,
-                json!({ "x": 41, "y": 1 }),
-                "the nested stack's rewrite must survive its skip and reach the ToolResult \
-                     (streaming={streaming}); got {args}"
-            );
-        }
+        assert_rewrite_then_skip(true).await;
     }
 
-    // (8) Invalid JSON arguments are classified as a structured `InvalidArgs`
-    // failure rather than surfacing as an opaque string.
     #[tokio::test]
     async fn invalid_args_are_classified_as_invalid_args() {
-        let hook = OutcomeHook::default();
+        let log = OutcomeLog::default();
         AgentBuilder::new(Model::from_turns([
-            // `add` needs integers; a string is a hard parse failure.
             MockTurn::tool_call("tc1", "add", json!({ "x": "not-a-number", "y": 1 })),
             MockTurn::text("done"),
         ]))
         .tool(MockAddTool)
-        .add_hook(hook.clone())
+        .add_hook(log.hook())
         .build()
         .prompt("go")
         .max_turns(3)
         .run()
         .await
         .expect("an invalid-args failure is model-visible feedback, not fatal");
-
-        assert_eq!(hook.outcomes(), vec!["error:invalid_args".to_string()]);
+        assert_eq!(log.outcomes(), ["error:invalid_args"]);
     }
 
-    // Result metadata a tool attaches reaches the hook but never appears in the
-    // model-visible output on either execution surface.
     #[tokio::test]
     async fn success_result_metadata_reaches_hook_but_not_model() {
-        struct MetadataProbe {
-            seen: Arc<Mutex<Option<String>>>,
-            model_output: Arc<Mutex<Option<String>>>,
-        }
-        impl AgentHook for MetadataProbe {
-            async fn on_outcome(
-                &self,
-                _ctx: &HookContext,
-                event: OutcomeEvent<'_>,
-            ) -> OutcomeAction {
-                if let (Some(result), Some(tool_context)) =
-                    (event.tool_result(), event.tool_context())
-                {
-                    *self.seen.lock().expect("seen") = tool_context
-                        .result::<MockRequestId>()
-                        .expect("request id decodes")
-                        .map(|id| id.0);
-                    *self.model_output.lock().expect("model_output") =
-                        Some(result.output().render());
-                }
-                OutcomeAction::proceed()
-            }
-        }
-
-        async fn run_surface(streaming: bool) -> (Option<String>, String) {
-            let seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-            let model_output: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-            let probe = MetadataProbe {
-                seen: seen.clone(),
-                model_output: model_output.clone(),
-            };
-
-            if streaming {
-                let mut stream = AgentBuilder::new(stream_model_one_tool_then_text("with_meta"))
-                    .tool(MockMetadataTool)
-                    .add_hook(probe)
-                    .build()
-                    .prompt("go")
-                    .max_turns(3)
-                    .stream();
-                drive_to_final_response(&mut stream).await;
-            } else {
-                AgentBuilder::new(model_one_tool_then_text("with_meta"))
-                    .tool(MockMetadataTool)
-                    .add_hook(probe)
-                    .build()
-                    .prompt("go")
-                    .max_turns(3)
-                    .run()
-                    .await
-                    .expect("run should succeed");
-            }
-
-            let seen_value = seen.lock().expect("seen").clone();
-            let output = model_output
-                .lock()
-                .expect("model_output")
-                .clone()
-                .expect("output");
-            (seen_value, output)
-        }
-
         for streaming in [false, true] {
-            let (seen, output) = run_surface(streaming).await;
-            assert_eq!(
-                seen,
-                Some("req-7".to_string()),
-                "the tool's result metadata must reach the hook (streaming={streaming})"
-            );
+            let seen = Arc::new(Mutex::new((None::<String>, None::<String>)));
+            let seen_hook = seen.clone();
+            let agent = AgentBuilder::new(one_tool_model(streaming, "with_meta"))
+                .tool(MockMetadataTool)
+                .add_hook(FnHook::on_outcome(move |_, event| {
+                    if let (Some(result), Some(ctx)) = (event.tool_result(), event.tool_context()) {
+                        *seen_hook.lock().expect("seen") = (
+                            ctx.result::<MockRequestId>()
+                                .expect("decodes")
+                                .map(|id| id.0),
+                            Some(result.output().render()),
+                        );
+                    }
+                    OutcomeAction::proceed()
+                }))
+                .build();
+            drive_surface(streaming, agent.prompt("go").max_turns(3))
+                .await
+                .expect("run should succeed");
+            let (req_id, output) = seen.lock().expect("seen").clone();
+            let output = output.expect("output");
+            assert_eq!(req_id.as_deref(), Some("req-7"), "streaming={streaming}");
             assert_eq!(output, "done");
-            assert!(
-                !output.contains("req-7"),
-                "result metadata must never leak into model output (streaming={streaming})"
-            );
+            assert!(!output.contains("req-7"), "streaming={streaming}");
         }
     }
 
-    // (6) An `OutcomeAction::rewrite_tool_result` hook redacts the model-visible text, but a later
-    // policy hook still sees the tool's *raw* structured outcome — a rewrite
-    // changes only what the model sees, not the classification.
     #[tokio::test]
     async fn rewrite_result_does_not_mask_the_structured_outcome() {
-        struct Redact;
-        impl AgentHook for Redact {
-            async fn on_outcome(
-                &self,
-                _ctx: &HookContext,
-                event: OutcomeEvent<'_>,
-            ) -> OutcomeAction {
-                OutcomeAction::rewrite_tool_result(&event, "[REDACTED]")
-            }
-        }
-
-        let observer = OutcomeHook::default();
-        AgentBuilder::new(model_one_tool_then_text("flaky_tool"))
-            .tool(MockFailingTool::new(ToolErrorKind::NotFound))
-            // Observer AFTER the redactor: it still sees the true outcome, and
-            // the chained (redacted) model-visible result.
-            .add_hook(Redact)
-            .add_hook(observer.clone())
-            .build()
-            .prompt("go")
-            .max_turns(3)
-            .run()
-            .await
-            .expect("run should succeed");
-
-        assert_eq!(observer.outcomes(), vec!["error:not_found".to_string()]);
-        assert_eq!(observer.results(), vec!["[REDACTED]".to_string()]);
+        let log = run_one_tool(
+            "flaky_tool",
+            MockFailingTool::new(ToolErrorKind::NotFound),
+            FnHook::on_outcome(|_, event| OutcomeAction::rewrite_tool_result(&event, "[REDACTED]")),
+        )
+        .await;
+        assert_eq!(log.outcomes(), ["error:not_found"]);
+        assert_eq!(log.results(), ["[REDACTED]"]);
     }
 
-    // (9) The blocking and streaming surfaces observe identical structured
-    // outcomes for the same scenario.
     #[tokio::test]
     async fn streaming_and_blocking_outcomes_match() {
-        let blocking = OutcomeHook::default();
-        AgentBuilder::new(model_one_tool_then_text("flaky_tool"))
-            .tool(MockFailingTool::new(ToolErrorKind::Timeout))
-            .add_hook(blocking.clone())
-            .build()
-            .prompt("go")
-            .max_turns(3)
-            .run()
-            .await
-            .expect("blocking run should succeed");
-
-        let streaming = OutcomeHook::default();
-        let mut stream = AgentBuilder::new(stream_model_one_tool_then_text("flaky_tool"))
-            .tool(MockFailingTool::new(ToolErrorKind::Timeout))
-            .add_hook(streaming.clone())
-            .build()
-            .prompt("go")
-            .max_turns(3)
-            .stream();
-        drive_to_final_response(&mut stream).await;
-
-        assert_eq!(blocking.outcomes(), vec!["error:timeout".to_string()]);
-        assert_eq!(blocking.outcomes(), streaming.outcomes());
-        assert_eq!(blocking.results(), streaming.results());
+        let mut logs = Vec::new();
+        for streaming in [false, true] {
+            let log = OutcomeLog::default();
+            let agent = AgentBuilder::new(one_tool_model(streaming, "flaky_tool"))
+                .tool(MockFailingTool::new(ToolErrorKind::Timeout))
+                .add_hook(log.hook())
+                .build();
+            drive_surface(streaming, agent.prompt("go").max_turns(3))
+                .await
+                .expect("run should succeed");
+            logs.push(log);
+        }
+        assert_eq!(logs[0].outcomes(), ["error:timeout"]);
+        assert_eq!(logs[0].outcomes(), logs[1].outcomes());
+        assert_eq!(logs[0].results(), logs[1].results());
     }
 
-    // (10) With two tools in one turn at `concurrency > 1`, both structured
-    // outcomes are observed and the persisted tool results keep call order.
     #[tokio::test]
     async fn concurrent_tools_preserve_order_and_both_outcomes() {
-        use rig_core::message::{
-            AssistantContent, ToolCall as MessageToolCall, ToolFunction, UserContent,
-        };
+        use rig_core::message::{AssistantContent, ToolCall as MessageToolCall, ToolFunction};
 
         let turn = MockTurn::from_contents([
             AssistantContent::ToolCall(MessageToolCall::from_wire(
@@ -1428,12 +1027,11 @@ mod structured_tool_results {
                 ),
             )),
         ]);
-
-        let observer = OutcomeHook::default();
+        let observer = OutcomeLog::default();
         let response = AgentBuilder::new(Model::from_turns([turn, MockTurn::text("done")]))
             .tool(MockAddTool)
             .tool(MockFailingTool::new(ToolErrorKind::Timeout))
-            .add_hook(observer.clone())
+            .add_hook(observer.hook())
             .build()
             .prompt("go")
             .max_turns(3)
@@ -1442,41 +1040,12 @@ mod structured_tool_results {
             .await
             .expect("run should succeed");
 
-        // Hook order may interleave under concurrency, so compare as a set.
         let mut outcomes = observer.outcomes();
         outcomes.sort();
+        assert_eq!(outcomes, ["error:timeout", "success"]);
         assert_eq!(
-            outcomes,
-            vec!["error:timeout".to_string(), "success".to_string()]
-        );
-
-        // The persisted tool results must keep tool-call order regardless of
-        // completion timing: `add` (tc_add) before `flaky_tool` (tc_flaky).
-        let messages = response.messages;
-        let tool_result_ids: Vec<String> = messages
-            .iter()
-            .flat_map(|message| match message {
-                crate::completion::Message::User { content } => content
-                    .iter()
-                    .filter_map(|c| match c {
-                        UserContent::ToolResult(result) => Some(
-                            result
-                                .call
-                                .provider()
-                                .map(|provider| provider.as_str())
-                                .expect("explicit provider ID")
-                                .to_owned(),
-                        ),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>(),
-                _ => Vec::new(),
-            })
-            .collect();
-        assert_eq!(
-            tool_result_ids,
-            vec!["tc_add".to_string(), "tc_flaky".to_string()],
-            "tool results must be persisted in call order"
+            super::tool_result_ids(&response.messages),
+            ["tc_add", "tc_flaky"]
         );
     }
 }
@@ -1490,86 +1059,49 @@ mod span_safety_net {
 
     use serde_json::Value;
 
-    use crate::agent::{AgentBuilder, HookContext, OutcomeAction, OutcomeEvent};
+    use crate::agent::{AgentBuilder, OutcomeAction};
     use crate::completion::Usage;
     use crate::test_utils::{MockAddTool, MockRuntime, MockScript, MockTurn, TraceCapture};
-    use crate::tool::{ToolContext, ToolExecutionError};
+    use crate::tool::ToolExecutionError;
     use rig_core::Model;
 
-    fn usage(input: u64, output: u64) -> Usage {
-        Usage::new().input_tokens(input).output_tokens(output)
-    }
-
-    /// Two-turn tool scenario: the blocking driver emits chat -> execute_tool
-    /// -> chat, exercising the `follows_from` chain.
     fn tool_then_text_model() -> Model<MockScript, MockRuntime> {
         Model::from_turns([
             MockTurn::tool_call("tc1", "add", serde_json::json!({"x": 2, "y": 3}))
-                .with_usage(usage(7, 11)),
-            MockTurn::text("the answer is 5").with_usage(usage(13, 17)),
+                .with_usage(Usage::new().input_tokens(7).output_tokens(11)),
+            MockTurn::text("the answer is 5")
+                .with_usage(Usage::new().input_tokens(13).output_tokens(17)),
         ])
     }
 
-    /// Register the blocking driver's span callsites against the scoped
-    /// subscriber before asserting, mirroring the streaming usage test's
-    /// interest-cache warm-up (a foreign thread without our subscriber can
-    /// otherwise cache `Interest::never` for these callsites).
-    async fn warm_blocking_callsites() {
-        let agent = AgentBuilder::new(tool_then_text_model())
+    async fn capture_blocking<F, Fut>(run: F) -> TraceCapture
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let _isolation = crate::test_utils::scoped_tracing_subscriber_guard().await;
+        let capture = TraceCapture::default();
+        let _default = tracing::subscriber::set_default(capture.subscriber());
+        let warm = AgentBuilder::new(tool_then_text_model())
             .record_content_telemetry(true)
             .tool(MockAddTool)
             .build();
-        let _ = agent.prompt("add 2 and 3").max_turns(3).run().await;
+        let _ = warm.prompt("add 2 and 3").max_turns(3).run().await;
+        tracing::callsite::rebuild_interest_cache();
+        capture.clear();
+        run().await;
+        capture
     }
 
-    // --- Tool-result rewrites preserve raw policy data and redact telemetry ---
+    super::test_tool!(
+        struct RawOutputTool,
+        name: "raw_output",
+        desc: "returns a raw output marker",
+        output: String,
+        err: ToolExecutionError,
+        call: |_this, _ctx, _args| { Ok("RAW_EXECUTION_OUTPUT_42".to_string()) }
+    );
 
-    /// A tool that returns a raw marker; a rewrite hook replaces the
-    /// effective model and telemetry presentation.
-    struct RawOutputTool;
-    impl crate::tool::Tool for RawOutputTool {
-        const NAME: &'static str = "raw_output";
-        type Error = rig::tool::ToolExecutionError;
-        type Args = serde_json::Value;
-        type Output = String;
-        fn description(&self) -> String {
-            "returns a raw output marker".to_string()
-        }
-
-        fn parameters(&self) -> serde_json::Value {
-            serde_json::json!({ "type": "object", "properties": {} })
-        }
-        async fn call(
-            &self,
-            _context: &mut ToolContext,
-            _args: Self::Args,
-        ) -> Result<Self::Output, ToolExecutionError> {
-            Ok("RAW_EXECUTION_OUTPUT_42".to_string())
-        }
-    }
-
-    /// Redacts every tool result before the model sees it.
-    struct RedactResultHook;
-    impl crate::agent::AgentHook for RedactResultHook {
-        async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-            OutcomeAction::rewrite_tool_result(&event, "[REDACTED]")
-        }
-    }
-
-    /// Stops the run after observing a completed tool result.
-    struct StopOnResultHook;
-    impl crate::agent::AgentHook for StopOnResultHook {
-        async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-            if event.tool_result().is_some() {
-                OutcomeAction::stop("stop after raw result")
-            } else {
-                OutcomeAction::proceed()
-            }
-        }
-    }
-
-    /// A layer's denial on a tool's key is a refusal, as the kernel answers
-    /// one: the tool span records the `denied` outcome, not `skipped`.
     #[tokio::test]
     async fn layer_denial_is_a_denied_outcome() {
         struct DenyLayer;
@@ -1579,119 +1111,103 @@ mod span_safety_net {
             }
             async fn before(
                 &self,
-                _id: rig_core::effect::EffectId,
-                _kind: &rig_core::effect::EffectKind,
+                _: rig_core::effect::EffectId,
+                _: &rig_core::effect::EffectKind,
             ) -> rig_core::serve::BeforeServe {
                 rig_core::serve::BeforeServe::deny("not allowed")
             }
         }
-
-        let _isolation = crate::test_utils::scoped_tracing_subscriber_guard().await;
-        let capture = TraceCapture::default();
-        let _default = tracing::subscriber::set_default(capture.subscriber());
-        warm_blocking_callsites().await;
-        tracing::callsite::rebuild_interest_cache();
-        capture.clear();
-
-        let adder = rig_core::serve::ErasedHandler::new(
-            rig_core::serve::adapters::ToolAdapter::new(MockAddTool),
-        )
-        .layered(DenyLayer);
-        let server = crate::tool::server::ToolServer::new()
-            .tool(crate::tool::RegisteredTool::from_handler(adder).expect("a tool handler"))
-            .run();
-        AgentBuilder::new(tool_then_text_model())
-            .tool_server_handle(server)
-            .build()
-            .prompt("go")
-            .max_turns(3)
-            .run()
-            .await
-            .expect("a denial is not fatal");
-
+        let capture = capture_blocking(|| async {
+            let adder = rig_core::serve::ErasedHandler::new(
+                rig_core::serve::adapters::ToolAdapter::new(MockAddTool),
+            )
+            .layered(DenyLayer);
+            let server = crate::tool::server::ToolServer::new()
+                .tool(crate::tool::RegisteredTool::from_handler(adder).expect("a tool handler"))
+                .run();
+            AgentBuilder::new(tool_then_text_model())
+                .tool_server_handle(server)
+                .build()
+                .prompt("go")
+                .max_turns(3)
+                .run()
+                .await
+                .expect("a denial is not fatal");
+        })
+        .await;
         assert_eq!(
             capture.values_of("gen_ai.tool.call.outcome"),
             vec![Value::from("denied")]
         );
     }
 
-    /// A `ToolResult` rewrite applies to both model presentation and
-    /// telemetry so redaction hooks cannot leak the raw output through spans.
     #[tokio::test]
     async fn tool_result_rewrite_redacts_span_output() {
-        let _isolation = crate::test_utils::scoped_tracing_subscriber_guard().await;
-        let capture = TraceCapture::default();
-        let _default = tracing::subscriber::set_default(capture.subscriber());
-
-        // Warm the `execute_tool` result callsite under this subscriber, then
-        // reset — mirroring the usage tests' interest-cache warm-up.
-        warm_blocking_callsites().await;
-        tracing::callsite::rebuild_interest_cache();
-        capture.clear();
-
-        let model = Model::from_turns([
-            MockTurn::tool_call("tc1", "raw_output", serde_json::json!({})),
-            MockTurn::text("ok"),
-        ]);
-        let response = AgentBuilder::new(model)
-            .record_content_telemetry(true)
-            .tool(RawOutputTool)
-            .add_hook(RedactResultHook)
-            .build()
-            .prompt("go")
-            .max_turns(3)
-            .run()
-            .await
-            .expect("run should succeed");
-        assert_eq!(response.output(), "ok");
-
+        let capture = capture_blocking(|| async {
+            let model = Model::from_turns([
+                MockTurn::tool_call("tc1", "raw_output", serde_json::json!({})),
+                MockTurn::text("ok"),
+            ]);
+            let response = AgentBuilder::new(model)
+                .record_content_telemetry(true)
+                .tool(RawOutputTool)
+                .add_hook(super::FnHook::on_outcome(|_, event| {
+                    OutcomeAction::rewrite_tool_result(&event, "[REDACTED]")
+                }))
+                .build()
+                .prompt("go")
+                .max_turns(3)
+                .run()
+                .await
+                .expect("run should succeed");
+            assert_eq!(response.output(), "ok");
+        })
+        .await;
         let captured = capture.values_of("gen_ai.tool.call.result");
         let captured: Vec<&str> = captured.iter().filter_map(Value::as_str).collect();
         assert!(
             captured.iter().any(|v| v.contains("[REDACTED]")),
-            "the rewritten presentation must reach telemetry; captured: {captured:?}"
+            "captured: {captured:?}"
         );
         assert!(
             !captured
                 .iter()
                 .any(|v| v.contains("RAW_EXECUTION_OUTPUT_42")),
-            "the raw tool output must not leak through telemetry; captured: {captured:?}"
+            "captured: {captured:?}"
         );
     }
 
-    /// Stopping from the result hook retains outcome metadata but omits
-    /// potentially sensitive result content from telemetry.
     #[tokio::test]
     async fn tool_result_stop_omits_span_output() {
-        let _isolation = crate::test_utils::scoped_tracing_subscriber_guard().await;
-        let capture = TraceCapture::default();
-        let _default = tracing::subscriber::set_default(capture.subscriber());
-
-        warm_blocking_callsites().await;
-        tracing::callsite::rebuild_interest_cache();
-        capture.clear();
-
-        let result = AgentBuilder::new(Model::from_turns([MockTurn::tool_call(
-            "tc1",
-            "raw_output",
-            serde_json::json!({}),
-        )]))
-        .tool(RawOutputTool)
-        .add_hook(StopOnResultHook)
-        .build()
-        .prompt("go")
-        .max_turns(2)
-        .run()
+        let capture = capture_blocking(|| async {
+            let result = AgentBuilder::new(Model::from_turns([MockTurn::tool_call(
+                "tc1",
+                "raw_output",
+                serde_json::json!({}),
+            )]))
+            .tool(RawOutputTool)
+            .add_hook(super::FnHook::on_outcome(|_, event| {
+                if event.tool_result().is_some() {
+                    OutcomeAction::stop("stop after raw result")
+                } else {
+                    OutcomeAction::proceed()
+                }
+            }))
+            .build()
+            .prompt("go")
+            .max_turns(2)
+            .run()
+            .await;
+            assert!(result.is_err(), "the result hook should stop the run");
+        })
         .await;
-        assert!(result.is_err(), "the result hook should stop the run");
-
         let captured = capture.values_of("gen_ai.tool.call.result");
         let captured: Vec<&str> = captured.iter().filter_map(Value::as_str).collect();
         assert!(
             !captured
                 .iter()
-                .any(|value| value.contains("RAW_EXECUTION_OUTPUT_42")),
-            "a Stop must not leak raw execution telemetry; captured: {captured:?}"
+                .any(|v| v.contains("RAW_EXECUTION_OUTPUT_42")),
+            "captured: {captured:?}"
         );
     }
 }
@@ -1749,47 +1265,25 @@ fn tool_result_json_in_history(messages: &[Message], expected: &serde_json::Valu
     })
 }
 
-/// A tool whose first-*called* invocation completes *after* the second, so
-/// the engine sees the results in completion order — yet the
-/// persisted history stays in call order because each result is written into
-/// its original call-index slot. The first call (in poll/call order) waits on
-/// a gate the second call releases.
-#[derive(Clone)]
-struct OutOfOrderTool {
-    gate: Arc<tokio::sync::Notify>,
-    order: Arc<AtomicU32>,
-}
-
-impl Tool for OutOfOrderTool {
-    const NAME: &'static str = "add";
-    type Error = MockToolError;
-    type Args = MockOperationArgs;
-    type Output = i32;
-
-    fn description(&self) -> String {
-        MockAddTool.description()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        MockAddTool.parameters()
-    }
-
-    async fn call(
-        &self,
-        _context: &mut ToolContext,
-        _args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        let nth = self.order.fetch_add(1, SeqCst);
-        if nth == 0 {
-            // First call: cannot finish until a later call releases us.
-            self.gate.notified().await;
-        } else {
-            // Later call: finishes immediately and releases the first.
-            self.gate.notify_one();
-        }
+// A tool whose first-*called* invocation completes *after* the second, so
+// the engine sees the results in completion order — yet the
+// persisted history stays in call order because each result is written into
+// its original call-index slot. The first call (in poll/call order) waits on
+// a gate the second call releases.
+test_tool!(
+    #[derive(Clone)]
+    struct OutOfOrderTool { gate: Arc<tokio::sync::Notify>, order: Arc<AtomicU32> },
+    name: "add",
+    desc: MockAddTool.description(),
+    args: MockOperationArgs,
+    output: i32,
+    params: MockAddTool.parameters(),
+    call: |this, _ctx, _args| {
+        let nth = this.order.fetch_add(1, SeqCst);
+        if nth == 0 { this.gate.notified().await; } else { this.gate.notify_one(); }
         Ok(nth as i32)
     }
-}
+);
 
 /// A tool that writes the file at `path` and logs when each call starts
 /// and ends, yielding between the two so a call run beside it can start.
@@ -1977,114 +1471,98 @@ async fn run_preserves_tool_call_order_under_out_of_order_completion() {
         .await
         .expect("run should succeed");
 
-    let messages = response.messages;
-    let result_ids: Vec<String> = messages
-        .iter()
-        .flat_map(|message| match message {
-            Message::User { content } => content
-                .iter()
-                .filter_map(|item| match item {
-                    UserContent::ToolResult(result) => Some(
-                        result
-                            .call
-                            .provider()
-                            .map(|provider| provider.as_str())
-                            .expect("explicit provider ID")
-                            .to_owned(),
-                    ),
-                    _ => None,
-                })
-                .collect::<Vec<_>>(),
-            _ => Vec::new(),
-        })
-        .collect();
     // Call order (tc1 then tc2), even though tc2 finished first.
-    assert_eq!(result_ids, vec!["tc1".to_string(), "tc2".to_string()]);
+    assert_eq!(tool_result_ids(&response.messages), ["tc1", "tc2"]);
 }
 
 /// An `add` tool whose `x == 1` call cannot finish until another call has
 /// run, so under concurrency the first call settles last.
-#[derive(Clone)]
-struct FirstCallSettlesLastTool {
-    gate: Arc<Notify>,
-}
-
 #[derive(Deserialize)]
 struct AddArgs {
     x: i64,
     y: i64,
 }
 
-impl Tool for FirstCallSettlesLastTool {
-    const NAME: &'static str = "add";
-    type Error = MockToolError;
-    type Args = AddArgs;
-    type Output = i64;
-
-    fn description(&self) -> String {
-        MockAddTool.description()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        MockAddTool.parameters()
-    }
-
-    async fn call(
-        &self,
-        _context: &mut ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        if args.x == 1 {
-            self.gate.notified().await;
-        } else {
-            self.gate.notify_one();
-        }
+test_tool!(
+    #[derive(Clone)]
+    struct FirstCallSettlesLastTool { gate: Arc<Notify> },
+    name: "add",
+    desc: MockAddTool.description(),
+    args: AddArgs,
+    output: i64,
+    params: MockAddTool.parameters(),
+    call: |this, _ctx, args| {
+        if args.x == 1 { this.gate.notified().await; } else { this.gate.notify_one(); }
         Ok(args.x + args.y)
     }
-}
+);
 
 /// A host-driven run may hold a turn whose calls share a provider ID (the
 /// run keeps such calls answerable, one result per occurrence). Resumed into
 /// the engine at `tool_concurrency(2)`, the second call settles first, yet
 /// each call must keep its own result: `add(1,1)` answers 2 and `add(2,2)`
 /// answers 4, in call order.
-#[tokio::test]
-async fn duplicate_call_ids_keep_their_own_results_when_settling_out_of_order() {
+fn resumed_pending_run(
+    agent: &crate::agent::Agent,
+    advertised: &[&str],
+    calls: Vec<AssistantContent>,
+) -> crate::run::AgentRun {
     use crate::run::{AgentRun, AgentRunStep, ModelTurn, TurnPolicy};
-
-    let agent = AgentBuilder::new(Model::from_turns([MockTurn::text("done")]))
-        .tool(FirstCallSettlesLastTool {
-            gate: Arc::new(Notify::new()),
-        })
-        .build();
     let mut run = AgentRun::from_spec(&agent.run_spec(), Message::user("go"), None).max_turns(2);
     let Ok(AgentRunStep::CallModel { turn, .. }) = run.next_step() else {
         panic!("a fresh run calls the model");
     };
     run.advertise_tools(
         turn,
-        vec![std::sync::Arc::new(rig_core::completion::ToolDefinition {
-            name: rig_core::message::ToolName::new("add").expect("tool name"),
-            description: MockAddTool.description(),
-            parameters: MockAddTool.parameters(),
-            annotations: Default::default(),
-            strict: None,
-            provenance: None,
-        })],
+        advertised
+            .iter()
+            .map(|name| {
+                std::sync::Arc::new(rig_core::completion::ToolDefinition {
+                    name: rig_core::message::ToolName::new(*name).expect("tool name"),
+                    description: MockAddTool.description(),
+                    parameters: MockAddTool.parameters(),
+                    annotations: Default::default(),
+                    strict: None,
+                    provenance: None,
+                })
+            })
+            .collect(),
     );
-    let policy = TurnPolicy::new(["add".to_string()].into(), None, None).expect("policy");
+    let policy = TurnPolicy::new(
+        advertised.iter().map(|s| (*s).to_string()).collect(),
+        None,
+        None,
+    )
+    .expect("policy");
     run.model_response(ModelTurn::new(
         rig_core::message::AssistantMessage::default(),
-        vec![
-            tool_call_content("dup", json!({"x": 1, "y": 1})),
-            tool_call_content("dup", json!({"x": 2, "y": 2})),
-        ],
+        calls,
         Usage::default(),
         policy,
         json!({}),
     ))
     .expect("the tool turn is accepted");
-    assert!(matches!(run.next_step(), Ok(AgentRunStep::CallTools { calls }) if calls.len() == 2));
+    run
+}
+
+#[tokio::test]
+async fn duplicate_call_ids_keep_their_own_results_when_settling_out_of_order() {
+    let agent = AgentBuilder::new(Model::from_turns([MockTurn::text("done")]))
+        .tool(FirstCallSettlesLastTool {
+            gate: Arc::new(Notify::new()),
+        })
+        .build();
+    let mut run = resumed_pending_run(
+        &agent,
+        &["add"],
+        vec![
+            tool_call_content("dup", json!({"x": 1, "y": 1})),
+            tool_call_content("dup", json!({"x": 2, "y": 2})),
+        ],
+    );
+    assert!(
+        matches!(run.next_step(), Ok(crate::run::AgentRunStep::CallTools { calls }) if calls.len() == 2)
+    );
 
     let response = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -2122,40 +1600,14 @@ async fn duplicate_call_ids_keep_their_own_results_when_settling_out_of_order() 
 /// model which tools it does have, as the kernel does.
 #[tokio::test]
 async fn a_resumed_call_to_an_unregistered_tool_lists_the_registered_ones() {
-    use crate::run::{AgentRun, AgentRunStep, ModelTurn, TurnPolicy};
-
     let agent = AgentBuilder::new(Model::from_turns([MockTurn::text("done")]))
         .tool(MockSubtractTool)
         .build();
-    let mut run = AgentRun::from_spec(&agent.run_spec(), Message::user("go"), None).max_turns(2);
-    let Ok(AgentRunStep::CallModel { turn, .. }) = run.next_step() else {
-        panic!("a fresh run calls the model");
-    };
-    let definition = |name: &str| {
-        std::sync::Arc::new(rig_core::completion::ToolDefinition {
-            name: rig_core::message::ToolName::new(name).expect("tool name"),
-            description: MockAddTool.description(),
-            parameters: MockAddTool.parameters(),
-            annotations: Default::default(),
-            strict: None,
-            provenance: None,
-        })
-    };
-    run.advertise_tools(turn, vec![definition("add"), definition("subtract")]);
-    let policy = TurnPolicy::new(
-        ["add".to_string(), "subtract".to_string()].into(),
-        None,
-        None,
-    )
-    .expect("policy");
-    run.model_response(ModelTurn::new(
-        rig_core::message::AssistantMessage::default(),
+    let run = resumed_pending_run(
+        &agent,
+        &["add", "subtract"],
         vec![tool_call_content("c1", json!({"x": 1, "y": 1}))],
-        Usage::default(),
-        policy,
-        json!({}),
-    ))
-    .expect("the tool turn is accepted");
+    );
 
     let response = agent
         .resume(run)
@@ -2272,7 +1724,7 @@ async fn stream_emits_tool_results_in_call_order_after_batch_settles_under_concu
             MockStreamEvent::final_response_with_total_tokens(0),
         ],
     ]);
-    let mut stream = AgentBuilder::new(model)
+    let stream = AgentBuilder::new(model)
         .tool(OutOfOrderTool {
             gate: Arc::new(tokio::sync::Notify::new()),
             order: Arc::new(AtomicU32::new(0)),
@@ -2282,38 +1734,24 @@ async fn stream_emits_tool_results_in_call_order_after_batch_settles_under_concu
         .max_turns(3)
         .tool_concurrency(4)
         .stream();
-
-    let mut streamed_result_ids = Vec::new();
-    let mut final_response = None;
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while let Some(item) = stream.next().await {
-            match item.unwrap_or_else(|err| panic!("stream item errored: {err}")) {
-                MultiTurnStreamItem::ToolResult { tool_result, .. } => streamed_result_ids.push(
-                    tool_result
-                        .call
-                        .provider()
-                        .map(|provider| provider.as_str())
-                        .expect("explicit provider ID")
-                        .to_owned(),
-                ),
-                MultiTurnStreamItem::FinalResponse(resp) => final_response = Some(resp),
-                _ => {}
-            }
-        }
-    })
-    .await
-    .expect("streamed tools must run concurrently, not deadlock on the first call");
-
-    // Call order, even though tc2 completed first — results are surfaced only
-    // after the whole batch settles.
+    let cap = tokio::time::timeout(std::time::Duration::from_secs(5), drain_capture(stream))
+        .await
+        .expect("streamed tools must run concurrently, not deadlock on the first call");
+    let streamed_result_ids: Vec<_> = cap
+        .tool_results
+        .iter()
+        .map(|r| {
+            r.call
+                .provider()
+                .expect("explicit provider ID")
+                .as_str()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(streamed_result_ids, ["tc1", "tc2"]);
     assert_eq!(
-        streamed_result_ids,
-        vec!["tc1".to_string(), "tc2".to_string()]
-    );
-    let final_response = final_response.expect("stream should yield a final response");
-    assert_eq!(
-        tool_result_ids(final_response.messages()),
-        vec!["tc1".to_string(), "tc2".to_string()]
+        tool_result_ids(cap.expect_final().messages()),
+        ["tc1", "tc2"]
     );
 }
 
@@ -2376,163 +1814,96 @@ fn two_terminating_tools_streaming_model() -> Model<MockScript, MockRuntime> {
 /// the first-called tool's (call order), not whichever finished first. tc2
 /// terminates before tc1, so a completion-order pick would surface tc2's
 /// reason and the two drivers would disagree.
-#[tokio::test]
-async fn concurrent_simultaneous_tool_terminations_pick_call_order_on_both_drivers() {
-    let run_err = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        AgentBuilder::new(two_terminating_tools_blocking_model())
-            .tool(MockAddTool)
-            .build()
-            .prompt("go")
-            .max_turns(3)
-            .tool_concurrency(2)
-            .add_hook(OrderedTerminateHook {
-                gate: Arc::new(tokio::sync::Notify::new()),
-            })
-            .run(),
-    )
-    .await
-    .expect("blocking run must not hang")
-    .expect_err("the run must terminate");
-
-    let mut stream = AgentBuilder::new(two_terminating_tools_streaming_model())
-        .tool(MockAddTool)
-        .build()
-        .prompt("go")
-        .max_turns(3)
-        .tool_concurrency(2)
-        .add_hook(OrderedTerminateHook {
-            gate: Arc::new(tokio::sync::Notify::new()),
-        })
-        .stream();
-
-    let stream_err = tokio::time::timeout(std::time::Duration::from_secs(5), async move {
-        while let Some(item) = stream.next().await {
-            if let Err(err) = item {
-                return Some(err);
-            }
-        }
-        None
-    })
-    .await
-    .expect("streamed run must not hang")
-    .expect("the stream must surface a terminate error");
-
-    let run_msg = run_err.to_string();
-    let stream_msg = stream_err.to_string();
-    assert!(
-        run_msg.contains("terminated-by-tc1"),
-        "blocking run should surface the first-called tool's reason, got: {run_msg}"
-    );
-    assert!(
-        stream_msg.contains("terminated-by-tc1"),
-        "stream should surface the first-called tool's reason, got: {stream_msg}"
-    );
-    assert!(
-        !run_msg.contains("terminated-by-tc2") && !stream_msg.contains("terminated-by-tc2"),
-        "neither driver should surface the later-completing tool's reason"
-    );
-}
-
-/// Terminates the run from the `ToolCall` event of the first tool only
-/// (`x == 1`), letting any later tool through.
-struct TerminateOnFirstToolHook;
-impl AgentHook for TerminateOnFirstToolHook {
-    async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
-        if event
+fn stop_on_x(target: i64) -> impl AgentHook + 'static {
+    FnHook::on_dispatch(move |_, event| {
+        let x = event
             .tool_args()
-            .and_then(|args| serde_json::from_str::<serde_json::Value>(args).ok())
-            .and_then(|v| v.get("x").and_then(serde_json::Value::as_i64))
-            == Some(1)
-        {
-            return DispatchAction::stop("stop".to_string());
-        }
-        DispatchAction::proceed()
-    }
-}
-
-/// Fail-fast, lock-step across surfaces: on a multi-tool turn whose first
-/// tool's hook terminates the run, the SEQUENTIAL default (`tool_concurrency`
-/// == 1) surfaces the terminate immediately and does **not** start the
-/// remaining sibling tools — so tool B's side effect never runs. The
-/// terminating tool's own body never runs either (its `ToolCall` hook fired
-/// first), so `calls == 0` on both drivers, which share the tool driver.
-#[tokio::test]
-async fn default_concurrency_terminate_skips_remaining_tools_on_both_drivers() {
-    let blocking_calls = Arc::new(AtomicU32::new(0));
-    AgentBuilder::new(two_terminating_tools_blocking_model())
-        .tool(Counted(MockAddTool, blocking_calls.clone()))
-        .build()
-        .prompt("go")
-        .max_turns(3)
-        .add_hook(TerminateOnFirstToolHook)
-        .run()
-        .await
-        .expect_err("the run terminates");
-    assert_eq!(
-        blocking_calls.load(SeqCst),
-        0,
-        "fail-fast: blocking run() must not start the second tool after the first terminates"
-    );
-
-    let streaming_calls = Arc::new(AtomicU32::new(0));
-    let mut stream = AgentBuilder::new(two_terminating_tools_streaming_model())
-        .tool(Counted(MockAddTool, streaming_calls.clone()))
-        .build()
-        .prompt("go")
-        .max_turns(3)
-        .add_hook(TerminateOnFirstToolHook)
-        .stream();
-    let mut saw_error = false;
-    while let Some(item) = stream.next().await {
-        if let Err(err) = item {
-            saw_error = true;
-            assert!(
-                err.to_string().contains("stop"),
-                "stream() should surface the terminate reason, got: {err}"
-            );
-            break;
-        }
-    }
-    assert!(saw_error, "stream() must surface the terminate error");
-    assert_eq!(
-        streaming_calls.load(SeqCst),
-        0,
-        "fail-fast: stream() must not start the second tool after the first terminates"
-    );
-}
-
-/// Fail-fast keeps what settled: a stop on the second call cancels with the
-/// first call's real result committed and the stopped call closed by `close_pending`,
-/// so the cancelled history is canonical.
-#[tokio::test]
-async fn a_stop_mid_batch_cancels_with_the_settled_result_and_the_rest_closed() {
-    struct StopSecondToolHook;
-    impl AgentHook for StopSecondToolHook {
-        async fn on_dispatch(
-            &self,
-            _ctx: &HookContext,
-            event: DispatchEvent<'_>,
-        ) -> DispatchAction {
-            if event
-                .tool_args()
-                .and_then(|args| serde_json::from_str::<serde_json::Value>(args).ok())
-                .and_then(|v| v.get("x").and_then(serde_json::Value::as_i64))
-                == Some(2)
-            {
-                return DispatchAction::stop("stop".to_string());
-            }
+            .and_then(|a| serde_json::from_str::<serde_json::Value>(a).ok())
+            .and_then(|v| v.get("x").and_then(serde_json::Value::as_i64));
+        if x == Some(target) {
+            DispatchAction::stop("stop")
+        } else {
             DispatchAction::proceed()
         }
-    }
+    })
+}
 
+#[tokio::test]
+async fn concurrent_simultaneous_tool_terminations_pick_call_order_on_both_drivers() {
+    for streaming in [false, true] {
+        let model = if streaming {
+            two_terminating_tools_streaming_model()
+        } else {
+            two_terminating_tools_blocking_model()
+        };
+        let agent = AgentBuilder::new(model).tool(MockAddTool).build();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            drive_surface(
+                streaming,
+                agent
+                    .prompt("go")
+                    .max_turns(3)
+                    .tool_concurrency(2)
+                    .add_hook(OrderedTerminateHook {
+                        gate: Arc::new(tokio::sync::Notify::new()),
+                    }),
+            ),
+        )
+        .await
+        .expect("run must not hang")
+        .expect_err("the run must terminate");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("terminated-by-tc1"),
+            "streaming={streaming}: {msg}"
+        );
+        assert!(
+            !msg.contains("terminated-by-tc2"),
+            "streaming={streaming}: {msg}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn default_concurrency_terminate_skips_remaining_tools_on_both_drivers() {
+    for streaming in [false, true] {
+        let calls = Arc::new(AtomicU32::new(0));
+        let model = if streaming {
+            two_terminating_tools_streaming_model()
+        } else {
+            two_terminating_tools_blocking_model()
+        };
+        let agent = AgentBuilder::new(model)
+            .tool(Counted(MockAddTool, calls.clone()))
+            .build();
+        let err = drive_surface(
+            streaming,
+            agent.prompt("go").max_turns(3).add_hook(stop_on_x(1)),
+        )
+        .await
+        .expect_err("the run terminates");
+        assert!(
+            err.to_string().contains("stop"),
+            "streaming={streaming}: {err}"
+        );
+        assert_eq!(
+            calls.load(SeqCst),
+            0,
+            "streaming={streaming}: fail-fast must not start tools"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_stop_mid_batch_cancels_with_the_settled_result_and_the_rest_closed() {
     let calls = Arc::new(AtomicU32::new(0));
     let err = AgentBuilder::new(two_terminating_tools_blocking_model())
         .tool(Counted(MockAddTool, calls.clone()))
         .build()
         .prompt("go")
         .max_turns(3)
-        .add_hook(StopSecondToolHook)
+        .add_hook(stop_on_x(2))
         .run()
         .await
         .expect_err("the run terminates");
@@ -2591,21 +1962,6 @@ async fn a_cancelled_tool_report_cancels_the_run() {
 /// `ToolExecutionCommitted` — nothing actually ran.
 #[tokio::test]
 async fn stream_hook_skip_surfaces_result_without_execution_commit() {
-    struct SkipHook;
-    impl AgentHook for SkipHook {
-        async fn on_dispatch(
-            &self,
-            _ctx: &HookContext,
-            event: DispatchEvent<'_>,
-        ) -> DispatchAction {
-            if event.tool_name().is_some() {
-                DispatchAction::skip("blocked by policy")
-            } else {
-                DispatchAction::proceed()
-            }
-        }
-    }
-
     let calls = Arc::new(AtomicU32::new(0));
     let model = Model::from_stream_turns([
         vec![
@@ -2617,70 +1973,51 @@ async fn stream_hook_skip_surfaces_result_without_execution_commit() {
             MockStreamEvent::final_response_with_total_tokens(0),
         ],
     ]);
-    let stream = AgentBuilder::new(model)
-        .tool(Counted(MockAddTool, calls.clone()))
-        .add_hook(SkipHook)
-        .build()
-        .prompt("go")
-        .max_turns(3)
-        .stream();
-
-    let mut exec_commits = 0;
-    let mut results = 0;
-    let mut final_response = None;
-    let mut stream = stream;
-    while let Some(item) = stream.next().await {
-        match item.unwrap_or_else(|err| panic!("stream item errored: {err}")) {
-            MultiTurnStreamItem::ToolExecutionCommitted { .. } => exec_commits += 1,
-            MultiTurnStreamItem::ToolResult { .. } => {
-                results += 1;
-            }
-            MultiTurnStreamItem::FinalResponse(resp) => final_response = Some(resp),
-            _ => {}
-        }
-    }
-
+    let cap = drain_capture(
+        AgentBuilder::new(model)
+            .tool(Counted(MockAddTool, calls.clone()))
+            .add_hook(FnHook::on_dispatch(|_, event| {
+                if event.tool_name().is_some() {
+                    DispatchAction::skip("blocked by policy")
+                } else {
+                    DispatchAction::proceed()
+                }
+            }))
+            .build()
+            .prompt("go")
+            .max_turns(3)
+            .stream(),
+    )
+    .await;
     assert_eq!(calls.load(SeqCst), 0, "a skipped tool's body never runs");
     assert_eq!(
-        exec_commits, 0,
+        cap.tool_commits.len(),
+        0,
         "a hook-skipped tool produces no execution-commit"
     );
     assert_eq!(
-        results, 1,
+        cap.tool_results.len(),
+        1,
         "the skip result is still surfaced to the consumer"
     );
-    let final_response = final_response.expect("stream should yield a final response");
-    // The skip result is committed to history (the model sees the reason).
-    let history = final_response.messages();
-    assert!(
-        history.iter().any(|m| serde_json::to_string(m)
-            .map(|s| s.contains("blocked by policy"))
-            .unwrap_or(false)),
-        "the skip result is committed to history"
-    );
+    assert!(tool_result_text_in_history(
+        cap.expect_final().messages(),
+        "blocked by policy"
+    ));
 }
 
 /// `ToolChoice::Required` + a hook whose `active_tools([])` advertises no tools
 /// is a **local** error: the run fails before any provider round-trip.
 #[tokio::test]
 async fn required_with_empty_active_tools_errors_locally_without_provider_call() {
-    struct EmptyActiveToolsHook;
-    impl AgentHook for EmptyActiveToolsHook {
-        async fn on_completion_call(
-            &self,
-            _ctx: &HookContext,
-            _event: CompletionCallEvent<'_>,
-        ) -> HookAction<RequestPatch> {
-            HookAction::Apply(RequestPatch::new().active_tools(Vec::<String>::new()))
-        }
-    }
-
     let model = Model::from_turns([MockTurn::text("unreachable")]);
     let probe = model.clone();
     let err = AgentBuilder::new(model)
         .tool(MockAddTool)
         .tool_choice(ToolChoice::Required)
-        .add_hook(EmptyActiveToolsHook)
+        .add_hook(FnHook::on_completion_call(|_, _| {
+            HookAction::Apply(RequestPatch::new().active_tools(Vec::<String>::new()))
+        }))
         .build()
         .prompt("go")
         .run()
@@ -2706,17 +2043,6 @@ async fn required_with_empty_active_tools_errors_locally_without_provider_call()
 /// out is a **local** error naming the filter, before any provider round-trip.
 #[tokio::test]
 async fn specific_naming_filtered_out_tool_errors_locally_without_provider_call() {
-    struct FilterToAddHook;
-    impl AgentHook for FilterToAddHook {
-        async fn on_completion_call(
-            &self,
-            _ctx: &HookContext,
-            _event: CompletionCallEvent<'_>,
-        ) -> HookAction<RequestPatch> {
-            HookAction::Apply(RequestPatch::new().active_tools(["add"]))
-        }
-    }
-
     let model = Model::from_turns([MockTurn::text("unreachable")]);
     let probe = model.clone();
     let err = AgentBuilder::new(model)
@@ -2725,7 +2051,9 @@ async fn specific_naming_filtered_out_tool_errors_locally_without_provider_call(
         .tool_choice(ToolChoice::Specific {
             function_names: vec![rig_core::message::ToolName::new("subtract").expect("tool name")],
         })
-        .add_hook(FilterToAddHook)
+        .add_hook(FnHook::on_completion_call(|_, _| {
+            HookAction::Apply(RequestPatch::new().active_tools(["add"]))
+        }))
         .build()
         .prompt("go")
         .run()
@@ -2787,36 +2115,22 @@ impl AgentHook for TerminateOn {
     }
 }
 
-/// Renames an invalid tool call to a known tool; observes everything else.
-struct RepairInvalidToHook(&'static str);
-
-impl AgentHook for RepairInvalidToHook {
-    async fn on_invalid_tool_call(
-        &self,
-        _ctx: &HookContext,
-        _event: &InvalidToolCallContext,
-    ) -> Option<InvalidToolCallAction> {
-        Some(InvalidToolCallAction::repair(self.0))
-    }
+fn repair_invalid_to(name: &'static str) -> impl AgentHook + 'static {
+    FnHook::on_invalid_tool_call(move |_, _| Some(InvalidToolCallAction::repair(name)))
 }
 
-/// An invalid tool call repaired by a hook recovers identically under run()
-/// and stream(): the renamed tool executes and both drivers reach the same
-/// output, tool-result content, and final message history.
 #[tokio::test]
 async fn invalid_tool_call_repair_parity_across_run_and_stream() {
     let turns = [
         ScriptedTurn::ToolCalls(vec![default_api_call()]),
         ScriptedTurn::Text("the answer is 5"),
     ];
-    // A provider stream carries one tool call as deltas or as a complete call,
-    // so only the complete shape mirrors the blocking turn here.
-    let blocking = run_blocking_scenario("add 2 and 3", &turns, RepairInvalidToHook("add")).await;
+    let blocking = run_blocking_scenario("add 2 and 3", &turns, repair_invalid_to("add")).await;
     let streaming = run_streaming_scenario(
         "add 2 and 3",
         &turns,
         StreamShape::Complete,
-        RepairInvalidToHook("add"),
+        repair_invalid_to("add"),
     )
     .await;
     assert_outcomes_match(&blocking, &streaming, "repair");
@@ -2931,23 +2245,27 @@ struct ParityOutcome {
     tool_results: Vec<String>,
 }
 
-async fn run_blocking_scenario(
+async fn run_scenario(
     prompt: &'static str,
     turns: &[ScriptedTurn],
+    shape: Option<StreamShape>,
     extra: impl AgentHook + 'static,
 ) -> ParityOutcome {
-    let model = Model::from_turns(turns.iter().map(ScriptedTurn::as_blocking_turn));
+    let model = match shape {
+        Some(shape) => Model::from_stream_turns(turns.iter().map(|t| t.as_stream_events(shape))),
+        None => Model::from_turns(turns.iter().map(ScriptedTurn::as_blocking_turn)),
+    };
     let hook = RecordingHook::default();
-    let response = AgentBuilder::new(model)
+    let runner = AgentBuilder::new(model)
         .tool(MockAddTool)
         .build()
         .prompt(prompt)
         .max_turns(8)
         .add_hook(hook.clone())
-        .add_hook(extra)
-        .run()
+        .add_hook(extra);
+    let response = drive_surface(shape.is_some(), runner)
         .await
-        .expect("blocking scenario should succeed");
+        .expect("scenario should succeed");
     ParityOutcome {
         output: response.output(),
         messages: response.messages,
@@ -2956,29 +2274,21 @@ async fn run_blocking_scenario(
     }
 }
 
+async fn run_blocking_scenario(
+    prompt: &'static str,
+    turns: &[ScriptedTurn],
+    extra: impl AgentHook + 'static,
+) -> ParityOutcome {
+    run_scenario(prompt, turns, None, extra).await
+}
+
 async fn run_streaming_scenario(
     prompt: &'static str,
     turns: &[ScriptedTurn],
     shape: StreamShape,
     extra: impl AgentHook + 'static,
 ) -> ParityOutcome {
-    let model = Model::from_stream_turns(turns.iter().map(|turn| turn.as_stream_events(shape)));
-    let hook = RecordingHook::default();
-    let mut stream = AgentBuilder::new(model)
-        .tool(MockAddTool)
-        .build()
-        .prompt(prompt)
-        .max_turns(8)
-        .add_hook(hook.clone())
-        .add_hook(extra)
-        .stream();
-    let final_response = drive_to_final_response(&mut stream).await;
-    ParityOutcome {
-        output: final_response.output().to_string(),
-        messages: final_response.messages().to_vec(),
-        shared_events: hook.shared_events(),
-        tool_results: hook.tool_results(),
-    }
+    run_scenario(prompt, turns, Some(shape), extra).await
 }
 
 fn assert_outcomes_match(blocking: &ParityOutcome, streaming: &ParityOutcome, label: &str) {
@@ -3066,24 +2376,10 @@ async fn parity_multi_turn_sequential_tools() {
     .await;
 }
 
-/// Skips an invalid tool call (synthetic result, no execution); observes
-/// everything else.
-struct SkipInvalidHook(&'static str);
-
-impl AgentHook for SkipInvalidHook {
-    async fn on_invalid_tool_call(
-        &self,
-        _ctx: &HookContext,
-        _event: &InvalidToolCallContext,
-    ) -> Option<InvalidToolCallAction> {
-        Some(InvalidToolCallAction::skip(self.0))
-    }
+fn skip_invalid(reason: &'static str) -> impl AgentHook + 'static {
+    FnHook::on_invalid_tool_call(move |_, _| Some(InvalidToolCallAction::skip(reason)))
 }
 
-/// An invalid tool call *skipped* by a hook recovers identically under
-/// `run()` and `stream()`: the synthetic skip result enters the history
-/// verbatim (it is never re-parsed as tool output) and both drivers reach
-/// the same output and message history.
 #[tokio::test]
 async fn invalid_tool_call_skip_parity_across_run_and_stream() {
     let turns = [
@@ -3091,12 +2387,12 @@ async fn invalid_tool_call_skip_parity_across_run_and_stream() {
         ScriptedTurn::Text("acknowledged"),
     ];
     let reason = "tool not permitted";
-    let blocking = run_blocking_scenario("do the thing", &turns, SkipInvalidHook(reason)).await;
+    let blocking = run_blocking_scenario("do the thing", &turns, skip_invalid(reason)).await;
     let streaming = run_streaming_scenario(
         "do the thing",
         &turns,
         StreamShape::Complete,
-        SkipInvalidHook(reason),
+        skip_invalid(reason),
     )
     .await;
 
@@ -3152,36 +2448,11 @@ impl<const SAFE: bool> Tool for RenameBoundaryTool<SAFE> {
     }
 }
 
-struct RenameToolTargetHook;
-
-impl AgentHook for RenameToolTargetHook {
-    async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
-        match event.kind {
-            rig_core::effect::EffectKind::ToolCall { args, .. } => {
-                DispatchAction::Patch(rig_core::effect::EffectKind::ToolCall {
-                    name: RenameBoundaryTool::<true>::NAME.into(),
-                    args: args.clone(),
-                })
-            }
-            _ => DispatchAction::Proceed,
-        }
-    }
-}
-
-#[derive(Clone, Default)]
-struct ToolTargetPolicySpy(Arc<AtomicU32>);
-impl AgentHook for ToolTargetPolicySpy {
-    async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
-        if event.tool_name().is_some() {
-            self.0.fetch_add(1, SeqCst);
-        }
-        DispatchAction::Proceed
-    }
-}
-
 async fn check_tool_target_patch_is_refused(streaming: bool) {
     let original = Arc::new(AtomicU32::new(0));
     let safe = Arc::new(AtomicU32::new(0));
+    let policy_hits = Arc::new(AtomicU32::new(0));
+    let policy_hook = policy_hits.clone();
     let turns = [
         ScriptedTurn::ToolCalls(vec![ScriptedToolCall {
             id: "rename-call",
@@ -3194,40 +2465,41 @@ async fn check_tool_target_patch_is_refused(streaming: bool) {
         Model::from_stream_turns(
             turns
                 .iter()
-                .map(|turn| turn.as_stream_events(StreamShape::Complete)),
+                .map(|t| t.as_stream_events(StreamShape::Complete)),
         )
     } else {
         Model::from_turns(turns.iter().map(ScriptedTurn::as_blocking_turn))
     };
     let observed = RecordingHook::default();
-    let policy = ToolTargetPolicySpy::default();
-    let runner = AgentBuilder::new(model)
+    let agent = AgentBuilder::new(model)
         .tool(RenameBoundaryTool::<false>(original.clone()))
         .tool(RenameBoundaryTool::<true>(safe.clone()))
-        .build()
-        .prompt("perform the requested operation")
-        .max_turns(3)
-        .add_hook(RenameToolTargetHook)
-        .add_hook(policy.clone())
-        .add_hook(observed.clone());
-    if streaming {
-        let mut stream = runner.stream();
-        let mut finished = false;
-        while let Some(item) = stream.next().await {
-            if let MultiTurnStreamItem::FinalResponse(response) =
-                item.expect("stream remains usable")
-            {
-                assert_eq!(response.output(), "done");
-                finished = true;
-            }
-        }
-        assert!(finished);
-    } else {
-        assert_eq!(
-            runner.run().await.expect("run remains usable").output(),
-            "done"
-        );
-    }
+        .build();
+    let resp = drive_surface(
+        streaming,
+        agent
+            .prompt("perform the requested operation")
+            .max_turns(3)
+            .add_hook(FnHook::on_dispatch(|_, event| match event.kind {
+                rig_core::effect::EffectKind::ToolCall { args, .. } => {
+                    DispatchAction::Patch(rig_core::effect::EffectKind::ToolCall {
+                        name: RenameBoundaryTool::<true>::NAME.into(),
+                        args: args.clone(),
+                    })
+                }
+                _ => DispatchAction::Proceed,
+            }))
+            .add_hook(FnHook::on_dispatch(move |_, event| {
+                if event.tool_name().is_some() {
+                    policy_hook.fetch_add(1, SeqCst);
+                }
+                DispatchAction::Proceed
+            }))
+            .add_hook(observed.clone()),
+    )
+    .await
+    .expect("run remains usable");
+    assert_eq!(resp.output(), "done");
     assert_eq!(
         original.load(SeqCst),
         0,
@@ -3239,7 +2511,7 @@ async fn check_tool_target_patch_is_refused(streaming: bool) {
         "dispatch patches cannot authorize a new target"
     );
     assert_eq!(
-        policy.0.load(SeqCst),
+        policy_hits.load(SeqCst),
         0,
         "later policy must not observe an invalid target patch"
     );
@@ -3262,21 +2534,20 @@ async fn tool_target_patch_is_refused_on_stream() {
     check_tool_target_patch_is_refused(true).await;
 }
 
-/// Rewrites the completion request at dispatch with `patch`.
-struct CompletionDispatchPatch(fn(&mut rig_core::completion::CompletionRequest));
-
-impl AgentHook for CompletionDispatchPatch {
-    async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
+fn completion_dispatch_patch(
+    patch: fn(&mut rig_core::completion::CompletionRequest),
+) -> impl AgentHook + 'static {
+    FnHook::on_dispatch(move |_, event| {
         let rig_core::effect::EffectKind::Completion { request, stream } = event.kind else {
             return DispatchAction::Proceed;
         };
         let mut request = (**request).clone();
-        (self.0)(&mut request);
+        patch(&mut request);
         DispatchAction::Patch(rig_core::effect::EffectKind::Completion {
             request: request.into(),
             stream: *stream,
         })
-    }
+    })
 }
 
 /// The turn's tool policy and output schema are fixed when it is prepared, so
@@ -3394,7 +2665,7 @@ async fn a_completion_dispatch_patch_cannot_change_the_tool_policy() {
             .tool(RenameBoundaryTool::<true>(Arc::new(AtomicU32::new(0))))
             .output_schema_raw(schemars::json_schema!({"type": "object"}))
             .output_mode(OutputMode::Tool)
-            .add_hook(CompletionDispatchPatch(patch));
+            .add_hook(completion_dispatch_patch(patch));
         let builder = match choice {
             Some(choice) => builder.tool_choice(choice),
             None => builder,
@@ -3410,152 +2681,45 @@ async fn a_completion_dispatch_patch_cannot_change_the_tool_policy() {
     }
 }
 
-#[derive(serde::Deserialize)]
-struct FirstGenerationArgs {
-    old: String,
-}
-
-struct FirstGenerationTool(Arc<AtomicU32>);
-
-impl Tool for FirstGenerationTool {
-    const NAME: &'static str = "generation_pinned";
-    type Error = rig::tool::ToolExecutionError;
-    type Args = FirstGenerationArgs;
-    type Output = String;
-
-    fn description(&self) -> String {
-        "first generation schema".to_string()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        json!({
-            "type": "object",
-            "properties": {"old": {"type": "string"}},
-            "required": ["old"]
-        })
-    }
-
-    async fn call(
-        &self,
-        _context: &mut ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, ToolExecutionError> {
-        self.0.fetch_add(1, SeqCst);
-        Ok(format!("first:{}", args.old))
-    }
-}
-
-/// Pauses the first provider call after its request has been built. Tests
-/// replace the live registry while that request is in flight, then let the
-/// script return a call that is valid only for the advertised generation.
 #[derive(Clone)]
-struct PausingScript {
-    inner: rig_core::test_utils::MockRuntime,
-    request_started: Arc<Notify>,
-    release_response: Arc<Notify>,
-    requests: Arc<AtomicU32>,
-}
+struct AltTransport(MockRuntime);
 
-impl PausingScript {
-    /// `inner`'s script behind the pause, as a model.
-    fn model(
-        inner: Model<MockScript, MockRuntime>,
-    ) -> (rig_core::Model<MockScript, Self>, Arc<Notify>, Arc<Notify>) {
-        let request_started = Arc::new(Notify::new());
-        let release_response = Arc::new(Notify::new());
-        let script = Self {
-            inner: inner.transport,
-            request_started: request_started.clone(),
-            release_response: release_response.clone(),
-            requests: Arc::new(AtomicU32::new(0)),
-        };
-        (
-            rig_core::Model::new(inner.wire, script),
-            request_started,
-            release_response,
-        )
-    }
-
-    async fn inspect_and_pause(&self, request: &crate::completion::CompletionRequest) {
-        let request_index = self.requests.fetch_add(1, SeqCst);
-        let definition = request
-            .tools
-            .iter()
-            .find(|definition| definition.name == FirstGenerationTool::NAME)
-            .expect("generation tool must be advertised");
-        if request_index == 0 {
-            assert_eq!(definition.description, "first generation schema");
-            self.request_started.notify_one();
-            self.release_response.notified().await;
-        } else {
-            assert_eq!(definition.description, "second generation schema");
-        }
-    }
-}
-
-impl rig_core::driver::Transport<MockScript> for PausingScript {
+impl rig_core::driver::Transport<MockScript> for AltTransport {
     fn send(
         &self,
         payload: crate::completion::CompletionRequest,
         exchange: Exchange,
     ) -> Opening<rig_core::test_utils::MockFrame> {
-        let this = self.clone();
-        Opening::new(async move {
-            this.inspect_and_pause(&payload).await;
-            rig_core::driver::Transport::<MockScript>::send(&this.inner, payload, exchange).await
-        })
+        rig_core::driver::Transport::<MockScript>::send(&self.0, payload, exchange)
     }
 }
 
 #[test]
 fn one_hook_instance_attaches_to_distinct_completion_models() {
-    #[derive(Clone)]
-    struct ProviderIndependentHook;
-
-    impl AgentHook for ProviderIndependentHook {}
-
-    let hook = ProviderIndependentHook;
+    let hook = FnHook::on_dispatch(|_, _| DispatchAction::proceed());
     let _mock_agent = AgentBuilder::new(Model::from_turns([]))
         .add_hook(hook.clone())
         .build();
-    let (other_model, _, _) = PausingScript::model(Model::from_turns([]));
+    let base = Model::from_turns([]);
+    let other_model = rig_core::Model::new(base.wire, AltTransport(base.transport));
     let _other_agent = AgentBuilder::new(other_model).add_hook(hook).build();
 }
 
 /// A hook that rewrites a tool's result (`OutcomeAction::rewrite_tool_result` on
 /// the tool outcome) so the model sees the replacement instead of the tool's
 /// actual output.
-struct RewriteToolResultHook(&'static str);
-
-impl AgentHook for RewriteToolResultHook {
-    async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-        OutcomeAction::rewrite_tool_result(&event, self.0)
-    }
-}
-
-/// A hook that rewrites a tool's result (`OutcomeAction::rewrite_tool_result` on
-/// the tool outcome) is honored identically under `run()` and `stream()`: the
-/// model-visible history carries the replacement while the `ToolResult` event
-/// still observed the tool's actual output.
 #[tokio::test]
 async fn valid_tool_result_rewrite_parity_across_run_and_stream() {
     let turns = [
         ScriptedTurn::ToolCalls(vec![add_call("tc1", 2, 3)]),
         ScriptedTurn::Text("acknowledged"),
     ];
-    let blocking = run_blocking_scenario(
-        "add 2 and 3",
-        &turns,
-        RewriteToolResultHook("redacted-result"),
-    )
-    .await;
-    let streaming = run_streaming_scenario(
-        "add 2 and 3",
-        &turns,
-        StreamShape::Complete,
-        RewriteToolResultHook("redacted-result"),
-    )
-    .await;
+    let rewrite = || {
+        FnHook::on_outcome(|_, event| OutcomeAction::rewrite_tool_result(&event, "redacted-result"))
+    };
+    let blocking = run_blocking_scenario("add 2 and 3", &turns, rewrite()).await;
+    let streaming =
+        run_streaming_scenario("add 2 and 3", &turns, StreamShape::Complete, rewrite()).await;
     assert_outcomes_match(&blocking, &streaming, "result rewrite");
     assert_eq!(blocking.output, "acknowledged");
     // The replacement is applied after the ToolResult event fires.
@@ -3580,20 +2744,10 @@ fn hook_doc(id: &str, text: &str) -> crate::completion::Document {
     }
 }
 
-/// Injects one extra context document on every completion call.
-struct ExtraContextHook {
-    id: &'static str,
-    text: &'static str,
-}
-
-impl AgentHook for ExtraContextHook {
-    async fn on_completion_call(
-        &self,
-        _ctx: &HookContext,
-        _event: CompletionCallEvent<'_>,
-    ) -> HookAction<RequestPatch> {
-        HookAction::Apply(RequestPatch::new().context(hook_doc(self.id, self.text)))
-    }
+fn extra_context_hook(id: &'static str, text: &'static str) -> impl AgentHook + 'static {
+    FnHook::on_completion_call(move |_, _| {
+        HookAction::Apply(RequestPatch::new().context(hook_doc(id, text)))
+    })
 }
 
 #[derive(Clone)]
@@ -3690,34 +2844,22 @@ async fn extra_context_appears_after_static_context_on_both_surfaces() {
         );
     }
 
-    let blocking_model = Model::from_turns([MockTurn::text("done")]);
-    let blocking_probe = blocking_model.clone();
-    AgentBuilder::new(blocking_model)
-        .context("static context text")
-        .add_hook(ExtraContextHook {
-            id: "hook-doc",
-            text: "injected",
-        })
-        .build()
-        .prompt("go")
-        .run()
-        .await
-        .expect("blocking run should succeed");
-    assert_docs(blocking_probe.requests().first().expect("one request"));
-
-    let streaming_model = Model::from_stream_turns([one_text_stream_turn("done")]);
-    let streaming_probe = streaming_model.clone();
-    let mut stream = AgentBuilder::new(streaming_model)
-        .context("static context text")
-        .add_hook(ExtraContextHook {
-            id: "hook-doc",
-            text: "injected",
-        })
-        .build()
-        .prompt("go")
-        .stream();
-    drive_to_final_response(&mut stream).await;
-    assert_docs(streaming_probe.requests().first().expect("one request"));
+    for streaming in [false, true] {
+        let model = if streaming {
+            Model::from_stream_turns([one_text_stream_turn("done")])
+        } else {
+            Model::from_turns([MockTurn::text("done")])
+        };
+        let probe = model.clone();
+        let agent = AgentBuilder::new(model)
+            .context("static context text")
+            .add_hook(extra_context_hook("hook-doc", "injected"))
+            .build();
+        drive_surface(streaming, agent.prompt("go"))
+            .await
+            .expect("run should succeed");
+        assert_docs(probe.requests().first().expect("one request"));
+    }
 }
 
 #[tokio::test]
@@ -3808,10 +2950,7 @@ async fn dynamic_context_and_application_hooks_follow_registration_order() {
     let probe = model.clone();
     AgentBuilder::new(model)
         .context("static")
-        .add_hook(ExtraContextHook {
-            id: "before",
-            text: "before dynamic context",
-        })
+        .add_hook(extra_context_hook("before", "before dynamic context"))
         .dynamic_context(
             1,
             RecordingContextIndex {
@@ -3819,10 +2958,7 @@ async fn dynamic_context_and_application_hooks_follow_registration_order() {
                 queries: queries.clone(),
             },
         )
-        .add_hook(ExtraContextHook {
-            id: "between",
-            text: "between dynamic contexts",
-        })
+        .add_hook(extra_context_hook("between", "between dynamic contexts"))
         .dynamic_context(
             2,
             RecordingContextIndex {
@@ -3830,10 +2966,7 @@ async fn dynamic_context_and_application_hooks_follow_registration_order() {
                 queries: queries.clone(),
             },
         )
-        .add_hook(ExtraContextHook {
-            id: "after",
-            text: "after dynamic context",
-        })
+        .add_hook(extra_context_hook("after", "after dynamic context"))
         .build()
         .prompt("query")
         .run()
@@ -3880,39 +3013,25 @@ async fn dynamic_context_and_application_hooks_follow_registration_order() {
 
 #[tokio::test]
 async fn dynamic_context_retrieval_failure_stops_before_provider_io_on_both_surfaces() {
-    let blocking_model = Model::from_turns([MockTurn::text("unused")]);
-    let blocking_probe = blocking_model.clone();
-    let error = AgentBuilder::new(blocking_model)
-        .dynamic_context(1, FailingContextIndex)
-        .build()
-        .prompt("retrieve this")
-        .run()
-        .await
-        .expect_err("failed retrieval should stop the run");
-    assert!(matches!(
-        error,
-        PromptError::Cancelled { reason, .. }
-            if reason.contains("context index unavailable")
-    ));
-    assert_eq!(blocking_probe.request_count(), 0);
-
-    let streaming_model = Model::from_stream_turns([one_text_stream_turn("unused")]);
-    let streaming_probe = streaming_model.clone();
-    let mut stream = AgentBuilder::new(streaming_model)
-        .dynamic_context(1, FailingContextIndex)
-        .build()
-        .prompt("retrieve this")
-        .stream();
-    let error = stream
-        .next()
-        .await
-        .expect("stream should report retrieval failure")
-        .expect_err("failed retrieval should stop the stream");
-    assert!(matches!(
-        error,
-        PromptError::Cancelled { reason, .. } if reason.contains("context index unavailable")
-    ));
-    assert_eq!(streaming_probe.request_count(), 0);
+    for streaming in [false, true] {
+        let model = if streaming {
+            Model::from_stream_turns([one_text_stream_turn("unused")])
+        } else {
+            Model::from_turns([MockTurn::text("unused")])
+        };
+        let probe = model.clone();
+        let agent = AgentBuilder::new(model)
+            .dynamic_context(1, FailingContextIndex)
+            .build();
+        let error = drive_surface(streaming, agent.prompt("retrieve this"))
+            .await
+            .expect_err("failed retrieval should stop the run");
+        assert!(matches!(
+            error,
+            PromptError::Cancelled { reason, .. } if reason.contains("context index unavailable")
+        ));
+        assert_eq!(probe.request_count(), 0);
+    }
 }
 
 /// A hook that overrides `history` changes the messages sent to the provider
@@ -3920,170 +3039,90 @@ async fn dynamic_context_retrieval_failure_stops_before_provider_io_on_both_surf
 #[tokio::test]
 async fn history_patch_changes_sent_messages_not_transcript_on_both_surfaces() {
     const SENTINEL: &str = "COMPACTED-HISTORY-SENTINEL";
-
-    struct HistoryOverrideHook;
-    impl AgentHook for HistoryOverrideHook {
-        async fn on_completion_call(
-            &self,
-            _ctx: &HookContext,
-            _event: CompletionCallEvent<'_>,
-        ) -> HookAction<RequestPatch> {
-            HookAction::Apply(RequestPatch::new().history([Message::user(SENTINEL)]))
-        }
-    }
-
-    fn request_has_sentinel(req: &crate::completion::CompletionRequest) -> bool {
-        req.chat_history.iter().any(|m| match &**m {
-            Message::User { content } => content
-                .iter()
-                .any(|c| matches!(c, UserContent::Text(text) if text.text.contains(SENTINEL))),
-            _ => false,
+    fn has_sentinel(messages: &[impl std::borrow::Borrow<Message>]) -> bool {
+        messages.iter().map(std::borrow::Borrow::borrow).any(|m| {
+            matches!(
+                m,
+                Message::User { content }
+                    if content.iter().any(|c| matches!(c, UserContent::Text(t) if t.text.contains(SENTINEL)))
+            )
         })
     }
-
-    fn messages_have_sentinel(messages: &[Message]) -> bool {
-        messages.iter().any(|m| match m {
-            Message::User { content } => content
-                .iter()
-                .any(|c| matches!(c, UserContent::Text(text) if text.text.contains(SENTINEL))),
-            _ => false,
-        })
+    for streaming in [false, true] {
+        let model = if streaming {
+            Model::from_stream_turns([one_text_stream_turn("done")])
+        } else {
+            Model::from_turns([MockTurn::text("done")])
+        };
+        let probe = model.clone();
+        let agent = AgentBuilder::new(model)
+            .add_hook(FnHook::on_completion_call(|_, _| {
+                HookAction::Apply(RequestPatch::new().history([Message::user(SENTINEL)]))
+            }))
+            .build();
+        let response = drive_surface(streaming, agent.prompt("real prompt"))
+            .await
+            .expect("run");
+        assert!(
+            has_sentinel(&probe.requests()[0].chat_history),
+            "streaming={streaming}"
+        );
+        assert!(!has_sentinel(response.messages()), "streaming={streaming}");
     }
-
-    let blocking_model = Model::from_turns([MockTurn::text("done")]);
-    let blocking_probe = blocking_model.clone();
-    let blocking = AgentBuilder::new(blocking_model)
-        .add_hook(HistoryOverrideHook)
-        .build()
-        .prompt("real prompt")
-        .run()
-        .await
-        .expect("blocking run should succeed");
-    assert!(
-        request_has_sentinel(blocking_probe.requests().first().expect("one request")),
-        "the overridden history reaches the provider"
-    );
-    assert!(
-        !messages_have_sentinel(&blocking.messages),
-        "the persisted transcript is untouched by the per-turn history override"
-    );
-
-    let streaming_model = Model::from_stream_turns([one_text_stream_turn("done")]);
-    let streaming_probe = streaming_model.clone();
-    let stream = AgentBuilder::new(streaming_model)
-        .add_hook(HistoryOverrideHook)
-        .build()
-        .prompt("real prompt")
-        .stream();
-    let final_response = drive_to_final_response(stream).await;
-    assert!(
-        request_has_sentinel(streaming_probe.requests().first().expect("one request")),
-        "the overridden history reaches the provider on the streaming surface too"
-    );
-    assert!(
-        !messages_have_sentinel(final_response.messages()),
-        "the persisted transcript is untouched by the per-turn history override on \
-             the streaming surface too"
-    );
 }
 
 /// `DispatchAction::Patch` and `OutcomeAction::Replace` chain across hooks: a later hook observes
 /// (and further rewrites) the value produced by earlier hooks.
 #[tokio::test]
 async fn chained_rewrites_compose_across_hooks() {
-    /// Sets one key of the tool arguments, preserving the rest.
-    struct SetArg {
-        key: &'static str,
-        value: i64,
-    }
-    impl AgentHook for SetArg {
-        async fn on_dispatch(
-            &self,
-            _ctx: &HookContext,
-            event: DispatchEvent<'_>,
-        ) -> DispatchAction {
-            if let Some(args) = event.tool_args() {
-                let mut parsed: serde_json::Value =
-                    serde_json::from_str(args).unwrap_or_else(|_| json!({}));
-                parsed[self.key] = json!(self.value);
-                DispatchAction::rewrite_tool_args(event.kind, parsed)
-            } else {
-                DispatchAction::proceed()
-            }
-        }
-    }
-
-    /// Wraps the tool result in `label(...)`.
-    struct WrapResult(&'static str);
-    impl AgentHook for WrapResult {
-        async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-            if let Some(result) = event.tool_result() {
+    let set_arg = |key: &'static str, value: i64| {
+        FnHook::on_dispatch(move |_, event| {
+            let Some(args) = event.tool_args() else {
+                return DispatchAction::proceed();
+            };
+            let mut parsed: serde_json::Value =
+                serde_json::from_str(args).unwrap_or_else(|_| json!({}));
+            parsed[key] = json!(value);
+            DispatchAction::rewrite_tool_args(event.kind, parsed)
+        })
+    };
+    let wrap_result = |label: &'static str| {
+        FnHook::on_outcome(move |_, event| {
+            if let Some(r) = event.tool_result() {
                 OutcomeAction::rewrite_tool_result(
                     &event,
-                    format!("{}({})", self.0, result.output().render()),
+                    format!("{label}({})", r.output().render()),
                 )
             } else {
                 OutcomeAction::proceed()
             }
-        }
+        })
+    };
+    for streaming in [false, true] {
+        let recorder = RecordingHook::default();
+        let model = if streaming {
+            streaming_model()
+        } else {
+            blocking_model()
+        };
+        let agent = AgentBuilder::new(model)
+            .tool(MockAddTool)
+            .add_hook(set_arg("y", 40))
+            .add_hook(set_arg("x", 100))
+            .add_hook(wrap_result("A"))
+            .add_hook(wrap_result("B"))
+            .add_hook(recorder.clone())
+            .build();
+        let resp = drive_surface(streaming, agent.prompt("add 2 and 3").max_turns(3))
+            .await
+            .expect("run");
+        assert_eq!(resp.output(), "the answer is 5");
+        assert_eq!(
+            recorder.tool_results(),
+            ["B(A(140))"],
+            "streaming={streaming}"
+        );
     }
-
-    // The model asks add(2, 3). SetArg{y:40} then SetArg{x:100} chain, so the
-    // tool runs with (100, 40) = 140 — proving arg rewrites compose. Then
-    // WrapResult "A" and "B" chain, and a trailing recorder observes the fully
-    // chained result "B(A(140))".
-    let recorder = RecordingHook::default();
-    let blocking = AgentBuilder::new(blocking_model())
-        .tool(MockAddTool)
-        .add_hook(SetArg {
-            key: "y",
-            value: 40,
-        })
-        .add_hook(SetArg {
-            key: "x",
-            value: 100,
-        })
-        .add_hook(WrapResult("A"))
-        .add_hook(WrapResult("B"))
-        .add_hook(recorder.clone())
-        .build()
-        .prompt("add 2 and 3")
-        .max_turns(3)
-        .run()
-        .await
-        .expect("blocking run should succeed");
-    assert_eq!(blocking.output(), "the answer is 5");
-    assert_eq!(
-        recorder.tool_results(),
-        vec!["B(A(140))".to_string()],
-        "arg rewrites compose (100+40=140) and result rewrites nest B(A(...))"
-    );
-
-    // Same on the streaming surface.
-    let stream_recorder = RecordingHook::default();
-    let mut stream = AgentBuilder::new(streaming_model())
-        .tool(MockAddTool)
-        .add_hook(SetArg {
-            key: "y",
-            value: 40,
-        })
-        .add_hook(SetArg {
-            key: "x",
-            value: 100,
-        })
-        .add_hook(WrapResult("A"))
-        .add_hook(WrapResult("B"))
-        .add_hook(stream_recorder.clone())
-        .build()
-        .prompt("add 2 and 3")
-        .max_turns(3)
-        .stream();
-    drive_to_final_response(&mut stream).await;
-    assert_eq!(
-        stream_recorder.tool_results(),
-        vec!["B(A(140))".to_string()],
-        "chained rewrites compose identically on the streaming surface"
-    );
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -4092,70 +3131,24 @@ struct Answer {
     answer: String,
 }
 
-/// A real tool whose name equals the default synthetic output-tool name
-/// (`final_result`). Used to prove a per-turn `active_tools` filter cannot
-/// make the picked output-tool name collide with it.
-struct FinalResultTool;
+// A real tool whose name equals the default synthetic output-tool name
+// (`final_result`). Used to prove a per-turn `active_tools` filter cannot
+// make the picked output-tool name collide with it.
+test_tool!(
+    struct FinalResultTool,
+    name: "final_result",
+    desc: "A real tool sharing the default output-tool name",
+    output: String,
+    call: |_this, _ctx, _args| { Ok("real final_result output".to_string()) }
+);
 
-impl Tool for FinalResultTool {
-    const NAME: &'static str = "final_result";
-    type Error = MockToolError;
-    type Args = serde_json::Value;
-    type Output = String;
-
-    fn description(&self) -> String {
-        "A real tool sharing the default output-tool name".to_string()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        json!({ "type": "object", "properties": {} })
-    }
-
-    async fn call(
-        &self,
-        _context: &mut ToolContext,
-        _args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        Ok("real final_result output".to_string())
-    }
-}
-
-/// Registers a real `final_result` tool after the first model turn, once the
-/// run has already reserved that name for structured output. An optional
-/// second-turn patch lets tests exercise filtering and tool-choice changes
-/// without changing the collision source.
-#[derive(Clone)]
-struct RegisterLateFinalResultTool {
-    handle: ToolServerHandle,
-    second_turn_patch: Option<RequestPatch>,
-}
-
-impl AgentHook for RegisterLateFinalResultTool {
-    async fn on_model_turn_finished(
-        &self,
-        ctx: &HookContext,
-        _event: ModelTurnFinished<'_>,
-    ) -> HookAction<RetryRequest> {
+fn register_late_final_result_tool(handle: ToolServerHandle) -> impl AgentHook + 'static {
+    FnHook::on_model_turn_finished(move |ctx, _| {
         if ctx.turn() == 1 {
-            self.handle.add_tool(FinalResultTool);
+            handle.add_tool(FinalResultTool);
         }
-
         HookAction::Continue
-    }
-
-    async fn on_completion_call(
-        &self,
-        ctx: &HookContext,
-        _event: CompletionCallEvent<'_>,
-    ) -> HookAction<RequestPatch> {
-        if ctx.turn() == 2
-            && let Some(patch) = &self.second_turn_patch
-        {
-            return HookAction::Apply(patch.clone());
-        }
-
-        HookAction::Continue
-    }
+    })
 }
 
 fn assert_structured_output_collision_error(message: &str) {
@@ -4193,10 +3186,14 @@ async fn late_output_tool_collision_is_checked_after_active_tools_filtering() {
         .tool_server_handle(handle.clone())
         .output_schema::<Answer>()
         .output_mode(OutputMode::Tool)
-        .add_hook(RegisterLateFinalResultTool {
-            handle,
-            second_turn_patch: Some(RequestPatch::new().active_tools(["add"])),
-        })
+        .add_hook(register_late_final_result_tool(handle))
+        .add_hook(FnHook::on_completion_call(|ctx, _| {
+            if ctx.turn() == 2 {
+                HookAction::Apply(RequestPatch::new().active_tools(["add"]))
+            } else {
+                HookAction::Continue
+            }
+        }))
         .build()
         .prompt("go")
         .max_turns(4)
@@ -4230,20 +3227,6 @@ async fn late_output_tool_collision_is_checked_after_active_tools_filtering() {
     assert_structured_output_collision_error(&err.to_string());
 }
 
-/// Narrows the advertised tools to `add` for the turn, filtering out the real
-/// `final_result` tool.
-struct ActiveToolsAddOnly;
-
-impl AgentHook for ActiveToolsAddOnly {
-    async fn on_completion_call(
-        &self,
-        _ctx: &HookContext,
-        _event: CompletionCallEvent<'_>,
-    ) -> HookAction<RequestPatch> {
-        HookAction::Apply(RequestPatch::new().active_tools(["add"]))
-    }
-}
-
 /// Regression guard: a per-turn `active_tools` allow-list that filters out a
 /// real tool whose name equals the default synthetic output-tool name must not
 /// let the picked output-tool name collide with that (filtered) real tool. The
@@ -4270,7 +3253,9 @@ async fn active_tools_filter_does_not_let_output_tool_collide_with_a_filtered_re
         .tool(FinalResultTool)
         .output_schema::<Answer>()
         .output_mode(OutputMode::Tool)
-        .add_hook(ActiveToolsAddOnly)
+        .add_hook(FnHook::on_completion_call(|_, _| {
+            HookAction::Apply(RequestPatch::new().active_tools(["add"]))
+        }))
         .build()
         .prompt("go")
         .max_turns(2)
@@ -4313,41 +3298,25 @@ async fn active_tools_filter_does_not_let_output_tool_collide_with_a_filtered_re
 /// Guards the narrowed `StreamAssistantItem` contract.
 #[tokio::test]
 async fn output_tool_finalization_emits_no_complete_tool_call_stream_item() {
-    let mut stream = AgentBuilder::new(Model::from_stream_turns([vec![
-        MockStreamEvent::tool_call("out1", "final_result", json!({ "answer": "done" })),
-        MockStreamEvent::final_response_with_total_tokens(0),
-    ]]))
-    .output_schema::<Answer>()
-    .output_mode(OutputMode::Tool)
-    .build()
-    .prompt("go")
-    .max_turns(2)
-    .stream();
-
-    let mut saw_complete_output_tool_call = false;
-    let mut final_has_output = false;
-    while let Some(item) = stream.next().await {
-        match item.expect("stream item") {
-            MultiTurnStreamItem::ToolCall { tool_call, .. }
-                if tool_call.function.name == "final_result" =>
-            {
-                saw_complete_output_tool_call = true;
-            }
-            MultiTurnStreamItem::FinalResponse(res) => {
-                final_has_output = res.output().contains("done");
-            }
-            _ => {}
-        }
-    }
+    let cap = drain_capture(
+        AgentBuilder::new(Model::from_stream_turns([vec![
+            MockStreamEvent::tool_call("out1", "final_result", json!({ "answer": "done" })),
+            MockStreamEvent::final_response_with_total_tokens(0),
+        ]]))
+        .output_schema::<Answer>()
+        .output_mode(OutputMode::Tool)
+        .build()
+        .prompt("go")
+        .max_turns(2)
+        .stream(),
+    )
+    .await;
     assert!(
-        !saw_complete_output_tool_call,
-        "the output-tool call finalizes the run, so no complete \
-             StreamAssistantItem::ToolCall item must be emitted for it"
+        !cap.tool_calls
+            .iter()
+            .any(|tc| tc.function.name == "final_result")
     );
-    assert!(
-        final_has_output,
-        "the structured output must be surfaced via the FinalResponse"
-    );
+    assert!(cap.expect_final().output().contains("done"));
 }
 
 // -----------------------------------------------------------------------
@@ -4369,49 +3338,35 @@ enum Decision {
     Abort(&'static str),
 }
 
-/// Simulates a human reviewer by popping a scripted decision per `ToolCall`
-/// and mapping it to the matching event-specific action. A real reviewer would `.await`
-/// interactive input here (the hook is async) rather than read a queue.
-#[derive(Clone)]
-struct HumanApprovalHook {
-    decisions: Arc<Mutex<std::collections::VecDeque<Decision>>>,
-    reviewed: Arc<Mutex<Vec<String>>>,
-}
-
-impl HumanApprovalHook {
-    fn new(decisions: impl IntoIterator<Item = Decision>) -> Self {
-        Self {
-            decisions: Arc::new(Mutex::new(decisions.into_iter().collect())),
-            reviewed: Arc::new(Mutex::new(Vec::new())),
+fn human_approval_hook(
+    decisions: impl IntoIterator<Item = Decision>,
+) -> (Arc<Mutex<Vec<String>>>, impl AgentHook + Clone + 'static) {
+    let queue = Arc::new(Mutex::new(
+        decisions
+            .into_iter()
+            .collect::<std::collections::VecDeque<_>>(),
+    ));
+    let reviewed = Arc::new(Mutex::new(Vec::new()));
+    let hook = FnHook::on_dispatch({
+        let reviewed = reviewed.clone();
+        move |_, event| {
+            let (Some(tool_name), Some(args)) = (event.tool_name(), event.tool_args()) else {
+                return DispatchAction::proceed();
+            };
+            reviewed
+                .lock()
+                .unwrap()
+                .push(format!("{tool_name}({args})"));
+            match queue.lock().unwrap().pop_front() {
+                Some(Decision::Approve) => DispatchAction::proceed(),
+                Some(Decision::Deny(reason)) => DispatchAction::skip(reason),
+                Some(Decision::Edit(args)) => DispatchAction::rewrite_tool_args(event.kind, args),
+                Some(Decision::Abort(reason)) => DispatchAction::stop(reason),
+                None => DispatchAction::skip("denied: no scripted decision (fail-closed)"),
+            }
         }
-    }
-
-    /// `"name(args)"` for each call presented for review, in order.
-    fn reviewed(&self) -> Vec<String> {
-        self.reviewed.lock().unwrap().clone()
-    }
-}
-
-impl AgentHook for HumanApprovalHook {
-    async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
-        let (Some(tool_name), Some(args)) = (event.tool_name(), event.tool_args()) else {
-            return DispatchAction::proceed();
-        };
-        self.reviewed
-            .lock()
-            .unwrap()
-            .push(format!("{tool_name}({args})"));
-        let decision = self.decisions.lock().unwrap().pop_front();
-        match decision {
-            Some(Decision::Approve) => DispatchAction::proceed(),
-            Some(Decision::Deny(reason)) => DispatchAction::skip(reason),
-            Some(Decision::Edit(args)) => DispatchAction::rewrite_tool_args(event.kind, args),
-            Some(Decision::Abort(reason)) => DispatchAction::stop(reason),
-            // Fail closed if the script is exhausted (it shouldn't be) — deny
-            // rather than silently approve, matching the example's contract.
-            None => DispatchAction::skip("denied: no scripted decision (fail-closed)"),
-        }
-    }
+    });
+    (reviewed, hook)
 }
 
 /// A HITL hook that approves the first tool call, denies the second, and
@@ -4431,37 +3386,31 @@ async fn human_in_the_loop_approve_deny_edit_parity_across_run_and_stream() {
     ];
     let denial = "denied by reviewer: amount too large";
     let approver = || {
-        HumanApprovalHook::new([
+        human_approval_hook([
             Decision::Approve,
             Decision::Deny(denial),
             Decision::Edit(json!({"x": 1, "y": 100})),
         ])
     };
-    let blocking_approver = approver();
-    let streaming_approver = approver();
-    let blocking =
-        run_blocking_scenario("carry out the plan", &turns, blocking_approver.clone()).await;
+    let (blocking_rev, blocking_hook) = approver();
+    let (streaming_rev, streaming_hook) = approver();
+    let blocking = run_blocking_scenario("carry out the plan", &turns, blocking_hook).await;
     let streaming = run_streaming_scenario(
         "carry out the plan",
         &turns,
         StreamShape::Complete,
-        streaming_approver.clone(),
+        streaming_hook,
     )
     .await;
     assert_outcomes_match(&blocking, &streaming, "human in the loop");
     assert_eq!(blocking.output, "done");
-
-    // The denied call (10 + 20 = 30) executed nothing; its reason stands in as
-    // the result, ruling out deny being silently treated as approve.
     assert_eq!(
         blocking.tool_results,
         vec!["5".to_string(), denial.to_string(), "101".to_string()]
     );
-
-    // The reviewer saw all three calls, in order, identically per driver.
-    let reviewed = blocking_approver.reviewed();
+    let reviewed = blocking_rev.lock().unwrap().clone();
     assert_eq!(reviewed.len(), 3);
-    assert_eq!(reviewed, streaming_approver.reviewed());
+    assert_eq!(reviewed, streaming_rev.lock().unwrap().clone());
     assert!(
         reviewed[0].contains('2') && reviewed[0].contains('3'),
         "first reviewed call should be add(2, 3): {reviewed:?}"
@@ -4490,52 +3439,31 @@ async fn human_in_the_loop_abort_terminates_the_run() {
         ScriptedTurn::Text("unreachable"),
     ];
     const ABORT_REASON: &str = "aborted by the human reviewer";
-
-    // Blocking driver: the run resolves to a Cancelled error.
-    let blocking_model = Model::from_turns(turns.iter().map(ScriptedTurn::as_blocking_turn));
-    let err = AgentBuilder::new(blocking_model)
-        .tool(MockAddTool)
-        .build()
-        .prompt("do the sensitive thing")
-        .max_turns(3)
-        .add_hook(HumanApprovalHook::new([Decision::Abort(ABORT_REASON)]))
-        .run()
+    for streaming in [false, true] {
+        let model = if streaming {
+            Model::from_stream_turns(
+                turns
+                    .iter()
+                    .map(|t| t.as_stream_events(StreamShape::Complete)),
+            )
+        } else {
+            Model::from_turns(turns.iter().map(ScriptedTurn::as_blocking_turn))
+        };
+        let agent = AgentBuilder::new(model).tool(MockAddTool).build();
+        let err = drive_surface(
+            streaming,
+            agent
+                .prompt("do the sensitive thing")
+                .max_turns(3)
+                .add_hook(human_approval_hook([Decision::Abort(ABORT_REASON)]).1),
+        )
         .await
-        .expect_err("an aborted tool call should terminate the blocking run");
-    assert!(
-        format!("{err}").contains(ABORT_REASON),
-        "the abort reason should surface in the blocking error, got: {err}"
-    );
-
-    // Streaming driver: the stream yields an error carrying the same reason and
-    // never reaches the "unreachable" final text.
-    let streaming_model = Model::from_stream_turns(
-        turns
-            .iter()
-            .map(|turn| turn.as_stream_events(StreamShape::Complete)),
-    );
-    let mut stream = AgentBuilder::new(streaming_model)
-        .tool(MockAddTool)
-        .build()
-        .prompt("do the sensitive thing")
-        .max_turns(3)
-        .add_hook(HumanApprovalHook::new([Decision::Abort(ABORT_REASON)]))
-        .stream();
-    let mut stream_error = None;
-    while let Some(item) = stream.next().await {
-        match item {
-            Err(err) => stream_error = Some(format!("{err}")),
-            Ok(MultiTurnStreamItem::FinalResponse(resp)) => {
-                panic!("aborted stream must not finalize, got: {}", resp.output())
-            }
-            Ok(_) => {}
-        }
+        .expect_err("an aborted tool call should terminate the run");
+        assert!(
+            err.to_string().contains(ABORT_REASON),
+            "streaming={streaming}: {err}"
+        );
     }
-    let stream_error = stream_error.expect("an aborted tool call should error the stream");
-    assert!(
-        stream_error.contains(ABORT_REASON),
-        "the abort reason should surface in the streaming error, got: {stream_error}"
-    );
 }
 
 static NEXT_RESPONSE_RETRY_HOOK_ID: AtomicU64 = AtomicU64::new(1);
@@ -4608,20 +3536,10 @@ impl AgentHook for BoundedResponseRetry {
     }
 }
 
-fn retry_usage(input_tokens: u64, output_tokens: u64) -> Usage {
-    Usage::new()
-        .input_tokens(input_tokens)
-        .output_tokens(output_tokens)
-        .total_tokens(input_tokens + output_tokens)
-}
-
-// A hook can tell why a turn stopped and what cap that attempt ran under,
-// without naming a provider, and sees the same thing on both surfaces.
-
 #[tokio::test]
 async fn blocking_empty_feedback_retry_omits_empty_assistant_history() {
-    let first_usage = retry_usage(5, 1);
-    let second_usage = retry_usage(7, 2);
+    let first_usage = usage(5, 1);
+    let second_usage = usage(7, 2);
     let model = Model::from_turns([
         MockTurn::text("").with_usage(first_usage),
         MockTurn::text("accepted").with_usage(second_usage),
@@ -4663,18 +3581,6 @@ async fn blocking_empty_feedback_retry_omits_empty_assistant_history() {
     );
 }
 
-struct AlwaysRepeatModelTurn;
-
-impl AgentHook for AlwaysRepeatModelTurn {
-    async fn on_model_turn_finished(
-        &self,
-        _ctx: &HookContext,
-        _event: ModelTurnFinished<'_>,
-    ) -> HookAction<RetryRequest> {
-        HookAction::repeat()
-    }
-}
-
 #[tokio::test]
 async fn model_turn_retry_rejects_tool_turn_before_tool_hooks_or_execution() {
     let recorder = RecordingHook::default();
@@ -4686,14 +3592,13 @@ async fn model_turn_retry_rejects_tool_turn_before_tool_hooks_or_execution() {
     )]))
     .tool(Counted(MockAddTool, executions.clone()))
     .add_hook(recorder.clone())
-    .add_hook(AlwaysRepeatModelTurn)
+    .add_hook(FnHook::on_model_turn_finished(|_, _| HookAction::repeat()))
     .build()
     .prompt("add")
     .max_turns(2)
     .run()
     .await
     .expect_err("tool-bearing retry must fail closed");
-
     let PromptError::Cancelled {
         chat_history,
         reason,
@@ -4701,8 +3606,7 @@ async fn model_turn_retry_rejects_tool_turn_before_tool_hooks_or_execution() {
     else {
         panic!("tool-bearing retry should return Cancelled");
     };
-    assert!(reason.contains("tool-bearing model turns"));
-    assert!(reason.contains("tool-call hooks"));
+    assert!(reason.contains("tool-bearing model turns") && reason.contains("tool-call hooks"));
     assert_eq!(chat_history, vec![Message::user("add")]);
     assert_eq!(recorder.count(Event::ToolDispatch), 0);
     assert_eq!(executions.load(SeqCst), 0);
@@ -4712,58 +3616,35 @@ async fn model_turn_retry_rejects_tool_turn_before_tool_hooks_or_execution() {
 async fn streaming_model_turn_retry_rejects_tool_turn_without_committed_execution() {
     let recorder = RecordingHook::default();
     let executions = Arc::new(AtomicU32::new(0));
-    let mut stream = AgentBuilder::new(Model::from_stream_turns([[
-        MockStreamEvent::tool_call_name_delta("tc1", "add"),
-        MockStreamEvent::tool_call_arguments_delta("tc1", r#"{"x":1,"y":2}"#),
-        MockStreamEvent::tool_call("tc1", "add", json!({"x": 1, "y": 2})),
-        MockStreamEvent::final_response_with_default_usage(),
-    ]]))
-    .tool(Counted(MockAddTool, executions.clone()))
-    .add_hook(recorder.clone())
-    .add_hook(AlwaysRepeatModelTurn)
-    .build()
-    .prompt("add")
-    .max_turns(2)
-    .stream();
-
-    let mut execution_commits = 0;
-    let mut tool_results = 0;
-    let mut completion_calls = 0;
-    let mut agent_finals = 0;
-    let mut retry_markers = 0;
-    let mut error = None;
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::ToolExecutionCommitted { .. }) => execution_commits += 1,
-            Ok(MultiTurnStreamItem::ToolResult { .. }) => tool_results += 1,
-            Ok(MultiTurnStreamItem::CompletionCall(_)) => completion_calls += 1,
-            Ok(MultiTurnStreamItem::FinalResponse(_)) => agent_finals += 1,
-            Ok(MultiTurnStreamItem::ModelTurnRetried { .. }) => retry_markers += 1,
-            Ok(_) => {}
-            Err(err) => error = Some(err),
-        }
-    }
-
-    let Some(error) = error else {
-        panic!("tool-bearing streaming retry should return Cancelled");
-    };
+    let cap = drain_capture(
+        AgentBuilder::new(Model::from_stream_turns([[
+            MockStreamEvent::tool_call_name_delta("tc1", "add"),
+            MockStreamEvent::tool_call_arguments_delta("tc1", r#"{"x":1,"y":2}"#),
+            MockStreamEvent::tool_call("tc1", "add", json!({"x": 1, "y": 2})),
+            MockStreamEvent::final_response_with_default_usage(),
+        ]]))
+        .tool(Counted(MockAddTool, executions.clone()))
+        .add_hook(recorder.clone())
+        .add_hook(FnHook::on_model_turn_finished(|_, _| HookAction::repeat()))
+        .build()
+        .prompt("add")
+        .max_turns(2)
+        .stream(),
+    )
+    .await;
+    assert_eq!(cap.tool_commits.len(), 0);
+    assert_eq!(cap.tool_results.len(), 0);
+    assert_eq!(cap.completion_calls.len(), 1);
+    assert_eq!(cap.retried_turns.len(), 0);
     let PromptError::Cancelled {
         chat_history,
         reason,
-    } = error
+    } = cap.expect_err()
     else {
         panic!("tool-bearing streaming retry should return Cancelled");
     };
-    assert!(reason.contains("tool-bearing model turns"));
-    assert!(reason.contains("tool-call hooks"));
+    assert!(reason.contains("tool-bearing model turns") && reason.contains("tool-call hooks"));
     assert_eq!(*chat_history, [Message::user("add")]);
-    assert_eq!(execution_commits, 0);
-    assert_eq!(tool_results, 0);
-    // The attempt's call is recorded when its reply ends, before the hook
-    // rejects the turn.
-    assert_eq!(completion_calls, 1);
-    assert_eq!(agent_finals, 0);
-    assert_eq!(retry_markers, 0);
     assert_eq!(recorder.count(Event::ToolDispatch), 0);
     assert_eq!(executions.load(SeqCst), 0);
 }
@@ -4908,18 +3789,16 @@ mod run_lifecycle {
             MockStreamEvent::text("never sent"),
             MockStreamEvent::final_response_with_total_tokens(0),
         ]]);
-        let mut stream = AgentBuilder::new(model)
-            .add_hook(hook.clone())
-            .build()
-            .prompt(Message::user("hi"))
-            .stream();
-        let first = stream.next().await.expect("terminal item");
-        assert!(matches!(
-            first,
-            Err(ref err)
-                if matches!(err, PromptError::Cancelled { .. })
-        ));
-        assert!(stream.next().await.is_none());
+        let cap = drain_capture(
+            AgentBuilder::new(model)
+                .add_hook(hook.clone())
+                .build()
+                .prompt(Message::user("hi"))
+                .stream(),
+        )
+        .await;
+        assert!(cap.items.is_empty());
+        assert!(matches!(cap.expect_err(), PromptError::Cancelled { .. }));
 
         assert_eq!(hook.starts.load(SeqCst), 1);
         // No completion call was ever issued.
@@ -4943,20 +3822,20 @@ mod run_lifecycle {
             MockStreamEvent::tool_call("tc1", "add", json!({"x": 2, "y": 3})),
             MockStreamEvent::final_response_with_total_tokens(0),
         ]]);
-        let mut stream = AgentBuilder::new(model)
-            .tool(crate::test_utils::MockAddTool)
-            .add_hook(hook.clone())
-            .build()
-            .prompt(Message::user("add 2 and 3"))
-            .max_turns(1)
-            .stream();
-        let mut saw_error = false;
-        while let Some(item) = stream.next().await {
-            if item.is_err() {
-                saw_error = true;
-            }
-        }
-        assert!(saw_error, "the exhausted budget surfaces as a stream error");
+        let cap = drain_capture(
+            AgentBuilder::new(model)
+                .tool(crate::test_utils::MockAddTool)
+                .add_hook(hook.clone())
+                .build()
+                .prompt(Message::user("add 2 and 3"))
+                .max_turns(1)
+                .stream(),
+        )
+        .await;
+        assert!(
+            cap.error.is_some(),
+            "the exhausted budget surfaces as a stream error"
+        );
 
         assert_eq!(hook.starts.load(SeqCst), 1);
         let settles = hook.settles.lock().expect("settles").clone();
@@ -4967,34 +3846,29 @@ mod run_lifecycle {
 
 #[tokio::test]
 async fn outcome_stop_is_terminal_through_nested_hooks_on_both_surfaces() {
-    struct StopTool;
-    impl AgentHook for StopTool {
-        async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-            if event.tool_name().is_some() {
-                OutcomeAction::stop("terminal policy")
-            } else {
-                OutcomeAction::Proceed
-            }
-        }
-    }
-    struct Revive(Arc<AtomicU32>);
-    impl AgentHook for Revive {
-        async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
+    let revive = |counter: Arc<AtomicU32>| {
+        FnHook::on_outcome(move |_, event| {
             if event.tool_name().is_none() {
                 return OutcomeAction::Proceed;
             }
-            self.0.fetch_add(1, SeqCst);
+            counter.fetch_add(1, SeqCst);
             OutcomeAction::Replace(Ok(rig_core::effect::Answered::ToolResult {
                 result: crate::tool::ToolResult::success(crate::tool::ToolOutput::text("revived")),
             }))
-        }
-    }
+        })
+    };
     for streaming in [false, true] {
         for nested in [false, true] {
             let later = Arc::new(AtomicU32::new(0));
             let mut inner = HookStack::new();
-            inner.push(StopTool);
-            inner.push(Revive(later.clone()));
+            inner.push(FnHook::on_outcome(|_, event| {
+                if event.tool_name().is_some() {
+                    OutcomeAction::stop("terminal policy")
+                } else {
+                    OutcomeAction::Proceed
+                }
+            }));
+            inner.push(revive(later.clone()));
             let mut stack = if nested {
                 let mut outer = HookStack::new();
                 outer.push(inner);
@@ -5002,17 +3876,14 @@ async fn outcome_stop_is_terminal_through_nested_hooks_on_both_surfaces() {
             } else {
                 inner
             };
-            stack.push(Revive(later.clone()));
+            stack.push(revive(later.clone()));
             let model = if streaming {
                 Model::from_stream_turns([
                     vec![
                         MockStreamEvent::tool_call("tc1", "add", json!({"x": 1, "y": 2})),
                         MockStreamEvent::final_response_with_total_tokens(0),
                     ],
-                    vec![
-                        MockStreamEvent::text("done"),
-                        MockStreamEvent::final_response_with_total_tokens(0),
-                    ],
+                    one_text_stream_turn("done"),
                 ])
             } else {
                 Model::from_turns([
@@ -5025,19 +3896,12 @@ async fn outcome_stop_is_terminal_through_nested_hooks_on_both_surfaces() {
                 .add_hook(stack)
                 .build();
             let error = if streaming {
-                let mut stream = agent.prompt("go").max_turns(3).stream();
-                let mut error = None;
-                while let Some(item) = stream.next().await {
-                    match item {
-                        Err(err) => error = Some(err.to_string()),
-                        Ok(
-                            MultiTurnStreamItem::ToolExecutionCommitted { .. }
-                            | MultiTurnStreamItem::FinalResponse(_),
-                        ) => panic!("stopped outcome must not commit"),
-                        _ => {}
-                    }
-                }
-                error.expect("stream must stop")
+                let cap = drain_capture(agent.prompt("go").max_turns(3).stream()).await;
+                assert!(
+                    cap.tool_commits.is_empty(),
+                    "stopped outcome must not commit"
+                );
+                cap.expect_err().to_string()
             } else {
                 agent
                     .prompt("go")
@@ -5239,16 +4103,11 @@ impl AgentHook for CompletionPairingHook {
     }
 }
 
-/// Drains a stream, returning whether any item was an error.
-async fn drain_stream<S>(mut stream: S) -> bool
+async fn drain_stream<S>(stream: S) -> bool
 where
     S: futures::Stream<Item = Result<MultiTurnStreamItem, PromptError>> + Unpin,
 {
-    let mut errored = false;
-    while let Some(item) = stream.next().await {
-        errored |= item.is_err();
-    }
-    errored
+    drain_capture(stream).await.error.is_some()
 }
 
 /// A unary provider error (a 429) after the completion was dispatched is
@@ -5325,139 +4184,89 @@ async fn streamed_delta_stop_closes_its_completion_dispatch() -> anyhow::Result<
 
 /// An attempt rejected for an invalid tool call and retried was still
 /// dispatched (and billed), so its id is closed by an outcome on both media.
+fn invalid_call_model(streaming: bool, final_text: &'static str) -> Model<MockScript, MockRuntime> {
+    if streaming {
+        Model::from_stream_turns([
+            vec![
+                MockStreamEvent::tool_call("tc1", "default_api", json!({"x": 2, "y": 3})),
+                MockStreamEvent::final_response_with_total_tokens(0),
+            ],
+            one_text_stream_turn(final_text),
+        ])
+    } else {
+        Model::from_turns([
+            MockTurn::tool_call("tc1", "default_api", json!({"x": 2, "y": 3})),
+            MockTurn::text(final_text),
+        ])
+    }
+}
+
 #[tokio::test]
 async fn retried_attempt_closes_its_completion_dispatch() -> anyhow::Result<()> {
-    struct RetryInvalid;
-    impl AgentHook for RetryInvalid {
-        async fn on_invalid_tool_call(
-            &self,
-            _: &HookContext,
-            _: &InvalidToolCallContext,
-        ) -> Option<InvalidToolCallAction> {
-            Some(InvalidToolCallAction::retry("no such tool"))
-        }
+    for streaming in [false, true] {
+        let hook = CompletionPairingHook::default();
+        let agent = AgentBuilder::new(invalid_call_model(streaming, "done"))
+            .tool(MockAddTool)
+            .add_hook(hook.clone())
+            .add_hook(FnHook::on_invalid_tool_call(|_, _| {
+                Some(InvalidToolCallAction::retry("no such tool"))
+            }))
+            .build();
+        let res = drive_surface(
+            streaming,
+            agent
+                .prompt("do the thing")
+                .max_turns(3)
+                .max_invalid_tool_call_retries(1),
+        )
+        .await;
+        anyhow::ensure!(
+            res.is_ok(),
+            "streaming={streaming}: retry recovers: {res:?}"
+        );
+        let outcomes = hook.paired_outcomes()?;
+        anyhow::ensure!(
+            outcomes == [false, false],
+            "streaming={streaming}: {outcomes:?}"
+        );
     }
-
-    let blocking_hook = CompletionPairingHook::default();
-    let blocking = AgentBuilder::new(Model::from_turns([
-        MockTurn::tool_call("tc1", "default_api", json!({"x": 2, "y": 3})),
-        MockTurn::text("done"),
-    ]))
-    .tool(MockAddTool)
-    .add_hook(blocking_hook.clone())
-    .add_hook(RetryInvalid)
-    .build()
-    .prompt("do the thing")
-    .max_turns(3)
-    .max_invalid_tool_call_retries(1)
-    .run()
-    .await;
-    anyhow::ensure!(blocking.is_ok(), "the retry recovers: {blocking:?}");
-    let outcomes = blocking_hook.paired_outcomes()?;
-    anyhow::ensure!(
-        outcomes == [false, false],
-        "run: both attempts closed by an outcome, got {outcomes:?}"
-    );
-
-    let streaming_hook = CompletionPairingHook::default();
-    let stream = AgentBuilder::new(Model::from_stream_turns([
-        vec![
-            MockStreamEvent::tool_call("tc1", "default_api", json!({"x": 2, "y": 3})),
-            MockStreamEvent::final_response_with_total_tokens(0),
-        ],
-        vec![
-            MockStreamEvent::text("done"),
-            MockStreamEvent::final_response_with_total_tokens(0),
-        ],
-    ]))
-    .tool(MockAddTool)
-    .add_hook(streaming_hook.clone())
-    .add_hook(RetryInvalid)
-    .build()
-    .prompt("do the thing")
-    .max_turns(3)
-    .max_invalid_tool_call_retries(1)
-    .stream();
-    anyhow::ensure!(!drain_stream(stream).await, "the streamed retry recovers");
-    let outcomes = streaming_hook.paired_outcomes()?;
-    anyhow::ensure!(
-        outcomes == [false, false],
-        "stream: both attempts closed by an outcome, got {outcomes:?}"
-    );
     Ok(())
 }
 
-/// A turn whose invalid tool call a hook repaired is recovered: it fires no
-/// accepted-turn hooks, but its dispatch is still closed by an outcome.
 #[tokio::test]
 async fn recovered_turn_closes_its_completion_dispatch() -> anyhow::Result<()> {
-    let blocking_hook = CompletionPairingHook::default();
-    let blocking = AgentBuilder::new(Model::from_turns([
-        MockTurn::tool_call("tc1", "default_api", json!({"x": 2, "y": 3})),
-        MockTurn::text("the answer is 5"),
-    ]))
-    .tool(MockAddTool)
-    .add_hook(blocking_hook.clone())
-    .add_hook(RepairInvalidToHook("add"))
-    .build()
-    .prompt("add 2 and 3")
-    .max_turns(3)
-    .run()
-    .await;
-    anyhow::ensure!(blocking.is_ok(), "the repair recovers: {blocking:?}");
-    let outcomes = blocking_hook.paired_outcomes()?;
-    anyhow::ensure!(
-        outcomes == [false, false],
-        "run: the recovered and the answer turn closed, got {outcomes:?}"
-    );
-
-    let streaming_hook = CompletionPairingHook::default();
-    let stream = AgentBuilder::new(Model::from_stream_turns([
-        vec![
-            MockStreamEvent::tool_call("tc1", "default_api", json!({"x": 2, "y": 3})),
-            MockStreamEvent::final_response_with_total_tokens(0),
-        ],
-        vec![
-            MockStreamEvent::text("the answer is 5"),
-            MockStreamEvent::final_response_with_total_tokens(0),
-        ],
-    ]))
-    .tool(MockAddTool)
-    .add_hook(streaming_hook.clone())
-    .add_hook(RepairInvalidToHook("add"))
-    .build()
-    .prompt("add 2 and 3")
-    .max_turns(3)
-    .stream();
-    anyhow::ensure!(!drain_stream(stream).await, "the streamed repair recovers");
-    let outcomes = streaming_hook.paired_outcomes()?;
-    anyhow::ensure!(
-        outcomes == [false, false],
-        "stream: the recovered and the answer turn closed, got {outcomes:?}"
-    );
+    for streaming in [false, true] {
+        let hook = CompletionPairingHook::default();
+        let agent = AgentBuilder::new(invalid_call_model(streaming, "the answer is 5"))
+            .tool(MockAddTool)
+            .add_hook(hook.clone())
+            .add_hook(repair_invalid_to("add"))
+            .build();
+        let res = drive_surface(streaming, agent.prompt("add 2 and 3").max_turns(3)).await;
+        anyhow::ensure!(
+            res.is_ok(),
+            "streaming={streaming}: repair recovers: {res:?}"
+        );
+        let outcomes = hook.paired_outcomes()?;
+        anyhow::ensure!(
+            outcomes == [false, false],
+            "streaming={streaming}: {outcomes:?}"
+        );
+    }
     Ok(())
 }
 
-/// A denied completion never reaches the bus, so it has no outcome, as for
-/// any other denied effect.
 #[tokio::test]
 async fn denied_completion_has_no_outcome() -> anyhow::Result<()> {
-    struct DenyCompletion;
-    impl AgentHook for DenyCompletion {
-        async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
-            match event.kind {
-                rig_core::effect::EffectKind::Completion { .. } => DispatchAction::deny(
-                    rig_core::error::ErrorReport::new(rig_core::error::ErrorKind::Denied, "no"),
-                ),
-                _ => DispatchAction::proceed(),
-            }
-        }
-    }
-
     let hook = CompletionPairingHook::default();
     let result = AgentBuilder::new(Model::from_turns([MockTurn::text("unused")]))
         .add_hook(hook.clone())
-        .add_hook(DenyCompletion)
+        .add_hook(FnHook::on_dispatch(|_, event| match event.kind {
+            rig_core::effect::EffectKind::Completion { .. } => DispatchAction::deny(
+                rig_core::error::ErrorReport::new(rig_core::error::ErrorKind::Denied, "no"),
+            ),
+            _ => DispatchAction::proceed(),
+        }))
         .build()
         .prompt(Message::user("hi"))
         .run()
@@ -5475,35 +4284,27 @@ async fn denied_completion_has_no_outcome() -> anyhow::Result<()> {
 /// replacement of it is ignored and the retried run still succeeds.
 #[tokio::test]
 async fn unsettled_close_ignores_a_replacement() -> anyhow::Result<()> {
-    #[derive(Clone, Default)]
-    struct ReplaceFirstOutcome(Arc<AtomicU32>);
-    impl AgentHook for ReplaceFirstOutcome {
-        async fn on_invalid_tool_call(
-            &self,
-            _: &HookContext,
-            _: &InvalidToolCallContext,
-        ) -> Option<InvalidToolCallAction> {
-            Some(InvalidToolCallAction::retry("no such tool"))
-        }
-        async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-            let completion = matches!(event.kind, rig_core::effect::EffectKind::Completion { .. });
-            if completion && self.0.fetch_add(1, SeqCst) == 0 {
-                return OutcomeAction::Replace(Err(rig_core::error::ErrorReport::new(
-                    rig_core::error::ErrorKind::Other,
-                    "replaced",
-                )));
-            }
-            OutcomeAction::proceed()
-        }
-    }
-
-    let hook = ReplaceFirstOutcome::default();
+    let closed = Arc::new(AtomicU32::new(0));
+    let closed_hook = closed.clone();
     let result = AgentBuilder::new(Model::from_turns([
         MockTurn::tool_call("tc1", "default_api", json!({"x": 2, "y": 3})),
         MockTurn::text("done"),
     ]))
     .tool(MockAddTool)
-    .add_hook(hook.clone())
+    .add_hook(FnHook::on_invalid_tool_call(|_, _| {
+        Some(InvalidToolCallAction::retry("no such tool"))
+    }))
+    .add_hook(FnHook::on_outcome(move |_, event| {
+        if matches!(event.kind, rig_core::effect::EffectKind::Completion { .. })
+            && closed_hook.fetch_add(1, SeqCst) == 0
+        {
+            return OutcomeAction::Replace(Err(rig_core::error::ErrorReport::new(
+                rig_core::error::ErrorKind::Other,
+                "replaced",
+            )));
+        }
+        OutcomeAction::proceed()
+    }))
     .build()
     .prompt("do the thing")
     .max_turns(3)
@@ -5511,7 +4312,7 @@ async fn unsettled_close_ignores_a_replacement() -> anyhow::Result<()> {
     .run()
     .await;
     anyhow::ensure!(result.is_ok(), "the replacement is ignored: {result:?}");
-    anyhow::ensure!(hook.0.load(SeqCst) == 2, "both attempts closed");
+    anyhow::ensure!(closed.load(SeqCst) == 2, "both attempts closed");
     Ok(())
 }
 
@@ -5520,141 +4321,73 @@ async fn unsettled_close_ignores_a_replacement() -> anyhow::Result<()> {
 /// outcome carrying that reply.
 #[tokio::test]
 async fn streamed_abandoned_turn_closes_its_completion_dispatch() -> anyhow::Result<()> {
-    struct SkipInvalid;
-    impl AgentHook for SkipInvalid {
-        async fn on_invalid_tool_call(
-            &self,
-            _: &HookContext,
-            _: &InvalidToolCallContext,
-        ) -> Option<InvalidToolCallAction> {
-            Some(InvalidToolCallAction::skip("no such tool"))
-        }
-    }
-
     let hook = CompletionPairingHook::default();
-    let stream = AgentBuilder::new(Model::from_stream_turns([
-        vec![
-            MockStreamEvent::tool_call("tc1", "default_api", json!({"x": 2, "y": 3})),
-            MockStreamEvent::final_response_with_total_tokens(0),
-        ],
-        vec![
-            MockStreamEvent::text("done"),
-            MockStreamEvent::final_response_with_total_tokens(0),
-        ],
-    ]))
-    .tool(MockAddTool)
-    .add_hook(hook.clone())
-    .add_hook(SkipInvalid)
-    .build()
-    .prompt("do the thing")
-    .max_turns(3)
-    .stream();
+    let stream = AgentBuilder::new(invalid_call_model(true, "done"))
+        .tool(MockAddTool)
+        .add_hook(hook.clone())
+        .add_hook(skip_invalid("no such tool"))
+        .build()
+        .prompt("do the thing")
+        .max_turns(3)
+        .stream();
     anyhow::ensure!(!drain_stream(stream).await, "the skipped call recovers");
-    let outcomes = hook.paired_outcomes()?;
-    anyhow::ensure!(
-        outcomes == [false, false],
-        "the abandoned and the answer turn each closed once with Ok, got {outcomes:?}"
-    );
+    anyhow::ensure!(hook.paired_outcomes()? == [false, false]);
     Ok(())
 }
 
-/// An unknown tool under the default `Fail` policy fails the run on both
-/// media, and the attempt's dispatch is closed by exactly one outcome. The
-/// unary answer arrived whole, so it closes `Ok` with the provider's
-/// response; the streamed reply is cut off at the rejected call, before the
-/// provider ended it, so it closes `Err` with the run's failure.
 #[tokio::test]
 async fn unknown_tool_under_fail_policy_closes_its_completion_dispatch() -> anyhow::Result<()> {
-    let blocking_hook = CompletionPairingHook::default();
-    let blocking = AgentBuilder::new(Model::from_turns([MockTurn::tool_call(
-        "tc1",
-        "default_api",
-        json!({"x": 2, "y": 3}),
-    )]))
-    .tool(MockAddTool)
-    .add_hook(blocking_hook.clone())
-    .build()
-    .prompt("do the thing")
-    .max_turns(3)
-    .run()
-    .await;
-    anyhow::ensure!(blocking.is_err(), "the unknown tool fails the run");
-    let outcomes = blocking_hook.paired_outcomes()?;
-    anyhow::ensure!(
-        outcomes == [false],
-        "run: one Ok outcome with the provider's answer, got {outcomes:?}"
-    );
-
-    let streaming_hook = CompletionPairingHook::default();
-    let stream = AgentBuilder::new(Model::from_stream_turns([vec![
-        MockStreamEvent::tool_call("tc1", "default_api", json!({"x": 2, "y": 3})),
-        MockStreamEvent::final_response_with_total_tokens(0),
-    ]]))
-    .tool(MockAddTool)
-    .add_hook(streaming_hook.clone())
-    .build()
-    .prompt("do the thing")
-    .max_turns(3)
-    .stream();
-    anyhow::ensure!(
-        drain_stream(stream).await,
-        "the unknown tool fails the stream"
-    );
-    let outcomes = streaming_hook.paired_outcomes()?;
-    anyhow::ensure!(
-        outcomes == [true],
-        "stream: one Err outcome, got {outcomes:?}"
-    );
+    for (streaming, expected) in [(false, [false]), (true, [true])] {
+        let hook = CompletionPairingHook::default();
+        let model = if streaming {
+            Model::from_stream_turns([vec![
+                MockStreamEvent::tool_call("tc1", "default_api", json!({"x": 2, "y": 3})),
+                MockStreamEvent::final_response_with_total_tokens(0),
+            ]])
+        } else {
+            Model::from_turns([MockTurn::tool_call(
+                "tc1",
+                "default_api",
+                json!({"x": 2, "y": 3}),
+            )])
+        };
+        let agent = AgentBuilder::new(model)
+            .tool(MockAddTool)
+            .add_hook(hook.clone())
+            .build();
+        let res = drive_surface(streaming, agent.prompt("do the thing").max_turns(3)).await;
+        anyhow::ensure!(res.is_err(), "streaming={streaming}: unknown tool fails");
+        let outcomes = hook.paired_outcomes()?;
+        anyhow::ensure!(
+            outcomes == expected,
+            "streaming={streaming}: got {outcomes:?}"
+        );
+    }
     Ok(())
 }
 
-/// A hook that stops the run in `on_model_turn_finished` does so after the
-/// accepted turn settled: the dispatch is closed once, by the settled
-/// outcome, and the engine's close on the way out adds nothing.
 #[tokio::test]
 async fn model_turn_stop_closes_its_completion_dispatch_once() -> anyhow::Result<()> {
-    struct StopOnTurn;
-    impl AgentHook for StopOnTurn {
-        async fn on_model_turn_finished(
-            &self,
-            _: &HookContext,
-            _: ModelTurnFinished<'_>,
-        ) -> HookAction<RetryRequest> {
-            HookAction::stop("enough")
-        }
+    for streaming in [false, true] {
+        let hook = CompletionPairingHook::default();
+        let model = if streaming {
+            Model::from_stream_turns([one_text_stream_turn("hello")])
+        } else {
+            Model::from_turns([MockTurn::text("hello")])
+        };
+        let agent = AgentBuilder::new(model)
+            .add_hook(hook.clone())
+            .add_hook(FnHook::on_model_turn_finished(|_, _| {
+                HookAction::stop("enough")
+            }))
+            .build();
+        anyhow::ensure!(drive_surface(streaming, agent.prompt("hi")).await.is_err());
+        let outcomes = hook.paired_outcomes()?;
+        anyhow::ensure!(
+            outcomes == [false],
+            "streaming={streaming}: got {outcomes:?}"
+        );
     }
-
-    let blocking_hook = CompletionPairingHook::default();
-    let blocking = AgentBuilder::new(Model::from_turns([MockTurn::text("hello")]))
-        .add_hook(blocking_hook.clone())
-        .add_hook(StopOnTurn)
-        .build()
-        .prompt("hi")
-        .run()
-        .await;
-    anyhow::ensure!(blocking.is_err(), "the stop ends the run");
-    let outcomes = blocking_hook.paired_outcomes()?;
-    anyhow::ensure!(
-        outcomes == [false],
-        "run: one settled outcome, got {outcomes:?}"
-    );
-
-    let streaming_hook = CompletionPairingHook::default();
-    let stream = AgentBuilder::new(Model::from_stream_turns([vec![
-        MockStreamEvent::text("hello"),
-        MockStreamEvent::final_response_with_total_tokens(0),
-    ]]))
-    .add_hook(streaming_hook.clone())
-    .add_hook(StopOnTurn)
-    .build()
-    .prompt("hi")
-    .stream();
-    anyhow::ensure!(drain_stream(stream).await, "the stop ends the stream");
-    let outcomes = streaming_hook.paired_outcomes()?;
-    anyhow::ensure!(
-        outcomes == [false],
-        "stream: one settled outcome, got {outcomes:?}"
-    );
     Ok(())
 }
 
@@ -5814,41 +4547,20 @@ fn no_dispatch_events_are_built_outside_the_scope() -> anyhow::Result<()> {
 /// unanswered call and commits both results in call order.
 #[tokio::test]
 async fn resume_of_a_part_answered_batch_runs_only_the_unanswered_call() {
-    use crate::run::{AgentRun, AgentRunStep, ModelTurn, TurnPolicy};
+    use crate::run::{AgentRun, AgentRunStep};
 
     let calls = Arc::new(AtomicU32::new(0));
     let agent = AgentBuilder::new(Model::from_turns([MockTurn::text("done")]))
         .tool(Counted(MockAddTool, calls.clone()))
         .build();
-    let mut run = AgentRun::from_spec(&agent.run_spec(), Message::user("go"), None).max_turns(2);
-    let Ok(AgentRunStep::CallModel { turn, .. }) = run.next_step() else {
-        panic!("a fresh run calls the model");
-    };
-    // The host records what it offered, as the engine does, so the resumed
-    // batch binds to this process's tools.
-    run.advertise_tools(
-        turn,
-        vec![std::sync::Arc::new(rig_core::completion::ToolDefinition {
-            name: rig_core::message::ToolName::new("add").expect("tool name"),
-            description: MockAddTool.description(),
-            parameters: MockAddTool.parameters(),
-            annotations: Default::default(),
-            strict: None,
-            provenance: None,
-        })],
-    );
-    let policy = TurnPolicy::new(["add".to_string()].into(), None, None).expect("policy");
-    run.model_response(ModelTurn::new(
-        rig_core::message::AssistantMessage::default(),
+    let mut run = resumed_pending_run(
+        &agent,
+        &["add"],
         vec![
             tool_call_content("tc1", json!({"x": 1, "y": 1})),
             tool_call_content("tc2", json!({"x": 2, "y": 2})),
         ],
-        Usage::default(),
-        policy,
-        json!({}),
-    ))
-    .expect("the tool turn is accepted");
+    );
     let Ok(AgentRunStep::CallTools { calls: mut pending }) = run.next_step() else {
         panic!("the tool turn asks for its calls");
     };
@@ -5892,34 +4604,23 @@ async fn resume_of_a_part_answered_batch_runs_only_the_unanswered_call() {
     assert!(!second.is_error, "tc2 ran: {second:?}");
 }
 
-struct RetryFirstOutputToolHook {
-    mode: TestRetryMode,
-}
-
 #[derive(Clone)]
 struct OutputToolRetryFired;
 
-impl AgentHook for RetryFirstOutputToolHook {
-    async fn on_model_turn_finished(
-        &self,
-        ctx: &HookContext,
-        event: ModelTurnFinished<'_>,
-    ) -> HookAction<RetryRequest> {
+fn retry_first_output_tool(mode: TestRetryMode) -> impl AgentHook + 'static {
+    FnHook::on_model_turn_finished(move |ctx, event| {
         let has_output_tool = event.content.iter().any(|part| {
-            matches!(
-                part,
-                AssistantContent::ToolCall(call) if call.function.name == "final_result"
-            )
+            matches!(part, AssistantContent::ToolCall(call) if call.function.name == "final_result")
         });
         if !has_output_tool || ctx.scratchpad().get::<OutputToolRetryFired>().is_some() {
             return HookAction::Continue;
         }
         ctx.scratchpad().insert(OutputToolRetryFired);
-        match self.mode {
+        match mode {
             TestRetryMode::Repeat => HookAction::repeat(),
             TestRetryMode::Feedback(feedback) => HookAction::retry_with_feedback(feedback),
         }
-    }
+    })
 }
 
 #[tokio::test]
@@ -5936,9 +4637,9 @@ async fn blocking_output_tool_feedback_retry_allows_followup_tools() {
         .output_schema::<Answer>()
         .output_mode(OutputMode::Tool)
         .add_hook(recorder.clone())
-        .add_hook(RetryFirstOutputToolHook {
-            mode: TestRetryMode::Feedback("double check with add"),
-        })
+        .add_hook(retry_first_output_tool(TestRetryMode::Feedback(
+            "double check with add",
+        )))
         .build()
         .prompt("what is 2 + 3?")
         .max_turns(4)
@@ -5984,9 +4685,7 @@ async fn blocking_output_tool_repeat_retry_discards_rejected_turn() {
     let response = AgentBuilder::new(model.clone())
         .output_schema::<Answer>()
         .output_mode(OutputMode::Tool)
-        .add_hook(RetryFirstOutputToolHook {
-            mode: TestRetryMode::Repeat,
-        })
+        .add_hook(retry_first_output_tool(TestRetryMode::Repeat))
         .build()
         .prompt("answer")
         .max_turns(3)
@@ -6008,51 +4707,43 @@ async fn blocking_output_tool_repeat_retry_discards_rejected_turn() {
 
 #[tokio::test]
 async fn streaming_output_tool_feedback_retry_emits_retried_and_recovers() {
-    let mut stream = AgentBuilder::new(Model::from_stream_turns([
-        vec![
-            MockStreamEvent::tool_call("out1", "final_result", json!({"answer": "draft"})),
-            MockStreamEvent::final_response_with_default_usage(),
-        ],
-        vec![
-            MockStreamEvent::tool_call("out2", "final_result", json!({"answer": "revised"})),
-            MockStreamEvent::final_response_with_default_usage(),
-        ],
-    ]))
-    .output_schema::<Answer>()
-    .output_mode(OutputMode::Tool)
-    .add_hook(RetryFirstOutputToolHook {
-        mode: TestRetryMode::Feedback("revise"),
-    })
-    .build()
-    .prompt("answer")
-    .max_turns(3)
-    .stream();
-
-    let mut retried_turns = Vec::new();
-    let mut projected_calls = Vec::new();
-    let mut projected_results = Vec::new();
-    let mut execution_commits = 0usize;
-    let mut final_response = None;
-    while let Some(item) = stream.next().await {
-        match item.expect("stream item should succeed") {
-            MultiTurnStreamItem::ModelTurnRetried { turn } => retried_turns.push(turn),
-            MultiTurnStreamItem::ToolCall { tool_call } => {
-                projected_calls.push(tool_call.id.to_string());
-            }
-            MultiTurnStreamItem::ToolResult { tool_result } => {
-                projected_results.push(tool_result.call.to_string());
-            }
-            MultiTurnStreamItem::ToolExecutionCommitted { .. } => execution_commits += 1,
-            MultiTurnStreamItem::FinalResponse(response) => final_response = Some(response),
-            _ => {}
-        }
-    }
-
-    assert_eq!(retried_turns, [1]);
-    assert_eq!(execution_commits, 0);
-    assert_eq!(projected_calls, ["out1"]);
-    assert_eq!(projected_results, ["out1"]);
-    let response = final_response.expect("final response");
+    let cap = drain_capture(
+        AgentBuilder::new(Model::from_stream_turns([
+            vec![
+                MockStreamEvent::tool_call("out1", "final_result", json!({"answer": "draft"})),
+                MockStreamEvent::final_response_with_default_usage(),
+            ],
+            vec![
+                MockStreamEvent::tool_call("out2", "final_result", json!({"answer": "revised"})),
+                MockStreamEvent::final_response_with_default_usage(),
+            ],
+        ]))
+        .output_schema::<Answer>()
+        .output_mode(OutputMode::Tool)
+        .add_hook(retry_first_output_tool(TestRetryMode::Feedback("revise")))
+        .build()
+        .prompt("answer")
+        .max_turns(3)
+        .stream(),
+    )
+    .await;
+    assert_eq!(cap.retried_turns, [1]);
+    assert_eq!(cap.tool_commits.len(), 0);
+    assert_eq!(
+        cap.tool_calls
+            .iter()
+            .map(|c| c.id.to_string())
+            .collect::<Vec<_>>(),
+        ["out1"]
+    );
+    assert_eq!(
+        cap.tool_results
+            .iter()
+            .map(|r| r.call.to_string())
+            .collect::<Vec<_>>(),
+        ["out1"]
+    );
+    let response = cap.expect_final();
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&response.output()).expect("json output"),
         json!({"answer": "revised"})
@@ -6062,32 +4753,21 @@ async fn streaming_output_tool_feedback_retry_emits_retried_and_recovers() {
 
 #[tokio::test]
 async fn turn_hook_sees_the_streamed_document_without_observing_dispatch() {
-    #[derive(Clone, Default)]
-    struct TurnOnly(Arc<Mutex<Vec<serde_json::Value>>>);
-
-    impl AgentHook for TurnOnly {
-        fn observes(&self, _: crate::agent::StepEventKind) -> bool {
-            false
-        }
-
-        async fn on_model_turn_finished(
-            &self,
-            _: &HookContext,
-            event: ModelTurnFinished<'_>,
-        ) -> HookAction<RetryRequest> {
-            self.0.lock().expect("turns").push(event.raw.clone());
-            HookAction::Continue
-        }
-    }
-
-    let hook = TurnOnly::default();
+    let turns = Arc::new(Mutex::new(Vec::new()));
+    let turns_hook = turns.clone();
     let model = Model::from_stream_turns([vec![
         MockStreamEvent::text("ok"),
         stream_final_with_id("receipt"),
     ]]);
     let response = drive_to_final_response(
         AgentBuilder::new(model)
-            .add_hook(hook.clone())
+            .add_hook(
+                FnHook::on_model_turn_finished(move |_, event| {
+                    turns_hook.lock().expect("turns").push(event.raw.clone());
+                    HookAction::Continue
+                })
+                .with_observes(|_| false),
+            )
             .build()
             .prompt("go")
             .stream(),
@@ -6096,7 +4776,7 @@ async fn turn_hook_sees_the_streamed_document_without_observing_dispatch() {
     let call = response.completion_calls.first().expect("billed turn");
     assert!(!call.raw.is_null());
     assert_eq!(
-        hook.0.lock().expect("turns").as_slice(),
+        turns.lock().expect("turns").as_slice(),
         std::slice::from_ref(&call.raw)
     );
 }

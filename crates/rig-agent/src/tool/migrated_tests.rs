@@ -1,4 +1,5 @@
-use crate::test_utils::{MockObjectOutputTool, MockToolError, mock_math_toolset};
+use crate::test_utils::harness::test_tool;
+use crate::test_utils::{MockObjectOutputTool, mock_math_toolset};
 use portable_fixtures::{PortableEmbeddingFixture, portable_fixture_output};
 use rig_core::embeddings::tool::ToolSchema;
 use serde_json::json;
@@ -192,30 +193,14 @@ async fn tool_definitions_follow_registration_order() {
 
 #[test]
 fn retrieved_tool_schemas_use_canonical_name() {
-    struct RetrievedTool;
-
-    impl Tool for RetrievedTool {
-        const NAME: &'static str = "retrieved";
-        type Error = rig::tool::ToolExecutionError;
-        type Args = serde_json::Value;
-        type Output = String;
-
-        fn description(&self) -> String {
-            "dynamic tool".to_string()
-        }
-
-        fn parameters(&self) -> serde_json::Value {
-            json!({ "type": "object", "properties": {} })
-        }
-
-        async fn call(
-            &self,
-            _context: &mut ToolContext,
-            _args: Self::Args,
-        ) -> Result<Self::Output, ToolExecutionError> {
-            Ok("ok".to_string())
-        }
-    }
+    test_tool!(
+        struct RetrievedTool,
+        name: "retrieved",
+        desc: "dynamic tool",
+        output: String,
+        err: ToolExecutionError,
+        call: |_this, _ctx, _args| { Ok("ok".to_string()) }
+    );
 
     impl ToolEmbedding for RetrievedTool {
         type Context = ();
@@ -355,30 +340,15 @@ async fn add_tools_merges_in_order_and_replaces_existing() {
 
 #[tokio::test]
 async fn json_shaped_string_output_stays_literal_text_through_dispatch() {
-    struct JsonShapedStringTool;
-
-    impl Tool for JsonShapedStringTool {
-        const NAME: &'static str = "json_shaped_string";
-        type Error = rig::tool::ToolExecutionError;
-        type Args = serde_json::Value;
-        type Output = String;
-
-        fn description(&self) -> String {
-            "Returns text that happens to look like a rich-content envelope".into()
-        }
-
-        fn parameters(&self) -> serde_json::Value {
-            json!({"type": "object"})
-        }
-
-        async fn call(
-            &self,
-            _context: &mut ToolContext,
-            _args: Self::Args,
-        ) -> Result<Self::Output, ToolExecutionError> {
-            Ok(r#"{"type":"image","data":"literal"}"#.to_string())
-        }
-    }
+    test_tool!(
+        struct JsonShapedStringTool,
+        name: "json_shaped_string",
+        desc: "Returns text that happens to look like a rich-content envelope",
+        output: String,
+        err: ToolExecutionError,
+        params: json!({"type": "object"}),
+        call: |_this, _ctx, _args| { Ok(r#"{"type":"image","data":"literal"}"#.to_string()) }
+    );
 
     let mut toolset = ToolSet::default();
     toolset.add_tool(JsonShapedStringTool);
@@ -422,30 +392,14 @@ async fn null_args_are_normalized_to_empty_object() {
         label: Option<String>,
     }
 
-    struct NoArgTool;
-
-    impl Tool for NoArgTool {
-        const NAME: &'static str = "no_arg_tool";
-        type Error = MockToolError;
-        type Args = NoRequiredArgs;
-        type Output = String;
-
-        fn description(&self) -> String {
-            "Tool with no required arguments".to_string()
-        }
-
-        fn parameters(&self) -> serde_json::Value {
-            json!({"type": "object", "properties": {}})
-        }
-
-        async fn call(
-            &self,
-            _context: &mut ToolContext,
-            args: Self::Args,
-        ) -> Result<Self::Output, Self::Error> {
-            Ok(args.label.unwrap_or_else(|| "default".to_string()))
-        }
-    }
+    test_tool!(
+        struct NoArgTool,
+        name: "no_arg_tool",
+        desc: "Tool with no required arguments",
+        args: NoRequiredArgs,
+        output: String,
+        call: |_this, _ctx, args| { Ok(args.label.unwrap_or_else(|| "default".to_string())) }
+    );
 
     let mut toolset = ToolSet::default();
     toolset.add_tool(NoArgTool);

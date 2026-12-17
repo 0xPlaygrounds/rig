@@ -1,6 +1,7 @@
 use super::ChatBot;
 use crate::AgentBuilder;
-use crate::agent::{AgentHook, HookAction, HookContext, ModelTurnFinished, RetryRequest};
+use crate::agent::HookAction;
+use crate::test_utils::harness::FnHook;
 use rig_core::Model;
 use rig_core::completion::Usage;
 use rig_core::test_utils::MockStreamEvent;
@@ -26,24 +27,6 @@ impl Write for Flushes {
     }
 }
 
-/// Asks for the first model turn again.
-#[derive(Default)]
-struct RetryOnce(AtomicBool);
-
-impl AgentHook for RetryOnce {
-    async fn on_model_turn_finished(
-        &self,
-        _ctx: &HookContext,
-        _event: ModelTurnFinished<'_>,
-    ) -> HookAction<RetryRequest> {
-        if self.0.swap(true, Ordering::SeqCst) {
-            HookAction::Continue
-        } else {
-            HookAction::repeat()
-        }
-    }
-}
-
 /// Each delta is flushed as it arrives, so the answer shows while it
 /// streams, and a turn asked for again is set apart from its retry: text
 /// already on the terminal cannot be taken back.
@@ -60,8 +43,15 @@ async fn an_answer_is_flushed_per_delta_and_a_retried_turn_is_marked() {
             MockStreamEvent::final_response(Usage::default()),
         ],
     ]);
+    let retried = AtomicBool::new(false);
     let agent = AgentBuilder::new(model)
-        .add_hook(RetryOnce::default())
+        .add_hook(FnHook::on_model_turn_finished(move |_, _| {
+            if retried.swap(true, Ordering::SeqCst) {
+                HookAction::Continue
+            } else {
+                HookAction::repeat()
+            }
+        }))
         .build();
     let mut out = Flushes::default();
 

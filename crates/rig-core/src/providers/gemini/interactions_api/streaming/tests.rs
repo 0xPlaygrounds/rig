@@ -1,138 +1,97 @@
+use serde_json::json;
+
+use super::super::tests::{
+    completed_with, config, delta, frame, input_of, start, stop, tool, wire as wire_for,
+};
+use super::super::{InteractionResume, Interactions};
 use super::*;
+use crate::completion::{CompletionRequest, CompletionResponse};
 use crate::message::{AssistantContent, Message};
-use crate::providers::gemini::GeminiConfig;
 use crate::streaming::{Item, StreamEvent};
 use crate::test_utils::history::{assert_every_variant, assert_restated_agrees, decode};
 use crate::wire::Mode;
-use serde_json::json;
-
-use super::super::{Interactions, create_request_body};
 
 fn wire() -> Interactions {
-    Interactions::new(GeminiConfig::new("test-key"), "gemini-2.5-pro")
+    wire_for("gemini-2.5-pro")
 }
 
-fn frame(value: serde_json::Value) -> WireFrame {
-    WireFrame::Text(value.to_string())
-}
-
-/// A whole interaction resource holding `steps`.
-fn whole(steps: Vec<serde_json::Value>) -> WireFrame {
+fn whole(steps: Vec<Value>) -> WireFrame {
     frame(json!({"id": "int_1", "status": "completed", "steps": steps}))
 }
 
-fn start(index: usize, step: serde_json::Value) -> WireFrame {
-    frame(json!({"event_type": "step.start", "index": index, "step": step}))
-}
-
-fn delta(index: usize, delta: serde_json::Value) -> WireFrame {
-    frame(json!({"event_type": "step.delta", "index": index, "delta": delta}))
-}
-
-fn stop(index: usize) -> WireFrame {
-    frame(json!({"event_type": "step.stop", "index": index}))
-}
-
 fn completed() -> WireFrame {
-    frame(json!({
-        "event_type": "interaction.completed",
-        "interaction": {"id": "int_1", "status": "completed"},
-    }))
+    completed_with(json!({"id": "int_1", "status": "completed"}))
 }
 
-/// The steps the decoded turn of `response` encodes to for the same model,
-/// with the tools its calls name declared: what follows the user's prompt,
-/// without the results the request boundary adds for its calls.
-fn replayed(response: &crate::completion::CompletionResponse) -> Vec<serde_json::Value> {
+fn replayed(response: &CompletionResponse) -> Vec<Value> {
     let turn = response.message().expect("a turn");
     let tools = match &turn {
-        Message::Assistant(turn) => turn
+        Message::Assistant(t) => t
             .tool_calls()
-            .map(|call| crate::completion::ToolDefinition {
-                name: call.function.name.clone(),
-                description: "A tool.".to_owned(),
-                parameters: json!({"type": "object", "properties": {}}),
-                annotations: Default::default(),
-                strict: None,
-                provenance: None,
-            })
-            .map(Into::into)
+            .map(|c| tool(c.function.name.as_str()).into())
             .collect(),
         _ => Vec::new(),
     };
-    let mut request =
-        crate::completion::CompletionRequest::from(vec![Message::user("hello"), turn]);
+    let mut request = CompletionRequest::from(vec![Message::user("hello"), turn]);
     request.tools = tools;
-    let request = <Completion as crate::wire::Operation>::prepare(
-        request,
-        &crate::wire::Wire::describe(&wire()),
-    )
-    .expect("the request is valid");
-    let body = create_request_body(&wire(), &request, None).expect("the request builds");
-    let mut steps = body
-        .get("input")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let mut steps = input_of(&wire(), request);
     steps.remove(0);
     steps.retain(|step| step["type"] != "function_result");
     steps
 }
 
-/// How a model output content item decodes, by its `type`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ContentKind {
     Text,
-    /// An image block, or an opaque one when it states no data or URI.
     Image,
-    /// Audio, video, a document, or a type rig does not know.
     Other,
 }
 
-fn content_kind(content: &serde_json::Value) -> ContentKind {
-    match content.get("type").and_then(serde_json::Value::as_str) {
+fn content_kind(content: &Value) -> ContentKind {
+    match content.get("type").and_then(Value::as_str) {
         Some("text") => ContentKind::Text,
         Some("image") => ContentKind::Image,
         _ => ContentKind::Other,
     }
 }
 
-/// How the decoder classifies the frame `data`.
-fn classify_interactions_frame(data: &str) -> WireEvent<InteractionsEvent> {
-    InteractionsDecoder::default().classify(WireFrame::Text(data.to_owned()))
+#[cfg(not(target_family = "wasm"))]
+fn sse_bytes(frames: &[&str]) -> bytes::Bytes {
+    bytes::Bytes::from(
+        frames
+            .iter()
+            .map(|e| format!("data: {e}\n\n"))
+            .collect::<String>(),
+    )
 }
 
-/// The Interactions wire bound to a transport answering with `frames` as
-/// one SSE body, driven through the full normalized path.
 #[cfg(not(target_family = "wasm"))]
 async fn drive_frames(
     frames: &[&str],
 ) -> (
-    Vec<Result<Item<StreamEvent>, String>>,
-    Result<crate::completion::CompletionResponse, ProviderError>,
+    Vec<Result<Item<StreamEvent>, ProviderError>>,
+    Result<CompletionResponse, ProviderError>,
 ) {
     use futures::StreamExt;
 
-    let sse_bytes = bytes::Bytes::from(
-        frames
-            .iter()
-            .map(|event| format!("data: {event}\n\n"))
-            .collect::<String>(),
+    let model = crate::driver::Model::new(
+        wire(),
+        crate::test_utils::MockStreamingClient {
+            sse_bytes: sse_bytes(frames),
+        },
     );
-    let model =
-        crate::driver::Model::new(wire(), crate::test_utils::MockStreamingClient { sse_bytes });
     let mut stream = model
-        .stream(crate::completion::CompletionRequest::new("hello"))
+        .stream(CompletionRequest::new("hello"))
         .expect("stream should open");
     let mut items = Vec::new();
     while let Some(item) = stream.next().await {
-        items.push(item.map_err(|error| error.to_string()));
+        items.push(item);
     }
     (items, stream.finish().await)
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn texts_of(items: &[Result<Item<StreamEvent>, String>]) -> Vec<&str> {
+fn texts_of(items: &[Result<Item<StreamEvent>, ProviderError>]) -> Vec<&str> {
     items
         .iter()
         .filter_map(|item| match item {
@@ -156,16 +115,12 @@ async fn provider_error_event_ends_the_stream_without_draining_later_frames() {
     let error_position = items
         .iter()
         .position(Result::is_err)
-        .expect("the provider error must reach the consumer");
+        .expect("provider error reaches consumer");
     assert_eq!(error_position, items.len() - 1, "got {items:?}");
     assert_eq!(texts_of(&items), ["hi"]);
     assert!(outcome.is_err());
 }
 
-/// A stream yields a cursor naming its interaction after
-/// `interaction.created` and after each event the API marks with an
-/// `event_id`; a stream that resumes an interaction names it without that
-/// event, and joins the step that was open.
 #[cfg(not(target_family = "wasm"))]
 #[tokio::test]
 async fn resume_points_yield_cursors() -> anyhow::Result<()> {
@@ -181,7 +136,7 @@ async fn resume_points_yield_cursors() -> anyhow::Result<()> {
     .await;
     let cursors: Vec<_> = items
         .iter()
-        .filter_map(|item| item.as_ref().ok().and_then(StreamCursor::of))
+        .filter_map(|i| i.as_ref().ok().and_then(StreamCursor::of))
         .collect();
     let cursor = |event_id: Option<&str>| StreamCursor {
         interaction_id: Some("int_1".to_owned()),
@@ -198,23 +153,17 @@ async fn resume_points_yield_cursors() -> anyhow::Result<()> {
     anyhow::ensure!(texts_of(&items) == ["hi"]);
     anyhow::ensure!(outcome.is_ok(), "{outcome:?}");
 
-    let resumed_frames = [
-        r#"{"event_type":"step.delta","event_id":"e5","index":1,"delta":{"type":"text","text":" again"}}"#,
-        r#"{"event_type":"step.stop","index":1}"#,
-        r#"{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed"}}"#,
-    ];
-    let sse_bytes = bytes::Bytes::from(
-        resumed_frames
-            .iter()
-            .map(|event| format!("data: {event}\n\n"))
-            .collect::<String>(),
-    );
     let resumed = crate::driver::Model::new(
-        super::super::InteractionResume::new(GeminiConfig::new("test-key"), "int_1")
-            .after_event("e2"),
-        crate::test_utils::MockStreamingClient { sse_bytes },
+        InteractionResume::new(config(), "int_1").after_event("e2"),
+        crate::test_utils::MockStreamingClient {
+            sse_bytes: sse_bytes(&[
+                r#"{"event_type":"step.delta","event_id":"e5","index":1,"delta":{"type":"text","text":" again"}}"#,
+                r#"{"event_type":"step.stop","index":1}"#,
+                r#"{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed"}}"#,
+            ]),
+        },
     );
-    let mut stream = resumed.stream(crate::completion::CompletionRequest::new("hello"))?;
+    let mut stream = resumed.stream(CompletionRequest::new("hello"))?;
     let mut cursors = Vec::new();
     while let Some(item) = stream.next().await {
         cursors.extend(StreamCursor::of(&item?));
@@ -224,8 +173,8 @@ async fn resume_points_yield_cursors() -> anyhow::Result<()> {
     let text: String = response
         .choice
         .iter()
-        .filter_map(|content| match content {
-            AssistantContent::Text(text) => Some(text.text.as_str()),
+        .filter_map(|c| match c {
+            AssistantContent::Text(t) => Some(t.text.as_str()),
             _ => None,
         })
         .collect();
@@ -233,50 +182,27 @@ async fn resume_points_yield_cursors() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// An in-band error carrying an HTTP status code gets the verdict the Gemini
-/// REST stream gives the same envelope: a 503 or 429 is retryable.
-///
-/// Not a cassette test: an overload or quota hit is a transient condition
-/// that cannot be recorded on demand, and the defect is the verdict the
-/// envelope gets, which a hand-written frame pins exactly.
 #[cfg(not(target_family = "wasm"))]
 #[tokio::test]
 async fn an_in_band_error_with_a_status_code_is_classified_like_the_rest_stream()
 -> anyhow::Result<()> {
-    use futures::StreamExt;
-
     for code in [429_u16, 503] {
         let frame = json!({
             "event_type": "error",
             "error": { "code": code, "message": "The model is overloaded.", "status": "UNAVAILABLE" }
         })
         .to_string();
-        let model = crate::driver::Model::new(
-            wire(),
-            crate::test_utils::MockStreamingClient {
-                sse_bytes: bytes::Bytes::from(format!("data: {frame}\n\n")),
-            },
-        );
-        let mut stream = model.stream(crate::completion::CompletionRequest::new("hello"))?;
-        let mut errors = Vec::new();
-        while let Some(item) = stream.next().await {
-            if let Err(error) = item {
-                errors.push(error);
-            }
-        }
+        let (items, _) = drive_frames(&[frame.as_str()]).await;
+        let errors: Vec<_> = items.into_iter().filter_map(Result::err).collect();
         anyhow::ensure!(errors.len() == 1, "one terminal failure: {errors:?}");
         anyhow::ensure!(
-            errors[0].is_retryable(),
-            "code {code} must be retryable: {:?}",
-            errors[0]
+            errors.first().is_some_and(ProviderError::is_retryable),
+            "code {code} must be retryable: {errors:?}"
         );
     }
     Ok(())
 }
 
-/// A whole thought, a model output with annotated text, and a hosted
-/// search: the unary resource and its restatement as a stream fold into
-/// the same turn.
 #[test]
 fn a_whole_interaction_and_its_stream_agree() {
     let thought = json!({"type": "thought", "signature": "sig", "summary": [{"type": "text", "text": "plan"}]});
@@ -328,8 +254,6 @@ fn a_delta_populates_a_missing_or_malformed_content_list() {
     }
 }
 
-/// A thought `step.start` that already states its summary writes it, as a
-/// whole reply does.
 #[test]
 fn a_thought_start_with_its_summary_agrees_with_the_whole() {
     let thought = json!({"type": "thought", "signature": "sig", "summary": [{"type": "text", "text": "plan"}]});
@@ -340,9 +264,6 @@ fn a_thought_start_with_its_summary_agrees_with_the_whole() {
     );
 }
 
-/// Every model output content kind decodes to its block: text to text, an
-/// image with a source to an image, and audio, video, documents, a
-/// sourceless image and invented items to opaque blocks that replay.
 #[test]
 fn every_content_kind_decodes() {
     #[deny(clippy::wildcard_enum_match_arm)]
@@ -366,13 +287,13 @@ fn every_content_kind_decodes() {
     for item in &samples {
         let step = json!({"type": "model_output", "content": [item]});
         let response =
-            decode(&wire(), Mode::Unary, [whole(vec![step.clone()])]).expect("the sample decodes");
+            decode(&wire(), Mode::Unary, [whole(vec![step.clone()])]).expect("sample decodes");
         let block = response.choice.first();
         let expected = match (content_kind(item), item.get("uri").or(item.get("data"))) {
             (ContentKind::Text, _) => matches!(block, Some(AssistantContent::Text(_))),
             (ContentKind::Image, Some(_)) => matches!(block, Some(AssistantContent::Image(_))),
             (ContentKind::Image, None) | (ContentKind::Other, _) => {
-                matches!(block, Some(AssistantContent::Opaque(opaque)) if opaque.replay && opaque.item == step)
+                matches!(block, Some(AssistantContent::Opaque(o)) if o.replay && o.item == step)
             }
         };
         assert!(expected, "{item} decoded to {block:?}");
@@ -380,40 +301,33 @@ fn every_content_kind_decodes() {
     }
 }
 
-/// A tagged frame is an event, never a whole interaction, even with a
-/// `status` key; a step event without its index fails the reply.
 #[test]
 fn a_tagged_frame_never_passes_for_a_whole_interaction() {
-    let event = classify_interactions_frame(r#"{"event_type":"step.stop","status":"completed"}"#);
+    let raw = r#"{"event_type":"step.stop","status":"completed"}"#;
+    let event = InteractionsDecoder::default().classify(WireFrame::Text(raw.to_owned()));
     assert!(matches!(event, WireEvent::Known(InteractionsEvent::Sse(_))));
-    let outcome = decode(
-        &wire(),
-        Mode::Streaming,
-        [frame(
-            json!({"event_type": "step.stop", "status": "completed"}),
-        )],
+    assert!(
+        decode(
+            &wire(),
+            Mode::Streaming,
+            [frame(
+                json!({"event_type": "step.stop", "status": "completed"})
+            )]
+        )
+        .is_err()
     );
-    assert!(outcome.is_err(), "{outcome:?}");
 }
 
-/// A text item's annotations cite bytes of its text, past a multi-byte
-/// dash: a URL, a file page and a place. Annotations streamed after the
-/// text as `text_annotation_delta` join the text item, so the stream cites
-/// and replays what the whole interaction does. Other annotations cite
-/// nothing.
 #[test]
 fn annotations_cite_their_text_item_in_both_modes() {
     let text = "Spain won 2\u{2013}1 in Berlin.";
     let at = |part: &str| text.find(part).expect("the text holds it");
-    let span = |part: &str| json!({"start_index": at(part), "end_index": at(part) + part.len()});
-    let annotation = |part: &str, fields: serde_json::Value| {
-        let mut annotation = span(part);
-        if let (Some(annotation), serde_json::Value::Object(fields)) =
-            (annotation.as_object_mut(), fields)
-        {
-            annotation.extend(fields);
+    let annotation = |part: &str, fields: Value| {
+        let mut a = json!({"start_index": at(part), "end_index": at(part) + part.len()});
+        if let (Some(map), Value::Object(fields)) = (a.as_object_mut(), fields) {
+            map.extend(fields);
         }
-        annotation
+        a
     };
     let annotations = json!([
         annotation(
@@ -450,37 +364,47 @@ fn annotations_cite_their_text_item_in_both_modes() {
     let cited: Vec<_> = block
         .citations()
         .iter()
-        .map(|citation| (block.cited(citation), citation.sources.clone()))
+        .map(|c| (block.cited(c), c.sources.clone()))
         .collect();
-    let url = Source::new(SourceLocation::Url {
-        url: "https://example.com".to_owned(),
-    })
-    .title("example.com");
-    let file = Source::new(SourceLocation::Document {
-        index: None,
-        id: Some("files/report".to_owned()),
-        within: Some(DocumentRange::Pages(3..4)),
-    })
-    .title("report.pdf");
-    let place = Source::new(SourceLocation::Document {
-        index: None,
-        id: Some("places/berlin".to_owned()),
-        within: None,
-    })
-    .title("Berlin");
     assert_eq!(
         cited,
         [
-            (Some("in Berlin."), vec![url]),
-            (Some("Spain won"), vec![file]),
-            (Some("Berlin"), vec![place]),
+            (
+                Some("in Berlin."),
+                vec![
+                    Source::new(SourceLocation::Url {
+                        url: "https://example.com".to_owned()
+                    })
+                    .title("example.com")
+                ]
+            ),
+            (
+                Some("Spain won"),
+                vec![
+                    Source::new(SourceLocation::Document {
+                        index: None,
+                        id: Some("files/report".to_owned()),
+                        within: Some(DocumentRange::Pages(3..4))
+                    })
+                    .title("report.pdf")
+                ]
+            ),
+            (
+                Some("Berlin"),
+                vec![
+                    Source::new(SourceLocation::Document {
+                        index: None,
+                        id: Some("places/berlin".to_owned()),
+                        within: None
+                    })
+                    .title("Berlin")
+                ]
+            ),
         ]
     );
     assert_eq!(replayed(&response), [output]);
 }
 
-/// An arguments delta may carry the arguments as JSON rather than text, or
-/// none at all; the call reads them either way.
 #[test]
 fn a_call_reads_arguments_a_delta_sends_as_json_or_omits() {
     let frames = [
@@ -497,15 +421,13 @@ fn a_call_reads_arguments_a_delta_sends_as_json_or_omits() {
         completed(),
     ];
     let response = decode(&wire(), Mode::Streaming, frames).expect("the stream decodes");
-    let arguments: Vec<_> = response
+    let args: Vec<_> = response
         .tool_calls()
-        .map(|call| serde_json::Value::Object(call.function.arguments.clone()))
+        .map(|c| Value::Object(c.function.arguments.clone()))
         .collect();
-    assert_eq!(arguments, [json!({"x": 17})]);
+    assert_eq!(args, [json!({"x": 17})]);
 }
 
-/// Counts whose sum passes `u64::MAX` are an error, without a panic or a
-/// wrapped total, on either side and in the total.
 #[test]
 fn usage_counts_that_overflow_are_an_error() {
     for usage in [
@@ -517,10 +439,14 @@ fn usage_counts_that_overflow_are_an_error() {
         assert!(
             failed
                 .as_ref()
-                .is_err_and(|error| error.to_string().contains("overflow")),
+                .is_err_and(|e| e.to_string().contains("overflow")),
             "{failed:?}"
         );
     }
-    let fits = usage_of(&json!({"total_input_tokens": 2, "total_output_tokens": 3}));
-    assert_eq!(fits.map(|usage| usage.total_tokens).ok(), Some(Some(5)));
+    assert_eq!(
+        usage_of(&json!({"total_input_tokens": 2, "total_output_tokens": 3}))
+            .map(|u| u.total_tokens)
+            .ok(),
+        Some(Some(5))
+    );
 }

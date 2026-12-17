@@ -1,335 +1,173 @@
-//! Matrix for raw response capture on both Copilot blocking routes
-//! ([`CompletionResponse::raw`](rig::completion::CompletionResponse::raw)).
-//!
-//! Every completion the driver returns carries `raw`: the route's own reply
-//! document, parsed from the reply's bytes and untagged. It is the body Copilot
-//! sent, not a round trip through the decoder, which is what lets a caller reach
-//! fields the normalized response does not model: the chat route's
-//! `copilot_usage` and `system_fingerprint`, and the Responses route's
-//! `object`/`status`. Which route a turn took is a fact about the wire, so each
-//! body-fidelity cell asserts it on the bound wire itself.
-//!
-//! Every cell is ignored until recorded, because no Copilot credentials were
-//! available and a fixture is never fabricated. To record, export
-//! `GITHUB_COPILOT_API_KEY`, remove the `#[ignore]` attributes, run
-//! `RIG_PROVIDER_TEST_MODE=record cargo test -p rig-cassette --all-features --test integration copilot::raw_capture_matrix -- --nocapture --test-threads=1`,
-//! and review `crates/rig-cassette/fixtures/cassettes/copilot/raw_capture_matrix/`.
+//! Matrix for raw response capture on both Copilot blocking routes.
 
 use rig::providers::copilot;
 use rig::providers::openai::wire::OpenAiWire;
-use serde_json::Value;
 
 use crate::cassettes::recorded_json_turn;
 use crate::copilot::with_copilot_cassette_result;
 use crate::raw_capture::{assert_normalized_lacks, capture_completion, chat, responses};
+use crate::raw_capture_suites::{
+    assert_is_reply_document, assert_recorded_chat_body, assert_recorded_responses_body,
+    assert_responses_raw_exposes_envelope, pong_request,
+};
 use crate::support::{Observed, assert_wire_value_matches, normalized_without_raw};
-use rig::completion::CompletionRequest;
 
-const COPILOT_PROVIDER: &str = "copilot";
-const CHAT_MODEL: &str = copilot::GPT_4O;
-const RESPONSES_MODEL: &str = copilot::GPT_5_3_CODEX;
-const PROMPT: &str = "Reply with exactly the single word: pong";
-
-fn request() -> rig::completion::CompletionRequest {
-    CompletionRequest::new(PROMPT).max_tokens(64)
-}
-
-/// Chat-route premise: the recorded body is a chat-completions response with
-/// an id, usage and a `system_fingerprint`.
-fn assert_recorded_chat_body(body: &Value, scenario: &str) {
-    assert!(
-        body.get("choices").is_some_and(Value::is_array),
-        "{scenario}: the recorded body must be a chat-completions response"
-    );
-    assert!(
-        body.get("usage").is_some_and(Value::is_object),
-        "{scenario}: the recorded body must report usage"
-    );
-    // The id side of the premise the token comparator relies on: it compares
-    // a live id with the recording's at the strength the mode supports, so
-    // "the recording carries one at all" has to be asserted here.
-    assert!(
-        body.get("id").and_then(Value::as_str).is_some(),
-        "{scenario}: the recorded body must carry a response id"
-    );
-    assert!(
-        body.get("system_fingerprint")
-            .and_then(Value::as_str)
-            .is_some(),
-        "{scenario}: the recorded body must carry `system_fingerprint` — without \
-         it this cell cannot prove raw exposes a provider-only field"
-    );
-}
-
-/// Responses-route premise: the recorded body is a completed Responses
-/// envelope with an id and usage.
-fn assert_recorded_responses_body(body: &Value, scenario: &str) {
-    assert_eq!(
-        body.get("object").and_then(Value::as_str),
-        Some("response"),
-        "{scenario}: the recorded body must be a Responses envelope"
-    );
-    assert_eq!(
-        body.get("status").and_then(Value::as_str),
-        Some("completed"),
-        "{scenario}: the recorded turn must be completed"
-    );
-    assert!(
-        body.get("id").and_then(Value::as_str).is_some(),
-        "{scenario}: the recorded body must carry a response id"
-    );
-    assert!(
-        body.pointer("/usage/total_tokens").is_some(),
-        "{scenario}: the recorded body must report usage"
-    );
-}
-
-/// `raw` is the reply document: it carries the top-level keys the recorded
-/// reply carried, whatever subset of them rig normalizes. Scrubbing
-/// rewrites values and never keys, so the key set compares exactly in both
-/// cassette modes.
-fn assert_is_reply_document(raw: &Value, body: &Value, scenario: &str) {
-    let keys = |value: &Value| -> Vec<String> {
-        let mut keys: Vec<String> = value
-            .as_object()
-            .unwrap_or_else(|| panic!("{scenario}: a reply document must be a JSON object"))
-            .keys()
-            .cloned()
-            .collect();
-        keys.sort();
-        keys
-    };
-    assert_eq!(
-        keys(raw),
-        keys(body),
-        "{scenario}: raw must carry the reply document's own top-level keys"
-    );
-}
-
-// ===========================================================================
-// Chat-completions route
-// ===========================================================================
+const PROVIDER: &str = "copilot";
 
 #[tokio::test]
 #[ignore = "unrecorded (no COPILOT credentials in this environment)"]
 async fn chat_raw_round_trips_provider_type() {
     let scenario = "raw_capture_matrix/chat_raw_round_trips_provider_type";
-    let captured = Observed::default();
-    let sink = captured.clone();
+    let obs = Observed::default();
     with_copilot_cassette_result(
         "raw_capture_matrix/chat_raw_round_trips_provider_type",
-        |client| async move {
-            let model = client.completion(CHAT_MODEL);
-            assert!(
-                matches!(model.wire, OpenAiWire::Chat(_)),
-                "premise: gpt-4o routes through chat completions"
-            );
-            capture_completion(model, request(), sink).await
+        |client| {
+            let model = client.completion(copilot::GPT_4O);
+            assert!(matches!(model.wire, OpenAiWire::Chat(_)));
+            capture_completion(model, pong_request(64), obs.clone())
         },
     )
     .await
-    .expect("chat_raw_round_trips_provider_type should replay from its cassette");
-
-    let response = captured.take();
-    let raw = &response.raw;
-    assert!(
-        raw.get("api").is_none(),
-        "raw is the route's own reply document, not a rig-tagged envelope"
-    );
-    assert!(
-        raw.get("copilot_usage").is_some(),
-        "raw carries Copilot's `copilot_usage` block, which the shared \
-         chat-completions type does not model: it reaches the caller \
-         because raw is the reply document"
-    );
-    assert_eq!(response.provider(), COPILOT_PROVIDER);
+    .expect("chat_raw_round_trips_provider_type");
+    let response = obs.take();
+    assert!(response.raw.get("api").is_none());
+    assert!(response.raw.get("copilot_usage").is_some());
+    assert_eq!(response.provider(), PROVIDER);
     assert!(!response.choice.is_empty());
-
-    let (_, body) = recorded_json_turn(COPILOT_PROVIDER, scenario);
-    assert_recorded_chat_body(&body, scenario);
-    assert_is_reply_document(raw, &body, scenario);
-    assert_eq!(
-        raw.get("copilot_usage"),
-        body.get("copilot_usage"),
-        "raw must carry the recorded reply's `copilot_usage` block verbatim"
-    );
+    let (_, body) = recorded_json_turn(PROVIDER, scenario);
+    assert_recorded_chat_body(&body, scenario, true);
+    assert_is_reply_document(&response.raw, &body, scenario);
+    assert_eq!(response.raw.get("copilot_usage"), body.get("copilot_usage"));
 }
 
 #[tokio::test]
 #[ignore = "unrecorded (no COPILOT credentials in this environment)"]
 async fn chat_raw_exposes_system_fingerprint() {
     let scenario = "raw_capture_matrix/chat_raw_exposes_system_fingerprint";
-    let captured = Observed::default();
-    let sink = captured.clone();
+    let obs = Observed::default();
     with_copilot_cassette_result(
         "raw_capture_matrix/chat_raw_exposes_system_fingerprint",
-        |client| async move {
-            capture_completion(client.completion(CHAT_MODEL), request(), sink).await
+        |client| {
+            capture_completion(
+                client.completion(copilot::GPT_4O),
+                pong_request(64),
+                obs.clone(),
+            )
         },
     )
     .await
-    .expect("chat_raw_exposes_system_fingerprint should replay from its cassette");
-
-    let response = captured.take();
-    let normalized = normalized_without_raw(response.clone());
-    assert_normalized_lacks(&normalized, &["system_fingerprint"]);
-
-    let raw = &response.raw;
-    let (_, body) = recorded_json_turn(COPILOT_PROVIDER, scenario);
-    assert_recorded_chat_body(&body, scenario);
-    // A live recording may see a different fingerprint than the fixture.
-    assert_wire_value_matches(raw, &body, "system_fingerprint");
-    assert_eq!(raw["model"], body["model"]);
-    assert!(
-        raw["system_fingerprint"].is_string(),
-        "raw carries the fingerprint the wire sent"
+    .expect("chat_raw_exposes_system_fingerprint");
+    let response = obs.take();
+    assert_normalized_lacks(
+        &normalized_without_raw(response.clone()),
+        &["system_fingerprint"],
     );
+    let (_, body) = recorded_json_turn(PROVIDER, scenario);
+    assert_recorded_chat_body(&body, scenario, true);
+    assert_wire_value_matches(&response.raw, &body, "system_fingerprint");
+    assert_eq!(response.raw["model"], body["model"]);
+    assert!(response.raw["system_fingerprint"].is_string());
 }
 
-/// `raw` and the normalized response are two views of one reply, produced by
-/// one decoder: so every normalized field must equal the provider-native field
-/// it was mapped from, read off `raw` as JSON and again off the recorded
-/// wire body.
 #[tokio::test]
 #[ignore = "unrecorded (no COPILOT credentials in this environment)"]
 async fn chat_normalized_fields_equal_raw_renormalized() {
     let scenario = "raw_capture_matrix/chat_normalized_fields_equal_raw_renormalized";
-    let captured = Observed::default();
-    let sink = captured.clone();
+    let obs = Observed::default();
     with_copilot_cassette_result(
         "raw_capture_matrix/chat_normalized_fields_equal_raw_renormalized",
-        |client| async move {
-            capture_completion(client.completion(CHAT_MODEL), request(), sink).await
+        |client| {
+            capture_completion(
+                client.completion(copilot::GPT_4O),
+                pong_request(64),
+                obs.clone(),
+            )
         },
     )
     .await
-    .expect("chat_normalized_fields_equal_raw_renormalized should replay from its cassette");
-
-    let response = captured.take();
-    let reply = response.raw.clone();
-    chat::assert_native_matches_normalized(&response, &reply, "the typed view of raw");
-    assert_eq!(response.provider(), COPILOT_PROVIDER);
-    // Both sides of this comparison come from the same live reply, so the id
-    // compares exactly in either cassette mode — stricter than the token
-    // comparator the fixture-side check has to use.
-    assert_eq!(response.response_id(), reply["id"].as_str(), "response id");
-    let usage = &reply["usage"];
-    assert!(
-        usage["completion_tokens"].is_u64(),
-        "Copilot's chat route reports completion tokens"
-    );
+    .expect("chat_normalized_fields_equal_raw_renormalized");
+    let response = obs.take();
+    chat::assert_native_matches_normalized(&response, &response.raw, "typed view of raw");
+    assert_eq!(response.provider(), PROVIDER);
+    assert_eq!(response.response_id(), response.raw["id"].as_str());
+    assert!(response.raw["usage"]["completion_tokens"].is_u64());
     assert!(!response.choice.is_empty());
-
-    let (_, body) = recorded_json_turn(COPILOT_PROVIDER, scenario);
-    assert_recorded_chat_body(&body, scenario);
-    chat::assert_reproduces_body(&response, COPILOT_PROVIDER, &body, "the recorded body");
+    let (_, body) = recorded_json_turn(PROVIDER, scenario);
+    assert_recorded_chat_body(&body, scenario, true);
+    chat::assert_reproduces_body(&response, PROVIDER, &body, "the recorded body");
 }
-
-// ===========================================================================
-// Responses route
-// ===========================================================================
 
 #[tokio::test]
 #[ignore = "unrecorded (no COPILOT credentials in this environment)"]
 async fn responses_raw_round_trips_provider_type() {
     let scenario = "raw_capture_matrix/responses_raw_round_trips_provider_type";
-    let captured = Observed::default();
-    let sink = captured.clone();
+    let obs = Observed::default();
     with_copilot_cassette_result(
         "raw_capture_matrix/responses_raw_round_trips_provider_type",
-        |client| async move {
-            let model = client.completion(RESPONSES_MODEL);
-            assert!(
-                matches!(model.wire, OpenAiWire::Responses(_)),
-                "premise: the codex model routes through the Responses API"
-            );
-            capture_completion(model, request(), sink).await
+        |client| {
+            let model = client.completion(copilot::GPT_5_3_CODEX);
+            assert!(matches!(model.wire, OpenAiWire::Responses(_)));
+            capture_completion(model, pong_request(64), obs.clone())
         },
     )
     .await
-    .expect("responses_raw_round_trips_provider_type should replay from its cassette");
-
-    let response = captured.take();
-    let raw = &response.raw;
-    assert!(
-        raw.get("api").is_none(),
-        "raw is the route's own reply document, not a rig-tagged envelope"
-    );
-    assert!(
-        raw.is_object(),
-        "raw must be the Responses route's own response object"
-    );
-    assert!(
-        raw.get("provider_request_id").is_none(),
-        "the transport request id is a reply header, so the document never carries it"
-    );
-    assert_eq!(response.provider(), COPILOT_PROVIDER);
+    .expect("responses_raw_round_trips_provider_type");
+    let response = obs.take();
+    assert!(response.raw.get("api").is_none());
+    assert!(response.raw.is_object());
+    assert!(response.raw.get("provider_request_id").is_none());
+    assert_eq!(response.provider(), PROVIDER);
     assert!(!response.choice.is_empty());
-
-    let (_, body) = recorded_json_turn(COPILOT_PROVIDER, scenario);
+    let (_, body) = recorded_json_turn(PROVIDER, scenario);
     assert_recorded_responses_body(&body, scenario);
-    assert_is_reply_document(raw, &body, scenario);
+    assert_is_reply_document(&response.raw, &body, scenario);
 }
 
 #[tokio::test]
 #[ignore = "unrecorded (no COPILOT credentials in this environment)"]
 async fn responses_raw_exposes_envelope() {
     let scenario = "raw_capture_matrix/responses_raw_exposes_envelope";
-    let captured = Observed::default();
-    let sink = captured.clone();
+    let obs = Observed::default();
     with_copilot_cassette_result(
         "raw_capture_matrix/responses_raw_exposes_envelope",
-        |client| async move {
-            capture_completion(client.completion(RESPONSES_MODEL), request(), sink).await
+        |client| {
+            capture_completion(
+                client.completion(copilot::GPT_5_3_CODEX),
+                pong_request(64),
+                obs.clone(),
+            )
         },
     )
     .await
-    .expect("responses_raw_exposes_envelope should replay from its cassette");
-
-    let response = captured.take();
-    let normalized = normalized_without_raw(response.clone());
-    assert_normalized_lacks(&normalized, &["object", "status", "created_at"]);
-
-    let raw = &response.raw;
-    let (_, body) = recorded_json_turn(COPILOT_PROVIDER, scenario);
+    .expect("responses_raw_exposes_envelope");
+    let (_, body) = recorded_json_turn(PROVIDER, scenario);
     assert_recorded_responses_body(&body, scenario);
-    for field in ["object", "status", "model"] {
-        assert_eq!(
-            raw.get(field),
-            body.get(field),
-            "raw.{field} must equal the recorded wire value"
-        );
-    }
-    assert_wire_value_matches(raw, &body, "created_at");
-    assert_eq!(raw["status"], "completed");
+    assert_responses_raw_exposes_envelope(obs.take(), &body, &["created_at"], scenario);
 }
 
-/// The Responses-route twin of `chat_normalized_fields_equal_raw_renormalized`.
 #[tokio::test]
 #[ignore = "unrecorded (no COPILOT credentials in this environment)"]
 async fn responses_normalized_fields_equal_raw_renormalized() {
     let scenario = "raw_capture_matrix/responses_normalized_fields_equal_raw_renormalized";
-    let captured = Observed::default();
-    let sink = captured.clone();
+    let obs = Observed::default();
     with_copilot_cassette_result(
         "raw_capture_matrix/responses_normalized_fields_equal_raw_renormalized",
-        |client| async move {
-            capture_completion(client.completion(RESPONSES_MODEL), request(), sink).await
+        |client| {
+            capture_completion(
+                client.completion(copilot::GPT_5_3_CODEX),
+                pong_request(64),
+                obs.clone(),
+            )
         },
     )
     .await
-    .expect("responses_normalized_fields_equal_raw_renormalized should replay from its cassette");
-
-    let response = captured.take();
-    let reply = &response.raw;
-    responses::assert_native_matches_normalized(&response, reply, "the native view of raw");
-    assert_eq!(response.provider(), COPILOT_PROVIDER);
-    // As on the chat route: both ids come from the same live reply here, so
-    // the comparison is exact rather than mode-aware.
-    assert_eq!(response.response_id(), reply["id"].as_str(), "response id");
+    .expect("responses_normalized_fields_equal_raw_renormalized");
+    let response = obs.take();
+    responses::assert_native_matches_normalized(&response, &response.raw, "native view of raw");
+    assert_eq!(response.provider(), PROVIDER);
+    assert_eq!(response.response_id(), response.raw["id"].as_str());
     assert!(!response.choice.is_empty());
-
-    let (_, body) = recorded_json_turn(COPILOT_PROVIDER, scenario);
+    let (_, body) = recorded_json_turn(PROVIDER, scenario);
     assert_recorded_responses_body(&body, scenario);
-    responses::assert_reproduces_body(&response, COPILOT_PROVIDER, &body, "the recorded body");
+    responses::assert_reproduces_body(&response, PROVIDER, &body, "the recorded body");
 }

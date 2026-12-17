@@ -8,27 +8,20 @@ use serde::Deserialize;
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, resume_unwind};
 
-use crate::cassettes::{CassetteSpec, ProviderCassette};
+use crate::cassettes::{AccountFailure, CassetteSpec, ProviderCassette};
+use crate::provider_support::{
+    finish_started, run_cassette, run_cassette_checked, run_cassette_returning, start_cassette,
+};
 
-async fn anthropic_cassette(spec: impl Into<CassetteSpec>) -> (ProviderCassette, AnthropicConfig) {
-    let cassette = ProviderCassette::start(
-        &crate::cassettes::cassette_root(),
-        "anthropic",
-        spec,
-        "https://api.anthropic.com",
+const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
+
+fn anthropic_models(c: &ProviderCassette) -> AnthropicModels {
+    AnthropicModels::new(
+        AnthropicConfig::new(c.api_key("ANTHROPIC_API_KEY")).with_base_url(c.base_url()),
+        rig_test_support::cassettes::local_http(),
     )
-    .await;
-    let bound = AnthropicConfig::new(cassette.api_key("ANTHROPIC_API_KEY"))
-        .with_base_url(cassette.base_url());
-
-    (cassette, bound)
 }
 
-/// Cassette wrapper for the run-lifecycle matrix: the client sends
-/// through a [`DynHttpClient`] carrying the supplied [`HttpMiddleware`], so
-/// the same recorded exchange exercises the transport middleware seam and the
-/// run lifecycle hooks together (see
-/// `crates/rig-cassette/fixtures/cassettes/anthropic/lifecycle_matrix/`).
 pub(super) async fn with_anthropic_lifecycle_cassette<M, F, Fut>(
     spec: impl Into<CassetteSpec>,
     middleware: M,
@@ -38,20 +31,20 @@ pub(super) async fn with_anthropic_lifecycle_cassette<M, F, Fut>(
     F: FnOnce(AnthropicModels) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let cassette = ProviderCassette::start(
-        &crate::cassettes::cassette_root(),
+    run_cassette(
         "anthropic",
         spec,
-        "https://api.anthropic.com",
+        ANTHROPIC_BASE_URL,
+        false,
+        |c| {
+            AnthropicModels::new(
+                AnthropicConfig::new(c.api_key("ANTHROPIC_API_KEY")).with_base_url(c.base_url()),
+                DynHttpClient::new(ReqwestClient::default()).with_middleware(middleware),
+            )
+        },
+        test_body,
     )
     .await;
-    let provider = AnthropicConfig::new(cassette.api_key("ANTHROPIC_API_KEY"))
-        .with_base_url(cassette.base_url());
-    let http = DynHttpClient::new(ReqwestClient::default()).with_middleware(middleware);
-    let result = AssertUnwindSafe(test_body(AnthropicModels::new(provider, http)))
-        .catch_unwind()
-        .await;
-    cassette.finish_after_test(result).await;
 }
 
 pub(super) async fn with_anthropic_cassette<F, Fut>(spec: impl Into<CassetteSpec>, test_body: F)
@@ -59,20 +52,17 @@ where
     F: FnOnce(AnthropicModels) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let spec = spec.into();
-    let (cassette, bound) = anthropic_cassette(spec).await;
-    let result = AssertUnwindSafe(test_body(AnthropicModels::new(
-        bound,
-        rig_test_support::cassettes::local_http(),
-    )))
-    .catch_unwind()
+    run_cassette(
+        "anthropic",
+        spec,
+        ANTHROPIC_BASE_URL,
+        true,
+        anthropic_models,
+        test_body,
+    )
     .await;
-    crate::cassettes::checkpoint_attempt(&cassette, "anthropic", spec.scenario()).await;
-    cassette.finish_after_test(result).await;
 }
 
-/// [`with_anthropic_cassette`], with `check` run on what the session
-/// recorded before the recording is written (`cassettes::finish_checked`).
 pub(super) async fn with_anthropic_checked_cassette<F, Fut>(
     spec: impl Into<CassetteSpec>,
     test_body: F,
@@ -81,23 +71,17 @@ pub(super) async fn with_anthropic_checked_cassette<F, Fut>(
     F: FnOnce(AnthropicModels) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let spec = spec.into();
-    let (cassette, bound) = anthropic_cassette(spec).await;
-    let result = AssertUnwindSafe(test_body(AnthropicModels::new(
-        bound,
-        rig_test_support::cassettes::local_http(),
-    )))
-    .catch_unwind()
+    run_cassette_checked(
+        "anthropic",
+        spec,
+        ANTHROPIC_BASE_URL,
+        anthropic_models,
+        test_body,
+        check,
+    )
     .await;
-    crate::cassettes::checkpoint_attempt(&cassette, "anthropic", spec.scenario()).await;
-    crate::cassettes::finish_checked(cassette, "anthropic", spec.scenario(), result, check).await;
 }
 
-/// Long-run caching recordings
-/// (`crates/rig-cassette/fixtures/cassettes/anthropic/long_run_caching/`). The
-/// body gets the models and the session's clock, whose record-only pause
-/// spaces a retried turn; it returns whatever the test asserts on after the
-/// session is finished.
 pub(super) async fn with_anthropic_long_run_cassette<F, Fut, R>(
     spec: impl Into<CassetteSpec>,
     test_body: F,
@@ -106,40 +90,17 @@ where
     F: FnOnce(AnthropicModels, crate::cassettes::CassetteClock) -> Fut,
     Fut: Future<Output = R>,
 {
-    let spec = spec.into();
-    let (cassette, bound) = anthropic_cassette(spec).await;
-    let models = AnthropicModels::new(bound, rig_test_support::cassettes::local_http());
-    let result = AssertUnwindSafe(test_body(models, cassette.clock()))
-        .catch_unwind()
-        .await;
-    crate::cassettes::checkpoint_attempt(&cassette, "anthropic", spec.scenario()).await;
-    match result {
-        Ok(value) => {
-            cassette.finish_after_test(Ok(())).await;
-            value
-        }
-        Err(payload) => {
-            cassette.finish_after_test(Err(payload)).await;
-            unreachable!("finishing a failed session resumes its panic")
-        }
-    }
+    run_cassette_returning(
+        "anthropic",
+        spec,
+        ANTHROPIC_BASE_URL,
+        true,
+        anthropic_models,
+        test_body,
+    )
+    .await
 }
 
-/// Drive rig's Anthropic client against an Anthropic-*compatible* gateway
-/// rather than `api.anthropic.com`.
-///
-/// The code under test is still the Anthropic provider — only the endpoint
-/// differs. Gateways that reimplement the Messages API do not always reproduce
-/// Anthropic's own wire choices, and where they diverge the Anthropic adapter
-/// is what has to cope. Recording that divergence needs traffic from the
-/// gateway itself, so this wrapper points upstream at OpenRouter's Messages
-/// endpoint and records with `OPENROUTER_API_KEY`. Replay needs no key, like
-/// every other cassette.
-///
-/// Cassettes recorded through here live under `crates/rig-cassette/fixtures/cassettes/anthropic/`
-/// with
-/// the rest of the provider's scenarios; the gateway is an implementation
-/// detail of how the fixture was obtained, not a separate provider suite.
 pub(super) async fn with_anthropic_gateway_cassette<F, Fut>(
     spec: impl Into<CassetteSpec>,
     test_body: F,
@@ -147,23 +108,20 @@ pub(super) async fn with_anthropic_gateway_cassette<F, Fut>(
     F: FnOnce(AnthropicModels) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let cassette = ProviderCassette::start(
-        &crate::cassettes::cassette_root(),
+    run_cassette(
         "anthropic",
         spec,
         OPENROUTER_MESSAGES_BASE_URL,
+        false,
+        |c| {
+            AnthropicModels::new(
+                AnthropicConfig::new(c.api_key("OPENROUTER_API_KEY")).with_base_url(c.base_url()),
+                rig_test_support::cassettes::local_http(),
+            )
+        },
+        test_body,
     )
     .await;
-    let bound = AnthropicConfig::new(cassette.api_key("OPENROUTER_API_KEY"))
-        .with_base_url(cassette.base_url());
-
-    let result = AssertUnwindSafe(test_body(AnthropicModels::new(
-        bound,
-        rig_test_support::cassettes::local_http(),
-    )))
-    .catch_unwind()
-    .await;
-    cassette.finish_after_test(result).await;
 }
 
 /// OpenRouter's Anthropic Messages endpoint, minus the `/v1/messages` suffix
@@ -267,44 +225,17 @@ pub(super) async fn with_anthropic_cassette_bogus_key<F, Fut>(
     F: FnOnce(AnthropicModels) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let cassette = ProviderCassette::start(
-        &crate::cassettes::cassette_root(),
-        "anthropic",
-        spec,
-        "https://api.anthropic.com",
-    )
-    .await;
-    // The rejected credential is this wrapper's subject.
-    cassette.expect_account_failure(crate::cassettes::AccountFailure::Auth);
-    let bound =
-        AnthropicConfig::new("sk-invalid-edge-matrix-key").with_base_url(cassette.base_url());
-    let result = AssertUnwindSafe(test_body(AnthropicModels::new(
-        bound,
+    let cassette = start_cassette("anthropic", spec, ANTHROPIC_BASE_URL).await;
+    cassette.expect_account_failure(AccountFailure::Auth);
+    let models = AnthropicModels::new(
+        AnthropicConfig::new("sk-invalid-edge-matrix-key").with_base_url(cassette.base_url()),
         rig_test_support::cassettes::local_http(),
-    )))
-    .catch_unwind()
-    .await;
-    cassette.finish_after_test(result).await;
+    );
+    finish_started(cassette, models, test_body).await;
 }
 
-/// The `request-id` response header each interaction of an Anthropic cassette
-/// recorded, in wire order — one entry per interaction, `None` for an
-/// interaction whose response carried no such header.
-///
-/// The header is the transport id Anthropic support asks for, and the harness
-/// keeps it (placeholder-scrubbed) precisely so a cell can prove the wire
-/// reported one. Reading it back from the fixture is how the raw-capture and
-/// parity matrices assert that premise instead of assuming it.
 pub(super) fn recorded_request_id_headers(scenario: &str) -> Vec<Option<String>> {
-    crate::cassettes::recorded_response_header_pairs("anthropic", scenario)
-        .into_iter()
-        .map(|headers| {
-            headers
-                .into_iter()
-                .find(|(name, _)| name == "request-id")
-                .map(|(_, value)| value)
-        })
-        .collect()
+    crate::provider_support::recorded_request_id_headers("anthropic", scenario, "request-id")
 }
 
 /// Assert that a sequence of ids the code under test observed is the sequence

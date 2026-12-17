@@ -562,9 +562,3 @@ pub(super) fn is_resource_id(id: &str) -> bool {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod exhaustive_validation_tests;
-
-#[cfg(test)]
-mod status_triage_tests;

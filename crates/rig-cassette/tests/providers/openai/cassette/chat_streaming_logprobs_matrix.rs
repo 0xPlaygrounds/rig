@@ -1,271 +1,25 @@
-//! Matrix for streamed Chat Completions log probabilities.
-//!
-//! `StreamingChoice` models `logprobs`, so the raw stream carries the same per-token objects
-//! the blocking reply keeps on `Choice`. The space is transport, model (`gpt-4o-mini`,
-//! `gpt-4.1-mini`, since this is shared Chat Completions metadata rather than a one-model
-//! quirk), termination (`stop` or a one-token `length`) and `top_logprobs` (absent, `0`, `2`).
-//!
-//! Each recorded cell re-derives the exact expected log-probability object from its fixture
-//! under `crates/rig-cassette/fixtures/cassettes/openai/chat_streaming_logprobs_matrix/` and
-//! compares it with the serialized native response; streaming cells concatenate token arrays in
-//! wire order. Synthetic values (`null`, `{}`, a non-object) stay in the shared deserializer's
-//! unit tests, because a live model cannot be made to emit them.
+//! Matrix for streamed Chat Completions log probabilities on OpenAI.
 
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result};
-use futures::StreamExt as _;
-use serde_json::{Value, json};
-
+use anyhow::Result;
+use rig::completion::{CompletionRequest, ProviderOptions};
 use rig::providers::openai::extension::{LOGPROBS, chat};
 
 use super::super::support::{OpenAiCassette, with_openai_cassette_result};
-use rig::completion::CompletionRequest;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Transport {
-    Blocking,
-    Streaming,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ModelVariant {
-    Gpt41Mini,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Termination {
-    Stop,
-    Length,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Top {
-    Absent,
-    Zero,
-}
+use crate::chat_matrices::{
+    LogprobsObservation, Termination, Top, Transport, assert_logprobs_cell, run_logprobs_cell,
+};
 
 #[derive(Clone, Copy, Debug)]
 struct Cell {
     transport: Transport,
-    model: ModelVariant,
+    model: &'static str,
     termination: Termination,
     top: Top,
 }
 
-#[derive(Debug)]
-struct Observation {
-    logprobs: Value,
-    finish_reason: Value,
-}
-
-fn options(cell: Cell) -> rig::completion::ProviderOptions {
-    let logprobs = rig::completion::ProviderOptions::new().set(LOGPROBS, true);
-    match cell.top {
-        Top::Absent => logprobs,
-        Top::Zero => logprobs.set(chat::TOP_LOGPROBS, 0),
-    }
-}
-
-fn prompt(cell: Cell) -> &'static str {
-    match (cell.model, cell.termination) {
-        (ModelVariant::Gpt41Mini, Termination::Stop) => {
-            "What is 17 + 25? Answer with only the number."
-        }
-        (ModelVariant::Gpt41Mini, Termination::Length) => {
-            "Work out 17 + 25 carefully, then answer with only the number."
-        }
-    }
-}
-
-fn max_tokens(cell: Cell) -> u64 {
-    match (cell.model, cell.termination) {
-        (_, Termination::Length) => 1,
-        (_, Termination::Stop) => 8,
-    }
-}
-
-fn model_name(model: ModelVariant) -> &'static str {
-    match model {
-        ModelVariant::Gpt41Mini => "gpt-4.1-mini",
-    }
-}
-
-async fn run_cell(
-    client: OpenAiCassette,
-    cell: Cell,
-    observed: Arc<Mutex<Option<Observation>>>,
-) -> Result<()> {
-    let model = client.openai.chat(model_name(cell.model));
-    let request = CompletionRequest::new(prompt(cell))
-        .provider_options(options(cell))
-        .max_tokens(max_tokens(cell));
-
-    let observation = match cell.transport {
-        Transport::Blocking => {
-            // The provider's chat-completions reply is `CompletionResponse::raw`.
-            let response = model.call(request).await?;
-            let choice = response.raw["choices"]
-                .get(0)
-                .context("blocking response should carry a choice")?;
-            Observation {
-                logprobs: choice["logprobs"].clone(),
-                finish_reason: choice["finish_reason"].clone(),
-            }
-        }
-        Transport::Streaming => {
-            let mut stream = model.stream(request)?;
-            while let Some(item) = stream.next().await {
-                item?;
-            }
-            let terminal = stream
-                .finish()
-                .await
-                .context("stream should carry a terminal record")?;
-            // The chat-completions terminal record is `CompletionResponse::raw`.
-            // The rebuilt document states them where a unary body does.
-            let choice = &terminal.raw["choices"][0];
-            Observation {
-                logprobs: choice["logprobs"].clone(),
-                finish_reason: choice["finish_reason"].clone(),
-            }
-        }
-    };
-
-    *observed.lock().expect("observation mutex poisoned") = Some(observation);
-    Ok(())
-}
-
-fn merge_json(existing: &mut Value, incoming: Value) {
-    match (existing, incoming) {
-        (Value::Object(existing), Value::Object(incoming)) => {
-            for (key, incoming) in incoming {
-                match existing.get_mut(&key) {
-                    Some(existing) => merge_json(existing, incoming),
-                    None => {
-                        existing.insert(key, incoming);
-                    }
-                }
-            }
-        }
-        (Value::Array(existing), Value::Array(mut incoming)) => existing.append(&mut incoming),
-        (existing, incoming) => *existing = incoming,
-    }
-}
-
-fn recorded_stream_logprobs(scenario: &str) -> Value {
-    let mut accumulated = Value::Null;
-    for chunk in recorded_stream_chunks(scenario) {
-        let Some(choice) = chunk["choices"].as_array().and_then(|choices| {
-            choices
-                .iter()
-                .find(|choice| choice["index"].as_u64() == Some(0))
-        }) else {
-            continue;
-        };
-        let logprobs = &choice["logprobs"];
-        if logprobs.is_null() {
-            continue;
-        }
-        if accumulated.is_null() {
-            accumulated = logprobs.clone();
-        } else {
-            merge_json(&mut accumulated, logprobs.clone());
-        }
-    }
-    accumulated
-}
-
-fn recorded_finish_reason(scenario: &str, transport: Transport) -> Value {
-    match transport {
-        Transport::Blocking => recorded_response(scenario)["choices"][0]["finish_reason"].clone(),
-        Transport::Streaming => recorded_stream_chunks(scenario)
-            .into_iter()
-            .filter_map(|chunk| {
-                chunk["choices"]
-                    .as_array()?
-                    .iter()
-                    .find(|choice| choice["index"].as_u64() == Some(0))?
-                    .get("finish_reason")
-                    .filter(|reason| !reason.is_null())
-                    .cloned()
-            })
-            .next_back()
-            .unwrap_or(Value::Null),
-    }
-}
-
-fn recorded_request(scenario: &str) -> Value {
-    crate::cassettes::recorded_json_request("openai", scenario)
-}
-
-fn recorded_response(scenario: &str) -> Value {
-    crate::cassettes::recorded_json_response("openai", scenario)
-}
-
-fn recorded_stream_chunks(scenario: &str) -> Vec<Value> {
-    crate::cassettes::recorded_sse_json_frames("openai", scenario)
-}
-
-fn assert_cell(scenario: &str, cell: Cell, observed: Arc<Mutex<Option<Observation>>>) {
-    let request = recorded_request(scenario);
-    assert_eq!(request["logprobs"], true, "{scenario}: request premise");
-    match cell.top {
-        Top::Absent => assert!(
-            request.get("top_logprobs").is_none(),
-            "{scenario}: top_logprobs should be absent"
-        ),
-        Top::Zero => assert_eq!(request["top_logprobs"], 0, "{scenario}"),
-    }
-    assert_eq!(request["model"], model_name(cell.model), "{scenario}");
-    match cell.transport {
-        Transport::Blocking => assert!(request.get("stream").is_none(), "{scenario}"),
-        Transport::Streaming => assert_eq!(request["stream"], true, "{scenario}"),
-    }
-
-    let expected_logprobs = match cell.transport {
-        Transport::Blocking => recorded_response(scenario)["choices"][0]["logprobs"].clone(),
-        Transport::Streaming => recorded_stream_logprobs(scenario),
-    };
-    assert!(
-        expected_logprobs.is_object(),
-        "{scenario}: recorded response must exercise logprobs"
-    );
-    let token_count = expected_logprobs
-        .as_object()
-        .expect("checked object")
-        .values()
-        .filter_map(Value::as_array)
-        .map(Vec::len)
-        .sum::<usize>();
-    assert!(token_count > 0, "{scenario}: premise must contain tokens");
-
-    let expected_finish = match cell.termination {
-        Termination::Stop => json!("stop"),
-        Termination::Length => json!("length"),
-    };
-    assert_eq!(
-        recorded_finish_reason(scenario, cell.transport),
-        expected_finish,
-        "{scenario}: recorded termination premise"
-    );
-
-    let observation = observed
-        .lock()
-        .expect("observation mutex poisoned")
-        .take()
-        .expect("test body should save an observation");
-    assert_eq!(
-        observation.logprobs, expected_logprobs,
-        "{scenario}: native response must retain every recorded probability"
-    );
-    assert_eq!(
-        observation.finish_reason, expected_finish,
-        "{scenario}: terminal reason"
-    );
-}
-
-fn cell(transport: Transport, model: ModelVariant, termination: Termination, top: Top) -> Cell {
+fn cell(transport: Transport, model: &'static str, termination: Termination, top: Top) -> Cell {
     Cell {
         transport,
         model,
@@ -274,17 +28,51 @@ fn cell(transport: Transport, model: ModelVariant, termination: Termination, top
     }
 }
 
-// Blocking controls: 2 models × 2 termination classes × 3 top-N
-// configurations. The matching streaming half below traverses the fixed path.
+async fn run_cell(
+    client: OpenAiCassette,
+    c: Cell,
+    observed: Arc<Mutex<Option<LogprobsObservation>>>,
+) -> Result<()> {
+    let mut opts = ProviderOptions::new().set(LOGPROBS, true);
+    if c.top == Top::Zero {
+        opts = opts.set(chat::TOP_LOGPROBS, 0);
+    }
+    let prompt = match c.termination {
+        Termination::Stop => "What is 17 + 25? Answer with only the number.",
+        Termination::Length => "Work out 17 + 25 carefully, then answer with only the number.",
+    };
+    let max_tokens = if c.termination == Termination::Length {
+        1
+    } else {
+        8
+    };
+    let req = CompletionRequest::new(prompt)
+        .provider_options(opts)
+        .max_tokens(max_tokens);
+    run_logprobs_cell(client.openai.chat(c.model), req, c.transport, observed).await
+}
+
+fn assert_cell(scenario: &str, c: Cell, observed: Arc<Mutex<Option<LogprobsObservation>>>) {
+    let request = crate::cassettes::recorded_json_request("openai", scenario);
+    assert_eq!(request["model"], c.model, "{scenario}");
+    assert_logprobs_cell(
+        "openai",
+        scenario,
+        c.transport,
+        c.termination,
+        c.top,
+        observed,
+    );
+}
 
 crate::matrix::case_matrix! {
     wrapper: with_openai_cassette_result, family: streaming_logprobs_matrix_case;
-    # [tokio :: test]
-    blocking_gpt_4_1_mini_stop_top_absent: ("chat_streaming_logprobs_matrix/blocking_gpt_4_1_mini_stop_top_absent", configured, cell (Transport :: Blocking , ModelVariant :: Gpt41Mini , Termination :: Stop , Top :: Absent ,));
-    # [tokio :: test]
-    blocking_gpt_4_1_mini_length_top_zero: ("chat_streaming_logprobs_matrix/blocking_gpt_4_1_mini_length_top_zero", configured, cell (Transport :: Blocking , ModelVariant :: Gpt41Mini , Termination :: Length , Top :: Zero ,));
-    # [tokio :: test]
-    streaming_gpt_4_1_mini_stop_top_absent: ("chat_streaming_logprobs_matrix/streaming_gpt_4_1_mini_stop_top_absent", configured, cell (Transport :: Streaming , ModelVariant :: Gpt41Mini , Termination :: Stop , Top :: Absent ,));
-    # [tokio :: test]
-    streaming_gpt_4_1_mini_length_top_zero: ("chat_streaming_logprobs_matrix/streaming_gpt_4_1_mini_length_top_zero", configured, cell (Transport :: Streaming , ModelVariant :: Gpt41Mini , Termination :: Length , Top :: Zero ,));
+    #[tokio::test]
+    blocking_gpt_4_1_mini_stop_top_absent: ("chat_streaming_logprobs_matrix/blocking_gpt_4_1_mini_stop_top_absent", configured, cell(Transport::Blocking, "gpt-4.1-mini", Termination::Stop, Top::Absent));
+    #[tokio::test]
+    blocking_gpt_4_1_mini_length_top_zero: ("chat_streaming_logprobs_matrix/blocking_gpt_4_1_mini_length_top_zero", configured, cell(Transport::Blocking, "gpt-4.1-mini", Termination::Length, Top::Zero));
+    #[tokio::test]
+    streaming_gpt_4_1_mini_stop_top_absent: ("chat_streaming_logprobs_matrix/streaming_gpt_4_1_mini_stop_top_absent", configured, cell(Transport::Streaming, "gpt-4.1-mini", Termination::Stop, Top::Absent));
+    #[tokio::test]
+    streaming_gpt_4_1_mini_length_top_zero: ("chat_streaming_logprobs_matrix/streaming_gpt_4_1_mini_length_top_zero", configured, cell(Transport::Streaming, "gpt-4.1-mini", Termination::Length, Top::Zero));
 }

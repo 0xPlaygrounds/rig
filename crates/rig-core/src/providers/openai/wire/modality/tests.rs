@@ -480,149 +480,266 @@ fn azure_transcribes_rather_than_translates() {
 
 // ── the dialect-specific modality bodies ────────────────────────────────
 
-/// xAI's image endpoint takes no `size` and must be asked for base64, which
-/// is the only form this wire decodes.
-#[tokio::test]
-async fn the_xai_image_body_and_reply_differ_from_openais() {
-    use crate::providers::xai::DIALECT as XAI;
-
-    let request = || crate::image_generation::ImageGenerationRequest {
+fn image_req(width: u32, height: u32) -> crate::image_generation::ImageGenerationRequest {
+    crate::image_generation::ImageGenerationRequest {
         prompt: "a cat".to_owned(),
-        width: 1024,
-        height: 1024,
+        width,
+        height,
         images: Vec::new(),
         additional_params: None,
-    };
-    let encoded = OpenAIConfig::with_key(&XAI, "xai-key")
-        .image_generation("grok-imagine-image-pro")
-        .encode(request(), Mode::Unary)
-        .expect("the request encodes");
-    let http_request = &encoded.request;
-    assert_eq!(
-        http_request.uri().to_string(),
-        "https://api.x.ai/v1/images/generations"
-    );
-    let body = json_body(http_request);
-    assert_eq!(body["response_format"], "b64_json");
-    assert_eq!(body["aspect_ratio"], "1:1");
-    assert!(body.get("size").is_none(), "xAI takes no `size`: {body}");
-
-    // OpenAI's own body is the other shape.
-    let openai = OpenAIConfig::new("sk")
-        .image_generation("gpt-image-1")
-        .encode(request(), Mode::Unary)
-        .expect("encodes");
-    let openai_body = json_body(&openai.request);
-    assert_eq!(openai_body["size"], "1024x1024");
-    assert!(openai_body.get("aspect_ratio").is_none());
-
-    // xAI's reply carries no `created`, which the shared reply shape used to
-    // require — every xAI image call would have failed to decode.
-    let reply = r#"{"data":[{"b64_json":"aGk="}]}"#;
-    let response = crate::driver::Model::new(
-        OpenAIConfig::with_key(&XAI, "k").image_generation("grok-imagine-image-pro"),
-        RecordingHttpClient::new(reply),
-    )
-    .call(request())
-    .await
-    .expect("a reply without `created` still decodes");
-    assert_eq!(response.image, b"hi");
-    assert_eq!(response.provider, "xai");
+    }
 }
 
-/// xAI spells its speech endpoint `/v1/tts` and takes a body of its own.
-#[test]
-fn the_xai_speech_body_differs_from_openais() {
-    use crate::providers::xai::DIALECT as XAI;
-
-    let request = |voice: &str| crate::audio_generation::AudioGenerationRequest {
-        text: "hello".to_owned(),
+fn speech_req(text: &str, voice: &str) -> crate::audio_generation::AudioGenerationRequest {
+    crate::audio_generation::AudioGenerationRequest {
+        text: text.to_owned(),
         voice: voice.to_owned(),
         speed: 1.0,
         format: None,
         instructions: None,
         additional_params: None,
-    };
-    let encoded = OpenAIConfig::with_key(&XAI, "k")
-        .audio_generation("tts-1")
-        .encode(request("nova"), Mode::Unary)
-        .expect("encodes");
-    let http_request = &encoded.request;
-    assert_eq!(http_request.uri().to_string(), "https://api.x.ai/v1/tts");
-    let body = json_body(&encoded.request);
-    assert_eq!(body["voice_id"], "nova");
-    assert_eq!(body["text"], "hello");
-    assert_eq!(body["language"], "en");
-    assert!(body.get("model").is_none(), "xAI's tts takes no model");
-
-    // The voice its client defaulted to when the caller named none.
-    let defaulted = OpenAIConfig::with_key(&XAI, "k")
-        .audio_generation("tts-1")
-        .encode(request(""), Mode::Unary)
-        .expect("encodes");
-    assert_eq!(json_body(&defaulted.request)["voice_id"], "eve");
-
-    // OpenAI's own body is the other shape, at the other path.
-    let openai = OpenAIConfig::new("sk")
-        .audio_generation("tts-1")
-        .encode(request("nova"), Mode::Unary)
-        .expect("encodes");
-    let body = json_body(&openai.request);
-    assert_eq!(body["voice"], "nova");
-    assert_eq!(body["input"], "hello");
-    assert_eq!(body["model"], "tts-1");
+    }
 }
 
-/// Azure versions its speech endpoint separately from every other route, so
-/// a speech request must not carry the general `api-version`.
+#[tokio::test]
+async fn dialect_image_bodies_and_replies_match_each_provider() {
+    use crate::providers::openai::wire::{HUGGINGFACE, HYPERBOLIC};
+    use crate::providers::xai::DIALECT as XAI;
+    use serde_json::json;
+
+    let body_cases: [(&Dialect, &str, u32, u32, &str, Vec<(&str, Value)>, &[&str]); 4] = [
+        (
+            &XAI,
+            "grok-imagine-image-pro",
+            1024,
+            1024,
+            "https://api.x.ai/v1/images/generations",
+            vec![
+                ("response_format", json!("b64_json")),
+                ("aspect_ratio", json!("1:1")),
+            ],
+            &["size"],
+        ),
+        (
+            &OPENAI,
+            "gpt-image-1",
+            1024,
+            1024,
+            "https://api.openai.com/v1/images/generations",
+            vec![("size", json!("1024x1024"))],
+            &["aspect_ratio"],
+        ),
+        (
+            &HYPERBOLIC,
+            "SDXL1.0-base",
+            1024,
+            768,
+            "https://api.hyperbolic.xyz/v1/image/generation",
+            vec![
+                ("model_name", json!("SDXL1.0-base")),
+                ("width", json!(1024)),
+                ("height", json!(768)),
+            ],
+            &["model", "size"],
+        ),
+        (
+            &HUGGINGFACE,
+            "stabilityai/stable-diffusion-3-medium-diffusers",
+            1024,
+            768,
+            "https://router.huggingface.co/hf-inference/models/stabilityai/stable-diffusion-3-medium-diffusers",
+            vec![
+                ("inputs", json!("a cat")),
+                ("parameters", json!({"width": 1024, "height": 768})),
+            ],
+            &["prompt", "model", "size", "width"],
+        ),
+    ];
+    for (dialect, model, w, h, uri, present, absent) in body_cases {
+        let encoded = OpenAIConfig::with_key(dialect, "k")
+            .image_generation(model)
+            .encode(image_req(w, h), Mode::Unary)
+            .expect("encodes");
+        assert_eq!(encoded.request.uri().to_string(), uri);
+        let body = json_body(&encoded.request);
+        for (k, v) in present {
+            assert_eq!(body[k], v, "{}: {k}", dialect.name);
+        }
+        for k in absent {
+            assert!(
+                body.get(*k).is_none(),
+                "{}: unexpected {k} in {body}",
+                dialect.name
+            );
+        }
+    }
+
+    let png: &[u8] = b"\x89PNG\r\n\x1a\n\xff\xd8not-json";
+    for (dialect, model, reply, expected_bytes, raw_null) in [
+        (
+            &XAI,
+            "grok-imagine-image-pro",
+            br#"{"data":[{"b64_json":"aGk="}]}"# as &[u8],
+            b"hi" as &[u8],
+            false,
+        ),
+        (
+            &HYPERBOLIC,
+            "SDXL1.0-base",
+            br#"{"images":[{"image":"aGk="}]}"#,
+            b"hi",
+            false,
+        ),
+        (&HUGGINGFACE, "black-forest-labs/FLUX.1-dev", png, png, true),
+    ] {
+        let response = crate::driver::Model::new(
+            OpenAIConfig::with_key(dialect, "k").image_generation(model),
+            RecordingHttpClient::new(reply),
+        )
+        .call(image_req(1024, 768))
+        .await
+        .expect("decodes");
+        assert_eq!(
+            (response.image.as_slice(), response.provider.as_str()),
+            (expected_bytes, dialect.name)
+        );
+        if raw_null {
+            assert!(response.raw.is_null(), "{}", response.raw);
+        }
+    }
+
+    let refused = OpenAIConfig::with_key(&OPENAI, "key")
+        .image_generation("gpt-image-1")
+        .encode(
+            crate::image_generation::ImageGenerationRequest::new("a cat")
+                .image(crate::message::Image::default()),
+            Mode::Unary,
+        );
+    assert!(refused.is_err());
+}
+
+#[tokio::test]
+async fn dialect_speech_bodies_and_replies_match_each_provider() {
+    use crate::providers::openai::wire::HYPERBOLIC;
+    use crate::providers::xai::DIALECT as XAI;
+    use serde_json::json;
+
+    let body_cases: [(&Dialect, &str, &str, &str, Vec<(&str, Value)>, &[&str]); 4] = [
+        (
+            &XAI,
+            "tts-1",
+            "nova",
+            "https://api.x.ai/v1/tts",
+            vec![
+                ("voice_id", json!("nova")),
+                ("text", json!("hello")),
+                ("language", json!("en")),
+            ],
+            &["model"],
+        ),
+        (
+            &XAI,
+            "tts-1",
+            "",
+            "https://api.x.ai/v1/tts",
+            vec![("voice_id", json!("eve"))],
+            &[],
+        ),
+        (
+            &OPENAI,
+            "tts-1",
+            "nova",
+            "https://api.openai.com/v1/audio/speech",
+            vec![
+                ("voice", json!("nova")),
+                ("input", json!("hello")),
+                ("model", json!("tts-1")),
+            ],
+            &[],
+        ),
+        (
+            &HYPERBOLIC,
+            "EN",
+            "EN-US",
+            "https://api.hyperbolic.xyz/v1/audio/generation",
+            vec![
+                ("language", json!("EN")),
+                ("speaker", json!("EN-US")),
+                ("text", json!("hello")),
+                ("speed", json!(1.0)),
+            ],
+            &["model", "voice"],
+        ),
+    ];
+    for (dialect, model, voice, uri, present, absent) in body_cases {
+        let encoded = OpenAIConfig::with_key(dialect, "k")
+            .audio_generation(model)
+            .encode(speech_req("hello", voice), Mode::Unary)
+            .expect("encodes");
+        assert_eq!(encoded.request.uri().to_string(), uri);
+        let body = json_body(&encoded.request);
+        for (k, v) in present {
+            assert_eq!(body[k], v, "{}: {k}", dialect.name);
+        }
+        for k in absent {
+            assert!(body.get(*k).is_none(), "{}: unexpected {k}", dialect.name);
+        }
+    }
+
+    for (dialect, model, reply, expected) in [
+        (
+            &HYPERBOLIC,
+            "EN",
+            br#"{"audio":"aGk="}"# as &[u8],
+            b"hi" as &[u8],
+        ),
+        (&OPENAI, "tts-1", b"ID3\x04raw-mp3", b"ID3\x04raw-mp3"),
+    ] {
+        let response = crate::driver::Model::new(
+            OpenAIConfig::with_key(dialect, "k").audio_generation(model),
+            RecordingHttpClient::new(reply),
+        )
+        .call(speech_req("hello", "EN-US"))
+        .await
+        .expect("decodes");
+        assert_eq!(
+            (response.audio.as_slice(), response.provider.as_str()),
+            (expected, dialect.name)
+        );
+    }
+}
+
 #[test]
 fn azure_speech_carries_its_own_api_version() {
     let mut provider = OpenAIConfig::with_key(&AZURE, "k")
         .with_base_url("https://example.openai.azure.com")
         .with_api_version("2024-10-21");
     provider.audio_api_version = Some("2025-04-01-preview".to_owned());
-    let encoded = provider
+    let speech = provider
         .audio_generation("my-tts")
-        .encode(
-            crate::audio_generation::AudioGenerationRequest {
-                text: "hi".to_owned(),
-                voice: "alloy".to_owned(),
-                speed: 1.0,
-                format: None,
-                instructions: None,
-                additional_params: None,
-            },
-            Mode::Unary,
-        )
+        .encode(speech_req("hi", "alloy"), Mode::Unary)
         .expect("encodes");
-    let request = &encoded.request;
     assert_eq!(
-        request.uri().to_string(),
+        speech.request.uri().to_string(),
         "https://example.openai.azure.com/openai/deployments/my-tts/audio/speech?api-version=2025-04-01-preview"
     );
-
-    // Every other Azure route keeps the general version.
     let embeddings = OpenAIConfig::with_key(&AZURE, "k")
         .with_base_url("https://example.openai.azure.com")
         .with_api_version("2024-10-21")
         .embedding("my-embed", None)
         .encode(vec!["a".to_owned()], Mode::Unary)
         .expect("encodes");
-    let request = &embeddings.request;
     assert!(
-        request
+        embeddings
+            .request
             .uri()
             .to_string()
-            .ends_with("?api-version=2024-10-21"),
-        "{}",
-        request.uri()
+            .ends_with("?api-version=2024-10-21")
     );
 }
 
 // ── reranking ───────────────────────────────────────────────────────────
 
-/// llama.cpp's Jina-shaped reranking: the request it posts and the ranking
-/// it folds.
 #[tokio::test]
 async fn a_recorded_rerank_reply_folds_its_ranking() {
     let reply = r#"{"model":"bge-reranker-v2-m3","object":"list","usage":{"prompt_tokens":37,"total_tokens":37},"results":[{"index":2,"relevance_score":0.98},{"index":0,"relevance_score":0.41},{"index":1,"relevance_score":0.02}]}"#;
@@ -633,32 +750,29 @@ async fn a_recorded_rerank_reply_folds_its_ranking() {
     .call(crate::operation::RerankRequest {
         query: "which is about cats?".to_owned(),
         documents: vec![
-            "dogs bark".to_owned(),
-            "the sky is blue".to_owned(),
-            "cats purr".to_owned(),
+            "dogs bark".into(),
+            "the sky is blue".into(),
+            "cats purr".into(),
         ],
     })
     .await
     .expect("the reply decodes");
-
-    // Score order is the server's, preserved as sent.
-    let ranked: Vec<(usize, f64)> = response
+    let ranked: Vec<_> = response
         .results
         .iter()
-        .map(|result| (result.index, result.relevance_score))
+        .map(|r| (r.index, r.relevance_score))
         .collect();
-    assert_eq!(ranked, vec![(2, 0.98), (0, 0.41), (1, 0.02)]);
-    assert_eq!(response.provider, "llamacpp");
-    assert_eq!(response.model.as_deref(), Some("bge-reranker-v2-m3"));
-    assert_eq!(response.usage.input_tokens, Some(37));
-    assert_eq!(response.usage.total_tokens, Some(37));
-    // llama.cpp never echoes the document text on this path.
-    assert!(
-        response
-            .results
-            .iter()
-            .all(|result| result.document.is_none())
+    assert_eq!(ranked, [(2, 0.98), (0, 0.41), (1, 0.02)]);
+    assert_eq!(
+        (
+            response.provider.as_str(),
+            response.model.as_deref(),
+            response.usage.input_tokens,
+            response.usage.total_tokens
+        ),
+        ("llamacpp", Some("bge-reranker-v2-m3"), Some(37), Some(37))
     );
+    assert!(response.results.iter().all(|r| r.document.is_none()));
 }
 
 #[test]
@@ -668,25 +782,20 @@ fn a_rerank_request_is_the_jina_shape() {
         .with_top_n(2)
         .encode(
             crate::operation::RerankRequest {
-                query: "q".to_owned(),
-                documents: vec!["a".to_owned(), "b".to_owned(), "c".to_owned()],
+                query: "q".into(),
+                documents: vec!["a".into(), "b".into(), "c".into()],
             },
             Mode::Unary,
         )
         .expect("encodes");
-    let request = &encoded.request;
-    assert_eq!(request.uri().to_string(), "http://localhost:8080/v1/rerank");
-    let body = json_body(&encoded.request);
     assert_eq!(
-        body,
-        serde_json::json!({
-            "query": "q",
-            "documents": ["a", "b", "c"],
-            "model": "bge-reranker-v2-m3",
-            "top_n": 2,
-        })
+        encoded.request.uri().to_string(),
+        "http://localhost:8080/v1/rerank"
     );
-    // The batching hint the consumer trait asks for.
+    assert_eq!(
+        json_body(&encoded.request),
+        serde_json::json!({"query": "q", "documents": ["a", "b", "c"], "model": "bge-reranker-v2-m3", "top_n": 2})
+    );
     assert_eq!(
         OpenAIConfig::with_key(&LLAMACPP, "")
             .rerank("r")
@@ -695,187 +804,6 @@ fn a_rerank_request_is_the_jina_shape() {
             .max_documents,
         1024
     );
-}
-
-/// Hyperbolic's image endpoint names the model `model_name`, takes the size
-/// as two fields, and answers under `images[].image` — none of which the
-/// OpenAI shape would have matched.
-#[tokio::test]
-async fn the_hyperbolic_image_body_and_reply_differ_from_openais() {
-    use crate::providers::openai::wire::HYPERBOLIC;
-
-    let request = || crate::image_generation::ImageGenerationRequest {
-        prompt: "a cat".to_owned(),
-        width: 1024,
-        height: 768,
-        images: Vec::new(),
-        additional_params: None,
-    };
-    let encoded = OpenAIConfig::with_key(&HYPERBOLIC, "hb")
-        .image_generation("SDXL1.0-base")
-        .encode(request(), Mode::Unary)
-        .expect("the request encodes");
-    let http_request = &encoded.request;
-    assert_eq!(
-        http_request.uri().to_string(),
-        "https://api.hyperbolic.xyz/v1/image/generation"
-    );
-    let body = json_body(&encoded.request);
-    assert_eq!(body["model_name"], "SDXL1.0-base");
-    assert_eq!(body["width"], 1024);
-    assert_eq!(body["height"], 768);
-    assert!(
-        body.get("model").is_none(),
-        "the key is `model_name`: {body}"
-    );
-    assert!(body.get("size").is_none(), "the size is two fields: {body}");
-
-    // And the reply is keyed `images[].image`, not `data[].b64_json`.
-    let response = crate::driver::Model::new(
-        OpenAIConfig::with_key(&HYPERBOLIC, "hb").image_generation("SDXL1.0-base"),
-        RecordingHttpClient::new(r#"{"images":[{"image":"aGk="}]}"#),
-    )
-    .call(request())
-    .await
-    .expect("Hyperbolic's reply shape decodes");
-    assert_eq!(response.image, b"hi");
-    assert_eq!(response.provider, "hyperbolic");
-}
-
-/// Hugging Face's router takes the prompt as `inputs` and the size nested
-/// under `parameters`, and the model is the path rather than a body field —
-/// the OpenAI body would have been rejected outright.
-#[test]
-fn the_huggingface_image_body_is_the_routers_own_shape() {
-    use crate::providers::openai::wire::HUGGINGFACE;
-
-    let encoded = OpenAIConfig::with_key(&HUGGINGFACE, "hf")
-        .image_generation("stabilityai/stable-diffusion-3-medium-diffusers")
-        .encode(
-            crate::image_generation::ImageGenerationRequest {
-                prompt: "a cat".to_owned(),
-                width: 1024,
-                height: 768,
-                images: Vec::new(),
-                additional_params: None,
-            },
-            Mode::Unary,
-        )
-        .expect("the request encodes");
-    let http_request = &encoded.request;
-    // The model is the path, under HF Inference's own `models` root.
-    assert_eq!(
-        http_request.uri().to_string(),
-        "https://router.huggingface.co/hf-inference/models/stabilityai/stable-diffusion-3-medium-diffusers"
-    );
-    let body = json_body(&encoded.request);
-    assert_eq!(body["inputs"], "a cat");
-    assert_eq!(body["parameters"]["width"], 1024);
-    assert_eq!(body["parameters"]["height"], 768);
-    assert!(
-        body.get("prompt").is_none(),
-        "the prompt is `inputs`: {body}"
-    );
-    assert!(body.get("model").is_none(), "the model is the path: {body}");
-    assert!(body.get("size").is_none(), "the size is nested: {body}");
-    assert!(
-        body.get("width").is_none(),
-        "the size is under `parameters`: {body}"
-    );
-}
-
-/// No wire of this family sends reference images, so a request with one is
-/// refused before anything is sent.
-#[test]
-fn reference_images_are_refused() {
-    let request = crate::image_generation::ImageGenerationRequest::new("a cat")
-        .image(crate::message::Image::default());
-    let refused = OpenAIConfig::with_key(&crate::providers::openai::wire::OPENAI, "key")
-        .image_generation("gpt-image-1")
-        .encode(request, Mode::Unary);
-    assert!(refused.is_err(), "a reference image is refused");
-}
-
-/// The router answers with the image bytes and no JSON envelope at all, so
-/// the reply neither classifies nor decodes as JSON: the frame is the image.
-#[tokio::test]
-async fn the_huggingface_image_reply_is_the_image_bytes() {
-    use crate::providers::openai::wire::HUGGINGFACE;
-
-    // A real PNG header: not valid UTF-8, and not valid JSON.
-    let png = b"\x89PNG\r\n\x1a\n\xff\xd8not-json";
-    let response = crate::driver::Model::new(
-        OpenAIConfig::with_key(&HUGGINGFACE, "hf").image_generation("black-forest-labs/FLUX.1-dev"),
-        RecordingHttpClient::new(&png[..]),
-    )
-    .call(crate::image_generation::ImageGenerationRequest {
-        prompt: "a cat".to_owned(),
-        width: 1024,
-        height: 768,
-        images: Vec::new(),
-        additional_params: None,
-    })
-    .await
-    .expect("raw image bytes decode");
-    assert_eq!(response.image, png);
-    assert_eq!(response.provider, "huggingface");
-    // There is no reply document, so `raw` is null rather than a re-encoding
-    // of the image.
-    assert!(response.raw.is_null(), "{}", response.raw);
-}
-
-/// Hyperbolic addresses speech by language and answers with base64 in a JSON
-/// envelope rather than the audio bytes OpenAI's endpoint returns.
-#[tokio::test]
-async fn the_hyperbolic_speech_body_and_reply_differ_from_openais() {
-    use crate::providers::openai::wire::HYPERBOLIC;
-
-    let request = || crate::audio_generation::AudioGenerationRequest {
-        text: "hello".to_owned(),
-        voice: "EN-US".to_owned(),
-        speed: 1.0,
-        format: None,
-        instructions: None,
-        additional_params: None,
-    };
-    let encoded = OpenAIConfig::with_key(&HYPERBOLIC, "hb")
-        .audio_generation("EN")
-        .encode(request(), Mode::Unary)
-        .expect("the request encodes");
-    let http_request = &encoded.request;
-    assert_eq!(
-        http_request.uri().to_string(),
-        "https://api.hyperbolic.xyz/v1/audio/generation"
-    );
-    let body = json_body(&encoded.request);
-    // The "model" handle IS the language tag.
-    assert_eq!(body["language"], "EN");
-    assert_eq!(body["speaker"], "EN-US");
-    assert_eq!(body["text"], "hello");
-    assert_eq!(body["speed"], 1.0);
-    assert!(body.get("model").is_none(), "{body}");
-    assert!(body.get("voice").is_none(), "{body}");
-
-    let response = crate::driver::Model::new(
-        OpenAIConfig::with_key(&HYPERBOLIC, "hb").audio_generation("EN"),
-        RecordingHttpClient::new(r#"{"audio":"aGk="}"#),
-    )
-    .call(request())
-    .await
-    .expect("Hyperbolic's base64 envelope decodes");
-    assert_eq!(response.audio, b"hi");
-    assert_eq!(response.provider, "hyperbolic");
-
-    // OpenAI's own endpoint answers with the bytes themselves, so the same
-    // decoder must not go looking for an envelope there.
-    let openai = crate::driver::Model::new(
-        OpenAIConfig::new("sk").audio_generation("tts-1"),
-        RecordingHttpClient::new(&b"ID3\x04raw-mp3"[..]),
-    )
-    .call(request())
-    .await
-    .expect("raw bytes decode");
-    assert_eq!(openai.audio, b"ID3\x04raw-mp3");
 }
 
 /// The width a dialect's own table documents, and the field suppression that

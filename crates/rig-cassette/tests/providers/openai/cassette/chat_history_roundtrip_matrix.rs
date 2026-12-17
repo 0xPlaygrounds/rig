@@ -1,309 +1,24 @@
 //! OpenAI Chat Completions history serialization and response matrix.
-//!
-//! This matrix exercises the request serializer and response normalizer
-//! around caller-owned history: tool-call ids, arguments, ordered tool
-//! results, Unicode text, and both public completion surfaces. Each cell
-//! proves the exact serialized history from its fixture and compares the
-//! observed response text to the exact blocking or SSE bytes.
 
-use rig::streaming::Item;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use futures::StreamExt as _;
-use rig::completion::Message;
-use rig::message::{AssistantContent, ToolResultContent, UserContent};
-use rig::streaming::StreamEvent;
-use serde_json::{Value, json};
 
 use super::super::support::{OpenAiCassette, with_openai_cassette_result};
-use rig::completion::CompletionRequest;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Transport {
-    Streaming,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ModelVariant {
-    Gpt4oMini,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Surface {
-    Normalized,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Shape {
-    Text,
-    ParallelTool,
-}
+use crate::chat_matrices::{
+    HistoryObservation, HistoryShape as Shape, Surface, Transport, assert_history_cell,
+    build_history_request, run_history_cell,
+};
 
 #[derive(Clone, Copy, Debug)]
 struct Cell {
     transport: Transport,
-    model: ModelVariant,
+    model: &'static str,
     surface: Surface,
     shape: Shape,
 }
 
-#[derive(Debug)]
-struct Observation {
-    text: String,
-    saw_terminal: bool,
-}
-
-fn prompt(shape: Shape) -> &'static str {
-    match shape {
-        Shape::Text => "Reply with exactly the marker from the prior conversation.",
-        Shape::ParallelTool => {
-            "Reply with exactly the alpha and beta tool results joined by one hyphen, in call order."
-        }
-    }
-}
-
-fn expected_text(shape: Shape) -> &'static str {
-    match shape {
-        Shape::Text => "lantern-42",
-        Shape::ParallelTool => "red-blue",
-    }
-}
-
-fn history(shape: Shape) -> Vec<Message> {
-    match shape {
-        Shape::Text => vec![
-            Message::User {
-                content: vec![UserContent::text(
-                    "Unicode context: café 東京. The marker is exactly: lantern-42.",
-                )],
-            },
-            Message::Assistant(rig_core::message::AssistantMessage::new(vec![
-                AssistantContent::text("lantern-42"),
-            ])),
-        ],
-        Shape::ParallelTool => vec![
-            Message::Assistant(rig_core::message::AssistantMessage::new(vec![
-                AssistantContent::tool_call(
-                    "call_history_alpha",
-                    rig_core::message::ToolName::new("alpha").expect("tool name"),
-                    json!({ "slot": 1 }),
-                ),
-                AssistantContent::tool_call(
-                    "call_history_beta",
-                    rig_core::message::ToolName::new("beta").expect("tool name"),
-                    json!({ "slot": 2 }),
-                ),
-            ])),
-            Message::User {
-                content: vec![
-                    UserContent::tool_result(
-                        rig_core::message::CallId::from_wire("call_history_alpha"),
-                        rig_core::message::ToolName::new("alpha").expect("tool name"),
-                        vec![ToolResultContent::text("red")],
-                    ),
-                    UserContent::tool_result(
-                        rig_core::message::CallId::from_wire("call_history_beta"),
-                        rig_core::message::ToolName::new("beta").expect("tool name"),
-                        vec![ToolResultContent::text("blue")],
-                    ),
-                ],
-            },
-        ],
-    }
-}
-
-fn request(cell: Cell) -> rig::completion::CompletionRequest {
-    let mut builder = CompletionRequest::new(prompt(cell.shape)).max_tokens(24);
-    // A history that carries calls continues a tool loop, so the request
-    // declares their tools, as an agent's does; without them the calls and
-    // their results reach the model as text.
-    let history = history(cell.shape);
-    let mut names = Vec::new();
-    for message in &history {
-        if let rig::completion::Message::Assistant(turn) = message {
-            for call in turn.tool_calls() {
-                if !names.contains(&call.function.name) {
-                    names.push(call.function.name.clone());
-                }
-            }
-        }
-    }
-    for name in names {
-        builder = builder.tool(rig::completion::ToolDefinition::new(
-            name,
-            "Look up a stored value.",
-            json!({"type": "object", "properties": {}}),
-        ));
-    }
-    for message in history {
-        builder = builder.message(message);
-    }
-    builder
-}
-
-fn model_name(model: ModelVariant) -> &'static str {
-    match model {
-        ModelVariant::Gpt4oMini => "gpt-4o-mini",
-    }
-}
-
-async fn run_cell(
-    client: OpenAiCassette,
-    cell: Cell,
-    observed: Arc<Mutex<Option<Observation>>>,
-) -> Result<()> {
-    let model = client.openai.chat(model_name(cell.model));
-    let observation = match (cell.transport, cell.surface) {
-        (Transport::Streaming, Surface::Normalized) => {
-            let mut stream = model.stream(request(cell))?;
-            let mut text = String::new();
-            while let Some(item) = stream.next().await {
-                if let Item::Event(StreamEvent::Text { text: delta, .. }) = item? {
-                    text.push_str(&delta);
-                }
-            }
-            // `finish` succeeds only once the provider ended the reply.
-            stream.finish().await?;
-            Observation {
-                text,
-                saw_terminal: true,
-            }
-        }
-    };
-
-    *observed.lock().expect("observation mutex poisoned") = Some(observation);
-    Ok(())
-}
-
-fn content_text(content: &Value) -> String {
-    match content {
-        Value::String(text) => text.clone(),
-        Value::Array(parts) => parts
-            .iter()
-            .filter_map(|part| part.get("text").and_then(Value::as_str))
-            .collect(),
-        _ => String::new(),
-    }
-}
-
-fn recorded_text(scenario: &str, transport: Transport) -> String {
-    match transport {
-        Transport::Streaming => recorded_stream_chunks(scenario)
-            .iter()
-            .flat_map(|chunk| chunk["choices"].as_array().into_iter().flatten())
-            .filter(|choice| choice["index"].as_u64() == Some(0))
-            .map(|choice| content_text(&choice["delta"]["content"]))
-            .collect(),
-    }
-}
-
-fn recorded_request(scenario: &str) -> Value {
-    crate::cassettes::recorded_json_request("openai", scenario)
-}
-
-fn recorded_stream_chunks(scenario: &str) -> Vec<Value> {
-    crate::cassettes::recorded_sse_json_frames("openai", scenario)
-}
-
-fn assert_cell(scenario: &str, cell: Cell, observed: Arc<Mutex<Option<Observation>>>) {
-    let request = recorded_request(scenario);
-    assert_eq!(
-        request["model"],
-        model_name(cell.model),
-        "{scenario}: model"
-    );
-    assert_eq!(request["max_tokens"], 24, "{scenario}: output cap");
-    assert_eq!(
-        request["stream"].as_bool().unwrap_or(false),
-        cell.transport == Transport::Streaming,
-        "{scenario}: transport"
-    );
-    assert_eq!(
-        request.get("tools").is_some(),
-        cell.shape != Shape::Text,
-        "{scenario}: a tool history declares its tools"
-    );
-
-    let messages = request["messages"]
-        .as_array()
-        .expect("recorded request messages");
-    match cell.shape {
-        Shape::Text => {
-            assert_eq!(messages.len(), 3, "{scenario}: text history length");
-            assert_eq!(messages[0]["role"], "user", "{scenario}");
-            assert!(
-                content_text(&messages[0]["content"]).contains("café 東京"),
-                "{scenario}: Unicode history survives"
-            );
-            assert_eq!(messages[1]["role"], "assistant", "{scenario}");
-            assert_eq!(content_text(&messages[1]["content"]), "lantern-42");
-        }
-        Shape::ParallelTool => {
-            assert_eq!(messages.len(), 4, "{scenario}: parallel history length");
-            assert_eq!(messages[0]["role"], "assistant", "{scenario}");
-            let calls = messages[0]["tool_calls"]
-                .as_array()
-                .expect("assistant tool calls");
-            assert_eq!(calls.len(), 2, "{scenario}");
-            assert_eq!(calls[0]["function"]["name"], "alpha", "{scenario}");
-            assert_eq!(calls[1]["function"]["name"], "beta", "{scenario}");
-            for (index, (name, slot, result)) in [("alpha", 1, "red"), ("beta", 2, "blue")]
-                .into_iter()
-                .enumerate()
-            {
-                assert_eq!(
-                    serde_json::from_str::<Value>(
-                        calls[index]["function"]["arguments"]
-                            .as_str()
-                            .expect("tool arguments string")
-                    )
-                    .expect("tool arguments JSON"),
-                    json!({ "slot": slot }),
-                    "{scenario}: {name} arguments"
-                );
-                assert_eq!(messages[index + 1]["role"], "tool", "{scenario}");
-                assert_eq!(
-                    messages[index + 1]["tool_call_id"],
-                    calls[index]["id"],
-                    "{scenario}: {name} correlation id"
-                );
-                assert_eq!(
-                    content_text(&messages[index + 1]["content"]),
-                    result,
-                    "{scenario}: {name} result"
-                );
-            }
-        }
-    }
-    assert_eq!(
-        messages.last().expect("current prompt")["role"],
-        "user",
-        "{scenario}: current prompt role"
-    );
-    assert_eq!(
-        content_text(&messages.last().expect("current prompt")["content"]),
-        prompt(cell.shape),
-        "{scenario}: current prompt text"
-    );
-
-    let wire_text = recorded_text(scenario, cell.transport);
-    assert_eq!(
-        wire_text.trim(),
-        expected_text(cell.shape),
-        "{scenario}: recorded provider followed the history premise"
-    );
-
-    let observation = observed
-        .lock()
-        .expect("observation mutex poisoned")
-        .take()
-        .expect("test body should save an observation");
-    assert!(observation.saw_terminal, "{scenario}: terminal observed");
-    assert_eq!(observation.text, wire_text, "{scenario}: surface text");
-}
-
-fn cell(transport: Transport, model: ModelVariant, surface: Surface, shape: Shape) -> Cell {
+fn cell(transport: Transport, model: &'static str, surface: Surface, shape: Shape) -> Cell {
     Cell {
         transport,
         model,
@@ -312,11 +27,36 @@ fn cell(transport: Transport, model: ModelVariant, surface: Surface, shape: Shap
     }
 }
 
-// Explicit cells keep the cassette source scanner able to prove a one-to-one
-// mapping between tests and fixtures.
+async fn run_cell(
+    client: OpenAiCassette,
+    c: Cell,
+    observed: Arc<Mutex<Option<HistoryObservation>>>,
+) -> Result<()> {
+    run_history_cell(
+        client.openai.chat(c.model),
+        build_history_request(c.shape, true),
+        c.transport,
+        c.surface,
+        observed,
+    )
+    .await
+}
+
+fn assert_cell(scenario: &str, c: Cell, observed: Arc<Mutex<Option<HistoryObservation>>>) {
+    assert_history_cell(
+        "openai",
+        scenario,
+        c.model,
+        c.transport,
+        c.shape,
+        false,
+        false,
+        observed,
+    );
+}
 
 crate::matrix::case_matrix! {
     wrapper: with_openai_cassette_result, family: history_roundtrip_matrix_case;
-    # [tokio :: test]
-    streaming_gpt_4o_mini_normalized_parallel_tool: ("chat_history_roundtrip_matrix/streaming_gpt_4o_mini_normalized_parallel_tool", configured, cell (Transport :: Streaming , ModelVariant :: Gpt4oMini , Surface :: Normalized , Shape :: ParallelTool ,));
+    #[tokio::test]
+    streaming_gpt_4o_mini_normalized_parallel_tool: ("chat_history_roundtrip_matrix/streaming_gpt_4o_mini_normalized_parallel_tool", configured, cell(Transport::Streaming, "gpt-4o-mini", Surface::Normalized, Shape::ParallelTool));
 }

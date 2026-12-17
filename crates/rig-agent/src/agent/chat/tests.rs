@@ -11,8 +11,9 @@ use tokio::sync::Notify;
 
 use crate::{
     Agent, AgentBuilder, AgentHook, HookContext,
-    agent::{HookAction, RunSettled, RunStart},
+    agent::{HookAction, RunSettled},
     completion::StructuredOutputError,
+    test_utils::harness::FnHook,
 };
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -66,30 +67,27 @@ async fn only_decoded_exchanges_survive_and_the_store_is_not_used() {
     assert!(store.logs().expect("logs").is_empty());
 }
 
-struct SharedPrompt(Arc<OnceLock<Arc<Message>>>);
-
-impl AgentHook for SharedPrompt {
-    async fn on_run_start(&self, _: &HookContext, event: RunStart<'_>) -> HookAction<Message> {
-        if let Some(previous) = self.0.get() {
-            assert!(Arc::ptr_eq(
-                previous,
-                event.history.first().expect("shared prompt")
-            ));
-            HookAction::Continue
-        } else {
-            HookAction::Apply(Message::user("rewritten"))
-        }
-    }
-}
-
 #[tokio::test]
 async fn shares_committed_messages_and_switches_agents_without_losing_the_receipt() {
-    let first = Arc::default();
+    let first: Arc<OnceLock<Arc<Message>>> = Arc::default();
     let mut chat = AgentBuilder::new(Model::from_turns([
         MockTurn::text("one"),
         MockTurn::text("two"),
     ]))
-    .add_hook(SharedPrompt(Arc::clone(&first)))
+    .add_hook(FnHook::on_run_start({
+        let first = Arc::clone(&first);
+        move |_, event| {
+            if let Some(previous) = first.get() {
+                assert!(Arc::ptr_eq(
+                    previous,
+                    event.history.first().expect("shared prompt")
+                ));
+                HookAction::Continue
+            } else {
+                HookAction::Apply(Message::user("rewritten"))
+            }
+        }
+    }))
     .build_chat();
     let reply = chat.prompt("original").await.expect("first turn");
     first

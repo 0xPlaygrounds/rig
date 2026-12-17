@@ -193,231 +193,124 @@ fn the_mode_decides_whether_the_body_asks_for_a_stream() {
     );
 }
 
-/// `[DONE]` before any finish reason fails the turn, as pi's
-/// `openai-completions` throws: the provider never said the turn ended.
-#[tokio::test]
-async fn the_done_sentinel_without_a_finish_fails() {
-    const BODY: &str = concat!(
-        "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",",
-        "\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n",
-        "data: [DONE]\n\n",
-    );
-    let bound = crate::driver::Model::new(
-        wire(),
-        MockStreamingClient {
-            sse_bytes: Bytes::from_static(BODY.as_bytes()),
-        },
-    );
-    let mut response = bound.stream(prompt("hi")).expect("the stream opens");
-    while response.next().await.is_some() {}
-    let error = response
-        .finish()
-        .await
-        .expect_err("a stream the provider never finished has no response");
-    assert!(matches!(error, ProviderError::Truncated), "{error:?}");
+async fn drain_stream(
+    wire: Chat,
+    sse_bytes: Bytes,
+) -> (
+    Vec<ProviderError>,
+    Result<crate::completion::CompletionResponse, ProviderError>,
+) {
+    let mut response = crate::driver::Model::new(wire, MockStreamingClient { sse_bytes })
+        .stream(prompt("hi"))
+        .expect("the stream opens");
+    let mut errors = Vec::new();
+    while let Some(item) = response.next().await {
+        if let Err(error) = item {
+            errors.push(error);
+        }
+    }
+    (errors, response.finish().await)
 }
 
-/// Drive `body` through a gateway whose quirks end a `[DONE]` stream that
-/// names no finish reason.
-async fn lenient_stream(
-    body: &'static str,
-) -> Result<crate::completion::CompletionResponse, ProviderError> {
+fn lenient_chat() -> Chat {
     use crate::providers::openai::wire::{Dialect, Quirks};
-
-    // Built at run time: the quirk is a `const fn` callers use in constants.
     let dialect = Dialect::gateway("acme", "https://api.acme.test/v1", "ACME_API_KEY")
         .with_quirks(Quirks::openai().done_without_finish_reason());
-    let bound = crate::driver::Model::new(
-        OpenAIConfig::new("k").with_dialect(&dialect).chat("m"),
-        MockStreamingClient {
-            sse_bytes: Bytes::from_static(body.as_bytes()),
-        },
-    );
-    let mut response = bound.stream(prompt("hi")).expect("the stream opens");
-    while response.next().await.is_some() {}
-    response.finish().await
+    OpenAIConfig::new("k").with_dialect(&dialect).chat("m")
 }
 
-/// With the quirk, `[DONE]` ends a text turn that named no reason as a
-/// stop, as pi's `compat.supportsFinishReason: false` does.
+const HI_CHUNK: &str = "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n";
+
 #[tokio::test]
-async fn the_done_quirk_ends_a_text_turn_as_a_stop() {
-    const BODY: &str = concat!(
-        "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",",
-        "\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"complete answer\"},",
-        "\"finish_reason\":null}]}\n\n",
+async fn the_done_sentinel_without_a_finish_fails() {
+    let (_, res) = drain_stream(wire(), Bytes::from(format!("{HI_CHUNK}data: [DONE]\n\n"))).await;
+    assert!(matches!(res, Err(ProviderError::Truncated)));
+}
+
+#[tokio::test]
+async fn done_sentinel_and_lenient_quirk_stream_behavior() {
+    const TEXT_DONE: &str = concat!(
+        "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"complete answer\"},\"finish_reason\":null}]}\n\n",
         "data: [DONE]\n\n",
     );
-    let response = lenient_stream(BODY)
-        .await
-        .expect("the quirk ends the turn at the sentinel");
-    assert_eq!(response.finish_reason(), Some(FinishReason::Stop));
+    const CALL_DONE: &str = concat!(
+        "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\"\"}}]}}]}\n\n",
+        "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\":\\\"README.md\\\"}\"}}]}}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+
+    let (_, text_res) =
+        drain_stream(lenient_chat(), Bytes::from_static(TEXT_DONE.as_bytes())).await;
+    let text_res = text_res.expect("text completes");
+    assert_eq!(text_res.finish_reason(), Some(FinishReason::Stop));
     assert_eq!(
-        canonical(&response.choice),
+        canonical(&text_res.choice),
         vec![AssistantContent::text("complete answer")]
     );
-}
 
-/// With the quirk, a turn holding a tool call ends as a tool call, and the
-/// call is delivered whole.
-#[tokio::test]
-async fn the_done_quirk_ends_a_tool_call_turn_as_tool_calls() {
-    const BODY: &str = concat!(
-        "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",\"model\":\"m\",",
-        "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",",
-        "\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\"\"}}]}}]}\n\n",
-        "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",\"model\":\"m\",",
-        "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,",
-        "\"function\":{\"arguments\":\":\\\"README.md\\\"}\"}}]}}]}\n\n",
-        "data: [DONE]\n\n",
-    );
-    let response = lenient_stream(BODY)
-        .await
-        .expect("the quirk ends the turn at the sentinel");
-    assert_eq!(response.finish_reason(), Some(FinishReason::ToolCalls));
-    let [AssistantContent::ToolCall(call)] = response.choice.as_slice() else {
-        panic!("the turn is one tool call: {:?}", response.choice);
+    let (_, call_res) =
+        drain_stream(lenient_chat(), Bytes::from_static(CALL_DONE.as_bytes())).await;
+    let call_res = call_res.expect("tool call completes");
+    assert_eq!(call_res.finish_reason(), Some(FinishReason::ToolCalls));
+    let [AssistantContent::ToolCall(call)] = call_res.choice.as_slice() else {
+        panic!("expected one tool call: {:?}", call_res.choice);
     };
-    assert_eq!(call.function.name, "read");
     assert_eq!(
-        call.function.arguments_value(),
-        serde_json::json!({"path": "README.md"})
+        (call.function.name.as_str(), call.function.arguments_value()),
+        ("read", serde_json::json!({"path": "README.md"}))
     );
-}
 
-/// The quirk never turns an empty stream into an answer: `[DONE]` with no
-/// chunk before it, or only frames the wire does not model, is truncated.
-#[tokio::test]
-async fn the_done_quirk_still_fails_a_stream_with_no_chunk() {
-    for body in ["data: [DONE]\n\n", "data: \"noise\"\n\ndata: [DONE]\n\n"] {
-        let error = lenient_stream(body)
-            .await
-            .expect_err("a stream with no chunk has no response");
+    for body in [
+        "data: [DONE]\n\n",
+        "data: \"noise\"\n\ndata: [DONE]\n\n",
+        HI_CHUNK,
+    ] {
+        let (_, err) = drain_stream(lenient_chat(), Bytes::from_static(body.as_bytes())).await;
         assert!(
-            matches!(error, ProviderError::Truncated),
-            "{body}: {error:?}"
+            matches!(err, Err(ProviderError::Truncated)),
+            "{body}: {err:?}"
         );
     }
 }
 
-/// The quirk reads only the sentinel: a stream that stops without `[DONE]`
-/// or a finish reason was still cut short.
 #[tokio::test]
-async fn the_done_quirk_does_not_end_a_stream_without_the_sentinel() {
-    const BODY: &str = concat!(
-        "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",",
-        "\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n",
-    );
-    let error = lenient_stream(BODY)
-        .await
-        .expect_err("a stream cut before the sentinel has no response");
-    assert!(matches!(error, ProviderError::Truncated), "{error:?}");
-}
-
-/// The wire's in-band error envelope arrives with a 200 status, so only the
-/// decoder can see it: it must fail the turn rather than read as a chunk.
-#[tokio::test]
-async fn an_in_band_error_envelope_fails_the_turn() {
-    const BODY: &str =
+async fn in_band_error_envelopes_fail_log_on_take_and_classify_status_codes() {
+    const RATE_LIMITED: &str =
         "data: {\"error\":{\"message\":\"rate limited\"},\"choices\":[]}\n\ndata: [DONE]\n\n";
-    let bound = crate::driver::Model::new(
-        wire(),
-        MockStreamingClient {
-            sse_bytes: Bytes::from_static(BODY.as_bytes()),
-        },
-    );
-    let mut response = bound.stream(prompt("hi")).expect("the stream opens");
-    let mut errors = Vec::new();
-    while let Some(item) = response.next().await {
-        if let Err(error) = item {
-            errors.push(error.to_string());
-        }
-    }
-    assert_eq!(errors.len(), 1, "one terminal failure: {errors:?}");
-    assert!(
-        errors[0].contains("rate limited"),
-        "the provider's message survives: {errors:?}"
-    );
-    // A failed turn has nothing to fold.
-    assert!(response.finish().await.is_err());
-}
+    let (errors, finish) = drain_stream(wire(), Bytes::from_static(RATE_LIMITED.as_bytes())).await;
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].to_string().contains("rate limited"));
+    assert!(finish.is_err());
 
-/// The envelope's warning is logged when the reply's items are taken:
-/// classifying the frame, which a step does, logs nothing.
-#[tokio::test]
-async fn an_in_band_error_envelope_is_logged_when_its_error_is_taken_not_in_the_step() {
-    const BODY: &str = "data: {\"error\":{\"message\":\"rate limited\"},\"choices\":[]}\n\n";
     let capture = crate::test_utils::TraceCapture::default();
     let _logged = tracing::subscriber::set_default(capture.subscriber());
     let envelope = serde_json::json!({"error": {"message": "rate limited"}, "choices": []});
-    let classified = wire().decoder().classify(frame(&envelope));
     assert!(matches!(
-        classified,
+        wire().decoder().classify(frame(&envelope)),
         WireEvent::Known(ChatEvent::Failure(_))
     ));
-    assert!(capture.warnings().is_empty(), "{:?}", capture.warnings());
-
-    let bound = crate::driver::Model::new(
+    assert!(capture.warnings().is_empty());
+    let (errors, _) = drain_stream(
         wire(),
-        MockStreamingClient {
-            sse_bytes: Bytes::from_static(BODY.as_bytes()),
-        },
-    );
-    let mut response = bound.stream(prompt("hi")).expect("the stream opens");
-    let mut failures = 0;
-    while let Some(item) = response.next().await {
-        failures += usize::from(item.is_err());
-    }
+        Bytes::from_static(b"data: {\"error\":{\"message\":\"rate limited\"},\"choices\":[]}\n\n"),
+    )
+    .await;
     let warnings = capture.warnings();
-    assert_eq!((failures, warnings.len()), (1, 1), "{warnings:?}");
-    assert!(
-        warnings
-            .iter()
-            .all(|warning| warning.contains("rate limited")),
-        "{warnings:?}"
-    );
-}
+    assert_eq!((errors.len(), warnings.len()), (1, 1), "{warnings:?}");
+    assert!(warnings.iter().all(|w| w.contains("rate limited")));
 
-/// An in-band envelope whose numeric `code` is an HTTP status (OpenRouter
-/// and other compatible gateways send `{"error":{"code":429}}` on a 200
-/// stream) gets the verdict and code that status gets, as Gemini's stream
-/// already does.
-///
-/// Not a cassette test: a gateway rate limit or upstream failure is a
-/// transient condition that cannot be recorded on demand, and the defect
-/// is the verdict the envelope gets, which a hand-written frame pins
-/// exactly.
-#[tokio::test]
-async fn an_in_band_envelope_with_a_status_code_is_classified_by_it() -> anyhow::Result<()> {
     for code in [429_u16, 502] {
         let body = format!(
             "data: {{\"error\":{{\"code\":{code},\"message\":\"upstream\"}}}}\n\ndata: [DONE]\n\n"
         );
-        let bound = crate::driver::Model::new(
-            wire(),
-            MockStreamingClient {
-                sse_bytes: Bytes::from(body),
-            },
-        );
-        let mut response = bound.stream(prompt("hi"))?;
-        let mut errors = Vec::new();
-        while let Some(item) = response.next().await {
-            if let Err(error) = item {
-                errors.push(error);
-            }
-        }
-        anyhow::ensure!(errors.len() == 1, "one terminal failure: {errors:?}");
+        let (errors, _) = drain_stream(wire(), Bytes::from(body)).await;
+        assert_eq!(errors.len(), 1);
         let report = errors[0].report();
-        anyhow::ensure!(
-            report.retryable,
-            "code {code} must be retryable: {report:?}"
-        );
-        anyhow::ensure!(
-            report.code.as_deref() == Some(code.to_string().as_str()),
-            "code {code} must be reported: {report:?}"
+        assert!(
+            report.retryable && report.code.as_deref() == Some(code.to_string().as_str()),
+            "{report:?}"
         );
     }
-    Ok(())
 }
 
 /// OpenRouter takes no provider file id, so the adapter leaves a placeholder

@@ -11,10 +11,10 @@ use rig_memory::{AsyncStore, Files, LogWriteError, MemoryStore, SessionError, St
 
 use crate::agent::stream_to_stdout;
 use crate::agent::{
-    Agent, AgentBuilder, AgentHook, HookAction, HookContext, ModelTurnFinished, RetryRequest,
-    RunSettled, RunStart, SettledOutcome,
+    Agent, AgentBuilder, AgentHook, HookAction, HookContext, RunStart, SettledOutcome,
 };
 use crate::completion::{PromptError, StructuredOutputError};
+use crate::test_utils::harness::FnHook;
 
 /// A store reached asynchronously over a [`MemoryStore`], as one behind a
 /// network is: every call waits one poll. Appends wait for good while
@@ -183,32 +183,6 @@ async fn a_typed_retry_sees_only_saved_attempts_but_hooks_see_both_replies() {
         Ok(value)
     }
 
-    struct Observe(MemoryStore, Arc<AtomicUsize>);
-    impl AgentHook for Observe {
-        async fn on_run_settled(&self, _: &HookContext, event: RunSettled<'_>) {
-            let messages = event.messages.expect("protocol history");
-            let [_, answer] = messages else {
-                panic!("one exchange per attempt")
-            };
-            let Message::Assistant(turn) = answer.as_ref() else {
-                panic!("assistant reply")
-            };
-            match (self.1.fetch_add(1, Ordering::SeqCst), event.outcome) {
-                (0, SettledOutcome::Error(reason)) => {
-                    assert!(!reason.contains("private"));
-                    assert_eq!(turn.text(), REJECTED);
-                    assert!(kept(&self.0, "agent").is_empty());
-                }
-                (1, SettledOutcome::Response(reply)) => {
-                    assert_eq!(DECODED.load(Ordering::SeqCst), 1);
-                    assert_eq!(reply.output(), ACCEPTED);
-                    assert_eq!(kept(&self.0, "agent"), ["where?", ACCEPTED]);
-                }
-                _ => panic!("expected a rejection followed by a saved reply"),
-            }
-        }
-    }
-
     let store = MemoryStore::default();
     let settlements = Arc::new(AtomicUsize::new(0));
     let model = Model::from_turns([
@@ -217,7 +191,30 @@ async fn a_typed_retry_sees_only_saved_attempts_but_hooks_see_both_replies() {
     ]);
     let reply = AgentBuilder::new(model.clone())
         .memory(store.clone())
-        .add_hook(Observe(store, settlements.clone()))
+        .add_hook(FnHook::on_run_settled({
+            let settlements = settlements.clone();
+            move |_, event| {
+                let [_, answer] = event.messages.expect("protocol history") else {
+                    panic!("one exchange per attempt")
+                };
+                let Message::Assistant(turn) = answer.as_ref() else {
+                    panic!("assistant reply")
+                };
+                match (settlements.fetch_add(1, Ordering::SeqCst), event.outcome) {
+                    (0, SettledOutcome::Error(reason)) => {
+                        assert!(!reason.contains("private"));
+                        assert_eq!(turn.text(), REJECTED);
+                        assert!(kept(&store, "agent").is_empty());
+                    }
+                    (1, SettledOutcome::Response(reply)) => {
+                        assert_eq!(DECODED.load(Ordering::SeqCst), 1);
+                        assert_eq!(reply.output(), ACCEPTED);
+                        assert_eq!(kept(&store, "agent"), ["where?", ACCEPTED]);
+                    }
+                    _ => panic!("expected a rejection followed by a saved reply"),
+                }
+            }
+        }))
         .build()
         .prompt_typed::<Answer>("where?")
         .retries(1)
@@ -334,18 +331,6 @@ async fn of_two_runs_on_one_log_the_one_that_saves_second_is_refused() {
     );
 }
 
-struct StopTheTurn;
-
-impl AgentHook for StopTheTurn {
-    async fn on_model_turn_finished(
-        &self,
-        _ctx: &HookContext,
-        _event: ModelTurnFinished<'_>,
-    ) -> HookAction<RetryRequest> {
-        HookAction::Stop("stopped".to_owned())
-    }
-}
-
 #[tokio::test]
 async fn a_cancelled_run_saves_nothing() {
     let store = Remote::default();
@@ -354,7 +339,9 @@ async fn a_cancelled_run_saves_nothing() {
 
     let stopped = AgentBuilder::new(Model::text("never kept"))
         .memory(store.clone())
-        .add_hook(StopTheTurn)
+        .add_hook(FnHook::on_model_turn_finished(|_, _| {
+            HookAction::Stop("stopped".to_owned())
+        }))
         .build();
     let cancelled = stopped.prompt("stopped").await;
     assert!(

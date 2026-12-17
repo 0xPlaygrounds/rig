@@ -11,17 +11,9 @@
 //! preserved); assertions derive expected IDs from the recorded turn and never
 //! mint literal IDs.
 
-use futures::StreamExt;
-use rig::completion::CompletionResponse;
 use rig::completion::FinishReason;
-use rig::message::{
-    AssistantContent, AssistantMessage, Message, Reasoning, ToolCall, ToolResultContent,
-    UserContent,
-};
-use rig::operation::Completion;
+use rig::message::{AssistantContent, Message, ToolCall, ToolResultContent, UserContent};
 use rig::providers::openai;
-use rig::streaming::Item;
-use rig::streaming::StreamEvent;
 use serde_json::json;
 
 use rig::completion::Effort;
@@ -36,93 +28,10 @@ use rig::completion::CompletionRequest;
 
 /// Everything observed while draining a normalized stream, alongside the
 /// aggregated stream state itself.
-struct StreamRun {
-    /// Streamed text deltas, concatenated.
-    text: String,
-    /// Full reasoning blocks yielded as stream events, in order.
-    reasoning_blocks: Vec<Reasoning>,
-    /// Concatenated reasoning-delta text.
-    reasoning_delta: String,
-    /// Complete tool calls yielded as stream events, in order.
-    tool_calls: Vec<ToolCall>,
-    /// Terminal records yielded by the stream.
-    /// The aggregated choice built by the normalized stream.
-    choice: Vec<AssistantContent>,
-    /// The normalized terminal record retained on the stream.
-    response: Option<CompletionResponse>,
-}
-
-impl StreamRun {
-    /// The turn's origin and stop, for the history its blocks go back in.
-    fn head(&self) -> AssistantMessage {
-        self.response
-            .as_ref()
-            .map(CompletionResponse::head)
-            .unwrap_or_default()
-    }
-}
-
-async fn drain_stream(mut stream: rig::streaming::Streamed<Completion>) -> StreamRun {
-    let mut run = StreamRun {
-        text: String::new(),
-        reasoning_blocks: Vec::new(),
-        reasoning_delta: String::new(),
-        tool_calls: Vec::new(),
-        choice: vec![AssistantContent::text("")],
-        response: None,
-    };
-
-    let mut raw_items = Vec::new();
-    while let Some(item) = stream.next().await {
-        let item = item.expect("stream item should be ok");
-        raw_items.push(Ok(item.clone()));
-        match item {
-            Item::Event(StreamEvent::Text { text, .. }) => run.text.push_str(&text),
-            Item::Event(StreamEvent::End {
-                content: AssistantContent::Reasoning(reasoning),
-                ..
-            }) => {
-                run.reasoning_blocks.push(reasoning);
-            }
-            Item::Event(StreamEvent::Reasoning {
-                text: reasoning, ..
-            }) => {
-                run.reasoning_delta.push_str(&reasoning);
-            }
-            Item::Event(StreamEvent::End {
-                content: AssistantContent::ToolCall(tool_call),
-                ..
-            }) => {
-                run.tool_calls.push(tool_call);
-            }
-            _ => {}
-        }
-    }
-    let response = stream.finish().await.expect("the stream ends");
-
-    run.choice = response.choice.clone();
-    // The shared lifecycle validator runs over every recorded turn this
-    // suite drains.
-    rig_core::test_utils::streaming_conformance::assert_valid_event_stream(&raw_items, &run.choice);
-    run.response = Some(response);
-    run
-}
+use crate::provider_support::{StreamRun, assert_terminal_usage, drain_stream};
 
 fn assert_terminal(run: &StreamRun, expected_finish: FinishReason) {
-    let terminal = run
-        .response
-        .as_ref()
-        .expect("aggregated stream should retain the terminal record");
-    assert_eq!(
-        terminal.finish_reason(),
-        Some(expected_finish),
-        "unexpected finish reason"
-    );
-    assert!(
-        terminal.usage.total_tokens.is_some_and(|n| n > 0),
-        "terminal record should carry non-zero usage, got {:?}",
-        terminal.usage
-    );
+    let terminal = assert_terminal_usage(run, expected_finish);
     // ID contract: the Responses API names both the response (`resp_`) and the
     // assistant output message (`msg_`); prefixes survive cassette scrubbing.
     let response_id = terminal
