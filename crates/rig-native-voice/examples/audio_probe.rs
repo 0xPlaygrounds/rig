@@ -1,0 +1,115 @@
+//! Opt-in live-provider smoke check. Supply synthetic mono 24 kHz s16le on stdin.
+//! Uses no hardware and emits aggregate counters only. No worker is connected.
+use rig_native_voice::{
+    MicMode, ProviderProfile, UiActionResponse, VirtualAudioBackend, VoiceOutputEvent,
+    VoiceProviderKind, VoiceRuntime, VoiceRuntimeConfig,
+};
+use std::{
+    io::{self, Read},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+fn main() -> io::Result<()> {
+    let kind = std::env::args()
+        .nth(1)
+        .and_then(|s| VoiceProviderKind::parse(&s))
+        .ok_or_else(|| io::Error::other("specify provider"))?;
+    let mut config = VoiceRuntimeConfig::from_env();
+    if !config.credentials.has_key(kind) {
+        println!("{} unavailable: no credential", kind.as_str());
+        return Ok(());
+    }
+    let mut bytes = Vec::new();
+    io::stdin().take(480001).read_to_end(&mut bytes)?;
+    if bytes.is_empty() || bytes.len() % 2 != 0 {
+        return Err(io::Error::other("need 1-10s synthetic PCM"));
+    }
+    let samples: Vec<_> = bytes
+        .chunks_exact(2)
+        .filter_map(|b| b.try_into().ok().map(i16::from_le_bytes))
+        .collect();
+    let mut profile = ProviderProfile::new(kind);
+    // Like Canvas, require an explicit opt-in for a separate Responses model.
+    // Do not use arbitrary URL overrides when handling real credentials.
+    if kind == VoiceProviderKind::GptLive
+        && let Ok(model) = std::env::var("RIG_VOICE_GPT_LIVE_BACKEND_MODEL")
+        && !model.trim().is_empty()
+    {
+        profile = profile.with_gpt_live_backend_model(model.trim());
+    }
+    config.initial_profile = Some(profile);
+    config.initial_mic_mode = MicMode::HandsFree;
+    let audio = Arc::new(VirtualAudioBackend::new());
+    audio.set_auto_play(true);
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut handle = VoiceRuntime::spawn_virtual_detached(config, audio.clone())
+        .map_err(|_| io::Error::other("spawn error"))?;
+    let start = Instant::now();
+    let mut ready = false;
+    let mut chunks = samples.chunks(480);
+    let mut heard = 0;
+    let mut sealed = 0;
+    let mut inspect = false;
+    let mut errors = 0;
+    let mut fault = "none";
+    let mut sent = 0;
+    while start.elapsed() < Duration::from_secs(22) {
+        for event in handle.drain_events() {
+            match event {
+                VoiceOutputEvent::Ready { .. } => ready = true,
+                VoiceOutputEvent::Heard { .. } => heard += 1,
+                VoiceOutputEvent::UtteranceSealed(_) => sealed += 1,
+                VoiceOutputEvent::ProviderDisconnected { .. } => {
+                    errors += 1;
+                    fault = "disconnected";
+                }
+                VoiceOutputEvent::Error { message } => {
+                    errors += 1;
+                    // Never print arbitrary provider text, request bodies or URLs.
+                    fault = [
+                        "tool result",
+                        "no tool call",
+                        "no reply",
+                        "timed out",
+                        "invalid",
+                        "provider refused",
+                        "session closed",
+                        "mic audio",
+                        "not ready",
+                        "audio",
+                        "delegation",
+                        "unsupported",
+                    ]
+                    .into_iter()
+                    .find(|label| message.to_lowercase().contains(label))
+                    .unwrap_or("other");
+                }
+                VoiceOutputEvent::ActionRequest(req) => {
+                    inspect |= req.operation == "session.inspect";
+                    let _ = handle.try_respond_action(UiActionResponse::err(
+                        req.request_id,
+                        "No UI in audio probe",
+                        serde_json::Value::Null,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if errors > 0 || sent >= samples.len() + 240_000 {
+            break;
+        }
+        if ready && audio.is_input_open() {
+            let block = chunks.next().unwrap_or(&[0; 480]);
+            audio.push_mic_24k(block);
+            sent += block.len();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = handle.try_shutdown();
+    println!(
+        "{} ready={ready} sent_samples={sent} captions={heard} sealed={sealed} inspect={inspect} output_samples={} errors={errors} fault={fault}",
+        kind.as_str(),
+        audio.total_played_samples()
+    );
+    Ok(())
+}

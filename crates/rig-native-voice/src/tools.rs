@@ -268,6 +268,19 @@ pub fn dispatch_model_tool_call(
     ring: &mut UtteranceRing,
     now_ms: u64,
 ) -> ToolDispatchOutcome {
+    // A GPT Live `client` delegation names no function and carries no
+    // arguments. Never guess an operation from it.
+    if tool_name.trim().is_empty() {
+        return ToolDispatchOutcome::HandledLocally {
+            tool_result_json: json!({
+                "ok": false,
+                "error_kind": "unstructured_delegation",
+                "error": "this delegation named no tool, so nothing ran; answer without tools",
+            })
+            .to_string(),
+            side_effect: LocalToolSideEffect::None,
+        };
+    }
     let parsed_args: Value = match serde_json::from_str(arguments_json) {
         Ok(val) => val,
         Err(err) => {
@@ -805,6 +818,34 @@ mod tests {
             ToolDispatchOutcome::ForwardToUi(_) => {
                 panic!("expired handle must NEVER be forwarded to UI");
             }
+        }
+    }
+
+    #[test]
+    fn nameless_delegation_never_dispatches_and_reports_why() {
+        let mut ring = UtteranceRing::default();
+        for name in ["", "  "] {
+            let outcome = dispatch_model_tool_call(
+                7,
+                VoiceProviderKind::GptLive,
+                1,
+                "delegation_1",
+                name,
+                "",
+                None,
+                &mut ring,
+                10,
+            );
+            let ToolDispatchOutcome::HandledLocally {
+                tool_result_json,
+                side_effect: LocalToolSideEffect::None,
+            } = outcome
+            else {
+                panic!("a nameless delegation must not reach the UI or act locally");
+            };
+            let val: Value = serde_json::from_str(&tool_result_json).unwrap();
+            assert_eq!(val.get("ok"), Some(&json!(false)));
+            assert_eq!(val.get("error_kind"), Some(&json!("unstructured_delegation")));
         }
     }
 }

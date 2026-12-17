@@ -567,3 +567,104 @@ async fn runtime_provider_switch_gpt_live_to_gemini_live_preserves_utterances_an
     let _ = gemini_fake.finish().await.expect("fake Gemini finished cleanly");
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn gpt_live_backend_tools_are_structured_and_a_cut_keeps_the_call_answerable() {
+    let script = Script::new()
+        .ignore(json!({"type": "session.input_audio.append"}))
+        .expect_open(json!({
+            "upgrade": "websocket",
+            "path": "/v1/live/sessions"
+        }))
+        .expect(json!({
+            "type": "session.start",
+            "session": {"delegation": {"type": "responses", "model": "caller-chosen-backend"}}
+        }))
+        .send([
+            json!({"type": "session.started", "session": {"id": "gpt_live_tools", "model": "gpt-live-1.1"}}),
+            json!({"type": "session.delegation.created", "delegation": {
+                "id": "A", "target": "responses", "response_id": "r1"
+            }}),
+            json!({"type": "response.event", "delegation_id": "A", "event": {
+                "type": "response.output_item.done", "response_id": "r1", "item": {
+                    "type": "function_call", "call_id": "call_ui", "name": "rig_ui_action",
+                    "arguments": "{\"operation\":\"session.inspect\"}"
+                }
+            }}),
+        ])
+        .expect(json!({
+            "type": "response.item.create",
+            "item": {"type": "function_call_output", "call_id": "call_ui"}
+        }))
+        .close(1000, "");
+
+    let fake_clock = Clock::new();
+    let fake = Fake::start(Protocol::GptLive, script, &fake_clock)
+        .await
+        .expect("start fake GPT Live");
+
+    let virtual_audio = Arc::new(VirtualAudioBackend::new());
+    let profile = ProviderProfile::new(VoiceProviderKind::GptLive)
+        .with_base_url(format!("{}/v1", fake.http_url()))
+        .with_gpt_live_backend_model("caller-chosen-backend");
+    let config = VoiceRuntimeConfig {
+        initial_profile: Some(profile),
+        credentials: test_credentials(),
+        initial_mic_mode: MicMode::Off,
+        audio_poll_interval: Duration::from_millis(5),
+        ..VoiceRuntimeConfig::default()
+    };
+    let mut handle = VoiceRuntime::spawn_with(
+        config,
+        Arc::clone(&virtual_audio) as Arc<dyn rig_native_voice::AudioBackend>,
+        Sockets::new(TungsteniteClient::new()),
+        rig_native_voice::TokioClock::new(),
+    )
+    .expect("spawn voice runtime");
+
+    let ev = recv_until(&mut handle, |e| matches!(e, VoiceOutputEvent::ActionRequest(_))).await;
+    let VoiceOutputEvent::ActionRequest(envelope) = ev else {
+        unreachable!();
+    };
+    assert_eq!(envelope.call_id, "call_ui");
+    assert_eq!(envelope.operation, "session.inspect");
+    assert_eq!(envelope.provider, VoiceProviderKind::GptLive);
+
+    // Cutting the reply that announced a backend call must not strand the backend.
+    handle.try_send(VoiceControlCommand::LocalHush).expect("hush");
+    let hushed = recv_until(&mut handle, |e| matches!(e, VoiceOutputEvent::LocalHushed { .. })).await;
+    assert!(
+        matches!(hushed, VoiceOutputEvent::LocalHushed { reply: Some(_), .. }),
+        "the hush must cut the reply that announced the call"
+    );
+    handle
+        .try_respond_action(UiActionResponse::ok(
+            envelope.request_id,
+            json!({"sessions": 1}),
+        ))
+        .expect("respond to UI action");
+
+    let frames = tokio::time::timeout(Duration::from_secs(5), fake.finish())
+        .await
+        .expect("GPT Live backend still waiting for the tool result after hush")
+        .expect("fake GPT Live script completed");
+    let start = frames
+        .iter()
+        .find(|f| f.value.get("type") == Some(&json!("session.start")))
+        .expect("session.start sent");
+    let session = &start.value["session"];
+    assert!(session.get("tools").is_none(), "GPT Live takes no top-level tools");
+    let names: Vec<&str> = session["delegation"]["tools"]
+        .as_array()
+        .expect("backend tools on the wire")
+        .iter()
+        .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
+        .collect();
+    assert!(names.contains(&"rig_ui_action"), "{names:?}");
+    let outputs = frames
+        .iter()
+        .filter(|f| f.value["item"]["call_id"] == json!("call_ui"))
+        .count();
+    assert_eq!(outputs, 1, "exactly one result per backend call");
+    handle.shutdown().await;
+}

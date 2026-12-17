@@ -29,7 +29,7 @@ use rig_core::live::{
 use rig_core::providers::gemini::GeminiConfig;
 use rig_core::providers::gemini::live::{GeminiLive, GeminiLiveEvent};
 use rig_core::providers::openai::gpt_live::{
-    BackendEvent, Delegation, GptLive, GptLiveControl, GptLiveEvent,
+    BackendEvent, Delegation, GptLive, GptLiveControl, GptLiveEvent, ResponsesBackend,
 };
 use rig_core::providers::openai::realtime::Realtime;
 use rig_core::providers::openai::{GPT_LIVE_1_1, OpenAIConfig};
@@ -184,6 +184,9 @@ pub enum ToolCallSurvival {
     /// OpenAI GPT Live: client delegations retire on cut, while Responses-backend calls
     /// survive cuts.
     ClientRetiredBackendSurvivesCut,
+    /// One GPT Live Responses-backend function call: it survives reply ends and
+    /// playback cuts, and the backend waits for exactly one result.
+    BackendSurvivesCut,
 }
 
 /// Redacted wrapper around Gemini Live's opaque session-resumption handle.
@@ -667,6 +670,15 @@ impl ProviderProfile {
                 profile.base_url = Some(trimmed.to_owned());
             }
         }
+        // Opt-in only: no backend model is ever chosen on the caller's behalf.
+        if kind == VoiceProviderKind::GptLive
+            && let Ok(model) = std::env::var("RIG_VOICE_GPT_LIVE_BACKEND_MODEL")
+        {
+            let trimmed = model.trim();
+            if !trimmed.is_empty() {
+                profile = profile.with_gpt_live_backend_model(trimmed);
+            }
+        }
         profile
     }
 
@@ -701,6 +713,14 @@ impl ProviderProfile {
     pub fn with_voice(mut self, voice: impl Into<VoiceId>) -> Self {
         self.voice = Some(voice.into());
         self
+    }
+
+    /// Opt in to structured GPT Live tools through a Responses backend named
+    /// by the caller. The voice tools are moved onto the backend at session
+    /// open; the backend is a separately billed Responses model.
+    #[must_use]
+    pub fn with_gpt_live_backend_model(self, model: impl Into<String>) -> Self {
+        self.with_gpt_live_delegation(Delegation::responses(ResponsesBackend::new(model)))
     }
 
     /// Attach a GPT Live delegation mode (`Delegation::Responses`, `Decisions`, etc.).
@@ -915,6 +935,30 @@ pub struct VoiceSession {
     resumption: ResumptionState,
     pending_cuts: VecDeque<(u64, Duration)>,
     events: VecDeque<VoiceEvent>,
+    /// GPT Live call ids a Responses backend announced, awaiting their
+    /// `LiveEvent::ToolCall` (bounded; replays rig-core drops never arrive).
+    backend_calls: VecDeque<String>,
+}
+
+/// Bound on remembered backend call ids awaiting their tool-call event.
+const MAX_BACKEND_CALLS: usize = 256;
+
+/// GPT Live sends top-level `LiveSetup::tools` nowhere: a `client` delegation
+/// carries no function name or arguments. Under a Responses backend the
+/// voice tools move onto the backend, which emits structured calls. Tools the
+/// caller already put on the backend win by name.
+fn gpt_live_tools_on_backend(delegation: Delegation, setup: &mut LiveSetup) -> Delegation {
+    match delegation {
+        Delegation::Responses(mut backend) => {
+            for tool in std::mem::take(&mut setup.tools) {
+                if !backend.tools.iter().any(|t| t.name == tool.name) {
+                    backend.tools.push(tool);
+                }
+            }
+            Delegation::Responses(backend)
+        }
+        other => other,
+    }
 }
 
 impl VoiceSession {
@@ -955,9 +999,13 @@ impl VoiceSession {
                 if let Some(url) = &profile.base_url {
                     config = config.with_base_url(url.clone());
                 }
+                let delegation = profile
+                    .gpt_live_delegation
+                    .clone()
+                    .map(|delegation| gpt_live_tools_on_backend(delegation, &mut setup));
                 let mut machine = GptLive::new(setup);
-                if let Some(delegation) = &profile.gpt_live_delegation {
-                    machine = machine.with_delegation(delegation.clone());
+                if let Some(delegation) = delegation {
+                    machine = machine.with_delegation(delegation);
                 }
                 if let Some(boundary) = profile.gpt_live_reply_boundary {
                     machine = machine.with_reply_boundary(boundary);
@@ -1039,6 +1087,7 @@ impl VoiceSession {
             resumption,
             pending_cuts: VecDeque::new(),
             events: VecDeque::new(),
+            backend_calls: VecDeque::new(),
         })
     }
 
@@ -1371,6 +1420,14 @@ impl VoiceSession {
             LiveEvent::Native(GptLiveEvent::Backend {
                 delegation, event, ..
             }) => {
+                if let BackendEvent::ToolCall { call, .. } = &event
+                    && !call.is_empty()
+                {
+                    if self.backend_calls.len() == MAX_BACKEND_CALLS {
+                        let _ = self.backend_calls.pop_front();
+                    }
+                    self.backend_calls.push_back(call.clone());
+                }
                 let kind = match event {
                     BackendEvent::Lifecycle { kind, .. } => kind,
                     BackendEvent::TextDelta(_) => "response.output_text.delta".to_owned(),
@@ -1384,6 +1441,28 @@ impl VoiceSession {
                 });
             }
             LiveEvent::Native(_) => {}
+            LiveEvent::ToolCall {
+                reply,
+                call,
+                name,
+                arguments,
+            } => {
+                let backend = self.backend_calls.iter().position(|id| *id == call);
+                let survival = match backend {
+                    Some(idx) => {
+                        let _ = self.backend_calls.remove(idx);
+                        ToolCallSurvival::BackendSurvivesCut
+                    }
+                    None => provider.tool_call_survival(),
+                };
+                self.events.push_back(VoiceEvent::ToolCall {
+                    reply,
+                    call,
+                    name,
+                    arguments,
+                    survival,
+                });
+            }
             other => self.ingest_common_event(provider, default_in, default_out, other.into_common()),
         }
     }
@@ -1745,6 +1824,59 @@ impl ProviderFailover {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpt_live_backend_carries_voice_tools_and_validates() {
+        use rig_core::live::LiveMachine as _;
+        let voice_tools = crate::tools::default_voice_tools();
+        assert!(!voice_tools.is_empty());
+        let mut setup = LiveSetup {
+            model: GPT_LIVE_1_1.to_owned(),
+            tools: voice_tools.clone(),
+            ..LiveSetup::default()
+        };
+        let mut backend = ResponsesBackend::new("caller-chosen-backend");
+        let mut mine = voice_tools[0].clone();
+        mine.description = "caller override".to_owned();
+        backend.tools.push(mine);
+        let moved = gpt_live_tools_on_backend(Delegation::responses(backend), &mut setup);
+        assert!(setup.tools.is_empty(), "top-level tools never reach GPT Live");
+        let Delegation::Responses(backend) = &moved else {
+            panic!("delegation kind must be preserved");
+        };
+        assert_eq!(backend.model, "caller-chosen-backend");
+        assert_eq!(backend.tools.len(), voice_tools.len());
+        assert_eq!(backend.tools[0].description, "caller override");
+        for tool in &voice_tools {
+            assert_eq!(backend.tools.iter().filter(|t| t.name == tool.name).count(), 1);
+        }
+        GptLive::new(setup.clone())
+            .with_delegation(moved)
+            .validate_setup()
+            .expect("voice tools are valid Responses backend tools");
+
+        // Without the opt-in, tools and delegation pass through untouched.
+        let mut plain = LiveSetup {
+            tools: voice_tools.clone(),
+            ..setup
+        };
+        let kept = gpt_live_tools_on_backend(Delegation::Client, &mut plain);
+        assert_eq!(kept, Delegation::Client);
+        assert_eq!(plain.tools.len(), voice_tools.len());
+    }
+
+    #[test]
+    fn backend_model_is_opt_in_and_never_defaulted() {
+        assert!(ProviderProfile::new(VoiceProviderKind::GptLive)
+            .gpt_live_delegation
+            .is_none());
+        let profile = ProviderProfile::new(VoiceProviderKind::GptLive)
+            .with_gpt_live_backend_model("caller-chosen-backend");
+        assert!(matches!(
+            profile.gpt_live_delegation,
+            Some(Delegation::Responses(ref b)) if b.model == "caller-chosen-backend"
+        ));
+    }
 
     #[test]
     fn provider_contracts_remain_distinct_and_honest() {
