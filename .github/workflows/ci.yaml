@@ -57,7 +57,8 @@ concurrency:
 jobs:
   # `schedule` fires on forks too; the repository guard keeps a fork from
   # running a suite it did not ask for. The output `jobs` lists the jobs
-  # below that must succeed; `plan` holds each selected check's scope.
+  # below that must succeed; `plan` holds each selected check's scope;
+  # `shards` lists the test job's shards.
   plan:
     name: stable / plan
     runs-on: ubuntu-latest
@@ -65,6 +66,7 @@ jobs:
     outputs:
       plan: ${{ steps.plan.outputs.plan }}
       jobs: ${{ steps.plan.outputs.jobs }}
+      shards: ${{ steps.plan.outputs.shards }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -90,7 +92,15 @@ jobs:
           else
             cargo xtask verify --plan --full | tee "$RUNNER_TEMP/plan.txt"
           fi
+          # Exactly one shard list, and only a complete one, reaches the matrix:
+          # a missing, partial or repeated `shards=` line fails here.
+          shards=$(grep '^shards=' "$RUNNER_TEMP/plan.txt" || true)
+          case "$shards" in
+            'shards=["1/1"]' | 'shards=["1/3","2/3","3/3"]') ;;
+            *) echo "::error::unexpected shard list: $shards"; exit 1 ;;
+          esac
           grep -E '^(plan|jobs)=' "$RUNNER_TEMP/plan.txt" >> "$GITHUB_OUTPUT"
+          echo "$shards" >> "$GITHUB_OUTPUT"
 
   # CHANGELOG.md, crates/*/CHANGELOG.md, MIGRATING.md and docs/migrations/ are
   # written on the release PR only; the script exempts release PRs (a
@@ -139,12 +149,19 @@ jobs:
   # The runtime suite under all features: in full, every workspace package
   # but the Docker suites and the packages with checks of their own. No
   # provider keys anywhere in CI: cassettes replay with a dummy key and live
-  # tests are `#[ignore]`.
+  # tests are `#[ignore]`. A run over the facade or rig-cassette splits into
+  # three nextest hash partitions, each building the same scope; xtask fails a
+  # leg whose shard the plan does not list. `required` sees the matrix as one
+  # result, which fails when any shard does.
   test:
-    name: stable / test
+    name: stable / test ${{ matrix.shard }}
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.jobs), 'test')
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/rust-setup
@@ -160,15 +177,16 @@ jobs:
           sudo apt-get install -y bubblewrap
           # Ubuntu 24.04 restricts unprivileged user namespaces via AppArmor.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-      # The all-features dependency graph, saved by this job on push to
-      # main and shared with the doctests.
+      # The all-features dependency graph, saved by the first shard on push
+      # to main and shared with the other shards and the doctests.
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
           shared-key: all-features
-          save-if: ${{ github.repository == '0xPlaygrounds/rig' && github.event_name == 'push' }}
+          save-if: ${{ github.repository == '0xPlaygrounds/rig' && github.event_name == 'push' && startsWith(matrix.shard, '1/') }}
       - run: cargo xtask verify --job test
         env:
           RIG_CI_PLAN: ${{ needs.plan.outputs.plan }}
+          RIG_CI_SHARD: ${{ matrix.shard }}
 
   # The Docker-backed storage suites (`test-support/service-tests`), each
   # store behind its own feature: their dependency graph (lancedb, mongodb,
@@ -268,7 +286,7 @@ jobs:
         with:
           protoc: "true"
           alsa: "true"
-      # The all-features entry `stable / test` saves.
+      # The all-features entry the first `stable / test` shard saves.
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
           shared-key: all-features

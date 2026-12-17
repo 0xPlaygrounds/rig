@@ -1159,3 +1159,161 @@ fn guard_agent_stepper_seeds_its_lockfile_from_the_workspace_root() {
         "standalone fixtures must gitignore Cargo.lock and seed from the root lockfile: {extra_locks:?}"
     );
 }
+
+#[test]
+fn a_shard_of_the_plan_partitions_only_the_test_run() {
+    use plan::Shards::{One, Three};
+    let args = |shard: Option<&str>, shards| {
+        let mut checks = vec![fake_check("tests", "true"), fake_check("clippy", "true")];
+        partition(&mut checks, shard, shards).map(|()| {
+            checks
+                .iter()
+                .flat_map(|c| &c.steps)
+                .map(|s| s.args.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    let plain = ["-c", "true"];
+    let first = ["-c", "true", "--partition", "hash:1/3"];
+    let second = ["-c", "true", "--partition", "hash:2/3"];
+    let third = ["-c", "true", "--partition", "hash:3/3"];
+    assert_eq!(
+        args(Some("1/3"), Three).ok(),
+        Some(vec![
+            first.map(str::to_owned).to_vec(),
+            plain.map(str::to_owned).to_vec()
+        ])
+    );
+    assert_eq!(
+        args(Some("2/3"), Three).ok(),
+        Some(vec![
+            second.map(str::to_owned).to_vec(),
+            plain.map(str::to_owned).to_vec()
+        ])
+    );
+    assert_eq!(
+        args(Some("3/3"), Three).ok(),
+        Some(vec![
+            third.map(str::to_owned).to_vec(),
+            plain.map(str::to_owned).to_vec()
+        ])
+    );
+    for (shard, shards) in [(Some("1/1"), One), (None, One), (None, Three)] {
+        assert_eq!(
+            args(shard, shards).ok(),
+            Some(vec![
+                plain.map(str::to_owned).to_vec(),
+                plain.map(str::to_owned).to_vec()
+            ])
+        );
+    }
+    // A leg that disagrees with the plan about the split fails.
+    for (shard, shards) in [
+        ("", One),
+        ("", Three),
+        ("1/1", Three),
+        ("1/2", Three),
+        ("1/3", One),
+        ("2/3", One),
+        ("3/3", One),
+        ("4/3", Three),
+    ] {
+        assert!(args(Some(shard), shards).is_err(), "{shard}");
+    }
+}
+
+#[test]
+fn broad_clippy_uses_warmed_groups_and_narrow_clippy_stays_scoped() {
+    let Some(root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() else {
+        panic!("xtask manifest has a workspace root parent");
+    };
+    let all = checks::all();
+    let Ok(raw_metadata) = output(
+        root,
+        "cargo",
+        &["metadata", "--locked", "--no-deps", "--format-version", "1"],
+    ) else {
+        panic!("cargo metadata should succeed");
+    };
+    let Ok(metadata): Result<Value, _> = serde_json::from_str(&raw_metadata) else {
+        panic!("cargo metadata should parse as JSON");
+    };
+    let Ok(graph) = graph::Graph::from_metadata(&metadata) else {
+        panic!("graph should parse from metadata");
+    };
+    let resolve_clippy = |plan: &BTreeMap<String, plan::Scope>| -> Vec<Step> {
+        let Ok(checks) = resolve(root, &graph, &all, plan, |id| id == "clippy") else {
+            panic!("clippy plan should resolve");
+        };
+        let Some(check) = checks.into_iter().next() else {
+            panic!("clippy check should be present");
+        };
+        check.steps
+    };
+    let full_clippy = resolve_clippy(&plan::full(&all));
+
+    // Broad PR touching rig-core + harness + an untested example matches Scope::Full steps.
+    let Some(example_name) = graph
+        .packages
+        .iter()
+        .find(|p| p.untested_example && !p.default_member)
+        .map(|p| p.name.clone())
+    else {
+        panic!("workspace should contain an untested non-default example");
+    };
+    let broad_all = BTreeMap::from([(
+        "clippy".to_owned(),
+        plan::Scope::Packages(BTreeMap::from([
+            ("rig-core".to_owned(), graph::Features::All),
+            ("rig-harness".to_owned(), graph::Features::All),
+            (example_name, graph::Features::All),
+        ])),
+    )]);
+    assert_eq!(resolve_clippy(&broad_all), full_clippy);
+
+    // Broad core/cassette PR without harness or untested examples runs only the warmed default-members step.
+    let core_only = BTreeMap::from([(
+        "clippy".to_owned(),
+        plan::Scope::Packages(BTreeMap::from([
+            ("rig-core".to_owned(), graph::Features::All),
+            ("rig-cassette".to_owned(), graph::Features::All),
+        ])),
+    )]);
+    assert_eq!(
+        resolve_clippy(&core_only),
+        full_clippy.get(..1).unwrap_or_default()
+    );
+
+    // Facade-only PR runs only the warmed default-members step when neither harness nor untested examples are selected.
+    let facade_only = BTreeMap::from([(
+        "clippy".to_owned(),
+        plan::Scope::Packages(BTreeMap::from([("rig".to_owned(), graph::Features::All)])),
+    )]);
+    assert_eq!(
+        resolve_clippy(&facade_only),
+        full_clippy.get(..1).unwrap_or_default()
+    );
+
+    // Narrow store PR keeps package-scoped clippy so store test targets are still linted.
+    let store_only = BTreeMap::from([(
+        "clippy".to_owned(),
+        plan::Scope::Packages(BTreeMap::from([
+            (
+                "rig".to_owned(),
+                graph::Features::Default(BTreeSet::from(["qdrant".to_owned()])),
+            ),
+            ("rig-qdrant".to_owned(), graph::Features::All),
+            (
+                "rig-service-tests".to_owned(),
+                graph::Features::Default(BTreeSet::from(["qdrant".to_owned()])),
+            ),
+        ])),
+    )]);
+    let steps = resolve_clippy(&store_only);
+    assert_eq!(steps.len(), 1);
+    assert!(
+        steps
+            .first()
+            .is_some_and(|step| step.args.contains(&"rig-qdrant".to_owned()))
+    );
+}

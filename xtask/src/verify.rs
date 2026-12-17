@@ -41,7 +41,7 @@ const CI_ONLY: [&str; 2] = ["services", "macos"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Mode {
-    /// Print the plan for CI: `plan=<json>` and `jobs=<json>`.
+    /// Print the plan for CI: `plan=<json>`, `jobs=<json>` and `shards=<json>`.
     Plan,
     /// Run the checks of one CI job that the plan in `RIG_CI_PLAN` selects.
     Job(String),
@@ -156,7 +156,9 @@ pub(crate) fn run(root: &Path, args: Vec<String>) -> Result<(), Error> {
             let text = std::env::var("RIG_CI_PLAN")
                 .map_err(|_| invalid("--job reads the plan from RIG_CI_PLAN, which is unset"))?;
             let plan = plan::decode(&text)?;
-            let checks = resolve(root, &graph, &all, &plan, |id| checks::job(id) == job)?;
+            let mut checks = resolve(root, &graph, &all, &plan, |id| checks::job(id) == job)?;
+            let shard = std::env::var("RIG_CI_SHARD").ok();
+            partition(&mut checks, shard.as_deref(), plan::Shards::of(&plan))?;
             if checks.is_empty() {
                 return Err(invalid(format!("the plan selects no check of job {job}")));
             }
@@ -225,6 +227,38 @@ fn print_plan(plan: &BTreeMap<String, plan::Scope>, full: bool) -> Result<(), Er
     jobs.dedup();
     println!("plan={}", plan::encode(plan));
     println!("jobs={}", serde_json::to_string(&jobs)?);
+    println!(
+        "shards={}",
+        serde_json::to_string(plan::Shards::of(plan).names())?
+    );
+    Ok(())
+}
+
+/// Runs only shard `K/N` (CI's `RIG_CI_SHARD`) of the main test run's tests
+/// when the plan splits it. A shard the plan does not list is an error, so a
+/// leg cannot disagree with the plan about the split. A shard may get no
+/// tests; the run's `--no-tests warn` allows it.
+fn partition(checks: &mut [Check], shard: Option<&str>, shards: plan::Shards) -> Result<(), Error> {
+    let Some(shard) = shard else {
+        return Ok(());
+    };
+    if !shards.names().contains(&shard) {
+        return Err(invalid(format!(
+            "RIG_CI_SHARD {shard} is not one of the plan's shards {:?}",
+            shards.names()
+        )));
+    }
+    if shards == plan::Shards::One {
+        return Ok(());
+    }
+    for step in checks
+        .iter_mut()
+        .filter(|c| c.id == "tests")
+        .flat_map(|c| &mut c.steps)
+    {
+        step.args
+            .extend(["--partition".to_owned(), format!("hash:{shard}")]);
+    }
     Ok(())
 }
 
@@ -295,23 +329,16 @@ fn resolve(
             scoped => scoped.clone(),
         };
         if check.id == "clippy" && scope == plan::Scope::Full {
-            check
-                .steps
-                .extend(checks::harness_clippy(&harness_packages));
-            // The examples with no tests, which the test run leaves out, and
-            // which are not default members, compile and lint here.
-            let mut args = vec!["clippy", "--locked", "--all-features", "--all-targets"];
-            let packages = graph.packages.iter();
-            for p in packages.filter(|p| p.untested_example && !p.default_member) {
-                args.extend(["-p", p.name.as_str()]);
+            check.steps = warmed_clippy_steps(graph, &harness_packages, &check.steps, None);
+        } else if let plan::Scope::Packages(packages) = &scope {
+            if check.id == "clippy" && is_broad_clippy(packages) {
+                check.steps =
+                    warmed_clippy_steps(graph, &harness_packages, &check.steps, Some(packages));
+            } else {
+                let args = plan::package_args(graph, packages)?;
+                let names: Vec<&str> = packages.keys().map(String::as_str).collect();
+                check.steps = checks::scoped(&check.id, &args, &names, &harness_packages);
             }
-            args.extend(["--", "-D", "warnings"]);
-            check.steps.push(Step::new("cargo", &args));
-        }
-        if let plan::Scope::Packages(packages) = &scope {
-            let args = plan::package_args(graph, packages)?;
-            let names: Vec<&str> = packages.keys().map(String::as_str).collect();
-            check.steps = checks::scoped(&check.id, &args, &names, &harness_packages);
             check.reason = format!("{} packages", packages.len());
         }
         out.push(check);
@@ -322,4 +349,62 @@ fn resolve(
         }
     }
     Ok(out)
+}
+
+/// Whether a package-scoped `clippy` selection covers the core default-member
+/// graph that `cd.yaml` warms in `clippy`'s cache.
+fn is_broad_clippy(packages: &BTreeMap<String, graph::Features>) -> bool {
+    packages.get("rig") == Some(&graph::Features::All)
+        || [
+            "rig-core",
+            "rig-http",
+            "rig-reqwest",
+            "rig-agent",
+            "rig-cassette",
+        ]
+        .iter()
+        .any(|name| packages.contains_key(*name))
+}
+
+/// The exact `clippy` invocations warmed on `main` (`Scope::Full`), filtered to
+/// the warmed groups that intersect `selected` when scoping a broad PR. Keeping
+/// each group's feature unification intact avoids rebuilding cached external
+/// crates.
+fn warmed_clippy_steps(
+    graph: &graph::Graph,
+    harness_packages: &[&str],
+    default_steps: &[Step],
+    selected: Option<&BTreeMap<String, graph::Features>>,
+) -> Vec<Step> {
+    let mut steps = default_steps.to_vec();
+    let corpus_prefix = checks::CORPUS_PACKAGES.trim_end_matches('*');
+    let include_harness = selected.is_none_or(|packages| {
+        packages.keys().any(|name| {
+            harness_packages.contains(&name.as_str()) || name.starts_with(corpus_prefix)
+        })
+    });
+    if include_harness {
+        steps.extend(checks::harness_clippy(harness_packages));
+    }
+    let include_examples = selected.is_none_or(|packages| {
+        graph
+            .packages
+            .iter()
+            .any(|p| p.untested_example && !p.default_member && packages.contains_key(&p.name))
+    });
+    if include_examples {
+        // The examples with no tests, which the test run leaves out, and
+        // which are not default members, compile and lint here.
+        let mut args = vec!["clippy", "--locked", "--all-features", "--all-targets"];
+        for p in graph
+            .packages
+            .iter()
+            .filter(|p| p.untested_example && !p.default_member)
+        {
+            args.extend(["-p", p.name.as_str()]);
+        }
+        args.extend(["--", "-D", "warnings"]);
+        steps.push(Step::new("cargo", &args));
+    }
+    steps
 }

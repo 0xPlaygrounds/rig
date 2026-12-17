@@ -260,11 +260,12 @@ impl Link {
     /// Scrub every message and close reason again: the peer's with `scrubber`,
     /// as the session's last scrub does once it knows every credential, and a
     /// send by what the link's sends name alone, the scrub replay repeats on one.
-    pub(crate) fn scrub(&mut self, scrubber: &mut Scrubber) {
+    pub(crate) fn scrub(&mut self, scrubber: &mut Scrubber) -> bool {
         let mut sends = Scrubber::default();
         let Dial::Accepted { tape } = &mut self.dial else {
-            return;
+            return false;
         };
+        let mut changed = false;
         for entry in tape {
             let up = entry.dir == Dir::Up;
             let scrubber = if up { &mut sends } else { &mut *scrubber };
@@ -273,9 +274,14 @@ impl Link {
                 close: Closed::Status { reason: text, .. },
             } = &mut entry.what
             {
-                *text = scrubbed(scrubber, text, decode_json(text).ok());
+                let next = scrubbed(scrubber, text, decode_json(text).ok());
+                if next != *text {
+                    *text = next;
+                    changed = true;
+                }
             }
         }
+        changed
     }
 }
 

@@ -196,6 +196,35 @@ fn always(id: &str) -> bool {
     ["fmt", "source-guards", "tooling", "acceptance", "bank"].contains(&id)
 }
 
+/// The shards CI splits the main test run into: three when it runs the facade
+/// or rig-cassette, which hold most of its test time, else one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shards {
+    One,
+    Three,
+}
+
+impl Shards {
+    pub(crate) fn of(plan: &BTreeMap<String, Scope>) -> Self {
+        let broad = match plan.get("tests") {
+            Some(Scope::Full) => true,
+            Some(Scope::Packages(packages)) => ["rig", "rig-cassette"]
+                .iter()
+                .any(|name| packages.contains_key(*name)),
+            None => false,
+        };
+        if broad { Self::Three } else { Self::One }
+    }
+
+    /// The `K/N` names of the test job's matrix legs, every one exactly once.
+    pub(crate) fn names(self) -> &'static [&'static str] {
+        match self {
+            Self::One => &["1/1"],
+            Self::Three => &["1/3", "2/3", "3/3"],
+        }
+    }
+}
+
 pub(crate) fn full(all: &[Check]) -> BTreeMap<String, Scope> {
     all.iter().map(|c| (c.id.clone(), Scope::Full)).collect()
 }

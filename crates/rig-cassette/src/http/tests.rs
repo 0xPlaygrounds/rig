@@ -1970,3 +1970,38 @@ fn withheld_exchange_does_not_advance_scrubber_counters() {
         "withheld body must not advance placeholder counter: {body}"
     );
 }
+
+#[test]
+fn cassette_safety_failures_catches_non_canonical_and_unscrubbed_forms() {
+    let canonical = scrub_cassette_contents(
+        "when:\n  path: /v1/chat\n  method: POST\n  header:\n  - name: content-type\n    value: application/json\n  body: '{\"ok\":true}'\nthen:\n  status: 200\n  header:\n  - name: content-type\n    value: application/json\n  body: '{\"reply\":\"hi\"}'\n",
+    );
+    assert!(
+        cassette_safety_failures(Path::new("canonical.yaml"), &canonical).is_empty(),
+        "canonical scrubbed cassette must pass"
+    );
+
+    // Scrubber makes zero changes, but the YAML text is non-canonical.
+    let non_canonical = format!("{canonical}\n");
+    let failures = cassette_safety_failures(Path::new("non_canonical.yaml"), &non_canonical);
+    assert!(
+        failures
+            .iter()
+            .any(|failure| failure.contains("is not in scrubbed cassette form")),
+        "non-canonical YAML with zero scrubber edits must still fail: {failures:?}"
+    );
+
+    // Scrubber drops a non-allowlisted response header even with no secret tokens.
+    let unscrubbed = canonical.replace(
+        "  body: '{\"reply\":\"hi\"}'",
+        "  - name: x-unlisted-header\n    value: noisy\n  body: '{\"reply\":\"hi\"}'",
+    );
+    assert_ne!(unscrubbed, canonical);
+    let failures = cassette_safety_failures(Path::new("unscrubbed.yaml"), &unscrubbed);
+    assert!(
+        failures
+            .iter()
+            .any(|failure| failure.contains("is not in scrubbed cassette form")),
+        "unscrubbed header must fail: {failures:?}"
+    );
+}
