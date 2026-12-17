@@ -91,10 +91,15 @@ pub fn safe_flag<S: AsRef<str>>(mut args: Vec<S>) -> (bool, Vec<S>) {
 /// plugins alone ([`build::compile_safe`]) until a `/reload`; after a
 /// reload re-executed from safe mode, it also builds the user's plugins
 /// and starts that build as a trial that rolls back to the safe build.
-pub fn run(
+pub fn run(launch: Launch, args: &[impl AsRef<str>], safe: bool) -> Result<ExitCode, Box<dyn Error>> {
+    with_front(launch, args, safe, true)
+}
+
+pub fn with_front(
     mut launch: Launch,
     args: &[impl AsRef<str>],
     safe: bool,
+    auto_window: bool,
 ) -> Result<ExitCode, Box<dyn Error>> {
     let home = &launch.home();
     let terminal = launch.terminal;
@@ -200,7 +205,19 @@ pub fn run(
         .flatten()
         .reduce(|a, b| a + "\n" + &b);
     launch.carry.build_failure = failure.map(|why| why.details());
-    let invocation = match report.invocation(args) {
+    // Select after reading the actual plugin build, but before Bevy installs
+    // its runner. Do not turn a command, a pipe, or a resume into a window.
+    let native = auto_window
+        && default_canvas(
+            report,
+            terminal,
+            args.is_empty(),
+            ["WAYLAND_DISPLAY", "DISPLAY"]
+                .iter()
+                .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty())),
+        );
+    let parsed = if native { report.invocation(&["--canvas"]) } else { report.invocation(args) };
+    let invocation = match parsed {
         Ok(invocation) => invocation,
         Err(why) => {
             drop(claimed);
@@ -1499,3 +1516,41 @@ fn promote(home: &Home, build: &mut BuildRef) -> Result<bool, Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests;
+
+fn default_canvas(
+    report: &AgentDescription,
+    terminal: bool,
+    bare: bool,
+    display: bool,
+) -> bool {
+    terminal && display && bare && report.flags.iter().any(|flag| flag.name == "canvas")
+}
+
+#[cfg(test)]
+mod native_launch_tests {
+    use super::*;
+
+    #[test]
+    fn only_bare_interactive_graphical_launch_uses_the_installed_front() {
+        let mut report = AgentDescription::default();
+        assert!(!default_canvas(&report, true, true, true));
+        report.flags.push(rig_harness_protocol::DescribedFlag {
+            name: "canvas".into(),
+            value: None,
+            help: String::new(),
+        });
+        assert!(default_canvas(&report, true, true, true));
+        assert!(!default_canvas(&report, false, true, true));
+        assert!(!default_canvas(&report, true, true, false));
+        for arg in [
+            "--terminal",
+            "--json",
+            "-p",
+            "--native-owner",
+            "host",
+            "--resume",
+        ] {
+            assert!(!default_canvas(&report, true, false, true));
+        }
+    }
+}
