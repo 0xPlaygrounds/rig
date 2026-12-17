@@ -47,51 +47,61 @@ impl ProviderExtension for GeminiExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
 }
 
-macro_rules! gemini_schema {
-    ($(#[$meta:meta])* $name:ident, $schema:ident, $section:expr) => {
-        $(#[$meta])*
-        #[derive(Clone, Copy, Debug)]
-        pub struct $name(());
-        const $schema: Schema<$name> = Schema::new($name(()));
+/// The keys both Gemini routes read, at the top level of the body.
+#[derive(Clone, Copy, Debug)]
+pub struct GeminiShared(());
+const KEYS: Schema<GeminiShared> = Schema::new(GeminiShared(()));
 
-        impl Supports<$name> for GeminiExt {
-            const SECTION: &'static str = $section;
-        }
-
-        impl OptionSchema for $name {
-            type Provider = GeminiExt;
-        }
-    };
+impl Supports<GeminiShared> for GeminiExt {
+    const SECTION: &'static str = SHARED;
 }
 
-gemini_schema!(
-    /// The keys both Gemini routes read, at the top level of the body.
-    GeminiShared,
-    KEYS,
-    SHARED
-);
-gemini_schema!(
-    /// The `generationConfig` entries the Gemini API, Vertex AI and the gRPC
-    /// API all take, merged key by key with the ones the request and its
-    /// generation options write. None of them is one those write:
-    /// `temperature`, `maxOutputTokens`, `topP`, `seed`, `stopSequences` and
-    /// the thinking level or budget are set there.
-    GenerationConfig,
-    CONFIG,
-    GENERATE_CONTENT
-);
-gemini_schema!(
-    /// The GenerateContent keys of the Gemini API and the gRPC API.
-    GeminiGenerateContent,
-    CONTENT,
-    GENERATE_CONTENT
-);
-gemini_schema!(
-    /// The Interactions-only keys.
-    GeminiInteractions,
-    INTERACTION,
-    INTERACTIONS
-);
+impl OptionSchema for GeminiShared {
+    type Provider = GeminiExt;
+}
+
+/// The `generationConfig` entries the Gemini API, Vertex AI and the gRPC
+/// API all take, merged key by key with the ones the request and its
+/// generation options write. None of them is one those write:
+/// `temperature`, `maxOutputTokens`, `topP`, `seed`, `stopSequences` and
+/// the thinking level or budget are set there.
+#[derive(Clone, Copy, Debug)]
+pub struct GenerationConfig(());
+const CONFIG: Schema<GenerationConfig> = Schema::new(GenerationConfig(()));
+
+impl Supports<GenerationConfig> for GeminiExt {
+    const SECTION: &'static str = GENERATE_CONTENT;
+}
+
+impl OptionSchema for GenerationConfig {
+    type Provider = GeminiExt;
+}
+
+/// The GenerateContent keys of the Gemini API and the gRPC API.
+#[derive(Clone, Copy, Debug)]
+pub struct GeminiGenerateContent(());
+const CONTENT: Schema<GeminiGenerateContent> = Schema::new(GeminiGenerateContent(()));
+
+impl Supports<GeminiGenerateContent> for GeminiExt {
+    const SECTION: &'static str = GENERATE_CONTENT;
+}
+
+impl OptionSchema for GeminiGenerateContent {
+    type Provider = GeminiExt;
+}
+
+/// The Interactions-only keys.
+#[derive(Clone, Copy, Debug)]
+pub struct GeminiInteractions(());
+const INTERACTION: Schema<GeminiInteractions> = Schema::new(GeminiInteractions(()));
+
+impl Supports<GeminiInteractions> for GeminiExt {
+    const SECTION: &'static str = INTERACTIONS;
+}
+
+impl OptionSchema for GeminiInteractions {
+    type Provider = GeminiExt;
+}
 
 /// `store`: whether the API stores the request and its reply.
 pub const STORE: OptionKey<Schema<GeminiShared>, bool> = KEYS.option(&["store"]);
@@ -531,13 +541,19 @@ pub enum Visualization {
     Off,
 }
 
-gemini_schema!(
-    /// The reply fields of a GenerateContent document, which the Gemini API,
-    /// Vertex AI and the gRPC API all return.
-    GenerateContentReply,
-    REPLY,
-    GENERATE_CONTENT
-);
+/// The reply fields of a GenerateContent document, which the Gemini API,
+/// Vertex AI and the gRPC API all return.
+#[derive(Clone, Copy, Debug)]
+pub struct GenerateContentReply(());
+const REPLY: Schema<GenerateContentReply> = Schema::new(GenerateContentReply(()));
+
+impl Supports<GenerateContentReply> for GeminiExt {
+    const SECTION: &'static str = GENERATE_CONTENT;
+}
+
+impl OptionSchema for GenerateContentReply {
+    type Provider = GeminiExt;
+}
 
 /// The Gemini API's reply fields rig does not normalize, read with
 /// [`CompletionResponse::extra`](crate::completion::CompletionResponse::extra).
