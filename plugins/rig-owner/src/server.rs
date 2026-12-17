@@ -230,9 +230,12 @@ async fn attend(stream: UnixStream, hub: &Hub) -> io::Result<()> {
     let Ok(first) = tokio::time::timeout(PATIENCE, lines.next()).await else {
         return Ok(());
     };
-    let client = match first? {
+    let (client, renderers) = match first? {
         None => return Ok(()),
-        Some(Ok(ClientLine::Hello { client })) if is_id(&client) => Arc::<str>::from(client),
+        Some(Ok(ClientLine::Hello { client, renderers })) if is_id(&client) => {
+            let selected = renderers.into_iter().find(|r| r == crate::wire::JSON_RESULT);
+            (Arc::<str>::from(client), selected.into_iter().collect())
+        }
         Some(Ok(_)) => {
             let why = format!("the first line is a hello with a client of 1 to {ID_LIMIT} bytes");
             return say(&mut write, refusal(None, ErrorCode::Invalid, why)).await;
@@ -240,6 +243,7 @@ async fn attend(stream: UnixStream, hub: &Hub) -> io::Result<()> {
         Some(Err(refused)) => return say(&mut write, *refused.line).await,
     };
     let welcome = OwnerLine::Welcome {
+        renderers,
         session: hub.session.clone(),
         incarnation: hub.incarnation.clone(),
     };

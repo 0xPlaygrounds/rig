@@ -228,7 +228,7 @@ impl Owner {
     fn attach(&mut self, name: &str) -> Client {
         let mut client = self.connect();
         let name = name.to_owned();
-        client.send(ClientLine::Hello { client: name });
+        client.send(ClientLine::Hello { client: name, renderers: Vec::new() });
         self.until(&mut client, |client| client.state.is_some());
         client
     }
@@ -844,4 +844,21 @@ fn empty_owner_reload_preserves_the_draft_target_without_replacing_restored_agen
             .expect("one restored agent"),
         &restored
     );
+}
+
+#[test]
+fn renderer_selection_is_version_exact_and_renegotiated_on_reattach() {
+    use crate::wire::JSON_RESULT;
+    let mut owner = owner("ro-render", vec![]);
+    for offered in [vec!["rig/json@2", JSON_RESULT, JSON_RESULT], vec!["rig/json@2"], vec![]] {
+        let mut client = owner.connect();
+        client.send(ClientLine::Hello {
+            client: "same-client".into(),
+            renderers: offered.iter().copied().map(String::from).collect(),
+        });
+        let welcome = client.lines.recv_timeout(DEADLINE).expect("welcome");
+        let expected: Vec<_> = offered.contains(&JSON_RESULT).then_some(JSON_RESULT).into_iter().collect();
+        assert!(matches!(welcome, OwnerLine::Welcome { renderers, .. } if renderers == expected));
+        owner.until(&mut client, |client| client.state.is_some());
+    }
 }

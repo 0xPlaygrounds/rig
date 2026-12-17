@@ -49,6 +49,10 @@ impl<T> Versioned<T> {
     }
 }
 
+/// Both native fronts can display structured operation results as JSON
+/// when a plugin provides no human-readable fallback.
+pub const JSON_RESULT: &str = "rig/json@1";
+
 /// What a client sends.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -59,6 +63,10 @@ pub enum ClientLine {
     Hello {
         /// The client instance, 1 to [`ID_LIMIT`] bytes.
         client: String,
+        /// Optional result renderers offered for this connection. Exact
+        /// versioned names only; text remains the universal fallback.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        renderers: Vec<String>,
     },
     /// Carry out `op` once, however often this line arrives.
     Request {
@@ -165,6 +173,9 @@ pub enum OwnerLine {
         /// This run of the owner. A reload is another one, which knows
         /// nothing of the requests made to this one.
         incarnation: String,
+        /// Renderers mutually supported on this connection, not the session.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        renderers: Vec<String>,
     },
     /// The whole visible state, in place of the one before.
     State {

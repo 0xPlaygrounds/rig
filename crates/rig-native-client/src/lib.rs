@@ -481,6 +481,7 @@ async fn exchange(
         &mut wr,
         ClientLine::Hello {
             client: client.into(),
+            renderers: vec![wire::JSON_RESULT.into()],
         },
     )
     .await?;
@@ -511,7 +512,10 @@ async fn exchange(
         let msg:Versioned<OwnerLine>=serde_json::from_slice(&bytes)?;bytes.clear();rd.set_limit((wire::OWNER_LINE_LIMIT+1) as u64);
         if msg.v!=wire::VERSION{return Err(io::Error::other("incompatible owner"));}
         match msg.line {
-        OwnerLine::Welcome{session,incarnation}=>{
+        OwnerLine::Welcome{session,incarnation,renderers}=>{
+        if generation.is_some() || renderers.iter().any(|r| r != wire::JSON_RESULT) {
+            return Err(io::Error::other("unexpected owner handshake"));
+        }
         generation=Some(incarnation.clone());sink.emit(Event::Welcome{session,incarnation});
         for id in pending.iter(){send_line(&mut wr,ClientLine::Status{id:id.clone()}).await?;}
         },
