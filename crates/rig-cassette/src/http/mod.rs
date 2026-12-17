@@ -365,7 +365,7 @@ impl DirectRecorder {
             ),
             then: recorded_response(response.status, recordable_pairs((response.headers)()), &[]),
         };
-        scrubber.apply_exchange(&mut interaction, prepared, false);
+        scrubber.apply_exchange(&mut interaction, prepared, false, (None, None));
         // A redirect to the provider itself is kept as its path, so replay
         // follows it to the replay server.
         let origin = url::Url::parse(request.uri).map(|url| url.origin().ascii_serialization());
@@ -2452,7 +2452,8 @@ pub fn cassette_safety_failures(cassette_path: &Path, contents: &str) -> Vec<Str
     let mut parsed = parse_cassette_interactions(cassette_path, contents);
     // YAML escapes may hide text. Search the reader's spelling too if it differs.
     let read = serialize_cassette_interactions(&parsed);
-    let read = if read == contents {
+    let matches_contents = read == contents;
+    let read = if matches_contents {
         String::new()
     } else {
         read
@@ -2493,8 +2494,15 @@ pub fn cassette_safety_failures(cassette_path: &Path, contents: &str) -> Vec<Str
     ));
     drop((read, decoded));
     // All checks of the original are done. Reuse it for the canonical form.
-    Scrubber::default().scrub_interactions(&mut parsed);
-    if serialize_cassette_interactions(&parsed) != contents {
+    // If scrubbing leaves every interaction identical, the first serialization
+    // already matches what re-serializing would produce.
+    let changed = Scrubber::default().scrub_interactions(&mut parsed);
+    let not_canonical = if changed {
+        serialize_cassette_interactions(&parsed) != contents
+    } else {
+        !matches_contents
+    };
+    if not_canonical {
         failures.insert(
             0,
             format!(
@@ -2950,20 +2958,53 @@ pub fn volatile_json_keys() -> &'static [&'static str] {
     VOLATILE_JSON_KEYS
 }
 
+enum OriginalBody {
+    Withheld {
+        had_body: bool,
+        encoding: BodyEncoding,
+    },
+    Utf8(Bytes),
+    Base64(String),
+}
+
 /// The cassette's own steps of the shared [`Scrubber`].
 impl Scrubber {
-    fn scrub_interactions(&mut self, interactions: &mut [CassetteInteraction]) {
+    /// Scrub every interaction in place and return whether any field changed.
+    fn scrub_interactions(&mut self, interactions: &mut [CassetteInteraction]) -> bool {
         // Move valid bodies into the first pass. Missing and malformed bodies stay as recorded.
         let prepare = |body: &mut Option<String>,
                        encoding: BodyEncoding,
                        headers: &[NameValue],
                        withheld: &mut Option<OpaqueBody>| {
             if let Some(summary) = withheld.take() {
-                return Some(PreparedBody::withheld(summary));
+                let original = OriginalBody::Withheld {
+                    had_body: body.is_some(),
+                    encoding,
+                };
+                return (Some(PreparedBody::withheld(summary)), Some(original));
             }
-            let bytes = encoding.take(body).ok()??;
+            let (bytes, original) = match encoding {
+                BodyEncoding::Base64 => {
+                    let Some(decoded) = body
+                        .as_deref()
+                        .and_then(|text| BASE64_STANDARD.decode(text).ok())
+                    else {
+                        return (None, None);
+                    };
+                    let raw = body.take().unwrap_or_default();
+                    (Bytes::from(decoded), OriginalBody::Base64(raw))
+                }
+                BodyEncoding::Utf8 => {
+                    let Some(text) = body.take() else {
+                        return (None, None);
+                    };
+                    let bytes = Bytes::from(text);
+                    let original = OriginalBody::Utf8(bytes.clone());
+                    (bytes, original)
+                }
+            };
             let headers: Vec<_> = headers.iter().map(NameValue::pair).collect();
-            Some(PreparedBody::fixture(bytes, &headers))
+            (Some(PreparedBody::fixture(bytes, &headers)), Some(original))
         };
         let prepared: Vec<_> = interactions
             .iter_mut()
@@ -2979,29 +3020,33 @@ impl Scrubber {
                 for header in &then.header {
                     self.learn_header(&header.name, &header.value);
                 }
-                self.learn_bodies(
-                    prepare(
-                        &mut when.body,
-                        when.body_encoding,
-                        &when.header,
-                        &mut when.withheld,
-                    ),
-                    prepare(
-                        &mut then.body,
-                        then.body_encoding,
-                        &then.header,
-                        &mut then.withheld,
-                    ),
+                let (req_body, req_original) = prepare(
+                    &mut when.body,
+                    when.body_encoding,
+                    &when.header,
+                    &mut when.withheld,
+                );
+                let (res_body, res_original) = prepare(
+                    &mut then.body,
+                    then.body_encoding,
+                    &then.header,
+                    &mut then.withheld,
+                );
+                (
+                    self.learn_bodies(req_body, res_body),
+                    (req_original, res_original),
                 )
             })
             .collect();
-        for (interaction, mut prepared) in interactions.iter_mut().zip(prepared) {
+        let mut changed = false;
+        for (interaction, (mut prepared, originals)) in interactions.iter_mut().zip(prepared) {
             self.finish_preparing(&mut prepared, crate::scrub::HeaderInspection::Readable);
-            self.apply_exchange(interaction, prepared, true);
+            changed |= self.apply_exchange(interaction, prepared, true, originals);
             if let Some(link) = &mut interaction.then.link {
-                link.scrub(self);
+                changed |= link.scrub(self);
             }
         }
+        changed
     }
 
     fn apply_exchange(
@@ -3009,20 +3054,39 @@ impl Scrubber {
         interaction: &mut CassetteInteraction,
         prepared: PreparedExchange,
         keep_encoding: bool,
-    ) {
+        originals: (Option<OriginalBody>, Option<OriginalBody>),
+    ) -> bool {
+        let mut changed = false;
         let CassetteInteraction { when, then } = interaction;
-        when.path = self.scrub_text(&when.path);
-        for header in &mut when.header {
-            header.value = self.scrub_header_value(&header.name, &header.value);
+        let path = self.scrub_text(&when.path);
+        if path != when.path {
+            when.path = path;
+            changed = true;
         }
-        scrub_query_params(self, &mut when.query_param);
+        for header in &mut when.header {
+            let value = self.scrub_header_value(&header.name, &header.value);
+            if value != header.value {
+                header.value = value;
+                changed = true;
+            }
+        }
+        changed |= scrub_query_params(self, &mut when.query_param);
+        let before_len = then.header.len();
         then.header
             .retain(|header| contains_case_insensitive(RESPONSE_HEADER_ALLOWLIST, &header.name));
+        if then.header.len() != before_len {
+            changed = true;
+        }
         for header in &mut then.header {
-            header.value = prepared.scrub_response_header(self, &header.name, &header.value);
+            let value = prepared.scrub_response_header(self, &header.name, &header.value);
+            if value != header.value {
+                header.value = value;
+                changed = true;
+            }
         }
         // A retry hint is protocol data, not an arbitrary diagnostic string.
         // Canonicalize valid values and discard malformed/credential-bearing text.
+        let before_len = then.header.len();
         then.header.retain_mut(|header| {
             if !header.name.eq_ignore_ascii_case("retry-after") {
                 return true;
@@ -3038,38 +3102,78 @@ impl Scrubber {
                 None
             };
             canonical.is_some_and(|value| {
-                header.value = value;
+                if value != header.value {
+                    header.value = value;
+                    changed = true;
+                }
                 true
             })
         });
-        let mut render = |prepared: PreparedBody, encoding| {
-            if let Some(summary) = prepared.opaque() {
-                return (None, BodyEncoding::Utf8, Some(summary.clone()));
-            }
-            let bytes = self.scrub_prepared(prepared);
-            if !keep_encoding {
-                let (body, encoding) = recorded_body(&bytes);
-                return (body, encoding, None);
-            }
-            let body = match encoding {
-                BodyEncoding::Utf8 => String::from_utf8_lossy(&bytes).into_owned(),
-                BodyEncoding::Base64 => BASE64_STANDARD.encode(bytes),
+        if then.header.len() != before_len {
+            changed = true;
+        }
+        let mut render =
+            |prepared: PreparedBody, encoding: BodyEncoding, original: Option<OriginalBody>| {
+                if let Some(summary) = prepared.opaque() {
+                    let body_changed = match original {
+                        Some(OriginalBody::Withheld {
+                            had_body,
+                            encoding: orig_encoding,
+                        }) => had_body || orig_encoding != BodyEncoding::Utf8,
+                        _ => true,
+                    };
+                    changed |= body_changed;
+                    return (None, BodyEncoding::Utf8, Some(summary.clone()));
+                }
+                let bytes = self.scrub_prepared(prepared);
+                if !keep_encoding {
+                    changed = true;
+                    let (body, encoding) = recorded_body(&bytes);
+                    return (body, encoding, None);
+                }
+                let (body, body_changed) = match encoding {
+                    BodyEncoding::Utf8 => {
+                        let body_changed = !matches!(
+                            &original,
+                            Some(OriginalBody::Utf8(orig)) if orig.as_ref() == bytes.as_ref()
+                        );
+                        (String::from_utf8_lossy(&bytes).into_owned(), body_changed)
+                    }
+                    BodyEncoding::Base64 => {
+                        let encoded = BASE64_STANDARD.encode(&bytes);
+                        let body_changed = !matches!(
+                            &original,
+                            Some(OriginalBody::Base64(orig)) if *orig == encoded
+                        );
+                        (encoded, body_changed)
+                    }
+                };
+                changed |= body_changed;
+                (Some(body), encoding, None)
             };
-            (Some(body), encoding, None)
-        };
+        let (req_original, res_original) = originals;
         if let Some(body) = prepared.request_body {
-            (when.body, when.body_encoding, when.withheld) = render(body, when.body_encoding);
+            (when.body, when.body_encoding, when.withheld) =
+                render(body, when.body_encoding, req_original);
         }
         if let Some(body) = prepared.response_body {
-            (then.body, then.body_encoding, then.withheld) = render(body, then.body_encoding);
+            (then.body, then.body_encoding, then.withheld) =
+                render(body, then.body_encoding, res_original);
         }
+        changed
     }
 }
 
-fn scrub_query_params(scrubber: &mut Scrubber, query_params: &mut [NameValue]) {
+fn scrub_query_params(scrubber: &mut Scrubber, query_params: &mut [NameValue]) -> bool {
+    let mut changed = false;
     for pair in query_params {
-        pair.value = scrubber.scrub_param_value(&pair.name, &pair.value);
+        let value = scrubber.scrub_param_value(&pair.name, &pair.value);
+        if value != pair.value {
+            pair.value = value;
+            changed = true;
+        }
     }
+    changed
 }
 
 #[cfg(test)]

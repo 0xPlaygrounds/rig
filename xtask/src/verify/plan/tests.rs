@@ -509,3 +509,30 @@ fn test_support_members_select_observers_and_the_fixture_selects_its_guard() {
     );
     assert_ne!(fixture_manifest, full(&checks::all()));
 }
+
+#[test]
+fn a_facade_or_cassette_test_run_is_split_in_three_shards() {
+    let tests_of = |name: &str| {
+        BTreeMap::from([(
+            "tests".to_owned(),
+            Scope::Packages(BTreeMap::from([(name.to_owned(), Features::All)])),
+        )])
+    };
+    assert_eq!(Shards::of(&tests_of("rig")), Shards::Three);
+    assert_eq!(Shards::of(&tests_of("rig-cassette")), Shards::Three);
+    assert_eq!(Shards::of(&full(&checks::all())), Shards::Three);
+    assert_eq!(Shards::of(&BTreeMap::new()), Shards::One);
+    let plugin = planned(&["plugins/rig-linear/src/lib.rs"]);
+    assert!(plugin.contains_key("tests"), "{plugin:?}");
+    assert_eq!(Shards::of(&plugin), Shards::One);
+    assert_eq!(Shards::Three.names(), ["1/3", "2/3", "3/3"]);
+    assert_eq!(Shards::One.names(), ["1/1"]);
+    assert_eq!(
+        serde_json::to_string(Shards::Three.names()).ok().as_deref(),
+        Some(r#"["1/3","2/3","3/3"]"#)
+    );
+    assert_eq!(
+        serde_json::to_string(Shards::One.names()).ok().as_deref(),
+        Some(r#"["1/1"]"#)
+    );
+}

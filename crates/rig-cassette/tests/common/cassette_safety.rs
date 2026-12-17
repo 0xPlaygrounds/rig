@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const CASSETTE_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/cassettes");
 
@@ -243,11 +244,50 @@ fn cassettes_do_not_contain_obvious_secrets() {
             ));
         }
     }
+    let mut files = Vec::new();
     for suite in PROVIDER_CASSETTE_SUITES {
         let dir = root.join(suite.provider);
         if dir.is_dir() {
-            scan_dir(&dir, &mut failures);
+            collect_scan_files(&dir, &mut files);
         }
+    }
+    // Longest processing time first avoids a single-file tail on multi-MB fixtures.
+    files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .min(files.len().max(1));
+    let next = AtomicUsize::new(0);
+    let files_ref = &files;
+    let mut scanned = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut found = Vec::new();
+                    while let Some((path, _)) = files_ref.get(next.fetch_add(1, Ordering::Relaxed))
+                    {
+                        let mut file_failures = Vec::new();
+                        scan_file(path, &mut file_failures);
+                        if !file_failures.is_empty() {
+                            found.push((path.clone(), file_failures));
+                        }
+                    }
+                    found
+                })
+            })
+            .collect();
+        let mut all = Vec::new();
+        for handle in handles {
+            match handle.join() {
+                Ok(worker_failures) => all.extend(worker_failures),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+        all
+    });
+    scanned.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, file_failures) in scanned {
+        failures.extend(file_failures);
     }
 
     assert!(
@@ -570,41 +610,53 @@ fn volatile_keys_are_not_compared_exactly_outside_replay() {
     );
 }
 
-fn scan_dir(dir: &Path, failures: &mut Vec<String>) {
+fn collect_scan_files(dir: &Path, files: &mut Vec<(PathBuf, u64)>) {
     for entry in fs::read_dir(dir).expect("cassette directory should be readable") {
         let entry = entry.expect("cassette directory entry should be readable");
         let path = entry.path();
 
         if path.is_dir() {
-            scan_dir(&path, failures);
+            collect_scan_files(&path, files);
             continue;
         }
 
-        if let Some(stem) = path
+        let is_snapshot = path
             .file_name()
             .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_suffix(".requests.json"))
-        {
-            // A request snapshot describes its fixture's recorded requests.
-            if !path.with_file_name(format!("{stem}.yaml")).is_file() {
-                failures.push(format!(
-                    "{} is a request snapshot with no fixture beside it; run \
-                     `cargo xtask cassette snapshots`",
-                    display_repo_path(&path)
-                ));
-            }
-            let contents = fs::read_to_string(&path).expect("snapshot should be readable as UTF-8");
-            failures.extend(crate::cassettes::artifact_safety_failures(&path, &contents));
-            continue;
+            .is_some_and(|name| name.ends_with(".requests.json"));
+        let is_yaml = path.extension().and_then(|ext| ext.to_str()) == Some("yaml");
+        if is_snapshot || is_yaml {
+            let len = entry.metadata().map_or(0, |meta| meta.len());
+            files.push((path, len));
         }
-
-        if path.extension().and_then(|ext| ext.to_str()) != Some("yaml") {
-            continue;
-        }
-
-        let contents = fs::read_to_string(&path).expect("cassette should be readable as UTF-8");
-        failures.extend(crate::cassettes::cassette_safety_failures(&path, &contents));
     }
+}
+
+fn scan_file(path: &Path, failures: &mut Vec<String>) {
+    if let Some(stem) = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".requests.json"))
+    {
+        // A request snapshot describes its fixture's recorded requests.
+        if !path.with_file_name(format!("{stem}.yaml")).is_file() {
+            failures.push(format!(
+                "{} is a request snapshot with no fixture beside it; run \
+                 `cargo xtask cassette snapshots`",
+                display_repo_path(path)
+            ));
+        }
+        let contents = fs::read_to_string(path).expect("snapshot should be readable as UTF-8");
+        failures.extend(crate::cassettes::artifact_safety_failures(path, &contents));
+        return;
+    }
+
+    if path.extension().and_then(|ext| ext.to_str()) != Some("yaml") {
+        return;
+    }
+
+    let contents = fs::read_to_string(path).expect("cassette should be readable as UTF-8");
+    failures.extend(crate::cassettes::cassette_safety_failures(path, &contents));
 }
 
 fn collect_yaml_files(root: &Path) -> BTreeSet<PathBuf> {
