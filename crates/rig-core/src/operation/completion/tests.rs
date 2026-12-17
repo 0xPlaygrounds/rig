@@ -1528,22 +1528,18 @@ fn a_reply_is_priced_by_the_wire_facts() {
     let descriptor = Descriptor::new("anthropic")
         .model("claude-sonnet-4-6")
         .facts(&facts);
-    for request in [
-        crate::completion::CompletionRequest::new("hi"),
-        crate::completion::CompletionRequest::new("hi").model("claude-haiku-4-5"),
-    ] {
-        let turn = Completion::fold(&request, &mut Call::new(&descriptor, Mode::Unary));
-        let end = Finish {
-            usage: tokens(1_000_000, 1_000_000),
-            ..Finish::default()
-        };
-        let response = response(decode_with(turn, "test", |mut reply| {
-            let _ = reply.out().end(end);
-            Ok(())
-        }));
-        let cost = response.usage.cost.expect("the facts price the model");
-        assert!(close(cost.total, 3.0), "{:?}: {cost:?}", request.model);
-    }
+    let request = crate::completion::CompletionRequest::new("hi");
+    let turn = Completion::fold(&request, &mut Call::new(&descriptor, Mode::Unary));
+    let end = Finish {
+        usage: tokens(1_000_000, 1_000_000),
+        ..Finish::default()
+    };
+    let response = response(decode_with(turn, "test", |mut reply| {
+        let _ = reply.out().end(end);
+        Ok(())
+    }));
+    let cost = response.usage.cost.expect("the facts price the model");
+    assert!(close(cost.total, 3.0), "{cost:?}");
 }
 
 /// No cost is made up: an unlisted model, a model with no price, or a

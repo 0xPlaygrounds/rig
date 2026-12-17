@@ -5902,3 +5902,261 @@ fn repaired_reviewer_settles_blocked_effect_without_new_move_and_broken_reviewer
         "recovered loop should return to quiescence"
     );
 }
+
+/// Falling back from a rejected primary model via `(TurnCall, Rebuilt, fallback_conn)`
+/// rebuilds a fresh `ModelRequest` with intact `prompt` and `history` for `Prepare` plugins,
+/// restores tools stripped by the primary model's `Start`, applies the fallback model's own
+/// defaults (never inheriting the primary's `cache` default), and drops reasoning refused by
+/// the fallback's wire.
+#[test]
+fn rebuilt_route_to_rebuilds_fresh_request_with_target_capabilities_and_defaults() {
+    use rig_core::catalog::ReasoningSupport;
+    use rig_core::completion::{CacheRetention, Effort, Reasoning, UnsupportedOption};
+    use rig_core::http_client::StatusCode;
+
+    struct RefusesReasoning(ErasedHandler);
+    impl Serve for RefusesReasoning {
+        fn descriptor(&self) -> HandlerDescriptor {
+            self.0.descriptor()
+        }
+        async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
+            self.0.serve(kind, dispatch).await
+        }
+        fn check(&self, _: &EffectKind) -> Vec<UnsupportedOption> {
+            vec![UnsupportedOption::new(
+                "reasoning",
+                "test",
+                "hydrogen",
+                "wire refuses reasoning",
+            )]
+        }
+    }
+
+    #[derive(Resource, Default)]
+    struct PrepareObserved {
+        calls: usize,
+        saw_prompt_and_history: Vec<bool>,
+    }
+
+    #[derive(Resource, Clone)]
+    struct FallbackTarget(Connection);
+
+    let not_found = MockStreamEvent::Error(MockError::ProviderResponse(
+        rig_core::ProviderResponseError::new(
+            StatusCode::NOT_FOUND,
+            r#"{"error":{"code":404,"status":"NOT_FOUND","message":"models/neon is not found for API version v1beta"}}"#,
+        ),
+    ));
+    let primary = Model::from_stream_turns([vec![not_found]]);
+    let fallback = Model::from_stream_turns([answer("from-hydrogen")]);
+
+    // Primary: no tools, Short caching (so its Start clears tools and enables Short cache).
+    let primary_conn = connection_caching(&primary, vec![CacheRetention::Short]);
+    assert!(primary_conn.is_some(), "primary connection");
+    let Some(mut primary_conn) = primary_conn else {
+        return;
+    };
+    let mut primary_spec = (*primary_conn.spec).clone();
+    primary_spec.tools = false;
+    primary_spec.reasoning = ReasoningSupport::Unknown { default: None };
+    primary_conn.spec = Arc::new(primary_spec);
+
+    // Fallback: supports tools, unknown caching (empty retention -> must NOT inherit Short!),
+    // unknown reasoning in catalog spec, but its wire refuses reasoning.
+    let fallback_conn = connection_caching(&fallback, Vec::new());
+    assert!(fallback_conn.is_some(), "fallback connection");
+    let Some(mut fallback_conn) = fallback_conn else {
+        return;
+    };
+    let mut fallback_spec = (*fallback_conn.spec).clone();
+    fallback_spec.tools = true;
+    fallback_spec.reasoning = ReasoningSupport::Unknown { default: None };
+    fallback_conn.spec = Arc::new(fallback_spec);
+    fallback_conn.handler = Handler(ErasedHandler::new(RefusesReasoning(
+        fallback_conn.handler.0,
+    )));
+
+    // Prepare plugin simulating attachment repair / prompt inspection.
+    fn prepare_observer(
+        calls: Query<&ModelRequest, (Added<Admitted>, With<TurnCall>)>,
+        mut observed: ResMut<PrepareObserved>,
+    ) {
+        for call in &calls {
+            observed.calls += 1;
+            observed
+                .saw_prompt_and_history
+                .push(call.prompt.is_some() && call.history.is_some());
+        }
+    }
+
+    fn fallback_on_model_unavailable(
+        failed: Query<
+            (Entity, &Outcome, &Effect, &CallOf, &ForAgent),
+            (ReadyToSettle, With<TurnCall>, Without<SupersededBy>),
+        >,
+        target: Res<FallbackTarget>,
+        mut commands: Commands,
+    ) {
+        for (call, Outcome(outcome), effect, &CallOf(turn), &ForAgent(agent)) in &failed {
+            if let Err(report) = outcome
+                && report.is_model_unavailable()
+            {
+                commands
+                    .spawn((
+                        TurnCall,
+                        Rebuilt,
+                        target.0.clone(),
+                        CallOf(turn),
+                        ForAgent(agent),
+                        Effect::with_parent_id(effect.parent),
+                    ))
+                    .add_related::<SupersededBy>(&[call]);
+            }
+        }
+    }
+
+    let mut app = app();
+    app.init_resource::<Ended>()
+        .init_resource::<PrepareObserved>()
+        .insert_resource(FallbackTarget(fallback_conn))
+        .add_observer(log_ended)
+        .add_systems(AgentPass, prepare_observer.in_set(PrepareSystems::Edit))
+        .add_systems(
+            AgentPass,
+            fallback_on_model_unavailable.in_set(ReviewSystems::Act),
+        );
+    // Register a tool so we can verify primary stripped it and fallback got it back.
+    app.add_tool(ReadFile);
+    let agent = agent_on(&mut app, &primary);
+    app.world_mut().entity_mut(agent).insert((
+        primary_conn,
+        ReasoningSetting(Some(Reasoning::Effort(Effort::High))),
+    ));
+    let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
+    assert!(run_until(&mut app, done), "{:?}", notices(&app));
+
+    let ended = &app.world().resource::<Ended>().0;
+    assert_eq!(
+        ended.last().and_then(|o| match o {
+            TurnOutcome::Answered(m) => m.final_answer(),
+            _ => None,
+        }),
+        Some("from-hydrogen".to_owned())
+    );
+    let observed = app.world().resource::<PrepareObserved>();
+    assert_eq!(observed.calls, 2);
+    assert_eq!(
+        observed.saw_prompt_and_history,
+        vec![true, true],
+        "rebuilt fallback call must expose intact prompt and history to Prepare plugins"
+    );
+    assert_eq!(primary.request_count(), 1);
+    assert_eq!(fallback.request_count(), 1);
+    let primary_reqs = primary.requests();
+    let fallback_reqs = fallback.requests();
+    let (Some(primary_req), Some(fallback_req)) = (primary_reqs.first(), fallback_reqs.first())
+    else {
+        return;
+    };
+    assert!(primary_req.tools.is_empty(), "primary has tools: false");
+    assert_eq!(
+        primary_req.options.cache,
+        Some(CacheRetention::Short),
+        "primary gets its own Short cache default"
+    );
+    assert!(
+        !fallback_req.tools.is_empty(),
+        "fallback must receive agent tools, not primary's stripped request"
+    );
+    assert_eq!(
+        fallback_req.options.cache, None,
+        "fallback must NOT inherit primary's Short cache default"
+    );
+    assert_eq!(
+        primary_req.options.reasoning,
+        Some(Reasoning::Effort(Effort::High))
+    );
+    assert_eq!(
+        fallback_req.options.reasoning, None,
+        "fallback must drop reasoning refused by the target wire"
+    );
+}
+
+/// A `PrepareSystems::Edit` reroute (such as a PostHog model-flag selector)
+/// carries and checks reasoning against the routed connection, just like a
+/// `Rebuilt` fallback call.
+#[test]
+fn prepare_edit_reroute_drops_wire_refused_reasoning() {
+    use rig_core::catalog::ReasoningSupport;
+    use rig_core::completion::{Effort, Reasoning, UnsupportedOption};
+
+    struct RefusesReasoning(ErasedHandler);
+    impl Serve for RefusesReasoning {
+        fn descriptor(&self) -> HandlerDescriptor {
+            self.0.descriptor()
+        }
+        async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
+            self.0.serve(kind, dispatch).await
+        }
+        fn check(&self, _: &EffectKind) -> Vec<UnsupportedOption> {
+            vec![UnsupportedOption::new(
+                "reasoning",
+                "test",
+                "neon",
+                "wire refuses reasoning",
+            )]
+        }
+    }
+
+    #[derive(Resource, Clone)]
+    struct FlagTarget(Connection);
+
+    let default_model = Model::from_stream_turns([answer("from-default")]);
+    let flagged_model = Model::from_stream_turns([answer("from-flagged")]);
+    let Some(mut default_conn) = connection_caching(&default_model, Vec::new()) else {
+        return;
+    };
+    let mut default_spec = (*default_conn.spec).clone();
+    default_spec.reasoning = ReasoningSupport::Unknown { default: None };
+    default_conn.spec = Arc::new(default_spec);
+
+    let Some(mut flagged_conn) = connection_caching(&flagged_model, Vec::new()) else {
+        return;
+    };
+    let mut flagged_spec = (*flagged_conn.spec).clone();
+    flagged_spec.reasoning = ReasoningSupport::Unknown { default: None };
+    flagged_conn.spec = Arc::new(flagged_spec);
+    flagged_conn.handler = Handler(ErasedHandler::new(RefusesReasoning(flagged_conn.handler.0)));
+
+    fn flag_select(
+        mut calls: Query<&mut ModelRequest, (Added<Admitted>, With<TurnCall>)>,
+        target: Res<FlagTarget>,
+    ) {
+        for mut call in &mut calls {
+            call.connection = Some(target.0.clone());
+        }
+    }
+
+    let mut app = app();
+    app.init_resource::<Ended>()
+        .insert_resource(FlagTarget(flagged_conn))
+        .add_observer(log_ended)
+        .add_systems(AgentPass, flag_select.in_set(PrepareSystems::Edit));
+    let agent = agent_on(&mut app, &default_model);
+    app.world_mut().entity_mut(agent).insert((
+        default_conn,
+        ReasoningSetting(Some(Reasoning::Effort(Effort::High))),
+    ));
+    let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
+    assert!(run_until(&mut app, done), "{:?}", notices(&app));
+    assert_eq!(default_model.request_count(), 0);
+    assert_eq!(flagged_model.request_count(), 1);
+    assert_eq!(
+        flagged_model
+            .requests()
+            .first()
+            .and_then(|r| r.options.reasoning),
+        None,
+        "PrepareSystems::Edit reroute must drop wire-refused reasoning"
+    );
+}

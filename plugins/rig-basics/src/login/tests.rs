@@ -851,10 +851,8 @@ fn a_request_for_another_model_than_the_connected_one_is_checked_too() {
         auth: session.auth.clone(),
         http: DynHttpClient::new(backend.clone()),
     };
-    let asking = |model: Option<&str>| EffectKind::Completion {
-        request: Arc::new(
-            CompletionRequest::new("Hello.").model::<String>(model.map(str::to_owned)),
-        ),
+    let plain = EffectKind::Completion {
+        request: Arc::new(CompletionRequest::new("Hello.")),
         stream: true,
     };
     // A raw `model` among the additional parameters, which the wire sends.
@@ -865,9 +863,9 @@ fn a_request_for_another_model_than_the_connected_one_is_checked_too() {
         stream: true,
     };
     let before = |kind: &EffectKind| bevy_tasks::block_on(gate.before(EffectId::from_raw(1), kind));
-    assert!(matches!(before(&asking(None)), BeforeServe::Proceed));
-    let terra = before(&asking(Some("gpt-6.1-terra")));
-    let said = match &terra {
+    assert!(matches!(before(&plain), BeforeServe::Proceed));
+    let raw = before(&raw);
+    let said = match &raw {
         BeforeServe::Deny(report) => report.message.clone(),
         _ => String::new(),
     };
@@ -875,8 +873,6 @@ fn a_request_for_another_model_than_the_connected_one_is_checked_too() {
         said,
         "chatgpt/gpt-6.1-terra is not offered to this ChatGPT account"
     );
-    let raw = before(&raw);
-    assert!(matches!(raw, BeforeServe::Deny(_)), "{raw:?}");
     // A provider's options, which the wire merges over the model: only
     // ChatGPT's Responses and shared sections are sent, the route over the
     // shared one.
@@ -901,8 +897,6 @@ fn a_request_for_another_model_than_the_connected_one_is_checked_too() {
     ));
     assert!(optioned(json!({ "chatgpt": { "openai.chat": terra } })));
     assert!(optioned(json!({ "openai": { "openai.responses": terra } })));
-    // An empty override, which preparing the request drops.
-    assert!(matches!(before(&asking(Some(""))), BeforeServe::Proceed));
     assert_eq!(backend.sent.load(Ordering::SeqCst), 0);
 }
 

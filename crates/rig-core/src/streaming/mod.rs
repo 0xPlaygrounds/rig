@@ -134,6 +134,11 @@ pub(crate) trait Reading<Op: Operation>: WasmCompatSend {
         None
     }
     fn state(&self) -> &State<Op>;
+    /// Provider name of the currently active candidate, when it may differ
+    /// from the initial one (for example after a cross-provider fallback).
+    fn provider(&self) -> Option<&str> {
+        None
+    }
     /// Drop the link, the decoder and the items not taken, keeping the state.
     fn abort(&mut self);
     /// The selected reply and any omitted retry delay, after the drain.
@@ -183,6 +188,13 @@ impl<Op: Operation> Streamed<Op> {
             span,
             provider: provider.into(),
         }
+    }
+
+    /// Defer emitting `Relayed::Origin` in [`Self::into_relay`] until the
+    /// reading commits its first turn (so fallback switches publish the
+    /// winning candidate's origin rather than the primary's).
+    pub(crate) fn await_origin(&mut self) {
+        self.progress = Progress::AwaitingOrigin;
     }
 
     /// The prefix reader absorbs each event before exposing it.
@@ -274,6 +286,11 @@ impl<Op: Operation> Streamed<Op> {
     }
 
     fn finish_drained(self) -> Result<Op::Response, (ProviderError, String, Option<Duration>)> {
+        let provider = self
+            .reading
+            .provider()
+            .map(str::to_owned)
+            .unwrap_or(self.provider);
         let (mut state, delay) = self.reading.into_state();
         let path = std::mem::take(&mut state.route);
         let prior = match self.progress {
@@ -281,7 +298,7 @@ impl<Op: Operation> Streamed<Op> {
             _ => Ok(()),
         };
         state
-            .conclude(&self.provider, prior)
+            .conclude(&provider, prior)
             .map_err(|error| (error, path, delay))
     }
 }
@@ -370,9 +387,10 @@ impl Streamed<Completion> {
         {
             return response.clone();
         }
+        let provider = self.reading.provider().unwrap_or(&self.provider);
         let mut partial = shared.fold.partial(
             shared.end.as_ref(),
-            shared.reply(&self.provider),
+            shared.reply(provider),
             match &self.progress {
                 Progress::Failed(error) => Some(error),
                 Progress::AwaitingOrigin | Progress::Running | Progress::Draining(_) => None,

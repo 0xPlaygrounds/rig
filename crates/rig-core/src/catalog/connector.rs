@@ -309,9 +309,64 @@ impl Connector {
         &self,
         reference: &str,
     ) -> Result<(Arc<ModelSpec>, ErasedHandler), ConnectError> {
-        let spec = self.catalog.resolve(reference)?.shared();
+        self.connect_spec(self.catalog.resolve(reference)?.shared())
+    }
+
+    /// Connect directly to an explicit [`ModelSpec`] without requiring it to
+    /// be listed in the catalog (for example, a feature-flagged or preview
+    /// model). Registered providers, HTTP wrappers, and sign-ins apply as in
+    /// [`Self::connect`], and the shared catalog is not mutated.
+    pub fn connect_spec(
+        &self,
+        spec: impl Into<Arc<ModelSpec>>,
+    ) -> Result<(Arc<ModelSpec>, ErasedHandler), ConnectError> {
+        let spec = spec.into();
         let (handler, _) = self.handler(&spec);
         Ok((spec, handler?))
+    }
+
+    /// Connect to `reference` (`vendor/model`, or bare `model` when `template`
+    /// supplies the vendor) as [`Self::connect`] does, or, when the catalog
+    /// does not list that model on a known vendor, construct a transient
+    /// [`ModelSpec`] from `template` (when its vendor matches) or a minimal
+    /// spec for that vendor, without mutating the shared catalog.
+    pub fn connect_or_template(
+        &self,
+        reference: &str,
+        template: Option<&ModelSpec>,
+    ) -> Result<(Arc<ModelSpec>, ErasedHandler), ConnectError> {
+        let qualified = match template {
+            Some(t) if !reference.trim().is_empty() && !reference.contains('/') => {
+                Cow::Owned(format!("{}/{reference}", t.provider.vendor()))
+            }
+            _ => Cow::Borrowed(reference),
+        };
+        match self.connect(&qualified) {
+            Err(ConnectError::NotFound(_)) => {}
+            other => return other,
+        }
+        let parsed = super::Reference::parse(&qualified)
+            .filter(|parsed| !parsed.model.trim().is_empty())
+            .ok_or_else(|| ConnectError::Malformed {
+                reference: reference.to_owned(),
+            })?;
+        let matched = template.filter(|t| t.provider.vendor() == parsed.vendor);
+        let provider = match parsed.format {
+            Some(format) => ProviderId::selection(parsed.vendor, Some(format))?,
+            None => matched
+                .map(|t| t.provider)
+                .or_else(|| ProviderId::catalog(parsed.vendor))
+                .ok_or_else(|| self.catalog.not_found(&qualified))?,
+        };
+        let mut spec = match matched {
+            Some(t) => t
+                .clone()
+                .with_id(parsed.model)
+                .with_display_name(parsed.model),
+            None => ModelSpec::new(provider, parsed.model),
+        };
+        spec.provider = provider;
+        self.connect_spec(spec)
     }
 
     /// The handler serving `spec`, as [`Self::connect`] finds it, and the

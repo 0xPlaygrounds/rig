@@ -28,7 +28,9 @@ mod retry;
 
 pub(crate) use rate_limits::rfc3339;
 pub use rate_limits::{Allowance, RateLimits};
-pub(crate) use retry::{CONTEXT_OVERFLOW, says_context_overflow};
+pub(crate) use retry::{
+    CONTEXT_OVERFLOW, is_not_found_signal, says_context_overflow, says_model_unavailable,
+};
 
 /// What a failure means for whoever decides what to do next: retry, wait,
 /// compact, sign in, or give up. A transient class
@@ -60,6 +62,9 @@ pub enum FailureClass {
     Auth,
     /// The model or the provider refused the content.
     Refusal,
+    /// The requested model does not exist, is invalid, or is not available
+    /// to this account or endpoint.
+    ModelUnavailable,
     /// The operation was cancelled.
     Cancelled,
 }
@@ -76,6 +81,7 @@ impl FailureClass {
             Self::Timeout => "timeout",
             Self::Auth => "auth",
             Self::Refusal => "refusal",
+            Self::ModelUnavailable => "model_unavailable",
             Self::Cancelled => "cancelled",
         }
     }
@@ -301,7 +307,7 @@ impl ErrorReport {
                 .or_else(|| code?.parse().ok())
                 .and_then(crate::provider_response::classify_status)
         };
-        reply
+        let class = reply
             .map(|(class, _)| class)
             .filter(fits)
             .or_else(|| named.filter(fits))
@@ -310,7 +316,14 @@ impl ErrorReport {
                 (true, ErrorKind::Timeout) => FailureClass::Timeout,
                 (true, _) => FailureClass::Transport,
                 (false, _) => FailureClass::Final,
-            })
+            });
+        if matches!(class, FailureClass::Final | FailureClass::Auth)
+            && !self.retryable
+            && self.has_model_unavailable_signal()
+        {
+            return FailureClass::ModelUnavailable;
+        }
+        class
     }
 
     /// The provider response body preserved on this report, if any.
@@ -758,6 +771,14 @@ impl ProviderError {
             }
             Self::Provider(message) | Self::Response(message) if says_context_overflow(message) => {
                 FailureClass::ContextOverflow
+            }
+            Self::Provider(message) | Self::Response(message)
+                if says_model_unavailable(message, false) =>
+            {
+                FailureClass::ModelUnavailable
+            }
+            Self::Request(error) if says_model_unavailable(&error.to_string(), false) => {
+                FailureClass::ModelUnavailable
             }
             _ => FailureClass::Final,
         }

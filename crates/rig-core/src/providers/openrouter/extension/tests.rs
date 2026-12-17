@@ -177,11 +177,10 @@ fn model_fallbacks_serialize_model_and_models() {
 }
 
 #[test]
-fn model_fallbacks_keep_the_request_model_override_as_primary() {
-    let mut request =
+fn model_fallbacks_keep_the_wire_model_as_primary() {
+    let request =
         with(ProviderOptions::new().set(MODELS, fallbacks(&["anthropic/claude-sonnet-4.6"])));
-    request.model = Some("google/gemini-2.5-flash".to_owned());
-    let body = encoded_body(&chat("openai/gpt-4o"), request, Mode::Unary)
+    let body = encoded_body(&chat("google/gemini-2.5-flash"), request, Mode::Unary)
         .unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(body["model"], "google/gemini-2.5-flash");
     assert_eq!(body["models"], json!(["anthropic/claude-sonnet-4.6"]));

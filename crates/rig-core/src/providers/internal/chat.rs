@@ -32,7 +32,7 @@ pub(crate) fn conversation(
     assistant: impl Fn(&AssistantMessage, &WireIds) -> Option<Value>,
 ) -> Result<(String, Vec<Value>), EncodeError> {
     let history = &request.chat_history;
-    let model = request.model.as_deref().unwrap_or_else(|| target.model());
+    let model = target.model();
     let ids = WireIds::for_target(history, target, model);
     let mut messages = Vec::new();
     for message in history {

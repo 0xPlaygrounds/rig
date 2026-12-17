@@ -170,15 +170,14 @@ impl Wire for GenerateContent {
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME)
-            .model(self.model.as_str())
+            .model(super::bare_model(&self.model))
             .facts(&self.facts)
             .telemetry(|_| GenAiOperation::GenerateContent)
             .replay(self)
     }
 
     fn encode(&self, request: CompletionRequest, mode: Mode) -> Result<Encoded, EncodeError> {
-        // The request may name a model of its own; the wire's is the default.
-        let model = request.model.as_deref().unwrap_or(&self.model);
+        let model = &self.model;
         let body = request_body(
             &request,
             self,
@@ -212,7 +211,8 @@ pub(super) fn generate_content(
         Mode::Unary => ("generateContent", Framing::Whole),
         Mode::Streaming => ("streamGenerateContent?alt=sse", Framing::Sse),
     };
-    let request = provider.post_json(&format!("/v1beta/models/{model}:{verb}"), body)?;
+    let path_model = super::model_id(model)?;
+    let request = provider.post_json(&format!("/v1beta/models/{path_model}:{verb}"), body)?;
     Ok(Encoded::new(request, framing))
 }
 
@@ -224,7 +224,7 @@ impl GenerateContentWire for GenerateContent {
     }
 
     fn wire_model(&self) -> &str {
-        &self.model
+        super::bare_model(&self.model)
     }
 
     fn wire_facts(&self) -> &crate::catalog::ModelFacts {
@@ -350,10 +350,10 @@ impl<W: GenerateContentWire> ReplayTarget for W {
     /// Section 6.4 of the typed-options design, for the route's tiers.
     fn map_options(
         &self,
-        request: &CompletionRequest,
+        _request: &CompletionRequest,
         fields: crate::completion::options::OptionFields<'_>,
     ) -> crate::completion::options::OptionMap {
-        let model = request.model.as_deref().unwrap_or(self.wire_model());
+        let model = self.wire_model();
         Api::GenerateContent(W::ROUTE).options(self.wire_facts(), model, fields)
     }
 }

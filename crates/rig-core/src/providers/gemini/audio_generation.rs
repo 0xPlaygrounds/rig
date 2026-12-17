@@ -340,7 +340,7 @@ impl Wire for Speech {
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
-        Descriptor::new(super::PROVIDER_NAME).model(self.model.as_str())
+        Descriptor::new(super::PROVIDER_NAME).model(super::bare_model(&self.model))
     }
 
     /// # Errors
@@ -353,7 +353,8 @@ impl Wire for Speech {
                 "Gemini speech takes no speed; ask for the pace in a turn's style",
             ));
         }
-        let body = serde_json::to_vec(&create_request_body(&self.model, request))?;
+        let model = super::model_id(&self.model)?;
+        let body = serde_json::to_vec(&create_request_body(model, request))?;
         let request = self
             .provider
             .post_json("/v1beta/interactions", crate::wire::Body::Bytes(body))?;

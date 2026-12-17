@@ -193,7 +193,7 @@ impl Chat {
         input: &mut BaseInput<'_>,
     ) -> Result<Map<String, Value>, EncodeError> {
         let quirks = &self.provider.dialect.quirks;
-        let model = request.model.clone().unwrap_or_else(|| self.model.clone());
+        let model = self.model.clone();
         let passthrough = input.raw_tools()?;
         // A call to a custom tool the request declares is a custom call (pi).
         let custom: Vec<&str> = passthrough

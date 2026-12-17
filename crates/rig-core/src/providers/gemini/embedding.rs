@@ -28,7 +28,7 @@ pub const EMBEDDING_004: &str = "text-embedding-004";
 ///
 /// See <https://ai.google.dev/gemini-api/docs/models#gemini-embedding>
 pub fn default_ndims(model: &str) -> usize {
-    match model {
+    match super::bare_model(model) {
         EMBEDDING_001 => 3072,
         _ => 768,
     }
@@ -74,7 +74,7 @@ impl Wire for Embeddings {
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(super::PROVIDER_NAME)
-            .model(self.model.as_str())
+            .model(super::bare_model(&self.model))
             // `batchEmbedContents` refuses more than 100 requests.
             .capabilities(Capabilities::embedding(100, self.ndims))
     }
@@ -99,7 +99,8 @@ impl Wire for Embeddings {
             requests: Vec<Request<'a>>,
         }
 
-        let model = format!("models/{}", self.model);
+        let bare = super::model_id(&self.model)?;
+        let model = format!("models/{bare}");
         let requests = request
             .iter()
             .map(|text| Request {
@@ -111,7 +112,7 @@ impl Wire for Embeddings {
             })
             .collect();
         let body = Batch { requests };
-        let path = format!("/v1beta/models/{}:batchEmbedContents", self.model);
+        let path = format!("/v1beta/models/{bare}:batchEmbedContents");
         let request = self
             .provider
             .post_json(&path, Body::Bytes(serde_json::to_vec(&body)?))?;

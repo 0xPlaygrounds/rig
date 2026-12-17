@@ -52,8 +52,8 @@ pub use dyn_model::DynModel;
 use dyn_model::ErasedModel;
 pub use local::{Local, Step};
 pub use policy::{
-    AcquirePermit, Backoff, Deadline, Fallback, Hedge, Limits, Permit, PermitPool, PolicyClock,
-    RequestLayer, RequestPlan, RetryPolicy, StallPolicy, WallClock,
+    AcquirePermit, Backoff, Deadline, Fallback, FallbackEvent, Hedge, Limits, Permit, PermitPool,
+    PolicyClock, RequestLayer, RequestPlan, RetryPolicy, StallPolicy, WallClock,
 };
 
 /// An endpoint of one provider: a wire bound to a transport.
@@ -72,11 +72,6 @@ pub struct Model<W, T = crate::http_client::DynHttpClient> {
     prepared: crate::wire::Prepared,
     /// How long a streamed reply may send no frame before it fails.
     idle_timeout: Option<Duration>,
-    /// Composable request execution plan (permits, deadline, retry, stall,
-    /// hedge, fallback, limits).
-    plan: RequestPlan,
-    /// Monotonic clock driving timers inside [`Self::plan`] and stream stalls.
-    clock: policy::SharedClock,
 }
 
 /// How long a streamed reply may send no frame, from when it was sent to its
@@ -102,20 +97,16 @@ impl<W, T> Model<W, T> {
             transport,
             prepared: crate::wire::Prepared::default(),
             idle_timeout: Some(STREAM_IDLE_TIMEOUT),
-            plan: RequestPlan::default(),
-            clock: policy::SharedClock::default(),
         }
     }
 
-    /// Wrap only the transport, preserving preparation and execution policy.
+    /// Wrap only the transport, preserving preparation and idle timeout.
     pub(crate) fn map_transport<U>(self, wrap: impl FnOnce(&W, T) -> U) -> Model<W, U> {
         Model {
             transport: wrap(&self.wire, self.transport),
             wire: self.wire,
             prepared: self.prepared,
             idle_timeout: self.idle_timeout,
-            plan: self.plan,
-            clock: self.clock,
         }
     }
 
@@ -129,35 +120,6 @@ impl<W, T> Model<W, T> {
     pub fn with_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.idle_timeout = timeout;
         self
-    }
-
-    /// Compose a request [`RequestLayer`] ([`PermitPool`], [`Deadline`],
-    /// [`RetryPolicy`], [`StallPolicy`], [`Hedge`], [`Fallback`], or [`Limits`])
-    /// onto this model without changing its type.
-    #[must_use]
-    pub fn layer(mut self, layer: impl RequestLayer) -> Self {
-        layer.apply(&mut self.plan);
-        self
-    }
-
-    /// Apply response [`Limits`] (such as `max_response_bytes`) to this model.
-    #[must_use]
-    pub fn with_limits(self, limits: Limits) -> Self {
-        self.layer(limits)
-    }
-
-    /// Replace the [`PolicyClock`] used by request layers and stream stall
-    /// timers (for example with a deterministic test clock).
-    #[must_use]
-    pub fn with_clock(mut self, clock: std::sync::Arc<dyn PolicyClock>) -> Self {
-        self.clock = policy::SharedClock(clock);
-        self
-    }
-
-    /// Read the compiled [`RequestPlan`] attached to this model.
-    #[must_use]
-    pub fn plan(&self) -> &RequestPlan {
-        &self.plan
     }
 }
 
@@ -219,7 +181,17 @@ fn check_with(
     if !request.options.is_default() {
         request.options.on_unsupported = Some(OnUnsupported::Ignore);
     }
-    match crate::completion::options::collect_refusals(|| model.dry_run(request)) {
+    match crate::completion::options::collect_refusals(|| {
+        model
+            .prepare_attempt(
+                request,
+                Mode::Unary,
+                Some(tracing::Span::none()),
+                true,
+                false,
+            )
+            .map(|_| ())
+    }) {
         (Err(error), _) => Err(CheckError::Invalid(error)),
         (Ok(()), refusals) if refusals.is_empty() => Ok(()),
         (Ok(()), refusals) => Err(CheckError::Unsupported(refusals)),
@@ -237,7 +209,6 @@ pub(crate) fn without_messages(
     let stand_in = std::sync::Arc::new(Message::user("check"));
     CompletionRequest {
         chat_history: system.cloned().into_iter().chain([stand_in]).collect(),
-        model: request.model.clone(),
         documents: request.documents.clone(),
         tools: request.tools.clone(),
         temperature: request.temperature,
@@ -639,6 +610,27 @@ where
         self.wire.describe().capabilities
     }
 
+    /// Compose a [`RequestLayer`] ([`PermitPool`], [`Deadline`],
+    /// [`RetryPolicy`], [`StallPolicy`], [`Hedge`], [`Fallback`], or [`Limits`])
+    /// onto this model, returning a [`DynModel`].
+    #[must_use]
+    pub fn layer(self, layer: impl RequestLayer<W::Op>) -> DynModel<W::Op> {
+        self.erase().layer(layer)
+    }
+
+    /// Apply response [`Limits`] (such as `max_response_bytes`) to this model.
+    #[must_use]
+    pub fn with_limits(self, limits: Limits) -> DynModel<W::Op> {
+        self.erase().with_limits(limits)
+    }
+
+    /// Replace the [`PolicyClock`] used by request layers and stream stall
+    /// timers (for example with a deterministic test clock).
+    #[must_use]
+    pub fn with_clock(self, clock: std::sync::Arc<dyn PolicyClock>) -> DynModel<W::Op> {
+        self.erase().with_clock(clock)
+    }
+
     /// Send `request` and fold the whole reply into the operation's
     /// response: [`Self::stream`] of a unary reply, finished. A completion
     /// takes a prompt, a conversation or a
@@ -649,11 +641,9 @@ where
     ) -> impl Future<Output = Result<<W::Op as Operation>::Response, ProviderError>>
     + WasmCompatSend
     + 'static {
+        let model = self.clone().erase();
         let request = request.into();
-        let model = self.clone();
-        // Open under the caller's span when the future is first polled.
-        let exchange = Exchange::new(Mode::Unary);
-        async move { model.open(request, exchange)?.finish().await }
+        async move { model.call(request).await }
     }
 
     /// Open a streamed reply. Encoding errors return here; every later
@@ -663,7 +653,7 @@ where
         &self,
         request: impl Into<<W::Op as Operation>::Request>,
     ) -> Result<Streamed<W::Op>, ProviderError> {
-        self.open(request.into(), Exchange::new(Mode::Streaming))
+        self.clone().erase().stream(request)
     }
 
     /// [`Self::call`], with a failure paired with the request path of the
@@ -672,10 +662,7 @@ where
         &self,
         request: <W::Op as Operation>::Request,
     ) -> Result<<W::Op as Operation>::Response, (ProviderError, String)> {
-        self.open(request, Exchange::new(Mode::Unary))
-            .map_err(|error| (error, String::new()))?
-            .finish_routed()
-            .await
+        self.clone().erase().call_routed(request).await
     }
 
     fn descriptor<'a>(&'a self, wire: &'a W) -> Descriptor<'a> {

@@ -469,7 +469,6 @@ fn the_chatgpt_body_sends_the_model_requested_model_reads() {
     let luna = json!({ "/model": "gpt-6-luna" });
     let requests = [
         prompt(),
-        prompt().model("gpt-6.1-terra"),
         prompt().additional_params(json!({ "model": "gpt-6.1-terra" })),
         options(json!({ "chatgpt": { "openai.responses": terra } })),
         options(json!({ "chatgpt": { "*": terra } })),
@@ -478,8 +477,6 @@ fn the_chatgpt_body_sends_the_model_requested_model_reads() {
         options(json!({ "openai": { "openai.responses": terra } })),
         options(json!({ "chatgpt": { "openai.responses": luna } }))
             .additional_params(json!({ "model": "gpt-6.1-terra" })),
-        options(json!({ "chatgpt": { "*": terra } })).model("gpt-6-luna"),
-        prompt().model(""),
     ];
     for request in requests {
         let named = crate::providers::chatgpt::requested_model(&request)

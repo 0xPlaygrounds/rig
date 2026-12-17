@@ -122,7 +122,7 @@ impl HistoryFixture for MockHistory {
                 message => serde_json::to_value(message).unwrap_or_default(),
             })
             .collect();
-        Ok(json!({"model": request.model, "messages": messages}))
+        Ok(json!({"model": wire.describe().model, "messages": messages}))
     }
 
     fn reply(&self, shape: Shape, mode: Mode) -> Option<Vec<MockFrame>> {

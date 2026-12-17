@@ -415,8 +415,8 @@ async fn idle_auth_refusal_allows_explicit_replay_only_before_deadline() -> Resu
                 SseScript::Answer("ok".into()),
             ];
             let http = SseHttp::new(clock.clone(), scripts);
-            let model = OpenAIConfig::new("sk-test")
-                .connect(DynHttpClient::new(http.clone()))
+            let client = OpenAIConfig::new("sk-test").connect(DynHttpClient::new(http.clone()));
+            let model = client
                 .chat("gpt-4o-mini")
                 .with_clock(Arc::new(clock.clone()))
                 .layer(StallPolicy::new(idle))
@@ -424,7 +424,8 @@ async fn idle_auth_refusal_allows_explicit_replay_only_before_deadline() -> Resu
             let model = if status == StatusCode::UNAUTHORIZED {
                 model.layer(RetryPolicy::new(1).on([FailureClass::Auth]))
             } else {
-                model.layer(Fallback::to(["backup"]).on_status([403]))
+                let backup = client.chat("backup").with_clock(Arc::new(clock.clone()));
+                model.layer(Fallback::to([backup]).on_status([403]))
             };
             let finish = model.stream(CompletionRequest::new("hello"))?.finish();
             tokio::pin!(finish);

@@ -77,7 +77,6 @@ fn expected_requests() -> Vec<Value> {
     ]);
     let request = |chat_history: Vec<Value>| {
         json!({
-            "model": "mock-model",
             "chat_history": chat_history,
             "documents": [],
             "tools": tools,

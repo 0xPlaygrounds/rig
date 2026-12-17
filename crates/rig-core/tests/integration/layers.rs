@@ -246,8 +246,7 @@ async fn scrubbed_dates_use_reply_time_and_must_fit_strictly_before_the_deadline
             .decisions("gpt-6-luna")
             .with_clock(Arc::new(clock.clone()))
             .layer(Deadline::total(budget))
-            .layer(RetryPolicy::new(1).with_backoff(Backoff::fixed(Duration::ZERO)))
-            .erase();
+            .layer(RetryPolicy::new(1).with_backoff(Backoff::fixed(Duration::ZERO)));
         let call = model.call(DecisionRequest::new(
             "retry-after",
             vec![Question::predicate(Some("ok".into()), "ok?")],

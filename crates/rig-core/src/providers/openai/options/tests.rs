@@ -568,10 +568,8 @@ fn chat_reads_the_facts_it_was_given() {
         "custom facts",
     );
 
-    let other = chat(&OPENAI, "gpt-4.1-mini").with_facts(catalog.facts(openai, "gpt-4.1-mini"));
-    let request = CompletionRequest::new("hi")
-        .model("gpt-5-mini")
-        .options(stop);
+    let other = chat(&OPENAI, "gpt-5-mini").with_facts(catalog.facts(openai, "gpt-4.1-mini"));
+    let request = CompletionRequest::new("hi").options(stop);
     assert!(
         encode_prepared(&other, request).is_ok(),
         "the catalog answers for another model"
@@ -1475,20 +1473,10 @@ fn gpt_6_rules_leave_other_models_unchecked() {
     }
 }
 
-#[test]
-fn gpt_6_rules_follow_a_per_request_model_override() {
-    let request = strict(base_req(None).model(GPT_6_SOL).temperature(0.2));
-    assert_eq!(
-        refusal(encode_prepared(
-            &chat(&OPENAI, "gpt-5.6-sol"),
-            request.clone()
-        ))
-        .2,
-        GPT_6_SOL
-    );
-    assert!(encode_raw(&responses(&OPENAI, "gpt-5.6-sol"), request).is_err());
-}
-
+/// GPT-5.1 and later take `temperature`, `top_p` and `logprobs` only at
+/// effort `none` (OpenAI's model guidance for GPT-5.2 and GPT-5.4): an effort
+/// set to anything else, typed or raw, refuses them on both routes. With no
+/// effort set GPT-5.1 and GPT-5.4 sample, since their default is `none`.
 #[test]
 fn gpt_5_1_and_later_refuse_sampling_while_they_reason() {
     for model in ["gpt-5.1", "gpt-5.4", "gpt-5.6-sol"] {
@@ -1637,28 +1625,9 @@ fn unlisted_disable_rules_agree_across_chat_and_responses() {
     assert!(sent(&responses(&OPENAI, custom), off).is_ok());
 }
 
-#[test]
-fn empty_model_override_falls_back_to_wire_model() {
-    let mut chat_req = req(opts().stop(["END"]));
-    chat_req.model = Some(String::new());
-    let map = chat(&OPENAI, "o3-custom").map_options(&chat_req, chat_req.options.fields());
-    assert!(
-        matches!(map.stop, Mapping::Unsupported(_)),
-        "{:?}",
-        map.stop
-    );
-
-    let mut resp_req = req(opts().reasoning(Reasoning::Off));
-    resp_req.model = Some(String::new());
-    let resp_map =
-        responses(&OPENAI, "o3-custom").map_options(&resp_req, resp_req.options.fields());
-    assert!(
-        matches!(resp_map.reasoning, Mapping::Unsupported(_)),
-        "{:?}",
-        resp_map.reasoning
-    );
-}
-
+/// T4: `CacheRetention::For(Duration)` and `CacheMode` encode
+/// `prompt_cache_options` on GPT-5.6+ Responses and are refused cleanly on
+/// pre-5.6 models.
 #[test]
 fn cache_retention_for_duration_and_cache_mode_on_responses() {
     for (options, expected) in [

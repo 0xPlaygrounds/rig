@@ -213,7 +213,8 @@ impl PredictEmbedding {
     pub fn endpoint_url(&self) -> Result<String, EncodeError> {
         validate_resource_segment("project", &self.project).map_err(VertexAiClientError::encode)?;
         validate_location(&self.location).map_err(VertexAiClientError::encode)?;
-        validate_resource_segment("model", &self.model).map_err(VertexAiClientError::encode)?;
+        let model = rig_core::providers::gemini::bare_model(&self.model);
+        validate_resource_segment("model", model).map_err(VertexAiClientError::encode)?;
         let origin = match self.base_url.as_deref() {
             Some(raw) => {
                 validate_https_or_loopback_origin(raw).map_err(VertexAiClientError::encode)?
@@ -221,8 +222,8 @@ impl PredictEmbedding {
             None => regional_origin(&self.location),
         };
         Ok(format!(
-            "{origin}/v1/projects/{}/locations/{}/publishers/google/models/{}:predict",
-            self.project, self.location, self.model
+            "{origin}/v1/projects/{}/locations/{}/publishers/google/models/{model}:predict",
+            self.project, self.location
         ))
     }
 }
@@ -270,7 +271,8 @@ impl Wire for PredictEmbedding {
     type Reassembler = rig_core::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
-        let (limit, width) = if self.model.starts_with("gemini-embedding-") {
+        let model = rig_core::providers::gemini::bare_model(&self.model);
+        let (limit, width) = if model.starts_with("gemini-embedding-") {
             (GEMINI_EMBEDDING_MAX_DOCUMENTS, MAX_EMBEDDING_DIMENSIONS)
         } else {
             (MAX_DOCUMENTS_PER_CALL, 768)
@@ -281,7 +283,7 @@ impl Wire for PredictEmbedding {
         )
         .declaring(self.dimensions);
         Descriptor::new(PROVIDER_NAME)
-            .model(self.model.as_str())
+            .model(model)
             .capabilities(caps)
     }
 

@@ -103,7 +103,7 @@ impl<T> Model<GenerateContent, T> {
 }
 
 fn model_of(path: &str) -> Option<&str> {
-    let rest = path.split("/models/").nth(1)?;
+    let (_, rest) = path.rsplit_once("/models/")?;
     let (model, verb) = rest.split_once(':')?;
     matches!(verb, "generateContent" | "streamGenerateContent").then_some(model)
 }

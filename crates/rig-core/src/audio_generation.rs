@@ -92,6 +92,7 @@ impl AudioGenerationResponse {
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct AudioGenerationRequest {
     pub text: String,
     pub voice: String,

@@ -72,7 +72,7 @@ impl Wire for GenerateContent {
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME)
-            .model(self.model.as_str())
+            .model(rig_core::providers::gemini::bare_model(&self.model))
             .facts(&self.facts)
             .telemetry(|_| GenAiOperation::GenerateContent)
             .replay(self)
@@ -86,7 +86,7 @@ impl Wire for GenerateContent {
         request: CompletionRequest,
         _mode: Mode,
     ) -> Result<GenerateContentRequest, EncodeError> {
-        let model = request.model.as_deref().unwrap_or(&self.model);
+        let model = rig_core::providers::gemini::model_id(&self.model)?;
         let body = rest::request_body(&request, self, model, None, |body| {
             body.insert("model".to_owned(), format!("models/{model}").into());
         })?;
@@ -106,7 +106,7 @@ impl rest::GenerateContentWire for GenerateContent {
     }
 
     fn wire_model(&self) -> &str {
-        &self.model
+        rig_core::providers::gemini::bare_model(&self.model)
     }
 
     fn wire_facts(&self) -> &rig_core::catalog::ModelFacts {

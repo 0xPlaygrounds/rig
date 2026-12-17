@@ -560,9 +560,7 @@ impl Shape<'_> {
 
 /// What `adapt` reads of the request a history is sent with.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Request<'a> {
-    /// The model it names in place of the wire's own.
-    pub(crate) model: Option<&'a str>,
+pub(crate) struct Request {
     /// Whether it continues a conversation the provider stores.
     pub(crate) stored: bool,
     /// Whether it carries tools ([`ReplayTarget::declares_tools`]): a
@@ -577,10 +575,9 @@ pub(crate) struct Request<'a> {
     pub(crate) foreign_reasoning: bool,
 }
 
-impl Default for Request<'_> {
+impl Default for Request {
     fn default() -> Self {
         Self {
-            model: None,
             stored: false,
             tools: true,
             context: None,
@@ -674,10 +671,10 @@ pub(crate) fn raw_tools(request: &crate::completion::CompletionRequest) -> &[ser
 pub(crate) fn adapt_for(
     history: Vec<Arc<Message>>,
     target: &dyn ReplayTarget,
-    request: &Request<'_>,
+    request: &Request,
     memo: &mut Memo,
 ) -> Vec<Arc<Message>> {
-    let model = request.model.unwrap_or(target.model());
+    let model = target.model();
     let stored = request.stored;
     let mut accepts = target.accepts(model);
     accepts.tools &= request.tools;
@@ -973,7 +970,7 @@ pub(crate) fn cache_points(
     documents: Option<&Message>,
     adapted: &[Arc<Message>],
     target: &dyn ReplayTarget,
-    request: &Request<'_>,
+    request: &Request,
 ) -> Vec<crate::completion::CachePoint> {
     use crate::completion::CachePoint;
     let mut unchanged = documents.is_none() && written.len() == adapted.len();

@@ -58,6 +58,7 @@ impl ImageGenerationResponse {
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct ImageGenerationRequest {
     pub prompt: String,
     pub width: u32,

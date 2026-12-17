@@ -627,7 +627,7 @@ pub fn tools_of(
 /// prepares.
 fn adapted<F: HistoryFixture>(fixture: &F, model: &str, history: &[Message]) -> Vec<Message> {
     let wire = fixture.wire(model);
-    let mut request = CompletionRequest::new("next").model(model);
+    let mut request = CompletionRequest::new("next");
     request.tools = tools_of(history);
     request.chat_history = history.iter().cloned().map(Into::into).collect();
     Completion::prepare(request, &wire.describe())
@@ -1954,30 +1954,30 @@ fn rolled_back<F: HistoryFixture>(fixture: &F, response: &CompletionResponse, wh
 /// H14. A request's model override reaches the encoder and the turn's
 /// origin, and a turn's origin always names a model.
 pub fn h14_model_identity<F: HistoryFixture>(fixture: &F) {
-    let wire = fixture.wire(fixture.model());
     let other = fixture.other_model();
+    let other_wire = fixture.wire(other);
     for mode in MODES {
         let Some(frames) = fixture.reply(Shape::Rich, mode) else {
             continue;
         };
-        let request = CompletionRequest::new("restate").model(other);
-        let response = decode(&wire, &request, mode, frames)
+        let request = CompletionRequest::new("restate");
+        let response = decode(&other_wire, &request, mode, frames)
             .unwrap_or_else(|error| panic!("{mode:?}: the reply decodes: {error}"));
         assert_eq!(
             response.origin.model, other,
-            "{mode:?}: the origin names the override"
+            "{mode:?}: the origin names the wire model"
         );
-        let prepared = Completion::prepare(request, &wire.describe())
+        let prepared = Completion::prepare(request, &other_wire.describe())
             .unwrap_or_else(|error| panic!("{mode:?}: the request prepares: {error}"));
-        assert_eq!(prepared.model.as_deref(), Some(other));
         let body = fixture
-            .body(&wire, prepared, mode)
+            .body(&other_wire, prepared, mode)
             .unwrap_or_else(|error| panic!("{mode:?}: the request encodes: {error}"));
         assert!(
             body.to_string().contains(other),
-            "{mode:?}: the override reaches the request: {body}"
+            "{mode:?}: the wire model reaches the request: {body}"
         );
     }
+    let wire = fixture.wire(fixture.model());
     // On a wire that binds items to the request's tools, a turn made under
     // other tools replays as if from another model.
     let describe = wire.describe();

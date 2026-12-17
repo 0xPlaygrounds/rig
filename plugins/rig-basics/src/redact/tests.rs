@@ -901,19 +901,14 @@ fn get_weather() -> Option<ToolDefinition> {
 #[test]
 fn a_secret_like_a_name_leaves_the_name_alone() {
     let secrets = Secrets::default();
-    let learned = secrets.text("A_TOKEN=get_weather B_TOKEN=big-model-9 C_TOKEN=get_weat");
-    assert_eq!(
-        learned,
-        "A_TOKEN=‹SECRET_1› B_TOKEN=‹SECRET_2› C_TOKEN=‹SECRET_3›"
-    );
-    let request = CompletionRequest::new("call it")
-        .model("big-model-9")
-        .tools(get_weather());
+    let learned = secrets.text("A_TOKEN=get_weather B_TOKEN=get_weat");
+    assert_eq!(learned, "A_TOKEN=‹SECRET_1› B_TOKEN=‹SECRET_2›");
+    let request = CompletionRequest::new("call it").tools(get_weather());
     assert!(matches!(
         as_sent(&secrets, request),
         Some(BeforeServe::Proceed)
     ));
-    let call = json!({ "name": "get_weather", "model": "big-model-9" });
+    let call = json!({ "name": "get_weather" });
     assert_eq!(secrets.redacted(&call), Redaction::Unchanged);
     assert_eq!(
         secrets.text("I will call get_weather"),

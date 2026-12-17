@@ -264,6 +264,18 @@ impl ProviderResponseError {
         if !class.is_transient() && overflow() {
             return FailureClass::ContextOverflow;
         }
+        let not_found = crate::error::is_not_found_signal(
+            self.status
+                .map(|s| s.as_u16())
+                .or_else(|| env.http_status()),
+            self.code.as_deref().or(env.name),
+        );
+        if matches!(class, FailureClass::Final | FailureClass::Auth)
+            && self.code.as_deref() != Some(CACHE_EXPIRED)
+            && crate::error::says_model_unavailable(&self.body, not_found)
+        {
+            return FailureClass::ModelUnavailable;
+        }
         class
     }
 
@@ -397,6 +409,10 @@ const CODES: &[(&str, FailureClass)] = &[
     ("invalid_api_key", FailureClass::Auth),
     ("unauthenticated", FailureClass::Auth),
     ("permission_denied", FailureClass::Auth),
+    ("model_not_found", FailureClass::ModelUnavailable),
+    ("invalid_model", FailureClass::ModelUnavailable),
+    ("ModelNotFoundException", FailureClass::ModelUnavailable),
+    ("DeploymentNotFound", FailureClass::ModelUnavailable),
     // Rig's own code for a context cache that is gone, whatever its reply says.
     (CACHE_EXPIRED, FailureClass::Final),
 ];

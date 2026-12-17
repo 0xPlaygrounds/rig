@@ -381,7 +381,7 @@ impl wire::Responses {
         codex: bool,
         layers: &mut BaseInput<'_>,
     ) -> Result<Map<String, Value>, EncodeError> {
-        let model = request.model.clone().unwrap_or_else(|| self.model.clone());
+        let model = self.model.clone();
         let extra = layers.raw_tools()?;
         let extra =
             crate::json_utils::from_value::<Vec<ResponsesToolDefinition>>(&Value::Array(extra))

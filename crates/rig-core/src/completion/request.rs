@@ -1256,8 +1256,6 @@ impl ProviderCapabilities {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompletionRequest {
-    /// Optional model override for this request.
-    pub model: Option<String>,
     /// The chat history to be sent to the completion model provider.
     /// The very last message is the prompt.
     ///
@@ -1648,7 +1646,6 @@ impl CompletionRequest {
     /// A request for `chat_history` as given, with nothing else set.
     fn conversation(chat_history: Vec<Arc<Message>>) -> Self {
         Self {
-            model: None,
             chat_history,
             documents: Vec::new(),
             tools: Vec::new(),
@@ -1671,13 +1668,6 @@ impl CompletionRequest {
     pub fn preamble(mut self, preamble: impl Into<String>) -> Self {
         self.chat_history
             .insert(0, Arc::new(Message::system(preamble)));
-        self
-    }
-
-    /// Override the model for this request.
-    pub fn model<S: Into<String>>(mut self, model: impl Into<Option<S>>) -> Self {
-        self.model = model.into().map(Into::into);
-        self.warn_if_shadowed("model");
         self
     }
 
@@ -2013,7 +2003,6 @@ impl CompletionRequest {
             ("temperature", self.temperature.is_some()),
             ("max_tokens", self.max_tokens.is_some()),
             ("tool_choice", self.tool_choice.is_some()),
-            ("model", self.model.is_some()),
             ("tools", !self.tools.is_empty()),
             ("response_format", self.output_schema.is_some()),
         ] {

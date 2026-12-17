@@ -346,12 +346,12 @@ impl crate::completion::ReplayTarget for NativeChat {
     /// Section 6.5 of the typed-options design, for the native API.
     fn map_options(
         &self,
-        request: &CompletionRequest,
+        _request: &CompletionRequest,
         fields: crate::completion::options::OptionFields<'_>,
     ) -> crate::completion::options::OptionMap {
         use crate::completion::options::{Mapping, OptionMap};
         use crate::completion::{CacheRetention, Effort, Reasoning};
-        let model = request.model.as_deref().unwrap_or(&self.model);
+        let model = &self.model;
         // A model that thinks does so by default. An id the catalog does
         // not list thinks when its name says `reasoning`.
         let thinks = super::thinks(&self.facts, model);

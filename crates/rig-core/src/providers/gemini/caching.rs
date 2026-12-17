@@ -735,7 +735,7 @@ pub(crate) fn cache_body(
     let mut bytes = Vec::new();
     let mut writer = serde_json::Serializer::new(&mut bytes);
     let mut out = writer.serialize_map(None).ok()?;
-    out.serialize_entry("model", &format!("models/{model}"))
+    out.serialize_entry("model", &format!("models/{}", super::bare_model(model)))
         .ok()?;
     out.serialize_entry("displayName", display_name).ok()?;
     out.serialize_entry("ttl", &format!("{ttl_secs}s")).ok()?;

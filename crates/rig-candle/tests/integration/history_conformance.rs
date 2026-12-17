@@ -100,7 +100,7 @@ impl HistoryFixture for CandleHistory {
         let prompt = wire
             .prompt(&payload.request)
             .map_err(|error| EncodeError::request(error.to_string()))?;
-        Ok(serde_json::json!({"model": payload.request.model, "prompt": prompt}))
+        Ok(serde_json::json!({"model": wire.describe().model, "prompt": prompt}))
     }
 
     /// The generator restates nothing: a whole reply is its events, read at
