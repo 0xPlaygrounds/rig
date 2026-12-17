@@ -11,7 +11,7 @@ use super::draft::DraftId;
 use super::ops::{Action, CATALOG, Edit, KeySeq, Keyed};
 use super::panes::Buffer;
 use super::picker::{Accepted, PickItem, PickKey, PickSource, Picker};
-use super::prompt::{LineInput, PromptKind, complete};
+use super::prompt::{Binding, LineInput, PromptKind, complete};
 use super::{Client, CommandLine, Job, Mode, SendError, VoiceOp, project};
 
 /// The window's keyboard state beside the client.
@@ -225,6 +225,23 @@ impl ClientUi {
                 self.completions.clear();
                 match kind {
                     PromptKind::Command => return self.command(&text, client, editor),
+                    PromptKind::Arguments {
+                        binding,
+                        address,
+                        field,
+                    } => {
+                        if Binding::current(client).as_ref() != Some(&binding) {
+                            client
+                                .notes
+                                .push("Operation target changed; select it again".into());
+                            return Effect::Handled;
+                        }
+                        let params = match field {
+                            Some(key) => serde_json::json!({(key):text}).to_string(),
+                            None => text,
+                        };
+                        return self.command(&format!("invoke {address} {params}"), client, editor);
+                    }
                     PromptKind::Search { forward } => {
                         if !text.is_empty() {
                             self.search = Some((text, forward));
@@ -406,6 +423,43 @@ impl ClientUi {
                             return self.command(&name, client, editor);
                         }
                     }
+                    PickKey::Operation { binding, address } => {
+                        let op = client.focused_state().and_then(|state| {
+                            state.operations.iter().find(|op| op.address() == address)
+                        });
+                        let Some(op) =
+                            op.filter(|_| Binding::current(client).as_ref() == Some(&binding))
+                        else {
+                            client
+                                .notes
+                                .push("Operation changed; select it again".into());
+                            return Effect::Handled;
+                        };
+                        if let Some(why) = &op.unavailable {
+                            client.notes.push(format!("Unavailable: {why}"));
+                            return Effect::Handled;
+                        }
+                        // A single string needs no JSON syntax. Other schemas use explicit JSON.
+                        let field = op
+                            .params
+                            .get("properties")
+                            .and_then(serde_json::Value::as_object)
+                            .filter(|fields| fields.len() == 1)
+                            .and_then(|fields| fields.iter().next())
+                            .filter(|(_, schema)| {
+                                schema.get("type").and_then(serde_json::Value::as_str)
+                                    == Some("string")
+                            })
+                            .map(|(key, _)| key.clone());
+                        self.prompt = Some((
+                            PromptKind::Arguments {
+                                binding,
+                                address,
+                                field,
+                            },
+                            LineInput::default(),
+                        ));
+                    }
                     PickKey::Owner(_) => {}
                 }
             }
@@ -584,6 +638,10 @@ impl ClientUi {
             .is_some_and(|r| r.session.as_deref() == Some(session))
         {
             self.register = None;
+        }
+        if matches!(&self.prompt, Some((PromptKind::Arguments { binding,.. },_)) if binding.recipient.session == session)
+        {
+            self.prompt = None;
         }
         self.tainted.remove(session);
         self.history
@@ -1023,6 +1081,23 @@ fn command_picker(client: &Client) -> Picker {
                 },
                 format!("owner:{}", c.name),
                 Some(format!("/{} · {}", c.name, c.help)),
+            ));
+        }
+    }
+    if let (Some(binding), Some(state)) = (Binding::current(client), client.focused_state()) {
+        for op in &state.operations {
+            let address = op.address();
+            items.push(item(
+                PickKey::Operation {
+                    binding: binding.clone(),
+                    address: address.clone(),
+                },
+                address,
+                Some(
+                    op.unavailable
+                        .as_ref()
+                        .map_or_else(|| op.help.clone(), |why| format!("unavailable: {why}")),
+                ),
             ));
         }
     }

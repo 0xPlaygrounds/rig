@@ -30,6 +30,11 @@ pub enum PickKey {
         /// Whether the owner runs it.
         owner: bool,
     },
+    /// A typed operation in the catalog as it was when this picker opened.
+    Operation {
+        binding: super::prompt::Binding,
+        address: String,
+    },
     /// An owner picker's item, by its position in the owner's list.
     Owner(usize),
 }

@@ -722,3 +722,59 @@ fn collisions_require_scope_and_cannot_fall_through_to_another_host() {
     assert!(client.command_line(":client:model foo").is_err());
     assert!(links[1].sent().is_empty());
 }
+
+#[test]
+fn typed_palette_binds_arguments_before_focus_or_owner_changes() {
+    for case in ["unchanged", "focus", "reload", "removed"] {
+        let (mut client, links) = attached(&["a", "b"]);
+        client.switch_session("a");
+        let mut published = state(vec![agent("main", "main", true)]);
+        published.operations.push(rig_session_protocol::Operation {
+            scope: "test".into(),
+            name: "capacity".into(),
+            help: "Available CPUs".into(),
+            revision: 5,
+            params: serde_json::json!({"properties":{"label":{"type":"string"}}}),
+            result: serde_json::Value::Null,
+            unavailable: None,
+        });
+        links[0].push(Event::State {
+            incarnation: "inc1".into(),
+            seq: 2,
+            state: published.clone(),
+        });
+        client.poll();
+        let mut ui = ClientUi::default();
+        let mut editor = Editor::default();
+        press(&mut ui, &mut client, &mut editor, "\x1b  capacity\n");
+        assert!(ui.prompt.is_some());
+        match case {
+            "focus" => {
+                client.switch_session("b");
+            }
+            "reload" => links[0].push(Event::Welcome {
+                session: "a".into(),
+                incarnation: "inc2".into(),
+            }),
+            "removed" => {
+                published.operations.clear();
+                links[0].push(Event::State {
+                    incarnation: "inc1".into(),
+                    seq: 3,
+                    state: published,
+                });
+            }
+            _ => {}
+        }
+        client.poll();
+        press(&mut ui, &mut client, &mut editor, "example\n");
+        assert!(links[1].sent().is_empty());
+        if case == "unchanged" {
+            assert!(
+                matches!(links[0].sent().as_slice(), [(_,Op::Invoke{scope,name,revision:5,params,..})] if scope=="test" && name=="capacity" && params==&serde_json::json!({"label":"example"}))
+            );
+        } else {
+            assert!(links[0].sent().is_empty(), "{case}");
+        }
+    }
+}

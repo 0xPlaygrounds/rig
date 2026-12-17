@@ -626,6 +626,10 @@ fn rail_text(client: &Client, ui: &ClientUi) -> String {
     if let Some((kind, line)) = &ui.prompt {
         let lead = match kind {
             PromptKind::Command => ":",
+            PromptKind::Arguments { address, field, .. } => {
+                let hint = field.as_deref().unwrap_or("JSON");
+                return format!("{address} · {hint}: {}", line.text());
+            }
             PromptKind::Search { forward: true } => "/",
             PromptKind::Search { forward: false } => "?",
         };

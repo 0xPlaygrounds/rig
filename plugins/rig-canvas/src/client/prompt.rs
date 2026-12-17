@@ -2,11 +2,38 @@
 //! apart from the `rig-tui` editor so nothing typed here reaches prompt
 //! history, and dropped as a whole when the prompt closes.
 
+/// A palette choice must not follow focus or survive replacement of its owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Binding {
+    pub recipient: super::draft::Recipient,
+    pub incarnation: String,
+}
+
+impl Binding {
+    pub fn current(client: &super::Client) -> Option<Self> {
+        let recipient = client.focused_agent()?;
+        let slot = client.slot(&recipient.session)?;
+        if slot.stale.is_some() {
+            return None;
+        }
+        Some(Self {
+            incarnation: slot.incarnation.clone()?,
+            recipient,
+        })
+    }
+}
+
 /// What a prompt is for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PromptKind {
     /// A `:` command line.
     Command,
+    /// Argument collection for an operation chosen from the catalog.
+    Arguments {
+        binding: Binding,
+        address: String,
+        field: Option<String>,
+    },
     /// A `/` (forward) or `?` (backward) search of the focused pane.
     Search {
         /// Whether `n` moves toward the end.
