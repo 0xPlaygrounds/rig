@@ -97,6 +97,25 @@ mod plugin {
         Socket(#[from] server::SocketError),
     }
 
+    /// A draft in a client doesn't start a conversation log. Until the first
+    /// message, a reload therefore has no saved agent to restore. Give only
+    /// that initial root a session-scoped identity, before the kernel would
+    /// create a fresh UUID. Never substitute a new recipient in the client.
+    pub(crate) fn ensure_initial_root(world: &mut World, session: &str) {
+        if session
+            .parse::<rig_harness::harness_protocol::SessionId>()
+            .is_err()
+            || world
+                .query_filtered::<(), With<Agent>>()
+                .iter(world)
+                .next()
+                .is_some()
+        {
+            return;
+        }
+        spawn_root(world, AgentId(format!("root-{session}")));
+    }
+
     /// Makes this app the owner.
     pub(crate) fn install(app: &mut App) -> Result<(), InstallError> {
         let world = app.world();
@@ -124,7 +143,7 @@ mod plugin {
             since.unwrap_or_default().as_nanos()
         );
         let (sender, inbox) = mpsc::channel(REQUESTS);
-        let hub = Arc::new(Hub::new(session, incarnation, sender, wake));
+        let hub = Arc::new(Hub::new(session.clone(), incarnation, sender, wake));
         let entered = runtime.enter();
         let (listener, file, user) = server::bind(&path)?;
         runtime.spawn(server::serve(listener, user, Arc::clone(&hub)));
@@ -135,6 +154,11 @@ mod plugin {
             .init_resource::<Pickers>()
             .init_resource::<Notices>()
             .init_resource::<Published>()
+            .add_systems(
+                Startup,
+                (move |world: &mut World| ensure_initial_root(world, &session))
+                    .before(rig_harness::rig_ecs::StartupSystems::FirstAgent),
+            )
             .run_after_start()
             .add_observer(requests::message_settled)
             .add_observer(requests::message_gone)

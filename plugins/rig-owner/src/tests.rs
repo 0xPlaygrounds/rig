@@ -815,3 +815,33 @@ fn an_operation_removed_or_registered_again_refuses_what_was_seen_before() {
     let kept: Vec<_> = owner.app.world().resource::<Kept>().0.iter().map(|it| it.0.clone()).collect();
     assert_eq!(kept, ["new"]);
 }
+
+#[test]
+fn empty_owner_reload_preserves_the_draft_target_without_replacing_restored_agents() {
+    use crate::plugin::ensure_initial_root;
+    use rig_harness::harness_protocol::SessionId;
+    let session = SessionId::generate();
+    let id_for = |session: &str| {
+        let mut world = World::new();
+        ensure_initial_root(&mut world, session);
+        world
+            .query::<&AgentId>()
+            .single(&world)
+            .expect("one root")
+            .clone()
+    };
+    let original = id_for(session.as_str());
+    assert_eq!(id_for(session.as_str()), original);
+    assert_ne!(id_for(SessionId::generate().as_str()), original);
+    let mut world = World::new();
+    let restored = AgentId::default();
+    spawn_root(&mut world, restored.clone());
+    ensure_initial_root(&mut world, session.as_str());
+    assert_eq!(
+        world
+            .query::<&AgentId>()
+            .single(&world)
+            .expect("one restored agent"),
+        &restored
+    );
+}
