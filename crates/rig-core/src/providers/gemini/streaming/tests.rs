@@ -315,7 +315,7 @@ async fn in_band_http_and_opaque_errors_preserve_classification_and_envelope() {
 }
 
 #[test]
-fn a_signature_only_part_joins_the_block_beside_it() {
+fn a_signature_only_part_joins_the_text_before_it() {
     let w = wire(FLASH_3);
     let text_then_sig = decode(
         &w,
@@ -335,7 +335,11 @@ fn a_signature_only_part_joins_the_block_beside_it() {
         replayed(FLASH_3, &text_then_sig).pointer("/contents/1/parts"),
         Some(&json!([{"text": "Answer", "thoughtSignature": "c2ln"}]))
     );
+}
 
+#[test]
+fn a_signature_only_part_joins_the_block_beside_it() {
+    let w = wire(FLASH_3);
     let after_call = decode(
         &w,
         Mode::Streaming,

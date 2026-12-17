@@ -219,9 +219,16 @@ fn lenient_chat() -> Chat {
     OpenAIConfig::new("k").with_dialect(&dialect).chat("m")
 }
 
+const HI_CHUNK: &str = "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n";
+
+#[tokio::test]
+async fn the_done_sentinel_without_a_finish_fails() {
+    let (_, res) = drain_stream(wire(), Bytes::from(format!("{HI_CHUNK}data: [DONE]\n\n"))).await;
+    assert!(matches!(res, Err(ProviderError::Truncated)));
+}
+
 #[tokio::test]
 async fn done_sentinel_and_lenient_quirk_stream_behavior() {
-    const HI_CHUNK: &str = "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n";
     const TEXT_DONE: &str = concat!(
         "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"complete answer\"},\"finish_reason\":null}]}\n\n",
         "data: [DONE]\n\n",
@@ -231,9 +238,6 @@ async fn done_sentinel_and_lenient_quirk_stream_behavior() {
         "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\":\\\"README.md\\\"}\"}}]}}]}\n\n",
         "data: [DONE]\n\n",
     );
-
-    let (_, res) = drain_stream(wire(), Bytes::from(format!("{HI_CHUNK}data: [DONE]\n\n"))).await;
-    assert!(matches!(res, Err(ProviderError::Truncated)));
 
     let (_, text_res) =
         drain_stream(lenient_chat(), Bytes::from_static(TEXT_DONE.as_bytes())).await;
