@@ -40,6 +40,8 @@ pub struct Slot {
     pub state: Option<State>,
     /// Why the connection is stale, while it is.
     pub stale: Option<String>,
+    /// The selected iroh path, if known.
+    pub relayed: Option<bool>,
 }
 
 impl Slot {
@@ -203,6 +205,7 @@ impl Client {
             seq: 0,
             state: None,
             stale: None,
+            relayed: None,
         });
         self.active = self.slots.len() - 1;
         self.show_session(&id);
@@ -299,7 +302,11 @@ impl Client {
                     known.outcome = result;
                 }
             }
-            Event::Stale { reason } => slot.stale = Some(reason),
+            Event::Path { relayed } => slot.relayed = relayed,
+            Event::Stale { reason } => {
+                slot.relayed = None;
+                slot.stale = Some(reason);
+            }
             Event::Resynced => slot.stale = None,
         }
     }

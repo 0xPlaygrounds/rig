@@ -69,13 +69,9 @@ impl LinkClient {
         let guard = self.conn.lock().await;
         let conn = guard.as_ref().filter(|c| c.close_reason().is_none())?;
         let paths = conn.paths();
-        let mut any = false;
-        let mut direct = false;
-        for path in paths.iter() {
-            any = true;
-            direct |= path.is_ip();
-        }
-        any.then_some(!direct)
+        // A direct candidate need not carry any application traffic.
+        let selected = paths.iter().find(|path| path.is_selected())?;
+        (selected.is_ip() || selected.is_relay()).then(|| selected.is_relay())
     }
 
     pub async fn list(&self) -> Result<Vec<SessionInfo>, LinkError> {

@@ -60,6 +60,9 @@ pub enum Event {
         reason: String,
     },
     Resynced,
+    Path {
+        relayed: Option<bool>,
+    },
 }
 fn root() -> io::Result<PathBuf> {
     let home = std::env::var_os("RIG_HOME")
@@ -483,8 +486,20 @@ async fn exchange(
     let mut bytes = Vec::new();
     let mut generation = None;
     let mut seq_seen = None;
+    let mut last_path = None;
+    let mut check = tokio::time::interval(Duration::from_secs(2));
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+        _ = check.tick(), if transport._client.is_some() => {
+            if let Some(link) = &transport._client {
+                let relayed = link.is_relayed().await;
+                if last_path != Some(relayed) {
+                    sink.emit(Event::Path { relayed });
+                    last_path = Some(relayed);
+                }
+            }
+        },
         line=rx.recv()=>{
         let Some(line)=line else{return Ok(())};
         if let ClientLine::Request{id,..}=&line{pending.insert(id.clone());}

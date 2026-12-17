@@ -246,6 +246,9 @@ fn take_attached(
     while let Ok(found) = rx.try_recv() {
         match found {
             Ok((info, link)) if client.slot(&info.id).is_none() => {
+                client
+                    .notes
+                    .retain(|n| !n.starts_with("connecting to ") && n != "starting a session…");
                 client.attach(info, Box::new(link) as Box<dyn OwnerLink>);
             }
             Ok(_) => {}
@@ -588,7 +591,15 @@ fn buffer_title(client: &Client, buffer: &Buffer) -> String {
             } else {
                 ""
             };
-            format!(" {name}{kind} @ {label} · {status} ")
+            let route = match slot {
+                Some(s) if s.info.host != "local" => match s.relayed {
+                    Some(true) => " · iroh relay",
+                    Some(false) => " · iroh direct",
+                    None => " · iroh ?",
+                },
+                _ => "",
+            };
+            format!(" {name}{kind} @ {label} · {status}{route} ")
         }
         Buffer::Draft(id) => format!(" draft {id} "),
         Buffer::Sessions => " sessions ".to_owned(),
