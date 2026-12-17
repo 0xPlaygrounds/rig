@@ -22,26 +22,24 @@ async fn dynamic_context_one_effect_log_is_the_golden_fixture() {
     with_gemini_cassette(
         "corpus_retrieval/dynamic_context_one",
         |client| async move {
-            run_corpus_dynamic_context(
+            let log = run_corpus_dynamic_context(
                 client.completion(MODEL),
                 client.embedding(EMBEDDING, None),
                 &FACTS,
                 1,
                 false,
-                "gemini_retrieval_dynamic_context_one",
-                |log| {
-                    assert_eq!(retrieve_kinds(log), ["top_n"]);
-                    assert_eq!(retrieved_ids(log)[0].len(), 1);
-                    assert!(retrieved_texts(log)[0].contains("glarb-glarb"));
-                    assert_eq!(
-                        log.header
-                            .required
-                            .get(&rig::effect::HandlerKey::from("golden/retrieve:context#0")),
-                        Some(&EffectFamily::Retrieve)
-                    );
-                },
             )
             .await;
+            assert_eq!(retrieve_kinds(&log), ["top_n"]);
+            assert_eq!(retrieved_ids(&log)[0].len(), 1);
+            assert!(retrieved_texts(&log)[0].contains("glarb-glarb"));
+            assert_eq!(
+                log.header
+                    .required
+                    .get(&rig::effect::HandlerKey::from("golden/retrieve:context#0")),
+                Some(&EffectFamily::Retrieve)
+            );
+            crate::goldens::golden_effects("gemini_retrieval_dynamic_context_one", &log);
         },
     )
     .await;
@@ -52,16 +50,16 @@ async fn dynamic_context_two_streamed_effect_log_is_the_golden_fixture() {
     with_gemini_cassette(
         "corpus_retrieval/dynamic_context_two_streamed",
         |client| async move {
-            run_corpus_dynamic_context(
+            let log = run_corpus_dynamic_context(
                 client.completion(MODEL),
                 client.embedding(EMBEDDING, None),
                 &FACTS,
                 2,
                 true,
-                "gemini_retrieval_dynamic_context_two_streamed",
-                |log| assert_eq!(retrieved_ids(log)[0].len(), 2),
             )
             .await;
+            assert_eq!(retrieved_ids(&log)[0].len(), 2);
+            crate::goldens::golden_effects("gemini_retrieval_dynamic_context_two_streamed", &log);
         },
     )
     .await;
@@ -72,16 +70,16 @@ async fn dynamic_context_over_sampled_effect_log_is_the_golden_fixture() {
     with_gemini_cassette(
         "corpus_retrieval/dynamic_context_over_sampled",
         |client| async move {
-            run_corpus_dynamic_context(
+            let log = run_corpus_dynamic_context(
                 client.completion(MODEL),
                 client.embedding(EMBEDDING, None),
                 &FACTS,
                 5,
                 false,
-                "gemini_retrieval_dynamic_context_over_sampled",
-                |log| assert_eq!(retrieved_ids(log)[0].len(), 3),
             )
             .await;
+            assert_eq!(retrieved_ids(&log)[0].len(), 3);
+            crate::goldens::golden_effects("gemini_retrieval_dynamic_context_over_sampled", &log);
         },
     )
     .await;
@@ -92,22 +90,20 @@ async fn dynamic_context_empty_index_effect_log_is_the_golden_fixture() {
     with_gemini_cassette(
         "corpus_retrieval/dynamic_context_empty_index",
         |client| async move {
-            run_corpus_dynamic_context(
+            let log = run_corpus_dynamic_context(
                 client.completion(MODEL),
                 client.embedding(EMBEDDING, None),
                 &[],
                 1,
                 false,
-                "gemini_retrieval_dynamic_context_empty_index",
-                |log| {
-                    assert_eq!(retrieved_ids(log), [Vec::<String>::new()]);
-                    let EffectKind::Completion { request, .. } = &log.records[1].kind else {
-                        panic!("expected completion record");
-                    };
-                    assert!(request.documents.is_empty());
-                },
             )
             .await;
+            assert_eq!(retrieved_ids(&log), [Vec::<String>::new()]);
+            let EffectKind::Completion { request, .. } = &log.records[1].kind else {
+                panic!("expected completion record");
+            };
+            assert!(request.documents.is_empty());
+            crate::goldens::golden_effects("gemini_retrieval_dynamic_context_empty_index", &log);
         },
     )
     .await;
@@ -118,23 +114,21 @@ async fn retrieved_tools_one_effect_log_is_the_golden_fixture() {
     with_gemini_cassette(
         "corpus_retrieval/retrieved_tools_one",
         |client| async move {
-            run_corpus_retrieved_tools(
+            let log = run_corpus_retrieved_tools(
                 client.completion(MODEL),
                 client.embedding(EMBEDDING, None),
                 false,
-                "gemini_retrieval_retrieved_tools_one",
-                |log| {
-                    assert_eq!(retrieve_kinds(log), ["top_n_ids", "top_n_ids"]);
-                    assert_eq!(retrieved_ids(log)[0], ["subtract"]);
-                    assert_eq!(
-                        log.header
-                            .required
-                            .get(&rig::effect::HandlerKey::from("golden/retrieve:tools#0")),
-                        Some(&EffectFamily::Retrieve)
-                    );
-                },
             )
             .await;
+            assert_eq!(retrieve_kinds(&log), ["top_n_ids", "top_n_ids"]);
+            assert_eq!(retrieved_ids(&log)[0], ["subtract"]);
+            assert_eq!(
+                log.header
+                    .required
+                    .get(&rig::effect::HandlerKey::from("golden/retrieve:tools#0")),
+                Some(&EffectFamily::Retrieve)
+            );
+            crate::goldens::golden_effects("gemini_retrieval_retrieved_tools_one", &log);
         },
     )
     .await;
@@ -188,14 +182,14 @@ async fn retrieved_tools_with_static_effect_log_is_the_golden_fixture() {
 #[tokio::test]
 async fn context_and_tools_effect_log_is_the_golden_fixture() {
     with_gemini_cassette("corpus_retrieval/context_and_tools", |client| async move {
-        run_corpus_context_and_tools(
+        let log = run_corpus_context_and_tools(
             client.completion(MODEL),
             client.embedding(EMBEDDING, None),
             client.embedding(EMBEDDING, None),
-            "gemini_retrieval_context_and_tools",
             true,
         )
         .await;
+        crate::goldens::golden_effects("gemini_retrieval_context_and_tools", &log);
     })
     .await;
 }

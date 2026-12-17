@@ -71,13 +71,15 @@ const MODULES: [(&str, &str); 26] = [
 
 /// The item-level macros this guard has read, whose expansions define no
 /// public string constant that names a model: the two vendor-constructor
-/// macros (functions only), rig-gemini-grpc's `rest_messages!` (each
+/// macros (functions only), Gemini's `gemini_schema!` (schema marker structs
+/// and `Supports::SECTION` only), rig-gemini-grpc's `rest_messages!` (each
 /// message's protobuf `NAME`) and `tonic::include_proto!` (the generated
 /// protobuf types, whose only strings are service and message names). Any
 /// other macro call at item level in a scanned module fails the guard.
-const KNOWN_MACROS: [&str; 4] = [
+const KNOWN_MACROS: [&str; 5] = [
     "openai_vendor",
     "anthropic_vendor",
+    "gemini_schema",
     "rest_messages",
     "include_proto",
 ];

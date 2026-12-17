@@ -17,16 +17,16 @@ async fn dynamic_context_one_effect_log_is_the_golden_fixture() {
     with_openai_cassette(
         "corpus_retrieval/dynamic_context_one",
         |client| async move {
-            run_corpus_dynamic_context(
+            let log = run_corpus_dynamic_context(
                 client.openai.completion(MODEL),
                 client.openai.embedding(EMBEDDING, None),
                 &FACTS,
                 1,
                 false,
-                "openai_retrieval_dynamic_context_one",
-                |log| assert_eq!(retrieved_ids(log)[0].len(), 1),
             )
             .await;
+            assert_eq!(retrieved_ids(&log)[0].len(), 1);
+            crate::goldens::golden_effects("openai_retrieval_dynamic_context_one", &log);
         },
     )
     .await;
@@ -37,16 +37,15 @@ async fn dynamic_context_one_streamed_effect_log_is_the_golden_fixture() {
     with_openai_cassette(
         "corpus_retrieval/dynamic_context_one_streamed",
         |client| async move {
-            run_corpus_dynamic_context(
+            let log = run_corpus_dynamic_context(
                 client.openai.completion(MODEL),
                 client.openai.embedding(EMBEDDING, None),
                 &FACTS,
                 1,
                 true,
-                "openai_retrieval_dynamic_context_one_streamed",
-                |_| {},
             )
             .await;
+            crate::goldens::golden_effects("openai_retrieval_dynamic_context_one_streamed", &log);
         },
     )
     .await;
@@ -57,14 +56,14 @@ async fn retrieved_tools_one_effect_log_is_the_golden_fixture() {
     with_openai_cassette(
         "corpus_retrieval/retrieved_tools_one",
         |client| async move {
-            run_corpus_retrieved_tools(
+            let log = run_corpus_retrieved_tools(
                 client.openai.completion(MODEL),
                 client.openai.embedding(EMBEDDING, None),
                 false,
-                "openai_retrieval_retrieved_tools_one",
-                |log| assert_eq!(retrieved_ids(log)[0], ["subtract"]),
             )
             .await;
+            assert_eq!(retrieved_ids(&log)[0], ["subtract"]);
+            crate::goldens::golden_effects("openai_retrieval_retrieved_tools_one", &log);
         },
     )
     .await;
@@ -75,14 +74,13 @@ async fn retrieved_tools_one_streamed_effect_log_is_the_golden_fixture() {
     with_openai_cassette(
         "corpus_retrieval/retrieved_tools_one_streamed",
         |client| async move {
-            run_corpus_retrieved_tools(
+            let log = run_corpus_retrieved_tools(
                 client.openai.completion(MODEL),
                 client.openai.embedding(EMBEDDING, None),
                 true,
-                "openai_retrieval_retrieved_tools_one_streamed",
-                |_| {},
             )
             .await;
+            crate::goldens::golden_effects("openai_retrieval_retrieved_tools_one_streamed", &log);
         },
     )
     .await;
@@ -91,14 +89,14 @@ async fn retrieved_tools_one_streamed_effect_log_is_the_golden_fixture() {
 #[tokio::test]
 async fn context_and_tools_effect_log_is_the_golden_fixture() {
     with_openai_cassette("corpus_retrieval/context_and_tools", |client| async move {
-        run_corpus_context_and_tools(
+        let log = run_corpus_context_and_tools(
             client.openai.completion(MODEL),
             client.openai.embedding(EMBEDDING, None),
             client.openai.embedding(EMBEDDING, None),
-            "openai_retrieval_context_and_tools",
             false,
         )
         .await;
+        crate::goldens::golden_effects("openai_retrieval_context_and_tools", &log);
     })
     .await;
 }

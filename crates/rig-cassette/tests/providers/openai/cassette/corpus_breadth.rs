@@ -18,13 +18,10 @@ const MODEL: &str = openai::GPT_4O;
 #[tokio::test]
 async fn output_tool_streamed_effect_log_is_the_golden_fixture() {
     with_openai_cassette("corpus_breadth/output_tool_streamed", |c| async move {
-        run_corpus_output_mode_streamed(
-            c.openai.completion(MODEL),
-            OutputMode::Tool,
-            true,
-            "openai_breadth_output_tool_streamed",
-        )
-        .await;
+        let log =
+            run_corpus_output_mode_streamed(c.openai.completion(MODEL), OutputMode::Tool, true)
+                .await;
+        crate::goldens::golden_effects("openai_breadth_output_tool_streamed", &log);
     })
     .await;
 }
@@ -32,8 +29,8 @@ async fn output_tool_streamed_effect_log_is_the_golden_fixture() {
 #[tokio::test]
 async fn text_delta_stop_effect_log_is_the_golden_fixture() {
     with_openai_cassette("corpus_breadth/text_delta_stop", |c| async move {
-        run_corpus_text_delta_stop(c.openai.completion(MODEL), "openai_breadth_text_delta_stop")
-            .await;
+        let log = run_corpus_text_delta_stop(c.openai.completion(MODEL)).await;
+        crate::goldens::golden_effects("openai_breadth_text_delta_stop", &log);
     })
     .await;
 }
@@ -41,11 +38,8 @@ async fn text_delta_stop_effect_log_is_the_golden_fixture() {
 #[tokio::test]
 async fn tool_dispatch_cancelled_effect_log_is_the_golden_fixture() {
     with_openai_cassette("corpus_breadth/tool_dispatch_cancelled", |c| async move {
-        run_corpus_tool_dispatch_cancelled(
-            c.openai.completion(MODEL),
-            "openai_breadth_tool_dispatch_cancelled",
-        )
-        .await;
+        let log = run_corpus_tool_dispatch_cancelled(c.openai.completion(MODEL)).await;
+        crate::goldens::golden_effects("openai_breadth_tool_dispatch_cancelled", &log);
     })
     .await;
 }
@@ -53,11 +47,8 @@ async fn tool_dispatch_cancelled_effect_log_is_the_golden_fixture() {
 #[tokio::test]
 async fn custom_at_outcome_effect_log_is_the_golden_fixture() {
     with_openai_cassette("corpus_breadth/custom_at_outcome", |c| async move {
-        run_corpus_custom_at_outcome(
-            c.openai.completion(MODEL),
-            "openai_breadth_custom_at_outcome",
-        )
-        .await;
+        let log = run_corpus_custom_at_outcome(c.openai.completion(MODEL)).await;
+        crate::goldens::golden_effects("openai_breadth_custom_at_outcome", &log);
     })
     .await;
 }
@@ -65,13 +56,13 @@ async fn custom_at_outcome_effect_log_is_the_golden_fixture() {
 #[tokio::test]
 async fn prompted_streamed_effect_log_is_the_golden_fixture() {
     with_openai_cassette("corpus_breadth/prompted_streamed", |c| async move {
-        run_corpus_output_mode_streamed(
+        let log = run_corpus_output_mode_streamed(
             c.openai.completion(MODEL),
             OutputMode::Prompted,
             false,
-            "openai_breadth_prompted_streamed",
         )
         .await;
+        crate::goldens::golden_effects("openai_breadth_prompted_streamed", &log);
     })
     .await;
 }

@@ -1154,8 +1154,7 @@ pub(crate) async fn run_corpus_output_mode_streamed(
     model: impl Into<DynModel<Completion>>,
     mode: rig::run::OutputMode,
     check_events_kept: bool,
-    golden: &str,
-) {
+) -> rig_cassette::effect_log::EffectLog {
     use rig_cassette::agent::AgentReplayExt as _;
     let recorder = rig_cassette::effect_log::EffectLogRecorder::keeping_stream_events();
     let agent = AgentBuilder::new(model)
@@ -1180,13 +1179,12 @@ pub(crate) async fn run_corpus_output_mode_streamed(
     if check_events_kept {
         assert!(log.records[0].events.is_some(), "events are kept");
     }
-    crate::goldens::golden_effects(golden, &log);
+    log
 }
 
 pub(crate) async fn run_corpus_text_delta_stop(
     model: impl Into<DynModel<Completion>>,
-    golden: &str,
-) {
+) -> rig_cassette::effect_log::EffectLog {
     use rig_cassette::agent::AgentReplayExt as _;
     let recorder = rig_cassette::effect_log::EffectLogRecorder::keeping_stream_events();
     let agent = AgentBuilder::new(model)
@@ -1216,13 +1214,12 @@ pub(crate) async fn run_corpus_text_delta_stop(
         "{:?}",
         log.records[0].outcome
     );
-    crate::goldens::golden_effects(golden, &log);
+    log
 }
 
 pub(crate) async fn run_corpus_tool_dispatch_cancelled(
     model: impl Into<DynModel<Completion>>,
-    golden: &str,
-) {
+) -> rig_cassette::effect_log::EffectLog {
     use rig_cassette::agent::AgentReplayExt as _;
     let recorder = rig_cassette::effect_log::EffectLogRecorder::new();
     let agent = AgentBuilder::new(model)
@@ -1247,13 +1244,12 @@ pub(crate) async fn run_corpus_tool_dispatch_cancelled(
         crate::goldens::families(&log),
         [rig::effect::EffectFamily::Completion]
     );
-    crate::goldens::golden_effects(golden, &log);
+    log
 }
 
 pub(crate) async fn run_corpus_custom_at_outcome(
     model: impl Into<DynModel<Completion>>,
-    golden: &str,
-) {
+) -> rig_cassette::effect_log::EffectLog {
     use rig_cassette::agent::AgentReplayExt as _;
     let (handlers, model_key) = corpus_host_bus(model, true, None);
     let recorder = rig::cassette::effect_log::EffectLogRecorder::new();
@@ -1283,7 +1279,7 @@ pub(crate) async fn run_corpus_custom_at_outcome(
             rig::effect::EffectFamily::Completion
         ]
     );
-    crate::goldens::golden_effects(golden, &log);
+    log
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1699,8 +1695,7 @@ pub async fn final_stream_output(
 
 pub async fn run_corpus_delta_baseline(
     model: impl Into<rig_core::DynModel<rig_core::operation::Completion>>,
-    golden: &str,
-) {
+) -> rig_cassette::effect_log::EffectLog {
     use rig::effect::EffectFamily;
     use rig_cassette::agent::AgentReplayExt;
     let recorder = rig_cassette::effect_log::EffectLogRecorder::keeping_stream_events();
@@ -1733,7 +1728,7 @@ pub async fn run_corpus_delta_baseline(
             .events()
             .any(|e| matches!(e, rig::streaming::StreamEvent::Arguments { .. }))
     );
-    crate::goldens::golden_effects(golden, &log);
+    log
 }
 
 pub fn retrieved_ids(log: &rig::cassette::effect_log::EffectLog) -> Vec<Vec<String>> {
@@ -1790,9 +1785,7 @@ pub async fn run_corpus_dynamic_context(
     docs: &[&str],
     n: usize,
     streamed: bool,
-    golden: &str,
-    extra: impl FnOnce(&rig::cassette::effect_log::EffectLog),
-) {
+) -> rig_cassette::effect_log::EffectLog {
     use rig::effect::EffectFamily;
     use rig_cassette::agent::AgentReplayExt;
     let index = crate::goldens::facts_index(embedding.into(), docs).await;
@@ -1829,17 +1822,14 @@ pub async fn run_corpus_dynamic_context(
     if streamed {
         assert!(log.records[1].events.is_some(), "events are kept");
     }
-    extra(&log);
-    crate::goldens::golden_effects(golden, &log);
+    log
 }
 
 pub async fn run_corpus_retrieved_tools(
     model: impl Into<rig_core::DynModel<rig_core::operation::Completion>>,
     embedding: impl Into<rig_core::DynModel<rig_core::operation::Embedding>>,
     streamed: bool,
-    golden: &str,
-    extra: impl FnOnce(&rig::cassette::effect_log::EffectLog),
-) {
+) -> rig_cassette::effect_log::EffectLog {
     use rig::effect::EffectFamily;
     use rig_cassette::agent::AgentReplayExt;
     let toolset = crate::goldens::retrievable_toolset();
@@ -1887,17 +1877,15 @@ pub async fn run_corpus_retrieved_tools(
     if streamed {
         assert!(log.records[1].events.is_some(), "events are kept");
     }
-    extra(&log);
-    crate::goldens::golden_effects(golden, &log);
+    log
 }
 
 pub async fn run_corpus_context_and_tools(
     model: impl Into<rig_core::DynModel<rig_core::operation::Completion>>,
     emb1: impl Into<rig_core::DynModel<rig_core::operation::Embedding>>,
     emb2: impl Into<rig_core::DynModel<rig_core::operation::Embedding>>,
-    golden: &str,
     check_kinds: bool,
-) {
+) -> rig_cassette::effect_log::EffectLog {
     use rig::effect::EffectFamily;
     use rig_cassette::agent::AgentReplayExt;
     let facts = crate::goldens::facts_index(emb1.into(), &crate::goldens::FACTS).await;
@@ -1937,5 +1925,5 @@ pub async fn run_corpus_context_and_tools(
             ["top_n", "top_n_ids", "top_n", "top_n_ids"]
         );
     }
-    crate::goldens::golden_effects(golden, &log);
+    log
 }

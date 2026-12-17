@@ -8,11 +8,10 @@ use crate::smoke_suites::run_corpus_delta_baseline;
 #[tokio::test]
 async fn interactions_baseline_effect_log_is_the_golden_fixture() {
     with_gemini_cassette("corpus_delta/interactions_baseline", |client| async move {
-        run_corpus_delta_baseline(
-            client.interactions(gemini::completion::GEMINI_2_5_FLASH),
-            "gemini_delta_interactions_baseline",
-        )
-        .await;
+        let log =
+            run_corpus_delta_baseline(client.interactions(gemini::completion::GEMINI_2_5_FLASH))
+                .await;
+        crate::goldens::golden_effects("gemini_delta_interactions_baseline", &log);
     })
     .await;
 }
