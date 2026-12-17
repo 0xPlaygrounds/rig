@@ -1,0 +1,28 @@
+[package]
+name = "rig-owner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+readme = "README.md"
+description = "A headless front for the rig coding agent that clients attach to: `rig --native-owner` serves the visible session and takes correlated requests on a private Unix socket."
+repository = "https://github.com/0xPlaygrounds/rig"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+bevy_ecs = { workspace = true }
+rig-basics = { path = "../rig-basics", version = "0.48.0-rc.2", default-features = false }
+rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.2" }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+rig-core = { workspace = true, features = ["test-utils"] }
+rig-harness-test-support = { path = "../../test-support/rig-harness-test-support", default-features = false }
+tokio = { workspace = true, features = ["rt-multi-thread"] }

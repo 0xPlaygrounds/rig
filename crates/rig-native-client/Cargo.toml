@@ -1,0 +1,16 @@
+[package]
+name = "rig-native-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+publish = false
+[dependencies]
+rig-owner = { path = "../../plugins/rig-owner" }
+rig-native-link = { path = "../rig-native-link" }
+rig-harness-protocol = { path = "../rig-harness-protocol" }
+serde_json.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+tokio = { workspace = true, features = ["full"] }
+[lints]
+workspace = true
