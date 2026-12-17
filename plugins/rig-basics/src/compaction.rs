@@ -513,14 +513,11 @@ fn on_compact(
         return;
     };
     if busy {
-        notices.write(Notice::error(
-            agent,
-            "Cannot compact while a turn is running.",
-        ));
+        notices.write(Notice::turn_running(agent));
         return;
     }
     let Some(connection) = connection else {
-        notices.write(Notice::error(agent, "Cannot compact: no model connected."));
+        notices.write(Notice::no_model(agent));
         return;
     };
     let reason = CompactReason::Asked {
