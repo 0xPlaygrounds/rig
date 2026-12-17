@@ -1,0 +1,690 @@
+//! Contract tests for the client core: addressing, revisions, outcomes, panes, keys.
+
+#![allow(clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
+
+use std::path::PathBuf;
+
+use rig_owner::wire::{Agent, Block, Command, CommandArgs, Item, Op, Role, State};
+
+use super::draft::{DraftError, Recipient};
+use super::link::{Event, FakeLink, Outcome, SessionInfo};
+use super::ops::{Action, CATALOG, KeySeq, Keyed};
+use super::panes::{Axis, Buffer, Dir, Panes};
+use super::{Client, CommandLine, Mode, SendError};
+
+fn info(id: &str) -> SessionInfo {
+    SessionInfo {
+        id: id.to_owned(),
+        label: format!("{id}-label"),
+        project: PathBuf::from("/p"),
+        host: "local".to_owned(),
+        attachable: true,
+    }
+}
+
+fn agent(id: &str, name: &str, main: bool) -> Agent {
+    Agent {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        parent: None,
+        main,
+        working: false,
+        turn: Some(format!("{id}-turn")),
+        model: None,
+        queued: Vec::new(),
+        items: vec![Item {
+            id: format!("{id}-i1"),
+            role: Role::Assistant,
+            author: None,
+            made: 0,
+            blocks: vec![Block::Text {
+                text: format!("hello from {name}"),
+            }],
+            stopped: false,
+            truncated: false,
+        }],
+        earlier: 0,
+        live: None,
+    }
+}
+
+fn state(agents: Vec<Agent>) -> State {
+    State {
+        agents,
+        agents_omitted: 0,
+        commands: vec![Command {
+            name: "model".to_owned(),
+            help: "Choose a model".to_owned(),
+            args: CommandArgs::Text,
+        }],
+        pickers: Vec::new(),
+        notices: Vec::new(),
+    }
+}
+
+/// A client attached to `ids`, each welcomed and given a main agent `main`
+/// and a `reviewer`.
+fn attached(ids: &[&str]) -> (Client, Vec<FakeLink>) {
+    let mut client = Client::default();
+    let mut links = Vec::new();
+    for id in ids {
+        let link = FakeLink::default();
+        link.push(Event::Welcome {
+            session: (*id).to_owned(),
+            incarnation: "inc1".to_owned(),
+        });
+        link.push(Event::State {
+            incarnation: "inc1".to_owned(),
+            seq: 1,
+            state: state(vec![
+                agent("main", "main", true),
+                agent("rev", "reviewer", false),
+            ]),
+        });
+        client.attach(info(id), Box::new(link.clone()));
+        links.push(link);
+    }
+    assert!(client.poll());
+    (client, links)
+}
+
+#[test]
+fn draft_goes_to_its_recipient_not_the_focused_pane() {
+    let (mut client, links) = attached(&["a", "b"]);
+    assert!(client.switch_session("a"));
+    let id = client.draft_for_focus().expect("draft");
+    let rev = client
+        .drafts
+        .set_text(id, 0, "/model is literal")
+        .expect("edit");
+    client.cycle_session(1);
+    assert_eq!(client.active().map(|s| s.info.id.as_str()), Some("b"));
+    client.send_draft(id, rev).expect("sent");
+    assert!(links[1].sent().is_empty(), "focused session got nothing");
+    let sent = links[0].sent();
+    assert_eq!(sent.len(), 1);
+    assert!(matches!(
+        &sent[0].1,
+        Op::Message { agent, text, literal: true, .. } if agent == "main" && text == "/model is literal"
+    ));
+    assert!(client.drafts.get(id).is_none(), "sent draft is consumed");
+}
+
+#[test]
+fn stale_edit_is_refused_and_keeps_newer_text() {
+    let mut drafts = super::draft::Drafts::default();
+    let id = drafts.create(
+        Recipient {
+            session: "s".into(),
+            agent: "a".into(),
+        },
+        None,
+    );
+    let r1 = drafts.set_text(id, 0, "fix the cache").expect("edit");
+    let r2 = drafts
+        .set_text(id, r1, "fix the texture cache")
+        .expect("keyboard");
+    let late = drafts.set_text(id, r1, "late speech");
+    assert_eq!(
+        late,
+        Err(DraftError::Stale {
+            expected: r1,
+            actual: r2
+        })
+    );
+    assert_eq!(
+        drafts.get(id).map(|d| d.text.as_str()),
+        Some("fix the texture cache")
+    );
+}
+
+#[test]
+fn stale_connection_sends_nothing_and_keeps_the_draft() {
+    let (mut client, links) = attached(&["a"]);
+    links[0].push(Event::Stale {
+        reason: "gone".into(),
+    });
+    client.poll();
+    let id = client.draft_for_focus().expect("draft");
+    let rev = client.drafts.set_text(id, 0, "hi").expect("edit");
+    assert!(matches!(
+        client.send_draft(id, rev),
+        Err(SendError::Stale(_))
+    ));
+    assert!(links[0].sent().is_empty());
+    assert_eq!(client.drafts.get(id).map(|d| d.text.as_str()), Some("hi"));
+}
+
+#[test]
+fn owner_restart_makes_pending_requests_unknown_never_resent() {
+    let (mut client, links) = attached(&["a"]);
+    let id = client.draft_for_focus().expect("draft");
+    let rev = client.drafts.set_text(id, 0, "do it").expect("edit");
+    let request = client.send_draft(id, rev).expect("sent");
+    links[0].push(Event::Welcome {
+        session: "a".into(),
+        incarnation: "inc2".into(),
+    });
+    client.poll();
+    assert_eq!(client.outcome(&request), Some(&Outcome::Unknown));
+    assert_eq!(links[0].sent().len(), 1, "no replay after restart");
+}
+
+#[test]
+fn final_outcomes_survive_a_restart_and_refusals_are_noted() {
+    let (mut client, links) = attached(&["a"]);
+    let request = match client.command_line(":model nope").expect("owner command") {
+        CommandLine::Owner(id) => id,
+        other => panic!("expected owner command, got {other:?}"),
+    };
+    links[0].push(Event::Outcome {
+        request: request.clone(),
+        result: Outcome::Refused("no such model".into()),
+    });
+    links[0].push(Event::Welcome {
+        session: "a".into(),
+        incarnation: "inc2".into(),
+    });
+    client.poll();
+    assert_eq!(
+        client.outcome(&request),
+        Some(&Outcome::Refused("no such model".into()))
+    );
+    assert!(client.notes.iter().any(|n| n.contains("no such model")));
+}
+
+#[test]
+fn command_line_resolves_client_ops_then_owner_commands_then_refuses() {
+    let (mut client, links) = attached(&["a"]);
+    assert_eq!(
+        client.command_line(":split-right").expect("client op"),
+        CommandLine::Client(Action::Split(Axis::Columns), String::new())
+    );
+    assert!(links[0].sent().is_empty());
+    assert!(matches!(
+        client.command_line(":model x/y"),
+        Ok(CommandLine::Owner(_))
+    ));
+    assert!(matches!(
+        &links[0].sent()[0].1,
+        Op::Command { line, .. } if line == "model x/y"
+    ));
+    assert_eq!(
+        client.command_line(":nonsense"),
+        Err(SendError::UnknownCommand("nonsense".into()))
+    );
+    assert_eq!(links[0].sent().len(), 1);
+}
+
+#[test]
+fn stop_names_the_running_turn() {
+    let (mut client, links) = attached(&["a"]);
+    assert!(client.show_agent("rev"));
+    client.stop_focused().expect("stop");
+    assert!(matches!(
+        &links[0].sent()[0].1,
+        Op::Stop { agent, turn: Some(turn) } if agent == "rev" && turn == "rev-turn"
+    ));
+}
+
+#[test]
+fn older_state_is_ignored_and_newer_replaces() {
+    let (mut client, links) = attached(&["a"]);
+    links[0].push(Event::State {
+        incarnation: "inc1".into(),
+        seq: 5,
+        state: state(vec![agent("main", "five", true)]),
+    });
+    links[0].push(Event::State {
+        incarnation: "inc1".into(),
+        seq: 3,
+        state: state(vec![agent("main", "three", true)]),
+    });
+    client.poll();
+    let name = client
+        .active()
+        .and_then(|s| s.agent("main"))
+        .map(|a| a.name.clone());
+    assert_eq!(name.as_deref(), Some("five"));
+}
+
+#[test]
+fn detach_forgets_everything_of_the_session() {
+    let (mut client, _links) = attached(&["a", "b"]);
+    assert!(client.switch_session("a"));
+    let id = client.draft_for_focus().expect("draft");
+    client.drafts.set_text(id, 0, "secret plan").expect("edit");
+    client.stop_focused().expect("request");
+    let dropped = client.detach("a");
+    assert_eq!(dropped, 1);
+    assert!(client.slot("a").is_none());
+    assert!(client.drafts.iter().all(|d| d.recipient.session != "a"));
+    assert!(client.requests.iter().all(|r| r.session != "a"));
+    let panes = client.panes.as_ref().expect("panes");
+    assert!(panes.panes().iter().all(|p| !matches!(
+        &p.buffer,
+        Buffer::Transcript { session, .. } if session == "a"
+    )));
+}
+
+#[test]
+fn panes_split_focus_close_and_jump() {
+    let t = |a: &str| Buffer::Transcript {
+        session: "s".into(),
+        agent: a.into(),
+    };
+    let mut panes = Panes::new(t("main"));
+    let first = panes.focus();
+    let right = panes.split(Axis::Columns);
+    assert_eq!(panes.focus(), right);
+    assert_eq!(panes.focused().map(|p| p.buffer.clone()), Some(t("main")));
+    let below = panes.split(Axis::Rows);
+    assert!(panes.move_focus(Dir::Up));
+    assert_eq!(panes.focus(), right);
+    assert!(panes.move_focus(Dir::Left));
+    assert_eq!(panes.focus(), first);
+    assert!(!panes.move_focus(Dir::Left));
+    assert!(panes.move_focus(Dir::Right));
+    panes.move_point(-4, 20);
+    panes.visit(t("rev"));
+    assert!(panes.jump_back());
+    assert_eq!(panes.focused().map(|p| p.buffer.clone()), Some(t("main")));
+    assert!(panes.jump_forward());
+    assert_eq!(panes.focused().map(|p| p.buffer.clone()), Some(t("rev")));
+    // Independent views of one buffer keep their own point.
+    assert_eq!(panes.pane(first).map(|p| p.cursor), Some(None));
+    let unit = super::panes::Area {
+        x: 0.0,
+        y: 0.0,
+        w: 1.0,
+        h: 1.0,
+    };
+    let total: f32 = panes.layout(unit).iter().map(|(_, a)| a.w * a.h).sum();
+    assert!((total - 1.0).abs() < 1e-5, "panes tile the window");
+    let _ = below;
+    assert!(panes.close());
+    assert!(panes.close());
+    assert!(!panes.close(), "the last pane stays");
+}
+
+#[test]
+fn every_binding_dispatches_its_own_action_and_prefixes_list_continuations() {
+    for entry in CATALOG {
+        for binding in entry.keys {
+            let mut seq = KeySeq::default();
+            let mut last = Keyed::Unbound;
+            for key in binding.split(' ') {
+                last = seq.feed(key);
+            }
+            assert_eq!(last, Keyed::Run(entry.action), "{binding}");
+        }
+    }
+    let mut seq = KeySeq::default();
+    match seq.feed("SPC") {
+        Keyed::Pending(next) => {
+            assert!(next.iter().any(|(k, _)| k == "w"));
+            assert!(next.iter().any(|(k, _)| k == "SPC"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(seq.feed("z"), Keyed::Unbound);
+    assert_eq!(seq.typed(), "");
+}
+
+#[test]
+fn catalog_names_and_keys_are_unique() {
+    let mut names: Vec<_> = CATALOG.iter().map(|e| e.name).collect();
+    let mut keys: Vec<_> = CATALOG
+        .iter()
+        .flat_map(|e| e.keys.iter().copied())
+        .collect();
+    let (n, k) = (names.len(), keys.len());
+    names.sort_unstable();
+    names.dedup();
+    keys.sort_unstable();
+    keys.dedup();
+    assert_eq!((names.len(), keys.len()), (n, k));
+    // No binding is a strict prefix of another, so none shadows one.
+    for a in &keys {
+        for b in &keys {
+            assert!(
+                a == b || !b.starts_with(&format!("{a} ")),
+                "{a} shadows {b}"
+            );
+        }
+    }
+}
+
+#[test]
+fn projection_shows_items_and_live_tail() {
+    let mut a = agent("main", "main", true);
+    a.live = Some(rig_owner::wire::Live {
+        blocks: vec![Block::Text {
+            text: "streaming…".into(),
+        }],
+        calls: Vec::new(),
+        truncated: false,
+    });
+    let text: Vec<String> = super::project::agent_lines(&a)
+        .iter()
+        .map(|l| l.to_string())
+        .collect();
+    let hello = text.iter().position(|l| l.contains("hello from main"));
+    let live = text.iter().position(|l| l.contains("streaming…"));
+    assert!(hello.is_some() && live.is_some() && hello < live);
+}
+
+// ---- keyboard, pickers, prompts ----
+
+use rig_tui::Editor;
+use rig_tui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use super::keys::{ClientUi, Effect};
+use super::picker::{Accepted, PickSource, score};
+use super::prompt::complete;
+
+fn press(ui: &mut ClientUi, client: &mut Client, editor: &mut Editor, keys: &str) -> Vec<Effect> {
+    keys.chars()
+        .map(|c| {
+            let code = match c {
+                '\x1b' => KeyCode::Esc,
+                '\n' => KeyCode::Enter,
+                '\t' => KeyCode::Tab,
+                '\x08' => KeyCode::Backspace,
+                c => KeyCode::Char(c),
+            };
+            ui.key(&KeyEvent::new(code, KeyModifiers::NONE), client, editor)
+        })
+        .collect()
+}
+
+fn ctrl(ui: &mut ClientUi, client: &mut Client, editor: &mut Editor, c: char) -> Effect {
+    ui.key(
+        &KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL),
+        client,
+        editor,
+    )
+}
+
+fn owner_question(id: &str, revision: u64, multiple: bool) -> rig_owner::wire::Picker {
+    let item = |label: &str, parent: Option<usize>| rig_owner::wire::PickerItem {
+        label: label.into(),
+        detail: None,
+        more: None,
+        checked: false,
+        parent,
+    };
+    rig_owner::wire::Picker {
+        id: id.into(),
+        revision,
+        agent: Some("main".into()),
+        title: "Model".into(),
+        body: String::new(),
+        items: vec![
+            item("alpha", None),
+            item("beta", Some(0)),
+            item("gamma", None),
+        ],
+        selected: 0,
+        free_text: false,
+        multiple,
+        secret: false,
+        truncated: false,
+    }
+}
+
+fn with_question(link: &FakeLink, revision: u64, multiple: bool, seq: u64) {
+    let mut st = state(vec![
+        agent("main", "main", true),
+        agent("rev", "reviewer", false),
+    ]);
+    st.pickers = vec![owner_question("q1", revision, multiple)];
+    link.push(Event::State {
+        incarnation: "inc1".into(),
+        seq,
+        state: st,
+    });
+}
+
+#[test]
+fn typing_then_enter_sends_literal_slash_text_and_leaves_no_history() {
+    let (mut client, links) = attached(&["a"]);
+    let mut ui = ClientUi::default();
+    let mut editor = Editor::default();
+    // Insert mode: printable keys belong to the real editor.
+    assert_eq!(
+        press(&mut ui, &mut client, &mut editor, "x"),
+        vec![Effect::Pass]
+    );
+    editor.insert("/model gpt");
+    assert_eq!(
+        press(&mut ui, &mut client, &mut editor, "\n"),
+        vec![Effect::Handled]
+    );
+    let sent = links[0].sent();
+    assert!(matches!(&sent[0].1, Op::Message { text, literal: true, .. } if text == "/model gpt"));
+    assert!(editor.text().is_empty());
+    assert!(client.drafts.iter().next().is_none());
+}
+
+#[test]
+fn normal_mode_edits_undo_and_redo_the_bound_draft() {
+    let (mut client, _links) = attached(&["a"]);
+    let mut ui = ClientUi::default();
+    let mut editor = Editor::default();
+    editor.insert("fix stale_tex cache");
+    press(&mut ui, &mut client, &mut editor, "\x1b");
+    assert_eq!(client.mode, Mode::Normal);
+    // Point into `stale_tex`, change the inner word.
+    press(&mut ui, &mut client, &mut editor, "0w");
+    press(&mut ui, &mut client, &mut editor, "ciw");
+    assert_eq!(client.mode, Mode::Insert);
+    editor.insert("stale_texture");
+    press(&mut ui, &mut client, &mut editor, "\x1b");
+    assert_eq!(editor.text(), "fix stale_texture cache");
+    let id = ui.bound.map(|(id, _)| id).expect("bound");
+    assert_eq!(
+        client.drafts.get(id).map(|d| d.text.as_str()),
+        Some("fix stale_texture cache")
+    );
+    // One change (ciw plus its typing) is one undo step, as in Vim.
+    press(&mut ui, &mut client, &mut editor, "u");
+    assert_eq!(editor.text(), "fix stale_tex cache");
+    press(&mut ui, &mut client, &mut editor, "u");
+    assert_eq!(editor.text(), "fix stale_tex cache");
+    ctrl(&mut ui, &mut client, &mut editor, 'r');
+    assert_eq!(editor.text(), "fix stale_texture cache");
+    press(&mut ui, &mut client, &mut editor, "dd");
+    assert_eq!(editor.text(), "");
+    assert_eq!(client.drafts.get(id).map(|d| d.text.as_str()), Some(""));
+}
+
+#[test]
+fn colon_completes_and_runs_client_and_owner_commands() {
+    let (mut client, links) = attached(&["a"]);
+    let mut ui = ClientUi::default();
+    let mut editor = Editor::default();
+    press(&mut ui, &mut client, &mut editor, "\x1b:spl\t");
+    assert_eq!(
+        ui.completions,
+        vec!["split-below".to_owned(), "split-right".to_owned()]
+    );
+    press(&mut ui, &mut client, &mut editor, "r\t\n");
+    assert_eq!(client.panes.as_ref().map(|p| p.panes().len()), Some(2));
+    press(&mut ui, &mut client, &mut editor, ":mod\tx/y\n");
+    assert!(matches!(&links[0].sent()[0].1, Op::Command { line, .. } if line == "model x/y"));
+    let (common, all) = complete("se", ["session", "session-next", "send"]);
+    assert_eq!((common.as_str(), all.len()), ("se", 3));
+}
+
+#[test]
+fn search_moves_the_point_and_visual_yank_copies_exact_lines() {
+    let (mut client, _links) = attached(&["a"]);
+    let mut ui = ClientUi::default();
+    let mut editor = Editor::default();
+    press(&mut ui, &mut client, &mut editor, "\x1b/hello\n");
+    let lines = super::keys::focused_lines(&client);
+    let point = client
+        .panes
+        .as_ref()
+        .and_then(|p| p.focused())
+        .and_then(|p| p.cursor);
+    assert!(
+        point
+            .and_then(|p| lines.get(p))
+            .is_some_and(|l| l.contains("hello from main"))
+    );
+    let effects = press(&mut ui, &mut client, &mut editor, "vjy");
+    let Some(Effect::Copy(text)) = effects.last() else {
+        panic!("{effects:?}");
+    };
+    let p = point.expect("point");
+    assert_eq!(text, &lines[p..=p + 1].join("\n"));
+    assert_eq!(
+        ui.register.as_ref().and_then(|r| r.session.as_deref()),
+        Some("a")
+    );
+}
+
+#[test]
+fn put_refuses_a_quote_from_another_session() {
+    let (mut client, _links) = attached(&["a", "b"]);
+    let mut ui = ClientUi::default();
+    let mut editor = Editor::default();
+    client.switch_session("a");
+    press(&mut ui, &mut client, &mut editor, "\x1bGky");
+    client.switch_session("b");
+    press(&mut ui, &mut client, &mut editor, "p");
+    assert!(editor.text().is_empty());
+    client.switch_session("a");
+    press(&mut ui, &mut client, &mut editor, "p");
+    assert!(!editor.text().is_empty());
+    // Detaching drops the register holding its text.
+    ui.forget_session("a", &client);
+    assert!(ui.register.is_none());
+}
+
+#[test]
+fn owner_question_answers_by_id_and_revision_and_esc_closes_it() {
+    let (mut client, links) = attached(&["a"]);
+    let mut ui = ClientUi::default();
+    let mut editor = Editor::default();
+    with_question(&links[0], 3, false, 2);
+    client.poll();
+    ui.sync_owner_picker(&client);
+    assert!(matches!(
+        ui.picker.as_ref().map(|p| &p.source),
+        Some(PickSource::Owner { picker, revision: 3, .. }) if picker == "q1"
+    ));
+    press(&mut ui, &mut client, &mut editor, "gam\n");
+    assert!(matches!(
+        &links[0].sent()[0].1,
+        Op::Pick { picker, revision: 3, items, text: None } if picker == "q1" && items == &vec![2]
+    ));
+    // Answered at revision 3: not reopened; a new revision reopens it.
+    ui.sync_owner_picker(&client);
+    assert!(ui.picker.is_none());
+    with_question(&links[0], 4, false, 3);
+    client.poll();
+    ui.sync_owner_picker(&client);
+    press(&mut ui, &mut client, &mut editor, "\x1b");
+    assert!(matches!(
+        &links[0].sent()[1].1,
+        Op::ClosePicker { picker, revision: 4 } if picker == "q1"
+    ));
+}
+
+#[test]
+fn a_changed_question_is_never_answered_with_the_old_view() {
+    let (mut client, links) = attached(&["a"]);
+    let mut ui = ClientUi::default();
+    let mut editor = Editor::default();
+    with_question(&links[0], 1, false, 2);
+    client.poll();
+    ui.sync_owner_picker(&client);
+    // The owner changes the question; the client has not refreshed yet.
+    with_question(&links[0], 2, false, 3);
+    client.poll();
+    press(&mut ui, &mut client, &mut editor, "\n");
+    assert!(links[0].sent().is_empty());
+    assert!(client.notes.iter().any(|n| n.contains("changed")));
+}
+
+#[test]
+fn multi_pick_respects_parents_and_sends_positions() {
+    let (mut client, links) = attached(&["a"]);
+    let mut ui = ClientUi::default();
+    let mut editor = Editor::default();
+    with_question(&links[0], 1, true, 2);
+    client.poll();
+    ui.sync_owner_picker(&client);
+    // beta (child of alpha) cannot be ticked while alpha is not.
+    ui.key(
+        &KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        &mut client,
+        &mut editor,
+    );
+    press(&mut ui, &mut client, &mut editor, "\t");
+    let picker = ui.picker.as_ref().expect("open");
+    assert!(!picker.items[1].checked);
+    ui.key(
+        &KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+        &mut client,
+        &mut editor,
+    );
+    press(&mut ui, &mut client, &mut editor, "\t");
+    ui.key(
+        &KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        &mut client,
+        &mut editor,
+    );
+    press(&mut ui, &mut client, &mut editor, "\t");
+    // Unticking alpha unticks beta.
+    ui.key(
+        &KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+        &mut client,
+        &mut editor,
+    );
+    press(&mut ui, &mut client, &mut editor, "\t\t");
+    let picker = ui.picker.as_ref().expect("open");
+    assert!(picker.items[0].checked && !picker.items[1].checked);
+    assert!(matches!(picker.accept(), Accepted::Owner { ref items, .. } if items == &vec![0]));
+}
+
+#[test]
+fn fuzzy_picker_keeps_snapshot_order_for_ties_and_switches_by_identity() {
+    assert!(score("srv", "session-reviewer").is_some());
+    assert!(score("zz", "session").is_none());
+    assert!(score("ses", "session") > score("ses", "a-sxexs"));
+    let (mut client, _links) = attached(&["a", "b"]);
+    let mut ui = ClientUi::default();
+    let mut editor = Editor::default();
+    press(&mut ui, &mut client, &mut editor, "\x1b ss");
+    let labels: Vec<_> = ui
+        .picker
+        .as_ref()
+        .expect("open")
+        .shown()
+        .into_iter()
+        .collect();
+    assert_eq!(labels, vec![0, 1]);
+    press(&mut ui, &mut client, &mut editor, "b-l\n");
+    assert_eq!(client.active().map(|s| s.info.id.as_str()), Some("b"));
+    press(&mut ui, &mut client, &mut editor, " aarev\n");
+    assert_eq!(
+        client.focused_agent().map(|r| r.agent),
+        Some("rev".to_owned())
+    );
+}
+
+#[test]
+fn ctrl_c_and_focus_loss_are_never_swallowed() {
+    let (mut client, _links) = attached(&["a"]);
+    let mut ui = ClientUi::default();
+    let mut editor = Editor::default();
+    press(&mut ui, &mut client, &mut editor, "\x1b ");
+    assert!(!ui.which_key.is_empty());
+    ui.focus_lost();
+    assert!(ui.which_key.is_empty() && ui.keys.typed().is_empty());
+    assert_eq!(ctrl(&mut ui, &mut client, &mut editor, 'c'), Effect::Pass);
+}

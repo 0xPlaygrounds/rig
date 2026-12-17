@@ -1,0 +1,597 @@
+//! Native Rig as a window onto live session owners.
+//!
+//! The window executes nothing: each session's owner runs its agents and
+//! keeps its history. This module holds only what belongs to the window —
+//! connections, the latest visible state of each, addressed drafts, panes,
+//! and the outcomes of its own requests — all in memory. Nothing here is
+//! written to disk, so dropping a session's connection drops every trace of
+//! it from the window.
+//!
+//! [`Client`] is pure and synchronous; the Bevy glue in [`plugin`] polls it
+//! and draws it through the real `rig-tui` view.
+
+pub mod draft;
+pub mod keys;
+pub mod link;
+pub mod ops;
+pub mod panes;
+pub mod picker;
+pub mod plugin;
+pub mod project;
+pub mod prompt;
+
+use rig_owner::wire::{Agent, Op, State};
+
+use draft::{DraftError, DraftId, Drafts, Recipient};
+use link::{Event, Outcome, OwnerLink, RequestId, SessionId, SessionInfo};
+use ops::Action;
+use panes::{Buffer, Panes};
+
+/// One attached session.
+pub struct Slot {
+    /// What discovery said of it.
+    pub info: SessionInfo,
+    link: Box<dyn OwnerLink>,
+    /// The owner run the state is from.
+    pub incarnation: Option<String>,
+    /// The state's sequence number.
+    pub seq: u64,
+    /// The latest visible state.
+    pub state: Option<State>,
+    /// Why the connection is stale, while it is.
+    pub stale: Option<String>,
+}
+
+impl Slot {
+    /// The agent `id`.
+    pub fn agent(&self, id: &str) -> Option<&Agent> {
+        self.state.as_ref()?.agents.iter().find(|a| a.id == id)
+    }
+
+    /// The main agent.
+    pub fn main_agent(&self) -> Option<&Agent> {
+        let agents = &self.state.as_ref()?.agents;
+        agents.iter().find(|a| a.main).or_else(|| agents.first())
+    }
+}
+
+/// A request this window made, with what is known of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    /// Its id.
+    pub id: RequestId,
+    /// The session it went to.
+    pub session: SessionId,
+    /// The owner run it was meant for.
+    pub incarnation: Option<String>,
+    /// What it was, for a person.
+    pub summary: String,
+    /// Where it stands.
+    pub outcome: Outcome,
+}
+
+/// Why the window refused to send something.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SendError {
+    /// The draft operation failed.
+    Draft(DraftError),
+    /// The session is not attached.
+    NoSession(SessionId),
+    /// The connection is stale; nothing is queued or replayed.
+    Stale(String),
+    /// The owner has no such agent now.
+    NoAgent(String),
+    /// Nothing to send.
+    Empty,
+    /// Not a client operation nor one of the owner's commands.
+    UnknownCommand(String),
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Draft(err) => err.fmt(f),
+            Self::NoSession(id) => write!(f, "session {id} is not attached"),
+            Self::Stale(why) => write!(f, "connection lost ({why}); nothing was sent"),
+            Self::NoAgent(id) => write!(f, "the session has no agent {id}"),
+            Self::Empty => f.write_str("nothing to send"),
+            Self::UnknownCommand(name) => write!(f, "no command {name}"),
+        }
+    }
+}
+
+/// Keyboard mode. Speech never depends on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    /// Keys type into the editor.
+    #[default]
+    Insert,
+    /// Keys navigate (Evil).
+    Normal,
+}
+
+/// The window's whole client state.
+#[derive(Default)]
+pub struct Client {
+    slots: Vec<Slot>,
+    active: usize,
+    /// Addressed drafts.
+    pub drafts: Drafts,
+    /// The pane tree, once a session is attached.
+    pub panes: Option<Panes>,
+    /// This window's requests, newest last, bounded.
+    pub requests: Vec<Request>,
+    /// Keyboard mode.
+    pub mode: Mode,
+    /// Lines for the status line, newest last, bounded.
+    pub notes: Vec<String>,
+    /// Slow work for the glue to run off the frame, oldest first.
+    pub jobs: Vec<Job>,
+    /// Requests for the voice subsystem, oldest first.
+    pub voice: Vec<VoiceOp>,
+}
+
+/// Slow, blocking work the window must not do on its frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Job {
+    /// Attach every attachable local session; spawn one in `spawn_in` when
+    /// there are none.
+    Discover {
+        /// Where to start a session if none runs.
+        spawn_in: Option<std::path::PathBuf>,
+    },
+    /// Start a session in `project`, on `host` when given, and attach.
+    Spawn {
+        /// A peer address or alias; local when `None`.
+        host: Option<String>,
+        /// The project directory on that host.
+        project: std::path::PathBuf,
+    },
+    /// Attach every session on a host.
+    Connect {
+        /// A key, `key@ip:port` or an alias.
+        address: String,
+    },
+}
+
+/// What the window asks of the voice subsystem.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VoiceOp {
+    /// Listening on or off.
+    Toggle,
+    /// Switch live provider.
+    Provider(String),
+    /// Stop playback now.
+    Hush,
+}
+
+impl Job {
+    /// `:new` arguments: empty is the working directory, `host:path`
+    /// remote, anything else a local path.
+    pub fn spawn_from(args: &str, cwd: &std::path::Path) -> Self {
+        let args = args.trim();
+        if args.is_empty() {
+            return Self::Spawn {
+                host: None,
+                project: cwd.to_path_buf(),
+            };
+        }
+        match args.split_once(':') {
+            Some((host, path)) if !host.is_empty() && !host.contains('/') => Self::Spawn {
+                host: Some(host.to_owned()),
+                project: std::path::PathBuf::from(if path.is_empty() { "." } else { path }),
+            },
+            _ => Self::Spawn {
+                host: None,
+                project: cwd.join(args),
+            },
+        }
+    }
+}
+
+const KEEP_REQUESTS: usize = 64;
+const KEEP_NOTES: usize = 16;
+
+impl Client {
+    /// Attaches `link` to `info`'s session, focusing it.
+    pub fn attach(&mut self, info: SessionInfo, link: Box<dyn OwnerLink>) {
+        let id = info.id.clone();
+        self.slots.push(Slot {
+            info,
+            link,
+            incarnation: None,
+            seq: 0,
+            state: None,
+            stale: None,
+        });
+        self.active = self.slots.len() - 1;
+        self.show_session(&id);
+    }
+
+    /// Drops `session`'s connection and every window-local trace of it:
+    /// drafts, panes, history, requests. The session keeps running.
+    /// Returns how many drafts with text were discarded.
+    pub fn detach(&mut self, session: &str) -> usize {
+        self.slots.retain(|slot| slot.info.id != session);
+        self.requests.retain(|request| request.session != session);
+        if let Some(panes) = &mut self.panes {
+            panes.forget_session(session);
+        }
+        self.active = self.active.min(self.slots.len().saturating_sub(1));
+        self.drafts.discard_session(session)
+    }
+
+    /// The attached sessions, in attach order.
+    pub fn slots(&self) -> &[Slot] {
+        &self.slots
+    }
+
+    /// The session in focus.
+    pub fn active(&self) -> Option<&Slot> {
+        self.slots.get(self.active)
+    }
+
+    /// The session `id`.
+    pub fn slot(&self, id: &str) -> Option<&Slot> {
+        self.slots.iter().find(|slot| slot.info.id == id)
+    }
+
+    /// Drains every link; whether anything changed.
+    pub fn poll(&mut self) -> bool {
+        let mut changed = false;
+        for index in 0..self.slots.len() {
+            while let Some(event) = self.slots.get(index).and_then(|slot| slot.link.try_recv()) {
+                changed = true;
+                self.apply(index, event);
+            }
+        }
+        changed
+    }
+
+    fn apply(&mut self, index: usize, event: Event) {
+        let Some(slot) = self.slots.get_mut(index) else {
+            return;
+        };
+        let session = slot.info.id.clone();
+        match event {
+            Event::Welcome { incarnation, .. } => {
+                if slot.incarnation.as_ref() != Some(&incarnation) {
+                    let old = slot.incarnation.replace(incarnation.clone());
+                    slot.seq = 0;
+                    if old.is_some() {
+                        // A new owner run knows nothing of the old one's requests.
+                        for request in &mut self.requests {
+                            if request.session == session
+                                && request.incarnation.as_ref() != Some(&incarnation)
+                                && !request.outcome.is_final()
+                            {
+                                request.outcome = Outcome::Unknown;
+                            }
+                        }
+                    }
+                }
+                if let Some(slot) = self.slots.get_mut(index) {
+                    slot.stale = None;
+                }
+            }
+            Event::State {
+                incarnation,
+                seq,
+                state,
+            } => {
+                let same = slot.incarnation.as_ref() == Some(&incarnation);
+                if same && seq < slot.seq && slot.state.is_some() {
+                    return;
+                }
+                slot.incarnation = Some(incarnation);
+                slot.seq = seq;
+                slot.state = Some(state);
+                slot.stale = None;
+                let main = slot.main_agent().map(|agent| agent.id.clone());
+                self.retarget_empty_panes(&session, main);
+            }
+            Event::Outcome { request, result } => {
+                if let Some(known) = self.requests.iter_mut().find(|r| r.id == request) {
+                    if let Outcome::Refused(why) | Outcome::Failed(why) = &result {
+                        let note = format!("{}: {} ({why})", known.summary, result.label());
+                        push_bounded(&mut self.notes, note, KEEP_NOTES);
+                    }
+                    known.outcome = result;
+                }
+            }
+            Event::Stale { reason } => slot.stale = Some(reason),
+            Event::Resynced => slot.stale = None,
+        }
+    }
+
+    /// Panes showing a session without an agent yet point at its main one.
+    fn retarget_empty_panes(&mut self, session: &str, main: Option<String>) {
+        let (Some(panes), Some(main)) = (&mut self.panes, main) else {
+            return;
+        };
+        if let Some(pane) = panes.focused()
+            && pane.buffer == Buffer::Sessions
+        {
+            panes.visit(Buffer::Transcript {
+                session: session.to_owned(),
+                agent: main,
+            });
+        }
+    }
+
+    fn show_session(&mut self, session: &str) {
+        let buffer = self
+            .slot(session)
+            .and_then(Slot::main_agent)
+            .map(|agent| Buffer::Transcript {
+                session: session.to_owned(),
+                agent: agent.id.clone(),
+            })
+            .unwrap_or(Buffer::Sessions);
+        match &mut self.panes {
+            Some(panes) => panes.visit(buffer),
+            None => self.panes = Some(Panes::new(buffer)),
+        }
+    }
+
+    /// The (session, agent) the focused pane shows.
+    pub fn focused_agent(&self) -> Option<Recipient> {
+        match &self.panes.as_ref()?.focused()?.buffer {
+            Buffer::Transcript { session, agent } | Buffer::Desktop { session, agent } => {
+                Some(Recipient {
+                    session: session.clone(),
+                    agent: agent.clone(),
+                })
+            }
+            Buffer::Draft(id) => self.drafts.get(*id).map(|d| d.recipient.clone()),
+            Buffer::Sessions => {
+                let slot = self.active()?;
+                Some(Recipient {
+                    session: slot.info.id.clone(),
+                    agent: slot.main_agent()?.id.clone(),
+                })
+            }
+        }
+    }
+
+    /// Focuses the session `offset` away, cyclically.
+    pub fn cycle_session(&mut self, offset: isize) {
+        let len = self.slots.len();
+        if len == 0 {
+            return;
+        }
+        let len = len as isize;
+        self.active = (self.active as isize + offset).rem_euclid(len) as usize;
+        if let Some(id) = self.active().map(|slot| slot.info.id.clone()) {
+            self.show_session(&id);
+        }
+    }
+
+    /// Focuses the session `id`.
+    pub fn switch_session(&mut self, id: &str) -> bool {
+        let Some(index) = self.slots.iter().position(|slot| slot.info.id == id) else {
+            return false;
+        };
+        self.active = index;
+        self.show_session(id);
+        true
+    }
+
+    /// Shows `agent` of the active session in the focused pane.
+    pub fn show_agent(&mut self, agent: &str) -> bool {
+        let Some(session) = self
+            .active()
+            .filter(|slot| slot.agent(agent).is_some())
+            .map(|slot| slot.info.id.clone())
+        else {
+            return false;
+        };
+        if let Some(panes) = &mut self.panes {
+            panes.visit(Buffer::Transcript {
+                session,
+                agent: agent.to_owned(),
+            });
+        }
+        true
+    }
+
+    /// The draft for the focused agent, made if none.
+    pub fn draft_for_focus(&mut self) -> Option<DraftId> {
+        let recipient = self.focused_agent()?;
+        Some(match self.drafts.for_recipient(&recipient) {
+            Some(draft) => draft.id,
+            None => self.drafts.create(recipient, None),
+        })
+    }
+
+    /// Sends draft `id` as made against `revision`, literally, to its own
+    /// recipient. The draft is consumed only once the request is queued.
+    pub fn send_draft(&mut self, id: DraftId, revision: u64) -> Result<RequestId, SendError> {
+        let draft = self
+            .drafts
+            .get(id)
+            .ok_or(SendError::Draft(DraftError::Missing(id)))?;
+        if draft.text.trim().is_empty() {
+            return Err(SendError::Empty);
+        }
+        if draft.revision != revision {
+            return Err(SendError::Draft(DraftError::Stale {
+                expected: revision,
+                actual: draft.revision,
+            }));
+        }
+        let recipient = draft.recipient.clone();
+        let op = Op::Message {
+            agent: recipient.agent.clone(),
+            text: draft.text.clone(),
+            literal: draft.literal,
+            mode: rig_owner::wire::Mode::Steer,
+        };
+        let summary = format!("message to {}", self.agent_label(&recipient));
+        let request = self.request(&recipient, op, summary)?;
+        self.drafts.take(id, revision).map_err(SendError::Draft)?;
+        Ok(request)
+    }
+
+    /// Runs a `:` line: a client operation by name, else one of the focused
+    /// session's own commands. A client action is returned for the caller
+    /// to carry out; an owner command is sent.
+    pub fn command_line(&mut self, line: &str) -> Result<CommandLine, SendError> {
+        let line = line.trim().trim_start_matches([':', '/']);
+        let (name, args) = line.split_once(' ').unwrap_or((line, ""));
+        if name.is_empty() {
+            return Err(SendError::Empty);
+        }
+        if let Some(entry) = ops::by_name(name) {
+            return Ok(CommandLine::Client(entry.action, args.trim().to_owned()));
+        }
+        let recipient = self.focused_agent().ok_or(SendError::Empty)?;
+        let known = self
+            .slot(&recipient.session)
+            .and_then(|slot| slot.state.as_ref())
+            .is_some_and(|state| state.commands.iter().any(|c| c.name == name));
+        if !known {
+            return Err(SendError::UnknownCommand(name.to_owned()));
+        }
+        let op = Op::Command {
+            agent: recipient.agent.clone(),
+            line: line.to_owned(),
+        };
+        let summary = format!("/{name}");
+        self.request(&recipient, op, summary)
+            .map(CommandLine::Owner)
+    }
+
+    /// Stops the focused agent's running turn, naming it.
+    pub fn stop_focused(&mut self) -> Result<RequestId, SendError> {
+        let recipient = self.focused_agent().ok_or(SendError::Empty)?;
+        let turn = self
+            .slot(&recipient.session)
+            .and_then(|slot| slot.agent(&recipient.agent))
+            .and_then(|agent| agent.turn.clone());
+        let op = Op::Stop {
+            agent: recipient.agent.clone(),
+            turn,
+        };
+        let summary = format!("stop {}", self.agent_label(&recipient));
+        self.request(&recipient, op, summary)
+    }
+
+    /// Answers the active session's picker `picker` as seen at `revision`.
+    pub fn pick(
+        &mut self,
+        picker: &str,
+        revision: u64,
+        items: Vec<usize>,
+        text: Option<String>,
+    ) -> Result<RequestId, SendError> {
+        let session = self
+            .active()
+            .map(|s| s.info.id.clone())
+            .ok_or(SendError::Empty)?;
+        self.pick_in(&session, picker, revision, items, text)
+    }
+
+    /// Answers `session`'s picker `picker` as seen at `revision`.
+    pub fn pick_in(
+        &mut self,
+        session: &str,
+        picker: &str,
+        revision: u64,
+        items: Vec<usize>,
+        text: Option<String>,
+    ) -> Result<RequestId, SendError> {
+        let op = Op::Pick {
+            picker: picker.to_owned(),
+            revision,
+            items,
+            text,
+        };
+        self.send_to(session, op, "answer".to_owned())
+    }
+
+    /// Closes `session`'s picker `picker` as seen at `revision`, unanswered.
+    pub fn close_picker(
+        &mut self,
+        session: &str,
+        picker: &str,
+        revision: u64,
+    ) -> Result<RequestId, SendError> {
+        let op = Op::ClosePicker {
+            picker: picker.to_owned(),
+            revision,
+        };
+        self.send_to(session, op, "close question".to_owned())
+    }
+
+    fn request(
+        &mut self,
+        recipient: &Recipient,
+        op: Op,
+        summary: String,
+    ) -> Result<RequestId, SendError> {
+        let slot = self
+            .slot(&recipient.session)
+            .ok_or_else(|| SendError::NoSession(recipient.session.clone()))?;
+        if slot.state.is_some() && slot.agent(&recipient.agent).is_none() {
+            return Err(SendError::NoAgent(recipient.agent.clone()));
+        }
+        self.send_to(&recipient.session, op, summary)
+    }
+
+    fn send_to(&mut self, session: &str, op: Op, summary: String) -> Result<RequestId, SendError> {
+        let slot = self
+            .slot(session)
+            .ok_or_else(|| SendError::NoSession(session.to_owned()))?;
+        if let Some(why) = &slot.stale {
+            return Err(SendError::Stale(why.clone()));
+        }
+        let id = slot.link.send(op);
+        let incarnation = slot.incarnation.clone();
+        let request = Request {
+            id: id.clone(),
+            session: session.to_owned(),
+            incarnation,
+            summary,
+            outcome: Outcome::Accepted,
+        };
+        push_bounded(&mut self.requests, request, KEEP_REQUESTS);
+        Ok(id)
+    }
+
+    fn agent_label(&self, recipient: &Recipient) -> String {
+        let slot = self.slot(&recipient.session);
+        let agent = slot
+            .and_then(|slot| slot.agent(&recipient.agent))
+            .map_or(recipient.agent.as_str(), |agent| agent.name.as_str());
+        let session = slot.map_or(recipient.session.as_str(), |slot| slot.info.label.as_str());
+        format!("{agent}@{session}")
+    }
+
+    /// The outcome of request `id`.
+    pub fn outcome(&self, id: &str) -> Option<&Outcome> {
+        self.requests
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| &r.outcome)
+    }
+}
+
+/// What a `:` line resolved to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommandLine {
+    /// A client operation and its argument text, for the caller to run.
+    Client(Action, String),
+    /// An owner command, sent as this request.
+    Owner(RequestId),
+}
+
+fn push_bounded<T>(list: &mut Vec<T>, item: T, keep: usize) {
+    list.push(item);
+    if list.len() > keep {
+        list.drain(..list.len() - keep);
+    }
+}
+
+#[cfg(test)]
+mod tests;

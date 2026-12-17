@@ -289,6 +289,12 @@ while none does, until it says it is done.";
                 "Sessions kept in a SQLite file or a Postgres database, named with --session-db or \
 [db_sessions] in settings.toml (a password only through a secret, PGPASSWORD or ~/.pgpass). \
 Nothing changes until one is named.";
+            off rig_native_host::HostPlugin, "rig-native-host", "Native iroh host", ["linux"], None,
+                "Expose managed Rig sessions to paired clients over iroh.";
+            off rig_owner::OwnerPlugin, "rig-owner", "Native session owner", ["linux"], None,
+                "An attachable Rig session with a private local socket.";
+            off rig_canvas::CanvasPlugin, "rig-canvas", "Native window", ["linux"], None,
+                "Native Rig window on graphical terminals. Use --terminal for the text UI.";
             off rig_hidden_desktop_wayland::HiddenDesktopWaylandPlugin,
                 "rig-hidden-desktop-wayland", "rig-hidden-desktop-wayland", ["linux"], None,
                 "Hidden Wayland desktop: the desktop and screen tools and /desktop, running GUI \
