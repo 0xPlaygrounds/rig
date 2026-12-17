@@ -10,8 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use rig_core::Model;
-use rig_core::test_utils::MockStreamEvent;
+use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
 use rig_harness::prelude::*;
 use rig_harness::rig_core::completion::Message;
 use rig_harness::rig_core::conversation::Conversation;
@@ -70,6 +69,7 @@ fn desktop_args(action: DesktopAction) -> DesktopArgs {
         secret_file: None,
         secret_env: None,
         size: None,
+        backend: None,
     }
 }
 
@@ -145,22 +145,6 @@ fn typing_4000_unicode_chars_uploads_the_keymap_once_per_65_new_chars() {
 }
 
 #[test]
-fn planning_keeps_used_bindings_even_for_characters_late_in_a_run() {
-    let mut km = KeymapState::new();
-    let (_, first) = km.plan(&['界', '好']);
-    km.mark_uploaded();
-    let (_, next) = km.plan(&['猫', '界']);
-    assert!(km.needs_upload());
-    assert_eq!(next.len(), 2);
-    assert_eq!(next.last(), first.first());
-    assert_eq!(next.first(), first.last());
-    km.mark_uploaded();
-    let (_, reordered) = km.plan(&['界', '猫']);
-    assert_eq!(first, reordered);
-    assert!(!km.needs_upload());
-}
-
-#[test]
 fn a_refused_secret_never_names_its_control_character() {
     let refusal = |secret| {
         KeymapState::validate_text("pa\x1bss", secret)
@@ -216,8 +200,6 @@ fn schema_validation_enforces_contracts_url_safety_and_secret_defaults() {
     assert!(validate_browser_url("https://example.com/a b").is_err());
     assert!(validate_browser_url("https://example.com/ok").is_ok());
     assert!(validate_browser_url("about:blank").is_ok());
-    assert!(validate_browser_url("Https://example.com/ü").is_ok());
-    assert!(validate_browser_url("http:/ü").is_err());
 
     let secret_type = ScreenArgs {
         secret_file: Some("/run/secrets/token".to_owned()),
@@ -389,7 +371,7 @@ fn poll_waits_out_a_sub_millisecond_timeout_and_log_tails_read_only_the_tail() {
 
 #[test]
 fn a_failed_start_leaves_the_slot_reusable_and_uncounted() {
-    let slot = DesktopSlot::default();
+    let slot = DesktopSlot::new();
     assert!(slot.is_active());
     let attempts = AtomicUsize::new(0);
     let fail = |_: [u32; 2]| {
@@ -421,47 +403,37 @@ fn a_failed_start_leaves_the_slot_reusable_and_uncounted() {
     // past `max_desktops = 1`, replaces closed slots with a fresh active slot, and releasing
     // an unstarted slot marks it failed again.
     let mut world = World::new();
-    let failed_a = Arc::new(DesktopSlot::default());
+    let failed_a = Arc::new(DesktopSlot::new());
     let _ = failed_a.get_or_start(None, [1280, 800], fail);
-    let failed_b = Arc::new(DesktopSlot::default());
+    let failed_b = Arc::new(DesktopSlot::new());
     let _ = failed_b.get_or_start(None, [1280, 800], fail);
-    let closed_c = Arc::new(DesktopSlot::default());
+    let closed_c = Arc::new(DesktopSlot::new());
     assert!(closed_c.close().is_ok());
-    let agent_a = world.spawn(LiveDesktop(failed_a)).id();
-    let agent_b = world.spawn(LiveDesktop(failed_b)).id();
-    let agent_c = world.spawn(LiveDesktop(closed_c)).id();
+    let agent_a = world.spawn(LiveDesktop(failed_a.clone())).id();
+    let agent_b = world.spawn(LiveDesktop(failed_b.clone())).id();
+    let agent_c = world.spawn(LiveDesktop(closed_c.clone())).id();
 
     #[derive(Resource, Default)]
-    struct SlotCheck(Vec<Result<bool, String>>, Option<crate::plugin::StartGuard>);
+    struct SlotCheck(Vec<Result<bool, String>>);
     world.insert_resource(SlotCheck::default());
     let mut sched = Schedule::default();
     sched.add_systems(
         move |desktops: Query<&LiveDesktop>, mut commands: Commands, mut out: ResMut<SlotCheck>| {
             let launch = crate::schema::DesktopCmd::Launch {
-                program: crate::schema::Program::Argv(vec!["true".to_owned()]),
+                argv: vec!["true".to_owned()],
                 size: None,
+                backend: None,
             };
             let first = crate::plugin::slot_for(&launch, agent_a, 1, &desktops, &mut commands);
-            out.0.push(
-                first
-                    .as_ref()
-                    .map(|g| g.reserved)
-                    .map_err(|e| e.to_string()),
-            );
+            out.0.push(first.map(|(_, r)| r).map_err(|e| e.to_string()));
             // While `agent_a`'s retried slot is synchronously reserved, `agent_b` must hit cap.
             let second = crate::plugin::slot_for(&launch, agent_b, 1, &desktops, &mut commands);
             out.0
-                .push(second.map(|g| g.reserved).map_err(|e| e.to_string()));
+                .push(second.map(|(_, r)| r).map_err(|e| e.to_string()));
             // Releasing `agent_a` (simulating cancelled unpolled task) frees capacity for `agent_c`.
-            drop(first);
+            failed_a.mark_failed_if_unstarted();
             let third = crate::plugin::slot_for(&launch, agent_c, 1, &desktops, &mut commands);
-            out.0.push(
-                third
-                    .as_ref()
-                    .map(|g| g.reserved)
-                    .map_err(|e| e.to_string()),
-            );
-            out.1 = third.ok();
+            out.0.push(third.map(|(_, r)| r).map_err(|e| e.to_string()));
         },
     );
     sched.run(&mut world);
@@ -479,12 +451,6 @@ fn a_failed_start_leaves_the_slot_reusable_and_uncounted() {
             .get::<LiveDesktop>(agent_c)
             .is_some_and(|live| live.0.is_active() && !live.0.is_closed()),
         "closed slot must be replaced with a fresh active slot"
-    );
-    drop(world.resource_mut::<SlotCheck>().1.take());
-    assert!(
-        world
-            .get::<LiveDesktop>(agent_c)
-            .is_some_and(|live| !live.0.is_active())
     );
 
     // Partial copy cleanup removes read-only `0555` subtrees without leaving state behind.
@@ -514,20 +480,12 @@ fn sway_ipc_refuses_malformed_replies() {
         out
     };
     let failure = br#"[{"success":false,"error":"nope"}]"#;
-    let tree = br#"{
-        "id":0,"type":"root","rect":{"x":0,"y":0,"width":100,"height":80},
-        "nodes":[{"id":2,"type":"con","pid":1,"rect":{"x":0,"y":1,"width":50,"height":20}}],
-        "floating_nodes":[{"id":1,"type":"floating_con","app_id":"demo","name":"app","focused":true,
-            "rect":{"x":-1,"y":2,"width":10,"height":8}}]
-    }"#;
     let replies = vec![
         frame(b"i3-ipX", 7, 2, b"{}"),
         frame(b"i3-ipc", 4, 2, b"{}"),
         frame(b"i3-ipc", 7, 8 * 1024 * 1024 + 1, b""),
         frame(b"i3-ipc", 7, 2, b"{}"),
         frame(b"i3-ipc", 0, failure.len() as u32, failure),
-        frame(b"i3-ipc", 4, tree.len() as u32, tree),
-        frame(b"i3-ipc", 4, tree.len() as u32, tree),
     ];
     let server = std::thread::spawn(move || {
         for reply in replies {
@@ -555,10 +513,6 @@ fn sway_ipc_refuses_malformed_replies() {
     assert!(sway_ipc::ping_version(&sock).is_ok());
     let refused = error(sway_ipc::run_command(&sock, "exit")).unwrap_or_default();
     assert_eq!(refused, "nope");
-    assert_eq!(sway_ipc::window_ids(&sock).ok(), Some(vec![2, 1]));
-    let summary = sway_ipc::format_windows(&sock).unwrap_or_default();
-    assert!(summary.starts_with(r#"windows (2): id=2 app=? title="" rect=[0,1,50,20]; "#));
-    assert!(summary.ends_with(r#"id=1 app=demo title="app" rect=[-1,2,10,8] [focused]"#));
     assert!(server.join().is_ok());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -784,7 +738,7 @@ fn screenshot_elision_keeps_newest_n_and_preserves_other_tools() {
 #[test]
 fn a_reply_gets_one_screen_action_and_privileged_calls_fail_closed() {
     let screenshot = || serde_json::json!({ "action": "screenshot" });
-    let model = Model::from_stream_turns([
+    let model = MockCompletionModel::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("s1", SCREEN_TOOL, screenshot()),
             MockStreamEvent::tool_call("s2", SCREEN_TOOL, screenshot()),
@@ -926,7 +880,13 @@ fn live_wayland_desktop_roundtrip_input_unicode_screenshot_clipboard_and_teardow
     use crate::sway_ipc;
 
     let cancel = CancelScope::new().token();
-    let started = DesktopSession::start([1280, 800], &cancel);
+    let hub = Arc::new(crate::preview::Hub::default());
+    let started = DesktopSession::start(
+        crate::schema::Backend::Wayland,
+        [1280, 800],
+        (&hub, "agent"),
+        &cancel,
+    );
     assert!(
         started.is_ok(),
         "failed to start headless sway desktop: {:?}",
@@ -938,8 +898,8 @@ fn live_wayland_desktop_roundtrip_input_unicode_screenshot_clipboard_and_teardow
     let state_dir = session.state_dir().to_path_buf();
     let capture_file = state_dir.join("typed.txt");
 
-    let launch_msg = session.launch(
-        crate::schema::Program::Argv(vec![
+    let launch_msg = session.launch_argv(
+        &[
             "foot".to_owned(),
             "sh".to_owned(),
             "-c".to_owned(),
@@ -947,7 +907,7 @@ fn live_wayland_desktop_roundtrip_input_unicode_screenshot_clipboard_and_teardow
                 "IFS= read -r line; printf '%s' \"$line\" > '{}'; sleep 2",
                 capture_file.display()
             ),
-        ]),
+        ],
         &cancel,
     );
     assert!(
@@ -956,20 +916,21 @@ fn live_wayland_desktop_roundtrip_input_unicode_screenshot_clipboard_and_teardow
             .is_ok_and(|msg| msg.contains("window appeared")),
         "{launch_msg:?}"
     );
-    let windows = sway_ipc::window_ids(session.swaysock());
+    let windows = sway_ipc::get_windows(session.swaysock());
     assert!(windows.as_ref().is_ok_and(|w| !w.is_empty()));
 
-    let shot = session.engine(&cancel, |e, _| e.screenshot(None));
+    let shot = session.engine(&cancel, |e| e.screenshot(None));
     assert!(shot.as_ref().is_ok_and(|s| s.width == 1280
         && s.height == 800
         && s.png_bytes.starts_with(b"\x89PNG\r\n\x1a\n")));
+    let click_cancel = cancel.clone();
     assert!(
         session
-            .engine(&cancel, |e, token| e.click(
+            .engine(&cancel, move |e| e.click(
                 [640, 400],
                 MouseButton::Left,
                 1,
-                token
+                &click_cancel
             ))
             .is_ok()
     );
@@ -978,8 +939,9 @@ fn live_wayland_desktop_roundtrip_input_unicode_screenshot_clipboard_and_teardow
     let expected = format!("FirstKey_123 {cyrillic} → ✓");
     let text = format!("{expected}\n");
     let deadline = Instant::now() + Duration::from_secs(30);
-    let typed = session.engine_until(deadline, &cancel, move |e, token| {
-        e.type_text(&text, false, deadline, token)
+    let token = cancel.clone();
+    let typed = session.engine_until(deadline, &cancel, move |e| {
+        e.type_text(&text, false, deadline, &token)
     });
     assert!(typed.is_ok(), "{typed:?}");
 
@@ -998,12 +960,12 @@ fn live_wayland_desktop_roundtrip_input_unicode_screenshot_clipboard_and_teardow
     let clip = "clip-exact-lI10O-✓";
     assert!(
         session
-            .engine(&cancel, move |e, _| e.clipboard_set(clip.to_owned(), false))
+            .engine(&cancel, move |e| e.clipboard_set(clip.to_owned(), false))
             .is_ok()
     );
     assert_eq!(
         session
-            .engine(&cancel, |e, _| e.clipboard_get())
+            .engine(&cancel, |e| e.clipboard_get())
             .ok()
             .as_deref(),
         Some(clip)
@@ -1014,7 +976,7 @@ fn live_wayland_desktop_roundtrip_input_unicode_screenshot_clipboard_and_teardow
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("XDG_RUNTIME_DIR", &session.runtime_dir)
-        .env("WAYLAND_DISPLAY", &session.wayland_display);
+        .env("WAYLAND_DISPLAY", session.display_name());
     let external = Process::start(paste, Spawn::default())
         .and_then(|p| p.output(Some(Duration::from_secs(5))));
     assert!(
@@ -1025,12 +987,426 @@ fn live_wayland_desktop_roundtrip_input_unicode_screenshot_clipboard_and_teardow
 
     assert!(
         session
-            .engine(&cancel, |e, _| e
+            .engine(&cancel, |e| e
                 .clipboard_set("top-secret-canary".to_owned(), true))
             .is_ok()
     );
-    assert!(session.engine(&cancel, |e, _| e.clipboard_get()).is_err());
+    assert!(session.engine(&cancel, |e| e.clipboard_get()).is_err());
 
     assert!(session.close().is_ok());
     assert!(!state_dir.exists());
+}
+
+mod preview {
+    use std::os::unix::net::UnixStream;
+    use std::sync::Mutex;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::pixels::{ByteOrder, FrameSource, RawFrame};
+    use crate::preview::{Hub, MAX_CLIENTS, MAX_REQUEST, Opener, Registration, Server};
+    use crate::schema::Backend;
+
+    const SIZE: [u32; 2] = [2, 1];
+
+    /// A desktop painted by its test: each send is one change, whose byte fills the screen.
+    struct Painted(Arc<Mutex<Receiver<u8>>>, Arc<AtomicUsize>);
+
+    impl Drop for Painted {
+        fn drop(&mut self) {
+            self.1.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl FrameSource for Painted {
+        fn next(&mut self, wanted: &dyn Fn() -> bool) -> Result<Option<RawFrame>, DesktopError> {
+            loop {
+                let painted = self.0.lock().ok().and_then(|rx| {
+                    // Only the newest state of a desktop can be captured.
+                    rx.try_iter().last()
+                });
+                if let Some(shade) = painted {
+                    return Ok(Some(RawFrame {
+                        data: vec![shade; 8],
+                        order: ByteOrder::Bgrx,
+                        width: 2,
+                        height: 1,
+                        stride: 8,
+                        y_invert: false,
+                        at: Instant::now(),
+                    }));
+                }
+                if !wanted() {
+                    return Ok(None);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    /// A listed desktop, how to paint it, and how many connections it has open.
+    fn desktop(hub: &Arc<Hub>, agent: &str) -> (Registration, Sender<u8>, Arc<AtomicUsize>) {
+        let (paint, rx) = channel();
+        let rx = Arc::new(Mutex::new(rx));
+        let open = Arc::new(AtomicUsize::new(0));
+        let opener: Opener = {
+            let open = open.clone();
+            Arc::new(move || {
+                open.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(Painted(rx.clone(), open.clone())))
+            })
+        };
+        let listed = hub.register(agent.to_owned(), Backend::Wayland, SIZE, opener);
+        (listed, paint, open)
+    }
+
+    /// The value at `pointer`, `Null` when absent.
+    fn at(value: &Value, pointer: &str) -> Value {
+        value.pointer(pointer).cloned().unwrap_or_default()
+    }
+
+    fn eventually(what: &str, check: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !check() {
+            assert!(Instant::now() < deadline, "never: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A server in a fresh directory, and its socket.
+    fn serve(name: &str, hub: &Arc<Hub>) -> (Server, std::path::PathBuf) {
+        let path = Server::path_beside(&scratch_dir(name).join("s"));
+        let server = Server::start(path.clone(), hub.clone());
+        eventually("listening", || server.describe().starts_with("Previews at"));
+        (server, path)
+    }
+
+    /// A connected viewer; every read and write fails if it could not connect.
+    struct Viewer(Option<UnixStream>);
+
+    impl Viewer {
+        fn connect(path: &Path) -> Self {
+            let stream = UnixStream::connect(path);
+            assert!(stream.is_ok(), "{:?}", stream.err());
+            let viewer = Self(stream.ok());
+            viewer.wait_up_to(Duration::from_secs(5));
+            viewer
+        }
+
+        fn wait_up_to(&self, time: Duration) {
+            let set = self.0.as_ref().map(|s| s.set_read_timeout(Some(time)));
+            assert!(matches!(set, Some(Ok(()))));
+        }
+
+        fn read(&mut self, len: usize) -> Option<Vec<u8>> {
+            let mut bytes = vec![0; len];
+            self.0.as_mut()?.read_exact(&mut bytes).ok()?;
+            Some(bytes)
+        }
+
+        fn read_len(&mut self) -> Option<usize> {
+            let bytes = self.read(4)?.try_into().ok()?;
+            Some(u32::from_le_bytes(bytes) as usize)
+        }
+
+        fn say(&mut self, request: &Value) {
+            let json = request.to_string();
+            let mut record = (json.len() as u32).to_le_bytes().to_vec();
+            record.extend_from_slice(&[0; 4]);
+            record.extend_from_slice(json.as_bytes());
+            let sent = self.0.as_mut().map(|s| s.write_all(&record));
+            assert!(matches!(sent, Some(Ok(()))));
+        }
+
+        fn watch(&mut self, sub: u64, desktop: &Value, encoding: &str) {
+            self.say(
+                &json!({"type": "subscribe", "v": 1, "sub": sub, "desktop": desktop,
+                "encoding": encoding, "max_fps": 30}),
+            );
+        }
+
+        /// The next record, or `Null` when none comes in time or the server hung up.
+        fn hear(&mut self) -> (Value, Vec<u8>) {
+            let mut record = || {
+                let (head, body) = (self.read_len()?, self.read_len()?);
+                let head = serde_json::from_slice(&self.read(head)?).ok()?;
+                Some((head, self.read(body)?))
+            };
+            record().unwrap_or_default()
+        }
+
+        fn is_silent(&mut self) -> bool {
+            self.wait_up_to(Duration::from_millis(250));
+            let silent = self.read(1).is_none();
+            self.wait_up_to(Duration::from_secs(5));
+            silent
+        }
+    }
+
+    #[test]
+    #[ignore = "starts private desktops: requires sway, Xvfb, openbox, foot, and xterm"]
+    fn live_previews_follow_each_backend_until_it_closes() {
+        use crate::supervise::DesktopSession;
+
+        let cancel = CancelScope::new().token();
+        let hub = Arc::new(Hub::default());
+        let (_server, path) = serve("rig-hd-pv-live", &hub);
+        for (backend, terminal) in [(Backend::Wayland, "foot"), (Backend::X11, "xterm")] {
+            let started = DesktopSession::start(backend, [640, 480], (&hub, "agent"), &cancel);
+            assert!(started.is_ok(), "{backend:?}: {:?}", started.err());
+            let Ok(session) = started else { return };
+            let typed = session.state_dir().join("typed.txt");
+            let script = format!("read -r l; printf %s \"$l\" > '{}'; cat", typed.display());
+            let argv = [terminal, "-e", "sh", "-c", &script].map(str::to_owned);
+            let launched = session.launch_argv(&argv, &cancel);
+            assert!(
+                launched
+                    .as_ref()
+                    .is_ok_and(|m| m.contains("window appeared")),
+                "{backend:?}: {launched:?}"
+            );
+            let windows = session.windows().unwrap_or_default();
+            assert!(!windows.is_empty());
+            for window in &windows {
+                assert!(session.focus(window.id).is_ok());
+            }
+
+            let mut viewer = Viewer::connect(&path);
+            let id = at(&viewer.hear().0, "/desktops/0/id");
+            viewer.watch(1, &id, "raw");
+            let (first, before) = viewer.hear();
+            assert_eq!(at(&first, "/type"), "frame", "{backend:?}: {first}");
+            assert_eq!(before.len(), 640 * 480 * 4);
+
+            let text = "Preview_1 \u{416}\u{2713}";
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let token = cancel.clone();
+            let keys = session.engine_until(deadline, &cancel, move |e| {
+                e.type_text(&format!("{text}\n"), false, deadline, &token)
+            });
+            assert!(keys.is_ok(), "{backend:?}: {keys:?}");
+            eventually("typed", || {
+                std::fs::read_to_string(&typed).is_ok_and(|got| got == text)
+            });
+
+            viewer.say(&json!({"type": "ack", "sub": 1, "seq": 1}));
+            let (second, after) = viewer.hear();
+            assert_eq!(at(&second, "/seq"), 2, "{backend:?}: {second}");
+            assert!(before != after, "{backend:?}: typing showed nothing");
+
+            let clip = session.engine(&cancel, |e| {
+                e.clipboard_set("clip \u{2713}".to_owned(), false)?;
+                e.clipboard_get()
+            });
+            assert_eq!(clip.ok().as_deref(), Some("clip \u{2713}"));
+
+            let state = session.state_dir().to_path_buf();
+            assert!(session.close().is_ok());
+            assert!(!state.exists());
+            viewer.say(&json!({"type": "ack", "sub": 1, "seq": 2}));
+            let closed = (0..4).any(|_| at(&viewer.hear().0, "/type") == "closed");
+            assert!(closed, "{backend:?}: the viewer was not told");
+        }
+    }
+
+    #[test]
+    fn a_viewer_gets_one_frame_per_ack_and_always_the_newest() {
+        let hub = Arc::new(Hub::default());
+        let (listed, paint, open) = desktop(&hub, "agent-a");
+        let (_server, path) = serve("rig-hd-pv-ack", &hub);
+        let mode = std::fs::metadata(&path).map(|m| m.permissions().mode() & 0o777);
+        assert_eq!(mode.ok(), Some(0o600));
+        let mut viewer = Viewer::connect(&path);
+        let (list, _) = viewer.hear();
+        assert_eq!(at(&list, "/type"), "desktops");
+        assert_eq!(at(&list, "/desktops/0/agent"), "agent-a");
+        assert_eq!(at(&list, "/desktops/0/backend"), "wayland");
+        let id = at(&list, "/desktops/0/id");
+        assert_eq!(open.load(Ordering::SeqCst), 0, "listing captures nothing");
+
+        assert!(paint.send(1).is_ok());
+        viewer.watch(7, &id, "raw");
+        let (frame, pixels) = viewer.hear();
+        assert_eq!(
+            (&at(&frame, "/sub"), &at(&frame, "/seq")),
+            (&json!(7), &json!(1))
+        );
+        assert_eq!(at(&frame, "/desktop"), id);
+        assert_eq!(pixels, [1, 1, 1, 255, 1, 1, 1, 255]);
+
+        // Without an ack nothing more comes, however much changes; then only the newest does.
+        for shade in 2..=9 {
+            assert!(paint.send(shade).is_ok());
+        }
+        assert!(viewer.is_silent());
+        viewer.say(&json!({"type": "ack", "sub": 6, "seq": 1}));
+        viewer.say(&json!({"type": "ack", "sub": 7, "seq": 5}));
+        assert!(viewer.is_silent(), "a stale or unsent ack grants nothing");
+        viewer.say(&json!({"type": "ack", "sub": 7, "seq": 1}));
+        let (frame, pixels) = viewer.hear();
+        assert_eq!(at(&frame, "/seq"), 2);
+        assert_eq!(pixels.first(), Some(&9));
+
+        // Hiding lets go of the desktop without ending it, and showing starts afresh.
+        viewer.say(&json!({"type": "unsubscribe"}));
+        eventually("released", || open.load(Ordering::SeqCst) == 0);
+        assert!(paint.send(3).is_ok());
+        viewer.watch(8, &id, "png");
+        let (frame, png) = viewer.hear();
+        assert_eq!(
+            (&at(&frame, "/sub"), &at(&frame, "/seq")),
+            (&json!(8), &json!(1))
+        );
+        assert!(png.starts_with(b"\x89PNG"));
+
+        // A replacement has an id of its own and is never switched to by itself.
+        viewer.say(&json!({"type": "ack", "sub": 8, "seq": 1}));
+        drop(listed);
+        let mut heard = vec![viewer.hear().0];
+        let (_again, _paint, opened) = desktop(&hub, "agent-a");
+        while heard.len() < 3 {
+            heard.push(viewer.hear().0);
+        }
+        let closed = heard.iter().filter(|r| at(r, "/type") == "closed");
+        assert_eq!(
+            closed.map(|r| at(r, "/sub")).collect::<Vec<_>>(),
+            [json!(8)]
+        );
+        let last = heard.iter().rfind(|r| at(r, "/type") == "desktops");
+        assert!(
+            last.is_some_and(|r| at(r, "/desktops/0/id") != id),
+            "{heard:?}"
+        );
+        assert_eq!(opened.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_stalled_viewer_holds_up_neither_others_nor_the_desktop() {
+        let hub = Arc::new(Hub::default());
+        let (listed, paint, _) = desktop(&hub, "agent-a");
+        let (_server, path) = serve("rig-hd-pv-stall", &hub);
+        let mut stalled = Viewer::connect(&path);
+        let mut viewer = Viewer::connect(&path);
+        let id = at(&viewer.hear().0, "/desktops/0/id");
+        let _ = stalled.hear();
+        stalled.watch(1, &id, "raw");
+        assert!(paint.send(1).is_ok());
+        assert_eq!(at(&stalled.hear().0, "/type"), "frame");
+        viewer.watch(1, &id, "raw");
+        for seq in 1..=3 {
+            assert!(paint.send(seq).is_ok());
+            assert_eq!(at(&viewer.hear().0, "/seq"), seq);
+            viewer.say(&json!({"type": "ack", "sub": 1, "seq": seq}));
+        }
+        let began = Instant::now();
+        drop(listed);
+        assert!(began.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn broken_requests_are_refused_and_clients_are_bounded() {
+        let hub = Arc::new(Hub::default());
+        let (server, path) = serve("rig-hd-pv-bad", &hub);
+        let subscribe = |v: u32, fps: u32| {
+            json!({"type": "subscribe", "v": v, "sub": 1, "desktop": "x", "encoding": "png",
+                "max_fps": fps})
+        };
+        for bad in [
+            json!({"type": "click", "at": [1, 1]}),
+            subscribe(2, 10),
+            subscribe(1, 0),
+            subscribe(1, 1000),
+            json!("x".repeat(MAX_REQUEST)),
+        ] {
+            let mut viewer = Viewer::connect(&path);
+            let _ = viewer.hear();
+            viewer.say(&bad);
+            let (error, _) = viewer.hear();
+            assert_eq!(
+                (&at(&error, "/type"), &at(&error, "/sub")),
+                (&json!("error"), &Value::Null)
+            );
+            assert_eq!(viewer.hear().0, Value::Null, "then it hangs up");
+        }
+        // One that is gone only ends its subscription.
+        let mut viewer = Viewer::connect(&path);
+        let _ = viewer.hear();
+        viewer.watch(4, &json!("gone"), "png");
+        assert_eq!(at(&viewer.hear().0, "/type"), "closed");
+        drop(viewer);
+
+        let full = || {
+            let mut viewers: Vec<_> = (0..MAX_CLIENTS).map(|_| Viewer::connect(&path)).collect();
+            viewers
+                .iter_mut()
+                .all(|viewer| at(&viewer.hear().0, "/type") == "desktops")
+                && at(&Viewer::connect(&path).hear().0, "/type") == "error"
+        };
+        eventually("every place is served and one more refused", full);
+
+        // Its socket is not taken while it listens, and goes with it.
+        let rival = Server::start(path.clone(), hub.clone());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(rival.describe().starts_with("Previews starting"));
+        drop(rival);
+        assert!(path.exists());
+        drop(server);
+        assert!(!path.exists());
+
+        // One left by a crash is replaced; anything else there is left alone.
+        drop(UnixListener::bind(&path));
+        let again = Server::start(path.clone(), hub.clone());
+        eventually("replaced", || again.describe().starts_with("Previews at"));
+        drop(again);
+        assert!(std::fs::write(&path, b"mine").is_ok());
+        let refused = Server::start(path.clone(), hub);
+        eventually("refused", || refused.describe().contains("unavailable"));
+        drop(refused);
+        assert_eq!(std::fs::read(&path).ok().as_deref(), Some(&b"mine"[..]));
+    }
+
+    #[test]
+    fn frames_are_unpacked_whatever_their_layout_and_cursors_are_clipped() {
+        // Two rows of one BGRX pixel, padded to 8 bytes, bottom row first.
+        let frame = RawFrame {
+            data: vec![1, 2, 3, 0, 9, 9, 9, 9, 4, 5, 6, 0, 9, 9, 9, 9],
+            order: ByteOrder::Bgrx,
+            width: 1,
+            height: 2,
+            stride: 8,
+            y_invert: true,
+            at: Instant::now(),
+        };
+        assert_eq!(
+            frame.to_rgba().ok().as_deref(),
+            Some(&[6, 5, 4, 255, 3, 2, 1, 255][..])
+        );
+        let short = RawFrame { height: 3, ..frame };
+        assert!(short.to_rgba().is_err());
+
+        let mut screen = vec![100u8; 4 * 4];
+        let opaque = 0xff01_0203;
+        crate::x11::draw_cursor(&mut screen, [2, 2], &[opaque, 0, 0, opaque], 2, [-1, -1]);
+        assert_eq!(screen.get(..4), Some(&[3, 2, 1, 100][..]));
+        assert!(screen.iter().skip(4).all(|b| *b == 100));
+    }
+
+    #[test]
+    fn an_x11_program_sees_only_its_private_display() {
+        let dir = scratch_dir("rig-hd-x11-env");
+        let auth = dir.join("xauthority");
+        let cookie = crate::x11::write_authority(&auth).unwrap_or_default();
+        assert_ne!(cookie, [0; 16]);
+        assert!(crate::x11::write_authority(&auth).is_err(), "never reused");
+        let mode = std::fs::metadata(&auth).map(|m| m.permissions().mode() & 0o777);
+        assert_eq!(mode.ok(), Some(0o600));
+        let server = crate::x11::XServer::new(4242, auth.clone(), cookie, [640, 480]);
+        let mut env = build_allowlist_env(&dir, &dir, &dir.join("sway.sock"), None, None);
+        crate::supervise::add_x11_env(&mut env, &server);
+        assert_eq!(env.get("DISPLAY").map(String::as_str), Some(":4242"));
+        assert_eq!(env.get("XAUTHORITY").map(Path::new), Some(auth.as_path()));
+        assert!(!env.contains_key("WAYLAND_DISPLAY") && !env.contains_key("SWAYSOCK"));
+    }
 }

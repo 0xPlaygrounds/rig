@@ -1,6 +1,6 @@
 //! The plugin's error type.
 
-use rig_harness::rig_core::tool::{CancelToken, ToolExecutionError};
+use rig_harness::rig_core::tool::ToolExecutionError;
 use thiserror::Error;
 
 /// Errors from argument validation, supervision, sway IPC, and the Wayland engine.
@@ -24,15 +24,4 @@ impl From<DesktopError> for ToolExecutionError {
             other => Self::other(other.to_string()),
         }
     }
-}
-
-pub(crate) fn failed(why: impl Into<String>) -> DesktopError {
-    DesktopError::Failed(why.into())
-}
-
-pub(crate) fn cancelled(cancel: &CancelToken) -> Result<(), DesktopError> {
-    if cancel.is_cancelled() {
-        return Err(DesktopError::Cancelled);
-    }
-    Ok(())
 }

@@ -3,7 +3,6 @@
 //! Framing uses the 6-byte magic `b"i3-ipc"`, little-endian `u32` payload length,
 //! little-endian `u32` message type, and a UTF-8 JSON payload.
 
-use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -11,7 +10,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::error::{DesktopError, failed};
+use crate::error::DesktopError;
 
 const MAGIC: &[u8; 6] = b"i3-ipc";
 const MSG_RUN_COMMAND: u32 = 0;
@@ -19,6 +18,21 @@ const MSG_GET_TREE: u32 = 4;
 const MSG_GET_VERSION: u32 = 7;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
+
+/// A visible application window on the hidden sway desktop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowInfo {
+    /// Sway container id.
+    pub id: i64,
+    /// Application identifier reported by the Wayland client.
+    pub app_id: String,
+    /// Window title.
+    pub name: String,
+    /// Whether the window currently holds keyboard focus.
+    pub focused: bool,
+    /// Window geometry `[x, y, width, height]` in pixels.
+    pub rect: [i32; 4],
+}
 
 #[derive(Deserialize)]
 struct RawRect {
@@ -33,8 +47,11 @@ struct RawNode {
     id: i64,
     #[serde(rename = "type")]
     node_type: String,
+    #[serde(default)]
     name: Option<String>,
+    #[serde(default)]
     app_id: Option<String>,
+    #[serde(default)]
     pid: Option<i64>,
     #[serde(default)]
     focused: bool,
@@ -48,62 +65,76 @@ struct RawNode {
 #[derive(Deserialize)]
 struct CommandReply {
     success: bool,
+    #[serde(default)]
     error: Option<String>,
 }
 
 fn roundtrip(socket: &Path, msg_type: u32, payload: &[u8]) -> Result<Vec<u8>, DesktopError> {
     let mut stream = UnixStream::connect(socket).map_err(|e| {
-        failed(format!(
+        DesktopError::Failed(format!(
             "sway IPC connect `{}` failed: {e}",
             socket.display()
         ))
     })?;
     stream
         .set_read_timeout(Some(IO_TIMEOUT))
-        .map_err(|e| failed(format!("sway IPC read timeout setup failed: {e}")))?;
+        .map_err(|e| DesktopError::Failed(format!("sway IPC read timeout setup failed: {e}")))?;
     stream
         .set_write_timeout(Some(IO_TIMEOUT))
-        .map_err(|e| failed(format!("sway IPC write timeout setup failed: {e}")))?;
+        .map_err(|e| DesktopError::Failed(format!("sway IPC write timeout setup failed: {e}")))?;
 
-    let len = u32::try_from(payload.len()).map_err(|_| failed("sway IPC payload too large"))?;
+    let len = u32::try_from(payload.len())
+        .map_err(|_| DesktopError::Failed("sway IPC payload too large".to_owned()))?;
     let mut header = [0u8; 14];
-    let (magic, fields) = header.split_at_mut(MAGIC.len());
-    let (length, kind) = fields.split_at_mut(4);
-    magic.copy_from_slice(MAGIC);
-    length.copy_from_slice(&len.to_le_bytes());
-    kind.copy_from_slice(&msg_type.to_le_bytes());
+    if let Some(dst) = header.get_mut(..6) {
+        dst.copy_from_slice(MAGIC);
+    }
+    if let Some(dst) = header.get_mut(6..10) {
+        dst.copy_from_slice(&len.to_le_bytes());
+    }
+    if let Some(dst) = header.get_mut(10..14) {
+        dst.copy_from_slice(&msg_type.to_le_bytes());
+    }
 
     stream
         .write_all(&header)
         .and_then(|()| stream.write_all(payload))
-        .map_err(|e| failed(format!("sway IPC write failed: {e}")))?;
+        .map_err(|e| DesktopError::Failed(format!("sway IPC write failed: {e}")))?;
 
+    let mut reply_hdr = [0u8; 14];
     stream
-        .read_exact(&mut header)
-        .map_err(|e| failed(format!("sway IPC header read failed: {e}")))?;
-    let (magic, fields) = header.split_at(MAGIC.len());
-    if magic != MAGIC {
-        return Err(failed("sway IPC reply had invalid magic"));
+        .read_exact(&mut reply_hdr)
+        .map_err(|e| DesktopError::Failed(format!("sway IPC header read failed: {e}")))?;
+    if reply_hdr.get(..6) != Some(MAGIC.as_slice()) {
+        return Err(DesktopError::Failed(
+            "sway IPC reply had invalid magic".to_owned(),
+        ));
     }
-    let [length, kind] = fields.as_chunks::<4>().0 else {
-        return Err(failed("short sway IPC header"));
-    };
-    let reply_len = u32::from_le_bytes(*length) as usize;
-    let reply_type = u32::from_le_bytes(*kind);
+    let len_bytes: [u8; 4] = reply_hdr
+        .get(6..10)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| DesktopError::Failed("short sway IPC header".to_owned()))?;
+    let type_bytes: [u8; 4] = reply_hdr
+        .get(10..14)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| DesktopError::Failed("short sway IPC header".to_owned()))?;
+
+    let reply_len = u32::from_le_bytes(len_bytes) as usize;
+    let reply_type = u32::from_le_bytes(type_bytes);
     if reply_type != msg_type {
-        return Err(failed(format!(
+        return Err(DesktopError::Failed(format!(
             "sway IPC reply type mismatch: expected {msg_type}, got {reply_type}"
         )));
     }
     if reply_len > MAX_REPLY_BYTES {
-        return Err(failed(format!(
+        return Err(DesktopError::Failed(format!(
             "sway IPC reply too large ({reply_len} bytes)"
         )));
     }
     let mut body = vec![0u8; reply_len];
     stream
         .read_exact(&mut body)
-        .map_err(|e| failed(format!("sway IPC body read failed: {e}")))?;
+        .map_err(|e| DesktopError::Failed(format!("sway IPC body read failed: {e}")))?;
     Ok(body)
 }
 
@@ -113,41 +144,46 @@ pub fn ping_version(socket: &Path) -> Result<(), DesktopError> {
     Ok(())
 }
 
-fn tree(socket: &Path) -> Result<RawNode, DesktopError> {
+/// Lists open application windows from sway's layout tree.
+pub fn get_windows(socket: &Path) -> Result<Vec<WindowInfo>, DesktopError> {
     let bytes = roundtrip(socket, MSG_GET_TREE, b"")?;
-    serde_json::from_slice(&bytes).map_err(|e| failed(format!("sway get_tree parse: {e}")))
+    let root: RawNode = serde_json::from_slice(&bytes)
+        .map_err(|e| DesktopError::Failed(format!("sway get_tree parse: {e}")))?;
+    let mut out = Vec::new();
+    collect_windows(&root, &mut out);
+    Ok(out)
 }
 
-impl RawNode {
-    fn windows<'a, T>(&'a self, project: fn(&'a Self) -> T, out: &mut Vec<T>) {
-        if matches!(self.node_type.as_str(), "con" | "floating_con")
-            && self.nodes.is_empty()
-            && self.floating_nodes.is_empty()
-            && (self.pid.is_some() || self.app_id.is_some() || self.name.is_some())
-        {
-            out.push(project(self));
-        }
-        for child in self.nodes.iter().chain(&self.floating_nodes) {
-            child.windows(project, out);
-        }
+fn collect_windows(node: &RawNode, out: &mut Vec<WindowInfo>) {
+    let is_leaf_window = matches!(node.node_type.as_str(), "con" | "floating_con")
+        && node.nodes.is_empty()
+        && node.floating_nodes.is_empty()
+        && (node.pid.is_some() || node.app_id.is_some() || node.name.is_some());
+    if is_leaf_window {
+        out.push(WindowInfo {
+            id: node.id,
+            app_id: node.app_id.clone().unwrap_or_default(),
+            name: node.name.clone().unwrap_or_default(),
+            focused: node.focused,
+            rect: [node.rect.x, node.rect.y, node.rect.width, node.rect.height],
+        });
     }
-}
-
-/// Lists open application window IDs in layout order.
-pub fn window_ids(socket: &Path) -> Result<Vec<i64>, DesktopError> {
-    let mut ids = Vec::new();
-    tree(socket)?.windows(|w| w.id, &mut ids);
-    Ok(ids)
+    for child in &node.nodes {
+        collect_windows(child, out);
+    }
+    for child in &node.floating_nodes {
+        collect_windows(child, out);
+    }
 }
 
 /// Runs a sway command and verifies every sub-command succeeded.
 pub fn run_command(socket: &Path, cmd: &str) -> Result<(), DesktopError> {
     let bytes = roundtrip(socket, MSG_RUN_COMMAND, cmd.as_bytes())?;
     let replies: Vec<CommandReply> = serde_json::from_slice(&bytes)
-        .map_err(|e| failed(format!("sway command reply parse: {e}")))?;
+        .map_err(|e| DesktopError::Failed(format!("sway command reply parse: {e}")))?;
     for reply in replies {
         if !reply.success {
-            return Err(failed(
+            return Err(DesktopError::Failed(
                 reply
                     .error
                     .unwrap_or_else(|| format!("sway command `{cmd}` failed")),
@@ -163,32 +199,24 @@ pub fn focus_window(socket: &Path, con_id: i64) -> Result<(), DesktopError> {
 }
 
 /// Formats a compact window summary for tool results.
-pub fn format_windows(socket: &Path) -> Result<String, DesktopError> {
-    let tree = tree(socket)?;
-    let mut windows = Vec::new();
-    tree.windows(|w| w, &mut windows);
+pub fn format_windows(windows: &[WindowInfo]) -> String {
     if windows.is_empty() {
-        return Ok("windows: none".to_owned());
+        return "windows: none".to_owned();
     }
-    let mut text = format!("windows ({}): ", windows.len());
-    for (index, w) in windows.iter().enumerate() {
-        if index != 0 {
-            text.push_str("; ");
-        }
-        let star = if w.focused { " [focused]" } else { "" };
-        let app = w.app_id.as_deref().filter(|s| !s.is_empty()).unwrap_or("?");
-        let title = w.name.as_deref().unwrap_or_default();
-        let RawRect {
-            x,
-            y,
-            width,
-            height,
-        } = w.rect;
-        let _ = write!(
-            text,
-            "id={} app={app} title={title:?} rect=[{x},{y},{width},{height}]{star}",
-            w.id
-        );
-    }
-    Ok(text)
+    let items: Vec<String> = windows
+        .iter()
+        .map(|w| {
+            let star = if w.focused { " [focused]" } else { "" };
+            let app = if w.app_id.is_empty() {
+                "?"
+            } else {
+                w.app_id.as_str()
+            };
+            format!(
+                "id={} app={} title={:?} rect=[{},{},{},{}]{star}",
+                w.id, app, w.name, w.rect[0], w.rect[1], w.rect[2], w.rect[3]
+            )
+        })
+        .collect();
+    format!("windows ({}): {}", windows.len(), items.join("; "))
 }
