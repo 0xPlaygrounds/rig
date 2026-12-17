@@ -299,9 +299,20 @@ fn commit(
     }
 }
 
-fn forked(event: On<AgentForked>, mut commands: Commands) {
+fn forked(event: On<AgentForked>, histories: Query<&Conversation>, mut commands: Commands) {
     commands.entity(event.fork).insert(ContextStale::default());
-    if event.through.is_some() {
+    // Checkpoint forks also report `through: None`. A shorter copy can reuse IDs from the skipped tail.
+    let whole = match (histories.get(event.from), histories.get(event.fork)) {
+        (Ok(parent), Ok(child)) => {
+            parent.entries().len() == child.entries().len()
+                && parent
+                    .entries()
+                    .zip(child.entries())
+                    .all(|(a, b)| a.id == b.id && a.made == b.made && a.message == b.message)
+        }
+        _ => false,
+    };
+    if event.through.is_some() || !whole {
         commands.entity(event.fork).insert(Focus::default());
     }
 }

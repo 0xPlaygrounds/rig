@@ -43,4 +43,76 @@ fn invalid_selection_cannot_apply_even_a_valid_subset() {
     }
 }
 
+#[derive(Resource, Default)]
+struct LastFork(Option<Entity>);
+
+fn fork(app: &mut App, request: ForkAgent) -> Option<Entity> {
+    app.world_mut().spawn(request);
+    app.update();
+    app.world_mut().resource_mut::<LastFork>().0.take()
+}
+
+fn checkpoint_scenario() -> Option<(bool, bool, bool)> {
+    use rig_ecs::session_log::{SessionLog, SessionStore};
+    use rig_memory::MemoryStore;
+
+    let store = MemoryStore::default();
+    let mut app = App::new();
+    app.add_plugins((AgentPlugin, SessionLogPlugin, FocusPlugin))
+        .insert_resource(SessionStore::new(store.clone()))
+        .init_resource::<LastFork>()
+        .add_observer(|event: On<AgentForked>, mut last: ResMut<LastFork>| {
+            last.0 = Some(event.fork);
+        });
+    app.finish();
+    app.update();
+    let parent = spawn_root(app.world_mut(), ()).id();
+    let id = app.world().get::<AgentId>(parent)?.clone();
+    let log = app.world().resource::<SessionLog>().clone();
+    let lineage = {
+        let mut c = app.world_mut().get_mut::<Conversation>(parent)?;
+        c.extend([Msg::user("start"), Msg::assistant("ready")]);
+        log.checkpoint(&id, &mut c).ok()?;
+        c.lineage()
+    };
+    let seq = rig_memory::history(&store, &id.0).ok()?.last()?.0.seq;
+    let hidden = {
+        let mut c = app.world_mut().get_mut::<Conversation>(parent)?;
+        c.push(Msg::user("parent"));
+        let key = exchange(&mut c, "parent result")?;
+        c.push(Msg::assistant("done"));
+        key
+    };
+    app.world_mut()
+        .get_mut::<Focus>(parent)?
+        .hidden
+        .push(hidden);
+    app.update();
+    let tip = fork(&mut app, ForkAgent::new(parent, None))?;
+    let cut = fork(&mut app, ForkAgent::checkpoint(parent, lineage, seq))?;
+    let reused = {
+        let mut c = app.world_mut().get_mut::<Conversation>(cut)?;
+        c.push(Msg::user("child"));
+        exchange(&mut c, "unrelated result")?
+    };
+    let keeps = |agent| {
+        app.world()
+            .get::<Focus>(agent)
+            .is_some_and(|f| f.hidden == [hidden])
+    };
+    let history = app.world().get::<Conversation>(cut)?;
+    let mut request = history.request_view();
+    let applied = apply(&mut request, &app.world().get::<Focus>(cut)?.hidden, true);
+    Some((
+        hidden == reused,
+        keeps(parent) && keeps(tip),
+        applied && request.messages() == history.messages(),
+    ))
+}
+
+#[test]
+fn a_checkpoint_fork_cannot_hide_new_results_that_reuse_parent_ids() {
+    assert_eq!(checkpoint_scenario(), Some((true, true, true)));
+}
+
 rig_defaults_test_support::stages_ordered_test!(FocusPlugin);
