@@ -778,3 +778,38 @@ fn typed_palette_binds_arguments_before_focus_or_owner_changes() {
         }
     }
 }
+
+#[test]
+fn scoped_outcome_cannot_cross_sessions_with_the_same_request_id() {
+    let (mut client, links) = attached(&["a", "b"]);
+    for session in ["a", "b"] {
+        client.switch_session(session);
+        client.command_line(":owner:model").expect("owner command");
+    }
+    let id = links[1].sent()[0].0.clone();
+    assert_eq!(id, links[0].sent()[0].0);
+    assert!(client.outcome(&id).is_none());
+    links[1].push(Event::Outcome {
+        request: id,
+        result: Outcome::Completed,
+    });
+    client.poll();
+    assert_eq!(client.requests[0].outcome, Outcome::Accepted);
+    assert_eq!(client.requests[1].outcome, Outcome::Completed);
+}
+
+#[test]
+fn scoped_outcome_rail_follows_focus_not_last_arrival() {
+    let (mut client, links) = attached(&["a", "b"]);
+    client.switch_session("a");
+    client.command_line(":owner:model").expect("owner command");
+    links[0].push(Event::Outcome {
+        request: links[0].sent()[0].0.clone(),
+        result: Outcome::Returned(serde_json::json!({"fallback": "only-a"})),
+    });
+    client.poll();
+    let ui = ClientUi::default();
+    assert!(super::plugin::rail_text(&client, &ui).contains("only-a"));
+    client.switch_session("b");
+    assert!(!super::plugin::rail_text(&client, &ui).contains("only-a"));
+}

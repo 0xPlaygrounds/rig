@@ -622,7 +622,7 @@ fn buffer_title(client: &Client, buffer: &Buffer) -> String {
     }
 }
 
-fn rail_text(client: &Client, ui: &ClientUi) -> String {
+pub(super) fn rail_text(client: &Client, ui: &ClientUi) -> String {
     if let Some((kind, line)) = &ui.prompt {
         let lead = match kind {
             PromptKind::Command => ":",
@@ -673,9 +673,11 @@ fn rail_text(client: &Client, ui: &ClientUi) -> String {
             .collect();
         format!("{} … {}", ui.keys.typed(), next.join("  "))
     };
+    let focus = client.focused_agent();
     let last = client
         .requests
-        .last()
+        .iter()
+        .rfind(|r| focus.as_ref().is_some_and(|to| r.session == to.session))
         .map(|r| match &r.outcome {
             rig_native_client::Outcome::Returned(value) => {
                 let text = value

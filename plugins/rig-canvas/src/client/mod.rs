@@ -221,6 +221,7 @@ impl Client {
     /// drafts, panes, history, requests. The session keeps running.
     /// Returns how many drafts with text were discarded.
     pub fn detach(&mut self, session: &str) -> usize {
+        self.notes.clear();
         self.slots.retain(|slot| slot.info.id != session);
         self.requests.retain(|request| request.session != session);
         if let Some(panes) = &mut self.panes {
@@ -300,8 +301,11 @@ impl Client {
                 self.retarget_empty_panes(&session, main);
             }
             Event::Outcome { request, result } => {
-                if let Some(known) = self.requests.iter_mut().find(|r| r.id == request) {
-                    if let Outcome::Refused(why) | Outcome::Failed(why) = &result {
+                let focused = self.focused_agent().is_some_and(|r| r.session == session);
+                if let Some(known) = self.requests.iter_mut().rev().find(|r| {
+                    r.session == session && r.id == request
+                }) {
+                    if focused && let Outcome::Refused(why) | Outcome::Failed(why) = &result {
                         let note = format!("{}: {} ({why})", known.summary, result.label());
                         push_bounded(&mut self.notes, note, KEEP_NOTES);
                     }
@@ -333,6 +337,7 @@ impl Client {
     }
 
     fn show_session(&mut self, session: &str) {
+        self.notes.clear();
         let buffer = self
             .slot(session)
             .and_then(Slot::main_agent)
@@ -454,6 +459,7 @@ impl Client {
 
     /// Bare names are shorthand only when unambiguous. Explicit scopes never fall through.
     pub fn command_line(&mut self, line: &str) -> Result<CommandLine, SendError> {
+        self.notes.clear();
         let line = line.trim().trim_start_matches([':', '/']);
         if let Some(text) = line.strip_prefix("invoke ") {
             let recipient = self.focused_agent().ok_or(SendError::Empty)?;
@@ -610,12 +616,11 @@ impl Client {
         format!("{agent}@{session}")
     }
 
-    /// The outcome of request `id`.
+    /// The outcome of request `id`, only if unambiguous across links.
     pub fn outcome(&self, id: &str) -> Option<&Outcome> {
-        self.requests
-            .iter()
-            .find(|r| r.id == id)
-            .map(|r| &r.outcome)
+        let mut matches = self.requests.iter().filter(|r| r.id == id);
+        let request = matches.next()?;
+        matches.next().is_none().then_some(&request.outcome)
     }
 }
 
