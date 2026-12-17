@@ -3059,6 +3059,111 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires explicit opt-in, a disposable remote owner and live synthetic audio"]
+    fn live_spoken_remote_operation() {
+        use rig_native_client::{Connection, remote_sessions};
+        use std::time::{Duration, Instant};
+        // Test-only transport setup. No model transcript or UI command is injected.
+        let address = std::env::var("RIG_TEST_PEER").expect("disposable peer");
+        let session = std::env::var("RIG_TEST_SESSION").expect("session");
+        let pcm =
+            std::fs::read(std::env::var("RIG_TEST_PCM").expect("synthetic PCM file")).expect("PCM");
+        assert!((48000..=960000).contains(&pcm.len()) && pcm.len().is_multiple_of(2));
+        let samples: Vec<_> = pcm
+            .chunks_exact(2)
+            .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
+            .collect();
+        let mut blocks = samples.chunks(480);
+        let info = remote_sessions(&address)
+            .expect("remote list")
+            .into_iter()
+            .find(|s| s.label == session)
+            .expect("test session available");
+        let conn = Connection::connect(&info.id, Arc::new(|| {})).expect("connect");
+        let mut app = App::new();
+        install(&mut app);
+        app.world_mut()
+            .resource_mut::<NativeClient>()
+            .attach(info, Box::new(conn));
+        let start = Instant::now();
+        loop {
+            let mut client = app.world_mut().resource_mut::<NativeClient>();
+            client.poll();
+            if client
+                .focused_state()
+                .is_some_and(|state| !state.operations.is_empty())
+            {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(12),
+                "no remote catalog"
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let backend = Arc::new(VirtualAudioBackend::new());
+        backend.set_auto_play(true);
+        let cfg = VoiceRuntimeConfig::from_env().with_env_initial_profile();
+        assert!(
+            cfg.initial_profile
+                .as_ref()
+                .is_some_and(|profile| cfg.credentials.has_key(profile.kind))
+        );
+        let handle = VoiceRuntime::spawn_virtual_detached(
+            VoiceRuntimeConfig {
+                initial_mic_mode: MicMode::HandsFree,
+                ..cfg
+            },
+            backend.clone(),
+        )
+        .expect("audio actor");
+        app.world_mut()
+            .resource_mut::<VoiceBridge>()
+            .attach_handle(handle);
+        let start = Instant::now();
+        let mut heard = false;
+        let mut answer = None;
+        while start.elapsed() < Duration::from_secs(38) {
+            app.world_mut().resource_mut::<NativeClient>().poll();
+            app.update();
+            let bridge = app.world().resource::<VoiceBridge>();
+            heard |= bridge.last_heard.is_some();
+            if bridge.status().provider_ready && backend.is_input_open() {
+                backend.push_mic_24k(blocks.next().unwrap_or(&[0; 480]));
+            }
+            let client = app.world().resource::<NativeClient>();
+            if let Some(req) = client.requests.last()
+                && req.outcome.is_final()
+            {
+                if let Outcome::Returned(value) = &req.outcome {
+                    answer = Some(value.clone());
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        app.world_mut()
+            .resource_mut::<VoiceBridge>()
+            .detach_and_shutdown();
+        let client = app.world().resource::<NativeClient>();
+        assert!(heard, "no provider captions");
+        assert_eq!(
+            client.requests.len(),
+            1,
+            "expected one dispatched operation"
+        );
+        let result = answer.expect("missing typed owner result");
+        let prefix = std::env::var("RIG_TEST_EXPECT").expect("expected test label");
+        assert!(
+            result
+                .get("fallback")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case(&prefix)),
+            "unexpected remote response"
+        );
+    }
+
+    #[test]
     fn install_keeps_mic_off_and_runtime_unspawned_by_default() {
         let mut app = App::new();
         install(&mut app);
