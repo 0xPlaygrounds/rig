@@ -11,9 +11,11 @@ use rig_harness::prelude::*;
 use rig_harness::rig_core::effect::Answered;
 use rig_harness::rig_ecs::commands::run_chosen;
 use rig_harness::rig_ecs::inbox::DeliveredAs;
+use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::ledger::Key;
+use crate::operations::{self, Failure};
 use crate::project::{self, cut};
 use crate::server::{Hub, Request};
 use crate::wire::{self, Mode, Op, Status};
@@ -82,6 +84,15 @@ pub(crate) fn carry_out(world: &mut World) {
             Op::Command { agent, line } => {
                 agent_of(world, &agent).and_then(|agent| command(world, agent, line).map(Some))
             }
+            Op::Invoke {
+                agent,
+                scope,
+                name,
+                revision,
+                params,
+            } => agent_of(world, &agent).and_then(|agent| {
+                invoke(world, agent, (&scope, &name, revision), params).map(Some)
+            }),
             Op::Stop { agent, turn } => stop(world, &key, &agent, turn),
             Op::Pick {
                 picker,
@@ -102,6 +113,7 @@ pub(crate) fn carry_out(world: &mut World) {
             Ok(None) => {}
             Ok(Some(report)) => tracking.hub.update(&key, |outcome| {
                 outcome.status = Status::Completed;
+                outcome.result = report.result;
                 outcome.notices = report.notices;
                 outcome.pickers = report.pickers;
             }),
@@ -156,6 +168,24 @@ fn command(world: &mut World, agent: Entity, line: String) -> Done {
     match report.error {
         Some(why) => refused(why),
         None => Ok(report),
+    }
+}
+
+/// Runs the operation `target` names for `agent`. What its system returns
+/// decides how it went; what it said meanwhile is told with it.
+fn invoke(world: &mut World, agent: Entity, target: (&str, &str, u64), params: Value) -> Done {
+    let mut done = None;
+    let mut report = observe(world, agent, |world| {
+        done = Some(operations::invoke(world, agent, target, params));
+    });
+    match done {
+        Some(Ok(result)) => {
+            report.result = Some(result);
+            Ok(report)
+        }
+        Some(Err(Failure::Refused(why))) => refused(why),
+        Some(Err(Failure::Failed(why))) => Err((Status::Failed, why)),
+        None => Err((Status::Failed, "the operation did not run".to_owned())),
     }
 }
 
@@ -256,6 +286,8 @@ struct Report {
     pickers: Vec<String>,
     /// The errors about the agent, which is how a command refuses.
     error: Option<String>,
+    /// What an operation gave.
+    result: Option<Value>,
 }
 
 /// Does `act` with everything it triggers, for `agent`.
@@ -288,6 +320,7 @@ fn observe(world: &mut World, agent: Entity, act: impl FnOnce(&mut World)) -> Re
         notices,
         pickers: opened.map(OpenPicker::id).collect(),
         error,
+        result: None,
     }
 }
 

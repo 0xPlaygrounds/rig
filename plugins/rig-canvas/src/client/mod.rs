@@ -20,7 +20,7 @@ pub mod plugin;
 pub mod project;
 pub mod prompt;
 
-use rig_owner::wire::{Agent, Op, State};
+use rig_session_protocol::{Agent, Op, State};
 
 use draft::{DraftError, DraftId, Drafts, Recipient};
 use link::{Event, Outcome, OwnerLink, RequestId, SessionId, SessionInfo};
@@ -87,6 +87,10 @@ pub enum SendError {
     Empty,
     /// Not a client operation nor one of the owner's commands.
     UnknownCommand(String),
+    /// A bare name matched two independent operations.
+    AmbiguousCommand(String),
+    /// A typed operation was stale, unavailable or malformed.
+    Operation(rig_session_protocol::InvokeError),
 }
 
 impl std::fmt::Display for SendError {
@@ -96,7 +100,9 @@ impl std::fmt::Display for SendError {
             Self::NoSession(id) => write!(f, "session {id} is not attached"),
             Self::Stale(why) => write!(f, "connection lost ({why}); nothing was sent"),
             Self::NoAgent(id) => write!(f, "the session has no agent {id}"),
+            Self::Operation(e) => e.fmt(f),
             Self::Empty => f.write_str("nothing to send"),
+            Self::AmbiguousCommand(name) => write!(f, "choose :client:{name} or :owner:{name}"),
             Self::UnknownCommand(name) => write!(f, "no command {name}"),
         }
     }
@@ -432,7 +438,7 @@ impl Client {
             agent: recipient.agent.clone(),
             text: draft.text.clone(),
             literal: draft.literal,
-            mode: rig_owner::wire::Mode::Steer,
+            mode: rig_session_protocol::Mode::Steer,
         };
         let summary = format!("message to {}", self.agent_label(&recipient));
         let request = self.request(&recipient, op, summary)?;
@@ -440,26 +446,55 @@ impl Client {
         Ok(request)
     }
 
-    /// Runs a `:` line: a client operation by name, else one of the focused
-    /// session's own commands. A client action is returned for the caller
-    /// to carry out; an owner command is sent.
+    /// Resolve against the focused pane, which may differ from the last activated session.
+    pub fn focused_state(&self) -> Option<&State> {
+        let target = self.focused_agent()?;
+        self.slot(&target.session)?.state.as_ref()
+    }
+
+    /// Bare names are shorthand only when unambiguous. Explicit scopes never fall through.
     pub fn command_line(&mut self, line: &str) -> Result<CommandLine, SendError> {
         let line = line.trim().trim_start_matches([':', '/']);
+        if let Some(text) = line.strip_prefix("invoke ") {
+            let recipient = self.focused_agent().ok_or(SendError::Empty)?;
+            let op = self
+                .focused_state()
+                .ok_or(SendError::Empty)?
+                .invoke(&recipient.agent, text)
+                .map_err(SendError::Operation)?;
+            let summary = text
+                .split_whitespace()
+                .next()
+                .unwrap_or("operation")
+                .to_owned();
+            return self
+                .request(&recipient, op, summary)
+                .map(CommandLine::Owner);
+        }
+        let local_only = line.starts_with("client:");
+        let owner_only = line.starts_with("owner:");
+        let line = line
+            .strip_prefix("client:")
+            .or_else(|| line.strip_prefix("owner:"))
+            .unwrap_or(line);
         let (name, args) = line.split_once(' ').unwrap_or((line, ""));
         if name.is_empty() {
             return Err(SendError::Empty);
         }
-        if let Some(entry) = ops::by_name(name) {
-            return Ok(CommandLine::Client(entry.action, args.trim().to_owned()));
+        let local = ops::by_name(name).filter(|_| !owner_only);
+        let known = !local_only
+            && self
+                .focused_state()
+                .is_some_and(|state| state.commands.iter().any(|c| c.name == name));
+        match (local, known) {
+            (Some(_), true) => return Err(SendError::AmbiguousCommand(name.to_owned())),
+            (Some(entry), false) => {
+                return Ok(CommandLine::Client(entry.action, args.trim().to_owned()));
+            }
+            (None, false) => return Err(SendError::UnknownCommand(name.to_owned())),
+            (None, true) => {}
         }
         let recipient = self.focused_agent().ok_or(SendError::Empty)?;
-        let known = self
-            .slot(&recipient.session)
-            .and_then(|slot| slot.state.as_ref())
-            .is_some_and(|state| state.commands.iter().any(|c| c.name == name));
-        if !known {
-            return Err(SendError::UnknownCommand(name.to_owned()));
-        }
         let op = Op::Command {
             agent: recipient.agent.clone(),
             line: line.to_owned(),

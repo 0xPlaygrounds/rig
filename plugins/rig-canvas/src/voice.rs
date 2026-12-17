@@ -31,7 +31,7 @@ use rig_native_voice::{
     MicMode, OnsetContext, ProviderProfile, UiActionResponse, UiCommandEnvelope, VoiceOutputEvent,
     VoiceProviderKind, VoiceRuntime, VoiceRuntimeConfig, VoiceRuntimeHandle, VoiceRuntimeStatus,
 };
-use rig_owner::wire::{Agent, Block, Picker};
+use rig_session_protocol::{Agent, Block, Picker};
 use rig_tui::RequestRedraw;
 use serde_json::{Value, json};
 
@@ -609,7 +609,7 @@ impl VoiceBridge {
                         state
                             .commands
                             .iter()
-                            .map(|c| json!({ "name": c.name, "help": c.help }))
+                            .map(|c| json!({ "name": c.name, "line":format!("owner:{}",c.name), "args":c.args, "help": c.help }))
                             .collect()
                     })
                     .unwrap_or_default();
@@ -630,6 +630,9 @@ impl VoiceBridge {
                     "stale": slot.stale,
                     "agents": agents,
                     "commands": commands,
+                    "operations": slot.state.as_ref().map(|state| state.operations.iter().take(24).map(|op| json!({
+                        "line":format!("invoke {}",op.address()),"help":op.help,"params":op.params,"unavailable":op.unavailable
+                    })).collect::<Vec<_>>()),
                     "pickers": pickers,
                 })
             })
@@ -670,6 +673,7 @@ impl VoiceBridge {
                     "summary": r.summary,
                     "outcome": r.outcome.label(),
                     "detail": outcome_detail(&r.outcome),
+                    "result": if let Outcome::Returned(data) = &r.outcome {Some(data)} else {None},
                     "final": r.outcome.is_final(),
                 })
             })
@@ -677,7 +681,7 @@ impl VoiceBridge {
 
         let catalog_ops: Vec<Value> = CATALOG
             .iter()
-            .map(|e| json!({ "name": e.name, "help": e.help }))
+            .map(|e| json!({ "name": e.name, "line":format!("client:{}",e.name), "help": e.help }))
             .collect();
 
         let onset = build_onset_context(client);
@@ -1342,7 +1346,9 @@ impl VoiceBridge {
         let (cmd_name, _) = normalized.split_once(' ').unwrap_or((normalized, ""));
 
         // Guard bare `:stop` from voice `command.run` unless an explicit worker recipient is named!
-        if cmd_name == "stop" && !has_explicit_recipient(envelope) {
+        if matches!(cmd_name, "stop" | "client:stop" | "owner:stop")
+            && !has_explicit_recipient(envelope)
+        {
             return err_response(
                 envelope.request_id,
                 "explicit_recipient_required",
@@ -2172,6 +2178,8 @@ fn send_error_response(request_id: u64, err: &SendError) -> UiActionResponse {
         SendError::Stale(_) => "stale_session",
         SendError::NoAgent(_) => "no_agent",
         SendError::Empty => "empty",
+        SendError::Operation(_) => "operation_unavailable",
+        SendError::AmbiguousCommand(_) => "ambiguous_command",
         SendError::UnknownCommand(_) => "unknown_command",
     };
     err_response(request_id, kind, &err.to_string(), Value::Null)
@@ -2918,7 +2926,7 @@ mod tests {
         ActionRecipient, ResolvedUtteranceQuote, UtteranceId, UtteranceProvenance,
         VirtualAudioBackend,
     };
-    use rig_owner::wire::{Command, CommandArgs, Item, Op, PickerItem, Role, State};
+    use rig_session_protocol::{Command, CommandArgs, Item, Op, PickerItem, Role, State};
 
     use super::*;
     use crate::client::link::{Event, FakeLink, SessionInfo};
@@ -2963,6 +2971,7 @@ mod tests {
         State {
             agents,
             agents_omitted: 0,
+            operations: Vec::new(),
             commands: vec![Command {
                 name: "model".to_owned(),
                 help: "Switch model".to_owned(),

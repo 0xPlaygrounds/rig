@@ -672,7 +672,17 @@ fn rail_text(client: &Client, ui: &ClientUi) -> String {
     let last = client
         .requests
         .last()
-        .map(|r| format!("{} {}", r.summary, r.outcome.label()))
+        .map(|r| match &r.outcome {
+            rig_native_client::Outcome::Returned(value) => {
+                let text = value
+                    .get("fallback")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| value.as_str())
+                    .map_or_else(|| value.to_string(), str::to_owned);
+                format!("{} · {}", r.summary, text)
+            }
+            other => format!("{} {}", r.summary, other.label()),
+        })
         .unwrap_or_default();
     let note = client.notes.last().cloned().unwrap_or_default();
     [mode.to_owned(), to, which, last, note]

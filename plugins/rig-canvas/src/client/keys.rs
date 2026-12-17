@@ -236,12 +236,8 @@ impl ClientUi {
             KeyCode::Tab if *kind == PromptKind::Command => {
                 let typed = line.text().to_owned();
                 if !typed.contains(' ') {
-                    let owner = owner_commands(client);
-                    let names = CATALOG
-                        .iter()
-                        .map(|e| e.name)
-                        .chain(owner.iter().map(String::as_str));
-                    let (common, matches) = complete(&typed, names);
+                    let names = command_names(client);
+                    let (common, matches) = complete(&typed, names.iter().map(String::as_str));
                     line.set(if matches.len() == 1 {
                         format!("{common} ")
                     } else {
@@ -394,10 +390,14 @@ impl ClientUi {
                     PickKey::Command { name, owner } => {
                         let takes_text = owner
                             && client
-                                .active()
-                                .and_then(|s| s.state.as_ref())
+                                .focused_state()
                                 .and_then(|s| s.commands.iter().find(|c| c.name == name))
-                                .is_some_and(|c| c.args == rig_owner::wire::CommandArgs::Text);
+                                .is_some_and(|c| c.args == rig_session_protocol::CommandArgs::Text);
+                        let name = if owner {
+                            format!("owner:{name}")
+                        } else {
+                            format!("client:{name}")
+                        };
                         if takes_text {
                             let mut line = LineInput::default();
                             line.set(format!("{name} "));
@@ -839,12 +839,25 @@ fn change_inner_word(editor: &mut Editor) {
     editor.set_cursor(start);
 }
 
-fn owner_commands(client: &Client) -> Vec<String> {
-    client
-        .active()
-        .and_then(|s| s.state.as_ref())
-        .map(|s| s.commands.iter().map(|c| c.name.clone()).collect())
-        .unwrap_or_default()
+fn command_names(client: &Client) -> Vec<String> {
+    let owners = client
+        .focused_state()
+        .map(|s| s.commands.as_slice())
+        .unwrap_or_default();
+    let mut names = Vec::new();
+    for op in CATALOG {
+        if !owners.iter().any(|c| c.name == op.name) {
+            names.push(op.name.to_owned());
+        }
+        names.push(format!("client:{}", op.name));
+    }
+    for op in owners {
+        if super::ops::by_name(&op.name).is_none() {
+            names.push(op.name.clone());
+        }
+        names.push(format!("owner:{}", op.name));
+    }
+    names
 }
 
 /// A crossterm key as a catalog key name: `SPC`, `C-o`, `g`, `Tab`.
@@ -996,19 +1009,19 @@ fn command_picker(client: &Client) -> Picker {
                     name: e.name.to_owned(),
                     owner: false,
                 },
-                e.name.to_owned(),
+                format!("client:{}", e.name),
                 Some(format!("{} · {}", e.help, e.keys.join(", "))),
             )
         })
         .collect();
-    if let Some(state) = client.active().and_then(|s| s.state.as_ref()) {
+    if let Some(state) = client.focused_state() {
         for c in &state.commands {
             items.push(item(
                 PickKey::Command {
                     name: c.name.clone(),
                     owner: true,
                 },
-                c.name.clone(),
+                format!("owner:{}", c.name),
                 Some(format!("/{} · {}", c.name, c.help)),
             ));
         }
@@ -1017,7 +1030,7 @@ fn command_picker(client: &Client) -> Picker {
 }
 
 /// A picker for an owner's question, bound to its id and revision.
-pub fn owner_picker(session: &str, p: &rig_owner::wire::Picker) -> Picker {
+pub fn owner_picker(session: &str, p: &rig_session_protocol::Picker) -> Picker {
     let items = p
         .items
         .iter()

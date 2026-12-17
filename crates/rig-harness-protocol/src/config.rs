@@ -291,6 +291,8 @@ while none does, until it says it is done.";
 Nothing changes until one is named.";
             off rig_native_host::HostPlugin, "rig-native-host", "Native iroh host", ["linux"], None,
                 "Expose managed Rig sessions to paired clients over iroh.";
+            off rig_attach::AttachPlugin, "rig-attach", "Persistent terminal", ["linux"], None,
+                "Join a managed Native Rig session from a terminal with rig attach.";
             off rig_owner::OwnerPlugin, "rig-owner", "Native session owner", ["linux"], None,
                 "An attachable Rig session with a private local socket.";
             off rig_canvas::CanvasPlugin, "rig-canvas", "Native window", ["linux"], None,

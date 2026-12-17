@@ -1,0 +1,16 @@
+[package]
+name = "rig-session-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+publish = false
+description = "Portable semantic wire types shared by Rig session owners and clients"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+
+serde_json.workspace = true

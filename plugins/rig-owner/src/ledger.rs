@@ -141,6 +141,7 @@ fn outcome(key: &Key, status: Status, detail: Option<&str>) -> Outcome {
         item: None,
         notices: Vec::new(),
         pickers: Vec::new(),
+        result: None,
     }
 }
 

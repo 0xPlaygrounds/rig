@@ -12,13 +12,18 @@ repository = "https://github.com/0xPlaygrounds/rig"
 workspace = true
 
 [dependencies]
+rig-session-protocol = { path = "../../crates/rig-session-protocol" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 bevy_ecs = { workspace = true }
+# The warning when an operation's name is taken.
+bevy_log = { workspace = true }
 rig-basics = { path = "../rig-basics", version = "0.48.0-rc.2", default-features = false }
 rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.2" }
+# Operations' parameters and results, described from their types.
+schemars = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 

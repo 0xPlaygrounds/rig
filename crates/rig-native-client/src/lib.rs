@@ -1,7 +1,7 @@
 //! Presentation-side session handles. No session store or prompt history.
 pub mod preview;
 use rig_native_link as link;
-use rig_owner::wire::{self, ClientLine, Op, OwnerLine, Status, Versioned};
+use rig_session_protocol::{self as wire, ClientLine, Op, OwnerLine, Status, Versioned};
 use std::{
     collections::{HashSet, VecDeque},
     fs, io,
@@ -36,6 +36,7 @@ pub enum Outcome {
     Accepted,
     Delivered,
     Completed,
+    Returned(serde_json::Value),
     Stopped,
     Unknown,
     Refused(String),
@@ -200,7 +201,7 @@ impl Outcome {
         match self {
             Self::Accepted => "accepted",
             Self::Delivered => "delivered",
-            Self::Completed => "completed",
+            Self::Completed | Self::Returned(_) => "completed",
             Self::Refused(_) => "refused",
             Self::Failed(_) => "failed",
             Self::Stopped => "stopped",
@@ -521,7 +522,7 @@ async fn exchange(
         },
         OwnerLine::Outcome(o)=>{
         if o.status.is_final(){pending.remove(&o.id);}
-        let detail=o.detail.unwrap_or_default();let result=match o.status{Status::Accepted=>Outcome::Accepted,Status::Delivered=>Outcome::Delivered,Status::Completed=>Outcome::Completed,Status::Failed=>Outcome::Failed(detail),Status::Refused=>Outcome::Refused(detail),Status::Stopped=>Outcome::Stopped,Status::Unknown=>Outcome::Unknown};sink.result(o.id,result);
+        let detail=o.detail.unwrap_or_default();let result=match o.status{Status::Accepted=>Outcome::Accepted,Status::Delivered=>Outcome::Delivered,Status::Completed=>o.result.map_or(Outcome::Completed,Outcome::Returned),Status::Failed=>Outcome::Failed(detail),Status::Refused=>Outcome::Refused(detail),Status::Stopped=>Outcome::Stopped,Status::Unknown=>Outcome::Unknown};sink.result(o.id,result);
         },
         OwnerLine::Error{id:Some(id),message,..}=>{pending.remove(&id);sink.result(id,Outcome::Refused(message));},
         OwnerLine::Error{id:None,message,..}=>return Err(io::Error::other(message)),

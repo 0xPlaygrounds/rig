@@ -15050,6 +15050,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rig-attach"
+version = "0.48.0-rc.2"
+dependencies = [
+ "bevy_ecs",
+ "ratatui",
+ "rig-harness",
+ "rig-native-client",
+ "rig-session-protocol",
+ "serde_json",
+ "unicode-segmentation",
+ "unicode-width 0.2.2",
+]
+
+[[package]]
 name = "rig-basics"
 version = "0.48.0-rc.2"
 dependencies = [
@@ -15165,7 +15179,7 @@ dependencies = [
  "rig-harness",
  "rig-native-client",
  "rig-native-voice",
- "rig-owner",
+ "rig-session-protocol",
  "rig-tui",
  "serde_json",
  "syntect",
@@ -15724,7 +15738,7 @@ version = "0.48.0-rc.2"
 dependencies = [
  "rig-harness-protocol",
  "rig-native-link",
- "rig-owner",
+ "rig-session-protocol",
  "serde_json",
  "tokio",
  "uuid",
@@ -15796,10 +15810,13 @@ name = "rig-owner"
 version = "0.48.0-rc.2"
 dependencies = [
  "bevy_ecs",
+ "bevy_log",
  "rig-basics",
  "rig-core",
  "rig-harness",
  "rig-harness-test-support",
+ "rig-session-protocol",
+ "schemars 1.2.1",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -15930,6 +15947,14 @@ dependencies = [
  "testcontainers",
  "tokio",
  "tokio-rusqlite",
+]
+
+[[package]]
+name = "rig-session-protocol"
+version = "0.48.0-rc.2"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

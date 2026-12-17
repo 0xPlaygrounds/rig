@@ -5,7 +5,7 @@
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use rig_owner::wire::{Agent, Block, CallStatus, Item, Role, State};
+use rig_session_protocol::{Agent, Block, CallStatus, Item, Role, State};
 
 use super::draft::Draft;
 use super::{Client, Slot};

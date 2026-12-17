@@ -16,10 +16,14 @@ refuses a path another owner listens on, and a peer of another user.
   answers `welcome`, the latest `state`, and the outcomes it keeps for that id.
 - **State:** each `state` replaces the one before. It holds a bounded, recent
   window of what a person may see: agents, transcripts, the reply in flight,
-  commands, pickers and notices. System prompts and plugin records are left out.
-- **Requests:** `message`, `command`, `stop`, `pick` and `close_picker`, each
-  with an id. A repeated id returns the outcome it has. Use `status` to ask
+  commands, operations, pickers and notices. System prompts and plugin records are left out.
+- **Requests:** `message`, `command`, `invoke`, `stop`, `pick` and
+  `close_picker`, each with an id. A repeated id returns the outcome it has. Use `status` to ask
   after a lost reply.
+- **Operations:** a plugin offers one with `add_operation`
+  (`rig_owner::operations`): a system with typed parameters and a typed
+  result, listed with their JSON Schemas. `invoke` names it by scope, name
+  and the revision listed, and is refused once that revision is gone.
 - **Outcomes:** `delivered` is not done, and a completed command may have
   started work that goes on.
 

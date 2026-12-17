@@ -6,7 +6,7 @@ rust-version.workspace = true
 license = "MIT"
 publish = false
 [dependencies]
-rig-owner = { path = "../../plugins/rig-owner" }
+rig-session-protocol = { path = "../rig-session-protocol" }
 rig-native-link = { path = "../rig-native-link" }
 rig-harness-protocol = { path = "../rig-harness-protocol" }
 serde_json.workspace = true

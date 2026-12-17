@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use rig_owner::wire::{Agent, Block, Command, CommandArgs, Item, Op, Role, State};
+use rig_session_protocol::{Agent, Block, Command, CommandArgs, Item, Op, Role, State};
 
 use super::draft::{DraftError, Recipient};
 use super::link::{Event, FakeLink, Outcome, SessionInfo};
@@ -52,6 +52,7 @@ fn state(agents: Vec<Agent>) -> State {
     State {
         agents,
         agents_omitted: 0,
+        operations: Vec::new(),
         commands: vec![Command {
             name: "model".to_owned(),
             help: "Choose a model".to_owned(),
@@ -358,7 +359,7 @@ fn catalog_names_and_keys_are_unique() {
 #[test]
 fn projection_shows_items_and_live_tail() {
     let mut a = agent("main", "main", true);
-    a.live = Some(rig_owner::wire::Live {
+    a.live = Some(rig_session_protocol::Live {
         blocks: vec![Block::Text {
             text: "streaming…".into(),
         }],
@@ -406,15 +407,15 @@ fn ctrl(ui: &mut ClientUi, client: &mut Client, editor: &mut Editor, c: char) ->
     )
 }
 
-fn owner_question(id: &str, revision: u64, multiple: bool) -> rig_owner::wire::Picker {
-    let item = |label: &str, parent: Option<usize>| rig_owner::wire::PickerItem {
+fn owner_question(id: &str, revision: u64, multiple: bool) -> rig_session_protocol::Picker {
+    let item = |label: &str, parent: Option<usize>| rig_session_protocol::PickerItem {
         label: label.into(),
         detail: None,
         more: None,
         checked: false,
         parent,
     };
-    rig_owner::wire::Picker {
+    rig_session_protocol::Picker {
         id: id.into(),
         revision,
         agent: Some("main".into()),
@@ -687,4 +688,37 @@ fn ctrl_c_and_focus_loss_are_never_swallowed() {
     ui.focus_lost();
     assert!(ui.which_key.is_empty() && ui.keys.typed().is_empty());
     assert_eq!(ctrl(&mut ui, &mut client, &mut editor, 'c'), Effect::Pass);
+}
+
+#[test]
+fn collisions_require_scope_and_cannot_fall_through_to_another_host() {
+    let (mut client, links) = attached(&["a", "b"]);
+    let mut a = state(vec![agent("main", "main", true)]);
+    a.commands.push(Command {
+        name: "new".into(),
+        help: "Remote new".into(),
+        args: CommandArgs::Text,
+    });
+    links[0].push(Event::State {
+        incarnation: "inc1".into(),
+        seq: 2,
+        state: a,
+    });
+    client.poll();
+    client.switch_session("a");
+    assert!(client.command_line(":new foo").is_err());
+    assert!(matches!(
+        client.command_line(":client:new foo"),
+        Ok(CommandLine::Client(Action::New, _))
+    ));
+    assert!(links[0].sent().is_empty());
+    assert!(matches!(
+        client.command_line(":owner:new foo"),
+        Ok(CommandLine::Owner(_))
+    ));
+    assert!(matches!(&links[0].sent()[0].1, Op::Command {line,..} if line=="new foo"));
+    client.switch_session("b");
+    assert!(client.command_line(":owner:new foo").is_err());
+    assert!(client.command_line(":client:model foo").is_err());
+    assert!(links[1].sent().is_empty());
 }

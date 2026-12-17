@@ -24,6 +24,7 @@ use rig_harness_test_support::{
 };
 
 use crate::OwnerPlugin;
+use crate::operations::{AppOperationsExt, Call, Operation, Refused, Unavailable};
 use crate::plugin::{FRONT, SocketPath};
 use crate::wire::{
     Block, CLIENT_LINE_LIMIT, CallStatus, ClientLine, ErrorCode, Mode, OWNER_LINE_LIMIT, Op,
@@ -618,4 +619,199 @@ fn a_socket_is_private_and_has_one_owner() {
     fs::remove_file(&path).expect("removed");
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).expect("opened");
     assert!(bind(&path).is_err(), "others can enter the directory");
+}
+
+/// The notes kept, each with its tags.
+#[derive(Resource, Default)]
+struct Kept(Vec<(String, Vec<String>)>);
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct Keep {
+    title: String,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct KeptAt {
+    index: usize,
+    tags: usize,
+}
+
+fn keep(In(call): In<Call<Keep>>, mut kept: ResMut<Kept>) -> Result<KeptAt, Refused> {
+    if call.params.title.is_empty() {
+        return Err(Refused::new("a note needs a title"));
+    }
+    let tags = call.params.tags.len();
+    kept.0.push((call.params.title, call.params.tags));
+    Ok(KeptAt {
+        index: kept.0.len() - 1,
+        tags,
+    })
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct Tell {
+    lines: Vec<String>,
+}
+
+/// Sends the agent the lines as one message of the user's, word for word.
+fn tell(In(call): In<Call<Tell>>, mut commands: Commands) -> Result<usize, Refused> {
+    let text = call.params.lines.join("\n");
+    commands.trigger(Deliver::new(call.agent, text.clone(), DeliveryMode::Steer).literal());
+    Ok(text.len())
+}
+
+impl Owner {
+    fn invoke(&self, name: &str, revision: u64, params: serde_json::Value) -> Op {
+        Op::Invoke {
+            agent: self.id.clone(),
+            scope: "notes".into(),
+            name: name.into(),
+            revision,
+            params,
+        }
+    }
+
+    /// Adds the `keep` operation, and its revision.
+    fn keeps(&mut self) -> u64 {
+        self.app.init_resource::<Kept>();
+        let keep = self.app.add_operation("notes", "keep", "Keep a note", keep);
+        let keep = keep.expect("registered");
+        let operation = self.app.world().get::<Operation>(keep);
+        operation.expect("an operation").revision()
+    }
+}
+
+/// Whether every one of `ids` has a final outcome.
+fn settled(client: &Client, ids: &[&str]) -> bool {
+    let status = |id: &&str| client.status(id).is_some_and(Status::is_final);
+    ids.iter().all(status)
+}
+
+fn detail(client: &Client, id: &str) -> String {
+    let told = client.outcomes.get(id).and_then(|told| told.detail.clone());
+    told.unwrap_or_default()
+}
+
+#[test]
+fn an_operation_is_listed_with_its_types_and_runs_once_per_request() {
+    let mut owner = owner("ro-operation", vec![]);
+    let revision = owner.keeps();
+    let mut client = owner.attach("a");
+    owner.until(&mut client, |client| {
+        client.state.as_ref().is_some_and(|state| !state.operations.is_empty())
+    });
+    let listed = client.state.clone().map(|state| state.operations).unwrap_or_default();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    let listed = listed.first().expect("an operation");
+    assert_eq!((listed.scope.as_str(), listed.name.as_str()), ("notes", "keep"));
+    assert_eq!((listed.revision, &listed.unavailable), (revision, &None));
+    assert!(listed.params.pointer("/properties/title").is_some(), "{listed:?}");
+    assert!(listed.result.pointer("/properties/index").is_some(), "{listed:?}");
+    let note = serde_json::json!({"title": "one", "tags": ["x", "y"]});
+    client.request("1", owner.invoke("keep", revision, note.clone()));
+    client.request("1", owner.invoke("keep", revision, note));
+    client.request("1", owner.invoke("keep", revision, serde_json::json!({"title": "other"})));
+    client.request("untitled", owner.invoke("keep", revision, serde_json::json!({"title": ""})));
+    client.request("unfit", owner.invoke("keep", revision, serde_json::json!({"tags": 3})));
+    client.request("stale", owner.invoke("keep", revision + 1, serde_json::json!({"title": "s"})));
+    client.request("nosuch", owner.invoke("lose", revision, serde_json::json!({"title": "n"})));
+    let nobody = Op::Invoke {
+        agent: "nobody".into(),
+        scope: "notes".into(),
+        name: "keep".into(),
+        revision,
+        params: serde_json::json!({"title": "n"}),
+    };
+    client.request("nobody", nobody);
+    let refused = ["untitled", "unfit", "stale", "nosuch", "nobody"];
+    owner.until(&mut client, |client| {
+        settled(client, &["1"]) && settled(client, &refused) && !client.errors.is_empty()
+    });
+    assert_eq!(client.errors, [(Some("1".into()), ErrorCode::Conflict)]);
+    let told = client.outcomes.get("1").expect("an outcome");
+    assert_eq!(told.status, Status::Completed);
+    assert_eq!(told.result, Some(serde_json::json!({"index": 0, "tags": 2})));
+    for id in refused {
+        assert_eq!(client.status(id), Some(Status::Refused), "{id}");
+        assert_eq!(client.outcomes.get(id).and_then(|told| told.result.clone()), None);
+    }
+    assert!(detail(&client, "untitled").contains("needs a title"));
+    assert!(detail(&client, "unfit").contains("do not fit"));
+    assert!(detail(&client, "stale").contains("changed"));
+    assert!(detail(&client, "nosuch").contains("no operation lose"));
+    let kept = &owner.app.world().resource::<Kept>().0;
+    assert_eq!(kept.as_slice(), [("one".to_owned(), vec!["x".to_owned(), "y".to_owned()])]);
+}
+
+#[test]
+fn another_operation_sends_the_agent_its_lines_word_for_word() {
+    let mut owner = owner("ro-operation-tell", vec![reply("Read.")]);
+    let tell = owner.app.add_operation("notes", "tell", "Tell the agent", tell);
+    let tell = owner.app.world().get::<Operation>(tell.expect("registered"));
+    let revision = tell.expect("an operation").revision();
+    let mut client = owner.attach("a");
+    let lines = serde_json::json!({"lines": ["/note not a command", "\tsecond"]});
+    client.request("1", owner.invoke("tell", revision, lines));
+    owner.until(&mut client, |client| {
+        settled(client, &["1"]) && blocks(client, Role::Assistant) == [text("Read.")]
+    });
+    let told = client.outcomes.get("1").expect("an outcome");
+    let said = "/note not a command\n\tsecond";
+    assert_eq!((told.status, &told.result), (Status::Completed, &Some(said.len().into())));
+    assert_eq!(blocks(&client, Role::User), [text(said)]);
+    assert!(owner.noted().is_empty());
+    assert_eq!(owner.model.request_count(), 1);
+}
+
+#[test]
+fn an_operation_removed_or_registered_again_refuses_what_was_seen_before() {
+    let mut owner = owner("ro-operation-reload", vec![]);
+    let seen = owner.keeps();
+    let other = owner.app.add_operation("notes", "tell", "Tell the agent", tell);
+    assert!(other.is_some());
+    // The name is taken while its operation lives.
+    assert!(owner.app.add_operation("notes", "keep", "Again", keep).is_none());
+    let mut client = owner.attach("a");
+    let named = |client: &Client| -> Vec<(String, u64, Option<String>)> {
+        let state = client.state.clone().unwrap_or_default();
+        let listed = state.operations.into_iter();
+        listed.map(|it| (it.name, it.revision, it.unavailable)).collect()
+    };
+    let mut operations = owner.app.world_mut().query::<(Entity, &Operation)>();
+    let found = operations.iter(owner.app.world()).find(|(_, it)| it.name() == "keep");
+    let entity = found.map(|(entity, _)| entity).expect("the operation");
+    owner.app.world_mut().despawn(entity);
+    owner.until(&mut client, |client| {
+        let named = named(client);
+        named.len() == 1 && named.iter().all(|(name, ..)| name == "tell")
+    });
+    let note = |title: &str| serde_json::json!({"title": title});
+    client.request("gone", owner.invoke("keep", seen, note("gone")));
+    owner.until(&mut client, |client| settled(client, &["gone"]));
+    assert_eq!(client.status("gone"), Some(Status::Refused));
+    // Registered again, it is another: the revision seen is refused.
+    let now = owner.keeps();
+    assert_ne!(seen, now);
+    client.request("old", owner.invoke("keep", seen, note("old")));
+    client.request("new", owner.invoke("keep", now, note("new")));
+    owner.until(&mut client, |client| settled(client, &["old", "new"]));
+    assert_eq!(client.status("old"), Some(Status::Refused));
+    assert_eq!(client.status("new"), Some(Status::Completed));
+    // One that cannot run now says why, and stays listed.
+    let mut operations = owner.app.world_mut().query::<(Entity, &Operation)>();
+    let found = operations.iter(owner.app.world()).find(|(_, it)| it.name() == "keep");
+    let entity = found.map(|(entity, _)| entity).expect("the operation");
+    let why = Unavailable("no notebook is open".into());
+    owner.app.world_mut().entity_mut(entity).insert(why);
+    client.request("shut", owner.invoke("keep", now, note("shut")));
+    owner.until(&mut client, |client| {
+        let shut = Some("no notebook is open".to_owned());
+        settled(client, &["shut"]) && named(client).contains(&("keep".into(), now, shut))
+    });
+    assert_eq!(client.status("shut"), Some(Status::Refused));
+    assert_eq!(detail(&client, "shut"), "no notebook is open");
+    let kept: Vec<_> = owner.app.world().resource::<Kept>().0.iter().map(|it| it.0.clone()).collect();
+    assert_eq!(kept, ["new"]);
 }

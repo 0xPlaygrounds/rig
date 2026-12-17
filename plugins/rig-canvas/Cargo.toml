@@ -12,6 +12,7 @@ repository = "https://github.com/0xPlaygrounds/rig"
 workspace = true
 
 [dependencies]
+rig-session-protocol = { path = "../../crates/rig-session-protocol" }
 base64 = { workspace = true }
 bevy = { workspace = true, features = [
     "std",
@@ -47,7 +48,6 @@ rig-core = { workspace = true }
 rig-ecs = { path = "../../crates/rig-ecs", version = "0.48.0-rc.2" }
 rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.2" }
 rig-tui = { path = "../rig-tui", version = "0.48.0-rc.2" }
-rig-owner = { path = "../rig-owner" }
 rig-native-client = { path = "../../crates/rig-native-client" }
 rig-native-voice = { path = "../../crates/rig-native-voice" }
 tokio = { workspace = true, features = ["sync"] }

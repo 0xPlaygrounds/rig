@@ -6,7 +6,7 @@
 //! reader skips intermediate ones.
 //!
 //! ```
-//! use rig_owner::wire::{ClientLine, Op, Versioned};
+//! use rig_session_protocol::{ClientLine, Op, Versioned};
 //!
 //! let line = Versioned::new(ClientLine::Request {
 //!     id: "6f1c".into(),
@@ -92,6 +92,19 @@ pub enum Op {
         /// When a busy agent's model gets it.
         #[serde(default)]
         mode: Mode,
+    },
+    /// Invoke the version of a typed operation the client inspected.
+    Invoke {
+        /// Stable agent id on this owner.
+        agent: String,
+        /// Plugin-defined namespace, never an ECS entity id.
+        scope: String,
+        /// Operation name within its namespace.
+        name: String,
+        /// Opaque per-registration version within the owner incarnation.
+        revision: u64,
+        /// Arguments to be decoded and checked by the owner.
+        params: serde_json::Value,
     },
     /// Run a slash command.
     Command {
@@ -208,6 +221,9 @@ pub struct Outcome {
     /// The transcript item the message became ([`Item::id`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<String>,
+    /// Optional typed output, correlated to the original request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
     /// What the command said.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<Notice>,
@@ -252,6 +268,9 @@ pub struct State {
     /// How many agents were left out.
     #[serde(default)]
     pub agents_omitted: usize,
+    /// Additive extension: absent on owners without typed operations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operations: Vec<Operation>,
     /// The slash commands, by name.
     pub commands: Vec<Command>,
     /// The open pickers, oldest first.
@@ -502,4 +521,79 @@ pub enum Level {
     Warn,
     /// An error.
     Error,
+}
+
+/// An owner's portable description of a plugin-provided operation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Operation {
+    /// Plugin-defined namespace.
+    pub scope: String,
+    /// Local command name, unique within the scope.
+    pub name: String,
+    /// Human-readable help; data, never executable instructions.
+    pub help: String,
+    /// Registration version. Unrelated catalog edits do not change it.
+    pub revision: u64,
+    /// Argument JSON schema.
+    pub params: serde_json::Value,
+    /// Response JSON schema.
+    pub result: serde_json::Value,
+    /// Why an installed operation cannot currently be invoked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
+}
+
+/// Why an invocation could not be bound to the advertised operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InvokeError {
+    Syntax,
+    Stale,
+    Unavailable(String),
+    Arguments,
+}
+impl std::fmt::Display for InvokeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Syntax => f.write_str("usage: invoke scope/name@revision {JSON arguments}"),
+            Self::Stale => f.write_str("operation absent or changed; rediscover it"),
+            Self::Unavailable(why) => write!(f, "unavailable: {why}"),
+            Self::Arguments => f.write_str("arguments must be valid JSON"),
+        }
+    }
+}
+impl std::error::Error for InvokeError {}
+impl Operation {
+    /// Scoped spelling for palettes, keyboards and voice tools.
+    pub fn address(&self) -> String {
+        format!("{}/{}@{}", self.scope, self.name, self.revision)
+    }
+}
+impl State {
+    /// Resolve only a versioned operation in this owner's catalog. The owner
+    /// revalidates both the request incarnation and the operation revision.
+    pub fn invoke(&self, agent: &str, text: &str) -> Result<Op, InvokeError> {
+        let (address, json) = text
+            .trim()
+            .split_once(char::is_whitespace)
+            .unwrap_or((text.trim(), "{}"));
+        let (path, rev) = address.rsplit_once('@').ok_or(InvokeError::Syntax)?;
+        let revision = rev.parse::<u64>().map_err(|_| InvokeError::Syntax)?;
+        let (scope, name) = path.split_once('/').ok_or(InvokeError::Syntax)?;
+        let op = self
+            .operations
+            .iter()
+            .find(|o| o.scope == scope && o.name == name && o.revision == revision)
+            .ok_or(InvokeError::Stale)?;
+        if let Some(reason) = &op.unavailable {
+            return Err(InvokeError::Unavailable(reason.clone()));
+        }
+        let params = serde_json::from_str(json).map_err(|_| InvokeError::Arguments)?;
+        Ok(Op::Invoke {
+            agent: agent.into(),
+            scope: scope.into(),
+            name: name.into(),
+            revision,
+            params,
+        })
+    }
 }

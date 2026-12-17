@@ -241,6 +241,7 @@ fn state(world: &mut World) -> State {
         agents,
         agents_omitted,
         commands,
+        operations: crate::operations::listed(world),
         pickers: pickers(world),
         notices: world.resource::<Notices>().kept.iter().cloned().collect(),
     }

@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-pub use rig_owner::wire::{Op, State};
+pub use rig_session_protocol::{Op, State};
 
 pub use rig_native_client::{
     Connection, Event, HostId, Outcome, RequestId, SessionId, SessionInfo,

@@ -12,10 +12,12 @@
 //! # }
 //! ```
 
-pub mod wire;
+pub use rig_session_protocol as wire;
 
 #[cfg(unix)]
 mod ledger;
+#[cfg(unix)]
+pub mod operations;
 #[cfg(unix)]
 mod project;
 #[cfg(unix)]
