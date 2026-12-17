@@ -138,6 +138,32 @@ These checks cover service calls only. Native programs, including Cargo
 build scripts, are not confined by tool grants. Do not grant Cargo to an
 agent that must be restricted to approved filesystem access.
 
+## Experimental request focus
+
+The unpublished [Focus example](../../corpus/base/src/focus.rs) is not
+a bundled plugin. In a test harness with `corpus_base::focus::FocusPlugin`
+and Rust code mode registered, grant both `cargo` and `focus_memory`.
+The service checks for a live parent named `cargo` on the active turn.
+Use a trusted plugin set that reserves that name for Rust code mode. Copy [guest/focus.rs](guest/focus.rs)
+to `src/bin/focus.rs` in the home package with `rig_host` enabled.
+
+```json
+{"project":"home","args":["run","-q","--bin","focus","--","read"]}
+```
+
+`read` lists eligible tool exchanges, estimated history sizes and the last
+turn request's usage when reported. Leading message overlap is not a cache
+hit measurement. Pass the returned `selection_version` as one argument in
+`preview VERSION ID ...` or `set VERSION ID ...` with the complete set of
+exchange IDs to hide on this branch. `set VERSION` with no IDs proposes
+restoring all available exchanges. IDs are local to the current conversation.
+The proposal requires every tool in the proposing reply to succeed and a
+subsequent accepted model reply. Check `read` again after an interruption.
+
+Focus is not a privacy boundary. Compaction still sees canonical messages and
+can remove the originals. If `available` becomes false, use `reset VERSION` to clear
+the selection. This cannot recover records lost to compaction.
+
 ## Calling Rig tools
 
 Only the selected home executable gets the live `rig_host` connection.
