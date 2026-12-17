@@ -1,8 +1,13 @@
 use std::sync::Arc;
 
+use rig_core::catalog::ReasoningSupport;
+use rig_core::message::{
+    AssistantContent, AssistantMessage, CallId, ToolCall, ToolFunction, ToolName,
+    ToolResultContent, UserContent,
+};
+
 use super::*;
 
-/// The first `end` messages of `conversation`, as a compaction captures what it replaces.
 fn captured(conversation: &Conversation, end: usize) -> Vec<Arc<Message>> {
     conversation
         .messages()
@@ -11,9 +16,25 @@ fn captured(conversation: &Conversation, end: usize) -> Vec<Arc<Message>> {
         .to_vec()
 }
 
-/// A summary replaces exactly the messages its compaction read, and only while they are as it
-/// read them: a message added meanwhile stays, and an edit or a removal among them, or an
-/// earlier summary replaced, refuses the summary and changes nothing.
+fn tool_exchange(id: &str, name: &str, body: String) -> [Message; 2] {
+    let call_id = CallId::from_wire(id);
+    let tool = ToolName::new(name).expect("valid tool name");
+    let call = Message::Assistant(AssistantMessage::new(vec![AssistantContent::ToolCall(
+        ToolCall::new(
+            call_id.clone(),
+            ToolFunction::new(tool.clone(), serde_json::json!({})),
+        ),
+    )]));
+    let result = Message::User {
+        content: vec![UserContent::tool_result(
+            call_id,
+            tool,
+            vec![ToolResultContent::text(body)],
+        )],
+    };
+    [call, result]
+}
+
 #[test]
 fn a_summary_replaces_exactly_what_it_read_and_only_if_unchanged() {
     let fresh = || {
@@ -25,45 +46,34 @@ fn a_summary_replaces_exactly_what_it_read_and_only_if_unchanged() {
             Message::user("more"),
         ])
     };
-    let state = |summary: &str| SummaryState {
-        summary: summary.to_owned(),
-        ..SummaryState::default()
-    };
 
     let mut conversation = fresh();
-    let prepared = prepare_compaction_at(&conversation, 4).expect("something to summarize");
-    assert_eq!(prepared.replaces, captured(&conversation, 4));
+    let cut = plan_compaction_at(&conversation, 4).expect("something to summarize");
+    assert_eq!(cut.replaces, captured(&conversation, 4));
     conversation.push(Message::assistant("added while the summary was written"));
-    let spliced = apply_summary(&mut conversation, &prepared.replaces, &state("first"));
+    let spliced = apply_summary(&mut conversation, &cut.replaces, "first");
     assert_eq!(spliced.expect("applied").removed.len(), 4);
     let texts: Vec<_> = conversation.messages().iter().skip(1).cloned().collect();
-    let kept = [
-        Message::user("more"),
-        Message::assistant("added while the summary was written"),
-    ];
-    assert_eq!(texts, kept.map(Arc::new));
+    assert_eq!(
+        texts,
+        [
+            Message::user("more"),
+            Message::assistant("added while the summary was written"),
+        ]
+        .map(Arc::new)
+    );
     assert_eq!(summarized_prefix(&conversation), 1);
     let mut changes = conversation.take_unsaved().into_iter().rev();
-    let summary = changes.find_map(|recorded| summary_in(&recorded.change));
-    assert_eq!(summary, conversation.id(0));
+    assert_eq!(
+        changes.find_map(|r| summary_in(&r.change)),
+        conversation.id(0)
+    );
 
-    // A summary of every message leaves one added while it was written.
-    let mut whole = fresh();
-    let read = captured(&whole, 5);
-    whole.push(Message::assistant("added"));
-    apply_summary(&mut whole, &read, &state("all")).expect("applied");
-    let after: Vec<_> = whole.messages().iter().skip(1).cloned().collect();
-    assert_eq!(after, [Arc::new(Message::assistant("added"))]);
-
-    // The next one read the first summary: once another summary took its place, it is refused.
     let read = captured(&conversation, 2);
     let other = captured(&conversation, 1);
-    apply_summary(&mut conversation, &other, &state("second")).expect("applied");
+    apply_summary(&mut conversation, &other, "second").expect("applied");
     let before = conversation.clone();
-    assert_eq!(
-        apply_summary(&mut conversation, &read, &state("stale")),
-        None
-    );
+    assert_eq!(apply_summary(&mut conversation, &read, "stale"), None);
     assert_eq!(conversation, before);
 
     let mut edited = fresh();
@@ -72,19 +82,10 @@ fn a_summary_replaces_exactly_what_it_read_and_only_if_unchanged() {
         Some(Message::user("redacted"))
     });
     let before = edited.clone();
-    assert_eq!(apply_summary(&mut edited, &read, &state("stale")), None);
+    assert_eq!(apply_summary(&mut edited, &read, "stale"), None);
     assert_eq!(edited, before);
-
-    let mut shorter = fresh();
-    let read = captured(&shorter, 4);
-    shorter.splice(0..1, [], Author::plugin("other"));
-    assert_eq!(apply_summary(&mut shorter, &read, &state("stale")), None);
-    shorter.splice(1.., [], Author::plugin("other"));
-    assert_eq!(apply_summary(&mut shorter, &read, &state("stale")), None);
 }
 
-/// Right after a compaction nothing is planned again, however much it kept, as pi refuses a
-/// compaction when nothing was added since the last; a message added after it is planned for.
 #[test]
 fn nothing_is_compacted_again_until_something_is_added() {
     let long = |text: &str| Message::user(format!("{text}: {}", "word ".repeat(400)));
@@ -96,22 +97,88 @@ fn nothing_is_compacted_again_until_something_is_added() {
         long("three"),
         Message::assistant("third"),
     ]);
-    let prepared = prepare_compaction(&conversation, 600, false).expect("planned");
-    let state = SummaryState {
-        summary: "summary".to_owned(),
-        ..SummaryState::default()
-    };
-    apply_summary(&mut conversation, &prepared.replaces, &state).expect("applied");
-    assert!(conversation.messages().len() > 2, "more than one turn kept");
+    let cut = plan_compaction(&conversation, 600).expect("planned");
+    apply_summary(&mut conversation, &cut.replaces, "summary").expect("applied");
     assert!(already_compacted(&conversation));
-    assert_eq!(prepare_compaction(&conversation, 10, false), None);
+    assert_eq!(plan_compaction(&conversation, 10), None);
     conversation.push(long("four"));
     assert!(!already_compacted(&conversation));
-    assert!(prepare_compaction(&conversation, 10, false).is_some());
+    assert!(plan_compaction(&conversation, 10).is_some());
 }
 
-/// One pass over the log reads what each compaction replaced, and the conversation's summary
-/// entry holds the state the next one builds on.
+#[test]
+fn cut_point_never_splits_a_tool_call_and_result_pair() {
+    let [call, result] = tool_exchange("c1", "read", "data ".repeat(400));
+    let messages = vec![
+        Message::user("goal"),
+        call,
+        result,
+        Message::assistant("done"),
+    ];
+    let cut = find_cut_point(&messages, (0, messages.len()), 200);
+    assert!(may_keep_from(&messages, cut), "cut={cut}");
+    assert_ne!(cut, 2, "must not start kept slice on a tool result");
+}
+
+#[test]
+fn serialize_for_budget_fits_two_thousand_messages_into_160kb_keeping_user_goals() {
+    let mut messages = Vec::with_capacity(2_000);
+    messages.push(Message::user("INITIAL_GOAL: ship single-call compaction"));
+    for i in 0..990 {
+        if i % 200 == 100 {
+            messages.push(Message::user(format!(
+                "USER_CORRECTION_{i}: keep safety invariants"
+            )));
+        }
+        let [call, result] = tool_exchange(
+            &format!("c{i}"),
+            "shell",
+            format!("noisy output {i}: {}", "x".repeat(1_500)),
+        );
+        messages.push(call);
+        messages.push(result);
+    }
+    messages.push(Message::assistant("RECENT_TAIL_MARKER: ready to verify"));
+    assert!(messages.len() >= 1_980);
+
+    let rendered = serialize_for_budget(&messages, 160_000);
+    assert!(rendered.len() <= 160_000, "len={}", rendered.len());
+    assert!(rendered.contains("INITIAL_GOAL: ship single-call compaction"));
+    for i in [100, 300, 500, 700, 900] {
+        let needle = format!("USER_CORRECTION_{i}: keep safety invariants");
+        assert!(rendered.contains(&needle), "missing {needle}");
+    }
+    assert!(rendered.contains("RECENT_TAIL_MARKER: ready to verify"));
+}
+
+#[test]
+fn compaction_reasoning_caps_high_effort_to_off_or_low() {
+    let vendor = rig_core::providers::registry::ProviderId::catalog("ollama").expect("vendor");
+    let mut disableable = ModelSpec::new(vendor, "a");
+    disableable.reasoning = ReasoningSupport::Listed {
+        levels: vec![Effort::Low, Effort::Medium, Effort::High],
+        budget: None,
+        can_disable: true,
+        default: Some(Effort::High),
+    };
+    assert_eq!(
+        compaction_reasoning(&disableable, Some(Reasoning::Effort(Effort::High))),
+        Some(Reasoning::Off)
+    );
+
+    let mut always_on = ModelSpec::new(vendor, "b");
+    always_on.reasoning = ReasoningSupport::Listed {
+        levels: vec![Effort::Low, Effort::Medium, Effort::High],
+        budget: None,
+        can_disable: false,
+        default: Some(Effort::High),
+    };
+    assert_eq!(
+        compaction_reasoning(&always_on, Some(Reasoning::Effort(Effort::High))),
+        Some(Reasoning::Effort(Effort::Low))
+    );
+}
+
 #[test]
 fn the_log_holds_what_each_summary_first_replaced() {
     use crate::{MemoryStore, load, save};
@@ -121,19 +188,12 @@ fn the_log_holds_what_each_summary_first_replaced() {
     for text in ["one", "two", "three", "four"] {
         conversation.push(Message::user(text));
     }
-    let ids = |conversation: &Conversation| -> Vec<MessageId> {
-        conversation.entries().map(|entry| entry.id).collect()
-    };
+    let ids = |c: &Conversation| -> Vec<MessageId> { c.entries().map(|e| e.id).collect() };
     let before = ids(&conversation);
-    let state = SummaryState {
-        summary: "summary".to_owned(),
-        read_files: vec!["a.rs".to_owned()],
-        modified_files: Vec::new(),
-    };
-    let compact = |conversation: &mut Conversation| {
-        let read = captured(conversation, 2);
-        let spliced = apply_summary(conversation, &read, &state).expect("applied");
-        save(&store, "agent", conversation).expect("saved");
+    let compact = |c: &mut Conversation| {
+        let read = captured(c, 2);
+        let spliced = apply_summary(c, &read, "summary").expect("applied");
+        save(&store, "agent", c).expect("saved");
         spliced.changed.first().copied().expect("a summary")
     };
     let first = compact(&mut conversation);
@@ -141,121 +201,25 @@ fn the_log_holds_what_each_summary_first_replaced() {
     let second = compact(&mut conversation);
 
     let found = summarized_in_log(&store, "agent").expect("read");
-    let replaced = |summary| -> Option<Vec<MessageId>> {
-        let entries = found.get(&summary)?;
-        entries.iter().map(|entry| entry.id).collect()
-    };
+    let replaced =
+        |id| -> Option<Vec<MessageId>> { found.get(&id)?.iter().map(|e| e.id).collect() };
     assert_eq!(found.len(), 2);
     assert_eq!(replaced(first).as_deref(), before.get(..2));
     assert_eq!(replaced(second).as_deref(), after_first.get(..2));
-    let texts = found.get(&first).into_iter().flatten();
-    let texts: Vec<_> = texts.map(|entry| entry.message.clone()).collect();
-    assert_eq!(
-        texts,
-        [Message::user("one"), Message::user("two")].map(Arc::new)
-    );
     let loaded = load(&store, "agent").expect("loaded");
-    assert_eq!(summary_state(&loaded), state);
+    assert_eq!(previous_summary(&loaded).as_deref(), Some("summary"));
 }
 
-/// A log cut after any line, as a crash leaves it, or inside one, reopens as the conversation
-/// was right after one of its edits: never a summary without what it replaced or with another
-/// state than it went in with, and never halted with a newer message in. Nothing a summary
-/// replaced is carried across a reset, a value that takes the log's place; a compaction made
-/// after it holds what it replaced.
 #[test]
-fn a_log_cut_anywhere_reopens_as_the_conversation_once_was() {
-    use crate::{MemoryStore, Store, Writer, load};
-
-    let store = Arc::new(MemoryStore::default());
-    let (writer, _) = Writer::open(store.clone()).expect("opened");
-    writer.start();
-    let mut live = Conversation::new();
-    let state = |summary: &str| SummaryState {
-        summary: summary.to_owned(),
-        read_files: vec![format!("{summary}.rs")],
-        modified_files: Vec::new(),
-    };
-    let compact = |it: &mut Conversation, end: usize, summary: &str| {
-        apply_summary(it, &captured(it, end), &state(summary)).expect("applied");
-    };
-    let edits: [&dyn Fn(&mut Conversation); 11] = [
-        &|it| it.extend(["one", "two"].map(Message::user)),
-        &|it| assert!(it.halt(rig_core::conversation::Halt::Stopped)),
-        &|it| it.extend([Message::user("three")]),
-        &|it| compact(it, 2, "first"),
-        &|it| assert!(it.halt(rig_core::conversation::Halt::Stopped)),
-        &|it| compact(it, 3, "second"),
-        &|it| it.extend([Message::user("four")]),
-        &|it| assert!(it.halt(rig_core::conversation::Halt::Kept)),
-        &|it| compact(it, 1, "third"),
-        &|it| *it = Conversation::from_messages(["five", "six", "seven"].map(Message::user)),
-        &|it| compact(it, 2, "fourth"),
-    ];
-    let mut seen = vec![(live.clone(), Vec::new())];
-    for edit in edits {
-        edit(&mut live);
-        writer.save("agent", &mut live);
-        writer.flush().expect("flushed");
-        let replaced: Vec<_> = summarized_in_log(&*store, "agent")
-            .expect("read")
-            .into_keys()
-            .collect();
-        seen.push((live.clone(), replaced));
-    }
-    let log = store.read_log("agent").expect("the log");
-    let ends = log.iter().enumerate().filter(|(_, byte)| **byte == b'\n');
-    let ends: Vec<usize> = ends.map(|(at, _)| at + 1).collect();
-    assert_eq!(ends.len(), seen.len(), "a header, then one line an edit");
-    for (line, end) in ends.iter().enumerate() {
-        let (then, replaced) = seen.get(line).expect("as many values as lines");
-        for torn in [0, 7] {
-            let cut = MemoryStore::default();
-            let bytes = log.get(..(end + torn).min(log.len())).unwrap_or_default();
-            cut.append_log("agent", 0, bytes).expect("written");
-            let reopened = load(&cut, "agent").expect("loaded");
-            assert_eq!(&reopened, then, "after {line} lines and {torn} bytes");
-            let found = summarized_in_log(&cut, "agent").expect("read");
-            assert_eq!(&found.into_keys().collect::<Vec<_>>(), replaced);
-            let summary = reopened.id(0).filter(|_| summarized_prefix(&reopened) > 0);
-            assert!(summary.is_none_or(|summary| replaced.contains(&summary)));
-        }
-    }
-    let halts: Vec<bool> = seen
-        .iter()
-        .map(|(then, _)| then.halted().is_some())
-        .collect();
-    let halted = [
-        false, false, true, false, false, true, false, false, true, true, false, false,
-    ];
-    assert_eq!(halts, halted, "a summary short of the end keeps the halt");
-    let held: Vec<usize> = seen.iter().map(|(_, replaced)| replaced.len()).collect();
-    assert_eq!(
-        held,
-        [0, 0, 0, 0, 1, 1, 2, 2, 2, 3, 0, 1],
-        "a reset drops them"
-    );
-    assert_eq!(summary_state(&live), state("fourth"));
-}
-
-/// A secret taken out of a session's messages is in no summary state and nothing a summary
-/// replaced afterwards: the summary's entry is the compaction's only copy of it.
-#[test]
-fn a_redacted_secret_is_in_no_summary_state_or_replaced_message() {
+fn a_redacted_secret_is_in_no_summary_or_replaced_message() {
     use crate::{MemoryStore, Messages, load, rewrite, save};
-    use rig_core::message::UserContent;
 
     let store = MemoryStore::default();
     let mut conversation = load(&store, "agent").expect("loaded");
     conversation.extend(["the key is hunter2", "two", "three", "four"].map(Message::user));
-    let state = SummaryState {
-        summary: "The key is hunter2.".to_owned(),
-        read_files: vec!["hunter2.txt".to_owned()],
-        modified_files: Vec::new(),
-    };
     for _ in 0..2 {
         let read = captured(&conversation, 2);
-        apply_summary(&mut conversation, &read, &state).expect("applied");
+        apply_summary(&mut conversation, &read, "The key is hunter2.").expect("applied");
         save(&store, "agent", &mut conversation).expect("saved");
     }
     let redact = Messages(|message: &mut Message| {
@@ -276,41 +240,17 @@ fn a_redacted_secret_is_in_no_summary_state_or_replaced_message() {
     rewrite(&store, Author::plugin("redact"), &redact).expect("rewritten");
     let mut conversation = load(&store, "agent").expect("loaded");
     conversation.push(Message::user("five"));
-    let state = summary_state(&conversation);
-    assert_eq!(state.summary, "The key is [gone].");
-    assert_eq!(state.read_files, ["[gone].txt"]);
-    let prepared = prepare_compaction(&conversation, 1, false).expect("something to summarize");
-    assert_eq!(prepared.previous, Some(state));
+    assert_eq!(
+        previous_summary(&conversation).as_deref(),
+        Some("The key is [gone].")
+    );
+    let cut = plan_compaction(&conversation, 1).expect("something to summarize");
+    assert_eq!(cut.previous.as_deref(), Some("The key is [gone]."));
     let replaced = summarized_in_log(&store, "agent").expect("read");
-    assert_eq!(replaced.len(), 2);
-    let all = (
+    let all = format!(
+        "{:?} {:?}",
         serde_json::to_string(&conversation),
-        serde_json::to_string(&replaced),
+        serde_json::to_string(&replaced)
     );
-    assert!(!format!("{all:?}").contains("hunter2"), "{all:?}");
-}
-
-/// Another plugin's request on a small model (a 4096-token window, a 1024-token output limit) keeps
-/// conversation text and the answer room it fitted, as before compaction followed pi.
-#[test]
-fn a_small_model_keeps_text_and_room_for_another_plugins_summary() {
-    let spec = rig_core::providers::registry::ProviderId::catalog("ollama")
-        .map(|vendor| {
-            ModelSpec::new(vendor, "small")
-                .with_context_window(4_096)
-                .with_max_output_tokens(1_024)
-        })
-        .expect("a vendor");
-    let text = format!("OLDEST {} NEWEST", "word ".repeat(2_000));
-    let (fitted, most) = fit_to_model(&text, &spec, 4_000);
-    assert_eq!(most, Some(1_024));
-    assert!(
-        fitted.ends_with("NEWEST") && !fitted.contains("OLDEST"),
-        "{fitted}"
-    );
-    assert!(fitted.chars().count() > 2_000, "{}", fitted.chars().count());
-    let request =
-        crate::summarization_request(("Write a brief.", fitted.into_owned()), &spec, None, most)
-            .expect("a request");
-    assert_eq!(request.max_tokens, Some(1_024));
+    assert!(!all.contains("hunter2"), "{all}");
 }

@@ -13,11 +13,11 @@
 use bevy_log::warn;
 use rig_harness::prelude::*;
 use rig_harness::rig_core::catalog::ModelSpec;
-use rig_harness::rig_core::completion::{CompletionRequest, Message, UnsupportedOption};
-use rig_harness::rig_memory::recent::{TokenBudget, view};
-use rig_harness::rig_memory::{
-    fit_to_model, serialize_conversation, summarization_request, summary_text,
+use rig_harness::rig_core::completion::{
+    CacheRetention, CompletionRequest, Message, UnsupportedOption,
 };
+use rig_harness::rig_memory::recent::{TokenBudget, view};
+use rig_harness::rig_memory::{extract_summary, serialize_for_budget};
 use rig_tui::crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use rig_tui::ratatui::layout::Constraint;
 use rig_tui::ratatui::widgets::Paragraph;
@@ -309,11 +309,38 @@ fn recap_request(
     messages: &[std::sync::Arc<Message>],
     spec: &ModelSpec,
 ) -> Result<CompletionRequest, UnsupportedOption> {
-    let conversation = serialize_conversation(messages);
-    // As before: fitted to the model, a few hundred tokens asked, none when its limits are unknown.
-    let (conversation, most) = fit_to_model(&conversation, spec, RECAP_TOKENS);
+    let window = spec
+        .context_window
+        .or(spec.input_limit())
+        .map(u64::from)
+        .filter(|&w| w > 0);
+    let most = window.map(|w| {
+        spec.output_limit()
+            .map_or(RECAP_TOKENS, |l| RECAP_TOKENS.min(u64::from(l)))
+            .min(w / 4)
+            .max(1)
+    });
+    let max_bytes = window
+        .map(|w| {
+            usize::try_from(w.saturating_sub(most.unwrap_or(0)).saturating_mul(3))
+                .unwrap_or(usize::MAX)
+        })
+        .unwrap_or(usize::MAX);
+    let conversation = serialize_for_budget(messages, max_bytes);
     let ask = format!("<conversation>\n{conversation}\n</conversation>\n\n{ASK}");
-    summarization_request((SYSTEM, ask), spec, None, most)
+    let mut options = spec.default_options(None);
+    let had_cache = options.cache.take().is_some();
+    spec.validate(&options)?;
+    if had_cache {
+        options.cache = Some(CacheRetention::None);
+    }
+    let mut req = CompletionRequest::new(Message::user(ask))
+        .preamble(SYSTEM.to_owned())
+        .options(options);
+    if let Some(most) = most {
+        req = req.max_tokens(most);
+    }
+    Ok(req)
 }
 
 /// Shows and keeps the recap a call answered; a failure is one line in
@@ -330,7 +357,7 @@ fn take_recap(
     let text = match (&outcome.0, outcome.completion()) {
         (Err(report), _) => Err(report.to_string()),
         (Ok(_), None) => Err("the model did not answer with a completion".to_owned()),
-        (Ok(_), Some(response)) => match summary_text(response, "The recap") {
+        (Ok(_), Some(response)) => match extract_summary(response) {
             Ok(text) if text.trim().is_empty() => Err("the model wrote no recap".to_owned()),
             Ok(text) => Ok(text.trim().to_owned()),
             Err(why) => Err(why.to_string()),

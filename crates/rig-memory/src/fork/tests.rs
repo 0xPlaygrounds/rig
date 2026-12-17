@@ -3,10 +3,7 @@ use std::sync::Arc;
 use rig_core::completion::Message;
 use rig_core::conversation::{Conversation, MessageId};
 
-use crate::{
-    MemoryStore, Session, SummaryState, Writer, apply_summary, as_of, history, load,
-    summarized_in_log,
-};
+use crate::{MemoryStore, Session, Writer, apply_summary, as_of, history, load, summarized_in_log};
 
 /// A running writer on a fresh store, started.
 fn writer() -> (Arc<MemoryStore>, Writer) {
@@ -185,11 +182,7 @@ fn a_fork_made_after_a_compaction_holds_what_it_replaced() {
     ];
     say(&writer, "main", &mut main, &turns);
     let read = main.messages().get(..2).unwrap_or_default().to_vec();
-    let state = SummaryState {
-        summary: "Asked one.".to_owned(),
-        ..SummaryState::default()
-    };
-    assert!(apply_summary(&mut main, &read, &state).is_some());
+    assert!(apply_summary(&mut main, &read, "Asked one.").is_some());
     writer.save("main", &mut main);
     say(&writer, "main", &mut main, &[Message::user("three?")]);
     say(&writer, "main", &mut main, &[Message::assistant("three.")]);

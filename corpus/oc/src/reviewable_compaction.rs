@@ -9,7 +9,7 @@
 use rig_basics::compaction::{CompactReason, Summarizing, summarized_prefix};
 use rig_harness::prelude::*;
 use rig_harness::rig_core::completion::{Message, tokens_label};
-use rig_harness::rig_memory::{SummaryState, estimate_tokens};
+use rig_harness::rig_memory::message_estimate;
 use serde::Deserialize;
 
 /// The plugin's settings table.
@@ -105,8 +105,7 @@ fn keep_newest_turns(
     mut commands: Commands,
 ) {
     for (call, mut summarizing, mut model, &ForAgent(agent)) in &mut calls {
-        let asked = matches!(summarizing.reason, CompactReason::Asked { .. });
-        if !asked || summarizing.history.is_some() {
+        if !matches!(summarizing.reason, CompactReason::Asked { .. }) {
             continue;
         }
         let Ok((conversation, own)) = agents.get(agent) else {
@@ -130,7 +129,8 @@ fn keep_newest_turns(
             }
         }
         let older = &summarizing.replaces;
-        let replaces = Replaces(older.len(), estimate_tokens(older));
+        let tokens: u64 = older.iter().map(|m| message_estimate(m) as u64).sum();
+        let replaces = Replaces(older.len(), tokens);
         commands.entity(call).try_insert(replaces);
     }
 }
@@ -162,14 +162,11 @@ fn present(
     Replaces(replaced, before): Replaces,
 ) {
     let summary = summarizing.summary.clone().unwrap_or_default();
-    let state = SummaryState {
-        summary: summary.clone(),
-        ..summarizing.state.clone()
+    let after = if summary.trim().is_empty() {
+        0
+    } else {
+        message_estimate(&Message::user(summary.as_str())) as u64
     };
-    let after = state
-        .message()
-        .map(|text| estimate_tokens(&[Message::user(text)]))
-        .unwrap_or_default();
     let body = format!(
         "{summary}\n\nreplaces {replaced} messages, ~{} tokens → ~{}",
         tokens_label(before),

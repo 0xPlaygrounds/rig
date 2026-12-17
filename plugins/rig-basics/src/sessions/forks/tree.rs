@@ -491,7 +491,8 @@ impl Tree {
                 } else {
                     "○"
                 };
-                let text = rig_memory::serialize_conversation(&[node.entry.message.as_ref()]);
+                let text =
+                    rig_memory::serialize_for_budget(&[node.entry.message.as_ref()], usize::MAX);
                 let excerpt: String = text
                     .split_whitespace()
                     .collect::<Vec<_>>()

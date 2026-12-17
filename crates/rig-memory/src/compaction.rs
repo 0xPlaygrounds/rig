@@ -1,231 +1,520 @@
-//! Compacting a long conversation: [`prepare_compaction`] says what a compaction summarizes and
-//! builds its summary requests, and [`apply_summary`] puts the summary in place of the messages
-//! it read, when they are still as it read them.
-//!
-//! ```
-//! use rig_core::conversation::Conversation;
-//! use rig_memory::{CompactionSettings, SummaryState, prepare_compaction};
-//!
-//! let settings = CompactionSettings::default();
-//! assert!(settings.should_compact(120_000, 128_000));
-//! let conversation = Conversation::default();
-//! assert_eq!(prepare_compaction(&conversation, settings.keep_recent_tokens, false), None);
-//! assert_eq!(SummaryState::default().message(), None);
-//! ```
+//! Single-call conversation compaction: pick one cut point, render older messages
+//! into one authority-weighted prompt bounded to the model's budget, and splice the
+//! resulting summary atomically when the replaced prefix is unchanged.
 
+use std::borrow::{Borrow, Cow};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use rig_core::catalog::ModelSpec;
-use rig_core::completion::Message;
+use rig_core::catalog::{ModelSpec, ReasoningSupport};
+use rig_core::completion::{
+    AssistantContent, CacheRetention, CompletionRequest, CompletionResponse, Effort, Message,
+    Reasoning, UnsupportedOption,
+};
 use rig_core::conversation::{Author, Change, Conversation, Entry, MessageId, Spliced};
+use rig_core::message::{StopReason, UserContent};
+use serde::{Deserialize, Serialize};
 
 use crate::session::Fold;
-use crate::{SessionError, Store};
+use crate::{SessionError, Store, message_estimate};
 
-mod pi;
-mod run;
-pub use run::{CompactReason, CompactionProgress, CompactionRun};
-
-pub use pi::{
-    CompactionPreparation, CompactionSettings, FileLists, MIN_SUMMARY_OUTPUT,
-    SUMMARIZATION_SYSTEM_PROMPT, SummaryFailure, clamp_max_tokens, estimate_message_tokens,
-    estimate_tokens, find_cut_point, fit_prefix, merge_split_turn, no_history, prepare_compaction,
-    prepare_compaction_at, request_tokens, serialize_bounded, serialize_conversation,
-    serialize_turn_prefix, summarization_request, summary_budget, summary_input_budget,
-    summary_request, summary_text, turn_prefix_budget, turn_prefix_request,
-};
-
-/// What the summary's text opens with in the conversation.
 const OPENS: &str = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
-
-/// What the summary's text closes with in the conversation.
 const CLOSES: &str = "\n</summary>";
+const SUMMARY_OUTPUT: u64 = 4_096;
+const SAFETY_TOKENS: u64 = 4_096;
 
-/// A compaction's summary and the files listed after it, which the next compaction carries on.
-/// The default is the state before the first compaction. The summary's entry in the
-/// conversation is its only record: [`apply_summary`] writes it and [`read`](Self::read) reads
-/// it back.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct SummaryState {
-    /// The summary; empty before the first compaction. File lists a model wrote at its end are
-    /// not kept: the lists below are the only ones.
-    pub summary: String,
-    /// The files read and not changed by the summarized messages, sorted.
-    pub read_files: Vec<String>,
-    /// The files changed by the summarized messages, sorted.
-    pub modified_files: Vec<String>,
+const SYSTEM_PROMPT: &str = "You are a context summarization assistant. Produce a concise, \
+structured summary so another assistant can continue seamlessly. Do NOT continue the conversation \
+or answer questions. ONLY output the summary.";
+
+const BODY_PROMPT: &str = "Create a structured checkpoint (under 2,000 tokens) prioritizing active \
+user goals, constraints, and corrections over old detail. Keep exact file paths, symbols, \
+commands, and errors needed to resume.\n\n\
+## Goal\n## Constraints & Decisions\n## Progress (Done / In Progress)\n## Next Steps\n## Critical Context";
+
+const UPDATE_PROMPT: &str = "Update <previous-summary> with the NEW messages into one replacement \
+checkpoint. Carry forward open obligations, apply user corrections, and drop superseded plans.";
+
+/// Settings under `[compaction]` controlling automatic threshold compaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CompactionSettings {
+    /// Whether automatic threshold and overflow compaction runs. `/compact` works either way.
+    pub enabled: bool,
+    /// Input tokens kept free below the model's context window.
+    pub reserve_tokens: u64,
+    /// Approximate newest tokens kept verbatim after compaction.
+    pub keep_recent_tokens: u64,
 }
 
-impl SummaryState {
-    /// The summary followed by its file lists, as the next compaction's update prompt reads it,
-    /// as pi stores it: a summary with no text still carries its lists. `None` when both are
-    /// empty, as before the first compaction.
-    pub fn previous_summary(&self) -> Option<String> {
-        Some(pi::with_files(self)).filter(|text| !text.is_empty())
-    }
-
-    /// The text that stands for the summarized messages in requests, `None` before the first
-    /// compaction.
-    pub fn message(&self) -> Option<String> {
-        self.previous_summary().map(wrapped)
-    }
-
-    /// The state a summary entry's `text` holds: the summary, and the file lists rig put after
-    /// it. Text that is no summary of rig's reads as a summary with no lists.
-    pub fn read(text: &str) -> Self {
-        let framed = text.strip_prefix(OPENS);
-        let Some(body) = framed.and_then(|text| text.strip_suffix(CLOSES)) else {
-            return Self {
-                summary: text.to_owned(),
-                ..Self::default()
-            };
-        };
-        let (body, modified_files) = pi::take_file_list(body, "modified-files");
-        let (summary, read_files) = pi::take_file_list(body, "read-files");
+impl Default for CompactionSettings {
+    fn default() -> Self {
         Self {
-            summary: summary.to_owned(),
-            read_files,
-            modified_files,
+            enabled: true,
+            reserve_tokens: 16_384,
+            keep_recent_tokens: 20_000,
         }
     }
 }
 
-fn wrapped(body: String) -> String {
-    format!("{OPENS}{body}{CLOSES}")
-}
-
-/// The end of `text`, a conversation another plugin summarizes for a model `spec` in at most
-/// `summary_tokens`, cut to fit that model as rig's summaries were fitted before compaction
-/// followed pi; the cut start says how many characters were left out. Returns the text and the
-/// output limit to ask for, `None` when the model's limits are unknown. The room below a reserve
-/// of 16384 tokens, or half the input limit when that is more, is split: the answer gets at most
-/// half, and the text the rest at three characters a token, but never less than 16384 tokens or an
-/// eighth of the input limit, whichever is smaller; with no limit known, 400000 characters.
-pub fn fit_to_model<'t>(
-    text: &'t str,
-    spec: &ModelSpec,
-    summary_tokens: u64,
-) -> (std::borrow::Cow<'t, str>, Option<u64>) {
-    let chars = |tokens: u64| usize::try_from(tokens.saturating_mul(3)).unwrap_or(usize::MAX);
-    let most = spec
-        .output_limit()
-        .map_or(summary_tokens, |limit| summary_tokens.min(u64::from(limit)));
-    let (most, budget) = match spec.input_limit().map(u64::from) {
-        None => (most, 400_000),
-        Some(limit) => {
-            let room = limit.saturating_sub(16_384).max(limit / 2);
-            let most = most.min(room / 2);
-            let least = chars(16_384u64.min(limit / 8));
-            (most, chars(room.saturating_sub(most)).max(least))
-        }
-    };
-    let known = spec.max_output_tokens.is_some() || spec.context_window.is_some();
-    let most = known.then_some(most);
-    let left_out = text.chars().count().saturating_sub(budget);
-    if left_out == 0 {
-        return (std::borrow::Cow::Borrowed(text), most);
+impl CompactionSettings {
+    /// Whether `context_tokens` leaves less than `reserve_tokens` free in `context_window`.
+    pub fn should_compact(&self, context_tokens: u64, context_window: u64) -> bool {
+        self.enabled && context_tokens > context_window.saturating_sub(self.reserve_tokens)
     }
-    let start = text
-        .char_indices()
-        .nth(left_out)
-        .map_or(text.len(), |(start, _)| start);
-    let rest = text.get(start..).unwrap_or_default();
-    let cut = format!("[\u{2026} {left_out} earlier characters left out]\n{rest}");
-    (std::borrow::Cow::Owned(cut), most)
 }
 
-/// Who writes a compaction's summary: the author of its entry.
+/// Planned single-call compaction cut over a conversation prefix.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompactionCut {
+    /// Leading messages replaced by the summary, including any earlier summary entry.
+    pub replaces: Vec<Arc<Message>>,
+    /// New messages after earlier summaries to summarize in one call.
+    pub messages: Vec<Arc<Message>>,
+    /// Previous leading summary body, when updating an existing checkpoint.
+    pub previous: Option<String>,
+}
+
+/// Author tag recorded on compaction summary entries.
 pub fn summary_author() -> Author {
     Author::plugin("compaction")
 }
 
-/// The summary a compaction put in, when `change` is one: the id of the
-/// entry by [`summary_author`] in a splice that took messages out.
-/// A splice by the same author that keeps every message, as an earlier
-/// version's clearing of old tool outputs did, is none.
+/// Summary entry id introduced by a compaction splice, or `None` for other changes.
 pub fn summary_in(change: &Change) -> Option<MessageId> {
     let Change::Splice { removed, with, .. } = change else {
         return None;
     };
-    let kept = |id: &MessageId| with.iter().any(|entry| entry.id == Some(*id));
-    if removed.iter().all(kept) {
+    if removed
+        .iter()
+        .all(|id| with.iter().any(|e| e.id == Some(*id)))
+    {
         return None;
     }
-    let summary = summary_author();
+    let author = summary_author();
     with.iter()
-        .find(|entry| entry.author.as_ref() == Some(&summary))
-        .and_then(|entry| entry.id)
+        .find(|e| e.author.as_ref() == Some(&author))
+        .and_then(|e| e.id)
 }
 
-/// How many of the first entries of `conversation` are summaries (by
-/// [`summary_author`]): what a new compaction builds on from its
-/// [`SummaryState`] instead of reading it again, so [`prepare_compaction`]
-/// never cuts them again.
+/// Number of leading summary entries in `conversation`.
 pub fn summarized_prefix(conversation: &Conversation) -> usize {
     let author = summary_author();
-    let summaries = conversation.entries();
-    summaries
-        .take_while(|entry| entry.author == Some(&author))
+    conversation
+        .entries()
+        .take_while(|e| e.author == Some(&author))
         .count()
 }
 
-/// Whether `conversation` ends in its last compaction, as pi's session does when nothing was
-/// added after it: a summary is in, and every other message is older than it.
+/// Whether `conversation` already ends at its latest summary entry.
 pub fn already_compacted(conversation: &Conversation) -> bool {
     let author = summary_author();
-    let mut summaries = conversation.entries();
-    let summary = summaries
-        .find(|entry| entry.author == Some(&author))
-        .map(|entry| entry.id);
-    summary.is_some_and(|summary| conversation.entries().all(|entry| entry.id <= summary))
+    conversation
+        .entries()
+        .find(|e| e.author == Some(&author))
+        .is_some_and(|e| conversation.entries().all(|o| o.id <= e.id))
 }
 
-/// Puts the summary of `state` in place of `replaces`, the first
-/// messages of `conversation` as a compaction read them
-/// ([`CompactionPreparation::replaces`]), earlier summaries included: one
-/// user entry by [`summary_author`], in one splice, which is the
-/// compaction's whole record. Messages added after them stay. `None`,
-/// changing nothing, when `replaces` is empty, when the conversation no
-/// longer starts with those very messages, such as after an edit of one, so
-/// a summary never replaces what it did not read, or when what stays would
-/// start with a tool result whose call the summary replaced.
+/// Strips the `<summary>` wrapper from a stored summary entry.
+pub fn summary_body(text: &str) -> &str {
+    text.strip_prefix(OPENS)
+        .and_then(|rest| rest.strip_suffix(CLOSES))
+        .unwrap_or(text)
+}
+
+/// Newest leading summary body in `conversation`, or `None` before any compaction.
+pub fn previous_summary(conversation: &Conversation) -> Option<String> {
+    let at = summarized_prefix(conversation).checked_sub(1)?;
+    let text = conversation.messages().get(at)?.rag_text()?;
+    let body = summary_body(&text);
+    (!body.trim().is_empty()).then(|| body.to_owned())
+}
+
+fn is_tool_result(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::User { content } if content.iter().any(|c| matches!(c, UserContent::ToolResult(_)))
+    )
+}
+
+fn is_plain_user(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::User { content }
+            if !content.is_empty() && !content.iter().any(|c| matches!(c, UserContent::ToolResult(_)))
+    )
+}
+
+/// Whether keeping `messages[at..]` leaves no orphaned tool result at the cut boundary.
+pub fn may_keep_from(messages: &[impl Borrow<Message>], at: usize) -> bool {
+    !messages.get(at).is_some_and(|m| is_tool_result(m.borrow()))
+}
+
+/// First legal message index in `from..to` keeping approximately `keep_recent_tokens`.
+pub fn find_cut_point(
+    messages: &[impl Borrow<Message>],
+    (from, to): (usize, usize),
+    keep_recent_tokens: u64,
+) -> usize {
+    let end = to.min(messages.len());
+    if from >= end {
+        return from;
+    }
+    let (mut kept, mut cut) = (0u64, end);
+    for i in (from..end).rev() {
+        let Some(m) = messages.get(i) else { break };
+        kept = kept.saturating_add(message_estimate(m.borrow()).saturating_sub(4) as u64);
+        cut = i;
+        if kept >= keep_recent_tokens {
+            break;
+        }
+    }
+    while cut > from && !may_keep_from(messages, cut) {
+        cut -= 1;
+    }
+    cut
+}
+
+/// Plans a single-call compaction keeping roughly `keep_recent_tokens` of newest messages.
+pub fn plan_compaction(
+    conversation: &Conversation,
+    keep_recent_tokens: u64,
+) -> Option<CompactionCut> {
+    if already_compacted(conversation) {
+        return None;
+    }
+    let from = summarized_prefix(conversation);
+    let cut = find_cut_point(
+        conversation.messages(),
+        (from, conversation.messages().len()),
+        keep_recent_tokens,
+    );
+    plan_compaction_at(conversation, cut)
+}
+
+/// Plans a single-call compaction replacing `messages[..first_kept]` when legal and non-empty.
+pub fn plan_compaction_at(conversation: &Conversation, first_kept: usize) -> Option<CompactionCut> {
+    let messages = conversation.messages();
+    let from = summarized_prefix(conversation);
+    if first_kept <= from || first_kept > messages.len() || !may_keep_from(messages, first_kept) {
+        return None;
+    }
+    Some(CompactionCut {
+        replaces: messages.get(..first_kept)?.to_vec(),
+        messages: messages.get(from..first_kept)?.to_vec(),
+        previous: (from > 0).then(|| previous_summary(conversation)).flatten(),
+    })
+}
+
+/// Caps compaction reasoning effort to `Off`, `Minimal`, or `Low` so summary calls stay fast.
+pub fn compaction_reasoning(spec: &ModelSpec, asked: Option<Reasoning>) -> Option<Reasoning> {
+    match &spec.reasoning {
+        ReasoningSupport::None => None,
+        ReasoningSupport::Listed {
+            levels,
+            budget,
+            can_disable,
+            ..
+        } => {
+            if *can_disable {
+                return Some(Reasoning::Off);
+            }
+            [Effort::Minimal, Effort::Low]
+                .into_iter()
+                .find(|e| levels.contains(e))
+                .or_else(|| levels.first().copied())
+                .map(Reasoning::Effort)
+                .or_else(|| {
+                    budget
+                        .as_ref()
+                        .map(|r| Reasoning::Budget { tokens: *r.start() })
+                })
+        }
+        _ => Some(match asked {
+            Some(Reasoning::Off) => Reasoning::Off,
+            Some(Reasoning::Effort(Effort::Minimal)) => Reasoning::Effort(Effort::Minimal),
+            _ => Reasoning::Effort(Effort::Low),
+        }),
+    }
+}
+
+fn truncate_str(text: &str, max_bytes: usize) -> Cow<'_, str> {
+    if text.len() <= max_bytes {
+        return Cow::Borrowed(text);
+    }
+    if max_bytes < 48 {
+        let mut end = max_bytes;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        return Cow::Owned(text.get(..end).unwrap_or_default().to_owned());
+    }
+    let marker = format!("\n[... {} bytes omitted ...]\n", text.len() - max_bytes);
+    let keep = max_bytes.saturating_sub(marker.len());
+    let mut head = keep / 2;
+    while head > 0 && !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = text.len().saturating_sub(keep - keep / 2);
+    while tail < text.len() && !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    Cow::Owned(format!(
+        "{}{marker}{}",
+        text.get(..head).unwrap_or_default(),
+        text.get(tail..).unwrap_or_default()
+    ))
+}
+
+fn render_message(message: &Message, tool_cap: usize, text_cap: usize) -> String {
+    let mut parts = Vec::new();
+    match message {
+        Message::System { .. } => {}
+        Message::User { content } => {
+            for item in content {
+                match item {
+                    UserContent::ToolResult(r) => {
+                        let raw: String = r.content.iter().map(|p| p.to_text("[image]")).collect();
+                        if !raw.is_empty() {
+                            parts.push(format!(
+                                "[Tool `{}`]: {}",
+                                r.name.as_str(),
+                                truncate_str(&raw, tool_cap)
+                            ));
+                        }
+                    }
+                    UserContent::Text(t) if !t.text.is_empty() => {
+                        parts.push(format!("[User]: {}", truncate_str(&t.text, text_cap)));
+                    }
+                    UserContent::Image(_) => parts.push("[User image]".to_owned()),
+                    _ => {}
+                }
+            }
+        }
+        Message::Assistant(reply) => {
+            let text: Vec<&str> = reply
+                .content
+                .iter()
+                .filter_map(AssistantContent::as_text)
+                .collect();
+            if !text.is_empty() {
+                parts.push(format!(
+                    "[Assistant]: {}",
+                    truncate_str(&text.join("\n"), text_cap)
+                ));
+            }
+            let calls: Vec<&str> = reply
+                .tool_calls()
+                .map(|c| c.function.name.as_str())
+                .collect();
+            if !calls.is_empty() {
+                parts.push(format!("[Tool calls]: {}", calls.join(", ")));
+            }
+        }
+    }
+    parts.join("\n")
+}
+
+/// Renders `messages` into ONE authority-weighted transcript strictly within `byte_budget`.
+pub fn serialize_for_budget(messages: &[impl Borrow<Message>], byte_budget: usize) -> String {
+    if messages.is_empty() || byte_budget == 0 {
+        return String::new();
+    }
+    let len = messages.len();
+    let recent_start = len.saturating_sub((len / 4).max(16));
+    let mut rendered: Vec<Option<String>> = messages
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let msg = m.borrow();
+            let recent = i >= recent_start;
+            let tool_cap = if recent { 800 } else { 180 };
+            let text_cap = if is_plain_user(msg) || i == 0 {
+                byte_budget / 3
+            } else if recent {
+                2_000
+            } else {
+                600
+            };
+            let s = render_message(msg, tool_cap, text_cap.max(120));
+            (!s.is_empty()).then_some(s)
+        })
+        .collect();
+
+    let mut bytes: usize = rendered
+        .iter()
+        .filter_map(|s| s.as_ref().map(|t| t.len() + 2))
+        .sum();
+    let target = byte_budget.saturating_sub(256);
+    for tier in 0..4u8 {
+        for (i, slot) in rendered.iter_mut().enumerate() {
+            if bytes <= target {
+                break;
+            }
+            let Some(msg) = messages.get(i).map(Borrow::borrow) else {
+                continue;
+            };
+            if i == 0 || is_plain_user(msg) {
+                continue;
+            }
+            let drop = match tier {
+                0 => i < recent_start && is_tool_result(msg),
+                1 => i < recent_start,
+                2 => i >= recent_start && is_tool_result(msg),
+                _ => i >= recent_start,
+            };
+            if drop && let Some(text) = slot.take() {
+                bytes = bytes.saturating_sub(text.len() + 2);
+            }
+        }
+    }
+
+    let (mut out, mut skipped) = (Vec::new(), 0usize);
+    for slot in rendered {
+        match slot {
+            Some(text) => {
+                if skipped > 0 {
+                    out.push(format!("[... {skipped} older messages omitted ...]"));
+                    skipped = 0;
+                }
+                out.push(text);
+            }
+            None => skipped += 1,
+        }
+    }
+    if skipped > 0 {
+        out.push(format!("[... {skipped} older messages omitted ...]"));
+    }
+    truncate_str(&out.join("\n\n"), byte_budget).into_owned()
+}
+
+/// Builds ONE bounded summary request with prompt caching disabled and reasoning capped.
+///
+/// # Errors
+///
+/// Returns [`UnsupportedOption`] when `spec` rejects its default options.
+pub fn summary_request(
+    messages: &[impl Borrow<Message>],
+    (previous, focus): (Option<&str>, &str),
+    spec: &ModelSpec,
+    reasoning: Option<Reasoning>,
+    byte_budget: Option<usize>,
+) -> Result<CompletionRequest, UnsupportedOption> {
+    let model_bytes = spec
+        .context_window
+        .or(spec.input_limit())
+        .map(u64::from)
+        .filter(|&w| w > 0)
+        .map(|w| {
+            let input = w.saturating_sub(SUMMARY_OUTPUT + SAFETY_TOKENS);
+            let input = spec
+                .input_limit()
+                .map_or(input, |l| input.min(u64::from(l)));
+            usize::try_from(input.saturating_mul(3)).unwrap_or(usize::MAX)
+        });
+    let budget = match (model_bytes, byte_budget) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let prev = previous.map(str::trim).filter(|s| !s.is_empty()).map(|p| {
+        budget.map_or_else(
+            || p.to_owned(),
+            |b| truncate_str(p, (b / 3).max(256)).into_owned(),
+        )
+    });
+    let conv_budget = budget
+        .map(|b| {
+            b.saturating_sub(
+                prev.as_deref()
+                    .map_or(0, |p| p.len() + UPDATE_PROMPT.len() + 64),
+            )
+        })
+        .unwrap_or(usize::MAX);
+    let mut prompt = format!(
+        "<conversation>\n{}\n</conversation>\n\n",
+        serialize_for_budget(messages, conv_budget)
+    );
+    if let Some(prev) = &prev {
+        prompt.push_str(&format!(
+            "<previous-summary>\n{prev}\n</previous-summary>\n\n{UPDATE_PROMPT}\n\n"
+        ));
+    }
+    prompt.push_str(BODY_PROMPT);
+    if !focus.trim().is_empty() {
+        prompt.push_str("\n\nAdditional focus: ");
+        prompt.push_str(focus.trim());
+    }
+
+    let capped = compaction_reasoning(spec, reasoning);
+    let mut options = spec.default_options(capped);
+    options.cache = None;
+    if capped.is_some() && spec.validate(&options).is_err() {
+        options.reasoning = None;
+    }
+    spec.validate(&options)?;
+    if spec.default_options(None).cache.is_some() {
+        options.cache = Some(CacheRetention::None);
+    }
+    let mut request = CompletionRequest::new(Message::user(prompt))
+        .preamble(SYSTEM_PROMPT.to_owned())
+        .options(options);
+    if let Some(out) = spec.output_limit().map(u64::from) {
+        let cap = if spec.reasoning == ReasoningSupport::None
+            || request.options.reasoning == Some(Reasoning::Off)
+        {
+            out.min(SUMMARY_OUTPUT)
+        } else {
+            out
+        };
+        request = request.max_tokens(cap.max(1));
+    }
+    Ok(request)
+}
+
+/// Extracts plain summary text from a model reply, or returns why it failed.
+///
+/// # Errors
+///
+/// Returns an error string on provider failure, truncation, tool calls, or empty output.
+pub fn extract_summary(response: &CompletionResponse) -> Result<String, &'static str> {
+    match response.stop() {
+        StopReason::Error(_) | StopReason::Aborted(_) => Err("summary call failed or aborted"),
+        StopReason::Length => Err("summary hit the output token limit"),
+        _ if response.tool_calls().next().is_some() => Err("summary attempted a tool call"),
+        _ => {
+            let text = response
+                .choice
+                .iter()
+                .filter_map(AssistantContent::as_text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            if text.trim().is_empty() {
+                Err("summary was empty")
+            } else {
+                Ok(text)
+            }
+        }
+    }
+}
+
+/// Atomically splices `summary` in place of `replaces` when the prefix is unchanged and legal.
 pub fn apply_summary(
     conversation: &mut Conversation,
     replaces: &[Arc<Message>],
-    state: &SummaryState,
+    summary: &str,
 ) -> Option<Spliced> {
     let end = replaces.len();
     let now = conversation.messages();
-    let read = now.get(..end).filter(|now| !now.is_empty())?;
-    let same = read
-        .iter()
-        .zip(replaces)
-        .all(|(now, read)| Arc::ptr_eq(now, read));
-    if !same || !pi::may_keep_from(now, end) {
+    let read = now.get(..end).filter(|slice| !slice.is_empty())?;
+    let same = read.iter().zip(replaces).all(|(a, b)| Arc::ptr_eq(a, b));
+    if !same || !may_keep_from(now, end) || summary.trim().is_empty() {
         return None;
     }
-    let summary = Entry::new(Message::user(wrapped(pi::with_files(state)))).by(summary_author());
-    Some(conversation.splice(..end, [summary], summary_author()))
+    let entry = Entry::new(Message::user(format!("{OPENS}{summary}{CLOSES}"))).by(summary_author());
+    Some(conversation.splice(..end, [entry], summary_author()))
 }
 
-/// The summary state the next compaction of `conversation` builds on: the
-/// one its newest leading summary entry holds ([`summarized_prefix`],
-/// [`SummaryState::read`]), or the state before any.
-pub fn summary_state(conversation: &Conversation) -> SummaryState {
-    let newest = summarized_prefix(conversation).checked_sub(1);
-    let newest = newest.and_then(|at| conversation.messages().get(at)?.rag_text());
-    newest
-        .map(|text| SummaryState::read(&text))
-        .unwrap_or_default()
-}
-
-/// The entries each compaction in the log `log` of `store` replaced
-/// ([`summary_in`]), by the summary's id, as they were just before it, read
-/// in one pass over the log. A summary named again keeps what it first
-/// replaced. A reset, the log's value replaced by a whole other one, drops
-/// them all: nothing says the new value is the same conversation, so its
-/// summaries show nothing of the old one's messages.
+/// Entries replaced by each compaction in `log` of `store`, keyed by the summary entry id.
 ///
 /// # Errors
 ///
@@ -244,9 +533,10 @@ pub fn summarized_in_log(
             }
             return;
         };
-        let kept = |id: &&MessageId| with.iter().any(|entry| entry.id == Some(**id));
-        let taken = removed.iter().filter(|id| !kept(id));
-        let taken = taken.filter_map(|id| before.entry(before.index_of(*id)?));
+        let taken = removed
+            .iter()
+            .filter(|id| !with.iter().any(|e| e.id == Some(**id)))
+            .filter_map(|id| before.entry(before.index_of(*id)?));
         replaced.entry(summary).or_insert_with(|| taken.collect());
     })
     .read(store, log)?;

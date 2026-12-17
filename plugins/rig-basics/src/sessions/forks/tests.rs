@@ -433,15 +433,8 @@ fn extraction_reopens_its_compacted_image_history_without_the_source_directory()
         });
         c.push(Message::assistant("image discussed"));
         let prefix = c.messages().to_vec();
-        rig_memory::apply_summary(
-            &mut c,
-            &prefix,
-            &rig_memory::SummaryState {
-                summary: "We saw an image.".to_owned(),
-                ..Default::default()
-            },
-        )
-        .ok_or_else(|| io::Error::other("no summary"))?;
+        rig_memory::apply_summary(&mut c, &prefix, "We saw an image.")
+            .ok_or_else(|| io::Error::other("no summary"))?;
         c.halt(Halt::Kept);
         app.update();
         let extracted = extract(app.world_mut(), root, None)?;

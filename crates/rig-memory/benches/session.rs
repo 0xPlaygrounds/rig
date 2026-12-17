@@ -18,8 +18,8 @@ use rig_core::completion::Message;
 use rig_core::conversation::Conversation;
 use rig_core::wasm_compat::WasmBoxedFuture;
 use rig_memory::{
-    DirStore, MemoryStore, Session, SessionError, Store, Writer, estimate_tokens, load, load_async,
-    save, save_async,
+    DirStore, MemoryStore, Session, SessionError, Store, Writer, load, load_async,
+    message_estimate, save, save_async,
 };
 
 #[global_allocator]
@@ -348,5 +348,5 @@ fn session_save_3000(bencher: divan::Bencher) {
 #[divan::bench(sample_count = 30)]
 fn estimate_tokens_3000(bencher: divan::Bencher) {
     let history = messages(750);
-    bencher.bench(|| estimate_tokens(&history));
+    bencher.bench(|| history.iter().map(message_estimate).sum::<usize>());
 }
