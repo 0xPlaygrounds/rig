@@ -11,7 +11,7 @@
 )]
 //! Conversations over time, over rig-core's [`Conversation`]:
 //! - [`recent`]: which newest messages a request sends.
-//! - [`prepare_compaction`], [`apply_summary`]: compacting a long conversation.
+//! - [`plan_compaction`], [`apply_summary`]: compacting a long conversation.
 //! - [`load`] and [`save`]: one [`Conversation`] log under one key. Use
 //!   [`load_async`] and [`save_async`] with any [`AsyncStore`], such as a
 //!   database or IndexedDB.
@@ -73,14 +73,10 @@ mod writer;
 
 pub use blobs::BLOBS;
 pub use compaction::{
-    CompactReason, CompactionPreparation, CompactionProgress, CompactionRun, CompactionSettings,
-    FileLists, MIN_SUMMARY_OUTPUT, SUMMARIZATION_SYSTEM_PROMPT, SummaryFailure, SummaryState,
-    already_compacted, apply_summary, clamp_max_tokens, estimate_message_tokens, estimate_tokens,
-    find_cut_point, fit_prefix, fit_to_model, merge_split_turn, no_history, prepare_compaction,
-    prepare_compaction_at, request_tokens, serialize_bounded, serialize_conversation,
-    serialize_turn_prefix, summarization_request, summarized_in_log, summarized_prefix,
-    summary_author, summary_budget, summary_in, summary_input_budget, summary_request,
-    summary_state, summary_text, turn_prefix_budget, turn_prefix_request,
+    CompactionCut, CompactionSettings, already_compacted, apply_summary, compaction_reasoning,
+    extract_summary, find_cut_point, may_keep_from, plan_compaction, plan_compaction_at,
+    previous_summary, serialize_for_budget, summarized_in_log, summarized_prefix, summary_author,
+    summary_body, summary_in, summary_request,
 };
 #[cfg(feature = "fs")]
 pub use dir::{DirFiles, DirStore};

@@ -13,7 +13,7 @@ use rig_core::message::{
     AssistantContent, AssistantMessage, CallId, ToolCall, ToolFunction, ToolName, UserContent,
 };
 use rig_memory::recent::{LastMessages, TokenBudget, view};
-use rig_memory::{MemoryStore, load, prepare_compaction, save, summary_request};
+use rig_memory::{MemoryStore, load, plan_compaction, save, summary_request};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let store = MemoryStore::default();
@@ -54,24 +54,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("the last 5 messages keep {}", last.len());
     println!("a 2,000-token budget keeps {}", budget.len());
 
-    // A compaction keeping about 1,000 tokens summarizes the older turns; a turn the cut splits
-    // has its earlier part summarized apart.
+    // A compaction keeping about 1,000 tokens summarizes the older turns in one call.
     let vendor = rig_core::providers::registry::ProviderId::catalog("ollama");
-    let prepared = prepare_compaction(&conversation, 1_000, false);
-    if let (Some(prepared), Some(vendor)) = (prepared, vendor) {
+    let cut = plan_compaction(&conversation, 1_000);
+    if let (Some(cut), Some(vendor)) = (cut, vendor) {
         let spec = ModelSpec::new(vendor, "example");
-        let previous = (prepared.previous.as_ref(), "");
-        let request = summary_request(&prepared.to_summarize, previous, &spec, None, None)?;
+        let previous = (cut.previous.as_deref(), "");
+        let request = summary_request(&cut.messages, previous, &spec, None, None)?;
         println!(
-            "a compaction would summarize {} messages, and {} of the turn it splits apart, keep {} \
-             and list {:?} as read",
-            prepared.to_summarize.len(),
-            prepared.turn_prefix.len(),
+            "a compaction would summarize {} messages and keep {}",
+            cut.messages.len(),
             conversation
                 .messages()
                 .len()
-                .saturating_sub(prepared.replaces.len()),
-            prepared.files.read_files,
+                .saturating_sub(cut.replaces.len()),
         );
         println!("its request sends {} message", request.chat_history.len());
     }

@@ -1,13 +1,10 @@
 //! Optional context transfer when checking out a different branch.
 
-use rig_core::completion::Message;
+use rig_core::completion::{CacheRetention, CompletionRequest, Message};
 use rig_core::conversation::{Author, Entry, Halt};
 use rig_core::serve::{Projection, RequestFit, Serve};
 use rig_ecs::prelude::*;
-use rig_memory::{
-    clamp_max_tokens, estimate_message_tokens, request_tokens, serialize_conversation,
-    summarization_request, summary_text,
-};
+use rig_memory::{extract_summary, message_estimate, request_estimate, serialize_for_budget};
 
 use super::tree::PURPOSE;
 use super::{Lineage, version};
@@ -18,7 +15,7 @@ const OUTPUT: u64 = 1024;
 fn newest(entries: &[Entry], mut budget: u64) -> Vec<&Message> {
     let mut retained = Vec::new();
     for entry in entries {
-        let cost = estimate_message_tokens(&entry.message).saturating_add(16);
+        let cost = (message_estimate(&entry.message) as u64).saturating_add(12);
         let Some(room) = budget.checked_sub(cost) else {
             break;
         };
@@ -53,7 +50,11 @@ pub(super) fn start(world: &mut World, agent: Entity, entries: &[Entry]) {
     let mut retained = newest(entries, (window / 2).min(64_000));
     let max = spec.max_output_tokens.map_or(OUTPUT, u64::from).min(OUTPUT);
 
-    let target = request_tokens((None, None), conversation.messages(), None);
+    let target: u64 = conversation
+        .messages()
+        .iter()
+        .map(|m| message_estimate(m) as u64)
+        .sum();
     let request = loop {
         if retained.is_empty() || max == 0 {
             world.write_message(Notice::info(
@@ -62,31 +63,19 @@ pub(super) fn start(world: &mut World, agent: Entity, entries: &[Entry]) {
             ));
             return;
         }
-        let prompt = serialize_conversation(&retained);
-        let input = request_tokens(
-            (Some(SYSTEM), None),
-            &[Message::user(prompt.as_str())],
-            None,
-        );
-        if clamp_max_tokens(spec, input.saturating_add(256), max) == max
-            && target.saturating_add(max).saturating_add(4096) < window
+        let prompt = serialize_for_budget(&retained, usize::MAX);
+        let mut options = spec.default_options(None);
+        options.cache = options.cache.map(|_| CacheRetention::None);
+        let request = CompletionRequest::new(Message::user(prompt))
+            .preamble(SYSTEM.to_owned())
+            .options(options)
+            .max_tokens(max);
+        let input = request_estimate(&request);
+        if input.saturating_add(max).saturating_add(4_096) <= window
+            && target.saturating_add(max).saturating_add(4_096) < window
+            && connection.handler.0.request_fit(&request, Projection::Cold) == RequestFit::Fits
         {
-            match summarization_request((SYSTEM, prompt), spec, None, Some(max)) {
-                Ok(request)
-                    if connection.handler.0.request_fit(&request, Projection::Cold)
-                        == RequestFit::Fits =>
-                {
-                    break request;
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    world.write_message(Notice::warn(
-                        agent,
-                        format!("Switched without summary: {error}"),
-                    ));
-                    return;
-                }
-            }
+            break request;
         }
         let keep = retained.len() / 2;
         retained.drain(..retained.len().saturating_sub(keep));
@@ -154,9 +143,7 @@ fn take(
                     .err()
                     .map_or_else(|| "no completion".to_owned(), ToString::to_string)
             })
-            .and_then(|reply| {
-                summary_text(reply, "Branch summarization").map_err(|error| error.to_string())
-            })
+            .and_then(|reply| extract_summary(reply).map_err(str::to_owned))
     };
     match result {
         Ok(text) => {

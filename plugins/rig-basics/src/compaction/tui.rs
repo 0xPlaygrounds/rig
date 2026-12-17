@@ -11,7 +11,7 @@ use rig_core::conversation::{Change, Entry, MessageId, Spliced};
 use rig_ecs::fork::AgentForked;
 use rig_ecs::prelude::*;
 use rig_ecs::session_log::{ConversationChanged, SessionStore};
-use rig_memory::{SummaryState, summarized_in_log, summarized_prefix, summary_in};
+use rig_memory::{summarized_in_log, summarized_prefix, summary_body, summary_in};
 use rig_tui::ratatui::style::Style;
 use rig_tui::ratatui::text::Line;
 use rig_tui::{LookLine, RenderBatch, RenderSystems, Replaced, Theme, TranscriptRender};
@@ -129,32 +129,18 @@ fn draw(mut batch: ResMut<RenderBatch>, theme: Res<Theme>) {
     };
     let width = usize::from(batch.width);
     for (summary, output) in batch.entries_mut(&plugin) {
-        let state = SummaryState::read(&summary.text);
-        output.lines = summary_lines(&state, &theme, width);
+        output.lines = summary_lines(summary_body(&summary.text), &theme, width);
     }
 }
 
-/// A summary's banner, markdown and file lists.
-fn summary_lines(state: &SummaryState, theme: &Theme, width: usize) -> Vec<LookLine> {
+/// A summary's banner and markdown body.
+fn summary_lines(body: &str, theme: &Theme, width: usize) -> Vec<LookLine> {
     let style = Style::new().magenta();
     let mut lines = vec![LookLine::from(Line::styled(
         "The earlier messages were compacted into this summary",
         style.bold(),
     ))];
-    lines.extend(rig_tui::markdown::render(
-        &state.summary,
-        theme,
-        Some(width),
-    ));
-    for (label, files) in [
-        ("Read", &state.read_files),
-        ("Changed", &state.modified_files),
-    ] {
-        if !files.is_empty() {
-            let text = format!("{label}: {}", files.join(", "));
-            lines.push(Line::styled(text, style.dim()).into());
-        }
-    }
+    lines.extend(rig_tui::markdown::render(body, theme, Some(width)));
     lines
 }
 

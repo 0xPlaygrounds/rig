@@ -297,11 +297,11 @@ fn the_recap_is_fitted_to_the_model() {
         .map(|it| format!("{:?}", it.chat_history))
         .unwrap_or_default();
     assert!(
-        text.contains("earlier characters left out"),
-        "the long history is cut"
+        text.len() <= 4_096 * 4,
+        "the long history is cut: {}",
+        text.len()
     );
-    let fitted = rig_harness::rig_memory::fit_to_model("", &small, 400).1;
-    assert_eq!(request.and_then(|it| it.max_tokens), fitted);
+    assert_eq!(request.and_then(|it| it.max_tokens), Some(400));
     let unknown = ModelSpec::new(vendor, "unknown");
     let request = super::recap_request(&long, &unknown).ok();
     assert_eq!(request.and_then(|it| it.max_tokens), None);

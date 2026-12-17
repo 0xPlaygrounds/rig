@@ -13,10 +13,10 @@
 
 use rig_basics::compaction::{CompactReason, CompactionPlugin, Summarizing};
 use rig_core::catalog::ModelSpec;
-use rig_core::completion::{CompletionRequest, Message, UnsupportedOption};
+use rig_core::completion::{CacheRetention, CompletionRequest, Message, UnsupportedOption};
 use rig_core::error::{ErrorKind, ErrorReport};
 use rig_harness::prelude::*;
-use rig_memory::{SummaryState, serialize_conversation, summarization_request, summary_text};
+use rig_memory::{extract_summary, serialize_for_budget};
 use serde::Deserialize;
 
 /// The headings every structured summary has, in order.
@@ -73,20 +73,19 @@ fn template_request(
 ) -> Result<CompletionRequest, UnsupportedOption> {
     let mut ask = format!(
         "<conversation>\n{}\n</conversation>",
-        serialize_conversation(&summarizing.messages)
+        serialize_for_budget(&summarizing.messages, usize::MAX)
     );
-    let previous = summarizing.previous.as_ref();
-    let previous = previous.and_then(SummaryState::previous_summary);
-    if let Some(previous) = &previous {
+    let previous = summarizing
+        .previous
+        .as_deref()
+        .filter(|s| !s.trim().is_empty());
+    if let Some(previous) = previous {
         ask.push_str(&format!(
             "\n\n<previous-summary>\n{previous}\n</previous-summary>"
         ));
     }
     ask.push_str("\n\n");
-    ask.push_str(match previous {
-        Some(_) => UPDATE,
-        None => INITIAL,
-    });
+    ask.push_str(if previous.is_some() { UPDATE } else { INITIAL });
     let focus = summarizing.reason.focus();
     if !focus.is_empty() {
         ask.push_str(&format!(
@@ -94,7 +93,19 @@ fn template_request(
         ));
     }
     ask.push_str(FORMAT);
-    summarization_request((SYSTEM, ask), spec, None, None)
+    let mut options = spec.default_options(None);
+    let had_cache = options.cache.take().is_some();
+    spec.validate(&options)?;
+    if had_cache {
+        options.cache = Some(CacheRetention::None);
+    }
+    let mut req = CompletionRequest::new(Message::user(ask))
+        .preamble(SYSTEM.to_owned())
+        .options(options);
+    if let Some(most) = spec.output_limit().map(u64::from) {
+        req = req.max_tokens(most.max(1));
+    }
+    Ok(req)
 }
 
 /// Restructures `rig_basics::compaction`'s compactions; adds `rig_basics::compaction` unless
@@ -290,9 +301,7 @@ fn check(
         if structured.tries > TRIES {
             continue;
         }
-        let summary = outcome
-            .completion()
-            .map(|reply| summary_text(reply, "Summarization"));
+        let summary = outcome.completion().map(extract_summary);
         if summary.is_some_and(|summary| summary.is_ok_and(|text| has_headings(&text))) {
             continue;
         }

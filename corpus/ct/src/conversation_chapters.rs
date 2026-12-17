@@ -20,12 +20,10 @@ use std::sync::Arc;
 
 use rig_harness::prelude::*;
 use rig_harness::rig_core::catalog::ModelSpec;
-use rig_harness::rig_core::completion::{CompletionRequest, UnsupportedOption};
+use rig_harness::rig_core::completion::{CacheRetention, CompletionRequest, UnsupportedOption};
 use rig_harness::rig_core::conversation::{Aside, AsideId, Entry};
 use rig_harness::rig_core::message::{Message, UserContent};
-use rig_harness::rig_memory::{
-    fit_to_model, message_estimate, serialize_conversation, summarization_request, summary_text,
-};
+use rig_harness::rig_memory::{extract_summary, message_estimate, serialize_for_budget};
 use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
@@ -94,10 +92,28 @@ fn fold_request(
     messages: &[Arc<Message>],
     spec: &ModelSpec,
 ) -> Result<CompletionRequest, UnsupportedOption> {
-    let conversation = serialize_conversation(messages);
-    let (conversation, most) = fit_to_model(&conversation, spec, SUMMARY_TOKENS);
+    let max_bytes = spec
+        .input_limit()
+        .map(|l| usize::try_from(u64::from(l).saturating_mul(3)).unwrap_or(usize::MAX))
+        .unwrap_or(usize::MAX);
+    let conversation = serialize_for_budget(messages, max_bytes);
     let ask = format!("<conversation>\n{conversation}\n</conversation>\n\n{ASK}");
-    summarization_request((SYSTEM, ask), spec, None, most)
+    let mut options = spec.default_options(None);
+    let had_cache = options.cache.take().is_some();
+    spec.validate(&options)?;
+    if had_cache {
+        options.cache = Some(CacheRetention::None);
+    }
+    let mut req = CompletionRequest::new(Message::user(ask))
+        .preamble(SYSTEM.to_owned())
+        .options(options);
+    if let Some(most) = spec
+        .output_limit()
+        .map(|l| SUMMARY_TOKENS.min(u64::from(l)).max(1))
+    {
+        req = req.max_tokens(most);
+    }
+    Ok(req)
 }
 
 /// The longest chapter summary asked for, in tokens, as before.
@@ -826,7 +842,7 @@ fn take_fold(
     let summary = match (&outcome.0, outcome.completion()) {
         (Err(report), _) => Err(report.to_string()),
         (Ok(_), None) => Err("the model did not answer with a completion".to_owned()),
-        (Ok(_), Some(reply)) => match summary_text(reply, "The chapter summary") {
+        (Ok(_), Some(reply)) => match extract_summary(reply) {
             Ok(text) if text.trim().is_empty() => Err("the model wrote no summary".to_owned()),
             Ok(text) => Ok(text.trim().to_owned()),
             Err(why) => Err(why.to_string()),

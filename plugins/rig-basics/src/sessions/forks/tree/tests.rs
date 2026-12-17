@@ -267,15 +267,8 @@ fn r1_selecting_a_compaction_summary_snaps_to_the_archived_turn_not_its_descenda
             .get(..2)
             .ok_or_else(|| io::Error::other("missing prefix"))?
             .to_vec();
-        rig_memory::apply_summary(
-            &mut live,
-            &prefix,
-            &rig_memory::SummaryState {
-                summary: "first exchange".into(),
-                ..Default::default()
-            },
-        )
-        .ok_or_else(|| io::Error::other("no compaction"))?;
+        rig_memory::apply_summary(&mut live, &prefix, "first exchange")
+            .ok_or_else(|| io::Error::other("no compaction"))?;
         writer.save("root", &mut live);
         writer.flush()?;
         let snapshot = snapshot(&store, live)?;
