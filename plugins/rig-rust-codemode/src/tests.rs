@@ -96,6 +96,38 @@ fn utility(root: &Path, source: &str) -> Value {
 }
 
 #[test]
+fn focus_guest_rejects_stale_selections_and_uses_the_current_call_base() {
+    let root = scratch_dir("focus-guest");
+    let (mut app, wake, agent) = app(&root, &no_model());
+    app.add_open_tool(
+        "focus_memory",
+        "Test selection.",
+        ToolOptions::default(),
+        |called: On<ToolCalled<Value>>, mut commands: Commands| {
+            let text = if called.args == json!({"op":"read"}) {
+                json!({"selection_version":"new","base":"current"}).to_string()
+            } else if called.args == json!({"op":"set","base":"current","hide":[2]}) {
+                "proposed".to_owned()
+            } else {
+                "unexpected arguments".to_owned()
+            };
+            commands
+                .entity(called.call)
+                .insert(Outcome::from(ToolResult::success(text.into())));
+        },
+    );
+    app.finish();
+    app.update();
+    utility(&root, include_str!("../guest/focus.rs"));
+    let request = |version: &str| json!({"project":"home","args":["run","--offline","--bin","probe","--","set",version,"2"]});
+    let (ok, text) = ran(&mut app, &wake, agent, request("old"));
+    assert!(!ok && text.contains("selection changed"), "{text}");
+    let (ok, text) = ran(&mut app, &wake, agent, request("new"));
+    assert!(ok && text.contains("proposed"), "{text}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn cargo_uses_the_selected_project_and_literal_arguments() {
     let root = scratch_dir("rust-codemode-cargo");
     let (mut app, wake, agent) = app(&root, &no_model());
