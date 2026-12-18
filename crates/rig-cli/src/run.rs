@@ -44,7 +44,7 @@ use std::time::Duration;
 
 use rig_harness_protocol::end::AgentEnd;
 use rig_harness_protocol::fs;
-use rig_harness_protocol::launch::{AbsPath, Agent, Carry, Launch, Purpose};
+use rig_harness_protocol::launch::{AbsPath, Agent, Carry, Display, Launch, Purpose};
 use rig_harness_protocol::{
     AgentDescription, DescribedSecret, Home, Invocation, REFUSED_EXIT_CODE, RunDir,
     SIGNAL_EXIT_CODE, SessionDir, SessionId, Stamp, StartReason, TERMINAL_OPTION, WINDOW_FLAG,
@@ -211,10 +211,12 @@ pub fn run(
     };
     let seat = Seat {
         terminal,
-        display: launch.display,
+        display: launch.display.is_some(),
         keeps_terminal: report.keeps_terminal(args),
     };
-    let window = match window(report, &invocation, seat) {
+    let window = match window(report, &invocation, seat)
+        .and_then(|choice| reachable(choice, launch.display.as_ref()))
+    {
         Ok(window) => window,
         Err(why) => {
             drop(claimed);
@@ -333,6 +335,73 @@ fn window(
         ));
     }
     Ok(Window::Asked)
+}
+
+/// Check a local socket only for a run that would open a window. A stale
+/// desktop environment must not take a bare terminal run down with winit.
+fn reachable(choice: Window, display: Option<&Display>) -> Result<Window, String> {
+    if choice == Window::No || display.is_none_or(display_available) {
+        return Ok(choice);
+    }
+    match choice {
+        Window::Asked => Err("--window cannot reach the graphical display. Check WAYLAND_DISPLAY, XDG_RUNTIME_DIR and DISPLAY, or run `rig --terminal` on a terminal.".into()),
+        _ => Ok(Window::No),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn display_available(display: &Display) -> bool {
+    use socket2::{Domain, SockAddr, Socket, Type};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+
+    let local = |path: &Path| {
+        SockAddr::unix(path)
+            .and_then(|address| {
+                let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+                socket.set_nonblocking(true)?;
+                socket.connect(&address)
+            })
+            .is_ok()
+    };
+    match display {
+        Display::Wayland(path) => path.is_absolute() && local(path),
+        Display::X11(name) => {
+            let Some((host, screen)) = name.rsplit_once(':') else {
+                return false;
+            };
+            let number = screen.split_once('.').map_or(screen, |(number, _)| number);
+            let Ok(number) = number.parse::<u16>() else {
+                return false;
+            };
+            match host {
+                "" | "unix" => {
+                    let path = format!("/tmp/.X11-unix/X{number}");
+                    local(Path::new(&format!("\0{path}"))) || local(Path::new(&path))
+                }
+                "localhost" | "127.0.0.1" | "[::1]" => {
+                    let Some(port) = 6000u16.checked_add(number) else {
+                        return false;
+                    };
+                    let listening = |ip| {
+                        TcpStream::connect_timeout(
+                            &SocketAddr::new(ip, port),
+                            Duration::from_millis(100),
+                        )
+                        .is_ok()
+                    };
+                    (host != "[::1]" && listening(Ipv4Addr::LOCALHOST.into()))
+                        || (host != "127.0.0.1" && listening(Ipv6Addr::LOCALHOST.into()))
+                }
+                // Never make an extra connection to a remote X server.
+                _ => true,
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn display_available(_: &Display) -> bool {
+    false
 }
 
 fn build_output(headless: bool) -> BuildOutput {

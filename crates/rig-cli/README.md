@@ -26,7 +26,8 @@ crate the first time it is on.
 On Linux, `rig plugin enable rig_tui::WindowPlugin` adds the graphical
 backend to the generated agent. `rig --window` opens it even without a
 terminal. With this plugin enabled, bare `rig` on a terminal also opens a
-window when `WAYLAND_DISPLAY` or `DISPLAY` is set. Use `rig --terminal` to
+window when `WAYLAND_DISPLAY` or `DISPLAY` is set. If the local display
+socket is unavailable, it stays on the terminal. Use `rig --terminal` to
 stay in that terminal, for example over SSH with display forwarding.
 Piped input alone does not open a window.
 

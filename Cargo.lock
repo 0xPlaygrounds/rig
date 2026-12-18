@@ -14486,6 +14486,7 @@ dependencies = [
  "ctrlc",
  "libc",
  "rig-harness-protocol",
+ "socket2 0.6.3",
 ]
 
 [[package]]

@@ -2724,3 +2724,12 @@ fn a_replacement_launcher_keeps_the_terminal_after_safe_mode() {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unreachable_display_keeps_a_bare_run_on_the_terminal() {
+    let missing = Display::Wayland(PathBuf::from("/nonexistent/rig-wayland"));
+    assert_eq!(reachable(Window::Chosen, Some(&missing)), Ok(Window::No));
+    assert_eq!(reachable(Window::No, Some(&missing)), Ok(Window::No));
+    assert!(reachable(Window::Asked, Some(&missing)).is_err_and(|why| why.contains("--terminal")));
+}
