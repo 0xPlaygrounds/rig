@@ -40,7 +40,7 @@ const DESKTOP_DESCRIPTION: &str = "Manage an isolated, invisible desktop (headle
     (focus a window by id), `clipboard_get` (read exact UTF-8 text from the isolated clipboard; \
     always use this instead of OCR for URLs, codes, or tokens), `clipboard_set` (write text or a \
     secret from `secret_file`/`secret_env`), and `close` (tear down the desktop, all child \
-    processes, and temporary profiles). Always call `close` when finished.";
+    processes, and temporary profiles). The user may be watching this desktop live. Leave it open when they asked to see or watch it; otherwise call `close` once it is no longer needed.";
 
 const SCREEN_DESCRIPTION: &str = "See and drive the running isolated desktop using 1:1 \
     screenshot pixel coordinates (origin top-left). Perform ONE action per reply (`screenshot`, \
