@@ -111,7 +111,17 @@ pub fn buffer_lines(client: &Client, buffer: &Buffer) -> Vec<ratatui::text::Line
             .map(|draft| project::draft_lines(client, draft))
             .unwrap_or_else(|| vec![Line::from("(draft sent or discarded)")]),
         Buffer::Sessions => super::overview::lines(client, now_ms()),
-        Buffer::Desktop { .. } => Vec::new(),
+        // The live image is drawn over this pane once the agent has a desktop.
+        Buffer::Desktop { session, agent }
+            if client
+                .desktops_shown
+                .contains(&(session.clone(), agent.clone())) =>
+        {
+            Vec::new()
+        }
+        Buffer::Desktop { .. } => vec![Line::from(
+            "No desktop yet. It appears here when this agent uses its desktop tool.",
+        )],
     }
 }
 

@@ -145,6 +145,8 @@ pub struct Client {
     pub jobs: Vec<Job>,
     /// Requests for the voice subsystem, oldest first.
     pub voice: Vec<VoiceOp>,
+    /// The (session, agent) desktops whose live image is on screen now.
+    pub(crate) desktops_shown: std::collections::BTreeSet<(String, String)>,
     /// The session whose first state the focused overview pane waits on,
     /// to show its main agent once known. Any other overview stays.
     awaiting: Option<SessionId>,

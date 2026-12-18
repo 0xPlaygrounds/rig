@@ -293,6 +293,15 @@ fn render(
             None => commands.entity(v.cursor).insert(Visibility::Hidden),
         };
     }
+    let shown: BTreeSet<(String, String)> = views
+        .0
+        .iter()
+        .filter(|(id, v)| visible.contains(id) && v.image.is_some())
+        .map(|(_, v)| (v.session.clone(), v.agent.clone()))
+        .collect();
+    if client.bypass_change_detection().desktops_shown != shown {
+        client.desktops_shown = shown;
+    }
     views.0.retain(|id, v| {
         if visible.contains(id) {
             true
