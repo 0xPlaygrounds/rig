@@ -61,12 +61,15 @@ reply's payload is at most 16 MiB.
 | `{"type":"desktops","v":1,"desktops":[{"id","agent","backend","width","height"}]}` | Every running desktop, on connecting and on each change. |
 | `{"type":"frame","sub","desktop","seq","width","height","encoding","age_ms"}` | A whole frame: an RGB PNG, or packed opaque RGBA8 from the top row down. |
 | `{"type":"closed","sub","desktop"}` | That desktop is gone. |
+| `{"type":"pointer","sub","desktop","x","y","buttons","presses"}` | Where the agent's input last put the pointer, in desktop pixels; `buttons` held (1 left, 2 middle, 4 right) and `presses` so far, so a click is seen however briefly held. Sent once the agent first moves it, on each change, and to a new subscriber; never while a frame awaits its ack. |
 | `{"type":"error","sub","message"}` | The subscription failed, or with `sub` null the connection is about to close. |
 
 The next frame is captured only once the last is acknowledged, and only when the
 desktop changed, so a slow viewer sees fewer frames, never old ones. A forwarder
 must pass on its far end's acks rather than send its own, and should ask for
 `png`. Each start of a desktop has a new id, which a viewer subscribes to itself.
+A viewer ignores record types and fields it does not know, so later additions such
+as `pointer` keep version 1.
 
 ## Settings
 

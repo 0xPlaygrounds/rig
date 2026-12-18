@@ -14,30 +14,57 @@ pub struct Frame {
     pub png: bool,
     pub bytes: Vec<u8>,
 }
+/// Where the agent's input last left the pointer, in desktop pixels. Servers before
+/// pointer reports never send one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pointer {
+    pub x: u32,
+    pub y: u32,
+    /// Any button held.
+    pub pressed: bool,
+    /// Presses so far: a change is a click, however briefly it was held.
+    pub presses: u64,
+}
 pub enum Update {
     Frame(Frame),
     Clear,
     Error(String),
+    /// Read through [`Preview::pointer`], never [`Preview::take`].
+    Pointer(Pointer),
 }
 type Slot = Arc<Mutex<Option<Update>>>;
 pub struct Preview {
     slot: Slot,
+    pointer: Arc<Mutex<Option<Pointer>>>,
     consumed: Arc<Notify>,
     _stop: oneshot::Sender<()>,
 }
 impl Preview {
     pub fn start(session: String, agent: String, wake: Wake) -> io::Result<Self> {
         let slot = Slot::default();
+        let pointer = Arc::<Mutex<Option<Pointer>>>::default();
         let consumed = Arc::new(Notify::new());
         let (stop, quit) = oneshot::channel();
         let handle = Self {
             slot: slot.clone(),
+            pointer: pointer.clone(),
             consumed: consumed.clone(),
             _stop: stop,
         };
         let rt = runtime()?;
         std::thread::Builder::new().name("native-preview".into()).spawn(move||{
-   let emit=|update|{if let Ok(mut s)=slot.lock(){*s=Some(update);}wake();};
+   // The pointer is kept apart, so it never displaces a frame; a clear or error ends it.
+   let set_pointer=|at|{if let Ok(mut p)=pointer.lock(){*p=at;}};
+   let emit=|update|{
+    match update{
+     Update::Pointer(at)=>set_pointer(Some(at)),
+     update=>{
+      if !matches!(update,Update::Frame(_)){set_pointer(None);}
+      if let Ok(mut s)=slot.lock(){*s=Some(update);}
+     }
+    }
+    wake();
+   };
    rt.block_on(async{tokio::select!{_=quit=>{},result=receive(&session,&agent,&emit,&consumed)=>if let Err(e)=result{emit(Update::Error(e.to_string()));}}});
   })?;
         Ok(handle)
@@ -48,6 +75,10 @@ impl Preview {
             self.consumed.notify_one();
         }
         Some(update)
+    }
+    /// The latest pointer of the desktop shown, until it is cleared.
+    pub fn pointer(&self) -> Option<Pointer> {
+        *self.pointer.lock().ok()?
     }
 }
 async fn write(w: &mut (impl AsyncWriteExt + Unpin + ?Sized), msg: Value) -> io::Result<()> {
@@ -145,6 +176,19 @@ async fn follow(
                 consumed.notified().await;
                 write(stream, json!({"type":"ack","sub":sub,"seq":number("seq")?})).await?;
             }
+            Some("pointer")
+                if number("sub")? == sub
+                    && active.is_some()
+                    && active.as_deref() == text("desktop") =>
+            {
+                let coordinate = |name| u32::try_from(number(name)?).map_err(io::Error::other);
+                emit(Update::Pointer(Pointer {
+                    x: coordinate("x")?,
+                    y: coordinate("y")?,
+                    pressed: number("buttons")? != 0,
+                    presses: number("presses")?,
+                }));
+            }
             Some("error") => {
                 let message = text("message").unwrap_or("preview error");
                 // A capture can fail before the desktop is unregistered.
@@ -164,6 +208,52 @@ async fn follow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_the_watched_desktops_pointer_is_reported() -> io::Result<()> {
+        let (mut server, mut client) = tokio::io::duplex(4096);
+        let pointer = |sub: u64, desktop: &str, x: u32| {
+            json!({"type":"pointer","sub":sub,"desktop":desktop,"x":x,"y":2,"buttons":1,
+                "presses":3,"from_a_later_server":true})
+        };
+        for msg in [
+            pointer(1, "d", 9),
+            json!({"type":"desktops","desktops":[{"agent":"a","id":"d"},{"agent":"b","id":"e"}]}),
+            pointer(0, "d", 9),
+            pointer(1, "e", 9),
+            pointer(1, "d", 5),
+            json!({"type":"some_later_message","sub":1}),
+            json!({"type":"closed","sub":1,"desktop":"d"}),
+            pointer(1, "d", 7),
+        ] {
+            write(&mut server, msg).await?;
+        }
+        server.shutdown().await?;
+        let seen = std::cell::RefCell::new(Vec::new());
+        let observe = |update| {
+            seen.borrow_mut().push(match update {
+                Update::Pointer(at) => Some(at),
+                _ => None,
+            })
+        };
+        let ended = follow(&mut client, "a", "png", &observe, &Notify::new()).await;
+        if !ended.is_err_and(|e| e.kind() == io::ErrorKind::UnexpectedEof) {
+            return Err(io::Error::other(
+                "a pointer or unknown message ended the stream",
+            ));
+        }
+        let at = Pointer {
+            x: 5,
+            y: 2,
+            pressed: true,
+            presses: 3,
+        };
+        // The clear on subscribing, the one pointer of its subscription, then its close.
+        if seen.into_inner() != [None, Some(at), None] {
+            return Err(io::Error::other("wrong pointers reported"));
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn capture_failure_does_not_end_desktop_discovery() -> io::Result<()> {
@@ -202,7 +292,9 @@ mod tests {
             server.read_exact(&mut bytes).await?;
             let msg: Value = serde_json::from_slice(&bytes)?;
             if msg.get("desktop").and_then(Value::as_str) != Some(expected) {
-                return Err(io::Error::other(format!("expected subscription to {expected}")));
+                return Err(io::Error::other(format!(
+                    "expected subscription to {expected}"
+                )));
             }
         }
         Ok(())

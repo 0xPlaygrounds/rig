@@ -41,6 +41,7 @@ use self::vkbd_proto::client::{zwp_virtual_keyboard_manager_v1, zwp_virtual_keyb
 use crate::engine::{Drive, Envelope, Screenshot, run_jobs};
 use crate::error::DesktopError;
 use crate::pixels::{ByteOrder, FrameSource, RawFrame};
+use crate::preview::Pointer;
 use crate::schema::{MAX_CLIPBOARD_BYTES, MouseButton, ScrollDir};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -380,12 +381,18 @@ pub struct Engine {
     started: Instant,
     width: u32,
     height: u32,
+    pointer: Arc<Pointer>,
 }
 
 impl Engine {
     /// Connects to `socket`, verifies `HEADLESS-*` at `expected_size`, and creates persistent
     /// virtual input and clipboard devices.
-    pub fn connect(socket: &PrivateSocket, expected_size: [u32; 2]) -> Result<Self, DesktopError> {
+    /// `pointer` follows its moves and buttons.
+    pub fn connect(
+        socket: &PrivateSocket,
+        expected_size: [u32; 2],
+        pointer: Arc<Pointer>,
+    ) -> Result<Self, DesktopError> {
         let (conn, queue, state) = open(socket)?;
         let qh = queue.handle();
         let deadline = Instant::now() + CONNECT_TIMEOUT;
@@ -435,6 +442,7 @@ impl Engine {
             started: Instant::now(),
             width,
             height,
+            pointer,
         };
         engine.upload_keymap(deadline)?;
         Ok(engine)
@@ -544,7 +552,9 @@ impl Drive for Engine {
         };
         self.vptr.button(self.now_ms(), button.evdev_code(), state);
         self.vptr.frame();
-        self.flush("button")
+        self.flush("button")?;
+        self.pointer.button(button, pressed);
+        Ok(())
     }
 
     fn wheel(&mut self, direction: ScrollDir) -> Result<(), DesktopError> {
@@ -587,7 +597,9 @@ impl Drive for Engine {
         self.vptr
             .motion_absolute(self.now_ms(), x, y, self.width, self.height);
         self.vptr.frame();
-        self.flush("pointer move")
+        self.flush("pointer move")?;
+        self.pointer.moved(at);
+        Ok(())
     }
 
     /// Captures the whole output or the `[x, y, width, height]` region as a PNG.

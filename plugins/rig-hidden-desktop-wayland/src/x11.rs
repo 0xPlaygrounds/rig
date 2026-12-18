@@ -10,6 +10,7 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -30,6 +31,7 @@ use x11rb::wrapper::ConnectionExt as _;
 use crate::engine::{Drive, Envelope, Screenshot, run_jobs};
 use crate::error::DesktopError;
 use crate::pixels::{ByteOrder, FrameSource, RawFrame};
+use crate::preview::Pointer;
 use crate::schema::{MAX_CLIPBOARD_BYTES, MouseButton, ScrollDir};
 use crate::sway_ipc::WindowInfo;
 use crate::wl::keymap::{KeyStroke, KeymapState, modifier_keys, row_keysyms};
@@ -470,11 +472,13 @@ pub struct Engine {
     window: u32,
     clipboard: Option<(Vec<u8>, bool)>,
     keymap: KeymapState,
+    pointer: Arc<Pointer>,
 }
 
 impl Engine {
-    /// Connects to `server` and sets the keys every stroke relies on.
-    pub fn connect(server: &XServer) -> Result<Self, DesktopError> {
+    /// Connects to `server` and sets the keys every stroke relies on; `pointer` follows its
+    /// moves and buttons.
+    pub fn connect(server: &XServer, pointer: Arc<Pointer>) -> Result<Self, DesktopError> {
         let (conn, root) = server.connect()?;
         use_xfixes(&conn)?;
         conn.xtest_get_version(2, 2)
@@ -507,6 +511,7 @@ impl Engine {
             window,
             clipboard: None,
             keymap: KeymapState::new(),
+            pointer,
         };
         for (start, syms) in row_keysyms() {
             engine.map_keys(start, &syms)?;
@@ -738,7 +743,9 @@ impl Drive for Engine {
             MouseButton::Right => 3,
         };
         self.fake(kind, detail, [0, 0])?;
-        self.flush()
+        self.flush()?;
+        self.pointer.button(button, pressed);
+        Ok(())
     }
 
     fn wheel(&mut self, direction: ScrollDir) -> Result<(), DesktopError> {
@@ -757,7 +764,9 @@ impl Drive for Engine {
         self.check_coords(to)?;
         let [x, y] = to;
         self.fake(MOTION, 0, [int16(x)?, int16(y)?])?;
-        self.flush()
+        self.flush()?;
+        self.pointer.moved(to);
+        Ok(())
     }
 
     fn screenshot(&mut self, region: Option<[u32; 4]>) -> Result<Screenshot, DesktopError> {

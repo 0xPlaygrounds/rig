@@ -15,7 +15,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::DesktopError;
 use crate::pixels::FrameSource;
-use crate::schema::Backend;
+use crate::schema::{Backend, MouseButton};
 use crate::wl::{self, PrivateSocket};
 use crate::x11::{self, XServer};
 
@@ -109,6 +109,12 @@ enum Reply<'a> {
         sub: u64,
         desktop: &'a str,
     },
+    Pointer {
+        sub: u64,
+        desktop: &'a str,
+        #[serde(flatten)]
+        at: PointerAt,
+    },
     Error {
         sub: Option<u64>,
         message: &'a str,
@@ -129,6 +135,77 @@ pub(crate) fn x11_opener(server: XServer) -> Opener {
     Arc::new(move || Ok(Box::new(x11::Viewer::connect(&server)?)))
 }
 
+/// Where the agent's input last left a desktop's pointer.
+#[derive(Serialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PointerAt {
+    /// Column in desktop pixels.
+    pub x: u32,
+    /// Row in desktop pixels.
+    pub y: u32,
+    /// Buttons held: 1 left, 2 middle, 4 right.
+    pub buttons: u8,
+    /// Button presses so far, so a viewer notices a click it saw neither end of.
+    pub presses: u64,
+    /// Counts changes; 0 until the first.
+    #[serde(skip)]
+    revision: u64,
+}
+
+/// A desktop's pointer as its engine moves it, shown to its viewers apart from its frames, so
+/// a move shows even where the captured pixels don't change.
+#[derive(Default)]
+pub struct Pointer {
+    at: Mutex<PointerAt>,
+    hub: Mutex<Weak<Hub>>,
+}
+
+impl Pointer {
+    /// The pointer now.
+    pub fn get(&self) -> PointerAt {
+        *self.at.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The pointer moved to `[x, y]`.
+    pub fn moved(&self, [x, y]: [u32; 2]) {
+        self.change(|at| (at.x, at.y) = (x, y));
+    }
+
+    /// `button` was pressed or released.
+    pub fn button(&self, button: MouseButton, pressed: bool) {
+        let bit = match button {
+            MouseButton::Left => 1,
+            MouseButton::Middle => 2,
+            MouseButton::Right => 4,
+        };
+        self.change(|at| {
+            if pressed {
+                at.presses += 1;
+                at.buttons |= bit;
+            } else {
+                at.buttons &= !bit;
+            }
+        });
+    }
+
+    fn change(&self, change: impl FnOnce(&mut PointerAt)) {
+        {
+            let mut at = self.at.lock().unwrap_or_else(PoisonError::into_inner);
+            change(&mut at);
+            at.revision += 1;
+        }
+        let hub = self
+            .hub
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade();
+        if let Some(hub) = hub {
+            // Taken and let go, so no viewer is between seeing the old pointer and waiting.
+            drop(hub.lock());
+            hub.changed.notify_all();
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Subscription {
     sub: u64,
@@ -138,6 +215,15 @@ struct Subscription {
     sent: u64,
     acked: u64,
     due: Instant,
+    /// The pointer revision last told.
+    pointed: u64,
+}
+
+/// A listed desktop.
+struct Entry {
+    listing: Listing,
+    opener: Opener,
+    pointer: Arc<Pointer>,
 }
 
 #[derive(Default)]
@@ -151,7 +237,7 @@ struct Client {
 
 #[derive(Default)]
 struct State {
-    desktops: Vec<(Listing, Opener)>,
+    desktops: Vec<Entry>,
     /// Counts changes to `desktops`.
     revision: u64,
     clients: HashMap<u64, Client>,
@@ -175,7 +261,7 @@ pub struct Registration {
 impl Drop for Registration {
     fn drop(&mut self) {
         let mut state = self.hub.lock();
-        state.desktops.retain(|(listing, _)| listing.id != self.id);
+        state.desktops.retain(|entry| entry.listing.id != self.id);
         state.revision += 1;
         drop(state);
         self.hub.changed.notify_all();
@@ -188,6 +274,7 @@ enum Step {
     Fault(String),
     List(u64, Vec<Listing>),
     Closed(u64, String),
+    Pointer(u64, String, PointerAt),
     /// Let go of the desktop connection: nothing is watched.
     Release,
     Capture(u64, Subscription, Opener),
@@ -198,14 +285,16 @@ impl Hub {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Lists a running desktop under a new id.
+    /// Lists a running desktop under a new id, with the pointer its engine moves.
     pub(crate) fn register(
         self: &Arc<Self>,
         agent: String,
         backend: Backend,
         [width, height]: [u32; 2],
         opener: Opener,
+        pointer: Arc<Pointer>,
     ) -> Registration {
+        *pointer.hub.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(self);
         let id = uuid::Uuid::new_v4().simple().to_string();
         let listing = Listing {
             id: id.clone(),
@@ -215,7 +304,11 @@ impl Hub {
             height,
         };
         let mut state = self.lock();
-        state.desktops.push((listing, opener));
+        state.desktops.push(Entry {
+            listing,
+            opener,
+            pointer,
+        });
         state.revision += 1;
         drop(state);
         self.changed.notify_all();
@@ -269,6 +362,7 @@ impl Hub {
                         sent: 0,
                         acked: 0,
                         due: Instant::now(),
+                        pointed: 0,
                     });
                 });
             }
@@ -307,17 +401,25 @@ impl Hub {
                 return Step::Fault(fault);
             }
             if listed != Some(*revision) {
-                let listings = desktops.iter().map(|(listing, _)| listing.clone());
+                let listings = desktops.iter().map(|entry| entry.listing.clone());
                 return Step::List(*revision, listings.collect());
             }
             let mut wait = None;
-            if let Some(s) = &client.subscription {
-                let Some((_, opener)) = desktops.iter().find(|(l, _)| l.id == s.desktop) else {
+            if let Some(s) = &mut client.subscription {
+                let Some(entry) = desktops.iter().find(|e| e.listing.id == s.desktop) else {
                     let closed = Step::Closed(s.sub, s.desktop.clone());
                     client.subscription = None;
                     client.epoch += 1;
                     return closed;
                 };
+                let opener = &entry.opener;
+                // Told only while no frame awaits its ack, so a viewer that stopped reading
+                // is sent nothing more.
+                let at = entry.pointer.get();
+                if s.sent == s.acked && at.revision != s.pointed {
+                    s.pointed = at.revision;
+                    return Step::Pointer(s.sub, s.desktop.clone(), at);
+                }
                 if s.sent == s.acked {
                     let left = s.due.saturating_duration_since(Instant::now());
                     if left.is_zero() {
@@ -344,11 +446,17 @@ impl Hub {
     /// Whether the client still waits on subscription `epoch` with nothing else to be told.
     fn wanted(&self, id: u64, epoch: u64, listed: Option<u64>) -> bool {
         let state = self.lock();
+        let pointed = |s: &Subscription| {
+            let entry = state.desktops.iter().find(|e| e.listing.id == s.desktop);
+            entry.is_none_or(|e| e.pointer.get().revision == s.pointed)
+        };
         listed == Some(state.revision)
-            && state
-                .clients
-                .get(&id)
-                .is_some_and(|c| !c.gone && c.fault.is_none() && c.epoch == epoch)
+            && state.clients.get(&id).is_some_and(|c| {
+                !c.gone
+                    && c.fault.is_none()
+                    && c.epoch == epoch
+                    && c.subscription.as_ref().is_none_or(pointed)
+            })
     }
 
     /// Numbers a captured frame, unless its subscription has ended since.
@@ -434,6 +542,10 @@ fn serve_client(hub: &Hub, id: u64, stream: &UnixStream) -> std::io::Result<()> 
                 source = None;
                 let desktop = desktop.as_str();
                 send(stream, &Reply::Closed { sub, desktop }, &[])?;
+            }
+            Step::Pointer(sub, desktop, at) => {
+                let desktop = desktop.as_str();
+                send(stream, &Reply::Pointer { sub, desktop, at }, &[])?;
             }
             Step::Release => source = None,
             Step::Capture(epoch, s, open) => {
