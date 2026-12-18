@@ -61,6 +61,9 @@ pub fn run_action_without_editor(
         | Action::StopTurn
         | Action::New
         | Action::Connect
+        | Action::Reload
+        | Action::ReportTo
+        | Action::Report
         | Action::VoiceToggle
         | Action::VoiceProvider
         | Action::RecentSpeech
@@ -85,6 +88,7 @@ pub struct PaneAreas(pub Vec<(super::panes::PaneId, Buffer, Rect)>);
 
 /// Installs the client into a running Canvas front.
 pub fn install(app: &mut App) {
+    super::reload::install(app);
     app.init_resource::<NativeClient>()
         .init_resource::<ClientUi>()
         .init_resource::<PaneAreas>()
@@ -100,6 +104,7 @@ pub fn install(app: &mut App) {
                 route_keys,
             )
                 .chain()
+                .run_if(not(resource_exists::<rig_harness::prelude::ExitReason>))
                 .after(crate::input::translate_window_input)
                 .before(rig_tui::TuiPreUpdateSystems::RunKeys),
         )
@@ -142,6 +147,7 @@ fn terminal_transcript_only(mut mode: ResMut<CanvasMode>, mut client: ResMut<Nat
 /// Asks for discovery at startup, spawning a session in the working
 /// directory when none runs (bare `rig`).
 fn attach_local(mut client: ResMut<NativeClient>) {
+    if rig_harness::harness_protocol::handoff::expected() { return; }
     let spawn_in = std::env::current_dir().ok();
     client.jobs.push(Job::Discover { spawn_in });
 }
@@ -149,8 +155,9 @@ fn attach_local(mut client: ResMut<NativeClient>) {
 /// Where finished jobs report: sessions to attach, or what went wrong.
 #[derive(Resource)]
 pub struct Attacher {
-    tx: Sender<Attached>,
-    rx: Mutex<Receiver<Attached>>,
+    tx: Sender<Vec<Attached>>,
+    rx: Mutex<Receiver<Vec<Attached>>>,
+    pub(super) pending: usize,
 }
 
 type Attached = Result<(SessionInfo, Connection), String>;
@@ -161,11 +168,12 @@ impl Default for Attacher {
         Self {
             tx,
             rx: Mutex::new(rx),
+            pending: 0,
         }
     }
 }
 
-fn waker(wake: Option<&Wake>) -> Arc<dyn Fn() + Send + Sync> {
+pub(super) fn waker(wake: Option<&Wake>) -> Arc<dyn Fn() + Send + Sync> {
     match wake {
         Some(wake) => {
             let wake = wake.clone();
@@ -176,7 +184,7 @@ fn waker(wake: Option<&Wake>) -> Arc<dyn Fn() + Send + Sync> {
 }
 
 /// Runs each queued job on its own thread; it never blocks the frame.
-fn run_jobs(mut client: ResMut<NativeClient>, attacher: Res<Attacher>, wake: Option<Res<Wake>>) {
+fn run_jobs(mut client: ResMut<NativeClient>, mut attacher: ResMut<Attacher>, wake: Option<Res<Wake>>) {
     if client.jobs.is_empty() {
         return;
     }
@@ -187,15 +195,13 @@ fn run_jobs(mut client: ResMut<NativeClient>, attacher: Res<Attacher>, wake: Opt
         let spawned = std::thread::Builder::new()
             .name("rig-native-attach".to_owned())
             .spawn(move || {
-                for found in run_job(job, &wake) {
-                    if tx.send(found).is_err() {
-                        break;
-                    }
-                }
+                let _ = tx.send(run_job(job, &wake));
                 wake();
             });
         if let Err(err) = spawned {
             client.notes.push(format!("could not start a job: {err}"));
+        } else {
+            attacher.pending += 1;
         }
     }
 }
@@ -247,22 +253,24 @@ fn run_job(job: Job, wake: &Arc<dyn Fn() + Send + Sync>) -> Vec<Attached> {
 /// Attaches what finished jobs found.
 fn take_attached(
     mut client: ResMut<NativeClient>,
-    attacher: Res<Attacher>,
+    mut attacher: ResMut<Attacher>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    let Ok(rx) = attacher.rx.lock() else {
-        return;
-    };
-    while let Ok(found) = rx.try_recv() {
-        match found {
-            Ok((info, link)) if client.slot(&info.id).is_none() => {
-                client
-                    .notes
-                    .retain(|n| !n.starts_with("connecting to ") && n != "starting a session…");
-                client.attach(info, Box::new(link) as Box<dyn OwnerLink>);
+    let attacher = &mut *attacher;
+    let Ok(rx) = attacher.rx.lock() else { return };
+    while let Ok(batch) = rx.try_recv() {
+        attacher.pending = attacher.pending.saturating_sub(1);
+        for found in batch {
+            match found {
+                Ok((info, link)) if client.slot(&info.id).is_none() => {
+                    client
+                        .notes
+                        .retain(|n| !n.starts_with("connecting to ") && n != "starting a session…");
+                    client.attach(info, Box::new(link) as Box<dyn OwnerLink>);
+                }
+                Ok(_) => {}
+                Err(err) => client.notes.push(err),
             }
-            Ok(_) => {}
-            Err(err) => client.notes.push(err),
         }
         redraw.write(RequestRedraw);
     }
@@ -420,6 +428,7 @@ pub(crate) fn sync_editor(
 }
 
 fn draw(
+    report: Option<Res<crate::report::Pending>>,
     voice: Option<Res<crate::voice::VoiceBridge>>,
     mut client: ResMut<NativeClient>,
     ui: Res<ClientUi>,
@@ -522,6 +531,7 @@ fn draw(
     let text = rail_text(client, &ui);
     let text = voice
         .as_ref()
+        .filter(|_| !report.as_ref().is_some_and(|r| r.busy()))
         .and_then(|v| v.rail_line())
         .map_or(text.clone(), |v| format!("{v} │ {text}"));
     Paragraph::new(text).render(rail, canvas.buffer_mut());

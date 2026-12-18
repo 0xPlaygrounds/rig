@@ -12,7 +12,9 @@ repository = "https://github.com/0xPlaygrounds/rig"
 workspace = true
 
 [dependencies]
+rig-basics = { path = "../rig-basics", version = "0.48.0-rc.2", default-features = false }
 rig-session-protocol = { path = "../../crates/rig-session-protocol" }
+image = { workspace = true, features = ["png"] }
 base64 = { workspace = true }
 bevy = { workspace = true, features = [
     "std",

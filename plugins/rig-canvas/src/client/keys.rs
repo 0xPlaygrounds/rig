@@ -1396,6 +1396,14 @@ pub fn run_plain(action: Action, args: &str, client: &mut Client) {
                 client.notes.push(format!("connecting to {}…", args.trim()));
             }
         }
+        Action::Reload => match args.trim() {
+            "" => client.reload = Some(true),
+            "cancel" => client.reload = Some(false),
+            _ => client.notes.push("usage: :client:reload [cancel]".into()),
+        },
+        Action::ReportTo => client.pin_developer(),
+        Action::Report if client.report.is_none() => client.report = Some(args.to_owned()),
+        Action::Report => client.notes.push("report already pending".into()),
         Action::VoiceToggle => client.voice.push(VoiceOp::Toggle),
         Action::VoiceProvider => {
             if args.trim().is_empty() {

@@ -71,7 +71,7 @@ pub(crate) fn install(app: &mut App) {
         .init_resource::<ClientUi>()
         .init_resource::<VoiceBridge>()
         .add_message::<RequestRedraw>()
-        .add_systems(Update, drive_voice);
+        .add_systems(Update, drive_voice.run_if(not(resource_exists::<rig_harness::prelude::ExitReason>)));
 }
 
 /// Start only the explicitly named provider; a missing key never opens the mic.
@@ -116,7 +116,7 @@ struct OnsetSnapshot {
 #[derive(Resource, Default)]
 pub struct VoiceBridge {
     runtime: Option<VoiceRuntimeHandle>,
-    desired_provider: Option<VoiceProviderKind>,
+    pub(crate) desired_provider: Option<VoiceProviderKind>,
     status: VoiceRuntimeStatus,
     last_onset_context: Option<OnsetContext>,
     snapshots: VecDeque<OnsetSnapshot>,
@@ -4713,6 +4713,23 @@ mod tests {
             Op::Pick { picker, revision: 3, items, text: None }
             if picker == "pick-1" && items == &vec![1]
         ));
+    }
+
+    #[test]
+    fn voice_window_reload_never_rebuilds_the_focused_remote_owner() {
+        let (mut client, local, remote) = setup_client_with_two_sessions();
+        assert!(client.switch_session("s2"));
+        let mut ui = ClientUi::default();
+        let mut bridge = VoiceBridge::default();
+        let focused = client.focused_agent();
+        for (line, start) in [("client:reload", true), ("client:reload cancel", false)] {
+            let command = env_action("command.run", json!({ "line": line }));
+            let result = bridge.execute_ui_action(&command, &mut client, &mut ui);
+            assert!(result.ok, "{result:?}");
+            assert_eq!(client.reload.take(), Some(start));
+            assert_eq!(client.focused_agent(), focused);
+            assert!(local.sent().is_empty() && remote.sent().is_empty());
+        }
     }
 
     #[test]

@@ -87,6 +87,12 @@ pub enum Action {
     New,
     /// Attach every session on a host: `:connect <key[@ip:port]|alias>`.
     Connect,
+    /// Rebuild and restart this front, not the selected owner.
+    Reload,
+    /// Pin a local development agent.
+    ReportTo,
+    /// Report a problem to the pinned development agent.
+    Report,
     /// Turn listening on or off.
     VoiceToggle,
     /// Choose the live voice provider: `:voice-provider <name>`.
@@ -430,6 +436,9 @@ pub const CATALOG: &[Entry] = &[
         &["SPC s c"],
         Action::Connect,
     ),
+    e("reload", "Recompile this window (:client:reload cancel to cancel)", &[], Action::Reload),
+    e("report-to", "Pin the focused local Rig development agent", &[], Action::ReportTo),
+    e("report", "Send a GUI bug report to the pinned agent: [--no-shot] description", &[], Action::Report),
     e(
         "voice",
         "Toggle listening",

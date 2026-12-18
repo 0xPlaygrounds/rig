@@ -20,6 +20,7 @@ pub mod picker;
 pub mod plugin;
 pub mod project;
 pub mod prompt;
+mod reload;
 
 use rig_session_protocol::{Agent, Op, State};
 
@@ -63,7 +64,7 @@ impl Slot {
 }
 
 /// A request this window made, with what is known of it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     /// Its id.
     pub id: RequestId,
@@ -114,7 +115,7 @@ impl std::fmt::Display for SendError {
 }
 
 /// Keyboard mode. Speech never depends on it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
     /// Keys type into the editor.
     #[default]
@@ -127,6 +128,10 @@ pub enum Mode {
 #[derive(Default)]
 pub struct Client {
     slots: Vec<Slot>,
+    pub(crate) reload: Option<bool>,
+    pub(crate) dev_target: Option<Recipient>,
+    pub(crate) dev_incarnation: Option<String>,
+    pub(crate) report: Option<String>,
     /// A detach must remain observable even if the same peer is reattached
     /// before the next voice update. No remote identifiers need to be kept.
     pub(crate) remote_detach_epoch: u64,
@@ -375,6 +380,11 @@ impl Client {
         if self.slot(session).is_some_and(Slot::is_remote) {
             self.remote_detach_epoch = self.remote_detach_epoch.wrapping_add(1);
         }
+        if self.dev_target.as_ref().is_some_and(|r| r.session == session) {
+            self.dev_target = None;
+            self.dev_incarnation = None;
+            self.report = None;
+        }
         self.slots.retain(|slot| slot.info.id != session);
         if self.awaiting.as_deref() == Some(session) {
             self.awaiting = None;
@@ -436,9 +446,7 @@ impl Client {
                         }
                     }
                 }
-                if let Some(slot) = self.slots.get_mut(index) {
-                    slot.stale = None;
-                }
+                slot.stale = Some("waiting for current state".into());
             }
             Event::State {
                 incarnation,
@@ -479,7 +487,7 @@ impl Client {
                 slot.relayed = None;
                 slot.stale = Some(reason);
             }
-            Event::Resynced => slot.stale = None,
+            Event::Resynced => {}
         }
     }
 
@@ -811,7 +819,7 @@ impl Client {
         self.send_to(session, op, "close question".to_owned())
     }
 
-    fn request(
+    pub(crate) fn request(
         &mut self,
         recipient: &Recipient,
         op: Op,

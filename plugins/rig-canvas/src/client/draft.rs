@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use super::link::SessionId;
 
 /// Who a draft goes to.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Recipient {
     /// The session.
     pub session: SessionId,
@@ -22,7 +22,7 @@ pub struct Recipient {
 pub type DraftId = u64;
 
 /// An unsent message.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Draft {
     /// Its id.
     pub id: DraftId,
@@ -67,13 +67,20 @@ impl std::fmt::Display for DraftError {
 }
 
 /// The window's drafts. Dropping it drops their text; nothing is written.
-#[derive(Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct Drafts {
     next: DraftId,
     drafts: BTreeMap<DraftId, Draft>,
 }
 
 impl Drafts {
+    /// A handoff must leave fresh ids above every retained draft.
+    pub(super) fn valid_ids(&self) -> bool {
+        self.next < DraftId::MAX && self.drafts.iter().all(|(&id, draft)| {
+            id != 0 && id == draft.id && id <= self.next
+        })
+    }
+
     /// A new empty draft to `recipient`.
     pub fn create(&mut self, recipient: Recipient, name: Option<String>) -> DraftId {
         self.next += 1;

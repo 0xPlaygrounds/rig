@@ -6,7 +6,7 @@ use super::draft::DraftId;
 use super::link::SessionId;
 
 /// What a pane shows.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum Buffer {
     /// An agent's transcript.
     Transcript {
@@ -32,7 +32,7 @@ pub enum Buffer {
 pub type PaneId = u32;
 
 /// One view.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Pane {
     /// Its id.
     pub id: PaneId,
@@ -104,7 +104,7 @@ impl Pane {
 }
 
 /// How a split arranges its two halves.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Axis {
     /// Side by side (`SPC w v`).
     Columns,
@@ -125,7 +125,7 @@ pub enum Dir {
     Right,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 enum Node {
     Leaf(PaneId),
     Split(Axis, Box<Node>, Box<Node>),
@@ -145,7 +145,7 @@ pub struct Area {
 }
 
 /// The pane tree, its focus and jump history.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Panes {
     root: Node,
     panes: Vec<Pane>,

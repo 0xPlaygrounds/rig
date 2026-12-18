@@ -7,3 +7,17 @@ The window starts in keyboard Insert. `Esc` enters Normal, `i` returns to editin
 Voice is off by default. With provider credentials configured, use `:voice-provider gemini`, `:voice` and `:hush`. For hands-free startup, explicitly set both `RIG_VOICE_HANDS_FREE=1` and `RIG_VOICE_PROVIDER` (`gpt`, `gemini`, `grok` or `realtime`). This opts in to microphone capture and sending audio to the selected cloud provider. Do not put keys in arguments. `RIG_VOICE_INPUT_DEVICE` and `RIG_VOICE_OUTPUT_DEVICE` select audio devices. Check the mic indicator before speaking. Speech is conversational, independent of the keyboard mode.
 
 The current client uses terminal-style owner transcripts; the older local-only Markdown overlay is not available for owner sessions.
+
+## Develop the window from inside Rig
+
+Use a launcher built from this checkout with `RIG_SOURCE` set to its absolute path. Start a local session in that same checkout, for example `:client:new /home/me/code/rig`. Use a private development home so changes to the plugin set do not affect other installations.
+
+1. Focus the local coding agent and run `:client:report-to` to pin it. A change of focus never redirects a report. Pin again if that owner restarts.
+2. Reproduce the issue. Run `:client:report The overview selects the wrong row. Reproduce, fix and test it.` This sends the description, window context and a screenshot to the pinned agent. It becomes a message in that session, not a private annotation. Check what is visible first, including drafts and desktop panes. Use `:client:report --no-shot <description>` for text only. Mixed-session views and secret pickers can prevent capture. Use an image-capable coding model for screenshots.
+3. Review the result. Run `:client:reload` to build and restart the **window**, not the focused owner. `:owner:reload` instead targets that owner, even on another machine. `:client:reload cancel` cancels a queued build, running build or waiting cutover. Finish open prompts or pickers to let a staged reload proceed.
+
+Voice uses the same commands. For example: “Pin this local agent for bug reports”, “Send a bug report with a screenshot: the overview selects the wrong row. Fix it and run the tests”, then “Rebuild and reload this window.” A queued command is not proof that the build succeeded.
+
+Compilation failure leaves the window running. If a trial fails before it signals startup, the launcher can start the previous build with the same handoff. This does not undo source changes or protect against later crashes. A reload does not replace the launcher itself.
+
+The launcher holds up to 8 MiB of workspace state in memory during replacement. If it cannot accept the handoff, the window stays open. This is not a save file: quitting is different from reloading. The new window reconnects to the same owners, restores panes, drafts and editing state, and asks for outstanding request status without replaying commands. Missing outcomes can remain unknown. Hands-free listening reconnects to the selected provider; live audio, provider conversation history and the recent-speech ring are not transferred.
