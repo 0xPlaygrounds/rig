@@ -12,7 +12,8 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use rig_core::message::{DocumentSourceKind, Image, ImageMediaType, Message as Said, UserContent};
-use rig_core::test_utils::{MockCompletionModel, MockError, MockStreamEvent};
+use rig_core::Model;
+use rig_core::test_utils::{MockRuntime, MockScript, MockError, MockStreamEvent};
 use rig_harness::ask::AskPlugin;
 use rig_harness::harness_protocol::Invocation;
 use rig_harness::pick::PickPlugin;
@@ -41,7 +42,7 @@ struct Owner {
     path: PathBuf,
     agent: Entity,
     id: String,
-    model: MockCompletionModel,
+    model: Model<MockScript, MockRuntime>,
     _runtime: tokio::runtime::Runtime,
 }
 
@@ -119,7 +120,7 @@ fn owner(name: &str, turns: Vec<Vec<MockStreamEvent>>) -> Owner {
     app.update();
     app.update();
     let agent = first_agent(app.world_mut()).expect("an agent");
-    let model = MockCompletionModel::from_stream_turns(turns);
+    let model = Model::from_stream_turns(turns);
     let connection = connect(&model).expect("a connection");
     app.world_mut().entity_mut(agent).insert(connection);
     let id = app.world().get::<AgentId>(agent).expect("an id").0.clone();
@@ -864,7 +865,7 @@ fn renderer_selection_is_version_exact_and_renegotiated_on_reattach() {
 }
 
 /// Every user message's content parts seen by `model`, per completion request.
-fn model_user_contents(model: &MockCompletionModel) -> Vec<Vec<Vec<UserContent>>> {
+fn model_user_contents(model: &Model<MockScript, MockRuntime>) -> Vec<Vec<Vec<UserContent>>> {
     model
         .requests()
         .into_iter()

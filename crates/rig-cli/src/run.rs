@@ -51,6 +51,7 @@ use rig_harness_protocol::{
 };
 
 use super::build::{self, BuildFailure, BuildOutput, FailedAt, Staging};
+use super::project::RigSource;
 use super::update;
 use super::{LONG_VERSION, locks};
 
@@ -95,6 +96,8 @@ pub fn run(launch: Launch, args: &[impl AsRef<str>], safe: bool) -> Result<ExitC
     with_front(launch, args, safe, true)
 }
 
+/// As [`run`], selecting an installed native window on bare interactive
+/// graphical starts only when `auto_window` is true.
 pub fn with_front(
     mut launch: Launch,
     args: &[impl AsRef<str>],
@@ -211,7 +214,7 @@ pub fn with_front(
         && default_canvas(
             report,
             terminal,
-            args.is_empty(),
+            args,
             ["WAYLAND_DISPLAY", "DISPLAY"]
                 .iter()
                 .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty())),
@@ -312,12 +315,19 @@ fn run_agent(
         (true, false) => Mode::Prompt,
         (true, true) => Mode::Command,
     };
+    let canvas = invocation.flags.iter().any(|(name, _)| name == "canvas");
     // Only a native window hands over across a reload, so only its
     // launcher listens for one.
-    let handoff = Handoff::new(
-        run,
-        invocation.flags.iter().any(|(name, _)| name == "canvas"),
-    );
+    let handoff = Handoff::new(run, canvas);
+    // Tell a Canvas agent which local checkout installed this launcher so
+    // its pinned developer target works without a manual RIG_SOURCE.
+    let canvas_source = (canvas && launch.source.is_none())
+        .then(|| RigSource::detect(None).ok())
+        .flatten()
+        .and_then(|source| match source {
+            RigSource::Local(checkout) => Some(checkout),
+            RigSource::Registry => None,
+        });
     let mut args = invocation.to_args();
     let legacy = super::legacy::warnings(home);
     loop {
@@ -362,6 +372,9 @@ fn run_agent(
         });
         if handoff.starting() {
             command.env(env::HANDOFF, "1");
+        }
+        if let Some(checkout) = &canvas_source {
+            command.env(env::SOURCE, checkout);
         }
         let mut watch = stop::Watch::start();
         let mut child = match command.spawn() {
@@ -469,8 +482,8 @@ fn run_agent(
         match (&step, rejected) {
             // A trial rejected before it was ready hands on what it was
             // offered, not what it sent.
-            (Step::Restart { .. }, false) => handoff.restarting(),
-            (Step::Restart { .. }, true) | (Step::RollBack, _) => {
+            (Step::Restart { reexec: false, .. }, false) => handoff.restarting(),
+            (Step::Restart { reexec: false, .. }, true) | (Step::RollBack, _) => {
                 handoff.rolling_back()
             }
             _ => handoff.forget(),
@@ -605,7 +618,7 @@ fn run_agent(
 /// The next reload that hands nothing over goes on to the new launcher.
 fn keeping_handoff(step: Step, handing_off: bool) -> Step {
     match step {
-        Step::Restart { to, .. } if handing_off => Step::Restart { to, reexec: false },
+        Step::Restart { to, reexec: true } if handing_off => Step::Restart { to, reexec: false },
         step => step,
     }
 }
@@ -1625,34 +1638,14 @@ fn promote(home: &Home, build: &mut BuildRef) -> Result<bool, Box<dyn Error>> {
     Ok(true)
 }
 
-#[cfg(test)]
-mod tests;
-
 fn default_canvas(
     report: &AgentDescription,
     terminal: bool,
-    bare: bool,
+    args: &[impl AsRef<str>],
     display: bool,
 ) -> bool {
-    terminal && display && bare && report.flags.iter().any(|flag| flag.name == "canvas")
+    terminal && display && args.is_empty() && report.flags.iter().any(|flag| flag.name == "canvas")
 }
 
 #[cfg(test)]
-mod native_launch_tests {
-    use super::*;
-
-    #[test]
-    fn only_bare_interactive_graphical_launch_uses_the_installed_front() {
-        let mut report = AgentDescription::default();
-        assert!(!default_canvas(&report, true, true, true));
-        report.flags.push(rig_harness_protocol::DescribedFlag {
-            name: "canvas".into(),
-            value: None,
-            help: String::new(),
-        });
-        assert!(default_canvas(&report, true, true, true));
-        assert!(!default_canvas(&report, false, true, true));
-        assert!(!default_canvas(&report, true, true, false));
-        assert!(!default_canvas(&report, true, false, true));
-    }
-}
+mod tests;

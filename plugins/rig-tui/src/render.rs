@@ -886,12 +886,6 @@ pub(crate) fn light(
     painted
 }
 
-/// Draws the frame [`layout`] laid out: a compositor. It copies every
-/// panel's canvas in z-order (the sides and the rest, then the boxes over
-/// the screen), then draws the view's own overlays over everything: the
-/// text of a question answered in the input above the editor with the
-/// keys, the picker or question shown, the completion list, and the caret
-/// of the editor with the keys.
 /// Shared compositor inputs used by both built-in screens and
 /// [`ExternalScreen`] backends.
 #[derive(SystemParam)]
@@ -906,7 +900,7 @@ pub(crate) struct RenderState<'w, 's> {
     panels: Query<'w, 's, (Entity, &'static TuiPanel, &'static PanelCanvas)>,
     carets: Query<'w, 's, &'static Caret>,
     panes: Query<'w, 's, &'static PaneState, With<TranscriptPane>>,
-    spawns: PanelSpawns<'w, 's>,
+    spawns: Query<'w, 's, SpawnDetails, With<TuiPanel>>,
     ticks: SystemChangeTick,
     showing: Query<
         'w,
@@ -1149,16 +1143,6 @@ pub(crate) fn selectable(item: &TranscriptItem) -> bool {
     !matches!(item, TranscriptItem::Decoration(..))
 }
 
-/// Where the last frame drew each part of the screen: for a plugin that
-/// writes to the terminal itself after the frame ([`TerminalWrite`]),
-/// such as an image over the rows its render system left blank,
-/// which finds those rows in a pane's [`DrawnTranscript`] (see
-/// [`TuiFrame::screen_row`]) and leaves out what an overlay covers. The
-/// view writes it after each frame it draws, in
-/// [`TuiSystems::Render`](crate::TuiSystems::Render); read it after that.
-/// All empty in a run without the terminal.
-///
-/// [`TerminalWrite`]: crate::TerminalWrite
 /// Generation and cursor position of the most recently drawn TUI frame.
 ///
 /// Unlike [`TuiFrame`], which only marks change when panel geometry changes,
@@ -1172,6 +1156,16 @@ pub struct TuiDrawState {
     pub cursor: Option<Position>,
 }
 
+/// Where the last frame drew each part of the screen: for a plugin that
+/// writes to the terminal itself after the frame ([`TerminalWrite`]),
+/// such as an image over the rows its render system left blank,
+/// which finds those rows in a pane's [`DrawnTranscript`] (see
+/// [`TuiFrame::screen_row`]) and leaves out what an overlay covers. The
+/// view writes it after each frame it draws, in
+/// [`TuiSystems::Render`](crate::TuiSystems::Render); read it after that.
+/// All empty in a run without the terminal.
+///
+/// [`TerminalWrite`]: crate::TerminalWrite
 #[derive(Resource, Clone, Debug, Default, PartialEq, Eq)]
 pub struct TuiFrame {
     /// The whole screen.

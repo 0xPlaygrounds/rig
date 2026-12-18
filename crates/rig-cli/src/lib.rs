@@ -166,7 +166,7 @@ pub fn main() -> ExitCode {
             Ok(ExitCode::SUCCESS)
         }
         ["help", command] => Ok(help(&home, command)),
-        ["--terminal", ..] => run::with_front(launch, args.get(1..).unwrap_or_default(), safe, false),
+        ["--terminal", rest @ ..] => run::with_front(launch, rest, safe, false),
         _ => run::run(launch, &args, safe),
     };
     result.unwrap_or_else(|failure| {
