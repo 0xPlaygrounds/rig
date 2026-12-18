@@ -12,6 +12,26 @@ Voice is off by default. Voice reads the local `/login` keys for `xai`, `openai`
 
 The current client uses terminal-style owner transcripts; the older local-only Markdown overlay is not available for owner sessions.
 
+## Control a running window
+
+Start a trusted development window with `RIG_CANVAS_CONTROL=1 rig --canvas`. This grants **all processes running as your local OS user** access to the window's client commands, including microphone capture, sending drafts, reports and rebuilding from source. Leave it unset on shared or untrusted setups. There is no network listener. Quit the launcher and restart without the variable to revoke access.
+
+Use `rig control --list` in the same Rig home. Choose the intended launcher PID explicitly. For example, if it is `1234`:
+
+```sh
+rig control 1234 status
+rig control 1234 :voice-provider grok
+rig control 1234 status  # wait for provider=grok_voice ready=true
+rig control 1234 :voice on
+rig control 1234 status
+rig control 1234 :voice off
+rig control 1234 :client:reload
+```
+
+Check `provider=grok_voice ready=true` and `mic_open=true` before speaking. `:voice on` requires a ready provider. Control accepts explicit `on` and `off`, not the keyboard's bare toggle. A dispatch reply does not mean a connection or rebuild succeeded. After a timeout check state before retrying. `status` reports `reload` progress and `window_pid`. The launcher ID survives a window reload.
+
+Only Canvas commands are accepted. They use the window's current focus, not the calling agent's session. Finish open prompts and pickers in the window first. `status` and `:voice off` remain available. Never pass credentials or private text on the command line. The control interface does not type keys or answer approval prompts.
+
 ## Develop the window from inside Rig
 
 Use a launcher built from this checkout with `RIG_SOURCE` set to its absolute path. Start a local session in that same checkout, for example `:client:new /home/me/code/rig`. Use a private development home so changes to the plugin set do not affect other installations.

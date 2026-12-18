@@ -356,6 +356,40 @@ fn reported_literal_send_clears_the_real_editor_after_each_send() {
 }
 
 #[test]
+fn explicit_listening_checks_the_provider_and_uses_the_actor_not_cached_mic_state() {
+    let mut bridge = VoiceBridge::default();
+    let mut client = Client::default();
+    let audio = Arc::new(VirtualAudioBackend::new());
+    let handle = VoiceRuntime::spawn_virtual_detached(VoiceRuntimeConfig::default(), audio.clone())
+        .expect("virtual runtime");
+    bridge.attach_handle(handle);
+    bridge.status.active_provider = Some(VoiceProviderKind::GeminiLive);
+    bridge.status.provider_ready = true;
+    bridge.desired_provider = Some(VoiceProviderKind::GrokVoice);
+    bridge.handle_voice_op(VoiceOp::Listen(true), &mut client, None);
+    assert_eq!(bridge.status.mic_mode, MicMode::Off);
+
+    bridge.status.active_provider = bridge.desired_provider;
+    // A failed open can leave HandsFree reported without a stream.
+    bridge.status.mic_mode = MicMode::HandsFree;
+    bridge.handle_voice_op(VoiceOp::Listen(true), &mut client, None);
+    bridge.handle_voice_op(VoiceOp::Listen(true), &mut client, None);
+    // An older Off event can arrive before the open acknowledgement.
+    bridge.status.mic_mode = MicMode::Off;
+    bridge.handle_voice_op(VoiceOp::Listen(false), &mut client, None);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while audio.input_open_count() == 0 || audio.is_input_open() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "mic did not open and close"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(audio.input_open_count(), 1);
+    bridge.detach_and_shutdown();
+}
+
+#[test]
 fn install_keeps_mic_off_and_runtime_unspawned_by_default() {
     let mut app = App::new();
     install(&mut app);

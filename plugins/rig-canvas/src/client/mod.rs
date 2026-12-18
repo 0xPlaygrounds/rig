@@ -188,6 +188,8 @@ pub enum Job {
 pub enum VoiceOp {
     /// Listening on or off.
     Toggle,
+    /// Request a particular listening state, even on repeated commands.
+    Listen(bool),
     /// Switch live provider.
     Provider(String),
     /// Browse the voice runtime's retained, sealed utterances.

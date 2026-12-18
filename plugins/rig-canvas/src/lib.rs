@@ -9,6 +9,8 @@
 //! pickers, or approvals.
 
 pub mod client;
+#[cfg(unix)]
+mod control;
 pub mod desktop;
 pub mod input;
 pub mod markdown;
@@ -53,6 +55,8 @@ impl Plugin for CanvasPlugin {
         // Ensure the real TUI view/widgets exist once; when Canvas owns the
         // front, `TuiViewPlugin::finish` skips opening a TTY.
         app.ensure_plugin(TuiPlugins);
+        #[cfg(unix)]
+        control::declare(app);
 
         app.add_setting::<client::ops::Bindings>("canvas_keys")
             .init_resource::<CanvasMode>()
@@ -114,6 +118,11 @@ impl Plugin for CanvasPlugin {
     }
 
     fn finish(&self, app: &mut App) {
+        #[cfg(unix)]
+        if app.runs_front(control::FRONT) {
+            app.add_systems(Startup, control::send);
+            return;
+        }
         if !app.runs_front(FRONT) {
             return;
         }
@@ -141,6 +150,12 @@ impl Plugin for CanvasPlugin {
             .bindings = bindings;
         desktop::install(app);
         voice::install(app);
+        #[cfg(unix)]
+        if std::env::var_os("RIG_CANVAS_CONTROL").as_deref() == Some(std::ffi::OsStr::new("1"))
+            && let Err(error) = control::install(app)
+        {
+            app.refuse_run(format!("RIG_CANVAS_CONTROL: {error}"));
+        }
         report::install(app);
         // Only the native front opts in, never the owner or a headless tool.
         if !rig_harness::harness_protocol::handoff::expected()

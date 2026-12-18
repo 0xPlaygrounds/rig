@@ -149,6 +149,8 @@ pub struct VoiceBridge {
     runtime: Option<VoiceRuntimeHandle>,
     pub(crate) desired_provider: Option<VoiceProviderKind>,
     status: VoiceRuntimeStatus,
+    // The actor's status can predate the last command at reload cutover.
+    pub(crate) listening_requested: bool,
     last_onset_context: Option<OnsetContext>,
     snapshots: VecDeque<OnsetSnapshot>,
     next_snapshot_id: u64,
@@ -202,10 +204,17 @@ impl VoiceBridge {
 
     /// Latest status snapshot emitted by the voice runtime (defaults to
     /// `MicMode::Off`, disconnected).
-    #[allow(dead_code)]
     #[must_use]
     pub const fn status(&self) -> &VoiceRuntimeStatus {
         &self.status
+    }
+
+    pub(crate) fn ready_to_listen(&self) -> bool {
+        self.status.provider_ready
+            && self.status.active_provider.is_some_and(|active| {
+                self.desired_provider
+                    .is_none_or(|desired| desired == active)
+            })
     }
 
     /// Whether a voice runtime handle is currently attached.
@@ -228,6 +237,7 @@ impl VoiceBridge {
             let _ = handle.try_shutdown();
         }
         self.status = VoiceRuntimeStatus::default();
+        self.listening_requested = false;
         self.last_onset_context = None;
         self.purge_local_ephemeral_ui_state();
     }
@@ -554,15 +564,29 @@ impl VoiceBridge {
 
     fn handle_voice_op(&mut self, op: VoiceOp, client: &mut Client, wake: Option<&Wake>) -> bool {
         match op {
-            VoiceOp::Toggle => {
-                let enable = !self.status.mic_mode.requires_input_stream();
-                if enable {
+            VoiceOp::Toggle | VoiceOp::Listen(_) => {
+                let enable = match op {
+                    VoiceOp::Listen(true) if !self.ready_to_listen() => {
+                        push_note(
+                            client,
+                            "voice: wait for the selected provider to be ready".into(),
+                        );
+                        return true;
+                    }
+                    VoiceOp::Listen(on) => on,
+                    _ => !self.status.mic_mode.requires_input_stream(),
+                };
+                if !enable {
+                    self.listening_requested = false;
+                }
+                let mut missing_key = None;
+                if enable && op == VoiceOp::Toggle {
                     let creds = local_credentials();
                     let default_profile = self
                         .desired_provider
                         .map(ProviderProfile::from_env_for)
                         .or_else(|| ProviderProfile::from_env_default(&creds));
-                    let missing_key = match &default_profile {
+                    missing_key = match &default_profile {
                         Some(profile) if !creds.has_key(profile.kind) => {
                             Some(missing_key_reason(Some(profile.kind)))
                         }
@@ -604,9 +628,12 @@ impl VoiceBridge {
                         self.rail_cue = Some("connecting…".to_owned());
                         let _ = handle.try_switch_provider(profile, None);
                     }
+                }
+                if enable {
                     if let Some(handle) = self.runtime.as_ref() {
                         match handle.try_set_mic_mode(MicMode::HandsFree) {
                             Ok(()) => {
+                                self.listening_requested = true;
                                 self.status.mic_mode = MicMode::HandsFree;
                                 if missing_key.is_none() {
                                     let note = match self.status.active_provider {
@@ -983,6 +1010,7 @@ impl VoiceBridge {
             VoiceOutputEvent::ShutdownComplete => {
                 self.runtime = None;
                 self.status = VoiceRuntimeStatus::default();
+                self.listening_requested = false;
                 self.purge_local_ephemeral_ui_state();
             }
             VoiceOutputEvent::MarkSet(mark) => {

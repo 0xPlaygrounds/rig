@@ -1457,7 +1457,12 @@ pub fn run_plain(action: Action, args: &str, client: &mut Client) {
         Action::ReportTo => client.pin_developer(),
         Action::Report if client.report.is_none() => client.report = Some(args.to_owned()),
         Action::Report => client.notes.push("report already pending".into()),
-        Action::VoiceToggle => client.voice.push(VoiceOp::Toggle),
+        Action::VoiceToggle => match args.trim() {
+            "" => client.voice.push(VoiceOp::Toggle),
+            "on" => client.voice.push(VoiceOp::Listen(true)),
+            "off" => client.voice.push(VoiceOp::Listen(false)),
+            _ => client.notes.push("usage: :voice [on|off]".into()),
+        },
         Action::VoiceProvider => {
             if args.trim().is_empty() {
                 client

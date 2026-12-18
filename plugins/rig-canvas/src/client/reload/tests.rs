@@ -311,6 +311,29 @@ fn voice_stays_off_and_unchosen_unless_the_user_chose() {
         Some(rig_native_voice::VoiceProviderKind::GeminiLive)
     );
     assert!(!back.listening, "choosing a provider is not listening");
+
+    let mut client = client;
+    let mut ui = ClientUi::default();
+    voice.listening_requested = true;
+    let saved = Workspace::capture(&client, &ui, &Editor::default(), &voice).expect("captures");
+    assert!(
+        saved.listening,
+        "the open command can precede its acknowledgement"
+    );
+    voice.listening_requested = false;
+    voice.apply_output_event(
+        rig_native_voice::VoiceOutputEvent::StatusChanged(rig_native_voice::VoiceRuntimeStatus {
+            mic_mode: rig_native_voice::MicMode::HandsFree,
+            ..Default::default()
+        }),
+        &mut client,
+        &mut ui,
+    );
+    let saved = Workspace::capture(&client, &ui, &Editor::default(), &voice).expect("captures");
+    assert!(
+        !saved.listening,
+        "stale runtime status cannot reopen the mic"
+    );
 }
 
 #[test]

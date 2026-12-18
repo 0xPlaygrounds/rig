@@ -283,7 +283,7 @@ impl Workspace {
             cursor: editor.cursor(),
             history: ui.history.clone(),
             provider: voice.desired_provider.or(voice.status().active_provider),
-            listening: voice.status().mic_mode == rig_native_voice::MicMode::HandsFree,
+            listening: voice.listening_requested,
         })
     }
 

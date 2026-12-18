@@ -456,7 +456,7 @@ pub const CATALOG: &[Entry] = &[
     ),
     e(
         "voice",
-        "Toggle listening",
+        "Toggle listening or set it with :voice on or :voice off",
         &["SPC v v"],
         Action::VoiceToggle,
     ),
