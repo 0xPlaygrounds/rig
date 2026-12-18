@@ -73,7 +73,7 @@ mod view;
 mod window;
 
 /// Present the same interactive view in a native window with `rig --window`.
-/// Enable alongside [`TuiPlugin`] and start the app with [`rig_harness::run`]
+/// Enable alongside [`TuiPlugin`] and start the app with [`rig_harness::run()`]
 /// so all fronts are known before the window runner is installed.
 #[cfg(feature = "window")]
 #[derive(Default)]

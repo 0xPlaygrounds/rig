@@ -18,8 +18,6 @@ window = ["dep:bevy", "dep:winit", "dep:fontique", "bevy_ratatui/windowed"]
 bevy_ratatui = { version = "=0.14.0", default-features = false, features = ["crossterm"] }
 bevy = { workspace = true, optional = true, features = ["bevy_picking", "ui_picking", "bevy_input_focus", "bevy_clipboard", "system_clipboard", "system_font_discovery"] }
 winit = { version = "0.30", optional = true, default-features = false }
-# Discover system fonts without requiring fontconfig headers at build time.
-fontique = { version = "0.11", optional = true, default-features = false, features = ["fontconfig-dlopen"] }
 bevy_app = { workspace = true }
 bevy_ecs = { workspace = true }
 bevy_log = { workspace = true }
@@ -56,3 +54,7 @@ two-face = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 # The terminal view sends stray stdout and stderr to the session log.
 libc = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Discover system fonts without requiring fontconfig headers at build time.
+fontique = { version = "0.11", optional = true, default-features = false, features = ["fontconfig-dlopen"] }
