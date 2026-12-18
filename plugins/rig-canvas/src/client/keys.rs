@@ -588,6 +588,7 @@ impl ClientUi {
             Action::Undo => self.undo(client, editor, true),
             Action::Redo => self.undo(client, editor, false),
             Action::SessionPick if args.is_empty() => self.picker = Some(session_picker(client)),
+            Action::WorkerModel => return self.command("owner:model", client, editor),
             Action::AgentPick if args.is_empty() => self.picker = Some(agent_picker(client)),
             Action::BufferPick => self.picker = Some(buffer_picker(client)),
             Action::DraftPick => self.picker = Some(draft_picker(client)),

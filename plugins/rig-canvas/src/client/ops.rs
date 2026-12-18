@@ -13,6 +13,8 @@ pub enum Action {
     SessionPrev,
     /// Choose a session.
     SessionPick,
+    /// Ask the focused owner for its worker model picker.
+    WorkerModel,
     /// Choose an agent of the session.
     AgentPick,
     /// Watch the focused agent’s private desktop.
@@ -175,11 +177,17 @@ pub const CATALOG: &[Entry] = &[
         &["SPC s s"],
         Action::SessionPick,
     ),
+    e(
+        "worker-model",
+        "Choose the focused agent's worker model",
+        &["SPC m m"],
+        Action::WorkerModel,
+    ),
     e("agent", "Show an agent", &["SPC a a"], Action::AgentPick),
     e(
         "desktop",
         "Watch this agent’s private desktop",
-        &["SPC a d"],
+        &["SPC d d", "SPC a d"],
         Action::Desktop,
     ),
     e("buffer", "Visit a buffer", &["SPC b b"], Action::BufferPick),

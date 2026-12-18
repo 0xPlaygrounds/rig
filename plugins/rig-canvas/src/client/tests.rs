@@ -890,3 +890,20 @@ fn customized_sequences_drive_dispatch_and_which_key_from_the_same_map() {
         assert!(serde_json::from_value::<Bindings>(bad).is_err());
     }
 }
+
+#[test]
+fn worker_model_shortcut_targets_the_focused_agent_not_the_voice_provider() {
+    let (mut client, links) = attached(&["a", "b"]);
+    client.switch_session("a");
+    assert!(client.show_agent("rev"));
+    let mut ui = ClientUi::default();
+    let mut editor = Editor::default();
+    press(&mut ui, &mut client, &mut editor, "\x1b mm");
+    let sent = links[0].sent();
+    assert_eq!(sent.len(), 1);
+    assert!(matches!(&sent[0].1, Op::Command {agent, line} if agent == "rev" && line == "model"));
+    assert!(client.voice.is_empty() && links[1].sent().is_empty());
+    press(&mut ui, &mut client, &mut editor, " dd");
+    let pane = client.panes.as_ref().and_then(Panes::focused).expect("pane");
+    assert!(matches!(&pane.buffer, Buffer::Desktop { session, agent } if session == "a" && agent == "rev"));
+}
