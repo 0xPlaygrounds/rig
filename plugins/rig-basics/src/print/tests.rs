@@ -2198,14 +2198,25 @@ fn a_run_refused_for_its_settings_never_waits_for_stdin() {
         key: u32,
     }
     let (pipe_in, held) = need_ok!(std::io::pipe());
-    let (app, _) = one_shot("hi", None, &silent(), false, |app| {
-        app.insert_resource(rig_harness::settings::Settings::from_toml(
-            "[table]\nkye = 1\n",
-        ))
-        .add_setting::<Table>("table")
-        .insert_resource(PipedIn(Box::new(pipe_in)))
-        .add_plugins(rig_harness::host::launcher::LauncherPlugin);
-    });
+    let invoked = Invocation {
+        print: Some("hi".to_owned()),
+        ..Invocation::default()
+    };
+    let (mut app, _) = noting(&MemoryStore::default(), invoked);
+    app.insert_resource(rig_harness::settings::Settings::from_toml(
+        "[table]\nkye = 1\n",
+    ))
+    .add_setting::<Table>("table")
+    .insert_resource(PipedIn(Box::new(pipe_in)))
+    .add_plugins((
+        SessionLogPlugin,
+        ExitPlugin,
+        rig_harness::host::launcher::LauncherPlugin,
+        PrintPlugin,
+    ));
+    app.finish();
+    app.cleanup();
+    run_until(&mut app, |_| false);
     drop(held);
     assert_eq!(app.should_exit(), Some(AppExit::from_code(2)));
 }
