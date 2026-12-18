@@ -36,10 +36,10 @@ pub mod utterance;
 pub mod vad;
 
 pub use adapter::{
-    CutOutcome, FailoverDecision, FailoverRecord, ProviderCredentials, ProviderFailover,
-    ProviderProfile, ResumptionHandle, ResumptionState, SummaryLimits, ToolCallSurvival,
-    TranscriptSpeaker, TranscriptSummary, TranscriptTurn, VoiceAdapterError, VoiceEvent,
-    VoiceProviderKind, VoiceSession,
+    CutOutcome, FailoverDecision, FailoverRecord, GPT_LIVE_DEFAULT_BACKEND_MODEL,
+    ProviderCredentials, ProviderFailover, ProviderProfile, ResumptionHandle, ResumptionState,
+    SummaryLimits, ToolCallSurvival, TranscriptSpeaker, TranscriptSummary, TranscriptTurn,
+    VoiceAdapterError, VoiceEvent, VoiceProviderKind, VoiceSession,
 };
 pub use audio::{
     AudioBackend, AudioDeviceInfo, AudioError, AudioInputStream, AudioOutputStream,

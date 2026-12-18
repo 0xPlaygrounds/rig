@@ -43,6 +43,10 @@ use thiserror::Error;
 use crate::resample::{Pcm16Resampler, PcmRate, ResampleError};
 use crate::vad::{BargeInDetector, VoiceActivityEvent};
 
+/// Responses model behind GPT Live's tool calls unless the profile or
+/// `RIG_VOICE_GPT_LIVE_BACKEND_MODEL` names another.
+pub const GPT_LIVE_DEFAULT_BACKEND_MODEL: &str = "gpt-5-mini";
+
 /// Supported live-voice providers in Native Rig.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -616,7 +620,9 @@ pub struct ProviderProfile {
     pub base_url: Option<String>,
     /// Optional voice override applied to `LiveSetup::voice`.
     pub voice: Option<VoiceId>,
-    /// Optional GPT Live delegation mode (e.g. `Delegation::Responses(...)`).
+    /// GPT Live delegation mode. Defaults to a Responses backend running
+    /// [`GPT_LIVE_DEFAULT_BACKEND_MODEL`]: a `client` delegation names no
+    /// tool, so only a backend makes structured voice tool calls.
     pub gpt_live_delegation: Option<Delegation>,
     /// Optional GPT Live reply boundary overrides (e.g. `hold_for_backend: true`).
     pub gpt_live_reply_boundary: Option<ReplyBoundary>,
@@ -639,7 +645,9 @@ impl ProviderProfile {
             model: kind.default_model().to_owned(),
             base_url: None,
             voice: None,
-            gpt_live_delegation: None,
+            gpt_live_delegation: (kind == VoiceProviderKind::GptLive).then(|| {
+                Delegation::responses(ResponsesBackend::new(GPT_LIVE_DEFAULT_BACKEND_MODEL))
+            }),
             gpt_live_reply_boundary: None,
             utterances: Some(Utterances::default()),
             gemini_enable_resumption: true,
@@ -648,7 +656,8 @@ impl ProviderProfile {
     }
 
     /// Construct a profile for `kind` applying optional environment overrides
-    /// (`RIG_VOICE_MODEL`, `RIG_VOICE_VOICE`, `RIG_VOICE_BASE_URL`).
+    /// (`RIG_VOICE_MODEL`, `RIG_VOICE_VOICE`, `RIG_VOICE_BASE_URL`, and for
+    /// GPT Live `RIG_VOICE_GPT_LIVE_BACKEND_MODEL`).
     #[must_use]
     pub fn from_env_for(kind: VoiceProviderKind) -> Self {
         let mut profile = Self::new(kind);
@@ -670,7 +679,7 @@ impl ProviderProfile {
                 profile.base_url = Some(trimmed.to_owned());
             }
         }
-        // Opt-in only: no backend model is ever chosen on the caller's behalf.
+        // Replaces the default backend model.
         if kind == VoiceProviderKind::GptLive
             && let Ok(model) = std::env::var("RIG_VOICE_GPT_LIVE_BACKEND_MODEL")
         {
@@ -715,9 +724,10 @@ impl ProviderProfile {
         self
     }
 
-    /// Opt in to structured GPT Live tools through a Responses backend named
-    /// by the caller. The voice tools are moved onto the backend at session
-    /// open; the backend is a separately billed Responses model.
+    /// Run GPT Live's structured tools on the Responses backend `model`
+    /// instead of [`GPT_LIVE_DEFAULT_BACKEND_MODEL`]. The voice tools are
+    /// moved onto the backend at session open; the backend is a separately
+    /// billed Responses model.
     #[must_use]
     pub fn with_gpt_live_backend_model(self, model: impl Into<String>) -> Self {
         self.with_gpt_live_delegation(Delegation::responses(ResponsesBackend::new(model)))
@@ -1866,10 +1876,18 @@ mod tests {
     }
 
     #[test]
-    fn backend_model_is_opt_in_and_never_defaulted() {
-        assert!(ProviderProfile::new(VoiceProviderKind::GptLive)
-            .gpt_live_delegation
-            .is_none());
+    fn gpt_live_defaults_to_a_backend_and_the_caller_can_replace_it() {
+        assert!(matches!(
+            ProviderProfile::new(VoiceProviderKind::GptLive).gpt_live_delegation,
+            Some(Delegation::Responses(ref b)) if b.model == GPT_LIVE_DEFAULT_BACKEND_MODEL
+        ));
+        for kind in [
+            VoiceProviderKind::OpenAiRealtime,
+            VoiceProviderKind::GeminiLive,
+            VoiceProviderKind::GrokVoice,
+        ] {
+            assert!(ProviderProfile::new(kind).gpt_live_delegation.is_none());
+        }
         let profile = ProviderProfile::new(VoiceProviderKind::GptLive)
             .with_gpt_live_backend_model("caller-chosen-backend");
         assert!(matches!(

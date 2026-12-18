@@ -846,22 +846,23 @@ fn startup_payload_and_delegation_modes_agree_across_wires() {
         .with_delegation(responses_delegation)
         .startup()
         .expect("responses");
+    assert!(responses_wire.pointer("/delegation/model").is_none());
     for (ptr, expected) in [
-        ("/delegation/model", json!("gpt-6.2-sol")),
+        ("/delegation/responses/model", json!("gpt-6.2-sol")),
         (
-            "/delegation/instructions",
+            "/delegation/responses/instructions",
             json!("Handle complex questions."),
         ),
-        ("/delegation/tools/0/name", json!("save_answer")),
-        ("/delegation/tool_choice", json!("auto")),
-        ("/delegation/parallel_tool_calls", json!(false)),
-        ("/delegation/max_output_tokens", json!(512)),
-        ("/delegation/service_tier", json!("priority")),
+        ("/delegation/responses/tools/0/name", json!("save_answer")),
+        ("/delegation/responses/tool_choice", json!("auto")),
+        ("/delegation/responses/parallel_tool_calls", json!(false)),
+        ("/delegation/responses/max_output_tokens", json!(512)),
+        ("/delegation/responses/service_tier", json!("priority")),
         (
-            "/delegation/reasoning",
+            "/delegation/responses/reasoning",
             json!({"effort": "low", "summary": "auto"}),
         ),
-        ("/delegation/text", json!({"verbosity": "low"})),
+        ("/delegation/responses/text", json!({"verbosity": "low"})),
     ] {
         assert_eq!(responses_wire.pointer(ptr), Some(&expected), "{ptr}");
     }

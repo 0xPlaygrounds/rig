@@ -11,6 +11,29 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+/// The error text, truncated, with secret-looking words and URLs removed.
+fn redacted(message: &str) -> String {
+    message
+        .split_whitespace()
+        .map(|word| {
+            let lower = word.to_ascii_lowercase();
+            let secret = lower.contains("sk-")
+                || lower.contains("bearer")
+                || lower.contains("://")
+                || lower.contains("key=")
+                || (word.len() > 32
+                    && word
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+            if secret { "[redacted]" } else { word }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(400)
+        .collect()
+}
+
 fn main() -> io::Result<()> {
     let kind = std::env::args()
         .nth(1)
@@ -31,8 +54,8 @@ fn main() -> io::Result<()> {
         .filter_map(|b| b.try_into().ok().map(i16::from_le_bytes))
         .collect();
     let mut profile = ProviderProfile::new(kind);
-    // Like Canvas, require an explicit opt-in for a separate Responses model.
-    // Do not use arbitrary URL overrides when handling real credentials.
+    // Like Canvas, take the backend model override but not arbitrary URL
+    // overrides when handling real credentials.
     if kind == VoiceProviderKind::GptLive
         && let Ok(model) = std::env::var("RIG_VOICE_GPT_LIVE_BACKEND_MODEL")
         && !model.trim().is_empty()
@@ -55,18 +78,26 @@ fn main() -> io::Result<()> {
     let mut errors = 0;
     let mut fault = "none";
     let mut sent = 0;
+    // Opt-in: print the provider's own error text, key-like words redacted.
+    let diagnose = std::env::var_os("RIG_VOICE_PROBE_DIAGNOSE").is_some();
     while start.elapsed() < Duration::from_secs(22) {
         for event in handle.drain_events() {
             match event {
                 VoiceOutputEvent::Ready { .. } => ready = true,
                 VoiceOutputEvent::Heard { .. } => heard += 1,
                 VoiceOutputEvent::UtteranceSealed(_) => sealed += 1,
-                VoiceOutputEvent::ProviderDisconnected { .. } => {
+                VoiceOutputEvent::ProviderDisconnected { reason, .. } => {
                     errors += 1;
+                    if diagnose {
+                        println!("diagnostic: disconnected: {}", redacted(&reason));
+                    }
                     fault = "disconnected";
                 }
                 VoiceOutputEvent::Error { message } => {
                     errors += 1;
+                    if diagnose {
+                        println!("diagnostic: {}", redacted(&message));
+                    }
                     // Never print arbitrary provider text, request bodies or URLs.
                     let normalized = message.to_ascii_lowercase();
                     fault = [

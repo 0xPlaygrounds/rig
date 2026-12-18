@@ -406,7 +406,6 @@ fn delegation_fields(
 
 fn encode_responses_backend(backend: &ResponsesBackend) -> Result<Value, SetupError> {
     let mut fields = set_fields([
-        ("type", Some("responses".into())),
         ("model", Some(backend.model.clone().into())),
     ]);
     fields.extend(delegation_fields([
@@ -432,7 +431,7 @@ fn encode_responses_backend(backend: &ResponsesBackend) -> Result<Value, SetupEr
         backend.reasoning_summary.clone().map(Value::String),
         backend.verbosity.map(|v| v.as_str().into()),
     ]));
-    Ok(merged(Value::Object(fields), backend.extra.clone()))
+    Ok(object! {"type": "responses", "responses": merged(Value::Object(fields), backend.extra.clone())})
 }
 
 fn encode_delegation(setup: &LiveSetup, config: &GptConfig) -> Result<Option<Value>, SetupError> {

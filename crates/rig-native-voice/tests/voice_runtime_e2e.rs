@@ -20,7 +20,7 @@ use rig_core::wire::Secret;
 use rig_http::tungstenite::TungsteniteClient;
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
 use rig_native_voice::{
-    CutSupportKind, MicMode, OnsetContext, ProviderCredentials, ProviderProfile,
+    CutSupportKind, GPT_LIVE_DEFAULT_BACKEND_MODEL, MicMode, OnsetContext, ProviderCredentials, ProviderProfile,
     ToolCallSurvival, UiActionResponse, UtteranceId, UtteranceRingLimits, VirtualAudioBackend,
     VoiceActivity, VoiceControlCommand, VoiceOutputEvent, VoiceProviderKind, VoiceRuntime,
     VoiceRuntimeConfig,
@@ -569,7 +569,7 @@ async fn runtime_provider_switch_gpt_live_to_gemini_live_preserves_utterances_an
 }
 
 #[tokio::test]
-async fn gpt_live_backend_tools_are_structured_and_a_cut_keeps_the_call_answerable() {
+async fn default_gpt_live_tools_are_structured_and_a_cut_keeps_the_call_answerable() {
     let script = Script::new()
         .ignore(json!({"type": "session.input_audio.append"}))
         .expect_open(json!({
@@ -578,7 +578,10 @@ async fn gpt_live_backend_tools_are_structured_and_a_cut_keeps_the_call_answerab
         }))
         .expect(json!({
             "type": "session.start",
-            "session": {"delegation": {"type": "responses", "model": "caller-chosen-backend"}}
+            "session": {"delegation": {
+                "type": "responses",
+                "responses": {"model": GPT_LIVE_DEFAULT_BACKEND_MODEL}
+            }}
         }))
         .send([
             json!({"type": "session.started", "session": {"id": "gpt_live_tools", "model": "gpt-live-1.1"}}),
@@ -604,9 +607,9 @@ async fn gpt_live_backend_tools_are_structured_and_a_cut_keeps_the_call_answerab
         .expect("start fake GPT Live");
 
     let virtual_audio = Arc::new(VirtualAudioBackend::new());
+    // The out-of-the-box profile: nothing configured beyond the endpoint.
     let profile = ProviderProfile::new(VoiceProviderKind::GptLive)
-        .with_base_url(format!("{}/v1", fake.http_url()))
-        .with_gpt_live_backend_model("caller-chosen-backend");
+        .with_base_url(format!("{}/v1", fake.http_url()));
     let config = VoiceRuntimeConfig {
         initial_profile: Some(profile),
         credentials: test_credentials(),
@@ -654,7 +657,12 @@ async fn gpt_live_backend_tools_are_structured_and_a_cut_keeps_the_call_answerab
         .expect("session.start sent");
     let session = &start.value["session"];
     assert!(session.get("tools").is_none(), "GPT Live takes no top-level tools");
-    let names: Vec<&str> = session["delegation"]["tools"]
+    let delegation = &session["delegation"];
+    assert!(
+        delegation.get("model").is_none() && delegation.get("tools").is_none(),
+        "backend settings belong under delegation.responses: {delegation}"
+    );
+    let names: Vec<&str> = delegation["responses"]["tools"]
         .as_array()
         .expect("backend tools on the wire")
         .iter()
