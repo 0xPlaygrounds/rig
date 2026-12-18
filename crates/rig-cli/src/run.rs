@@ -231,8 +231,12 @@ pub fn with_front(
         .and_then(|command| report.command(command));
     let headless =
         invocation.is_headless() || !terminal || command.is_some_and(|command| !command.terminal);
+    let canvas = invocation.flags.iter().any(|(name, _)| name == "canvas");
     let mut ended = run_agent(launch, run.dir(), invocation, headless, claimed, running)?;
     ended.screen.close(ended.said);
+    if canvas && ended.code != ExitCode::SUCCESS && ended.reexec.is_none() && stop::heard().is_none() {
+        eprintln!("rig: the native window exited unsuccessfully. Check your display or run `rig --terminal` for the terminal interface.");
+    }
     // The run's own cleanup, before the signal ends the launcher.
     drop(run);
     stop::end_as_heard();
@@ -1542,15 +1546,6 @@ mod native_launch_tests {
         assert!(default_canvas(&report, true, true, true));
         assert!(!default_canvas(&report, false, true, true));
         assert!(!default_canvas(&report, true, true, false));
-        for arg in [
-            "--terminal",
-            "--json",
-            "-p",
-            "--native-owner",
-            "host",
-            "--resume",
-        ] {
-            assert!(!default_canvas(&report, true, false, true));
-        }
+        assert!(!default_canvas(&report, true, false, true));
     }
 }
