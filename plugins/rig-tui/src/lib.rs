@@ -281,6 +281,7 @@ pub fn add_view(app: &mut App) {
                 keys::tell_refused.after(view::load_notices),
             ),
         )
+        .add_systems(pick::QueueChoices, pick::queue_choices)
         .add_systems(TuiKeys, history::seed_shown.in_set(HistorySystems::Seed))
         .add_systems(
             PreUpdate,
@@ -304,6 +305,11 @@ pub fn add_view(app: &mut App) {
                 // The next key of the frame acts on the list for what this
                 // one typed.
                 complete::follow_input.after(InputSystems::Dispatch),
+                // A picker opened by a filter or binding owns the next key,
+                // even when both arrived before the agent loop runs.
+                pick::refresh_choices
+                    .after(InputSystems::Dispatch)
+                    .run_if(any_match_filter::<Added<rig_harness::pick::Picker>>),
             ),
         )
         .add_systems(
@@ -313,7 +319,7 @@ pub fn add_view(app: &mut App) {
                 // its picker, its notices and a refusal come back in this
                 // frame, and so does a question asked there.
                 (
-                    (pick::queue_choices, pick::mark_highlighted)
+                    (pick::refresh_choices, pick::mark_highlighted)
                         .chain()
                         .in_set(ChoiceSystems),
                     pick::follow_previews,

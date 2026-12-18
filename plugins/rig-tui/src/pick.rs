@@ -519,6 +519,15 @@ fn carried(choosing: PickerInput, old: &Ask, new: &Ask) -> PickerInput {
     }
 }
 
+/// One change cursor for pickers opened during input and by the agent loop.
+/// Separate systems would each refill a changed picker on their next run.
+#[derive(bevy_ecs::schedule::ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct QueueChoices;
+
+pub(crate) fn refresh_choices(world: &mut World) {
+    world.run_schedule(QueueChoices);
+}
+
 /// Keeps the queue of pickers and questions in the order they came, and
 /// the first one shown: a new one waits, one closed or answered elsewhere
 /// leaves, a changed question's successor takes its place with what the
