@@ -27,7 +27,7 @@ use bevy_ratatui::WindowedPlugins;
 use bevy_ratatui::windowed::{TerminalSystems, WindowedSystems};
 use rig_ecs::tasks::Wake;
 use rig_harness::prelude::{
-    AppCliExt, AppCommandsExt, AppPluginExt, CommandArgs, Flag, Front, Invoked,
+    AppCliExt, AppCommandsExt, AppPluginExt, AppSettingsExt, CommandArgs, Flag, Front, Invoked,
 };
 use rig_tui::{
     RequestRedraw as TuiRedraw, Theme, TuiPlugins, TuiPreUpdateSystems, TuiSystems,
@@ -53,7 +53,8 @@ impl Plugin for CanvasPlugin {
         // front, `TuiViewPlugin::finish` skips opening a TTY.
         app.ensure_plugin(TuiPlugins);
 
-        app.init_resource::<CanvasMode>()
+        app.add_setting::<client::ops::Bindings>("canvas_keys")
+            .init_resource::<CanvasMode>()
             .init_resource::<CanvasSelection>()
             .init_resource::<NativePanePlacement>()
             .init_resource::<screen::CanvasFitted>()
@@ -131,6 +132,8 @@ impl Plugin for CanvasPlugin {
         }
 
         client::plugin::install(app);
+        let bindings = app.world().resource::<client::ops::Bindings>().clone();
+        app.world_mut().resource_mut::<client::plugin::ClientUi>().keys.bindings = bindings;
         desktop::install(app);
         voice::install(app);
         // Only the native front opts in, never the owner or a headless tool.

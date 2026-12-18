@@ -863,3 +863,30 @@ fn required_arguments_from_leader_keys_wait_for_explicit_submission() {
     assert!(matches!(client.voice.as_slice(), [super::VoiceOp::Provider(name)] if name == "gemini"));
     assert!(editor.text().is_empty());
 }
+
+#[test]
+fn customized_sequences_drive_dispatch_and_which_key_from_the_same_map() {
+    use super::ops::Bindings;
+    let mut seq = KeySeq::default();
+    seq.bindings = serde_json::from_value(serde_json::json!({
+        "session-next": ["g T"], "session-prev": ["g t"], "desktop": ["z d"]
+    })).expect("swap and remap");
+    assert!(matches!(seq.feed("g"), Keyed::Pending(_)));
+    assert_eq!(seq.feed("T"), Keyed::Run(Action::SessionNext));
+    assert!(matches!(seq.feed("z"), Keyed::Pending(next) if next.iter().any(|(k, help)| k == "d" && help.contains("desktop"))));
+    assert_eq!(seq.feed("d"), Keyed::Run(Action::Desktop));
+    let (mut client, _) = attached(&["a"]);
+    let mut ui = ClientUi { keys: seq, ..Default::default() };
+    ui.run(Action::CommandSearch, "", &mut client, &mut Editor::default());
+    let picker = ui.picker.expect("command palette");
+    assert!(picker.items.iter().any(|item| item.label == "client:desktop"
+        && item.detail.as_ref().is_some_and(|help| help.contains("z d"))));
+    for bad in [
+        serde_json::json!({"desktop":["g"]}),
+        serde_json::json!({"desktop":["g t"]}),
+        serde_json::json!({"desktop":["Esc"]}),
+        serde_json::json!({"absent":["z"]}),
+    ] {
+        assert!(serde_json::from_value::<Bindings>(bad).is_err());
+    }
+}

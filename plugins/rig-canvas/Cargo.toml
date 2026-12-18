@@ -51,6 +51,7 @@ rig-tui = { path = "../rig-tui", version = "0.48.0-rc.2" }
 rig-native-client = { path = "../../crates/rig-native-client" }
 rig-native-voice = { path = "../../crates/rig-native-voice" }
 tokio = { workspace = true, features = ["sync"] }
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 syntect = { workspace = true }
 two-face = { workspace = true }

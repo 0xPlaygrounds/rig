@@ -446,9 +446,61 @@ pub enum Keyed {
     Unbound,
 }
 
+/// `[canvas_keys]` replaces all bindings of each named client action.
+/// Validate the final map, not intermediate states, so swaps are possible.
+#[derive(bevy::prelude::Resource, Clone, Debug, Default, serde::Deserialize)]
+#[serde(try_from = "std::collections::BTreeMap<String, Vec<String>>")]
+pub(crate) struct Bindings(std::collections::BTreeMap<String, Vec<String>>);
+
+impl TryFrom<std::collections::BTreeMap<String, Vec<String>>> for Bindings {
+    type Error = String;
+
+    fn try_from(map: std::collections::BTreeMap<String, Vec<String>>) -> Result<Self, String> {
+        for name in map.keys() {
+            if by_name(name).is_none() {
+                return Err(format!("unknown Canvas command {name}"));
+            }
+        }
+        let bindings = Self(map);
+        let mut seen = std::collections::BTreeSet::new();
+        for entry in CATALOG {
+            for binding in bindings.keys(entry) {
+                for key in binding.split(' ') {
+                    let base = key.strip_prefix("C-").unwrap_or(key);
+                    if !matches!(base, "SPC" | "Tab" | "Up" | "Down" | "Left" | "Right" | "RET")
+                        && (base.chars().count() != 1 || base.chars().any(char::is_control))
+                    {
+                        return Err(format!("invalid key {key:?} for {}", entry.name));
+                    }
+                }
+                if !seen.insert(binding) {
+                    return Err(format!("duplicate Canvas binding {binding}"));
+                }
+            }
+        }
+        for binding in &seen {
+            for (at, _) in binding.match_indices(' ') {
+                if let Some(prefix) = binding.get(..at) && seen.contains(prefix) {
+                    return Err(format!("{prefix} hides longer binding {binding}"));
+                }
+            }
+        }
+        Ok(bindings)
+    }
+}
+
+impl Bindings {
+    pub(super) fn keys(&self, entry: &'static Entry) -> impl Iterator<Item = &str> {
+        let custom = self.0.get(entry.name);
+        let defaults = if custom.is_none() { entry.keys } else { &[] };
+        defaults.iter().copied().chain(custom.into_iter().flatten().map(String::as_str))
+    }
+}
+
 /// A Normal-mode key sequence in progress.
 #[derive(Clone, Debug, Default)]
 pub struct KeySeq {
+    pub(crate) bindings: Bindings,
     keys: Vec<String>,
 }
 
@@ -459,8 +511,8 @@ impl KeySeq {
         let typed = self.keys.join(" ");
         let mut continuations = Vec::new();
         for entry in CATALOG {
-            for binding in entry.keys {
-                if *binding == typed {
+            for binding in self.bindings.keys(entry) {
+                if binding == typed {
                     self.keys.clear();
                     return Keyed::Run(entry.action);
                 }

@@ -591,7 +591,7 @@ impl ClientUi {
             Action::AgentPick if args.is_empty() => self.picker = Some(agent_picker(client)),
             Action::BufferPick => self.picker = Some(buffer_picker(client)),
             Action::DraftPick => self.picker = Some(draft_picker(client)),
-            Action::CommandSearch => self.picker = Some(command_picker(client)),
+            Action::CommandSearch => self.picker = Some(command_picker(client, &self.keys.bindings)),
             Action::OwnerPicker => {
                 self.answered.clear();
                 self.sync_owner_picker(client);
@@ -1083,7 +1083,7 @@ fn draft_picker(client: &Client) -> Picker {
     Picker::client("Visit draft", items)
 }
 
-fn command_picker(client: &Client) -> Picker {
+fn command_picker(client: &Client, bindings: &super::ops::Bindings) -> Picker {
     let mut items: Vec<PickItem> = CATALOG
         .iter()
         .map(|e| {
@@ -1093,7 +1093,10 @@ fn command_picker(client: &Client) -> Picker {
                     owner: false,
                 },
                 format!("client:{}", e.name),
-                Some(format!("{} · {}", e.help, e.keys.join(", "))),
+                Some(match bindings.keys(e).collect::<Vec<_>>().join(", ") {
+                    keys if keys.is_empty() => e.help.to_owned(),
+                    keys => format!("{} · {keys}", e.help),
+                }),
             )
         })
         .collect();

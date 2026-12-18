@@ -15181,6 +15181,7 @@ dependencies = [
  "rig-native-voice",
  "rig-session-protocol",
  "rig-tui",
+ "serde",
  "serde_json",
  "syntect",
  "tempfile",
