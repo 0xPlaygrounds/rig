@@ -45,6 +45,9 @@ pub struct ClientUi {
     pub history: BTreeMap<DraftId, (Vec<String>, Vec<String>)>,
     /// Owner sessions whose text is held in the register.
     pub tainted: BTreeSet<String>,
+    /// An overview `x` waiting for a second `x`: the agent and the turn
+    /// the user saw. Any other key cancels.
+    pub confirm_stop: Option<(Recipient, Option<String>)>,
 }
 
 /// Copied text and the session it came from.
@@ -74,10 +77,23 @@ pub fn focused_lines(client: &Client) -> Vec<String> {
     let Some(pane) = client.panes.as_ref().and_then(|p| p.focused()) else {
         return Vec::new();
     };
-    buffer_lines(client, &pane.buffer)
+    pane_lines(client, pane)
         .iter()
         .map(ToString::to_string)
         .collect()
+}
+
+/// A pane's lines as drawn: transcripts and drafts wrapped to its width,
+/// so the point and scrolling count the rows a person sees. Overview rows
+/// stay one per agent.
+pub fn pane_lines(client: &Client, pane: &super::panes::Pane) -> Vec<ratatui::text::Line<'static>> {
+    let lines = buffer_lines(client, &pane.buffer);
+    match pane.buffer {
+        Buffer::Transcript { .. } | Buffer::Draft(_) if pane.width > 0 => {
+            rig_tui::wrap::wrap_all(&lines, pane.width)
+        }
+        _ => lines,
+    }
 }
 
 /// A buffer's lines.
@@ -94,9 +110,15 @@ pub fn buffer_lines(client: &Client, buffer: &Buffer) -> Vec<ratatui::text::Line
             .get(*id)
             .map(|draft| project::draft_lines(client, draft))
             .unwrap_or_else(|| vec![Line::from("(draft sent or discarded)")]),
-        Buffer::Sessions => project::session_lines(client),
+        Buffer::Sessions => super::overview::lines(client, now_ms()),
         Buffer::Desktop { .. } => Vec::new(),
     }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// The session the focused pane's buffer belongs to.
@@ -180,7 +202,67 @@ impl ClientUi {
         }
     }
 
+    /// Keys of the overview's rows, before global bindings: `RET`/`o` open,
+    /// `d` desktop, `x` asks to stop and a second `x` stops. Only when no
+    /// sequence is in progress, so `SPC`-prefixed keys still work.
+    fn overview_key(&mut self, key: &KeyEvent, client: &mut Client) -> Option<Effect> {
+        let confirm = self.confirm_stop.take();
+        if !key.modifiers.is_empty() && key.modifiers != KeyModifiers::SHIFT {
+            return None;
+        }
+        if !self.keys.typed().is_empty() {
+            return None;
+        }
+        let row = client.overview_row()?;
+        match key.code {
+            KeyCode::Enter | KeyCode::Char('o') => {
+                if !client.open_row(&row, false) {
+                    client.notes.push("nothing to open yet".to_owned());
+                }
+            }
+            KeyCode::Char('d') => {
+                if !client.open_row(&row, true) {
+                    client.notes.push("no agent on this row".to_owned());
+                }
+            }
+            KeyCode::Char('x') => match (confirm, row.recipient()) {
+                (Some((to, turn)), Some(now)) if &to == now => {
+                    if let Err(err) = client.stop_agent(&to, turn) {
+                        client.notes.push(err.to_string());
+                    }
+                }
+                (_, Some(to)) => {
+                    let agent = client
+                        .slot(&to.session)
+                        .and_then(|s| s.agent(&to.agent))
+                        .map(|a| (a.name.clone(), a.working, a.turn.clone()));
+                    match agent {
+                        Some((name, true, turn)) => {
+                            client.notes.push(format!(
+                                "stop {name}'s turn? x again to stop, any other key keeps it"
+                            ));
+                            self.confirm_stop = Some((to.clone(), turn));
+                        }
+                        Some((name, false, _)) => client.notes.push(format!("{name} is idle")),
+                        None => {}
+                    }
+                }
+                (_, None) => client.notes.push("no agent on this row".to_owned()),
+            },
+            _ => {
+                if confirm.is_some() {
+                    client.notes.push("not stopped".to_owned());
+                }
+                return None;
+            }
+        }
+        Some(Effect::Handled)
+    }
+
     fn normal_key(&mut self, key: &KeyEvent, client: &mut Client, editor: &mut Editor) -> Effect {
+        if let Some(effect) = self.overview_key(key, client) {
+            return effect;
+        }
         if key.code == KeyCode::Esc {
             self.keys.reset();
             self.which_key.clear();
@@ -1044,8 +1126,8 @@ pub(super) fn agent_picker(client: &Client) -> Picker {
 fn buffer_picker(client: &Client) -> Picker {
     let mut items = vec![item(
         PickKey::Buffer(Buffer::Sessions),
-        "sessions".to_owned(),
-        None,
+        "agents".to_owned(),
+        Some("every agent of every session".to_owned()),
     )];
     for slot in client.slots() {
         for agent in slot.state.iter().flat_map(|s| &s.agents) {
@@ -1202,6 +1284,7 @@ pub fn run_plain(action: Action, args: &str, client: &mut Client) {
                 client.notes.push("no focused agent".into());
             }
         }
+        Action::Overview => client.show_overview(),
         Action::SessionNext => client.cycle_session(1),
         Action::SessionPrev => client.cycle_session(-1),
         Action::SessionPick => {

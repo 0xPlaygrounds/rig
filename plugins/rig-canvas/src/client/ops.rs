@@ -17,6 +17,8 @@ pub enum Action {
     WorkerModel,
     /// Choose an agent of the session.
     AgentPick,
+    /// Show every agent of every session (closes it when it is in focus).
+    Overview,
     /// Watch the focused agent’s private desktop.
     Desktop,
     /// Choose a buffer.
@@ -188,6 +190,12 @@ pub const CATALOG: &[Entry] = &[
         Action::WorkerModel,
     ),
     e("agent", "Show an agent", &["SPC a a"], Action::AgentPick),
+    e(
+        "agents",
+        "Overview of all agents (RET open · d desktop · x x stop)",
+        &["SPC a o"],
+        Action::Overview,
+    ),
     e(
         "desktop",
         "Watch this agent’s private desktop",

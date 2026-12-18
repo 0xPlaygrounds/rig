@@ -18,7 +18,7 @@ use rig_tui::{
 };
 
 use super::Mode;
-use super::keys::{Effect, buffer_lines};
+use super::keys::{Effect, pane_lines};
 use super::link::{Connection, OwnerLink, SessionInfo};
 use super::panes::{Area, Buffer};
 use super::picker::PickSource;
@@ -55,6 +55,7 @@ pub fn run_action_without_editor(
         | Action::JumpBack
         | Action::JumpForward
         | Action::Desktop
+        | Action::Overview
         | Action::SessionNext
         | Action::SessionPrev
         | Action::StopTurn
@@ -455,14 +456,21 @@ fn draw(
                 continue;
             };
             let rect = cell_rect(body, area);
-            let mut lines = buffer_lines(client, &buffer);
             let title = buffer_title(client, &buffer);
             let height = rect.height.saturating_sub(2) as usize;
             let Some(pane) = client.panes.as_mut().and_then(|p| p.pane_mut_by_id(id)) else {
                 continue;
             };
+            pane.width = usize::from(rect.width.saturating_sub(2));
+            let shape = pane.clone();
+            let mut lines = pane_lines(client, &shape);
+            let Some(pane) = client.panes.as_mut().and_then(|p| p.pane_mut_by_id(id)) else {
+                continue;
+            };
             let top = pane.fit(lines.len(), height);
-            let point = pane.cursor.map(|_| pane.point(lines.len()));
+            // The overview always shows which row its keys act on.
+            let point = (pane.cursor.is_some() || buffer == Buffer::Sessions)
+                .then(|| pane.point(lines.len()));
             let selection = pane.selection(lines.len());
             for (n, line) in lines.iter_mut().enumerate() {
                 let selected = selection.is_some_and(|(a, b)| (a..=b).contains(&n));
@@ -630,7 +638,18 @@ fn buffer_title(client: &Client, buffer: &Buffer) -> String {
             format!(" {name}{kind} @ {label} · {status}{route} ")
         }
         Buffer::Draft(id) => format!(" draft {id} "),
-        Buffer::Sessions => " sessions ".to_owned(),
+        Buffer::Sessions => {
+            let agents: usize = client
+                .slots()
+                .iter()
+                .filter_map(|s| s.state.as_ref())
+                .map(|s| s.agents.len())
+                .sum();
+            format!(
+                " agents {agents}/{} sessions · RET open · d desktop · xx stop ",
+                client.slots().len()
+            )
+        }
     }
 }
 

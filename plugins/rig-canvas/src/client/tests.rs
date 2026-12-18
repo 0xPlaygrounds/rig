@@ -919,3 +919,503 @@ fn voice_history_shortcuts_do_not_send_text_or_toggle_the_mic() {
     assert!(links[0].sent().is_empty());
     assert!(editor.text().is_empty());
 }
+
+// ── Agents overview ─────────────────────────────────────────────────────
+
+use super::overview::{self, Row};
+use rig_session_protocol::{CallStatus, Live, LiveCall};
+
+fn child(id: &str, name: &str, parent: &str) -> Agent {
+    Agent {
+        parent: Some(parent.to_owned()),
+        ..agent(id, name, false)
+    }
+}
+
+fn working(mut a: Agent, live: Option<Live>) -> Agent {
+    a.working = true;
+    a.live = live;
+    a
+}
+
+fn set_state(client: &mut Client, link: &FakeLink, seq: u64, agents: Vec<Agent>) {
+    link.push(Event::State {
+        incarnation: "inc1".to_owned(),
+        seq,
+        state: state(agents),
+    });
+    client.poll();
+}
+
+fn overview_pane(client: &Client) -> Option<super::panes::PaneId> {
+    client.panes.as_ref()?.showing(&Buffer::Sessions)
+}
+
+fn focus_overview(client: &mut Client) {
+    let id = overview_pane(client).expect("overview pane");
+    client.panes.as_mut().expect("panes").focus_pane(id);
+}
+
+fn point_at(client: &mut Client, row: &Row) {
+    let rows = overview::rows(client);
+    let at = rows.iter().position(|r| r == row).expect("row shown");
+    client.panes.as_mut().expect("panes").set_point(Some(at));
+}
+
+fn agent_row(session: &str, agent: &str) -> Row {
+    let rows_any = |depth| Row::Agent {
+        to: Recipient {
+            session: session.to_owned(),
+            agent: agent.to_owned(),
+        },
+        depth,
+    };
+    rows_any(0)
+}
+
+#[test]
+fn overview_lists_every_agent_once_grouped_and_nested_and_follows_state() {
+    let (mut client, links) = attached(&["a", "b"]);
+    set_state(
+        &mut client,
+        &links[0],
+        2,
+        vec![
+            agent("main", "main", true),
+            child("w1", "worker", "main"),
+            child("w2", "subworker", "w1"),
+            agent("rev", "reviewer", false),
+            // A parent the owner did not send: shown as a root.
+            child("orphan", "orphan", "gone"),
+        ],
+    );
+    let rows = overview::rows(&client);
+    // Sessions in attach order; each session's rows follow its header.
+    let headers: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| matches!(r, Row::Session(_)))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(headers.len(), 2);
+    assert_eq!(rows[headers[0]], Row::Session("a".into()));
+    assert_eq!(rows[headers[1]], Row::Session("b".into()));
+    for (i, row) in rows.iter().enumerate() {
+        let header = headers.iter().rev().find(|h| **h <= i).expect("header");
+        assert_eq!(row.session(), rows[*header].session(), "row {i} in its group");
+    }
+    // Every agent of every session exactly once.
+    for slot in client.slots() {
+        for a in &slot.state.as_ref().expect("state").agents {
+            let to = Recipient {
+                session: slot.info.id.clone(),
+                agent: a.id.clone(),
+            };
+            assert_eq!(rows.iter().filter(|r| r.recipient() == Some(&to)).count(), 1);
+        }
+    }
+    // A child is below its parent, one level deeper, before the next root.
+    let depth_of = |id: &str| {
+        rows.iter()
+            .position(|r| matches!(r, Row::Agent { to, .. } if to.session == "a" && to.agent == id))
+            .map(|i| (i, match &rows[i] { Row::Agent { depth, .. } => *depth, _ => 99 }))
+            .expect("shown")
+    };
+    let (main_at, main_d) = depth_of("main");
+    let (w1_at, w1_d) = depth_of("w1");
+    let (w2_at, w2_d) = depth_of("w2");
+    let (rev_at, rev_d) = depth_of("rev");
+    assert!(main_at < w1_at && w1_at < w2_at && w2_at < rev_at);
+    assert_eq!((main_d, w1_d, w2_d, rev_d), (0, 1, 2, 0));
+    assert_eq!(depth_of("orphan").1, 0);
+    // A new state is reflected at once, and the lines match the rows.
+    set_state(
+        &mut client,
+        &links[1],
+        2,
+        vec![agent("main", "main", true), agent("new", "newcomer", false)],
+    );
+    let rows = overview::rows(&client);
+    assert!(rows.contains(&agent_row("b", "new")));
+    assert!(!rows.contains(&agent_row("b", "rev")), "gone agents leave");
+    assert_eq!(overview::lines(&client, 0).len(), rows.len());
+}
+
+#[test]
+fn a_parent_cycle_still_lists_each_agent_once() {
+    let (mut client, links) = attached(&["a"]);
+    set_state(
+        &mut client,
+        &links[0],
+        2,
+        vec![child("x", "x", "y"), child("y", "y", "x")],
+    );
+    let agents = overview::rows(&client)
+        .iter()
+        .filter(|r| r.recipient().is_some())
+        .count();
+    assert_eq!(agents, 2);
+}
+
+#[test]
+fn several_sessions_offer_the_overview_once_and_a_single_session_never() {
+    let (client, _links) = attached(&["a"]);
+    assert_eq!(overview_pane(&client), None, "no dashboard for one session");
+    assert_eq!(client.panes.as_ref().map(|p| p.panes().len()), Some(1));
+
+    let (mut client, _links) = attached(&["a", "b"]);
+    let panes = client.panes.as_ref().expect("panes");
+    assert_eq!(panes.panes().len(), 2);
+    assert!(overview_pane(&client).is_some());
+    // Typing still goes to an agent: focus is on the transcript.
+    assert!(matches!(
+        panes.focused().map(|p| &p.buffer),
+        Some(Buffer::Transcript { .. })
+    ));
+    // Closing it is respected: a later attach does not reopen it.
+    focus_overview(&mut client);
+    client.panes.as_mut().expect("panes").close();
+    let link = FakeLink::default();
+    client.attach(info("c"), Box::new(link.clone()));
+    set_state(&mut client, &link, 1, vec![agent("main", "main", true)]);
+    assert_eq!(overview_pane(&client), None);
+}
+
+#[test]
+fn enter_on_a_row_shows_that_sessions_agent_and_ctrl_o_returns() {
+    let (mut client, links) = attached(&["a", "b"]);
+    let mut ui = ClientUi::default();
+    let mut editor = Editor::default();
+    press(&mut ui, &mut client, &mut editor, "\x1b");
+    // Close the offered split; then the overview alone in one pane.
+    focus_overview(&mut client);
+    client.panes.as_mut().expect("panes").close();
+    client.panes.as_mut().expect("panes").visit(Buffer::Sessions);
+    assert_eq!(
+        client.panes.as_ref().and_then(|p| p.focused()).map(|p| &p.buffer),
+        Some(&Buffer::Sessions)
+    );
+    // Same agent id in both sessions: the row's session decides.
+    point_at(&mut client, &agent_row("a", "rev"));
+    assert_eq!(
+        client.focused_agent(),
+        Some(Recipient { session: "a".into(), agent: "rev".into() })
+    );
+    press(&mut ui, &mut client, &mut editor, "\n");
+    assert_eq!(
+        client.panes.as_ref().and_then(|p| p.focused()).map(|p| &p.buffer),
+        Some(&Buffer::Transcript { session: "a".into(), agent: "rev".into() })
+    );
+    assert_eq!(client.active().map(|s| s.info.id.as_str()), Some("a"));
+    assert!(links.iter().all(|l| l.sent().is_empty()), "opening sends nothing");
+    ctrl(&mut ui, &mut client, &mut editor, 'o');
+    assert_eq!(
+        client.panes.as_ref().and_then(|p| p.focused()).map(|p| &p.buffer),
+        Some(&Buffer::Sessions)
+    );
+}
+
+#[test]
+fn enter_in_a_side_overview_opens_in_the_pane_to_its_right() {
+    let (mut client, _links) = attached(&["a", "b"]);
+    let mut ui = ClientUi::default();
+    let mut editor = Editor::default();
+    press(&mut ui, &mut client, &mut editor, "\x1b");
+    focus_overview(&mut client);
+    let overview = overview_pane(&client).expect("overview");
+    point_at(&mut client, &agent_row("a", "main"));
+    press(&mut ui, &mut client, &mut editor, "d");
+    let panes = client.panes.as_ref().expect("panes");
+    assert_ne!(panes.focus(), overview, "focus moved to the target pane");
+    assert_eq!(
+        panes.focused().map(|p| &p.buffer),
+        Some(&Buffer::Desktop { session: "a".into(), agent: "main".into() })
+    );
+    assert_eq!(
+        panes.pane(overview).map(|p| &p.buffer),
+        Some(&Buffer::Sessions),
+        "the overview stays"
+    );
+}
+
+#[test]
+fn overview_stop_needs_a_second_x_and_names_the_turn_seen() {
+    let (mut client, links) = attached(&["a", "b"]);
+    set_state(
+        &mut client,
+        &links[0],
+        2,
+        vec![agent("main", "main", true), working(agent("rev", "reviewer", false), None)],
+    );
+    let mut ui = ClientUi::default();
+    let mut editor = Editor::default();
+    press(&mut ui, &mut client, &mut editor, "\x1b");
+    focus_overview(&mut client);
+    point_at(&mut client, &agent_row("a", "rev"));
+    // x then another key: nothing is stopped.
+    press(&mut ui, &mut client, &mut editor, "x");
+    assert!(ui.confirm_stop.is_some());
+    press(&mut ui, &mut client, &mut editor, "\x1b");
+    assert!(ui.confirm_stop.is_none());
+    assert!(links.iter().all(|l| l.sent().is_empty()));
+    // x on one agent, x on another: no stop either.
+    press(&mut ui, &mut client, &mut editor, "x");
+    point_at(&mut client, &agent_row("a", "main"));
+    press(&mut ui, &mut client, &mut editor, "x");
+    assert!(links.iter().all(|l| l.sent().is_empty()));
+    // An idle agent is not offered a stop.
+    press(&mut ui, &mut client, &mut editor, "x");
+    assert!(ui.confirm_stop.is_none());
+    // x x on the working agent stops exactly that turn in that session.
+    point_at(&mut client, &agent_row("a", "rev"));
+    press(&mut ui, &mut client, &mut editor, "xx");
+    assert!(links[1].sent().is_empty(), "no cross-session stop");
+    let sent = links[0].sent();
+    assert_eq!(sent.len(), 1);
+    assert!(matches!(
+        &sent[0].1,
+        Op::Stop { agent, turn: Some(turn) } if agent == "rev" && turn == "rev-turn"
+    ));
+}
+
+#[test]
+fn overview_point_stays_on_its_agent_when_rows_above_change() {
+    let (mut client, links) = attached(&["a", "b"]);
+    focus_overview(&mut client);
+    point_at(&mut client, &agent_row("b", "rev"));
+    set_state(
+        &mut client,
+        &links[0],
+        2,
+        vec![
+            agent("main", "main", true),
+            child("w1", "w1", "main"),
+            child("w2", "w2", "main"),
+            agent("rev", "reviewer", false),
+        ],
+    );
+    assert_eq!(client.overview_row(), Some(agent_row("b", "rev")));
+    // The selected agent goes: the point falls back to its session.
+    set_state(&mut client, &links[1], 2, vec![agent("main", "main", true)]);
+    assert_eq!(client.overview_row(), Some(Row::Session("b".into())));
+    // The overview is not replaced by a transcript when states arrive.
+    assert_eq!(
+        client.panes.as_ref().and_then(|p| p.focused()).map(|p| &p.buffer),
+        Some(&Buffer::Sessions)
+    );
+}
+
+#[test]
+fn doing_now_names_the_running_tool_and_its_target() {
+    let call = Block::ToolCall {
+        id: "c1".into(),
+        name: "shell".into(),
+        arguments: r#"{"command":"cargo test -p rig-canvas","timeout":60}"#.into(),
+        status: CallStatus::Running,
+        output: None,
+    };
+    let live = Live {
+        blocks: vec![Block::Text { text: "Running the tests.".into() }, call],
+        calls: vec![LiveCall {
+            id: "c1".into(),
+            name: "shell".into(),
+            status: CallStatus::Running,
+            progress: Some("Compiling rig-canvas\n   Compiling foo".into()),
+        }],
+        truncated: false,
+    };
+    let a = working(agent("w", "worker", false), Some(live));
+    let (now, _) = overview::doing(&a);
+    assert!(now.contains("shell") && now.contains("cargo test -p rig-canvas"), "{now}");
+    assert!(now.contains("Compiling foo"), "latest progress line: {now}");
+    assert!(!now.contains('\n'));
+    assert!(now.chars().count() <= 100);
+    // Idle: the newest item's last text line.
+    let idle = agent("i", "idle", false);
+    assert_eq!(overview::doing(&idle).0, "hello from idle");
+}
+
+#[test]
+fn argument_summary_survives_cut_and_odd_json() {
+    for args in ["", "{", r#"{"path":"/a/b.rs""#, "[1,2]", "null", r#"{"x":{"y":1}}"#, "{}"] {
+        let s = overview::summarize_args(args);
+        assert!(!s.contains('\n') && s.chars().count() <= 120, "{args:?} → {s:?}");
+    }
+    assert_eq!(overview::summarize_args(r#"{"path":"src/lib.rs","content":"x"}"#), "src/lib.rs");
+    assert_eq!(overview::summarize_args(r#"{"command":["ls","-la"]}"#), "ls -la");
+}
+
+#[test]
+fn overview_marks_questions_and_unsent_drafts_per_agent() {
+    let (mut client, links) = attached(&["a", "b"]);
+    let mut q = owner_question("q1", 1, false);
+    q.agent = Some("rev".into());
+    links[0].push(Event::State {
+        incarnation: "inc1".into(),
+        seq: 2,
+        state: State { pickers: vec![q], ..state(vec![agent("main", "main", true), agent("rev", "reviewer", false)]) },
+    });
+    client.poll();
+    let draft = client.drafts.create(Recipient { session: "b".into(), agent: "main".into() }, None);
+    client.drafts.set_text(draft, 0, "unsent").expect("edit");
+    let rows = overview::rows(&client);
+    let lines = overview::lines(&client, 0);
+    let line = |row: Row| lines[rows.iter().position(|r| *r == row).expect("row")].to_string();
+    assert!(line(agent_row("a", "rev")).contains("question"));
+    assert!(!line(agent_row("a", "main")).contains("question"));
+    assert!(!line(agent_row("b", "rev")).contains("question"), "no cross-session leak");
+    assert!(line(agent_row("b", "main")).contains("draft"));
+    assert!(!line(agent_row("a", "main")).contains("draft"), "no cross-session leak");
+}
+
+#[test]
+fn transcript_calls_show_tool_target_status_and_failure_tail() {
+    let mut a = agent("w", "worker", false);
+    let output: String = (1..=20).map(|n| format!("line {n}\n")).collect();
+    a.items.push(Item {
+        id: "i2".into(),
+        role: Role::Assistant,
+        author: None,
+        made: 0,
+        blocks: vec![
+            Block::ToolCall {
+                id: "c1".into(),
+                name: "read".into(),
+                arguments: r#"{"path":"src/main.rs"}"#.into(),
+                status: CallStatus::Done,
+                output: Some(output.clone()),
+            },
+            Block::ToolCall {
+                id: "c2".into(),
+                name: "shell".into(),
+                arguments: r#"{"command":"cargo build"}"#.into(),
+                status: CallStatus::Failed,
+                output: Some(output),
+            },
+        ],
+        stopped: false,
+        truncated: false,
+    });
+    let text: Vec<String> = super::project::agent_lines(&a).iter().map(ToString::to_string).collect();
+    let read = text.iter().find(|l| l.contains("read")).expect("read call");
+    assert!(read.contains("src/main.rs") && read.contains("ok"), "{read}");
+    let shell = text.iter().find(|l| l.contains("cargo build")).expect("shell call");
+    assert!(shell.contains("failed"), "{shell}");
+    // A failure shows its last line, where the error is.
+    let at = text.iter().position(|l| l == shell).expect("pos");
+    assert!(text[at..].iter().any(|l| l.contains("line 20")));
+}
+
+#[test]
+fn live_calls_take_their_live_status_and_are_not_listed_twice() {
+    let live = Live {
+        blocks: vec![Block::ToolCall {
+            id: "c1".into(),
+            name: "grep".into(),
+            arguments: r#"{"pattern":"TODO"}"#.into(),
+            status: CallStatus::Waiting,
+            output: None,
+        }],
+        calls: vec![LiveCall {
+            id: "c1".into(),
+            name: "grep".into(),
+            status: CallStatus::Running,
+            progress: None,
+        }],
+        truncated: false,
+    };
+    let a = working(agent("w", "worker", false), Some(live));
+    let text: Vec<String> = super::project::agent_lines(&a).iter().map(ToString::to_string).collect();
+    let calls: Vec<&String> = text.iter().filter(|l| l.contains("grep")).collect();
+    assert_eq!(calls.len(), 1, "{text:?}");
+    assert!(calls[0].contains("running") && calls[0].contains("TODO"));
+}
+
+#[test]
+fn transcript_rows_wrap_to_the_pane_and_the_point_counts_them() {
+    let (mut client, links) = attached(&["a"]);
+    let long = "word ".repeat(200);
+    let mut main = agent("main", "main", true);
+    main.items[0].blocks = vec![Block::Text { text: format!("# Title\n\n{long}") }];
+    set_state(&mut client, &links[0], 2, vec![main]);
+    let panes = client.panes.as_mut().expect("panes");
+    let id = panes.focus();
+    panes.pane_mut_by_id(id).expect("pane").width = 40;
+    let pane = client.panes.as_ref().and_then(|p| p.focused()).expect("pane").clone();
+    let lines = super::keys::pane_lines(&client, &pane);
+    assert!(lines.iter().all(|l| l.width() <= 40));
+    assert!(lines.len() > 20, "the long paragraph wrapped");
+    assert!(lines.iter().all(|l| !l.to_string().starts_with('#')), "heading rendered");
+    assert_eq!(super::keys::focused_lines(&client).len(), lines.len());
+}
+
+#[test]
+fn ctrl_chords_jump_scroll_and_redo() {
+    let (mut client, _links) = attached(&["a"]);
+    let mut ui = ClientUi::default();
+    let mut editor = Editor::default();
+    press(&mut ui, &mut client, &mut editor, "\x1b");
+    let start = client.panes.as_ref().and_then(|p| p.focused()).map(|p| p.buffer.clone());
+    assert!(client.show_agent("rev"));
+    assert_eq!(ctrl(&mut ui, &mut client, &mut editor, 'o'), Effect::Handled);
+    assert_eq!(client.panes.as_ref().and_then(|p| p.focused()).map(|p| p.buffer.clone()), start);
+    ctrl(&mut ui, &mut client, &mut editor, 'i');
+    assert_eq!(
+        client.panes.as_ref().and_then(|p| p.focused()).map(|p| p.buffer.clone()),
+        Some(Buffer::Transcript { session: "a".into(), agent: "rev".into() })
+    );
+    // Half pages move the point up and back to following the end.
+    ctrl(&mut ui, &mut client, &mut editor, 'u');
+    assert!(client.panes.as_ref().and_then(|p| p.focused()).is_some_and(|p| p.cursor.is_some()));
+    ctrl(&mut ui, &mut client, &mut editor, 'd');
+    ctrl(&mut ui, &mut client, &mut editor, 'd');
+    assert!(client.panes.as_ref().and_then(|p| p.focused()).is_some_and(|p| p.cursor.is_none()));
+    // Redo restores an undone draft edit.
+    press(&mut ui, &mut client, &mut editor, "ihi\x1b");
+    editor.set("hi".to_owned());
+    press(&mut ui, &mut client, &mut editor, "A");
+    editor.set("hi there".to_owned());
+    press(&mut ui, &mut client, &mut editor, "\x1bu");
+    assert_eq!(editor.text(), "hi");
+    ctrl(&mut ui, &mut client, &mut editor, 'r');
+    assert_eq!(editor.text(), "hi there");
+}
+
+#[test]
+fn a_committed_call_that_runs_shows_once_with_its_live_status() {
+    let mut a = agent("w", "worker", false);
+    a.items.push(Item {
+        id: "i2".into(),
+        role: Role::Assistant,
+        author: None,
+        made: 0,
+        blocks: vec![Block::ToolCall {
+            id: "c9".into(),
+            name: "shell".into(),
+            arguments: r#"{"command":"sleep 40"}"#.into(),
+            status: CallStatus::Waiting,
+            output: None,
+        }],
+        stopped: false,
+        truncated: false,
+    });
+    let a = working(
+        a,
+        Some(Live {
+            blocks: Vec::new(),
+            calls: vec![LiveCall {
+                id: "c9".into(),
+                name: "shell".into(),
+                status: CallStatus::Running,
+                progress: None,
+            }],
+            truncated: false,
+        }),
+    );
+    let text: Vec<String> = super::project::agent_lines(&a).iter().map(ToString::to_string).collect();
+    let calls: Vec<&String> = text.iter().filter(|l| l.contains("shell")).collect();
+    assert_eq!(calls.len(), 1, "{text:?}");
+    assert!(calls[0].contains("running") && calls[0].contains("sleep 40"));
+    let (now, _) = overview::doing(&a);
+    assert!(now.contains("sleep 40"), "{now}");
+}
