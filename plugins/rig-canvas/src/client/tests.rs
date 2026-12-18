@@ -1470,3 +1470,31 @@ fn dd_on_empty_line_keeps_following_line_intact() {
     assert_eq!(editor.text(), "");
     assert_eq!(editor.cursor(), 0);
 }
+
+#[test]
+fn overview_opens_on_the_focused_panes_recipient_even_from_a_draft() {
+    // A draft pane: the point starts on the draft's recipient, not the header.
+    let (mut client, _links) = attached(&["a"]);
+    let mut ui = ClientUi::default();
+    let mut editor = Editor::default();
+    assert!(client.show_agent("rev"));
+    press(&mut ui, &mut client, &mut editor, "\x1b");
+    ui.command("client:draft-new color", &mut client, &mut editor);
+    assert!(matches!(
+        client.panes.as_ref().and_then(|p| p.focused()).map(|p| &p.buffer),
+        Some(Buffer::Draft(_))
+    ));
+    press(&mut ui, &mut client, &mut editor, " ao");
+    assert_eq!(client.overview_row(), Some(agent_row("a", "rev")));
+
+    // A focused pane that is not the first: its agent wins over the first pane's.
+    let (mut client, _links) = attached(&["a"]);
+    let mut ui = ClientUi::default();
+    let mut editor = Editor::default();
+    press(&mut ui, &mut client, &mut editor, "\x1b");
+    client.panes.as_mut().expect("panes").split(Axis::Columns);
+    assert!(client.show_agent("rev"));
+    ui.command("client:draft-new color", &mut client, &mut editor);
+    press(&mut ui, &mut client, &mut editor, " ao");
+    assert_eq!(client.overview_row(), Some(agent_row("a", "rev")));
+}

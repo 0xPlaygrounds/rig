@@ -262,13 +262,15 @@ impl Client {
         let focus = panes.focus();
         let id = panes.open_left(Buffer::Sessions);
         panes.focus_pane(focus);
-        self.select_focused_in(id);
+        let target = self.focused_agent();
+        self.select_in(id, target);
     }
 
     /// Shows the overview: focuses a pane that already shows it, else opens
     /// it on the left of the focused pane. Its point starts on the agent
     /// that was in focus. Pressed again in the overview, closes it.
     pub fn show_overview(&mut self) {
+        let target = self.focused_agent();
         let Some(panes) = &mut self.panes else {
             self.notes.push("no sessions yet".to_owned());
             return;
@@ -284,25 +286,11 @@ impl Client {
             return;
         }
         let id = panes.open_left(Buffer::Sessions);
-        self.select_focused_in(id);
+        self.select_in(id, target);
     }
 
-    /// Puts overview pane `id`'s point on the agent the other panes were
-    /// last showing.
-    fn select_focused_in(&mut self, id: panes::PaneId) {
-        let target = self.panes.as_ref().and_then(|p| {
-            p.panes().iter().find_map(|pane| match &pane.buffer {
-                Buffer::Transcript { session, agent } | Buffer::Desktop { session, agent }
-                    if pane.id != id =>
-                {
-                    Some(Recipient {
-                        session: session.clone(),
-                        agent: agent.clone(),
-                    })
-                }
-                _ => None,
-            })
-        });
+    /// Puts overview pane `id`'s point on `target`'s row, or the first row.
+    fn select_in(&mut self, id: panes::PaneId, target: Option<Recipient>) {
         let rows = overview::rows(self);
         let line = target.and_then(|t| overview::row_of(&rows, &t)).unwrap_or(0);
         if let Some(pane) = self.panes.as_mut().and_then(|p| p.pane_mut_by_id(id)) {
