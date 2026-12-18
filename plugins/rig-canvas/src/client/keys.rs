@@ -1165,6 +1165,13 @@ pub fn run_plain(action: Action, args: &str, client: &mut Client) {
         }
     };
     match action {
+        Action::Desktop => {
+            if let Some(target) = client.focused_agent() {
+                client.show_desktop(&target);
+            } else {
+                client.notes.push("no focused agent".into());
+            }
+        }
         Action::SessionNext => client.cycle_session(1),
         Action::SessionPrev => client.cycle_session(-1),
         Action::SessionPick => {

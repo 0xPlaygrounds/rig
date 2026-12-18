@@ -372,6 +372,16 @@ impl Client {
         }
     }
 
+    /// Watch the addressed agent without sending any input to its desktop.
+    pub fn show_desktop(&mut self, recipient: &Recipient) {
+        if let Some(panes) = &mut self.panes {
+            panes.visit(Buffer::Desktop {
+                session: recipient.session.clone(),
+                agent: recipient.agent.clone(),
+            });
+        }
+    }
+
     /// Focuses the session `offset` away, cyclically.
     pub fn cycle_session(&mut self, offset: isize) {
         let len = self.slots.len();

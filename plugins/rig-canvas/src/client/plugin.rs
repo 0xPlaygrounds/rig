@@ -48,6 +48,7 @@ pub fn run_action_without_editor(
         | Action::ClosePane
         | Action::JumpBack
         | Action::JumpForward
+        | Action::Desktop
         | Action::SessionNext
         | Action::SessionPrev
         | Action::StopTurn

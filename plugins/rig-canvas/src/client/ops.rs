@@ -15,6 +15,8 @@ pub enum Action {
     SessionPick,
     /// Choose an agent of the session.
     AgentPick,
+    /// Watch the focused agent’s private desktop.
+    Desktop,
     /// Choose a buffer.
     BufferPick,
     /// Split the pane.
@@ -174,6 +176,12 @@ pub const CATALOG: &[Entry] = &[
         Action::SessionPick,
     ),
     e("agent", "Show an agent", &["SPC a a"], Action::AgentPick),
+    e(
+        "desktop",
+        "Watch this agent’s private desktop",
+        &["SPC a d"],
+        Action::Desktop,
+    ),
     e("buffer", "Visit a buffer", &["SPC b b"], Action::BufferPick),
     e(
         "split-right",

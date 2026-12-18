@@ -832,3 +832,16 @@ fn detach_warns_before_discarding_even_a_background_draft() {
     assert!(client.drafts.get(draft).is_none());
     assert!(client.slot("b").is_some());
 }
+
+#[test]
+fn desktop_key_watches_the_focused_agent_without_sending_input() {
+    let (mut client, links) = attached(&["a", "b"]);
+    client.switch_session("a");
+    assert!(client.show_agent("rev"));
+    let mut ui = ClientUi::default();
+    let mut editor = Editor::default();
+    press(&mut ui, &mut client, &mut editor, "\x1b ad");
+    let pane = client.panes.as_ref().and_then(Panes::focused).expect("pane");
+    assert!(matches!(&pane.buffer, Buffer::Desktop { session, agent } if session == "a" && agent == "rev"));
+    assert!(links.iter().all(|link| link.sent().is_empty()));
+}

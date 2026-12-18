@@ -1302,12 +1302,7 @@ impl VoiceBridge {
             Err(resp) => return resp,
         };
         let _ = client.switch_session(&recipient.session);
-        if let Some(panes) = &mut client.panes {
-            panes.visit(Buffer::Desktop {
-                session: recipient.session.clone(),
-                agent: recipient.agent.clone(),
-            });
-        }
+        client.show_desktop(&recipient);
         UiActionResponse::ok(
             envelope.request_id,
             json!({
@@ -2880,6 +2875,7 @@ fn is_navigation_action(action: Action) -> bool {
             | Action::Top
             | Action::Bottom
             | Action::DraftNew
+            | Action::Desktop
             | Action::Detach
     )
 }
