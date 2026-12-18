@@ -898,3 +898,185 @@ fn a_vector_store_quota_reply_is_not_retried() {
     assert!(report.retryable);
     assert_eq!(report.failure_class(), FailureClass::Overloaded);
 }
+
+/// Provider replies rejecting an unknown, retired, or malformed model id
+/// classify as `FailureClass::ModelUnavailable` on both `ProviderError` and
+/// `ErrorReport`, while expired caches (404) and ordinary 400 request errors
+/// remain `FailureClass::Final`.
+#[test]
+fn model_unavailable_classification_agrees_across_providers_and_reports() {
+    let cases = [
+        (
+            ProviderError::from_http_response(
+                StatusCode::NOT_FOUND,
+                r#"{"error":{"code":404,"message":"models/gemini-4-neon is not found for API version v1beta","status":"NOT_FOUND"}}"#,
+            ),
+            FailureClass::ModelUnavailable,
+        ),
+        (
+            ProviderError::from_http_response(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":{"code":400,"message":"models/text-embedding-004 is not supported for generateContent","status":"INVALID_ARGUMENT"}}"#,
+            ),
+            FailureClass::ModelUnavailable,
+        ),
+        (
+            ProviderError::from_http_response(
+                StatusCode::NOT_FOUND,
+                r#"{"error":{"message":"The model `bad` does not exist","code":"model_not_found"}}"#,
+            ),
+            FailureClass::ModelUnavailable,
+        ),
+        (
+            ProviderError::from_http_response(
+                StatusCode::NOT_FOUND,
+                r#"{"type":"error","error":{"type":"not_found_error","message":"model: claude-nope"}}"#,
+            ),
+            FailureClass::ModelUnavailable,
+        ),
+        (
+            ProviderError::from_http_response(
+                StatusCode::BAD_REQUEST,
+                r#"{"message":"The provided model identifier is invalid."}"#,
+            ),
+            FailureClass::ModelUnavailable,
+        ),
+        (
+            ProviderError::request("model identifier is invalid: `gemini-4-neon `"),
+            FailureClass::ModelUnavailable,
+        ),
+        (
+            ProviderError::from_http_response(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":{"code":400,"message":"models/gemini-2.5-flash is not supported for batchEmbedContents","status":"INVALID_ARGUMENT"}}"#,
+            ),
+            FailureClass::ModelUnavailable,
+        ),
+        (
+            ProviderError::from_http_response(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":{"message":"invalid model","code":"invalid_model"}}"#,
+            ),
+            FailureClass::ModelUnavailable,
+        ),
+        (
+            ProviderError::from_http_response(
+                StatusCode::GONE,
+                r#"{"error":{"message":"The model gpt-3.5-turbo-0301 has been deprecated"}}"#,
+            ),
+            FailureClass::ModelUnavailable,
+        ),
+        (
+            ProviderError::from_http_response(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":{"message":"Publisher Model `projects/p/locations/us-central1/publishers/google/models/gemini-4-neon` was not found or your project does not have access to it."}}"#,
+            ),
+            FailureClass::ModelUnavailable,
+        ),
+        (
+            ProviderError::from_http_response(
+                StatusCode::BAD_REQUEST,
+                r#"{"message":"Invocation of model ID anthropic.claude-x with on-demand throughput isn't supported."}"#,
+            ),
+            FailureClass::ModelUnavailable,
+        ),
+        (
+            ProviderError::from_http_response(
+                StatusCode::FORBIDDEN,
+                r#"{"message":"You don't have access to the model with the specified model ID."}"#,
+            ),
+            FailureClass::ModelUnavailable,
+        ),
+        (
+            ProviderError::from_http_response(
+                StatusCode::NOT_FOUND,
+                r#"{"code":"ResourceNotFoundException","message":"Could not resolve the foundation model"}"#,
+            ),
+            FailureClass::ModelUnavailable,
+        ),
+        (
+            ProviderError::request("invalid Vertex AI model identifier"),
+            FailureClass::ModelUnavailable,
+        ),
+        // Feature/capability 400s mentioning "model" must stay Final.
+        (
+            ProviderError::from_http_response(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":{"message":"Tool calling is not supported for this model"}}"#,
+            ),
+            FailureClass::Final,
+        ),
+        (
+            ProviderError::from_http_response(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":{"message":"'reasoning_effort' is not supported for this model"}}"#,
+            ),
+            FailureClass::Final,
+        ),
+        // Non-model 404s must remain Final (never falsely trigger model fallback).
+        (
+            ProviderError::from_http_response(
+                StatusCode::NOT_FOUND,
+                r#"{"error":{"message":"Previous response with id 'resp_123' not found.","code":"not_found"}}"#,
+            ),
+            FailureClass::Final,
+        ),
+        (
+            ProviderError::from_http_response(
+                StatusCode::NOT_FOUND,
+                r#"{"type":"error","error":{"type":"not_found_error","message":"file_123 not found"}}"#,
+            ),
+            FailureClass::Final,
+        ),
+        (
+            ProviderError::from_http_response(
+                StatusCode::NOT_FOUND,
+                r#"{"error":{"code":404,"status":"NOT_FOUND","message":"Interaction 'int_123' not found"}}"#,
+            ),
+            FailureClass::Final,
+        ),
+        (
+            ProviderError::from_http_response(
+                StatusCode::NOT_FOUND,
+                "<html><head><title>404 Not Found</title></head></html>",
+            ),
+            FailureClass::Final,
+        ),
+        (
+            ProviderError::from_http_response(
+                StatusCode::NOT_FOUND,
+                r#"{"code":"ResourceNotFoundException","message":"Guardrail not found"}"#,
+            ),
+            FailureClass::Final,
+        ),
+        (
+            ProviderError::CacheExpired {
+                name: "cachedContents/abc".to_owned(),
+                response: ProviderResponseError::new(
+                    StatusCode::NOT_FOUND,
+                    r#"{"error":{"code":404,"status":"NOT_FOUND","message":"gone"}}"#,
+                ),
+            },
+            FailureClass::Final,
+        ),
+        (
+            ProviderError::from_http_response(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":{"type":"invalid_request_error","message":"invalid tool schema"}}"#,
+            ),
+            FailureClass::Final,
+        ),
+    ];
+    for (error, expected) in cases {
+        let report = error.report();
+        assert_eq!(error.failure_class(), expected, "{error}");
+        assert_eq!(report.failure_class(), expected, "{error}");
+        assert_eq!(
+            report.is_model_unavailable(),
+            expected == FailureClass::ModelUnavailable,
+            "{error}"
+        );
+        assert!(!error.is_retryable(), "{error}");
+        assert!(!report.retryable, "{error}");
+    }
+}

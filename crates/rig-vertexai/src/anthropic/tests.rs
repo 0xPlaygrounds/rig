@@ -133,15 +133,14 @@ async fn a_stream_posts_to_stream_raw_predict() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A request that names another dated Vertex AI id is sent to that model
-/// and takes its catalog facts too.
+/// A wire naming a dated Vertex AI id is sent to that model and takes its
+/// catalog facts too.
 #[tokio::test]
-async fn a_request_naming_a_dated_id_takes_its_facts() -> anyhow::Result<()> {
+async fn a_wire_naming_a_dated_id_takes_its_facts() -> anyhow::Result<()> {
     let http = SequencedHttpClient::new([MockHttpResponse::success(REPLY)]);
-    let mut request = CompletionRequest::new("hello");
-    request.model = Some("claude-opus-4-1@20250805".to_owned());
+    let request = CompletionRequest::new("hello");
     client("global", http.clone())?
-        .anthropic("claude-sonnet-4-6")
+        .anthropic("claude-opus-4-1@20250805")
         .call(request)
         .await?;
 

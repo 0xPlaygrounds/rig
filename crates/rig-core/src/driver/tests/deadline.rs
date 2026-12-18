@@ -161,7 +161,11 @@ impl Case {
             Encode | BadRetry => {
                 model.layer(RetryPolicy::new(1).with_backoff(Backoff::fixed(MS(0))))
             }
-            Fallback => model.layer(Fallback::to(["backup"]).on([FailureClass::Timeout])),
+            Fallback => {
+                let backup =
+                    Model::new(Echo::streaming(), self.clone()).with_clock(Arc::new(self.clone()));
+                model.layer(Fallback::to([backup]).on([FailureClass::Timeout]))
+            }
             Stall => model.layer(StallPolicy::new(MS(7)).with_resend_before_output(1)),
             Partial => model.layer(Hedge::after(MS(50))).layer(RetryPolicy::new(1)),
             Permit | Enter => model,

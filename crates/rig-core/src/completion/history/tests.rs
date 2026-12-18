@@ -11,11 +11,7 @@ use crate::message::{
 /// [`super::adapt_for`] over the plain messages the tests write, after
 /// every shorter history, so it adapts from where they left off, as a fresh
 /// adaption does.
-fn adapt_for(
-    history: &[Message],
-    target: &dyn ReplayTarget,
-    request: &Request<'_>,
-) -> Vec<Message> {
+fn adapt_for(history: &[Message], target: &dyn ReplayTarget, request: &Request) -> Vec<Message> {
     let history: Vec<Arc<Message>> = history.iter().cloned().map(Arc::new).collect();
     let mut memo = Memo::default();
     let mut adapted = Vec::new();
@@ -403,30 +399,6 @@ fn results_come_before_the_text_of_the_message_they_merge_into() {
         adapt(&history, &TARGET)[2..],
         vec![Message::User {
             content: vec![result("c1", "done"), UserContent::text("and also")],
-        }]
-    );
-}
-
-#[test]
-fn a_request_model_override_decides_image_input() {
-    let history = vec![Message::User {
-        content: vec![UserContent::Image(Image {
-            data: crate::message::DocumentSourceKind::url("https://example.invalid/a.png"),
-            ..Image::default()
-        })],
-    }];
-    assert_eq!(adapt(&history, &TARGET), history);
-    assert_eq!(
-        adapt_for(
-            &history,
-            &TARGET,
-            &Request {
-                model: Some("text-only"),
-                ..Request::default()
-            }
-        ),
-        vec![Message::User {
-            content: vec![UserContent::text(IMAGE_OMITTED)],
         }]
     );
 }

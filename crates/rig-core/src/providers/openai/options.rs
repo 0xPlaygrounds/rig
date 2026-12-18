@@ -459,24 +459,11 @@ fn passive_cache(cache: &CacheRetention, omit: &'static str, unsupported: &str) 
     }
 }
 
-fn effective_model<'a>(request: &'a CompletionRequest, default: &'a str) -> &'a str {
-    request
-        .model
-        .as_deref()
-        .filter(|model| !model.is_empty())
-        .unwrap_or(default)
-}
-
-/// The model `request` names, else the one `chat` was built for.
-fn model<'a>(chat: &'a Chat, request: &'a CompletionRequest) -> &'a str {
-    effective_model(request, &chat.model)
-}
-
 // Each dialect's Chat Completions option policy (section 2.2 of
 // `TYPED_OPTIONS.md`), which its `Quirks::option_policy` names.
 pub(crate) static OPENAI: OptionPolicy<Chat> =
-    OptionPolicy(|c, r, f| openai(&c.facts, model(c, r), f, OpenAiRoute::Native(Route::Chat)));
-pub(crate) static AZURE: OptionPolicy<Chat> = OptionPolicy(|chat, request, fields| {
+    OptionPolicy(|c, _, f| openai(&c.facts, &c.model, f, OpenAiRoute::Native(Route::Chat)));
+pub(crate) static AZURE: OptionPolicy<Chat> = OptionPolicy(|chat, _, fields| {
     let dated = chat
         .provider
         .api_version
@@ -484,7 +471,7 @@ pub(crate) static AZURE: OptionPolicy<Chat> = OptionPolicy(|chat, request, field
         .is_some_and(|version| version <= super::wire::AZURE_DEFAULT_API_VERSION);
     openai(
         &chat.facts,
-        model(chat, request),
+        &chat.model,
         fields,
         OpenAiRoute::Azure { dated },
     )
@@ -497,7 +484,7 @@ pub(crate) static MISTRAL: OptionPolicy<Chat> = OptionPolicy(|c, r, f| Mistral.c
 pub(crate) static GROQ: OptionPolicy<Chat> =
     OptionPolicy(|c, r, f| Groq(Route::Chat).chat(c, r, f));
 pub(crate) static XAI: OptionPolicy<Chat> =
-    OptionPolicy(|c, r, f| Xai(Route::Chat, xai_spec(&c.facts, model(c, r))).chat(c, r, f));
+    OptionPolicy(|c, r, f| Xai(Route::Chat, xai_spec(&c.facts, &c.model)).chat(c, r, f));
 pub(crate) static TOGETHER: OptionPolicy<Chat> = OptionPolicy(|c, r, f| Together.chat(c, r, f));
 pub(crate) static VENICE: OptionPolicy<Chat> = OptionPolicy(|c, r, f| Venice.chat(c, r, f));
 pub(crate) static MOONSHOT: OptionPolicy<Chat> =
@@ -508,7 +495,7 @@ pub(crate) static OLLAMA: OptionPolicy<Chat> = OptionPolicy(|c, r, f| Ollama.cha
 pub(crate) static COHERE: OptionPolicy<Chat> = OptionPolicy(|c, r, f| Cohere.chat(c, r, f));
 pub(crate) static PERPLEXITY: OptionPolicy<Chat> = OptionPolicy(|c, r, f| Perplexity.chat(c, r, f));
 pub(crate) static MINIMAX: OptionPolicy<Chat> =
-    OptionPolicy(|c, r, f| MiniMax(Route::Chat, minimax_family(model(c, r))).chat(c, r, f));
+    OptionPolicy(|c, r, f| MiniMax(Route::Chat, minimax_family(&c.model)).chat(c, r, f));
 pub(crate) static XIAOMIMIMO: OptionPolicy<Chat> = OptionPolicy(|c, r, f| MiMo.chat(c, r, f));
 pub(crate) static MIRA: OptionPolicy<Chat> =
     OptionPolicy(|_, _, fields| refuse_all(fields, "Mira rejects every pass-through parameter"));
@@ -716,13 +703,13 @@ fn moonshot_cache(cache: &CacheRetention) -> Mapping {
 /// `stop`.
 pub(crate) fn responses_options(
     responses: &super::responses_api::wire::Responses,
-    request: &CompletionRequest,
+    _request: &CompletionRequest,
     fields: OptionFields<'_>,
 ) -> OptionMap {
     use super::responses_api::wire::ResponsesContract;
     use super::wire::{DOUBLEWORD, GROQ, MINIMAX, MOONSHOT, OPENAI, OPENROUTER};
 
-    let model = effective_model(request, &responses.model);
+    let model = &responses.model;
     let facts = &responses.facts;
     let dialect = &responses.provider.dialect;
     let is = |other: &super::wire::Dialect| dialect.name == other.name;
@@ -805,8 +792,13 @@ impl Route {
 }
 
 impl Compatible<'_> {
-    fn chat(self, chat: &Chat, request: &CompletionRequest, fields: OptionFields<'_>) -> OptionMap {
-        self.map(&chat.facts, model(chat, request), fields)
+    fn chat(
+        self,
+        chat: &Chat,
+        _request: &CompletionRequest,
+        fields: OptionFields<'_>,
+    ) -> OptionMap {
+        self.map(&chat.facts, &chat.model, fields)
     }
 
     fn default_refusal(self) -> &'static str {

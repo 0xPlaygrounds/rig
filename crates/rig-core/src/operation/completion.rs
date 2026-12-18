@@ -52,10 +52,9 @@ impl Operation for Completion {
     fn fold(request: &Self::Request, call: &mut Call<'_>) -> Self::Fold {
         let streaming = matches!(call.mode, Mode::Streaming);
         let replay = call.wire.replay;
-        let model = request
+        let model = call
+            .wire
             .model
-            .as_deref()
-            .or(call.wire.model)
             .or_else(|| replay.map(|target| target.model()))
             .unwrap_or_default();
         let span = call.start_span(model, GenAiOperation::Chat, |builder| {
@@ -106,10 +105,6 @@ impl Operation for Completion {
         // The caller's history is checked as written, so a rejection names
         // its own messages; adapting never empties a message it keeps.
         request.validate_message_content()?;
-        // A wire that addresses no model (an interaction read back) leaves
-        // it to the reply, which names the model the turn is from.
-        request.model =
-            reported(request.model).or_else(|| reported(Some(target.model().to_owned())));
         // Every option the wire cannot honour is reported here, before
         // any wire encodes, whatever its encoder does.
         crate::completion::options::check(target, &mut request)?;
@@ -121,11 +116,10 @@ impl Operation for Completion {
             .any(|point| matches!(point, CachePoint::Messages(_) | CachePoint::Within { .. }))
             .then(|| request.chat_history.clone());
         let stored = target.continues_stored(&request);
-        let model = request.model.as_deref().unwrap_or(target.model());
+        let model = target.model();
         // Only a target that binds items to the context reads it.
         let binds = target.binds_context(model) && !target.drops_unbound_items(&request);
         let shape = crate::completion::history::Request {
-            model: request.model.as_deref(),
             stored,
             foreign_reasoning: request.foreign_reasoning,
             // A conversation the provider stores holds its own tools, so a
@@ -170,14 +164,16 @@ impl Operation for Completion {
         Some(request.clone())
     }
 
-    fn with_model_override(request: &Self::Request, model: &str) -> Option<Self::Request> {
-        let mut next = request.clone();
-        next.model = Some(model.to_owned());
-        Some(next)
-    }
-
-    fn request_model(request: &Self::Request) -> Option<&str> {
-        request.model.as_deref().filter(|m| !m.is_empty())
+    fn fit_for_fallback(request: &mut Self::Request, spec: Option<&crate::catalog::ModelSpec>) {
+        if let Some(spec) = spec {
+            if !spec.tools {
+                request.tools.clear();
+            }
+            if request.options.cache.is_none() {
+                request.options.cache = spec.default_options(request.options.reasoning).cache;
+            }
+            spec.fit(request);
+        }
     }
 
     fn request_telemetry(request: &Self::Request) -> crate::telemetry::RequestTelemetry {

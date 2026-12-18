@@ -57,7 +57,7 @@ impl Wire for Embeddings {
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(super::completion::PROVIDER_NAME)
-            .model(self.model.as_str())
+            .model(rig_core::providers::gemini::bare_model(&self.model))
             .capabilities(Capabilities::embedding(100, self.ndims))
     }
 
@@ -72,10 +72,14 @@ impl Wire for Embeddings {
                 self.ndims
             ))
         })?;
+        let model = format!(
+            "models/{}",
+            rig_core::providers::gemini::model_id(&self.model)?
+        );
         Ok(texts
             .into_iter()
             .map(|text| EmbedContentRequest {
-                model: format!("models/{}", self.model),
+                model: model.clone(),
                 content: Some(proto::Content {
                     parts: vec![proto::Part {
                         data: Some(proto::part::Data::Text(text)),

@@ -543,7 +543,7 @@ impl ProviderId {
         })
     }
 
-    fn selecting(self, format: Option<Format>) -> Result<Self, SelectionError> {
+    pub(crate) fn selecting(self, format: Option<Format>) -> Result<Self, SelectionError> {
         match format {
             Some(_) if self.is_registered() => Self::selection(self.vendor(), format),
             _ => Ok(self),
@@ -551,7 +551,7 @@ impl ProviderId {
     }
 
     /// Select a registered pair, inferring a missing family only when unique.
-    fn selection(vendor: &str, format: Option<Format>) -> Result<Self, SelectionError> {
+    pub(crate) fn selection(vendor: &str, format: Option<Format>) -> Result<Self, SelectionError> {
         let selected = match format {
             Some(family) => Self::new(vendor, family),
             None => {

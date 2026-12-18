@@ -208,7 +208,7 @@ impl crate::wire::Wire for Interactions {
     type Reassembler = streaming::document::Interaction;
 
     fn describe(&self) -> Descriptor<'_> {
-        interactions_descriptor(&self.facts, self).model(self.model.as_str())
+        interactions_descriptor(&self.facts, self).model(super::bare_model(&self.model))
     }
 
     fn encode(
@@ -239,17 +239,17 @@ impl ReplayTarget for Interactions {
     /// Section 6.4 of the typed-options design, for Interactions.
     fn map_options(
         &self,
-        request: &CompletionRequest,
+        _request: &CompletionRequest,
         fields: crate::completion::options::OptionFields<'_>,
     ) -> crate::completion::options::OptionMap {
-        let model = request.model.as_deref().unwrap_or(&self.model);
+        let model = super::bare_model(&self.model);
         super::options::Api::Interactions.options(&self.facts, model, fields)
     }
 
     interactions_replay_common!();
 
     fn model(&self) -> &str {
-        &self.model
+        super::bare_model(&self.model)
     }
 
     fn encodes(&self, _model: &str, media: Media<'_>) -> bool {
@@ -459,9 +459,13 @@ fn create_base(
     request: &CompletionRequest,
     input: &mut crate::completion::options::BaseInput<'_>,
 ) -> Result<Map<String, Value>, EncodeError> {
-    let model = request.model.as_deref().unwrap_or(&wire.model);
     let set = |key: &str| input.param(key).is_some_and(|value| !value.is_null());
     let agent = set("agent");
+    let model = if agent {
+        wire.model.as_str()
+    } else {
+        super::model_id(wire.model.as_str())?
+    };
     if set("response_format") && !set("response_mime_type") {
         return Err(EncodeError::request(
             "response_mime_type is required when response_format is set",

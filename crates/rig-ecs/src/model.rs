@@ -53,11 +53,35 @@ impl Models {
     ///
     /// Why it cannot be used, which [`Self::cannot_use`] words.
     pub fn connect(&self, reference: &str) -> Result<Connection, ConnectError> {
-        let (spec, handler) = self.0.connect(reference)?;
+        Self::wrap(self.0.connect(reference))
+    }
+
+    fn wrap(
+        result: Result<(Arc<ModelSpec>, rig_core::serve::ErasedHandler), ConnectError>,
+    ) -> Result<Connection, ConnectError> {
+        let (spec, handler) = result?;
         Ok(Connection {
             spec,
             handler: Handler(handler),
         })
+    }
+
+    /// Connect directly to an explicit [`ModelSpec`] without mutating the catalog.
+    pub fn connect_spec(
+        &self,
+        spec: impl Into<Arc<ModelSpec>>,
+    ) -> Result<Connection, ConnectError> {
+        Self::wrap(self.0.connect_spec(spec))
+    }
+
+    /// Connect to `reference` (`vendor/model`, or bare `model` with a template),
+    /// falling back to a transient spec derived from `template` when unlisted.
+    pub fn connect_or_template(
+        &self,
+        reference: &str,
+        template: Option<&ModelSpec>,
+    ) -> Result<Connection, ConnectError> {
+        Self::wrap(self.0.connect_or_template(reference, template))
     }
 
     /// The sentence refusing the model `reference` for the reason `why`.
@@ -333,7 +357,11 @@ fn refuse(commands: &mut Commands, world: &World, agent: Entity, why: (&str, &Co
 /// `from` gives it, so a budget `from` calls `high` is `to`'s `high`. Kept
 /// as it is when `to` takes no setting by that name; [`check_effort`] then
 /// resets it out loud.
-fn carried(from: &ModelSpec, effort: ReasoningSetting, to: &ModelSpec) -> ReasoningSetting {
+pub(crate) fn carried(
+    from: &ModelSpec,
+    effort: ReasoningSetting,
+    to: &ModelSpec,
+) -> ReasoningSetting {
     let name = from.reasoning.name_of(effort.0);
     to.reasoning.parse(&name).map_or(effort, ReasoningSetting)
 }
@@ -387,7 +415,7 @@ impl Connection {
     /// Why this model cannot take `effort`: its catalog entry refuses it
     /// ([`ModelSpec::validate`]), or its route does, as the handler's check
     /// says with nothing sent. `None` when it takes it.
-    fn refuses(&self, effort: Option<Reasoning>) -> Option<UnsupportedOption> {
+    pub(crate) fn refuses(&self, effort: Option<Reasoning>) -> Option<UnsupportedOption> {
         let options = self.spec.default_options(effort);
         if let Err(refusal) = self.spec.validate(&options) {
             return Some(refusal);

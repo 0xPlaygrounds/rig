@@ -987,8 +987,8 @@ impl Intercept for AsSent {
             },
             EffectKind::Completion { request, stream } => {
                 let mut vault = self.0.vault();
-                let tools = request.tools.iter().map(|tool| tool.name.as_str());
-                for name in request.model.as_deref().into_iter().chain(tools) {
+                for tool in &request.tools {
+                    let name = tool.name.as_str();
                     if !vault.names.iter().any(|known| known == name) {
                         vault.names.push(name.to_owned());
                     }

@@ -287,15 +287,6 @@ impl BaseInput<'_> {
     }
 }
 
-/// The model the request resolves to on `target`.
-fn model_of<'a>(target: &'a dyn ReplayTarget, request: &'a CompletionRequest) -> &'a str {
-    request
-        .model
-        .as_deref()
-        .filter(|model| !model.is_empty())
-        .unwrap_or_else(|| target.model())
-}
-
 const SKIPPED: &str = "option skipped: the provider cannot honour it";
 
 /// Collect a refusal during a dry run, otherwise apply the request policy.
@@ -307,7 +298,7 @@ fn report(
     warning: &'static str,
 ) -> Result<(), EncodeError> {
     let provider = target.provider();
-    let model = model_of(target, request);
+    let model = target.model();
     let refusal = UnsupportedOption::new(option, provider, model, reason);
     COLLECTED.with(|slot| {
         if let Some(refusals) = slot.borrow_mut().as_mut() {
@@ -440,7 +431,7 @@ fn model_rules(
     let facts = target
         .facts()
         .unwrap_or_else(|| crate::catalog::ModelFacts::builtin());
-    let Some(spec) = facts.for_model(target.provider(), model_of(target, request)) else {
+    let Some(spec) = facts.for_model(target.provider(), target.model()) else {
         return Ok(());
     };
     for CatalogRefusal { option, reason } in spec.request_rules(request) {
@@ -502,7 +493,7 @@ impl FinalBody {
             tracing::debug!(
                 option = field,
                 provider = target.provider(),
-                model = model_of(target, request),
+                model = target.model(),
                 reason = reason.as_str(),
                 "catalog refusal not applied: the request sets no generation options"
             );

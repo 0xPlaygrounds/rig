@@ -91,6 +91,24 @@ impl ErrorReport {
             .flatten()
             .any(says_context_overflow)
     }
+
+    /// Whether this report says the requested model does not exist, is
+    /// invalid, or is unavailable on this endpoint: agrees with
+    /// [`Self::failure_class`] being
+    /// [`crate::error::FailureClass::ModelUnavailable`].
+    pub fn is_model_unavailable(&self) -> bool {
+        self.failure_class() == crate::error::FailureClass::ModelUnavailable
+    }
+
+    /// Whether a non-retryable report carries model-unavailable wording in its
+    /// message or preserved provider body.
+    pub(crate) fn has_model_unavailable_signal(&self) -> bool {
+        let not_found = is_not_found_signal(self.http_status, self.code.as_deref());
+        [Some(self.message.as_str()), self.provider_response_body()]
+            .into_iter()
+            .flatten()
+            .any(|text| says_model_unavailable(text, not_found))
+    }
 }
 
 /// The ways providers say the context is full, lower case.
@@ -124,6 +142,44 @@ const OVERFLOW: &[&str] = &[
     "too many tokens",
     "token limit exceeded",
 ];
+
+/// The ways providers reject an invalid, retired, or unavailable model id,
+/// lower case.
+const MODEL_UNAVAILABLE: &[&str] = &[
+    "is not found for api version",
+    "is not supported for generatecontent",
+    "is not supported for embedcontent",
+    "is not supported for batchembedcontents",
+    "is not supported for predict",
+    "is not supported for bidigeneratecontent",
+    "model identifier is invalid",
+    "invalid vertex ai model identifier",
+    "does not exist or you do not have access to it",
+    "was not found or your project does not have access to it",
+    "is not a valid model id",
+    "no endpoints found for ",
+    "on-demand throughput isn't supported",
+    "don't have access to the model",
+];
+
+/// Whether `status` or `code` is a generic not-found/gone signal that implies
+/// `ModelUnavailable` when paired with a body naming a model.
+pub(crate) fn is_not_found_signal(status: Option<u16>, code: Option<&str>) -> bool {
+    matches!(status, Some(404 | 410))
+        || code.is_some_and(|c| {
+            ["not_found", "not_found_error", "ResourceNotFoundException"]
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(c))
+        })
+}
+
+/// Whether `text`, in any case, says the requested model is invalid, retired,
+/// or unavailable.
+pub(crate) fn says_model_unavailable(text: &str, not_found: bool) -> bool {
+    let text = text.to_ascii_lowercase();
+    MODEL_UNAVAILABLE.iter().any(|phrase| text.contains(phrase))
+        || (not_found && text.contains("model"))
+}
 
 /// Whether `text`, in any case, says the context is full, less rate limits
 /// that happen to mention tokens.

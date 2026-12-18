@@ -226,10 +226,11 @@ impl Wire for Converse {
         request: CompletionRequest,
         _mode: Mode,
     ) -> Result<ConverseRequest, EncodeError> {
-        let model = request.model.as_deref().unwrap_or(&self.model);
-        let body = request::body(self, &request, model)?;
-        let model = request.model.unwrap_or_else(|| self.model.clone());
-        Ok(ConverseRequest { model, body })
+        let body = request::body(self, &request, &self.model)?;
+        Ok(ConverseRequest {
+            model: self.model.clone(),
+            body,
+        })
     }
 
     fn decoder(&self) -> Self::Decoder {
@@ -309,8 +310,7 @@ impl ReplayTarget for Converse {
         request: &CompletionRequest,
         fields: rig_core::completion::options::OptionFields<'_>,
     ) -> rig_core::completion::options::OptionMap {
-        let model = request.model.as_deref().unwrap_or(&self.model);
-        crate::options::converse(self, self.family(model), model, request, fields)
+        crate::options::converse(self, self.family(&self.model), &self.model, request, fields)
     }
 
     fn facts(&self) -> Option<&ModelFacts> {

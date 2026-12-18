@@ -1257,18 +1257,6 @@ fn rejects_unsupported_request_features() -> Result<(), Box<dyn std::error::Erro
     )?);
     assert!(render_prompt(&schema).is_err());
 
-    let loaded = load_model(model_data()?, GenerationConfig::default(), 1)?;
-    let mut override_request = request(vec![Message::user("hello")]);
-    override_request.model = Some("other".to_string());
-    assert!(matches!(
-        infer(
-            &loaded,
-            &payload(override_request)?,
-            &CancellationSignal::default()
-        ),
-        Err(CandleError::UnsupportedFeature(feature)) if feature.contains("model override")
-    ));
-
     let tool_result = request(vec![Message::tool_result(
         rig_core::message::CallId::from_wire("id"),
         rig_core::message::ToolName::new("tool")?,

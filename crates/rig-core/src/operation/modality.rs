@@ -116,6 +116,10 @@ macro_rules! modality_operation {
                     },
                 }
             }
+
+            fn clone_request(request: &Self::Request) -> Option<Self::Request> {
+                Some(request.clone())
+            }
         }
     };
     ($(#[$doc:meta])* $op:ident($request:ty => $response:ty, $telemetry:ident)) => {

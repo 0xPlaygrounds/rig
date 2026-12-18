@@ -392,3 +392,76 @@ fn a_registered_providers_models_are_checked_one_by_one() {
         .collect();
     assert_eq!(reachable, ["connector-mixed/b-up"]);
 }
+
+/// Connecting an unlisted feature-flagged model via `connect_or_template`
+/// succeeds with the template's capabilities and leaves the shared catalog
+/// untouched.
+#[test]
+fn connect_or_template_connects_unlisted_model_without_mutating_catalog() {
+    let mut connector = Connector::default();
+    let gemini = ProviderId::catalog("gcp.gemini").expect("gemini vendor");
+    connector.provide(gemini, |spec: &ModelSpec, _: &Catalog, _: &Transport| {
+        Ok(adapted(spec, Model::text("ok").into()))
+    });
+    let hydrogen = connector
+        .catalog()
+        .resolve("gcp.gemini/gemini-4-hydrogen")
+        .expect("listed")
+        .spec
+        .clone();
+    let unlisted = "gcp.gemini/gemini-4-neon-exp-flag";
+    assert!(connector.connect(unlisted).is_err());
+
+    let (spec, _handler) = connector
+        .connect_or_template(unlisted, Some(&hydrogen))
+        .expect("unlisted model connects on known vendor");
+    assert_eq!(spec.id, "gemini-4-neon-exp-flag");
+    assert_eq!(spec.display_name, "gemini-4-neon-exp-flag");
+    assert_eq!(spec.provider.vendor(), "gcp.gemini");
+    assert_eq!(spec.tools, hydrogen.tools);
+    assert_eq!(spec.reasoning, hydrogen.reasoning);
+    assert_eq!(spec.context_window, hydrogen.context_window);
+    // Shared catalog must not be polluted by the transient flag candidate.
+    assert!(connector.catalog().resolve(unlisted).is_err());
+
+    // Bare model id inherits the template's vendor (and resolves listed models too).
+    let (bare_unlisted, _) = connector
+        .connect_or_template("gemini-4-neon-bare", Some(&hydrogen))
+        .expect("bare unlisted id uses template vendor");
+    assert_eq!(bare_unlisted.id, "gemini-4-neon-bare");
+    assert_eq!(bare_unlisted.provider.vendor(), "gcp.gemini");
+    assert_eq!(bare_unlisted.context_window, hydrogen.context_window);
+
+    let (bare_listed, _) = connector
+        .connect_or_template(&hydrogen.id, Some(&hydrogen))
+        .expect("bare listed id resolves catalog entry");
+    assert_eq!(bare_listed.id, hydrogen.id);
+
+    assert!(matches!(
+        connector.connect_or_template("gemini-4-neon-bare", None),
+        Err(ConnectError::Malformed { .. })
+    ));
+    assert!(matches!(
+        connector.connect_or_template("   ", Some(&hydrogen)),
+        Err(ConnectError::Malformed { .. })
+    ));
+    assert!(matches!(
+        connector.connect_or_template("gcp.gemini/   ", Some(&hydrogen)),
+        Err(ConnectError::Malformed { .. })
+    ));
+
+    // Cross-vendor template must NOT leak Anthropic capabilities onto a Gemini spec.
+    let claude = connector
+        .catalog()
+        .resolve("anthropic/claude-opus-4-5")
+        .expect("listed claude")
+        .spec
+        .clone();
+    let (cross, _) = connector
+        .connect_or_template("gcp.gemini/gemini-4-cross-flag", Some(&claude))
+        .expect("cross-vendor unlisted connects cleanly");
+    assert_eq!(cross.provider.vendor(), "gcp.gemini");
+    assert_eq!(cross.context_window, None);
+    assert_ne!(cross.reasoning, claude.reasoning);
+    assert_eq!(cross.pricing, None);
+}

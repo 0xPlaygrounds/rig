@@ -131,6 +131,35 @@ fn take_string(value: &mut Value, key: &str) -> Option<String> {
     }
 }
 
+/// Strip an optional `models/` resource prefix from a Gemini model name.
+///
+/// For rig's own crates; not covered by semver.
+#[doc(hidden)]
+pub fn bare_model(model: &str) -> &str {
+    model.strip_prefix("models/").unwrap_or(model)
+}
+
+/// Bare Gemini model id without a leading `models/` resource prefix,
+/// validated as a safe URI path segment.
+///
+/// For rig's own crates; not covered by semver.
+#[doc(hidden)]
+pub fn model_id(model: &str) -> Result<&str, crate::error::EncodeError> {
+    let bare = bare_model(model);
+    let valid = !bare.is_empty()
+        && bare != "."
+        && !bare.contains("..")
+        && bare.bytes().all(|b| {
+            b.is_ascii_graphic() && !matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%' | b':')
+        });
+    if !valid {
+        return Err(crate::error::EncodeError::request(format!(
+            "model identifier is invalid: `{model}`"
+        )));
+    }
+    Ok(bare)
+}
+
 /// Percent-encode the cursor as a single query value on either listing endpoint.
 fn page_path(path: &str, size: usize, token: Option<&str>) -> String {
     let size = size.to_string();

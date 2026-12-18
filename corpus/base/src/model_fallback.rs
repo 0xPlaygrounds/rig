@@ -1,8 +1,10 @@
-//! Model fallback chain. When a turn's model call fails for good with a rate limit, an
-//! overload, a server error or a refused key, the same request goes on, in the same turn, to
-//! the next model of the chain that is not cooling down, and the model that failed is skipped
-//! for the cooldown; after it, new turns go back to it. A context overflow is left to
-//! compaction, and a failure another plugin holds or superseded is left to it.
+//! Model fallback chain. When a turn's model call fails for good with an
+//! unavailable model, a rate limit, an overload, a server error or a refused
+//! key, the kernel rebuilds the request in the same turn for the next model of
+//! the chain that is not cooling down, and the model that failed is skipped
+//! for the cooldown; after it, new turns go back to it. A context overflow is
+//! left to compaction, and a failure another plugin holds or superseded is
+//! left to it.
 //!
 //! Both systems are in the public [`FallbackSystems`] sets: a call bound for a cooling model is
 //! routed in [`PrepareSystems::Edit`], before compaction measures it, and a failure is taken
@@ -51,6 +53,11 @@ impl Default for FallbackChain {
 #[derive(Resource, Default)]
 struct Cooling(HashMap<String, Duration>);
 
+/// Models already failed in this turn, so a turn never loops back to the same
+/// failing model even when `cooldown = "0s"`.
+#[derive(Component, Default)]
+struct Tried(Vec<String>);
+
 /// The plugin's stage systems, for other plugins to order against.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FallbackSystems {
@@ -68,6 +75,7 @@ impl Plugin for ModelFallbackPlugin {
     fn build(&self, app: &mut App) {
         app.add_setting::<FallbackChain>("model-fallback")
             .init_resource::<Cooling>()
+            .register_required_components::<TurnOf, Tried>()
             .configure_sets(
                 AgentPass,
                 (
@@ -117,38 +125,55 @@ impl Chain<'_> {
         until.is_some_and(|until| self.time.elapsed() < *until)
     }
 
-    /// Skips `model` for the cooldown.
+    /// Skips `model` for the cooldown when nonzero.
     fn cool(&mut self, model: &Connection) {
-        let until = self.time.elapsed() + self.config.cooldown;
-        self.cooling.0.insert(model.spec.reference(), until);
+        if !self.config.cooldown.is_zero() {
+            let until = self.time.elapsed() + self.config.cooldown;
+            self.cooling.0.insert(model.spec.reference(), until);
+        }
     }
 
-    /// The first model of the chain that is not cooling down and connects.
-    fn next(&self) -> Option<Connection> {
+    /// The first model of the chain that is not cooling down, has not already
+    /// failed this turn, and connects (inheriting same-vendor capabilities
+    /// from `template` when unlisted).
+    fn next(
+        &self,
+        tried: &[String],
+        template: Option<&rig_harness::rig_core::catalog::ModelSpec>,
+    ) -> Option<Connection> {
         let catalog = self.models.0.catalog();
-        let warm = |model: &&String| {
-            let found = catalog.resolve(model);
-            found.is_ok_and(|found| !self.is_cooling(&found.spec.reference()))
-        };
-        let mut chain = self.config.chain.iter().filter(warm);
-        chain.find_map(|model| self.models.connect(model).ok())
+        self.config.chain.iter().find_map(|model| {
+            let key = catalog
+                .resolve(model)
+                .map_or_else(|_| model.clone(), |found| found.spec.reference());
+            (!self.is_cooling(&key) && !tried.iter().any(|seen| seen == &key))
+                .then(|| self.models.connect_or_template(model, template).ok())
+                .flatten()
+        })
     }
 }
 
-/// Whether a turn falls back after `report`: a rate limit, an overload, a
-/// server error or a refused key; not a request too long for the model.
+/// Whether a turn falls back after `report`: an unavailable/rejected model, a
+/// rate limit, an overload, a server error or a refused key; not a request too
+/// long for the model.
 fn falls_back(report: &ErrorReport) -> bool {
     !report.is_context_overflow()
-        && (report.is_retryable() || matches!(report.http_status, Some(401 | 403)))
+        && (report.is_model_unavailable()
+            || report.is_retryable()
+            || matches!(report.http_status, Some(401 | 403)))
 }
 
 /// "claude-opus-4-5 overloaded; continuing on gpt-5".
 fn switched(failed: &Connection, report: &ErrorReport, next: &Connection) -> String {
-    let why = match report.http_status {
-        Some(429) => "rate-limited",
-        Some(401 | 403) => "refused the credentials",
-        Some(503 | 529) => "overloaded",
-        _ => "failing",
+    let why = if report.is_model_unavailable() {
+        "unavailable"
+    } else {
+        match report.http_status {
+            Some(429) => "rate-limited",
+            Some(401 | 403) => "refused the credentials",
+            Some(503 | 529) => "overloaded",
+            _ => "failing",
+        }
     };
     format!("{} {why}; continuing on {}", failed.spec.id, next.spec.id)
 }
@@ -161,11 +186,9 @@ fn route(
     chain: Chain,
 ) {
     for mut call in &mut calls {
-        if call
-            .connection
-            .as_ref()
-            .is_some_and(|to| chain.is_cooling(&to.spec.reference()))
-            && let Some(next) = chain.next()
+        if let Some(to) = call.connection.as_ref()
+            && chain.is_cooling(&to.spec.reference())
+            && let Some(next) = chain.next(&[], Some(&to.spec))
         {
             call.connection = Some(next);
         }
@@ -173,9 +196,8 @@ fn route(
 }
 
 /// A turn's call that failed for good, its retries spent or not worth
-/// trying, is sent again at once on the next model of the chain, which
-/// gets the usual retries of its own: a new call with the same request
-/// supersedes it in the same turn.
+/// trying, is rebuilt at once on the next model of the chain, which gets
+/// the usual retries of its own.
 fn fall_back(
     failed: Query<
         (
@@ -183,7 +205,6 @@ fn fall_back(
             &RetryVerdict,
             &Outcome,
             &ModelRequest,
-            &Effect,
             &CallOf,
             &ForAgent,
         ),
@@ -194,34 +215,28 @@ fn fall_back(
             Without<SupersededBy>,
         ),
     >,
-    mut turns: Query<&mut Recovery>,
+    mut turns: Query<(&mut Recovery, &mut Tried)>,
     mut chain: Chain,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
-    for (call, verdict, outcome, request, effect, &CallOf(turn), &ForAgent(agent)) in &failed {
+    for (call, verdict, outcome, request, &CallOf(turn), &ForAgent(agent)) in &failed {
         let (Err(report), Some(model)) = (&outcome.0, &request.connection) else {
             continue;
         };
         if !matches!(verdict.0, Verdict::GaveUp(_) | Verdict::Final) || !falls_back(report) {
             continue;
         }
+        let Ok((mut recovery, mut tried)) = turns.get_mut(turn) else {
+            continue;
+        };
+        tried.0.push(model.spec.reference());
         chain.cool(model);
-        let Some(next) = chain.next() else {
+        let Some(next) = chain.next(&tried.0, Some(&model.spec)) else {
             continue;
         };
         notices.write(Notice::info(agent, switched(model, report, &next)));
-        if let Ok(mut recovery) = turns.get_mut(turn) {
-            recovery.retries = 0;
-        }
-        commands
-            .spawn((
-                request.clone().on(next),
-                TurnCall,
-                CallOf(turn),
-                ForAgent(agent),
-                Effect::with_parent_id(effect.parent),
-            ))
-            .add_related::<SupersededBy>(&[call]);
+        recovery.retries = 0;
+        commands.queue(resend_on(call, next));
     }
 }

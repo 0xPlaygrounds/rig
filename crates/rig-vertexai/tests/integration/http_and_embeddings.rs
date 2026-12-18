@@ -593,19 +593,34 @@ async fn vertex_security_boundaries_resource_validation_universe_and_redacted_de
         Err(VertexAiClientError::InvalidBaseUrl)
     ));
 
-    // 2. Per-request model override injection fails closed before signing.
+    // 2. Malformed model identifiers (including colon verb injection) fail closed
+    //    before signing and classify as `FailureClass::ModelUnavailable`.
     let clean_client = VertexAi::builder()
         .with_project("rig-proj")
         .with_location("us-central1")
         .with_credentials(creds.credentials())
         .with_http_client(http.clone())
         .build()?;
-    let bad_model_res = clean_client
-        .completion("gemini?injected=1")
-        .call(CompletionRequest::new("hi"))
-        .await;
-    ensure!(bad_model_res.is_err());
+    for bad in ["gemini?injected=1", "gemini-2.5-flash:predict"] {
+        let res = clean_client
+            .completion(bad)
+            .call(CompletionRequest::new("hi"))
+            .await;
+        let Err(err) = res else {
+            anyhow::bail!("malformed model id `{bad}` must fail closed");
+        };
+        ensure!(
+            err.failure_class() == rig_core::error::FailureClass::ModelUnavailable,
+            "expected ModelUnavailable for `{bad}`, got {:?}",
+            err.failure_class()
+        );
+    }
     ensure!(http.calls().is_empty());
+
+    let prefixed_embed = clean_client.embedding("models/gemini-embedding-001");
+    ensure!(prefixed_embed.id() == Some("gemini-embedding-001"));
+    ensure!(prefixed_embed.capabilities().max_documents == 1);
+    ensure!(prefixed_embed.capabilities().ndims == 3072);
 
     // 3. Per-destination universe check: custom Vertex base_url does NOT bypass
     //    universe check when signing GoogleTts targeting public googleapis.com!

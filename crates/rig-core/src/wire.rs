@@ -189,26 +189,17 @@ pub trait Operation: Sized + 'static {
         None
     }
 
-    /// Return a copy of `request` targeting `model` (used by [`Fallback`](crate::driver::Fallback)
-    /// to send the identical request to a fallback model with only the model
-    /// field changed). Returns `None` when the operation's request carries no
-    /// model override field.
-    fn with_model_override(request: &Self::Request, model: &str) -> Option<Self::Request> {
-        let _ = (request, model);
-        None
+    /// Adapt a cloned request before dispatching it to a fallback model
+    /// described by `spec` (for example, fitting options to the fallback
+    /// model's capabilities). Leaves the request unchanged by default.
+    fn fit_for_fallback(request: &mut Self::Request, spec: Option<&crate::catalog::ModelSpec>) {
+        let _ = (request, spec);
     }
 
     /// Content-free structural telemetry metadata for `request`.
     fn request_telemetry(request: &Self::Request) -> crate::telemetry::RequestTelemetry {
         let _ = request;
         crate::telemetry::RequestTelemetry::default()
-    }
-
-    /// Resolved model identifier carried by `request`, when the request itself
-    /// can override the wire's default model.
-    fn request_model(request: &Self::Request) -> Option<&str> {
-        let _ = request;
-        None
     }
 
     /// Content-free structural telemetry metadata extracted from `state` once
@@ -952,14 +943,6 @@ pub trait Wire: Clone + WasmCompatSend + WasmCompatSync + 'static {
     /// reply builds the matching one.
     fn reassembler(&self) -> Self::Reassembler {
         Self::Reassembler::default()
-    }
-
-    /// Return a copy of this wire addressing `model`, used by
-    /// [`Fallback`](crate::driver::Fallback) when an operation's request has
-    /// no model override field. Returns `None` by default.
-    fn with_model(&self, model: &str) -> Option<Self> {
-        let _ = model;
-        None
     }
 }
 

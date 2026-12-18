@@ -59,6 +59,107 @@ fn from_env_reads_the_documented_variable() {
     assert_eq!(API_KEY_ENV, "GEMINI_API_KEY");
 }
 
+/// `model_id` strips a single `models/` prefix and rejects path-traversal or
+/// URI-injection payloads; `describe()` also normalizes `models/` so catalog
+/// specs resolve cleanly.
+#[test]
+fn model_id_validates_path_segment_and_normalizes_prefix() {
+    use super::model_id;
+
+    assert_eq!(model_id("gemini-4-neon").expect("bare"), "gemini-4-neon");
+    assert_eq!(
+        model_id("models/gemini-4-neon").expect("prefixed"),
+        "gemini-4-neon"
+    );
+    for bad in [
+        "",
+        "models/",
+        ".",
+        "..",
+        "../files",
+        "a/b",
+        "models/models/gemini-4-neon",
+        "gemini-4-neon:predict",
+        "gemini-4-neon?alt=sse",
+        "gemini-4-neon#frag",
+        "gemini-4-neon%2f",
+        "gemini-4-neon\\x",
+        "gemini 4 neon",
+        "gemini-4-neon\n",
+    ] {
+        assert!(model_id(bad).is_err(), "must reject `{bad}`");
+    }
+
+    let wire = rest("models/gemini-2.5-flash");
+    let desc = wire.describe();
+    assert_eq!(desc.model, Some("gemini-2.5-flash"));
+    assert!(
+        desc.spec().is_some(),
+        "stripped model id resolves catalog spec"
+    );
+    assert_eq!(
+        crate::completion::ReplayTarget::model(&wire),
+        "gemini-2.5-flash"
+    );
+    assert_eq!(
+        crate::completion::ReplayTarget::model(&interactions("models/gemini-2.5-flash")),
+        "gemini-2.5-flash"
+    );
+    assert_eq!(
+        super::embedding::default_ndims("models/gemini-embedding-001"),
+        3072
+    );
+    assert_eq!(
+        super::embedding::Embeddings::new(
+            GeminiConfig::new("k"),
+            "models/gemini-embedding-001",
+            None
+        )
+        .describe()
+        .model,
+        Some("gemini-embedding-001")
+    );
+    assert_eq!(
+        super::image_generation::Images {
+            provider: GeminiConfig::new("k"),
+            model: "models/gemini-3-pro-image".to_owned(),
+        }
+        .describe()
+        .model,
+        Some("gemini-3-pro-image")
+    );
+    assert_eq!(
+        super::transcription::Transcriptions {
+            provider: GeminiConfig::new("k"),
+            model: "models/gemini-2.5-flash".to_owned(),
+        }
+        .describe()
+        .model,
+        Some("gemini-2.5-flash")
+    );
+
+    let speech = super::audio_generation::Speech {
+        provider: GeminiConfig::new("k"),
+        model: "../files".to_owned(),
+    };
+    assert!(
+        speech
+            .encode(
+                crate::audio_generation::AudioGenerationRequest::new("hi", ""),
+                crate::wire::Mode::Unary,
+            )
+            .is_err()
+    );
+
+    assert!(
+        sent(
+            &interactions("gemini-4-neon:predict"),
+            crate::completion::CompletionRequest::new("hi"),
+        )
+        .is_err()
+    );
+}
+
 /// Encode `request` through `wire` after `Completion::prepare`, returning the
 /// JSON body (or `Value::Null` when the wire sends an empty body).
 pub(super) fn sent<W>(

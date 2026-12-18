@@ -962,6 +962,17 @@ impl ModelSpec {
         }
     }
 
+    /// This spec addressing model `id`. When `display_name` still equals the
+    /// previous id, it updates to `id` as well.
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        let id = id.into();
+        if self.display_name == self.id {
+            self.display_name = id.clone();
+        }
+        self.id = id;
+        self
+    }
+
     /// This spec named `name`.
     pub fn with_display_name(mut self, name: impl Into<String>) -> Self {
         self.display_name = name.into();

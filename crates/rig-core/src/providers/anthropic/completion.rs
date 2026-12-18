@@ -193,7 +193,7 @@ pub(super) fn body(
     request: &CompletionRequest,
     mode: Mode,
 ) -> Result<FinalBody, EncodeError> {
-    let model = request.model.as_deref().unwrap_or(&wire.model);
+    let model = &wire.model;
     let max_tokens = wire
         .max_tokens(request, model)
         .ok_or_else(|| EncodeError::request("`max_tokens` must be set for Anthropic"))?;

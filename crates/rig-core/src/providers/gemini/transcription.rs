@@ -80,7 +80,7 @@ impl Wire for Transcriptions {
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
-        Descriptor::new(super::PROVIDER_NAME).model(self.model.as_str())
+        Descriptor::new(super::PROVIDER_NAME).model(super::bare_model(&self.model))
     }
 
     fn encode(

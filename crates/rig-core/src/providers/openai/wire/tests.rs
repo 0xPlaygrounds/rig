@@ -570,12 +570,13 @@ fn the_huggingface_sub_route_selects_the_provider_by_model_suffix() {
 
     const MODEL: &str = "meta-llama/Llama-3.3-70B-Instruct";
     let router = OpenAIConfig::with_key(&HUGGINGFACE, "hf");
-    let sent = |config: &OpenAIConfig, request: CompletionRequest| {
+    let sent_for = |config: &OpenAIConfig, model: &str, request: CompletionRequest| {
         config
-            .chat(MODEL)
+            .chat(model)
             .encode(request, Mode::Unary)
             .map(|e| (e.request.uri().to_string(), json_body(&e.request)))
     };
+    let sent = |config: &OpenAIConfig, request: CompletionRequest| sent_for(config, MODEL, request);
     let probe = || CompletionRequest::new("probe");
     let model_sent = |c: &OpenAIConfig, r: CompletionRequest| {
         sent(c, r).expect("encodes").1.get("model").cloned()
@@ -600,27 +601,30 @@ fn the_huggingface_sub_route_selects_the_provider_by_model_suffix() {
 
     let together = router.clone().with_sub_route(SubRoute::Together);
     let mut overridden = probe();
-    overridden.model = Some("org/request-model".into());
-    overridden.additional_params = Some(json!({"model": "org/raw-model"}));
+    overridden.additional_params = Some(json!({ "model": "org/raw-model" }));
     assert_eq!(
         model_sent(&together, overridden),
         Some(json!("org/raw-model:together"))
     );
 
-    for (route, suffix) in [
-        (SubRoute::Together, "together"),
-        (SubRoute::Fireworks, "fireworks"),
+    let fireworks = router.clone().with_sub_route(SubRoute::Fireworks);
+    for (config, model) in [
+        (&together, format!("{MODEL}:together")),
+        (&fireworks, format!("{MODEL}:fireworks")),
     ] {
-        let mut already = probe();
-        already.model = Some(format!("{MODEL}:{suffix}"));
         assert_eq!(
-            model_sent(&router.clone().with_sub_route(route), already),
-            Some(json!(format!("{MODEL}:{suffix}")))
+            sent_for(config, &model, probe())
+                .expect("the request encodes")
+                .1
+                .get("model")
+                .cloned(),
+            Some(json!(model))
         );
     }
-    let mut conflicting = probe();
-    conflicting.model = Some(format!("{MODEL}:novita"));
-    assert!(sent(&together, conflicting).is_err());
+    assert!(
+        sent_for(&together, &format!("{MODEL}:novita"), probe()).is_err(),
+        "a model selecting another provider is refused, not sent with two suffixes"
+    );
     let mut raw_conflict = probe();
     raw_conflict.additional_params = Some(json!({"model": format!("{MODEL}:fastest")}));
     assert!(sent(&together, raw_conflict).is_err());

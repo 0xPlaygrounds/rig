@@ -33,9 +33,7 @@ fn spans_of(body: impl FnOnce()) -> Vec<Value> {
 }
 
 fn request() -> CompletionRequest {
-    CompletionRequest::new("hello")
-        .preamble("be brief")
-        .model("probe-model")
+    CompletionRequest::new("hello").preamble("be brief")
 }
 
 fn usage() -> Usage {

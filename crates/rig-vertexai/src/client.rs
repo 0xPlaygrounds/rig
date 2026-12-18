@@ -52,7 +52,7 @@ pub(crate) fn validate_resource_segment(
         && value != "."
         && !value.contains("..")
         && value.bytes().all(|b| {
-            (b.is_ascii_graphic() && !matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%' | b'@'))
+            (b.is_ascii_graphic() && !matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%' | b'@' | b':'))
                 || (field == "model" && b == b'@')
         });
     if valid {

@@ -203,6 +203,7 @@ pub struct TranscriptWord {
 }
 
 /// Struct representing a general transcription request that can be sent to a transcription model provider.
+#[derive(Clone, Debug)]
 pub struct TranscriptionRequest {
     /// The file data to be sent to the transcription model provider
     pub data: Vec<u8>,

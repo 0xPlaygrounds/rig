@@ -249,10 +249,14 @@ pub struct Adapted(pub Connection);
 pub struct TurnCall;
 
 /// On a [`TurnCall`] or [`SideCall`] spawned to send again the one call it
-/// supersedes ([`SupersededBy`]), such as a retry: its request is built
-/// anew and goes to the connection that call's request named, so a call a
-/// plugin routed stays on its route, provided the router leaves successors
-/// alone. Without it, a successor's request names its agent's model.
+/// supersedes ([`SupersededBy`]), such as a retry or model fallback: its
+/// request is built anew and goes to an explicit [`Connection`] placed on the
+/// call, else the connection the superseded call's request named, else its
+/// agent's model. Routing plugins in
+/// [`PrepareSystems::Edit`](super::stage::PrepareSystems::Edit) (such as
+/// feature-flag selectors) should filter `Without<Supersedes>` so they do not
+/// overwrite a fallback call's chosen connection. Without [`Rebuilt`], a
+/// successor's request names its agent's model.
 #[derive(Component, Reflect, Clone, Copy, Debug, Default)]
 #[reflect(Component, Default)]
 pub struct Rebuilt;
@@ -1170,6 +1174,7 @@ pub(crate) struct Unbuilt {
     agent: Option<&'static ForAgent>,
     supersedes: Option<&'static Supersedes>,
     rebuilt: Has<Rebuilt>,
+    connection: Option<&'static Connection>,
 }
 
 /// What a request is built from besides its agent: the tools and prompt
@@ -1184,9 +1189,10 @@ pub(crate) struct Parts<'w, 's> {
 /// admitted this pass without one, in [`Stage::Admit`]: the agent's system
 /// prompt with its prompt sections, its conversation, the tools,
 /// sorted by name so the prompt cache keeps them, and its model's options
-/// with its reasoning setting. A [`Rebuilt`] call goes to the connection
-/// the request of the one call it supersedes named; any other goes to its
-/// agent's. A turn's call first delivers the steering
+/// with its reasoning setting. A call spawned with an explicit [`Connection`]
+/// uses it (and the temporary component is removed); else a [`Rebuilt`] call
+/// goes to the connection the request of the one call it supersedes named;
+/// any other goes to its agent's. A turn's call first delivers the steering
 /// and Inform messages its agent accepted meanwhile, unless it is
 /// [`Restored`]. A call the kernel cannot build is answered with why.
 pub(crate) fn build_requests(
@@ -1238,7 +1244,7 @@ pub(crate) fn build_requests(
             }
             _ => None,
         };
-        let connection = kept.or(builder.connection);
+        let connection = call.connection.or(kept).or(builder.connection);
         // A restored call delivers none: a restart that stops its turn
         // hands them back, and one that carries it on sends them next.
         if call.turn_call {
@@ -1264,7 +1270,11 @@ pub(crate) fn build_requests(
             continue;
         }
         let model = build(agent, &builder, connection, &parts);
-        commands.entity(call.entity).try_insert(model);
+        let mut entity = commands.entity(call.entity);
+        entity.try_insert(model);
+        if call.connection.is_some() {
+            entity.remove::<Connection>();
+        }
     }
 }
 
@@ -1291,18 +1301,14 @@ fn build(
         role: builder.prompt.0.clone(),
         sections: sections.collect(),
     };
-    let effort = builder.effort.0;
-    let spec = connection.map(|connection| &*connection.spec);
-    let options = spec.map_or_else(
-        || {
-            let options = GenerationOptions::default();
-            match effort {
-                Some(reasoning) => options.reasoning(reasoning),
-                None => options,
-            }
-        },
-        |spec| spec.default_options(effort),
-    );
+    // Leave model-specific defaults (such as `cache`) unset until `Adapted::fit`
+    // runs after `PrepareSystems::Edit`, so plugins that reroute `connection`
+    // (feature flags, model routers, fallbacks) get the target model's defaults
+    // rather than the agent's previous model's.
+    let options = match builder.effort.0 {
+        Some(reasoning) => GenerationOptions::default().reasoning(reasoning),
+        None => GenerationOptions::default(),
+    };
     let mut request = CompletionRequest::from(Vec::new())
         .tools(offered.map(|def| def.0.clone()))
         .options(options.cache_key(CacheKey::of(builder.cache, builder.id)));
@@ -1318,19 +1324,38 @@ fn build(
 }
 
 /// Puts on each model call admitted this pass the connection it goes to,
-/// once Edit routed it: its own, else its agent's.
+/// once Edit routed it: its own, else its agent's. When the final connection
+/// differs from the agent's (from either a `PrepareSystems::Edit` reroute or
+/// a `Rebuilt` fallback), carries the reasoning setting and drops it if the
+/// target spec or wire refuses it.
 pub(crate) fn route_calls(
-    calls: Query<(Entity, &ModelRequest, Option<&ForAgent>), Added<Admitted>>,
+    mut calls: Query<(Entity, &mut ModelRequest, Option<&ForAgent>), Added<Admitted>>,
     agents: Query<&Connection, With<Agent>>,
     mut commands: Commands,
 ) {
-    for (call, model, agent) in &calls {
+    for (call, mut model, agent) in &mut calls {
         let own = agent.and_then(|&ForAgent(agent)| agents.get(agent).ok());
-        if let Some(connection) = model.connection.as_ref().or(own) {
-            commands
-                .entity(call)
-                .try_insert(Adapted(connection.clone()));
+        let Some(connection) = model.connection.as_ref().or(own).cloned() else {
+            continue;
+        };
+        if let Some(effort) = model.request.options.reasoning
+            && own.is_none_or(|from| !Arc::ptr_eq(&from.spec, &connection.spec))
+        {
+            let carried = own
+                .map_or(ReasoningSetting(Some(effort)), |from| {
+                    super::model::carried(
+                        &from.spec,
+                        ReasoningSetting(Some(effort)),
+                        &connection.spec,
+                    )
+                })
+                .0;
+            let fitted = carried.filter(|_| connection.refuses(carried).is_none());
+            if fitted != Some(effort) {
+                model.request_mut().options.reasoning = fitted;
+            }
         }
+        commands.entity(call).try_insert(Adapted(connection));
     }
 }
 
@@ -1386,9 +1411,8 @@ impl Adapted {
         if !spec.tools {
             request.tools.clear();
         }
-        // An option the request leaves unset is the final model's default,
-        // whoever built the request for whichever model; `cache` is the
-        // only default a model has, and a new one is filled the same way.
+        // An option the request leaves unset takes the final routed model's
+        // default, whoever built or rerouted the request.
         if request.options.cache.is_none() {
             request.options.cache = spec.default_options(request.options.reasoning).cache;
         }

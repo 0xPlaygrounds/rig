@@ -88,11 +88,8 @@ pub fn requested_model(request: &crate::completion::CompletionRequest) -> Option
         let model = request.provider_options.leaf(PROVIDER_NAME, name, "/model");
         model?.as_str()
     };
-    // An empty override is dropped when the request is prepared.
-    let own = request.model.as_deref().filter(|model| !model.is_empty());
     raw.or_else(|| section("openai.responses"))
         .or_else(|| section(SHARED))
-        .or(own)
 }
 
 /// The dialect's environment settings with the signed-in credential,

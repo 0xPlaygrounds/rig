@@ -683,7 +683,7 @@ impl Messages {
             }
         }
         let request = envelope(Prepared {
-            model: request.model.unwrap_or_else(|| self.model.clone()),
+            model: self.model.clone(),
             body,
             betas,
         })?;
@@ -879,7 +879,7 @@ impl crate::completion::ReplayTarget for Messages {
     /// The thinking read is what the body sends: the mapped `reasoning`,
     /// with `additional_params` over it.
     fn drops_unbound_items(&self, request: &CompletionRequest) -> bool {
-        let model = request.model.as_deref().unwrap_or(&self.model);
+        let model = &self.model;
         let thinking = crate::completion::options::param(self, request, "thinking");
         super::completion::drops_unbound_thinking(self, model, thinking.as_ref())
     }

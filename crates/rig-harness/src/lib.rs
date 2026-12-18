@@ -141,7 +141,7 @@ pub mod prelude {
     pub use crate::secrets::{Secret, Secrets};
     pub use crate::services::{Processes, Project, ProjectRoot, RigHome, TokioRuntime, WorkDir};
     pub use crate::settings::{AppSettingsExt, Settings};
-    pub use crate::successor::resend;
+    pub use crate::successor::{resend, resend_on};
     pub use crate::timings::{PluginTimings, SystemTimings};
     pub use crate::watch::{FileChanges, FileWatch, WatchEvent};
     pub use crate::workspace::ProjectWorkspace;

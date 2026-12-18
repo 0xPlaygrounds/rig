@@ -10,7 +10,6 @@ use crate::message::{Reasoning, ToolChoice};
 /// built before any setter.
 fn bare(chat_history: Vec<Message>) -> CompletionRequest {
     CompletionRequest {
-        model: None,
         chat_history: chat_history.into_iter().map(Into::into).collect(),
         documents: Vec::new(),
         tools: Vec::new(),
@@ -224,20 +223,17 @@ fn sampling_setters_set_and_none_clears() {
         .temperature(0.2)
         .max_tokens(64)
         .tool_choice(ToolChoice::Required)
-        .model("gpt-5.2")
         .record_content_telemetry(true);
     let mut expected = bare(vec![Message::user("p")]);
     expected.temperature = Some(0.2);
     expected.max_tokens = Some(64);
     expected.tool_choice = Some(ToolChoice::Required);
-    expected.model = Some("gpt-5.2".to_owned());
     expected.record_telemetry_content = true;
     assert_same(&request, &expected);
 
     let cleared = request
         .temperature(None)
         .max_tokens(None)
-        .model::<String>(None)
         .record_content_telemetry(false);
     let mut expected = bare(vec![Message::user("p")]);
     expected.tool_choice = Some(ToolChoice::Required);

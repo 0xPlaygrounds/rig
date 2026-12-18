@@ -30,15 +30,10 @@ const FAST_MODELS: &[&str] = &[
 /// does not offer it. A model the catalog does not list is sent everything.
 pub(super) fn claude_refused_fields(
     wire: &Messages,
-    request: &CompletionRequest,
+    _request: &CompletionRequest,
     fields: &Map<String, Value>,
 ) -> Vec<(&'static str, String)> {
-    let model = request
-        .model
-        .as_deref()
-        .filter(|model| !model.is_empty())
-        .unwrap_or(&wire.model);
-    let Some(spec) = wire.facts.for_model(super::PROVIDER_NAME, model) else {
+    let Some(spec) = wire.facts.for_model(super::PROVIDER_NAME, &wire.model) else {
         return Vec::new();
     };
     let mut refused = Vec::new();
@@ -180,9 +175,8 @@ fn stop_sequences(stop: &[String]) -> Mapping {
 // Each Messages-format dialect's option policy, which its
 // `Quirks::option_policy` names.
 pub(super) static ANTHROPIC: OptionPolicy<Messages> = OptionPolicy(anthropic);
-pub(super) static MINIMAX: OptionPolicy<Messages> = OptionPolicy(|wire, request, fields| {
-    minimax(request.model.as_deref().unwrap_or(&wire.model), fields)
-});
+pub(super) static MINIMAX: OptionPolicy<Messages> =
+    OptionPolicy(|wire, _, fields| minimax(&wire.model, fields));
 pub(super) static XIAOMIMIMO: OptionPolicy<Messages> =
     OptionPolicy(|_, request, fields| xiaomimimo(request, fields));
 pub(super) static OLLAMA: OptionPolicy<Messages> = OptionPolicy(|_, _, fields| ollama(fields));
@@ -199,7 +193,7 @@ pub(super) static GATEWAY: OptionPolicy<Messages> = OptionPolicy(|_, _, fields| 
 
 /// Anthropic's own API (section 2.1 of `TYPED_OPTIONS.md`).
 fn anthropic(wire: &Messages, request: &CompletionRequest, fields: OptionFields<'_>) -> OptionMap {
-    let model = request.model.as_deref().unwrap_or(&wire.model);
+    let model = &wire.model;
     let spec = std::cell::LazyCell::new(|| super::completion::spec(&wire.facts, model));
     let places = wire.prompt_caching || wire.static_prefix_cache_ttl.is_some();
     OptionMap {
