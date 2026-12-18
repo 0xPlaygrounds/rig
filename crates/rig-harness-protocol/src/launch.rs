@@ -232,6 +232,11 @@ pub enum Purpose<'a> {
     Stty,
 }
 
+/// The variables that name a graphical display, Wayland's then X11's: one
+/// of them set and not empty is a display a window may open on. The agent
+/// inherits them as they are.
+pub const DISPLAY_VARIABLES: &[&str] = &["WAYLAND_DISPLAY", "DISPLAY"];
+
 /// What a launcher process was told when it started, and what it hands
 /// on. Build it with [`Self::from_process`]; every process the launcher
 /// starts is built from it.
@@ -245,6 +250,9 @@ pub struct Launch {
     pub launcher: AbsPath,
     /// Whether its stdin is a terminal.
     pub terminal: bool,
+    /// Whether its environment names a graphical display a window can open
+    /// on ([`DISPLAY_VARIABLES`]). The display itself is not asked.
+    pub display: bool,
     /// A rig checkout to build the agent from ([`env::SOURCE`]).
     pub source: Option<AbsPath>,
     /// Its command line, after the program.
@@ -318,6 +326,9 @@ impl Launch {
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
             .collect();
         let source = path(env::SOURCE)?;
+        let display = DISPLAY_VARIABLES
+            .iter()
+            .any(|name| vars.get(OsStr::new(name)).is_some_and(|it| !it.is_empty()));
         let launcher = AbsPath::within(here.as_ref(), launcher)
             .map_err(|why| LaunchError::new("its file", why))?;
         Ok(Self {
@@ -325,6 +336,7 @@ impl Launch {
             launcher,
             here,
             terminal,
+            display,
             source,
             args: args.into_iter().map(OsStr::to_owned).collect(),
             secrets,

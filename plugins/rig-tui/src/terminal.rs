@@ -331,8 +331,16 @@ impl TuiTestScreen {
     }
 }
 
-/// Whether the view has a screen to draw to: the terminal, or a test's.
-pub(crate) fn has_screen(tui: Option<Res<Tui>>, test: Option<Res<TuiTestScreen>>) -> bool {
+/// Whether the view has a screen to draw to.
+pub(crate) fn has_screen(
+    tui: Option<Res<Tui>>,
+    test: Option<Res<TuiTestScreen>>,
+    #[cfg(feature = "window")] window: Option<Res<bevy_ratatui::WindowedContext>>,
+) -> bool {
+    #[cfg(feature = "window")]
+    if window.is_some() {
+        return true;
+    }
     tui.is_some() || test.is_some()
 }
 

@@ -467,6 +467,73 @@ fn resume_goes_wherever_an_option_goes() {
     );
 }
 
+/// `--terminal` is the launcher's wherever an option goes: no build has to
+/// report it, the agent's arguments never hold it, and a prompt's or a
+/// command's own word that reads the same stays theirs.
+#[test]
+fn terminal_is_the_launchers_wherever_an_option_goes() {
+    let report = described();
+    for args in [
+        &["--terminal"][..],
+        &["-m", "a/b", "--terminal", "-p", "hi"],
+    ] {
+        assert!(report.keeps_terminal(args), "{args:?}");
+        assert!(AgentDescription::default().keeps_terminal(args), "{args:?}");
+        let read = report.invocation(args);
+        assert!(read.is_ok(), "{read:?}");
+        let read = read.unwrap_or_default();
+        assert!(!read.has_flag("terminal"), "{read:?}");
+        let passed: Vec<String> = (read.to_args().iter())
+            .map(|word| word.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !passed.iter().any(|word| word == "--terminal"),
+            "{passed:?}"
+        );
+        assert_eq!(Invocation::parse(&passed), Ok(read));
+    }
+    for args in [
+        &["stats", "--terminal"][..],
+        &["-p", "--", "--terminal"],
+        &[],
+    ] {
+        assert!(!report.keeps_terminal(args), "{args:?}");
+    }
+    assert!(
+        Invocation::parse(&["--terminal"]).is_err(),
+        "the agent never gets it"
+    );
+    // Only a build with the window view takes --window, and one without
+    // says how to get it.
+    assert!(!report.offers_window());
+    let refused = report.invocation(&["--window"]);
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|why| why.contains("rig_tui::WindowPlugin")),
+        "{refused:?}"
+    );
+    let mut windowed = report.clone();
+    windowed.flags.push(DescribedFlag {
+        name: super::WINDOW_FLAG.to_owned(),
+        value: None,
+        help: "Show the view in a window".to_owned(),
+    });
+    let mut sized = windowed.clone();
+    if let Some(option) = sized.flags.last_mut() {
+        option.value = Some("SIZE".into());
+    }
+    assert!(!sized.offers_window());
+    assert!(
+        sized
+            .invocation(&["--window", "80"])
+            .is_ok_and(|read| !read.has_flag(super::WINDOW_FLAG))
+    );
+    assert!(windowed.offers_window());
+    let asked = windowed.invocation(&["--window"]);
+    assert!(asked.is_ok_and(|read| read.has_flag(super::WINDOW_FLAG)));
+}
+
 /// A group whose leader exited is killed while a process it left carries
 /// the ledger's mark: an MCP server a wrapper started, say.
 #[cfg(unix)]

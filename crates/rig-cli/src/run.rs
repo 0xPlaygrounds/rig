@@ -47,7 +47,8 @@ use rig_harness_protocol::fs;
 use rig_harness_protocol::launch::{AbsPath, Agent, Carry, Launch, Purpose};
 use rig_harness_protocol::{
     AgentDescription, DescribedSecret, Home, Invocation, REFUSED_EXIT_CODE, RunDir,
-    SIGNAL_EXIT_CODE, SessionDir, SessionId, Stamp, StartReason, secret_variable,
+    SIGNAL_EXIT_CODE, SessionDir, SessionId, Stamp, StartReason, TERMINAL_OPTION, WINDOW_FLAG,
+    secret_variable,
 };
 
 use super::build::{self, BuildFailure, BuildOutput, FailedAt, Staging};
@@ -200,7 +201,7 @@ pub fn run(
         .flatten()
         .reduce(|a, b| a + "\n" + &b);
     launch.carry.build_failure = failure.map(|why| why.details());
-    let invocation = match report.invocation(args) {
+    let mut invocation = match report.invocation(args) {
         Ok(invocation) => invocation,
         Err(why) => {
             drop(claimed);
@@ -208,21 +209,130 @@ pub fn run(
             return Ok(ExitCode::from(REFUSED_EXIT_CODE));
         }
     };
+    let seat = Seat {
+        terminal,
+        display: launch.display,
+        keeps_terminal: report.keeps_terminal(args),
+    };
+    let window = match window(report, &invocation, seat) {
+        Ok(window) => window,
+        Err(why) => {
+            drop(claimed);
+            return Ok(refused(&why));
+        }
+    };
+    if window == Window::Chosen {
+        invocation.flags.push((WINDOW_FLAG.to_owned(), None));
+    }
     let command = invocation
         .command
         .as_deref()
         .and_then(|command| report.command(command));
-    let headless =
-        invocation.is_headless() || !terminal || command.is_some_and(|command| !command.terminal);
+    // A window is a view with or without a terminal.
+    let headless = window == Window::No
+        && (invocation.is_headless()
+            || !terminal
+            || command.is_some_and(|command| !command.terminal));
     let mut ended = run_agent(launch, run.dir(), invocation, headless, claimed, running)?;
     ended.screen.close(ended.said);
     // The run's own cleanup, before the signal ends the launcher.
     drop(run);
     stop::end_as_heard();
     match ended.reexec {
-        Some(next) => update::reexec(&next),
+        Some(mut next) => {
+            seat.keep_preference(&mut next.args);
+            update::reexec(&next)
+        }
         None => Ok(ended.code),
     }
+}
+
+/// Where the launcher runs, for [`window`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Seat {
+    /// Whether stdin is a terminal.
+    terminal: bool,
+    /// Whether the environment names a graphical display.
+    display: bool,
+    /// Whether the command line holds [`TERMINAL_OPTION`].
+    keeps_terminal: bool,
+}
+
+impl Seat {
+    /// Agent arguments omit launcher options. Restore the explicit opt-out
+    /// on replacement, keeping `--safe` first when present.
+    fn keep_preference(self, args: &mut Vec<OsString>) {
+        if self.keeps_terminal {
+            let safe = args.first().is_some_and(|arg| arg == "--safe");
+            args.insert(usize::from(safe), TERMINAL_OPTION.into());
+        }
+    }
+}
+
+/// Whether a run's view shows in a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Window {
+    /// The run is the terminal's, or has no view.
+    No,
+    /// The command line asks for it with `--window`.
+    Asked,
+    /// The launcher chose it, and adds `--window` for the agent.
+    Chosen,
+}
+
+/// Whether the run of `invocation` on a build reporting `report` shows its
+/// view in a window. `--window` asks for one, with or without a terminal,
+/// and is refused with what a window cannot go with: [`TERMINAL_OPTION`],
+/// `-p`, `--json`, a command, or no display to open on. Without it, the
+/// launcher chooses the window only for a bare `rig` on an interactive
+/// terminal of a graphical desktop whose build has the window view: no
+/// prompt, command or plugin option (one may choose another front, which
+/// the report does not tell), so a pipe, a script and a build without the
+/// view run as they always did.
+///
+/// # Errors
+///
+/// Why `--window` cannot be followed, to refuse the command line with.
+fn window(
+    report: &AgentDescription,
+    invocation: &Invocation,
+    seat: Seat,
+) -> Result<Window, String> {
+    let option = format!("--{WINDOW_FLAG}");
+    if !invocation.has_flag(WINDOW_FLAG) {
+        let bare = invocation.print.is_none()
+            && invocation.command.is_none()
+            && invocation.flags.is_empty();
+        let chosen =
+            bare && !seat.keeps_terminal && seat.terminal && seat.display && report.offers_window();
+        return Ok(if chosen { Window::Chosen } else { Window::No });
+    }
+    let other = if seat.keeps_terminal {
+        Some(TERMINAL_OPTION.to_owned())
+    } else if invocation.print.is_some() {
+        Some("-p".to_owned())
+    } else if invocation.has_flag("json") {
+        Some("--json".to_owned())
+    } else {
+        (invocation.command.as_ref()).map(|command| format!("the command `{command}`"))
+    };
+    if let Some(other) = other {
+        return Err(format!(
+            "{option} opens the view in a window, which {other} does not show; give one"
+        ));
+    }
+    if !seat.display {
+        let way = if seat.terminal {
+            format!("`rig {TERMINAL_OPTION}` runs in this terminal")
+        } else {
+            "start rig from a terminal, or from a graphical session".to_owned()
+        };
+        return Err(format!(
+            "{option} needs a graphical display, and neither WAYLAND_DISPLAY nor DISPLAY is \
+             set; {way}"
+        ));
+    }
+    Ok(Window::Asked)
 }
 
 fn build_output(headless: bool) -> BuildOutput {
@@ -272,6 +382,8 @@ pub fn last_report(home: &Home) -> Option<AgentDescription> {
 /// first start. Each time the agent ends, [`next`] decides the step from
 /// what it left; this function carries the step out. An error after a
 /// front took the terminal's screen puts the terminal back ([`Screen`]).
+/// A window lasts while the build that runs has the window view: on a
+/// terminal, a build without it shows the view there.
 fn run_agent(
     mut launch: Launch,
     run: &RunDir,
@@ -294,6 +406,17 @@ fn run_agent(
     let mut args = invocation.to_args();
     let legacy = super::legacy::warnings(home);
     loop {
+        // A reload or a rollback may run a build without the window view,
+        // which refuses the option: the view goes back to the terminal the
+        // launcher was started on. Without one the option stays, and that
+        // build says why it cannot run.
+        if launch.terminal
+            && invocation.has_flag(WINDOW_FLAG)
+            && !running.current.description.offers_window()
+        {
+            invocation.flags.retain(|(name, _)| name != WINDOW_FLAG);
+            args = invocation.to_args();
+        }
         // The launch keeps answers across restarts, including a re-exec.
         // A headless command can still have someone at the terminal.
         if launch.terminal {

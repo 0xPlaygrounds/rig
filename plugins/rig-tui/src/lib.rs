@@ -69,6 +69,15 @@ mod theme;
 pub mod title;
 mod transcript;
 mod view;
+#[cfg(feature = "window")]
+mod window;
+
+/// Present the same interactive view in a native window with `rig --window`.
+/// Enable alongside [`TuiPlugin`] and start the app with [`rig_harness::run`]
+/// so all fronts are known before the window runner is installed.
+#[cfg(feature = "window")]
+#[derive(Default)]
+pub struct WindowPlugin;
 pub use rig_markdown::wrap;
 
 use bevy_app::prelude::*;
@@ -231,6 +240,18 @@ impl Plugin for TuiViewPlugin {
                 (HistorySystems::Record, HistorySystems::Save).chain(),
             );
         app.add_front(Front::new(FRONT).on_terminal().shows_pickers());
+        if app
+            .world()
+            .get_resource::<rig_harness::prelude::Invoked>()
+            .is_some_and(|run| {
+                run.interactive()
+                    && !run
+                        .args
+                        .has_flag(rig_harness::harness_protocol::WINDOW_FLAG)
+            })
+        {
+            input::terminal_events(app);
+        }
     }
 
     /// Owns the terminal when the run is the terminal view's: any other
@@ -239,8 +260,21 @@ impl Plugin for TuiViewPlugin {
         if !app.runs_front(FRONT) {
             return;
         }
+        #[cfg(feature = "window")]
+        if app
+            .world()
+            .contains_resource::<rig_harness::describe::WindowRunner>()
+        {
+            app.refuse_run("--window requires rig_harness::run instead of app.run()".into());
+            return;
+        }
         add_view(app);
-        app.add_systems(PreStartup, history::load)
+        app.add_systems(PreStartup, history::load);
+        #[cfg(feature = "window")]
+        if app.world().contains_resource::<window::Selected>() {
+            return;
+        }
+        app
             // A refused run exits after its first frame, its refusal on
             // stderr, which the full screen would hide.
             .add_systems(
@@ -263,7 +297,8 @@ impl Plugin for TuiViewPlugin {
 pub fn add_view(app: &mut App) {
     app.world_mut()
         .spawn((Name::new("answerer:tui"), Answerer::default()));
-    app.add_message::<rig_harness::watch::FileChanges>()
+    app.add_message::<bevy_ratatui::event::CrosstermMessage>()
+        .add_message::<rig_harness::watch::FileChanges>()
         .init_resource::<RigHome>()
         .init_resource::<ShownAgent>()
         .init_resource::<view::TuiView>()
@@ -286,10 +321,7 @@ pub fn add_view(app: &mut App) {
         .add_systems(
             PreUpdate,
             (
-                (
-                    input::receive_events.run_if(resource_exists::<input::TerminalInput>),
-                    complete::receive_paths,
-                )
+                (input::receive_events, complete::receive_paths)
                     .chain()
                     .before(input::run_keys),
                 (pick::mark_highlighted, input::note_input_context)

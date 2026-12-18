@@ -265,6 +265,7 @@ pub(crate) fn lay_out_fitted(world: &mut World, panels: &mut QueryState<Ref<TuiP
 /// as tall as what it shows.
 pub(crate) fn layout(
     screens: (Option<Res<Tui>>, Option<Res<TuiTestScreen>>),
+    #[cfg(feature = "window")] window: Option<Res<bevy_ratatui::WindowedContext>>,
     (view, previewed): (
         Res<TuiView>,
         Query<(Entity, &PickerInput), With<PickPreview>>,
@@ -282,6 +283,9 @@ pub(crate) fn layout(
     let size = match screens {
         (Some(tui), _) => tui.terminal.size().ok(),
         (None, Some(test)) => Some(test.size()),
+        #[cfg(feature = "window")]
+        (None, None) => window.and_then(|context| context.size().ok()),
+        #[cfg(not(feature = "window"))]
         (None, None) => None,
     };
     let Some(size) = size else {
@@ -887,6 +891,7 @@ pub(crate) fn light(
 /// of the editor with the keys.
 pub(crate) fn render(
     (mut tui, mut test): (Option<ResMut<Tui>>, Option<ResMut<TuiTestScreen>>),
+    #[cfg(feature = "window")] mut window: bevy_ratatui::RatatuiContext,
     mut drew: ResMut<TuiFrame>,
     mut view: ResMut<TuiView>,
     (state, focus, choices): (Res<InputContext>, Res<KeyFocus>, Choices),
@@ -1043,6 +1048,18 @@ pub(crate) fn render(
             test.bypass_change_detection().draw(draw_frame, &repaint);
             Ok(())
         }
+        #[cfg(feature = "window")]
+        (None, None) => {
+            let mut draw_frame = draw_frame;
+            window.draw(|frame| {
+                draw_frame(frame);
+                if let Some(MoveTo(x, y)) = cursor {
+                    frame.set_cursor_position((x, y));
+                }
+            })?;
+            Ok(())
+        }
+        #[cfg(not(feature = "window"))]
         (None, None) => Ok(()),
     };
     drew.set_if_neq(areas);

@@ -172,6 +172,14 @@ impl ratatui::backend::Backend for Probe {
         Ok(())
     }
 
+    fn scroll_region_up(&mut self, _: std::ops::Range<u16>, _: u16) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn scroll_region_down(&mut self, _: std::ops::Range<u16>, _: u16) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     fn size(&self) -> io::Result<ratatui::layout::Size> {
         Ok(PROBE)
     }
