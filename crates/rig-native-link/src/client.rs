@@ -14,8 +14,8 @@ use tokio::sync::Mutex;
 use crate::gateway::bind_endpoint;
 use crate::wire::{Envelope, Refusal, RefusalCode, Request, Response, read_line, write_json};
 use crate::{
-    ALPN, CLOSE_REVOKED, CLOSE_UNAUTHORIZED, LinkError, PROTOCOL_VERSION, PeerKey, SessionId,
-    SessionInfo,
+    ALPN, CLOSE_REVOKED, CLOSE_UNAUTHORIZED, CLOSE_VERSION, LinkError, PROTOCOL_VERSION, PeerKey,
+    SessionId, SessionInfo,
 };
 
 /// A reconnectable link to one gateway.
@@ -137,7 +137,8 @@ impl LinkClient {
                     source: iroh::endpoint::ConnectingError::ConnectionError { source, .. },
                     ..
                 } => classify(&source).unwrap_or_else(|| LinkError::Transport(source.to_string())),
-                other => LinkError::Transport(other.to_string()),
+                other => classify_connect_message(&other.to_string())
+                    .unwrap_or_else(|| LinkError::Transport(other.to_string())),
             })?;
         *guard = Some(conn.clone());
         Ok(conn)
@@ -190,18 +191,37 @@ impl LinkClient {
 }
 
 fn classify(error: &ConnectionError) -> Option<LinkError> {
-    let ConnectionError::ApplicationClosed(close) = error else {
-        return None;
-    };
-    let code = match u32::try_from(u64::from(close.error_code)).ok()? {
-        CLOSE_UNAUTHORIZED => RefusalCode::Unauthorized,
-        CLOSE_REVOKED => RefusalCode::Revoked,
-        _ => return None,
-    };
-    Some(LinkError::Refused(Refusal {
-        code,
-        message: String::from_utf8_lossy(&close.reason).into_owned(),
-    }))
+    if let ConnectionError::ApplicationClosed(close) = error {
+        let code = match u32::try_from(u64::from(close.error_code)).ok()? {
+            CLOSE_UNAUTHORIZED => RefusalCode::Unauthorized,
+            CLOSE_REVOKED => RefusalCode::Revoked,
+            CLOSE_VERSION => RefusalCode::Version,
+            _ => return None,
+        };
+        return Some(LinkError::Refused(Refusal {
+            code,
+            message: String::from_utf8_lossy(&close.reason).into_owned(),
+        }));
+    }
+    classify_connect_message(&error.to_string())
+}
+
+fn classify_connect_message(message: &str) -> Option<LinkError> {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("no application protocol")
+        || lower.contains("application protocol")
+        || lower.contains("known protocol")
+        || lower.contains("error 120")
+        || lower.contains("alpn")
+    {
+        return Some(LinkError::Refused(Refusal {
+            code: RefusalCode::Version,
+            message: format!(
+                "client and host speak different rig-native-link protocols ({message})"
+            ),
+        }));
+    }
+    None
 }
 
 /// A bidirectional byte stream to an owner or desktop socket.

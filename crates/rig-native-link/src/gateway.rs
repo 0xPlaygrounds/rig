@@ -21,8 +21,8 @@ use tokio::task::JoinHandle;
 use crate::access::{AccessList, create_private_dir, load_or_generate_secret};
 use crate::wire::{Envelope, Refusal, RefusalCode, Request, Response, read_line, rewrite_hello, write_json};
 use crate::{
-    ALPN, CLOSE_REVOKED, CLOSE_SHUTDOWN, CLOSE_UNAUTHORIZED, LinkError, PROTOCOL_VERSION, PeerKey,
-    SessionId, SessionInfo,
+    ALPN, CLOSE_REVOKED, CLOSE_SHUTDOWN, CLOSE_UNAUTHORIZED, CLOSE_VERSION, LinkError,
+    PROTOCOL_VERSION, PeerKey, SessionId, SessionInfo,
 };
 
 /// How often the gateway rereads `allowed_peers` for edits made by another process.
@@ -97,8 +97,8 @@ impl EndpointHooks for Admission {
         }
         if conn.alpn() != ALPN {
             return AfterHandshakeOutcome::Reject {
-                error_code: VarInt::from_u32(CLOSE_UNAUTHORIZED),
-                reason: b"unsupported protocol".to_vec(),
+                error_code: VarInt::from_u32(CLOSE_VERSION),
+                reason: b"incompatible protocol version".to_vec(),
             };
         }
         if self.access.is_allowed(&PeerKey(conn.remote_id())) {
@@ -392,13 +392,44 @@ pub(crate) async fn list_sessions(dir: &Path) -> io::Result<Vec<SessionInfo>> {
     Ok(out)
 }
 
+fn expand_tilde(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_owned();
+    };
+    if text == "~" {
+        return std::env::var_os("HOME").map_or_else(|| path.to_owned(), PathBuf::from);
+    }
+    if let Some(rest) = text.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    path.to_owned()
+}
+
 async fn launch(inner: &Inner, project: &Path) -> Response {
-    let allowed = match tokio::fs::canonicalize(project).await {
-        Ok(p) if inner.projects.contains(&p) => p,
-        _ => {
+    if inner.projects.is_empty() {
+        return refusal(
+            RefusalCode::ProjectNotAllowed,
+            "no projects are allowed for remote launch; restart the host gateway with --project DIR",
+        );
+    }
+    let expanded = expand_tilde(project);
+    let allowed = match tokio::fs::canonicalize(&expanded).await {
+        Ok(p) if inner.projects.iter().any(|root| p == *root || p.starts_with(root)) => p,
+        Ok(_) => {
             return refusal(
                 RefusalCode::ProjectNotAllowed,
-                format!("{} is not an allowed project", project.display()),
+                format!(
+                    "{} is not under an allowed project (restart the host gateway with --project DIR)",
+                    project.display()
+                ),
+            );
+        }
+        Err(_) => {
+            return refusal(
+                RefusalCode::ProjectNotAllowed,
+                format!("{} does not exist on the host", project.display()),
             );
         }
     };

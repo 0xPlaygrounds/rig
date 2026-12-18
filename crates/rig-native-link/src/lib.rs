@@ -45,6 +45,8 @@ pub(crate) const CLOSE_UNAUTHORIZED: u32 = 1;
 pub(crate) const CLOSE_REVOKED: u32 = 2;
 /// QUIC close code: the gateway is shutting down.
 pub(crate) const CLOSE_SHUTDOWN: u32 = 3;
+/// QUIC close code: client and gateway speak incompatible protocol versions.
+pub(crate) const CLOSE_VERSION: u32 = 4;
 
 /// A managed session's identity: `[A-Za-z0-9_-]{1,64}`, the stem of its owner socket.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
