@@ -45,7 +45,7 @@ fn notices(world: &mut World) -> Vec<String> {
 fn a_queued_update_is_refused_and_cancelled_as_an_update() {
     let (mut app, agent) = app_in_a_turn((ReloadPlugin, UpdatePlugin));
     let queued = ReloadStatus::Queued {
-        agent,
+        agent: Some(agent),
         rebuild: Rebuild::Update,
     };
     app.world_mut().insert_resource(queued.clone());
@@ -118,7 +118,7 @@ fn without_the_update_plugin_reload_runs_and_update_is_no_command() {
     );
 
     let queued = ReloadStatus::Queued {
-        agent,
+        agent: Some(agent),
         rebuild: Rebuild::Build,
     };
     app.world_mut().insert_resource(queued.clone());

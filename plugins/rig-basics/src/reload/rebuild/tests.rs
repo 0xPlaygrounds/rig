@@ -164,7 +164,7 @@ fn a_rebuild_whose_reader_cannot_start_leaves_no_build() {
     let build = ReloadBuild::start(
         launcher.as_os_str(),
         Rebuild::Build,
-        Entity::PLACEHOLDER,
+        Some(Entity::PLACEHOLDER),
         wake,
         unstartable,
     );
@@ -192,7 +192,7 @@ fn start(
     agent: Entity,
     wake: Wake,
 ) -> std::io::Result<ReloadBuild> {
-    ReloadBuild::start(launcher, rebuild, agent, wake, Builder::new())
+    ReloadBuild::start(launcher, rebuild, Some(agent), wake, Builder::new())
 }
 
 /// A directory of the test's own named `name`, beside its binary.
