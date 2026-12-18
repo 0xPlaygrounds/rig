@@ -90,7 +90,10 @@ async fn mic_off_never_opens_hardware_and_handsfree_barge_in_hushes_speaker() {
             "type": "session.created",
             "session": {"id": "rt_barge_1", "model": "gpt-realtime-mini"}
         })])
-        .expect(json!({"type": "session.update"}))
+        // A pause inside one request must not end the turn.
+        .expect(json!({"type": "session.update", "session": {"audio": {"input": {
+            "turn_detection": {"type": "semantic_vad", "eagerness": "low"}
+        }}}}))
         .send([json!({
             "type": "session.updated",
             "session": {"id": "rt_barge_1", "model": "gpt-realtime-mini"}

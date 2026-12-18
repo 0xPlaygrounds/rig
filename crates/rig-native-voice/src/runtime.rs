@@ -34,7 +34,7 @@ use crate::protocol::{
 };
 use crate::tools::{
     DEFAULT_VOICE_INSTRUCTIONS, LocalToolSideEffect, ToolDispatchOutcome, dispatch_model_tool_call,
-    merge_voice_tools,
+    merge_voice_tools, unoffered_tool_result,
 };
 use crate::utterance::{
     OnsetContext, UtteranceAssembler, UtteranceCloseReason, UtteranceRing, UtteranceRingLimits,
@@ -1312,17 +1312,25 @@ where
             .clone()
             .or_else(|| self.latest_onset_context.clone());
 
-        match dispatch_model_tool_call(
-            request_id,
-            provider,
-            reply_id,
-            &call_id,
-            &tool_name,
-            &arguments,
-            onset_snapshot,
-            &mut self.utterance_ring,
-            now_ms,
-        ) {
+        let offered = merge_voice_tools(&self.config.extra_tools);
+        let outcome = match unoffered_tool_result(&tool_name, &offered) {
+            Some(tool_result_json) => ToolDispatchOutcome::HandledLocally {
+                tool_result_json,
+                side_effect: LocalToolSideEffect::None,
+            },
+            None => dispatch_model_tool_call(
+                request_id,
+                provider,
+                reply_id,
+                &call_id,
+                &tool_name,
+                &arguments,
+                onset_snapshot,
+                &mut self.utterance_ring,
+                now_ms,
+            ),
+        };
+        match outcome {
             ToolDispatchOutcome::HandledLocally {
                 tool_result_json,
                 side_effect,

@@ -78,6 +78,7 @@ fn main() -> io::Result<()> {
     let mut errors = 0;
     let mut fault = "none";
     let mut sent = 0;
+    let mut actions = Vec::new();
     // Opt-in: print the provider's own error text, key-like words redacted.
     let diagnose = std::env::var_os("RIG_VOICE_PROBE_DIAGNOSE").is_some();
     while start.elapsed() < Duration::from_secs(22) {
@@ -128,6 +129,18 @@ fn main() -> io::Result<()> {
                 }
                 VoiceOutputEvent::ActionRequest(req) => {
                     inspect |= req.operation == "session.inspect";
+                    // Operation names only, and only when they look like one:
+                    // other model text is never printed.
+                    let op = req.operation.as_str();
+                    let named = (1..=40).contains(&op.len())
+                        && op
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase() || c == '.' || c == '_');
+                    actions.push(if named {
+                        op.to_owned()
+                    } else {
+                        "other".to_owned()
+                    });
                     let _ = handle.try_respond_action(UiActionResponse::err(
                         req.request_id,
                         "No UI in audio probe",
@@ -150,8 +163,13 @@ fn main() -> io::Result<()> {
     let _ = handle.try_shutdown();
     let played = audio.total_played_samples();
     println!(
-        "{} ready={ready} sent_samples={sent} captions={heard} sealed={sealed} inspect={inspect} output_samples={} errors={errors} fault={fault}",
+        "{} ready={ready} sent_samples={sent} captions={heard} sealed={sealed} inspect={inspect} actions={} output_samples={} errors={errors} fault={fault}",
         kind.as_str(),
+        if actions.is_empty() {
+            "none".to_owned()
+        } else {
+            actions.join(",")
+        },
         played
     );
     if errors > 0 || !ready || sent < samples.len() || !inspect || played == 0 {

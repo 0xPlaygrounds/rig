@@ -55,10 +55,10 @@ pub use runtime::{
     WakeCallback,
 };
 pub use tools::{
-    DEFAULT_VOICE_INSTRUCTIONS, LocalToolSideEffect, TOOL_RIG_UI_ACTION,
+    DEFAULT_VOICE_INSTRUCTIONS, LocalToolSideEffect, RIG_UI_OPERATIONS, TOOL_RIG_UI_ACTION,
     TOOL_VOICE_LIST_UTTERANCES, TOOL_VOICE_LOCAL_HUSH, TOOL_VOICE_RESOLVE_UTTERANCES,
     TOOL_VOICE_SAVE_REGISTER, TOOL_VOICE_SET_MARK, ToolDispatchOutcome, default_voice_tools,
-    dispatch_model_tool_call, merge_voice_tools,
+    dispatch_model_tool_call, merge_voice_tools, unoffered_tool_result,
 };
 pub use utterance::{
     MarkId, OnsetContext, ResolvedUtteranceQuote, ResolvedUtteranceSpan, SealedUtterance,

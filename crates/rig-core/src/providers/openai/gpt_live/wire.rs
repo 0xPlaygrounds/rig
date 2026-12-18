@@ -602,11 +602,12 @@ pub(super) struct GptLiveId<'a> {
     pub(super) id: OptStr<'a>,
 }
 
+/// The provider refuses a `client_event_id` on this event as an unknown
+/// parameter, so its `response.item.created` acknowledgement settles the
+/// oldest pending item instead.
 #[derive(Serialize)]
 #[serde(tag = "type", rename = "response.item.create")]
 pub(super) struct ItemCreate<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) client_event_id: Option<&'a str>,
     pub(super) item: ResponseItem<'a>,
 }
 

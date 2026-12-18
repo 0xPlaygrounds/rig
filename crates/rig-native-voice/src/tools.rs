@@ -41,6 +41,28 @@ pub const TOOL_VOICE_SAVE_REGISTER: &str = "voice_save_register";
 /// Voice-local tool hushing local speaker playback without touching workers.
 pub const TOOL_VOICE_LOCAL_HUSH: &str = "voice_local_hush";
 
+/// Every `rig_ui_action` operation the UI dispatches. The tool schema names
+/// them as an enum: with a free string, OpenAI Realtime answered
+/// "inspect the session" with operation `session`.
+pub const RIG_UI_OPERATIONS: &[&str] = &[
+    "agents.overview",
+    "session.inspect",
+    "draft.create",
+    "draft.append",
+    "draft.replace",
+    "draft.read_back",
+    "draft.send_literal",
+    "draft.discard",
+    "view.focus",
+    "view.desktop",
+    "command.run",
+    "picker.select",
+    "picker.dismiss",
+    "worker.stop_turn",
+    "voice.switch",
+    "voice.hush",
+];
+
 /// Default system instructions guiding live voice models to respect Native Rig's
 /// conversational vs. action separation and handle-based quoting.
 pub const DEFAULT_VOICE_INSTRUCTIONS: &str = "\
@@ -48,6 +70,7 @@ You are the conversational voice interface for Native Rig.
 - Speech is conversational by default: discussing an idea never dispatches work to an agent unless the user explicitly asks to create/edit a draft or send/run an action.
 - Never synthesize keystrokes or pretend to type commands. Use `rig_ui_action` with structured `operation`, `args`, explicit `recipient`, and `quoted_span_ids` (or `quoted_span_query`).
 - Canonical UI operations: `agents.overview`, `session.inspect`, `draft.create`, `draft.append`, `draft.replace`, `draft.read_back`, `draft.send_literal`, `draft.discard`, `view.focus`, `view.desktop`, `command.run` (with `{line}`), `picker.select`, `picker.dismiss`, `worker.stop_turn`, `voice.switch` (with `{provider}`), `voice.hush`.
+- When the user names an operation (for example 'inspect the session'), call `rig_ui_action` with exactly that operation (`session.inspect`); there is no tool named after an operation.
 - To answer 'what are my agents doing?' or summarize work across sessions, call `agents.overview` (or `session.inspect` when you also need drafts, commands, or plugin operations). Summarize each agent's name, model, working/idle state, latest tool or text activity, open pickers, and pending requests concisely.
 - To watch an agent's private desktop, use `view.desktop` with an explicit `recipient` (pass `args.split: \"right\"` or `\"below\"` to open it beside the current pane). To manage panes or focus, use `view.focus` (`session`, `agent`, `draft_id`, `kind`, `split`, `direction`, `close`, `jump`, `scroll`). For sessions and host connections, use `command.run` (`client:new [path|host:path]`, `client:connect <alias|key>`, `client:detach [discard]`, `client:worker-model`).
 - To close a client picker such as Show agent, use `picker.dismiss` with the `open_picker_id` from `session.inspect` as `picker_id`. Never discard a draft or answer an owner question to close a client picker. To dismiss an unanswered owner picker, pass its owner `picker_id` (and `revision`) or `scope: \"owner\"`.
@@ -77,7 +100,8 @@ pub fn default_voice_tools() -> Vec<ToolDefinition> {
                 "properties": {
                     "operation": {
                         "type": "string",
-                        "description": "Structured operation identifier: 'agents.overview', 'session.inspect', 'draft.create', 'draft.append', 'draft.replace', 'draft.read_back', 'draft.send_literal', 'draft.discard', 'view.focus', 'view.desktop', 'command.run', 'picker.select', 'picker.dismiss', 'worker.stop_turn', 'voice.switch', or 'voice.hush'."
+                        "enum": RIG_UI_OPERATIONS,
+                        "description": "Structured operation identifier, exactly one of the listed values."
                     },
                     "args": {
                         "type": "object",
@@ -221,6 +245,27 @@ pub fn merge_voice_tools(extra_tools: &[ToolDefinition]) -> Vec<ToolDefinition> 
         }
     }
     merged
+}
+
+/// The tool result for a call to a tool the session never offered, or `None`
+/// when `tool_name` is among `offered` (or names no tool at all, which
+/// [`dispatch_model_tool_call`] answers). Such a call never reaches the UI:
+/// asked to "inspect the session", OpenAI Realtime called a `session` tool.
+#[must_use]
+pub fn unoffered_tool_result(tool_name: &str, offered: &[ToolDefinition]) -> Option<String> {
+    if tool_name.trim().is_empty() || offered.iter().any(|t| t.name == tool_name) {
+        return None;
+    }
+    let names: Vec<&str> = offered.iter().map(|t| t.name.as_str()).collect();
+    Some(
+        json!({
+            "ok": false,
+            "error_kind": "unknown_tool",
+            "error": "nothing ran: no such tool; call one of `available_tools` (UI operations go through `rig_ui_action` with an `operation`)",
+            "available_tools": names,
+        })
+        .to_string(),
+    )
 }
 
 /// Result of controller-side routing of one model tool call.
@@ -447,6 +492,19 @@ fn build_ui_command_envelope(
                 side_effect: LocalToolSideEffect::None,
             };
         };
+        if !RIG_UI_OPERATIONS.contains(&op) {
+            // Answer the model rather than the UI, so it can retry this turn.
+            return ToolDispatchOutcome::HandledLocally {
+                tool_result_json: json!({
+                    "ok": false,
+                    "error_kind": "unknown_operation",
+                    "error": "nothing ran: `operation` must be exactly one of `valid_operations`; call `rig_ui_action` again with one of them",
+                    "valid_operations": RIG_UI_OPERATIONS,
+                })
+                .to_string(),
+                side_effect: LocalToolSideEffect::None,
+            };
+        }
         let args = raw_arguments
             .get("args")
             .cloned()
@@ -694,6 +752,80 @@ fn lookup_error_json(err: &UtteranceLookupError) -> String {
 mod tests {
     use super::*;
     use crate::utterance::{UtteranceCloseReason, UtteranceRingLimits};
+
+    #[test]
+    fn rig_ui_action_names_each_operation_as_a_closed_enum() {
+        let tools = default_voice_tools();
+        let action = tools
+            .iter()
+            .find(|t| t.name == TOOL_RIG_UI_ACTION)
+            .expect("rig_ui_action is a default tool");
+        let operation = &action.parameters["properties"]["operation"];
+        assert_eq!(operation["type"], "string");
+        assert_eq!(operation["enum"], json!(RIG_UI_OPERATIONS));
+        let mut unique = RIG_UI_OPERATIONS.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), RIG_UI_OPERATIONS.len());
+        // The instructions and the enum name the same operations.
+        for op in RIG_UI_OPERATIONS {
+            assert!(DEFAULT_VOICE_INSTRUCTIONS.contains(&format!("`{op}`")), "{op}");
+        }
+    }
+
+    #[test]
+    fn only_offered_tools_are_dispatched() {
+        let offered = default_voice_tools();
+        for tool in &offered {
+            assert_eq!(unoffered_tool_result(tool.name.as_str(), &offered), None);
+        }
+        // A nameless delegation keeps its own, more specific answer.
+        assert_eq!(unoffered_tool_result("", &offered), None);
+        let Some(result) = unoffered_tool_result("session", &offered) else {
+            panic!("an unoffered tool must be answered");
+        };
+        let val: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(val["error_kind"], "unknown_tool");
+        assert!(val["available_tools"]
+            .as_array()
+            .is_some_and(|names| names.contains(&json!(TOOL_RIG_UI_ACTION))));
+        let extra = make_tool("plugin_tool", "x", json!({"type":"object"})).unwrap();
+        let merged = merge_voice_tools(&[extra]);
+        assert_eq!(unoffered_tool_result("plugin_tool", &merged), None);
+    }
+
+    #[test]
+    fn an_unknown_operation_is_answered_to_the_model_and_never_reaches_the_ui() {
+        let mut ring = UtteranceRing::default();
+        let dispatch = |ring: &mut UtteranceRing, op: &str| {
+            dispatch_model_tool_call(
+                7,
+                VoiceProviderKind::OpenAiRealtime,
+                1,
+                "call_op",
+                TOOL_RIG_UI_ACTION,
+                &json!({ "operation": op }).to_string(),
+                None,
+                ring,
+                10,
+            )
+        };
+        for op in ["session", "session inspect", "Session.Inspect"] {
+            let ToolDispatchOutcome::HandledLocally { tool_result_json, .. } = dispatch(&mut ring, op)
+            else {
+                panic!("`{op}` must not reach the UI");
+            };
+            let val: Value = serde_json::from_str(&tool_result_json).unwrap();
+            assert_eq!(val["error_kind"], "unknown_operation");
+            assert_eq!(val["valid_operations"], json!(RIG_UI_OPERATIONS));
+        }
+        for op in RIG_UI_OPERATIONS {
+            assert!(
+                matches!(dispatch(&mut ring, op), ToolDispatchOutcome::ForwardToUi(ref env) if env.operation == *op),
+                "{op} reaches the UI"
+            );
+        }
+    }
 
     #[test]
     fn rig_ui_action_resolves_verbatim_quotes_and_never_uses_model_paraphrase() {

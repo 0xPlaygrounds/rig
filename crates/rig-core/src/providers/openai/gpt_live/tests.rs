@@ -1512,7 +1512,7 @@ fn only_equivalent_append_receipts_can_consume_a_command() {
             assert_eq!(
                 bench.sent().last(),
                 Some(&json!({
-                    "type": "response.item.create", "client_event_id": format!("c-{id}"),
+                    "type": "response.item.create",
                     "item": {"type":"message", "role":"user",
                              "content":[{"type":"input_text", "text":"hi"}]}
                 }))
@@ -3247,7 +3247,8 @@ fn a_backend_call_outlives_a_cut_and_takes_one_result() {
         panic!("expected one result")
     };
     assert_eq!(text(frame, "/type"), "response.item.create");
-    assert_eq!(text(frame, "/client_event_id"), format!("c-{command}"));
+    // The provider refuses `client_event_id` here as an unknown parameter.
+    assert!(frame.get("client_event_id").is_none());
     assert_eq!(text(frame, "/item/type"), "function_call_output");
     assert_eq!(text(frame, "/item/call_id"), "x");
     assert_eq!(text(frame, "/item/output"), "ok");
@@ -3275,6 +3276,45 @@ fn a_backend_call_outlives_a_cut_and_takes_one_result() {
             }
         ]
     ));
+}
+
+#[test]
+fn unnamed_item_acknowledgements_settle_pending_items_in_order() {
+    use LiveControl::{Native, Text};
+    let mut bench = ready();
+    let first = bench.control(Text("one".into()));
+    let comment = bench.native(GptLiveControl::Context {
+        channel: ContextChannel::Commentary,
+        text: "aside".into(),
+        about: None,
+    });
+    let second = bench.control(Native(GptLiveControl::BackendItem(
+        json!({"type":"message"}),
+    )));
+    let items: Vec<_> = bench
+        .sent()
+        .into_iter()
+        .filter(|f| text(f, "/type") == "response.item.create")
+        .collect();
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(|f| f.get("client_event_id").is_none()));
+    let created = json!({"type":"response.item.created"});
+    for expected in [first, second] {
+        bench.read([created.clone()]);
+        assert!(
+            matches!(bench.told().as_slice(), [LiveEvent::Accepted { command, .. }] if *command == expected),
+            "an unnamed ack settles the oldest pending item"
+        );
+    }
+    // Nothing item-shaped is left: a further ack claims no other work.
+    bench.read([created]);
+    assert!(bench.told().is_empty());
+    bench.read([
+        json!({"type":"session.commentary.appended","client_event_id":format!("c-{comment}")}),
+    ]);
+    assert!(
+        matches!(bench.told().as_slice(), [LiveEvent::Accepted { command, .. }] if *command == comment)
+    );
 }
 
 #[test]

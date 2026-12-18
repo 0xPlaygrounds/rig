@@ -45,7 +45,7 @@ use crate::vad::{BargeInDetector, VoiceActivityEvent};
 
 /// Responses model behind GPT Live's tool calls unless the profile or
 /// `RIG_VOICE_GPT_LIVE_BACKEND_MODEL` names another.
-pub const GPT_LIVE_DEFAULT_BACKEND_MODEL: &str = "gpt-5-mini";
+pub const GPT_LIVE_DEFAULT_BACKEND_MODEL: &str = "gpt-5.4-mini";
 
 /// Supported live-voice providers in Native Rig.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -971,6 +971,28 @@ fn gpt_live_tools_on_backend(delegation: Delegation, setup: &mut LiveSetup) -> D
     }
 }
 
+/// OpenAI Realtime's default `server_vad` ends a turn at any half-second
+/// pause, so one spoken request became several turns and the later ones
+/// cancelled the reply that was calling a tool. `semantic_vad` at low
+/// eagerness waits until the person sounds finished. Setup `extra` the
+/// caller gave still wins.
+fn realtime_semantic_turns(setup: &mut LiveSetup) {
+    let mut turns = serde_json::Map::new();
+    turns.insert(
+        "audio".to_owned(),
+        serde_json::json!({"input": {"turn_detection": {"type": "semantic_vad", "eagerness": "low"}}}),
+    );
+    match setup.extra.take() {
+        Some(serde_json::Value::Object(caller)) => {
+            rig_core::json_utils::deep_merge(&mut turns, caller);
+            setup.extra = Some(serde_json::Value::Object(turns));
+        }
+        // Anything else is the caller's to have validated.
+        Some(other) => setup.extra = Some(other),
+        None => setup.extra = Some(serde_json::Value::Object(turns)),
+    }
+}
+
 impl VoiceSession {
     /// Open and validate a live voice session for `profile` using `creds`,
     /// projecting `resumption` (and optional `recap_override`) into the
@@ -1039,6 +1061,9 @@ impl VoiceSession {
                     config = config.with_base_url(url.clone());
                 }
                 let model = setup.model.clone();
+                if !profile.realtime_manual_turns {
+                    realtime_semantic_turns(&mut setup);
+                }
                 let mut machine = Realtime::new(setup);
                 if profile.realtime_manual_turns {
                     machine = machine.manual_turns();
