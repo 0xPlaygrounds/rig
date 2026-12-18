@@ -136,7 +136,7 @@ fn block_lines(out: &mut Vec<Line<'static>>, block: &Block, role: Role, calls: &
     }
 }
 
-fn item_lines(out: &mut Vec<Line<'static>>, item: &Item) {
+fn item_lines(out: &mut Vec<Line<'static>>, item: &Item, calls: &[LiveCall]) {
     let who = match (item.role, &item.author) {
         (_, Some(author)) => author.clone(),
         (Role::User, None) => "you".to_owned(),
@@ -152,7 +152,7 @@ fn item_lines(out: &mut Vec<Line<'static>>, item: &Item) {
         style,
     ));
     for block in &item.blocks {
-        block_lines(out, block, item.role, &[]);
+        block_lines(out, block, item.role, calls);
     }
     out.push(Line::default());
 }
@@ -166,8 +166,10 @@ pub fn agent_lines(agent: &Agent) -> Vec<Line<'static>> {
             dim(),
         ));
     }
+    // A committed call that still runs shows its live status in place.
+    let calls = agent.live.as_ref().map_or(&[][..], |l| l.calls.as_slice());
     for item in &agent.items {
-        item_lines(&mut out, item);
+        item_lines(&mut out, item, calls);
     }
     if let Some(live) = &agent.live {
         out.push(Line::styled(
@@ -180,11 +182,12 @@ pub fn agent_lines(agent: &Agent) -> Vec<Line<'static>> {
         for block in &live.blocks {
             block_lines(&mut out, block, Role::Assistant, &live.calls);
         }
-        // Calls whose block the owner did not send still show.
+        // Calls whose block the owner did not send still show, once.
         for call in &live.calls {
             let shown = live
                 .blocks
                 .iter()
+                .chain(agent.items.iter().flat_map(|i| &i.blocks))
                 .any(|b| matches!(b, Block::ToolCall { id, .. } if *id == call.id));
             if !shown {
                 call_lines(

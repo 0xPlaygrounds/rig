@@ -1380,3 +1380,42 @@ fn ctrl_chords_jump_scroll_and_redo() {
     ctrl(&mut ui, &mut client, &mut editor, 'r');
     assert_eq!(editor.text(), "hi there");
 }
+
+#[test]
+fn a_committed_call_that_runs_shows_once_with_its_live_status() {
+    let mut a = agent("w", "worker", false);
+    a.items.push(Item {
+        id: "i2".into(),
+        role: Role::Assistant,
+        author: None,
+        made: 0,
+        blocks: vec![Block::ToolCall {
+            id: "c9".into(),
+            name: "shell".into(),
+            arguments: r#"{"command":"sleep 40"}"#.into(),
+            status: CallStatus::Waiting,
+            output: None,
+        }],
+        stopped: false,
+        truncated: false,
+    });
+    let a = working(
+        a,
+        Some(Live {
+            blocks: Vec::new(),
+            calls: vec![LiveCall {
+                id: "c9".into(),
+                name: "shell".into(),
+                status: CallStatus::Running,
+                progress: None,
+            }],
+            truncated: false,
+        }),
+    );
+    let text: Vec<String> = super::project::agent_lines(&a).iter().map(ToString::to_string).collect();
+    let calls: Vec<&String> = text.iter().filter(|l| l.contains("shell")).collect();
+    assert_eq!(calls.len(), 1, "{text:?}");
+    assert!(calls[0].contains("running") && calls[0].contains("sleep 40"));
+    let (now, _) = overview::doing(&a);
+    assert!(now.contains("sleep 40"), "{now}");
+}

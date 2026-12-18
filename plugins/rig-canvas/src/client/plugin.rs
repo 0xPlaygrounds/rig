@@ -656,7 +656,7 @@ fn buffer_title(client: &Client, buffer: &Buffer) -> String {
                 .map(|s| s.agents.len())
                 .sum();
             format!(
-                " agents · {agents} in {} session(s) · RET open · d desktop · x x stop · SPC a o close ",
+                " agents {agents}/{} sessions · RET open · d desktop · xx stop ",
                 client.slots().len()
             )
         }

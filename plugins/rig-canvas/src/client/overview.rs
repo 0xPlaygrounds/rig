@@ -171,18 +171,15 @@ fn session_line(client: &Client, slot: &Slot) -> Line<'static> {
         .map_or(0, |s| s.agents.iter().filter(|a| a.working).count());
     Line::from(vec![
         Span::styled(
-            format!("{} {}", if active { "▶" } else { "▷" }, slot.info.label),
+            format!("{}{}", if active { "* " } else { "  " }, slot.info.label),
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(format!(" [{}]{route} · ", slot.info.host), dim()),
-        Span::styled(status, status_style),
+        Span::styled(" · ", dim()),
+        Span::styled(format!("{status} {busy}/{agents}"), status_style),
         Span::styled(
-            format!(
-                " · {busy}/{agents} working · {}",
-                slot.info.project.display()
-            ),
+            format!(" · {}{route} · {}", slot.info.host, slot.info.project.display()),
             dim(),
         ),
     ])
@@ -213,9 +210,6 @@ fn agent_line(
             Style::default().add_modifier(Modifier::BOLD),
         ),
     ];
-    if let Some(model) = &agent.model {
-        spans.push(Span::styled(format!(" {model}"), dim()));
-    }
     let asks = slot.state.as_ref().is_some_and(|s| {
         s.pickers.iter().any(|p| match &p.agent {
             Some(id) => *id == agent.id,
@@ -237,7 +231,7 @@ fn agent_line(
         .iter()
         .any(|d| d.recipient == to && !d.text.trim().is_empty())
     {
-        spans.push(Span::styled(" ✎draft", Style::default().fg(Color::Magenta)));
+        spans.push(Span::styled(" draft", Style::default().fg(Color::Magenta)));
     }
     if !agent.queued.is_empty() {
         spans.push(Span::styled(
@@ -266,6 +260,10 @@ fn agent_line(
         spans.push(Span::raw("  "));
         spans.push(Span::styled(now, style));
     }
+    // Last: the model is the least urgent and longest, so narrow panes clip it first.
+    if let Some(model) = &agent.model {
+        spans.push(Span::styled(format!("  · {model}"), dim()));
+    }
     Line::from(spans)
 }
 
@@ -291,8 +289,11 @@ pub fn doing(agent: &Agent) -> (String, Style) {
 
 fn doing_full(agent: &Agent) -> (String, Style) {
     if let Some(live) = &agent.live {
+        // A running call's block is in the reply in flight or, once
+        // committed, in the newest items.
         let call_args = |id: &str| {
-            live.blocks.iter().find_map(|b| match b {
+            let committed = agent.items.iter().rev().flat_map(|i| &i.blocks);
+            live.blocks.iter().chain(committed).find_map(|b| match b {
                 Block::ToolCall { id: i, arguments, .. } if i == id => Some(arguments.as_str()),
                 _ => None,
             })
@@ -372,7 +373,7 @@ fn block_summary(block: &Block, role: Role) -> (String, Style) {
 pub fn status_mark(status: CallStatus) -> &'static str {
     match status {
         CallStatus::Streaming | CallStatus::Waiting => "…",
-        CallStatus::Running => "▸",
+        CallStatus::Running => "»",
         CallStatus::Done => "✓",
         CallStatus::Failed => "✗",
     }
