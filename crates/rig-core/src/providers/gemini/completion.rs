@@ -16,10 +16,6 @@
 pub const GEMINI_3_8_FLASH: &str = "gemini-3.8-flash";
 /// `gemini-3-flash-preview` completion model
 pub const GEMINI_3_FLASH_PREVIEW: &str = "gemini-3-flash-preview";
-/// `gemini-2.5-pro-preview-06-05` completion model
-pub const GEMINI_2_5_PRO_PREVIEW_06_05: &str = "gemini-2.5-pro-preview-06-05";
-/// `gemini-2.5-pro-exp-03-25` experimental completion model
-pub const GEMINI_2_5_PRO_EXP_03_25: &str = "gemini-2.5-pro-exp-03-25";
 /// `gemini-2.5-flash` completion model
 pub const GEMINI_2_5_FLASH: &str = "gemini-2.5-flash";
 /// `gemini-2.0-flash` completion model

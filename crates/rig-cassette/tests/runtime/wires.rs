@@ -8,7 +8,6 @@ use rig::providers::doubleword::{QWEN3_5_9B, QWEN3_5_397B_A17B};
 use rig::providers::gemini::GeminiConfig;
 use rig::providers::gemini::completion::{GEMINI_3_FLASH_PREVIEW, GenerateContent};
 use rig::providers::openai::wire::{Chat, DEEPSEEK, DOUBLEWORD, OpenAIConfig, OpenAiWire, VENICE};
-use rig::providers::openai::{GPT_5_MINI, GPT_5_NANO};
 use rig::providers::venice::MISTRAL_SMALL_3_2_24B;
 use rig_test_support::cassette_models::{AnthropicModels, GeminiModels, OpenAiModels};
 
@@ -69,8 +68,8 @@ pub(crate) fn openai_chat(http: DynHttpClient) -> Wire<rig::Model<Chat>> {
     let client = OpenAiModels::new(OpenAIConfig::new(KEY).with_base_url(BASE_URL), http);
     Wire {
         thinking: ThinkingWire::OpenAiChat,
-        model: client.chat(GPT_5_MINI),
-        route: Some(client.chat(GPT_5_NANO)),
+        model: client.chat("gpt-5-mini"),
+        route: Some(client.chat("gpt-5-nano")),
         temperature: None,
         additional_params: None,
         options: None,
@@ -81,8 +80,8 @@ pub(crate) fn openai_responses(http: DynHttpClient) -> Wire<rig::Model<OpenAiWir
     let client = OpenAiModels::new(OpenAIConfig::new(KEY).with_base_url(BASE_URL), http);
     Wire {
         thinking: ThinkingWire::OpenAiResponses,
-        model: client.completion(GPT_5_MINI),
-        route: Some(client.completion(GPT_5_NANO)),
+        model: client.completion("gpt-5-mini"),
+        route: Some(client.completion("gpt-5-nano")),
         temperature: None,
         additional_params: None,
         options: Some(|| TypedOptions::provider(ProviderOptions::new().set(STORE, false))),

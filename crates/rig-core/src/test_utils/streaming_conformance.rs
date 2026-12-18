@@ -1991,7 +1991,7 @@ pub mod fixtures {
                 crate::driver::Model::new(
                     crate::providers::gemini::completion::GenerateContent::new(
                         crate::providers::gemini::GeminiConfig::new("test-key"),
-                        crate::providers::gemini::completion::GEMINI_2_5_PRO_PREVIEW_06_05,
+                        crate::providers::gemini::completion::GEMINI_2_5_FLASH,
                     ),
                     transport,
                 )
