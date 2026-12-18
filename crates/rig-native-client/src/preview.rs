@@ -67,6 +67,16 @@ async fn receive(
     let mut channel = attach(session, true).await?;
     let stream = &mut channel.stream;
     let encoding = if session.contains('/') { "png" } else { "raw" };
+    follow(stream, agent, encoding, emit, consumed).await
+}
+
+async fn follow(
+    stream: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin + ?Sized),
+    agent: &str,
+    encoding: &str,
+    emit: &impl Fn(Update),
+    consumed: &Notify,
+) -> io::Result<()> {
     let mut sub = 0u64;
     let mut active = None;
     loop {
@@ -136,11 +146,65 @@ async fn receive(
                 write(stream, json!({"type":"ack","sub":sub,"seq":number("seq")?})).await?;
             }
             Some("error") => {
-                return Err(io::Error::other(
-                    text("message").unwrap_or("preview error").to_owned(),
-                ));
+                let message = text("message").unwrap_or("preview error");
+                // A capture can fail before the desktop is unregistered.
+                // Only a connection error ends discovery of its replacement.
+                if msg.get("sub").is_none_or(Value::is_null) {
+                    return Err(io::Error::other(message.to_owned()));
+                }
+                if number("sub")? == sub && active.take().is_some() {
+                    emit(Update::Error(message.to_owned()));
+                }
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn capture_failure_does_not_end_desktop_discovery() -> io::Result<()> {
+        let (mut server, mut client) = tokio::io::duplex(4096);
+        let listing = |id: &str| json!({"type":"desktops","desktops":[{"agent":"a","id":id}]});
+        for msg in [
+            listing("old"),
+            json!({"type":"error","sub":1,"message":"capture ended"}),
+            listing("new"),
+            json!({"type":"error","sub":1,"message":"late error"}),
+            json!({"type":"error","sub":null,"message":"connection ended"}),
+        ] {
+            write(&mut server, msg).await?;
+        }
+        server.shutdown().await?;
+        let errors = std::cell::RefCell::new(Vec::new());
+        let observe = |update| {
+            if let Update::Error(reason) = update {
+                errors.borrow_mut().push(reason);
+            }
+        };
+        let result = follow(&mut client, "a", "raw", &observe, &Notify::new()).await;
+        if errors.into_inner() != ["capture ended"] {
+            return Err(io::Error::other("wrong subscription errors reported"));
+        }
+        if !result.is_err_and(|e| e.to_string() == "connection ended") {
+            return Err(io::Error::other("discovery ended before connection error"));
+        }
+        drop(client);
+        for expected in ["old", "new"] {
+            let n = server.read_u32_le().await?;
+            if server.read_u32_le().await? != 0 {
+                return Err(io::Error::other("unexpected subscription payload"));
+            }
+            let mut bytes = vec![0; n as usize];
+            server.read_exact(&mut bytes).await?;
+            let msg: Value = serde_json::from_slice(&bytes)?;
+            if msg.get("desktop").and_then(Value::as_str) != Some(expected) {
+                return Err(io::Error::other(format!("expected subscription to {expected}")));
+            }
+        }
+        Ok(())
     }
 }
