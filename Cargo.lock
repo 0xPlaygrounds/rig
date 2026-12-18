@@ -15177,6 +15177,7 @@ dependencies = [
  "rig-core",
  "rig-ecs",
  "rig-harness",
+ "rig-markdown",
  "rig-native-client",
  "rig-native-voice",
  "rig-session-protocol",

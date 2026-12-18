@@ -44,6 +44,9 @@ pub struct Pane {
     pub anchor: Option<usize>,
     /// The first line shown, kept between frames so the view is stable.
     pub top: usize,
+    /// The text width it was last drawn at, which transcripts wrap to;
+    /// 0 before its first frame (no wrapping).
+    pub width: usize,
 }
 
 impl Pane {
@@ -54,6 +57,7 @@ impl Pane {
             cursor: None,
             anchor: None,
             top: 0,
+            width: 0,
         }
     }
 
@@ -200,6 +204,46 @@ impl Panes {
         });
         self.focus = id;
         id
+    }
+
+    /// Opens a pane showing `buffer` to the left of the focused one and
+    /// focuses it.
+    pub fn open_left(&mut self, buffer: Buffer) -> PaneId {
+        let id = self.next;
+        self.next += 1;
+        self.panes.push(Pane::new(id, buffer));
+        replace_leaf(&mut self.root, self.focus, &|old| {
+            Node::Split(
+                Axis::Columns,
+                Box::new(Node::Leaf(id)),
+                Box::new(Node::Leaf(old)),
+            )
+        });
+        self.focus = id;
+        id
+    }
+
+    /// The first pane showing `buffer`, in tree order.
+    pub fn showing(&self, buffer: &Buffer) -> Option<PaneId> {
+        let unit = Area {
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+        };
+        self.layout(unit)
+            .into_iter()
+            .map(|(id, _)| id)
+            .find(|id| self.pane(*id).is_some_and(|p| &p.buffer == buffer))
+    }
+
+    /// Focuses pane `id` if it exists.
+    pub fn focus_pane(&mut self, id: PaneId) -> bool {
+        let found = self.pane(id).is_some();
+        if found {
+            self.focus = id;
+        }
+        found
     }
 
     /// Closes the focused pane unless it is the last; focus moves to its

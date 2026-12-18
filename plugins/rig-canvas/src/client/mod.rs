@@ -14,6 +14,7 @@ pub mod draft;
 pub mod keys;
 pub mod link;
 pub mod ops;
+pub mod overview;
 pub mod panes;
 pub mod picker;
 pub mod plugin;
@@ -144,6 +145,12 @@ pub struct Client {
     pub jobs: Vec<Job>,
     /// Requests for the voice subsystem, oldest first.
     pub voice: Vec<VoiceOp>,
+    /// The session whose first state the focused overview pane waits on,
+    /// to show its main agent once known. Any other overview stays.
+    awaiting: Option<SessionId>,
+    /// Whether the overview was opened beside the first transcript once a
+    /// second session attached. Offered once per window run.
+    overview_offered: bool,
 }
 
 /// Slow, blocking work the window must not do on its frame.
@@ -226,6 +233,148 @@ impl Client {
         });
         self.active = self.slots.len() - 1;
         self.show_session(&id);
+        self.offer_overview();
+    }
+
+    /// Once several sessions are attached, a lone pane gains the overview
+    /// on its left, once per run; focus stays where the user types.
+    fn offer_overview(&mut self) {
+        if self.overview_offered || self.slots.len() < 2 {
+            return;
+        }
+        let Some(panes) = &mut self.panes else {
+            return;
+        };
+        // A lone pane still waiting for a first state is retargeted to a
+        // transcript when it arrives; offer then.
+        if self.awaiting.is_some()
+            && panes.panes().len() == 1
+            && panes.focused().is_some_and(|p| p.buffer == Buffer::Sessions)
+        {
+            return;
+        }
+        self.overview_offered = true;
+        if panes.panes().len() > 1 || panes.showing(&Buffer::Sessions).is_some() {
+            return;
+        }
+        let focus = panes.focus();
+        let id = panes.open_left(Buffer::Sessions);
+        panes.focus_pane(focus);
+        self.select_focused_in(id);
+    }
+
+    /// Shows the overview: focuses a pane that already shows it, else opens
+    /// it on the left of the focused pane. Its point starts on the agent
+    /// that was in focus. Pressed again in the overview, closes it.
+    pub fn show_overview(&mut self) {
+        let Some(panes) = &mut self.panes else {
+            self.notes.push("no sessions yet".to_owned());
+            return;
+        };
+        if panes.focused().is_some_and(|p| p.buffer == Buffer::Sessions) {
+            if !panes.close() {
+                panes.jump_back();
+            }
+            return;
+        }
+        if let Some(id) = panes.showing(&Buffer::Sessions) {
+            panes.focus_pane(id);
+            return;
+        }
+        let id = panes.open_left(Buffer::Sessions);
+        self.select_focused_in(id);
+    }
+
+    /// Puts overview pane `id`'s point on the agent the other panes were
+    /// last showing.
+    fn select_focused_in(&mut self, id: panes::PaneId) {
+        let target = self.panes.as_ref().and_then(|p| {
+            p.panes().iter().find_map(|pane| match &pane.buffer {
+                Buffer::Transcript { session, agent } | Buffer::Desktop { session, agent }
+                    if pane.id != id =>
+                {
+                    Some(Recipient {
+                        session: session.clone(),
+                        agent: agent.clone(),
+                    })
+                }
+                _ => None,
+            })
+        });
+        let rows = overview::rows(self);
+        let line = target.and_then(|t| overview::row_of(&rows, &t)).unwrap_or(0);
+        if let Some(pane) = self.panes.as_mut().and_then(|p| p.pane_mut_by_id(id)) {
+            pane.cursor = Some(line);
+        }
+    }
+
+    /// The row at the focused overview pane's point.
+    pub fn overview_row(&self) -> Option<overview::Row> {
+        let pane = self.panes.as_ref()?.focused()?;
+        if pane.buffer != Buffer::Sessions {
+            return None;
+        }
+        let rows = overview::rows(self);
+        rows.get(pane.point(rows.len())).cloned()
+    }
+
+    /// Opens what overview row `row` names: a session's main agent or an
+    /// agent's transcript (or desktop), switching session if needed. With
+    /// a pane right of the overview it opens there and takes focus;
+    /// alone, in the overview's own pane (`Ctrl-o` returns).
+    pub fn open_row(&mut self, row: &overview::Row, desktop: bool) -> bool {
+        let to = match row {
+            overview::Row::Agent { to, .. } => to.clone(),
+            overview::Row::Session(session) | overview::Row::Omitted(session) => {
+                match self.slot(session).and_then(Slot::main_agent) {
+                    Some(main) => Recipient {
+                        session: session.clone(),
+                        agent: main.id.clone(),
+                    },
+                    None => return false,
+                }
+            }
+        };
+        if self.slot(&to.session).and_then(|s| s.agent(&to.agent)).is_none() {
+            return false;
+        }
+        if let Some(index) = self.slots.iter().position(|s| s.info.id == to.session) {
+            self.active = index;
+        }
+        let buffer = if desktop {
+            Buffer::Desktop {
+                session: to.session,
+                agent: to.agent,
+            }
+        } else {
+            Buffer::Transcript {
+                session: to.session,
+                agent: to.agent,
+            }
+        };
+        if let Some(panes) = &mut self.panes {
+            if panes.focused().is_some_and(|p| p.buffer == Buffer::Sessions) {
+                panes.move_focus(panes::Dir::Right);
+            }
+            panes.visit(buffer);
+        }
+        self.awaiting = None;
+        true
+    }
+
+    /// Stops `to`'s turn `turn` as the user saw it; the owner refuses if
+    /// that turn already ended, so a later turn is never stopped.
+    pub fn stop_agent(
+        &mut self,
+        to: &Recipient,
+        turn: Option<String>,
+    ) -> Result<RequestId, SendError> {
+        let op = Op::Stop {
+            agent: to.agent.clone(),
+            turn,
+        };
+        let summary = format!("stop {}", self.agent_label(to));
+        self.request(to, op, summary)
     }
 
     /// Drops `session`'s connection and every window-local trace of it:
@@ -237,6 +386,9 @@ impl Client {
             self.remote_detach_epoch = self.remote_detach_epoch.wrapping_add(1);
         }
         self.slots.retain(|slot| slot.info.id != session);
+        if self.awaiting.as_deref() == Some(session) {
+            self.awaiting = None;
+        }
         self.requests.retain(|request| request.session != session);
         if let Some(panes) = &mut self.panes {
             panes.forget_session(session);
@@ -307,12 +459,18 @@ impl Client {
                 if same && seq < slot.seq && slot.state.is_some() {
                     return;
                 }
+                let before = overview::rows(self);
+                let Some(slot) = self.slots.get_mut(index) else {
+                    return;
+                };
                 slot.incarnation = Some(incarnation);
                 slot.seq = seq;
                 slot.state = Some(state);
                 slot.stale = None;
                 let main = slot.main_agent().map(|agent| agent.id.clone());
+                self.keep_overview_points(&before);
                 self.retarget_empty_panes(&session, main);
+                self.offer_overview();
             }
             Event::Outcome { request, result } => {
                 let focused = self.focused_agent().is_some_and(|r| r.session == session);
@@ -335,11 +493,49 @@ impl Client {
         }
     }
 
-    /// Panes showing a session without an agent yet point at its main one.
+    /// Overview points stay on the row they were on when rows above them
+    /// appear or go, so a selection never slides onto another agent.
+    fn keep_overview_points(&mut self, before: &[overview::Row]) {
+        let after = overview::rows(self);
+        if after == before {
+            return;
+        }
+        let Some(panes) = &mut self.panes else {
+            return;
+        };
+        let ids: Vec<panes::PaneId> = panes
+            .panes()
+            .iter()
+            .filter(|p| p.buffer == Buffer::Sessions && p.cursor.is_some())
+            .map(|p| p.id)
+            .collect();
+        for id in ids {
+            let Some(pane) = panes.pane_mut_by_id(id) else {
+                continue;
+            };
+            let Some(row) = before.get(pane.point(before.len())) else {
+                continue;
+            };
+            let moved = after.iter().position(|r| r == row).or_else(|| {
+                // A vanished agent's point falls back to its session.
+                after
+                    .iter()
+                    .position(|r| *r == overview::Row::Session(row.session().to_owned()))
+            });
+            pane.cursor = Some(moved.unwrap_or(0).min(after.len().saturating_sub(1)));
+        }
+    }
+
+    /// The focused pane, if it shows the overview only while waiting for
+    /// this session's first agent, now shows that main agent.
     fn retarget_empty_panes(&mut self, session: &str, main: Option<String>) {
+        if self.awaiting.as_deref() != Some(session) {
+            return;
+        }
         let (Some(panes), Some(main)) = (&mut self.panes, main) else {
             return;
         };
+        self.awaiting = None;
         if let Some(pane) = panes.focused()
             && pane.buffer == Buffer::Sessions
         {
@@ -358,8 +554,9 @@ impl Client {
             .map(|agent| Buffer::Transcript {
                 session: session.to_owned(),
                 agent: agent.id.clone(),
-            })
-            .unwrap_or(Buffer::Sessions);
+            });
+        self.awaiting = buffer.is_none().then(|| session.to_owned());
+        let buffer = buffer.unwrap_or(Buffer::Sessions);
         match &mut self.panes {
             Some(panes) => panes.visit(buffer),
             None => self.panes = Some(Panes::new(buffer)),
@@ -377,6 +574,20 @@ impl Client {
             }
             Buffer::Draft(id) => self.drafts.get(*id).map(|d| d.recipient.clone()),
             Buffer::Sessions => {
+                // The overview addresses the agent on its point; a session
+                // header addresses that session's main agent.
+                if let Some(row) = self.overview_row() {
+                    return match row {
+                        overview::Row::Agent { to, .. } => Some(to),
+                        other => {
+                            let slot = self.slot(other.session())?;
+                            Some(Recipient {
+                                session: slot.info.id.clone(),
+                                agent: slot.main_agent()?.id.clone(),
+                            })
+                        }
+                    };
+                }
                 let slot = self.active()?;
                 Some(Recipient {
                     session: slot.info.id.clone(),
