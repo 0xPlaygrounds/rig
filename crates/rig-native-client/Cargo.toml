@@ -9,6 +9,7 @@ publish = false
 rig-session-protocol = { path = "../rig-session-protocol" }
 rig-native-link = { path = "../rig-native-link" }
 rig-harness-protocol = { path = "../rig-harness-protocol" }
+serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 tokio = { workspace = true, features = ["full"] }

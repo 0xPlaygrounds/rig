@@ -2,8 +2,9 @@
 pub mod preview;
 use rig_native_link as link;
 use rig_session_protocol::{self as wire, ClientLine, Op, OwnerLine, Status, Versioned};
+use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     fs,
     io::{self, Read as _, Write as _},
     os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt},
@@ -24,7 +25,7 @@ pub type RequestId = String;
 pub type HostId = String;
 const LOCAL: &str = "local";
 const WAIT: Duration = Duration::from_secs(15);
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub id: SessionId,
     pub label: String,
@@ -32,7 +33,7 @@ pub struct SessionInfo {
     pub host: HostId,
     pub attachable: bool,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Outcome {
     Accepted,
     Delivered,
@@ -617,10 +618,71 @@ async fn attach(id: &str, media: bool) -> io::Result<Transport> {
         })
     }
 }
+/// A request handed to the owner with no final outcome yet, and the owner
+/// run it was meant for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingRequest {
+    pub id: RequestId,
+    pub incarnation: String,
+}
+/// What a link must hand to the next process so its requests stay
+/// answerable: the client identity the owner's ledger keys them by, the
+/// unresolved ones, and the outcomes not yet drained. Resuming asks only
+/// [`ClientLine::Status`]; it never sends a request again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checkpoint {
+    pub session: SessionId,
+    pub client: String,
+    /// Possibly in flight or carried out; ordered by id.
+    pub pending: Vec<PendingRequest>,
+    /// Outcome events still queued for `try_recv`, oldest first.
+    pub outcomes: Vec<(RequestId, Outcome)>,
+}
 #[derive(Default)]
 struct Mailbox {
     queue: VecDeque<Event>,
     live: Option<String>,
+    /// Requests handed to the transport without a final outcome, by id.
+    pending: BTreeMap<RequestId, String>,
+}
+impl Mailbox {
+    fn checkpoint(&self, session: &SessionId, client: &str) -> Checkpoint {
+        Checkpoint {
+            session: session.clone(),
+            client: client.to_owned(),
+            pending: self
+                .pending
+                .iter()
+                .map(|(id, incarnation)| PendingRequest {
+                    id: id.clone(),
+                    incarnation: incarnation.clone(),
+                })
+                .collect(),
+            outcomes: self
+                .queue
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Outcome { request, result } => Some((request.clone(), result.clone())),
+                    _ => None,
+                })
+                .collect(),
+        }
+    }
+    fn restore(checkpoint: Checkpoint) -> Self {
+        Self {
+            queue: checkpoint
+                .outcomes
+                .into_iter()
+                .map(|(request, result)| Event::Outcome { request, result })
+                .collect(),
+            live: None,
+            pending: checkpoint
+                .pending
+                .into_iter()
+                .map(|p| (p.id, p.incarnation))
+                .collect(),
+        }
+    }
 }
 type Wake = Arc<dyn Fn() + Send + Sync>;
 struct Receiver {
@@ -630,6 +692,13 @@ struct Receiver {
 impl Receiver {
     fn emit(&self, event: Event) {
         if let Ok(mut m) = self.mail.lock() {
+            // Settled in the same critical section as it is queued, so a
+            // checkpoint sees a request either pending or with its outcome.
+            if let Event::Outcome { request, result } = &event
+                && result.is_final()
+            {
+                m.pending.remove(request);
+            }
             match &event {
                 Event::State { .. } => m.queue.retain(|e| !matches!(e, Event::State { .. })),
                 Event::Stale { .. } => {
@@ -651,9 +720,34 @@ impl Receiver {
             result,
         })
     }
+    /// Reports `id` unknown while the link is down, keeping it pending so
+    /// the next connection asks after it.
+    fn lost(&self, id: String) {
+        if let Ok(mut m) = self.mail.lock() {
+            m.queue
+                .retain(|e| !matches!(e, Event::Outcome { request, .. } if *request == id));
+            m.queue.push_back(Event::Outcome {
+                request: id,
+                result: Outcome::Unknown,
+            });
+        }
+        (self.wake)();
+    }
+    fn pending(&self) -> Vec<(RequestId, String)> {
+        self.mail
+            .lock()
+            .map(|m| {
+                m.pending
+                    .iter()
+                    .map(|(id, inc)| (id.clone(), inc.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 }
 pub struct Connection {
     id: String,
+    client: String,
     mail: Arc<Mutex<Mailbox>>,
     tx: mpsc::Sender<ClientLine>,
     _stop: tokio::sync::oneshot::Sender<()>,
@@ -669,7 +763,7 @@ impl Connection {
     pub fn send(&self, op: Op) -> RequestId {
         let id = Uuid::new_v4().to_string();
         let mut m = self.mail.lock().unwrap_or_else(|e| e.into_inner());
-        let sent = m.live.as_ref().is_some_and(|incarnation| {
+        let sent = m.live.clone().filter(|incarnation| {
             self.tx
                 .try_send(ClientLine::Request {
                     id: id.clone(),
@@ -678,7 +772,9 @@ impl Connection {
                 })
                 .is_ok()
         });
-        if !sent {
+        if let Some(incarnation) = sent {
+            m.pending.insert(id.clone(), incarnation);
+        } else {
             m.queue.push_back(Event::Outcome {
                 request: id.clone(),
                 result: Outcome::Refused("Not connected or busy; not sent".into()),
@@ -688,9 +784,43 @@ impl Connection {
         }
         id
     }
+    /// The link's identity, unresolved requests and undrained outcomes, taken
+    /// atomically. Leaves the link running and its queue untouched; the
+    /// caller stops dispatch before taking it for a handoff.
+    pub fn checkpoint(&self) -> Checkpoint {
+        let m = self.mail.lock().unwrap_or_else(|e| e.into_inner());
+        m.checkpoint(&self.id, &self.client)
+    }
     pub fn connect(session: &SessionId, waker: Wake) -> io::Result<Self> {
-        let id = session.clone();
-        let mail = Arc::new(Mutex::new(Mailbox::default()));
+        let client = Uuid::new_v4().to_string();
+        Self::start(session.clone(), client, Mailbox::default(), waker)
+    }
+    /// Reconnects as the checkpointed client: its undrained outcomes come
+    /// first, then each pending request meant for the welcoming owner run is
+    /// asked after by status; one meant for another run is [`Outcome::Unknown`].
+    /// Nothing is resent. Sending waits for a fresh state as usual.
+    pub fn resume(checkpoint: Checkpoint, waker: Wake) -> io::Result<Self> {
+        let sized = |s: &str| !s.is_empty() && s.len() <= wire::ID_LIMIT;
+        if !sized(&checkpoint.client) || !checkpoint.pending.iter().all(|p| sized(&p.id)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "checkpoint client and request ids must have 1 to {} bytes",
+                    wire::ID_LIMIT
+                ),
+            ));
+        }
+        let session = checkpoint.session.clone();
+        let client = checkpoint.client.clone();
+        let restored = !checkpoint.outcomes.is_empty();
+        let connection = Self::start(session, client, Mailbox::restore(checkpoint), waker)?;
+        if restored {
+            (connection.wake)();
+        }
+        Ok(connection)
+    }
+    fn start(id: SessionId, client: String, mail: Mailbox, waker: Wake) -> io::Result<Self> {
+        let mail = Arc::new(Mutex::new(mail));
         let (tx, mut rx) = mpsc::channel(32);
         let (stop, quit) = tokio::sync::oneshot::channel();
         let sink = Receiver {
@@ -698,16 +828,18 @@ impl Connection {
             wake: waker.clone(),
         };
         let address = id.clone();
+        let me = client.clone();
         let rt = runtime()?;
         std::thread::Builder::new()
             .name("native-session".into())
             .spawn(move || {
                 rt.block_on(async {
-                    tokio::select! {_=quit=>{},_=supervise(&address,&sink,&mut rx)=>{}}
+                    tokio::select! {_=quit=>{},_=supervise(&address,&me,&sink,&mut rx)=>{}}
                 });
             })?;
         Ok(Self {
             id,
+            client,
             mail,
             tx,
             _stop: stop,
@@ -715,15 +847,13 @@ impl Connection {
         })
     }
 }
-async fn supervise(id: &str, sink: &Receiver, rx: &mut mpsc::Receiver<ClientLine>) {
-    let client = Uuid::new_v4().to_string();
-    let mut pending = HashSet::new();
+async fn supervise(id: &str, client: &str, sink: &Receiver, rx: &mut mpsc::Receiver<ClientLine>) {
     let mut delay = 1;
     loop {
         let why = match timeout(WAIT, attach(id, false)).await {
             Ok(Ok(transport)) => {
                 delay = 1;
-                exchange(transport, sink, rx, &client, &mut pending)
+                exchange(transport, sink, rx, client)
                     .await
                     .err()
                     .map_or_else(|| "disconnected".into(), |e| e.to_string())
@@ -740,8 +870,8 @@ async fn supervise(id: &str, sink: &Receiver, rx: &mut mpsc::Receiver<ClientLine
                 sink.result(id, Outcome::Refused("disconnected before send".into()));
             }
         }
-        for req in &pending {
-            sink.result(req.clone(), Outcome::Unknown);
+        for (req, _) in sink.pending() {
+            sink.lost(req);
         }
         tokio::time::sleep(Duration::from_secs(delay)).await;
         delay = (delay * 2).min(15);
@@ -761,7 +891,6 @@ async fn exchange(
     sink: &Receiver,
     rx: &mut mpsc::Receiver<ClientLine>,
     client: &str,
-    pending: &mut HashSet<String>,
 ) -> io::Result<()> {
     let (rd, mut wr) = tokio::io::split(&mut transport.stream);
     let mut rd = BufReader::new(rd).take((wire::OWNER_LINE_LIMIT + 1) as u64);
@@ -792,7 +921,6 @@ async fn exchange(
         },
         line=rx.recv()=>{
         let Some(line)=line else{return Ok(())};
-        if let ClientLine::Request{id,..}=&line{pending.insert(id.clone());}
         send_line(&mut wr,line).await?;
         },
         read=rd.read_until(b'\n',&mut bytes)=>{
@@ -810,8 +938,15 @@ async fn exchange(
         if generation.is_some() || renderers.iter().any(|r| r != wire::JSON_RESULT) {
             return Err(io::Error::other("unexpected owner handshake"));
         }
-        generation=Some(incarnation.clone());sink.emit(Event::Welcome{session,incarnation});
-        for id in pending.iter(){send_line(&mut wr,ClientLine::Status{id:id.clone()}).await?;}
+        generation=Some(incarnation.clone());sink.emit(Event::Welcome{session,incarnation:incarnation.clone()});
+        for (id, meant) in sink.pending() {
+            if meant == incarnation {
+                send_line(&mut wr, ClientLine::Status { id }).await?;
+            } else {
+                // Another owner run kept that ledger; this one cannot know.
+                sink.result(id, Outcome::Unknown);
+            }
+        }
         },
         OwnerLine::State{incarnation,seq,state}=>{
         if generation.as_ref()!=Some(&incarnation)||seq_seen.is_some_and(|old|seq<=old){return Err(io::Error::other("out of order owner state"));}
@@ -819,10 +954,9 @@ async fn exchange(
         seq_seen=Some(seq);sink.emit(Event::State{incarnation,seq,state});
         },
         OwnerLine::Outcome(o)=>{
-        if o.status.is_final(){pending.remove(&o.id);}
         let detail=o.detail.unwrap_or_default();let result=match o.status{Status::Accepted=>Outcome::Accepted,Status::Delivered=>Outcome::Delivered,Status::Completed=>o.result.map_or(Outcome::Completed,Outcome::Returned),Status::Failed=>Outcome::Failed(detail),Status::Refused=>Outcome::Refused(detail),Status::Stopped=>Outcome::Stopped,Status::Unknown=>Outcome::Unknown};sink.result(o.id,result);
         },
-        OwnerLine::Error{id:Some(id),message,..}=>{pending.remove(&id);sink.result(id,Outcome::Refused(message));},
+        OwnerLine::Error{id:Some(id),message,..}=>sink.result(id,Outcome::Refused(message)),
         OwnerLine::Error{id:None,message,..}=>return Err(io::Error::other(message)),
         }
         }
@@ -899,6 +1033,182 @@ mod tests {
         let err = remember_peer("local", &key).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("reserved"));
+    }
+
+    fn bare(live: Option<&str>) -> (Connection, mpsc::Receiver<ClientLine>, Receiver) {
+        let mail = Arc::new(Mutex::new(Mailbox {
+            live: live.map(str::to_owned),
+            ..Mailbox::default()
+        }));
+        let (tx, rx) = mpsc::channel(4);
+        let (stop, _) = tokio::sync::oneshot::channel();
+        let wake: Wake = Arc::new(|| {});
+        let sink = Receiver {
+            mail: mail.clone(),
+            wake: wake.clone(),
+        };
+        let connection = Connection {
+            id: "s1".into(),
+            client: "c1".into(),
+            mail,
+            tx,
+            _stop: stop,
+            wake,
+        };
+        (connection, rx, sink)
+    }
+
+    fn op() -> Op {
+        Op::Command {
+            agent: "main".into(),
+            line: "/x".into(),
+        }
+    }
+
+    #[test]
+    fn checkpoint_keeps_unresolved_and_undrained_without_consuming() {
+        let (connection, mut rx, sink) = bare(Some("inc1"));
+        let done = connection.send(op());
+        let running = connection.send(op());
+        let sent: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(sent.len(), 2);
+        sink.result(done.clone(), Outcome::Completed);
+        sink.result(running.clone(), Outcome::Delivered);
+
+        let checkpoint = connection.checkpoint();
+        assert_eq!(checkpoint.client, "c1");
+        assert_eq!(
+            checkpoint.pending,
+            vec![PendingRequest {
+                id: running.clone(),
+                incarnation: "inc1".into()
+            }]
+        );
+        assert_eq!(
+            checkpoint.outcomes,
+            vec![
+                (done.clone(), Outcome::Completed),
+                (running.clone(), Outcome::Delivered)
+            ]
+        );
+        // Not consuming: the link still drains what it had.
+        assert_eq!(
+            connection.try_recv(),
+            Some(Event::Outcome {
+                request: done,
+                result: Outcome::Completed
+            })
+        );
+
+        let json = serde_json::to_string(&checkpoint).unwrap();
+        let back: Checkpoint = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, checkpoint);
+    }
+
+    #[test]
+    fn unsent_requests_are_refused_and_never_pending() {
+        let (connection, _rx, _sink) = bare(None);
+        let id = connection.send(op());
+        let checkpoint = connection.checkpoint();
+        assert!(checkpoint.pending.is_empty());
+        assert!(matches!(
+            checkpoint.outcomes.as_slice(),
+            [(r, Outcome::Refused(_))] if *r == id
+        ));
+    }
+
+    async fn say(wr: &mut (impl AsyncWrite + Unpin), line: OwnerLine) {
+        let mut bytes = serde_json::to_vec(&Versioned::new(line)).unwrap();
+        bytes.push(b'\n');
+        wr.write_all(&bytes).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resume_asks_status_for_its_run_and_never_resends() {
+        let checkpoint = Checkpoint {
+            session: "s1".into(),
+            client: "c1".into(),
+            pending: vec![
+                PendingRequest {
+                    id: "long".into(),
+                    incarnation: "inc1".into(),
+                },
+                PendingRequest {
+                    id: "old".into(),
+                    incarnation: "inc0".into(),
+                },
+            ],
+            outcomes: vec![("seen".into(), Outcome::Completed)],
+        };
+        let mail = Arc::new(Mutex::new(Mailbox::restore(checkpoint)));
+        let sink = Receiver {
+            mail: mail.clone(),
+            wake: Arc::new(|| {}),
+        };
+        let (_tx, mut rx) = mpsc::channel(4);
+        let (near, far) = tokio::io::duplex(1 << 16);
+        let transport = Transport {
+            stream: Box::new(near),
+            _client: None,
+        };
+        let owner = async move {
+            let (rd, mut wr) = tokio::io::split(far);
+            let mut lines = BufReader::new(rd).lines();
+            let mut heard = Vec::new();
+            let hello = lines.next_line().await.unwrap().unwrap();
+            heard.push(serde_json::from_str::<Versioned<ClientLine>>(&hello).unwrap().line);
+            say(
+                &mut wr,
+                OwnerLine::Welcome {
+                    session: "s1".into(),
+                    incarnation: "inc1".into(),
+                    renderers: Vec::new(),
+                },
+            )
+            .await;
+            let asked = lines.next_line().await.unwrap().unwrap();
+            heard.push(serde_json::from_str::<Versioned<ClientLine>>(&asked).unwrap().line);
+            // The worker is still running across the reload, then finishes.
+            for status in ["delivered", "completed"] {
+                let outcome = serde_json::from_value(serde_json::json!({
+                    "id": "long",
+                    "status": status,
+                }))
+                .unwrap();
+                say(&mut wr, OwnerLine::Outcome(outcome)).await;
+            }
+            heard
+        };
+        let (exchanged, heard) = tokio::join!(exchange(transport, &sink, &mut rx, "c1"), owner);
+        assert!(exchanged.is_err(), "owner hung up");
+        assert_eq!(
+            heard,
+            vec![
+                ClientLine::Hello {
+                    client: "c1".into(),
+                    renderers: vec![wire::JSON_RESULT.into()],
+                },
+                ClientLine::Status { id: "long".into() },
+            ]
+        );
+        let m = mail.lock().unwrap();
+        assert!(m.pending.is_empty());
+        let outcomes: Vec<_> = m
+            .queue
+            .iter()
+            .filter_map(|e| match e {
+                Event::Outcome { request, result } => Some((request.as_str(), result.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            outcomes,
+            vec![
+                ("seen", Outcome::Completed),
+                ("old", Outcome::Unknown),
+                ("long", Outcome::Completed),
+            ]
+        );
     }
 
     #[test]

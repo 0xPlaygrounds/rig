@@ -15741,6 +15741,7 @@ dependencies = [
  "rig-harness-protocol",
  "rig-native-link",
  "rig-session-protocol",
+ "serde",
  "serde_json",
  "tokio",
  "uuid",

@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 pub use rig_session_protocol::{Op, State};
 
 pub use rig_native_client::{
-    Connection, Event, HostId, Outcome, RequestId, SessionId, SessionInfo,
+    Checkpoint, Connection, Event, HostId, Outcome, PendingRequest, RequestId, SessionId,
+    SessionInfo,
 };
 
 /// A live connection to one session's owner.
@@ -19,6 +20,9 @@ pub trait OwnerLink: Send + Sync + 'static {
     fn send(&self, op: Op) -> RequestId;
     /// The next event, without blocking.
     fn try_recv(&self) -> Option<Event>;
+    /// What the next process needs to resume this link's unresolved
+    /// requests by status, or `None` if it cannot hand them off.
+    fn checkpoint(&self) -> Option<Checkpoint>;
 }
 
 impl OwnerLink for Connection {
@@ -28,6 +32,10 @@ impl OwnerLink for Connection {
 
     fn try_recv(&self) -> Option<Event> {
         Connection::try_recv(self)
+    }
+
+    fn checkpoint(&self) -> Option<Checkpoint> {
+        Some(Connection::checkpoint(self))
     }
 }
 
@@ -41,6 +49,7 @@ pub struct FakeLink {
 struct FakeInner {
     sent: Vec<(RequestId, Op)>,
     events: VecDeque<Event>,
+    checkpoint: Option<Checkpoint>,
 }
 
 impl FakeLink {
@@ -48,6 +57,13 @@ impl FakeLink {
     pub fn push(&self, event: Event) {
         if let Ok(mut inner) = self.inner.lock() {
             inner.events.push_back(event);
+        }
+    }
+
+    /// Lets the link hand off `checkpoint`; without one it cannot.
+    pub fn set_checkpoint(&self, checkpoint: Checkpoint) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.checkpoint = Some(checkpoint);
         }
     }
 
@@ -72,5 +88,9 @@ impl OwnerLink for FakeLink {
 
     fn try_recv(&self) -> Option<Event> {
         self.inner.lock().ok()?.events.pop_front()
+    }
+
+    fn checkpoint(&self) -> Option<Checkpoint> {
+        self.inner.lock().ok()?.checkpoint.clone()
     }
 }
