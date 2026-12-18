@@ -5139,10 +5139,8 @@ fn rebuilt_route_to_rebuilds_fresh_request_with_target_capabilities_and_defaults
     }
 
     let mut app = app();
-    app.init_resource::<Ended>()
-        .init_resource::<PrepareObserved>()
+    app.init_resource::<PrepareObserved>()
         .insert_resource(FallbackTarget(fallback_conn))
-        .add_observer(log_ended)
         .add_systems(AgentPass, prepare_observer.in_set(PrepareSystems::Edit))
         .add_systems(
             AgentPass,
@@ -5261,9 +5259,7 @@ fn prepare_edit_reroute_drops_wire_refused_reasoning() {
     }
 
     let mut app = app();
-    app.init_resource::<Ended>()
-        .insert_resource(FlagTarget(flagged_conn))
-        .add_observer(log_ended)
+    app.insert_resource(FlagTarget(flagged_conn))
         .add_systems(AgentPass, flag_select.in_set(PrepareSystems::Edit));
     let agent = agent_on(&mut app, &default_model);
     app.world_mut().entity_mut(agent).insert((
