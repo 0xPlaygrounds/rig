@@ -169,7 +169,7 @@ fn a_handed_down_limit_stops_the_running_turn_and_refuses_the_next_call() {
         usd: None,
         tokens: Some(20),
     };
-    let why = "the limit in RIG_BUDGET_TOKENS, set by a helper's parent rig or by hand: \
+    let why = "the limit in RIG_BUDGET_TOKENS, set in the environment: \
                start this rig again with more.";
     stops_the_running_turn_and_refuses_the_next_call("", left, why);
 }
@@ -411,7 +411,10 @@ fn calls_stopped_before_anything_streamed_reach_the_budget() {
     let (mut app, wakes, agent) = need!(stopped_calls_reach_the_budget(&[], None));
     assert_eq!(app.world().resource::<StoppedUsage>().unknown, 1);
     let shown = command(&mut app, "budget").join("\n");
-    assert!(shown.contains("Set /budget again to go on."), "{shown}");
+    assert!(
+        shown.contains("what 1 model call spent") && shown.contains("Set /budget again to go on."),
+        "{shown}"
+    );
     command(&mut app, "budget 50 tokens");
     app.world_mut()
         .trigger(Deliver::new(agent, "Go on.", DeliveryMode::Steer));

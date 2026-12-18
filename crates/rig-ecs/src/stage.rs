@@ -1508,7 +1508,7 @@ fn start(
             ) => (handler.clone(), kind.clone()),
             (_, Some(ToolRequest { call })) => {
                 // Recheck access at Start, even for a handler replaced in Prepare.
-                match (tools.tool(call, agent, item.from_caller), item.handler) {
+                match (tools.tool(call, agent), item.handler) {
                     (Ok(_), Some(CallHandler(handler)))
                     | (Ok((_, Serves::Handler(handler))), None) => {
                         (handler.clone(), EffectKind::from(call))
@@ -1592,7 +1592,6 @@ struct StartItem {
     footprint: Option<&'static Footprint>,
     agent: Option<&'static ForAgent>,
     of: Option<&'static CallOf>,
-    from_caller: Has<crate::caller::CallerCall>,
 }
 
 /// Plugin effects run on the async compute pool, as tool calls do.

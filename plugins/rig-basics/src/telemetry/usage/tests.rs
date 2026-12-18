@@ -204,17 +204,6 @@ fn a_call_counts_below_every_agent_above_it_after_its_agent_is_gone() {
         Some("110 tokens below"),
         "no call of its own"
     );
-
-    // A helper whose spend is not all known makes these a lower bound.
-    world.insert_resource(UnknownSpend(1));
-    let shown = run_usage(world, root);
-    assert!(
-        shown.contains(
-            "One helper's spend in this session is not all known: what was spent is \
-             at least these totals."
-        ),
-        "{shown}"
-    );
 }
 
 /// Sends each turn call to its connection instead of the agent's model, as

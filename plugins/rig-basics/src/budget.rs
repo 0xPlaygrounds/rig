@@ -5,29 +5,25 @@
 //! `/budget` shows what was spent against it.
 //!
 //! What counts is [`SessionUsage`]: every model call of every agent, those
-//! of agents since despawned and those a `helper` child reported included,
-//! priced as rig-core prices them, so `usd` is a lower bound of the bill
-//! and leaves out calls with no price, such as a subscription model's,
-//! which `/budget` and the status line (`$0.04+`) point out; `tokens`
-//! counts the input and output tokens providers reported, priced or not.
-//! The status line shows it, red past 80%. Once the budget is reached,
-//! every model call about to start is refused, and every running turn is
-//! stopped, with an error notice of the reason, which fails a `-p` run;
-//! on unix a stopped turn's `helper` call stops its children, and they
-//! theirs. A model call in flight then is cancelled, and counts what its
-//! provider reported, else an estimate, so the bill can pass the budget by
-//! about that call. Once a call stopped before anything of its reply came,
-//! or a helper, spent what is not known, the next model call is refused
-//! until `/budget` is set again, which accepts what is not known so far:
-//! stopping calls never spends past the budget unattended.
+//! of agents since despawned included, priced as rig-core prices them, so
+//! `usd` is a lower bound of the bill and leaves out calls with no price,
+//! such as a subscription model's, which `/budget` and the status line
+//! (`$0.04+`) point out; `tokens` counts the input and output tokens
+//! providers reported, priced or not. The status line shows it, red past
+//! 80%. Once the budget is reached, every model call about to start is
+//! refused, and every running turn is stopped, with an error notice of the
+//! reason, which fails a `-p` run. A model call in flight then is
+//! cancelled, and counts what its provider reported, else an estimate, so
+//! the bill can pass the budget by about that call. Once a call stopped
+//! before anything of its reply came, spending what is not known, the next
+//! model call is refused until `/budget` is set again, which accepts what
+//! is not known so far: stopping calls never spends past the budget
+//! unattended.
 //!
-//! A `helper` child gets what was left when its call started in
-//! [`USD_VARIABLE`] and [`TOKENS_VARIABLE`], and a run with this plugin
-//! that has them holds its session to them as to a budget, whatever its
-//! own: so a child whose parent is gone stops too. They count the whole
-//! session's spend, its earlier runs' included. What a child starts
-//! inherits the variables as the child got them. An amount that is not a
-//! number allows nothing.
+//! A run with this plugin that has [`USD_VARIABLE`] or [`TOKENS_VARIABLE`]
+//! set holds its session to them as to a budget, whatever its own. They
+//! count the whole session's spend, its earlier runs' included. An amount
+//! that is not a number allows nothing.
 
 use std::fmt::Write as _;
 
@@ -36,7 +32,7 @@ use rig_core::completion::{UsageTotals, tokens_label};
 use rig_harness::prelude::*;
 use serde::Deserialize;
 
-use crate::telemetry::usage::{SessionUsage, StoppedUsage, UnknownSpend, UsagePlugin};
+use crate::telemetry::usage::{SessionUsage, StoppedUsage, UsagePlugin};
 
 #[cfg(test)]
 mod tests;
@@ -44,12 +40,10 @@ mod tests;
 /// The name the budget decides and stops as ([`Decider::plugin`]).
 pub const ORIGIN: &str = "budget";
 
-/// The variable a `helper` child gets the USD left of its parent's budget
-/// in.
+/// The environment variable holding a run's session to a USD budget.
 pub const USD_VARIABLE: &str = "RIG_BUDGET_USD";
 
-/// The variable a `helper` child gets the tokens left of its parent's
-/// budget in.
+/// The environment variable holding a run's session to a token budget.
 pub const TOKENS_VARIABLE: &str = "RIG_BUDGET_TOKENS";
 
 /// The share of the budget past which the status line is red.
@@ -189,9 +183,8 @@ impl Limit {
 #[reflect(Resource, Saved, Default)]
 pub struct Budget(pub Limit);
 
-/// What [`USD_VARIABLE`] and [`TOKENS_VARIABLE`] allow, such as what the
-/// run that started this one as a `helper` child left of its budget: held
-/// as a budget is, against the session's spend. Not saved.
+/// What [`USD_VARIABLE`] and [`TOKENS_VARIABLE`] allow: held as a budget
+/// is, against the session's spend. Not saved.
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct HandedDown(pub(crate) Limit);
 
@@ -237,7 +230,7 @@ fn reached(budget: &Budget, handed: &HandedDown, spent: &UsageTotals) -> Option<
     }
     handed.0.reached(spent).then(|| {
         format!(
-            "Budget reached: {} spent, {}, set by a helper's parent rig or by hand: \
+            "Budget reached: {} spent, {}, set in the environment: \
              start this rig again with more.",
             handed.0.against(spent, false),
             handed.0.variables()
@@ -245,16 +238,11 @@ fn reached(budget: &Budget, handed: &HandedDown, spent: &UsageTotals) -> Option<
     })
 }
 
-/// How many model calls and helpers whose spend is not known the budget
-/// was last set after; saved with the session.
+/// How many model calls whose spend is not known the budget was last set
+/// after; saved with the session.
 #[derive(Resource, Reflect, Clone, Copy, Debug, Default, PartialEq)]
 #[reflect(Resource, Saved, Default)]
 pub(crate) struct Accepted(pub(crate) u64);
-
-/// How many model calls and helpers spent what is not known.
-fn not_known(stopped: &StoppedUsage, helpers: &UnknownSpend) -> u64 {
-    stopped.unknown.saturating_add(helpers.0)
-}
 
 /// Note for unknown spend since the budget was last set, when `limit` is set.
 fn unknown_note(limit: Limit, unknown: u64, accepted: &Accepted) -> Option<String> {
@@ -262,8 +250,8 @@ fn unknown_note(limit: Limit, unknown: u64, accepted: &Accepted) -> Option<Strin
         return None;
     }
     let what = match unknown - accepted.0 {
-        1 => "1 model call or helper".to_owned(),
-        n => format!("{n} model calls or helpers"),
+        1 => "1 model call".to_owned(),
+        n => format!("{n} model calls"),
     };
     Some(format!(
         "Budget reached: what {what} spent since the budget was set is not known. Set \
@@ -276,15 +264,14 @@ fn refuse_when_reached(
     mut calls: Query<&mut Decision, (ReadyToStart, ModelCalls)>,
     (budget, handed): (Res<Budget>, Res<HandedDown>),
     spending: Res<SessionUsage>,
-    (stopped, helpers, accepted): (Res<StoppedUsage>, Res<UnknownSpend>, Res<Accepted>),
+    (stopped, accepted): (Res<StoppedUsage>, Res<Accepted>),
 ) {
     if calls.is_empty() {
         return;
     }
-    let Some(why) = reached(&budget, &handed, &spending.0.total).or_else(|| {
-        let unknown = not_known(&stopped, &helpers);
-        unknown_note(budget.0.lower(handed.0), unknown, &accepted)
-    }) else {
+    let Some(why) = reached(&budget, &handed, &spending.0.total)
+        .or_else(|| unknown_note(budget.0.lower(handed.0), stopped.unknown, &accepted))
+    else {
         return;
     };
     for mut decision in &mut calls {
@@ -296,8 +283,7 @@ fn refuse_when_reached(
 /// budget is lowered, stops every running turn with the reason, as the
 /// user's stop does: from each agent nothing spawned whose tree has one, so a subagent's report
 /// says it was stopped and starts no turn. An error notice tells the root,
-/// and each agent stopped working, why. A turn's running `helper` call
-/// stops its children, and they theirs.
+/// and each agent stopped working, why.
 fn stop_when_reached(
     roots: Query<Entity, (With<Agent>, Without<SpawnedBy>)>,
     (busy, below): (Query<(), With<ActiveTurn>>, Query<&Spawned>),
@@ -329,11 +315,11 @@ fn budget(
     In(args): In<CommandArgs>,
     (mut budget, handed): (ResMut<Budget>, Res<HandedDown>),
     spending: Res<SessionUsage>,
-    (stopped, helpers, mut accepted): (Res<StoppedUsage>, Res<UnknownSpend>, ResMut<Accepted>),
+    (stopped, mut accepted): (Res<StoppedUsage>, ResMut<Accepted>),
     mut notices: MessageWriter<Notice>,
 ) {
     let spent = &spending.0.total;
-    let unknown = not_known(&stopped, &helpers);
+    let unknown = stopped.unknown;
     let mut words = args.args.split_whitespace();
     let amount = words.next();
     let positive = |usd: &f64| usd.is_finite() && *usd > 0.0;

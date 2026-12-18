@@ -65,7 +65,7 @@ use serde_json::{Map, Value, json};
 
 use self::terminal::Terminal;
 use crate::models::{FirstPick, FirstPickPlugin};
-use crate::telemetry::usage::{SessionUsage, Spent, StoppedUsage, TurnUsage, UnknownSpend};
+use crate::telemetry::usage::{SessionUsage, Spent, StoppedUsage, TurnUsage};
 
 /// `--print`'s name as a front.
 pub const FRONT: &str = "print";
@@ -1458,10 +1458,9 @@ fn note_cut_off(
 fn json_exit(
     (reason, refused): (Option<Res<ExitReason>>, Option<Res<Refused>>),
     primary: MainAgentQuery,
-    (paths, usage, unknown, stopped): (
+    (paths, usage, stopped): (
         Option<Res<SessionPaths>>,
         Option<Res<SessionUsage>>,
-        Option<Res<UnknownSpend>>,
         Option<Res<StoppedUsage>>,
     ),
     mut out: Out,
@@ -1498,7 +1497,6 @@ fn json_exit(
         "session": session_id(paths),
         "usage": usage.as_ref().map(|usage| usage.0.total),
         "usage_complete": usage.is_some()
-            && unknown.is_none_or(|unknown| unknown.0 == 0)
             && stopped.is_none_or(|stopped| stopped.unknown == 0),
     });
     out.emit(agent, "exit", fields);

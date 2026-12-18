@@ -29,10 +29,8 @@ use rig_core::effect::EffectId;
 use rig_memory::{check_new_log_name, same_log_name};
 
 use super::agent::{Agent, AgentId, EffectParent, NotYours, SpawnedBy, SystemPrompt, ToolAccess};
-use super::caller::CallerCall;
 use super::model::{Connection, ModelChoice, Models, ReasoningSetting};
-use super::stage::Effect;
-use super::tools::{HostsProgram, NoProgramTools, ToolDef, ToolRequest};
+use super::tools::ToolDef;
 
 /// Where a new agent comes from: whose settings it takes, and where it goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,7 +106,6 @@ struct Settings {
     access: &'static ToolAccess,
     connection: Option<&'static Connection>,
     under: Option<&'static EffectParent>,
-    no_program_tools: Has<NoProgramTools>,
 }
 
 /// The ids of the agents whose spawn is queued and not applied yet, so a
@@ -122,16 +119,7 @@ pub struct Spawner<'w, 's> {
     origins: Query<'w, 's, Settings, With<Agent>>,
     ids: Query<'w, 's, &'static AgentId>,
     pending: ResMut<'w, PendingIds>,
-    tools: Query<'w, 's, (&'static ToolDef, Has<HostsProgram>)>,
-    effects: Query<
-        'w,
-        's,
-        (
-            &'static Effect,
-            Has<CallerCall>,
-            Option<&'static ToolRequest>,
-        ),
-    >,
+    tools: Query<'w, 's, &'static ToolDef>,
     models: Option<Res<'w, Models>>,
     commands: Commands<'w, 's>,
 }
@@ -146,16 +134,6 @@ impl Spawner<'_, '_> {
         &mut self,
         origin: Origin,
         spec: AgentSpec,
-    ) -> Result<EntityCommands<'_>, SpawnRefused> {
-        self.spawn_scoped(origin, spec, false)
-    }
-
-    /// A caller can be scoped to a program even when its owner is not an effect.
-    pub(crate) fn spawn_scoped(
-        &mut self,
-        origin: Origin,
-        spec: AgentSpec,
-        from_program: bool,
     ) -> Result<EntityCommands<'_>, SpawnRefused> {
         let from = match origin {
             Origin::Root => None,
@@ -190,7 +168,7 @@ impl Spawner<'_, '_> {
         let access = match spec.tools {
             None => access.clone(),
             Some(asked) => {
-                let registered = self.tools.iter().map(|(def, _)| def.0.name.as_str());
+                let registered = self.tools.iter().map(|def| def.0.name.as_str());
                 access
                     .grant(&asked, registered)
                     .map_err(SpawnRefused::Tool)?
@@ -204,9 +182,6 @@ impl Spawner<'_, '_> {
         let under = spec
             .under
             .or(from.and_then(|from| from.under).map(|parent| parent.0));
-        let no_program_tools = from_program
-            || from.is_some_and(|from| from.no_program_tools)
-            || self.in_program_context(under);
         let name = match spec.name.is_empty() {
             true => "agent".to_owned(),
             false => spec.name,
@@ -234,7 +209,6 @@ impl Spawner<'_, '_> {
         if let Some(under) = under {
             agent.insert(EffectParent(under));
         }
-        agent.insert_if(NoProgramTools, || no_program_tools);
         agent.insert((Agent::new(), Name::new(name), prompt, access, effort));
         let entity = agent.id();
         // Once the agent has its id, the world holds it.
@@ -244,35 +218,6 @@ impl Spawner<'_, '_> {
             }
         });
         Ok(self.commands.entity(entity))
-    }
-
-    /// Whether `under` lies inside a [`CallerCall`] or a [`HostsProgram`] tool
-    /// effect in the current effect tree. The walk goes to the root however
-    /// deep the tree is; a cycle, which no tree has, counts as inside, so a
-    /// walk that cannot finish never grants program tools.
-    fn in_program_context(&self, mut current: Option<EffectId>) -> bool {
-        let mut seen = HashSet::new();
-        while let Some(id) = current {
-            if !seen.insert(id) {
-                return true;
-            }
-            let Some((effect, is_caller, request)) =
-                self.effects.iter().find(|(effect, _, _)| effect.id() == id)
-            else {
-                break;
-            };
-            if is_caller
-                || request.is_some_and(|request| {
-                    self.tools.iter().any(|(def, hosts_program)| {
-                        hosts_program && def.0.name.as_str() == request.call.function.name.as_str()
-                    })
-                })
-            {
-                return true;
-            }
-            current = effect.parent;
-        }
-        false
     }
 }
 

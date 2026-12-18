@@ -20,7 +20,7 @@ use rig_harness_test_support::{
 
 use super::*;
 use crate::approval::{ApprovalPlugin, NeedsApproval};
-use crate::telemetry::usage::{UnknownSpend, UsagePlugin};
+use crate::telemetry::usage::{StoppedUsage, UsagePlugin};
 use crate::test_support::{need_ok, store_logs};
 
 mod tools;
@@ -2504,14 +2504,16 @@ fn a_plugins_stop_of_another_agent_fails_nothing() {
 }
 
 /// The `exit` line says whether all the session's spend is known: not
-/// once a helper's was not.
+/// once a stopped call's was not.
 #[test]
 fn the_exit_line_says_whether_all_spend_is_known() {
     for (unknown, complete) in [(0, true), (1, false)] {
         let model = answering(&["hello"]);
         let (_app, lines) = one_shot("hi", Some(MODEL), &model, true, |app| {
-            app.add_plugins(UsagePlugin)
-                .insert_resource(UnknownSpend(unknown));
+            app.add_plugins(UsagePlugin).insert_resource(StoppedUsage {
+                estimated: 0,
+                unknown,
+            });
         });
         let exits = lines.of("exit");
         let said = exits.first().map(|exit| at(exit, "usage_complete").clone());
