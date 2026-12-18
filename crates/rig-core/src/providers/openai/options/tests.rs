@@ -547,19 +547,19 @@ fn chat_reads_the_facts_it_was_given() {
     let openai = crate::providers::registry::ProviderId::catalog(OPENAI.name).expect("a vendor");
     let mut catalog = Catalog::builtin().clone();
     let spec = catalog
-        .get_exact(openai, "gpt-5-mini")
+        .get_exact(openai, "gpt-5.4-mini")
         .expect("listed")
         .clone()
         .with_reasoning(ReasoningSupport::None);
     catalog.insert(spec);
     let stop = opts().stop(["END"]);
     assert_refused(
-        sent(&chat(&OPENAI, "gpt-5-mini"), stop.clone()),
+        sent(&chat(&OPENAI, "gpt-5.4-mini"), stop.clone()),
         "stop",
         "default facts",
     );
 
-    let wire = chat(&OPENAI, "gpt-5-mini").with_facts(catalog.facts(openai, "gpt-5-mini"));
+    let wire = chat(&OPENAI, "gpt-5.4-mini").with_facts(catalog.facts(openai, "gpt-5.4-mini"));
     assert_sent(
         &wire,
         stop.clone(),
@@ -568,7 +568,7 @@ fn chat_reads_the_facts_it_was_given() {
         "custom facts",
     );
 
-    let other = chat(&OPENAI, "gpt-5-mini").with_facts(catalog.facts(openai, "gpt-4.1-mini"));
+    let other = chat(&OPENAI, "gpt-5.4-mini").with_facts(catalog.facts(openai, "gpt-4.1-mini"));
     let request = CompletionRequest::new("hi").options(stop);
     assert!(
         encode_prepared(&other, request).is_ok(),

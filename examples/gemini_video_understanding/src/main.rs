@@ -9,7 +9,7 @@ use rig::providers::gemini::extension::{CANDIDATE_COUNT, CandidateCount, TOP_K};
 use rig::providers::gemini::{self, Gemini};
 use serde_json::json;
 
-const MODEL: &str = gemini::completion::GEMINI_2_5_PRO_EXP_03_25;
+const MODEL: &str = gemini::completion::GEMINI_3_8_FLASH;
 const VIDEO_URL: &str = "https://www.youtube.com/watch?v=emtHJIxLwEc";
 
 fn build_video_prompt() -> Result<Message> {

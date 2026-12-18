@@ -823,7 +823,7 @@ fn the_catalog_says_which_models_continue_a_prefill() {
         ("vertexai", "claude-haiku-4-5@20251001", true),
         ("anthropic", "claude-opus-4-6", false),
         ("anthropic", "claude-opus-5-5", false),
-        ("openai", "gpt-5", false),
+        ("openai", "gpt-5.4", false),
     ] {
         assert_eq!(
             spec(catalog, vendor, model).compat.prefill,
