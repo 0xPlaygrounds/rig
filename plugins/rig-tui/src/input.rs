@@ -255,6 +255,12 @@ impl Drop for TerminalInput {
 pub(crate) fn terminal_events(app: &mut bevy_app::App) {
     use bevy_ratatui::{TerminalKeysPlugin, TerminalMousePlugin, event::InputSet};
     app.add_plugins((TerminalKeysPlugin, TerminalMousePlugin))
+        // A view driven directly through PendingInput has no device, even
+        // when it models an interactive run without finishing the plugins.
+        .configure_sets(
+            bevy_app::PreUpdate,
+            InputSet::EmitBevy.run_if(resource_exists::<TerminalInput>),
+        )
         .add_systems(
             bevy_app::PreUpdate,
             publish
