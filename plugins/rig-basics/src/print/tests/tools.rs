@@ -1,6 +1,7 @@
 use rig_harness::run::TOOLS;
 
 use super::*;
+use crate::test_support::{need, need_ok};
 
 #[derive(Resource, Default)]
 struct Executed(Vec<String>);
@@ -27,11 +28,31 @@ fn recording(app: &mut App, names: &[&str]) {
     }
 }
 
+fn push_tools_flag(app: &mut App, tools: &str) {
+    app.world_mut()
+        .resource_mut::<Invoked>()
+        .args
+        .flags
+        .push((TOOLS.to_owned(), Some(tools.to_owned())));
+}
+
+fn advertised_tools(model: &Model<MockScript, MockRuntime>) -> Vec<String> {
+    let mut names: Vec<_> = model
+        .requests()
+        .first()
+        .into_iter()
+        .flat_map(|request| &request.tools)
+        .map(|tool| tool.name.to_string())
+        .collect();
+    names.sort_unstable();
+    names
+}
+
 fn restricted_run(
     model: &Model<MockScript, MockRuntime>,
     tools: Option<&str>,
     access: ToolAccess,
-) -> (App, Receiver<()>, Lines, Sender<Result<Vec<u8>, TooLarge>>) {
+) -> JsonTestRun {
     restricted_run_with(model, tools, access, |_| {})
 }
 
@@ -40,7 +61,7 @@ fn restricted_run_with(
     tools: Option<&str>,
     access: ToolAccess,
     configure: impl FnOnce(&mut App),
-) -> (App, Receiver<()>, Lines, Sender<Result<Vec<u8>, TooLarge>>) {
+) -> JsonTestRun {
     restricted_on(
         &MemoryStore::default(),
         model,
@@ -58,32 +79,29 @@ fn restricted_on(
     tools: Option<&str>,
     access: Option<ToolAccess>,
     configure: impl FnOnce(&mut App),
-) -> (App, Receiver<()>, Lines, Sender<Result<Vec<u8>, TooLarge>>) {
-    let lines = Lines::default();
-    let (input, requests) = JsonIn::channel();
-    let mut flags = vec![(JSON.to_owned(), None)];
-    flags.extend(tools.map(|names| (TOOLS.to_owned(), Some(names.to_owned()))));
-    let invoked = Invocation {
-        flags,
-        ..Invocation::default()
-    };
-    let (mut app, wakes) = noting(store, invoked);
-    app.insert_resource(JsonOut::new(lines.clone()))
-        .insert_resource(requests)
-        .insert_resource(scripted_models([(MODEL, model)]))
-        .add_plugins((SessionLogPlugin, ExitPlugin, PrintPlugin));
-    recording(&mut app, &["allowed", "denied"]);
-    configure(&mut app);
-    app.finish();
-    app.cleanup();
-    let conflicts = rig_harness::stage_conflicts(app.world_mut());
-    assert!(conflicts.is_empty(), "{conflicts:#?}");
-    app.update();
-    let world = app.world_mut();
+) -> JsonTestRun {
+    let mut run = JsonTestRun::start(
+        JsonOpts {
+            store: Some(store),
+            model: Some(model),
+            flags: tools
+                .map(|t| (TOOLS.to_owned(), Some(t.to_owned())))
+                .into_iter()
+                .collect(),
+            cleanup: true,
+            check_conflicts: true,
+            ..Default::default()
+        },
+        |app| {
+            recording(app, &["allowed", "denied"]);
+            configure(app);
+        },
+    );
+    let world = run.app.world_mut();
     if let (Some(agent), Some(access)) = (first_agent(world), access) {
         world.entity_mut(agent).insert(access);
     }
-    (app, wakes, lines, input)
+    run
 }
 
 #[test]
@@ -97,37 +115,26 @@ fn cli_allowlists_filter_the_first_request_and_enforce_actual_dispatch() {
         (None, vec!["allowed", "denied"], "missing", false, false),
     ] {
         let model = Model::from_stream_turns([calls("c1", called, json!({})), reply("done")]);
-        let (mut app, wakes, lines, input) = restricted_run(&model, tools, ToolAccess::all());
-        send(
-            &input,
-            json!({"v": VERSION, "type": "send", "text": "Run it."}),
-        );
-        test_support::run_until(&mut app, &wakes, |_| !lines.of("turn_end").is_empty());
+        let mut run = restricted_run(&model, tools, ToolAccess::all());
+        run.send_text("Run it.");
+        run.wait_kind("turn_end");
         assert_eq!(model.request_count(), 2, "{tools:?}");
-        let requests = model.requests();
-        let mut advertised: Vec<_> = requests
-            .first()
-            .into_iter()
-            .flat_map(|request| &request.tools)
-            .map(|tool| tool.name.as_str())
-            .collect();
-        advertised.sort_unstable();
-        assert_eq!(advertised, expected, "{tools:?}");
-        let executed = &app.world().resource::<Executed>().0;
+        assert_eq!(advertised_tools(&model), expected, "{tools:?}");
         let expected_calls: Vec<_> = executes.then_some(called).into_iter().collect();
-        assert_eq!(executed, &expected_calls, "{tools:?}");
-        assert_eq!(lines.of("turn_end").len(), 1, "{tools:?}");
+        assert_eq!(
+            run.app.world().resource::<Executed>().0,
+            expected_calls,
+            "{tools:?}"
+        );
+        assert_eq!(run.lines.of("turn_end").len(), 1, "{tools:?}");
         // A call not run is announced before its result, which says
         // whether it was refused.
-        let kinds: Vec<Value> = lines
-            .parsed()
-            .iter()
-            .map(|l| at(l, "type").clone())
-            .collect();
+        let kinds = run.kinds();
         let call = kinds.iter().position(|kind| kind == "tool_call");
         let result = kinds.iter().position(|kind| kind == "tool_result");
         assert!(call.zip(result).is_some_and(|(c, r)| c < r), "{kinds:?}");
-        let said = lines
+        let said = run
+            .lines
             .of("tool_result")
             .first()
             .map(|r| at(r, "refused").clone());
@@ -172,22 +179,12 @@ fn unknown_cli_tool_names_are_refused_before_any_model_call() {
             app.insert_resource(Printed::to(stderr.clone()))
                 .add_plugins(LatePlugin);
             recording(app, &["allowed", "denied"]);
-            let flag = (TOOLS.to_owned(), Some(tools.to_owned()));
-            app.world_mut()
-                .resource_mut::<Invoked>()
-                .args
-                .flags
-                .push(flag);
+            push_tools_flag(app, tools);
         };
         let (app, lines) = one_shot("hi", Some(MODEL), &model, true, setup);
         assert_eq!(app.should_exit(), Some(AppExit::from_code(2)), "{tools}");
-        let kinds: Vec<Value> = lines
-            .parsed()
-            .iter()
-            .map(|l| at(l, "type").clone())
-            .collect();
-        assert_eq!(kinds, ["ready", "exit"], "{tools}");
-        let exit = lines.of("exit").first().cloned().unwrap_or_default();
+        assert_eq!(lines.kinds(), ["ready", "exit"], "{tools}");
+        let exit = lines.first_of("exit");
         assert_eq!(
             (at(&exit, "code"), at(&exit, "error")),
             (&json!(2), &json!(why))
@@ -199,16 +196,19 @@ fn unknown_cli_tool_names_are_refused_before_any_model_call() {
         // A long-lived run whose driver sent a message at once: no model
         // call either. The run may have stopped reading already: it exits
         // in its first frame.
-        let configure = |app: &mut App| {
+        let mut run = restricted_run_with(&model, Some(tools), ToolAccess::all(), |app| {
             app.add_plugins(LatePlugin);
-        };
-        let (mut app, wakes, lines, input) =
-            restricted_run_with(&model, Some(tools), ToolAccess::all(), configure);
+        });
         let line = json!({"v": VERSION, "type": "send", "text": "Run it."});
-        input.try_send(Ok(line.to_string().into_bytes())).ok();
-        test_support::run_until(&mut app, &wakes, |_| !lines.of("exit").is_empty());
-        let exit = lines.of("exit").first().cloned().unwrap_or_default();
-        assert_eq!(at(&exit, "code"), &json!(2), "{tools}");
+        if let Some(input) = &run.input {
+            input.try_send(Ok(line.to_string().into_bytes())).ok();
+        }
+        run.wait_kind("exit");
+        assert_eq!(
+            at(&run.lines.first_of("exit"), "code"),
+            &json!(2),
+            "{tools}"
+        );
         assert_eq!(model.request_count(), 0, "{tools}");
     }
 }
@@ -218,25 +218,11 @@ fn a_tool_a_later_plugin_registers_can_be_named() {
     let model = Model::from_stream_turns([calls("c1", "late", json!({})), reply("done")]);
     let (app, lines) = one_shot("Run it.", Some(MODEL), &model, true, |app| {
         app.add_plugins(LatePlugin);
-        let flag = (TOOLS.to_owned(), Some("late".to_owned()));
-        app.world_mut()
-            .resource_mut::<Invoked>()
-            .args
-            .flags
-            .push(flag);
+        push_tools_flag(app, "late");
     });
-    let exit = lines.of("exit").first().cloned().unwrap_or_default();
+    let exit = lines.first_of("exit");
     assert_eq!(at(&exit, "answer"), &json!("done"), "{exit}");
-    let first = model
-        .requests()
-        .first()
-        .map(|request| request.tools.clone());
-    let offered: Vec<String> = first
-        .into_iter()
-        .flatten()
-        .map(|tool| tool.name.to_string())
-        .collect();
-    assert_eq!(offered, ["late"]);
+    assert_eq!(advertised_tools(&model), ["late"]);
     assert_eq!(app.world().resource::<Executed>().0, ["late"]);
 }
 
@@ -272,45 +258,37 @@ fn policy_and_persistence_are_ordered_for_every_front() {
     for front in ["tui", FRONT, JSON] {
         for tools in [None, Some(""), Some("allowed")] {
             let model = Model::from_stream_turns([calls("c1", "denied", json!({})), reply("done")]);
-            let (mut app, wakes, _lines, _input) =
-                restricted_run_with(&model, tools, ToolAccess::only(["denied"]), |app| {
-                    if front != JSON {
-                        let mut invoked = app.world_mut().resource_mut::<Invoked>();
-                        invoked.args.flags.retain(|(name, _)| name != JSON);
-                        invoked.terminal = front == "tui";
-                    }
-                    // The test sends the work: a print run with no prompt
-                    // waits for it rather than ending at its first frame.
-                    if front == FRONT {
-                        app.world_mut().spawn(KeepRunning);
-                    }
-                    app.add_front(Front::new("tui").on_terminal());
-                });
-            let world = app.world_mut();
+            let mut run = restricted_run_with(&model, tools, ToolAccess::only(["denied"]), |app| {
+                if front != JSON {
+                    let mut invoked = app.world_mut().resource_mut::<Invoked>();
+                    invoked.args.flags.retain(|(name, _)| name != JSON);
+                    invoked.terminal = front == "tui";
+                }
+                // The test sends the work: a print run with no prompt
+                // waits for it rather than ending at its first frame.
+                if front == FRONT {
+                    app.world_mut().spawn(KeepRunning);
+                }
+                app.add_front(Front::new("tui").on_terminal());
+            });
+            let world = run.app.world_mut();
             let agent = first_agent(world).unwrap_or(Entity::PLACEHOLDER);
             if let Some(connection) = connect(&model) {
                 world.entity_mut(agent).insert(connection);
             }
             world.trigger(Deliver::new(agent, "Run it.", DeliveryMode::Steer));
-            test_support::run_until(&mut app, &wakes, |world| {
+            run.wait_for(|world| {
                 world.get::<ActiveTurn>(agent).is_none() && model.request_count() == 2
             });
-            let requests = model.requests();
-            assert_eq!(requests.len(), 2, "{front} {tools:?}");
-            let advertised: Vec<_> = requests
-                .first()
-                .into_iter()
-                .flat_map(|request| &request.tools)
-                .map(|tool| tool.name.as_str())
-                .collect();
+            assert_eq!(model.request_count(), 2, "{front} {tools:?}");
             let expected = if tools.is_none() {
                 vec!["denied"]
             } else {
                 vec![]
             };
-            assert_eq!(advertised, expected, "{front} {tools:?}");
+            assert_eq!(advertised_tools(&model), expected, "{front} {tools:?}");
             assert_eq!(
-                app.world().resource::<Executed>().0,
+                run.app.world().resource::<Executed>().0,
                 expected,
                 "{front} {tools:?}"
             );
@@ -321,24 +299,14 @@ fn policy_and_persistence_are_ordered_for_every_front() {
 #[test]
 fn cli_allowlist_intersects_agent_specific_access_before_requests() {
     let model = answering(&["done"]);
-    let (mut app, wakes, lines, input) = restricted_run(
+    let mut run = restricted_run(
         &model,
         Some("allowed,denied"),
         ToolAccess::only(["allowed"]),
     );
-    send(
-        &input,
-        json!({"v": VERSION, "type": "send", "text": "Run it."}),
-    );
-    test_support::run_until(&mut app, &wakes, |_| !lines.of("turn_end").is_empty());
-    let requests = model.requests();
-    let advertised: Vec<_> = requests
-        .first()
-        .into_iter()
-        .flat_map(|request| &request.tools)
-        .map(|tool| tool.name.as_str())
-        .collect();
-    assert_eq!(advertised, ["allowed"]);
+    run.send_text("Run it.");
+    run.wait_kind("turn_end");
+    assert_eq!(advertised_tools(&model), ["allowed"]);
     assert_eq!(model.request_count(), 1);
 }
 
@@ -346,17 +314,12 @@ fn cli_allowlist_intersects_agent_specific_access_before_requests() {
 /// `--tools tools` when given, its agent given `access` when given.
 fn offered_on(store: &MemoryStore, tools: Option<&str>, access: Option<ToolAccess>) -> Vec<String> {
     let model = answering(&["done"]);
-    let (mut app, wakes, lines, input) = restricted_on(store, &model, tools, access, |_| {});
-    send(&input, json!({"v": VERSION, "type": "send", "text": "Go."}));
-    test_support::run_until(&mut app, &wakes, |_| !lines.of("turn_end").is_empty());
-    app.world_mut().write_message(AppExit::Success);
-    app.update();
-    let requests = model.requests();
-    let first = requests
-        .first()
-        .into_iter()
-        .flat_map(|request| &request.tools);
-    first.map(|tool| tool.name.as_str().to_owned()).collect()
+    let mut run = restricted_on(store, &model, tools, access, |_| {});
+    run.send_text("Go.");
+    run.wait_kind("turn_end");
+    run.app.world_mut().write_message(AppExit::Success);
+    run.app.update();
+    advertised_tools(&model)
 }
 
 #[test]
@@ -409,24 +372,17 @@ fn cli_allowlist_reaches_anthropic_http_output() {
             AnthropicConfig::new("test-key").completion(CLAUDE_SONNET_4_6),
             http.clone(),
         );
-        let (mut app, wakes, lines, input) =
-            restricted_run(&silent(), Some(tools), ToolAccess::all());
-        let spec = Catalog::builtin().resolve("anthropic/claude-sonnet-4-6");
-        assert!(spec.is_ok());
-        let Ok(spec) = spec else { return };
-        let spec = spec.shared();
+        let mut run = restricted_run(&silent(), Some(tools), ToolAccess::all());
+        let spec = need_ok!(Catalog::builtin().resolve("anthropic/claude-sonnet-4-6")).shared();
         let adapter = ModelAdapter::<Completion>::new(spec.reference(), model);
-        let world = app.world_mut();
+        let world = run.app.world_mut();
         let agent = first_agent(world).unwrap_or(Entity::PLACEHOLDER);
         world.entity_mut(agent).insert(Connection {
             spec,
             handler: Handler(ErasedHandler::new(adapter)),
         });
-        send(
-            &input,
-            json!({"v": VERSION, "type": "send", "text": "Run it."}),
-        );
-        test_support::run_until(&mut app, &wakes, |_| !lines.of("turn_end").is_empty());
+        run.send_text("Run it.");
+        run.wait_kind("turn_end");
         let requests = http.requests();
         assert_eq!(requests.len(), 1);
         let body = requests
@@ -445,14 +401,11 @@ fn cli_allowlist_reaches_anthropic_http_output() {
             .filter_map(|tool| tool.get("name").and_then(Value::as_str))
             .collect();
         assert_eq!(names, expected, "{body}");
-        let turns = lines.of("turn_end");
+        let turns = run.lines.of("turn_end");
         assert_eq!(turns.len(), 1);
         assert_eq!(
-            turns
-                .first()
-                .and_then(|turn| turn.get("answer"))
-                .and_then(Value::as_str),
-            Some("done")
+            at(&run.lines.first_of("turn_end"), "answer"),
+            &json!("done")
         );
     }
 }
@@ -471,7 +424,7 @@ fn delegated_subagents_obey_inherited_and_cli_limits() {
         let parent_model = silent();
         let child_model =
             Model::from_stream_turns([calls("child-call", called, json!({})), reply("child done")]);
-        let (mut app, wakes, lines, _input) = restricted_run_with(
+        let mut run = restricted_run_with(
             &parent_model,
             Some(tools),
             ToolAccess::only(["allowed", "task"]),
@@ -483,50 +436,45 @@ fn delegated_subagents_obey_inherited_and_cli_limits() {
                 rig_harness::load::<SubagentsPlugin>(app, "rig-basics", "path plugins/rig-basics");
             },
         );
-        let world = app.world_mut();
+        let world = run.app.world_mut();
         let parent = first_agent(world).unwrap_or(Entity::PLACEHOLDER);
-        let connection = connect(&parent_model);
-        assert!(connection.is_some());
-        if let Some(connection) = connection {
-            let choice = ModelChoice(connection.spec.reference());
-            world.entity_mut(parent).insert((connection, choice));
-        }
-        let task = test_support::start_call(
-            world,
-            parent,
-            ("task", "delegate"),
-            json!({"description": "Test child", "prompt": "Run it.", "model": "test/child"}),
+        let connection = need!(connect(&parent_model));
+        let choice = ModelChoice(connection.spec.reference());
+        world.entity_mut(parent).insert((connection, choice));
+        assert!(
+            test_support::start_call(
+                world,
+                parent,
+                ("task", "delegate"),
+                json!({"description": "Test child", "prompt": "Run it.", "model": "test/child"}),
+            )
+            .is_some()
         );
-        assert!(task.is_some());
-        test_support::run_until(&mut app, &wakes, |_| {
+        let lines = run.lines.clone();
+        run.wait_for(|_| {
             lines
                 .of("turn_end")
                 .iter()
                 .any(|turn| turn.get("answer").and_then(Value::as_str) == Some("child done"))
         });
-        let requests = child_model.requests();
-        assert_eq!(requests.len(), 2, "{called}");
-        let mut advertised: Vec<_> = requests
-            .first()
-            .into_iter()
-            .flat_map(|request| &request.tools)
-            .map(|tool| tool.name.as_str())
-            .collect();
-        advertised.sort_unstable();
+        assert_eq!(child_model.request_count(), 2, "{called}");
         // The parent has neither `message` nor `wait`, so its child gets
         // neither, whatever `--tools` allows.
-        assert_eq!(advertised, ["allowed", "task"], "{called}");
-        let world = app.world_mut();
-        let child = world
-            .get::<Spawned>(parent)
-            .and_then(|children| children.iter().next());
-        assert!(child.is_some());
-        let child_id = child
-            .and_then(|child| world.get::<AgentId>(child))
-            .map(|id| id.0.as_str());
+        assert_eq!(
+            advertised_tools(&child_model),
+            ["allowed", "task"],
+            "{called}"
+        );
+        let world = run.app.world_mut();
+        let child = need!(
+            world
+                .get::<Spawned>(parent)
+                .and_then(|children| children.iter().next())
+        );
+        let child_id = world.get::<AgentId>(child).map(|id| id.0.as_str());
         let expected_calls: Vec<_> = executes.then_some(called).into_iter().collect();
         assert_eq!(world.resource::<Executed>().0, expected_calls, "{called}");
-        let results = lines.of("tool_result");
+        let results = run.lines.of("tool_result");
         assert!(
             results.iter().any(|result| {
                 result.get("name").and_then(Value::as_str) == Some(called)
@@ -547,12 +495,7 @@ fn a_refused_tool_name_names_itself_on_a_carried_turn_it_cuts_off() {
     let refused = |app: &mut App| {
         recording(app, &["read", "write"]);
         app.add_systems(AgentPass, carry_on.in_set(Stage::Gate));
-        let flag = (TOOLS.to_owned(), Some("read,bogus".to_owned()));
-        app.world_mut()
-            .resource_mut::<Invoked>()
-            .args
-            .flags
-            .push(flag);
+        push_tools_flag(app, "read,bogus");
     };
     let (app, lines) = one_shot_on(&store, "", Some(MODEL), &second, true, refused);
     assert_eq!(app.should_exit(), Some(AppExit::from_code(2)));
@@ -637,12 +580,7 @@ fn a_refused_tool_name_runs_nothing_of_a_resumed_session() {
         let second = answering(&["hello"]);
         let refused = |app: &mut App| {
             recording(app, &["read", "write"]);
-            let flag = (TOOLS.to_owned(), Some("read,bogus".to_owned()));
-            app.world_mut()
-                .resource_mut::<Invoked>()
-                .args
-                .flags
-                .push(flag);
+            push_tools_flag(app, "read,bogus");
         };
         let (app, lines) = one_shot_on(&store, "", Some(MODEL), &second, true, refused);
         assert_eq!(app.should_exit(), Some(AppExit::from_code(2)));
@@ -738,13 +676,10 @@ fn a_calls_lines_name_it_by_its_place_in_the_reply() {
         calls("c1", "allowed", json!({})),
         reply("done"),
     ]);
-    let (mut app, wakes, lines, input) = restricted_run(&model, None, ToolAccess::all());
-    send(
-        &input,
-        json!({"v": VERSION, "type": "send", "text": "Run it."}),
-    );
-    test_support::run_until(&mut app, &wakes, |_| !lines.of("turn_end").is_empty());
-    let world = app.world_mut();
+    let mut run = restricted_run(&model, None, ToolAccess::all());
+    run.send_text("Run it.");
+    run.wait_kind("turn_end");
+    let world = run.app.world_mut();
     let conversation = first_agent(world).and_then(|agent| world.get::<Conversation>(agent));
     let asked: Vec<Value> = conversation
         .into_iter()
@@ -757,7 +692,7 @@ fn a_calls_lines_name_it_by_its_place_in_the_reply() {
         .collect();
     assert_eq!(asked.len(), 2, "{asked:?}");
     let ids = |kind| -> Vec<Value> {
-        lines
+        run.lines
             .of(kind)
             .iter()
             .map(|line| at(line, "id").clone())

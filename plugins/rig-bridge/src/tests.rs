@@ -12,43 +12,38 @@ use crate::plugin::{enrich_limits, enrich_reasoning, expand_home_with, spec};
 fn enrich_limits_populates_context_windows_across_bridge_vendors() {
     let catalog = Catalog::builtin();
     let check = |vendor: Vendor, id: &str| {
-        let Ok(pid) = ProviderId::declare(vendor.as_str()) else {
-            return None;
-        };
+        let pid = ProviderId::declare(vendor.as_str()).ok()?;
         enrich_limits(catalog, vendor, ModelSpec::new(pid, id)).input_limit()
     };
-
-    assert_eq!(check(Vendor::GrokBuild, "grok-4.7"), Some(500_000));
-    assert_eq!(
-        check(Vendor::GrokBuild, "grok-4.7-build-fast"),
-        Some(500_000)
-    );
-    assert_eq!(
-        check(Vendor::Antigravity, "gemini-4-neon-high"),
-        Some(1_048_576)
-    );
-    assert_eq!(
-        check(Vendor::Antigravity, "gemini-4-carbon-medium"),
-        Some(1_048_576)
-    );
-    assert_eq!(
-        check(Vendor::Antigravity, "gemini-pro-orchestrator-neon"),
-        Some(1_048_576)
-    );
-    assert_eq!(
-        check(Vendor::Antigravity, "claude-opus-5-5-medium"),
-        Some(1_000_000)
-    );
-    assert_eq!(
-        check(Vendor::Antigravity, "gpt-oss-120b-medium"),
-        Some(131_072)
-    );
-    assert_eq!(check(Vendor::Muse, "muse-wonder-1.0"), Some(1_048_576));
-    assert_eq!(check(Vendor::Muse, "muse-wonder-full-1.0"), Some(1_048_576));
-    assert_eq!(check(Vendor::Copilot, "gpt-6.1-terra"), Some(922_000));
-    assert_eq!(check(Vendor::Copilot, "claude-sonnet-5.5"), Some(1_000_000));
-    assert_eq!(check(Vendor::Copilot, "mai-code-2"), Some(922_000));
-    assert_eq!(check(Vendor::Copilot, "auto"), None);
+    for (vendor, id, expected) in [
+        (Vendor::GrokBuild, "grok-4.7", Some(500_000)),
+        (Vendor::GrokBuild, "grok-4.7-build-fast", Some(500_000)),
+        (Vendor::Antigravity, "gemini-4-neon-high", Some(1_048_576)),
+        (
+            Vendor::Antigravity,
+            "gemini-4-carbon-medium",
+            Some(1_048_576),
+        ),
+        (
+            Vendor::Antigravity,
+            "gemini-pro-orchestrator-neon",
+            Some(1_048_576),
+        ),
+        (
+            Vendor::Antigravity,
+            "claude-opus-5-5-medium",
+            Some(1_000_000),
+        ),
+        (Vendor::Antigravity, "gpt-oss-120b-medium", Some(131_072)),
+        (Vendor::Muse, "muse-wonder-1.0", Some(1_048_576)),
+        (Vendor::Muse, "muse-wonder-full-1.0", Some(1_048_576)),
+        (Vendor::Copilot, "gpt-6.1-terra", Some(922_000)),
+        (Vendor::Copilot, "claude-sonnet-5.5", Some(1_000_000)),
+        (Vendor::Copilot, "mai-code-2", Some(922_000)),
+        (Vendor::Copilot, "auto", None),
+    ] {
+        assert_eq!(check(vendor, id), expected, "{vendor}/{id}");
+    }
 }
 
 #[test]
@@ -76,33 +71,24 @@ fn bridge_vendor_names_do_not_collide_with_builtin_catalog_vendors() {
 #[test]
 fn expand_home_resolves_tilde_prefix_only() {
     let home = Some(OsStr::new("/home/tester"));
-    assert_eq!(expand_home_with(Path::new("agy"), home), Path::new("agy"));
-    assert_eq!(
-        expand_home_with(Path::new("/usr/bin/agy"), home),
-        Path::new("/usr/bin/agy")
-    );
-    assert_eq!(
-        expand_home_with(Path::new("~/.local/bin/agy"), home),
-        Path::new("/home/tester/.local/bin/agy")
-    );
-    assert_eq!(expand_home_with(Path::new("~"), home), Path::new("~"));
-    assert_eq!(
-        expand_home_with(Path::new("~other/bin/agy"), home),
-        Path::new("~other/bin/agy")
-    );
-    assert_eq!(
-        expand_home_with(Path::new("~/.local/bin/agy"), Some(OsStr::new(""))),
-        Path::new("~/.local/bin/agy")
-    );
-    assert_eq!(
-        expand_home_with(Path::new("~/.local/bin/agy"), None),
-        Path::new("~/.local/bin/agy")
-    );
+    for (input, home_dir, expected) in [
+        ("agy", home, "agy"),
+        ("/usr/bin/agy", home, "/usr/bin/agy"),
+        ("~/.local/bin/agy", home, "/home/tester/.local/bin/agy"),
+        ("~", home, "~"),
+        ("~other/bin/agy", home, "~other/bin/agy"),
+        ("~/.local/bin/agy", Some(OsStr::new("")), "~/.local/bin/agy"),
+        ("~/.local/bin/agy", None, "~/.local/bin/agy"),
+    ] {
+        assert_eq!(
+            expand_home_with(Path::new(input), home_dir),
+            Path::new(expected)
+        );
+    }
 }
 
 #[test]
 fn enrich_reasoning_populates_expected_controls_across_bridge_vendors() {
-    // Claude Code strips token budgets and `off` from catalog specs.
     let claude = enrich_reasoning(
         Vendor::ClaudeCode,
         "claude-sonnet-5-5",
@@ -123,12 +109,10 @@ fn enrich_reasoning_populates_expected_controls_across_bridge_vendors() {
         }
     );
 
-    // Grok Build lists per-model levels and rejects `off`.
-    let grok47 = enrich_reasoning(
-        Vendor::GrokBuild,
-        "grok-4.7",
-        ReasoningSupport::Unknown { default: None },
-    );
+    let from_unknown =
+        |vendor, id| enrich_reasoning(vendor, id, ReasoningSupport::Unknown { default: None });
+
+    let grok47 = from_unknown(Vendor::GrokBuild, "grok-4.7");
     assert_eq!(
         grok47.levels(),
         Some(&[Effort::Low, Effort::Medium, Effort::High, Effort::XHigh][..])
@@ -136,23 +120,14 @@ fn enrich_reasoning_populates_expected_controls_across_bridge_vendors() {
     assert_eq!(grok47.default_effort(), Some(Effort::High));
     assert!(grok47.refusal(&Reasoning::Off).is_some());
 
-    let grok45 = enrich_reasoning(
-        Vendor::GrokBuild,
-        "grok-4.5",
-        ReasoningSupport::Unknown { default: None },
-    );
+    let grok45 = from_unknown(Vendor::GrokBuild, "grok-4.5");
     assert_eq!(
         grok45.levels(),
         Some(&[Effort::Low, Effort::Medium, Effort::High][..])
     );
     assert!(grok45.refusal(&Reasoning::Effort(Effort::XHigh)).is_some());
 
-    // Muse lists minimal..max with High default.
-    let muse = enrich_reasoning(
-        Vendor::Muse,
-        "muse-wonder-1.0",
-        ReasoningSupport::Unknown { default: None },
-    );
+    let muse = from_unknown(Vendor::Muse, "muse-wonder-1.0");
     assert_eq!(
         muse.levels(),
         Some(
@@ -168,12 +143,7 @@ fn enrich_reasoning_populates_expected_controls_across_bridge_vendors() {
     );
     assert_eq!(muse.default_effort(), Some(Effort::High));
 
-    // Antigravity fixes effort in the model id and rejects separate `/effort` overrides.
-    let agy = enrich_reasoning(
-        Vendor::Antigravity,
-        "gemini-4-neon-high",
-        ReasoningSupport::Unknown { default: None },
-    );
+    let agy = from_unknown(Vendor::Antigravity, "gemini-4-neon-high");
     assert_eq!(agy.levels(), Some(&[][..]));
     assert_eq!(agy.default_effort(), Some(Effort::High));
     assert!(agy.refusal(&Reasoning::Effort(Effort::Low)).is_some());

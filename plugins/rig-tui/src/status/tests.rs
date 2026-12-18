@@ -2,9 +2,19 @@ use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use rig_ecs::spawn::spawn_root;
 
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
 use ratatui::text::Span;
 
 use super::*;
+use crate::tests::{view_app, view_app_of, view_app_with};
+use crate::{MainEditor, TuiFrame, TuiTestScreen};
+
+fn row_text(buffer: &Buffer, area: Rect, y: u16) -> String {
+    (area.left()..area.right())
+        .filter_map(|x| buffer.cell((x, y)).map(|cell| cell.symbol().to_owned()))
+        .collect()
+}
 
 const CONTEXT: StatusItem = StatusItem::new("context", Side::Right, 40, 5);
 
@@ -161,24 +171,18 @@ fn the_model_and_status_always_stay() {
 #[test]
 fn a_status_line_shows_its_agents_items_in_their_styles() {
     use ratatui::style::{Color, Stylize};
-    use ratatui::text::Line;
     use rig_ecs::agent::AgentId;
-
-    use crate::tests::view_app;
-    use crate::{TuiFrame, TuiTestScreen};
 
     let (mut app, agent) = view_app();
     app.insert_resource(TuiTestScreen::new(80, 24));
-    let helper = AgentId("helper".to_owned());
-    let helper = spawn_root(app.world_mut(), helper).id();
+    let helper = spawn_root(app.world_mut(), AgentId("helper".to_owned())).id();
     let line = app
         .world_mut()
         .spawn(StatusLine {
             agent: Some(helper),
         })
         .id();
-    let gauge = StatusItem::new("gauge", Side::Left, 10, 5);
-    let gauge = gauge.styled(Line::from(vec![
+    let gauge = StatusItem::new("gauge", Side::Left, 10, 5).styled(Line::from(vec![
         Span::from("▮▮").red(),
         Span::from("▯").dim(),
     ]));
@@ -192,13 +196,7 @@ fn a_status_line_shows_its_agents_items_in_their_styles() {
     let world = app.world();
     let area = world.resource::<TuiFrame>().area(line).unwrap_or_default();
     let buffer = world.resource::<TuiTestScreen>().buffer();
-    let row: String = (area.left()..area.right())
-        .filter_map(|x| {
-            buffer
-                .cell((x, area.y))
-                .map(|cell| cell.symbol().to_owned())
-        })
-        .collect();
+    let row = row_text(buffer, area, area.y);
     assert!(row.starts_with("▮▮▯"), "{row:?}");
     assert!(!row.contains("main's"), "{row:?}");
     let first = buffer.cell((area.x, area.y)).map(|cell| cell.fg);
@@ -207,8 +205,6 @@ fn a_status_line_shows_its_agents_items_in_their_styles() {
 
 /// The main input's bottom row on the test screen, and the input's height.
 fn input_bottom_row(app: &mut App) -> (String, u16) {
-    use crate::{MainEditor, TuiFrame, TuiTestScreen};
-
     let world = app.world_mut();
     let input = world
         .query_filtered::<Entity, With<MainEditor>>()
@@ -217,21 +213,15 @@ fn input_bottom_row(app: &mut App) -> (String, u16) {
     let world = app.world();
     let area = world.resource::<TuiFrame>().area(input).unwrap_or_default();
     let buffer = world.resource::<TuiTestScreen>().buffer();
-    let bottom = area.bottom().saturating_sub(1);
-    let row = (area.left()..area.right())
-        .filter_map(|x| {
-            buffer
-                .cell((x, bottom))
-                .map(|cell| cell.symbol().to_owned())
-        })
-        .collect();
-    (row, area.height)
+    (
+        row_text(buffer, area, area.bottom().saturating_sub(1)),
+        area.height,
+    )
 }
 
 /// Shows `items` on `agent`, the shown agent, on an 80 by 24 test screen,
 /// then draws a frame.
-fn draw_with(app: &mut App, agent: Entity, items: &[(&'static str, Side, &str)]) {
-    use crate::TuiTestScreen;
+fn draw_with(app: &mut App, agent: Entity, items: &[(&'static str, Side, &str)]) -> (String, u16) {
     use rig_harness::main_agent::ShownAgent;
 
     app.insert_resource(TuiTestScreen::new(80, 24))
@@ -242,18 +232,18 @@ fn draw_with(app: &mut App, agent: Entity, items: &[(&'static str, Side, &str)])
         }
     }
     app.update();
+    input_bottom_row(app)
 }
 
 #[test]
 fn without_the_status_line_plugin_the_input_keeps_an_empty_bottom_row() {
     use crate::TuiPlugin;
-    use crate::tests::{Delivered, press, type_text, view_app, view_app_of};
+    use crate::tests::{Delivered, press, type_text};
 
     let (mut app, agent) = view_app_of(|app| {
         app.add_plugins(TuiPlugin);
     });
-    draw_with(&mut app, agent, &[("model", Side::Left, "acme-model")]);
-    let (row, height) = input_bottom_row(&mut app);
+    let (row, height) = draw_with(&mut app, agent, &[("model", Side::Left, "acme-model")]);
     assert_eq!(row.trim(), "", "{row:?}");
     assert_eq!(height, 3);
     type_text(&mut app, "hello");
@@ -261,8 +251,7 @@ fn without_the_status_line_plugin_the_input_keeps_an_empty_bottom_row() {
     assert_eq!(app.world().resource::<Delivered>().0, ["hello"]);
     // With it, the same row shows the line.
     let (mut app, agent) = view_app();
-    draw_with(&mut app, agent, &[("model", Side::Left, "acme-model")]);
-    let (row, height) = input_bottom_row(&mut app);
+    let (row, height) = draw_with(&mut app, agent, &[("model", Side::Left, "acme-model")]);
     assert!(row.contains("acme-model"), "{row:?}");
     assert_eq!(height, 3);
 }
@@ -270,7 +259,6 @@ fn without_the_status_line_plugin_the_input_keeps_an_empty_bottom_row() {
 #[test]
 fn hidden_parts_are_not_drawn_but_stay_among_the_items() {
     use crate::TuiPlugins;
-    use crate::tests::view_app_of;
     use rig_harness::main_agent::ShownAgent;
     use rig_harness::settings::Settings;
 
@@ -292,8 +280,7 @@ fn hidden_parts_are_not_drawn_but_stay_among_the_items() {
     turn.show(StatusItem::new("cache", Side::Left, 60, 5).says("turn cache", Tone::Plain));
     turn.show(StatusItem::new("turn", Side::Left, 61, 5).says("turn 3s", Tone::Plain));
     app.world_mut().spawn((TurnOf(agent), turn));
-    draw_with(&mut app, agent, &items);
-    let (row, _) = input_bottom_row(&mut app);
+    let (row, _) = draw_with(&mut app, agent, &items);
     for shown in ["12k tok", "v2 out", "turn 3s"] {
         assert!(row.contains(shown), "{shown}: {row:?}");
     }
@@ -321,8 +308,7 @@ fn hidden_parts_are_not_drawn_but_stay_among_the_items() {
 
 #[test]
 fn an_input_spawned_after_startup_gets_the_status_line() {
-    use crate::tests::view_app_of;
-    use crate::{MainEditor, TuiViewPlugin};
+    use crate::TuiViewPlugin;
 
     let (mut app, agent) = view_app_of(|app| {
         app.add_plugins((TuiViewPlugin, StatusLinePlugin));
@@ -333,14 +319,12 @@ fn an_input_spawned_after_startup_gets_the_status_line() {
         MainEditor,
         TuiPanel::new(Placement::Bottom(Constraint::Length(3))),
     ));
-    draw_with(&mut app, agent, &[("model", Side::Left, "acme-model")]);
-    let (row, _) = input_bottom_row(&mut app);
+    let (row, _) = draw_with(&mut app, agent, &[("model", Side::Left, "acme-model")]);
     assert!(row.contains("acme-model"), "{row:?}");
 }
 
 #[test]
 fn without_the_terminal_view_the_status_line_plugin_adds_nothing() {
-    use crate::MainEditor;
     use rig_harness::settings::Settings;
 
     let mut app = App::new();
@@ -355,20 +339,15 @@ fn without_the_terminal_view_the_status_line_plugin_adds_nothing() {
 
 #[test]
 fn added_before_the_view_the_status_line_still_shows() {
-    use crate::tests::view_app_of;
-
     let (mut app, agent) = view_app_of(|app| {
         app.add_plugins((StatusLinePlugin, crate::TuiPlugin));
     });
-    draw_with(&mut app, agent, &[("model", Side::Left, "acme-model")]);
-    let (row, _) = input_bottom_row(&mut app);
+    let (row, _) = draw_with(&mut app, agent, &[("model", Side::Left, "acme-model")]);
     assert!(row.contains("acme-model"), "{row:?}");
 }
 
 #[test]
 fn a_part_hidden_while_running_goes_at_the_next_frame_and_parts_are_declared_or_drawn() {
-    use crate::tests::view_app_with;
-
     const DECLARED: StatusItem = StatusItem::new("budget", Side::Right, 35, 6);
     let (mut app, agent) = view_app_with(|app| {
         app.add_status_part(&DECLARED, "Budget");
@@ -377,8 +356,7 @@ fn a_part_hidden_while_running_goes_at_the_next_frame_and_parts_are_declared_or_
         ("model", Side::Left, "acme-model"),
         ("cost", Side::Right, "$0.12"),
     ];
-    draw_with(&mut app, agent, &items);
-    let (row, _) = input_bottom_row(&mut app);
+    let (row, _) = draw_with(&mut app, agent, &items);
     assert!(row.contains("$0.12"), "{row:?}");
 
     // No restart and no redraw asked for: the setting's change redraws.

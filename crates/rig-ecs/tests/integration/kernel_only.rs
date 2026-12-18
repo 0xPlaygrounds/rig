@@ -11,32 +11,29 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use bevy_ecs::message::Messages;
-use bevy_time::{Time, TimeUpdateStrategy, Virtual};
+use bevy_time::TimeUpdateStrategy;
 use rig_core::Model;
-use rig_core::ProviderResponseError;
-use rig_core::catalog::Catalog;
 use rig_core::completion::{Message, Reasoning, Section, ToolDefinition};
-use rig_core::effect::{EffectId, EffectRecord, HandlerKey, tool_key};
+use rig_core::effect::{EffectId, HandlerKey, tool_key};
 use rig_core::message::{ToolFunction, ToolName, UserContent};
-use rig_core::operation::Completion;
 use rig_core::providers::registry::ConnectOptions;
 use rig_core::serve::ErasedHandler;
-use rig_core::serve::adapters::{ModelAdapter, ToolAdapter};
-use rig_core::test_utils::{
-    MockError, MockRuntime, MockScript, MockStreamEvent, SilentStreamingClient,
-};
-use rig_ecs::effects::{Effects, Handler};
+use rig_core::serve::adapters::ToolAdapter;
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent, SilentStreamingClient};
+use rig_ecs::effects::Effects;
 use rig_ecs::prelude::*;
 use rig_ecs::session_log::SessionStore;
 use rig_memory::MemoryStore;
 use serde::Deserialize;
 
-/// How long a turn may take before the test gives up.
-const DEADLINE: Duration = Duration::from_secs(10);
+use crate::common::{
+    Ended, Written, a_turn_ended, advance, answer, answered_text, connection, kernel_app as kernel,
+    messages, need, need_ok, overloaded, records, run_until_wake as run_until, test_tool, tick,
+};
 
 /// Adds two numbers, counting its calls.
 struct Add(Arc<AtomicU32>);
@@ -47,106 +44,22 @@ struct AddArgs {
     b: i64,
 }
 
-impl Tool for Add {
-    const NAME: &'static str = "add";
-    type Args = AddArgs;
-    type Output = i64;
-    type Error = ToolExecutionError;
-
-    fn description(&self) -> String {
-        "Adds two integers.".to_owned()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": { "a": { "type": "integer" }, "b": { "type": "integer" } },
-            "required": ["a", "b"],
-        })
-    }
-
-    async fn call(&self, _: &mut ToolContext, args: AddArgs) -> Result<i64, ToolExecutionError> {
+test_tool!(
+    Add,
+    name = "add",
+    desc = "Adds two integers.",
+    args = AddArgs,
+    output = i64,
+    params = serde_json::json!({
+        "type": "object",
+        "properties": { "a": { "type": "integer" }, "b": { "type": "integer" } },
+        "required": ["a", "b"],
+    }),
+    call(self, _, args) => {
         self.0.fetch_add(1, Ordering::Relaxed);
         Ok(args.a + args.b)
     }
-}
-
-/// How each turn ended, in order.
-#[derive(Resource, Default)]
-struct Ended(Vec<TurnOutcome>);
-
-/// The records of the effects that settled, such as tool calls.
-#[derive(Resource, Default)]
-struct Settles(Vec<EffectRecord>);
-
-/// A headless kernel app on `store`, with its loop's wakes.
-fn kernel(store: &MemoryStore) -> (App, Receiver<()>) {
-    let (sender, wakes) = channel();
-    let mut app = App::new();
-    app.add_plugins(TaskPoolPlugin::default())
-        .insert_resource(Wake::new(move || {
-            sender.send(()).ok();
-        }))
-        .insert_resource(SessionStore::new(store.clone()))
-        .add_plugins((AgentPlugin, SessionLogPlugin))
-        .init_resource::<Ended>()
-        .init_resource::<Settles>()
-        .add_systems(
-            Last,
-            |mut recorded: MessageReader<EffectRecorded>, mut settles: ResMut<Settles>| {
-                settles
-                    .0
-                    .extend(recorded.read().map(|record| record.0.clone()));
-            },
-        )
-        .add_observer(
-            |settled: On<bevy_ecs::lifecycle::Add<Settled>>,
-             turns: Query<&TurnOutcome>,
-             mut log: ResMut<Ended>| {
-                log.0.extend(turns.get(settled.entity).cloned());
-            },
-        );
-    app.finish();
-    // A loop that sleeps for seconds counts its frames in full, as
-    // rig-harness's does; Bevy's default stops at 250 ms.
-    if let Some(mut time) = app.world_mut().get_resource_mut::<Time<Virtual>>() {
-        time.set_max_delta(Duration::from_secs(60));
-    }
-    (app, wakes)
-}
-
-/// Runs frames, sleeping until a wake between them, as a windowless loop
-/// does, until `done` or the deadline passed.
-fn run_until(app: &mut App, wakes: &Receiver<()>, done: impl Fn(&mut World) -> bool) {
-    let started = Instant::now();
-    while started.elapsed() < DEADLINE {
-        app.update();
-        if done(app.world_mut()) {
-            return;
-        }
-        wakes.recv_timeout(Duration::from_millis(100)).ok();
-    }
-}
-
-fn a_turn_ended(world: &mut World) -> bool {
-    !world.resource::<Ended>().0.is_empty()
-}
-
-/// `model` as the built-in catalog's DeepSeek model.
-fn connection(model: &Model<MockScript, MockRuntime>) -> Option<Connection> {
-    let spec = Catalog::builtin()
-        .resolve("deepseek/deepseek-flash")
-        .ok()?
-        .shared();
-    let handler = ErasedHandler::new(ModelAdapter::<Completion>::new(
-        spec.reference(),
-        model.clone(),
-    ));
-    Some(Connection {
-        spec,
-        handler: Handler(handler),
-    })
-}
+);
 
 /// An agent of `app` on `model`.
 fn connected(app: &mut App, model: &Model<MockScript, MockRuntime>) -> Option<Entity> {
@@ -159,19 +72,6 @@ fn ask(app: &mut App, agent: Entity) {
     app.update();
     app.world_mut()
         .trigger(Deliver::new(agent, "What is 2 + 3?", DeliveryMode::Steer));
-}
-
-fn messages(app: &App, agent: Entity) -> Vec<Message> {
-    app.world()
-        .get::<Conversation>(agent)
-        .map(|conversation| {
-            conversation
-                .messages()
-                .iter()
-                .map(|message| (**message).clone())
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// The agents of `app`, with their ids.
@@ -203,10 +103,7 @@ fn one_turn(
             MockStreamEvent::tool_call("call-2", "sub", serde_json::json!({})),
             MockStreamEvent::final_response_with_default_usage(),
         ],
-        vec![
-            MockStreamEvent::text("5"),
-            MockStreamEvent::final_response_with_default_usage(),
-        ],
+        answer("5"),
     ]);
     let agent = connected(&mut app, &model)?;
     ask(&mut app, agent);
@@ -217,18 +114,17 @@ fn one_turn(
 
 #[test]
 fn a_turn_ends_answered_after_one_tool_round() {
-    let turn = one_turn(&MemoryStore::default(), Effects::default());
-    assert!(turn.is_some(), "the built-in catalog lists the model");
-    let Some((mut app, agent, model, ran)) = turn else {
-        return;
-    };
-    let ended = &app.world().resource::<Ended>().0;
-    assert_eq!(ended.len(), 1, "{ended:?}");
-    let answer = match ended.first() {
-        Some(TurnOutcome::Answered(message)) => message.final_answer(),
-        _ => None,
-    };
-    assert_eq!(answer.as_deref(), Some("5"), "{ended:?}");
+    let (mut app, agent, model, ran) = need!(
+        one_turn(&MemoryStore::default(), Effects::default()),
+        "the built-in catalog lists the model"
+    );
+    assert_eq!(app.world().resource::<Ended>().0.len(), 1);
+    assert_eq!(
+        answered_text(&app).as_deref(),
+        Some("5"),
+        "{:?}",
+        app.world().resource::<Ended>().0
+    );
     assert_eq!(ran, 1, "the tool ran once");
     assert_eq!(model.request_count(), 2, "one tool round, then the answer");
     // The question, the tool calls, their results in call order and the answer.
@@ -271,17 +167,16 @@ fn a_turn_ends_answered_after_one_tool_round() {
 fn a_new_app_on_the_store_restores_the_conversation() {
     let store = MemoryStore::default();
     let last = Some(EffectId::from_raw(41));
-    let turn = one_turn(&store, Effects::continue_after(last));
-    assert!(turn.is_some(), "the built-in catalog lists the model");
-    let Some((mut app, agent, _, _)) = turn else {
-        return;
-    };
+    let (mut app, agent, _, _) = need!(
+        one_turn(&store, Effects::continue_after(last)),
+        "the built-in catalog lists the model"
+    );
     let said = messages(&app, agent);
     assert_eq!(said.len(), 4, "{said:?}");
     // The user's message, both model calls and both tool calls, the
     // refused one too, were recorded as they settled, numbered after the
     // given id.
-    let mut log = app.world().resource::<Settles>().0.clone();
+    let mut log = records(&app);
     log.sort_by_key(|record| record.id);
     let recorded: Vec<_> = log
         .iter()
@@ -307,9 +202,7 @@ fn a_new_app_on_the_store_restores_the_conversation() {
         agents.iter().map(|(_, id)| id.clone()).collect()
     };
     assert_eq!(ids(&after), ids(&before), "the same one agent");
-    let Some((again, _)) = after.first() else {
-        return;
-    };
+    let (again, _) = need!(after.first());
     assert_eq!(messages(&restored, *again), said);
 }
 
@@ -319,16 +212,7 @@ fn a_new_app_on_the_store_restores_the_conversation() {
 fn backing_off() -> Option<(App, Receiver<()>, Entity, Model<MockScript, MockRuntime>)> {
     let (mut app, wakes) = kernel(&MemoryStore::default());
     app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
-    let overloaded = ProviderResponseError::without_status("overloaded").with_transient(Some(true));
-    let model = Model::from_stream_turns([
-        vec![MockStreamEvent::Error(MockError::ProviderResponse(
-            overloaded,
-        ))],
-        vec![
-            MockStreamEvent::text("5"),
-            MockStreamEvent::final_response_with_default_usage(),
-        ],
-    ]);
+    let model = Model::from_stream_turns([overloaded(), answer("5")]);
     let agent = connected(&mut app, &model)?;
     ask(&mut app, agent);
     run_until(&mut app, &wakes, |world| {
@@ -337,24 +221,9 @@ fn backing_off() -> Option<(App, Receiver<()>, Entity, Model<MockScript, MockRun
     Some((app, wakes, agent, model))
 }
 
-/// Runs one frame `by` later on the app's clock, then a few with the
-/// clock still.
-fn advance(app: &mut App, by: Duration) {
-    app.insert_resource(TimeUpdateStrategy::ManualDuration(by));
-    app.update();
-    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
-    for _ in 0..3 {
-        app.update();
-    }
-}
-
 #[test]
 fn a_failed_call_is_sent_again_once_its_backoff_passed_on_the_clock() {
-    let started = backing_off();
-    assert!(started.is_some(), "the built-in catalog lists the model");
-    let Some((mut app, wakes, _, model)) = started else {
-        return;
-    };
+    let (mut app, wakes, _, model) = need!(backing_off(), "the built-in catalog lists the model");
     assert_eq!(
         model.request_count(),
         1,
@@ -366,12 +235,12 @@ fn a_failed_call_is_sent_again_once_its_backoff_passed_on_the_clock() {
     assert_eq!(model.request_count(), 1, "still waiting");
     advance(&mut app, Duration::from_secs(1));
     run_until(&mut app, &wakes, a_turn_ended);
-    let ended = &app.world().resource::<Ended>().0;
-    let answer = match ended.as_slice() {
-        [TurnOutcome::Answered(message)] => message.final_answer(),
-        _ => None,
-    };
-    assert_eq!(answer.as_deref(), Some("5"), "{ended:?}");
+    assert_eq!(
+        answered_text(&app).as_deref(),
+        Some("5"),
+        "{:?}",
+        app.world().resource::<Ended>().0
+    );
     assert_eq!(model.request_count(), 2);
 }
 
@@ -381,21 +250,11 @@ fn a_failed_call_is_sent_again_once_its_backoff_passed_on_the_clock() {
 fn a_plugins_unnamed_call_with_its_own_recovery_is_retried() {
     let (mut app, _wakes) = kernel(&MemoryStore::default());
     app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
-    let overloaded = ProviderResponseError::without_status("overloaded").with_transient(Some(true));
-    let model = Model::from_stream_turns([
-        vec![MockStreamEvent::Error(MockError::ProviderResponse(
-            overloaded,
-        ))],
-        vec![
-            MockStreamEvent::text("5"),
-            MockStreamEvent::final_response_with_default_usage(),
-        ],
-    ]);
-    let agent = connected(&mut app, &model);
-    assert!(agent.is_some(), "the built-in catalog lists the model");
-    let Some(agent) = agent else {
-        return;
-    };
+    let model = Model::from_stream_turns([overloaded(), answer("5")]);
+    let agent = need!(
+        connected(&mut app, &model),
+        "the built-in catalog lists the model"
+    );
     app.update();
     let world = app.world_mut();
     let turn = world.spawn(TurnOf(agent)).id();
@@ -442,26 +301,11 @@ fn a_recovery_on_a_turns_own_call_does_not_reset_its_retries() {
                 commands.entity(added.entity).insert(Recovery::default());
             },
         );
-    let failed = || {
-        let overloaded =
-            ProviderResponseError::without_status("overloaded").with_transient(Some(true));
-        vec![MockStreamEvent::Error(MockError::ProviderResponse(
-            overloaded,
-        ))]
-    };
-    let model = Model::from_stream_turns([
-        failed(),
-        failed(),
-        vec![
-            MockStreamEvent::text("5"),
-            MockStreamEvent::final_response_with_default_usage(),
-        ],
-    ]);
-    let agent = connected(&mut app, &model);
-    assert!(agent.is_some(), "the built-in catalog lists the model");
-    let Some(agent) = agent else {
-        return;
-    };
+    let model = Model::from_stream_turns([overloaded(), overloaded(), answer("5")]);
+    let agent = need!(
+        connected(&mut app, &model),
+        "the built-in catalog lists the model"
+    );
     ask(&mut app, agent);
     for _ in 0..200 {
         if a_turn_ended(app.world_mut()) {
@@ -480,11 +324,8 @@ fn a_recovery_on_a_turns_own_call_does_not_reset_its_retries() {
 
 #[test]
 fn an_interrupt_during_a_backoff_cancels_the_retry() {
-    let started = backing_off();
-    assert!(started.is_some(), "the built-in catalog lists the model");
-    let Some((mut app, _wakes, agent, model)) = started else {
-        return;
-    };
+    let (mut app, _wakes, agent, model) =
+        need!(backing_off(), "the built-in catalog lists the model");
     app.world_mut().trigger(StopTurn::new(agent));
     advance(&mut app, Duration::from_secs(5));
     assert!(
@@ -528,8 +369,10 @@ fn a_plugin_task_ends_as_done_and_the_exit_cancels_it() {
 /// `is` picks.
 fn find<D: Component>(app: &mut App, is: impl Fn(&D) -> bool) -> Option<Entity> {
     let mut found = app.world_mut().query::<(Entity, &D)>();
-    let found = found.iter(app.world()).find(|(_, data)| is(data));
-    found.map(|(entity, _)| entity)
+    found
+        .iter(app.world())
+        .find(|(_, data)| is(data))
+        .map(|(entity, _)| entity)
 }
 
 /// What another plugin added is turned off by inserting Bevy's
@@ -550,24 +393,25 @@ fn a_disabled_tool_or_section_gives_way_to_its_replacement() {
     for entity in picked.into_iter().flatten() {
         app.world_mut().entity_mut(entity).insert(Disabled);
     }
-    let (tool, name) = (Add(new.clone()), ToolName::new(<Add as Tool>::NAME));
-    assert!(name.is_ok());
-    let Ok(name) = name else { return };
+    let tool = Add(new.clone());
+    let name = need_ok!(ToolName::new(<Add as Tool>::NAME));
     let schema = Tool::parameters(&tool);
     let definition = ToolDefinition::new(name, Tool::description(&tool), schema);
     let handler = ErasedHandler::new(ToolAdapter::new(tool));
     // From a system: `commands.queue(move |world: &mut World| { .. })`.
-    let world = app.world_mut();
-    world.spawn_tool(definition, handler, ToolOptions::default());
+    app.world_mut()
+        .spawn_tool(definition, handler, ToolOptions::default());
     app.world_mut()
         .spawn(PromptSection::new(200, "rules", "the new rules"));
     let add = MockStreamEvent::tool_call("call-1", "add", serde_json::json!({ "a": 2, "b": 3 }));
-    let end = MockStreamEvent::final_response_with_default_usage;
-    let model =
-        Model::from_stream_turns([vec![add, end()], vec![MockStreamEvent::text("5"), end()]]);
-    let agent = connected(&mut app, &model);
-    assert!(agent.is_some(), "the built-in catalog lists the model");
-    let Some(agent) = agent else { return };
+    let model = Model::from_stream_turns([
+        vec![add, MockStreamEvent::final_response_with_default_usage()],
+        answer("5"),
+    ]);
+    let agent = need!(
+        connected(&mut app, &model),
+        "the built-in catalog lists the model"
+    );
     ask(&mut app, agent);
     run_until(&mut app, &wakes, a_turn_ended);
     let calls = (old.load(Ordering::Relaxed), new.load(Ordering::Relaxed));
@@ -575,8 +419,8 @@ fn a_disabled_tool_or_section_gives_way_to_its_replacement() {
     let prompt = model
         .requests()
         .first()
-        .and_then(|request| request.system_instructions().map(str::to_owned));
-    let prompt = prompt.unwrap_or_default();
+        .and_then(|request| request.system_instructions().map(str::to_owned))
+        .unwrap_or_default();
     assert!(
         prompt.contains("the new rules") && !prompt.contains("the old rules"),
         "{prompt}"
@@ -590,15 +434,9 @@ fn a_disabled_tool_or_section_gives_way_to_its_replacement() {
 fn a_plugin_reshapes_the_request_and_sends_the_turn_to_another_model() {
     let (mut app, wakes) = kernel(&MemoryStore::default());
     app.add_tool(Add(Arc::default()));
-    let answer = || {
-        vec![
-            MockStreamEvent::text("5"),
-            MockStreamEvent::final_response_with_default_usage(),
-        ]
-    };
     let (own, routed) = (
-        Model::from_stream_turns([answer()]),
-        Model::from_stream_turns([answer()]),
+        Model::from_stream_turns([answer("5")]),
+        Model::from_stream_turns([answer("5")]),
     );
     let route = connection(&routed);
     let reshape = move |mut calls: Query<&mut ModelRequest, (Added<Admitted>, With<TurnCall>)>| {
@@ -616,9 +454,10 @@ fn a_plugin_reshapes_the_request_and_sends_the_turn_to_another_model() {
         }
     };
     app.add_systems(AgentPass, reshape.in_set(Stage::Prepare));
-    let agent = connected(&mut app, &own);
-    assert!(agent.is_some(), "the built-in catalog lists the model");
-    let Some(agent) = agent else { return };
+    let agent = need!(
+        connected(&mut app, &own),
+        "the built-in catalog lists the model"
+    );
     ask(&mut app, agent);
     run_until(&mut app, &wakes, a_turn_ended);
     assert_eq!((own.request_count(), routed.request_count()), (0, 1));
@@ -713,13 +552,8 @@ fn a_prepare_edit_of_a_request_is_attributed_and_never_saved() {
         AgentPass,
         (note.in_set(PrepareSystems::Edit), read.in_set(Stage::Gate)),
     );
-    let model = Model::from_stream_turns([vec![
-        MockStreamEvent::text("5"),
-        MockStreamEvent::final_response_with_default_usage(),
-    ]]);
-    let Some(agent) = connected(&mut app, &model) else {
-        return;
-    };
+    let model = Model::from_stream_turns([answer("5")]);
+    let agent = need!(connected(&mut app, &model));
     app.world_mut()
         .entity_mut(agent)
         .insert(SystemPrompt("You add.".into()));
@@ -739,12 +573,13 @@ fn a_prepare_edit_of_a_request_is_attributed_and_never_saved() {
             ],
         },
     ]
-    .map(std::sync::Arc::new);
+    .map(Arc::new);
     assert_eq!(sent, Some(asked.as_slice()));
     // Neither the conversation nor its log has the plugin's entry.
     let by_x = |conversation: &rig_core::conversation::Conversation| {
-        let mut entries = conversation.entries();
-        entries.any(|entry| entry.author == Some(&Author::plugin("x")))
+        conversation
+            .entries()
+            .any(|entry| entry.author == Some(&Author::plugin("x")))
     };
     let kept = app.world().get::<Conversation>(agent);
     assert!(kept.is_some_and(|kept| kept.messages().len() == 2 && !by_x(kept)));
@@ -753,7 +588,7 @@ fn a_prepare_edit_of_a_request_is_attributed_and_never_saved() {
     let saved = Session::read(&store).map(|session| session.agents);
     assert!(saved.is_ok_and(
         |agents| !agents.is_empty() && agents.iter().all(|agent| !by_x(&agent.conversation))
-    ),);
+    ));
 }
 
 /// A plugin's mode, kept with its agent.
@@ -769,17 +604,13 @@ fn last_word(mut modes: Query<&mut Mode>) {
     }
 }
 
-#[test]
-fn a_saved_component_a_plugin_changes_in_last_on_the_exit_frame_is_saved() {
+fn check_exit_mode_saved(build: impl Fn(&MemoryStore) -> App) {
     let store = MemoryStore::default();
-    let (mut app, _wakes) = kernel(&store);
-    app.add_systems(Last, last_word.run_if(on_message::<AppExit>));
-    app.update();
-    let agent = agents(&mut app).first().map(|(agent, _)| *agent);
-    assert!(agent.is_some(), "the kernel spawns the first agent");
-    let Some(agent) = agent else {
-        return;
-    };
+    let mut app = build(&store);
+    let agent = need!(
+        agents(&mut app).first().map(|(agent, _)| *agent),
+        "the kernel spawns the first agent"
+    );
     if let Ok(mut agent) = app.world_mut().get_entity_mut(agent) {
         agent.insert(Mode(1));
     }
@@ -788,42 +619,35 @@ fn a_saved_component_a_plugin_changes_in_last_on_the_exit_frame_is_saved() {
     app.update();
     drop(app);
 
-    let (mut restored, _wakes) = kernel(&store);
-    restored.update();
+    let mut restored = build(&store);
     let mut modes = restored.world_mut().query::<&Mode>();
     let modes: Vec<u32> = modes.iter(restored.world()).map(|mode| mode.0).collect();
     assert_eq!(modes, [2]);
 }
 
 #[test]
-fn a_saved_component_changed_after_the_turns_stopped_on_exit_is_saved() {
-    let store = MemoryStore::default();
-    let (mut app, _wakes) = kernel(&store);
-    app.add_systems(
-        Last,
-        last_word
-            .after(rig_ecs::StopTurnsOnExit)
-            .run_if(on_message::<AppExit>),
-    );
-    app.update();
-    let agent = agents(&mut app).first().map(|(agent, _)| *agent);
-    assert!(agent.is_some(), "the kernel spawns the first agent");
-    let Some(agent) = agent else {
-        return;
-    };
-    if let Ok(mut agent) = app.world_mut().get_entity_mut(agent) {
-        agent.insert(Mode(1));
-    }
-    app.update();
-    app.world_mut().write_message(AppExit::Success);
-    app.update();
-    drop(app);
+fn a_saved_component_a_plugin_changes_in_last_on_the_exit_frame_is_saved() {
+    check_exit_mode_saved(|store| {
+        let (mut app, _wakes) = kernel(store);
+        app.add_systems(Last, last_word.run_if(on_message::<AppExit>));
+        app.update();
+        app
+    });
+}
 
-    let (mut restored, _wakes) = kernel(&store);
-    restored.update();
-    let mut modes = restored.world_mut().query::<&Mode>();
-    let modes: Vec<u32> = modes.iter(restored.world()).map(|mode| mode.0).collect();
-    assert_eq!(modes, [2]);
+#[test]
+fn a_saved_component_changed_after_the_turns_stopped_on_exit_is_saved() {
+    check_exit_mode_saved(|store| {
+        let (mut app, _wakes) = kernel(store);
+        app.add_systems(
+            Last,
+            last_word
+                .after(rig_ecs::StopTurnsOnExit)
+                .run_if(on_message::<AppExit>),
+        );
+        app.update();
+        app
+    });
 }
 
 /// A plugin's own schedule after `Last`.
@@ -849,25 +673,7 @@ fn after_last(store: &MemoryStore) -> App {
 
 #[test]
 fn a_saved_component_changed_in_a_plugin_schedule_after_last_on_the_exit_frame_is_saved() {
-    let store = MemoryStore::default();
-    let mut app = after_last(&store);
-    let agent = agents(&mut app).first().map(|(agent, _)| *agent);
-    assert!(agent.is_some(), "the kernel spawns the first agent");
-    let Some(agent) = agent else {
-        return;
-    };
-    if let Ok(mut agent) = app.world_mut().get_entity_mut(agent) {
-        agent.insert(Mode(1));
-    }
-    app.update();
-    app.world_mut().write_message(AppExit::Success);
-    app.update();
-    drop(app);
-
-    let mut restored = after_last(&store);
-    let mut modes = restored.world_mut().query::<&Mode>();
-    let modes: Vec<u32> = modes.iter(restored.world()).map(|mode| mode.0).collect();
-    assert_eq!(modes, [2]);
+    check_exit_mode_saved(after_last);
 }
 
 #[test]
@@ -896,25 +702,26 @@ fn unknown_tools_get_filtered_feedback_and_fail_the_turn_on_the_third_call() {
     // 3. `bash` three times in one reply.
     // 4. `secret` three times: a denied name fails a turn as a missing one.
     let single = |names: &[&str]| {
-        let calls = names.iter().map(|name| reply(vec![call("call", name)]));
-        calls.collect::<Vec<_>>()
+        names
+            .iter()
+            .map(|name| reply(vec![call("call", name)]))
+            .collect::<Vec<_>>()
     };
     let mut turns = single(&[
         "bash", "add", "plan", "plan", "plan", "secret", "add", "bash", "add", "bash",
     ]);
     turns.extend(single(&["bash", "bash"]));
-    turns.push(reply(vec![MockStreamEvent::text("done")]));
+    turns.push(answer("done"));
     turns.push(reply(["1", "2", "3"].map(|id| call(id, "bash")).to_vec()));
     turns.extend(single(&["secret", "secret", "secret"]));
     let model = Model::from_stream_turns(turns);
-    let agent = connected(&mut app, &model);
-    assert!(agent.is_some());
-    let Some(agent) = agent else { return };
+    let agent = need!(connected(&mut app, &model));
     // A definition no handler serves is offered all the same.
-    let plan =
-        ToolName::new("plan").map(|name| ToolDefinition::new(name, "", serde_json::json!({})));
-    assert!(plan.is_ok());
-    let Ok(plan) = plan else { return };
+    let plan = need_ok!(ToolName::new("plan").map(|name| ToolDefinition::new(
+        name,
+        "",
+        serde_json::json!({})
+    )));
     app.world_mut().spawn(ToolDef(Arc::new(plan)));
     app.world_mut()
         .entity_mut(agent)
@@ -961,7 +768,7 @@ fn unknown_tools_get_filtered_feedback_and_fail_the_turn_on_the_third_call() {
                 );
                 let notices = app
                     .world_mut()
-                    .resource_mut::<bevy_ecs::message::Messages<Notice>>()
+                    .resource_mut::<Messages<Notice>>()
                     .drain()
                     .any(|notice| {
                         notice.level == NoticeLevel::Error
@@ -974,8 +781,8 @@ fn unknown_tools_get_filtered_feedback_and_fail_the_turn_on_the_third_call() {
         expected.extend(refused.into_iter().map(feedback));
         let errors: Vec<String> = app
             .world()
-            .resource::<Settles>()
-            .0
+            .resource::<Written>()
+            .records
             .iter()
             .filter_map(|record| record.outcome.as_ref().err())
             .map(|error| error.message.clone())
@@ -1001,18 +808,11 @@ fn a_higher_unavailable_call_limit_lets_the_turn_go_on() {
         .iter()
         .map(|name| call(name))
         .collect();
-    turns.push(vec![
-        MockStreamEvent::text("done"),
-        MockStreamEvent::final_response_with_default_usage(),
-    ]);
+    turns.push(answer("done"));
     let model = Model::from_stream_turns(turns);
-    let agent = connected(&mut app, &model);
-    assert!(agent.is_some());
-    let Some(agent) = agent else { return };
+    let agent = need!(connected(&mut app, &model));
     ask(&mut app, agent);
-    run_until(&mut app, &wakes, |world| {
-        !world.resource::<Ended>().0.is_empty()
-    });
+    run_until(&mut app, &wakes, a_turn_ended);
     let ended = app.world().resource::<Ended>().0.last().cloned();
     assert!(matches!(ended, Some(TurnOutcome::Answered(_))), "{ended:?}");
     assert_eq!(model.request_count(), 5);
@@ -1032,9 +832,7 @@ fn a_budget_the_models_route_refuses_is_reset_with_a_warning() {
         let http = ConnectOptions::new().http(SilentStreamingClient);
         models.0.provide(vendor, http);
     }
-    let connection = models.connect("ollama/qwen3");
-    assert!(connection.is_ok(), "{:?}", connection.as_ref().err());
-    let Ok(connection) = connection else { return };
+    let connection = need_ok!(models.connect("ollama/qwen3"));
     let budget = ReasoningSetting(Some(Reasoning::Budget { tokens: 1024 }));
     let agent = spawn_root(app.world_mut(), (connection, budget)).id();
     app.world_mut().flush();
@@ -1103,25 +901,13 @@ struct Hang(Cleanup, Arc<Seen>);
 #[derive(Deserialize, schemars::JsonSchema)]
 struct NoArgs {}
 
-impl Tool for Hang {
-    const NAME: &'static str = "hang";
-    type Args = NoArgs;
-    type Output = String;
-    type Error = ToolExecutionError;
-
-    fn description(&self) -> String {
-        "Waits.".to_owned()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({ "type": "object", "properties": {} })
-    }
-
-    async fn call(
-        &self,
-        context: &mut ToolContext,
-        _: NoArgs,
-    ) -> Result<String, ToolExecutionError> {
+test_tool!(
+    Hang,
+    name = "hang",
+    desc = "Waits.",
+    args = NoArgs,
+    params = serde_json::json!({ "type": "object", "properties": {} }),
+    call(self, context, _) => {
         let _dropped = OnDrop(self.1.clone());
         let Some(token) = context.scope::<CancelToken>() else {
             return Err(ToolExecutionError::other("no cancel token"));
@@ -1147,7 +933,7 @@ impl Tool for Hang {
         drop(guard);
         Ok("cleaned up".to_owned())
     }
-}
+);
 
 /// A kernel app on a still clock whose agent's turn runs one `hang` call
 /// cleaning up as `cleanup` says, run until the call started. Its model
@@ -1195,13 +981,15 @@ fn again(app: &mut App, wakes: &Receiver<()>, agent: Entity, seen: &Seen) -> Opt
 /// The entities of the tasks left draining.
 fn drains(app: &mut App) -> Vec<Entity> {
     let world = app.world_mut();
-    let mut drains = world.query_filtered::<Entity, With<Draining>>();
-    drains.iter(world).collect()
+    world
+        .query_filtered::<Entity, With<Draining>>()
+        .iter(world)
+        .collect()
 }
 
 /// Whether no two records are of one effect, and one is of a `hang` call.
 fn settled_once(app: &App) -> bool {
-    let records = &app.world().resource::<Settles>().0;
+    let records = &app.world().resource::<Written>().records;
     let mut ids: Vec<EffectId> = records.iter().map(|record| record.id).collect();
     ids.sort_unstable();
     ids.dedup();
@@ -1211,11 +999,7 @@ fn settled_once(app: &App) -> bool {
 
 #[test]
 fn a_tool_that_does_not_ask_to_clean_up_is_dropped_at_once_on_a_stop() {
-    let started = hanging(Cleanup::Not);
-    assert!(started.is_some(), "the tool started");
-    let Some((mut app, wakes, agent, seen)) = started else {
-        return;
-    };
+    let (mut app, wakes, agent, seen) = need!(hanging(Cleanup::Not), "the tool started");
     stop(&mut app, agent);
     assert_eq!(seen.reason(), Some(CancelReason::Stopped(StopCause::User)));
     assert_eq!(draining(&mut app), 0, "nothing drains");
@@ -1226,11 +1010,7 @@ fn a_tool_that_does_not_ask_to_clean_up_is_dropped_at_once_on_a_stop() {
 
 #[test]
 fn a_tool_holding_a_cleanup_guard_cleans_up_and_a_second_stop_forces_one_that_hangs() {
-    let started = hanging(Cleanup::Quick);
-    assert!(started.is_some(), "the tool started");
-    let Some((mut app, wakes, agent, seen)) = started else {
-        return;
-    };
+    let (mut app, wakes, agent, seen) = need!(hanging(Cleanup::Quick), "the tool started");
     stop(&mut app, agent);
     assert_eq!(seen.reason(), Some(CancelReason::Stopped(StopCause::User)));
     // The turn ended at once; the cleanup finished on a still clock.
@@ -1244,16 +1024,10 @@ fn a_tool_holding_a_cleanup_guard_cleans_up_and_a_second_stop_forces_one_that_ha
     assert!(seen.cleaned.load(Ordering::Acquire));
     assert_eq!(draining(&mut app), 0);
 
-    let started = hanging(Cleanup::Stuck);
-    assert!(started.is_some(), "the tool started");
-    let Some((mut app, wakes, agent, seen)) = started else {
-        return;
-    };
+    let (mut app, wakes, agent, seen) = need!(hanging(Cleanup::Stuck), "the tool started");
     stop(&mut app, agent);
     assert_eq!(seen.reason(), Some(CancelReason::Stopped(StopCause::User)));
-    for _ in 0..3 {
-        app.update();
-    }
+    tick(&mut app, 3);
     assert_eq!(draining(&mut app), 1, "it drains past the stop");
     assert!(!seen.dropped.load(Ordering::Acquire));
     // The agent is idle now: a second stop drops what drains.
@@ -1266,11 +1040,7 @@ fn a_tool_holding_a_cleanup_guard_cleans_up_and_a_second_stop_forces_one_that_ha
 
 #[test]
 fn a_draining_tool_is_dropped_once_its_grace_passed_on_the_clock() {
-    let started = hanging(Cleanup::Stuck);
-    assert!(started.is_some(), "the tool started");
-    let Some((mut app, wakes, agent, seen)) = started else {
-        return;
-    };
+    let (mut app, wakes, agent, seen) = need!(hanging(Cleanup::Stuck), "the tool started");
     stop(&mut app, agent);
     advance(&mut app, DRAIN_GRACE - Duration::from_secs(1));
     assert_eq!(draining(&mut app), 1, "still within its grace");
@@ -1316,10 +1086,11 @@ fn ending_a_call_cancels_its_open_children_and_theirs() {
     app.add_observer(despawn_open_children::<Nested>);
     let agent = spawn_root(app.world_mut(), ()).id();
     app.update();
-    assert!(wait().is_some(), "`wait` is a tool name");
-    let (Some(first), Some(second), Some(third)) = (wait(), wait(), wait()) else {
-        return;
-    };
+    let (first, second, third) = (
+        need!(wait(), "`wait` is a tool name"),
+        need!(wait()),
+        need!(wait()),
+    );
     let parent = app.world_mut().spawn((first, ForAgent(agent))).id();
     let parent_token = token_of(&mut app, &wakes, parent);
     let child = app
@@ -1346,11 +1117,7 @@ fn ending_a_call_cancels_its_open_children_and_theirs() {
 
 #[test]
 fn a_stop_forces_what_an_earlier_stop_left_draining_and_lets_its_own_call_drain() {
-    let started = hanging(Cleanup::Stuck);
-    assert!(started.is_some(), "the tool started");
-    let Some((mut app, wakes, agent, seen)) = started else {
-        return;
-    };
+    let (mut app, wakes, agent, seen) = need!(hanging(Cleanup::Stuck), "the tool started");
     let first = again(&mut app, &wakes, agent, &seen);
     assert!(first.is_some(), "the second turn's call started");
     let earlier = drains(&mut app);
@@ -1395,27 +1162,19 @@ fn watch_call_lifecycle(app: &mut App) {
 
 #[test]
 fn a_failed_turn_cancels_its_guarded_call_which_settles_once() {
-    let started = hanging(Cleanup::Quick);
-    assert!(started.is_some(), "the tool started");
-    let Some((mut app, wakes, agent, seen)) = started else {
-        return;
-    };
+    let (mut app, wakes, agent, seen) = need!(hanging(Cleanup::Quick), "the tool started");
     watch_call_lifecycle(&mut app);
-    let call = {
-        let mut calls = app
-            .world_mut()
-            .query_filtered::<Entity, With<ToolRequest>>();
-        calls.iter(app.world()).next()
-    };
-    assert!(call.is_some(), "the call exists");
-    let Some(call) = call else {
-        return;
-    };
-    let turn = app.world().get::<ActiveTurn>(agent).map(ActiveTurn::turn);
-    assert!(turn.is_some(), "the turn runs");
-    let Some(turn) = turn else {
-        return;
-    };
+    let call = need!(
+        app.world_mut()
+            .query_filtered::<Entity, With<ToolRequest>>()
+            .iter(app.world())
+            .next(),
+        "the call exists"
+    );
+    let turn = need!(
+        app.world().get::<ActiveTurn>(agent).map(ActiveTurn::turn),
+        "the turn runs"
+    );
     let failed = TurnOutcome::Failed(rig_ecs::agent::TurnFailure::final_failure(
         "the test failed it",
     ));
@@ -1437,26 +1196,18 @@ fn a_failed_turn_cancels_its_guarded_call_which_settles_once() {
 
 #[test]
 fn the_exit_cancels_every_open_call_and_keeps_the_first_reason_of_what_drains() {
-    let started = hanging(Cleanup::Stuck);
-    assert!(started.is_some(), "the tool started");
-    let Some((mut app, wakes, agent, seen)) = started else {
-        return;
-    };
+    let (mut app, wakes, agent, seen) = need!(hanging(Cleanup::Stuck), "the tool started");
     add_wait(&mut app);
     let first = again(&mut app, &wakes, agent, &seen);
     assert!(first.is_some(), "the second turn's call started");
     watch_call_lifecycle(&mut app);
-    let second_call = {
-        let mut calls = app
-            .world_mut()
-            .query_filtered::<Entity, (With<ToolRequest>, Without<Settled>)>();
-        calls.iter(app.world()).next()
-    };
+    let second_call = app
+        .world_mut()
+        .query_filtered::<Entity, (With<ToolRequest>, Without<Settled>)>()
+        .iter(app.world())
+        .next();
     assert!(second_call.is_some(), "the second call is open");
-    assert!(wait().is_some(), "`wait` is a tool name");
-    let Some(request) = wait() else {
-        return;
-    };
+    let request = need!(wait(), "`wait` is a tool name");
     let open_entity = app.world_mut().spawn((request, ForAgent(agent))).id();
     let open = token_of(&mut app, &wakes, open_entity);
     assert_eq!(draining(&mut app), 1, "the first call drains");
@@ -1478,11 +1229,8 @@ fn the_exit_cancels_every_open_call_and_keeps_the_first_reason_of_what_drains() 
 
     // A guarded task that finishes cleanup on Exit completes its cleanup
     // during shutdown rather than being immediately dropped.
-    let quick = hanging(Cleanup::Quick);
-    assert!(quick.is_some(), "the guarded exit tool started");
-    let Some((mut app, _, _, quick_seen)) = quick else {
-        return;
-    };
+    let (mut app, _, _, quick_seen) =
+        need!(hanging(Cleanup::Quick), "the guarded exit tool started");
     watch_call_lifecycle(&mut app);
     app.world_mut().write_message(AppExit::Success);
     app.update();
@@ -1501,11 +1249,7 @@ fn the_exit_cancels_every_open_call_and_keeps_the_first_reason_of_what_drains() 
 
 #[test]
 fn the_exit_drops_work_that_released_its_cleanup_guard_without_waiting_out_its_grace() {
-    let started = hanging(Cleanup::Release);
-    assert!(started.is_some(), "the tool started");
-    let Some((mut app, _, _, seen)) = started else {
-        return;
-    };
+    let (mut app, _, _, seen) = need!(hanging(Cleanup::Release), "the tool started");
     app.world_mut().write_message(AppExit::Success);
     let exiting = Instant::now();
     app.update();

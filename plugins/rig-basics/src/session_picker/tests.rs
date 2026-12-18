@@ -17,6 +17,32 @@ use rig_harness::pick::{Chosen, Pick, PickPlugin, Picked};
 #[derive(Resource, Default)]
 struct Seen(Vec<SessionPicked>);
 
+fn picker_app(home: &Home, setup: impl FnOnce(&mut App)) -> App {
+    let mut app = App::new();
+    app.add_plugins((
+        TaskPoolPlugin::default(),
+        AgentPlugin,
+        PickPlugin,
+        SessionPickerPlugin,
+    ))
+    .insert_resource(RigHome(home.clone()))
+    .init_resource::<Seen>()
+    .add_observer(
+        |picked: On<Picked>, named: Query<&SessionPicked>, mut seen: ResMut<Seen>| {
+            seen.0.extend(named.get(picked.entity).cloned());
+        },
+    );
+    setup(&mut app);
+    app
+}
+
+fn picker_labels(world: &World, picker: Entity) -> Vec<String> {
+    world
+        .get::<Picker>(picker)
+        .map(|it| it.items.iter().map(|i| i.label.clone()).collect())
+        .unwrap_or_default()
+}
+
 /// Saves session `n` of `home`: one message, listed as `session n`,
 /// changed at `n` ms, with `data` as its listed values.
 fn saved(home: &Home, n: u64, data: &[(&str, &str)]) -> SessionId {
@@ -77,17 +103,9 @@ fn a_session_picker_fills_previews_filters_on_listed_values_and_names_the_pick()
     let (Some(running), Some(newest), Some(goal_id)) = (ids.first(), ids.last(), ids.get(6)) else {
         return;
     };
-    let mut app = App::new();
-    app.add_plugins((TaskPoolPlugin::default(), AgentPlugin, PickPlugin))
-        .add_plugins(SessionPickerPlugin)
-        .insert_resource(RigHome(home.clone()))
-        .insert_resource(SessionPaths(home.session(running)))
-        .init_resource::<Seen>()
-        .add_observer(
-            |picked: On<Picked>, named: Query<&SessionPicked>, mut seen: ResMut<Seen>| {
-                seen.0.extend(named.get(picked.entity).cloned());
-            },
-        );
+    let mut app = picker_app(&home, |app| {
+        app.insert_resource(SessionPaths(home.session(running)));
+    });
     let picker = app
         .world_mut()
         .spawn((
@@ -102,14 +120,7 @@ fn a_session_picker_fills_previews_filters_on_listed_values_and_names_the_pick()
             .get::<Picker>(picker)
             .is_some_and(|it| it.items.len() == 19)
     });
-    let labels = |world: &World| -> Vec<String> {
-        let items = world.get::<Picker>(picker).map(|it| it.items.clone());
-        items
-            .unwrap_or_default()
-            .into_iter()
-            .map(|it| it.label)
-            .collect()
-    };
+    let labels = |world: &World| picker_labels(world, picker);
     assert!(filled, "{:?}", labels(app.world()));
     let shown = labels(app.world());
     assert_eq!(shown.first().map(String::as_str), Some("session 20"));
@@ -173,26 +184,14 @@ fn mark(mut pickers: Query<&mut Picker, Changed<Picker>>) {
 fn a_system_after_the_fill_relabels_the_items() {
     let home = scratch_home("rig-harness-session-picker-labels");
     let ids: Vec<SessionId> = (1..=3).map(|n| saved(&home, n, &[])).collect();
-    let mut app = App::new();
-    app.add_plugins((TaskPoolPlugin::default(), AgentPlugin, PickPlugin))
-        .add_plugins(SessionPickerPlugin)
-        .add_systems(Update, mark.after(SessionPickerSystems))
-        .insert_resource(RigHome(home.clone()))
-        .init_resource::<Seen>()
-        .add_observer(
-            |picked: On<Picked>, named: Query<&SessionPicked>, mut seen: ResMut<Seen>| {
-                seen.0.extend(named.get(picked.entity).cloned());
-            },
-        );
+    let mut app = picker_app(&home, |app| {
+        app.add_systems(Update, mark.after(SessionPickerSystems));
+    });
     let picker = app
         .world_mut()
         .spawn((Picker::new("Resume"), SessionPicker::default()))
         .id();
-    let labels = |world: &World| -> Vec<String> {
-        let items = world.get::<Picker>(picker).map(|it| it.items.clone());
-        let items = items.unwrap_or_default().into_iter();
-        items.map(|it| it.label).collect()
-    };
+    let labels = |world: &World| picker_labels(world, picker);
     let filled = until(&mut app, |world| labels(world).len() == 3);
     assert!(filled, "{:?}", labels(app.world()));
     app.update();

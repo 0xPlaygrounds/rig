@@ -21,6 +21,7 @@ use rig_harness_test_support::{
 use super::*;
 use crate::approval::{ApprovalPlugin, NeedsApproval};
 use crate::telemetry::usage::{UnknownSpend, UsagePlugin};
+use crate::test_support::{need_ok, store_logs};
 
 mod tools;
 
@@ -227,27 +228,14 @@ fn a_failure_before_the_prompt_went_out_does_not_fail_an_answered_run() {
 #[test]
 fn a_failed_headless_run_names_the_unanswered_message() {
     let model = Model::from_stream_turns([[MockStreamEvent::error("no credit")]]);
-    let lines = Lines::default();
-    let invoked = Invocation {
-        print: Some("Explain this failure. OPENAI_API_KEY=sk-proj-abcdefghijklmnop1234".to_owned()),
-        ..Invocation::default()
-    };
-    let (mut app, _) = noting(&MemoryStore::default(), invoked);
-    app.insert_resource(scripted_models([(MODEL, &model)]))
-        .insert_resource(Printed::to(lines.clone()))
+    let prompt = "Explain this failure. OPENAI_API_KEY=sk-proj-abcdefghijklmnop1234";
+    let (app, lines) = one_shot_stderr(prompt, None, &model, |app| {
         // The key it said is redacted where it came in.
-        .add_plugins((ExitPlugin, PrintPlugin, crate::redact::RedactPlugin));
-    app.finish();
-    app.cleanup();
-    run_until(&mut app, |_| false);
+        app.add_plugins(crate::redact::RedactPlugin);
+    });
     assert_eq!(app.should_exit(), Some(AppExit::from_code(1)));
     assert_eq!(model.request_count(), 1);
-    let bytes = lines
-        .0
-        .lock()
-        .map(|lines| lines.clone())
-        .unwrap_or_default();
-    let stderr = String::from_utf8_lossy(&bytes);
+    let stderr = lines.raw_string();
     assert!(
         stderr.lines().any(
             |line| line == "rig: not answered: Explain this failure. OPENAI_API_KEY=‹SECRET_1›"
@@ -261,31 +249,16 @@ fn a_failed_headless_run_names_the_unanswered_message() {
 #[test]
 fn a_reasoning_effort_the_model_cannot_take_is_reset_on_stderr_and_answered() {
     let model = answering(&["done"]);
-    let lines = Lines::default();
-    let invoked = Invocation {
-        print: Some("go".to_owned()),
-        ..Invocation::default()
-    };
-    let (mut app, _) = noting(&MemoryStore::default(), invoked);
     // The scripted model does not reason; the effort comes with it, as
     // `[model] effort` does.
     let high = ReasoningSetting(Some(Effort::High.into()));
-    app.insert_resource(scripted_models([(MODEL, &model)]))
-        .insert_resource(Printed::to(lines.clone()))
-        .add_plugins((ExitPlugin, PrintPlugin))
-        .add_observer(move |added: On<Add<Connection>>, mut commands: Commands| {
+    let (app, lines) = one_shot_stderr("go", None, &model, |app| {
+        app.add_observer(move |added: On<Add<Connection>>, mut commands: Commands| {
             commands.entity(added.entity).insert(high);
         });
-    app.finish();
-    app.cleanup();
-    run_until(&mut app, |_| false);
+    });
     assert_eq!(app.should_exit(), Some(AppExit::Success));
-    let bytes = lines
-        .0
-        .lock()
-        .map(|lines| lines.clone())
-        .unwrap_or_default();
-    let stderr = String::from_utf8_lossy(&bytes);
+    let stderr = lines.raw_string();
     assert!(
         stderr
             .lines()
@@ -571,9 +544,11 @@ fn an_exit_during_a_held_start_leaves_the_restored_turn() {
         assert_eq!(app.should_exit(), Some(ExitReason::Signal.exit()));
         assert_eq!(second.request_count(), 0);
         drop(app);
-        let in_place = (carry_on, answer_in_place).in_set(Stage::Gate);
-        let (mut app, _) = scripted(&store, (&third, false), None, in_place);
-        assert_eq!(ended(&mut app), answered("hello"), "{with_the_last}");
+        assert_eq!(
+            resume_in_place(&store, &third),
+            answered("hello"),
+            "{with_the_last}"
+        );
         assert_eq!(third.request_count(), 0);
     }
 }
@@ -601,10 +576,7 @@ fn an_exit_during_a_held_start_at_a_terminal_leaves_the_restored_turn() {
     run_until(&mut app, |_| false);
     assert_eq!(app.should_exit(), Some(ExitReason::Signal.exit()));
     drop(app);
-    let third = silent();
-    let in_place = (carry_on, answer_in_place).in_set(Stage::Gate);
-    let (mut app, _) = scripted(&store, (&third, false), None, in_place);
-    assert_eq!(ended(&mut app), answered("hello"));
+    assert_eq!(resume_in_place(&store, &silent()), answered("hello"));
 }
 
 /// A `/command` waits for the start as any prompt does: a skill's starts a
@@ -692,10 +664,7 @@ fn a_json_exit_during_a_held_start_closes_the_restored_turn_it_leaves() {
     let outcome = ends.first().map(|end| at(end, "outcome").clone());
     assert_eq!(outcome, Some(json!("stopped")));
     drop(app);
-    let third = silent();
-    let in_place = (carry_on, answer_in_place).in_set(Stage::Gate);
-    let (mut app, _) = scripted(&store, (&third, false), None, in_place);
-    assert_eq!(ended(&mut app), answered("hello"));
+    assert_eq!(resume_in_place(&store, &silent()), answered("hello"));
 }
 
 /// A run refused as it starts, such as for its settings, leaves the turn
@@ -715,10 +684,7 @@ fn a_refused_run_leaves_the_restored_turn_to_the_next_run() {
     assert_eq!(app.should_exit(), Some(AppExit::from_code(2)));
     assert_eq!(refused.request_count(), 0);
     drop(app);
-    let next = silent();
-    let in_place = (carry_on, answer_in_place).in_set(Stage::Gate);
-    let (mut app, _) = scripted(&store, (&next, false), None, in_place);
-    assert_eq!(ended(&mut app), answered("hello"));
+    assert_eq!(resume_in_place(&store, &silent()), answered("hello"));
 }
 
 /// A long-lived `--json` run refused as it starts reads no request: its
@@ -740,49 +706,24 @@ fn a_refused_json_run_ends_refused_whatever_its_input() {
     assert_eq!(app.should_exit(), Some(AppExit::from_code(2)));
 }
 
-/// A long-lived `--json` run with `options` besides `--json`, its lines and
-/// the sender of its request lines, before its first frame.
-fn json_conversation(
-    model: Option<&str>,
-    options: Vec<(String, Option<String>)>,
-) -> (App, Lines, Sender<Result<Vec<u8>, TooLarge>>) {
-    let invoked = Invocation {
-        model: model.map(str::to_owned),
-        flags: [vec![(JSON.to_owned(), None)], options].concat(),
-        ..Invocation::default()
-    };
-    let lines = Lines::default();
-    let (input, requests) = JsonIn::channel();
-    let (mut app, _) = noting(&MemoryStore::default(), invoked);
-    app.insert_resource(JsonOut::new(lines.clone()))
-        .insert_resource(requests)
-        .insert_resource(scripted_models([(MODEL, &silent())]))
-        .add_plugins((SessionLogPlugin, ExitPlugin, PrintPlugin));
-    app.finish();
-    app.cleanup();
-    (app, lines, input)
-}
-
-/// Ends the run's input, and runs frames until the run has started
-/// reading it and seen its end, and one more, in which an exit it asked
-/// for shows.
-fn end_input(app: &mut App, input: Sender<Result<Vec<u8>, TooLarge>>) {
-    drop(input);
-    run_until(app, |world| {
-        let mut reading = world.query_filtered::<(), (With<Requests>, With<Running>)>();
-        !world.contains_resource::<JsonIn>() && reading.iter(world).next().is_none()
-    });
-    if app.should_exit().is_none() {
-        app.update();
-    }
-}
-
-/// The code and the error of the run's `exit` line.
-fn exit_line(lines: &Lines) -> Option<(Value, String)> {
-    let exits = lines.of("exit");
-    let exit = exits.first()?;
-    let error = at(exit, "error").as_str().unwrap_or_default();
-    Some((at(exit, "code").clone(), error.to_owned()))
+fn held_start_eof(flags: Vec<(String, Option<String>)>) -> JsonTestRun {
+    let model = silent();
+    let mut run = JsonTestRun::start(
+        JsonOpts {
+            model: Some(&model),
+            flags,
+            cleanup: true,
+            skip_update: true,
+            ..Default::default()
+        },
+        |_| {},
+    );
+    let starting = run.app.world_mut().spawn(Starting).id();
+    run.end_input();
+    assert_eq!(run.app.should_exit(), None, "the start is not over");
+    run.app.world_mut().despawn(starting);
+    run_until(&mut run.app, |_| false);
+    run
 }
 
 /// A long-lived `--json` run whose input ended while a plugin held its
@@ -790,18 +731,12 @@ fn exit_line(lines: &Lines) -> Option<(Value, String)> {
 /// no tool has, with its `exit` line.
 #[test]
 fn a_json_run_whose_input_ended_as_it_started_still_refuses_an_unknown_tool() {
-    let tools = (
+    let run = held_start_eof(vec![(
         rig_harness::run::TOOLS.to_owned(),
         Some("nosuch".to_owned()),
-    );
-    let (mut app, lines, input) = json_conversation(None, vec![tools]);
-    let starting = app.world_mut().spawn(Starting).id();
-    end_input(&mut app, input);
-    assert_eq!(app.should_exit(), None, "the start is not over");
-    app.world_mut().despawn(starting);
-    run_until(&mut app, |_| false);
-    assert_eq!(app.should_exit(), Some(AppExit::from_code(2)));
-    let exit = exit_line(&lines);
+    )]);
+    assert_eq!(run.app.should_exit(), Some(AppExit::from_code(2)));
+    let exit = run.exit_line();
     assert!(
         matches!(&exit, Some((code, error)) if *code == 2 && error.contains("unknown tool `nosuch`")),
         "{exit:?}"
@@ -812,14 +747,9 @@ fn a_json_run_whose_input_ended_as_it_started_still_refuses_an_unknown_tool() {
 /// no `exit` line.
 #[test]
 fn a_json_run_whose_input_ended_as_it_started_ends_cleanly_once_started() {
-    let (mut app, lines, input) = json_conversation(None, Vec::new());
-    let starting = app.world_mut().spawn(Starting).id();
-    end_input(&mut app, input);
-    assert_eq!(app.should_exit(), None, "the start is not over");
-    app.world_mut().despawn(starting);
-    run_until(&mut app, |_| false);
-    assert_eq!(app.should_exit(), Some(AppExit::Success));
-    assert_eq!(lines.of("exit"), Vec::<Value>::new());
+    let run = held_start_eof(Vec::new());
+    assert_eq!(run.app.should_exit(), Some(AppExit::Success));
+    assert_eq!(run.lines.of("exit"), Vec::<Value>::new());
 }
 
 /// Input that ends while the run waits to see whether its model connected
@@ -827,24 +757,26 @@ fn a_json_run_whose_input_ended_as_it_started_ends_cleanly_once_started() {
 /// refused, with its `exit` line.
 #[test]
 fn a_json_run_whose_input_ended_as_its_model_connected_still_refuses_the_model() {
-    let (mut app, lines, input) = json_conversation(Some("nosuch/x"), Vec::new());
-    app.update();
-    let step = app.world().resource::<Run>().step;
+    let model = silent();
+    let mut run = JsonTestRun::start(
+        JsonOpts {
+            model: Some(&model),
+            named_model: Some("nosuch/x".to_owned()),
+            cleanup: true,
+            skip_update: true,
+            ..Default::default()
+        },
+        |_| {},
+    );
+    run.app.update();
+    let step = run.app.world().resource::<Run>().step;
     assert!(matches!(step, Step::Connecting { .. }), "not connecting");
     // The input ends in this very step, whatever the reader's thread does.
-    let world = app.world_mut();
-    let requests = world
-        .query_filtered::<Entity, With<Requests>>()
-        .single(world);
-    assert!(requests.is_ok());
-    if let Ok(requests) = requests {
-        world.entity_mut(requests).remove::<Running>();
-    }
-    world.flush();
-    drop(input);
-    run_until(&mut app, |_| false);
-    assert_eq!(app.should_exit(), Some(AppExit::from_code(2)));
-    let exit = exit_line(&lines);
+    end_requests(run.app.world_mut());
+    run.close_input();
+    run_until(&mut run.app, |_| false);
+    assert_eq!(run.app.should_exit(), Some(AppExit::from_code(2)));
+    let exit = run.exit_line();
     assert!(
         matches!(&exit, Some((code, error)) if *code == 2 && error.contains("nosuch/x")),
         "{exit:?}"
@@ -910,6 +842,15 @@ fn a_run_killed_two_frames_in_is_resumed_stopped() {
         order.iter().all(Option::is_some) && order.is_sorted(),
         "{sent}"
     );
+}
+
+fn resume_in_place(
+    store: &MemoryStore,
+    model: &Model<MockScript, MockRuntime>,
+) -> Vec<(Option<String>, u8, Option<String>)> {
+    let in_place = (carry_on, answer_in_place).in_set(Stage::Gate);
+    let (mut app, _) = scripted(store, (model, false), None, in_place);
+    ended(&mut app)
 }
 
 /// Lets each restored turn carry on, as a plugin that recovers it does.
@@ -1273,9 +1214,7 @@ fn a_prompt_takes_what_is_piped_in_however_late() {
 /// waiting once it is interrupted, as by a signal or its launcher's death.
 #[test]
 fn an_interrupted_run_stops_waiting_for_stdin() {
-    let Ok((silent, writer)) = std::io::pipe() else {
-        return;
-    };
+    let (silent, writer) = need_ok!(std::io::pipe());
     let since = std::time::Instant::now();
     let interrupted = move || since.elapsed() > Duration::from_millis(100);
     let waited = with_piped("", silent, PIPED_LIMIT, Builder::new(), interrupted);
@@ -1374,10 +1313,14 @@ impl Write for Lines {
 }
 
 impl Lines {
+    fn raw_string(&self) -> String {
+        let bytes = self.0.lock().map(|lines| lines.clone()).unwrap_or_default();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
     /// Each line, parsed; `Null` for one that is not JSON.
     fn parsed(&self) -> Vec<Value> {
-        let bytes = self.0.lock().map(|lines| lines.clone()).unwrap_or_default();
-        String::from_utf8_lossy(&bytes)
+        self.raw_string()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap_or(Value::Null))
             .collect()
@@ -1385,18 +1328,74 @@ impl Lines {
 
     /// Each line, as text.
     fn text(&self) -> Vec<String> {
-        let bytes = self.0.lock().map(|lines| lines.clone()).unwrap_or_default();
-        String::from_utf8_lossy(&bytes)
-            .lines()
-            .map(str::to_owned)
-            .collect()
+        self.raw_string().lines().map(str::to_owned).collect()
     }
 
     /// The lines of type `kind`.
     fn of(&self, kind: &str) -> Vec<Value> {
-        let lines = self.parsed().into_iter();
-        lines.filter(|line| at(line, "type") == kind).collect()
+        self.parsed()
+            .into_iter()
+            .filter(|line| at(line, "type") == kind)
+            .collect()
     }
+
+    fn first_of(&self, kind: &str) -> Value {
+        self.of(kind).into_iter().next().unwrap_or_default()
+    }
+
+    fn kinds(&self) -> Vec<String> {
+        self.parsed()
+            .iter()
+            .filter_map(|line| at(line, "type").as_str().map(str::to_owned))
+            .collect()
+    }
+
+    fn exit_line(&self) -> Option<(Value, String)> {
+        let exits = self.of("exit");
+        let exit = exits.first()?;
+        let error = at(exit, "error").as_str().unwrap_or_default();
+        Some((at(exit, "code").clone(), error.to_owned()))
+    }
+
+    fn exit_fields(&self) -> Option<[Value; 3]> {
+        self.of("exit")
+            .first()
+            .map(|exit| ["code", "answer", "error"].map(|key| at(exit, key).clone()))
+    }
+
+    fn last_line(&self) -> Value {
+        self.parsed().pop().unwrap_or_default()
+    }
+}
+
+fn end_requests(world: &mut World) {
+    let requests = world
+        .query_filtered::<Entity, With<Requests>>()
+        .single(world);
+    assert!(requests.is_ok());
+    if let Ok(requests) = requests {
+        world.entity_mut(requests).remove::<Running>();
+    }
+    world.flush();
+}
+
+fn end_codes(app: &App) -> Vec<u8> {
+    app.world()
+        .resource::<Ends>()
+        .0
+        .iter()
+        .map(|ended| ended.code)
+        .collect()
+}
+
+fn flush_world(lines: &Lines) -> World {
+    let mut world = World::new();
+    world.insert_resource(JsonOut::new(lines.clone()));
+    world.init_resource::<LinesRead>();
+    world.init_resource::<Messages<Notice>>();
+    world.init_resource::<Messages<Recalled>>();
+    world.init_resource::<Messages<StreamDelta>>();
+    world
 }
 
 /// The field `key` of `line`, `Null` without one.
@@ -1408,47 +1407,166 @@ fn at<'a>(line: &'a Value, key: &str) -> &'a Value {
 #[derive(Component)]
 struct Waiting;
 
-/// A long-lived `--json` run on `model` whose `wait` tool the test
-/// answers, each call approved first with `approve`; its lines, and the
-/// sender of its request lines.
-fn json_run(
-    model: &Model<MockScript, MockRuntime>,
+#[derive(Default)]
+struct JsonOpts<'a> {
+    store: Option<&'a MemoryStore>,
+    model: Option<&'a Model<MockScript, MockRuntime>>,
+    named_model: Option<String>,
+    flags: Vec<(String, Option<String>)>,
+    wait_tool: bool,
     approve: bool,
-) -> (App, Receiver<()>, Lines, Sender<Result<Vec<u8>, TooLarge>>) {
-    let lines = Lines::default();
-    let (input, requests) = JsonIn::channel();
-    let invoked = Invocation {
-        flags: vec![(JSON.to_owned(), None)],
-        ..Invocation::default()
-    };
-    let (mut app, wakes) = noting(&MemoryStore::default(), invoked);
-    app.insert_resource(JsonOut::new(lines.clone()))
-        .insert_resource(requests)
-        .insert_resource(scripted_models([(MODEL, model)]))
-        .add_plugins((SessionLogPlugin, ExitPlugin, PrintPlugin))
-        .add_open_tool(
-            "wait",
-            "Wait.",
-            ToolOptions::default(),
-            |called: On<ToolCalled<Value>>, mut commands: Commands| {
-                commands.entity(called.call).insert(Waiting);
-            },
-        );
-    if approve {
-        let ask = |calls: Query<Entity, (ReadyToStart, ToolCalls)>, mut commands: Commands| {
-            for call in &calls {
-                let approval = NeedsApproval::add("test", "It waits.");
-                commands.entity(call).queue(approval);
-            }
+    cleanup: bool,
+    skip_update: bool,
+    check_conflicts: bool,
+}
+
+/// A running long-lived `--json` test harness.
+struct JsonTestRun {
+    app: App,
+    wakes: Receiver<()>,
+    lines: Lines,
+    input: Option<Sender<Result<Vec<u8>, TooLarge>>>,
+}
+
+impl JsonTestRun {
+    fn start(mut opts: JsonOpts<'_>, configure: impl FnOnce(&mut App)) -> Self {
+        let lines = Lines::default();
+        let (input, requests) = JsonIn::channel();
+        opts.flags.insert(0, (JSON.to_owned(), None));
+        let invoked = Invocation {
+            model: opts.named_model,
+            flags: opts.flags,
+            ..Invocation::default()
         };
-        let ask = ask
-            .in_set(Stage::Gate)
-            .before(crate::approval::ApprovalSystems);
-        app.add_plugins(ApprovalPlugin).add_systems(AgentPass, ask);
+        let owned_store = MemoryStore::default();
+        let (mut app, wakes) = noting(opts.store.unwrap_or(&owned_store), invoked);
+        app.insert_resource(JsonOut::new(lines.clone()))
+            .insert_resource(requests)
+            .add_plugins((SessionLogPlugin, ExitPlugin, PrintPlugin));
+        if let Some(model) = opts.model {
+            app.insert_resource(scripted_models([(MODEL, model)]));
+        }
+        if opts.wait_tool {
+            app.add_open_tool(
+                "wait",
+                "Wait.",
+                ToolOptions::default(),
+                |called: On<ToolCalled<Value>>, mut commands: Commands| {
+                    commands.entity(called.call).insert(Waiting);
+                },
+            );
+        }
+        if opts.approve {
+            let ask = |calls: Query<Entity, (ReadyToStart, ToolCalls)>, mut commands: Commands| {
+                for call in &calls {
+                    commands
+                        .entity(call)
+                        .queue(NeedsApproval::add("test", "It waits."));
+                }
+            };
+            app.add_plugins(ApprovalPlugin).add_systems(
+                AgentPass,
+                ask.in_set(Stage::Gate)
+                    .before(crate::approval::ApprovalSystems),
+            );
+        }
+        configure(&mut app);
+        app.finish();
+        if opts.cleanup {
+            app.cleanup();
+        }
+        if opts.check_conflicts {
+            let conflicts = rig_harness::stage_conflicts(app.world_mut());
+            assert!(conflicts.is_empty(), "{conflicts:#?}");
+        }
+        if !opts.skip_update {
+            app.update();
+        }
+        Self {
+            app,
+            wakes,
+            lines,
+            input: Some(input),
+        }
     }
-    app.finish();
-    app.update();
-    (app, wakes, lines, input)
+
+    fn new(model: &Model<MockScript, MockRuntime>) -> Self {
+        Self::start(
+            JsonOpts {
+                model: Some(model),
+                wait_tool: true,
+                ..Default::default()
+            },
+            |_| {},
+        )
+    }
+
+    fn approved(model: &Model<MockScript, MockRuntime>) -> Self {
+        Self::start(
+            JsonOpts {
+                model: Some(model),
+                wait_tool: true,
+                approve: true,
+                ..Default::default()
+            },
+            |_| {},
+        )
+    }
+
+    fn send(&self, line: Value) {
+        if let Some(input) = &self.input {
+            send(input, line);
+        }
+    }
+
+    fn send_text(&self, text: &str) {
+        self.send(json!({ "v": VERSION, "type": "send", "text": text }));
+    }
+
+    fn send_text_id(&self, id: impl Into<Value>, text: &str) {
+        self.send(json!({ "v": VERSION, "type": "send", "id": id.into(), "text": text }));
+    }
+
+    fn close_input(&mut self) {
+        self.input = None;
+    }
+
+    fn end_input(&mut self) {
+        self.close_input();
+        run_until(&mut self.app, |world| {
+            let mut reading = world.query_filtered::<(), (With<Requests>, With<Running>)>();
+            !world.contains_resource::<JsonIn>() && reading.iter(world).next().is_none()
+        });
+        if self.app.should_exit().is_none() {
+            self.app.update();
+        }
+    }
+
+    fn wait_for(&mut self, done: impl Fn(&World) -> bool) {
+        test_support::run_until(&mut self.app, &self.wakes, done);
+    }
+
+    fn wait_kind(&mut self, kind: &str) {
+        let lines = self.lines.clone();
+        self.wait_for(|_| !lines.of(kind).is_empty());
+    }
+
+    fn wait_replies(&mut self, count: usize) {
+        let lines = self.lines.clone();
+        self.wait_for(|_| lines.of("reply").len() == count);
+    }
+
+    fn reply_to(&mut self, id: &str) -> Value {
+        reply_to(&mut self.app, &self.wakes, &self.lines, id)
+    }
+
+    fn kinds(&self) -> Vec<String> {
+        self.lines.kinds()
+    }
+
+    fn exit_line(&self) -> Option<(Value, String)> {
+        self.lines.exit_line()
+    }
 }
 
 /// Sends `line` as a request.
@@ -1471,34 +1589,22 @@ fn waits(world: &World) -> bool {
 #[test]
 fn a_held_start_holds_a_drivers_first_request() {
     let model = answering(&["hello"]);
-    let lines = Lines::default();
-    let (input, requests) = JsonIn::channel();
-    let invoked = Invocation {
-        flags: vec![(JSON.to_owned(), None)],
-        ..Invocation::default()
-    };
-    let (mut app, wakes) = noting(&MemoryStore::default(), invoked);
-    app.insert_resource(JsonOut::new(lines.clone()))
-        .insert_resource(requests)
-        .add_plugins((SessionLogPlugin, ExitPlugin, PrintPlugin));
-    let starting = app.world_mut().spawn(Starting).id();
-    app.finish();
-    app.update();
-    let world = app.world_mut();
+    let mut starting = Entity::PLACEHOLDER;
+    let mut run = JsonTestRun::start(JsonOpts::default(), |app| {
+        starting = app.world_mut().spawn(Starting).id();
+    });
+    let world = run.app.world_mut();
     if let (Some(agent), Some(connection)) = (first_agent(world), connect(&model)) {
         world.entity_mut(agent).insert(connection);
     }
-    send(
-        &input,
-        json!({ "v": VERSION, "type": "send", "id": 1, "text": "hi" }),
-    );
+    run.send_text_id(1, "hi");
     for _ in 0..20 {
-        app.update();
+        run.app.update();
     }
     assert_eq!(model.request_count(), 0);
-    assert!(lines.of("turn_start").is_empty());
-    app.world_mut().despawn(starting);
-    test_support::run_until(&mut app, &wakes, |_| !lines.of("turn_end").is_empty());
+    assert!(run.lines.of("turn_start").is_empty());
+    run.app.world_mut().despawn(starting);
+    run.wait_kind("turn_end");
     assert_eq!(model.request_count(), 1);
 }
 
@@ -1509,34 +1615,26 @@ fn a_held_start_holds_a_drivers_first_request() {
 #[test]
 fn each_recorded_call_is_a_usage_line() {
     let model = Model::from_stream_turns([calls("c1", "wait", json!({})), reply("Done.")]);
-    let lines = Lines::default();
-    let (input, requests) = JsonIn::channel();
-    let invoked = Invocation {
-        flags: vec![(JSON.to_owned(), None)],
-        ..Invocation::default()
-    };
-    let (mut app, wakes) = noting(&MemoryStore::default(), invoked);
-    app.insert_resource(JsonOut::new(lines.clone()))
-        .insert_resource(requests)
-        .insert_resource(scripted_models([(MODEL, &model)]))
-        .add_plugins((SessionLogPlugin, ExitPlugin, PrintPlugin, UsagePlugin))
-        .add_open_tool(
-            "wait",
-            "Wait.",
-            ToolOptions::default(),
-            |called: On<ToolCalled<Value>>, mut commands: Commands| {
-                let done = rig_core::tool::ToolResult::success("Waited.".into());
-                commands.entity(called.call).insert(Outcome::from(done));
-            },
-        );
-    app.finish();
-    app.update();
-    send(
-        &input,
-        json!({ "v": VERSION, "type": "send", "text": "Go." }),
+    let mut run = JsonTestRun::start(
+        JsonOpts {
+            model: Some(&model),
+            ..Default::default()
+        },
+        |app| {
+            app.add_plugins(UsagePlugin).add_open_tool(
+                "wait",
+                "Wait.",
+                ToolOptions::default(),
+                |called: On<ToolCalled<Value>>, mut commands: Commands| {
+                    let done = rig_core::tool::ToolResult::success("Waited.".into());
+                    commands.entity(called.call).insert(Outcome::from(done));
+                },
+            );
+        },
     );
-    test_support::run_until(&mut app, &wakes, |_| !lines.of("turn_end").is_empty());
-    let world = app.world_mut();
+    run.send_text("Go.");
+    run.wait_kind("turn_end");
+    let world = run.app.world_mut();
     let agent = first_agent(world);
     world.trigger(Spent {
         agent,
@@ -1545,13 +1643,9 @@ fn each_recorded_call_is_a_usage_line() {
         purpose: Some("helper".to_owned()),
         usage: Usage::new().input_tokens(7).output_tokens(3),
     });
-    app.update();
+    run.app.update();
 
-    let kinds: Vec<String> = lines
-        .parsed()
-        .iter()
-        .filter_map(|line| at(line, "type").as_str().map(str::to_owned))
-        .collect();
+    let kinds = run.kinds();
     let usage = |n: usize| {
         kinds
             .iter()
@@ -1564,7 +1658,7 @@ fn each_recorded_call_is_a_usage_line() {
     let before = usage(1).zip(end).is_some_and(|(usage, end)| usage < end);
     let after = usage(2).zip(end).is_some_and(|(usage, end)| usage > end);
     assert!(before && after, "{kinds:?}");
-    let used = lines.of("usage");
+    let used = run.lines.of("usage");
     let fields = |line: &Value| {
         (
             at(line, "v").clone(),
@@ -1572,13 +1666,14 @@ fn each_recorded_call_is_a_usage_line() {
             at(line, "model").clone(),
         )
     };
-    let helper = used.get(2).map(fields);
     assert_eq!(
-        helper,
+        used.get(2).map(fields),
         Some((json!(3), json!("helper"), json!("test/other")))
     );
-    let turn = used.first().map(fields);
-    assert_eq!(turn.map(|(_, purpose, _)| purpose), Some(json!("turn")));
+    assert_eq!(
+        used.first().map(fields).map(|(_, purpose, _)| purpose),
+        Some(json!("turn"))
+    );
     let named = used.iter().all(|line| at(line, "agent").is_string());
     assert!(named && used.len() == 3, "{used:?}");
     let tokens = used
@@ -1641,82 +1736,66 @@ fn ready_comes_first_when_a_request_is_already_waiting() {
 fn ready_comes_first_when_a_restored_turn_resumes() {
     let store = MemoryStore::default();
     killed_two_frames_in(&store);
-    let lines = Lines::default();
-    let (_input, requests) = JsonIn::channel();
-    let invoked = Invocation {
-        flags: vec![(JSON.to_owned(), None)],
-        ..Invocation::default()
-    };
-    let (mut app, wakes) = noting(&store, invoked);
     let model = silent();
-    app.insert_resource(JsonOut::new(lines.clone()))
-        .insert_resource(requests)
-        .insert_resource(scripted_models([(MODEL, &model)]))
-        .add_plugins((SessionLogPlugin, ExitPlugin, PrintPlugin));
-    app.finish();
-    test_support::run_until(&mut app, &wakes, |_| !lines.of("turn_start").is_empty());
-    let kinds: Vec<Value> = lines
-        .parsed()
-        .iter()
-        .map(|line| at(line, "type").clone())
-        .collect();
-    assert_eq!(kinds.first(), Some(&json!("ready")), "{kinds:?}");
+    let mut run = JsonTestRun::start(
+        JsonOpts {
+            store: Some(&store),
+            model: Some(&model),
+            skip_update: true,
+            ..Default::default()
+        },
+        |_| {},
+    );
+    run.wait_kind("turn_start");
+    let kinds = run.kinds();
+    assert_eq!(
+        kinds.first().map(String::as_str),
+        Some("ready"),
+        "{kinds:?}"
+    );
 }
 
 #[test]
 fn a_driver_sends_a_message_mid_turn_and_reads_the_answer() {
     let model = Model::from_stream_turns([calls("c1", "wait", json!({})), reply("Both done.")]);
-    let (mut app, wakes, lines, input) = json_run(&model, false);
-    let text = "Fix the tests.";
-    send(
-        &input,
-        json!({ "v": VERSION, "type": "send", "id": 1, "text": text }),
-    );
-    test_support::run_until(&mut app, &wakes, waits);
+    let mut run = JsonTestRun::new(&model);
+    run.send_text_id(1, "Fix the tests.");
+    run.wait_for(waits);
     // While the tool call runs: it reaches the turn's next model call.
-    let text = "Also the docs.";
-    send(
-        &input,
-        json!({ "v": VERSION, "type": "send", "id": 2, "text": text }),
-    );
-    test_support::run_until(&mut app, &wakes, |_| lines.of("reply").len() == 2);
-    let world = app.world_mut();
+    run.send_text_id(2, "Also the docs.");
+    run.wait_replies(2);
+    let world = run.app.world_mut();
     let mut waiting = world.query_filtered::<&mut Decision, With<Waiting>>();
     for mut decision in waiting.iter_mut(world) {
         let waited = rig_core::tool::ToolResult::success("Waited.".into());
         decision.decide(Decider::plugin("test"), Outcome::from(waited));
     }
-    test_support::run_until(&mut app, &wakes, |_| !lines.of("turn_end").is_empty());
+    run.wait_kind("turn_end");
 
-    let parsed = lines.parsed();
-    let versioned = parsed.iter().all(|line| at(line, "v") == VERSION);
-    assert!(versioned, "{parsed:?}");
-    let kinds: Vec<&str> = parsed
-        .iter()
-        .filter_map(|line| at(line, "type").as_str())
-        .collect();
-    let mut rest = kinds.iter();
-    let order = [
+    let parsed = run.lines.parsed();
+    assert!(
+        parsed.iter().all(|line| at(line, "v") == VERSION),
+        "{parsed:?}"
+    );
+    let kinds = run.kinds();
+    let mut rest = kinds.iter().map(String::as_str);
+    for kind in [
         "ready",
         "turn_start",
         "tool_call",
         "tool_result",
         "text",
         "turn_end",
-    ];
-    for kind in order {
-        let found = rest.any(|seen| *seen == kind);
-        assert!(found, "{kind} in order in {kinds:?}");
+    ] {
+        assert!(
+            rest.any(|seen| seen == kind),
+            "{kind} in order in {kinds:?}"
+        );
     }
-    let end = lines.of("turn_end");
+    let end = run.lines.of("turn_end");
     let answers: Vec<&Value> = end.iter().map(|end| at(end, "answer")).collect();
     assert_eq!(answers, ["Both done."], "one turn: {end:?}");
-    let ms = |kind, key| {
-        lines
-            .of(kind)
-            .first()
-            .and_then(|line| at(line, key).as_u64())
-    };
+    let ms = |kind, key| at(&run.lines.first_of(kind), key).as_u64();
     let (started, first) = (ms("turn_start", "ms"), ms("turn_end", "first_token_ms"));
     assert!(
         started.zip(first).is_some_and(|(s, f)| s <= f),
@@ -1726,34 +1805,32 @@ fn a_driver_sends_a_message_mid_turn_and_reads_the_answer() {
         .requests()
         .get(1)
         .map(|request| format!("{:?}", request.chat_history));
-    let read = second.is_some_and(|history| history.contains("Also the docs."));
-    assert!(read, "the next call reads it");
+    assert!(
+        second.is_some_and(|history| history.contains("Also the docs.")),
+        "the next call reads it"
+    );
 }
 
 #[test]
 fn an_approval_is_answered_over_the_pipe_and_eof_ends_the_run() {
     let model = Model::from_stream_turns([calls("c1", "wait", json!({})), reply("ok")]);
-    let (mut app, wakes, lines, input) = json_run(&model, true);
-    send(
-        &input,
-        json!({ "v": VERSION, "type": "send", "text": "Wait." }),
-    );
-    test_support::run_until(&mut app, &wakes, |_| !lines.of("ask").is_empty());
-    let ask = lines.of("ask").first().cloned().unwrap_or_default();
+    let mut run = JsonTestRun::approved(&model);
+    run.send_text("Wait.");
+    run.wait_kind("ask");
+    let ask = run.lines.first_of("ask");
     let choices = at(&ask, "choices").as_array().into_iter().flatten();
     let ids: Vec<&str> = choices.filter_map(|c| at(c, "id").as_str()).collect();
     assert_eq!(ids, ["deny", "allow"], "{ask}");
-    send(&input, json!({ "v": VERSION, "type": "state", "id": "s" }));
+    run.send(json!({ "v": VERSION, "type": "state", "id": "s" }));
     let id = at(&ask, "ask");
-    send(
-        &input,
-        json!({ "v": VERSION, "type": "answer", "id": "a", "ask": id, "choices": ["allow"] }),
-    );
-    test_support::run_until(&mut app, &wakes, waits);
-    let replies = lines.of("reply");
+    run.send(json!({ "v": VERSION, "type": "answer", "id": "a", "ask": id, "choices": ["allow"] }));
+    run.wait_for(waits);
+    let replies = run.lines.of("reply");
     let reply = |id: &str| replies.iter().find(|reply| at(reply, "id") == id);
-    let state = reply("s").and_then(|reply| reply.pointer("/state/asks/0/ask"));
-    assert_eq!(state, Some(id));
+    assert_eq!(
+        reply("s").and_then(|reply| reply.pointer("/state/asks/0/ask")),
+        Some(id)
+    );
     assert_eq!(
         reply("a").map(|reply| at(reply, "ok")),
         Some(&Value::Bool(true))
@@ -1761,30 +1838,32 @@ fn an_approval_is_answered_over_the_pipe_and_eof_ends_the_run() {
 
     // The driver goes away mid-turn: the agent exits at once, closing the
     // call and the turn it cut off, with no `exit` line.
-    drop(input);
-    test_support::run_until(&mut app, &wakes, |_| !lines.of("turn_end").is_empty());
-    let exit = app.world().get_resource::<ExitReason>();
-    assert_eq!(exit, Some(&ExitReason::Quit));
-    let result = lines.of("tool_result").first().cloned().unwrap_or_default();
+    run.close_input();
+    run.wait_kind("turn_end");
+    assert_eq!(
+        run.app.world().get_resource::<ExitReason>(),
+        Some(&ExitReason::Quit)
+    );
+    let result = run.lines.first_of("tool_result");
     assert_eq!(at(&result, "cancelled"), &json!(true), "{result}");
-    let end = lines.of("turn_end").first().cloned().unwrap_or_default();
-    let why = (at(&end, "outcome"), at(&end, "error"));
-    assert_eq!(why, (&json!("stopped"), &json!("the run ended")));
-    assert!(lines.of("exit").is_empty());
+    let end = run.lines.first_of("turn_end");
+    assert_eq!(
+        (at(&end, "outcome"), at(&end, "error")),
+        (&json!("stopped"), &json!("the run ended"))
+    );
+    assert!(run.lines.of("exit").is_empty());
 }
 
 #[test]
 fn a_line_of_another_version_is_refused_naming_the_side_to_update() {
     let model = Model::from_stream_turns([reply("ok")]);
-    let (mut app, wakes, lines, input) = json_run(&model, false);
-    send(
-        &input,
-        json!({ "v": VERSION + 1, "type": "state", "id": 1 }),
-    );
-    send(&input, json!({ "type": "state", "id": 2 }));
-    send(&input, json!({ "v": VERSION, "type": "sned", "id": 3 }));
-    test_support::run_until(&mut app, &wakes, |_| lines.of("reply").len() == 3);
-    let errors: Vec<String> = lines
+    let mut run = JsonTestRun::new(&model);
+    run.send(json!({ "v": VERSION + 1, "type": "state", "id": 1 }));
+    run.send(json!({ "type": "state", "id": 2 }));
+    run.send(json!({ "v": VERSION, "type": "sned", "id": 3 }));
+    run.wait_replies(3);
+    let errors: Vec<String> = run
+        .lines
         .of("reply")
         .iter()
         .map(|reply| format!("{} {}", at(reply, "ok"), at(reply, "error")))
@@ -1796,18 +1875,27 @@ fn a_line_of_another_version_is_refused_naming_the_side_to_update() {
         newer.starts_with("false") && newer.contains("update rig"),
         "{newer}"
     );
-    let driver = older.starts_with("false") && older.contains("update the driver");
-    assert!(driver, "{older}");
+    assert!(
+        older.starts_with("false") && older.contains("update the driver"),
+        "{older}"
+    );
     assert!(unknown.contains("sned"), "{unknown}");
 }
 
-/// A reader that stopped reading: every write waits until `go`.
-struct Stalled(Arc<std::sync::atomic::AtomicBool>);
+/// A reader that takes `skip` writes, then stops reading until `go`.
+struct Stalled {
+    skip: usize,
+    go: Arc<std::sync::atomic::AtomicBool>,
+}
 
 impl Write for Stalled {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        while !self.0.load(std::sync::atomic::Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(5));
+        if let Some(left) = self.skip.checked_sub(1) {
+            self.skip = left;
+        } else {
+            while !self.go.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
         Ok(bytes.len())
     }
@@ -1817,27 +1905,35 @@ impl Write for Stalled {
     }
 }
 
+fn stalled_writer(skip: usize, full: bool) -> (Writer, Arc<std::sync::atomic::AtomicBool>) {
+    let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = Writer::spawn(
+        Stalled {
+            skip,
+            go: go.clone(),
+        },
+        std::io::sink(),
+        Wake::default(),
+        move || full,
+    );
+    (writer, go)
+}
+
 /// While the reader is behind, the agent's work waits; a signal still ends
 /// the run, as its exit is an effect of the same loop.
 #[test]
 fn a_run_whose_reader_stalled_waits_and_still_exits() {
     let model = Model::from_stream_turns([reply("ok")]);
-    let (mut app, _, _, _input) = json_run(&model, false);
-    let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let writer = Writer::spawn(
-        Stalled(go.clone()),
-        std::io::sink(),
-        Wake::default(),
-        || true,
-    );
+    let mut run = JsonTestRun::new(&model);
+    let (writer, go) = stalled_writer(0, true);
     writer.write(Stream::Out, vec![b'x'; pipes::ROOM + 1]);
-    app.world_mut().resource_mut::<JsonOut>().out = writer;
-    let room = app.world_mut().run_system_cached(output_has_room);
+    run.app.world_mut().resource_mut::<JsonOut>().out = writer;
+    let room = run.app.world_mut().run_system_cached(output_has_room);
     assert_eq!(room.ok(), Some(false));
-    app.world_mut().trigger(Exit(ExitReason::Signal));
-    run_until(&mut app, |_| false);
+    run.app.world_mut().trigger(Exit(ExitReason::Signal));
+    run_until(&mut run.app, |_| false);
     go.store(true, std::sync::atomic::Ordering::Release);
-    assert_eq!(app.should_exit(), Some(ExitReason::Signal.exit()));
+    assert_eq!(run.app.should_exit(), Some(ExitReason::Signal.exit()));
 }
 
 /// Input that ends in the frame its replies passed the backlog limit
@@ -1846,50 +1942,18 @@ fn a_run_whose_reader_stalled_waits_and_still_exits() {
 #[test]
 fn input_that_ends_past_the_backlog_limit_is_cut_off() {
     let model = Model::from_stream_turns([reply("ok")]);
-    let (mut app, _, _, _input) = json_run(&model, false);
-    let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let writer = Writer::spawn(
-        Stalled(go.clone()),
-        std::io::sink(),
-        Wake::default(),
-        || true,
-    );
+    let mut run = JsonTestRun::new(&model);
+    let (writer, go) = stalled_writer(0, true);
     writer.write(Stream::Out, vec![b'x'; pipes::BACKLOG_LIMIT + 1]);
     // In one go, as within the frame a last batch of replies passed the
     // limit: the writer is gone, and the input ends.
-    let world = app.world_mut();
-    world.resource_mut::<JsonOut>().out = writer;
-    let requests = world
-        .query_filtered::<Entity, With<Requests>>()
-        .single(world);
-    assert!(requests.is_ok());
-    if let Ok(requests) = requests {
-        world.entity_mut(requests).remove::<Running>();
-    }
-    world.flush();
+    run.app.world_mut().resource_mut::<JsonOut>().out = writer;
+    end_requests(run.app.world_mut());
     go.store(true, std::sync::atomic::Ordering::Release);
     assert_eq!(
-        world.get_resource::<ExitReason>(),
+        run.app.world().get_resource::<ExitReason>(),
         Some(&ExitReason::Signal)
     );
-}
-
-/// A reader that takes its first write, then stops reading until `1`.
-struct OnceThenStalled(bool, Arc<std::sync::atomic::AtomicBool>);
-
-impl Write for OnceThenStalled {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        while std::mem::replace(&mut self.0, true)
-            && !self.1.load(std::sync::atomic::Ordering::Acquire)
-        {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }
 
 /// A backlog that passed its limit, then drained a little before the
@@ -1897,10 +1961,8 @@ impl Write for OnceThenStalled {
 #[test]
 fn a_backlog_that_passed_its_limit_ends_the_run_though_it_drained() {
     let model = Model::from_stream_turns([reply("ok")]);
-    let (mut app, _, _, _input) = json_run(&model, false);
-    let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let reader = OnceThenStalled(false, go.clone());
-    let writer = Writer::spawn(reader, std::io::sink(), Wake::default(), || false);
+    let mut run = JsonTestRun::new(&model);
+    let (writer, go) = stalled_writer(1, false);
     writer.write(Stream::Out, vec![b'x'; pipes::BACKLOG_LIMIT + 1]);
     writer.write(Stream::Out, b"stalled".to_vec());
     let since = Instant::now();
@@ -1908,57 +1970,50 @@ fn a_backlog_that_passed_its_limit_ends_the_run_though_it_drained() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(writer.has_room());
-    app.world_mut().resource_mut::<JsonOut>().out = writer;
-    run_until(&mut app, |_| false);
+    run.app.world_mut().resource_mut::<JsonOut>().out = writer;
+    run_until(&mut run.app, |_| false);
     go.store(true, std::sync::atomic::Ordering::Release);
-    assert_eq!(app.should_exit(), Some(ExitReason::Signal.exit()));
+    assert_eq!(run.app.should_exit(), Some(ExitReason::Signal.exit()));
+}
+
+fn send_bad_then_state(bad: Result<Vec<u8>, TooLarge>) -> Value {
+    let model = Model::from_stream_turns([reply("ok")]);
+    let mut run = JsonTestRun::new(&model);
+    assert!(run.input.as_ref().is_some_and(|i| i.try_send(bad).is_ok()));
+    run.send(json!({ "v": VERSION, "type": "state", "id": 2 }));
+    run.wait_replies(2);
+    let replies = run.lines.of("reply");
+    let [refused, served] = replies.as_slice() else {
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        return Value::Null;
+    };
+    assert_eq!(
+        (at(served, "id"), at(served, "ok")),
+        (&json!(2), &json!(true))
+    );
+    refused.clone()
 }
 
 /// A request line that is not UTF-8 is answered with why, and the
 /// driver's next line is still served.
 #[test]
 fn a_request_line_not_utf8_is_refused_and_the_next_is_served() {
-    let model = Model::from_stream_turns([reply("ok")]);
-    let (mut app, wakes, lines, input) = json_run(&model, false);
-    assert!(input.try_send(Ok(vec![b'{', 0xff, b'}'])).is_ok());
-    send(&input, json!({ "v": VERSION, "type": "state", "id": 2 }));
-    test_support::run_until(&mut app, &wakes, |_| lines.of("reply").len() == 2);
-    let replies = lines.of("reply");
-    let [refused, served] = replies.as_slice() else {
-        return assert_eq!(replies.len(), 2, "{replies:?}");
-    };
-    let why = at(refused, "error").as_str().unwrap_or_default();
+    let refused = send_bad_then_state(Ok(vec![b'{', 0xff, b'}']));
+    let why = at(&refused, "error").as_str().unwrap_or_default();
     assert!(why.starts_with("not a UTF-8 line"), "{why}");
-    assert_eq!(
-        (at(served, "id"), at(served, "ok")),
-        (&json!(2), &json!(true))
-    );
 }
 
 /// A request line past its limit is answered with why, and the driver's
 /// next line is still served.
 #[test]
 fn a_request_line_past_its_limit_is_refused_and_the_next_is_served() {
-    let model = Model::from_stream_turns([reply("ok")]);
-    let (mut app, wakes, lines, input) = json_run(&model, false);
-    let refused = TooLarge {
+    let refused = send_bad_then_state(Err(TooLarge {
         limit: REQUEST_LIMIT,
         asked: REQUEST_LIMIT + 1,
-    };
-    assert!(input.try_send(Err(refused)).is_ok());
-    send(&input, json!({ "v": VERSION, "type": "state", "id": 2 }));
-    test_support::run_until(&mut app, &wakes, |_| lines.of("reply").len() == 2);
-    let replies = lines.of("reply");
-    let [refused, served] = replies.as_slice() else {
-        return assert_eq!(replies.len(), 2, "{replies:?}");
-    };
-    assert_eq!(at(refused, "ok"), &json!(false));
-    let why = at(refused, "error").as_str().unwrap_or_default();
+    }));
+    assert_eq!(at(&refused, "ok"), &json!(false));
+    let why = at(&refused, "error").as_str().unwrap_or_default();
     assert!(why.contains(&REQUEST_LIMIT.to_string()), "{why}");
-    assert_eq!(
-        (at(served, "id"), at(served, "ok")),
-        (&json!(2), &json!(true))
-    );
 }
 
 /// A one-shot run of `prompt` on `model`, `--model named` when given,
@@ -1972,6 +2027,21 @@ fn one_shot(
 ) -> (App, Lines) {
     let store = MemoryStore::default();
     one_shot_on(&store, prompt, named, model, json, setup)
+}
+
+/// A plain one-shot run that captures stderr into the returned [`Lines`].
+fn one_shot_stderr(
+    prompt: &str,
+    named: Option<&str>,
+    model: &Model<MockScript, MockRuntime>,
+    setup: impl FnOnce(&mut App),
+) -> (App, Lines) {
+    let stderr = Lines::default();
+    let (app, _) = one_shot(prompt, named, model, false, |app| {
+        app.insert_resource(Printed::to(stderr.clone()));
+        setup(app);
+    });
+    (app, stderr)
 }
 
 /// [`one_shot`], its session on `store`.
@@ -2021,7 +2091,7 @@ fn a_run_without_the_model_picker_takes_the_first_pick() {
     app.cleanup();
     assert!(!app.is_plugin_added::<crate::models::ModelsPlugin>());
     run_until(&mut app, |_| false);
-    let exit = lines.of("exit").first().cloned().unwrap_or_default();
+    let exit = lines.first_of("exit");
     assert_eq!(at(&exit, "code"), 0, "{exit}");
     assert_eq!(at(&exit, "answer"), "Hello.", "{exit}");
     assert_eq!(model.request_count(), 1);
@@ -2092,7 +2162,7 @@ fn only_the_print_front_reports_a_nonblank_initial_prompt() {
             app.insert_resource(PipedIn(Box::new(piped)));
         });
         assert_eq!(app.world().contains_resource::<InitialPrompt>(), supplied);
-        let exit = lines.of("exit").first().cloned().unwrap_or_default();
+        let exit = lines.first_of("exit");
         assert_eq!(at(&exit, "code"), if supplied { 0 } else { 2 }, "{exit}");
     }
 
@@ -2104,12 +2174,11 @@ fn only_the_print_front_reports_a_nonblank_initial_prompt() {
 /// its `exit` line, where a driver such as `helper` reads it.
 #[test]
 fn a_refused_run_says_why_in_its_exit_line() {
-    let parsed = one_shot("hi", None, &silent(), true, |app| {
+    let exit = one_shot("hi", None, &silent(), true, |app| {
         app.insert_resource(PipedIn(Box::new(&b"ok \xff"[..])));
     })
     .1
-    .parsed();
-    let exit = parsed.last().cloned().unwrap_or_default();
+    .last_line();
     assert_eq!(
         (at(&exit, "type"), at(&exit, "code")),
         (&json!("exit"), &json!(2))
@@ -2128,9 +2197,7 @@ fn a_run_refused_for_its_settings_never_waits_for_stdin() {
         #[allow(dead_code, reason = "read only to be checked")]
         key: u32,
     }
-    let Ok((silent, held)) = std::io::pipe() else {
-        return;
-    };
+    let (pipe_in, held) = need_ok!(std::io::pipe());
     let invoked = Invocation {
         print: Some("hi".to_owned()),
         ..Invocation::default()
@@ -2140,7 +2207,7 @@ fn a_run_refused_for_its_settings_never_waits_for_stdin() {
         "[table]\nkye = 1\n",
     ))
     .add_setting::<Table>("table")
-    .insert_resource(PipedIn(Box::new(silent)))
+    .insert_resource(PipedIn(Box::new(pipe_in)))
     .add_plugins((
         SessionLogPlugin,
         ExitPlugin,
@@ -2160,17 +2227,10 @@ fn a_kernel_failure_reads_the_same_in_exit_turn_end_and_its_notice() {
     // tells.
     let empty =
         Model::from_stream_turns([vec![MockStreamEvent::final_response_with_default_usage()]]);
-    let parsed = one_shot("hi", None, &empty, true, |_| {}).1.parsed();
-    let of = |kind: &str| parsed.iter().find(|line| at(line, "type") == kind);
+    let lines = one_shot("hi", None, &empty, true, |_| {}).1;
     let why = "the model ended the turn without a message";
-    assert_eq!(
-        of("exit").map(|line| at(line, "error").clone()),
-        Some(why.into())
-    );
-    assert_eq!(
-        of("turn_end").map(|line| at(line, "error").clone()),
-        Some(why.into())
-    );
+    assert_eq!(at(&lines.first_of("exit"), "error"), why);
+    assert_eq!(at(&lines.first_of("turn_end"), "error"), why);
 }
 
 /// The kernel takes a reply with no final text as the turn's answer.
@@ -2201,13 +2261,13 @@ fn a_turn_that_ends_without_text_fails_the_run() {
         };
         let (app, lines) = one_shot("hi", Some(MODEL), &model, true, noted);
         assert!(app.world().resource::<Answered>().0, "the kernel answered");
-        let end = lines.of("turn_end").first().cloned().unwrap_or_default();
+        let end = lines.first_of("turn_end");
         assert_eq!(
             (at(&end, "outcome"), at(&end, "answer"), at(&end, "error")),
             (&json!("failed"), &Value::Null, &json!(NO_ANSWER)),
             "{end}"
         );
-        let exit = lines.parsed().last().cloned().unwrap_or_default();
+        let exit = lines.last_line();
         assert_eq!(
             (at(&exit, "code"), at(&exit, "error")),
             (&json!(1), &json!(NO_ANSWER))
@@ -2215,10 +2275,7 @@ fn a_turn_that_ends_without_text_fails_the_run() {
         // Answered, as far as the session goes: its prompt is not taken back.
         assert!(lines.of("recalled").is_empty(), "{:?}", lines.parsed());
         // Plain: the reason once on stderr, exit 1.
-        let stderr = Lines::default();
-        let (app, _) = one_shot("hi", Some(MODEL), &model, false, |app| {
-            app.insert_resource(Printed::to(stderr.clone()));
-        });
+        let (app, stderr) = one_shot_stderr("hi", Some(MODEL), &model, |_| {});
         assert_eq!(app.should_exit(), Some(AppExit::from_code(1)));
         assert_eq!(stderr.text(), [format!("rig: {NO_ANSWER}")]);
     }
@@ -2277,13 +2334,12 @@ fn a_one_shot_json_run_cut_off_by_a_signal_closes_what_it_started() {
         let case = format!("{cut:?}, carried: {carried}");
         assert_eq!(app.should_exit(), Some(AppExit::from_code(130)), "{case}");
         let parsed = lines.parsed();
-        let kinds: Vec<&str> = parsed
-            .iter()
-            .filter_map(|l| at(l, "type").as_str())
-            .collect();
-        let at_end = kinds.get(kinds.len().saturating_sub(4)..);
+        let kinds = lines.kinds();
+        let at_end: Option<Vec<&str>> = kinds
+            .get(kinds.len().saturating_sub(4)..)
+            .map(|slice| slice.iter().map(String::as_str).collect());
         assert_eq!(
-            at_end,
+            at_end.as_deref(),
             Some(&["tool_call", "tool_result", "turn_end", "exit"][..]),
             "{case} {kinds:?}"
         );
@@ -2316,7 +2372,7 @@ fn a_one_shot_json_run_cut_off_by_a_signal_closes_what_it_started() {
             "{case}"
         );
         let why = "the run was interrupted";
-        let end = lines.of("turn_end").first().cloned().unwrap_or_default();
+        let end = lines.first_of("turn_end");
         assert_eq!(
             (at(&end, "outcome"), at(&end, "error")),
             (&json!("stopped"), &json!(why))
@@ -2409,14 +2465,11 @@ fn a_plugins_stop_of_the_work_fails_the_run_after_an_answer() {
         );
     });
     assert_eq!(app.should_exit(), Some(AppExit::from_code(1)));
-    let exits = lines.of("exit");
-    let fields = exits
-        .first()
-        .map(|exit| ["code", "answer", "error"].map(|key| at(exit, key).clone()));
     assert_eq!(
-        fields,
+        lines.exit_fields(),
         Some([json!(1), json!("hello"), json!("Budget reached.")]),
-        "{exits:?}"
+        "{:?}",
+        lines.of("exit")
     );
 }
 
@@ -2442,14 +2495,11 @@ fn a_plugins_stop_of_another_agent_fails_nothing() {
         );
     });
     assert_eq!(app.should_exit(), Some(AppExit::Success));
-    let exits = lines.of("exit");
-    let fields = exits
-        .first()
-        .map(|exit| ["code", "answer", "error"].map(|key| at(exit, key).clone()));
     assert_eq!(
-        fields,
+        lines.exit_fields(),
         Some([json!(0), json!("hello"), Value::Null]),
-        "{exits:?}"
+        "{:?}",
+        lines.of("exit")
     );
 }
 
@@ -2543,7 +2593,7 @@ fn a_run_nobody_reads_stops_as_on_a_signal() {
     });
     assert_eq!(app.should_exit(), Some(AppExit::from_code(130)));
     assert_eq!(model.request_count(), 0);
-    let exit = lines.parsed().last().cloned().unwrap_or_default();
+    let exit = lines.last_line();
     assert_eq!(
         (at(&exit, "type"), at(&exit, "code")),
         (&json!("exit"), &json!(130))
@@ -2554,12 +2604,10 @@ fn a_run_nobody_reads_stops_as_on_a_signal() {
 #[test]
 fn a_plain_run_cut_off_by_a_signal_says_so() {
     let model = answering(&["hello"]);
-    let stderr = Lines::default();
-    let (app, _) = one_shot("hi", Some(MODEL), &model, false, |app| {
-        app.insert_resource(Printed::to(stderr.clone()))
-            .add_observer(|_: On<Add<TurnOf>>, mut commands: Commands| {
-                commands.trigger(Exit(ExitReason::Signal));
-            });
+    let (app, stderr) = one_shot_stderr("hi", Some(MODEL), &model, |app| {
+        app.add_observer(|_: On<Add<TurnOf>>, mut commands: Commands| {
+            commands.trigger(Exit(ExitReason::Signal));
+        });
     });
     assert_eq!(app.should_exit(), Some(AppExit::from_code(130)));
     assert_eq!(stderr.text(), ["rig: the run was interrupted"]);
@@ -2665,9 +2713,7 @@ fn a_failed_plain_run_writes_its_reason_once() {
         (None, unknown, false),
         (None, empty, true),
     ] {
-        let stderr = Lines::default();
-        let (app, _) = one_shot("hi", named, &model, false, |app| {
-            app.insert_resource(Printed::to(stderr.clone()));
+        let (app, stderr) = one_shot_stderr("hi", named, &model, |app| {
             if recovered {
                 app.add_observer(
                     move |turn: On<Add<TurnOf>>, turns: Query<&TurnOf>, mut commands: Commands| {
@@ -2693,12 +2739,7 @@ fn a_failed_plain_run_writes_its_reason_once() {
 #[test]
 fn nothing_is_written_after_exit() {
     let lines = Lines::default();
-    let mut world = World::new();
-    world.insert_resource(JsonOut::new(lines.clone()));
-    world.init_resource::<LinesRead>();
-    world.init_resource::<Messages<Notice>>();
-    world.init_resource::<Messages<Recalled>>();
-    world.init_resource::<Messages<StreamDelta>>();
+    let mut world = flush_world(&lines);
     world.write_message(Notice::error(None, "Before exit."));
     assert!(world.run_system_cached(flush).is_ok());
     world.resource_mut::<JsonOut>().closed = true;
@@ -2715,12 +2756,7 @@ fn nothing_is_written_after_exit() {
 #[test]
 fn a_pending_notice_comes_before_pending_text() {
     let lines = Lines::default();
-    let mut world = World::new();
-    world.insert_resource(JsonOut::new(lines.clone()));
-    world.init_resource::<LinesRead>();
-    world.init_resource::<Messages<Notice>>();
-    world.init_resource::<Messages<Recalled>>();
-    world.init_resource::<Messages<StreamDelta>>();
+    let mut world = flush_world(&lines);
     let effect = world.spawn(TurnCall).id();
     let text = StreamEvent::Text {
         part: rig_core::streaming::Part::new(0),
@@ -2733,12 +2769,7 @@ fn a_pending_notice_comes_before_pending_text() {
     });
     world.write_message(Notice::error(None, "The model call failed."));
     assert!(world.run_system_cached(flush).is_ok());
-    let kinds: Vec<Value> = lines
-        .parsed()
-        .iter()
-        .map(|l| at(l, "type").clone())
-        .collect();
-    assert_eq!(kinds, ["notice", "text"]);
+    assert_eq!(lines.kinds(), ["notice", "text"]);
 }
 
 #[test]
@@ -2746,9 +2777,12 @@ fn a_command_does_not_fail_on_an_unusable_model() {
     let (app, _) = one_shot("/echo", Some("nobody/nothing"), &silent(), false, |app| {
         app.add_command("echo", "Echoes", |_: In<CommandArgs>| {});
     });
-    let ends = &app.world().resource::<Ends>().0;
-    let codes: Vec<u8> = ends.iter().map(|ended| ended.code).collect();
-    assert_eq!(codes, [0], "{ends:?}");
+    assert_eq!(
+        end_codes(&app),
+        [0],
+        "{:?}",
+        app.world().resource::<Ends>().0
+    );
 }
 
 #[test]
@@ -2767,9 +2801,12 @@ fn an_error_before_the_run_looked_fails_it_only_when_the_agent_never_connects() 
         let mut schedules = app.world_mut().resource_mut::<Schedules>();
         schedules.add_systems(AgentPass, stop.in_set(Stage::Gate));
     });
-    let ends = &app.world().resource::<Ends>().0;
-    let codes: Vec<u8> = ends.iter().map(|ended| ended.code).collect();
-    assert_eq!(codes, [0], "{ends:?}");
+    assert_eq!(
+        end_codes(&app),
+        [0],
+        "{:?}",
+        app.world().resource::<Ends>().0
+    );
 }
 
 /// A prompt that starts with a path, `//` or a `/` and a space goes to the
@@ -2785,9 +2822,12 @@ fn a_prompt_starting_with_a_path_goes_to_the_model() {
         let (app, _) = one_shot(prompt, Some(MODEL), &model, false, |app| {
             app.add_command("echo", "Echoes", |_: In<CommandArgs>| {});
         });
-        let ends = &app.world().resource::<Ends>().0;
-        let codes: Vec<u8> = ends.iter().map(|ended| ended.code).collect();
-        assert_eq!(codes, [0], "{prompt}: {ends:?}");
+        assert_eq!(
+            end_codes(&app),
+            [0],
+            "{prompt}: {:?}",
+            app.world().resource::<Ends>().0
+        );
         assert_eq!(model.request_count(), 1, "{prompt}");
     }
 }
@@ -2804,10 +2844,8 @@ fn a_command_that_opens_a_picker_is_refused_with_what_to_type_instead() {
         ("/effort", "rig: Reasoning for "),
     ] {
         let model = answering(&["unused"]);
-        let stderr = Lines::default();
-        let (app, _) = one_shot(command, Some(MODEL), &model, false, |app| {
-            app.insert_resource(Printed::to(stderr.clone()))
-                .add_plugins(rig_harness::pick::PickPlugin);
+        let (app, stderr) = one_shot_stderr(command, Some(MODEL), &model, |app| {
+            app.add_plugins(rig_harness::pick::PickPlugin);
         });
         assert_eq!(app.should_exit(), Some(AppExit::from_code(2)), "{command}");
         let lines = stderr.text();
@@ -2816,10 +2854,8 @@ fn a_command_that_opens_a_picker_is_refused_with_what_to_type_instead() {
     }
     // Without a model, `/effort` is refused too.
     let model = answering(&["unused"]);
-    let stderr = Lines::default();
-    let (app, _) = one_shot("/effort", None, &model, false, |app| {
-        app.insert_resource(Printed::to(stderr.clone()))
-            .insert_resource(scripted_models([]));
+    let (app, stderr) = one_shot_stderr("/effort", None, &model, |app| {
+        app.insert_resource(scripted_models([]));
     });
     assert_eq!(app.should_exit(), Some(AppExit::from_code(2)));
     let lines = stderr.text();
@@ -2862,12 +2898,7 @@ fn a_key_streamed_in_pieces_is_redacted_on_every_line() {
     assert_eq!(answers, [Some(json!(redacted)), Some(json!(redacted))]);
     let all = lines.text().concat();
     assert!(!all.contains("ghp_"), "{all}");
-    let logs = store.logs().unwrap_or_default();
-    let saved: Vec<u8> = logs
-        .iter()
-        .flat_map(|log| store.read_log(log).unwrap_or_default())
-        .collect();
-    let saved = String::from_utf8_lossy(&saved);
+    let saved = store_logs(&store);
     assert!(
         saved.contains(redacted) && !saved.contains("ghp_"),
         "{saved}"
@@ -2881,7 +2912,7 @@ fn a_key_streamed_in_pieces_is_redacted_on_every_line() {
 fn a_notice_naming_a_missing_file_is_redacted_on_its_line() {
     let model = answering(&["done"]);
     let prompt = "Read @ghp_nofilenofilenofilenofilenofile123456.txt";
-    let (_, lines) = one_shot_on(&MemoryStore::default(), prompt, None, &model, true, |app| {
+    let (_, lines) = one_shot(prompt, None, &model, true, |app| {
         app.add_plugins((
             crate::coding_tools::AttachPlugin,
             crate::redact::RedactPlugin,
@@ -2901,7 +2932,7 @@ fn a_notice_naming_a_missing_file_is_redacted_on_its_line() {
 fn a_notice_is_redacted_of_a_secret_learned_after_it() {
     let model = answering(&["done"]);
     let prompt = "PASSWORD=hunter2hunter2 Read @hunter2hunter2.txt";
-    let (_, lines) = one_shot_on(&MemoryStore::default(), prompt, None, &model, true, |app| {
+    let (_, lines) = one_shot(prompt, None, &model, true, |app| {
         app.add_plugins((
             crate::coding_tools::AttachPlugin,
             crate::redact::RedactPlugin,
@@ -2926,23 +2957,18 @@ fn reply_to(app: &mut App, wakes: &Receiver<()>, lines: &Lines, id: &str) -> Val
 #[test]
 fn several_choices_for_a_question_of_one_are_refused() {
     let model = Model::from_stream_turns([calls("c1", "wait", json!({})), reply("ok")]);
-    let (mut app, wakes, lines, input) = json_run(&model, true);
-    send(
-        &input,
-        json!({ "v": VERSION, "type": "send", "text": "Wait." }),
-    );
-    test_support::run_until(&mut app, &wakes, |_| !lines.of("ask").is_empty());
-    let ask = lines.of("ask").first().cloned().unwrap_or_default();
-    let answer = json!({ "v": VERSION, "type": "answer", "id": "a", "ask": at(&ask, "ask"),
-        "choices": ["deny", "allow"] });
-    send(&input, answer);
-    let refused = reply_to(&mut app, &wakes, &lines, "a");
+    let mut run = JsonTestRun::approved(&model);
+    run.send_text("Wait.");
+    run.wait_kind("ask");
+    let ask = run.lines.first_of("ask");
+    run.send(json!({ "v": VERSION, "type": "answer", "id": "a", "ask": at(&ask, "ask"), "choices": ["deny", "allow"] }));
+    let refused = run.reply_to("a");
     for _ in 0..20 {
-        app.update();
+        run.app.update();
     }
     let error = at(&refused, "error").as_str().unwrap_or_default();
     assert!(
-        error.contains("one choice") && !waits(app.world()),
+        error.contains("one choice") && !waits(run.app.world()),
         "{refused}"
     );
 }
@@ -2952,15 +2978,11 @@ fn several_choices_for_a_question_of_one_are_refused() {
 #[test]
 fn no_choice_answers_a_question_of_several() {
     let model = Model::from_stream_turns([reply("ok")]);
-    let (mut app, wakes, lines, input) = json_run(&model, false);
+    let mut run = JsonTestRun::new(&model);
     let several = Ask::new("Which?").choice("a", "A").choice("b", "B");
-    let several = app.world_mut().spawn(several.multiple()).id();
-    send(
-        &input,
-        json!({ "v": VERSION, "type": "answer", "id": "none", "ask": several.to_bits(),
-            "choices": [] }),
-    );
-    let replied = reply_to(&mut app, &wakes, &lines, "none");
+    let several = run.app.world_mut().spawn(several.multiple()).id();
+    run.send(json!({ "v": VERSION, "type": "answer", "id": "none", "ask": several.to_bits(), "choices": [] }));
+    let replied = run.reply_to("none");
     assert_eq!(at(&replied, "ok"), &json!(true), "{replied}");
 }
 
@@ -2969,19 +2991,15 @@ fn no_choice_answers_a_question_of_several() {
 #[test]
 fn an_answer_to_a_question_already_answered_is_refused() {
     let model = Model::from_stream_turns([reply("ok")]);
-    let (mut app, wakes, lines, input) = json_run(&model, false);
-    let ask = app.world_mut().spawn(Ask::yes_no("Run?")).id();
+    let mut run = JsonTestRun::new(&model);
+    let ask = run.app.world_mut().spawn(Ask::yes_no("Run?")).id();
     for (id, choice) in [("first", "yes"), ("second", "no")] {
-        send(
-            &input,
-            json!({ "v": VERSION, "type": "answer", "id": id, "ask": ask.to_bits(),
-                "choices": [choice] }),
-        );
+        run.send(json!({ "v": VERSION, "type": "answer", "id": id, "ask": ask.to_bits(), "choices": [choice] }));
     }
-    let replies = ["first", "second"].map(|id| reply_to(&mut app, &wakes, &lines, id));
+    let replies = ["first", "second"].map(|id| run.reply_to(id));
     let oks = replies.each_ref().map(|reply| at(reply, "ok").clone());
     assert_eq!(oks, [json!(true), json!(false)], "{replies:?}");
-    let outcome = app.world().get::<Outcome>(ask).and_then(Answer::of);
+    let outcome = run.app.world().get::<Outcome>(ask).and_then(Answer::of);
     assert_eq!(outcome, Some(Answer::choice("yes")));
 }
 
@@ -3026,14 +3044,11 @@ fn plugins_defaults_without_pickers_says_what_to_run_instead() {
     let changed = "[plugins]\ndisable = [\"rig_basics::welcome::WelcomePlugin\"]\n";
     assert!(std::fs::write(home.settings(), changed).is_ok());
     let model = answering(&["unused"]);
-    let stderr = Lines::default();
-    let (app, _) = one_shot("/plugins defaults", Some(MODEL), &model, false, |app| {
-        app.insert_resource(Printed::to(stderr.clone()))
-            .insert_resource(RigHome(home.clone()))
-            .add_plugins((
-                rig_harness::pick::PickPlugin,
-                crate::reload::plugins::PluginsPlugin,
-            ));
+    let (app, stderr) = one_shot_stderr("/plugins defaults", Some(MODEL), &model, |app| {
+        app.insert_resource(RigHome(home.clone())).add_plugins((
+            rig_harness::pick::PickPlugin,
+            crate::reload::plugins::PluginsPlugin,
+        ));
     });
     assert_eq!(app.should_exit(), Some(AppExit::from_code(2)));
     let lines = stderr.text();
@@ -3082,9 +3097,7 @@ fn a_reader_thread_that_dies_refuses_the_run() {
 /// overload, not a final failure.
 #[test]
 fn a_turn_that_gave_up_on_an_overload_ends_its_line_as_one() {
-    let Ok(status) = rig_core::http_client::StatusCode::from_u16(529) else {
-        return;
-    };
+    let status = need_ok!(rig_core::http_client::StatusCode::from_u16(529));
     let busy = rig_core::ProviderResponseError::new(
         status,
         r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
@@ -3092,18 +3105,14 @@ fn a_turn_that_gave_up_on_an_overload_ends_its_line_as_one() {
     let model = Model::from_stream_turns([vec![MockStreamEvent::Error(
         rig_core::test_utils::MockError::ProviderResponse(busy),
     )]]);
-    let (mut app, wakes, lines, input) = json_run(&model, false);
-    app.insert_resource(rig_ecs::retry::RetryPolicy {
+    let mut run = JsonTestRun::new(&model);
+    run.app.insert_resource(rig_ecs::retry::RetryPolicy {
         max_retries: 0,
         ..rig_ecs::retry::RetryPolicy::DEFAULT
     });
-    send(
-        &input,
-        json!({ "v": VERSION, "type": "send", "text": "Go." }),
-    );
-    test_support::run_until(&mut app, &wakes, |_| !lines.of("turn_end").is_empty());
-    let ended = lines.of("turn_end");
-    let line = ended.first().cloned().unwrap_or_default();
+    run.send_text("Go.");
+    run.wait_kind("turn_end");
+    let line = run.lines.first_of("turn_end");
     assert_eq!(at(&line, "outcome"), &json!("failed"), "{line}");
     assert_eq!(at(&line, "failure_class"), &json!("overloaded"), "{line}");
 }

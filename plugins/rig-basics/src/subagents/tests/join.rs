@@ -6,12 +6,23 @@ fn joined() -> (Session, Entity) {
     s.app
         .init_resource::<ToolOutputs>()
         .add_observer(log_tool_outputs);
-    let args = json!({"description":"lead", "prompt":"Review.", "join":true});
-    let said = s.call(s.parent, TASK, "join", args);
+    let said = s.call(s.parent, TASK, "join", join_args("lead"));
     assert!(said.is_empty(), "task answered before a report: {said}");
     let lead = s.last_child(s.parent);
     s.advance();
     (s, lead)
+}
+
+fn join_args(description: &str) -> serde_json::Value {
+    json!({"description": description, "prompt": "Review.", "join": true})
+}
+
+fn despawn_join(s: &mut Session) {
+    let world = s.app.world_mut();
+    let join = world
+        .query_filtered::<Entity, With<super::super::join::Join>>()
+        .single(world);
+    assert!(join.is_ok_and(|call| world.despawn(call)));
 }
 
 fn result(s: &Session) -> Option<&str> {
@@ -35,8 +46,7 @@ fn joining_requires_a_report_not_a_question_or_a_turn_end() {
     ));
     s.advance();
     assert!(s.app.world().get::<ActiveTurn>(s.parent).is_some());
-    let ask = json!({"agent":s.short(s.parent), "text":"Which case?"});
-    assert!(s.call(lead, MESSAGE, "ask", ask).contains("Sent"));
+    assert!(s.msg(lead, s.parent, "ask", "Which case?").contains("Sent"));
     let world = s.app.world_mut();
     let mut pending = world.query_filtered::<(&Incoming, &ForAgent), Without<Outcome>>();
     assert!(
@@ -109,20 +119,14 @@ fn a_non_waking_brief_cannot_orphan_the_join() {
         .init_resource::<ToolOutputs>()
         .add_observer(log_tool_outputs)
         .add_systems(AgentPass, gate.in_set(Stage::Gate));
-    let args = json!({"description":"lead", "prompt":"Review.", "join":true});
-    s.call(s.parent, TASK, "join", args);
+    s.call(s.parent, TASK, "join", join_args("lead"));
     s.advance();
     assert!(
         result(&s).is_some_and(|text| text.contains("unavailable")),
         "{:?}",
         result(&s)
     );
-    assert!(
-        s.app
-            .world()
-            .get::<Awaiting>(s.parent)
-            .is_some_and(|a| a.0.is_empty())
-    );
+    assert_eq!(s.awaiting_len(s.parent), 0);
 }
 
 #[test]
@@ -136,12 +140,7 @@ fn changed_correlation_cannot_strand_the_original_debt() {
     s.app.add_systems(AgentPass, gate.in_set(Stage::Gate));
     s.answer(lead);
     assert!(result(&s).is_some_and(|text| text.contains("unavailable")));
-    assert!(
-        s.app
-            .world()
-            .get::<Awaiting>(s.parent)
-            .is_some_and(|a| a.0.is_empty())
-    );
+    assert_eq!(s.awaiting_len(s.parent), 0);
 }
 
 #[test]
@@ -158,8 +157,7 @@ fn joined_report_waits_for_spawn_review_in_either_order() {
             .init_resource::<ToolOutputs>()
             .add_observer(log_tool_outputs)
             .add_systems(AgentPass, hold.in_set(Stage::Review));
-        let args = json!({"description":"reviewer", "prompt":"Review.", "join":true});
-        s.call(s.parent, TASK, "join", args);
+        s.call(s.parent, TASK, "join", join_args("reviewer"));
         let worker = s.last_child(s.parent);
         s.advance();
         if early {
@@ -179,20 +177,11 @@ fn joined_report_waits_for_spawn_review_in_either_order() {
 #[test]
 fn ending_the_call_does_not_lose_the_parents_report() {
     let (mut s, worker) = joined();
-    let world = s.app.world_mut();
-    let join = world
-        .query_filtered::<Entity, With<super::super::join::Join>>()
-        .single(world);
-    assert!(join.is_ok_and(|call| world.despawn(call)));
+    despawn_join(&mut s);
     s.answer(worker);
     assert_eq!(result(&s), None);
     assert_eq!(s.to(s.parent), [("join", DeliveryMode::Steer, "Waiting.")]);
-    assert!(
-        s.app
-            .world()
-            .get::<Awaiting>(s.parent)
-            .is_some_and(|a| a.0.is_empty())
-    );
+    assert_eq!(s.awaiting_len(s.parent), 0);
 }
 
 #[test]
@@ -222,12 +211,7 @@ fn retirement_while_joined_cannot_leave_the_asker_in_debt() {
         "{:?}",
         result(&s)
     );
-    assert!(
-        s.app
-            .world()
-            .get::<Awaiting>(s.parent)
-            .is_some_and(|a| a.0.is_empty())
-    );
+    assert_eq!(s.awaiting_len(s.parent), 0);
 }
 
 #[test]
@@ -291,15 +275,9 @@ fn a_question_with_a_request_id_is_not_a_joined_report() {
         })
         .in_set(Stage::Gate),
     );
-    let ask = json!({"agent":s.short(recipient),"text":"Question."});
-    s.call(worker, MESSAGE, "q", ask);
+    s.msg(worker, recipient, "q", "Question.");
     s.advance();
-    assert!(
-        s.app
-            .world()
-            .get::<Awaiting>(recipient)
-            .is_some_and(|a| a.0.len() == 1)
-    );
+    assert_eq!(s.awaiting_len(recipient), 1);
     s.answer(worker);
     assert_eq!(result(&s), Some("Waiting."));
 }
@@ -316,8 +294,7 @@ fn a_joined_spawn_cannot_be_reassigned_before_start() {
     };
     s.app
         .add_systems(AgentPass, reassign.in_set(Stage::Prepare));
-    let args = json!({"description":"reviewer", "prompt":"Review.", "join":true});
-    let response = s.call(s.parent, TASK, "join", args);
+    let response = s.call(s.parent, TASK, "join", join_args("reviewer"));
     assert!(response.contains("parent"), "{response}");
     assert!(s.children(other).is_empty());
 }
@@ -337,8 +314,7 @@ fn an_unrelated_answer_cannot_complete_a_join_before_the_brief() {
         }
     };
     s.app.add_systems(AgentPass, gate.in_set(Stage::Gate));
-    let args = json!({"description":"reviewer", "prompt":"Review.", "join":true});
-    s.call(s.parent, TASK, "join", args);
+    s.call(s.parent, TASK, "join", join_args("reviewer"));
     let worker = s.last_child(s.parent);
     s.advance();
     let world = s.app.world_mut();
@@ -351,12 +327,7 @@ fn an_unrelated_answer_cannot_complete_a_join_before_the_brief() {
     s.advance();
     s.answer(worker);
     assert_eq!(result(&s), None);
-    assert!(
-        s.app
-            .world()
-            .get::<Awaiting>(s.parent)
-            .is_some_and(|a| a.0.len() == 1)
-    );
+    assert_eq!(s.awaiting_len(s.parent), 1);
 }
 
 #[test]
@@ -380,17 +351,12 @@ fn losing_a_brief_after_program_exit_releases_a_parked_parent() {
             }
         };
         s.app.add_systems(AgentPass, intercept.in_set(Stage::Gate));
-        let args = json!({"description":"reviewer", "prompt":"Review.", "join":true});
-        s.call(parent, TASK, "join", args);
+        s.call(parent, TASK, "join", join_args("reviewer"));
         let child = s.last_child(parent);
         if sent {
             s.advance();
         }
-        let world = s.app.world_mut();
-        let join = world
-            .query_filtered::<Entity, With<super::super::join::Join>>()
-            .single(world);
-        assert!(join.is_ok_and(|call| world.despawn(call)));
+        despawn_join(&mut s);
         if !sent {
             s.advance();
         }

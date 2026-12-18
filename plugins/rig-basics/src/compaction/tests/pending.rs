@@ -4,6 +4,7 @@ use rig_core::http_client::{Error, HttpClientExt, Request, RequestBody, Response
 use rig_core::wasm_compat::WasmCompatSend;
 
 use super::*;
+use crate::test_support::{need, request_bodies};
 
 /// A transport whose every request waits forever, saying when one started and when its future
 /// was dropped.
@@ -82,11 +83,10 @@ fn stopping_a_pending_network_summary_drops_the_future_and_releases_its_hold() {
     let store = MemoryStore::default();
     let (mut app, wakes) = start_with(&store, 1_000, |_| {});
     let http = PendingHttp::default();
-    let agent = connect_anthropic(&mut app, &http, 40_000);
-    assert!(agent.is_some(), "the catalog lists the model");
-    let Some(agent) = agent else {
-        return;
-    };
+    let agent = need!(
+        connect_anthropic(&mut app, &http, 40_000),
+        "the catalog lists the model"
+    );
     let long = "word ".repeat(4_000);
     for turn in 0..6 {
         let question = Message::user(format!("question {turn}"));
@@ -158,20 +158,15 @@ fn a_summary_call_sends_no_cache_marker() {
         rig_core::test_utils::MockHttpResponse::success_typed(body, "text/event-stream"),
     ]);
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
-    let agent = connect_anthropic(&mut app, &http, 1_000_000);
-    assert!(agent.is_some(), "the catalog lists the model");
-    let Some(agent) = agent else {
-        return;
-    };
+    let agent = need!(
+        connect_anthropic(&mut app, &http, 1_000_000),
+        "the catalog lists the model"
+    );
     for message in turns(0, 4) {
         assert!(commit_message(app.world_mut(), agent, message).is_ok());
     }
     compact(&mut app, &wakes, agent, "", 1);
-    let bodies: Vec<String> = http
-        .requests()
-        .iter()
-        .map(|request| String::from_utf8_lossy(&request.body).into_owned())
-        .collect();
+    let bodies = request_bodies(&http);
     assert_eq!(bodies.len(), 1, "{:?}", notices(&app));
     let summary = bodies.first().cloned().unwrap_or_default();
     assert!(
@@ -206,11 +201,10 @@ fn a_summary_call_goes_out_on_a_model_with_no_prompt_cache() {
     let served = rig_core::providers::ollama::OllamaConfig::new()
         .connect(http.clone())
         .completion("gpt-oss:20b");
-    let vendor = rig_core::providers::registry::ProviderId::catalog("ollama");
-    assert!(vendor.is_some(), "the catalog knows Ollama");
-    let Some(vendor) = vendor else {
-        return;
-    };
+    let vendor = need!(
+        rig_core::providers::registry::ProviderId::catalog("ollama"),
+        "the catalog knows Ollama"
+    );
     let spec = rig_core::catalog::Catalog::builtin()
         .resolve("ollama/gpt-oss:20b")
         .map(|spec| spec.shared().as_ref().clone())
@@ -222,13 +216,12 @@ fn a_summary_call_goes_out_on_a_model_with_no_prompt_cache() {
     );
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
     let world = app.world_mut();
-    let agent = world
-        .query_filtered::<Entity, With<Agent>>()
-        .iter(world)
-        .next();
-    let Some(agent) = agent else {
-        return;
-    };
+    let agent = need!(
+        world
+            .query_filtered::<Entity, With<Agent>>()
+            .iter(world)
+            .next()
+    );
     world.entity_mut(agent).insert(Connection {
         spec,
         handler: rig_ecs::effects::Handler(rig_core::serve::ErasedHandler::new(handler)),

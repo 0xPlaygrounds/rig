@@ -9,6 +9,29 @@ fn owned(names: &[&str]) -> Vec<String> {
     names.iter().map(|name| (*name).to_owned()).collect()
 }
 
+fn noticed_world() -> World {
+    let mut world = World::new();
+    world.init_resource::<Messages<Notice>>();
+    world
+}
+
+fn add_tool_defs(world: &mut World, names: &[&str]) {
+    for name in names {
+        if let Ok(name) = rig_core::message::ToolName::new(*name) {
+            let def = rig_core::completion::ToolDefinition::new(name, "", json!({}));
+            world.spawn(crate::tools::ToolDef(std::sync::Arc::new(def)));
+        }
+    }
+}
+
+fn drain_notices(world: &mut World) -> Vec<(Option<Entity>, String)> {
+    world
+        .resource_mut::<Messages<Notice>>()
+        .drain()
+        .map(|notice| (notice.agent, notice.text))
+        .collect()
+}
+
 #[test]
 fn a_grant_gives_only_tools_the_granting_access_has() {
     let parent = ToolAccess::only(["read", "shell"]);
@@ -59,8 +82,7 @@ fn only_keeps_exactly_the_names_given_whatever_was_narrowed_before() {
 
 #[test]
 fn only_never_gives_a_child_more_than_its_parent() {
-    let mut world = World::new();
-    world.init_resource::<Messages<Notice>>();
+    let mut world = noticed_world();
     let parent = world.spawn(ToolAccess::only(["read"])).id();
     let child = world
         .spawn((ToolAccess::only(["read", "shell"]), SpawnedBy(parent)))
@@ -89,8 +111,7 @@ fn an_access_saves_as_it_did_before_its_names_were_private() {
 
 #[test]
 fn an_agent_is_kept_within_every_agent_above_it() {
-    let mut world = World::new();
-    world.init_resource::<Messages<Notice>>();
+    let mut world = noticed_world();
     let parent = world.spawn(ToolAccess::only(["read", "run_steel"])).id();
     let child = (world.spawn((ToolAccess::only(["run_steel"]), SpawnedBy(parent)))).id();
     // As a session saved before the check restores it: wider than its parent.
@@ -126,8 +147,7 @@ fn the_runs_tools_limit_an_access_and_are_never_saved() {
 
 #[test]
 fn an_agent_is_kept_within_the_runs_tools_however_it_was_made() {
-    let mut world = World::new();
-    world.init_resource::<Messages<Notice>>();
+    let mut world = noticed_world();
     world.insert_resource(RunTools::new(["read", "task"]));
     let parent = world.spawn(ToolAccess::all()).id();
     // Made afresh, not from its parent's access, as a plugin may.
@@ -145,25 +165,14 @@ fn an_agent_is_kept_within_the_runs_tools_however_it_was_made() {
 /// one kept within the run's tools, which the user gave, gets none.
 #[test]
 fn an_agent_that_loses_tools_to_its_parent_is_told_which() {
-    let mut world = World::new();
-    world.init_resource::<Messages<Notice>>();
+    let mut world = noticed_world();
     world.insert_resource(RunTools::new(["read", "shell", "write"]));
-    for name in ["read", "shell", "write", "edit"] {
-        if let Ok(name) = rig_core::message::ToolName::new(name) {
-            let def = rig_core::completion::ToolDefinition::new(name, "", json!({}));
-            world.spawn(crate::tools::ToolDef(std::sync::Arc::new(def)));
-        }
-    }
+    add_tool_defs(&mut world, &["read", "shell", "write", "edit"]);
     let parent = world.spawn(ToolAccess::only(["read"])).id();
     let child = world.spawn((ToolAccess::all(), SpawnedBy(parent))).id();
     world.run_system_once(keep_within_parents).ok();
-    let said: Vec<(Option<Entity>, String)> = world
-        .resource_mut::<Messages<Notice>>()
-        .drain()
-        .map(|notice| (notice.agent, notice.text))
-        .collect();
     assert_eq!(
-        said,
+        drain_notices(&mut world),
         [(
             Some(child),
             "Lost `shell`, `write`: an agent above it does not have them.".to_owned()
@@ -175,14 +184,8 @@ fn an_agent_that_loses_tools_to_its_parent_is_told_which() {
 /// the user gave them; a change to them after the start is said.
 #[test]
 fn the_runs_tools_changed_after_the_start_are_said() {
-    let mut world = World::new();
-    world.init_resource::<Messages<Notice>>();
-    for name in ["read", "shell"] {
-        if let Ok(name) = rig_core::message::ToolName::new(name) {
-            let def = rig_core::completion::ToolDefinition::new(name, "", json!({}));
-            world.spawn(crate::tools::ToolDef(std::sync::Arc::new(def)));
-        }
-    }
+    let mut world = noticed_world();
+    add_tool_defs(&mut world, &["read", "shell"]);
     let agent = world.spawn(ToolAccess::all()).id();
     world.insert_resource(RunTools::new(["read", "shell"]));
     let keep = world.register_system(keep_within_parents);
@@ -190,13 +193,8 @@ fn the_runs_tools_changed_after_the_start_are_said() {
     world.flush();
     *world.resource_mut::<RunTools>() = RunTools::new(["read"]);
     world.run_system(keep).ok();
-    let said: Vec<(Option<Entity>, String)> = world
-        .resource_mut::<Messages<Notice>>()
-        .drain()
-        .map(|notice| (notice.agent, notice.text))
-        .collect();
     assert_eq!(
-        said,
+        drain_notices(&mut world),
         [(
             Some(agent),
             "Lost `shell`: this run's tools leave it out.".to_owned()

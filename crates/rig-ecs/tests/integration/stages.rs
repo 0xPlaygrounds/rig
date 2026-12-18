@@ -40,14 +40,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bevy_ecs::error::{FallbackErrorHandler, warn};
+use bevy_ecs::error::FallbackErrorHandler;
 use bevy_ecs::relationship::Relationship;
 use bevy_ecs::schedule::{
     LogLevel, ScheduleBuildError, ScheduleBuildSettings, ScheduleBuildWarning,
 };
 use bevy_ecs::system::ScheduleSystem;
 use bevy_time::TimeUpdateStrategy;
-use futures::StreamExt;
 use rig_core::Model;
 use rig_core::ProviderResponseError;
 use rig_core::catalog::{Catalog, ModelSpec, Transport};
@@ -64,15 +63,20 @@ use rig_core::serve::{Dispatch, ErasedHandler, Reply, Serve};
 use rig_core::streaming::{Item, Part, PartKind, Relayed, StreamEvent};
 use rig_core::test_utils::{MockError, MockRuntime, MockScript, MockStreamEvent};
 use rig_core::tool::{
-    ContextValue, DynamicTool, ExitStatus, ToolContext, ToolErrorKind, ToolOutput, ToolResult,
+    ContextValue, DynamicTool, ExitStatus, ToolErrorKind, ToolOutput, ToolResult,
 };
 use rig_ecs::effects::Handler;
 use rig_ecs::prelude::*;
 use rig_ecs::retry::RetryPolicy;
 use serde::{Deserialize, Serialize};
 
-/// How long a test waits for a tool to answer.
-const DEADLINE: Duration = Duration::from_secs(10);
+use crate::common::{
+    DEADLINE, Ended, FnServe, Written, a_turn_ended, answer, answered_text, assert_ended,
+    assert_ended_n, connection, connection_for, connection_with, ended, first_agent,
+    messages as conversation, mock_response, model_records, need, need_ok, notices, overloaded,
+    records, reply, run_until, set_handler, stage_app, stalling_stream_handler, steer, test_tool,
+    tick, tool_record,
+};
 
 /// Adds two numbers.
 struct Sum;
@@ -83,51 +87,21 @@ struct AddArgs {
     b: i64,
 }
 
-impl Tool for Sum {
-    const NAME: &'static str = "add";
-    type Args = AddArgs;
-    type Output = i64;
-    type Error = ToolExecutionError;
-
-    fn description(&self) -> String {
-        "Adds two integers.".to_owned()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({ "type": "object" })
-    }
-
-    async fn call(&self, _: &mut ToolContext, args: AddArgs) -> Result<i64, ToolExecutionError> {
-        Ok(args.a + args.b)
-    }
-}
+test_tool!(
+    Sum,
+    name = "add",
+    desc = "Adds two integers.",
+    args = AddArgs,
+    output = i64,
+    call(self, _, args) => Ok(args.a + args.b)
+);
 
 /// Never answers.
 struct Stall;
-
-impl Tool for Stall {
-    const NAME: &'static str = "stall";
-    type Args = serde_json::Value;
-    type Output = String;
-    type Error = ToolExecutionError;
-
-    fn description(&self) -> String {
-        "Waits forever.".to_owned()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({ "type": "object" })
-    }
-
-    async fn call(
-        &self,
-        _: &mut ToolContext,
-        _: serde_json::Value,
-    ) -> Result<String, ToolExecutionError> {
-        std::future::pending::<()>().await;
-        Ok(String::new())
-    }
-}
+test_tool!(Stall, name = "stall", desc = "Waits forever.", call(self, _, _) => {
+    std::future::pending::<()>().await;
+    Ok(String::new())
+});
 
 /// The effect of calling `tool`, run by the kernel.
 fn run<T: Tool + 'static>(tool: T, args: &str) -> EffectRequest {
@@ -159,56 +133,12 @@ fn open(kind: &str) -> EffectRequest {
 #[derive(Resource, Default)]
 struct Seen(Vec<String>);
 
-/// Every [`EffectRecorded`] and [`Notice`] so far.
-#[derive(Resource, Default)]
-struct Written {
-    records: Vec<EffectRecord>,
-    notices: Vec<String>,
-}
-
 /// A headless kernel app, started, that logs stage failures as warnings as
 /// rig-harness does.
 fn app() -> App {
-    let mut app = App::new();
-    app.add_plugins((TaskPoolPlugin::default(), AgentPlugin))
-        .insert_resource(FallbackErrorHandler(warn))
-        .init_resource::<Seen>()
-        .init_resource::<Written>()
-        .add_systems(
-            Last,
-            |mut records: MessageReader<EffectRecorded>,
-             mut notices: MessageReader<Notice>,
-             mut written: ResMut<Written>| {
-                let records = records.read().map(|recorded| recorded.0.clone());
-                written.records.extend(records);
-                let notices = notices.read().map(|notice| notice.text.clone());
-                written.notices.extend(notices);
-            },
-        );
-    app.finish();
-    app.update();
+    let mut app = stage_app();
+    app.init_resource::<Seen>();
     app
-}
-
-/// Runs frames until `done`, or the deadline; whether it was done.
-fn run_until(app: &mut App, mut done: impl FnMut(&mut World) -> bool) -> bool {
-    let started = Instant::now();
-    while started.elapsed() < DEADLINE {
-        app.update();
-        if done(app.world_mut()) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    false
-}
-
-fn records(app: &App) -> Vec<EffectRecord> {
-    app.world().resource::<Written>().records.clone()
-}
-
-fn notices(app: &App) -> Vec<String> {
-    app.world().resource::<Written>().notices.clone()
 }
 
 fn seen(app: &App) -> Vec<String> {
@@ -343,9 +273,7 @@ fn the_first_decision_wins() {
     assert!(decided.is_some_and(Decision::is_decided), "still decided");
     let records = records(&app);
     assert_eq!(records.len(), 1, "{records:?}");
-    let Some(record) = records.first() else {
-        return;
-    };
+    let record = need!(records.first());
     assert_eq!(record.disposition, Disposition::AnsweredBeforeStart);
     assert!(
         matches!(&record.outcome, Err(report) if report.kind == ErrorKind::Denied),
@@ -542,12 +470,8 @@ fn an_open_tool_starts_a_call_only_once_its_arguments_parse() {
             });
         },
     );
+    let agent = first_agent(&mut app).unwrap_or(Entity::PLACEHOLDER);
     let world = app.world_mut();
-    let agent = world
-        .query_filtered::<Entity, With<Agent>>()
-        .iter(world)
-        .next()
-        .unwrap_or(Entity::PLACEHOLDER);
     let tool = world
         .query::<(Entity, &ToolDef)>()
         .iter(world)
@@ -899,9 +823,7 @@ fn reviews_edit_in_place_in_order_and_the_record_keeps_the_raw_outcome() {
     let effect = app.world_mut().spawn(add()).id();
     let held = run_until(&mut app, |world| world.resource::<ReviewHold>().0.is_some());
     assert!(held, "the tool answered");
-    for _ in 0..3 {
-        app.update();
-    }
+    tick(&mut app, 3);
     assert!(!has::<Settled>(&app, effect), "a hold keeps it from Commit");
     assert!(seen(&app).is_empty(), "the later reviewer waits too");
     if let Some(hold) = app.world().resource::<ReviewHold>().0 {
@@ -916,9 +838,7 @@ fn reviews_edit_in_place_in_order_and_the_record_keeps_the_raw_outcome() {
     );
     let records = records(&app);
     assert_eq!(records.len(), 1, "{records:?}");
-    let Some(record) = records.first() else {
-        return;
-    };
+    let record = need!(records.first());
     assert!(
         output(&record.outcome).contains('5'),
         "the raw outcome: {record:?}"
@@ -971,14 +891,9 @@ fn approve(
 
 /// A model call's answer of `text`.
 fn replied_with(text: &str) -> Outcome {
-    let origin = rig_core::completion::message::Origin::new("test.api", "test", "model");
-    let reply = rig_core::completion::CompletionResponse::new(
+    Outcome(Ok(rig_core::effect::Answered::Completion(mock_response(
         vec![AssistantContent::text(text)],
-        rig_core::completion::Usage::default(),
-        origin,
-        serde_json::Value::Null,
-    );
-    Outcome(Ok(rig_core::effect::Answered::Completion(Arc::new(reply))))
+    ))))
 }
 
 #[test]
@@ -995,15 +910,7 @@ fn a_failing_stage_system_closes_its_stage() {
                 approve.in_set(ReviewSystems::Edit),
             ),
         )
-        .add_systems(
-            PostUpdate,
-            |mut deltas: MessageReader<StreamDelta>, mut seen: ResMut<Streams>| {
-                let read = deltas
-                    .read()
-                    .map(|delta| (delta.effect, delta.event.clone()));
-                seen.events.extend(read);
-            },
-        );
+        .add_systems(PostUpdate, capture_streams);
     let failed = |app: &App, stage: &str| {
         let notices = notices(app);
         notices
@@ -1132,15 +1039,15 @@ fn every_way_an_effect_ends_is_recorded() {
     );
 }
 
-/// Counts calls and fails if its descriptor is read a second time.
+/// Counts calls; fails if its descriptor is read twice, or panics when `family` is `None`.
 struct CustomCheckHandler {
-    family: FamilyDescriptor,
+    family: Option<FamilyDescriptor>,
     calls: Arc<std::sync::atomic::AtomicUsize>,
     described: std::sync::atomic::AtomicBool,
 }
 
 impl CustomCheckHandler {
-    fn advertising(family: FamilyDescriptor, calls: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+    fn new(family: Option<FamilyDescriptor>, calls: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
         Self {
             family,
             calls: Arc::clone(calls),
@@ -1150,7 +1057,11 @@ impl CustomCheckHandler {
 }
 
 impl Serve for CustomCheckHandler {
+    #[allow(clippy::panic)]
     fn descriptor(&self) -> HandlerDescriptor {
+        let Some(family) = self.family.clone() else {
+            panic!("plugin descriptor exploded");
+        };
         assert!(
             !self
                 .described
@@ -1158,36 +1069,18 @@ impl Serve for CustomCheckHandler {
             "descriptor must be read at most once"
         );
         HandlerDescriptor {
-            key: HandlerKey::from("notes"),
-            family: self.family.clone(),
+            key: self.key(),
+            family,
             layers: Vec::new(),
         }
     }
 
     fn key(&self) -> HandlerKey {
-        HandlerKey::from("notes")
-    }
-
-    async fn serve(&self, _kind: EffectKind, _dispatch: Dispatch) -> Reply {
-        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Reply::Outcome(Ok(rig_core::effect::Answered::Custom {
-            payload: serde_json::Value::Null,
-        }))
-    }
-}
-
-struct PanickingDescriptorHandler {
-    calls: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-impl Serve for PanickingDescriptorHandler {
-    #[allow(clippy::panic)]
-    fn descriptor(&self) -> HandlerDescriptor {
-        panic!("plugin descriptor exploded")
-    }
-
-    fn key(&self) -> HandlerKey {
-        HandlerKey::from("broken")
+        HandlerKey::from(if self.family.is_some() {
+            "notes"
+        } else {
+            "broken"
+        })
     }
 
     async fn serve(&self, _kind: EffectKind, _dispatch: Dispatch) -> Reply {
@@ -1235,7 +1128,7 @@ fn an_effect_of_another_custom_kind_than_its_handler_is_refused_and_recorded() {
         Some(Some(ErrorKind::HandlerUnavailable)),
         vec![Some(ErrorKind::HandlerUnavailable)],
     );
-    let note_handler = ErasedHandler::new(CustomCheckHandler::advertising(note(), &calls));
+    let note_handler = ErasedHandler::new(CustomCheckHandler::new(Some(note()), &calls));
     assert_eq!(
         settle_custom_erased("test:other", note_handler.clone()),
         refused,
@@ -1244,8 +1137,8 @@ fn an_effect_of_another_custom_kind_than_its_handler_is_refused_and_recorded() {
     assert_eq!(
         settle_custom_erased(
             "test:note",
-            ErasedHandler::new(CustomCheckHandler::advertising(
-                FamilyDescriptor::Retrieve {},
+            ErasedHandler::new(CustomCheckHandler::new(
+                Some(FamilyDescriptor::Retrieve {}),
                 &calls,
             ))
         ),
@@ -1261,9 +1154,7 @@ fn an_effect_of_another_custom_kind_than_its_handler_is_refused_and_recorded() {
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
     let panic_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let panicking = ErasedHandler::new(PanickingDescriptorHandler {
-        calls: Arc::clone(&panic_calls),
-    });
+    let panicking = ErasedHandler::new(CustomCheckHandler::new(None, &panic_calls));
     assert_eq!(
         settle_custom_erased("test:note", panicking),
         (
@@ -1277,88 +1168,76 @@ fn an_effect_of_another_custom_kind_than_its_handler_is_refused_and_recorded() {
 
 /// Answers at once; changes nothing, so its calls run side by side.
 struct Look;
-
-impl Tool for Look {
-    const NAME: &'static str = "look";
-    type Args = serde_json::Value;
-    type Output = String;
-    type Error = ToolExecutionError;
-
-    fn description(&self) -> String {
-        "Looks.".to_owned()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({ "type": "object" })
-    }
-
-    async fn call(
-        &self,
-        _: &mut ToolContext,
-        _: serde_json::Value,
-    ) -> Result<String, ToolExecutionError> {
-        Ok("seen".to_owned())
-    }
-}
+test_tool!(Look, name = "look", desc = "Looks.", call(self, _, _) => Ok("seen".to_owned()));
 
 /// Answers at once; may change anything, so its calls run alone.
 struct Touch;
-
-impl Tool for Touch {
-    const NAME: &'static str = "touch";
-    type Args = serde_json::Value;
-    type Output = String;
-    type Error = ToolExecutionError;
-
-    fn description(&self) -> String {
-        "Touches.".to_owned()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({ "type": "object" })
-    }
-
-    async fn call(
-        &self,
-        _: &mut ToolContext,
-        _: serde_json::Value,
-    ) -> Result<String, ToolExecutionError> {
-        Ok("touched".to_owned())
-    }
-}
-
-/// A model reply calling `look` or `touch` once for each of `calls`, by
-/// call id.
-fn reply(calls: &[(&str, &str)]) -> Vec<MockStreamEvent> {
-    let calls = calls
-        .iter()
-        .map(|(tool, id)| MockStreamEvent::tool_call(*id, *tool, serde_json::json!({})));
-    calls
-        .chain([MockStreamEvent::final_response_with_default_usage()])
-        .collect()
-}
-
-fn answer(text: &str) -> Vec<MockStreamEvent> {
-    vec![
-        MockStreamEvent::text(text),
-        MockStreamEvent::final_response_with_default_usage(),
-    ]
-}
+test_tool!(Touch, name = "touch", desc = "Touches.", call(self, _, _) => Ok("touched".to_owned()));
 
 /// The app's agent on `model`, with `look` and `touch`, asked to go; frames
 /// are counted from 1 in `Frame`.
 fn agent_on(app: &mut App, model: &Model<MockScript, MockRuntime>) -> Entity {
     let agent = connected(app, model);
-    app.world_mut()
-        .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
+    steer(app, agent, "go");
     agent
+}
+
+fn assert_messages(app: &mut App, agent: Entity, len: usize) {
+    let done = run_until(app, |world| {
+        world
+            .get::<Conversation>(agent)
+            .is_some_and(|c| c.messages().len() == len)
+    });
+    assert!(done, "{:?}", conversation(app, agent));
+}
+
+fn assert_streamed(app: &mut App) {
+    let streamed = |world: &mut World| {
+        world
+            .query_filtered::<&Partial, With<TurnCall>>()
+            .iter(world)
+            .any(|partial| !partial.text.is_empty())
+    };
+    assert!(run_until(app, streamed), "{:?}", notices(app));
+}
+
+fn start_halfway(app: &mut App) -> Entity {
+    let model = Model::from_stream_turns([answer("unused")]);
+    let agent = agent_on(app, &model);
+    set_handler(app, agent, halfway());
+    assert_streamed(app);
+    agent
+}
+
+fn assert_answered(app: &App, expected: &str) {
+    assert_eq!(
+        answered_text(app).as_deref(),
+        Some(expected),
+        "{:?}",
+        ended(app)
+    );
+}
+
+fn assert_failed_why(app: &App, expected: &str) {
+    assert!(
+        matches!(ended(app).as_slice(), [TurnOutcome::Failed(why)] if why.why() == expected),
+        "{:?}",
+        ended(app)
+    );
+}
+
+fn route_turn_calls(
+    to: Option<Connection>,
+) -> impl FnMut(Query<&mut ModelRequest, (Added<Admitted>, With<TurnCall>)>) {
+    move |mut calls| {
+        for mut call in &mut calls {
+            call.connection = to.clone();
+        }
+    }
 }
 
 /// The app's agent on `model`, with `look` and `touch`, asked nothing.
 fn connected(app: &mut App, model: &Model<MockScript, MockRuntime>) -> Entity {
-    let spec = Catalog::builtin()
-        .resolve("deepseek/deepseek-flash")
-        .map(|spec| spec.shared());
     let read_only = ToolOptions {
         footprint: Some(Touches::Reads(Scope::Anything)),
     };
@@ -1366,29 +1245,11 @@ fn connected(app: &mut App, model: &Model<MockScript, MockRuntime>) -> Entity {
         .add_tool(Touch)
         .init_resource::<Frame>()
         .add_systems(First, |mut frame: ResMut<Frame>| frame.0 += 1);
-    let world = app.world_mut();
-    let agent = world
-        .query_filtered::<Entity, With<Agent>>()
-        .iter(world)
-        .next()
-        .unwrap_or(Entity::PLACEHOLDER);
-    if let Ok(spec) = spec {
-        let handler = ModelAdapter::<Completion>::new(spec.reference(), model.clone());
-        let handler = Handler(ErasedHandler::new(handler));
-        world.entity_mut(agent).insert(Connection { spec, handler });
+    let agent = first_agent(app).unwrap_or(Entity::PLACEHOLDER);
+    if let Some(conn) = connection(model) {
+        app.world_mut().entity_mut(agent).insert(conn);
     }
     agent
-}
-
-fn conversation(app: &App, agent: Entity) -> Vec<Message> {
-    let conversation = app.world().get::<Conversation>(agent);
-    conversation.map_or_else(Vec::new, |conversation| {
-        conversation
-            .messages()
-            .iter()
-            .map(|message| (**message).clone())
-            .collect()
-    })
 }
 
 /// The calls named by id, with the call ids as the model sent them.
@@ -1532,9 +1393,7 @@ fn a_gate_sees_each_call_when_it_is_about_to_run() {
     let agent = agent_on(&mut app, &model);
     let held = run_until(&mut app, |world| world.resource::<Gated>().hold.is_some());
     assert!(held, "the gate held a call");
-    for _ in 0..3 {
-        app.update();
-    }
+    tick(&mut app, 3);
     // The held call holds back the read-only call after it.
     let world = app.world_mut();
     let l1 = call_named(world, "l1").unwrap_or(Entity::PLACEHOLDER);
@@ -1542,13 +1401,7 @@ fn a_gate_sees_each_call_when_it_is_about_to_run() {
     if let Some(hold) = app.world().resource::<Gated>().hold {
         app.world_mut().despawn(hold);
     }
-    let done = run_until(&mut app, |world| {
-        world
-            .get::<Conversation>(agent)
-            .map_or(0, |c| c.messages().len())
-            == 8
-    });
-    assert!(done, "{:?}", conversation(&app, agent));
+    assert_messages(&mut app, agent, 8);
 
     // `b` was gated once `a` had settled, and `l1` once `held` had.
     let seen = &app.world().resource::<Gated>().seen;
@@ -1576,81 +1429,31 @@ struct PathArgs {
 
 /// Reads the file its call names, and touches nothing else.
 struct ReadFile;
-
-impl Tool for ReadFile {
-    const NAME: &'static str = "read";
-    type Args = PathArgs;
-    type Output = String;
-    type Error = ToolExecutionError;
-
-    fn description(&self) -> String {
-        "Reads a file.".to_owned()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({ "type": "object", "properties": { "path": { "type": "string" } } })
-    }
-
-    fn footprint(&self, args: &PathArgs) -> Touches {
-        Touches::Reads(Scope::Paths(vec![args.path.clone()]))
-    }
-
-    async fn call(&self, _: &mut ToolContext, _: PathArgs) -> Result<String, ToolExecutionError> {
-        Ok("read".to_owned())
-    }
-}
+test_tool!(
+    ReadFile,
+    name = "read",
+    desc = "Reads a file.",
+    args = PathArgs,
+    params = serde_json::json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
+    footprint(self, args) => Touches::Reads(Scope::Paths(vec![args.path.clone()])),
+    call(self, _, _) => Ok("read".to_owned())
+);
 
 /// Changes the file its call names, and touches nothing else.
 struct EditFile;
-
-impl Tool for EditFile {
-    const NAME: &'static str = "edit";
-    type Args = PathArgs;
-    type Output = String;
-    type Error = ToolExecutionError;
-
-    fn description(&self) -> String {
-        "Edits a file.".to_owned()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({ "type": "object", "properties": { "path": { "type": "string" } } })
-    }
-
-    fn footprint(&self, args: &PathArgs) -> Touches {
-        Touches::Writes(Scope::Paths(vec![args.path.clone()]))
-    }
-
-    async fn call(&self, _: &mut ToolContext, _: PathArgs) -> Result<String, ToolExecutionError> {
-        Ok("edited".to_owned())
-    }
-}
+test_tool!(
+    EditFile,
+    name = "edit",
+    desc = "Edits a file.",
+    args = PathArgs,
+    params = serde_json::json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
+    footprint(self, args) => Touches::Writes(Scope::Paths(vec![args.path.clone()])),
+    call(self, _, _) => Ok("edited".to_owned())
+);
 
 /// Hands work on; registered as independent of the reply's other calls.
 struct Task;
-
-impl Tool for Task {
-    const NAME: &'static str = "task";
-    type Args = serde_json::Value;
-    type Output = String;
-    type Error = ToolExecutionError;
-
-    fn description(&self) -> String {
-        "Hands work on.".to_owned()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({ "type": "object" })
-    }
-
-    async fn call(
-        &self,
-        _: &mut ToolContext,
-        _: serde_json::Value,
-    ) -> Result<String, ToolExecutionError> {
-        Ok("handed on".to_owned())
-    }
-}
+test_tool!(Task, name = "task", desc = "Hands work on.", call(self, _, _) => Ok("handed on".to_owned()));
 
 /// In Prepare, points the call `moved` at `/work/a`.
 fn move_to_a(mut calls: Query<&mut ToolRequest, Added<Admitted>>) {
@@ -1693,9 +1496,7 @@ fn a_held_call_holds_back_only_the_calls_that_touch_what_it_writes() {
     let agent = agent_on(&mut app, &model);
     let held = run_until(&mut app, |world| world.resource::<Gated>().hold.is_some());
     assert!(held, "the gate held the edit");
-    for _ in 0..3 {
-        app.update();
-    }
+    tick(&mut app, 3);
     // The read of another file ran past the held edit; the read of its
     // file, the read Prepare moved onto it and the hand-off wait.
     let world = app.world_mut();
@@ -1708,12 +1509,7 @@ fn a_held_call_holds_back_only_the_calls_that_touch_what_it_writes() {
     if let Some(hold) = app.world().resource::<Gated>().hold {
         app.world_mut().despawn(hold);
     }
-    let done = run_until(&mut app, |world| {
-        world
-            .get::<Conversation>(agent)
-            .is_some_and(|c| c.messages().len() == 4)
-    });
-    assert!(done, "{:?}", conversation(&app, agent));
+    assert_messages(&mut app, agent, 4);
     let seen = &app.world().resource::<Gated>().seen;
     let gated_after = |id: &str| {
         seen.iter()
@@ -1788,6 +1584,15 @@ fn log_footprints(
     }
 }
 
+fn at_gate(app: &App, id: &str) -> Option<Touches> {
+    app.world()
+        .resource::<GatedFootprints>()
+        .0
+        .iter()
+        .find(|(call, _)| call == id)
+        .map(|(_, touches)| touches.clone())
+}
+
 /// A handler's `..` cannot climb past a guard that compares footprint
 /// paths: Gate sees each path folded, and a relative one as anything.
 #[test]
@@ -1808,24 +1613,12 @@ fn gate_sees_footprint_paths_normalized() {
         .init_resource::<GatedFootprints>()
         .add_systems(AgentPass, log_footprints.in_set(Stage::Gate));
     let agent = agent_on(&mut app, &model);
-    let done = run_until(&mut app, |world| {
-        world
-            .get::<Conversation>(agent)
-            .is_some_and(|c| c.messages().len() == 4)
-    });
-    assert!(done, "{:?}", conversation(&app, agent));
-    let seen = &app.world().resource::<GatedFootprints>().0;
-    let at_gate = |id: &str| {
-        seen.iter()
-            .find(|(call, _)| call == id)
-            .map(|(_, touches)| touches.clone())
-    };
+    assert_messages(&mut app, agent, 4);
     let etc = Scope::Paths(vec![PathBuf::from("/etc/passwd")]);
-    assert_eq!(at_gate("climbs"), Some(Touches::Writes(etc)), "{seen:?}");
+    assert_eq!(at_gate(&app, "climbs"), Some(Touches::Writes(etc)));
     assert_eq!(
-        at_gate("relative"),
-        Some(Touches::Writes(Scope::Anything)),
-        "{seen:?}"
+        at_gate(&app, "relative"),
+        Some(Touches::Writes(Scope::Anything))
     );
 }
 
@@ -1857,20 +1650,9 @@ fn a_remote_read_only_hint_is_trusted_only_when_declared() {
     app.init_resource::<GatedFootprints>()
         .add_systems(AgentPass, log_footprints.in_set(Stage::Gate));
     let agent = agent_on(&mut app, &model);
-    let done = run_until(&mut app, |world| {
-        world
-            .get::<Conversation>(agent)
-            .is_some_and(|c| c.messages().len() == 4)
-    });
-    assert!(done, "{:?}", conversation(&app, agent));
-    let seen = &app.world().resource::<GatedFootprints>().0;
-    let at_gate = |id: &str| {
-        seen.iter()
-            .find(|(call, _)| call == id)
-            .map(|(_, touches)| touches.clone())
-    };
-    assert_eq!(at_gate("h1"), Some(Touches::Independent), "{seen:?}");
-    assert_eq!(at_gate("t1"), trusted, "{seen:?}");
+    assert_messages(&mut app, agent, 4);
+    assert_eq!(at_gate(&app, "h1"), Some(Touches::Independent));
+    assert_eq!(at_gate(&app, "t1"), trusted);
 }
 
 #[test]
@@ -1883,13 +1665,7 @@ fn a_refused_call_answers_in_call_order_and_is_recorded_as_refused() {
     app.init_resource::<Gated>()
         .add_systems(AgentPass, gate.in_set(Stage::Gate));
     let agent = agent_on(&mut app, &model);
-    let done = run_until(&mut app, |world| {
-        world
-            .get::<Conversation>(agent)
-            .map_or(0, |c| c.messages().len())
-            == 4
-    });
-    assert!(done, "{:?}", conversation(&app, agent));
+    assert_messages(&mut app, agent, 4);
     // One message answers both calls, in the reply's order.
     let results = results_at(&conversation(&app, agent), 2);
     assert!(
@@ -1897,66 +1673,20 @@ fn a_refused_call_answers_in_call_order_and_is_recorded_as_refused() {
             if refused.contains("not this one") && ran.contains("seen")),
         "{results:?}"
     );
-    let records = records(&app);
-    let record = |name: &str| {
-        records
-            .iter()
-            .find(|record| matches!(&record.kind, EffectKind::ToolCall { name: called, .. } if called == name))
-    };
-    let refused = record("touch");
+    let refused = tool_record(&app, "touch");
     assert!(
-        refused.is_some_and(
-            |record| record.disposition == Disposition::AnsweredBeforeStart
-                && record.started_ms.is_none()
-                && matches!(&record.outcome, Err(report) if report.kind == ErrorKind::Denied)
-        ),
+        refused.as_ref().is_some_and(|record| record.disposition
+            == Disposition::AnsweredBeforeStart
+            && record.started_ms.is_none()
+            && matches!(&record.outcome, Err(report) if report.kind == ErrorKind::Denied)),
         "{refused:?}"
     );
-    let ran = record("look");
+    let ran = tool_record(&app, "look");
     assert!(
-        ran.is_some_and(|record| record.disposition == Disposition::Ran && record.outcome.is_ok()),
+        ran.as_ref()
+            .is_some_and(|record| record.disposition == Disposition::Ran && record.outcome.is_ok()),
         "{ran:?}"
     );
-}
-
-/// How each turn ended, in order.
-#[derive(Resource, Default)]
-struct Ended(Vec<TurnOutcome>);
-
-fn log_ended(settled: On<Add<Settled>>, turns: Query<&TurnOutcome>, mut log: ResMut<Ended>) {
-    log.0.extend(turns.get(settled.entity).cloned());
-}
-
-fn ended(app: &App) -> Vec<TurnOutcome> {
-    app.world().resource::<Ended>().0.clone()
-}
-
-/// `model` as the catalog's DeepSeek model.
-fn connection(model: &Model<MockScript, MockRuntime>) -> Option<Connection> {
-    let spec = Catalog::builtin()
-        .resolve("deepseek/deepseek-flash")
-        .ok()?
-        .shared();
-    let handler = ModelAdapter::<Completion>::new(spec.reference(), model.clone());
-    Some(Connection {
-        spec,
-        handler: Handler(ErasedHandler::new(handler)),
-    })
-}
-
-/// An overloaded provider's reply, worth retrying.
-fn overloaded() -> Vec<MockStreamEvent> {
-    let overloaded = ProviderResponseError::without_status("overloaded").with_transient(Some(true));
-    vec![MockStreamEvent::Error(MockError::ProviderResponse(
-        overloaded,
-    ))]
-}
-
-/// The records of the model calls, in settle order.
-fn model_records(app: &App) -> Vec<EffectRecord> {
-    let records = records(app).into_iter();
-    let models = records.filter(|record| matches!(record.kind, EffectKind::Completion { .. }));
-    models.collect()
 }
 
 /// Supersedes each turn call whose retries gave up with the same request
@@ -2002,22 +1732,15 @@ fn a_call_that_gave_up_is_superseded_on_another_model_and_the_turn_goes_on() {
     let mut app = app();
     let failing = Model::from_stream_turns([overloaded()]);
     let fallback = Model::from_stream_turns([answer("ok")]);
-    app.init_resource::<Ended>()
-        .add_observer(log_ended)
-        // No retries: the first failure gives up.
+    app // No retries: the first failure gives up.
         .insert_resource(no_retries())
         .add_systems(
             AgentPass,
             fall_back(connection(&fallback)).in_set(Stage::Review),
         );
     let agent = agent_on(&mut app, &failing);
-    let done = run_until(&mut app, |world| !world.resource::<Ended>().0.is_empty());
-    assert!(done, "{:?}", notices(&app));
-    let answer = match ended(&app).as_slice() {
-        [TurnOutcome::Answered(message)] => message.final_answer(),
-        _ => None,
-    };
-    assert_eq!(answer.as_deref(), Some("ok"), "{:?}", ended(&app));
+    assert_ended(&mut app);
+    assert_answered(&app, "ok");
     assert_eq!((failing.request_count(), fallback.request_count()), (1, 1));
     // The failed call never reached the conversation.
     assert_eq!(conversation(&app, agent).len(), 2);
@@ -2049,9 +1772,7 @@ fn a_retry_waits_on_a_hold_and_an_interrupt_during_the_wait_sends_nothing() {
     app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs(120)));
     app.update();
     app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
-    for _ in 0..3 {
-        app.update();
-    }
+    tick(&mut app, 3);
     assert_eq!(model.request_count(), 1);
     let world = app.world_mut();
     assert_eq!(world.query::<&TurnCall>().iter(world).count(), 0);
@@ -2062,7 +1783,6 @@ fn a_retry_waits_on_a_hold_and_an_interrupt_during_the_wait_sends_nothing() {
 #[test]
 fn a_rate_limit_asking_for_minutes_fails_the_turn_at_once() {
     let mut app = app();
-    app.init_resource::<Ended>().add_observer(log_ended);
     let limited = ProviderResponseError::from_body(
         r#"{"error": {"code": 429, "message": "Rate limit reached. Please try again in 6m0s."}}"#,
     );
@@ -2071,8 +1791,7 @@ fn a_rate_limit_asking_for_minutes_fails_the_turn_at_once() {
         answer("too soon"),
     ]);
     agent_on(&mut app, &model);
-    let done = run_until(&mut app, |world| !world.resource::<Ended>().0.is_empty());
-    assert!(done, "{:?}", notices(&app));
+    assert_ended(&mut app);
     let why = match ended(&app).as_slice() {
         [TurnOutcome::Failed(why)] => why.to_string(),
         other => format!("{other:?}"),
@@ -2089,12 +1808,8 @@ fn a_rate_limit_asking_for_minutes_fails_the_turn_at_once() {
 #[test]
 fn a_turn_that_gave_up_on_an_overload_fails_as_one() {
     let mut app = app();
-    app.init_resource::<Ended>()
-        .add_observer(log_ended)
-        .insert_resource(no_retries());
-    let Ok(status) = rig_core::http_client::StatusCode::from_u16(529) else {
-        return;
-    };
+    app.insert_resource(no_retries());
+    let status = need_ok!(rig_core::http_client::StatusCode::from_u16(529));
     let busy = ProviderResponseError::new(
         status,
         r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
@@ -2103,8 +1818,7 @@ fn a_turn_that_gave_up_on_an_overload_fails_as_one() {
         MockError::ProviderResponse(busy),
     )]]);
     agent_on(&mut app, &model);
-    let done = run_until(&mut app, |world| !world.resource::<Ended>().0.is_empty());
-    assert!(done, "{:?}", notices(&app));
+    assert_ended(&mut app);
     assert!(
         matches!(ended(&app).as_slice(), [TurnOutcome::Failed(failure)]
             if failure.class() == FailureClass::Overloaded && failure.http_status() == Some(529)),
@@ -2133,24 +1847,18 @@ fn refuse_when_asked(
 fn each_turn_is_recorded_with_how_it_ended() {
     let mut app = app();
     app.init_resource::<Refusing>()
-        .init_resource::<Ended>()
-        .add_observer(log_ended)
         .add_systems(AgentPass, refuse_when_asked.in_set(Stage::Gate));
     let model = Model::from_stream_turns([answer("hello")]);
     let agent = agent_on(&mut app, &model);
-    let ended_once = |world: &mut World| world.resource::<Ended>().0.len() == 1;
-    assert!(run_until(&mut app, ended_once));
+    assert_ended_n(&mut app, 1);
     let world = app.world_mut();
     let note =
         Deliver::new(agent, "fyi", DeliveryMode::Inform).with_author(Author::plugin("check"));
     world.trigger(note);
     world.resource_mut::<Refusing>().0 = true;
     world.trigger(Deliver::new(agent, "and?", DeliveryMode::Steer));
-    let ended_twice = |world: &mut World| world.resource::<Ended>().0.len() == 2;
-    assert!(run_until(&mut app, ended_twice));
-    let Some(conversation) = app.world().get::<Conversation>(agent) else {
-        return;
-    };
+    assert_ended_n(&mut app, 2);
+    let conversation = need!(app.world().get::<Conversation>(agent));
     let hello = conversation
         .entries()
         .find(|entry| entry.message.final_answer().as_deref() == Some("hello"));
@@ -2175,26 +1883,13 @@ fn each_turn_is_recorded_with_how_it_ended() {
 #[test]
 fn a_refused_turn_call_ends_the_turn_gives_the_message_back_and_is_not_retried() {
     let mut app = app();
-    let refuse = |mut calls: Query<&mut Decision, (ReadyToStart, ModelCalls, With<TurnCall>)>| {
-        for mut decision in &mut calls {
-            decision.decide(Decider::plugin("test"), Outcome::refused("not now"));
-        }
-    };
-    app.init_resource::<Ended>()
-        .add_observer(log_ended)
-        .add_systems(AgentPass, refuse.in_set(Stage::Gate));
+    app.insert_resource(Refusing(true))
+        .add_systems(AgentPass, refuse_when_asked.in_set(Stage::Gate));
     let model = Model::from_stream_turns([answer("never")]);
     let agent = agent_on(&mut app, &model);
-    let done = run_until(&mut app, |world| !world.resource::<Ended>().0.is_empty());
-    assert!(done);
-    for _ in 0..3 {
-        app.update();
-    }
-    assert!(
-        matches!(ended(&app).as_slice(), [TurnOutcome::Failed(why)] if why.why() == "not now"),
-        "{:?}",
-        ended(&app)
-    );
+    assert_ended(&mut app);
+    tick(&mut app, 3);
+    assert_failed_why(&app, "not now");
     assert_eq!(model.request_count(), 0);
     assert!(conversation(&app, agent).is_empty(), "the message is back");
     let models: Vec<_> = model_records(&app)
@@ -2212,17 +1907,13 @@ fn a_refused_turn_call_ends_the_turn_gives_the_message_back_and_is_not_retried()
 #[test]
 fn a_request_too_big_for_the_context_window_fails_its_turn_without_a_retry() {
     let mut app = app();
-    app.init_resource::<Ended>().add_observer(log_ended);
     let too_big = ProviderResponseError::without_status("prompt is too long: 1200000 tokens")
         .with_transient(Some(false));
     let too_big = vec![MockStreamEvent::Error(MockError::ProviderResponse(too_big))];
     let model = Model::from_stream_turns([too_big, answer("never")]);
     let agent = agent_on(&mut app, &model);
-    let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, done), "{:?}", notices(&app));
-    for _ in 0..3 {
-        app.update();
-    }
+    assert_ended(&mut app);
+    tick(&mut app, 3);
     assert!(
         matches!(ended(&app).as_slice(), [TurnOutcome::Failed(why)]
             if why.why().contains("does not fit the model's context window")),
@@ -2262,7 +1953,6 @@ fn no_retries() -> RetryPolicy {
 
 fn send_again_after(failed: Vec<MockStreamEvent>, out_of_retries: bool) {
     let mut app = app();
-    app.init_resource::<Ended>().add_observer(log_ended);
     collect_recalled(&mut app);
     if out_of_retries {
         // No retries: a failure gives up at once.
@@ -2270,8 +1960,7 @@ fn send_again_after(failed: Vec<MockStreamEvent>, out_of_retries: bool) {
     }
     let model = Model::from_stream_turns([failed, answer("ok")]);
     let agent = agent_on(&mut app, &model);
-    let ended_n = |n| move |world: &mut World| world.resource::<Ended>().0.len() == n;
-    assert!(run_until(&mut app, ended_n(1)), "{:?}", notices(&app));
+    assert_ended_n(&mut app, 1);
     app.update();
     assert!(matches!(ended(&app).as_slice(), [TurnOutcome::Failed(_)]));
     assert_eq!(
@@ -2285,9 +1974,8 @@ fn send_again_after(failed: Vec<MockStreamEvent>, out_of_retries: bool) {
         !told.iter().any(|notice| notice.contains("taken out")),
         "it came back: {told:?}"
     );
-    app.world_mut()
-        .trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
-    assert!(run_until(&mut app, ended_n(2)), "{:?}", notices(&app));
+    steer(&mut app, agent, "go");
+    assert_ended_n(&mut app, 2);
     let answer = match ended(&app).as_slice() {
         [_, TurnOutcome::Answered(message)] => message.final_answer(),
         _ => None,
@@ -2307,9 +1995,7 @@ fn send_again_after(failed: Vec<MockStreamEvent>, out_of_retries: bool) {
 #[test]
 fn a_failed_turn_gives_back_its_unanswered_and_unsent_messages_as_one() {
     let mut app = app();
-    app.init_resource::<Ended>()
-        .init_resource::<Reviewing>()
-        .add_observer(log_ended)
+    app.init_resource::<Reviewing>()
         .add_systems(AgentPass, hold_results.in_set(Stage::Review));
     collect_recalled(&mut app);
     let model = Model::from_stream_turns([reply(&[("look", "1")]), no_credit()]);
@@ -2331,8 +2017,7 @@ fn a_failed_turn_gives_back_its_unanswered_and_unsent_messages_as_one() {
     for hold in std::mem::take(&mut world.resource_mut::<Reviewing>().0) {
         world.despawn(hold);
     }
-    let ended_once = |world: &mut World| world.resource::<Ended>().0.len() == 1;
-    assert!(run_until(&mut app, ended_once), "{:?}", notices(&app));
+    assert_ended_n(&mut app, 1);
     app.update();
     assert_eq!(model.request_count(), 2);
     let sent = serde_json::to_string(&model.requests()).unwrap_or_default();
@@ -2357,7 +2042,6 @@ fn a_failed_turn_gives_back_its_unanswered_and_unsent_messages_as_one() {
 #[test]
 fn a_failed_turn_leaves_a_stopped_request_with_its_note() {
     let mut app = app();
-    app.init_resource::<Ended>().add_observer(log_ended);
     collect_recalled(&mut app);
     // The first model call waits in Gate, so the stop always comes first.
     let hold_first = |calls: Query<Entity, (ReadyToStart, With<TurnCall>)>,
@@ -2374,11 +2058,9 @@ fn a_failed_turn_leaves_a_stopped_request_with_its_note() {
     let running = |world: &mut World| world.get::<ActiveTurn>(agent).is_some();
     assert!(run_until(&mut app, running));
     app.world_mut().trigger(StopTurn::new(agent));
-    let ended_n = |n| move |world: &mut World| world.resource::<Ended>().0.len() == n;
-    assert!(run_until(&mut app, ended_n(1)), "{:?}", notices(&app));
-    app.world_mut()
-        .trigger(Deliver::new(agent, "and lint", DeliveryMode::Steer));
-    assert!(run_until(&mut app, ended_n(2)), "{:?}", notices(&app));
+    assert_ended_n(&mut app, 1);
+    steer(&mut app, agent, "and lint");
+    assert_ended_n(&mut app, 2);
     app.update();
     assert_eq!(app.world().resource::<RecalledTexts>().0, ["and lint"]);
     let said = conversation(&app, agent);
@@ -2398,21 +2080,12 @@ fn a_reply_after_its_turn_failed_is_kept_and_its_calls_are_answered_not_run() {
             commands.entity(turn).insert(over);
         }
     };
-    app.init_resource::<Ended>()
-        .add_observer(log_ended)
-        .add_systems(AgentPass, budget.in_set(Stage::Review));
+    app.add_systems(AgentPass, budget.in_set(Stage::Review));
     let model = Model::from_stream_turns([reply(&[("touch", "t1")]), answer("no")]);
     let agent = agent_on(&mut app, &model);
-    let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, done), "{:?}", notices(&app));
-    for _ in 0..3 {
-        app.update();
-    }
-    assert!(
-        matches!(ended(&app).as_slice(), [TurnOutcome::Failed(why)] if why.why() == "over budget"),
-        "{:?}",
-        ended(&app)
-    );
+    assert_ended(&mut app);
+    tick(&mut app, 3);
+    assert_failed_why(&app, "over budget");
     assert_eq!(model.request_count(), 1);
     let said = conversation(&app, agent);
     assert_eq!(said.len(), 3, "{said:?}");
@@ -2442,30 +2115,67 @@ fn a_failed_turn_takes_a_stored_failed_reply_with_it() {
     }
 }
 
-fn takes_a_stored_failed_reply(failed: rig_core::message::AssistantMessage) {
+/// Seeds an agent with `initial` messages, runs a `no_credit()` turn (either by
+/// sending `"go"` or continuing directly via a `TurnCall`), and returns
+/// `(recalled_texts, remaining_conversation)`.
+fn fail_with_history(
+    initial: impl IntoIterator<Item = Message>,
+    send_go: bool,
+) -> (Vec<String>, Vec<Message>) {
     let mut app = app();
-    app.init_resource::<Ended>().add_observer(log_ended);
     collect_recalled(&mut app);
-    let world = app.world_mut();
-    let agent = world.query_filtered::<Entity, With<Agent>>().single(world);
-    let agent = agent.unwrap_or(Entity::PLACEHOLDER);
-    if let Some(mut conversation) = world.get_mut::<Conversation>(agent) {
-        conversation.push(Message::user("hi"));
-        conversation.push(Message::assistant("hello"));
-        // A file attached to it does not come back as typed text.
-        let file = UserContent::text("<file path=\"a.rs\">\n1  fn a() {}\n</file>");
-        let content = vec![UserContent::text("and then?"), file];
-        conversation.push(Message::User { content });
-        conversation.push(Message::Assistant(failed));
-    }
     let model = Model::from_stream_turns([no_credit()]);
-    agent_on(&mut app, &model);
-    let ended = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, ended), "{:?}", notices(&app));
+    let agent = connected(&mut app, &model);
+    let world = app.world_mut();
+    if let Some(mut conversation) = world.get_mut::<Conversation>(agent) {
+        for message in initial {
+            conversation.push(message);
+        }
+    }
+    if send_go {
+        world.trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
+    } else {
+        let turn = world.spawn(TurnOf(agent)).id();
+        world.spawn((TurnCall, CallOf(turn), ForAgent(agent)));
+    }
+    assert_ended(&mut app);
     app.update();
-    let recalled = &app.world().resource::<RecalledTexts>().0;
-    assert_eq!(recalled, &["and then?\n\ngo"]);
-    let said = conversation(&app, agent);
+    (
+        app.world().resource::<RecalledTexts>().0.clone(),
+        conversation(&app, agent),
+    )
+}
+
+/// Builds a `look` tool-call assistant message and its matching tool-result
+/// user message + content items.
+fn look_call_and_result() -> Option<(Message, Message, Vec<UserContent>)> {
+    let name = ToolName::new("look").ok()?;
+    let call = ToolCall::from_wire("c1", ToolFunction::new(name.clone(), serde_json::json!({})));
+    let asked = Message::Assistant(AssistantMessage::new(vec![AssistantContent::ToolCall(
+        call.clone(),
+    )]));
+    let result = Message::tool_result(call.id, name, "the file");
+    let Message::User { content } = result.clone() else {
+        return None;
+    };
+    Some((asked, result, content))
+}
+
+fn takes_a_stored_failed_reply(failed: rig_core::message::AssistantMessage) {
+    // A file attached to it does not come back as typed text.
+    let file = UserContent::text("<file path=\"a.rs\">\n1  fn a() {}\n</file>");
+    let (recalled, said) = fail_with_history(
+        [
+            Message::user("hi"),
+            Message::assistant("hello"),
+            Message::User {
+                content: vec![UserContent::text("and then?"), file],
+            },
+            Message::Assistant(failed),
+        ],
+        true,
+    );
+    assert_eq!(recalled, ["and then?\n\ngo"]);
     assert_eq!(said, [Message::user("hi"), Message::assistant("hello")]);
 }
 
@@ -2474,40 +2184,18 @@ fn takes_a_stored_failed_reply(failed: rig_core::message::AssistantMessage) {
 /// the user's later message comes back.
 #[test]
 fn a_failed_turn_keeps_the_results_of_the_reply_before_it() {
-    use rig_core::message::{AssistantContent, AssistantMessage, ToolCall};
-    let mut app = app();
-    app.init_resource::<Ended>().add_observer(log_ended);
-    collect_recalled(&mut app);
-    let Ok(name) = ToolName::new("look") else {
-        return;
-    };
-    let call = ToolCall::from_wire("c1", ToolFunction::new(name.clone(), serde_json::json!({})));
-    let asked = Message::Assistant(AssistantMessage::new(vec![AssistantContent::ToolCall(
-        call.clone(),
-    )]));
+    let (asked, result, _) = need!(look_call_and_result());
     let held = [
         Message::user("read it"),
         asked,
         Message::system("a note"),
-        Message::tool_result(call.id, name, "the file"),
+        result,
     ];
-    let world = app.world_mut();
-    let agent = world.query_filtered::<Entity, With<Agent>>().single(world);
-    let agent = agent.unwrap_or(Entity::PLACEHOLDER);
-    if let Some(mut conversation) = world.get_mut::<Conversation>(agent) {
-        for message in held.iter().cloned() {
-            conversation.push(message);
-        }
-        conversation.push(Message::user("now explain it"));
-    }
-    let model = Model::from_stream_turns([no_credit()]);
-    agent_on(&mut app, &model);
-    let ended = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, ended), "{:?}", notices(&app));
-    app.update();
-    let recalled = &app.world().resource::<RecalledTexts>().0;
-    assert_eq!(recalled, &["now explain it\n\ngo"]);
-    assert_eq!(conversation(&app, agent), held);
+    let mut initial = held.to_vec();
+    initial.push(Message::user("now explain it"));
+    let (recalled, said) = fail_with_history(initial, true);
+    assert_eq!(recalled, ["now explain it\n\ngo"]);
+    assert_eq!(said, held);
 }
 
 /// A user's text beside a result the kept reply is owed, where a made-up
@@ -2515,47 +2203,21 @@ fn a_failed_turn_keeps_the_results_of_the_reply_before_it() {
 /// shaped like notes on cleared outputs with no owed result beside it.
 #[test]
 fn a_failed_turn_gives_back_a_users_text_beside_a_result() {
-    use rig_core::message::{AssistantContent, AssistantMessage, ToolCall};
     const NOTES_SHAPED: &str = "<cleared-output-notes>\nNotes on the tool outputs above, written \
          before they were cleared:\nx\n</cleared-output-notes>";
-    let mut app = app();
-    app.init_resource::<Ended>().add_observer(log_ended);
-    collect_recalled(&mut app);
-    let Ok(name) = ToolName::new("look") else {
-        return;
-    };
-    let call = ToolCall::from_wire("c1", ToolFunction::new(name.clone(), serde_json::json!({})));
-    let asked = Message::Assistant(AssistantMessage::new(vec![AssistantContent::ToolCall(
-        call.clone(),
-    )]));
-    let result = Message::tool_result(call.id, name, "the file");
-    let Message::User { content } = result.clone() else {
-        return;
-    };
-    let mut beside = content;
+    let (asked, result, mut beside) = need!(look_call_and_result());
     beside.push(UserContent::text("and also this"));
-    let held = [Message::user("read it"), asked, result];
-    let world = app.world_mut();
-    let agent = world.query_filtered::<Entity, With<Agent>>().single(world);
-    let agent = agent.unwrap_or(Entity::PLACEHOLDER);
-    if let Some(mut conversation) = world.get_mut::<Conversation>(agent) {
-        for message in held.iter().take(2).cloned() {
-            conversation.push(message);
-        }
-        conversation.push(Message::User { content: beside });
-        conversation.push(Message::user(NOTES_SHAPED));
-    }
-    let model = Model::from_stream_turns([no_credit()]);
-    agent_on(&mut app, &model);
-    let ended = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, ended), "{:?}", notices(&app));
-    app.update();
-    let recalled = &app.world().resource::<RecalledTexts>().0;
-    assert_eq!(
-        recalled,
-        &[format!("and also this\n\n{NOTES_SHAPED}\n\ngo")]
-    );
-    assert_eq!(conversation(&app, agent), held);
+    let read_it = Message::user("read it");
+    let initial = [
+        read_it.clone(),
+        asked.clone(),
+        Message::User { content: beside },
+        Message::user(NOTES_SHAPED),
+    ];
+    let held = [read_it, asked, result];
+    let (recalled, said) = fail_with_history(initial, true);
+    assert_eq!(recalled, [format!("and also this\n\n{NOTES_SHAPED}\n\ngo")]);
+    assert_eq!(said, held);
 }
 
 /// Notes an earlier version wrote beside cleared outputs, in their whole shape, stay with the
@@ -2563,50 +2225,23 @@ fn a_failed_turn_gives_back_a_users_text_beside_a_result() {
 /// back as the user's.
 #[test]
 fn a_failed_turn_keeps_legacy_notes_with_their_result_and_gives_back_a_lookalike() {
-    use rig_core::message::{AssistantContent, AssistantMessage, ToolCall};
     const NOTES: &str = "<cleared-output-notes>\nNotes on the tool outputs above, written \
          before they were cleared:\nx\n</cleared-output-notes>";
     const LOOKALIKE: &str = "<cleared-output-notes> explain this tag";
-    let mut app = app();
-    app.init_resource::<Ended>().add_observer(log_ended);
-    collect_recalled(&mut app);
-    let Ok(name) = ToolName::new("look") else {
-        return;
-    };
-    let call = ToolCall::from_wire("c1", ToolFunction::new(name.clone(), serde_json::json!({})));
-    let asked = Message::Assistant(AssistantMessage::new(vec![AssistantContent::ToolCall(
-        call.clone(),
-    )]));
-    let result = Message::tool_result(call.id, name, "the file");
-    let Message::User { content } = result.clone() else {
-        return;
-    };
-    let mut kept = content.clone();
+    let (asked, _, mut kept) = need!(look_call_and_result());
     kept.push(UserContent::text(NOTES));
     let mut beside = kept.clone();
     beside.push(UserContent::text(LOOKALIKE));
-    let held = [
-        Message::user("read it"),
-        asked,
-        Message::User { content: kept },
+    let read_it = Message::user("read it");
+    let initial = [
+        read_it.clone(),
+        asked.clone(),
+        Message::User { content: beside },
     ];
-    let world = app.world_mut();
-    let agent = world.query_filtered::<Entity, With<Agent>>().single(world);
-    let agent = agent.unwrap_or(Entity::PLACEHOLDER);
-    if let Some(mut conversation) = world.get_mut::<Conversation>(agent) {
-        for message in held.iter().take(2).cloned() {
-            conversation.push(message);
-        }
-        conversation.push(Message::User { content: beside });
-    }
-    let model = Model::from_stream_turns([no_credit()]);
-    agent_on(&mut app, &model);
-    let ended = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, ended), "{:?}", notices(&app));
-    app.update();
-    let recalled = &app.world().resource::<RecalledTexts>().0;
-    assert_eq!(recalled, &[format!("{LOOKALIKE}\n\ngo")]);
-    assert_eq!(conversation(&app, agent), held);
+    let held = [read_it, asked, Message::User { content: kept }];
+    let (recalled, said) = fail_with_history(initial, true);
+    assert_eq!(recalled, [format!("{LOOKALIKE}\n\ngo")]);
+    assert_eq!(said, held);
 }
 
 /// A failed reply stored after the results of the last reply that counts
@@ -2614,41 +2249,16 @@ fn a_failed_turn_keeps_legacy_notes_with_their_result_and_gives_back_a_lookalike
 /// message of the user's comes back.
 #[test]
 fn a_failed_turn_takes_a_stored_failed_reply_after_results() {
-    use rig_core::message::{AssistantContent, AssistantMessage, ToolCall};
-    let mut app = app();
-    app.init_resource::<Ended>().add_observer(log_ended);
-    collect_recalled(&mut app);
-    let Ok(name) = ToolName::new("look") else {
-        return;
-    };
-    let call = ToolCall::from_wire("c1", ToolFunction::new(name.clone(), serde_json::json!({})));
-    let asked = Message::Assistant(AssistantMessage::new(vec![AssistantContent::ToolCall(
-        call.clone(),
-    )]));
-    let held = [
-        Message::user("read it"),
-        asked,
-        Message::tool_result(call.id, name, "the file"),
-    ];
+    let (asked, result, _) = need!(look_call_and_result());
+    let held = [Message::user("read it"), asked, result];
     let failed = AssistantMessage::new(vec![AssistantContent::text("half")])
         .with_stop(StopReason::Error("overloaded".to_owned()));
-    let model = Model::from_stream_turns([no_credit()]);
-    let agent = connected(&mut app, &model);
-    let world = app.world_mut();
-    if let Some(mut conversation) = world.get_mut::<Conversation>(agent) {
-        for message in held.iter().cloned() {
-            conversation.push(message);
-        }
-        conversation.push(Message::Assistant(failed));
-    }
+    let mut initial = held.to_vec();
+    initial.push(Message::Assistant(failed));
     // A call that carries on from the results, as a restart's does.
-    let turn = world.spawn(TurnOf(agent)).id();
-    world.spawn((TurnCall, CallOf(turn), ForAgent(agent)));
-    let ended = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, ended), "{:?}", notices(&app));
-    app.update();
-    assert!(app.world().resource::<RecalledTexts>().0.is_empty());
-    assert_eq!(conversation(&app, agent), held);
+    let (recalled, said) = fail_with_history(initial, false);
+    assert!(recalled.is_empty());
+    assert_eq!(said, held);
 }
 
 /// A titled user's message, such as a chat bridge's or a skill's, is not
@@ -2658,7 +2268,6 @@ fn a_failed_turn_takes_a_stored_failed_reply_after_results() {
 #[test]
 fn a_failed_turn_takes_a_titled_users_message_without_giving_it_back() {
     let mut app = app();
-    app.init_resource::<Ended>().add_observer(log_ended);
     collect_recalled(&mut app);
     let model = Model::from_stream_turns([answer("hi"), no_credit()]);
     let agent = agent_on(&mut app, &model);
@@ -2686,12 +2295,10 @@ fn a_failed_turn_takes_a_titled_users_message_without_giving_it_back() {
 #[test]
 fn an_image_to_a_model_that_reads_none_goes_as_its_name() {
     let mut app = app();
-    app.init_resource::<Ended>().add_observer(log_ended);
     let model = Model::from_stream_turns([answer("a cat, I guess")]);
-    let spec = Catalog::builtin().resolve("deepseek/deepseek-flash");
-    let Ok(mut spec) = spec.map(|found| found.spec.clone()) else {
-        return;
-    };
+    let mut spec = need_ok!(Catalog::builtin().resolve("deepseek/deepseek-flash"))
+        .spec
+        .clone();
     spec.input.image = false;
     let spec = Arc::new(spec);
     let handler = ModelAdapter::<Completion>::new(spec.reference(), model.clone());
@@ -2699,12 +2306,8 @@ fn an_image_to_a_model_that_reads_none_goes_as_its_name() {
         spec,
         handler: Handler(ErasedHandler::new(handler)),
     };
+    let agent = first_agent(&mut app).unwrap_or(Entity::PLACEHOLDER);
     let world = app.world_mut();
-    let agent = world
-        .query_filtered::<Entity, With<Agent>>()
-        .iter(world)
-        .next()
-        .unwrap_or(Entity::PLACEHOLDER);
     world.entity_mut(agent).insert(connection);
     let image = UserContent::image_base64("iVBORw0KGgo=", None, None);
     let mut message = Incoming::new("", DeliveryMode::Steer);
@@ -2716,8 +2319,7 @@ fn an_image_to_a_model_that_reads_none_goes_as_its_name() {
         entity: agent,
         message,
     });
-    let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, done), "{:?}", notices(&app));
+    assert_ended(&mut app);
     let sent = model.requests();
     let last = sent.first().and_then(|request| request.chat_history.last());
     let content = match last.map(|message| &**message) {
@@ -2736,34 +2338,16 @@ fn an_image_to_a_model_that_reads_none_goes_as_its_name() {
 
 /// Says it exited cleanly; only reads, as its annotations say.
 struct Probe;
-
-impl Tool for Probe {
-    const NAME: &'static str = "probe";
-    type Args = serde_json::Value;
-    type Output = String;
-    type Error = ToolExecutionError;
-
-    fn description(&self) -> String {
-        "Probes.".to_owned()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({ "type": "object" })
-    }
-
-    fn annotations(&self) -> ToolAnnotations {
-        ToolAnnotations::default().with_read_only(true)
-    }
-
-    async fn call(
-        &self,
-        context: &mut ToolContext,
-        _: serde_json::Value,
-    ) -> Result<String, ToolExecutionError> {
+test_tool!(
+    Probe,
+    name = "probe",
+    desc = "Probes.",
+    annotations = ToolAnnotations::default().with_read_only(true),
+    call(self, context, _) => {
         context.insert_result(ExitStatus::Exited(0))?;
         Ok("probed".to_owned())
     }
-}
+);
 
 /// What settled tool calls published.
 #[derive(Resource, Default)]
@@ -2781,12 +2365,7 @@ fn a_tools_annotations_give_its_footprint_and_what_it_publishes_lands_on_its_cal
     );
     let model = Model::from_stream_turns([reply(&[("probe", "p1")]), answer("done")]);
     let agent = agent_on(&mut app, &model);
-    let done = run_until(&mut app, |world| {
-        world
-            .get::<Conversation>(agent)
-            .is_some_and(|c| c.messages().len() == 4)
-    });
-    assert!(done, "{:?}", conversation(&app, agent));
+    assert_messages(&mut app, agent, 4);
     let world = app.world_mut();
     let mut tools = world.query::<(&ToolDef, &Footprint)>();
     let footprint = tools
@@ -2879,9 +2458,7 @@ fn nudge(
 #[test]
 fn a_reviewer_carries_a_turn_on_with_a_queued_nudge() {
     let mut app = app();
-    app.init_resource::<Ended>()
-        .init_resource::<Numbered>()
-        .add_observer(log_ended)
+    app.init_resource::<Numbered>()
         .add_observer(
             |settled: On<Add<Settled>>,
              turns: Query<(&Turn, &ForAgent)>,
@@ -2898,14 +2475,9 @@ fn a_reviewer_carries_a_turn_on_with_a_queued_nudge() {
         .add_systems(AgentPass, nudge.in_set(Stage::Review));
     let model = Model::from_stream_turns([answer("first"), answer("second"), answer("third")]);
     let agent = agent_on(&mut app, &model);
-    let ended_once = |world: &mut World| world.resource::<Ended>().0.len() == 1;
-    assert!(run_until(&mut app, ended_once), "{:?}", notices(&app));
+    assert_ended_n(&mut app, 1);
     // One turn: the nudge carried it on instead of ending it.
-    let answer = match ended(&app).as_slice() {
-        [TurnOutcome::Answered(message)] => message.final_answer(),
-        _ => None,
-    };
-    assert_eq!(answer.as_deref(), Some("second"), "{:?}", ended(&app));
+    assert_answered(&app, "second");
     assert_eq!(model.request_count(), 2);
     let second = model.requests().get(1).map(serde_json::to_string);
     assert!(
@@ -2914,10 +2486,8 @@ fn a_reviewer_carries_a_turn_on_with_a_queued_nudge() {
     );
     assert!(!has::<ActiveTurn>(&app, agent));
     // The next turn begins after the four messages of the first.
-    app.world_mut()
-        .trigger(Deliver::new(agent, "again", DeliveryMode::Steer));
-    let ended_twice = |world: &mut World| world.resource::<Ended>().0.len() == 2;
-    assert!(run_until(&mut app, ended_twice), "{:?}", notices(&app));
+    steer(&mut app, agent, "again");
+    assert_ended_n(&mut app, 2);
     assert_eq!(app.world().resource::<Numbered>().0, [(0, 0), (1, 4)]);
 }
 
@@ -2942,52 +2512,38 @@ fn hold_answers(
 #[test]
 fn a_held_proposal_keeps_the_turn_until_a_reviewer_replaces_it() {
     let mut app = app();
-    app.init_resource::<Ended>()
-        .init_resource::<Judging>()
-        .add_observer(log_ended)
+    app.init_resource::<Judging>()
         .add_systems(AgentPass, hold_answers.in_set(Stage::Review));
     let model = Model::from_stream_turns([answer("good enough?")]);
     let agent = agent_on(&mut app, &model);
     let held = |world: &mut World| world.resource::<Judging>().0.is_some();
     assert!(run_until(&mut app, held));
-    for _ in 0..5 {
-        app.update();
-    }
+    tick(&mut app, 5);
     // Every call settled and went; the held proposal keeps the turn.
     assert!(has::<ActiveTurn>(&app, agent));
     assert!(ended(&app).is_empty());
     let world = app.world_mut();
     assert_eq!(world.query::<&Effect>().iter(world).count(), 0);
-    let Some((turn, hold)) = world.resource::<Judging>().0 else {
-        return;
-    };
+    let (turn, hold) = need!(world.resource::<Judging>().0);
     let failed = TurnOutcome::Failed(TurnFailure::final_failure("not good enough"));
     world.entity_mut(turn).insert(failed);
     world.despawn(hold);
     app.update();
-    assert!(
-        matches!(ended(&app).as_slice(), [TurnOutcome::Failed(why)] if why.why() == "not good enough"),
-        "{:?}",
-        ended(&app)
-    );
+    assert_failed_why(&app, "not good enough");
     assert!(!has::<ActiveTurn>(&app, agent));
 }
 
 #[test]
 fn a_hold_on_a_proposed_end_goes_when_the_turn_carries_on() {
     let mut app = app();
-    app.init_resource::<Ended>()
-        .init_resource::<Judging>()
-        .add_observer(log_ended)
+    app.init_resource::<Judging>()
         .add_systems(AgentPass, hold_answers.in_set(Stage::Review));
     let model = Model::from_stream_turns([answer("first"), answer("second"), answer("third")]);
     let agent = agent_on(&mut app, &model);
     let judged = |app: &App| app.world().resource::<Judging>().0;
     let held = |world: &mut World| world.resource::<Judging>().0.is_some();
     assert!(run_until(&mut app, held));
-    let Some((turn, first)) = judged(&app) else {
-        return;
-    };
+    let (turn, first) = need!(judged(&app));
     // A message the agent accepts carries the turn on: the hold on the
     // answer it took away goes with it.
     let more = Deliver::new(agent, "more", DeliveryMode::Steer);
@@ -3005,9 +2561,7 @@ fn a_hold_on_a_proposed_end_goes_when_the_turn_carries_on() {
             .is_some_and(|(_, hold)| hold != first)
     };
     assert!(run_until(&mut app, held_again));
-    let Some((_, second)) = judged(&app) else {
-        return;
-    };
+    let (_, second) = need!(judged(&app));
     // So does a new turn call.
     let call = (TurnCall, CallOf(turn), ForAgent(agent));
     app.world_mut().spawn(call);
@@ -3024,30 +2578,19 @@ fn a_hold_on_a_proposed_end_goes_when_the_turn_carries_on() {
     if let Some((_, last)) = judged(&app) {
         app.world_mut().despawn(last);
     }
-    let ended_once = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, ended_once));
-    let answer = match ended(&app).as_slice() {
-        [TurnOutcome::Answered(message)] => message.final_answer(),
-        _ => None,
-    };
-    assert_eq!(answer.as_deref(), Some("third"), "{:?}", ended(&app));
+    assert_ended(&mut app);
+    assert_answered(&app, "third");
 }
 
 #[test]
 fn a_messages_parts_go_to_the_model_in_its_authors_order() {
     let mut app = app();
     let model = Model::from_stream_turns([answer("a cat")]);
+    let agent = first_agent(&mut app).unwrap_or(Entity::PLACEHOLDER);
+    let conn = need!(connection_for(&model, "anthropic/claude-fable-5"));
+    assert!(conn.spec.input.image);
     let world = app.world_mut();
-    let mut agents = world.query_filtered::<Entity, With<Agent>>();
-    let agent = agents.iter(world).next().unwrap_or(Entity::PLACEHOLDER);
-    let spec = Catalog::builtin().resolve("anthropic/claude-fable-5");
-    let Ok(spec) = spec.map(|spec| spec.shared()) else {
-        return;
-    };
-    assert!(spec.input.image);
-    let handler = ModelAdapter::<Completion>::new(spec.reference(), model.clone());
-    let handler = Handler(ErasedHandler::new(handler));
-    world.entity_mut(agent).insert(Connection { spec, handler });
+    world.entity_mut(agent).insert(conn);
     let image = UserContent::image_base64("iVBORw0KGgo=", None, None);
     let mut message =
         Incoming::new("look", DeliveryMode::Steer).with_author(Author::plugin("eyes"));
@@ -3100,16 +2643,13 @@ fn message_record(app: &App, text: &str) -> Option<EffectRecord> {
 #[test]
 fn a_message_taken_over_in_gate_is_never_delivered_and_one_accepted_carries_the_turn_on() {
     let mut app = app();
-    app.init_resource::<Ended>()
-        .init_resource::<Judging>()
-        .add_observer(log_ended)
-        .add_systems(
-            AgentPass,
-            (
-                hold_answers.in_set(Stage::Review),
-                run_in_shell.in_set(Stage::Gate),
-            ),
-        );
+    app.init_resource::<Judging>().add_systems(
+        AgentPass,
+        (
+            hold_answers.in_set(Stage::Review),
+            run_in_shell.in_set(Stage::Gate),
+        ),
+    );
     let model = Model::from_stream_turns([answer("first"), answer("second")]);
     let agent = agent_on(&mut app, &model);
     let held = |world: &mut World| world.resource::<Judging>().0.is_some();
@@ -3118,9 +2658,7 @@ fn a_message_taken_over_in_gate_is_never_delivered_and_one_accepted_carries_the_
     // Taken over while the turn's answer is held: it neither reaches the
     // model nor carries the turn on.
     app.world_mut().trigger(typed("!ls"));
-    for _ in 0..3 {
-        app.update();
-    }
+    tick(&mut app, 3);
     assert_eq!(model.request_count(), 1);
     assert!(has::<ActiveTurn>(&app, agent));
     let taken = message_record(&app, "!ls");
@@ -3147,13 +2685,8 @@ fn a_message_taken_over_in_gate_is_never_delivered_and_one_accepted_carries_the_
     if let Some((_, hold)) = app.world().resource::<Judging>().0 {
         app.world_mut().despawn(hold);
     }
-    let ended_once = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, ended_once));
-    let answer = match ended(&app).as_slice() {
-        [TurnOutcome::Answered(message)] => message.final_answer(),
-        _ => None,
-    };
-    assert_eq!(answer.as_deref(), Some("second"), "{:?}", ended(&app));
+    assert_ended(&mut app);
+    assert_answered(&app, "second");
     let said = serde_json::to_string(&conversation(&app, agent)).unwrap_or_default();
     assert!(
         !said.contains("!ls") && said.contains("and the tests?"),
@@ -3161,9 +2694,7 @@ fn a_message_taken_over_in_gate_is_never_delivered_and_one_accepted_carries_the_
     );
     // An idle agent starts no turn with a message taken over.
     app.world_mut().trigger(typed("!pwd"));
-    for _ in 0..3 {
-        app.update();
-    }
+    tick(&mut app, 3);
     assert!(!has::<ActiveTurn>(&app, agent));
     assert_eq!(model.request_count(), 2);
     assert!(message_record(&app, "!pwd").is_some());
@@ -3175,9 +2706,7 @@ fn a_message_taken_over_in_gate_is_never_delivered_and_one_accepted_carries_the_
 #[test]
 fn an_accepted_note_withdrawn_by_deciding_it_is_never_delivered() {
     let mut app = app();
-    app.init_resource::<Ended>()
-        .init_resource::<Judging>()
-        .add_observer(log_ended)
+    app.init_resource::<Judging>()
         .add_systems(AgentPass, hold_answers.in_set(Stage::Review));
     let model = Model::from_stream_turns([answer("done")]);
     let agent = agent_on(&mut app, &model);
@@ -3200,8 +2729,7 @@ fn an_accepted_note_withdrawn_by_deciding_it_is_never_delivered() {
     if let Some((_, hold)) = app.world().resource::<Judging>().0 {
         app.world_mut().despawn(hold);
     }
-    let ended_once = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, ended_once));
+    assert_ended(&mut app);
     let said = serde_json::to_string(&conversation(&app, agent)).unwrap_or_default();
     assert!(
         said.contains("the docs build") && !said.contains("the tests fail"),
@@ -3315,21 +2843,15 @@ fn keep_on_stop(
 #[test]
 fn a_message_a_stopped_turn_did_not_send_is_handed_back_unless_a_plugin_keeps_it() {
     let mut app = app();
+    collect_recalled(&mut app);
     app.init_resource::<Reviewing>()
         .init_resource::<KeepUnsent>()
-        .init_resource::<RecalledTexts>()
         .add_systems(
             AgentPass,
             (
                 hold_results.in_set(Stage::Review),
                 keep_on_stop.in_set(Stage::Gate),
             ),
-        )
-        .add_systems(
-            Last,
-            |mut read: MessageReader<Recalled>, mut texts: ResMut<RecalledTexts>| {
-                texts.0.extend(read.read().map(|it| it.text.clone()));
-            },
         );
     let turns = [
         reply(&[("look", "1")]),
@@ -3354,16 +2876,12 @@ fn a_message_a_stopped_turn_did_not_send_is_handed_back_unless_a_plugin_keeps_it
     stop_with(&mut app, "first steer");
     assert_eq!(app.world().resource::<RecalledTexts>().0, ["first steer"]);
     app.world_mut().resource_mut::<KeepUnsent>().0 = true;
-    app.world_mut()
-        .trigger(Deliver::new(agent, "again", DeliveryMode::Steer));
+    steer(&mut app, agent, "again");
     let kept = stop_with(&mut app, "second steer");
-    for _ in 0..3 {
-        app.update();
-    }
+    tick(&mut app, 3);
     assert!(has::<Started>(&app, kept) && !has::<Outcome>(&app, kept));
     assert_eq!(app.world().resource::<RecalledTexts>().0, ["first steer"]);
-    app.world_mut()
-        .trigger(Deliver::new(agent, "and now?", DeliveryMode::Steer));
+    steer(&mut app, agent, "and now?");
     let done =
         |world: &mut World| model.request_count() == 3 && world.get::<ActiveTurn>(agent).is_none();
     assert!(run_until(&mut app, done), "{:?}", notices(&app));
@@ -3406,18 +2924,11 @@ fn continue_once(
 #[test]
 fn a_length_cutoff_is_a_proposal_that_a_new_turn_call_carries_on() {
     let mut app = app();
-    app.init_resource::<Ended>()
-        .add_observer(log_ended)
-        .add_systems(AgentPass, continue_once.in_set(Stage::Review));
+    app.add_systems(AgentPass, continue_once.in_set(Stage::Review));
     let model = Model::from_stream_turns([cut_off(), answer("done")]);
     let agent = agent_on(&mut app, &model);
-    let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, done), "{:?}", notices(&app));
-    let answer = match ended(&app).as_slice() {
-        [TurnOutcome::Answered(message)] => message.final_answer(),
-        _ => None,
-    };
-    assert_eq!(answer.as_deref(), Some("done"), "{:?}", ended(&app));
+    assert_ended(&mut app);
+    assert_answered(&app, "done");
     assert_eq!(model.request_count(), 2);
     // The proposal was carried on from: no failure shown, the message kept.
     assert!(
@@ -3438,18 +2949,11 @@ fn a_turn_a_plugin_fails_starts_nothing_more_and_ends_with_its_reason() {
             commands.entity(turn).insert(over);
         }
     };
-    app.init_resource::<Ended>()
-        .add_observer(log_ended)
-        .add_systems(AgentPass, budget.in_set(Stage::Gate));
+    app.add_systems(AgentPass, budget.in_set(Stage::Gate));
     let model = Model::from_stream_turns([answer("never")]);
     let agent = agent_on(&mut app, &model);
-    let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, done), "{:?}", notices(&app));
-    assert!(
-        matches!(ended(&app).as_slice(), [TurnOutcome::Failed(why)] if why.why() == "over budget"),
-        "{:?}",
-        ended(&app)
-    );
+    assert_ended(&mut app);
+    assert_failed_why(&app, "over budget");
     assert_eq!(model.request_count(), 0, "the turn's call never started");
     assert_eq!(conversation(&app, agent), [], "the message is given back");
     let models: Vec<_> = model_records(&app)
@@ -3460,63 +2964,32 @@ fn a_turn_a_plugin_fails_starts_nothing_more_and_ends_with_its_reason() {
 }
 
 /// A model that streams the start of an answer, then never finishes.
-struct Halfway;
-
-impl Serve for Halfway {
-    fn descriptor(&self) -> HandlerDescriptor {
-        HandlerDescriptor {
-            key: HandlerKey::from("halfway"),
-            family: FamilyDescriptor::Custom {
-                kind: "test:halfway".into(),
-            },
-            layers: Vec::new(),
-        }
-    }
-
-    async fn serve(&self, _: EffectKind, _: Dispatch) -> Reply {
-        let text = Relayed::Item(Item::Event(StreamEvent::Text {
+fn halfway() -> Handler {
+    stalling_stream_handler(
+        "halfway",
+        vec![StreamEvent::Text {
             part: Part::new(0),
             text: "The answer is".to_owned(),
-        }));
-        let stalls = futures::stream::iter([Ok(text)]).chain(futures::stream::pending());
-        Reply::Stream(Box::pin(stalls))
-    }
+        }],
+    )
 }
 
 /// A model that opens a `write` call, streams this much of its arguments,
 /// then never finishes.
-struct HalfwayCall(&'static str);
-
-impl Serve for HalfwayCall {
-    fn descriptor(&self) -> HandlerDescriptor {
-        HandlerDescriptor {
-            key: HandlerKey::from("halfway-call"),
-            family: FamilyDescriptor::Custom {
-                kind: "test:halfway-call".into(),
-            },
-            layers: Vec::new(),
-        }
-    }
-
-    async fn serve(&self, _: EffectKind, _: Dispatch) -> Reply {
-        let part = Part::new(0);
-        let start = StreamEvent::Start {
+fn halfway_call(fragment: &'static str) -> Handler {
+    let part = Part::new(0);
+    let mut events = vec![StreamEvent::Start {
+        part,
+        kind: PartKind::ToolCall,
+        name: ToolName::new("write").ok(),
+    }];
+    if !fragment.is_empty() {
+        events.push(StreamEvent::Arguments {
             part,
-            kind: PartKind::ToolCall,
-            name: ToolName::new("write").ok(),
-        };
-        let arguments = StreamEvent::Arguments {
-            part,
-            json: self.0.to_owned(),
-        };
-        let events = [start]
-            .into_iter()
-            .chain((!self.0.is_empty()).then_some(arguments));
-        let events = events.map(|event| Ok(Relayed::Item(Item::Event(event))));
-        let stalls =
-            futures::stream::iter(events.collect::<Vec<_>>()).chain(futures::stream::pending());
-        Reply::Stream(Box::pin(stalls))
+            json: fragment.to_owned(),
+        });
     }
+    stalling_stream_handler("halfway-call", events)
 }
 
 /// A call stopped while its arguments stream, or before the first of them,
@@ -3528,9 +3001,7 @@ fn a_call_stopped_while_it_streams_is_kept_and_never_runs() {
         let mut app = app();
         let model = Model::from_stream_turns([answer("unused")]);
         let agent = agent_on(&mut app, &model);
-        if let Some(mut connection) = app.world_mut().get_mut::<Connection>(agent) {
-            connection.handler = Handler(ErasedHandler::new(HalfwayCall(fragment)));
-        }
+        set_handler(&mut app, agent, halfway_call(fragment));
         let streaming = |world: &mut World| {
             let mut partials = world.query_filtered::<&Partial, With<TurnCall>>();
             partials.iter(world).any(|partial| {
@@ -3543,9 +3014,7 @@ fn a_call_stopped_while_it_streams_is_kept_and_never_runs() {
         };
         assert!(run_until(&mut app, streaming), "{:?}", notices(&app));
         app.world_mut().trigger(StopTurn::new(agent));
-        for _ in 0..3 {
-            app.update();
-        }
+        tick(&mut app, 3);
         let said = conversation(&app, agent);
         let reply = said.last().and_then(|message| match message {
             Message::Assistant(reply) if matches!(reply.stop, Some(StopReason::Aborted(_))) => {
@@ -3559,9 +3028,7 @@ fn a_call_stopped_while_it_streams_is_kept_and_never_runs() {
             .flat_map(|reply| reply.tool_calls())
             .collect();
         assert_eq!(calls.len(), 1, "{said:?}");
-        let Some(call) = calls.first() else {
-            return;
-        };
+        let call = need!(calls.first());
         assert_eq!(call.function.name.as_str(), "write");
         assert_eq!(call.function.invalid_arguments.as_deref(), Some(fragment));
         let shown = call.function.arguments.get("path");
@@ -3570,9 +3037,7 @@ fn a_call_stopped_while_it_streams_is_kept_and_never_runs() {
         let world = app.world_mut();
         let requests = world.query::<&ToolRequest>().iter(world).count();
         assert_eq!(requests, 0, "the call never became a call to run");
-        let Some(conversation) = world.get::<Conversation>(agent) else {
-            return;
-        };
+        let conversation = need!(world.get::<Conversation>(agent));
         let ended = conversation
             .turns()
             .last()
@@ -3592,22 +3057,9 @@ fn a_call_stopped_while_it_streams_is_kept_and_never_runs() {
 #[test]
 fn an_interrupt_ends_the_turn_at_once_and_settles_its_held_and_streaming_calls() {
     let mut app = app();
-    app.init_resource::<Ended>().add_observer(log_ended);
-    let model = Model::from_stream_turns([answer("unused")]);
-    let agent = agent_on(&mut app, &model);
-    if let Some(mut connection) = app.world_mut().get_mut::<Connection>(agent) {
-        connection.handler = Handler(ErasedHandler::new(Halfway));
-    }
-    let streamed = |world: &mut World| {
-        let mut partials = world.query_filtered::<&Partial, With<TurnCall>>();
-        partials.iter(world).any(|partial| !partial.text.is_empty())
-    };
-    assert!(run_until(&mut app, streamed), "{:?}", notices(&app));
+    let agent = start_halfway(&mut app);
     let world = app.world_mut();
-    let turn = world.get::<ActiveTurn>(agent).map(ActiveTurn::turn);
-    let Some(turn) = turn else {
-        return;
-    };
+    let turn = need!(world.get::<ActiveTurn>(agent).map(ActiveTurn::turn));
     let check = world
         .spawn((open("check"), CallOf(turn), ForAgent(agent)))
         .id();
@@ -3661,9 +3113,7 @@ fn an_interrupt_ends_the_turn_at_once_and_settles_its_held_and_streaming_calls()
         assert!(note.is_some_and(|entry| entry.is_stop_marker()));
     }
     // A late release starts nothing.
-    for _ in 0..3 {
-        app.update();
-    }
+    tick(&mut app, 3);
     assert!(app.world().get_entity(check).is_err(), "settled, then gone");
     assert!(
         matches!(ended(&app).as_slice(), [TurnOutcome::Stopped(stop)] if *stop.cause() == StopCause::User),
@@ -3684,21 +3134,10 @@ fn an_interrupt_ends_the_turn_at_once_and_settles_its_held_and_streaming_calls()
 #[test]
 fn a_turn_a_plugin_stops_keeps_what_streamed() {
     let mut app = app();
-    let model = Model::from_stream_turns([answer("unused")]);
-    let agent = agent_on(&mut app, &model);
-    if let Some(mut connection) = app.world_mut().get_mut::<Connection>(agent) {
-        connection.handler = Handler(ErasedHandler::new(Halfway));
-    }
-    let streamed = |world: &mut World| {
-        let mut partials = world.query_filtered::<&Partial, With<TurnCall>>();
-        partials.iter(world).any(|partial| !partial.text.is_empty())
-    };
-    assert!(run_until(&mut app, streamed), "{:?}", notices(&app));
+    let agent = start_halfway(&mut app);
     let budget = StopTurn::plugin_alone(agent, "budget", "over budget");
     app.world_mut().trigger(budget);
-    for _ in 0..3 {
-        app.update();
-    }
+    tick(&mut app, 3);
     assert!(
         app.world().get::<ActiveTurn>(agent).is_none(),
         "the turn ended"
@@ -3730,9 +3169,7 @@ fn a_stop_made_as_a_plugins_stop_of_the_turn_alone_settles_reaches_the_agent_onc
     let mut app = app();
     let model = Model::from_stream_turns([answer("unused")]);
     let agent = agent_on(&mut app, &model);
-    if let Some(mut connection) = app.world_mut().get_mut::<Connection>(agent) {
-        connection.handler = Handler(ErasedHandler::new(Halfway));
-    }
+    set_handler(&mut app, agent, halfway());
     let stop_all = |ended: On<Add<TurnOutcome>>,
                     turns: Query<(&TurnOutcome, &TurnOf)>,
                     mut commands: Commands| {
@@ -3749,11 +3186,7 @@ fn a_stop_made_as_a_plugins_stop_of_the_turn_alone_settles_reaches_the_agent_onc
     app.init_resource::<Reached>()
         .add_observer(stop_all)
         .add_observer(reached);
-    let streamed = |world: &mut World| {
-        let mut partials = world.query_filtered::<&Partial, With<TurnCall>>();
-        partials.iter(world).any(|partial| !partial.text.is_empty())
-    };
-    assert!(run_until(&mut app, streamed), "{:?}", notices(&app));
+    assert_streamed(&mut app);
     let budget = StopTurn::plugin_alone(agent, "budget", "over budget");
     app.world_mut().trigger(budget);
     app.update();
@@ -3761,32 +3194,30 @@ fn a_stop_made_as_a_plugins_stop_of_the_turn_alone_settles_reaches_the_agent_onc
     assert_eq!(app.world().resource::<Reached>().0, [false]);
 }
 
+fn active_turn_call(
+    world: &mut World,
+) -> Option<(
+    Entity,
+    ModelRequest,
+    Option<rig_core::effect::EffectId>,
+    Entity,
+)> {
+    let mut calls = world.query_filtered::<(Entity, &ModelRequest, &Effect, &CallOf), (With<TurnCall>, Without<Settled>)>();
+    calls
+        .iter(world)
+        .next()
+        .map(|(call, request, effect, of)| (call, request.clone(), effect.parent, of.0))
+}
+
 /// A model call superseded while it streamed is not the turn's reply: an
 /// interrupt before it settles keeps none of its text.
 #[test]
 fn an_interrupt_keeps_no_text_of_a_superseded_call() {
     let mut app = app();
-    let model = Model::from_stream_turns([answer("unused")]);
-    let agent = agent_on(&mut app, &model);
-    let halfway = Handler(ErasedHandler::new(Halfway));
-    if let Some(mut connection) = app.world_mut().get_mut::<Connection>(agent) {
-        connection.handler = halfway;
-    }
-    let streamed = |world: &mut World| {
-        let mut partials = world.query_filtered::<&Partial, With<TurnCall>>();
-        partials.iter(world).any(|partial| !partial.text.is_empty())
-    };
-    assert!(run_until(&mut app, streamed), "{:?}", notices(&app));
+    let agent = start_halfway(&mut app);
     let world = app.world_mut();
-    let connection = world.get::<Connection>(agent).cloned();
-    let mut streaming = world.query_filtered::<(Entity, &ModelRequest, &Effect, &CallOf), (With<TurnCall>, Without<Settled>)>();
-    let loser = streaming
-        .iter(world)
-        .next()
-        .map(|(call, request, effect, of)| (call, request.clone(), effect.parent, of.0));
-    let (Some((loser, request, parent, turn)), Some(connection)) = (loser, connection) else {
-        return;
-    };
+    let (loser, request, parent, turn) = need!(active_turn_call(world));
+    let connection = need!(world.get::<Connection>(agent).cloned());
     world
         .spawn((
             request.on(connection),
@@ -3815,35 +3246,12 @@ fn an_interrupt_keeps_no_text_of_a_superseded_call() {
 #[test]
 fn a_race_of_any_size_commits_only_its_winner() {
     let mut app = app();
-    app.init_resource::<Ended>().add_observer(log_ended);
-    let model = Model::from_stream_turns([answer("unused")]);
-    let agent = agent_on(&mut app, &model);
-    let halfway = Handler(ErasedHandler::new(Halfway));
-    let Some(mut first) = app.world_mut().get_mut::<Connection>(agent) else {
-        return;
-    };
-    first.handler = halfway;
-    let streaming = |world: &mut World| {
-        let mut partials = world.query_filtered::<&Partial, With<TurnCall>>();
-        partials
-            .iter(world)
-            .filter(|partial| !partial.text.is_empty())
-            .count()
-    };
-    assert!(run_until(&mut app, |world| streaming(world) == 1));
+    let agent = start_halfway(&mut app);
     let world = app.world_mut();
-    let racing = world.get::<Connection>(agent).cloned();
-    let mut first = world.query_filtered::<(Entity, &ModelRequest, &Effect, &CallOf), (With<TurnCall>, Without<Settled>)>();
-    let first = first
-        .iter(world)
-        .next()
-        .map(|(call, request, effect, of)| (call, request.clone(), effect.parent, of.0));
+    let (first, request, parent, turn) = need!(active_turn_call(world));
+    let racing = need!(world.get::<Connection>(agent).cloned());
     let winning = Model::from_stream_turns([answer("ok")]);
-    let (Some((first, request, parent, turn)), Some(racing), Some(winning)) =
-        (first, racing, connection(&winning))
-    else {
-        return;
-    };
+    let winning = need!(connection(&winning));
     let racer = |request: ModelRequest| {
         (
             request,
@@ -3854,21 +3262,22 @@ fn a_race_of_any_size_commits_only_its_winner() {
         )
     };
     let second = world.spawn(racer(request.clone().on(racing))).id();
-    assert!(run_until(&mut app, |world| streaming(world) == 2));
+    let two_streaming = |world: &mut World| {
+        world
+            .query_filtered::<&Partial, With<TurnCall>>()
+            .iter(world)
+            .filter(|partial| !partial.text.is_empty())
+            .count()
+            == 2
+    };
+    assert!(run_until(&mut app, two_streaming));
     let world = app.world_mut();
     let winner = world.spawn(racer(request.on(winning))).id();
     world.entity_mut(first).insert(SupersededBy(winner));
     world.entity_mut(second).insert(SupersededBy(winner));
     assert_eq!(world.get::<Supersedes>(winner).map(|of| of.len()), Some(2));
-    assert!(run_until(&mut app, |world| !world
-        .resource::<Ended>()
-        .0
-        .is_empty()));
-    let answer = match ended(&app).as_slice() {
-        [TurnOutcome::Answered(message)] => message.final_answer(),
-        _ => None,
-    };
-    assert_eq!(answer.as_deref(), Some("ok"), "{:?}", ended(&app));
+    assert_ended(&mut app);
+    assert_answered(&app, "ok");
     assert_eq!(conversation(&app, agent).len(), 2);
     let mut models: Vec<_> = model_records(&app)
         .iter()
@@ -3902,9 +3311,7 @@ fn an_agent_retired_as_its_turn_ends_goes_with_the_turn() {
     let mut app = app();
     // The app's own error handler, which panics on a failed command.
     app.world_mut().remove_resource::<FallbackErrorHandler>();
-    app.init_resource::<Ended>()
-        .add_observer(log_ended)
-        .add_observer(retire_when_done);
+    app.add_observer(retire_when_done);
     let model = Model::from_stream_turns([answer("done")]);
     let agent = agent_on(&mut app, &model);
     let gone = |world: &mut World| world.get_entity(agent).is_err();
@@ -3947,19 +3354,14 @@ fn stalled(app: &mut App) -> Option<(Entity, Entity)> {
 /// The record of the call of the tool `tool`: how it ended and its
 /// outcome.
 fn record_of(app: &App, tool: &str) -> Option<(Disposition, String)> {
-    let records = records(app);
-    let record = records
-        .iter()
-        .find(|record| matches!(&record.kind, EffectKind::ToolCall { name, .. } if name == tool))?;
+    let record = tool_record(app, tool)?;
     Some((record.disposition, output(&record.outcome)))
 }
 
 #[test]
 fn an_interrupted_call_answers_with_what_it_says_it_is_if_stopped() {
     let mut app = app();
-    let Some((agent, _)) = stalled(&mut app) else {
-        return;
-    };
+    let (agent, _) = need!(stalled(&mut app));
     app.world_mut().trigger(StopTurn::new(agent));
     app.update();
     let said = conversation(&app, agent);
@@ -3977,30 +3379,10 @@ fn an_interrupted_call_answers_with_what_it_says_it_is_if_stopped() {
 
 /// Never answers, and reads only.
 struct Peek;
-
-impl Tool for Peek {
-    const NAME: &'static str = "peek";
-    type Args = serde_json::Value;
-    type Output = String;
-    type Error = ToolExecutionError;
-
-    fn description(&self) -> String {
-        "Reads forever.".to_owned()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({ "type": "object" })
-    }
-
-    async fn call(
-        &self,
-        _: &mut ToolContext,
-        _: serde_json::Value,
-    ) -> Result<String, ToolExecutionError> {
-        std::future::pending::<()>().await;
-        Ok(String::new())
-    }
-}
+test_tool!(Peek, name = "peek", desc = "Reads forever.", call(self, _, _) => {
+    std::future::pending::<()>().await;
+    Ok(String::new())
+});
 
 /// A stopped call that may have changed something, a stopped one that
 /// only read, and one that never started each read as rig-core's
@@ -4079,9 +3461,7 @@ fn a_stopped_call_says_whether_it_ran_and_whether_it_may_have_changed_something(
 #[test]
 fn stopping_an_idle_agent_stops_the_agents_it_spawned() {
     let mut app = app();
-    let Some((child, call)) = stalled(&mut app) else {
-        return;
-    };
+    let (child, call) = need!(stalled(&mut app));
     let world = app.world_mut();
     let parent = spawn_root(world, ()).id();
     let other = spawn_root(world, ()).id();
@@ -4107,18 +3487,11 @@ fn stopping_an_idle_agent_stops_the_agents_it_spawned() {
 #[test]
 fn a_call_of_a_failed_turn_answers_with_what_it_says_it_is_if_stopped() {
     let mut app = app();
-    app.init_resource::<Ended>().add_observer(log_ended);
-    let Some((agent, call)) = stalled(&mut app) else {
-        return;
-    };
-    let turn = app.world().get::<CallOf>(call).map(|of| of.0);
-    let Some(turn) = turn else {
-        return;
-    };
+    let (agent, call) = need!(stalled(&mut app));
+    let turn = need!(app.world().get::<CallOf>(call).map(|of| of.0));
     let failed = TurnOutcome::Failed(TurnFailure::final_failure("over budget"));
     app.world_mut().entity_mut(turn).insert(failed);
-    let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, done), "{:?}", notices(&app));
+    assert_ended(&mut app);
     let record = record_of(&app, "stall");
     assert!(
         matches!(&record, Some((Disposition::AnsweredWhileRunning, outcome)) if outcome.contains("partial")),
@@ -4142,6 +3515,14 @@ fn a_call_of_a_failed_turn_answers_with_what_it_says_it_is_if_stopped() {
 struct Streams {
     events: Vec<(Entity, StreamEvent)>,
     stamps: Vec<(Entity, StreamTiming)>,
+}
+
+fn capture_streams(mut deltas: MessageReader<StreamDelta>, mut seen: ResMut<Streams>) {
+    seen.events.extend(
+        deltas
+            .read()
+            .map(|delta| (delta.effect, delta.event.clone())),
+    );
 }
 
 #[test]
@@ -4171,27 +3552,23 @@ fn every_streamed_event_reaches_a_late_reader_in_order() {
             MockStreamEvent::final_response_with_default_usage(),
         ],
     ]);
-    app.init_resource::<Streams>()
-        .init_resource::<Ended>()
-        .add_observer(log_ended)
-        .add_systems(
-            PostUpdate,
-            |mut deltas: MessageReader<StreamDelta>,
-             calls: Query<(Entity, &StreamTiming), (With<TurnCall>, Changed<StreamTiming>)>,
-             mut seen: ResMut<Streams>| {
-                let read = deltas
-                    .read()
-                    .map(|delta| (delta.effect, delta.event.clone()));
-                seen.events.extend(read);
-                for (call, stamp) in &calls {
-                    seen.stamps.retain(|(seen, _)| *seen != call);
-                    seen.stamps.push((call, *stamp));
-                }
-            },
-        );
+    app.init_resource::<Streams>().add_systems(
+        PostUpdate,
+        |mut deltas: MessageReader<StreamDelta>,
+         calls: Query<(Entity, &StreamTiming), (With<TurnCall>, Changed<StreamTiming>)>,
+         mut seen: ResMut<Streams>| {
+            let read = deltas
+                .read()
+                .map(|delta| (delta.effect, delta.event.clone()));
+            seen.events.extend(read);
+            for (call, stamp) in &calls {
+                seen.stamps.retain(|(seen, _)| *seen != call);
+                seen.stamps.push((call, *stamp));
+            }
+        },
+    );
     let agent = agent_on(&mut app, &model);
-    let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, done), "{:?}", notices(&app));
+    assert_ended(&mut app);
     let seen = app.world().resource::<Streams>();
     // Both calls, the one that only called tools too, were stamped. The
     // tool call's last stamp and the text call's first can change in one
@@ -4270,66 +3647,23 @@ fn every_streamed_event_reaches_a_late_reader_in_order() {
     );
 }
 
-/// A model that streams these events, then never finishes.
-struct Stalls(Vec<StreamEvent>);
-
-impl Serve for Stalls {
-    fn descriptor(&self) -> HandlerDescriptor {
-        HandlerDescriptor {
-            key: HandlerKey::from("stalls"),
-            family: FamilyDescriptor::Custom {
-                kind: "test:stalls".into(),
-            },
-            layers: Vec::new(),
-        }
-    }
-
-    async fn serve(&self, _: EffectKind, _: Dispatch) -> Reply {
-        let events = self.0.iter().cloned();
-        let events = events.map(|event| Ok(Relayed::Item(Item::Event(event))));
-        let stalls =
-            futures::stream::iter(events.collect::<Vec<_>>()).chain(futures::stream::pending());
-        Reply::Stream(Box::pin(stalls))
-    }
-}
-
 /// A model that streams these events, then ends: with a reply holding
 /// only reasoning, or with a failure.
-struct Ends(Vec<StreamEvent>, Result<(), &'static str>);
-
-impl Serve for Ends {
-    fn descriptor(&self) -> HandlerDescriptor {
-        HandlerDescriptor {
-            key: HandlerKey::from("ends"),
-            family: FamilyDescriptor::Custom {
-                kind: "test:ends".into(),
-            },
-            layers: Vec::new(),
-        }
-    }
-
-    async fn serve(&self, _: EffectKind, _: Dispatch) -> Reply {
-        let events = self.0.iter().cloned();
+fn ends(events: Vec<StreamEvent>, end: Result<(), &'static str>) -> Handler {
+    Handler(ErasedHandler::new(FnServe::new("ends", move |_, _| {
         let mut items: Vec<_> = events
+            .iter()
+            .cloned()
             .map(|event| Ok(Relayed::Item(Item::Event(event))))
             .collect();
-        items.push(match self.1 {
-            Ok(()) => {
-                let thought = vec![AssistantContent::reasoning("hm")];
-                let origin =
-                    rig_core::completion::message::Origin::new("test.api", "test", "model");
-                let reply = rig_core::completion::CompletionResponse::new(
-                    thought,
-                    rig_core::completion::Usage::default(),
-                    origin,
-                    serde_json::Value::Null,
-                );
-                Ok(Relayed::Done(Arc::new(reply)))
-            }
+        items.push(match end {
+            Ok(()) => Ok(Relayed::Done(mock_response(vec![
+                AssistantContent::reasoning("hm"),
+            ]))),
             Err(why) => Err(rig_core::error::ErrorReport::new(ErrorKind::Provider, why)),
         });
         Reply::Stream(Box::pin(futures::stream::iter(items)))
-    }
+    })))
 }
 
 /// A reasoning part, start to end, as a stream writes it.
@@ -4369,14 +3703,9 @@ fn add_text_in_review(mut calls: Query<&mut Outcome, (With<TurnCall>, ReadyToSet
             continue;
         }
         choice.push(AssistantContent::text("added in place"));
-        let origin = rig_core::completion::message::Origin::new("test.api", "test", "model");
-        let reply = rig_core::completion::CompletionResponse::new(
+        outcome.0 = Ok(rig_core::effect::Answered::Completion(mock_response(
             choice,
-            rig_core::completion::Usage::default(),
-            origin,
-            serde_json::Value::Null,
-        );
-        outcome.0 = Ok(rig_core::effect::Answered::Completion(Arc::new(reply)));
+        )));
     }
 }
 
@@ -4395,18 +3724,8 @@ fn texts_seen(app: &App) -> Vec<(Part, String)> {
 fn reading_app<M>(stage_system: impl IntoScheduleConfigs<ScheduleSystem, M>) -> App {
     let mut app = app();
     app.init_resource::<Streams>()
-        .init_resource::<Ended>()
-        .add_observer(log_ended)
         .add_systems(AgentPass, stage_system)
-        .add_systems(
-            PostUpdate,
-            |mut deltas: MessageReader<StreamDelta>, mut seen: ResMut<Streams>| {
-                let read = deltas
-                    .read()
-                    .map(|delta| (delta.effect, delta.event.clone()));
-                seen.events.extend(read);
-            },
-        );
+        .add_systems(PostUpdate, capture_streams);
     app
 }
 
@@ -4420,14 +3739,13 @@ fn a_reply_given_its_text_in_review_after_a_stream_gets_its_text_once() {
         app.insert_resource(no_retries());
         let model = Model::from_stream_turns([answer("never sent")]);
         let agent = agent_on(&mut app, &model);
-        if let Some(mut connection) = app.world_mut().get_mut::<Connection>(agent) {
-            connection.handler = Handler(ErasedHandler::new(Ends(thought(), end)));
-        }
-        let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-        assert!(run_until(&mut app, done), "{end:?} {:?}", notices(&app));
-        for _ in 0..3 {
-            app.update();
-        }
+        set_handler(&mut app, agent, ends(thought(), end));
+        assert!(
+            run_until(&mut app, a_turn_ended),
+            "{end:?} {:?}",
+            notices(&app)
+        );
+        tick(&mut app, 3);
         let texts = texts_seen(&app);
         assert_eq!(
             texts,
@@ -4459,14 +3777,9 @@ fn a_reply_answered_in_place_after_some_text_streamed_writes_no_copy() {
             text: "Hel".to_owned(),
         },
     ];
-    if let Some(mut connection) = app.world_mut().get_mut::<Connection>(agent) {
-        connection.handler = Handler(ErasedHandler::new(Stalls(began)));
-    }
-    let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, done), "{:?}", notices(&app));
-    for _ in 0..3 {
-        app.update();
-    }
+    set_handler(&mut app, agent, stalling_stream_handler("stalls", began));
+    assert_ended(&mut app);
+    tick(&mut app, 3);
     assert_eq!(texts_seen(&app), [(part, "Hel".to_owned())]);
     let said = conversation(&app, agent);
     let answer = said.last().and_then(|message| message.final_answer());
@@ -4479,14 +3792,9 @@ fn in_place_reply() -> Outcome {
         AssistantContent::reasoning("hm"),
         AssistantContent::text("hello in place"),
     ];
-    let origin = rig_core::completion::message::Origin::new("test.api", "test", "model");
-    let reply = rig_core::completion::CompletionResponse::new(
+    Outcome(Ok(rig_core::effect::Answered::Completion(mock_response(
         choice,
-        rig_core::completion::Usage::default(),
-        origin,
-        serde_json::Value::Null,
-    );
-    Outcome(Ok(rig_core::effect::Answered::Completion(Arc::new(reply))))
+    ))))
 }
 
 /// Answers each turn call whose stream began, as a plugin taking a reply
@@ -4502,83 +3810,62 @@ fn answer_streaming_in_place(
 /// A reply answered in place after its stream began with no text, only a
 /// text part's start or a reasoning part, gets its text once, in a part of
 /// its own after them, and nothing it streamed again.
+fn assert_in_place_stream(app: &App, agent: Entity, mut expected: Vec<StreamEvent>) {
+    let part = Part::new(1);
+    expected.extend([
+        StreamEvent::Start {
+            part,
+            kind: PartKind::Text,
+            name: None,
+        },
+        StreamEvent::Text {
+            part,
+            text: "hello in place".to_owned(),
+        },
+        StreamEvent::End {
+            part,
+            content: AssistantContent::text("hello in place"),
+        },
+    ]);
+    let events: Vec<&StreamEvent> = app
+        .world()
+        .resource::<Streams>()
+        .events
+        .iter()
+        .map(|(_, event)| event)
+        .collect();
+    assert_eq!(events, expected.iter().collect::<Vec<_>>());
+    let said = conversation(app, agent);
+    assert_eq!(
+        said.last()
+            .and_then(|message| message.final_answer())
+            .as_deref(),
+        Some("hello in place")
+    );
+}
+
 #[test]
 fn a_reply_answered_in_place_after_a_stream_with_no_text_gets_its_text_once() {
-    let first = Part::new(0);
     let began = [
         vec![StreamEvent::Start {
-            part: first,
+            part: Part::new(0),
             kind: PartKind::Text,
             name: None,
         }],
-        vec![
-            StreamEvent::Start {
-                part: first,
-                kind: PartKind::Reasoning,
-                name: None,
-            },
-            StreamEvent::Reasoning {
-                part: first,
-                text: "hm".to_owned(),
-            },
-            StreamEvent::End {
-                part: first,
-                content: AssistantContent::reasoning("hm"),
-            },
-        ],
+        thought(),
     ];
     for streamed in began {
-        let mut app = app();
+        let mut app = reading_app(answer_streaming_in_place.in_set(Stage::Arrive));
         let model = Model::from_stream_turns([answer("never sent")]);
-        app.init_resource::<Streams>()
-            .init_resource::<Ended>()
-            .add_observer(log_ended)
-            .add_systems(AgentPass, answer_streaming_in_place.in_set(Stage::Arrive))
-            .add_systems(
-                PostUpdate,
-                |mut deltas: MessageReader<StreamDelta>, mut seen: ResMut<Streams>| {
-                    let read = deltas
-                        .read()
-                        .map(|delta| (delta.effect, delta.event.clone()));
-                    seen.events.extend(read);
-                },
-            );
         let agent = agent_on(&mut app, &model);
-        if let Some(mut connection) = app.world_mut().get_mut::<Connection>(agent) {
-            connection.handler = Handler(ErasedHandler::new(Stalls(streamed.clone())));
-        }
-        let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-        assert!(run_until(&mut app, done), "{:?}", notices(&app));
-        for _ in 0..3 {
-            app.update();
-        }
-        let seen = &app.world().resource::<Streams>().events;
-        let events: Vec<&StreamEvent> = seen.iter().map(|(_, event)| event).collect();
-        let text = Part::new(1);
-        let mut expected = streamed;
-        expected.extend([
-            StreamEvent::Start {
-                part: text,
-                kind: PartKind::Text,
-                name: None,
-            },
-            StreamEvent::Text {
-                part: text,
-                text: "hello in place".to_owned(),
-            },
-            StreamEvent::End {
-                part: text,
-                content: AssistantContent::text("hello in place"),
-            },
-        ]);
-        assert_eq!(events, expected.iter().collect::<Vec<_>>());
-        let said = conversation(&app, agent);
-        assert_eq!(
-            said.last()
-                .and_then(|message| message.final_answer())
-                .as_deref(),
-            Some("hello in place")
+        set_handler(
+            &mut app,
+            agent,
+            stalling_stream_handler("stalls", streamed.clone()),
         );
+        assert_ended(&mut app);
+        tick(&mut app, 3);
+        assert_in_place_stream(&app, agent, streamed);
     }
 }
 
@@ -4592,89 +3879,30 @@ fn answer_in_place(mut calls: Query<&mut Decision, (With<TurnCall>, ReadyToStart
 
 #[test]
 fn a_reply_answered_in_place_streams_its_parts_once() {
-    let mut app = app();
+    let mut app = reading_app(answer_in_place.in_set(Stage::Gate));
     let model = Model::from_stream_turns([answer("never sent")]);
-    app.init_resource::<Streams>()
-        .init_resource::<Ended>()
-        .add_observer(log_ended)
-        .add_systems(AgentPass, answer_in_place.in_set(Stage::Gate))
-        .add_systems(
-            PostUpdate,
-            |mut deltas: MessageReader<StreamDelta>, mut seen: ResMut<Streams>| {
-                let read = deltas
-                    .read()
-                    .map(|delta| (delta.effect, delta.event.clone()));
-                seen.events.extend(read);
-            },
-        );
     let agent = agent_on(&mut app, &model);
-    let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, done), "{:?}", notices(&app));
+    assert_ended(&mut app);
     // Frames after the end, where a second copy would show.
-    for _ in 0..3 {
-        app.update();
-    }
+    tick(&mut app, 3);
     assert_eq!(model.request_count(), 0);
     let seen = &app.world().resource::<Streams>().events;
     let calls: HashSet<Entity> = seen.iter().map(|(call, _)| *call).collect();
     assert_eq!(calls.len(), 1, "{seen:?}");
-    let events: Vec<&StreamEvent> = seen.iter().map(|(_, event)| event).collect();
-    let (reasoning, text) = (Part::new(0), Part::new(1));
-    let expected = [
-        StreamEvent::Start {
-            part: reasoning,
-            kind: PartKind::Reasoning,
-            name: None,
-        },
-        StreamEvent::Reasoning {
-            part: reasoning,
-            text: "hm".to_owned(),
-        },
-        StreamEvent::End {
-            part: reasoning,
-            content: AssistantContent::reasoning("hm"),
-        },
-        StreamEvent::Start {
-            part: text,
-            kind: PartKind::Text,
-            name: None,
-        },
-        StreamEvent::Text {
-            part: text,
-            text: "hello in place".to_owned(),
-        },
-        StreamEvent::End {
-            part: text,
-            content: AssistantContent::text("hello in place"),
-        },
-    ];
-    assert_eq!(events, expected.iter().collect::<Vec<_>>());
-    let said = conversation(&app, agent);
-    assert_eq!(
-        said.last()
-            .and_then(|message| message.final_answer())
-            .as_deref(),
-        Some("hello in place")
-    );
+    assert_in_place_stream(&app, agent, thought());
 }
 
 #[test]
 fn a_chosen_model_the_catalog_lists_only_later_connects_then() {
     let mut app = app();
+    let agent = first_agent(&mut app).unwrap_or(Entity::PLACEHOLDER);
     let world = app.world_mut();
-    let agent = world
-        .query_filtered::<Entity, With<Agent>>()
-        .iter(world)
-        .next()
-        .unwrap_or(Entity::PLACEHOLDER);
     world
         .entity_mut(agent)
         .insert(ModelChoice("later/big".to_owned()));
     app.update();
     assert!(!has::<Connection>(&app, agent), "not in the catalog yet");
-    let Ok(vendor) = ProviderId::declare("later") else {
-        return;
-    };
+    let vendor = need_ok!(ProviderId::declare("later"));
     let mut models = app.world_mut().resource_mut::<Models>();
     let catalog = models.0.catalog_mut();
     catalog.insert(ModelSpec::new(vendor, "big").with_tools(true));
@@ -4748,6 +3976,7 @@ fn a_stream_faster_than_the_frames_is_held_back_and_arrives_whole() {
         });
     let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = Arc::clone(&read);
+    use futures::StreamExt as _;
     let items = futures::stream::iter(0..2000_u32).inspect(move |_| {
         counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     });
@@ -4800,43 +4029,28 @@ fn a_reply_faster_than_the_frames_is_held_back_and_arrives_whole() {
         .collect();
     events.push(MockStreamEvent::final_response_with_default_usage());
     let model = Model::from_stream_turns([events]);
-    app.init_resource::<Fed>()
-        .init_resource::<Ended>()
-        .add_observer(log_ended)
-        .add_systems(
-            PostUpdate,
-            |mut deltas: MessageReader<StreamDelta>, mut fed: ResMut<Fed>| {
-                let mut count = 0;
-                for delta in deltas.read() {
-                    if let StreamEvent::Text { text, .. } = &delta.event {
-                        fed.text.push_str(text);
-                        count += 1;
-                    }
+    app.init_resource::<Fed>().add_systems(
+        PostUpdate,
+        |mut deltas: MessageReader<StreamDelta>, mut fed: ResMut<Fed>| {
+            let mut count = 0;
+            for delta in deltas.read() {
+                if let StreamEvent::Text { text, .. } = &delta.event {
+                    fed.text.push_str(text);
+                    count += 1;
                 }
-                fed.most = fed.most.max(count);
-            },
-        );
+            }
+            fed.most = fed.most.max(count);
+        },
+    );
     agent_on(&mut app, &model);
-    for _ in 0..3 {
-        app.update();
-    }
+    tick(&mut app, 3);
     // The reply streams while no frame runs.
     std::thread::sleep(Duration::from_millis(300));
-    let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, done), "{:?}", notices(&app));
+    assert_ended(&mut app);
     let fed = app.world().resource::<Fed>();
     let whole: String = (0..3000).map(|n| format!("{n},")).collect();
     assert_eq!(fed.text, whole);
     assert!(fed.most <= 1024, "{} deltas in one frame", fed.most);
-}
-
-/// `model` as the catalog's DeepSeek model, said to call tools or not.
-fn connection_with(model: &Model<MockScript, MockRuntime>, tools: bool) -> Option<Connection> {
-    let mut connection = connection(model)?;
-    let mut spec = (*connection.spec).clone();
-    spec.tools = tools;
-    connection.spec = Arc::new(spec);
-    Some(connection)
 }
 
 /// The app's agent on a model that calls no tools, answering with
@@ -4875,29 +4089,16 @@ fn an_adapter_applies_to_the_model_a_call_is_finally_routed_to() {
             adapted.0.handler = Handler(ErasedHandler::new(model));
         }
     };
-    let to = connection_with(&routed, true);
-    let route = move |mut calls: Query<&mut ModelRequest, (Added<Admitted>, With<TurnCall>)>| {
-        for mut call in &mut calls {
-            call.connection = to.clone();
-        }
-    };
-    app.init_resource::<Ended>()
-        .add_observer(log_ended)
-        .add_systems(
-            AgentPass,
-            (
-                adapt.in_set(PrepareSystems::Adapt),
-                route.in_set(PrepareSystems::Edit),
-            ),
-        );
+    app.add_systems(
+        AgentPass,
+        (
+            adapt.in_set(PrepareSystems::Adapt),
+            route_turn_calls(connection_with(&routed, true)).in_set(PrepareSystems::Edit),
+        ),
+    );
     plain_agent(&mut app, &own);
-    let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, done), "{:?}", notices(&app));
-    let answer = match ended(&app).as_slice() {
-        [TurnOutcome::Answered(message)] => message.final_answer(),
-        _ => None,
-    };
-    assert_eq!(answer.as_deref(), Some("adapted"), "{:?}", ended(&app));
+    assert_ended(&mut app);
+    assert_answered(&app, "adapted");
     let counts = (own.request_count(), routed.request_count());
     assert_eq!(counts, (0, 0), "only the adapted handler is called");
     assert_eq!(
@@ -4941,13 +4142,10 @@ fn an_outermost_adapter_added_first_wraps_one_added_later() {
             };
         }
     };
-    app.init_resource::<Ended>()
-        .add_observer(log_ended)
-        .add_systems(AgentPass, outermost.in_set(PrepareSystems::AdaptOutermost))
+    app.add_systems(AgentPass, outermost.in_set(PrepareSystems::AdaptOutermost))
         .add_systems(AgentPass, adapt.in_set(PrepareSystems::Adapt));
     agent_on(&mut app, &own);
-    let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, done), "{:?}", notices(&app));
+    assert_ended(&mut app);
     // The outer adapter got what the inner one made: a model that calls no
     // tools, on the inner one's handler.
     assert_eq!(
@@ -4978,9 +4176,7 @@ fn a_model_that_calls_no_tools_is_sent_none() {
             prompts.0.push((call.prompt.clone(), sent));
         }
     };
-    app.init_resource::<Ended>()
-        .init_resource::<Prompts>()
-        .add_observer(log_ended)
+    app.init_resource::<Prompts>()
         .add_systems(AgentPass, read.in_set(PrepareSystems::Fit));
     let agent = plain_agent(&mut app, &own);
     app.world_mut()
@@ -4988,14 +4184,13 @@ fn a_model_that_calls_no_tools_is_sent_none() {
         .insert(SystemPrompt("You add.".into()));
     app.world_mut()
         .spawn(PromptSection::new(300, "environment", "Today is Monday."));
-    let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, done), "{:?}", notices(&app));
+    assert_ended(&mut app);
     // Prepare sees the parts, and Start sends them as they are.
     let prompts = &app.world().resource::<Prompts>().0;
-    assert!(matches!(prompts.first(), Some((Some(_), _))), "{prompts:?}");
-    let Some((Some(prompt), measured)) = prompts.first() else {
-        return;
-    };
+    let (prompt, measured) = need!(
+        prompts.first().and_then(|(p, m)| Some((p.as_ref()?, m))),
+        "{prompts:?}"
+    );
     assert_eq!(prompt.role, "You add.");
     let tags: Vec<&str> = prompt.sections.iter().map(|s| s.tag.as_str()).collect();
     assert_eq!(tags, ["environment"]);
@@ -5061,28 +4256,18 @@ fn a_call_knows_the_options_its_model_left_out() {
             left.0.push(options(&adapted.dropped(call)));
         }
     };
-    app.init_resource::<Ended>()
-        .init_resource::<LeftOut>()
-        .add_observer(log_ended)
-        .add_systems(
-            AgentPass,
-            (
-                ask_top_p.in_set(PrepareSystems::Edit),
-                measure.in_set(PrepareSystems::Fit),
-            ),
-        );
+    app.init_resource::<LeftOut>().add_systems(
+        AgentPass,
+        (
+            ask_top_p.in_set(PrepareSystems::Edit),
+            measure.in_set(PrepareSystems::Fit),
+        ),
+    );
     let agent = agent_on(&mut app, &model);
-    let spec = Catalog::builtin().resolve("anthropic/claude-fable-5");
-    let Ok(spec) = spec.map(|spec| spec.shared()) else {
-        return;
-    };
-    let handler = ModelAdapter::<Completion>::new(spec.reference(), model.clone());
-    let handler = Handler(ErasedHandler::new(NoSeed(ErasedHandler::new(handler))));
-    app.world_mut()
-        .entity_mut(agent)
-        .insert(Connection { spec, handler });
-    let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, done), "{:?}", notices(&app));
+    let mut conn = need!(connection_for(&model, "anthropic/claude-fable-5"));
+    conn.handler = Handler(ErasedHandler::new(NoSeed(conn.handler.0)));
+    app.world_mut().entity_mut(agent).insert(conn);
+    assert_ended(&mut app);
     // Fitting to the spec left `top_p` out; the handler's dry run names
     // `seed`.
     let left = &app.world().resource::<LeftOut>().0;
@@ -5143,19 +4328,15 @@ fn a_call_knows_the_model_it_went_to_and_what_its_adapters_published() {
             seen.0.push(sent);
         }
     };
-    app.init_resource::<Ended>()
-        .init_resource::<SentCalls>()
-        .add_observer(log_ended)
-        .add_systems(
-            AgentPass,
-            (
-                adapt.in_set(PrepareSystems::Adapt),
-                review.in_set(Stage::Review),
-            ),
-        );
+    app.init_resource::<SentCalls>().add_systems(
+        AgentPass,
+        (
+            adapt.in_set(PrepareSystems::Adapt),
+            review.in_set(Stage::Review),
+        ),
+    );
     agent_on(&mut app, &own);
-    let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, done), "{:?}", notices(&app));
+    assert_ended(&mut app);
     // The agent's model calls tools; the adapted one does not, so the
     // request went without them.
     assert_eq!(
@@ -5197,8 +4378,6 @@ fn a_message_names_the_turn_it_went_with_and_starts_its_first_call() {
     };
     app.add_tool_with(Look, read_only)
         .init_resource::<Delivery>()
-        .init_resource::<Ended>()
-        .add_observer(log_ended)
         .add_observer(
             |delivered: On<Insert<DeliveredIn>>,
              messages: Query<&DeliveredIn>,
@@ -5217,12 +4396,8 @@ fn a_message_names_the_turn_it_went_with_and_starts_its_first_call() {
             },
         )
         .add_systems(AgentPass, parents.in_set(Stage::Prepare));
+    let agent = first_agent(&mut app).unwrap_or(Entity::PLACEHOLDER);
     let world = app.world_mut();
-    let agent = world
-        .query_filtered::<Entity, With<Agent>>()
-        .iter(world)
-        .next()
-        .unwrap_or(Entity::PLACEHOLDER);
     let task = rig_core::effect::EffectId::from_raw(1000);
     let mut agent_mut = world.entity_mut(agent);
     agent_mut.insert(EffectParent(task));
@@ -5237,8 +4412,7 @@ fn a_message_names_the_turn_it_went_with_and_starts_its_first_call() {
         .get::<Effect>(sent)
         .map(|effect| (effect.id(), effect.parent));
     assert_eq!(message.map(|(_, parent)| parent), Some(Some(task)));
-    let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, done), "{:?}", notices(&app));
+    assert_ended(&mut app);
     let delivery = app.world().resource::<Delivery>();
     let [(first, turn), (steering, steered)] = delivery.into.as_slice() else {
         return assert_eq!(delivery.into.len(), 2, "{:?}", delivery.into);
@@ -5267,7 +4441,6 @@ fn a_message_names_the_turn_it_went_with_and_starts_its_first_call() {
 fn a_child_never_calls_or_is_offered_a_tool_its_parent_lacks() {
     let mut app = app();
     let model = Model::from_stream_turns([reply(&[("touch", "forbidden")]), answer("done")]);
-    app.init_resource::<Ended>().add_observer(log_ended);
     let child = connected(&mut app, &model);
     let world = app.world_mut();
     let parent = spawn_root(world, ToolAccess::only(["look"])).id();
@@ -5275,16 +4448,13 @@ fn a_child_never_calls_or_is_offered_a_tool_its_parent_lacks() {
         .entity_mut(child)
         .insert(<SpawnedBy as Relationship>::from(parent));
     world.trigger(Deliver::new(child, "go", DeliveryMode::Steer));
-    let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, done), "{:?}", notices(&app));
+    assert_ended(&mut app);
     let offered = model.requests().first().map(|request| {
         let names = request.tools.iter().map(|tool| tool.name.to_string());
         names.collect::<Vec<_>>()
     });
     assert_eq!(offered, Some(vec!["look".to_owned()]));
-    let touched = records(&app).into_iter().find(
-        |record| matches!(&record.kind, EffectKind::ToolCall { name, .. } if name == "touch"),
-    );
+    let touched = tool_record(&app, "touch");
     let refused = touched.and_then(|record| record.outcome.err().map(|report| report.kind));
     assert_eq!(refused, Some(ErrorKind::Denied));
 }
@@ -5296,12 +4466,10 @@ fn a_tool_the_agent_may_not_use_is_refused_and_reads_as_unknown() {
         reply(&[("touch", "forbidden"), ("nope", "unknown")]),
         answer("done"),
     ]);
-    app.init_resource::<Ended>().add_observer(log_ended);
     let agent = agent_on(&mut app, &model);
     let only_look = ToolAccess::only(["look"]);
     app.world_mut().entity_mut(agent).insert(only_look);
-    let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, done), "{:?}", notices(&app));
+    assert_ended(&mut app);
     // The model reads the same for both.
     let results = results_at(&conversation(&app, agent), 2);
     let texts: Vec<String> = results
@@ -5315,10 +4483,7 @@ fn a_tool_the_agent_may_not_use_is_refused_and_reads_as_unknown() {
     assert_eq!(texts.first(), texts.get(1), "{results:?}");
     // The record of the forbidden call is a refusal, the other's is not.
     let refusal = |name: &str| {
-        let record = records(&app).into_iter().find(
-            |record| matches!(&record.kind, EffectKind::ToolCall { name: called, .. } if called == name),
-        );
-        record.and_then(|record| {
+        tool_record(&app, name).and_then(|record| {
             record
                 .outcome
                 .err()
@@ -5351,12 +4516,10 @@ fn a_turns_calls_are_recorded_with_its_index() {
         reply(&[("look", "second")]),
         answer("two"),
     ]);
-    app.init_resource::<Ended>().add_observer(log_ended);
     let agent = agent_on(&mut app, &model);
     let ended_n = |n: usize| move |world: &mut World| world.resource::<Ended>().0.len() == n;
     assert!(run_until(&mut app, ended_n(1)), "{:?}", notices(&app));
-    app.world_mut()
-        .trigger(Deliver::new(agent, "again", DeliveryMode::Steer));
+    steer(&mut app, agent, "again");
     assert!(run_until(&mut app, ended_n(2)), "{:?}", notices(&app));
     let turns = |completions: bool| {
         let records = records(&app).into_iter().filter(|record| {
@@ -5434,18 +4597,20 @@ fn a_coordinator_after_the_gates_sees_a_call_the_kernel_refuses() {
     // Neither member started: the call of a tool that does not exist was
     // answered before the gates, so the coordinator refused the other.
     assert!(!has::<Started>(&app, look) && !has::<Started>(&app, nope));
-    let records = records(&app);
     let outcome = |name: &str| {
-        let record = records.iter().find(
-            |record| matches!(&record.kind, EffectKind::ToolCall { name: called, .. } if called == name),
-        );
-        record.and_then(|record| record.outcome.as_ref().err().map(|report| report.kind))
+        tool_record(&app, name).and_then(|record| record.outcome.err().map(|report| report.kind))
     };
-    assert_eq!(outcome("look"), Some(ErrorKind::Denied), "{records:?}");
+    assert_eq!(
+        outcome("look"),
+        Some(ErrorKind::Denied),
+        "{:?}",
+        records(&app)
+    );
     assert_eq!(
         outcome("nope"),
         Some(ErrorKind::Tool(ToolErrorKind::NotFound)),
-        "{records:?}"
+        "{:?}",
+        records(&app)
     );
 }
 
@@ -5538,21 +4703,16 @@ fn a_call_routed_to_another_model_asks_for_that_models_caching() {
     let mut app = app();
     let own = Model::from_stream_turns([answer("own")]);
     let routed = Model::from_stream_turns([answer("routed"), answer("summary")]);
-    let to = connection_caching(&routed, vec![CacheRetention::Short]);
-    let route = move |mut calls: Query<&mut ModelRequest, (Added<Admitted>, With<TurnCall>)>| {
-        for mut call in &mut calls {
-            call.connection = to.clone();
-        }
-    };
-    app.init_resource::<Ended>()
-        .add_observer(log_ended)
-        .add_systems(AgentPass, route.in_set(PrepareSystems::Edit));
+    app.add_systems(
+        AgentPass,
+        route_turn_calls(connection_caching(&routed, vec![CacheRetention::Short]))
+            .in_set(PrepareSystems::Edit),
+    );
     let agent = agent_on(&mut app, &own);
     if let Some(plain) = connection_caching(&own, Vec::new()) {
         app.world_mut().entity_mut(agent).insert(plain);
     }
-    let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, done), "{:?}", notices(&app));
+    assert_ended(&mut app);
     // A call a plugin makes, leaving its caching to the model.
     let summary = CompletionRequest::from(vec![Message::user("sum it up")]);
     let summary = connection_caching(&routed, vec![CacheRetention::Short])
@@ -5596,14 +4756,11 @@ fn a_retried_call_is_adapted_once() {
             adapted.0.handler = Handler(handler.map_stream("count", |_| |item| vec![item]));
         }
     };
-    app.init_resource::<Ended>()
-        .init_resource::<SentLayers>()
-        .add_observer(log_ended)
+    app.init_resource::<SentLayers>()
         .add_observer(log_sent_layers)
         .add_systems(AgentPass, adapt.in_set(PrepareSystems::Adapt));
     agent_on(&mut app, &model);
-    let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, done), "{:?}", notices(&app));
+    assert_ended(&mut app);
     assert_eq!(model.request_count(), 2);
     // The failed call and its retry each went through the adapter once.
     let layers = &app.world().resource::<SentLayers>().0;
@@ -5632,9 +4789,7 @@ fn a_held_call_goes_to_the_model_it_was_adapted_for() {
             }
         }
     };
-    app.init_resource::<Ended>()
-        .init_resource::<FirstHold>()
-        .add_observer(log_ended)
+    app.init_resource::<FirstHold>()
         .add_systems(AgentPass, hold_once.in_set(Stage::Gate));
     let agent = agent_on(&mut app, &first);
     let held = |world: &mut World| world.resource::<FirstHold>().0.is_some();
@@ -5648,8 +4803,7 @@ fn a_held_call_goes_to_the_model_it_was_adapted_for() {
     if let Some(hold) = app.world().resource::<FirstHold>().0 {
         app.world_mut().despawn(hold);
     }
-    let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(&mut app, done), "{:?}", notices(&app));
+    assert_ended(&mut app);
     // It goes where Fit measured it: the model it was adapted for.
     assert_eq!((first.request_count(), second.request_count()), (1, 0));
 }
@@ -5672,45 +4826,23 @@ fn malformed_reply() -> Option<Arc<rig_core::completion::CompletionResponse>> {
         call("empty", empty),
         AssistantContent::text("and some text"),
     ];
-    let origin = rig_core::completion::message::Origin::new("test.api", "test", "model");
-    Some(Arc::new(rig_core::completion::CompletionResponse::new(
-        choice,
-        rig_core::completion::Usage::default(),
-        origin,
-        serde_json::Value::Null,
-    )))
+    Some(mock_response(choice))
 }
 
 /// A model that answers its first call with [`malformed_reply`] whole, not
 /// as a stream, and every later one with text.
-struct AnswersWhole(std::sync::atomic::AtomicBool);
-
-impl Serve for AnswersWhole {
-    fn descriptor(&self) -> HandlerDescriptor {
-        HandlerDescriptor {
-            key: HandlerKey::from("answers-whole"),
-            family: FamilyDescriptor::Custom {
-                kind: "test:answers-whole".into(),
-            },
-            layers: Vec::new(),
-        }
-    }
-
-    async fn serve(&self, _: EffectKind, _: Dispatch) -> Reply {
-        let first = !self.0.swap(true, std::sync::atomic::Ordering::Relaxed);
-        let reply = if let Some(reply) = malformed_reply().filter(|_| first) {
-            reply
-        } else {
-            let origin = rig_core::completion::message::Origin::new("test.api", "test", "model");
-            Arc::new(rig_core::completion::CompletionResponse::new(
-                vec![AssistantContent::text("done")],
-                rig_core::completion::Usage::default(),
-                origin,
-                serde_json::Value::Null,
-            ))
-        };
-        Reply::Outcome(Ok(rig_core::effect::Answered::Completion(reply)))
-    }
+fn answers_whole() -> Handler {
+    let called = std::sync::atomic::AtomicBool::new(false);
+    Handler(ErasedHandler::new(FnServe::new(
+        "answers-whole",
+        move |_, _| {
+            let first = !called.swap(true, std::sync::atomic::Ordering::Relaxed);
+            let reply = malformed_reply()
+                .filter(|_| first)
+                .unwrap_or_else(|| mock_response(vec![AssistantContent::text("done")]));
+            Reply::Outcome(Ok(rig_core::effect::Answered::Completion(reply)))
+        },
+    )))
 }
 
 /// Answers the first turn call in Gate with [`malformed_reply`], as a
@@ -5731,11 +4863,8 @@ fn answer_malformed_in_place(
 
 /// The events the first model call of a run wrote, in order.
 fn first_call_events(app: &mut App, agent: Entity) -> Vec<StreamEvent> {
-    let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
-    assert!(run_until(app, done), "{:?}", notices(app));
-    for _ in 0..3 {
-        app.update();
-    }
+    assert_ended(app);
+    tick(app, 3);
     let said = conversation(app, agent);
     assert!(said.len() > 2, "the turn went on past the reply: {said:?}");
     let seen = &app.world().resource::<Streams>().events;
@@ -5751,10 +4880,7 @@ fn a_reply_a_plugin_puts_in_place_writes_the_events_a_handlers_whole_reply_does(
     let model = Model::from_stream_turns([answer("done")]);
     let mut handled = reading_app(|| {});
     let agent = agent_on(&mut handled, &model);
-    if let Some(mut connection) = handled.world_mut().get_mut::<Connection>(agent) {
-        let whole = AnswersWhole(std::sync::atomic::AtomicBool::new(false));
-        connection.handler = Handler(ErasedHandler::new(whole));
-    }
+    set_handler(&mut handled, agent, answers_whole());
     let from_handler = first_call_events(&mut handled, agent);
 
     let mut placed = reading_app(answer_malformed_in_place.in_set(Stage::Gate));
@@ -5825,10 +4951,7 @@ fn observer_answering_sibling_effect_is_not_overwritten_by_deferred_decision() {
     let record_b = records(&app)
         .into_iter()
         .find(|record| Some(record.id) == second_id);
-    assert!(record_b.is_some(), "expected record for second effect");
-    let Some(record_b) = record_b else {
-        return;
-    };
+    let record_b = need!(record_b, "expected record for second effect");
     assert!(
         matches!(
             &record_b.outcome,
@@ -6016,10 +5139,8 @@ fn rebuilt_route_to_rebuilds_fresh_request_with_target_capabilities_and_defaults
     }
 
     let mut app = app();
-    app.init_resource::<Ended>()
-        .init_resource::<PrepareObserved>()
+    app.init_resource::<PrepareObserved>()
         .insert_resource(FallbackTarget(fallback_conn))
-        .add_observer(log_ended)
         .add_systems(AgentPass, prepare_observer.in_set(PrepareSystems::Edit))
         .add_systems(
             AgentPass,
@@ -6138,9 +5259,7 @@ fn prepare_edit_reroute_drops_wire_refused_reasoning() {
     }
 
     let mut app = app();
-    app.init_resource::<Ended>()
-        .insert_resource(FlagTarget(flagged_conn))
-        .add_observer(log_ended)
+    app.insert_resource(FlagTarget(flagged_conn))
         .add_systems(AgentPass, flag_select.in_set(PrepareSystems::Edit));
     let agent = agent_on(&mut app, &default_model);
     app.world_mut().entity_mut(agent).insert((

@@ -22,6 +22,24 @@ fn key_row(app: &App) -> String {
     input(app).first().cloned().unwrap_or_default()
 }
 
+fn assert_keys(app: &App, expected: &str) {
+    assert_eq!(key_row(app).trim(), expected, "{:?}", input(app));
+}
+
+fn assert_keys_has(app: &App, needle: &str) {
+    assert!(key_row(app).contains(needle), "{:?}", input(app));
+}
+
+fn draw_screen(app: &mut App) {
+    app.insert_resource(TuiTestScreen::new(100, 24));
+    app.update();
+}
+
+fn despawn(app: &mut App, entity: Entity) {
+    app.world_mut().despawn(entity);
+    app.update();
+}
+
 /// The view, with the key hints when `hints` and the `added` hints, on a
 /// 100 by 24 screen, drawn once.
 fn screen(hints: bool, added: &[KeyHint]) -> (App, Entity) {
@@ -33,8 +51,7 @@ fn screen(hints: bool, added: &[KeyHint]) -> (App, Entity) {
             app.add_key_hint(hint.clone());
         }
     });
-    app.insert_resource(TuiTestScreen::new(100, 24));
-    app.update();
+    draw_screen(&mut app);
     (app, agent)
 }
 
@@ -44,12 +61,11 @@ fn without_key_hints_the_input_keeps_its_band_and_the_keys_that_lead_out() {
     // The band keeps its rows, with nothing over an empty input, idle or
     // with a turn running.
     assert_eq!(input(&app).len(), 3);
-    assert_eq!(key_row(&app).trim(), "", "{:?}", input(&app));
+    assert_keys(&app, "");
     let turn = app.world_mut().spawn(TurnOf(agent)).id();
     app.update();
-    assert_eq!(key_row(&app).trim(), "", "{:?}", input(&app));
-    app.world_mut().despawn(turn);
-    app.update();
+    assert_keys(&app, "");
+    despawn(&mut app, turn);
     // Typing and Enter still send.
     type_text(&mut app, "hello");
     press(&mut app, "enter");
@@ -60,11 +76,7 @@ fn without_key_hints_the_input_keeps_its_band_and_the_keys_that_lead_out() {
     type_text(&mut app, "my draft");
     press(&mut app, "ctrl+a up");
     assert_eq!(typed(&app), "older");
-    assert!(
-        key_row(&app).contains("Down back to your draft"),
-        "{:?}",
-        input(&app)
-    );
+    assert_keys_has(&app, "Down back to your draft");
     press(&mut app, "down");
     assert_eq!(typed(&app), "my draft");
     press(&mut app, "ctrl+c");
@@ -74,11 +86,8 @@ fn without_key_hints_the_input_keeps_its_band_and_the_keys_that_lead_out() {
     let ask = app.world_mut().spawn((ask, ForAgent(agent))).id();
     app.update();
     press(&mut app, "ctrl+c");
-    assert!(
-        key_row(&app).contains("Enter answers") && key_row(&app).contains("Esc refuses"),
-        "{:?}",
-        input(&app)
-    );
+    assert_keys_has(&app, "Enter answers");
+    assert_keys_has(&app, "Esc refuses");
     type_text(&mut app, "Fix it");
     press(&mut app, "enter");
     assert!(app.world().get::<Outcome>(ask).is_some());
@@ -87,22 +96,18 @@ fn without_key_hints_the_input_keeps_its_band_and_the_keys_that_lead_out() {
     let panel = app.world_mut().spawn(panel).id();
     app.world_mut().resource_mut::<KeyFocus>().0 = Some(panel);
     app.update();
-    assert!(
-        key_row(&app).contains("Esc gives them back"),
-        "{:?}",
-        input(&app)
-    );
+    assert_keys_has(&app, "Esc gives them back");
 }
 
 #[test]
 fn with_key_hints_an_empty_input_lists_its_keys() {
     let (mut app, agent) = screen(true, &[]);
-    assert!(key_row(&app).contains("Enter sends"), "{:?}", input(&app));
-    assert!(key_row(&app).contains("/ commands"), "{:?}", input(&app));
+    assert_keys_has(&app, "Enter sends");
+    assert_keys_has(&app, "/ commands");
     app.world_mut().spawn(TurnOf(agent));
     app.update();
-    assert!(key_row(&app).contains("Enter steers"), "{:?}", input(&app));
-    assert!(key_row(&app).contains("Esc stops"), "{:?}", input(&app));
+    assert_keys_has(&app, "Enter steers");
+    assert_keys_has(&app, "Esc stops");
 }
 
 #[test]
@@ -176,7 +181,7 @@ fn an_added_hint_shows_after_the_default_keys() {
 #[test]
 fn without_key_hints_only_the_added_hints_show() {
     let (app, _) = screen(false, &[KeyHint::new("Ctrl+G desktop", 5)]);
-    assert_eq!(key_row(&app).trim(), "Ctrl+G desktop", "{:?}", input(&app));
+    assert_keys(&app, "Ctrl+G desktop");
 }
 
 #[test]
@@ -184,13 +189,12 @@ fn a_hint_for_a_running_or_idle_turn_follows_turn_state() {
     let running = KeyHint::new("Ctrl+G running", 5).when(HintWhen::Running);
     let idle = KeyHint::new("Ctrl+H idle", 5).when(HintWhen::Idle);
     let (mut app, agent) = screen(false, &[running, idle]);
-    assert_eq!(key_row(&app).trim(), "Ctrl+H idle", "{:?}", input(&app));
+    assert_keys(&app, "Ctrl+H idle");
     let turn = app.world_mut().spawn(TurnOf(agent)).id();
     app.update();
-    assert_eq!(key_row(&app).trim(), "Ctrl+G running", "{:?}", input(&app));
-    app.world_mut().despawn(turn);
-    app.update();
-    assert_eq!(key_row(&app).trim(), "Ctrl+H idle", "{:?}", input(&app));
+    assert_keys(&app, "Ctrl+G running");
+    despawn(&mut app, turn);
+    assert_keys(&app, "Ctrl+H idle");
 }
 
 #[test]
@@ -201,14 +205,8 @@ fn a_hint_added_after_an_earlier_one_is_despawned_keeps_insertion_order() {
     let _second = app.add_key_hint(KeyHint::new("Ctrl+Z second", 5));
     app.world_mut().despawn(first);
     let _third = app.add_key_hint(KeyHint::new("Ctrl+A third", 5));
-    app.insert_resource(TuiTestScreen::new(100, 24));
-    app.update();
-    assert_eq!(
-        key_row(&app).trim(),
-        "Ctrl+Z second · Ctrl+A third",
-        "{:?}",
-        input(&app)
-    );
+    draw_screen(&mut app);
+    assert_keys(&app, "Ctrl+Z second · Ctrl+A third");
 }
 
 #[test]
@@ -227,14 +225,8 @@ fn direct_spawn_sorts_after_added_hints_and_key_hint_keeps_value_equality() {
     app.world_mut().despawn(second);
     // Spawning directly without `add_key_hint` must not jump ahead of ordered hints.
     app.world_mut().spawn(KeyHint::new("Ctrl+A direct", 5));
-    app.insert_resource(TuiTestScreen::new(100, 24));
-    app.update();
-    assert_eq!(
-        key_row(&app).trim(),
-        "Ctrl+Z first · Ctrl+A direct",
-        "{:?}",
-        input(&app)
-    );
+    draw_screen(&mut app);
+    assert_keys(&app, "Ctrl+Z first · Ctrl+A direct");
 }
 
 #[test]
@@ -247,53 +239,45 @@ fn blank_key_hints_are_omitted_without_dangling_separators() {
             KeyHint::new("Ctrl+G desktop", 5),
         ],
     );
-    assert_eq!(key_row(&app).trim(), "Ctrl+G desktop", "{:?}", input(&app));
+    assert_keys(&app, "Ctrl+G desktop");
     let (blank_only, _) = screen(false, &[KeyHint::new("", 10), KeyHint::new("   ", 10)]);
-    assert_eq!(key_row(&blank_only).trim(), "", "{:?}", input(&blank_only));
+    assert_keys(&blank_only, "");
 }
 
 #[test]
 fn runtime_hint_edits_disable_enable_spawn_and_despawn_redraw_immediately() {
     let (mut app, _) = view_app_with(|_| {});
     let first = app.add_key_hint(KeyHint::new("Ctrl+G desktop", 5));
-    app.insert_resource(TuiTestScreen::new(100, 24));
-    app.update();
-    assert_eq!(key_row(&app).trim(), "Ctrl+G desktop", "{:?}", input(&app));
+    draw_screen(&mut app);
+    assert_keys(&app, "Ctrl+G desktop");
 
     // Mutate after screen has settled (no resize, no input, no TuiTestScreen change).
     if let Some(mut hint) = app.world_mut().get_mut::<KeyHint>(first) {
         hint.text = "Ctrl+G panel";
     }
     app.update();
-    assert_eq!(key_row(&app).trim(), "Ctrl+G panel", "{:?}", input(&app));
+    assert_keys(&app, "Ctrl+G panel");
 
     // Disable at runtime.
     app.world_mut().entity_mut(first).insert(Disabled);
     app.update();
-    assert_eq!(key_row(&app).trim(), "", "{:?}", input(&app));
+    assert_keys(&app, "");
 
     // Re-enable at runtime.
     app.world_mut().entity_mut(first).remove::<Disabled>();
     app.update();
-    assert_eq!(key_row(&app).trim(), "Ctrl+G panel", "{:?}", input(&app));
+    assert_keys(&app, "Ctrl+G panel");
 
     // Spawn another hint at runtime.
     let second = app.add_key_hint(KeyHint::new("Ctrl+K second", 5));
     app.update();
-    assert_eq!(
-        key_row(&app).trim(),
-        "Ctrl+G panel · Ctrl+K second",
-        "{:?}",
-        input(&app)
-    );
+    assert_keys(&app, "Ctrl+G panel · Ctrl+K second");
 
     // Despawn at runtime.
-    app.world_mut().despawn(first);
-    app.update();
-    assert_eq!(key_row(&app).trim(), "Ctrl+K second", "{:?}", input(&app));
-    app.world_mut().despawn(second);
-    app.update();
-    assert_eq!(key_row(&app).trim(), "", "{:?}", input(&app));
+    despawn(&mut app, first);
+    assert_keys(&app, "Ctrl+K second");
+    despawn(&mut app, second);
+    assert_keys(&app, "");
 }
 
 #[test]

@@ -36,6 +36,10 @@ fn run(app: &mut App, agent: Entity, line: String) {
     app.update();
 }
 
+fn notices(app: &App) -> &[Notice] {
+    &app.world().resource::<Collected<Notice>>().0
+}
+
 /// A key typed in `/login <provider>`'s hidden picker is saved readable by
 /// the owner alone, connects the provider's models and appears in no
 /// notice; `/logout <provider>` removes it, leaving the environment, and
@@ -43,12 +47,7 @@ fn run(app: &mut App, agent: Entity, line: String) {
 #[test]
 fn a_typed_key_is_saved_privately_and_connects_until_logout() {
     let home = scratch_home("rig-login-keys");
-    let (mut app, _) = app_on(&MemoryStore::default());
-    app.insert_resource(RigHome(home.clone()))
-        .add_plugins((AgentPlugin, PickPlugin, LoginPlugin));
-    collect::<Notice>(&mut app);
-    app.finish();
-    app.update();
+    let mut app = login_app(&home);
     let models = app.world().resource::<Models>();
     let vendors = key_vendors(&models.0);
     assert!(vendors.contains(&"anthropic"), "{vendors:?}");
@@ -87,24 +86,22 @@ fn a_typed_key_is_saved_privately_and_connects_until_logout() {
         assert_eq!(mode.ok().map(|mode| mode & 0o777), Some(0o600));
     }
     assert_eq!(status(&app, vendor), Some(ModelStatus::Usable));
-    let notices = &app.world().resource::<Collected<Notice>>().0;
     assert!(
-        notices
+        notices(&app)
             .iter()
-            .all(|notice| !notice.text.contains("sk-rig-test"))
+            .all(|n| !n.text.contains("sk-rig-test"))
     );
     assert!(
-        notices
+        notices(&app)
             .iter()
-            .any(|notice| notice.text.starts_with("Saved the API key"))
+            .any(|n| n.text.starts_with("Saved the API key"))
     );
 
     run(&mut app, agent, format!("logout {vendor}"));
     assert!(!keys.path(vendor).exists());
     assert!(matches!(status(&app, vendor), Some(ModelStatus::NoKey(_))));
     run(&mut app, agent, "logout".to_owned());
-    let notices = &app.world().resource::<Collected<Notice>>().0;
-    let last = notices.last().map(|notice| notice.text.as_str());
+    let last = notices(&app).last().map(|notice| notice.text.as_str());
     assert_eq!(last, Some(NOTHING_STORED));
     std::fs::remove_dir_all(home.root()).ok();
 }
@@ -114,6 +111,8 @@ fn login_app(home: &rig_harness::harness_protocol::Home) -> App {
     let (mut app, _) = app_on(&MemoryStore::default());
     app.insert_resource(RigHome(home.clone()))
         .add_plugins((AgentPlugin, PickPlugin, LoginPlugin));
+    collect::<Notice>(&mut app);
+    collect::<Recalled>(&mut app);
     app.finish();
     app.update();
     app
@@ -264,35 +263,14 @@ fn a_first_pick_past_an_unreadable_saved_key_says_so_once() {
     };
     let shown = write_broken_key(&home, broken);
     assert!(Keys::at(&home).save(usable, "sk-rig-test").is_ok());
-    let (mut app, _) = app_on(&MemoryStore::default());
-    app.insert_resource(RigHome(home.clone()))
-        .add_plugins((AgentPlugin, PickPlugin, LoginPlugin));
-    collect::<Notice>(&mut app);
-    app.finish();
-    app.update();
+    let mut app = login_app(&home);
     let pick = FirstPick::of(app.world().resource::<Models>());
     let model = match pick {
         FirstPick::Model(model) if model.starts_with(&format!("{usable}/")) => model,
         // A key in this machine's environment reaches an earlier model.
         _ => return,
     };
-    // An agent already on a model was not moved there by the first pick.
-    let on_it = spawn_root(app.world_mut(), ModelChoice(model.clone())).id();
-    let world = app.world_mut();
-    world.trigger(SetModel {
-        entity: on_it,
-        model: model.clone(),
-        kind: ChoiceKind::ForThisRun,
-    });
-    world.flush();
-    app.update();
-    let notices = &app.world().resource::<Collected<Notice>>().0;
-    assert!(
-        notices.iter().all(|notice| !notice.text.contains(&shown)),
-        "an explicit choice was told about {shown}: {notices:?}"
-    );
-    for _ in 0..2 {
-        let entity = spawn_root(app.world_mut(), ()).id();
+    let set_model = |app: &mut App, entity: Entity| {
         let world = app.world_mut();
         world.trigger(SetModel {
             entity,
@@ -301,14 +279,30 @@ fn a_first_pick_past_an_unreadable_saved_key_says_so_once() {
         });
         world.flush();
         app.update();
+    };
+    // An agent already on a model was not moved there by the first pick.
+    let on_it = spawn_root(app.world_mut(), ModelChoice(model.clone())).id();
+    set_model(&mut app, on_it);
+    assert!(
+        notices(&app).iter().all(|n| !n.text.contains(&shown)),
+        "an explicit choice was told about {shown}: {:?}",
+        notices(&app)
+    );
+    for _ in 0..2 {
+        let entity = spawn_root(app.world_mut(), ()).id();
+        set_model(&mut app, entity);
     }
     std::fs::remove_dir_all(home.root()).ok();
-    let notices = &app.world().resource::<Collected<Notice>>().0;
-    let said = notices
+    let said = notices(&app)
         .iter()
-        .filter(|notice| notice.text.contains(&shown) && notice.text.contains(&model))
+        .filter(|n| n.text.contains(&shown) && n.text.contains(&model))
         .count();
-    assert_eq!(said, 1, "the file {shown} and {model} in {notices:?}");
+    assert_eq!(
+        said,
+        1,
+        "the file {shown} and {model} in {:?}",
+        notices(&app)
+    );
 }
 
 /// `/logout` with a saved keys' directory it cannot list refuses, naming
@@ -320,13 +314,7 @@ fn an_unreadable_keys_directory_is_reported_by_logout() {
     let made = std::fs::create_dir_all(home.auth())
         .and_then(|()| std::fs::write(keys.dir(), "not a directory"));
     assert!(made.is_ok(), "{made:?}");
-    let (mut app, _) = app_on(&MemoryStore::default());
-    app.insert_resource(RigHome(home.clone()))
-        .add_plugins((AgentPlugin, PickPlugin, LoginPlugin));
-    collect::<Notice>(&mut app);
-    collect::<Recalled>(&mut app);
-    app.finish();
-    app.update();
+    let mut app = login_app(&home);
     let agent = spawn_root(app.world_mut(), ()).id();
     run(&mut app, agent, "logout".to_owned());
     // A command's error comes back with the line typed, as its reason.
@@ -337,10 +325,10 @@ fn an_unreadable_keys_directory_is_reported_by_logout() {
         .collect();
     let dir = keys.dir().display().to_string();
     assert!(why.iter().any(|why| why.contains(&dir)), "{why:?}");
-    let notices = &app.world().resource::<Collected<Notice>>().0;
     assert!(
-        notices.iter().all(|notice| notice.text != NOTHING_STORED),
-        "{notices:?}"
+        notices(&app).iter().all(|n| n.text != NOTHING_STORED),
+        "{:?}",
+        notices(&app)
     );
     std::fs::remove_dir_all(home.root()).ok();
 }

@@ -1,4 +1,3 @@
-use rig_harness::rig_core::message::{ToolCall, ToolFunction, ToolName};
 use rig_harness::rig_core::serde_json::{Value, json};
 use rig_harness::rig_core::tool::{
     ContentHash, FileChange, FileRead, FilesChanged, FilesRead, Hunk, HunkLine, Lines, LinesShown,
@@ -7,6 +6,7 @@ use rig_harness::rig_core::tool::{
 use rig_tui::{CallState, LookLine, ToolRender};
 
 use super::{edit, read, shell, write};
+use crate::test_support::{need, tool_call};
 
 /// What `look` draws for a `tool` call with `args` that answered `output`.
 fn drawn(look: fn(&ToolRender) -> Vec<LookLine>, tool: &str, args: Value, output: &str) -> String {
@@ -21,10 +21,9 @@ fn drawn_with(
     output: &str,
     facts: Option<&ToolResultContext>,
 ) -> String {
-    let Ok(name) = ToolName::new(tool) else {
+    let Some(call) = tool_call("c1", tool, args) else {
         return String::new();
     };
-    let call = ToolCall::from_wire("c1", ToolFunction::new(name, args));
     let result = call.answer(&ToolResult::success(output.to_owned().into()));
     let mut view = ToolRender::new(call, Some(result), CallState::Done);
     view.facts = facts.cloned();
@@ -94,10 +93,7 @@ fn a_call_draws_every_line() {
 
 #[test]
 fn a_read_file_is_drawn_in_its_languages_colors() {
-    let Ok(name) = ToolName::new("read") else {
-        return;
-    };
-    let call = ToolCall::from_wire("c1", ToolFunction::new(name, json!({ "path": "a.rs" })));
+    let call = need!(tool_call("c1", "read", json!({ "path": "a.rs" })));
     let output = "fn main() {}\n";
     let result = call.answer(&ToolResult::success(output.to_owned().into()));
     let view = ToolRender::new(call, Some(result), CallState::Done);
@@ -169,11 +165,8 @@ fn an_edit_is_drawn_as_the_diff_it_published() {
 fn a_stopped_call_draws_its_answer_not_its_proposal() {
     use rig_harness::rig_core::tool::ToolExecutionError;
 
-    let Ok(name) = ToolName::new("write") else {
-        return;
-    };
     let args = json!({ "path": "a.rs", "content": "fn proposed() {}\n" });
-    let call = ToolCall::from_wire("c1", ToolFunction::new(name, args));
+    let call = need!(tool_call("c1", "write", args));
     for said in [
         "Not run: the user stopped the turn.",
         "Stopped before it finished; it may have partly run.",

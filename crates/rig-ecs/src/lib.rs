@@ -44,6 +44,9 @@ pub mod tasks;
 pub mod tools;
 pub mod turn;
 
+#[cfg(test)]
+mod test_support;
+
 /// What a plugin needs: Bevy's app, ECS, reflection and time preludes (with
 /// the time run conditions and `Disabled`), the kernel's components,
 /// requests and stages, the tool registry, rig-core's conversation types and

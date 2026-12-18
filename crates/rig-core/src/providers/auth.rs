@@ -314,3 +314,6 @@ mod store;
 pub use store::{FileStoreError, FileTokenStore};
 pub use store::{MemoryTokenStore, StoreError, StoreLock, TokenStore};
 pub(crate) use store::{load_record, save_record};
+
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(crate) mod tests;

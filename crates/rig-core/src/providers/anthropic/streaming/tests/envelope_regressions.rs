@@ -8,7 +8,7 @@ async fn raw_sse_unknown_preamble_and_fragmented_utf8_preserve_content() {
 
     let mut frames = vec![json!({"type": "ping"}), json!({"type": "gateway_ready"})];
     frames.extend(reply(
-        vec![block(0, json!({"type": "text", "text": "héllo 🦀"}), &[])],
+        vec![block(0, text_block("héllo 🦀"), &[])],
         "end_turn",
     ));
     frames.push(json!({"type": "message_stop"}));
@@ -33,39 +33,33 @@ async fn raw_sse_unknown_preamble_and_fragmented_utf8_preserve_content() {
         AnthropicConfig::new("test-key").completion(CLAUDE_SONNET_4_6),
         SequencedStreamingHttpClient::new(chunks),
     );
-    let stream = match model.stream(CompletionRequest::new("hello")) {
-        Ok(stream) => stream,
-        Err(error) => panic!("stream failed to open: {error}"),
-    };
-    let result = match stream.finish().await {
-        Ok(result) => result,
-        Err(error) => panic!("stream failed: {error}"),
-    };
+    let stream = model
+        .stream(CompletionRequest::new("hello"))
+        .expect("stream opens");
+    let result = stream.finish().await.expect("stream finishes");
     assert!(
-        matches!(result.choice.as_slice(), [AssistantContent::Text(text)] if text.text == "héllo 🦀")
+        matches!(result.choice.as_slice(), [AssistantContent::Text(t)] if t.text == "héllo 🦀")
     );
     assert_eq!(result.stop(), StopReason::Stop);
 }
 
 fn response(frames: &[Value]) -> crate::completion::CompletionResponse {
-    match streamed(frames) {
-        Ok(response) => response,
-        Err(error) => panic!("stream failed: {error}"),
-    }
+    streamed(frames).expect("stream succeeds")
+}
+
+fn reconnect() -> Vec<Value> {
+    vec![json!({"type": "message_start", "message": {"id": "msg_1"}})]
 }
 
 #[test]
 fn duplicate_envelopes_preserve_first_metadata_and_closed_content() {
     for (content, reason) in [
-        (
-            block(0, json!({"type": "text", "text": "hello"}), &[]),
-            "end_turn",
-        ),
+        (block(0, text_block("hello"), &[]), "end_turn"),
         (
             block(
                 0,
-                json!({"type": "tool_use", "id": "call_1", "name": "lookup", "input": {}}),
-                &[json!({"type": "input_json_delta", "partial_json": "{\"query\":\"rust\"}"})],
+                tool_block("call_1", "lookup", json!({})),
+                &[json_delta("{\"query\":\"rust\"}")],
             ),
             "tool_use",
         ),
@@ -84,10 +78,15 @@ fn duplicate_envelopes_preserve_first_metadata_and_closed_content() {
             }
             let result = response(&reply(blocks, reason));
             assert_eq!(result.origin.response_id.as_deref(), Some("msg_1"));
-            assert_eq!(result.usage, expected.usage);
-            assert_eq!(result.choice, expected.choice);
-            assert_eq!(result.stop(), expected.stop());
-            assert_eq!(result.raw, expected.raw);
+            assert_eq!(
+                (&result.usage, &result.choice, result.stop(), &result.raw),
+                (
+                    &expected.usage,
+                    &expected.choice,
+                    expected.stop(),
+                    &expected.raw
+                )
+            );
         }
     }
 }
@@ -96,23 +95,17 @@ fn duplicate_envelopes_preserve_first_metadata_and_closed_content() {
 fn reused_indexes_preserve_distinct_blocks_and_fragmented_arguments() {
     for (first, second, first_deltas, second_deltas, reason) in [
         (
-            json!({"type": "tool_use", "id": "a1", "name": "weather", "input": {}}),
-            json!({"type": "tool_use", "id": "b2", "name": "weather", "input": {}}),
-            vec![
-                json!({"type": "input_json_delta", "partial_json": "{\"city\":"}),
-                json!({"type": "input_json_delta", "partial_json": "\"Paris\"}"}),
-            ],
-            vec![
-                json!({"type": "input_json_delta", "partial_json": "{\"city\":"}),
-                json!({"type": "input_json_delta", "partial_json": "\"Rome\"}"}),
-            ],
+            tool_block("a1", "weather", json!({})),
+            tool_block("b2", "weather", json!({})),
+            vec![json_delta("{\"city\":"), json_delta("\"Paris\"}")],
+            vec![json_delta("{\"city\":"), json_delta("\"Rome\"}")],
             "tool_use",
         ),
         (
-            json!({"type": "text", "text": ""}),
-            json!({"type": "text", "text": ""}),
-            vec![json!({"type": "text_delta", "text": "first"})],
-            vec![json!({"type": "text_delta", "text": "second"})],
+            text_block(""),
+            text_block(""),
+            vec![text_delta("first")],
+            vec![text_delta("second")],
             "end_turn",
         ),
     ] {
@@ -120,7 +113,7 @@ fn reused_indexes_preserve_distinct_blocks_and_fragmented_arguments() {
             vec![
                 block(0, first.clone(), &first_deltas),
                 block(1, second.clone(), &second_deltas),
-                block(2, json!({"type": "text", "text": "after"}), &[]),
+                block(2, text_block("after"), &[]),
             ],
             reason,
         ));
@@ -128,12 +121,14 @@ fn reused_indexes_preserve_distinct_blocks_and_fragmented_arguments() {
             vec![
                 block(0, first, &first_deltas),
                 block(0, second, &second_deltas),
-                block(1, json!({"type": "text", "text": "after"}), &[]),
+                block(1, text_block("after"), &[]),
             ],
             reason,
         ));
-        assert_eq!(result.choice, expected.choice);
-        assert_eq!(result.raw, expected.raw);
+        assert_eq!(
+            (&result.choice, &result.raw),
+            (&expected.choice, &expected.raw)
+        );
     }
 }
 
@@ -141,27 +136,21 @@ fn reused_indexes_preserve_distinct_blocks_and_fragmented_arguments() {
 fn completed_call_replay_requires_a_repeated_envelope() {
     let call = block(
         0,
-        json!({"type": "tool_use", "id": "a1", "name": "weather", "input": {}}),
-        &[
-            json!({"type": "input_json_delta", "partial_json": "{\"city\":"}),
-            json!({"type": "input_json_delta", "partial_json": "\"Paris\"}"}),
-        ],
+        tool_block("a1", "weather", json!({})),
+        &[json_delta("{\"city\":"), json_delta("\"Paris\"}")],
     );
     let expected = response(&reply(vec![call.clone()], "tool_use"));
     let result = response(&reply(vec![call.clone(), reconnect(), call], "tool_use"));
-    assert_eq!(result.choice, expected.choice);
-    assert_eq!(result.raw, expected.raw);
-}
-
-fn reconnect() -> Vec<Value> {
-    vec![json!({"type": "message_start", "message": {"id": "msg_1"}})]
+    assert_eq!(
+        (&result.choice, &result.raw),
+        (&expected.choice, &expected.raw)
+    );
 }
 
 #[test]
 fn a_whole_message_after_reconnect_skips_only_the_replayed_prefix() {
-    let first = json!({"type":"text", "text":"before"});
-    let last = json!({"type":"text", "text":"after"});
-    let whole = json!({"type":"message", "content":[first, last], "stop_reason":"end_turn"});
+    let (first, last) = (text_block("before"), text_block("after"));
+    let whole = json!({"type": "message", "content": [first, last], "stop_reason": "end_turn"});
     let mut frames = reconnect();
     frames.extend(block(0, first, &[]));
     frames.extend(reconnect());
@@ -175,23 +164,17 @@ fn a_whole_message_after_reconnect_skips_only_the_replayed_prefix() {
 
 #[test]
 fn reconnect_replays_all_completed_blocks_at_a_reused_index() {
-    let first = block(
-        0,
-        json!({"type": "tool_use", "id": "a1", "name": "read", "input": {"path": "a"}}),
-        &[],
-    );
-    let second = block(
-        0,
-        json!({"type": "tool_use", "id": "b2", "name": "write", "input": {"path": "b"}}),
-        &[],
-    );
+    let first = block(0, tool_block("a1", "read", json!({"path": "a"})), &[]);
+    let second = block(0, tool_block("b2", "write", json!({"path": "b"})), &[]);
     let expected = response(&reply(vec![first.clone(), second.clone()], "tool_use"));
     let result = response(&reply(
         vec![first.clone(), second.clone(), reconnect(), first, second],
         "tool_use",
     ));
-    assert_eq!(result.choice, expected.choice);
-    assert_eq!(result.raw, expected.raw);
+    assert_eq!(
+        (&result.choice, &result.raw),
+        (&expected.choice, &expected.raw)
+    );
     assert_eq!(result.tool_calls().count(), 2);
 }
 
@@ -202,8 +185,8 @@ fn reused_call_ids_without_reconnect_preserve_distinct_calls_and_repair_identity
         ("read", json!({"path": "b"})),
         ("read", json!({"path": "a"})),
     ] {
-        let first = json!({"type": "tool_use", "id": "x", "name": "read", "input": {"path": "a"}});
-        let second = json!({"type": "tool_use", "id": "x", "name": name, "input": input});
+        let first = tool_block("x", "read", json!({"path": "a"}));
+        let second = tool_block("x", name, input.clone());
         let result = response(&reply(
             vec![block(0, first.clone(), &[]), block(0, second.clone(), &[])],
             "tool_use",
@@ -226,15 +209,15 @@ fn reused_call_ids_without_reconnect_preserve_distinct_calls_and_repair_identity
 fn duplicate_envelope_does_not_reset_an_open_block() {
     let result = response(&reply(
         vec![vec![
-            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "hello"}}),
+            block_start(0, text_block("hello")),
             json!({"type": "message_start", "message": {"id": "duplicate", "usage": {"input_tokens": 99}}}),
-            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": " world"}}),
-            json!({"type": "content_block_stop", "index": 0}),
+            block_delta(0, text_delta(" world")),
+            block_stop(0),
         ]],
         "end_turn",
     ));
     assert!(
-        matches!(result.choice.as_slice(), [AssistantContent::Text(text)] if text.text == "hello world")
+        matches!(result.choice.as_slice(), [AssistantContent::Text(t)] if t.text == "hello world")
     );
     assert_eq!(result.usage.input_tokens, Some(3));
 }
@@ -243,15 +226,15 @@ fn duplicate_envelope_does_not_reset_an_open_block() {
 fn duplicate_block_starts_preserve_partial_text_and_tool_arguments() {
     for (start, first, rest, reason) in [
         (
-            json!({"type": "text", "text": ""}),
-            json!({"type": "text_delta", "text": "hello"}),
-            json!({"type": "text_delta", "text": " world"}),
+            text_block(""),
+            text_delta("hello"),
+            text_delta(" world"),
             "end_turn",
         ),
         (
-            json!({"type": "tool_use", "id": "call_1", "name": "lookup", "input": {}}),
-            json!({"type": "input_json_delta", "partial_json": "{\"query\":"}),
-            json!({"type": "input_json_delta", "partial_json": "\"rust\"}"}),
+            tool_block("call_1", "lookup", json!({})),
+            json_delta("{\"query\":"),
+            json_delta("\"rust\"}"),
             "tool_use",
         ),
     ] {
@@ -261,18 +244,23 @@ fn duplicate_block_starts_preserve_partial_text_and_tool_arguments() {
         ));
         let result = response(&reply(
             vec![vec![
-                json!({"type": "content_block_start", "index": 0, "content_block": start}),
-                json!({"type": "content_block_delta", "index": 0, "delta": first}),
-                json!({"type": "content_block_start", "index": 0, "content_block": start}),
-                json!({"type": "content_block_delta", "index": 0, "delta": rest}),
-                json!({"type": "content_block_stop", "index": 0}),
+                block_start(0, start.clone()),
+                block_delta(0, first),
+                block_start(0, start),
+                block_delta(0, rest),
+                block_stop(0),
             ]],
             reason,
         ));
-        assert_eq!(result.choice, expected.choice);
-        assert_eq!(result.stop(), expected.stop());
-        assert_eq!(result.usage, expected.usage);
-        assert_eq!(result.raw, expected.raw);
+        assert_eq!(
+            (&result.choice, result.stop(), &result.usage, &result.raw),
+            (
+                &expected.choice,
+                expected.stop(),
+                &expected.usage,
+                &expected.raw
+            )
+        );
     }
 }
 
@@ -282,20 +270,17 @@ fn unknown_events_and_pings_do_not_change_the_reply() {
         json!({"type": "ping"}),
         json!({"type": "gateway_ready", "data": 17}),
     ];
+    frames.extend(reply(vec![block(0, text_block("hello"), &[])], "end_turn"));
     frames.extend(reply(
-        vec![block(0, json!({"type": "text", "text": "hello"}), &[])],
-        "end_turn",
-    ));
-    frames.extend(reply(
-        vec![block(0, json!({"type": "text", "text": "wrong"}), &[])],
+        vec![block(0, text_block("wrong"), &[])],
         "max_tokens",
     ));
     let result = response(&frames);
-    assert!(
-        matches!(result.choice.as_slice(), [AssistantContent::Text(text)] if text.text == "hello")
+    assert!(matches!(result.choice.as_slice(), [AssistantContent::Text(t)] if t.text == "hello"));
+    assert_eq!(
+        (result.stop(), result.usage.output_tokens),
+        (StopReason::Stop, Some(5))
     );
-    assert_eq!(result.stop(), StopReason::Stop);
-    assert_eq!(result.usage.output_tokens, Some(5));
 }
 
 #[test]
@@ -303,12 +288,17 @@ fn missing_usage_and_nonterminal_delta_are_tolerated() {
     let result = response(&[
         json!({"type": "message_start", "message": {"id": "msg_no_usage"}}),
         json!({"type": "message_delta"}),
-        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "hello"}}),
-        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}),
+        block_start(0, text_block("hello")),
+        message_delta(Some("end_turn"), None),
     ]);
-    assert_eq!(result.usage.input_tokens, None);
-    assert_eq!(result.usage.output_tokens, None);
-    assert_eq!(result.stop(), StopReason::Stop);
+    assert_eq!(
+        (
+            result.usage.input_tokens,
+            result.usage.output_tokens,
+            result.stop()
+        ),
+        (None, None, StopReason::Stop)
+    );
 }
 
 #[test]
@@ -317,18 +307,14 @@ fn native_server_tools_keep_wire_order_and_fragmented_input() {
     let search_result = json!({"type": "tool_search_tool_result", "tool_use_id": "srv_1", "content": [{"type": "tool_reference", "tool_name": "lookup"}]});
     let signed =
         json!({"type": "thinking", "thinking": "  exact signed bytes\n", "signature": "sig"});
-    let client =
-        json!({"type": "tool_use", "id": "call_1", "name": "lookup", "input": {"query": "rust"}});
+    let client = tool_block("call_1", "lookup", json!({"query": "rust"}));
     let result = response(&reply(
         vec![
             block(0, signed.clone(), &[]),
             block(
                 1,
                 server,
-                &[
-                    json!({"type": "input_json_delta", "partial_json": "{\"pattern\":"}),
-                    json!({"type": "input_json_delta", "partial_json": "\"lookup\"}"}),
-                ],
+                &[json_delta("{\"pattern\":"), json_delta("\"lookup\"}")],
             ),
             block(2, search_result.clone(), &[]),
             block(3, client.clone(), &[]),
@@ -354,15 +340,15 @@ fn truncated_streams_never_claim_success_even_after_a_closed_tool() {
         vec![],
         vec![block(
             0,
-            json!({"type": "tool_use", "id": "done", "name": "lookup", "input": {"query": "complete"}}),
+            tool_block("done", "lookup", json!({"query": "complete"})),
             &[],
         )],
     ] {
         let mut frames = reply(blocks, "tool_use");
         frames.pop();
         frames.extend([
-            json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "cut", "name": "lookup", "input": {}}}),
-            json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "{\"query\":"}}),
+            block_start(1, tool_block("cut", "lookup", json!({}))),
+            block_delta(1, json_delta("{\"query\":")),
         ]);
         assert!(matches!(streamed(&frames), Err(ProviderError::Truncated)));
     }
@@ -374,8 +360,8 @@ fn malformed_closed_tool_is_not_replayable() {
         let result = response(&reply(
             vec![block(
                 0,
-                json!({"type": "tool_use", "id": "bad", "name": "lookup", "input": {}}),
-                &[json!({"type": "input_json_delta", "partial_json": arguments})],
+                tool_block("bad", "lookup", json!({})),
+                &[json_delta(arguments)],
             )],
             "tool_use",
         ));

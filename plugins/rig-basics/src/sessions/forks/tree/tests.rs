@@ -1,6 +1,46 @@
 use super::*;
+use crate::test_support::need_ok;
 use rig_memory::{MemoryStore, Writer, history, load};
 use std::{io, sync::Arc};
+
+fn open_root(
+    messages: impl IntoIterator<Item = Message>,
+) -> Result<(Arc<MemoryStore>, Writer, Conversation), rig_memory::SessionError> {
+    let store = Arc::new(MemoryStore::default());
+    let (writer, _) = Writer::open(store.clone())?;
+    writer.start();
+    let mut live = Conversation::new();
+    write(&writer, "root", &mut live, messages);
+    Ok((store, writer, live))
+}
+
+fn fork_branch(
+    writer: &Writer,
+    from: &str,
+    to: &str,
+    through: Option<MessageId>,
+    messages: impl IntoIterator<Item = Message>,
+) -> Result<(Option<ForkBase>, Conversation), rig_memory::SessionError> {
+    let mut base = None;
+    let mut child = writer
+        .fork_with_state(
+            from,
+            to,
+            rig_memory::fork::ForkPoint::Through(through),
+            |child_lineage, source_lineage, last_included_seq, _| {
+                base = Some(ForkBase {
+                    child_lineage,
+                    source_agent: AgentId(from.to_owned()),
+                    source_lineage,
+                    last_included_seq,
+                });
+                Ok(Default::default())
+            },
+        )?
+        .conversation;
+    write(writer, to, &mut child, messages);
+    Ok((base, child))
+}
 
 fn write(
     writer: &Writer,
@@ -17,55 +57,27 @@ fn write(
 #[test]
 fn nested_cut_before_its_sources_divergence_shares_only_the_copied_prefix() {
     fn check() -> Result<(Tree, Entity, Entity, Entity), Box<dyn std::error::Error>> {
-        let store = Arc::new(MemoryStore::default());
-        let (writer, _) = Writer::open(store.clone())?;
-        writer.start();
+        let (store, writer, root) = open_root([
+            Message::user("one?"),
+            Message::assistant("one"),
+            Message::user("two?"),
+            Message::assistant("two"),
+        ])?;
         let mut world = World::new();
         let (a, b, c) = (
             world.spawn_empty().id(),
             world.spawn_empty().id(),
             world.spawn_empty().id(),
         );
-        let mut root = Conversation::new();
-        write(
+        let (first, _) = fork_branch(
             &writer,
-            "root",
-            &mut root,
-            [
-                Message::user("one?"),
-                Message::assistant("one"),
-                Message::user("two?"),
-                Message::assistant("two"),
-            ],
-        );
-        let copy = |from: &str, to: &str, through, messages| {
-            let mut base = None;
-            let mut child = writer
-                .fork_with_state(
-                    from,
-                    to,
-                    rig_memory::fork::ForkPoint::Through(through),
-                    |child_lineage, source_lineage, last_included_seq, _| {
-                        base = Some(ForkBase {
-                            child_lineage,
-                            source_agent: AgentId(from.to_owned()),
-                            source_lineage,
-                            last_included_seq,
-                        });
-                        Ok(Default::default())
-                    },
-                )?
-                .conversation;
-            write(&writer, to, &mut child, messages);
-            Ok::<_, rig_memory::SessionError>((base, child))
-        };
-        let (first, _) = copy(
             "root",
             "left",
             None,
             [Message::user("left?"), Message::assistant("left")],
         )?;
-        let (second, _) = copy(
+        let (second, _) = fork_branch(
+            &writer,
             "left",
             "right",
             Some(
@@ -103,11 +115,8 @@ fn nested_cut_before_its_sources_divergence_shares_only_the_copied_prefix() {
         verify(&project_tree(&snapshots, b), a, b, c);
         Ok((verified, a, b, c))
     }
-    let checked = check();
-    assert!(checked.is_ok(), "{:?}", checked.as_ref().err());
-    if let Ok((tree, a, b, c)) = checked {
-        verify(&tree, a, b, c);
-    }
+    let (tree, a, b, c) = need_ok!(check());
+    verify(&tree, a, b, c);
 }
 
 fn verify(tree: &Tree, a: Entity, b: Entity, c: Entity) {
@@ -174,11 +183,7 @@ fn mid_turn_tool_row_snaps_to_the_prior_resting_record() {
     fn build(
         messages: impl IntoIterator<Item = Message>,
     ) -> Result<(Tree, MessageId), Box<dyn std::error::Error>> {
-        let store = Arc::new(MemoryStore::default());
-        let (writer, _) = Writer::open(store.clone())?;
-        writer.start();
-        let mut live = Conversation::new();
-        write(&writer, "root", &mut live, messages);
+        let (store, writer, live) = open_root(messages)?;
         writer.flush()?;
         let entity = Entity::PLACEHOLDER;
         let id = live
@@ -195,23 +200,19 @@ fn mid_turn_tool_row_snaps_to_the_prior_resting_record() {
         };
         Ok((project_tree(&[snapshot], entity), id))
     }
-    let tool = ToolName::new("read");
-    assert!(tool.is_ok());
-    let Ok(tool) = tool else { return };
+    let tool = need_ok!(ToolName::new("read"));
     let call = ToolCall::new(
         CallId::Local(LocalCallId::new()),
         ToolFunction::new(tool, serde_json::json!({})),
     );
-    let built = build([
+    let (tree, id) = need_ok!(build([
         Message::user("one?"),
         Message::assistant("one"),
         Message::user("two?"),
         Message::Assistant(AssistantMessage::new(vec![AssistantContent::ToolCall(
-            call,
+            call
         )])),
-    ]);
-    assert!(built.is_ok(), "{:?}", built.as_ref().err());
-    let Ok((tree, id)) = built else { return };
+    ]));
     let action = tree
         .node_at(Entity::PLACEHOLDER, id)
         .and_then(|node| tree.resolve_selection(node, false));
@@ -247,21 +248,12 @@ fn snapshot(store: &MemoryStore, live: Conversation) -> Result<Snapshot, rig_mem
 #[test]
 fn r1_selecting_a_compaction_summary_snaps_to_the_archived_turn_not_its_descendant() {
     fn build() -> Result<(Tree, u64), Box<dyn std::error::Error>> {
-        let store = Arc::new(MemoryStore::default());
-        let (writer, _) = Writer::open(store.clone())?;
-        writer.start();
-        let mut live = Conversation::new();
-        write(
-            &writer,
-            "root",
-            &mut live,
-            [
-                Message::user("one?"),
-                Message::assistant("one"),
-                Message::user("two?"),
-                Message::assistant("two"),
-            ],
-        );
+        let (store, writer, mut live) = open_root([
+            Message::user("one?"),
+            Message::assistant("one"),
+            Message::user("two?"),
+            Message::assistant("two"),
+        ])?;
         let prefix = live
             .messages()
             .get(..2)
@@ -280,11 +272,7 @@ fn r1_selecting_a_compaction_summary_snaps_to_the_archived_turn_not_its_descenda
             .seq;
         Ok((project_tree(&[snapshot], Entity::PLACEHOLDER), checkpoint))
     }
-    let built = build();
-    assert!(built.is_ok(), "{:?}", built.as_ref().err());
-    let Ok((tree, checkpoint)) = built else {
-        return;
-    };
+    let (tree, checkpoint) = need_ok!(build());
     let entity = Entity::PLACEHOLDER;
     let lookup = |id: &str| tree.node_at(entity, id.parse().ok()?);
     let summary = lookup("m4");
@@ -318,78 +306,41 @@ fn r1_selecting_a_compaction_summary_snaps_to_the_archived_turn_not_its_descenda
 fn r1_a_live_image_is_projected_when_the_log_reloads_it_in_a_different_representation() {
     use rig_core::message::{DocumentSourceKind, Image, UserContent};
     fn build() -> Result<Tree, rig_memory::SessionError> {
-        let store = Arc::new(MemoryStore::default());
-        let (writer, _) = Writer::open(store.clone())?;
-        writer.start();
-        let mut live = Conversation::new();
-        write(
-            &writer,
-            "root",
-            &mut live,
-            [
-                Message::User {
-                    content: vec![UserContent::Image(Image {
-                        data: DocumentSourceKind::Raw(vec![1, 2, 3, 4]),
-                        ..Default::default()
-                    })],
-                },
-                Message::assistant("I see it"),
-            ],
-        );
+        let (store, writer, live) = open_root([
+            Message::User {
+                content: vec![UserContent::Image(Image {
+                    data: DocumentSourceKind::Raw(vec![1, 2, 3, 4]),
+                    ..Default::default()
+                })],
+            },
+            Message::assistant("I see it"),
+        ])?;
         writer.flush()?;
         Ok(project_tree(
             &[snapshot(&store, live)?],
             Entity::PLACEHOLDER,
         ))
     }
-    let built = build();
-    assert!(built.is_ok(), "{:?}", built.as_ref().err());
-    if let Ok(tree) = built {
-        assert!(
-            tree.node_at(Entity::PLACEHOLDER, MessageId::default())
-                .is_some()
-        );
-        assert_eq!(tree.nodes.len(), 2);
-    }
+    let tree = need_ok!(build());
+    assert!(
+        tree.node_at(Entity::PLACEHOLDER, MessageId::default())
+            .is_some()
+    );
+    assert_eq!(tree.nodes.len(), 2);
 }
 
 #[test]
 fn r1_a_tip_on_a_split_is_a_child_of_the_foldable_split_row() {
     fn build() -> Result<(Tree, Entity), rig_memory::SessionError> {
-        let store = Arc::new(MemoryStore::default());
-        let (writer, _) = Writer::open(store.clone())?;
-        writer.start();
-        let mut live = Conversation::new();
-        write(
-            &writer,
-            "root",
-            &mut live,
-            [Message::user("question"), Message::assistant("answer")],
-        );
+        let (store, writer, live) =
+            open_root([Message::user("question"), Message::assistant("answer")])?;
         let mut world = World::new();
         let left = world.spawn_empty().id();
         let right = world.spawn_empty().id();
         writer.flush()?;
         let mut snapshots = vec![snapshot(&store, live)?];
         for (name, entity) in [("left", left), ("right", right)] {
-            let mut base = None;
-            let mut live = writer
-                .fork_with_state(
-                    "root",
-                    name,
-                    rig_memory::fork::ForkPoint::Through(None),
-                    |child_lineage, source_lineage, last_included_seq, _| {
-                        base = Some(ForkBase {
-                            child_lineage,
-                            source_lineage,
-                            last_included_seq,
-                            source_agent: AgentId("root".into()),
-                        });
-                        Ok(Default::default())
-                    },
-                )?
-                .conversation;
-            write(&writer, name, &mut live, [Message::user(name)]);
+            let (base, live) = fork_branch(&writer, "root", name, None, [Message::user(name)])?;
             writer.flush()?;
             snapshots.push(Snapshot {
                 entity,
@@ -403,9 +354,8 @@ fn r1_a_tip_on_a_split_is_a_child_of_the_foldable_split_row() {
         }
         Ok((project_tree(&snapshots, left), left))
     }
-    let built = build();
-    assert!(built.is_ok(), "{:?}", built.as_ref().err());
-    if let Ok((tree, left)) = built {
+    let (tree, left) = need_ok!(build());
+    {
         let mut picker = Picker::default();
         let rows = tree.rows(&mut picker, |_| None, TreeFilter::All, |_, _| None);
         assert_eq!(rows.len(), picker.items.len());

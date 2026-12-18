@@ -27,6 +27,8 @@ mod locks;
 mod plugin;
 mod project;
 mod run;
+#[cfg(test)]
+mod test_support;
 mod update;
 
 use std::process::ExitCode;

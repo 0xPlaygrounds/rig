@@ -1,35 +1,32 @@
 use super::super::completion::{CLAUDE_OPUS_4_8, CLAUDE_OPUS_5_5, CLAUDE_SONNET_4_6};
 use super::*;
-use crate::completion::CompletionRequest;
-use crate::completion::Message as RigMessage;
-use crate::completion::request::Document as RigDocument;
+use crate::completion::{
+    CompletionRequest, CompletionResponse, Message as RigMessage, request::Document as RigDocument,
+};
 use crate::driver::{Decoded, decode_events};
 use crate::message::{
     AssistantContent, DocumentRange, Opaque, Reasoning, Source, SourceLocation, StopReason,
 };
 use crate::providers::anthropic::wire::{AnthropicConfig, Quirks};
-use crate::wire::Mode;
+use crate::wire::{Body, Mode, Operation, Wire};
 use serde_json::json;
 
 mod envelope_regressions;
 #[cfg(not(target_family = "wasm"))]
 mod held_open;
 
-/// A fresh decoder, for its classifier.
+fn wire(model: &str) -> crate::providers::anthropic::Messages {
+    AnthropicConfig::new("test-key").completion(model)
+}
+
 fn adapter() -> MessagesDecoder {
     MessagesDecoder::new(Quirks::anthropic())
 }
 
-/// Decode `events` through one decoder as one reply, then EOF.
 fn decode(events: impl IntoIterator<Item = MessagesEvent>) -> Decoded<Completion> {
-    decode_events!(
-        MessagesDecoder::new(Quirks::anthropic()),
-        "anthropic",
-        events
-    )
+    decode_events!(adapter(), "anthropic", events)
 }
 
-/// The event one wire frame classifies to.
 fn classified(frame: &str) -> MessagesEvent {
     let crate::wire::WireEvent::Known(event) = adapter().classify(WireFrame::Text(frame.into()))
     else {
@@ -38,76 +35,132 @@ fn classified(frame: &str) -> MessagesEvent {
     event
 }
 
-/// The response the stream of `frames` folds into on the Anthropic wire.
-fn streamed(frames: &[Value]) -> Result<crate::completion::CompletionResponse, ProviderError> {
-    let wire = AnthropicConfig::new("test-key").completion(CLAUDE_SONNET_4_6);
+fn text_frames(frames: &[Value]) -> impl Iterator<Item = WireFrame> + '_ {
+    frames.iter().map(|f| WireFrame::Text(f.to_string()))
+}
+
+pub(super) fn block_start(index: usize, content_block: Value) -> Value {
+    json!({"type": "content_block_start", "index": index, "content_block": content_block})
+}
+
+pub(super) fn block_delta(index: usize, delta: Value) -> Value {
+    json!({"type": "content_block_delta", "index": index, "delta": delta})
+}
+
+pub(super) fn block_stop(index: usize) -> Value {
+    json!({"type": "content_block_stop", "index": index})
+}
+
+pub(super) fn message_start(model: &str, usage: Value) -> Value {
+    json!({"type": "message_start", "message": {
+        "id": "msg_1", "type": "message", "role": "assistant", "model": model,
+        "content": [], "stop_reason": null, "stop_sequence": null, "usage": usage
+    }})
+}
+
+pub(super) fn message_delta(stop_reason: Option<&str>, usage: Option<Value>) -> Value {
+    let mut event = json!({"type": "message_delta", "delta": {"stop_reason": stop_reason}});
+    if let Some(usage) = usage {
+        event["usage"] = usage;
+    }
+    event
+}
+
+pub(super) fn text_block(text: &str) -> Value {
+    json!({"type": "text", "text": text})
+}
+
+pub(super) fn tool_block(id: &str, name: &str, input: Value) -> Value {
+    json!({"type": "tool_use", "id": id, "name": name, "input": input})
+}
+
+pub(super) fn text_delta(text: &str) -> Value {
+    json!({"type": "text_delta", "text": text})
+}
+
+pub(super) fn json_delta(partial_json: &str) -> Value {
+    json!({"type": "input_json_delta", "partial_json": partial_json})
+}
+
+fn whole_msg(model: &str, stop_reason: &str, content: Value, usage: Value) -> Value {
+    json!({
+        "type": "message", "id": "msg_1", "role": "assistant", "model": model,
+        "content": content, "stop_reason": stop_reason, "stop_sequence": null, "usage": usage
+    })
+}
+
+fn decode_on(
+    wire: &crate::providers::anthropic::Messages,
+    mode: Mode,
+    frames: &[Value],
+    raw: Value,
+) -> Result<CompletionResponse, ProviderError> {
     crate::test_utils::decode_reply(
-        &wire,
+        wire,
         &CompletionRequest::new("hello"),
+        mode,
+        text_frames(frames),
+        raw,
+    )
+}
+
+pub(super) fn streamed(frames: &[Value]) -> Result<CompletionResponse, ProviderError> {
+    decode_on(
+        &wire(CLAUDE_SONNET_4_6),
         Mode::Streaming,
-        frames
-            .iter()
-            .map(|frame| WireFrame::Text(frame.to_string())),
+        frames,
         Value::Null,
     )
 }
 
-/// The frames of one content block: its start, its deltas and its stop.
-fn block(index: usize, start: Value, deltas: &[Value]) -> Vec<Value> {
-    std::iter::once(json!({"type": "content_block_start", "index": index, "content_block": start}))
-        .chain(
-            deltas.iter().map(
-                |delta| json!({"type": "content_block_delta", "index": index, "delta": delta}),
-            ),
-        )
-        .chain([json!({"type": "content_block_stop", "index": index})])
+fn whole(message: Value) -> Result<CompletionResponse, ProviderError> {
+    decode_on(
+        &wire(CLAUDE_SONNET_4_6),
+        Mode::Unary,
+        &[message],
+        Value::Null,
+    )
+}
+
+pub(super) fn block(index: usize, start: Value, deltas: &[Value]) -> Vec<Value> {
+    std::iter::once(block_start(index, start))
+        .chain(deltas.iter().map(|d| block_delta(index, d.clone())))
+        .chain([block_stop(index)])
         .collect()
 }
 
-/// A stream of `blocks` ending with `stop_reason`.
-fn reply(blocks: Vec<Vec<Value>>, stop_reason: &str) -> Vec<Value> {
-    std::iter::once(json!({"type": "message_start", "message": {
-        "id": "msg_1", "type": "message", "role": "assistant", "model": CLAUDE_SONNET_4_6,
-        "content": [], "stop_reason": null, "stop_sequence": null,
-        "usage": {"input_tokens": 3, "output_tokens": 1}
-    }}))
+pub(super) fn reply(blocks: Vec<Vec<Value>>, stop_reason: &str) -> Vec<Value> {
+    std::iter::once(message_start(
+        CLAUDE_SONNET_4_6,
+        json!({"input_tokens": 3, "output_tokens": 1}),
+    ))
     .chain(blocks.into_iter().flatten())
     .chain([json!({"type": "message_delta",
-        "delta": {"stop_reason": stop_reason, "stop_sequence": null},
-        "usage": {"output_tokens": 5}})])
+            "delta": {"stop_reason": stop_reason, "stop_sequence": null},
+            "usage": {"output_tokens": 5}})])
     .collect()
 }
 
-/// The provider item a decoded block holds.
-fn item(content: &AssistantContent) -> Option<&Value> {
+pub(super) fn item(content: &AssistantContent) -> Option<&Value> {
     match content {
         AssistantContent::Opaque(Opaque { item, .. }) => Some(item),
         content => content.native_item(),
     }
 }
 
-/// The streaming request body the [`Messages`](super::super::wire::Messages)
-/// wire encodes — the shared typed request plus the streaming-only patches.
-///
-/// Read back off the encoded HTTP request rather than rebuilt here: the
-/// wire's `encode` is the only statement of that body now, so a cell that
-/// pins the body pins the thing that runs.
 fn built_streaming_body(
     model: &str,
     request: CompletionRequest,
     strict_tools: bool,
 ) -> Result<Value, ProviderError> {
-    use crate::wire::{Body, Mode, Wire};
-
-    let wire =
-        crate::providers::anthropic::wire::AnthropicConfig::new("test-key").completion(model);
-    let wire = if strict_tools {
-        wire.with_strict_tools()
+    let w = wire(model);
+    let w = if strict_tools {
+        w.with_strict_tools()
     } else {
-        wire
+        w
     };
-    let request = <Completion as crate::wire::Operation>::prepare(request, &wire.describe())?;
-    let encoded = wire.encode(request, Mode::Streaming)?;
+    let request = <Completion as Operation>::prepare(request, &w.describe())?;
+    let encoded = w.encode(request, Mode::Streaming)?;
     match encoded.request.body() {
         Body::Bytes(bytes) => Ok(serde_json::from_slice(bytes)?),
         Body::Multipart(_) => Err(ProviderError::request("the Messages endpoint takes JSON")),
@@ -115,52 +168,27 @@ fn built_streaming_body(
 }
 
 #[test]
-fn test_streaming_tool_build_marks_final_combined_tool() {
-    let request = CompletionRequest::new(RigMessage::user("Hi"))
+fn streaming_request_body_invariants() {
+    // Marks final combined tool with prompt caching.
+    let req = CompletionRequest::new(RigMessage::user("Hi"))
         .max_tokens(64)
-        .tools(vec![crate::completion::ToolDefinition {
-            name: crate::message::ToolName::new("rig_tool").expect("tool name"),
-            description: "Rig tool".to_string(),
-            parameters: json!({"type": "object", "properties": {}}),
-            annotations: Default::default(),
-            strict: None,
-            provenance: None,
-        }])
-        .additional_params(json!({
-            "tools": [{
-                "name": "provider_tool",
-                "description": "Provider tool",
-                "input_schema": {"type": "object"}
-            }]
-        }));
-    let wire = AnthropicConfig::new("test-key")
-        .completion(CLAUDE_SONNET_4_6)
-        .with_prompt_caching();
-    let body = streamed_body(&wire, request);
+        .tools(vec![crate::completion::ToolDefinition::new(
+            crate::message::ToolName::new("rig_tool").expect("name"),
+            "Rig tool",
+            json!({"type": "object", "properties": {}}),
+        )])
+        .additional_params(json!({"tools": [{"name": "provider_tool", "description": "Provider tool", "input_schema": {"type": "object"}}]}));
+    let w = wire(CLAUDE_SONNET_4_6).with_prompt_caching();
+    let body =
+        crate::test_utils::json_body(&w.encode(req, Mode::Streaming).expect("encodes").request);
     let tools = body["tools"].as_array().expect("tools");
     assert_eq!(tools.len(), 2);
     assert!(tools[0].get("cache_control").is_none());
     assert_eq!(tools[1]["name"], "provider_tool");
     assert_eq!(tools[1]["cache_control"]["type"], "ephemeral");
-}
 
-/// The streaming body `wire` encodes for `request`.
-fn streamed_body(
-    wire: &crate::providers::anthropic::Messages,
-    request: CompletionRequest,
-) -> Value {
-    use crate::wire::Wire;
-    crate::test_utils::json_body(
-        &wire
-            .encode(request, Mode::Streaming)
-            .expect("the request encodes")
-            .request,
-    )
-}
-
-#[test]
-fn streaming_request_keeps_documents_after_leading_system_messages() {
-    let request = CompletionRequest::from(vec![
+    // Keeps documents after leading system messages and places mid-conversation system after user turn.
+    let doc_req = CompletionRequest::from(vec![
         RigMessage::system("System prompt"),
         RigMessage::assistant("Earlier assistant turn"),
         RigMessage::system("Mid-conversation instruction"),
@@ -168,116 +196,60 @@ fn streaming_request_keeps_documents_after_leading_system_messages() {
     ])
     .max_tokens(64)
     .documents(vec![RigDocument {
-        id: "doc1".to_string(),
-        text: "Document text.".to_string(),
+        id: "doc1".into(),
+        text: "Document text.".into(),
         additional_props: Default::default(),
     }]);
-
-    let body = built_streaming_body(CLAUDE_OPUS_4_8, request, false)
-        .expect("streaming request body should build");
-
+    let body = built_streaming_body(CLAUDE_OPUS_4_8, doc_req, false).expect("builds");
     assert_eq!(body["system"][0]["text"], "System prompt");
     assert_eq!(body["system"].as_array().map(Vec::len), Some(1));
-    let messages = body["messages"]
-        .as_array()
-        .expect("messages should be array");
-    // The misplaced mid-conversation instruction follows the user turn.
-    assert_eq!(messages.len(), 4);
-    assert_eq!(messages[3]["role"], "system");
-    assert_eq!(messages[0]["role"], "user");
-    assert!(
-        messages[0].to_string().contains("<file id: doc1>"),
-        "document message should follow top-level system: {messages:?}"
-    );
-    assert_eq!(messages[1]["role"], "assistant");
-    assert_eq!(messages[2]["role"], "user");
+    let msgs = body["messages"].as_array().expect("messages");
+    let roles: Vec<_> = msgs
+        .iter()
+        .map(|m| m["role"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(roles, ["user", "assistant", "user", "system"]);
+    assert!(msgs[0].to_string().contains("<file id: doc1>"));
     assert_eq!(
-        messages
-            .iter()
-            .filter(|message| message.to_string().contains("<file id: doc1>"))
+        msgs.iter()
+            .filter(|m| m.to_string().contains("<file id: doc1>"))
             .count(),
-        1,
-        "document message should appear exactly once: {messages:?}"
+        1
     );
-}
 
-#[test]
-fn streaming_body_is_blocking_body_plus_stream_flag_and_carries_output_schema() {
-    let schema: schemars::Schema = serde_json::from_value(json!({
-        "title": "WeatherResponse",
-        "type": "object",
-        "properties": { "city": { "type": "string" } }
-    }))
-    .expect("schema should deserialize");
-
-    let request = CompletionRequest::from(vec![
+    // Streaming body equals blocking body + `stream: true`, carrying `output_schema`.
+    let schema: schemars::Schema = serde_json::from_value(json!({"title": "WeatherResponse", "type": "object", "properties": {"city": {"type": "string"}}})).expect("schema");
+    let schema_req = CompletionRequest::from(vec![
         RigMessage::system("You are helpful"),
         RigMessage::user("What's the weather?"),
     ])
     .temperature(0.5)
     .max_tokens(64)
     .output_schema(schema);
-
-    let streaming_body = built_streaming_body(CLAUDE_OPUS_4_8, request.clone(), false)
-        .expect("streaming request body should build");
-
-    // The streaming endpoint flag is set.
-    assert_eq!(streaming_body["stream"], serde_json::Value::Bool(true));
-
-    // Regression: `output_schema` now reaches the streaming wire as
-    // `output_config` (the hand-rolled body dropped it entirely, so this
-    // assertion would have failed before the typed-request unification).
-    assert_eq!(
-        streaming_body["output_config"]["format"]["type"],
-        "json_schema"
-    );
-    assert!(
-        streaming_body["output_config"]["format"]["schema"].is_object(),
-        "streaming body must carry the structured-output schema: {streaming_body}"
-    );
-
-    // Unification invariant: the streaming body is exactly the blocking body
-    // (built via the same typed request) plus `stream: true`. Pins the two
-    // wire formats together so a future edit can't reintroduce drift.
-    let wire = crate::providers::anthropic::wire::AnthropicConfig::new("test-key")
-        .completion(CLAUDE_OPUS_4_8);
+    let sbody = built_streaming_body(CLAUDE_OPUS_4_8, schema_req.clone(), false).expect("builds");
+    assert_eq!(sbody["stream"], Value::Bool(true));
+    assert_eq!(sbody["output_config"]["format"]["type"], "json_schema");
+    assert!(sbody["output_config"]["format"]["schema"].is_object());
     let mut expected = crate::test_utils::json_body(
-        &crate::wire::Wire::encode(&wire, request, Mode::Unary)
-            .expect("blocking request body should build")
+        &wire(CLAUDE_OPUS_4_8)
+            .encode(schema_req, Mode::Unary)
+            .expect("encodes")
             .request,
     );
-    expected
-        .as_object_mut()
-        .expect("body is an object")
-        .insert("stream".to_string(), serde_json::Value::Bool(true));
+    expected["stream"] = Value::Bool(true);
+    assert_eq!(sbody, expected);
 
-    assert_eq!(streaming_body, expected);
-}
-
-#[test]
-fn streaming_body_drops_tool_choice_when_no_tools_are_advertised() {
-    // The typed request serializes a caller-set `tool_choice` regardless of
-    // whether tools are present, but the streaming path has always emitted
-    // `tool_choice` *only* alongside a non-empty tool set (Anthropic rejects it
-    // otherwise). A `tool_choice` set with no tools must not reach the wire.
-    let request = CompletionRequest::new(RigMessage::user("Hi"))
+    // Drops `tool_choice` when no tools are advertised.
+    let no_tools = CompletionRequest::new(RigMessage::user("Hi"))
         .max_tokens(64)
         .tool_choice(crate::message::ToolChoice::Auto);
-
-    let body = built_streaming_body(CLAUDE_OPUS_4_8, request, false)
-        .expect("streaming request body should build");
-
-    assert!(
-        body.get("tool_choice").is_none(),
-        "tool_choice must be omitted when no tools are advertised: {body}"
-    );
-    assert!(body.get("tools").is_none());
+    let body = built_streaming_body(CLAUDE_OPUS_4_8, no_tools, false).expect("builds");
+    assert!(body.get("tool_choice").is_none(), "{body}");
 }
 
-/// Signature fragments concatenate onto the opening signature, as pi
-/// assembles them, and the thinking item holds the whole block.
 #[test]
-fn thinking_assembles_its_text_and_signature_into_its_item() {
+fn streamed_blocks_assemble_thinking_redacted_calls_and_citations() {
+    // Thinking + concatenated signature.
     let frames = reply(
         vec![block(
             0,
@@ -291,22 +263,20 @@ fn thinking_assembles_its_text_and_signature_into_its_item() {
         )],
         "end_turn",
     );
-    let response = streamed(&frames).expect("the reply folds");
-    let [AssistantContent::Reasoning(reasoning)] = response.choice.as_slice() else {
-        panic!("one reasoning block: {:?}", response.choice);
+    let r = streamed(&frames).expect("folds");
+    let [AssistantContent::Reasoning(reasoning)] = r.choice.as_slice() else {
+        panic!("{:?}", r.choice);
     };
     assert_eq!(reasoning.text, "Let me think.");
     assert!(!reasoning.redacted);
     assert_eq!(
-        item(&response.choice[0]),
+        item(&r.choice[0]),
         Some(
             &json!({"type": "thinking", "thinking": "Let me think.", "signature": "open-sig_end"})
         )
     );
-}
 
-#[test]
-fn redacted_thinking_is_a_redacted_block_holding_its_payload() {
+    // Redacted thinking.
     let frames = reply(
         vec![block(
             0,
@@ -315,38 +285,29 @@ fn redacted_thinking_is_a_redacted_block_holding_its_payload() {
         )],
         "end_turn",
     );
-    let response = streamed(&frames).expect("the reply folds");
-    let [AssistantContent::Reasoning(Reasoning { text, redacted, .. })] =
-        response.choice.as_slice()
+    let r = streamed(&frames).expect("folds");
+    let [AssistantContent::Reasoning(Reasoning { text, redacted, .. })] = r.choice.as_slice()
     else {
-        panic!("one reasoning block: {:?}", response.choice);
+        panic!("{:?}", r.choice);
     };
     assert!(text.is_empty() && *redacted);
     assert_eq!(
-        item(&response.choice[0]),
+        item(&r.choice[0]),
         Some(&json!({"type": "redacted_thinking", "data": "redacted_blob"}))
     );
-}
 
-/// A call's item holds the input its fragments assembled, and keeps every
-/// field the provider sent, `caller` included.
-#[test]
-fn a_call_assembles_its_input_into_its_item() {
+    // Tool call with caller + fragmented input.
     let frames = reply(
         vec![block(
             0,
-            json!({"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {},
-                "caller": {"type": "direct"}}),
-            &[
-                json!({"type": "input_json_delta", "partial_json": "{\"location\":"}),
-                json!({"type": "input_json_delta", "partial_json": "\"Paris\"}"}),
-            ],
+            json!({"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}, "caller": {"type": "direct"}}),
+            &[json_delta("{\"location\":"), json_delta("\"Paris\"}")],
         )],
         "tool_use",
     );
-    let response = streamed(&frames).expect("the reply folds");
-    let [AssistantContent::ToolCall(call)] = response.choice.as_slice() else {
-        panic!("one call: {:?}", response.choice);
+    let r = streamed(&frames).expect("folds");
+    let [AssistantContent::ToolCall(call)] = r.choice.as_slice() else {
+        panic!("{:?}", r.choice);
     };
     assert_eq!(call.id.to_string(), "toolu_1");
     assert_eq!(
@@ -354,50 +315,15 @@ fn a_call_assembles_its_input_into_its_item() {
         json!({"location": "Paris"})
     );
     assert_eq!(
-        item(&response.choice[0]),
+        item(&r.choice[0]),
         Some(
-            &json!({"type": "tool_use", "id": "toolu_1", "name": "lookup",
-            "input": {"location": "Paris"}, "caller": {"type": "direct"}})
+            &json!({"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {"location": "Paris"}, "caller": {"type": "direct"}})
         )
     );
-    assert_eq!(response.stop(), StopReason::ToolUse);
-}
+    assert_eq!(r.stop(), StopReason::ToolUse);
 
-/// A stream that never states its stop reason is truncated, whatever else
-/// it ended with: a `message_delta` without one, or `message_stop` alone.
-#[test]
-fn a_stream_without_its_stop_reason_never_ends_successfully() {
-    let mut frames = reply(
-        vec![block(0, json!({"type": "text", "text": "partial"}), &[])],
-        "end_turn",
-    );
-    if let Some(delta) = frames.last_mut() {
-        delta["delta"]["stop_reason"] = Value::Null;
-    }
-    frames.push(json!({"type": "message_stop"}));
-    assert!(matches!(streamed(&frames), Err(ProviderError::Truncated)));
-}
-
-#[test]
-fn input_to_a_text_block_fails_the_reply() {
-    let frames = reply(
-        vec![block(
-            0,
-            json!({"type": "text", "text": ""}),
-            &[json!({"type": "input_json_delta", "partial_json": "{}"})],
-        )],
-        "end_turn",
-    );
-    assert!(streamed(&frames).is_err());
-}
-
-/// Citations arrive as deltas onto a text block that opened with `null` or
-/// an empty list, and land on its item in order.
-#[test]
-fn citation_deltas_land_on_the_text_item() {
-    let citation = json!({"type": "char_location", "cited_text": "The grass is green.",
-        "document_index": 0, "document_title": "Example", "start_char_index": 0,
-        "end_char_index": 20});
+    // Citation deltas onto null or [] citations.
+    let citation = json!({"type": "char_location", "cited_text": "The grass is green.", "document_index": 0, "document_title": "Example", "start_char_index": 0, "end_char_index": 20});
     for opening in [json!(null), json!([])] {
         let frames = reply(
             vec![block(
@@ -405,104 +331,130 @@ fn citation_deltas_land_on_the_text_item() {
                 json!({"type": "text", "text": "", "citations": opening}),
                 &[
                     json!({"type": "citations_delta", "citation": citation}),
-                    json!({"type": "text_delta", "text": "the grass is green"}),
+                    text_delta("the grass is green"),
                 ],
             )],
             "end_turn",
         );
-        let response = streamed(&frames).expect("the reply folds");
-        let [AssistantContent::Text(text)] = response.choice.as_slice() else {
-            panic!("one text block: {:?}", response.choice);
+        let r = streamed(&frames).expect("folds");
+        let [AssistantContent::Text(t)] = r.choice.as_slice() else {
+            panic!("{:?}", r.choice);
         };
-        assert_eq!(text.text, "the grass is green");
+        assert_eq!(t.text, "the grass is green");
         assert_eq!(
-            response.choice[0]
-                .native_item()
-                .and_then(|item| item.get("citations")),
+            r.choice[0].native_item().and_then(|i| i.get("citations")),
             Some(&json!([citation]))
         );
     }
-}
 
-/// pi's fallback rule: a leading `fallback` block marks the model that
-/// took over and never replays; one after output began fails the reply.
-#[test]
-fn a_fallback_block_is_kept_first_and_an_error_after_output() {
+    // Leading fallback is kept (non-replay); late fallback fails.
     let fallback = json!({"type": "fallback", "model": "claude-opus-4-8"});
-    let text = json!({"type": "text", "text": ""});
     let leading = streamed(&reply(
         vec![
             block(0, fallback.clone(), &[]),
-            block(
-                1,
-                text.clone(),
-                &[json!({"type": "text_delta", "text": "hi"})],
-            ),
+            block(1, text_block(""), &[text_delta("hi")]),
         ],
         "end_turn",
     ))
-    .expect("a leading fallback is legal");
+    .expect("leading fallback");
     assert!(matches!(
         leading.choice.first(),
         Some(AssistantContent::Opaque(Opaque { replay: false, .. }))
     ));
-    let late = streamed(&reply(
-        vec![
-            block(0, text, &[json!({"type": "text_delta", "text": "hi"})]),
-            block(1, fallback, &[]),
-        ],
-        "end_turn",
-    ));
-    assert!(late.is_err(), "{late:?}");
+    assert!(
+        streamed(&reply(
+            vec![
+                block(0, text_block(""), &[text_delta("hi")]),
+                block(1, fallback, &[])
+            ],
+            "end_turn"
+        ))
+        .is_err()
+    );
 }
 
-/// Classification is the only policy site. An unmodeled *top-level* event
-/// type is `Unknown` (driver: warn + skip); a `ping` is Known; and a known
-/// tag whose payload this client cannot decode is `Corrupt`, never silently
-/// demoted to an ignorable unknown. An unmodeled *nested* delta type is
-/// Known and lands in its item.
 #[test]
-fn classify_dispatches_on_the_known_event_list() {
-    let adapter = adapter();
+fn malformed_streams_and_classifications() {
+    // Missing stop_reason is truncated.
+    let mut frames = reply(vec![block(0, text_block("partial"), &[])], "end_turn");
+    if let Some(d) = frames.last_mut() {
+        d["delta"]["stop_reason"] = Value::Null;
+    }
+    frames.push(json!({"type": "message_stop"}));
+    assert!(matches!(streamed(&frames), Err(ProviderError::Truncated)));
 
-    let frame = WireFrame::Text(r#"{"type":"something_new_from_anthropic","field":"x"}"#.into());
-    assert!(matches!(
-        adapter.classify(frame),
-        crate::wire::WireEvent::Unknown { event_type, .. }
-            if event_type == "something_new_from_anthropic"
-    ));
+    // Bad deltas fail the reply.
+    for delta in [
+        json_delta("{}"),
+        json!({"text": "hello"}),
+        json!({"type": "text_delta", "text": 42}),
+    ] {
+        assert!(
+            streamed(&reply(
+                vec![block(0, text_block(""), std::slice::from_ref(&delta))],
+                "end_turn"
+            ))
+            .is_err(),
+            "{delta}"
+        );
+    }
 
-    let frame = WireFrame::Text(r#"{"type":"ping"}"#.into());
-    assert!(matches!(
-        adapter.classify(frame),
-        crate::wire::WireEvent::Known(event) if event.kind() == "ping"
-    ));
+    // Whole reply block without string `type` fails.
+    let bad_whole = whole_msg(
+        CLAUDE_SONNET_4_6,
+        "end_turn",
+        json!([{"text": "hi"}]),
+        json!({"input_tokens": 3, "output_tokens": 1}),
+    );
+    let decoded = decode_on(
+        &wire(CLAUDE_SONNET_4_6),
+        Mode::Unary,
+        std::slice::from_ref(&bad_whole),
+        bad_whole.clone(),
+    );
+    assert!(
+        matches!(&decoded, Err(ProviderError::Response(m)) if m.contains("block 0 has no string `type`")),
+        "{decoded:?}"
+    );
 
-    let frame = WireFrame::Text("{not json".into());
+    // Classifier dispatch: unknown vs known ping vs corrupt.
+    let a = adapter();
+    assert!(
+        matches!(a.classify(WireFrame::Text(r#"{"type":"something_new_from_anthropic","field":"x"}"#.into())), crate::wire::WireEvent::Unknown { event_type, .. } if event_type == "something_new_from_anthropic")
+    );
+    assert!(
+        matches!(a.classify(WireFrame::Text(r#"{"type":"ping"}"#.into())), crate::wire::WireEvent::Known(ev) if ev.kind() == "ping")
+    );
     assert!(matches!(
-        adapter.classify(frame),
+        a.classify(WireFrame::Text("{not json".into())),
         crate::wire::WireEvent::Corrupt(_)
     ));
+
+    // Null message in message_start is a Known no-op.
+    assert!(
+        decode([classified(r#"{"type":"message_start","message":null}"#)])
+            .events()
+            .is_empty()
+    );
 }
 
-/// A terminal `message_delta` carrying only the output count (Anthropic's
-/// older shape, and Messages gateways) keeps `message_start`'s cache
-/// counters, so input still counts the cached prefix: 10 uncached, 6 read
-/// and 4 written.
 #[test]
 fn cache_usage_from_message_start_survives_output_only_terminal_delta() {
     let frames = [
-        r#"{"type":"message_start","message":{"id":"msg_1","role":"assistant","content":[],"model":"claude-sonnet-4-6","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0,"cache_creation_input_tokens":4,"cache_read_input_tokens":6,"cache_creation":{"ephemeral_1h_input_tokens":3,"ephemeral_5m_input_tokens":1}}}}"#,
-        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":3}}"#,
+        message_start(
+            CLAUDE_SONNET_4_6,
+            json!({"input_tokens": 10, "output_tokens": 0, "cache_creation_input_tokens": 4, "cache_read_input_tokens": 6, "cache_creation": {"ephemeral_1h_input_tokens": 3, "ephemeral_5m_input_tokens": 1}}),
+        ),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"output_tokens": 3}}),
     ];
     let decoded = crate::driver::feed_frames!(
-        MessagesDecoder::new(Quirks::anthropic()),
+        adapter(),
         document::Message::default(),
         "anthropic",
-        frames.map(|frame| WireFrame::Text(frame.to_owned()))
+        text_frames(&frames)
     );
-    let response = decoded.outcome.expect("the message_delta ends the reply");
-    assert_eq!(response.usage.input_tokens, Some(10 + 6 + 4));
+    let response = decoded.outcome.expect("ends");
+    assert_eq!(response.usage.input_tokens, Some(20));
     assert_eq!(response.usage.cache_creation_input_tokens, Some(4));
     assert_eq!(response.usage.cached_input_tokens, Some(6));
     assert_eq!(response.usage.output_tokens, Some(3));
@@ -513,44 +465,11 @@ fn cache_usage_from_message_start_survives_output_only_terminal_delta() {
     assert_eq!(usage["cache_creation"]["ephemeral_1h_input_tokens"], 3);
 }
 
-/// A `content_block_delta` whose `delta` omits `type` is malformed, not
-/// novel: silently skipping it would turn a compat gateway's untagged
-/// text delta into a successful *empty* completion, so it fails the reply.
-/// So does a known delta whose text is not text, since the
-/// block is built from it.
-#[test]
-fn a_delta_without_its_type_or_text_fails_the_reply() {
-    for delta in [
-        json!({"text": "hello"}),
-        json!({"type": "text_delta", "text": 42}),
-    ] {
-        let frames = reply(
-            vec![block(
-                0,
-                json!({"type": "text", "text": ""}),
-                std::slice::from_ref(&delta),
-            )],
-            "end_turn",
-        );
-        assert!(streamed(&frames).is_err(), "{delta}");
-    }
-}
-
-/// Bedrock-compat quirk: `message_start` without a message body is a
-/// Known no-op, not a corrupt frame.
-#[test]
-fn message_start_with_null_message_is_a_known_noop() {
-    let decoded = decode([classified(r#"{"type":"message_start","message":null}"#)]);
-    assert!(
-        decoded.events().is_empty(),
-        "a message-less message_start is a no-op"
-    );
-}
-
 #[cfg(not(target_family = "wasm"))]
 mod terminal_emission {
-    use super::super::super::completion::CLAUDE_SONNET_4_6;
-    use crate::providers::anthropic::wire::AnthropicConfig;
+    use super::wire;
+    use crate::completion::{CompletionRequest, CompletionResponse};
+    use crate::error::ProviderError;
     use crate::streaming::{Item, StreamEvent};
     use crate::test_utils::MockStreamingClient;
     use futures::StreamExt;
@@ -561,43 +480,22 @@ mod terminal_emission {
     const TEXT_DELTA: &str =
         r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#;
     const MESSAGE_DELTA: &str = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":3}}"#;
+    const OVERLOADED: &str =
+        r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
 
     fn sse(frames: &[&str]) -> bytes::Bytes {
         bytes::Bytes::from(
             frames
                 .iter()
-                .map(|frame| format!("data: {frame}\n\n"))
+                .map(|f| format!("data: {f}\n\n"))
                 .collect::<String>(),
         )
     }
 
-    /// The texts the stream yielded, whether an error item came, and what
-    /// it finished with.
-    async fn collect(
-        sse_bytes: bytes::Bytes,
-    ) -> (
-        Vec<String>,
-        bool,
-        Result<crate::completion::CompletionResponse, crate::error::ProviderError>,
-    ) {
-        let bound = crate::driver::Model::new(
-            AnthropicConfig::new("test-key").completion(CLAUDE_SONNET_4_6),
-            MockStreamingClient { sse_bytes },
-        );
-        let request = crate::completion::CompletionRequest::new("hello");
-        let stream = bound.stream(request).expect("stream should open");
-        drain(stream).await
-    }
-
     async fn drain(
         mut stream: crate::streaming::Streamed<crate::operation::Completion>,
-    ) -> (
-        Vec<String>,
-        bool,
-        Result<crate::completion::CompletionResponse, crate::error::ProviderError>,
-    ) {
-        let mut texts = Vec::new();
-        let mut saw_error = false;
+    ) -> (Vec<String>, bool, Result<CompletionResponse, ProviderError>) {
+        let (mut texts, mut saw_error) = (Vec::new(), false);
         while let Some(item) = stream.next().await {
             match item {
                 Ok(Item::Event(StreamEvent::Text { text, .. })) => texts.push(text),
@@ -610,14 +508,9 @@ mod terminal_emission {
 
     #[tokio::test]
     async fn errored_stream_forwards_the_error_and_no_end() {
-        use crate::test_utils::SequencedStreamingHttpClient;
-
-        // A transport failure injected into the byte stream after some
-        // content must be forwarded and must not be papered over with a
-        // synthesized end.
         let bound = crate::driver::Model::new(
-            AnthropicConfig::new("test-key").completion(CLAUDE_SONNET_4_6),
-            SequencedStreamingHttpClient::new(vec![
+            wire(super::CLAUDE_SONNET_4_6),
+            crate::test_utils::SequencedStreamingHttpClient::new(vec![
                 Ok(sse(&[MESSAGE_START, TEXT_START, TEXT_DELTA])),
                 Err(crate::http_client::Error::non_success_with_details(
                     http::StatusCode::BAD_GATEWAY,
@@ -626,97 +519,63 @@ mod terminal_emission {
                 )),
             ]),
         );
-        let request = crate::completion::CompletionRequest::new("hello");
-        let stream = bound.stream(request).expect("stream should open");
-        let (texts, saw_error, finished) = drain(stream).await;
-
+        let (texts, saw_error, finished) = drain(
+            bound
+                .stream(CompletionRequest::new("hello"))
+                .expect("opens"),
+        )
+        .await;
         assert_eq!(texts, ["hi"]);
-        assert!(saw_error, "the transport failure must reach the consumer");
-        assert!(finished.is_err(), "a failed stream has no response");
+        assert!(saw_error && finished.is_err());
     }
 
-    /// `input_tokens` precedence between `message_start` and the terminal
-    /// `message_delta`, across all three wire splits at once.
-    ///
-    /// Not a cassette test: one recording can only witness whichever split
-    /// the endpoint it was recorded against happens to use, and the defect
-    /// here is the *precedence rule* relating three of them — the gateway
-    /// split, Anthropic proper, and the inverse. The gateway split is also
-    /// covered end-to-end by the recorded
-    /// `anthropic::cassette::streaming::gateway_reports_input_tokens_on_message_delta`;
-    /// this pins the two cases a single recording structurally cannot show
-    /// beside it.
     #[tokio::test]
     async fn input_tokens_prefer_the_terminal_delta_and_fall_back_to_message_start() {
-        fn message_start(input_tokens: usize) -> String {
-            format!(
-                r#"{{"type":"message_start","message":{{"id":"msg_1","role":"assistant","content":[],"model":"claude-sonnet-4-6","stop_reason":null,"stop_sequence":null,"usage":{{"input_tokens":{input_tokens},"output_tokens":0}}}}}}"#
+        let start = |n: usize| {
+            super::message_start(
+                super::CLAUDE_SONNET_4_6,
+                serde_json::json!({"input_tokens": n, "output_tokens": 0}),
             )
-        }
-        fn message_delta(input_tokens: usize) -> String {
+            .to_string()
+        };
+        let delta = |n: usize| {
             format!(
-                r#"{{"type":"message_delta","delta":{{"stop_reason":"end_turn","stop_sequence":null}},"usage":{{"input_tokens":{input_tokens},"output_tokens":3}}}}"#
+                r#"{{"type":"message_delta","delta":{{"stop_reason":"end_turn","stop_sequence":null}},"usage":{{"input_tokens":{n},"output_tokens":3}}}}"#
             )
-        }
-
-        for (start, delta, expected, case) in [
-            // OpenRouter's Anthropic Messages shape: `message_start`
-            // reports a placeholder zero and the real prompt size lands on
-            // the terminal `message_delta`.
-            (
-                message_start(0),
-                message_delta(9),
-                9,
-                "a gateway reporting the prompt size on message_delta must reach the consumer",
-            ),
-            // A delta that omits `input_tokens` entirely — the Bedrock-compat
-            // and older/leaner shapes. (Not current Anthropic, which sends
-            // the count on both frames; that case is the one below, since
-            // the two always agree.)
-            (
-                message_start(5),
-                MESSAGE_DELTA.to_owned(),
-                5,
-                "a delta without input_tokens falls back to message_start",
-            ),
-            // Anthropic proper: both frames carry the same count.
-            (
-                message_start(5),
-                message_delta(5),
-                5,
-                "agreeing frames report that count",
-            ),
-            // The inverse split: a zero on the delta must not erase the
-            // real count `message_start` already gave us.
-            (
-                message_start(5),
-                message_delta(0),
-                5,
-                "a zero on the delta must not erase the message_start count",
-            ),
+        };
+        for (s, d, expected) in [
+            (start(0), delta(9), 9),
+            (start(5), MESSAGE_DELTA.to_owned(), 5),
+            (start(5), delta(5), 5),
+            (start(5), delta(0), 5),
         ] {
-            let (_texts, _saw_error, finished) =
-                collect(sse(&[&start, TEXT_START, TEXT_DELTA, &delta])).await;
-
-            let response = finished.expect("the turn must complete");
-            assert_eq!(response.usage.input_tokens, Some(expected), "{case}");
+            let bound = crate::driver::Model::new(
+                wire(super::CLAUDE_SONNET_4_6),
+                MockStreamingClient {
+                    sse_bytes: sse(&[&s, TEXT_START, TEXT_DELTA, &d]),
+                },
+            );
+            let (_, _, finished) = drain(
+                bound
+                    .stream(CompletionRequest::new("hello"))
+                    .expect("opens"),
+            )
+            .await;
+            assert_eq!(
+                finished.expect("completes").usage.input_tokens,
+                Some(expected)
+            );
         }
-    }
 
-    /// A gateway that zeroes the input on the terminal `message_delta` keeps
-    /// the `message_start` count: the usage is the decoder's end, not each
-    /// frame's raw snapshot.
-    #[tokio::test]
-    async fn a_zeroed_terminal_input_keeps_the_start_count() {
-        const ZEROED_DELTA: &str = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":0,"output_tokens":3}}"#;
+        // Zeroed terminal input keeps start count via driver::tests::reply_usage too.
         let usage = crate::driver::tests::reply_usage(
-            AnthropicConfig::new("test-key").completion(CLAUDE_SONNET_4_6),
+            wire(super::CLAUDE_SONNET_4_6),
             MockStreamingClient {
                 sse_bytes: sse(&[
                     MESSAGE_START,
                     TEXT_START,
                     TEXT_DELTA,
-                    ZEROED_DELTA,
+                    &delta(0),
                     r#"{"type":"message_stop"}"#,
                 ]),
             },
@@ -726,9 +585,9 @@ mod terminal_emission {
         assert_eq!(usage.input_tokens, Some(5));
     }
 
-    /// The first error a 200 stream carrying `frames` yields, with
-    /// `request-id: req_stream` on the reply.
-    async fn in_band_error(frames: &[&str]) -> anyhow::Result<crate::error::ProviderError> {
+    #[tokio::test]
+    async fn an_in_band_overloaded_event_is_retryable_like_its_http_rejection() -> anyhow::Result<()>
+    {
         let mut headers = http::HeaderMap::new();
         headers.insert(
             http::header::CONTENT_TYPE,
@@ -736,57 +595,34 @@ mod terminal_emission {
         );
         headers.insert("request-id", http::HeaderValue::from_static("req_stream"));
         let bound = crate::driver::Model::new(
-            AnthropicConfig::new("test-key").completion(CLAUDE_SONNET_4_6),
+            wire(super::CLAUDE_SONNET_4_6),
             crate::test_utils::NonSuccessStreamingClient {
                 status: http::StatusCode::OK,
                 headers,
-                body: sse(frames),
+                body: sse(&[MESSAGE_START, TEXT_START, TEXT_DELTA, OVERLOADED]),
             },
         );
-        let mut stream = bound.stream(crate::completion::CompletionRequest::new("hello"))?;
+        let mut stream = bound.stream(CompletionRequest::new("hello"))?;
+        let mut error = None;
         while let Some(item) = stream.next().await {
-            if let Err(error) = item {
-                return Ok(error);
+            if let Err(err) = item {
+                error = Some(err);
+                break;
             }
         }
-        anyhow::bail!("the stream yielded no error")
-    }
-
-    const OVERLOADED: &str =
-        r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
-
-    /// An `overloaded_error` event mid-stream is the same transient
-    /// condition as the same envelope on an HTTP 529 or 503, so it gets the
-    /// same retry verdict.
-    ///
-    /// Not a cassette test: an overload is a transient server condition that
-    /// cannot be recorded on demand, and the defect is the verdict the
-    /// envelope gets, which a hand-written frame pins exactly.
-    #[tokio::test]
-    async fn an_in_band_overloaded_event_is_retryable_like_its_http_rejection() -> anyhow::Result<()>
-    {
-        let error = in_band_error(&[MESSAGE_START, TEXT_START, TEXT_DELTA, OVERLOADED]).await?;
-        let rejected = crate::error::ProviderError::from_http_response(
-            http::StatusCode::SERVICE_UNAVAILABLE,
-            OVERLOADED,
-        );
-        anyhow::ensure!(rejected.is_retryable(), "the HTTP rejection is retryable");
-        anyhow::ensure!(
-            error.is_retryable(),
-            "the same envelope in-band must be retryable too: {error:?}"
-        );
+        let error = error.ok_or_else(|| anyhow::anyhow!("the stream yielded no error"))?;
+        let rejected =
+            ProviderError::from_http_response(http::StatusCode::SERVICE_UNAVAILABLE, OVERLOADED);
+        anyhow::ensure!(rejected.is_retryable() && error.is_retryable(), "{error:?}");
         let report = error.report();
-        anyhow::ensure!(report.retryable, "the report must agree: {report:?}");
         anyhow::ensure!(
-            report.code.as_deref() == Some("overloaded_error"),
-            "the envelope's code is reported: {report:?}"
+            report.retryable && report.code.as_deref() == Some("overloaded_error"),
+            "{report:?}"
         );
         Ok(())
     }
 }
 
-/// One sample per known Messages event: a new event fails here until it
-/// has a sample.
 #[test]
 fn every_messages_event_has_a_sample() {
     let samples: Vec<MessagesEvent> = [
@@ -806,81 +642,57 @@ fn every_messages_event_has_a_sample() {
     let index = |event: &MessagesEvent| {
         KNOWN_EVENT_TYPES
             .iter()
-            .position(|kind| *kind == event.kind())
+            .position(|k| *k == event.kind())
             .unwrap_or(usize::MAX)
     };
     crate::test_utils::history::assert_every_variant(&samples, index, KNOWN_EVENT_TYPES.len());
 }
 
-/// An item type rig has never seen, and a field it has never seen on a
-/// known item, survive decoding whole and streamed, and go back verbatim
-/// to the model that produced them.
 #[test]
 fn an_invented_item_and_field_survive_decode_and_same_model_replay() {
-    use crate::wire::{Operation, Wire};
-
     let invented = json!({"type": "frobnicate", "payload": {"x": 1}});
     let text = json!({"type": "text", "text": "hi", "sparkle": true});
-    let wire = AnthropicConfig::new("test-key").completion(CLAUDE_SONNET_4_6);
-    let whole = json!({
-        "type": "message", "id": "msg_1", "role": "assistant", "model": CLAUDE_SONNET_4_6,
-        "content": [invented, text], "stop_reason": "end_turn", "stop_sequence": null,
-        "usage": {"input_tokens": 3, "output_tokens": 1}
-    });
-    let unary = crate::test_utils::decode_reply(
-        &wire,
-        &CompletionRequest::new("hello"),
+    let w = wire(CLAUDE_SONNET_4_6);
+    let whole_body = whole_msg(
+        CLAUDE_SONNET_4_6,
+        "end_turn",
+        json!([invented, text]),
+        json!({"input_tokens": 3, "output_tokens": 1}),
+    );
+    let unary = decode_on(
+        &w,
         Mode::Unary,
-        [WireFrame::Text(whole.to_string())],
-        whole.clone(),
+        std::slice::from_ref(&whole_body),
+        whole_body.clone(),
     )
-    .expect("the whole reply folds");
+    .expect("folds");
     let stream = streamed(&reply(
         vec![
             block(0, invented.clone(), &[]),
             block(
                 1,
                 json!({"type": "text", "text": "", "sparkle": true}),
-                &[json!({"type": "text_delta", "text": "hi"})],
+                &[text_delta("hi")],
             ),
         ],
         "end_turn",
     ))
-    .expect("the stream folds");
+    .expect("folds");
     assert_eq!(unary.message(), stream.message());
 
     for response in [unary, stream] {
-        let turn = response.message().expect("an assistant turn");
-        let request = CompletionRequest::from(vec![
+        let req = CompletionRequest::from(vec![
             RigMessage::user("hello"),
-            turn,
+            response.message().expect("turn"),
             RigMessage::user("again"),
         ]);
-        let request = Completion::prepare(request, &wire.describe()).expect("the history adapts");
-        let encoded = wire
-            .encode(request, Mode::Unary)
-            .expect("the request encodes");
-        let body = crate::test_utils::json_body(&encoded.request);
+        let req = Completion::prepare(req, &w.describe()).expect("adapts");
+        let body =
+            crate::test_utils::json_body(&w.encode(req, Mode::Unary).expect("encodes").request);
         assert_eq!(body["messages"][1]["content"], json!([invented, text]));
     }
 }
 
-/// The response the whole message `message` folds into on the Anthropic
-/// wire.
-fn whole(message: Value) -> Result<crate::completion::CompletionResponse, ProviderError> {
-    let wire = AnthropicConfig::new("test-key").completion(CLAUDE_SONNET_4_6);
-    crate::test_utils::decode_reply(
-        &wire,
-        &CompletionRequest::new("hello"),
-        Mode::Unary,
-        [WireFrame::Text(message.to_string())],
-        Value::Null,
-    )
-}
-
-/// A reply with no content folds the same whole or streamed, whatever its
-/// stop reason: pi accepts empty content, and the stop reason decides how
-/// the turn ends.
 #[test]
 fn an_empty_reply_folds_the_same_whole_or_streamed() {
     for reason in [
@@ -893,48 +705,38 @@ fn an_empty_reply_folds_the_same_whole_or_streamed() {
         "refusal",
         "sensitive",
     ] {
-        let streamed = streamed(&reply(vec![], reason)).map(|response| response.stop());
-        let whole = whole(json!({
-            "type": "message", "id": "msg_1", "role": "assistant", "model": CLAUDE_SONNET_4_6,
-            "content": [], "stop_reason": reason, "stop_sequence": null,
-            "usage": {"input_tokens": 3, "output_tokens": 5}
-        }))
-        .map(|response| response.stop());
-        assert!(streamed.is_ok(), "{reason}: {streamed:?}");
-        assert_eq!(
-            whole.as_ref().ok(),
-            streamed.as_ref().ok(),
-            "{reason}: {whole:?}"
-        );
+        let s = streamed(&reply(vec![], reason)).map(|r| r.stop());
+        let w = whole(whole_msg(
+            CLAUDE_SONNET_4_6,
+            reason,
+            json!([]),
+            json!({"input_tokens": 3, "output_tokens": 5}),
+        ))
+        .map(|r| r.stop());
+        assert!(s.is_ok(), "{reason}: {s:?}");
+        assert_eq!(w.as_ref().ok(), s.as_ref().ok(), "{reason}: {w:?}");
     }
 }
 
-/// Anthropic A6: a stop reason states every block still open complete, as
-/// pi keeps a signature whatever `content_block_stop` did: thinking whose
-/// stop never came keeps its signed item, and so does a call whose input is
-/// whole. A call whose input is still cut stays open, and the end of the
-/// reply closes it unfinished.
 #[test]
 fn a_stop_reason_states_every_open_block_complete() {
     let without_stops = |reason: &str, input: &str| {
         let mut frames = reply(Vec::new(), reason);
         let end = frames.pop().expect("the message_delta");
         frames.extend([
-            json!({"type": "content_block_start", "index": 0,
-                "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
-            json!({"type": "content_block_delta", "index": 0,
-                "delta": {"type": "thinking_delta", "thinking": "plan"}}),
-            json!({"type": "content_block_delta", "index": 0,
-                "delta": {"type": "signature_delta", "signature": "sig"}}),
-            json!({"type": "content_block_start", "index": 1,
-                "content_block": {"type": "tool_use", "id": "toolu_a", "name": "f", "input": {}}}),
-            json!({"type": "content_block_delta", "index": 1,
-                "delta": {"type": "input_json_delta", "partial_json": input}}),
+            block_start(
+                0,
+                json!({"type": "thinking", "thinking": "", "signature": ""}),
+            ),
+            block_delta(0, json!({"type": "thinking_delta", "thinking": "plan"})),
+            block_delta(0, json!({"type": "signature_delta", "signature": "sig"})),
+            block_start(1, tool_block("toolu_a", "f", json!({}))),
+            block_delta(1, json_delta(input)),
             end,
         ]);
         frames
     };
-    let response = streamed(&without_stops("tool_use", "{\"x\":1}")).expect("the reply folds");
+    let response = streamed(&without_stops("tool_use", "{\"x\":1}")).expect("folds");
     assert_eq!(response.stop(), StopReason::ToolUse);
     assert_eq!(
         item(&response.choice[0]),
@@ -942,297 +744,122 @@ fn a_stop_reason_states_every_open_block_complete() {
     );
     assert_eq!(
         item(&response.choice[1]),
-        Some(&json!({"type": "tool_use", "id": "toolu_a", "name": "f", "input": {"x": 1}}))
+        Some(&tool_block("toolu_a", "f", json!({"x": 1})))
     );
 
-    let cut = streamed(&without_stops("max_tokens", "{\"x\":")).expect("the reply folds");
+    let cut = streamed(&without_stops("max_tokens", "{\"x\":")).expect("folds");
     assert_eq!(cut.stop(), StopReason::Length);
-    assert!(item(&cut.choice[0]).is_some(), "{:?}", cut.choice);
-    assert!(item(&cut.choice[1]).is_none(), "{:?}", cut.choice);
-    let unfinished = streamed(&without_stops("tool_use", "{\"x\":")).expect("the reply folds");
-    assert!(unfinished.stop().is_failure(), "{:?}", unfinished.stop());
+    assert!(item(&cut.choice[0]).is_some() && item(&cut.choice[1]).is_none());
+    assert!(
+        streamed(&without_stops("tool_use", "{\"x\":"))
+            .expect("folds")
+            .stop()
+            .is_failure()
+    );
 }
 
-/// A call the output limit cut before its `content_block_stop` is one of
-/// the reply's unfinished calls, whatever its input: none yet, or a whole
-/// object whose block never closed.
 #[test]
-fn a_call_left_open_at_max_tokens_is_unfinished() {
+fn open_calls_and_implicit_block_starts() {
     for input in [None, Some("{\"x\":1}")] {
         let mut frames = reply(Vec::new(), "max_tokens");
         let end = frames.pop().expect("the message_delta");
-        frames.push(json!({"type": "content_block_start", "index": 0,
-            "content_block": {"type": "tool_use", "id": "toolu_a", "name": "f", "input": {}}}));
-        frames.extend(input.map(|input| {
-            json!({"type": "content_block_delta", "index": 0,
-                "delta": {"type": "input_json_delta", "partial_json": input}})
-        }));
+        frames.push(block_start(0, tool_block("toolu_a", "f", json!({}))));
+        frames.extend(input.map(|i| block_delta(0, json_delta(i))));
         frames.push(end);
-        let cut = streamed(&frames).expect("the reply folds");
-        let unfinished: Vec<String> = cut
-            .unfinished_calls()
-            .map(|call| call.id.to_string())
-            .collect();
+        let cut = streamed(&frames).expect("folds");
+        let unfinished: Vec<String> = cut.unfinished_calls().map(|c| c.id.to_string()).collect();
         assert_eq!(unfinished, ["toolu_a"], "{input:?}: {:?}", cut.choice);
     }
-}
 
-/// A gateway that skips `content_block_start` (seen on Anthropic-format
-/// dialects) still streams the block: its first delta opens it.
-#[test]
-fn a_delta_for_a_block_that_never_started_opens_it() {
     let frames = reply(
-        vec![vec![
-            json!({"type": "content_block_delta", "index": 0,
-                "delta": {"type": "text_delta", "text": "hi"}}),
-            json!({"type": "content_block_stop", "index": 0}),
-        ]],
+        vec![vec![block_delta(0, text_delta("hi")), block_stop(0)]],
         "end_turn",
     );
-    let response = streamed(&frames).expect("the reply decodes");
-    assert!(
-        matches!(response.choice.as_slice(), [AssistantContent::Text(text)] if text.text == "hi"),
-        "{:?}",
-        response.choice
-    );
+    let response = streamed(&frames).expect("decodes");
+    assert!(matches!(response.choice.as_slice(), [AssistantContent::Text(t)] if t.text == "hi"));
 }
-
-// Progress-update thinking blocks, in the documented shape of a turn that
-// answers a `tool_result` on Claude Opus 5.5: a reasoning block, a
-// progress-update block, then the `tool_use` it introduces. Both thinking
-// blocks are empty unless the display shows updates. No recording holds a
-// progress-update block, so the shapes are built here.
-// Source: <https://platform.claude.com/docs/en/build-with-claude/thinking#progress-updates>
 
 const PROGRESS_UPDATE_TEXT: &str = "Confirmed the retry path never refreshes the expired token. Editing auth.py to add the refresh call.";
 
-fn progress_update_content(update_text: &str) -> Value {
-    json!([
-        {"type": "thinking", "thinking": "", "signature": "EqMBCkYICxIM-reasoning"},
-        {"type": "thinking", "thinking": update_text, "signature": "Es8CCkYICxIM-update"},
-        {
-            "type": "tool_use",
-            "id": "toolu_01D7FLrfh4GYq7yT1ULFeyMV",
-            "name": "edit_file",
-            "input": {"path": "auth.py", "content": "..."}
-        }
-    ])
-}
-
-/// The turn decoded from the whole message or its stream on Opus 5.5.
-fn progress_update_reply(update_text: &str, mode: Mode) -> crate::completion::CompletionResponse {
-    let wire = AnthropicConfig::new("test-key").completion(CLAUDE_OPUS_5_5);
-    let frames: Vec<Value> = match mode {
-        Mode::Unary => vec![json!({
-            "type": "message", "id": "msg_progress", "model": CLAUDE_OPUS_5_5,
-            "role": "assistant", "content": progress_update_content(update_text),
-            "stop_reason": "tool_use", "stop_sequence": null,
-            "usage": {"input_tokens": 120, "output_tokens": 80}
-        })],
-        _ => {
-            let thinking = |index, text: &str, signature: &str| {
-                block(
-                    index,
-                    json!({"type": "thinking", "thinking": "", "signature": ""}),
-                    &[
-                        json!({"type": "thinking_delta", "thinking": text}),
-                        json!({"type": "signature_delta", "signature": signature}),
-                    ],
-                )
-            };
-            std::iter::once(json!({"type": "message_start", "message": {
-                "type": "message", "id": "msg_progress", "model": CLAUDE_OPUS_5_5,
-                "role": "assistant", "content": [], "stop_reason": null, "stop_sequence": null,
-                "usage": {"input_tokens": 120, "output_tokens": 1}
-            }}))
-            .chain(thinking(0, "", "EqMBCkYICxIM-reasoning"))
-            .chain(thinking(1, update_text, "Es8CCkYICxIM-update"))
-            .chain(block(
-                2,
-                json!({"type": "tool_use", "id": "toolu_01D7FLrfh4GYq7yT1ULFeyMV",
-                    "name": "edit_file", "input": {}}),
-                &[json!({"type": "input_json_delta",
-                    "partial_json": "{\"path\": \"auth.py\", \"content\": \"...\"}"})],
-            ))
-            .chain([
-                json!({"type": "message_delta",
-                    "delta": {"stop_reason": "tool_use", "stop_sequence": null},
-                    "usage": {"output_tokens": 80}}),
-                json!({"type": "message_stop"}),
-            ])
-            .collect()
-        }
-    };
-    crate::test_utils::decode_reply(
-        &wire,
-        &CompletionRequest::new("hello"),
-        mode,
-        frames
-            .iter()
-            .map(|frame| WireFrame::Text(frame.to_string())),
-        Value::Null,
-    )
-    .expect("the reply folds")
-}
-
-/// Both thinking blocks survive decoding unmerged and in
-/// order, whole and streamed, under either display, and the turn replays to
-/// its model exactly as received.
 #[test]
 fn progress_update_blocks_survive_decoding_and_replay_under_every_display() {
-    use crate::wire::{Operation, Wire};
-
-    let wire = AnthropicConfig::new("test-key").completion(CLAUDE_OPUS_5_5);
+    let w = wire(CLAUDE_OPUS_5_5);
+    let thinking = |idx, text: &str, sig: &str| {
+        block(
+            idx,
+            json!({"type": "thinking", "thinking": "", "signature": ""}),
+            &[
+                json!({"type": "thinking_delta", "thinking": text}),
+                json!({"type": "signature_delta", "signature": sig}),
+            ],
+        )
+    };
     for update_text in ["", PROGRESS_UPDATE_TEXT] {
-        for mode in [Mode::Unary, Mode::Streaming] {
-            let response = progress_update_reply(update_text, mode);
+        let expected_content = json!([
+            {"type": "thinking", "thinking": "", "signature": "EqMBCkYICxIM-reasoning"},
+            {"type": "thinking", "thinking": update_text, "signature": "Es8CCkYICxIM-update"},
+            {"type": "tool_use", "id": "toolu_01D7FLrfh4GYq7yT1ULFeyMV", "name": "edit_file", "input": {"path": "auth.py", "content": "..."}}
+        ]);
+        let unary_frames = vec![whole_msg(
+            CLAUDE_OPUS_5_5,
+            "tool_use",
+            expected_content.clone(),
+            json!({"input_tokens": 120, "output_tokens": 80}),
+        )];
+        let mut stream_frames = vec![message_start(
+            CLAUDE_OPUS_5_5,
+            json!({"input_tokens": 120, "output_tokens": 1}),
+        )];
+        stream_frames.extend(thinking(0, "", "EqMBCkYICxIM-reasoning"));
+        stream_frames.extend(thinking(1, update_text, "Es8CCkYICxIM-update"));
+        stream_frames.extend(block(
+            2,
+            tool_block("toolu_01D7FLrfh4GYq7yT1ULFeyMV", "edit_file", json!({})),
+            &[json_delta("{\"path\": \"auth.py\", \"content\": \"...\"}")],
+        ));
+        stream_frames.extend([json!({"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": null}, "usage": {"output_tokens": 80}}), json!({"type": "message_stop"})]);
+
+        for (mode, frames) in [
+            (Mode::Unary, &unary_frames),
+            (Mode::Streaming, &stream_frames),
+        ] {
+            let response = decode_on(&w, mode, frames, Value::Null).expect("folds");
             let items: Vec<Value> = response.choice.iter().filter_map(item).cloned().collect();
-            assert_eq!(
-                Value::Array(items),
-                progress_update_content(update_text),
-                "{mode:?}: each block decodes as received"
-            );
-            let turn = response.message().expect("an assistant turn");
-            let mut request = CompletionRequest::from(vec![
+            assert_eq!(Value::Array(items), expected_content, "{mode:?}");
+            let mut req = CompletionRequest::from(vec![
                 RigMessage::user("The login test fails after an hour of uptime."),
-                turn,
-            ]);
-            request.chat_history.push(
+                response.message().expect("turn"),
                 RigMessage::tool_result(
                     crate::message::CallId::from_wire("toolu_01D7FLrfh4GYq7yT1ULFeyMV"),
-                    crate::message::ToolName::new("edit_file").expect("a tool name"),
+                    crate::message::ToolName::new("edit_file").expect("name"),
                     "saved",
-                )
-                .into(),
-            );
-            request.tools = vec![
-                crate::completion::ToolDefinition {
-                    name: crate::message::ToolName::new("edit_file").expect("a tool name"),
-                    description: "Edit a file.".to_owned(),
-                    parameters: json!({"type": "object", "properties": {}}),
-                    annotations: Default::default(),
-                    strict: None,
-                    provenance: None,
-                }
-                .into(),
-            ];
-            let request =
-                Completion::prepare(request, &wire.describe()).expect("the history adapts");
-            let encoded = wire
-                .encode(request, Mode::Unary)
-                .expect("the request encodes");
-            let body = crate::test_utils::json_body(&encoded.request);
-            assert_eq!(
-                body["messages"][1]["content"],
-                progress_update_content(update_text),
-                "the {mode:?} turn replays exactly as received"
-            );
+                ),
+            ])
+            .tool(crate::completion::ToolDefinition::new(
+                crate::message::ToolName::new("edit_file").expect("name"),
+                "Edit a file.",
+                json!({"type": "object", "properties": {}}),
+            ));
+            req = Completion::prepare(req, &w.describe()).expect("adapts");
+            let body =
+                crate::test_utils::json_body(&w.encode(req, Mode::Unary).expect("encodes").request);
+            assert_eq!(body["messages"][1]["content"], expected_content, "{mode:?}");
         }
     }
 }
 
-/// One cited claim per text block, one block per location kind Anthropic
-/// documents, plus a kind rig does not know. Hand-built: the recordings
-/// carry only the character, page and web search kinds.
-fn cited_blocks() -> Vec<(&'static str, Value)> {
-    vec![
-        (
-            "The grass is green.",
-            json!({"type": "char_location", "cited_text": "The grass is green.",
-                "document_index": 0, "document_title": "Lawn", "start_char_index": 0,
-                "end_char_index": 20, "file_id": "file_1"}),
-        ),
-        (
-            "Pages two and three.",
-            json!({"type": "page_location", "cited_text": "Two. Three.",
-                "document_index": 1, "document_title": null, "start_page_number": 2,
-                "end_page_number": 4}),
-        ),
-        (
-            "Block one.",
-            json!({"type": "content_block_location", "cited_text": "One.",
-                "document_index": 2, "document_title": "Blocks", "start_block_index": 1,
-                "end_block_index": 2}),
-        ),
-        (
-            "Café opens at nine.",
-            json!({"type": "search_result_location", "cited_text": "Opens 9am.",
-                "source": "https://example.com/cafe", "title": "Café", "search_result_index": 3,
-                "start_block_index": 0, "end_block_index": 1}),
-        ),
-        (
-            "Rust 2.0 shipped.",
-            json!({"type": "web_search_result_location", "cited_text": "Rust 2.0 is out.",
-                "url": "https://example.com/rust", "title": "Rust", "encrypted_index": "Eo8B"}),
-        ),
-        (
-            "Unknown.",
-            json!({"type": "frobnicate_location", "cited_text": "?"}),
-        ),
-    ]
-}
-
-/// The sources [`cited_blocks`] resolve to, block by block.
-fn expected_sources() -> Vec<Vec<Source>> {
-    let document = |index, within| SourceLocation::Document {
-        index: Some(index),
-        id: None,
-        within: Some(within),
-    };
-    vec![
-        vec![
-            Source::new(SourceLocation::Document {
-                index: Some(0),
-                id: Some("file_1".to_owned()),
-                within: Some(DocumentRange::Chars(0..20)),
-            })
-            .title("Lawn")
-            .cited_text("The grass is green."),
-        ],
-        vec![Source::new(document(1, DocumentRange::Pages(2..4))).cited_text("Two. Three.")],
-        vec![
-            Source::new(document(2, DocumentRange::Blocks(1..2)))
-                .title("Blocks")
-                .cited_text("One."),
-        ],
-        vec![
-            Source::new(SourceLocation::SearchResult {
-                index: 3,
-                source: "https://example.com/cafe".to_owned(),
-                blocks: Some(0..1),
-            })
-            .title("Café")
-            .cited_text("Opens 9am."),
-        ],
-        vec![
-            Source::new(SourceLocation::Url {
-                url: "https://example.com/rust".to_owned(),
-            })
-            .title("Rust")
-            .cited_text("Rust 2.0 is out."),
-        ],
-        vec![],
-    ]
-}
-
-/// Each block's text and its citations' sources and spans.
 fn citations_of(
-    response: &crate::completion::CompletionResponse,
+    response: &CompletionResponse,
 ) -> Vec<(String, Vec<(Option<std::ops::Range<usize>>, Vec<Source>)>)> {
     response
         .choice
         .iter()
-        .filter_map(|content| match content {
-            AssistantContent::Text(text) => Some((
-                text.text.clone(),
-                text.citations()
+        .filter_map(|c| match c {
+            AssistantContent::Text(t) => Some((
+                t.text.clone(),
+                t.citations()
                     .iter()
-                    .map(|citation| {
-                        (
-                            citation.span.map(|span| span.range()),
-                            citation.sources.clone(),
-                        )
-                    })
+                    .map(|c| (c.span.map(|s| s.range()), c.sources.clone()))
                     .collect(),
             )),
             _ => None,
@@ -1240,35 +867,96 @@ fn citations_of(
         .collect()
 }
 
-/// Every documented location kind decodes to a whole-block citation with
-/// its source, title and quoted passage, the same unary and streamed on
-/// every dialect, with the citations streamed before the text they cite.
-/// The provider's JSON stays in the native item, `encrypted_index`
-/// included.
 #[test]
 fn every_citation_kind_resolves_the_same_unary_and_streamed() {
     use crate::providers::anthropic::wire::{ANTHROPIC, MINIMAX, MOONSHOT, XIAOMIMIMO, ZAI};
 
-    let blocks = cited_blocks();
-    let expected: Vec<_> = blocks
+    let doc_loc = |index, within| SourceLocation::Document {
+        index: Some(index),
+        id: None,
+        within: Some(within),
+    };
+    let cases = [
+        (
+            "The grass is green.",
+            json!({"type": "char_location", "cited_text": "The grass is green.", "document_index": 0, "document_title": "Lawn", "start_char_index": 0, "end_char_index": 20, "file_id": "file_1"}),
+            vec![
+                Source::new(SourceLocation::Document {
+                    index: Some(0),
+                    id: Some("file_1".into()),
+                    within: Some(DocumentRange::Chars(0..20)),
+                })
+                .title("Lawn")
+                .cited_text("The grass is green."),
+            ],
+        ),
+        (
+            "Pages two and three.",
+            json!({"type": "page_location", "cited_text": "Two. Three.", "document_index": 1, "document_title": null, "start_page_number": 2, "end_page_number": 4}),
+            vec![Source::new(doc_loc(1, DocumentRange::Pages(2..4))).cited_text("Two. Three.")],
+        ),
+        (
+            "Block one.",
+            json!({"type": "content_block_location", "cited_text": "One.", "document_index": 2, "document_title": "Blocks", "start_block_index": 1, "end_block_index": 2}),
+            vec![
+                Source::new(doc_loc(2, DocumentRange::Blocks(1..2)))
+                    .title("Blocks")
+                    .cited_text("One."),
+            ],
+        ),
+        (
+            "Café opens at nine.",
+            json!({"type": "search_result_location", "cited_text": "Opens 9am.", "source": "https://example.com/cafe", "title": "Café", "search_result_index": 3, "start_block_index": 0, "end_block_index": 1}),
+            vec![
+                Source::new(SourceLocation::SearchResult {
+                    index: 3,
+                    source: "https://example.com/cafe".into(),
+                    blocks: Some(0..1),
+                })
+                .title("Café")
+                .cited_text("Opens 9am."),
+            ],
+        ),
+        (
+            "Rust 2.0 shipped.",
+            json!({"type": "web_search_result_location", "cited_text": "Rust 2.0 is out.", "url": "https://example.com/rust", "title": "Rust", "encrypted_index": "Eo8B"}),
+            vec![
+                Source::new(SourceLocation::Url {
+                    url: "https://example.com/rust".into(),
+                })
+                .title("Rust")
+                .cited_text("Rust 2.0 is out."),
+            ],
+        ),
+        (
+            "Unknown.",
+            json!({"type": "frobnicate_location", "cited_text": "?"}),
+            vec![],
+        ),
+    ];
+    let expected: Vec<_> = cases
         .iter()
-        .zip(expected_sources())
-        .map(|((text, _), sources)| {
-            let cited = (!sources.is_empty()).then_some((None, sources));
-            ((*text).to_owned(), cited.into_iter().collect::<Vec<_>>())
+        .map(|(text, _, sources)| {
+            (
+                (*text).to_owned(),
+                (!sources.is_empty())
+                    .then(|| (None, sources.clone()))
+                    .into_iter()
+                    .collect(),
+            )
         })
         .collect();
     let frames = reply(
-        blocks
+        cases
             .iter()
             .enumerate()
-            .map(|(index, (text, citation))| {
+            .map(|(i, (text, citation, _))| {
                 block(
-                    index,
+                    i,
                     json!({"type": "text", "text": "", "citations": null}),
                     &[
                         json!({"type": "citations_delta", "citation": citation}),
-                        json!({"type": "text_delta", "text": text}),
+                        text_delta(text),
                     ],
                 )
             })
@@ -1282,39 +970,27 @@ fn every_citation_kind_resolves_the_same_unary_and_streamed() {
         (&MOONSHOT, "kimi-k3"),
         (&XIAOMIMIMO, "mimo-v2.5"),
     ] {
-        let whole = json!({
-            "type": "message", "id": "msg_1", "role": "assistant", "model": model,
-            "content": blocks.iter().map(|(text, citation)| json!({
-                "type": "text", "text": text, "citations": [citation]
-            })).collect::<Vec<_>>(),
-            "stop_reason": "end_turn", "stop_sequence": null,
-            "usage": {"input_tokens": 3, "output_tokens": 1}
-        });
-        let wire = AnthropicConfig::with_key(dialect, "test-key").completion(model);
-        let decoded = |mode, frames: Vec<WireFrame>| {
-            crate::test_utils::decode_reply(
-                &wire,
-                &CompletionRequest::new("hello"),
-                mode,
-                frames,
-                whole.clone(),
-            )
-            .expect("the reply folds")
-        };
-        let unary = decoded(Mode::Unary, vec![WireFrame::Text(whole.to_string())]);
-        let stream = decoded(
-            Mode::Streaming,
-            frames
-                .iter()
-                .map(|frame| WireFrame::Text(frame.to_string()))
-                .collect(),
+        let content: Vec<Value> = cases.iter().map(|(text, citation, _)| json!({"type": "text", "text": text, "citations": [citation]})).collect();
+        let whole_body = whole_msg(
+            model,
+            "end_turn",
+            Value::Array(content),
+            json!({"input_tokens": 3, "output_tokens": 1}),
         );
-        assert_eq!(citations_of(&unary), expected, "{}", dialect.name);
-        assert_eq!(citations_of(&stream), expected, "{}", dialect.name);
+        let w = AnthropicConfig::with_key(dialect, "test-key").completion(model);
+        let unary = decode_on(
+            &w,
+            Mode::Unary,
+            std::slice::from_ref(&whole_body),
+            whole_body.clone(),
+        )
+        .expect("folds");
+        let stream = decode_on(&w, Mode::Streaming, &frames, whole_body).expect("folds");
         for response in [&unary, &stream] {
-            for (content, (_, citation)) in response.choice.iter().zip(&blocks) {
+            assert_eq!(citations_of(response), expected, "{}", dialect.name);
+            for (content, (_, citation, _)) in response.choice.iter().zip(&cases) {
                 assert_eq!(
-                    content.native_item().and_then(|item| item.get("citations")),
+                    content.native_item().and_then(|i| i.get("citations")),
                     Some(&json!([citation])),
                     "{}",
                     dialect.name
@@ -1322,223 +998,113 @@ fn every_citation_kind_resolves_the_same_unary_and_streamed() {
             }
         }
     }
-}
 
-/// A citation missing the field that names its source is left to the
-/// native item; the reply still decodes.
-#[test]
-fn a_citation_without_its_source_stays_native() {
+    // Citations missing a source stay native; citations without passage/title still cite source.
     for citation in [
         json!({"type": "web_search_result_location", "cited_text": "x"}),
         json!({"type": "search_result_location", "cited_text": "x", "search_result_index": 0}),
         json!("not an object"),
     ] {
-        let response = streamed(&reply(
+        let r = streamed(&reply(
             vec![block(
                 0,
-                json!({"type": "text", "text": "Claim."}),
+                text_block("Claim."),
                 &[json!({"type": "citations_delta", "citation": citation})],
             )],
             "end_turn",
         ))
-        .expect("the stream folds");
-        let [AssistantContent::Text(text)] = response.choice.as_slice() else {
-            panic!("one text block: {:?}", response.choice);
+        .expect("folds");
+        let [AssistantContent::Text(t)] = r.choice.as_slice() else {
+            panic!("{:?}", r.choice);
         };
-        assert!(text.citations().is_empty(), "{citation}");
+        assert!(t.citations().is_empty(), "{citation}");
         assert_eq!(
-            response.choice[0]
-                .native_item()
-                .and_then(|item| item.get("citations")),
+            r.choice[0].native_item().and_then(|i| i.get("citations")),
             Some(&json!([citation]))
         );
     }
-}
 
-/// A citation without a quoted passage or a title still resolves to its
-/// source, with neither set, whether it opens with its text block or
-/// streams in after it.
-#[test]
-fn a_citation_without_its_passage_or_title_still_cites_its_source() {
-    let citation = json!({"type": "web_search_result_location",
-        "url": "https://example.com/rust"});
-    let expected = vec![(
+    let url_cite = json!({"type": "web_search_result_location", "url": "https://example.com/rust"});
+    let expected_url = vec![(
         "Rust 2.0 shipped.".to_owned(),
         vec![(
             None,
             vec![Source::new(SourceLocation::Url {
-                url: "https://example.com/rust".to_owned(),
+                url: "https://example.com/rust".into(),
             })],
         )],
     )];
-    let opened = reply(
-        vec![block(
-            0,
-            json!({"type": "text", "text": "", "citations": [citation]}),
-            &[json!({"type": "text_delta", "text": "Rust 2.0 shipped."})],
-        )],
-        "end_turn",
-    );
-    let delta = reply(
-        vec![block(
-            0,
-            json!({"type": "text", "text": ""}),
-            &[
-                json!({"type": "citations_delta", "citation": citation}),
-                json!({"type": "text_delta", "text": "Rust 2.0 shipped."}),
-            ],
-        )],
-        "end_turn",
-    );
-    for frames in [opened, delta] {
-        let response = streamed(&frames).expect("the stream folds");
-        assert_eq!(citations_of(&response), expected);
+    for frames in [
+        reply(
+            vec![block(
+                0,
+                json!({"type": "text", "text": "", "citations": [url_cite]}),
+                &[text_delta("Rust 2.0 shipped.")],
+            )],
+            "end_turn",
+        ),
+        reply(
+            vec![block(
+                0,
+                text_block(""),
+                &[
+                    json!({"type": "citations_delta", "citation": url_cite}),
+                    text_delta("Rust 2.0 shipped."),
+                ],
+            )],
+            "end_turn",
+        ),
+    ] {
+        assert_eq!(
+            citations_of(&streamed(&frames).expect("folds")),
+            expected_url
+        );
     }
 }
 
-/// Each block of a whole reply must name its `type`, as each streamed one
-/// does; one that does not fails the reply.
-#[test]
-fn a_whole_reply_block_without_a_type_fails_the_reply() {
-    let wire = AnthropicConfig::new("test-key").completion(CLAUDE_SONNET_4_6);
-    let whole = json!({
-        "type": "message", "id": "msg_1", "role": "assistant", "model": CLAUDE_SONNET_4_6,
-        "content": [{"text": "hi"}], "stop_reason": "end_turn", "stop_sequence": null,
-        "usage": {"input_tokens": 3, "output_tokens": 1}
-    });
-    let decoded = crate::test_utils::decode_reply(
-        &wire,
-        &CompletionRequest::new("hello"),
-        Mode::Unary,
-        [WireFrame::Text(whole.to_string())],
-        whole.clone(),
-    );
-    assert!(
-        matches!(&decoded, Err(ProviderError::Response(message)) if message.contains("block 0 has no string `type`")),
-        "{decoded:?}"
-    );
-}
-
-/// The cost of the reply `frames` stream on a dialect with `quirks`, for
-/// a request naming `requested`.
-fn cost_of(quirks: Quirks, requested: &str, frames: &[Value]) -> Option<crate::completion::Cost> {
+fn cost_with(
+    quirks: Quirks,
+    requested: &str,
+    facts: Option<crate::catalog::ModelFacts>,
+    frames: &[Value],
+) -> Option<crate::completion::Cost> {
     let origin = crate::message::Origin::new(
         crate::providers::anthropic::wire::MESSAGES_API,
         "anthropic",
         requested,
     );
-    let fold = crate::operation::ReplyFold::new(origin);
-    let reassembler = Some(document::Message::default());
-    let frames = frames.iter().map(|json| WireFrame::Text(json.to_string()));
-    let decoded = crate::driver::Reply::new(fold, MessagesDecoder::new(quirks), reassembler)
-        .decode(frames, "anthropic", Value::Null);
-    let response = match decoded.outcome {
-        Ok(response) => response,
-        Err(error) => panic!("the reply ends: {error}"),
-    };
-    response.usage.cost
+    let mut fold = crate::operation::ReplyFold::new(origin);
+    if let Some(facts) = facts {
+        fold = fold.with_facts(facts);
+    }
+    let decoded = crate::driver::Reply::new(
+        fold,
+        MessagesDecoder::new(quirks),
+        Some(document::Message::default()),
+    )
+    .decode(text_frames(frames), "anthropic", Value::Null);
+    decoded.outcome.expect("the reply ends").usage.cost
 }
 
-/// The cost of a whole Claude Opus 5.5 message reporting `usage`, decoded
-/// on a dialect with `quirks`.
-fn priced(quirks: Quirks, usage: Value) -> Option<crate::completion::Cost> {
-    let message = json!({"type": "message", "id": "msg", "role": "assistant", "content": [],
-        "model": CLAUDE_OPUS_5_5, "stop_reason": "end_turn", "usage": usage});
-    cost_of(quirks, CLAUDE_OPUS_5_5, &[message])
+fn cost_of(quirks: Quirks, requested: &str, frames: &[Value]) -> Option<crate::completion::Cost> {
+    cost_with(quirks, requested, None, frames)
 }
 
-/// The default decoder is Anthropic's own, which prices each write
-/// lifetime.
-#[test]
-fn the_default_decoder_prices_each_cache_lifetime() {
-    let split = json!({"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 22_002});
-    let message = json!({"type": "message", "id": "msg", "role": "assistant", "content": [],
-        "model": CLAUDE_OPUS_5_5, "stop_reason": "end_turn", "usage": written(22_002, split)});
-    let origin = crate::message::Origin::new(
-        crate::providers::anthropic::wire::MESSAGES_API,
-        "anthropic",
-        CLAUDE_OPUS_5_5,
-    );
-    let fold = crate::operation::ReplyFold::new(origin);
-    let decoder = MessagesDecoder::new(Quirks::anthropic());
-    let frame = WireFrame::Text(message.to_string());
-    let decoded = crate::driver::Reply::new(fold, decoder, Some(document::Message::default()))
-        .decode([frame], "anthropic", Value::Null);
-    let cost = match decoded.outcome {
-        Ok(response) => response.usage.cost,
-        Err(error) => panic!("the reply ends: {error}"),
-    };
-    let Some(cost) = cost else {
-        panic!("the catalog prices Opus 5.5");
-    };
-    assert!((cost.total - 0.176192).abs() < 1e-9, "{cost:?}");
-}
-
-/// A request that names no model is priced, write lifetimes included, as
-/// the model the reply names.
-#[test]
-fn a_reply_without_a_requested_model_is_priced_as_the_model_it_names() {
-    let split = json!({"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 22_002});
-    let message = json!({"type": "message", "id": "msg", "role": "assistant", "content": [],
-        "model": CLAUDE_OPUS_5_5, "stop_reason": "end_turn", "usage": written(22_002, split)});
-    let Some(cost) = cost_of(Quirks::anthropic(), "", &[message]) else {
-        panic!("the catalog prices Opus 5.5");
-    };
-    assert!((cost.total - 0.176192).abs() < 1e-9, "{cost:?}");
-}
-
-/// A split in a `message_delta` before the last is priced, as the
-/// reassembled reply holds it.
-#[test]
-fn a_split_from_an_earlier_message_delta_is_priced() {
-    let frames = [
-        json!({"type": "message_start", "message": {"id": "msg", "role": "assistant",
-            "content": [], "model": CLAUDE_OPUS_5_5, "stop_reason": null,
-            "usage": {"input_tokens": 4, "output_tokens": 0, "cache_read_input_tokens": 0,
-                "cache_creation_input_tokens": 22_002}}}),
-        json!({"type": "message_delta", "delta": {"stop_reason": null},
-            "usage": {"cache_creation":
-                {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 22_002}}}),
-        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
-            "usage": {"output_tokens": 8}}),
-    ];
-    let Some(cost) = cost_of(Quirks::anthropic(), CLAUDE_OPUS_5_5, &frames) else {
-        panic!("the catalog prices Opus 5.5");
-    };
-    assert!(cost.is_complete(), "{cost:?}");
-    assert!((cost.total - 0.176192).abs() < 1e-9, "{cost:?}");
-}
-
-/// A malformed split in the terminal `message_delta` replaces a valid one
-/// from `message_start`, so the writes stay unpriced.
-#[test]
-fn a_malformed_terminal_split_leaves_the_writes_unpriced() {
-    let split = json!({"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 100});
-    let frames = [
-        json!({"type": "message_start", "message": {"id": "msg", "role": "assistant",
-            "content": [], "model": CLAUDE_OPUS_5_5, "stop_reason": null,
-            "usage": written(100, split)}}),
-        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
-            "usage": {"output_tokens": 8, "cache_creation": "invalid"}}),
-    ];
-    let Some(cost) = cost_of(Quirks::anthropic(), CLAUDE_OPUS_5_5, &frames) else {
-        panic!("the known parts still have prices");
-    };
-    assert_eq!(cost.cache_write, None);
-    assert!(!cost.is_complete(), "{cost:?}");
-}
-
-/// Synthetic Messages usage: 4 uncached input and 8 output tokens, with
-/// `written` cache writes split as `split` states.
 fn written(written: u64, split: Value) -> Value {
-    json!({"input_tokens": 4, "output_tokens": 8, "cache_read_input_tokens": 0,
-        "cache_creation_input_tokens": written, "cache_creation": split})
+    json!({"input_tokens": 4, "output_tokens": 8, "cache_read_input_tokens": 0, "cache_creation_input_tokens": written, "cache_creation": split})
 }
 
-/// Each cache lifetime has its price. The one-hour sample matches the
-/// sanitized acceptance capture.
+fn priced(quirks: Quirks, usage: Value) -> Option<crate::completion::Cost> {
+    cost_of(
+        quirks,
+        CLAUDE_OPUS_5_5,
+        &[whole_msg(CLAUDE_OPUS_5_5, "end_turn", json!([]), usage)],
+    )
+}
+
 #[test]
-fn anthropic_prices_each_cache_lifetime() {
+fn anthropic_cache_lifetime_and_split_pricing() {
+    // Each cache lifetime has its price.
     for (short, long, expected) in [
         (22_002, 0, 0.110186),
         (0, 22_002, 0.176192),
@@ -1546,22 +1112,58 @@ fn anthropic_prices_each_cache_lifetime() {
         (0, 0, 0.000176),
     ] {
         let split = json!({"ephemeral_5m_input_tokens": short, "ephemeral_1h_input_tokens": long});
-        let cost = priced(Quirks::anthropic(), written(short + long, split));
-        let Some(cost) = cost else {
-            panic!("the catalog prices Opus 5.5");
-        };
-        assert!(cost.is_complete(), "{cost:?}");
+        let cost = priced(Quirks::anthropic(), written(short + long, split)).expect("priced");
         assert!(
-            (cost.total - expected).abs() < 1e-9,
+            cost.is_complete() && (cost.total - expected).abs() < 1e-9,
             "{short}/{long}: {cost:?}"
         );
     }
-}
 
-/// A missing or contradictory split leaves the writes unpriced rather than
-/// passing as a complete estimate. The malformed values are synthetic.
-#[test]
-fn anthropic_requires_a_complete_consistent_cache_split() {
+    // Without a requested model, uses the model named in the reply.
+    let split_1h = json!({"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 22_002});
+    let msg = whole_msg(
+        CLAUDE_OPUS_5_5,
+        "end_turn",
+        json!([]),
+        written(22_002, split_1h.clone()),
+    );
+    let cost = cost_of(Quirks::anthropic(), "", &[msg]).expect("priced");
+    assert!((cost.total - 0.176192).abs() < 1e-9, "{cost:?}");
+
+    // Earlier message_delta split is priced.
+    let early_split = [
+        message_start(
+            CLAUDE_OPUS_5_5,
+            json!({"input_tokens": 4, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 22_002}),
+        ),
+        message_delta(None, Some(json!({"cache_creation": split_1h}))),
+        message_delta(Some("end_turn"), Some(json!({"output_tokens": 8}))),
+    ];
+    let cost = cost_of(Quirks::anthropic(), CLAUDE_OPUS_5_5, &early_split).expect("priced");
+    assert!(
+        cost.is_complete() && (cost.total - 0.176192).abs() < 1e-9,
+        "{cost:?}"
+    );
+
+    // Malformed terminal split leaves writes unpriced.
+    let bad_terminal = [
+        message_start(
+            CLAUDE_OPUS_5_5,
+            written(
+                100,
+                json!({"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 100}),
+            ),
+        ),
+        message_delta(
+            Some("end_turn"),
+            Some(json!({"output_tokens": 8, "cache_creation": "invalid"})),
+        ),
+    ];
+    let cost = cost_of(Quirks::anthropic(), CLAUDE_OPUS_5_5, &bad_terminal).expect("known parts");
+    assert_eq!(cost.cache_write, None);
+    assert!(!cost.is_complete());
+
+    // Missing or contradictory split leaves writes unpriced.
     for split in [
         Value::Null,
         json!({}),
@@ -1571,23 +1173,19 @@ fn anthropic_requires_a_complete_consistent_cache_split() {
         json!({"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 99}),
         json!({"ephemeral_5m_input_tokens": u64::MAX, "ephemeral_1h_input_tokens": 101}),
     ] {
-        let Some(cost) = priced(Quirks::anthropic(), written(100, split.clone())) else {
-            panic!("the known parts still have prices");
-        };
+        let cost = priced(Quirks::anthropic(), written(100, split.clone())).expect("known parts");
         assert_eq!(cost.cache_write, None, "{split}");
-        assert!(!cost.is_complete(), "{split}");
-        assert!((cost.total - 0.000176).abs() < 1e-9, "{split}: {cost:?}");
+        assert!(
+            !cost.is_complete() && (cost.total - 0.000176).abs() < 1e-9,
+            "{split}: {cost:?}"
+        );
     }
-}
 
-/// A gateway's writes keep the catalog's one write price, whatever split
-/// it reports.
-#[test]
-fn cache_lifetime_pricing_does_not_apply_to_gateways() {
+    // Gateways keep the catalog's single write price.
     let split = json!({"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 100});
     let pricing = crate::catalog::Catalog::builtin()
         .get_vendor("anthropic", CLAUDE_OPUS_5_5)
-        .and_then(|resolved| resolved.spec.pricing.as_ref());
+        .and_then(|r| r.spec.pricing.as_ref());
     let usage = crate::completion::Usage::new()
         .input_tokens(104)
         .output_tokens(8)
@@ -1595,107 +1193,61 @@ fn cache_lifetime_pricing_does_not_apply_to_gateways() {
         .cache_creation_input_tokens(100);
     assert_eq!(
         priced(Quirks::gateway(), written(100, split)),
-        pricing.and_then(|pricing| pricing.cost(&usage))
+        pricing.and_then(|p| p.cost(&usage))
     );
 }
 
-/// Long-context replies bill both uncached input and 5m / 1h cache writes at
-/// the long-context tier's rates (1h writes at 2x the long-context input rate).
 #[test]
-fn anthropic_prices_long_context_cache_lifetimes_at_tier_rates() {
+fn anthropic_long_context_and_invalid_rate_ttl_pricing() {
     let model = "claude-haiku-5-5";
-    let usage = json!({
-        "input_tokens": 50_000,
-        "output_tokens": 10_000,
-        "cache_read_input_tokens": 40_000,
-        "cache_creation_input_tokens": 60_000,
-        "cache_creation": {
-            "ephemeral_5m_input_tokens": 20_000,
-            "ephemeral_1h_input_tokens": 40_000
-        }
-    });
-    // Total input = 50k + 40k + 60k = 150k > 100k threshold:
-    // long-context rates: input=0.5, output=2.5, cache_read=0.05, cache_write=0.625, 1h=1.0
-    let frames = vec![
-        json!({"type": "message_start", "message": {
-            "id": "msg_lc", "type": "message", "role": "assistant",
-            "content": [], "model": model, "stop_reason": null,
-            "usage": usage}}),
-        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
-            "usage": {"output_tokens": 10_000}}),
-    ];
-    let Some(cost) = cost_of(Quirks::anthropic(), model, &frames) else {
-        panic!("claude-haiku-5-5 is priced");
-    };
-    assert!(cost.is_complete(), "{cost:?}");
-    let expected_input = 50_000.0 * 0.5 / 1_000_000.0;
-    let expected_output = 10_000.0 * 2.5 / 1_000_000.0;
-    let expected_read = 40_000.0 * 0.05 / 1_000_000.0;
-    let expected_write = (20_000.0 * 0.625 + 40_000.0 * 1.0) / 1_000_000.0;
-    assert!((cost.input.unwrap_or(-1.0) - expected_input).abs() < 1e-12);
-    assert!((cost.output.unwrap_or(-1.0) - expected_output).abs() < 1e-12);
-    assert!((cost.cache_read.unwrap_or(-1.0) - expected_read).abs() < 1e-12);
-    assert!((cost.cache_write.unwrap_or(-1.0) - expected_write).abs() < 1e-12);
-    assert!(
-        (cost.total - (expected_input + expected_output + expected_read + expected_write)).abs()
-            < 1e-12
-    );
-}
-
-/// A negative cache-write rate or sparse long-context bracket missing output
-/// never invents negative charges or borrows base rates on Anthropic TTL pricing.
-#[test]
-fn anthropic_ttl_pricing_rejects_negative_write_rate_and_sparse_long_context() {
-    let model = "claude-custom-ttl";
-    let anthropic = crate::providers::registry::ProviderId::catalog("anthropic").expect("known");
-    let usage = json!({
-        "input_tokens": 50_000,
-        "output_tokens": 10_000,
-        "cache_read_input_tokens": 0,
-        "cache_creation_input_tokens": 60_000,
-        "cache_creation": {
-            "ephemeral_5m_input_tokens": 60_000,
-            "ephemeral_1h_input_tokens": 0
-        }
-    });
+    let usage = json!({"input_tokens": 50_000, "output_tokens": 10_000, "cache_read_input_tokens": 40_000, "cache_creation_input_tokens": 60_000, "cache_creation": {"ephemeral_5m_input_tokens": 20_000, "ephemeral_1h_input_tokens": 40_000}});
     let frames = [
-        json!({"type": "message_start", "message": {
-            "id": "msg_bad", "type": "message", "role": "assistant",
-            "content": [], "model": model, "stop_reason": null,
-            "usage": usage}}),
-        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
-            "usage": {"output_tokens": 10_000}}),
+        message_start(model, usage),
+        message_delta(Some("end_turn"), Some(json!({"output_tokens": 10_000}))),
     ];
-    let decode_cost = |spec: crate::catalog::ModelSpec| -> Option<crate::completion::Cost> {
-        let origin = crate::message::Origin::new(
-            crate::providers::anthropic::wire::MESSAGES_API,
-            "anthropic",
-            model,
-        );
-        let fold = crate::operation::ReplyFold::new(origin)
-            .with_facts(crate::catalog::ModelFacts::new(spec));
-        let wire_frames = frames.iter().map(|json| WireFrame::Text(json.to_string()));
-        let decoded = crate::driver::Reply::new(
-            fold,
-            MessagesDecoder::new(Quirks::anthropic()),
-            Some(document::Message::default()),
+    let cost = cost_of(Quirks::anthropic(), model, &frames).expect("priced");
+    assert!(cost.is_complete(), "{cost:?}");
+    let (ei, eo, er, ew) = (
+        50_000.0 * 0.5 / 1e6,
+        10_000.0 * 2.5 / 1e6,
+        40_000.0 * 0.05 / 1e6,
+        (20_000.0 * 0.625 + 40_000.0 * 1.0) / 1e6,
+    );
+    for (got, exp) in [
+        (cost.input, ei),
+        (cost.output, eo),
+        (cost.cache_read, er),
+        (cost.cache_write, ew),
+    ] {
+        assert!((got.unwrap_or(-1.0) - exp).abs() < 1e-12);
+    }
+    assert!((cost.total - (ei + eo + er + ew)).abs() < 1e-12);
+
+    // Negative cache_write rate and sparse long-context bracket.
+    let custom = "claude-custom-ttl";
+    let anthropic = crate::providers::registry::ProviderId::catalog("anthropic").expect("known");
+    let frames = [
+        message_start(
+            custom,
+            json!({"input_tokens": 50_000, "output_tokens": 10_000, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 60_000, "cache_creation": {"ephemeral_5m_input_tokens": 60_000, "ephemeral_1h_input_tokens": 0}}),
+        ),
+        message_delta(Some("end_turn"), Some(json!({"output_tokens": 10_000}))),
+    ];
+    let decode_cost = |spec: crate::catalog::ModelSpec| {
+        cost_with(
+            Quirks::anthropic(),
+            custom,
+            Some(crate::catalog::ModelFacts::new(spec)),
+            &frames,
         )
-        .decode(wire_frames, "anthropic", Value::Null);
-        match decoded.outcome {
-            Ok(response) => response.usage.cost,
-            Err(error) => panic!("the reply ends: {error}"),
-        }
     };
-
-    // Negative cache_write rate leaves cache_write unknown (incomplete), never negative.
-    let neg_spec = crate::catalog::ModelSpec::new(anthropic, model)
-        .with_pricing(crate::catalog::Pricing::new(1.0, 5.0).with_cache_write(-1.0));
-    let neg_cost = decode_cost(neg_spec).expect("other parts still priced");
-    assert_eq!(neg_cost.cache_write, None);
-    assert!(!neg_cost.is_complete());
-
-    // Sparse long-context bracket missing output returns None (does not inherit base output).
-    let sparse_spec = crate::catalog::ModelSpec::new(anthropic, model).with_pricing(
+    let neg = decode_cost(
+        crate::catalog::ModelSpec::new(anthropic, custom)
+            .with_pricing(crate::catalog::Pricing::new(1.0, 5.0).with_cache_write(-1.0)),
+    )
+    .expect("partial");
+    assert!(neg.cache_write.is_none() && !neg.is_complete());
+    let sparse = crate::catalog::ModelSpec::new(anthropic, custom).with_pricing(
         crate::catalog::Pricing::new(1.0, 5.0).with_long_context(crate::catalog::LongContext::new(
             100_000,
             crate::catalog::Rates {
@@ -1705,103 +1257,78 @@ fn anthropic_ttl_pricing_rejects_negative_write_rate_and_sparse_long_context() {
             },
         )),
     );
-    assert_eq!(decode_cost(sparse_spec), None);
+    assert_eq!(decode_cost(sparse), None);
 }
 
-/// Counts whose sum passes `u64::MAX` fail the reply, without a panic or a
-/// wrapped total.
 #[test]
-fn usage_counts_that_overflow_fail_the_reply() {
+fn streaming_usage_overflow_running_counts_and_placeholders() {
+    // Overflow fails without panic.
     let mut frames = reply(Vec::new(), "end_turn");
     if let Some(start) = frames.first_mut() {
-        start["message"]["usage"] = json!({
-            "input_tokens": u64::MAX, "cache_read_input_tokens": 1, "output_tokens": 1
-        });
+        start["message"]["usage"] =
+            json!({"input_tokens": u64::MAX, "cache_read_input_tokens": 1, "output_tokens": 1});
     }
-    let failed = streamed(&frames).map(|response| response.usage);
-    assert!(
-        failed
-            .as_ref()
-            .is_err_and(|error| error.to_string().contains("overflow")),
-        "{failed:?}"
+    assert!(streamed(&frames).is_err_and(|e| e.to_string().contains("overflow")));
+
+    // Running output and thinking counts survive empty terminal usage; explicit zero overrides.
+    let start = message_start(
+        CLAUDE_SONNET_4_6,
+        json!({"input_tokens": 10, "output_tokens": 1}),
     );
-}
-
-/// Running output and thinking counts from an earlier `message_delta`
-/// survive a terminal `message_delta` that omits `usage` or omits those
-/// fields, while an explicit zero in the terminal delta is preserved.
-#[test]
-fn terminal_message_delta_keeps_running_output_and_thinking_counts() {
-    let start = json!({
-        "type": "message_start",
-        "message": {
-            "id": "msg_1", "type": "message", "role": "assistant", "model": CLAUDE_SONNET_4_6,
-            "content": [], "stop_reason": null, "stop_sequence": null,
-            "usage": {"input_tokens": 10, "output_tokens": 1}
-        }
-    });
-    let running = json!({
-        "type": "message_delta",
-        "delta": {"stop_reason": null},
-        "usage": {"output_tokens": 50, "output_tokens_details": {"thinking_tokens": 12}}
-    });
-
+    let running = message_delta(
+        None,
+        Some(json!({"output_tokens": 50, "output_tokens_details": {"thinking_tokens": 12}})),
+    );
     for terminal in [
-        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}),
-        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {}}),
+        message_delta(Some("end_turn"), None),
+        message_delta(Some("end_turn"), Some(json!({}))),
     ] {
-        let response =
-            streamed(&[start.clone(), running.clone(), terminal]).expect("the reply decodes");
-        assert_eq!(response.usage.input_tokens, Some(10));
-        assert_eq!(response.usage.output_tokens, Some(50));
-        assert_eq!(response.usage.reasoning_tokens, Some(12));
-        assert_eq!(response.usage.total_tokens, Some(60));
-        assert_eq!(response.raw["usage"]["output_tokens"], 50);
+        let r = streamed(&[start.clone(), running.clone(), terminal]).expect("decodes");
+        assert_eq!(
+            (
+                r.usage.input_tokens,
+                r.usage.output_tokens,
+                r.usage.reasoning_tokens,
+                r.usage.total_tokens
+            ),
+            (Some(10), Some(50), Some(12), Some(60))
+        );
+        assert_eq!(r.raw["usage"]["output_tokens"], 50);
     }
+    let zero = message_delta(
+        Some("end_turn"),
+        Some(json!({"output_tokens": 0, "output_tokens_details": {"thinking_tokens": 0}})),
+    );
+    let r = streamed(&[start, running, zero]).expect("decodes");
+    assert_eq!(
+        (
+            r.usage.output_tokens,
+            r.usage.reasoning_tokens,
+            r.usage.total_tokens
+        ),
+        (Some(0), Some(0), Some(10))
+    );
 
-    let explicit_zero = json!({
-        "type": "message_delta",
-        "delta": {"stop_reason": "end_turn"},
-        "usage": {"output_tokens": 0, "output_tokens_details": {"thinking_tokens": 0}}
-    });
-    let response = streamed(&[start, running, explicit_zero]).expect("the reply decodes");
-    assert_eq!(response.usage.output_tokens, Some(0));
-    assert_eq!(response.usage.reasoning_tokens, Some(0));
-    assert_eq!(response.usage.total_tokens, Some(10));
-}
-
-/// Placeholder output and thinking counts in `message_start` are not promoted
-/// to final usage when no `message_delta` reports output or thinking counts
-/// (whether or not an intervening delta updates input tokens).
-#[test]
-fn message_start_output_placeholder_is_not_promoted_to_final_usage() {
-    let start = json!({
-        "type": "message_start",
-        "message": {
-            "id": "msg_1", "type": "message", "role": "assistant", "model": CLAUDE_SONNET_4_6,
-            "content": [], "stop_reason": null, "stop_sequence": null,
-            "usage": {
-                "input_tokens": 10,
-                "output_tokens": 1,
-                "output_tokens_details": {"thinking_tokens": 2}
-            }
-        }
-    });
-    let terminal = json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}});
-    let response = streamed(&[start.clone(), terminal.clone()]).expect("the reply decodes");
-    assert_eq!(response.usage.input_tokens, Some(10));
-    assert_eq!(response.usage.output_tokens, None);
-    assert_eq!(response.usage.reasoning_tokens, None);
-    assert_eq!(response.usage.total_tokens, None);
-
-    let input_only = json!({
-        "type": "message_delta",
-        "delta": {"stop_reason": null},
-        "usage": {"input_tokens": 15}
-    });
-    let response = streamed(&[start, input_only, terminal]).expect("the reply decodes");
-    assert_eq!(response.usage.input_tokens, Some(15));
-    assert_eq!(response.usage.output_tokens, None);
-    assert_eq!(response.usage.reasoning_tokens, None);
-    assert_eq!(response.usage.total_tokens, None);
+    // Placeholder output/thinking counts in message_start are not promoted.
+    let start = message_start(
+        CLAUDE_SONNET_4_6,
+        json!({"input_tokens": 10, "output_tokens": 1, "output_tokens_details": {"thinking_tokens": 2}}),
+    );
+    let terminal = message_delta(Some("end_turn"), None);
+    let input_only = message_delta(None, Some(json!({"input_tokens": 15})));
+    for (frames, expected_input) in [
+        (vec![start.clone(), terminal.clone()], 10),
+        (vec![start, input_only, terminal], 15),
+    ] {
+        let r = streamed(&frames).expect("decodes");
+        assert_eq!(
+            (
+                r.usage.input_tokens,
+                r.usage.output_tokens,
+                r.usage.reasoning_tokens,
+                r.usage.total_tokens
+            ),
+            (Some(expected_input), None, None, None)
+        );
+    }
 }

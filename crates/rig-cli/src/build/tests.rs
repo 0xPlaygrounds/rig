@@ -6,33 +6,34 @@
 use std::os::unix::fs::PermissionsExt;
 
 use super::*;
+use crate::test_support::{
+    TempDir, TempHome, assert_probe_passes, manifest_at, need_err, need_ok, write_script,
+};
+
+const LAUNCHER: &str = "/opt/rig/bin/rig";
 
 /// A home whose last build is the shell script `body`, and whose good
 /// build is an older one.
-fn built(name: &str, body: &str) -> Home {
-    let root = std::env::temp_dir().join(format!("rig-describe-{name}-{}", std::process::id()));
-    fs::remove_dir_all(&root).ok();
-    let home = Home::at(&root);
+fn built(name: &str, body: &str) -> TempHome {
+    let home = TempHome::new("rig-describe", name);
     let artifact = home
         .target()
         .join("debug")
         .join(format!("{PACKAGE}{}", std::env::consts::EXE_SUFFIX));
-    for (path, script) in [(&artifact, body), (&home.good(), "exit 0")] {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).ok();
-        }
-        fs::write(path, format!("#!/bin/sh\n{script}\n")).ok();
-        fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).ok();
-    }
+    write_script(&artifact, body).ok();
+    write_script(&home.good(), "exit 0").ok();
     home
 }
 
-/// Stages `home`'s last build as `rig build` does ([`stage`]).
 fn stage_on(home: &Home, staging: Staging<'_>) -> Result<(), Box<dyn Error>> {
-    stage(
-        &crate::test_launch(home, Path::new("/opt/rig/bin/rig"))?,
-        staging,
-    )
+    stage(&crate::test_launch(home, Path::new(LAUNCHER))?, staging)
+}
+
+fn stage_err(home: &Home) -> String {
+    stage_on(home, Staging::Always(&home.staged()))
+        .err()
+        .map(|why| why.to_string())
+        .unwrap_or_default()
 }
 
 /// The build at `binary`, as a describing build is run but by itself.
@@ -40,31 +41,73 @@ fn bare(binary: &Path) -> Command {
     Command::new(binary)
 }
 
+fn sh_cmd(script: &str) -> Command {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", script]).stderr(Stdio::piped());
+    cmd
+}
+
+fn log_for(home: &Home, output: BuildOutput) -> (BuildLog, Shown) {
+    let shown = Shown::default();
+    let log = BuildLog::create(home.build_log(), output, Box::new(shown.clone()));
+    (log, shown)
+}
+
+#[cfg(target_os = "linux")]
+fn pid_alive(pid: &str) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        !stat
+            .rsplit(')')
+            .next()
+            .unwrap_or_default()
+            .trim_start()
+            .starts_with('Z')
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn wait_dead(pids: &[&str]) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pids.iter().any(|pid| pid_alive(pid)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_after_file(
+    watched: PathBuf,
+    action: impl FnOnce() + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !watched.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        action();
+    })
+}
+
 #[test]
 fn a_build_is_staged_with_its_report_and_one_that_cannot_describe_itself_is_rejected() {
     let report = "printf 'rig-describe 1\\ncommand\\tstats\\t-\\theadless\\tsession\\tCount\\n' \
                   > \"$RIG_DESCRIBE\"";
     let home = built("staged", report);
-    let staged = stage_on(&home, Staging::Always(&home.staged()));
+    need_ok!(stage_on(&home, Staging::Always(&home.staged())));
     let kept = good_report(&home, &home.staged()).ok().flatten();
-    fs::remove_dir_all(home.root()).ok();
-    assert!(staged.is_ok(), "{staged:?}");
     assert!(kept.is_some_and(|report| report.command("stats").is_some()));
+
     // Two plugins with one command: the describe exits 2, saying why.
     let clash = "echo 'rig: plugins `a` and `b` both add the command `stats`' >&2; exit 2";
     let home = built("clash", clash);
-    let refused = stage_on(&home, Staging::Always(&home.staged())).map_err(|why| why.to_string());
+    let refused = stage_err(&home);
     let rejected = fs::read_to_string(home.rejected()).ok();
-    let (good, staged) = (home.good().exists(), home.staged().exists());
-    let artifact = home.target().join("debug").join(PACKAGE);
-    let stamp = stamp(&artifact).ok();
-    fs::remove_dir_all(home.root()).ok();
-    let refused = refused.err().unwrap_or_default();
+    let stamp = stamp(&artifact(&home)).ok();
     assert!(
         refused.contains("both add the command `stats`"),
         "{refused}"
     );
-    assert!(good && !staged);
+    assert!(home.good().exists() && !home.staged().exists());
     assert_eq!(rejected, stamp);
 }
 
@@ -76,9 +119,7 @@ fn a_build_that_panics_while_describing_itself_says_where_and_why_in_one_line() 
                  deliberate plugin failure\\nnote: run with \\`RUST_BACKTRACE=1\\` environment \
                  variable to display a backtrace\\n\" >&2; exit 101";
     let home = built("panic", panic);
-    let refused = stage_on(&home, Staging::Always(&home.staged())).map_err(|why| why.to_string());
-    fs::remove_dir_all(home.root()).ok();
-    let refused = refused.err().unwrap_or_default();
+    let refused = stage_err(&home);
     let first = refused.lines().next().unwrap_or_default();
     assert!(
         first.contains("panicked at plugins/probe/src/lib.rs:10:9: deliberate plugin failure"),
@@ -92,13 +133,10 @@ fn a_build_that_panics_while_describing_itself_says_where_and_why_in_one_line() 
 /// a directory is in the way.
 #[test]
 fn a_build_that_cannot_be_staged_names_the_step_and_the_file() {
-    let report = "printf 'rig-describe 1\\n' > \"$RIG_DESCRIBE\"";
-    let home = built("unstaged", report);
+    let home = built("unstaged", "printf 'rig-describe 1\\n' > \"$RIG_DESCRIBE\"");
     let in_the_way = home.bin().join("staged.tmp");
     fs::create_dir_all(&in_the_way).ok();
-    let staged = stage_on(&home, Staging::Always(&home.staged())).map_err(|why| why.to_string());
-    fs::remove_dir_all(home.root()).ok();
-    let refused = staged.err().unwrap_or_default();
+    let refused = stage_err(&home);
     let to = format!(" to {}: ", in_the_way.display());
     assert!(
         refused.starts_with("copy ") && refused.contains(&to),
@@ -113,18 +151,19 @@ fn a_build_that_cannot_be_staged_names_the_step_and_the_file() {
 /// staging goes on: it only keeps a crashed build from being retried.
 #[test]
 fn a_known_build_whose_stamp_cannot_be_read_is_named() {
-    let report = "printf 'rig-describe 1\\n' > \"$RIG_DESCRIBE\"";
-    let home = built("unreadable-stamp", report);
+    let home = built(
+        "unreadable-stamp",
+        "printf 'rig-describe 1\\n' > \"$RIG_DESCRIBE\"",
+    );
     let staged = home.bin().join("staged-for-session");
     let rejected = home.rejected();
-    let made = fs::create_dir_all(&rejected);
+    need_ok!(fs::create_dir_all(&rejected));
     let passed = passed_over(&home, &staged).map_err(|why| why.to_string());
-    let restaged = stage_on(&home, Staging::OnlyNew(&staged)).map_err(|why| why.to_string());
-    let restaged = restaged.map(|()| staged.exists());
-    let looped = std::os::unix::fs::symlink(home.staged(), home.staged());
+    let restaged = stage_on(&home, Staging::OnlyNew(&staged))
+        .map(|()| staged.exists())
+        .map_err(|why| why.to_string());
+    need_ok!(std::os::unix::fs::symlink(home.staged(), home.staged()));
     let looping = stage_on(&home, Staging::OnlyNew(&staged)).map_err(|why| why.to_string());
-    fs::remove_dir_all(home.root()).ok();
-    assert!(made.is_ok() && looped.is_ok());
     let read = format!("read {}: ", rejected.display());
     assert!(
         passed.as_ref().is_err_and(|why| why.starts_with(&read)),
@@ -147,7 +186,8 @@ fn a_rebuilt_rejected_build_is_passed_over_out_loud() {
     let home = built("passed-over", report);
     let staged = home.bin().join("staged-for-session");
     let before = passed_over(&home, &staged).ok();
-    let recorded = stamp(&artifact(&home)).map(|stamp| fs::write(home.rejected(), stamp));
+    let stamp = need_ok!(stamp(&artifact(&home)));
+    need_ok!(fs::write(home.rejected(), stamp));
     let restaged = stage_on(&home, Staging::OnlyNew(&staged)).map_err(|why| why.to_string());
     let after = passed_over(&home, &staged).ok();
     let retried = stage_on(&home, Staging::Always(&staged)).is_ok()
@@ -155,8 +195,6 @@ fn a_rebuilt_rejected_build_is_passed_over_out_loud() {
     // The retried build started, so it is the good build that runs.
     let promoted = fs::rename(&staged, home.good()).is_ok()
         && passed_over(&home, &staged).is_ok_and(|passed| !passed);
-    fs::remove_dir_all(home.root()).ok();
-    assert!(matches!(recorded, Ok(Ok(()))), "{recorded:?}");
     assert_eq!(
         (before, restaged, after, retried, promoted),
         (Some(false), Ok(()), Some(true), true, true)
@@ -171,16 +209,14 @@ fn a_build_that_does_not_describe_itself_in_time_is_stopped() {
     );
     let artifact = home.target().join("debug").join(PACKAGE);
     let started = Instant::now();
-    let waited = wait_described(
+    let why = wait_described(
         bare(&artifact),
         &home.root().join("report"),
         Duration::from_millis(200),
-    );
-    fs::remove_dir_all(home.root()).ok();
-    let why = waited
-        .map_err(|why| why.to_string())
-        .err()
-        .unwrap_or_default();
+    )
+    .err()
+    .map(|why| why.to_string())
+    .unwrap_or_default();
     assert!(why.contains("did not describe itself"), "{why}");
     assert!(why.contains("waiting on a license server"), "{why}");
     assert!(started.elapsed() < Duration::from_secs(4));
@@ -198,7 +234,6 @@ fn a_build_whose_child_holds_its_stderr_is_waited_for_within_the_timeout() {
         let mut command = bare(&artifact);
         command.env(rig_harness_protocol::env::DESCRIBE, &report);
         let waited = wait_described(command, &report, timeout).map_err(|why| why.to_string());
-        fs::remove_dir_all(home.root()).ok();
         (waited, started.elapsed())
     };
     let (described, took) = run(
@@ -225,21 +260,14 @@ fn a_launcher_ended_during_a_describe_ends_the_build() {
     use std::os::unix::process::ExitStatusExt;
 
     const PROBE: &str = "RIG_DESCRIBE_INTERRUPT_PROBE";
-    let seen = std::env::temp_dir().join(format!("rig-describe-interrupt-{}", std::process::id()));
     if let Some(seen) = std::env::var_os(PROBE) {
-        let seen = std::path::PathBuf::from(seen);
+        let seen = PathBuf::from(seen);
         let home = built(
             "interrupted",
             &format!("echo $$ > '{}'; exec sleep 30", seen.display()),
         );
         let artifact = home.target().join("debug").join(PACKAGE);
-        let watched = seen.clone();
-        std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !watched.exists() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            std::thread::sleep(Duration::from_millis(50));
+        spawn_after_file(seen, || {
             // SAFETY: plain integers; this run of the test binary is its own.
             unsafe {
                 libc::kill(libc::getpid(), libc::SIGINT);
@@ -253,39 +281,25 @@ fn a_launcher_ended_during_a_describe_ends_the_build() {
         .ok();
         return;
     }
+    let dir = TempDir::created("rig-describe-interrupt", "seen");
+    let seen = dir.join("pid");
     let name = "build::tests::a_launcher_ended_during_a_describe_ends_the_build";
-    let launcher = std::env::current_exe().and_then(|test| {
+    let mut launcher = need_ok!(std::env::current_exe().and_then(|test| {
         Command::new(test)
             .args(["--exact", name, "--test-threads", "1"])
             .env(PROBE, &seen)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-    });
-    let Ok(mut launcher) = launcher else {
-        return assert!(launcher.is_ok());
-    };
+    }));
     let status = launcher.wait();
     let build = fs::read_to_string(&seen).unwrap_or_default();
-    fs::remove_file(&seen).ok();
     let root = format!("rig-describe-interrupted-{}", launcher.id());
     fs::remove_dir_all(std::env::temp_dir().join(root)).ok();
-    let alive = || {
-        fs::read_to_string(format!("/proc/{}/stat", build.trim())).is_ok_and(|stat| {
-            !stat
-                .rsplit(')')
-                .next()
-                .unwrap_or_default()
-                .trim_start()
-                .starts_with('Z')
-        })
-    };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while alive() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let outlived = alive();
-    if outlived && let Ok(pid) = build.trim().parse() {
+    let pid = build.trim();
+    wait_dead(&[pid]);
+    let outlived = pid_alive(pid);
+    if outlived && let Ok(pid) = pid.parse() {
         // SAFETY: plain integers; the build this test started.
         unsafe {
             libc::kill(pid, libc::SIGKILL);
@@ -295,10 +309,7 @@ fn a_launcher_ended_during_a_describe_ends_the_build() {
         status.ok().and_then(|status| status.signal()),
         Some(libc::SIGINT)
     );
-    assert!(
-        !build.trim().is_empty() && !outlived,
-        "the build outlived it"
-    );
+    assert!(!pid.is_empty() && !outlived, "the build outlived it");
 }
 
 /// What a [`BuildLog`] shows, kept for the test to read.
@@ -330,11 +341,8 @@ fn fake_build(
     (output, erase): (BuildOutput, bool),
     stderr: &str,
 ) -> (String, String, BuildFailure) {
-    let root = std::env::temp_dir().join(format!("rig-build-log-{name}-{}", std::process::id()));
-    fs::remove_dir_all(&root).ok();
-    let home = Home::at(&root);
-    let shown = Shown::default();
-    let mut log = BuildLog::create(home.build_log(), output, Box::new(shown.clone()));
+    let home = TempHome::new("rig-build-log", name);
+    let (mut log, shown) = log_for(&home, output);
     log.erase = erase;
     log.headers
         .push("Building the rig agent (first run)…".to_owned());
@@ -347,7 +355,6 @@ fn fake_build(
     let reason: Box<dyn std::error::Error> = "cargo could not build the agent".into();
     let failure = log.fail(FailedAt::Build, &*reason);
     let logged = fs::read_to_string(home.build_log()).unwrap_or_default();
-    fs::remove_dir_all(&root).ok();
     assert!(matches!(ran, Ok(true)), "{ran:?}");
     (shown.text(), logged, failure)
 }
@@ -368,14 +375,11 @@ fn builds_stay_quiet_when_idle_and_log_only_shows_one_line_during_work() {
     for line in cargo.lines() {
         assert!(logged.contains(line), "{logged:?}");
     }
-    // Nothing showed the errors, so the failure tells them, and the log.
     assert!(
         told.contains("error: boom") && told.contains("build.log"),
         "{told}"
     );
-    // A build with nothing to do says nothing at all.
     let finished = "    Finished x\r\n";
-    // Nor does one that waited a moment for another cargo's lock.
     let blocked = format!("    Blocking waiting for file lock on package cache\n{finished}");
     for output in [BuildOutput::LogOnly, BuildOutput::Live] {
         let (shown, logged, _) = fake_build("noop", (output, false), finished);
@@ -392,25 +396,12 @@ fn builds_stay_quiet_when_idle_and_log_only_shows_one_line_during_work() {
 /// not repeat cargo's error after rig's words.
 #[test]
 fn a_failure_rig_explains_does_not_repeat_cargos_error() {
-    let root = std::env::temp_dir().join(format!("rig-build-explained-{}", std::process::id()));
-    fs::remove_dir_all(&root).ok();
-    let home = Home::at(&root);
-    let mut log = BuildLog::create(
-        home.build_log(),
-        BuildOutput::Live,
-        Box::new(Shown::default()),
-    );
-    let mut cargo = Command::new("sh");
-    cargo
-        .args([
-            "-c",
-            "echo 'error: failed to select a version for `bevy_ecs`.' >&2",
-        ])
-        .stderr(Stdio::piped());
+    let home = TempHome::new("rig-build", "explained");
+    let (mut log, _) = log_for(&home, BuildOutput::Live);
+    let cargo = sh_cmd("echo 'error: failed to select a version for `bevy_ecs`.' >&2");
     assert!(log.run(cargo).is_ok());
     let why = Explained("a plugin asks for a Bevy that is not this agent's.".to_owned());
     let failure = log.fail(FailedAt::Build, &why);
-    fs::remove_dir_all(&root).ok();
     for told in [failure.to_string(), failure.told(BuildOutput::LogOnly)] {
         assert!(told.starts_with("a plugin asks for a Bevy"), "{told}");
         assert!(!told.contains("failed to select"), "{told}");
@@ -422,14 +413,8 @@ fn a_failure_rig_explains_does_not_repeat_cargos_error() {
 /// whole reason on one line, while the reason itself keeps its lines.
 #[test]
 fn an_explained_failure_is_one_line_for_reload() {
-    let root = std::env::temp_dir().join(format!("rig-build-explains-{}", std::process::id()));
-    let log = || {
-        BuildLog::create(
-            Home::at(&root).build_log(),
-            BuildOutput::Live,
-            Box::new(Shown::default()),
-        )
-    };
+    let home = TempHome::new("rig-build", "explains");
+    let log = || log_for(&home, BuildOutput::Live).0;
     let pins = [
         "a/Cargo.toml:7: x".to_owned(),
         "b/Cargo.toml:7: y".to_owned(),
@@ -442,7 +427,6 @@ fn an_explained_failure_is_one_line_for_reload() {
         FailedAt::Build,
         &*Box::<dyn std::error::Error>::from("cargo failed"),
     );
-    fs::remove_dir_all(&root).ok();
     let [a, b] = &pins;
     let kept = format!("{BEVY_VERSION}:\n  {a}\n  {b}\ncargo failed.");
     assert!(reason.ends_with(&kept), "{reason}");
@@ -454,9 +438,6 @@ fn an_explained_failure_is_one_line_for_reload() {
     assert_eq!(plain.explanation(), None);
 }
 
-/// Real cargo 1.97 output, with its paths shortened and the agent's Bevy
-/// written `AGENT`: a plugin's `bevy_app = "=0.20.0"`, where cargo names the
-/// agent's requirement.
 const PIN_CONFLICT: &str = r#"error: failed to select a version for `bevy_app`.
     ... required by package `rig-basics v0.46.0 (/h/core)`
     ... which satisfies path dependency `rig-basics` of package `agent v0.0.0 (/h/agent)`
@@ -465,26 +446,15 @@ versions that meet the requirements `=AGENT` are: AGENT
 all possible versions conflict with previously selected packages
 
   previously selected package `bevy_app v0.20.0`
-    ... which satisfies dependency `bevy_app = "=0.20.0"` of package `pin_plugin v0.1.0 (/h/plug)`
+    ... which satisfies dependency `bevy_app = "REQ"` of package `pin_plugin v0.1.0 (/h/plug)`
     ... which satisfies path dependency `pin_plugin` of package `agent v0.0.0 (/h/agent)`
 
 failed to select a version for `bevy_app` which could resolve this conflict
 "#;
 
-/// The same for `bevy_app = ">=0.20.0, <0.20.1"`.
-const RANGE_CONFLICT: &str = r#"error: failed to select a version for `bevy_app`.
-    ... required by package `rig-basics v0.46.0 (/h/core)`
-    ... which satisfies path dependency `rig-basics` of package `agent v0.0.0 (/h/agent)`
-versions that meet the requirements `=AGENT` are: AGENT
-
-all possible versions conflict with previously selected packages
-
-  previously selected package `bevy_app v0.20.0`
-    ... which satisfies dependency `bevy_app = ">=0.20.0, <0.20.1"` of package `pin_plugin v0.1.0 (/h/plug)`
-    ... which satisfies path dependency `pin_plugin` of package `agent v0.0.0 (/h/agent)`
-
-failed to select a version for `bevy_app` which could resolve this conflict
-"#;
+fn conflict_req(req: &str) -> String {
+    real(PIN_CONFLICT).replace("REQ", req)
+}
 
 /// A range with several versions, none the agent's: cargo names the
 /// plugin's requirement and the agent's Bevy as selected.
@@ -554,8 +524,7 @@ fn real(cargo: &str) -> String {
 /// beside a plugin's unrelated Bevy pin.
 #[test]
 fn only_a_bevy_version_conflict_is_explained_by_a_bevy_requirement() {
-    let root = std::env::temp_dir().join(format!("rig-unresolved-{}", std::process::id()));
-    fs::remove_dir_all(&root).ok();
+    let root = TempDir::new("rig-unresolved", "conflict");
     manifest_at(
         &root,
         "[package]\nname = \"plugin\"\n\n[dependencies]\nbevy_reflect = \"0.18\"\n",
@@ -565,8 +534,11 @@ fn only_a_bevy_version_conflict_is_explained_by_a_bevy_requirement() {
         let failure = unresolved("cargo failed".into(), &lines, local.iter().copied(), "");
         failure.is::<Explained>().then(|| failure.to_string())
     };
-    // Nothing in the agent reads a git plugin's manifest: cargo's words name it.
-    for cargo in [PIN_CONFLICT, RANGE_CONFLICT, PLUGIN_SIDE_CONFLICT].map(real) {
+    for cargo in [
+        conflict_req("=0.20.0"),
+        conflict_req(">=0.20.0, <0.20.1"),
+        real(PLUGIN_SIDE_CONFLICT),
+    ] {
         let told = reason(&cargo, &[]).unwrap_or_default();
         assert!(told.starts_with("a plugin must write"), "{cargo}\n{told}");
         assert!(told.contains("bevy_app"), "{cargo}\n{told}");
@@ -583,8 +555,7 @@ fn only_a_bevy_version_conflict_is_explained_by_a_bevy_requirement() {
         "error: failed to parse manifest at `/home/me/bevy/Cargo.toml`".to_owned(),
         "    Updating crates.io index".to_owned(),
     ];
-    let other = other.map(|cargo| reason(&cargo, &[root.as_path()]));
-    fs::remove_dir_all(&root).ok();
+    let other = other.map(|cargo| reason(&cargo, &[root.path()]));
     assert_eq!(other, [const { None }; 9]);
 }
 
@@ -593,8 +564,7 @@ fn only_a_bevy_version_conflict_is_explained_by_a_bevy_requirement() {
 /// the first, which is a plugin too: each manifest is named, once.
 #[test]
 fn a_bevy_conflict_names_the_pins_of_the_crates_a_path_plugin_depends_on_by_path() {
-    let root = std::env::temp_dir().join(format!("rig-unresolved-paths-{}", std::process::id()));
-    fs::remove_dir_all(&root).ok();
+    let root = TempDir::new("rig-unresolved", "paths");
     let pinned = |more: &str| {
         format!(
             "[package]\nname = \"dep\"\n\n[dependencies]\n\
@@ -610,10 +580,14 @@ fn a_bevy_conflict_names_the_pins_of_the_crates_a_path_plugin_depends_on_by_path
     let two_built = "\n[build-dependencies]\ntwo = { path = \"../two\", package = \"dep\" }\n";
     manifest_at(&one, &pinned(two_built));
     manifest_at(&two, &pinned(""));
-    let lines: Vec<String> = real(PIN_CONFLICT).lines().map(str::to_owned).collect();
-    let local = [plugin.as_path(), one.as_path()];
-    let told = unresolved("cargo failed".into(), &lines, local, "").to_string();
-    fs::remove_dir_all(&root).ok();
+    let lines: Vec<String> = conflict_req("=0.20.0").lines().map(str::to_owned).collect();
+    let told = unresolved(
+        "cargo failed".into(),
+        &lines,
+        [plugin.as_path(), one.as_path()],
+        "",
+    )
+    .to_string();
     assert!(told.starts_with("a plugin must write"), "{told}");
     for dependency in [one, two] {
         let line = format!(
@@ -628,24 +602,14 @@ fn a_bevy_conflict_names_the_pins_of_the_crates_a_path_plugin_depends_on_by_path
 /// command of the same build is silent for long.
 #[test]
 fn a_wait_for_cargos_lock_ends_with_its_command() {
-    let root = std::env::temp_dir().join(format!("rig-build-log-two-{}", std::process::id()));
-    let home = Home::at(&root);
-    let shown = Shown::default();
-    let mut log = BuildLog::create(
-        home.build_log(),
-        BuildOutput::LogOnly,
-        Box::new(shown.clone()),
-    );
-    let commands = [
+    let home = TempHome::new("rig-build-log", "two");
+    let (mut log, shown) = log_for(&home, BuildOutput::LogOnly);
+    for script in [
         "printf '    Blocking waiting for file lock on build directory\\n' >&2",
         "sleep 4",
-    ];
-    for script in commands {
-        let mut cargo = Command::new("sh");
-        cargo.args(["-c", script]).stderr(Stdio::piped());
-        assert!(log.run(cargo).is_ok_and(|status| status.success()));
+    ] {
+        assert!(log.run(sh_cmd(script)).is_ok_and(|status| status.success()));
     }
-    fs::remove_dir_all(&root).ok();
     assert_eq!(shown.text(), "");
 }
 
@@ -653,22 +617,12 @@ fn a_wait_for_cargos_lock_ends_with_its_command() {
 /// time, while cargo still prints nothing.
 #[test]
 fn a_long_wait_for_cargos_lock_is_said_while_it_lasts() {
-    let root = std::env::temp_dir().join(format!("rig-build-log-wait-{}", std::process::id()));
-    let home = Home::at(&root);
-    let shown = Shown::default();
-    let mut log = BuildLog::create(
-        home.build_log(),
-        BuildOutput::LogOnly,
-        Box::new(shown.clone()),
-    );
-    let mut cargo = Command::new("sh");
+    let home = TempHome::new("rig-build-log", "wait");
+    let (mut log, shown) = log_for(&home, BuildOutput::LogOnly);
     let script = "printf '    Blocking waiting for file lock on build directory\\n' >&2; \
                   sleep 4; printf '    Finished in 4s\\n' >&2";
-    cargo.args(["-c", script]).stderr(Stdio::piped());
     let started = Instant::now();
-    let ran = log.run(cargo);
-    fs::remove_dir_all(&root).ok();
-    assert!(ran.is_ok_and(|status| status.success()));
+    assert!(log.run(sh_cmd(script)).is_ok_and(|status| status.success()));
     assert!(started.elapsed() >= Duration::from_secs(4));
     let text = shown.text();
     assert!(
@@ -683,20 +637,10 @@ fn a_long_wait_for_cargos_lock_is_said_while_it_lasts() {
 #[cfg(target_os = "linux")]
 #[test]
 fn cargo_starts_with_no_signal_blocked() {
-    let root = std::env::temp_dir().join(format!("rig-build-mask-{}", std::process::id()));
-    let home = Home::at(&root);
-    let mut log = BuildLog::create(
-        home.build_log(),
-        BuildOutput::LogOnly,
-        Box::new(Shown::default()),
-    );
-    let mut cargo = Command::new("sh");
-    cargo
-        .args(["-c", "grep SigBlk /proc/self/status >&2"])
-        .stderr(Stdio::piped());
-    let ran = log.run(cargo);
+    let home = TempHome::new("rig-build", "mask");
+    let (mut log, _) = log_for(&home, BuildOutput::LogOnly);
+    let ran = log.run(sh_cmd("grep SigBlk /proc/self/status >&2"));
     let logged = fs::read_to_string(home.build_log()).unwrap_or_default();
-    fs::remove_dir_all(&root).ok();
     assert!(ran.is_ok_and(|status| status.success()));
     let blocked = logged
         .lines()
@@ -712,37 +656,20 @@ fn cargo_starts_with_no_signal_blocked() {
 fn an_ignored_hangup_stays_ignored_through_a_build() {
     const PROBE: &str = "RIG_IGNORED_HANGUP_PROBE";
     if std::env::var_os(PROBE).is_none() {
-        let name = "build::tests::an_ignored_hangup_stays_ignored_through_a_build";
-        let output = std::env::current_exe().and_then(|test| {
-            Command::new(test)
-                .args(["--exact", name, "--test-threads", "1"])
-                .env(PROBE, "1")
-                .output()
-        });
-        let ran = output.is_ok_and(|output| {
-            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed")
-        });
-        assert!(ran, "the run with SIGHUP ignored failed");
+        assert_probe_passes(
+            "build::tests::an_ignored_hangup_stays_ignored_through_a_build",
+            &[(PROBE, std::ffi::OsStr::new("1"))],
+        );
         return;
     }
     // SAFETY: plain calls; this run of the test binary is this test's own.
     unsafe {
         libc::signal(libc::SIGHUP, libc::SIG_IGN);
     }
-    let root = std::env::temp_dir().join(format!("rig-build-hangup-{}", std::process::id()));
-    let home = Home::at(&root);
-    let mut log = BuildLog::create(
-        home.build_log(),
-        BuildOutput::LogOnly,
-        Box::new(Shown::default()),
-    );
-    let mut cargo = Command::new("sh");
-    cargo
-        .args(["-c", "grep SigIgn /proc/self/status >&2"])
-        .stderr(Stdio::piped());
-    let ran = log.run(cargo);
+    let home = TempHome::new("rig-build", "hangup");
+    let (mut log, _) = log_for(&home, BuildOutput::LogOnly);
+    let ran = log.run(sh_cmd("grep SigIgn /proc/self/status >&2"));
     let logged = fs::read_to_string(home.build_log()).unwrap_or_default();
-    fs::remove_dir_all(&root).ok();
     assert!(ran.is_ok_and(|status| status.success()));
     let ignored = logged
         .lines()
@@ -771,29 +698,17 @@ fn a_launcher_leading_its_session_keeps_cargo_in_its_group() {
     use std::os::unix::process::ExitStatusExt;
 
     const PROBE: &str = "RIG_SESSION_LEADER_PROBE";
-    let seen = std::env::temp_dir().join(format!("rig-build-leader-{}", std::process::id()));
     if let Some(seen) = std::env::var_os(PROBE) {
-        let seen = std::path::PathBuf::from(seen);
-        let root = seen.with_extension("home");
-        let home = Home::at(&root);
-        let mut log = BuildLog::create(
-            home.build_log(),
-            BuildOutput::LogOnly,
-            Box::new(Shown::default()),
-        );
-        let mut cargo = Command::new("sh");
+        let seen = PathBuf::from(seen);
+        let home = Home::at(seen.with_extension("home"));
+        let (mut log, _) = log_for(&home, BuildOutput::LogOnly);
         // "cargo" ignores SIGTERM, from before it says it is ready; what it
         // started does not.
         let script = "trap '' TERM; (trap - TERM; exec sleep 30) & \
                       echo $(ps -o pgid= -p $$) $! $$ > \"$0\"; wait";
-        cargo.args(["-c", script]).arg(&seen).stderr(Stdio::piped());
-        let watched = seen.clone();
-        std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !watched.exists() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            std::thread::sleep(Duration::from_millis(50));
+        let mut cargo = sh_cmd(script);
+        cargo.arg(&seen);
+        spawn_after_file(seen, || {
             // SAFETY: plain integers; this run of the test binary is its own.
             unsafe {
                 libc::kill(libc::getpid(), libc::SIGTERM);
@@ -802,8 +717,10 @@ fn a_launcher_leading_its_session_keeps_cargo_in_its_group() {
         log.run(cargo).ok();
         return;
     }
+    let dir = TempDir::created("rig-build", "leader");
+    let seen = dir.join("seen");
     let name = "build::tests::a_launcher_leading_its_session_keeps_cargo_in_its_group";
-    let launcher = std::env::current_exe().and_then(|test| {
+    let mut launcher = need_ok!(std::env::current_exe().and_then(|test| {
         Command::new("setsid")
             .arg(test)
             .args(["--exact", name, "--test-threads", "1"])
@@ -811,44 +728,26 @@ fn a_launcher_leading_its_session_keeps_cargo_in_its_group() {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-    });
-    let Ok(mut launcher) = launcher else {
-        return assert!(launcher.is_ok());
-    };
+    }));
     let status = launcher.wait();
     let ids = fs::read_to_string(&seen).unwrap_or_default();
-    fs::remove_file(&seen).ok();
-    fs::remove_dir_all(seen.with_extension("home")).ok();
     let mut ids = ids.split_whitespace();
     let (group, sleep, cargo) = (
         ids.next().unwrap_or_default(),
         ids.next().unwrap_or_default(),
         ids.next().unwrap_or_default(),
     );
-    let alive = |pid: &str| {
-        fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
-            !stat
-                .rsplit(')')
-                .next()
-                .unwrap_or_default()
-                .trim_start()
-                .starts_with('Z')
-        })
-    };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while (alive(sleep) || alive(cargo)) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_dead(&[sleep, cargo]);
     assert_eq!(
         status.ok().and_then(|status| status.signal()),
         Some(libc::SIGTERM)
     );
     assert_eq!(group, launcher.id().to_string());
     assert!(
-        !sleep.is_empty() && !alive(sleep),
+        !sleep.is_empty() && !pid_alive(sleep),
         "cargo's child outlived it"
     );
-    assert!(!cargo.is_empty() && !alive(cargo), "cargo outlived it");
+    assert!(!cargo.is_empty() && !pid_alive(cargo), "cargo outlived it");
 }
 
 /// Stopping the build, as a signal that ends the launcher does, kills
@@ -856,62 +755,28 @@ fn a_launcher_leading_its_session_keeps_cargo_in_its_group() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_stopped_build_leaves_nothing_running() {
-    let root = std::env::temp_dir().join(format!("rig-build-stop-{}", std::process::id()));
-    fs::create_dir_all(&root).ok();
-    let home = Home::at(&root);
-    let pid = root.join("compiler.pid");
-    let mut log = BuildLog::create(
-        home.build_log(),
-        BuildOutput::LogOnly,
-        Box::new(Shown::default()),
-    );
-    let mut cargo = Command::new("sh");
+    let home = TempHome::created("rig-build", "stop");
+    let pid = home.root().join("compiler.pid");
+    let (mut log, _) = log_for(&home, BuildOutput::LogOnly);
     let script = format!("sleep 60 & echo $! > '{}'; wait", pid.display());
-    cargo.args(["-c", &script]).stderr(Stdio::piped());
-    let watched = pid.clone();
-    let stopper = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !watched.exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        std::thread::sleep(Duration::from_millis(50));
-        stop::kill();
-    });
-    let ran = log.run(cargo);
+    let stopper = spawn_after_file(pid.clone(), stop::kill);
+    let ran = log.run(sh_cmd(&script));
     assert!(stopper.join().is_ok());
     let compiler = fs::read_to_string(&pid).unwrap_or_default();
-    let alive = || {
-        fs::read_to_string(format!("/proc/{}/stat", compiler.trim())).is_ok_and(|stat| {
-            !stat
-                .rsplit(')')
-                .next()
-                .unwrap_or_default()
-                .trim_start()
-                .starts_with('Z')
-        })
-    };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while alive() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    fs::remove_dir_all(&root).ok();
+    let compiler = compiler.trim();
+    wait_dead(&[compiler]);
     assert!(ran.is_ok_and(|status| !status.success()));
-    assert!(!compiler.trim().is_empty() && !alive());
+    assert!(!compiler.is_empty() && !pid_alive(compiler));
 }
 
 #[test]
 fn a_live_build_shows_cargo_as_it_writes_erasing_each_redrawn_line_on_a_terminal() {
-    // The bar's tail outlived a shorter line after it: `… in 4.57s)`. A
-    // line ended by `\r\n` stays.
     let cargo = "   Compiling a v1.0.0\nerror: boom\r\n    Building [=> ] 1/2: a(bin)\r    Finished in 1s\n";
     let erased = cargo.replace("\r    Finished", "\r\x1b[K    Finished");
     let headers = "Building the rig agent (first run)…\nCompiling the agent…\n";
     let (shown, _, failure) = fake_build("live", (BuildOutput::Live, true), cargo);
-    let told = failure.told(BuildOutput::Live);
     assert_eq!(shown, format!("{headers}{erased}"));
-    // The terminal showed the errors; the failure is one line.
-    assert_eq!(told.lines().count(), 1, "{told}");
-    // Redirected, it is passed on as it came.
+    assert_eq!(failure.told(BuildOutput::Live).lines().count(), 1);
     let (shown, _, _) = fake_build("redirected", (BuildOutput::Live, false), cargo);
     assert_eq!(shown, format!("{headers}{cargo}"));
     let held = concat!(
@@ -936,13 +801,11 @@ fn a_live_build_shows_cargo_as_it_writes_erasing_each_redrawn_line_on_a_terminal
         "{shown:?}"
     );
     assert_eq!(shown.matches("Finished").count(), 1, "{shown:?}");
-    // A redrawn frame is shown, and only a line a `\n` ends is logged.
     let cargo = " Downloading 2 crates\r   Compiling a v1.0.0\r\n";
     let (shown, logged, _) = fake_build("frames", (BuildOutput::Live, false), cargo);
     assert_eq!(shown, format!("{headers}{cargo}"));
     assert!(!logged.contains("Downloading"), "{logged:?}");
     assert!(logged.contains("   Compiling a v1.0.0\n"), "{logged:?}");
-    // Any other line a `\r` ends is logged, and a failure tells it.
     let cargo = "error: SDK missing\rset SDK_ROOT\nerror: linker helper was not found\r";
     for output in [BuildOutput::Live, BuildOutput::LogOnly] {
         let (shown, logged, failure) = fake_build("cr", (output, false), cargo);
@@ -959,15 +822,12 @@ fn a_live_build_shows_cargo_as_it_writes_erasing_each_redrawn_line_on_a_terminal
 
 #[test]
 fn a_crlf_split_between_two_reads_is_not_erased() {
-    let name = format!("rig-build-log-split-{}", std::process::id());
-    let home = Home::at(std::env::temp_dir().join(name));
-    let shown = Shown::default();
-    let mut log = BuildLog::create(home.build_log(), BuildOutput::Live, Box::new(shown.clone()));
+    let home = TempHome::new("rig-build-log", "split");
+    let (mut log, shown) = log_for(&home, BuildOutput::Live);
     log.erase = true;
     for chunk in [&b"one\r"[..], b"\ntwo\r", b"three\n"] {
         log.show(chunk);
     }
-    fs::remove_dir_all(home.root()).ok();
     assert_eq!(shown.text(), "one\r\ntwo\r\x1b[Kthree\n");
 }
 
@@ -978,16 +838,9 @@ fn bevy() -> BTreeSet<String> {
         .into()
 }
 
-/// Writes `manifest` as the `Cargo.toml` of `dir`.
-fn manifest_at(dir: &Path, manifest: &str) {
-    fs::create_dir_all(dir).ok();
-    fs::write(dir.join("Cargo.toml"), manifest).ok();
-}
-
 #[test]
 fn a_plugins_bevy_requirement_the_agents_bevy_does_not_meet_is_named_with_its_table_and_line() {
-    let root = std::env::temp_dir().join(format!("rig-bevy-pins-{}", std::process::id()));
-    fs::remove_dir_all(&root).ok();
+    let root = TempDir::new("rig-bevy", "pins");
     let dirs = [
         "old",
         "ranged",
@@ -1004,7 +857,6 @@ fn a_plugins_bevy_requirement_the_agents_bevy_does_not_meet_is_named_with_its_ta
          bevy_ecs = { version = \"=0.20.0\", default-features = false }\n\
          bevy_reflect = { version = \"=0.20.0\", default-features = false }\n",
     );
-    // Met, or not Bevy's own: a crate of Bevy's ecosystem at its own version.
     manifest_at(
         ranged,
         "[package]\nname = \"ranged\"\n\n[dependencies]\n\
@@ -1016,7 +868,6 @@ fn a_plugins_bevy_requirement_the_agents_bevy_does_not_meet_is_named_with_its_ta
         table,
         "[package]\nname = \"table\"\n\n[dependencies.bevy_app]\nversion = \"0.19\"\n",
     );
-    // A met requirement first, the pin in a target's table after it.
     manifest_at(
         target,
         "[package]\nname = \"target\"\n\n[dependencies]\nbevy_ecs = \"0.20\"\n\n\
@@ -1037,37 +888,40 @@ fn a_plugins_bevy_requirement_the_agents_bevy_does_not_meet_is_named_with_its_ta
         "[package]\nname = \"member\"\n\n[dependencies]\nbevy_reflect = { workspace = true }\n",
     );
     let pins = bevy_pins(dirs.iter().map(PathBuf::as_path), &bevy());
-    let file = |dir: &Path| dir.join("Cargo.toml").display().to_string();
+    let pin = |dir: &Path, line: u32, text: &str| {
+        format!("{}:{line}: {text}", dir.join("Cargo.toml").display())
+    };
     assert_eq!(
         pins,
         [
-            format!(
-                "{}:6: [dependencies] bevy_ecs = {{ version = \"=0.20.0\", default-features = false }}",
-                file(old)
+            pin(
+                old,
+                6,
+                "[dependencies] bevy_ecs = { version = \"=0.20.0\", default-features = false }"
             ),
-            format!(
-                "{}:7: [dependencies] bevy_reflect = {{ version = \"=0.20.0\", default-features = false }}",
-                file(old)
+            pin(
+                old,
+                7,
+                "[dependencies] bevy_reflect = { version = \"=0.20.0\", default-features = false }"
             ),
-            format!(
-                "{}:5: [dependencies.bevy_app] version = \"0.19\"",
-                file(table)
+            pin(table, 5, "[dependencies.bevy_app] version = \"0.19\""),
+            pin(
+                target,
+                8,
+                "[target.'cfg(unix)'.dependencies] bevy_ecs = \"=0.20.0\""
             ),
-            format!(
-                "{}:8: [target.'cfg(unix)'.dependencies] bevy_ecs = \"=0.20.0\"",
-                file(target)
+            pin(
+                renamed,
+                5,
+                "[dependencies] ecs = { package = \"bevy_ecs\", version = \"=0.20.0\" }"
             ),
-            format!(
-                "{}:5: [dependencies] ecs = {{ package = \"bevy_ecs\", version = \"=0.20.0\" }}",
-                file(renamed)
-            ),
-            format!(
-                "{}:5: [workspace.dependencies] bevy_reflect = \"=0.20.0\"",
-                file(&root.join("workspace"))
+            pin(
+                &root.join("workspace"),
+                5,
+                "[workspace.dependencies] bevy_reflect = \"=0.20.0\""
             ),
         ]
     );
-    fs::remove_dir_all(&root).ok();
 }
 
 /// Bevy's own crates are the ones a plugin names, and each `bevy_*` crate
@@ -1090,8 +944,7 @@ fn bevys_own_crates_are_named_and_read_from_the_lock_at_any_bevy_version() {
 /// directory here, before any directory above it.
 #[test]
 fn an_inherited_bevy_pin_is_found_in_the_workspace_the_package_names() {
-    let root = std::env::temp_dir().join(format!("rig-bevy-ws-{}", std::process::id()));
-    fs::remove_dir_all(&root).ok();
+    let root = TempDir::new("rig-bevy", "ws");
     let (ws, member) = (root.join("ws"), root.join("member"));
     manifest_at(
         &root,
@@ -1107,7 +960,6 @@ fn an_inherited_bevy_pin_is_found_in_the_workspace_the_package_names() {
          bevy_ecs.workspace = true\n",
     );
     let pins = bevy_pins([member.as_path()], &bevy());
-    fs::remove_dir_all(&root).ok();
     assert_eq!(
         pins,
         [format!(
@@ -1124,33 +976,38 @@ fn an_inherited_bevy_pin_is_found_in_the_workspace_the_package_names() {
 /// have changed since, is built again.
 #[test]
 fn a_safe_build_is_reused_only_from_crates_io_while_it_describes_itself() {
-    let root = std::env::temp_dir().join(format!("rig-safe-cache-{}", std::process::id()));
-    fs::remove_dir_all(&root).ok();
-    let home = Home::at(&root);
-    let describing = "#!/bin/sh\n[ -n \"$RIG_DESCRIBE\" ] || exit 0\nprintf 'rig-describe 1\\n' > \"$RIG_DESCRIBE\"\n";
-    let current = (|| -> Result<Vec<bool>, Box<dyn Error>> {
-        let launch = crate::test_launch(&home, Path::new("/opt/rig/bin/rig"))?;
-        let checkout = RigSource::Local(root.clone());
-        fs::create_dir_all(home.bin())?;
-        fs::write(safe(&home), describing)?;
-        fs::set_permissions(safe(&home), std::fs::Permissions::from_mode(0o755))?;
-        fs::write(safe_version(&home), safe_stamp(&RigSource::Registry))?;
-        let mut current = vec![safe_is_current(&launch, &RigSource::Registry)];
-        fs::write(safe_version(&home), safe_stamp(&checkout))?;
-        current.push(safe_is_current(&launch, &checkout));
-        fs::write(safe_version(&home), safe_stamp(&RigSource::Registry))?;
-        fs::set_permissions(safe(&home), std::fs::Permissions::from_mode(0o644))?;
-        current.push(safe_is_current(&launch, &RigSource::Registry));
-        fs::write(safe(&home), "\x7fELF")?;
-        fs::set_permissions(safe(&home), std::fs::Permissions::from_mode(0o755))?;
-        current.push(safe_is_current(&launch, &RigSource::Registry));
-        fs::write(safe(&home), "")?;
-        current.push(safe_is_current(&launch, &RigSource::Registry));
-        Ok(current)
-    })();
-    fs::remove_dir_all(&root).ok();
-    let current = current.map_err(|why| why.to_string());
-    assert_eq!(current, Ok(vec![true, false, false, false, false]));
+    let home = TempHome::new("rig-safe", "cache");
+    let launch = need_ok!(crate::test_launch(&home, Path::new(LAUNCHER)));
+    let checkout = RigSource::Local(home.root().to_path_buf());
+    need_ok!(write_script(
+        &safe(&home),
+        "[ -n \"$RIG_DESCRIBE\" ] || exit 0\nprintf 'rig-describe 1\\n' > \"$RIG_DESCRIBE\"",
+    ));
+    need_ok!(fs::write(
+        safe_version(&home),
+        safe_stamp(&RigSource::Registry)
+    ));
+    let mut current = vec![safe_is_current(&launch, &RigSource::Registry)];
+    need_ok!(fs::write(safe_version(&home), safe_stamp(&checkout)));
+    current.push(safe_is_current(&launch, &checkout));
+    need_ok!(fs::write(
+        safe_version(&home),
+        safe_stamp(&RigSource::Registry)
+    ));
+    need_ok!(fs::set_permissions(
+        safe(&home),
+        std::fs::Permissions::from_mode(0o644)
+    ));
+    current.push(safe_is_current(&launch, &RigSource::Registry));
+    need_ok!(fs::write(safe(&home), "\x7fELF"));
+    need_ok!(fs::set_permissions(
+        safe(&home),
+        std::fs::Permissions::from_mode(0o755)
+    ));
+    current.push(safe_is_current(&launch, &RigSource::Registry));
+    need_ok!(fs::write(safe(&home), ""));
+    current.push(safe_is_current(&launch, &RigSource::Registry));
+    assert_eq!(current, [true, false, false, false, false]);
 }
 
 /// A safe build of an older launcher that a signal stopped kept the
@@ -1159,34 +1016,36 @@ fn a_safe_build_is_reused_only_from_crates_io_while_it_describes_itself() {
 /// and removes what that build left.
 #[test]
 fn an_older_stopped_safe_build_leaves_the_projects_lock_files_for_the_next_build() {
-    let root = std::env::temp_dir().join(format!("rig-safe-locks-{}", std::process::id()));
-    fs::remove_dir_all(&root).ok();
-    let home = Home::at(&root);
-    let after = (|| -> Result<_, Box<dyn Error>> {
-        let kept = home.root().join("kept-locks");
-        fs::create_dir_all(&kept)?;
-        fs::create_dir_all(home.root().join("kept-locks.old"))?;
-        fs::write(kept.join("Cargo.lock"), "user's lock")?;
-        fs::create_dir_all(home.project())?;
-        fs::write(home.project().join("Cargo.lock"), "the safe build's")?;
-        fs::write(
-            home.settings(),
-            "[plugins]\nenable = [\"rig_basics::gone::GonePlugin\"]\n",
-        )?;
-        let launch = crate::test_launch(&home, Path::new("/opt/rig/bin/rig"))?;
-        let built = compile(
-            &launch,
-            Staging::Always(&home.staged()),
-            BuildOutput::LogOnly,
-            None,
-        );
-        let lock = fs::read_to_string(home.project().join("Cargo.lock"))?;
-        let left = ["kept-locks", "kept-locks.old"].map(|name| home.root().join(name).exists());
-        Ok((built.is_err(), lock, left))
-    })();
-    fs::remove_dir_all(&root).ok();
-    let after = after.map_err(|why| why.to_string());
-    assert_eq!(after, Ok((true, "user's lock".to_owned(), [false, false])));
+    let home = TempHome::new("rig-safe", "locks");
+    let kept = home.root().join("kept-locks");
+    need_ok!(fs::create_dir_all(&kept));
+    need_ok!(fs::create_dir_all(home.root().join("kept-locks.old")));
+    need_ok!(fs::write(kept.join("Cargo.lock"), "user's lock"));
+    need_ok!(fs::create_dir_all(home.project()));
+    need_ok!(fs::write(
+        home.project().join("Cargo.lock"),
+        "the safe build's"
+    ));
+    need_ok!(fs::write(
+        home.settings(),
+        "[plugins]\nenable = [\"rig_basics::gone::GonePlugin\"]\n",
+    ));
+    let launch = need_ok!(crate::test_launch(&home, Path::new(LAUNCHER)));
+    let built = compile(
+        &launch,
+        Staging::Always(&home.staged()),
+        BuildOutput::LogOnly,
+        None,
+    );
+    assert!(built.is_err());
+    assert_eq!(
+        need_ok!(fs::read_to_string(home.project().join("Cargo.lock"))),
+        "user's lock"
+    );
+    assert_eq!(
+        ["kept-locks", "kept-locks.old"].map(|name| home.root().join(name).exists()),
+        [false, false]
+    );
 }
 
 /// Edge cases of legacy `kept-locks` recovery: missing `project/` with a
@@ -1196,198 +1055,162 @@ fn an_older_stopped_safe_build_leaves_the_projects_lock_files_for_the_next_build
 /// failing closed without discarding `kept-locks/`.
 #[test]
 fn recover_kept_locks_handles_missing_project_empty_backup_and_failure() {
-    let root = std::env::temp_dir().join(format!("rig-recover-edges-{}", std::process::id()));
-    fs::remove_dir_all(&root).ok();
-    let result = (|| -> Result<(), Box<dyn Error>> {
-        // 1. Populated kept-locks with project/ absent creates project/ and restores both files.
-        let h1 = Home::at(root.join("missing-project"));
-        fs::create_dir_all(h1.root().join("kept-locks"))?;
-        fs::create_dir_all(h1.root().join("kept-locks.tmp"))?;
-        fs::write(h1.root().join("kept-locks/Cargo.lock"), "restored lock")?;
-        fs::write(
-            h1.root().join("kept-locks/Cargo.lock.seed"),
-            "restored seed",
-        )?;
-        recover_kept_locks(&h1)?;
-        assert_eq!(
-            fs::read_to_string(h1.project().join("Cargo.lock"))?,
-            "restored lock"
+    use std::os::unix::fs::symlink;
+
+    let root = TempDir::new("rig-recover", "edges");
+
+    let put = |path: PathBuf, text: &str| {
+        if let Some(p) = path.parent() {
+            assert!(fs::create_dir_all(p).is_ok());
+        }
+        assert!(fs::write(path, text).is_ok());
+    };
+    let read = |path: PathBuf| fs::read_to_string(path).unwrap_or_default();
+    let assert_alias_reason = |reason: &str, h: &Home| {
+        assert!(
+            reason.contains(&project::safe_project(h).display().to_string())
+                && reason.contains(&h.project().display().to_string()),
+            "{reason}"
         );
-        assert_eq!(
-            fs::read_to_string(h1.project().join("Cargo.lock.seed"))?,
-            "restored seed"
-        );
-        assert!(!h1.root().join("kept-locks").exists());
-        assert!(h1.root().join("kept-locks.old").exists());
+    };
 
-        // 2. Empty active kept-locks removes stale project locks (safe-build pins on a new home).
-        let h2 = Home::at(root.join("empty-clears-stale"));
-        fs::create_dir_all(h2.root().join("kept-locks"))?;
-        fs::create_dir_all(h2.project())?;
-        fs::write(h2.project().join("Cargo.lock"), "stale safe lock")?;
-        fs::write(h2.project().join("Cargo.lock.seed"), "stale safe seed")?;
-        recover_kept_locks(&h2)?;
-        assert!(!h2.project().join("Cargo.lock").exists());
-        assert!(!h2.project().join("Cargo.lock.seed").exists());
-        assert!(!h2.root().join("kept-locks").exists());
+    // 1. Populated kept-locks with project/ absent creates project/ and restores both files.
+    let h1 = Home::at(root.join("missing-project"));
+    need_ok!(fs::create_dir_all(h1.root().join("kept-locks.tmp")));
+    put(h1.root().join("kept-locks/Cargo.lock"), "restored lock");
+    put(
+        h1.root().join("kept-locks/Cargo.lock.seed"),
+        "restored seed",
+    );
+    need_ok!(recover_kept_locks(&h1));
+    assert_eq!(read(h1.project().join("Cargo.lock")), "restored lock");
+    assert_eq!(read(h1.project().join("Cargo.lock.seed")), "restored seed");
+    assert!(!h1.root().join("kept-locks").exists() && h1.root().join("kept-locks.old").exists());
 
-        // 3. Empty active kept-locks on a home without project/ does not create project/.
-        let h3 = Home::at(root.join("empty-new-home"));
-        fs::create_dir_all(h3.root().join("kept-locks"))?;
-        recover_kept_locks(&h3)?;
-        assert!(!h3.project().exists());
-        assert!(!h3.root().join("kept-locks").exists());
+    // 2. Empty active kept-locks removes stale project locks (safe-build pins on a new home).
+    let h2 = Home::at(root.join("empty-clears-stale"));
+    need_ok!(fs::create_dir_all(h2.root().join("kept-locks")));
+    put(h2.project().join("Cargo.lock"), "stale safe lock");
+    put(h2.project().join("Cargo.lock.seed"), "stale safe seed");
+    need_ok!(recover_kept_locks(&h2));
+    assert!(
+        !h2.project().join("Cargo.lock").exists()
+            && !h2.project().join("Cargo.lock.seed").exists()
+            && !h2.root().join("kept-locks").exists()
+    );
 
-        // 4. Only .old/.tmp without active kept-locks leaves project/ locks untouched.
-        let h4 = Home::at(root.join("only-retired"));
-        fs::create_dir_all(h4.root().join("kept-locks.old"))?;
-        fs::create_dir_all(h4.root().join("kept-locks.tmp"))?;
-        fs::create_dir_all(h4.project())?;
-        fs::write(h4.project().join("Cargo.lock"), "current lock")?;
-        recover_kept_locks(&h4)?;
-        assert_eq!(
-            fs::read_to_string(h4.project().join("Cargo.lock"))?,
-            "current lock"
-        );
+    // 3. Empty active kept-locks on a home without project/ does not create project/.
+    let h3 = Home::at(root.join("empty-new-home"));
+    need_ok!(fs::create_dir_all(h3.root().join("kept-locks")));
+    need_ok!(recover_kept_locks(&h3));
+    assert!(!h3.project().exists() && !h3.root().join("kept-locks").exists());
 
-        // 5. Failed active recovery (non-directory kept-locks) fails compile closed at Build.
-        let h5 = Home::at(root.join("fail-closed"));
-        fs::create_dir_all(h5.root())?;
-        fs::write(h5.root().join("kept-locks"), "not a dir")?;
-        let launch = crate::test_launch(&h5, Path::new("/opt/rig/bin/rig"))?;
-        let Err(failure) = compile(
+    // 4. Only .old/.tmp without active kept-locks leaves project/ locks untouched.
+    let h4 = Home::at(root.join("only-retired"));
+    need_ok!(fs::create_dir_all(h4.root().join("kept-locks.old")));
+    need_ok!(fs::create_dir_all(h4.root().join("kept-locks.tmp")));
+    put(h4.project().join("Cargo.lock"), "current lock");
+    need_ok!(recover_kept_locks(&h4));
+    assert_eq!(read(h4.project().join("Cargo.lock")), "current lock");
+
+    // 5. Failed active recovery (non-directory kept-locks) fails compile closed at Build.
+    let h5 = Home::at(root.join("fail-closed"));
+    put(h5.root().join("kept-locks"), "not a dir");
+    let launch = need_ok!(crate::test_launch(&h5, Path::new(LAUNCHER)));
+    let failure = need_err!(
+        compile(
             &launch,
             Staging::Always(&h5.staged()),
             BuildOutput::LogOnly,
-            None,
-        ) else {
-            return Err("failed active recovery must fail closed".into());
-        };
-        assert_eq!(failure.at, FailedAt::Build);
-        assert!(
-            failure.reason.contains("could not be put back"),
-            "{}",
-            failure.reason
-        );
-        assert!(h5.root().join("kept-locks").exists());
-        assert!(!h5.project().exists());
+            None
+        ),
+        "failed active recovery must fail closed"
+    );
+    assert_eq!(failure.at, FailedAt::Build);
+    assert!(
+        failure.reason.contains("could not be put back"),
+        "{}",
+        failure.reason
+    );
+    assert!(h5.root().join("kept-locks").exists() && !h5.project().exists());
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::symlink;
-            // 6. Dangling backup symlink fails recovery instead of looking absent,
-            // and leaves project/ uncreated so first-home skill setup still runs.
-            let h6 = Home::at(root.join("dangling-backup"));
-            fs::create_dir_all(h6.root().join("kept-locks"))?;
-            symlink(
-                root.join("does-not-exist"),
-                h6.root().join("kept-locks/Cargo.lock"),
-            )?;
-            assert!(recover_kept_locks(&h6).is_err());
-            assert!(h6.root().join("kept-locks").exists());
-            assert!(!h6.project().exists());
+    // 6. Dangling backup symlink fails recovery instead of looking absent.
+    let h6 = Home::at(root.join("dangling-backup"));
+    need_ok!(fs::create_dir_all(h6.root().join("kept-locks")));
+    need_ok!(symlink(
+        root.join("does-not-exist"),
+        h6.root().join("kept-locks/Cargo.lock")
+    ));
+    assert!(recover_kept_locks(&h6).is_err());
+    assert!(h6.root().join("kept-locks").exists() && !h6.project().exists());
 
-            // 7. Destination symlink is replaced whole rather than overwritten through.
-            let h7 = Home::at(root.join("dest-symlink"));
-            fs::create_dir_all(h7.root().join("kept-locks"))?;
-            fs::create_dir_all(h7.project())?;
-            let outside = root.join("outside-file");
-            fs::write(&outside, "untouched")?;
-            fs::write(h7.root().join("kept-locks/Cargo.lock"), "restored")?;
-            symlink(&outside, h7.project().join("Cargo.lock"))?;
-            recover_kept_locks(&h7)?;
-            assert_eq!(fs::read_to_string(&outside)?, "untouched");
-            assert_eq!(
-                fs::read_to_string(h7.project().join("Cargo.lock"))?,
-                "restored"
-            );
+    // 7. Destination symlink is replaced whole rather than overwritten through.
+    let h7 = Home::at(root.join("dest-symlink"));
+    need_ok!(fs::create_dir_all(h7.project()));
+    let outside = root.join("outside-file");
+    put(outside.clone(), "untouched");
+    put(h7.root().join("kept-locks/Cargo.lock"), "restored");
+    need_ok!(symlink(&outside, h7.project().join("Cargo.lock")));
+    need_ok!(recover_kept_locks(&h7));
+    assert_eq!(read(outside), "untouched");
+    assert_eq!(read(h7.project().join("Cargo.lock")), "restored");
 
-            // 8. Aliased safe-project -> project with active empty kept-locks is
-            // rejected by compile() before recovery touches locks or the backup.
-            let h8 = Home::at(root.join("aliased-projects"));
-            fs::create_dir_all(h8.project())?;
-            fs::write(h8.project().join("Cargo.lock"), "keep me")?;
-            fs::create_dir_all(h8.root().join("kept-locks"))?;
-            symlink(h8.project(), project::safe_project(&h8))?;
-            let launch8 = crate::test_launch(&h8, Path::new("/opt/rig/bin/rig"))?;
-            let Err(err8) = compile(
-                &launch8,
-                Staging::Always(&h8.staged()),
-                BuildOutput::LogOnly,
-                None,
-            ) else {
-                return Err("aliased projects must fail compile".into());
-            };
-            assert!(
-                err8.reason
-                    .contains(&project::safe_project(&h8).display().to_string())
-                    && err8.reason.contains(&h8.project().display().to_string()),
-                "{}",
-                err8.reason
-            );
-            assert_eq!(
-                fs::read_to_string(h8.project().join("Cargo.lock"))?,
-                "keep me"
-            );
-            assert!(h8.root().join("kept-locks").exists());
+    // 8. Aliased safe-project -> project with active empty kept-locks is rejected by compile().
+    let h8 = Home::at(root.join("aliased-projects"));
+    put(h8.project().join("Cargo.lock"), "keep me");
+    need_ok!(fs::create_dir_all(h8.root().join("kept-locks")));
+    need_ok!(symlink(h8.project(), project::safe_project(&h8)));
+    let launch8 = need_ok!(crate::test_launch(&h8, Path::new(LAUNCHER)));
+    let err8 = need_err!(
+        compile(
+            &launch8,
+            Staging::Always(&h8.staged()),
+            BuildOutput::LogOnly,
+            None
+        ),
+        "aliased projects must fail compile"
+    );
+    assert_alias_reason(&err8.reason, &h8);
+    assert_eq!(read(h8.project().join("Cargo.lock")), "keep me");
+    assert!(h8.root().join("kept-locks").exists());
 
-            // 9. Dangling project -> safe-project symlink is rejected by compile_safe()
-            // before safe-project/ is created.
-            let h9 = Home::at(root.join("dangling-alias"));
-            fs::create_dir_all(h9.root())?;
-            symlink(project::safe_project(&h9), h9.project())?;
-            let mut launch9 = crate::test_launch(&h9, Path::new("/opt/rig/bin/rig"))?;
-            launch9.source = Some(rig_harness_protocol::launch::AbsPath::new(
-                Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../..")
-                    .canonicalize()?,
-            )?);
-            let Err(err9) = compile_safe(&launch9, BuildOutput::LogOnly) else {
-                return Err("dangling project alias must fail compile_safe".into());
-            };
-            assert!(
-                err9.reason
-                    .contains(&project::safe_project(&h9).display().to_string())
-                    && err9.reason.contains(&h9.project().display().to_string()),
-                "{}",
-                err9.reason
-            );
-            assert!(!project::safe_project(&h9).exists());
-        }
-        Ok(())
-    })();
-    fs::remove_dir_all(&root).ok();
-    assert!(result.is_ok(), "{result:?}");
+    // 9. Dangling project -> safe-project symlink is rejected by compile_safe().
+    let h9 = Home::at(root.join("dangling-alias"));
+    need_ok!(fs::create_dir_all(h9.root()));
+    need_ok!(symlink(project::safe_project(&h9), h9.project()));
+    let mut launch9 = need_ok!(crate::test_launch(&h9, Path::new(LAUNCHER)));
+    launch9.source = Some(need_ok!(rig_harness_protocol::launch::AbsPath::new(
+        need_ok!(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .canonicalize()
+        )
+    )));
+    let err9 = need_err!(
+        compile_safe(&launch9, BuildOutput::LogOnly),
+        "dangling project alias must fail compile_safe"
+    );
+    assert_alias_reason(&err9.reason, &h9);
+    assert!(!project::safe_project(&h9).exists());
 }
 
 /// A safe build that fails logs to its own log, and the failed build's
 /// `build.log` stays as it was.
 #[test]
 fn a_safe_build_logs_apart_from_build_log() {
-    let root = std::env::temp_dir().join(format!("rig-safe-log-{}", std::process::id()));
-    fs::remove_dir_all(&root).ok();
-    let home = Home::at(&root);
-    let logs = (|| -> Result<_, Box<dyn Error>> {
-        fs::create_dir_all(home.root())?;
-        fs::write(home.build_log(), "the broken build's output\n")?;
-        let mut launch = crate::test_launch(&home, Path::new("/opt/rig/bin/rig"))?;
-        launch.source = Some(rig_harness_protocol::launch::AbsPath::new(
-            root.join("not-a-checkout"),
-        )?);
-        let built = compile_safe(&launch, BuildOutput::LogOnly).map_err(|failure| failure.log);
-        Ok((
-            built,
-            fs::read_to_string(home.build_log())?,
-            fs::read_to_string(safe_log(&home))?,
-        ))
-    })();
-    fs::remove_dir_all(&root).ok();
-    let logs = logs.map_err(|why| why.to_string());
-    let Ok((built, build_log, safe_build_log)) = logs else {
-        return assert!(logs.is_ok(), "{logs:?}");
-    };
+    let home = TempHome::created("rig-safe", "log");
+    need_ok!(fs::write(home.build_log(), "the broken build's output\n"));
+    let mut launch = need_ok!(crate::test_launch(&home, Path::new(LAUNCHER)));
+    launch.source = Some(need_ok!(rig_harness_protocol::launch::AbsPath::new(
+        home.root().join("not-a-checkout"),
+    )));
+    let built = compile_safe(&launch, BuildOutput::LogOnly).map_err(|failure| failure.log);
     assert_eq!(built, Err(safe_log(&home)));
-    assert_eq!(build_log, "the broken build's output\n");
+    assert_eq!(
+        need_ok!(fs::read_to_string(home.build_log())),
+        "the broken build's output\n"
+    );
+    let safe_build_log = need_ok!(fs::read_to_string(safe_log(&home)));
     assert!(
         safe_build_log.contains("is not a rig checkout"),
         "{safe_build_log}"
@@ -1455,58 +1278,39 @@ fn pinned_plugin(root: &Path) -> config::Plugins {
 fn a_foreign_bevy_is_refused_before_cargo_compiles_and_the_advice_leads() {
     const PROBE: &str = "RIG_BEVY_FIRST_PROBE";
     let Some(root) = std::env::var_os(PROBE).map(PathBuf::from) else {
-        let root = std::env::temp_dir().join(format!("rig-bevy-first-{}", std::process::id()));
-        fs::remove_dir_all(&root).ok();
+        let root = TempDir::new("rig-bevy", "first");
         let bin = root.join("bin");
-        let cargo = bin.join("cargo");
-        fs::create_dir_all(&bin).ok();
-        fs::write(
-            &cargo,
-            "#!/bin/sh\necho \"$1\" >> \"$0.calls\"\n\
-             echo \"$1 [$CARGO_TERM_PROGRESS_WHEN]\" >> \"$0.progress\"\n. \"$0.$1\"\n",
-        )
-        .ok();
+        need_ok!(write_script(
+            &bin.join("cargo"),
+            "echo \"$1\" >> \"$0.calls\"\n\
+             echo \"$1 [$CARGO_TERM_PROGRESS_WHEN]\" >> \"$0.progress\"\n. \"$0.$1\"",
+        ));
         fs::write(bin.join("cargo.build"), ":\n").ok();
-        fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).ok();
         let path = format!(
             "{}:{}",
             bin.display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        let name =
-            "build::tests::a_foreign_bevy_is_refused_before_cargo_compiles_and_the_advice_leads";
-        let output = std::env::current_exe().and_then(|test| {
-            Command::new(test)
-                .args(["--exact", name, "--test-threads", "1"])
-                .env(PROBE, &root)
-                .env("CARGO_TERM_PROGRESS_WHEN", "auto")
-                .env("PATH", path)
-                .output()
-        });
-        fs::remove_dir_all(&root).ok();
-        let output = output.map(|output| {
-            let said = String::from_utf8_lossy(&output.stdout).into_owned();
-            (output.status.success() && said.contains("1 passed"), said)
-        });
-        return assert!(matches!(output, Ok((true, _))), "{output:?}");
+        assert_probe_passes(
+            "build::tests::a_foreign_bevy_is_refused_before_cargo_compiles_and_the_advice_leads",
+            &[
+                (PROBE, root.path().as_os_str()),
+                ("CARGO_TERM_PROGRESS_WHEN", std::ffi::OsStr::new("auto")),
+                ("PATH", std::ffi::OsStr::new(&path)),
+            ],
+        );
+        return;
     };
     let bin = root.join("bin");
     let home = Home::at(root.join("home"));
     let plugins = pinned_plugin(&root);
     let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let source = RigSource::Local(fs::canonicalize(checkout).unwrap_or_default());
-    let launch = crate::test_launch(&home, Path::new("/opt/rig/bin/rig"));
-    let Ok(launch) = launch else {
-        return assert!(launch.is_ok());
-    };
-    // One build whose `cargo tree` runs `tree`: cargo's commands, what was
-    // shown, and the failure.
+    let launch = need_ok!(crate::test_launch(&home, Path::new(LAUNCHER)));
     let build = |tree: &str| {
         fs::write(bin.join("cargo.tree"), tree).ok();
         fs::remove_file(bin.join("cargo.calls")).ok();
-        let shown = Shown::default();
-        let mut log =
-            BuildLog::create(home.build_log(), BuildOutput::Live, Box::new(shown.clone()));
+        let (mut log, shown) = log_for(&home, BuildOutput::Live);
         let built = compile_logged(
             &launch,
             &home.project(),
@@ -1521,6 +1325,8 @@ fn a_foreign_bevy_is_refused_before_cargo_compiles_and_the_advice_leads() {
         (calls, shown.text(), failure)
     };
 
+    let log_text = || fs::read_to_string(home.build_log()).unwrap_or_default();
+    let told = |failure: Option<BuildFailure>| failure.map(|f| f.to_string()).unwrap_or_default();
     let warning = "warning: patch `x v1.0.0` was not used in the crate graph";
     let frame = "       Fetch [==>    ] 3 complete; 1 pending";
     let agents_bevy = format!(
@@ -1531,54 +1337,47 @@ fn a_foreign_bevy_is_refused_before_cargo_compiles_and_the_advice_leads() {
         let (calls, shown, failure) = build(&agents_bevy);
         assert_eq!(calls, ["tree", "build"]);
         assert!(failure.is_none(), "{failure:?}");
-        // `\r\n` ends one line.
         for line in ["    Updating crates.io index", "  Downloaded a v1.0.0"] {
             assert!(shown.lines().any(|shown| shown == line), "{shown:?}");
         }
         assert!(shown.contains(frame), "{shown}");
-        // `cargo build` says it again, in its own turn.
         assert!(!shown.contains(warning), "{shown}");
-        let logged = fs::read_to_string(home.build_log()).unwrap_or_default();
-        assert!(!logged.contains(warning), "{logged}");
-        assert!(logged.contains("Updating crates.io index"), "{logged}");
-        assert!(!logged.contains("Fetch"), "{logged}");
+        let logged = log_text();
+        assert!(
+            !logged.contains(warning)
+                && logged.contains("Updating crates.io index")
+                && !logged.contains("Fetch"),
+            "{logged}"
+        );
     }
-    // Both commands take the caller's progress setting, off a terminal.
     let progress = fs::read_to_string(bin.join("cargo.progress")).unwrap_or_default();
-    let progress: Vec<&str> = progress.lines().collect();
-    assert_eq!(progress, ["tree [auto]", "build [auto]"].repeat(2));
+    assert_eq!(
+        progress.lines().collect::<Vec<_>>(),
+        ["tree [auto]", "build [auto]"].repeat(2)
+    );
 
-    // Resolved, after good builds that left the same lock.
-    let resolved = "case \"$*\" in *--invert*) echo 'pinned v0.1.0' ;; \
-                    *) echo 'bevy_ecs v0.18.0' ;; esac\n";
-    let (calls, _, failure) = build(resolved);
+    let (calls, _, failure) = build(
+        "case \"$*\" in *--invert*) echo 'pinned v0.1.0' ;; *) echo 'bevy_ecs v0.18.0' ;; esac\n",
+    );
     assert_eq!(calls, ["tree", "tree"]);
-    let told = failure
-        .map(|failure| failure.to_string())
-        .unwrap_or_default();
-    assert!(told.starts_with("plugin `pinned` must write"), "{told}");
+    assert!(told(failure).starts_with("plugin `pinned` must write"));
 
-    // cargo cannot say who depends on it, as with one version from two sources.
-    let ambiguous = "case \"$*\" in *--invert*) echo 'error: specification is ambiguous' >&2; \
-                     exit 101 ;; *) echo 'bevy_ecs v0.18.0' ;; esac\n";
-    let (calls, shown, failure) = build(ambiguous);
+    let (calls, shown, failure) = build(
+        "case \"$*\" in *--invert*) echo 'error: specification is ambiguous' >&2; exit 101 ;; *) echo 'bevy_ecs v0.18.0' ;; esac\n",
+    );
     assert_eq!(calls, ["tree", "tree"]);
     assert!(!shown.contains("ambiguous"), "{shown}");
-    let logged = fs::read_to_string(home.build_log()).unwrap_or_default();
-    assert_eq!(logged.matches("ambiguous").count(), 1, "{logged}");
-    let told = failure
-        .map(|failure| failure.to_string())
-        .unwrap_or_default();
-    assert!(told.starts_with("the agent project pulls in"), "{told}");
+    assert_eq!(log_text().matches("ambiguous").count(), 1);
+    assert!(told(failure).starts_with("the agent project pulls in"));
 
-    // A private copy beside the agent's own builds, and a compiler error
-    // with it is cargo's, as rig says nothing of it.
     let second_reflect =
         format!("echo 'bevy_reflect v0.19.1'; echo 'bevy_reflect v{BEVY_VERSION}'\n");
     let (calls, shown, failure) = build(&second_reflect);
     assert_eq!(calls, ["tree", "build"]);
-    assert!(failure.is_none(), "{failure:?}");
-    assert!(!shown.contains("must write"), "{shown}");
+    assert!(
+        failure.is_none() && !shown.contains("must write"),
+        "{failure:?} {shown}"
+    );
     let compiler = "error[E0277]: `Uses` is not a `Component`";
     fs::write(
         bin.join("cargo.build"),
@@ -1588,22 +1387,22 @@ fn a_foreign_bevy_is_refused_before_cargo_compiles_and_the_advice_leads() {
     let (calls, _, failure) = build(&second_reflect);
     fs::write(bin.join("cargo.build"), ":\n").ok();
     assert_eq!(calls, ["tree", "build"]);
-    let errors = failure.map(|failure| failure.errors).unwrap_or_default();
-    assert_eq!(errors.first().map(String::as_str), Some(compiler));
+    assert_eq!(
+        failure.and_then(|f| f.errors.into_iter().next()).as_deref(),
+        Some(compiler)
+    );
 
-    let conflict = real(PIN_CONFLICT);
-    let unresolvable =
-        format!("echo '    Updating crates.io index' >&2; echo '{conflict}' >&2; exit 101\n");
-    let (calls, shown, failure) = build(&unresolvable);
+    let conflict = conflict_req("=0.20.0");
+    let (calls, shown, failure) = build(&format!(
+        "echo '    Updating crates.io index' >&2; echo '{conflict}' >&2; exit 101\n"
+    ));
     assert_eq!(calls, ["tree"]);
-    assert!(shown.contains("Updating crates.io index"), "{shown}");
-    assert!(!shown.contains("failed to select"), "{shown}");
-    let logged = fs::read_to_string(home.build_log()).unwrap_or_default();
-    assert!(logged.contains("failed to select"), "{logged}");
-    let told = failure
-        .map(|failure| failure.to_string())
-        .unwrap_or_default();
-    assert!(told.starts_with("a plugin must write"), "{told}");
+    assert!(
+        shown.contains("Updating crates.io index") && !shown.contains("failed to select"),
+        "{shown}"
+    );
+    assert!(log_text().contains("failed to select"));
+    assert!(told(failure).starts_with("a plugin must write"));
 
     let unrelated = "error: no matching package named `serde` found\n\nCaused by:\n  offline\n";
     let (calls, shown, failure) = build(&format!(
@@ -1611,19 +1410,12 @@ fn a_foreign_bevy_is_refused_before_cargo_compiles_and_the_advice_leads() {
     ));
     assert_eq!(calls, ["tree"]);
     assert!(
-        shown.contains(unrelated) && shown.contains(warning),
-        "{shown}"
+        shown.contains(unrelated) && shown.lines().any(|line| line == warning),
+        "{shown:?}"
     );
-    // A frame cargo drew on its own does not share the held text's line.
-    assert!(shown.lines().any(|line| line == warning), "{shown:?}");
-    let explanation = failure.as_ref().and_then(BuildFailure::explanation);
-    assert_eq!(explanation, None);
-    let told = failure
-        .map(|failure| failure.to_string())
-        .unwrap_or_default();
-    assert!(told.contains("no matching package named `serde`"), "{told}");
+    assert_eq!(failure.as_ref().and_then(BuildFailure::explanation), None);
+    assert!(told(failure).contains("no matching package named `serde`"));
 
-    // A lone `\r` ends a held line, as it ends a live one.
     let (calls, shown, failure) =
         build("printf 'warning: retrying\\rerror: registry unavailable\\r' >&2; exit 101\n");
     assert_eq!(calls, ["tree"]);
@@ -1634,7 +1426,7 @@ fn a_foreign_bevy_is_refused_before_cargo_compiles_and_the_advice_leads() {
             .any(|line| line == "error: registry unavailable"),
         "{shown:?}"
     );
-    let errors = failure.map(|failure| failure.errors).unwrap_or_default();
+    let errors = failure.map(|f| f.errors).unwrap_or_default();
     assert_eq!(
         errors.first().map(String::as_str),
         Some("error: registry unavailable")

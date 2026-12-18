@@ -4,6 +4,7 @@ use rig_harness_test_support::{MemoryStore, app_on, first_agent};
 use rig_tui::ratatui::style::Color;
 
 use super::*;
+use crate::test_support::need;
 
 /// The kernel and the welcome on a fresh session, after its first frame,
 /// with its agent.
@@ -33,9 +34,7 @@ fn the_main_agent_has_one_unsaved_welcome_kept_current() {
     let (mut app, agent) = start();
     let shown = welcomes(&app, agent);
     assert_eq!(shown.len(), 1, "{shown:?}");
-    let Some((id, aside)) = shown.first() else {
-        return;
-    };
+    let (id, aside) = need!(shown.first());
     assert!(!aside.saved && aside.after.is_none());
     let says: Option<Welcome> = serde_json::from_value(aside.value.clone()).ok();
     assert_eq!(
@@ -44,9 +43,7 @@ fn the_main_agent_has_one_unsaved_welcome_kept_current() {
     );
     assert_eq!(says.and_then(|says| says.model), None);
 
-    let Some(agent_entity) = agent else {
-        return;
-    };
+    let agent_entity = need!(agent);
     app.world_mut()
         .entity_mut(agent_entity)
         .insert(ModelChoice("acme/fast".to_owned()));
@@ -54,9 +51,7 @@ fn the_main_agent_has_one_unsaved_welcome_kept_current() {
     app.update();
     let shown = welcomes(&app, agent);
     assert_eq!(shown.len(), 1, "{shown:?}");
-    let Some((again, aside)) = shown.first() else {
-        return;
-    };
+    let (again, aside) = need!(shown.first());
     // Replaced in its place, not added again.
     assert_eq!(again, id);
     let says: Option<Welcome> = serde_json::from_value(aside.value.clone()).ok();
@@ -81,16 +76,12 @@ fn the_welcome_is_the_mark_beside_the_version_model_and_directory() {
         serde_json::to_value(&says).unwrap_or_default(),
     );
     let (mut app, agent) = start();
-    let Some(agent) = agent else {
-        return;
-    };
-    let id = app
-        .world_mut()
-        .get_mut::<Conversation>(agent)
-        .map(|mut conversation| conversation.add_aside(aside.clone()));
-    let Some(id) = id else {
-        return;
-    };
+    let agent = need!(agent);
+    let id = need!(
+        app.world_mut()
+            .get_mut::<Conversation>(agent)
+            .map(|mut conversation| conversation.add_aside(aside.clone()))
+    );
     let theme = rig_tui::Theme::on((0x1c, 0x1c, 0x1c), true);
     let lines = tui::lines(&rig_tui::AsideRender { id, aside, theme }, true);
     let rows: Vec<String> = lines.iter().map(ToString::to_string).collect();
@@ -197,10 +188,7 @@ fn the_whole_mark_pulses_when_the_line_beside_it_wraps() {
 #[test]
 fn without_the_animation_the_mark_stays_still_while_the_agent_works() {
     let (mut app, agent) = on_screen(100, false);
-    assert!(agent.is_some(), "the session has its agent");
-    let Some(agent) = agent else {
-        return;
-    };
+    let agent = need!(agent, "the session has its agent");
     let still = mark_colors(&mut app, crate::activity::animation::STEP);
     assert!(still.iter().all(Option::is_some), "{still:?}");
     app.world_mut().spawn(TurnOf(agent));
@@ -217,10 +205,7 @@ fn without_the_animation_the_mark_stays_still_while_the_agent_works() {
 #[cfg(feature = "tui")]
 fn pulses_while_working(width: u16) {
     let (mut app, agent) = on_screen(width, true);
-    assert!(agent.is_some(), "the session has its agent");
-    let Some(agent) = agent else {
-        return;
-    };
+    let agent = need!(agent, "the session has its agent");
     let still = mark_colors(&mut app, crate::activity::animation::STEP);
     assert!(
         still.len() == 3 && still.iter().all(Option::is_some),

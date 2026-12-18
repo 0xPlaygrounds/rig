@@ -16,6 +16,7 @@ use super::{
     parse_copilot_usage, parse_grok_billing, parse_grok_usage, parse_muse_usage,
 };
 use crate::harness::Vendor;
+use crate::test_support::TempDir;
 
 #[test]
 fn claude_usage_formats_subscription_windows() {
@@ -110,58 +111,48 @@ fn grok_billing_antigravity_and_copilot_quotas_format_cleanly() {
         Some("weekly 2% used (resets 2026-11-29T06:48)")
     );
 
-    let agy = json!({
-        "models": {
-            "gemini-4-neon-high": {
-                "quotaInfo": { "remainingFraction": 0.91, "resetTime": "2026-11-22T21:56:27Z" }
-            },
-            "gemini-4-carbon-low": {
-                "quotaInfo": { "remainingFraction": 0.95, "resetTime": "2026-11-22T22:00:00Z" }
-            },
-            "claude-opus-5-5-high": {
-                "quotaInfo": { "remainingFraction": 0.98, "resetTime": "2026-11-23T01:50:31Z" }
-            }
+    let agy_entry = |rem: Option<f64>, reset: Option<&str>| {
+        let mut info = serde_json::Map::new();
+        if let Some(r) = rem {
+            info.insert("remainingFraction".into(), json!(r));
         }
-    });
+        if let Some(t) = reset {
+            info.insert("resetTime".into(), json!(t));
+        }
+        json!({ "quotaInfo": info })
+    };
+    let copilot_json = |plan: &str, pct: f64, rem: i64, ent: i64| {
+        json!({
+            "copilot_plan": plan,
+            "quota_reset_date": "2026-12-01",
+            "quota_snapshots": { "premium_interactions": {
+                "unlimited": false, "percent_remaining": pct, "remaining": rem, "entitlement": ent
+            } }
+        })
+    };
+
+    let agy = json!({ "models": {
+        "gemini-4-neon-high": agy_entry(Some(0.91), Some("2026-11-22T21:56:27Z")),
+        "gemini-4-carbon-low": agy_entry(Some(0.95), Some("2026-11-22T22:00:00Z")),
+        "claude-opus-5-5-high": agy_entry(Some(0.98), Some("2026-11-23T01:50:31Z")),
+    } });
     assert_eq!(
         parse_antigravity_usage(&agy).as_deref(),
         Some("Gemini 9% used (resets 2026-11-22T21:56), Claude 2% used (resets 2026-11-23T01:50)")
     );
 
-    let copilot = json!({
-        "copilot_plan": "individual",
-        "quota_reset_date": "2026-12-01",
-        "quota_snapshots": {
-            "premium_interactions": {
-                "unlimited": false,
-                "percent_remaining": 97.1,
-                "remaining": 1456,
-                "entitlement": 1500
-            }
-        }
-    });
     assert_eq!(
-        parse_copilot_usage(&copilot),
+        parse_copilot_usage(&copilot_json("individual", 97.1, 1456, 1500)),
         "plan individual, premium 3% used [1456/1500 left] (resets 2026-12-01)"
     );
 
     // Proto3 omits default 0.0 remainingFraction when a model is 100% exhausted.
-    let agy_exhausted = json!({
-        "models": {
-            "gemini-4-neon-high": {
-                "quotaInfo": { "resetTime": "2026-11-22T21:56:27Z" }
-            },
-            "gemini-4-carbon-low": {
-                "quotaInfo": { "remainingFraction": 0.95, "resetTime": "2026-11-22T22:00:00Z" }
-            },
-            "claude-a": {
-                "quotaInfo": { "remainingFraction": 0.5 }
-            },
-            "claude-b": {
-                "quotaInfo": { "remainingFraction": 0.5, "resetTime": "2026-11-23T01:50:31Z" }
-            }
-        }
-    });
+    let agy_exhausted = json!({ "models": {
+        "gemini-4-neon-high": agy_entry(None, Some("2026-11-22T21:56:27Z")),
+        "gemini-4-carbon-low": agy_entry(Some(0.95), Some("2026-11-22T22:00:00Z")),
+        "claude-a": agy_entry(Some(0.5), None),
+        "claude-b": agy_entry(Some(0.5), Some("2026-11-23T01:50:31Z")),
+    } });
     assert_eq!(
         parse_antigravity_usage(&agy_exhausted).as_deref(),
         Some(
@@ -170,18 +161,7 @@ fn grok_billing_antigravity_and_copilot_quotas_format_cleanly() {
     );
 
     // Copilot overage clamps negative remaining to 0.
-    let copilot_overage = json!({
-        "copilot_plan": "pro",
-        "quota_reset_date": "2026-12-01",
-        "quota_snapshots": {
-            "premium_interactions": {
-                "unlimited": false,
-                "percent_remaining": 0.0,
-                "remaining": -12,
-                "entitlement": 300
-            }
-        }
-    });
+    let copilot_overage = copilot_json("pro", 0.0, -12, 300);
     assert_eq!(
         parse_copilot_usage(&copilot_overage),
         "plan pro, premium 100% used [0/300 left] (resets 2026-12-01)"
@@ -352,7 +332,7 @@ fn drain_signals_emits_notice_and_releases_keep_running_holder() {
 
 #[tokio::test]
 async fn format_status_footer_lists_all_four_subcommands() {
-    let root = std::env::temp_dir().join(format!("rig-bridge-status-{}", std::process::id()));
+    let root = TempDir::new("rig-bridge-status");
     let bridge = Arc::new(crate::session::Bridge::new(
         tokio::runtime::Handle::current(),
         Processes::default(),

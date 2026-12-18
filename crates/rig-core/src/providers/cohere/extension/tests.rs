@@ -39,8 +39,6 @@ fn with(options: ProviderOptions) -> CompletionRequest {
     CompletionRequest::new("q").provider_options(options)
 }
 
-/// The path and body `wire` sends for `request`, prepared as the driver
-/// prepares it.
 fn sent<W: Wire<Op = Completion, Payload = Encoded>>(
     wire: &W,
     request: CompletionRequest,
@@ -55,29 +53,23 @@ fn sent<W: Wire<Op = Completion, Payload = Encoded>>(
     )
 }
 
-fn native(options: ProviderOptions) -> Value {
-    let (path, body) = sent(&native_wire(), with(options));
-    assert_eq!(path, "/v2/chat");
-    body
-}
-
-fn compatibility(options: ProviderOptions) -> Value {
-    let (path, body) = sent(&compatibility_wire(), with(options));
-    assert_eq!(path, "/compatibility/v1/chat/completions");
-    body
-}
-
-fn documents() -> Vec<Document> {
-    vec![Document {
-        id: "harbor-1".to_owned(),
-        text: "Beacon amber-73 is at Dock Seven.".to_owned(),
-        additional_props: HashMap::new(),
-    }]
+fn leaves(value: &Value, at: &str, out: &mut BTreeSet<String>) {
+    match value {
+        Value::Object(fields) if !fields.is_empty() => {
+            for (k, v) in fields {
+                leaves(v, &format!("{at}/{k}"), out);
+            }
+        }
+        _ => {
+            out.insert(at.to_owned());
+        }
+    }
 }
 
 #[test]
-fn every_key_lands_on_the_native_api() {
-    let body = native(every_field());
+fn typed_options_route_between_native_and_compatibility_and_respect_raw() {
+    let (path, body) = sent(&native_wire(), with(every_field()));
+    assert_eq!(path, "/v2/chat");
     assert_eq!(body["frequency_penalty"], json!(0.25));
     assert_eq!(body["presence_penalty"], json!(0.5));
     assert_eq!(body["citation_options"], json!({"mode": "FAST"}));
@@ -86,13 +78,9 @@ fn every_key_lands_on_the_native_api() {
     assert_eq!(body["k"], json!(40));
     assert!(body.get("top_k").is_none(), "{body}");
     assert_eq!(body["logprobs"], json!(true));
-}
 
-/// The native section is skipped on a request the Compatibility API takes,
-/// with no error.
-#[test]
-fn the_native_section_goes_only_to_the_native_api() {
-    let body = compatibility(every_field());
+    let (path, body) = sent(&compatibility_wire(), with(every_field()));
+    assert_eq!(path, "/compatibility/v1/chat/completions");
     for key in [
         "citation_options",
         "safety_mode",
@@ -104,37 +92,18 @@ fn the_native_section_goes_only_to_the_native_api() {
     }
     assert_eq!(body["presence_penalty"], json!(0.5));
     assert_eq!(body["frequency_penalty"], json!(0.25));
-}
 
-#[test]
-fn raw_beats_typed() {
-    let mut request = with(
+    let mut req = with(
         ProviderOptions::new()
             .set(TOP_K, 7)
             .set(FREQUENCY_PENALTY, 0.1),
     );
-    request.additional_params = Some(json!({"k": 3, "frequency_penalty": 0.9}));
-    let (_, body) = sent(&native_wire(), request);
+    req.additional_params = Some(json!({"k": 3, "frequency_penalty": 0.9}));
+    let (_, body) = sent(&native_wire(), req);
     assert_eq!(body["k"], json!(3));
     assert_eq!(body["frequency_penalty"], json!(0.9));
 }
 
-/// Every JSON pointer to a leaf of `value`, an empty object being a leaf.
-fn leaves(value: &Value, at: &str, out: &mut BTreeSet<String>) {
-    match value {
-        Value::Object(fields) if !fields.is_empty() => {
-            for (key, field) in fields {
-                leaves(field, &format!("{at}/{key}"), out);
-            }
-        }
-        _ => {
-            out.insert(at.to_owned());
-        }
-    }
-}
-
-/// No field writes a leaf that a mapped option or the request's own fields
-/// write, or a leaf above or below one, on either API.
 #[test]
 fn no_field_writes_a_reserved_leaf() {
     let options = every_field();
@@ -145,11 +114,16 @@ fn no_field_writes_a_reserved_leaf() {
     assert!(
         options
             .get::<CohereExt>()
-            .is_some_and(|entry| entry.contains_key(SHARED))
+            .is_some_and(|e| e.contains_key(SHARED))
     );
+    let docs = vec![Document {
+        id: "harbor-1".to_owned(),
+        text: "Beacon amber-73 is at Dock Seven.".to_owned(),
+        additional_props: HashMap::new(),
+    }];
     for native_api in [true, false] {
         for reasoning in [Reasoning::Off, Reasoning::Budget { tokens: 2048 }] {
-            let mut request = CompletionRequest::new("q")
+            let mut req = CompletionRequest::new("q")
                 .reasoning(reasoning)
                 .top_p(0.5)
                 .seed(1)
@@ -157,23 +131,23 @@ fn no_field_writes_a_reserved_leaf() {
                 .parallel_tool_calls(true)
                 .on_unsupported(OnUnsupported::Ignore)
                 .preamble("be brief".to_owned());
-            request.temperature = Some(0.5);
-            request.max_tokens = Some(4096);
-            request.documents = documents();
-            request.tools = vec![
+            req.temperature = Some(0.5);
+            req.max_tokens = Some(4096);
+            req.documents = docs.clone();
+            req.tools = vec![
                 ToolDefinition::new(
-                    ToolName::new("lookup").expect("a tool name"),
+                    ToolName::new("lookup").expect("name"),
                     "a tool",
                     json!({"type": "object"}),
                 )
                 .into(),
             ];
-            request.tool_choice = Some(ToolChoice::Required);
-            request.output_schema = Some(schemars::json_schema!({"type": "object"}).into());
+            req.tool_choice = Some(ToolChoice::Required);
+            req.output_schema = Some(schemars::json_schema!({"type": "object"}).into());
             let (_, body) = if native_api {
-                sent(&native_wire(), request)
+                sent(&native_wire(), req)
             } else {
-                sent(&compatibility_wire(), request)
+                sent(&compatibility_wire(), req)
             };
             let mut owned = BTreeSet::new();
             leaves(&body, "", &mut owned);
@@ -191,9 +165,6 @@ fn no_field_writes_a_reserved_leaf() {
     }
 }
 
-/// Not a cassette test: no unary Cohere recording carries a tool plan or
-/// log probabilities, so this native reply is built here. The recorded
-/// fields are read in the `cohere` cassette target.
 #[test]
 fn extras_read_the_tool_plan_and_logprobs_of_a_native_reply() {
     let raw = json!({
@@ -207,18 +178,18 @@ fn extras_read_the_tool_plan_and_logprobs_of_a_native_reply() {
         },
         "logprobs": [{"token_ids": [1, 2], "text": "Hi", "logprobs": [-0.1, -0.2]}]
     });
-    let reply = raw_reply("cohere.chat", CohereExt::PROVIDER, raw);
-    assert_eq!(extra_of(&reply, reply::ID).as_deref(), Some("r-1"));
+    let r = raw_reply("cohere.chat", CohereExt::PROVIDER, raw);
+    assert_eq!(extra_of(&r, reply::ID).as_deref(), Some("r-1"));
     assert_eq!(
-        extra_of(&reply, reply::FINISH_REASON).as_deref(),
+        extra_of(&r, reply::FINISH_REASON).as_deref(),
         Some("TOOL_CALL")
     );
     assert_eq!(
-        extra_of(&reply, reply::TOOL_PLAN).as_deref(),
+        extra_of(&r, reply::TOOL_PLAN).as_deref(),
         Some("I will look it up.")
     );
     assert_eq!(
-        extra_of(&reply, reply::BILLED_UNITS),
+        extra_of(&r, reply::BILLED_UNITS),
         Some(BilledUnits {
             input_tokens: Some(12.0),
             output_tokens: Some(4.0),
@@ -227,26 +198,26 @@ fn extras_read_the_tool_plan_and_logprobs_of_a_native_reply() {
         })
     );
     assert_eq!(
-        extra_of(&reply, reply::TOKENS),
+        extra_of(&r, reply::TOKENS),
         Some(Tokens {
             input_tokens: Some(300.0),
-            output_tokens: Some(9.0),
+            output_tokens: Some(9.0)
         })
     );
-    assert_eq!(extra_of(&reply, reply::CACHED_TOKENS), Some(128.0));
+    assert_eq!(extra_of(&r, reply::CACHED_TOKENS), Some(128.0));
     assert_eq!(
-        extra_of(&reply, reply::LOGPROBS),
+        extra_of(&r, reply::LOGPROBS),
         Some(vec![Logprob {
             token_ids: vec![1, 2],
             text: Some("Hi".to_owned()),
             logprobs: vec![-0.1, -0.2],
         }])
     );
-    let mistyped = raw_reply(
+    let bad = raw_reply(
         "cohere.chat",
         CohereExt::PROVIDER,
         json!({"id": 7, "logprobs": []}),
     );
-    assert!(mistyped.extra(reply::ID).is_err());
-    assert_eq!(extra_of(&mistyped, reply::LOGPROBS), None);
+    assert!(bad.extra(reply::ID).is_err());
+    assert_eq!(extra_of(&bad, reply::LOGPROBS), None);
 }

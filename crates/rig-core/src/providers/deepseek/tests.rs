@@ -44,6 +44,20 @@ fn sent(base: Option<&str>, strict: bool, tools: Vec<ToolDefinition>) -> (String
     (encoded.request.uri().to_string(), functions)
 }
 
+fn strict_fn(schema: Value) -> Value {
+    sent(None, true, vec![tool("f", schema)])
+        .1
+        .into_iter()
+        .next()
+        .expect("one tool")
+}
+
+fn assert_not_strict(schema: Value) {
+    let f = strict_fn(schema.clone());
+    assert_eq!(f.get("strict"), None, "{schema}");
+    assert_eq!(f.get("parameters"), Some(&schema));
+}
+
 /// Strict function calling is a beta feature at the API root: the default
 /// base, one at `/beta` and one at the `/v1` alias all reach
 /// `/beta/chat/completions`. Without strict tools nothing changes.
@@ -177,31 +191,18 @@ fn a_tool_strict_mode_cannot_express_goes_without_it() {
 /// reference.
 #[test]
 fn an_any_of_member_is_written_out_through_all_of_and_references() {
-    let (_, functions) = sent(
-        None,
-        true,
-        vec![tool(
-            "f",
-            json!({
-                "type": "object",
-                "properties": {
-                    "wrapped": {"anyOf": [{"allOf": [{"$ref": "#/$defs/Author"}]}, {"type": "null"}]},
-                    "aliased": {"anyOf": [{"$ref": "#/$defs/Writer"}, {"type": "null"}]}
-                },
-                "$defs": {
-                    "Author": {"type": "object", "properties": {"name": {"type": "string"}}},
-                    "Writer": {"$ref": "#/$defs/Author"}
-                }
-            }),
-        )],
-    );
-    let author = json!({
+    let function = strict_fn(json!({
         "type": "object",
-        "properties": {"name": {"type": "string"}},
-        "required": ["name"],
-        "additionalProperties": false
-    });
-    let function = functions.first().expect("one tool");
+        "properties": {
+            "wrapped": {"anyOf": [{"allOf": [{"$ref": "#/$defs/Author"}]}, {"type": "null"}]},
+            "aliased": {"anyOf": [{"$ref": "#/$defs/Writer"}, {"type": "null"}]}
+        },
+        "$defs": {
+            "Author": {"type": "object", "properties": {"name": {"type": "string"}}},
+            "Writer": {"$ref": "#/$defs/Author"}
+        }
+    }));
+    let author = json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"], "additionalProperties": false});
     assert_eq!(function.get("strict"), Some(&json!(true)));
     for property in ["wrapped", "aliased"] {
         assert_eq!(
@@ -230,31 +231,19 @@ fn a_lone_reference_under_items_survives_combinator_rewrites() {
 /// cannot be strict without loosening the schema: the tool goes without it.
 #[test]
 fn a_schema_a_merge_would_loosen_goes_without_strict() {
-    let restated = json!({"type": "object", "properties": {"n": {
-        "type": "integer", "minimum": 0, "allOf": [{"minimum": 10}]
-    }}});
-    let tuple = json!({"type": "object", "properties": {"pair": {
-        "type": "array", "prefixItems": [{"type": "string"}, {"type": "integer"}]
-    }}});
-    let (_, functions) = sent(
-        None,
-        true,
-        vec![tool("restated", restated), tool("tuple", tuple)],
+    assert_not_strict(
+        json!({"type": "object", "properties": {"n": {"type": "integer", "minimum": 0, "allOf": [{"minimum": 10}]}}}),
     );
-    for function in &functions {
-        assert_eq!(function.get("strict"), None, "{function}");
-    }
+    assert_not_strict(
+        json!({"type": "object", "properties": {"pair": {"type": "array", "prefixItems": [{"type": "string"}, {"type": "integer"}]}}}),
+    );
 }
 
-/// A type that holds itself through `anyOf` at the root (schemars writes
-/// `"$ref": "#"`) goes without strict mode.
 #[test]
 fn a_root_recursive_type_goes_without_strict() {
-    let list = json!({"type": "object", "properties": {
-        "next": {"anyOf": [{"$ref": "#"}, {"type": "null"}]}
-    }});
-    let (_, functions) = sent(None, true, vec![tool("list", list)]);
-    assert_eq!(functions.first().and_then(|f| f.get("strict")), None);
+    assert_not_strict(
+        json!({"type": "object", "properties": {"next": {"anyOf": [{"$ref": "#"}, {"type": "null"}]}}}),
+    );
 }
 
 /// Draft 7's `definitions` and the `$def` DeepSeek's guide spells are
@@ -281,8 +270,7 @@ fn every_definitions_keyword_is_written_out_and_closed() {
             },
             key: {"Entry": entry.clone()}
         });
-        let (_, functions) = sent(None, true, vec![tool("f", schema)]);
-        let function = functions.first().expect("one tool");
+        let function = strict_fn(schema);
         assert_eq!(function.get("strict"), Some(&json!(true)), "{key}");
         assert_eq!(
             function.pointer("/parameters/properties/optional/anyOf/0"),
@@ -290,48 +278,29 @@ fn every_definitions_keyword_is_written_out_and_closed() {
             "{key}"
         );
         assert_eq!(
-            function
-                .get("parameters")
-                .and_then(|p| p.get(key))
-                .and_then(|d| d.get("Entry")),
+            function.pointer(&format!("/parameters/{key}/Entry")),
             Some(&closed),
             "{key}"
         );
     }
-    let tuple = json!({"type": "object", "properties": {"pair": {
-        "type": "array", "items": [{"type": "string"}, {"type": "integer"}]
-    }}});
-    let (_, functions) = sent(None, true, vec![tool("tuple", tuple)]);
-    assert_eq!(functions.first().and_then(|f| f.get("strict")), None);
+    assert_not_strict(
+        json!({"type": "object", "properties": {"pair": {"type": "array", "items": [{"type": "string"}, {"type": "integer"}]}}}),
+    );
 }
 
-/// Definitions nested in other definitions are closed too, their `oneOf`
-/// read as `anyOf`.
 #[test]
 fn nested_definitions_are_closed() {
-    let schema = json!({
-        "type": "object",
-        "properties": {"inner": {"$ref": "#/definitions/Outer/definitions/Inner"}},
-        "definitions": {"Outer": {
-            "type": "object",
-            "properties": {"x": {"type": "string"}},
-            "definitions": {"Inner": {
-                "type": "object",
-                "properties": {"v": {"oneOf": [{"type": "string"}, {"type": "integer"}]}}
-            }}
-        }}
-    });
-    let (_, functions) = sent(None, true, vec![tool("f", schema)]);
-    let function = functions.first().expect("one tool");
+    let function = strict_fn(json!({
+        "type": "object", "properties": {"inner": {"$ref": "#/definitions/Outer/definitions/Inner"}},
+        "definitions": {"Outer": {"type": "object", "properties": {"x": {"type": "string"}},
+            "definitions": {"Inner": {"type": "object", "properties": {"v": {"oneOf": [{"type": "string"}, {"type": "integer"}]}}}}}}
+    }));
     assert_eq!(function.get("strict"), Some(&json!(true)));
     assert_eq!(
         function.pointer("/parameters/definitions/Outer/definitions/Inner"),
-        Some(&json!({
-            "type": "object",
-            "properties": {"v": {"anyOf": [{"type": "string"}, {"type": "integer"}]}},
-            "required": ["v"],
-            "additionalProperties": false
-        }))
+        Some(
+            &json!({"type": "object", "properties": {"v": {"anyOf": [{"type": "string"}, {"type": "integer"}]}}, "required": ["v"], "additionalProperties": false})
+        )
     );
     assert_eq!(
         function.pointer("/parameters/definitions/Outer/additionalProperties"),
@@ -339,95 +308,54 @@ fn nested_definitions_are_closed() {
     );
 }
 
-/// A type list naming `object` or `array` (schemars' `Option<Vec<T>>`),
-/// which strict mode refused live while it took the same as an `anyOf`, is
-/// split into one: each member keeps its own type's keywords, the parent
-/// its description.
 #[test]
 fn a_type_list_naming_an_array_or_object_becomes_an_any_of() {
-    let (_, functions) = sent(
-        None,
-        true,
-        vec![tool(
-            "f",
-            json!({"type": "object", "properties": {
-                "tags": {"type": ["array", "null"], "items": {"type": "string"}, "description": "labels"},
-                "meta": {"type": ["object", "null"], "properties": {"k": {"type": "string"}}}
-            }}),
-        )],
-    );
-    let function = functions.first().expect("one tool");
+    let function = strict_fn(json!({"type": "object", "properties": {
+        "tags": {"type": ["array", "null"], "items": {"type": "string"}, "description": "labels"},
+        "meta": {"type": ["object", "null"], "properties": {"k": {"type": "string"}}}
+    }}));
     assert_eq!(function.get("strict"), Some(&json!(true)));
     assert_eq!(
         function.pointer("/parameters/properties/tags"),
-        Some(&json!({
-            "description": "labels",
-            "anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}]
-        }))
+        Some(
+            &json!({"description": "labels", "anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}]})
+        )
     );
     assert_eq!(
         function.pointer("/parameters/properties/meta"),
-        Some(&json!({"anyOf": [
-            {
-                "type": "object",
-                "properties": {"k": {"type": "string"}},
-                "required": ["k"],
-                "additionalProperties": false
-            },
-            {"type": "null"}
-        ]}))
+        Some(
+            &json!({"anyOf": [{"type": "object", "properties": {"k": {"type": "string"}}, "required": ["k"], "additionalProperties": false}, {"type": "null"}]})
+        )
     );
 }
 
-/// An object with no properties, which strict mode took live only as the
-/// whole tool's parameters, sends a tool that holds one deeper without
-/// strict mode.
 #[test]
 fn an_empty_object_below_the_top_goes_without_strict() {
-    let empty = json!({"type": "object", "properties": {}});
-    let (_, functions) = sent(None, true, vec![tool("none", empty)]);
     assert_eq!(
-        functions.first().and_then(|f| f.get("strict")),
+        strict_fn(json!({"type": "object", "properties": {}})).get("strict"),
         Some(&json!(true))
     );
     for nested in [
         json!({"type": "object", "properties": {"meta": {"type": ["object", "null"]}}}),
         json!({"type": "object", "properties": {"meta": {"allOf": [{"type": "object"}]}}}),
         json!({"type": "object", "properties": {"meta": {"allOf": [{"allOf": [{"type": "object"}]}]}}}),
-        json!({"type": "object", "properties": {"list": {
-            "type": "array", "items": {"allOf": [{"type": "object"}]}
-        }}}),
+        json!({"type": "object", "properties": {"list": {"type": "array", "items": {"allOf": [{"type": "object"}]}}}}),
     ] {
-        let (_, functions) = sent(None, true, vec![tool("nested", nested.clone())]);
-        let function = functions.first().expect("one tool");
-        assert_eq!(function.get("strict"), None, "{nested}");
-        assert_eq!(function.get("parameters"), Some(&nested));
+        assert_not_strict(nested);
     }
 }
 
-/// References inside `anyOf` resolve as JSON Pointers: through nested
-/// definitions, and with `~1` naming a `/` in a definition's name.
 #[test]
 fn an_any_of_reference_resolves_as_a_json_pointer() {
-    let (_, functions) = sent(
-        None,
-        true,
-        vec![tool(
-            "f",
-            json!({
-                "type": "object",
-                "properties": {
-                    "nested": {"anyOf": [{"$ref": "#/definitions/Outer/definitions/Inner"}, {"type": "null"}]},
-                    "escaped": {"anyOf": [{"$ref": "#/$defs/A~1B"}, {"type": "null"}]}
-                },
-                "definitions": {"Outer": {"type": "object", "properties": {"x": {"type": "string"}}, "definitions": {
-                    "Inner": {"type": "string", "minLength": 2}
-                }}},
-                "$defs": {"A/B": {"type": "integer"}, "A~1B": {"type": "boolean"}}
-            }),
-        )],
-    );
-    let function = functions.first().expect("one tool");
+    let function = strict_fn(json!({
+        "type": "object",
+        "properties": {
+            "nested": {"anyOf": [{"$ref": "#/definitions/Outer/definitions/Inner"}, {"type": "null"}]},
+            "escaped": {"anyOf": [{"$ref": "#/$defs/A~1B"}, {"type": "null"}]}
+        },
+        "definitions": {"Outer": {"type": "object", "properties": {"x": {"type": "string"}}, "definitions": {"Inner": {"type": "string", "minLength": 2}}}},
+        "$defs": {"A/B": {"type": "integer"}, "A~1B": {"type": "boolean"}}
+    }));
     assert_eq!(function.get("strict"), Some(&json!(true)));
     assert_eq!(
         function.pointer("/parameters/properties/nested/anyOf/0"),
@@ -439,24 +367,13 @@ fn an_any_of_reference_resolves_as_a_json_pointer() {
     );
 }
 
-/// Live, strict mode took a `$ref` deeper under an `anyOf` member, as
-/// schemars' `Option<Vec<Struct>>` gives one after the split, and refused an
-/// untyped schema (`true`, `{}`), which sends the tool without strict mode.
 #[test]
 fn a_deeper_reference_stays_and_an_untyped_schema_goes_without_strict() {
-    let (_, functions) = sent(
-        None,
-        true,
-        vec![tool(
-            "f",
-            json!({
-                "type": "object",
-                "properties": {"authors": {"type": ["array", "null"], "items": {"$ref": "#/$defs/Author"}}},
-                "$defs": {"Author": {"type": "object", "properties": {"name": {"type": "string"}}}}
-            }),
-        )],
-    );
-    let function = functions.first().expect("one tool");
+    let function = strict_fn(json!({
+        "type": "object",
+        "properties": {"authors": {"type": ["array", "null"], "items": {"$ref": "#/$defs/Author"}}},
+        "$defs": {"Author": {"type": "object", "properties": {"name": {"type": "string"}}}}
+    }));
     assert_eq!(function.get("strict"), Some(&json!(true)));
     assert_eq!(
         function.pointer("/parameters/properties/authors/anyOf/0"),
@@ -468,36 +385,18 @@ fn a_deeper_reference_stays_and_an_untyped_schema_goes_without_strict() {
         json!({"description": "anything"}),
         json!({"enum": ["a", "b"]}),
     ] {
-        let schema = json!({"type": "object", "properties": {"value": untyped}});
-        let (_, functions) = sent(None, true, vec![tool("value", schema.clone())]);
-        assert_eq!(
-            functions.first().and_then(|f| f.get("strict")),
-            None,
-            "{schema}"
-        );
+        assert_not_strict(json!({"type": "object", "properties": {"value": untyped}}));
     }
 }
 
-/// A `oneOf` beside an `anyOf`, which joining would loosen, sends the tool
-/// as written without strict mode, in a property and in a definition.
 #[test]
 fn a_one_of_beside_an_any_of_goes_without_strict() {
-    let both = json!({
-        "anyOf": [{"type": "string"}, {"type": "integer"}],
-        "oneOf": [{"type": "integer"}, {"type": "boolean"}]
-    });
+    let both = json!({"anyOf": [{"type": "string"}, {"type": "integer"}], "oneOf": [{"type": "integer"}, {"type": "boolean"}]});
     for schema in [
         json!({"type": "object", "properties": {"v": both.clone()}}),
-        json!({
-            "type": "object",
-            "properties": {"v": {"$ref": "#/$defs/V"}},
-            "$defs": {"V": both.clone()}
-        }),
+        json!({"type": "object", "properties": {"v": {"$ref": "#/$defs/V"}}, "$defs": {"V": both}}),
     ] {
-        let (_, functions) = sent(None, true, vec![tool("f", schema.clone())]);
-        let function = functions.first().expect("one tool");
-        assert_eq!(function.get("strict"), None, "{schema}");
-        assert_eq!(function.get("parameters"), Some(&schema));
+        assert_not_strict(schema);
     }
 }
 

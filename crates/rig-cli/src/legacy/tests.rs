@@ -4,16 +4,15 @@
 )]
 
 use super::*;
+use crate::test_support::TempHome;
 
 /// A home in the temporary directory, named `name`, with `files` in it.
-fn home(name: &str, files: &[(&str, &str)]) -> Home {
-    let root = std::env::temp_dir().join(format!("rig-legacy-{name}-{}", std::process::id()));
-    fs::remove_dir_all(&root).ok();
-    fs::create_dir_all(&root).ok();
+fn home(name: &str, files: &[(&str, &str)]) -> TempHome {
+    let home = TempHome::created("rig-legacy", name);
     for (file, text) in files {
-        fs::write(root.join(file), text).ok();
+        fs::write(home.root().join(file), text).ok();
     }
-    Home::at(&root)
+    home
 }
 
 /// A 0.46 list: one of rig's plugins turned off, two turned on, one at its
@@ -89,13 +88,14 @@ fn a_0_46_plugin_list_and_model_are_warned_of_with_what_moves_them() {
             model.display()
         ),
     ];
-    let left = (
-        fs::read_to_string(&plugins).ok(),
-        fs::read_to_string(&model).ok(),
-    );
-    fs::remove_dir_all(home.root()).ok();
     assert_eq!(found, expected);
-    assert_eq!(left, (Some(PLUGINS.to_owned()), Some(defaults.to_owned())));
+    assert_eq!(
+        (
+            fs::read_to_string(&plugins).ok(),
+            fs::read_to_string(&model).ok(),
+        ),
+        (Some(PLUGINS.to_owned()), Some(defaults.to_owned()))
+    );
 }
 
 #[test]
@@ -109,7 +109,6 @@ fn a_0_46_list_of_the_defaults_and_no_model_say_to_add_the_empty_table() {
         ],
     );
     let found = warnings(&home);
-    fs::remove_dir_all(home.root()).ok();
     let settings = home.settings().display().to_string();
     assert_eq!(found.len(), 2, "{found:?}");
     assert!(
@@ -224,7 +223,6 @@ fn a_0_46_effort_moves_with_the_model() {
         )],
     );
     let found = warnings(&home);
-    fs::remove_dir_all(home.root()).ok();
     assert!(
         found
             .iter()
@@ -240,7 +238,6 @@ fn a_0_46_model_with_escaped_slash_moves_to_settings() {
     assert_eq!(model(text).as_deref(), Some("m/x"));
     let home = home("escaped-slash", &[("defaults.json", text)]);
     let found = warnings(&home);
-    fs::remove_dir_all(home.root()).ok();
     assert!(
         found
             .iter()

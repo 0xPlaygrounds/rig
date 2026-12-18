@@ -16,6 +16,7 @@ use rig_harness_test_support::{MemoryStore, app_in, commit_message, first_agent,
 
 use super::*;
 use crate::session_picker::{SessionEntry, SessionSource};
+use crate::test_support::{need, need_ok};
 use rig_ecs::spawn::spawn_root;
 
 /// An empty home of this test's own.
@@ -40,6 +41,41 @@ fn running(home: &Home, id: &str) -> Option<App> {
     Some(app)
 }
 
+fn running_agent(home: &Home, id: &str) -> Option<(App, Entity)> {
+    let mut app = running(home, id)?;
+    app.update();
+    let agent = spawn_root(app.world_mut(), ()).id();
+    Some((app, agent))
+}
+
+fn run_cmd(app: &mut App, agent: Entity, cmd: impl Into<String>) {
+    let world = app.world_mut();
+    world.trigger(RunCommand::new(agent, cmd));
+    world.flush();
+}
+
+fn name_session(app: &mut App, session: SessionId, name: &str) {
+    let world = app.world_mut();
+    world.trigger(NameSession {
+        session,
+        name: name.to_owned(),
+    });
+    world.flush();
+}
+
+fn stored_name(app: &App) -> Option<String> {
+    app.world().resource::<SessionPaths>().name().ok().flatten()
+}
+
+fn drain_errors(app: &mut App) -> Vec<String> {
+    app.world_mut()
+        .resource_mut::<Messages<Notice>>()
+        .drain()
+        .filter(|n| n.level == rig_ecs::agent::NoticeLevel::Error)
+        .map(|n| n.text)
+        .collect()
+}
+
 /// The saved sessions under `home` as a session listing reads them, each
 /// store opened by `stores`.
 fn list(home: &Home, stores: &StoreOpener) -> Vec<SessionEntry> {
@@ -57,9 +93,7 @@ fn lines(home: &Home) -> Vec<String> {
 #[test]
 fn a_label_is_kept_with_the_session_and_shown_in_its_line() {
     let home = home("label");
-    let Some(mut app) = running(&home, "1-1") else {
-        return;
-    };
+    let mut app = need!(running(&home, "1-1"));
     let label = app
         .world_mut()
         .spawn(ResumeLabel::new("goal", "Ship the\nparser"))
@@ -90,9 +124,7 @@ fn naming_another_session_changes_only_its_title() {
     let other: SessionId = "1-1".parse().unwrap_or_else(|_| SessionId::generate());
     let dir = home.session(&other);
     fs::create_dir_all(dir.path()).ok();
-    let store = StoreOpener::default().open(&dir);
-    assert!(store.is_ok(), "the default store opens");
-    let Ok(store) = store else { return };
+    let store = need_ok!(StoreOpener::default().open(&dir), "the default store opens");
     store.append_log("a1", 0, b"").ok();
     dir.mark_saved().ok();
     let before = SessionMeta {
@@ -102,13 +134,8 @@ fn naming_another_session_changes_only_its_title() {
         ..SessionMeta::default()
     };
     assert!(before.write(&*store).is_ok());
-    let Some(mut app) = running(&home, "2-2") else {
-        return;
-    };
-    app.world_mut().trigger(NameSession {
-        session: other,
-        name: "The parser".to_owned(),
-    });
+    let mut app = need!(running(&home, "2-2"));
+    name_session(&mut app, other, "The parser");
     app.update();
     assert_eq!(dir.name().ok().flatten().as_deref(), Some("The parser"));
     assert_eq!(SessionMeta::read(&*store), Some(before));
@@ -195,9 +222,7 @@ fn a_store_a_plugin_puts_in_holds_every_session_file_and_the_session_is_listed()
 #[test]
 fn a_session_written_through_the_stores_is_listed() {
     let home = home("import");
-    let made = home.new_session();
-    assert!(made.is_ok(), "{made:?}");
-    let Ok((id, dir)) = made else { return };
+    let (id, dir) = need_ok!(home.new_session());
     let stores = StoreOpener::default();
     let mut agent = SavedAgent {
         id: "imported".to_owned(),
@@ -220,18 +245,14 @@ fn a_session_written_through_the_stores_is_listed() {
 #[test]
 fn resume_opens_the_session_picker() {
     let home = home("resume");
-    let Some(mut app) = running(&home, "2-2") else {
-        return;
-    };
+    let mut app = need!(running(&home, "2-2"));
     let world = app.world_mut();
     let agent = spawn_root(world, ()).id();
     let resume = || rig_ecs::commands::RunCommand::new(agent, "resume".to_owned());
     world.trigger(resume());
     world.flush();
     assert_eq!(world.query::<&SessionPicker>().iter(world).count(), 0);
-    let Some(mut earlier) = running(&home, "1-1") else {
-        return;
-    };
+    let mut earlier = need!(running(&home, "1-1"));
     earlier.update();
     let world = app.world_mut();
     world.trigger(resume());
@@ -264,9 +285,7 @@ struct Goal(String);
 #[test]
 fn a_listed_value_and_the_model_are_kept_in_the_listing() {
     let home = home("listed");
-    let Some(mut app) = running(&home, "1-1") else {
-        return;
-    };
+    let mut app = need!(running(&home, "1-1"));
     app.register_type::<Goal>()
         .insert_resource(Goal("ship the parser".to_owned()))
         .saved_as::<Goal>("goals.goal")
@@ -296,9 +315,7 @@ fn a_listed_value_and_the_model_are_kept_in_the_listing() {
 #[test]
 fn a_session_resumed_as_it_was_listed_keeps_its_listing() {
     let home = home("resumed");
-    let Some(mut app) = running(&home, "1-1") else {
-        return;
-    };
+    let mut app = need!(running(&home, "1-1"));
     let store = app.world().resource::<SessionStore>().0.clone();
     let listed = SessionMeta {
         labels: BTreeMap::from([("goal".to_owned(), "Ship it".to_owned())]),
@@ -323,9 +340,7 @@ struct Exits(Vec<ExitReason>);
 #[test]
 fn new_refuses_text_without_switching_sessions() {
     let home = home("new-args");
-    let running = running(&home, "1-1");
-    assert!(running.is_some());
-    let Some(mut app) = running else { return };
+    let mut app = need!(running(&home, "1-1"));
     app.init_resource::<Exits>()
         .add_observer(|exit: On<Exit>, mut exits: ResMut<Exits>| exits.0.push(exit.0.clone()));
     let mut conversation = Conversation::default();
@@ -354,23 +369,19 @@ fn new_refuses_text_without_switching_sessions() {
 #[test]
 fn name_refuses_another_saved_sessions_normalized_name_but_accepts_its_own() {
     let home = home("unique-command-name");
-    let saved = home.new_session();
-    assert!(saved.is_ok());
-    let Ok((other, dir)) = saved else { return };
+    let (other, dir) = need_ok!(home.new_session());
     // Both spellings shorten to the same stored title.
     let name = "P".repeat(65);
     assert!(dir.set_name(Some(&title_of(&name))).is_ok());
     assert!(dir.mark_saved().is_ok());
-    let running = running(&home, "1-1");
-    assert!(running.is_some());
-    let Some(mut app) = running else { return };
-    app.update();
-    let world = app.world_mut();
-    let agent = spawn_root(world, ()).id();
+    let (mut app, agent) = need!(running_agent(&home, "1-1"));
     let line = format!("name   {name}  extra");
-    world.trigger(RunCommand::new(agent, line.clone()));
-    world.flush();
-    let recalled: Vec<_> = world.resource_mut::<Messages<Recalled>>().drain().collect();
+    run_cmd(&mut app, agent, line.clone());
+    let recalled: Vec<_> = app
+        .world_mut()
+        .resource_mut::<Messages<Recalled>>()
+        .drain()
+        .collect();
     assert_eq!(recalled.len(), 1);
     assert!(recalled.iter().all(|recalled| {
         recalled.text == format!("/{line}")
@@ -379,99 +390,51 @@ fn name_refuses_another_saved_sessions_normalized_name_but_accepts_its_own() {
                 .as_ref()
                 .is_some_and(|why| why.contains(other.as_str()) && why.contains(&title_of(&name)))
     }));
-    assert_eq!(world.resource::<SessionTitle>().name, None);
+    assert_eq!(app.world().resource::<SessionTitle>().name, None);
     for _ in 0..2 {
-        world.trigger(RunCommand::new(agent, "name  Own\n name"));
-        world.flush();
+        run_cmd(&mut app, agent, "name  Own\n name");
     }
     assert_eq!(
-        world.resource::<SessionTitle>().name.as_deref(),
+        app.world().resource::<SessionTitle>().name.as_deref(),
         Some("Own name")
     );
-    assert!(world.resource::<Messages<Recalled>>().is_empty());
+    assert!(app.world().resource::<Messages<Recalled>>().is_empty());
     app.update();
-    let world = app.world_mut();
-    world.trigger(RunCommand::new(agent, "name Own name"));
-    world.flush();
-    assert!(world.resource::<Messages<Recalled>>().is_empty());
-    assert_eq!(
-        world
-            .resource::<SessionPaths>()
-            .name()
-            .ok()
-            .flatten()
-            .as_deref(),
-        Some("Own name")
-    );
+    run_cmd(&mut app, agent, "name Own name");
+    assert!(app.world().resource::<Messages<Recalled>>().is_empty());
+    assert_eq!(stored_name(&app).as_deref(), Some("Own name"));
     fs::remove_dir_all(home.root()).ok();
 }
 
 #[test]
 fn naming_another_session_refuses_the_name_this_session_has() {
     let home = home("unique-event-name");
-    let saved = home.new_session();
-    assert!(saved.is_ok());
-    let Ok((other, dir)) = saved else { return };
+    let (other, dir) = need_ok!(home.new_session());
     assert!(dir.mark_saved().is_ok());
-    let running = running(&home, "1-1");
-    assert!(running.is_some());
-    let Some(mut app) = running else { return };
+    let (mut app, agent) = need!(running_agent(&home, "1-1"));
+    run_cmd(&mut app, agent, "name Old");
     app.update();
-    let world = app.world_mut();
-    let agent = spawn_root(world, ()).id();
-    world.trigger(RunCommand::new(agent, "name Old"));
-    world.flush();
-    app.update();
-    let world = app.world_mut();
-    world.trigger(RunCommand::new(agent, "name  Own\n name"));
-    world.flush();
+    run_cmd(&mut app, agent, "name  Own\n name");
     // Written as it is taken, so no other rig takes it meanwhile.
-    assert_eq!(
-        world
-            .resource::<SessionPaths>()
-            .name()
-            .ok()
-            .flatten()
-            .as_deref(),
-        Some("Own name")
-    );
-    world.trigger(NameSession {
-        session: other.clone(),
-        name: "Own  name".to_owned(),
-    });
-    world.flush();
-    let errors: Vec<_> = world
-        .resource_mut::<Messages<Notice>>()
-        .drain()
-        .filter(|notice| notice.level == rig_ecs::agent::NoticeLevel::Error)
-        .collect();
+    assert_eq!(stored_name(&app).as_deref(), Some("Own name"));
+    name_session(&mut app, other.clone(), "Own  name");
+    let errors = drain_errors(&mut app);
     assert_eq!(errors.len(), 1);
     assert!(
         errors
             .iter()
-            .all(|notice| { notice.text.contains("1-1") && notice.text.contains("Own name") })
+            .all(|text| text.contains("1-1") && text.contains("Own name"))
     );
     assert_eq!(dir.name().ok().flatten(), None);
-    let current = world.resource::<SessionPaths>().id();
-    assert!(current.is_some());
-    if let Some(current) = current {
-        world.trigger(NameSession {
-            session: current,
-            name: "Own name".to_owned(),
-        });
-        world.flush();
-    }
-    assert!(world.resource::<Messages<Notice>>().is_empty());
+    let current = need!(app.world().resource::<SessionPaths>().id());
+    name_session(&mut app, current, "Own name");
+    assert!(app.world().resource::<Messages<Notice>>().is_empty());
     assert_eq!(
-        world.resource::<SessionTitle>().name.as_deref(),
+        app.world().resource::<SessionTitle>().name.as_deref(),
         Some("Own name")
     );
-    world.trigger(NameSession {
-        session: other,
-        name: "Old".to_owned(),
-    });
-    world.flush();
-    assert!(world.resource::<Messages<Notice>>().is_empty());
+    name_session(&mut app, other, "Old");
+    assert!(app.world().resource::<Messages<Notice>>().is_empty());
     assert_eq!(dir.name().ok().flatten().as_deref(), Some("Old"));
     fs::remove_dir_all(home.root()).ok();
 }
@@ -481,14 +444,10 @@ fn naming_another_session_refuses_the_name_this_session_has() {
 #[test]
 fn resume_runs_the_session_a_name_names() {
     let home = home("resume-name");
-    let Some(mut named) = running(&home, "1-1") else {
-        return;
-    };
+    let mut named = need!(running(&home, "1-1"));
     named.world_mut().resource_mut::<SessionTitle>().name = Some("Parser".to_owned());
     named.update();
-    let Some(mut app) = running(&home, "2-2") else {
-        return;
-    };
+    let mut app = need!(running(&home, "2-2"));
     app.init_resource::<Exits>()
         .add_observer(|exit: On<Exit>, mut exits: ResMut<Exits>| exits.0.push(exit.0.clone()));
     let world = app.world_mut();
@@ -532,28 +491,23 @@ fn an_unopened_or_refused_store_keeps_the_session_name_untouched()
 #[test]
 fn name_refuses_the_name_of_a_session_another_rig_runs_unsaved() {
     let home = home("unique-unsaved-name");
-    let made = home.new_session();
-    assert!(made.is_ok());
-    let Ok((other, dir)) = made else { return };
+    let (other, dir) = need_ok!(home.new_session());
     assert!(dir.set_name(Some("alpha")).is_ok());
     let held = dir.hold().ok().flatten();
     assert!(held.is_some(), "the other rig runs it");
-    let running = running(&home, "1-1");
-    assert!(running.is_some());
-    let Some(mut app) = running else { return };
-    app.update();
-    let world = app.world_mut();
-    let agent = spawn_root(world, ()).id();
-    world.trigger(RunCommand::new(agent, "name alpha"));
-    world.flush();
-    let recalled: Vec<_> = world.resource_mut::<Messages<Recalled>>().drain().collect();
+    let (mut app, agent) = need!(running_agent(&home, "1-1"));
+    run_cmd(&mut app, agent, "name alpha");
+    let recalled: Vec<_> = app
+        .world_mut()
+        .resource_mut::<Messages<Recalled>>()
+        .drain()
+        .collect();
     let why = recalled.first().and_then(|recalled| recalled.why.clone());
     assert!(why.is_some_and(|why| why.contains(other.as_str())));
     drop(held);
     // Once nobody runs it and it was never saved, the name is free.
-    world.trigger(RunCommand::new(agent, "name alpha"));
-    world.flush();
-    assert!(world.resource::<Messages<Recalled>>().is_empty());
+    run_cmd(&mut app, agent, "name alpha");
+    assert!(app.world().resource::<Messages<Recalled>>().is_empty());
     fs::remove_dir_all(home.root()).ok();
 }
 
@@ -562,11 +516,7 @@ fn name_refuses_the_name_of_a_session_another_rig_runs_unsaved() {
 #[test]
 fn two_sessions_named_alike_in_one_frame_never_share_the_name() {
     let home = home("unique-at-once");
-    let (first, second) = (running(&home, "1-1"), running(&home, "1-2"));
-    assert!(first.is_some() && second.is_some());
-    let (Some(mut first), Some(mut second)) = (first, second) else {
-        return;
-    };
+    let (mut first, mut second) = (need!(running(&home, "1-1")), need!(running(&home, "1-2")));
     let name = |app: &mut App| {
         app.update();
         let world = app.world_mut();
@@ -589,49 +539,26 @@ fn two_sessions_named_alike_in_one_frame_never_share_the_name() {
 #[test]
 fn names_given_across_sessions_and_by_plugins_never_share_one() {
     let home = home("unique-across");
-    let (first, second) = (running(&home, "1-1"), running(&home, "1-2"));
-    assert!(first.is_some() && second.is_some());
-    let (Some(mut first), Some(mut second)) = (first, second) else {
-        return;
-    };
+    let (mut first, mut second) = (need!(running(&home, "1-1")), need!(running(&home, "1-2")));
     first.update();
     second.update();
-    let (one, two) = (
-        "1-1".parse::<SessionId>().ok(),
-        "1-2".parse::<SessionId>().ok(),
-    );
-    let (Some(one), Some(two)) = (one, two) else {
-        return;
-    };
-    let errors = |app: &mut App| {
-        let mut notices = app.world_mut().resource_mut::<Messages<Notice>>();
-        let errors =
-            (notices.drain()).filter(|notice| notice.level == rig_ecs::agent::NoticeLevel::Error);
-        errors.map(|notice| notice.text).collect::<Vec<_>>()
-    };
-    second.world_mut().trigger(NameSession {
-        session: one,
-        name: "alpha".to_owned(),
-    });
-    second.world_mut().flush();
-    assert!(errors(&mut second).is_empty());
-    first.world_mut().trigger(NameSession {
-        session: two.clone(),
-        name: "alpha".to_owned(),
-    });
-    first.world_mut().flush();
-    let refused = errors(&mut first);
+    let one = need_ok!("1-1".parse::<SessionId>());
+    let two = need_ok!("1-2".parse::<SessionId>());
+    name_session(&mut second, one, "alpha");
+    assert!(drain_errors(&mut second).is_empty());
+    name_session(&mut first, two.clone(), "alpha");
+    let refused = drain_errors(&mut first);
     assert!(refused.iter().any(|why| why.contains("1-1")), "{refused:?}");
     // A plugin naming the second session alike is refused at the frame's end.
     second.world_mut().resource_mut::<SessionTitle>().name = Some("alpha".to_owned());
     second.update();
-    let refused = errors(&mut second);
+    let refused = drain_errors(&mut second);
     assert!(refused.iter().any(|why| why.contains("1-1")), "{refused:?}");
     assert_eq!(second.world().resource::<SessionTitle>().name, None);
     // The same with spaces around it, which the name file would not keep.
     second.world_mut().resource_mut::<SessionTitle>().name = Some("  alpha ".to_owned());
     second.update();
-    let refused = errors(&mut second);
+    let refused = drain_errors(&mut second);
     assert!(refused.iter().any(|why| why.contains("1-1")), "{refused:?}");
     assert_eq!(home.session(&two).name().ok().flatten(), None);
     fs::remove_dir_all(home.root()).ok();

@@ -1,17 +1,25 @@
 use ratatui::style::Modifier;
-use rig_core::message::{ToolFunction, ToolName};
+use rig_core::completion::{AssistantContent, AssistantMessage, Message};
+use rig_core::message::ToolName;
 use rig_core::tool::{KeptEnd, OutputCut, ToolContext};
+use rig_ecs::agent::Conversation;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::tests::{add_render_system, need, need_ok, tool_call, view_app, view_screen};
+
+fn call_message(call: ToolCall) -> Message {
+    Message::Assistant(AssistantMessage::new(vec![AssistantContent::ToolCall(
+        call,
+    )]))
+}
 
 /// The lines of a `tool` call with `args` that answered `output`, cut as
 /// `cut` says, as the default look draws it.
 fn drawn(tool: &str, args: Value, output: &str, cut: Option<OutputCut>) -> Vec<String> {
-    let Ok(name) = ToolName::new(tool) else {
+    let Some(call) = tool_call("c1", tool, args) else {
         return Vec::new();
     };
-    let call = ToolCall::from_wire("c1", ToolFunction::new(name, args));
     let result = call.answer(&rig_core::tool::ToolResult::success(
         output.to_owned().into(),
     ));
@@ -88,10 +96,7 @@ fn reasoning_is_dimmed_markdown() {
 
 #[test]
 fn a_calls_row_is_tinted_by_where_it_stands_and_has_no_marker() {
-    let Ok(name) = ToolName::new("shell") else {
-        return;
-    };
-    let call = ToolCall::from_wire("c1", ToolFunction::new(name, json!({})));
+    let call = need!(tool_call("c1", "shell", json!({})));
     let done = call.answer(&rig_core::tool::ToolResult::success("ok".to_owned().into()));
     let mut failed = done.clone();
     failed.is_error = true;
@@ -143,10 +148,7 @@ fn a_line_of_code_is_drawn_in_its_colors_under_the_styles_around_and_over_it() {
     expected.extend(colors.iter().cloned());
     assert_eq!(spans(&numbered), spans(&Line::from(expected)));
     // In a header, with its state after it.
-    let Ok(name) = ToolName::new("shell") else {
-        return;
-    };
-    let call = ToolCall::from_wire("c1", ToolFunction::new(name, json!({})));
+    let call = need!(tool_call("c1", "shell", json!({})));
     let view = ToolRender::new(call, None, CallState::Running(None));
     let header = view.header_code("$", &code, 0);
     let drawn = header.colored();
@@ -194,10 +196,7 @@ fn a_line_of_code_is_drawn_in_its_colors_under_the_styles_around_and_over_it() {
 fn a_command_that_exits_non_zero_is_a_failed_call() {
     use rig_core::tool::ExitStatus;
 
-    let Ok(name) = ToolName::new("shell") else {
-        return;
-    };
-    let call = ToolCall::from_wire("c1", ToolFunction::new(name, json!({})));
+    let call = need!(tool_call("c1", "shell", json!({})));
     let result = call.answer(&rig_core::tool::ToolResult::success(
         "no such file".to_owned().into(),
     ));
@@ -219,8 +218,36 @@ fn a_command_that_exits_non_zero_is_a_failed_call() {
     assert_eq!(row.style.bg, Some(theme.call_done));
 }
 
+fn has_row(drawn: Option<&crate::DrawnTranscript>, needle: &str) -> bool {
+    drawn.is_some_and(|d| d.rows().iter().any(|row| row.text.contains(needle)))
+}
+
+fn spawn_partial(app: &mut App, agent: Entity) -> Entity {
+    let turn = app.world_mut().spawn(rig_ecs::agent::TurnOf(agent)).id();
+    app.world_mut()
+        .spawn((
+            rig_ecs::agent::CallOf(turn),
+            rig_ecs::agent::Partial::default(),
+        ))
+        .id()
+}
+
+fn redraw(app: &mut App) {
+    app.world_mut().write_message(crate::RequestRedraw);
+    app.update();
+}
+
 #[derive(Resource, Default)]
 struct RequestsSeen(Vec<(Option<Entity>, u16, Vec<RenderKey>)>);
+
+fn seen_count(app: &App) -> usize {
+    app.world()
+        .resource::<RequestsSeen>()
+        .0
+        .iter()
+        .map(|(_, _, keys)| keys.len())
+        .sum()
+}
 
 fn note_requests(batch: Res<RenderBatch>, mut seen: ResMut<RequestsSeen>) {
     seen.0.push((
@@ -232,63 +259,38 @@ fn note_requests(batch: Res<RenderBatch>, mut seen: ResMut<RequestsSeen>) {
 
 #[test]
 fn unchanged_messages_do_not_enter_the_render_schedule_again() {
-    use rig_core::completion::{AssistantContent, AssistantMessage, Message};
-    use rig_ecs::agent::Conversation;
-
-    let Ok(name) = ToolName::new("probe") else {
-        return;
-    };
+    let name = need_ok!(ToolName::new("probe"));
     let call = |id: String| {
-        let call = AssistantContent::tool_call(id, name.clone(), json!({}));
-        Message::Assistant(AssistantMessage::new(vec![call]))
+        Message::Assistant(AssistantMessage::new(vec![AssistantContent::tool_call(
+            id,
+            name.clone(),
+            json!({}),
+        )]))
     };
-    let (mut app, agent) = crate::tests::view_app();
-    app.insert_resource(crate::TuiTestScreen::new(80, 24))
-        .init_resource::<RequestsSeen>()
-        .add_systems(TranscriptRender, note_requests.in_set(RenderSystems::Edit));
+    let (mut app, agent) = view_screen(80, 24);
+    app.init_resource::<RequestsSeen>();
+    add_render_system(&mut app, RenderSystems::Edit, note_requests);
     if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent) {
         for n in 0..500 {
             conversation.push(call(format!("c{n}")));
         }
     }
     app.update();
-    let first: usize = app
-        .world()
-        .resource::<RequestsSeen>()
-        .0
-        .iter()
-        .map(|(_, _, keys)| keys.len())
-        .sum();
-    assert!(first >= 500);
+    assert!(seen_count(&app) >= 500);
     app.world_mut().resource_mut::<RequestsSeen>().0.clear();
-    app.world_mut().write_message(crate::RequestRedraw);
-    app.update();
+    redraw(&mut app);
     assert!(app.world().resource::<RequestsSeen>().0.is_empty());
     if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent) {
         conversation.push(call("tail".to_owned()));
     }
     app.update();
-    let added: usize = app
-        .world()
-        .resource::<RequestsSeen>()
-        .0
-        .iter()
-        .map(|(_, _, keys)| keys.len())
-        .sum();
+    let added = seen_count(&app);
     assert!(
         (1..=3).contains(&added),
         "requested {added} items after appending one message"
     );
     use rig_core::streaming::{Part, PartKind, StreamEvent};
-    use rig_ecs::agent::{CallOf, Partial, TurnOf};
-    let turn = app.world_mut().spawn(TurnOf(agent)).id();
-    let effect = app
-        .world_mut()
-        .spawn((CallOf(turn), Partial::default()))
-        .id();
-    let Ok(name) = ToolName::new("probe") else {
-        return;
-    };
+    let effect = spawn_partial(&mut app, agent);
     let part = Part::new(0);
     for event in [
         StreamEvent::Start {
@@ -302,11 +304,10 @@ fn unchanged_messages_do_not_enter_the_render_schedule_again() {
         },
     ] {
         app.world_mut().resource_mut::<RequestsSeen>().0.clear();
-        if let Some(mut partial) = app.world_mut().get_mut::<Partial>(effect) {
+        if let Some(mut partial) = app.world_mut().get_mut::<rig_ecs::agent::Partial>(effect) {
             partial.follow(&event);
         }
-        app.world_mut().write_message(crate::RequestRedraw);
-        app.update();
+        redraw(&mut app);
         let seen = &app.world().resource::<RequestsSeen>().0;
         let keys: Vec<&RenderKey> = seen.iter().flat_map(|(_, _, keys)| keys).collect();
         assert_eq!(
@@ -322,8 +323,7 @@ fn unchanged_messages_do_not_enter_the_render_schedule_again() {
         );
     }
     app.world_mut().resource_mut::<RequestsSeen>().0.clear();
-    app.world_mut().write_message(crate::RequestRedraw);
-    app.update();
+    redraw(&mut app);
     assert!(app.world().resource::<RequestsSeen>().0.is_empty());
 }
 
@@ -340,30 +340,21 @@ fn label_tools(mut batch: ResMut<RenderBatch>, label: Res<Label>) {
 fn saved_panes_and_exports_use_the_same_systems_with_their_own_widths() {
     use crate::{
         DrawnTranscript, Placement, TranscriptLayout, TranscriptPane, TranscriptSource,
-        TranscriptView, TuiPanel, TuiTestScreen,
+        TranscriptView, TuiPanel,
     };
     use ratatui::layout::Constraint;
-    use rig_core::completion::{AssistantContent, AssistantMessage, Message};
-    use rig_ecs::agent::Conversation;
 
-    let (mut app, agent) = crate::tests::view_app();
-    let Ok(name) = ToolName::new("probe") else {
-        return;
-    };
-    let call = ToolCall::from_wire("saved-call", ToolFunction::new(name, json!({})));
-    let message = Message::Assistant(AssistantMessage::new(vec![AssistantContent::ToolCall(
-        call,
-    )]));
+    let (mut app, agent) = view_screen(100, 30);
+    let message = call_message(need!(tool_call("saved-call", "probe", json!({}))));
     let mut saved = rig_core::conversation::Conversation::default();
     saved.push(message.clone());
     if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent) {
         conversation.push(message);
     }
-    app.insert_resource(TuiTestScreen::new(100, 30))
-        .insert_resource(Label("first label"))
-        .init_resource::<RequestsSeen>()
-        .add_systems(TranscriptRender, label_tools.in_set(RenderSystems::Render))
-        .add_systems(TranscriptRender, note_requests.in_set(RenderSystems::Edit));
+    app.insert_resource(Label("first label"))
+        .init_resource::<RequestsSeen>();
+    add_render_system(&mut app, RenderSystems::Render, label_tools);
+    add_render_system(&mut app, RenderSystems::Edit, note_requests);
     let pane = app
         .world_mut()
         .spawn((
@@ -382,20 +373,12 @@ fn saved_panes_and_exports_use_the_same_systems_with_their_own_widths() {
         seen.iter()
             .any(|(of, width, _)| *of != Some(pane) && *width != 31)
     );
-    let drawn = app.world().get::<DrawnTranscript>(pane);
-    assert!(drawn.is_some_and(|drawn| {
-        drawn
-            .rows()
-            .iter()
-            .any(|row| row.text.contains("first label"))
-    }));
+    assert!(has_row(
+        app.world().get::<DrawnTranscript>(pane),
+        "first label"
+    ));
     let export = TranscriptLayout::lay_out(app.world_mut(), &TranscriptView::default(), agent, 47);
-    assert!(export.is_some_and(|drawn| {
-        drawn
-            .rows()
-            .iter()
-            .any(|row| row.text.contains("first label"))
-    }));
+    assert!(has_row(export.as_ref(), "first label"));
     assert!(
         app.world()
             .resource::<RequestsSeen>()
@@ -406,13 +389,10 @@ fn saved_panes_and_exports_use_the_same_systems_with_their_own_widths() {
     app.world_mut().resource_mut::<Label>().0 = "changed label";
     app.world_mut().resource_mut::<RenderRevision>().0 += 1;
     app.update();
-    let drawn = app.world().get::<DrawnTranscript>(pane);
-    assert!(drawn.is_some_and(|drawn| {
-        drawn
-            .rows()
-            .iter()
-            .any(|row| row.text.contains("changed label"))
-    }));
+    assert!(has_row(
+        app.world().get::<DrawnTranscript>(pane),
+        "changed label"
+    ));
 }
 
 #[derive(SystemSet, Clone, Debug, PartialEq, Eq, Hash)]
@@ -421,22 +401,15 @@ struct OriginalLook;
 #[test]
 fn a_later_system_can_replace_lines_and_edit_named_decorations() {
     use crate::{CallItem, TranscriptItem, TranscriptLayout, TranscriptView};
-    use rig_core::completion::{AssistantContent, AssistantMessage, Message};
     use rig_core::conversation::CallRef;
-    use rig_ecs::agent::Conversation;
 
-    let (mut app, agent) = crate::tests::view_app();
-    let Ok(name) = ToolName::new("probe") else {
-        return;
-    };
-    let call = ToolCall::from_wire("call", ToolFunction::new(name, json!({})));
-    let asked = AssistantMessage::new(vec![AssistantContent::ToolCall(call)]);
-    let conversation = app.world_mut().get_mut::<Conversation>(agent);
-    let Some(reply) =
-        conversation.map(|mut conversation| conversation.push(Message::Assistant(asked)))
-    else {
-        return;
-    };
+    let (mut app, agent) = view_app();
+    let call = need!(tool_call("call", "probe", json!({})));
+    let reply = need!(
+        app.world_mut()
+            .get_mut::<Conversation>(agent)
+            .map(|mut conversation| conversation.push(call_message(call)))
+    );
     let id = CallItem::Reply(CallRef { reply, index: 0 });
     app.insert_resource(Label("original"))
         .add_systems(
@@ -454,32 +427,33 @@ fn a_later_system_can_replace_lines_and_edit_named_decorations() {
             })
             .in_set(RenderSystems::Render)
             .after(OriginalLook),
-        )
-        .add_systems(
-            TranscriptRender,
-            (|mut batch: ResMut<RenderBatch>| {
-                for (_, output) in batch.calls_mut() {
-                    output.decorate("note", vec![Line::from("before edit")]);
-                }
-            })
-            .in_set(RenderSystems::Decorate),
-        )
-        .add_systems(
-            TranscriptRender,
-            (|mut batch: ResMut<RenderBatch>| {
-                for (_, output) in batch.calls_mut() {
-                    for (_, lines) in &mut output.decorations {
-                        *lines = vec![Line::from("edited note")];
-                    }
-                }
-            })
-            .in_set(RenderSystems::Edit),
         );
-    let drawn = TranscriptLayout::lay_out(app.world_mut(), &TranscriptView::default(), agent, 80);
-    assert!(drawn.is_some());
-    let Some(drawn) = drawn else {
-        return;
-    };
+    add_render_system(
+        &mut app,
+        RenderSystems::Decorate,
+        |mut batch: ResMut<RenderBatch>| {
+            for (_, output) in batch.calls_mut() {
+                output.decorate("note", vec![Line::from("before edit")]);
+            }
+        },
+    );
+    add_render_system(
+        &mut app,
+        RenderSystems::Edit,
+        |mut batch: ResMut<RenderBatch>| {
+            for (_, output) in batch.calls_mut() {
+                for (_, lines) in &mut output.decorations {
+                    *lines = vec![Line::from("edited note")];
+                }
+            }
+        },
+    );
+    let drawn = need!(TranscriptLayout::lay_out(
+        app.world_mut(),
+        &TranscriptView::default(),
+        agent,
+        80
+    ));
     assert!(drawn.rows().iter().any(|row| row.text == "replacement"));
     let rows = drawn.rows_of(&TranscriptItem::Decoration(id, "note".into()));
     assert!(rows.is_some_and(|rows| drawn.rows().get(rows).is_some_and(
@@ -497,26 +471,13 @@ fn label_by_argument(mut batch: ResMut<RenderBatch>) {
 #[test]
 fn calls_sharing_a_provider_id_each_get_their_own_look() {
     use crate::{TranscriptLayout, TranscriptView};
-    use rig_core::completion::{AssistantContent, AssistantMessage, Message};
-    use rig_ecs::agent::Conversation;
 
-    let (mut app, agent) = crate::tests::view_app();
-    let name = ToolName::new("probe");
-    assert!(name.is_ok(), "`probe` is a tool name");
-    let Ok(name) = name else {
-        return;
-    };
-    app.add_systems(
-        TranscriptRender,
-        label_by_argument.in_set(RenderSystems::Render),
-    );
+    let (mut app, agent) = view_app();
+    add_render_system(&mut app, RenderSystems::Render, label_by_argument);
     for n in [1, 2] {
-        let call = ToolCall::from_wire("same", ToolFunction::new(name.clone(), json!({ "n": n })));
-        let message = Message::Assistant(AssistantMessage::new(vec![AssistantContent::ToolCall(
-            call,
-        )]));
+        let call = need!(tool_call("same", "probe", json!({ "n": n })));
         if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent) {
-            conversation.push(message);
+            conversation.push(call_message(call));
         }
     }
     let export = TranscriptLayout::lay_out(app.world_mut(), &TranscriptView::default(), agent, 60);
@@ -546,33 +507,17 @@ fn note_streaming_looks(batch: Res<RenderBatch>, mut seen: ResMut<StreamingLooks
 
 #[test]
 fn streaming_calls_sharing_a_provider_id_each_get_their_own_look() {
-    use rig_core::completion::AssistantContent;
     use rig_core::streaming::{Part, PartKind, StreamEvent};
-    use rig_ecs::agent::{CallOf, Partial, TurnOf};
 
-    let (mut app, agent) = crate::tests::view_app();
-    let name = ToolName::new("probe");
-    assert!(name.is_ok(), "`probe` is a tool name");
-    let Ok(name) = name else {
-        return;
-    };
-    app.insert_resource(crate::TuiTestScreen::new(80, 24))
-        .init_resource::<StreamingLooks>()
-        .add_systems(
-            TranscriptRender,
-            (
-                label_by_argument.in_set(RenderSystems::Render),
-                note_streaming_looks.in_set(RenderSystems::Edit),
-            ),
-        );
-    let turn = app.world_mut().spawn(TurnOf(agent)).id();
-    let effect = app
-        .world_mut()
-        .spawn((CallOf(turn), Partial::default()))
-        .id();
+    let (mut app, agent) = view_screen(80, 24);
+    let name = need_ok!(ToolName::new("probe"), "`probe` is a tool name");
+    app.init_resource::<StreamingLooks>();
+    add_render_system(&mut app, RenderSystems::Render, label_by_argument);
+    add_render_system(&mut app, RenderSystems::Edit, note_streaming_looks);
+    let effect = spawn_partial(&mut app, agent);
     for n in [1, 2] {
         let part = Part::new(n);
-        let done = ToolCall::from_wire("same", ToolFunction::new(name.clone(), json!({ "n": n })));
+        let done = need!(tool_call("same", "probe", json!({ "n": n })));
         for event in [
             StreamEvent::Start {
                 part,
@@ -584,13 +529,12 @@ fn streaming_calls_sharing_a_provider_id_each_get_their_own_look() {
                 content: AssistantContent::ToolCall(done),
             },
         ] {
-            if let Some(mut partial) = app.world_mut().get_mut::<Partial>(effect) {
+            if let Some(mut partial) = app.world_mut().get_mut::<rig_ecs::agent::Partial>(effect) {
                 partial.follow(&event);
             }
         }
     }
-    app.world_mut().write_message(crate::RequestRedraw);
-    app.update();
+    redraw(&mut app);
     let mut looks = app.world().resource::<StreamingLooks>().0.clone();
     looks.sort();
     looks.dedup();
@@ -601,10 +545,7 @@ fn streaming_calls_sharing_a_provider_id_each_get_their_own_look() {
 /// own, and its JSON is drawn as JSON, so no block is left out silently.
 #[test]
 fn a_results_images_are_counted_and_its_json_shown() {
-    let Ok(name) = ToolName::new("read") else {
-        return;
-    };
-    let call = ToolCall::from_wire("c1", ToolFunction::new(name, json!({})));
+    let call = need!(tool_call("c1", "read", json!({})));
     let result = call.result(vec![
         ToolResultContent::text("a.png: a PNG image of 1 KB"),
         ToolResultContent::image_base64("AAAA", None, None),

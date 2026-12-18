@@ -18,6 +18,13 @@ fn parent(world: &World, agent: Entity) -> Option<Entity> {
     world.get::<SpawnedBy>(agent).map(SpawnedBy::parent)
 }
 
+fn id_spec(id: impl Into<String>) -> AgentSpec {
+    AgentSpec {
+        id: Some(AgentId(id.into())),
+        ..AgentSpec::default()
+    }
+}
+
 #[test]
 fn a_child_takes_what_its_spec_leaves_out_from_its_origin_at_any_depth() {
     let mut app = app();
@@ -61,21 +68,17 @@ fn a_child_takes_what_its_spec_leaves_out_from_its_origin_at_any_depth() {
     assert!(keeps(world, like));
 }
 
-/// Spawns two agents with the id `id` in one system, and keeps whether
-/// each was made.
-fn spawn_twice(id: &'static str) -> impl FnMut(Spawner, ResMut<Made>) {
+/// Spawns one agent per id in `ids` in one system, keeping whether each was made.
+fn spawn_ids(ids: &'static [&'static str]) -> impl FnMut(Spawner, ResMut<Made>) {
     move |mut spawner: Spawner, mut made: ResMut<Made>| {
-        for _ in 0..2 {
-            let spec = AgentSpec {
-                id: Some(AgentId(id.into())),
-                ..AgentSpec::default()
-            };
-            made.0.push(spawner.spawn(Origin::Root, spec).map(|_| ()));
+        for &id in ids {
+            made.0
+                .push(spawner.spawn(Origin::Root, id_spec(id)).map(|_| ()));
         }
     }
 }
 
-/// What each spawn of [`spawn_twice`] gave.
+/// What each spawn of [`spawn_ids`] gave.
 #[derive(Resource, Default)]
 struct Made(Vec<Result<(), SpawnRefused>>);
 
@@ -84,7 +87,7 @@ fn an_id_is_taken_as_soon_as_it_is_asked_for() {
     let mut app = app();
     app.add_plugins(crate::AgentPlugin)
         .init_resource::<Made>()
-        .add_systems(Update, spawn_twice("helper"));
+        .add_systems(Update, spawn_ids(&["helper", "helper"]));
     app.update();
     let made = &app.world().resource::<Made>().0;
     let taken = SpawnRefused::IdTaken(AgentId("helper".into()));
@@ -110,20 +113,12 @@ fn an_id_that_names_no_agent_log_is_refused() {
         "",
         long.as_str(),
     ] {
-        let spec = AgentSpec {
-            id: Some(AgentId(id.into())),
-            ..AgentSpec::default()
-        };
-        let made = spawn(world, Origin::Root, spec);
+        let made = spawn(world, Origin::Root, id_spec(id));
         let refused = SpawnRefused::NotALogName(AgentId(id.into()));
         assert_eq!(made, Err(refused), "{id:?}");
     }
     let longest = "x".repeat(rig_memory::MAX_NEW_LOG_NAME);
-    let spec = AgentSpec {
-        id: Some(AgentId(longest)),
-        ..AgentSpec::default()
-    };
-    assert!(spawn(world, Origin::Root, spec).is_ok());
+    assert!(spawn(world, Origin::Root, id_spec(longest)).is_ok());
 }
 
 /// Two agents whose ids differ only in case would share one log on a disk
@@ -132,12 +127,8 @@ fn an_id_that_names_no_agent_log_is_refused() {
 fn an_id_is_taken_whatever_its_case() {
     let mut app = app();
     let world = app.world_mut();
-    let spec = |id: &str| AgentSpec {
-        id: Some(AgentId(id.into())),
-        ..AgentSpec::default()
-    };
-    assert!(spawn(world, Origin::Root, spec("helper")).is_ok());
-    let made = spawn(world, Origin::Root, spec("Helper"));
+    assert!(spawn(world, Origin::Root, id_spec("helper")).is_ok());
+    let made = spawn(world, Origin::Root, id_spec("Helper"));
     assert_eq!(made, Err(SpawnRefused::IdTaken(AgentId("Helper".into()))));
 }
 
@@ -170,24 +161,9 @@ fn an_id_is_free_again_once_its_agent_is_gone_or_its_spawn_was_refused() {
 fn an_id_is_taken_by_another_that_only_one_case_mapping_tells_apart() {
     let mut app = app();
     let world = app.world_mut();
-    let spec = |id: &str| AgentSpec {
-        id: Some(AgentId(id.into())),
-        ..AgentSpec::default()
-    };
-    assert!(spawn(world, Origin::Root, spec("ς")).is_ok());
-    let made = spawn(world, Origin::Root, spec("σ"));
+    assert!(spawn(world, Origin::Root, id_spec("ς")).is_ok());
+    let made = spawn(world, Origin::Root, id_spec("σ"));
     assert_eq!(made, Err(SpawnRefused::IdTaken(AgentId("σ".into()))));
-}
-
-/// Spawns `ς` then `σ` in one system, and keeps whether each was made.
-fn spawn_sigmas(mut spawner: Spawner, mut made: ResMut<Made>) {
-    for id in ["ς", "σ"] {
-        let spec = AgentSpec {
-            id: Some(AgentId(id.into())),
-            ..AgentSpec::default()
-        };
-        made.0.push(spawner.spawn(Origin::Root, spec).map(|_| ()));
-    }
 }
 
 #[test]
@@ -195,7 +171,7 @@ fn a_pending_id_is_taken_by_another_that_only_one_case_mapping_tells_apart() {
     let mut app = app();
     app.add_plugins(crate::AgentPlugin)
         .init_resource::<Made>()
-        .add_systems(Update, spawn_sigmas);
+        .add_systems(Update, spawn_ids(&["ς", "σ"]));
     app.update();
     let made = &app.world().resource::<Made>().0;
     let taken = SpawnRefused::IdTaken(AgentId("σ".into()));
@@ -207,15 +183,11 @@ fn a_pending_id_is_taken_by_another_that_only_one_case_mapping_tells_apart() {
 fn a_multibyte_id_fits_up_to_the_bound_in_bytes() {
     let mut app = app();
     let world = app.world_mut();
-    let spec = |id: String| AgentSpec {
-        id: Some(AgentId(id)),
-        ..AgentSpec::default()
-    };
     let at = "é".repeat(rig_memory::MAX_NEW_LOG_NAME / 2);
     assert_eq!(at.len(), rig_memory::MAX_NEW_LOG_NAME);
-    assert!(spawn(world, Origin::Root, spec(at.clone())).is_ok());
+    assert!(spawn(world, Origin::Root, id_spec(at.clone())).is_ok());
     let over = format!("{at}x");
-    let made = spawn(world, Origin::Root, spec(over.clone()));
+    let made = spawn(world, Origin::Root, id_spec(over.clone()));
     assert_eq!(made, Err(SpawnRefused::NotALogName(AgentId(over))));
 }
 

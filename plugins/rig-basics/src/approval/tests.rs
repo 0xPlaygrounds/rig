@@ -10,6 +10,7 @@ use rig_ecs::stage::{
 use rig_memory::MemoryStore;
 
 use super::{ALLOW, ApprovalPlugin, Approved, NeedsApproval};
+use crate::test_support::need;
 use rig_harness::ask::{Answer, Answerer, Ask, AskPlugin};
 
 /// A Gate system of the plugin `by`, which wants every plugin effect
@@ -86,9 +87,7 @@ fn two_plugins_reasons_make_one_question_and_allowing_it_with_a_note_starts_the_
     let (mut app, effect) = start(true);
     let open = asks(&mut app);
     assert_eq!(open.len(), 1, "one question: {open:?}");
-    let Some((question, ask)) = open.first() else {
-        return;
-    };
+    let (question, ask) = need!(open.first());
     assert_eq!(ask.title, "Allow `deploy`?");
     assert!(
         ask.body.contains("guard wants it.\naudit wants it."),
@@ -110,10 +109,7 @@ fn two_plugins_reasons_make_one_question_and_allowing_it_with_a_note_starts_the_
 fn a_typed_line_denies_with_its_reason_and_with_nobody_to_ask_it_is_refused_at_once() {
     let (mut app, effect) = start(true);
     let open = asks(&mut app);
-    assert!(!open.is_empty(), "a question");
-    let Some((question, _)) = open.first() else {
-        return;
-    };
+    let (question, _) = need!(open.first(), "a question");
     let typed = Answer::text("not on a Friday").outcome();
     app.world_mut().entity_mut(*question).insert(typed);
     app.update();
