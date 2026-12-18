@@ -880,6 +880,82 @@ fn waiting_for_input_keeps_the_run_open_until_a_reply_or_the_deadline() {
 }
 
 #[test]
+fn a_message_from_outside_linear_also_ends_the_wait() {
+    let Ok(runtime) = tokio::runtime::Runtime::new() else {
+        return;
+    };
+    let linear = StandIn::start();
+    let mut app = active_app(&linear.url, "wait_for_input_secs = 900\n", &runtime);
+    wait_until_started(&mut app);
+    // Listening without a port: only the wait matters here.
+    app.world_mut().resource_mut::<Linear>().listening = true;
+    let Some(main) = main_agent_of(&mut app) else {
+        return;
+    };
+    call_outcome(
+        &mut app,
+        main,
+        OutcomeArgs {
+            status: OutcomeKind::NeedsInput,
+            summary: "Which database?".to_owned(),
+            options: Vec::new(),
+        },
+    );
+    let wait = app.world().resource::<Linear>().input_wait;
+    assert!(wait.is_some(), "the run should wait for the reply");
+    // As JSON stdin's `send` does: the main agent accepts a message that
+    // never went through the webhook.
+    let message = app
+        .world_mut()
+        .spawn((
+            Incoming::new("Use SQLite.", DeliveryMode::Steer),
+            ForAgent(main),
+        ))
+        .id();
+    app.world_mut()
+        .entity_mut(message)
+        .insert(rig_harness::rig_ecs::prelude::Started {
+            at: std::time::SystemTime::now(),
+        });
+    app.update();
+    assert!(app.world().resource::<Linear>().input_wait.is_none());
+    assert!(wait.is_some_and(|wait| app.world().get::<KeepRunning>(wait).is_none()));
+    assert!(!app.world().contains_resource::<ReportedOutcome>());
+    assert!(!app.world().resource::<Linear>().reported);
+}
+
+#[test]
+fn a_run_that_waits_for_input_holds_its_start_without_prefetch() {
+    let Ok(runtime) = tokio::runtime::Runtime::new() else {
+        return;
+    };
+    let linear = StandIn::start();
+    let mut app = App::new();
+    app.insert_resource(Settings::from_toml(&format!(
+        "[linear]\napi_url = \"{}\"\nprefetch_issue = false\nlisten = \"{}\"\nwait_for_input_secs = 900\n",
+        linear.url,
+        stand_in::free_addr()
+    )))
+    .insert_resource(Secrets::from_iter([
+        (TOKEN_SECRET, "lin_api_key"),
+        (WEBHOOK_SECRET_SECRET, WEBHOOK_SECRET),
+    ]))
+    .insert_resource(invoked(&[(ISSUE_FLAG, "ENG-1")]))
+    .insert_resource(TokioRuntime(runtime.handle().clone()))
+    .add_message::<EffectRecorded>()
+    .add_plugins(LinearPlugin);
+    app.finish();
+    let mut starting = app
+        .world_mut()
+        .query_filtered::<Entity, With<LinearStarting>>();
+    assert_eq!(
+        starting.iter(app.world()).count(),
+        1,
+        "a needs_input before the webhook port opens would not wait for the reply"
+    );
+}
+
+#[test]
 fn a_stop_from_linear_exits_as_a_signal_and_posts_only_the_stop() {
     let Ok(runtime) = tokio::runtime::Runtime::new() else {
         return;

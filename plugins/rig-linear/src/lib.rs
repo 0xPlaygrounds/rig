@@ -445,6 +445,15 @@ impl Linear {
         false
     }
 
+    /// A reply ends the wait for input: the reported outcome is spent, and
+    /// the run may report again.
+    fn resume(&mut self, commands: &mut Commands) {
+        if self.clear_input_wait(commands) {
+            self.reported = false;
+            commands.remove_resource::<ReportedOutcome>();
+        }
+    }
+
     /// Takes in one effect record: the main agent's replies and tool calls
     /// become activities, and any agent's `gh pr create` publishes its
     /// pull request.
@@ -555,7 +564,10 @@ impl Plugin for LinearPlugin {
                 Target::Session(_) | Target::Saved(_) => None,
             },
         };
-        if setup.config.prefetch_issue {
+        // A `needs_input` reported before the webhook port opens would not
+        // wait for the reply, so a run that waits holds its start until then.
+        let waits = setup.config.listen.is_some() && !setup.wait_for_input.is_zero();
+        if setup.config.prefetch_issue || waits {
             app.run_after_start();
             app.world_mut()
                 .spawn((Name::new("linear"), LinearStarting, Starting));
@@ -570,6 +582,7 @@ impl Plugin for LinearPlugin {
             )
             .add_observer(publish_link)
             .add_observer(turn_started)
+            .add_observer(resume_on_input)
             .add_observer(checkpoint_input_wait)
             .configure_sets(Last, SessionCloseSystems.after(RecordRedactSystems))
             .add_systems(Startup, start)
@@ -1021,10 +1034,7 @@ fn take_told(
                 let quoted = quote(&body, &linear.redactor);
                 let ack = match main_agent(&agents) {
                     Some(agent) => {
-                        if linear.clear_input_wait(&mut commands) {
-                            linear.reported = false;
-                            commands.remove_resource::<ReportedOutcome>();
-                        }
+                        linear.resume(&mut commands);
                         let title = format!("{} on Linear", by.as_deref().unwrap_or("a person"));
                         let author = Author::plugin(ORIGIN).titled(title);
                         let message = Deliver::new(agent, body, DeliveryMode::Steer);
@@ -1173,6 +1183,24 @@ fn publish_link(
         return;
     }
     linear.queue(Job::Links(vec![link.clone()]));
+}
+
+/// The main agent takes in a message that carries its work on, from
+/// Linear or from anywhere else, such as JSON stdin: the wait for input
+/// ends.
+fn resume_on_input(
+    accepted: On<Add<rig_harness::rig_ecs::prelude::Started>>,
+    messages: Query<(&Incoming, &ForAgent)>,
+    agents: MainAgentQuery,
+    mut linear: ResMut<Linear>,
+    mut commands: Commands,
+) {
+    if let Ok((message, &ForAgent(agent))) = messages.get(accepted.entity)
+        && message.mode != DeliveryMode::Inform
+        && main_agent(&agents) == Some(agent)
+    {
+        linear.resume(&mut commands);
+    }
 }
 
 /// A turn of the main agent starts: what it does shows again, and it may
