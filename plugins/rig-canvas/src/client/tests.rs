@@ -1419,3 +1419,54 @@ fn a_committed_call_that_runs_shows_once_with_its_live_status() {
     let (now, _) = overview::doing(&a);
     assert!(now.contains("sleep 40"), "{now}");
 }
+
+#[test]
+fn dd_on_empty_line_keeps_following_line_intact() {
+    let (mut client, _links) = attached(&["a"]);
+    let mut ui = ClientUi::default();
+    let mut editor = Editor::default();
+
+    // Empty first line followed by "Zebra": dd on line 1 removes only the blank line.
+    editor.set("\nZebra");
+    editor.set_cursor(0);
+    press(&mut ui, &mut client, &mut editor, "\x1bdd");
+    assert_eq!(editor.text(), "Zebra");
+    assert_eq!(editor.cursor(), 0);
+    let id = ui.bound.map(|(id, _)| id).expect("bound");
+    assert_eq!(client.drafts.get(id).map(|d| d.text.as_str()), Some("Zebra"));
+
+    // Empty middle line: dd removes only that line and puts cursor at the next line.
+    editor.set("alpha\n\nZebra");
+    editor.set_cursor("alpha\n".len());
+    press(&mut ui, &mut client, &mut editor, "dd");
+    assert_eq!(editor.text(), "alpha\nZebra");
+    assert_eq!(editor.cursor(), "alpha\n".len());
+
+    // Non-empty first line: dd removes it and its newline.
+    editor.set("alpha\nZebra");
+    editor.set_cursor(2);
+    press(&mut ui, &mut client, &mut editor, "dd");
+    assert_eq!(editor.text(), "Zebra");
+    assert_eq!(editor.cursor(), 0);
+
+    // Last line: dd removes the line and the preceding newline.
+    editor.set("alpha\nZebra");
+    editor.set_cursor("alpha\nZe".len());
+    press(&mut ui, &mut client, &mut editor, "dd");
+    assert_eq!(editor.text(), "alpha");
+    assert_eq!(editor.cursor(), 0);
+
+    // Trailing empty last line: dd removes the preceding newline.
+    editor.set("alpha\n");
+    editor.set_cursor("alpha\n".len());
+    press(&mut ui, &mut client, &mut editor, "dd");
+    assert_eq!(editor.text(), "alpha");
+    assert_eq!(editor.cursor(), 0);
+
+    // Empty draft: dd is a no-op.
+    editor.set("");
+    editor.set_cursor(0);
+    press(&mut ui, &mut client, &mut editor, "dd");
+    assert_eq!(editor.text(), "");
+    assert_eq!(editor.cursor(), 0);
+}

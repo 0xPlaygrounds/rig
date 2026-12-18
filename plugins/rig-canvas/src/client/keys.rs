@@ -915,11 +915,7 @@ impl ClientUi {
             Edit::Backspace => editor.backspace(),
             Edit::DeleteToEnd => editor.delete_to_line_end(),
             Edit::DeleteWord => editor.delete_word_after(),
-            Edit::DeleteLine => {
-                editor.home();
-                editor.delete_to_line_end();
-                editor.delete();
-            }
+            Edit::DeleteLine => delete_line(editor),
             Edit::ChangeWord => {
                 editor.delete_word_after();
                 client.mode = Mode::Insert;
@@ -1011,6 +1007,35 @@ impl ClientUi {
             self.bind(client, editor);
         }
     }
+}
+
+fn delete_line(editor: &mut Editor) {
+    let text = editor.text();
+    let at = editor.cursor().min(text.len());
+    let start = text
+        .get(..at)
+        .and_then(|head| head.rfind('\n'))
+        .map_or(0, |i| i + 1);
+    let end = text
+        .get(at..)
+        .and_then(|tail| tail.find('\n'))
+        .map_or(text.len(), |i| at + i);
+    let (remove_start, remove_end, cursor) = if end < text.len() {
+        (start, end + 1, start)
+    } else if start > 0 {
+        let prev = text
+            .get(..start - 1)
+            .and_then(|head| head.rfind('\n'))
+            .map_or(0, |i| i + 1);
+        (start - 1, end, prev)
+    } else {
+        (0, text.len(), 0)
+    };
+    let mut new = String::with_capacity(text.len());
+    new.push_str(text.get(..remove_start).unwrap_or_default());
+    new.push_str(text.get(remove_end..).unwrap_or_default());
+    editor.set(new);
+    editor.set_cursor(cursor);
 }
 
 fn change_inner_word(editor: &mut Editor) {
