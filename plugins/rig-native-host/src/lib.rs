@@ -212,8 +212,8 @@ fn run_command(
             if cmd_args.len() > 3 {
                 return Err("usage: rig host pair ALIAS HOST_KEY [MY_LABEL]".to_owned());
             }
-            let pair = rig_native_client::pair_peer(alias, host_key, label)
-                .map_err(|e| e.to_string())?;
+            let pair =
+                rig_native_client::pair_peer(alias, host_key, label).map_err(|e| e.to_string())?;
             return Ok(format!(
                 "remembered {} ({})\nlaptop key: {}\non {}, run:\n  {}\nthen in Native Rig:\n  :connect {}\n  :new {}:/path/to/project",
                 pair.alias,
@@ -254,8 +254,7 @@ fn run_command(
             let has_s = custom_sessions.is_some();
             let has_l = custom_link.is_some();
             let (sessions_dir, link_dir) = resolve_dirs(custom_sessions, custom_link)?;
-            let opts =
-                daemon::parse_start_options(cmd_args, sessions_dir, link_dir, has_s, has_l)?;
+            let opts = daemon::parse_start_options(cmd_args, sessions_dir, link_dir, has_s, has_l)?;
             return daemon::start(&opts);
         }
         "stop" => {

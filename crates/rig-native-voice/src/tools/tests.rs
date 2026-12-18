@@ -17,7 +17,10 @@ fn rig_ui_action_names_each_operation_as_a_closed_enum() {
     assert_eq!(unique.len(), RIG_UI_OPERATIONS.len());
     // The instructions and the enum name the same operations.
     for op in RIG_UI_OPERATIONS {
-        assert!(DEFAULT_VOICE_INSTRUCTIONS.contains(&format!("`{op}`")), "{op}");
+        assert!(
+            DEFAULT_VOICE_INSTRUCTIONS.contains(&format!("`{op}`")),
+            "{op}"
+        );
     }
 }
 
@@ -34,9 +37,11 @@ fn only_offered_tools_are_dispatched() {
     };
     let val: Value = serde_json::from_str(&result).unwrap();
     assert_eq!(val["error_kind"], "unknown_tool");
-    assert!(val["available_tools"]
-        .as_array()
-        .is_some_and(|names| names.contains(&json!(TOOL_RIG_UI_ACTION))));
+    assert!(
+        val["available_tools"]
+            .as_array()
+            .is_some_and(|names| names.contains(&json!(TOOL_RIG_UI_ACTION)))
+    );
     let extra = make_tool("plugin_tool", "x", json!({"type":"object"})).unwrap();
     let merged = merge_voice_tools(&[extra]);
     assert_eq!(unoffered_tool_result("plugin_tool", &merged), None);
@@ -59,7 +64,9 @@ fn an_unknown_operation_is_answered_to_the_model_and_never_reaches_the_ui() {
         )
     };
     for op in ["session", "session inspect", "Session.Inspect"] {
-        let ToolDispatchOutcome::HandledLocally { tool_result_json, .. } = dispatch(&mut ring, op)
+        let ToolDispatchOutcome::HandledLocally {
+            tool_result_json, ..
+        } = dispatch(&mut ring, op)
         else {
             panic!("`{op}` must not reach the UI");
         };
@@ -136,7 +143,9 @@ fn rig_ui_action_resolves_verbatim_quotes_and_never_uses_model_paraphrase() {
     assert_eq!(env.quoted_span_ids, vec![u1.id, u2.id]);
     assert_eq!(
         env.combined_verbatim_text.as_deref(),
-        Some("Changing the scale factor leaves stale textures in the cache. Quote 'leave escape mode', 'send it' and /model verbatim.")
+        Some(
+            "Changing the scale factor leaves stale textures in the cache. Quote 'leave escape mode', 'send it' and /model verbatim."
+        )
     );
     assert_eq!(env.snapshot, Some(onset));
     assert!(env.contains_remote_or_mixed);
@@ -229,6 +238,9 @@ fn nameless_delegation_never_dispatches_and_reports_why() {
         };
         let val: Value = serde_json::from_str(&tool_result_json).unwrap();
         assert_eq!(val.get("ok"), Some(&json!(false)));
-        assert_eq!(val.get("error_kind"), Some(&json!("unstructured_delegation")));
+        assert_eq!(
+            val.get("error_kind"),
+            Some(&json!("unstructured_delegation"))
+        );
     }
 }

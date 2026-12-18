@@ -221,22 +221,49 @@ fn mapped_text_is_not_a_physical_control_chord() {
         .add_message::<RequestRedraw>()
         .add_systems(Update, crate::input::translate_window_input);
     let key = |logical_key, key_code, state| KeyboardInput {
-        key_code, logical_key, state, text: None, repeat: false, window: Entity::PLACEHOLDER,
+        key_code,
+        logical_key,
+        state,
+        text: None,
+        repeat: false,
+        window: Entity::PLACEHOLDER,
     };
     let world = app.world_mut();
-    world.resource_mut::<ButtonInput<BevyKeyCode>>().press(BevyKeyCode::ControlLeft);
-    world.write_message(key(Key::Character("r".into()), BevyKeyCode::ControlLeft, ButtonState::Pressed));
+    world
+        .resource_mut::<ButtonInput<BevyKeyCode>>()
+        .press(BevyKeyCode::ControlLeft);
+    world.write_message(key(
+        Key::Character("r".into()),
+        BevyKeyCode::ControlLeft,
+        ButtonState::Pressed,
+    ));
     app.update();
     let events = &app.world().resource::<PendingInput>().0;
-    assert!(matches!(events.last(), Some(KeyInput::Event(TermEvent::Key(k))) if k.modifiers.is_empty() && k.code == TermKeyCode::Char('r')));
+    assert!(
+        matches!(events.last(), Some(KeyInput::Event(TermEvent::Key(k))) if k.modifiers.is_empty() && k.code == TermKeyCode::Char('r'))
+    );
     // Within one frame a genuine Ctrl chord must retain the modifier even
     // when Ctrl has already been released by the end of the frame.
     let world = app.world_mut();
-    world.resource_mut::<ButtonInput<BevyKeyCode>>().release(BevyKeyCode::ControlLeft);
+    world
+        .resource_mut::<ButtonInput<BevyKeyCode>>()
+        .release(BevyKeyCode::ControlLeft);
     world.resource_mut::<PendingInput>().0.clear();
-    world.write_message(key(Key::Control, BevyKeyCode::ControlLeft, ButtonState::Pressed));
-    world.write_message(key(Key::Character("o".into()), BevyKeyCode::KeyO, ButtonState::Pressed));
-    world.write_message(key(Key::Control, BevyKeyCode::ControlLeft, ButtonState::Released));
+    world.write_message(key(
+        Key::Control,
+        BevyKeyCode::ControlLeft,
+        ButtonState::Pressed,
+    ));
+    world.write_message(key(
+        Key::Character("o".into()),
+        BevyKeyCode::KeyO,
+        ButtonState::Pressed,
+    ));
+    world.write_message(key(
+        Key::Control,
+        BevyKeyCode::ControlLeft,
+        ButtonState::Released,
+    ));
     app.update();
     let events = &app.world().resource::<PendingInput>().0;
     assert!(events.iter().any(|event| matches!(event, KeyInput::Event(TermEvent::Key(k)) if k.modifiers == KeyModifiers::CONTROL && k.code == TermKeyCode::Char('o'))));

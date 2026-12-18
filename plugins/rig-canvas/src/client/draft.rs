@@ -10,7 +10,9 @@ use std::collections::BTreeMap;
 use super::link::SessionId;
 
 /// Who a draft goes to.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord,
+)]
 pub struct Recipient {
     /// The session.
     pub session: SessionId,
@@ -76,9 +78,11 @@ pub struct Drafts {
 impl Drafts {
     /// A handoff must leave fresh ids above every retained draft.
     pub(super) fn valid_ids(&self) -> bool {
-        self.next < DraftId::MAX && self.drafts.iter().all(|(&id, draft)| {
-            id != 0 && id == draft.id && id <= self.next
-        })
+        self.next < DraftId::MAX
+            && self
+                .drafts
+                .iter()
+                .all(|(&id, draft)| id != 0 && id == draft.id && id <= self.next)
     }
 
     /// A new empty draft to `recipient`.

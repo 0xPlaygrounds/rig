@@ -199,16 +199,15 @@ fn outcomes_correlate_by_request_and_stay_bounded() {
 #[test]
 fn invoke_names_the_published_revision_only() {
     let mut s = state();
-    let op =
-        |name: &str, revision, unavailable: Option<&str>| rig_session_protocol::Operation {
-            scope: "view".into(),
-            name: name.into(),
-            help: String::new(),
-            revision,
-            params: serde_json::json!({}),
-            result: serde_json::json!({}),
-            unavailable: unavailable.map(Into::into),
-        };
+    let op = |name: &str, revision, unavailable: Option<&str>| rig_session_protocol::Operation {
+        scope: "view".into(),
+        name: name.into(),
+        help: String::new(),
+        revision,
+        params: serde_json::json!({}),
+        result: serde_json::json!({}),
+        unavailable: unavailable.map(Into::into),
+    };
     s.operations = vec![op("scroll", 3, None), op("off", 1, Some("no display"))];
     let mut c = client(s);
     assert_eq!(

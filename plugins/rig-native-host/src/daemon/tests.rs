@@ -47,7 +47,11 @@ fn rendered_systemd_unit_has_exec_and_no_api_keys() {
 fn parse_start_options_defaults_to_relay_and_auto_mode() {
     let dir = std::env::temp_dir();
     let opts = parse_start_options(
-        &["--detached".into(), "--project".into(), dir.display().to_string()],
+        &[
+            "--detached".into(),
+            "--project".into(),
+            dir.display().to_string(),
+        ],
         PathBuf::from("/tmp/s"),
         PathBuf::from("/tmp/l"),
         false,

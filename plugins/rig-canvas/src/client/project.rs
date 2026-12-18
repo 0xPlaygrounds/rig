@@ -84,7 +84,12 @@ fn call_lines(
         let from = lines.len().saturating_sub(OUTPUT_LINES);
         (lines.get(from..).unwrap_or_default(), from)
     } else {
-        (lines.get(..OUTPUT_LINES.min(lines.len())).unwrap_or_default(), 0)
+        (
+            lines
+                .get(..OUTPUT_LINES.min(lines.len()))
+                .unwrap_or_default(),
+            0,
+        )
     };
     if skipped_before > 0 {
         out.push(Line::styled(format!("  │ … {skipped_before} lines"), dim()));

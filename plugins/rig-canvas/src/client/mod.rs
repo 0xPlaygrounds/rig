@@ -256,7 +256,9 @@ impl Client {
         // transcript when it arrives; offer then.
         if self.awaiting.is_some()
             && panes.panes().len() == 1
-            && panes.focused().is_some_and(|p| p.buffer == Buffer::Sessions)
+            && panes
+                .focused()
+                .is_some_and(|p| p.buffer == Buffer::Sessions)
         {
             return;
         }
@@ -280,7 +282,10 @@ impl Client {
             self.notes.push("no sessions yet".to_owned());
             return;
         };
-        if panes.focused().is_some_and(|p| p.buffer == Buffer::Sessions) {
+        if panes
+            .focused()
+            .is_some_and(|p| p.buffer == Buffer::Sessions)
+        {
             if !panes.close() {
                 panes.jump_back();
             }
@@ -297,7 +302,9 @@ impl Client {
     /// Puts overview pane `id`'s point on `target`'s row, or the first row.
     fn select_in(&mut self, id: panes::PaneId, target: Option<Recipient>) {
         let rows = overview::rows(self);
-        let line = target.and_then(|t| overview::row_of(&rows, &t)).unwrap_or(0);
+        let line = target
+            .and_then(|t| overview::row_of(&rows, &t))
+            .unwrap_or(0);
         if let Some(pane) = self.panes.as_mut().and_then(|p| p.pane_mut_by_id(id)) {
             pane.cursor = Some(line);
         }
@@ -330,7 +337,11 @@ impl Client {
                 }
             }
         };
-        if self.slot(&to.session).and_then(|s| s.agent(&to.agent)).is_none() {
+        if self
+            .slot(&to.session)
+            .and_then(|s| s.agent(&to.agent))
+            .is_none()
+        {
             return false;
         }
         if let Some(index) = self.slots.iter().position(|s| s.info.id == to.session) {
@@ -348,7 +359,10 @@ impl Client {
             }
         };
         if let Some(panes) = &mut self.panes {
-            if panes.focused().is_some_and(|p| p.buffer == Buffer::Sessions) {
+            if panes
+                .focused()
+                .is_some_and(|p| p.buffer == Buffer::Sessions)
+            {
                 panes.move_focus(panes::Dir::Right);
             }
             panes.visit(buffer);
@@ -380,7 +394,11 @@ impl Client {
         if self.slot(session).is_some_and(Slot::is_remote) {
             self.remote_detach_epoch = self.remote_detach_epoch.wrapping_add(1);
         }
-        if self.dev_target.as_ref().is_some_and(|r| r.session == session) {
+        if self
+            .dev_target
+            .as_ref()
+            .is_some_and(|r| r.session == session)
+        {
             self.dev_target = None;
             self.dev_incarnation = None;
             self.report = None;
@@ -472,9 +490,12 @@ impl Client {
             }
             Event::Outcome { request, result } => {
                 let focused = self.focused_agent().is_some_and(|r| r.session == session);
-                if let Some(known) = self.requests.iter_mut().rev().find(|r| {
-                    r.session == session && r.id == request
-                }) {
+                if let Some(known) = self
+                    .requests
+                    .iter_mut()
+                    .rev()
+                    .find(|r| r.session == session && r.id == request)
+                {
                     if focused && let Outcome::Refused(why) | Outcome::Failed(why) = &result {
                         let note = format!("{}: {} ({why})", known.summary, result.label());
                         push_bounded(&mut self.notes, note, KEEP_NOTES);
@@ -546,13 +567,13 @@ impl Client {
 
     fn show_session(&mut self, session: &str) {
         self.notes.clear();
-        let buffer = self
-            .slot(session)
-            .and_then(Slot::main_agent)
-            .map(|agent| Buffer::Transcript {
-                session: session.to_owned(),
-                agent: agent.id.clone(),
-            });
+        let buffer =
+            self.slot(session)
+                .and_then(Slot::main_agent)
+                .map(|agent| Buffer::Transcript {
+                    session: session.to_owned(),
+                    agent: agent.id.clone(),
+                });
         self.awaiting = buffer.is_none().then(|| session.to_owned());
         let buffer = buffer.unwrap_or(Buffer::Sessions);
         match &mut self.panes {

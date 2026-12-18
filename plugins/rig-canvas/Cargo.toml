@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license = "MIT"
+publish = false
 readme = "README.md"
 description = "A rig-harness plugin: opt-in Bevy Canvas windowed front with hot-swappable TUI and native streaming Markdown."
 repository = "https://github.com/0xPlaygrounds/rig"

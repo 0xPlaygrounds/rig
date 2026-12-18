@@ -45,7 +45,11 @@ pub fn run_action_without_editor(
     match action {
         Action::JumpBack if ui.dismiss_local_picker() => {}
         Action::AgentPick if args.is_empty() => {
-            if ui.picker.as_ref().is_none_or(|p| matches!(p.source, PickSource::Client)) {
+            if ui
+                .picker
+                .as_ref()
+                .is_none_or(|p| matches!(p.source, PickSource::Client))
+            {
                 ui.picker = Some(super::keys::agent_picker(client));
             }
         }
@@ -72,7 +76,9 @@ pub fn run_action_without_editor(
         Action::SessionPick | Action::AgentPick if !args.is_empty() => {
             super::keys::run_plain(action, args, client);
         }
-        _ => ui.deferred.push((action, args.to_owned(), client.focused_agent())),
+        _ => ui
+            .deferred
+            .push((action, args.to_owned(), client.focused_agent())),
     }
 }
 
@@ -147,7 +153,9 @@ fn terminal_transcript_only(mut mode: ResMut<CanvasMode>, mut client: ResMut<Nat
 /// Asks for discovery at startup, spawning a session in the working
 /// directory when none runs (bare `rig`).
 fn attach_local(mut client: ResMut<NativeClient>) {
-    if rig_harness::harness_protocol::handoff::expected() { return; }
+    if rig_harness::harness_protocol::handoff::expected() {
+        return;
+    }
     let spawn_in = std::env::current_dir().ok();
     client.jobs.push(Job::Discover { spawn_in });
 }
@@ -184,7 +192,11 @@ pub(super) fn waker(wake: Option<&Wake>) -> Arc<dyn Fn() + Send + Sync> {
 }
 
 /// Runs each queued job on its own thread; it never blocks the frame.
-fn run_jobs(mut client: ResMut<NativeClient>, mut attacher: ResMut<Attacher>, wake: Option<Res<Wake>>) {
+fn run_jobs(
+    mut client: ResMut<NativeClient>,
+    mut attacher: ResMut<Attacher>,
+    wake: Option<Res<Wake>>,
+) {
     if client.jobs.is_empty() {
         return;
     }
@@ -409,9 +421,15 @@ pub(crate) fn sync_editor(
     };
     // If voice edited this draft during Update, the newer revision wins.
     // Keep its identity until now so a send in the same frame can retire it.
-    let bound = ui.bound.filter(|(id, revision)| {
-        client.drafts.get(*id).is_some_and(|d| d.revision == *revision)
-    }).map(|(id, _)| id);
+    let bound = ui
+        .bound
+        .filter(|(id, revision)| {
+            client
+                .drafts
+                .get(*id)
+                .is_some_and(|d| d.revision == *revision)
+        })
+        .map(|(id, _)| id);
     if bound.is_some() && bound == want {
         if editor.is_changed() {
             ui.save_draft(client, &editor);
@@ -550,7 +568,11 @@ fn draw(
     Paragraph::new(text).render(rail, canvas.buffer_mut());
 }
 
-fn draw_picker(picker: &super::picker::Picker, body: Rect, buf: &mut ratatui::buffer::Buffer) -> Rect {
+fn draw_picker(
+    picker: &super::picker::Picker,
+    body: Rect,
+    buf: &mut ratatui::buffer::Buffer,
+) -> Rect {
     let width = body.width.saturating_sub(4).clamp(20, 80).min(body.width);
     let height = body.height.saturating_sub(2).clamp(4, 20).min(body.height);
     let area = Rect::new(

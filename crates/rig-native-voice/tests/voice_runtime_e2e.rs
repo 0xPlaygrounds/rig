@@ -20,10 +20,10 @@ use rig_core::wire::Secret;
 use rig_http::tungstenite::TungsteniteClient;
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
 use rig_native_voice::{
-    CutSupportKind, GPT_LIVE_DEFAULT_BACKEND_MODEL, MicMode, OnsetContext, ProviderCredentials, ProviderProfile,
-    ToolCallSurvival, UiActionResponse, UtteranceId, UtteranceRingLimits, VirtualAudioBackend,
-    VoiceActivity, VoiceControlCommand, VoiceOutputEvent, VoiceProviderKind, VoiceRuntime,
-    VoiceRuntimeConfig,
+    CutSupportKind, GPT_LIVE_DEFAULT_BACKEND_MODEL, MicMode, OnsetContext, ProviderCredentials,
+    ProviderProfile, ToolCallSurvival, UiActionResponse, UtteranceId, UtteranceRingLimits,
+    VirtualAudioBackend, VoiceActivity, VoiceControlCommand, VoiceOutputEvent, VoiceProviderKind,
+    VoiceRuntime, VoiceRuntimeConfig,
 };
 use serde_json::json;
 
@@ -66,7 +66,10 @@ where
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        assert!(!remaining.is_zero(), "timed out waiting for expected VoiceOutputEvent");
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for expected VoiceOutputEvent"
+        );
         let ev = tokio::time::timeout(remaining, handle.recv())
             .await
             .expect("recv timed out")
@@ -91,9 +94,11 @@ async fn mic_off_never_opens_hardware_and_handsfree_barge_in_hushes_speaker() {
             "session": {"id": "rt_barge_1", "model": "gpt-realtime-mini"}
         })])
         // A pause inside one request must not end the turn.
-        .expect(json!({"type": "session.update", "session": {"audio": {"input": {
-            "turn_detection": {"type": "semantic_vad", "eagerness": "low"}
-        }}}}))
+        .expect(
+            json!({"type": "session.update", "session": {"audio": {"input": {
+                "turn_detection": {"type": "semantic_vad", "eagerness": "low"}
+            }}}}),
+        )
         .send([json!({
             "type": "session.updated",
             "session": {"id": "rt_barge_1", "model": "gpt-realtime-mini"}
@@ -224,14 +229,15 @@ async fn mic_off_never_opens_hardware_and_handsfree_barge_in_hushes_speaker() {
         }
     }
     assert!(saw_speech_start, "expected local VAD SpeechStart");
-    assert!(saw_hush, "expected automatic LocalHushed on hands-free barge-in");
+    assert!(
+        saw_hush,
+        "expected automatic LocalHushed on hands-free barge-in"
+    );
     assert_eq!(virtual_audio.queued_speaker_samples(), 0);
     assert!(virtual_audio.hush_count() >= 1);
 
     // Turning mic back Off must physically close the virtual input stream.
-    handle
-        .try_set_mic_mode(MicMode::Off)
-        .expect("disable mic");
+    handle.try_set_mic_mode(MicMode::Off).expect("disable mic");
     let _ = recv_until(&mut handle, |e| {
         matches!(
             e,
@@ -395,7 +401,10 @@ async fn grok_voice_resolves_verbatim_quote_handles_and_round_trips_ui_action() 
         ))
         .expect("respond to UI action");
 
-    let frames = fake.finish().await.expect("fake Grok script completed cleanly");
+    let frames = fake
+        .finish()
+        .await
+        .expect("fake Grok script completed cleanly");
     let saw_bad_quote_error = frames.iter().any(|f| {
         let s = f.value.to_string();
         s.contains("call_bad_quote") && s.contains("not_found")
@@ -404,15 +413,21 @@ async fn grok_voice_resolves_verbatim_quote_handles_and_round_trips_ui_action() 
         let s = f.value.to_string();
         s.contains("call_draft_1") && s.contains("draft-1")
     });
-    assert!(saw_bad_quote_error, "expected local rejection error for missing handle 99");
-    assert!(saw_draft_ok, "expected UI action result forwarded for call_draft_1");
+    assert!(
+        saw_bad_quote_error,
+        "expected local rejection error for missing handle 99"
+    );
+    assert!(
+        saw_draft_ok,
+        "expected UI action result forwarded for call_draft_1"
+    );
 
     // Ensure no bogus second ActionRequest ever reached UI for call_bad_quote.
     let leftover = handle.drain_events();
     assert!(
-        !leftover
-            .iter()
-            .any(|e| matches!(e, VoiceOutputEvent::ActionRequest(env) if env.call_id == "call_bad_quote")),
+        !leftover.iter().any(
+            |e| matches!(e, VoiceOutputEvent::ActionRequest(env) if env.call_id == "call_bad_quote")
+        ),
         "missing quote handle must never be forwarded to UI"
     );
 
@@ -453,8 +468,8 @@ async fn runtime_provider_switch_gpt_live_to_gemini_live_preserves_utterances_an
     let virtual_audio = Arc::new(VirtualAudioBackend::new());
     let gpt_profile = ProviderProfile::new(VoiceProviderKind::GptLive)
         .with_base_url(format!("{}/v1", gpt_fake.http_url()));
-    let gemini_profile = ProviderProfile::new(VoiceProviderKind::GeminiLive)
-        .with_base_url(gemini_fake.http_url());
+    let gemini_profile =
+        ProviderProfile::new(VoiceProviderKind::GeminiLive).with_base_url(gemini_fake.http_url());
 
     let config = VoiceRuntimeConfig {
         initial_profile: Some(gpt_profile),
@@ -567,7 +582,10 @@ async fn runtime_provider_switch_gpt_live_to_gemini_live_preserves_utterances_an
         "Keep the zero-copy ring invariant."
     );
 
-    let _ = gemini_fake.finish().await.expect("fake Gemini finished cleanly");
+    let _ = gemini_fake
+        .finish()
+        .await
+        .expect("fake Gemini finished cleanly");
     handle.shutdown().await;
 }
 
@@ -628,7 +646,10 @@ async fn default_gpt_live_tools_are_structured_and_a_cut_keeps_the_call_answerab
     )
     .expect("spawn voice runtime");
 
-    let ev = recv_until(&mut handle, |e| matches!(e, VoiceOutputEvent::ActionRequest(_))).await;
+    let ev = recv_until(&mut handle, |e| {
+        matches!(e, VoiceOutputEvent::ActionRequest(_))
+    })
+    .await;
     let VoiceOutputEvent::ActionRequest(envelope) = ev else {
         unreachable!();
     };
@@ -637,8 +658,13 @@ async fn default_gpt_live_tools_are_structured_and_a_cut_keeps_the_call_answerab
     assert_eq!(envelope.provider, VoiceProviderKind::GptLive);
 
     // Cutting the reply that announced a backend call must not strand the backend.
-    handle.try_send(VoiceControlCommand::LocalHush).expect("hush");
-    let hushed = recv_until(&mut handle, |e| matches!(e, VoiceOutputEvent::LocalHushed { .. })).await;
+    handle
+        .try_send(VoiceControlCommand::LocalHush)
+        .expect("hush");
+    let hushed = recv_until(&mut handle, |e| {
+        matches!(e, VoiceOutputEvent::LocalHushed { .. })
+    })
+    .await;
     assert!(
         matches!(hushed, VoiceOutputEvent::LocalHushed { reply: Some(_), .. }),
         "the hush must cut the reply that announced the call"
@@ -659,7 +685,10 @@ async fn default_gpt_live_tools_are_structured_and_a_cut_keeps_the_call_answerab
         .find(|f| f.value.get("type") == Some(&json!("session.start")))
         .expect("session.start sent");
     let session = &start.value["session"];
-    assert!(session.get("tools").is_none(), "GPT Live takes no top-level tools");
+    assert!(
+        session.get("tools").is_none(),
+        "GPT Live takes no top-level tools"
+    );
     let delegation = &session["delegation"];
     assert!(
         delegation.get("model").is_none() && delegation.get("tools").is_none(),

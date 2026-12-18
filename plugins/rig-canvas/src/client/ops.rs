@@ -436,9 +436,24 @@ pub const CATALOG: &[Entry] = &[
         &["SPC s c"],
         Action::Connect,
     ),
-    e("reload", "Recompile this window (:client:reload cancel to cancel)", &[], Action::Reload),
-    e("report-to", "Pin the focused local Rig development agent", &[], Action::ReportTo),
-    e("report", "Send a GUI bug report to the pinned agent: [--no-shot] description", &[], Action::Report),
+    e(
+        "reload",
+        "Recompile this window (:client:reload cancel to cancel)",
+        &[],
+        Action::Reload,
+    ),
+    e(
+        "report-to",
+        "Pin the focused local Rig development agent",
+        &[],
+        Action::ReportTo,
+    ),
+    e(
+        "report",
+        "Send a GUI bug report to the pinned agent: [--no-shot] description",
+        &[],
+        Action::Report,
+    ),
     e(
         "voice",
         "Toggle listening",
@@ -451,8 +466,18 @@ pub const CATALOG: &[Entry] = &[
         &["SPC v m"],
         Action::VoiceProvider,
     ),
-    e("utterances", "Browse recent speech", &["SPC r r"], Action::RecentSpeech),
-    e("mark-speech", "Mark this point in speech", &["SPC r m"], Action::MarkSpeech),
+    e(
+        "utterances",
+        "Browse recent speech",
+        &["SPC r r"],
+        Action::RecentSpeech,
+    ),
+    e(
+        "mark-speech",
+        "Mark this point in speech",
+        &["SPC r m"],
+        Action::MarkSpeech,
+    ),
     e(
         "hush",
         "Stop speaking (work continues)",
@@ -498,8 +523,10 @@ impl TryFrom<std::collections::BTreeMap<String, Vec<String>>> for Bindings {
             for binding in bindings.keys(entry) {
                 for key in binding.split(' ') {
                     let base = key.strip_prefix("C-").unwrap_or(key);
-                    if !matches!(base, "SPC" | "Tab" | "Up" | "Down" | "Left" | "Right" | "RET")
-                        && (base.chars().count() != 1 || base.chars().any(char::is_control))
+                    if !matches!(
+                        base,
+                        "SPC" | "Tab" | "Up" | "Down" | "Left" | "Right" | "RET"
+                    ) && (base.chars().count() != 1 || base.chars().any(char::is_control))
                     {
                         return Err(format!("invalid key {key:?} for {}", entry.name));
                     }
@@ -511,7 +538,9 @@ impl TryFrom<std::collections::BTreeMap<String, Vec<String>>> for Bindings {
         }
         for binding in &seen {
             for (at, _) in binding.match_indices(' ') {
-                if let Some(prefix) = binding.get(..at) && seen.contains(prefix) {
+                if let Some(prefix) = binding.get(..at)
+                    && seen.contains(prefix)
+                {
                     return Err(format!("{prefix} hides longer binding {binding}"));
                 }
             }
@@ -524,7 +553,10 @@ impl Bindings {
     pub(super) fn keys(&self, entry: &'static Entry) -> impl Iterator<Item = &str> {
         let custom = self.0.get(entry.name);
         let defaults = if custom.is_none() { entry.keys } else { &[] };
-        defaults.iter().copied().chain(custom.into_iter().flatten().map(String::as_str))
+        defaults
+            .iter()
+            .copied()
+            .chain(custom.into_iter().flatten().map(String::as_str))
     }
 }
 

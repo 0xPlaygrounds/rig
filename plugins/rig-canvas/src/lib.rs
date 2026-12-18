@@ -12,10 +12,10 @@ pub mod client;
 pub mod desktop;
 pub mod input;
 pub mod markdown;
+mod report;
 pub mod screen;
 pub mod selection;
 pub mod transcript;
-mod report;
 mod voice;
 
 use std::time::Duration;
@@ -135,12 +135,18 @@ impl Plugin for CanvasPlugin {
 
         client::plugin::install(app);
         let bindings = app.world().resource::<client::ops::Bindings>().clone();
-        app.world_mut().resource_mut::<client::plugin::ClientUi>().keys.bindings = bindings;
+        app.world_mut()
+            .resource_mut::<client::plugin::ClientUi>()
+            .keys
+            .bindings = bindings;
         desktop::install(app);
         voice::install(app);
         report::install(app);
         // Only the native front opts in, never the owner or a headless tool.
-        if !rig_harness::harness_protocol::handoff::expected() && std::env::var_os("RIG_VOICE_HANDS_FREE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        if !rig_harness::harness_protocol::handoff::expected()
+            && std::env::var_os("RIG_VOICE_HANDS_FREE").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+        {
             app.add_systems(Startup, voice::hands_free_start);
         }
 

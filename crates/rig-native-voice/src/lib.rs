@@ -42,8 +42,8 @@ pub use adapter::{
     VoiceAdapterError, VoiceEvent, VoiceProviderKind, VoiceSession,
 };
 pub use audio::{
-    AudioBackend, AudioDeviceInfo, AudioError, AudioInputStream, AudioOutputStream,
-    CANONICAL_RATE, CpalAudioBackend, MicMode, VirtualAudioBackend,
+    AudioBackend, AudioDeviceInfo, AudioError, AudioInputStream, AudioOutputStream, CANONICAL_RATE,
+    CpalAudioBackend, MicMode, VirtualAudioBackend,
 };
 pub use protocol::{
     ActionRecipient, CutSupportKind, UiActionResponse, UiCommandEnvelope, VoiceControlCommand,

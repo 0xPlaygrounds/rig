@@ -80,8 +80,8 @@ pub(crate) fn parse_start_options(
                     .next()
                     .ok_or_else(|| "--project needs a directory".to_owned())?;
                 let path = PathBuf::from(raw);
-                let canonical = fs::canonicalize(&path)
-                    .map_err(|e| format!("--project {raw}: {e}"))?;
+                let canonical =
+                    fs::canonicalize(&path).map_err(|e| format!("--project {raw}: {e}"))?;
                 opts.projects.push(canonical);
             }
             other => {
@@ -107,8 +107,7 @@ pub(crate) fn start(opts: &StartOptions) -> Result<String, String> {
     let launcher = std::env::var_os("RIG_LAUNCHER")
         .map(PathBuf::from)
         .ok_or_else(|| {
-            "RIG_LAUNCHER is not set; invoke `rig host start` through the `rig` launcher"
-                .to_owned()
+            "RIG_LAUNCHER is not set; invoke `rig host start` through the `rig` launcher".to_owned()
         })?;
 
     let use_systemd = match opts.mode {
@@ -166,7 +165,9 @@ pub(crate) fn stop(link_dir: &Path) -> Result<String, String> {
     };
     if !is_gateway_pid(pid) {
         let _ = fs::remove_file(&pid_path);
-        return Ok(format!("cleaned up stale pidfile (pid {pid} was not running)"));
+        return Ok(format!(
+            "cleaned up stale pidfile (pid {pid} was not running)"
+        ));
     }
 
     let kill_status = Command::new("kill")
@@ -318,14 +319,12 @@ fn start_detached(launcher: &Path, opts: &StartOptions) -> Result<String, String
 fn start_systemd(launcher: &Path, opts: &StartOptions) -> Result<String, String> {
     let unit = systemd_unit_name(&opts.link_dir);
     let unit_dir = systemd_user_dir()?;
-    fs::create_dir_all(&unit_dir)
-        .map_err(|e| format!("create {}: {e}", unit_dir.display()))?;
+    fs::create_dir_all(&unit_dir).map_err(|e| format!("create {}: {e}", unit_dir.display()))?;
     let log_path = opts.link_dir.join(LOG_FILE);
     let log_offset = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
     let unit_path = unit_dir.join(&unit);
     let unit_body = render_systemd_unit(launcher, opts, &log_path);
-    fs::write(&unit_path, unit_body)
-        .map_err(|e| format!("write {}: {e}", unit_path.display()))?;
+    fs::write(&unit_path, unit_body).map_err(|e| format!("write {}: {e}", unit_path.display()))?;
 
     run_systemctl(&["--user", "daemon-reload"])?;
     run_systemctl(&["--user", "restart", &unit])?;
@@ -374,7 +373,9 @@ fn format_started(
         serving_line.to_owned(),
     ];
     if opts.projects.is_empty() {
-        lines.push("allowed projects: none (restart with --project DIR to enable remote :new)".to_owned());
+        lines.push(
+            "allowed projects: none (restart with --project DIR to enable remote :new)".to_owned(),
+        );
     } else {
         let joined = opts
             .projects

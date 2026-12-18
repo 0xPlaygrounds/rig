@@ -498,9 +498,7 @@ impl UtteranceRing {
     pub fn set_mark(&mut self, name: Option<String>, now_ms: u64) -> UtteranceMark {
         let id = MarkId(self.next_mark_id);
         self.next_mark_id = self.next_mark_id.saturating_add(1);
-        let cleaned_name = name
-            .map(|n| n.trim().to_owned())
-            .filter(|n| !n.is_empty());
+        let cleaned_name = name.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
         let mark = UtteranceMark {
             id,
             name: cleaned_name,
@@ -640,11 +638,10 @@ impl UtteranceRing {
                 Ok(build_resolved_span(&selected))
             }
             UtteranceSpanQuery::Register { name } => {
-                let reg = self.registers.get(name.trim()).ok_or_else(|| {
-                    UtteranceLookupError::RegisterNotFound {
-                        name: name.clone(),
-                    }
-                })?;
+                let reg = self
+                    .registers
+                    .get(name.trim())
+                    .ok_or_else(|| UtteranceLookupError::RegisterNotFound { name: name.clone() })?;
                 let mut selected = Vec::with_capacity(reg.ids.len());
                 for &id in &reg.ids {
                     selected.push(self.get(id)?);
@@ -709,13 +706,11 @@ impl UtteranceRing {
         mark_name: Option<&str>,
     ) -> Result<&UtteranceMark, UtteranceLookupError> {
         if let Some(id) = mark_id {
-            return self
-                .marks
-                .iter()
-                .find(|m| m.id == id)
-                .ok_or_else(|| UtteranceLookupError::MarkNotFound {
+            return self.marks.iter().find(|m| m.id == id).ok_or_else(|| {
+                UtteranceLookupError::MarkNotFound {
                     label: format!("mark#{}", id.0),
-                });
+                }
+            });
         }
         if let Some(name) = mark_name.map(str::trim).filter(|n| !n.is_empty()) {
             let matches: Vec<&UtteranceMark> = self
@@ -934,7 +929,10 @@ impl UtteranceAssembler {
         text: &str,
         done: bool,
         fallback_onset: Option<OnsetContext>,
-    ) -> (bool, Vec<(String, UtteranceCloseReason, Option<OnsetContext>)>) {
+    ) -> (
+        bool,
+        Vec<(String, UtteranceCloseReason, Option<OnsetContext>)>,
+    ) {
         let mut closed = Vec::new();
         if let Some(due) = self.on_tick(now) {
             closed.push(due);

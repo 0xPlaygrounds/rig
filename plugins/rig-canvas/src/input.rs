@@ -44,7 +44,10 @@ pub(crate) struct CanvasInputState {
 
 impl CanvasInputState {
     fn modifiers(&self) -> KeyModifiers {
-        self.held.values().copied().fold(KeyModifiers::NONE, |a, b| a | b)
+        self.held
+            .values()
+            .copied()
+            .fold(KeyModifiers::NONE, |a, b| a | b)
     }
 
     // Observe events in order: a frame-wide ButtonInput snapshot loses short

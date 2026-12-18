@@ -28,8 +28,7 @@ fn desktop_pixels_map_into_the_letterboxed_image() {
         let aspect = size[0] as f32 / size[1] as f32;
         assert!((shown.width / shown.height - aspect).abs() < 1e-3);
         assert!(
-            (shown.width - area.width).abs() < 1e-3
-                || (shown.height - area.height).abs() < 1e-3
+            (shown.width - area.width).abs() < 1e-3 || (shown.height - area.height).abs() < 1e-3
         );
         let gaps = [
             shown.left - area.left,
@@ -46,10 +45,12 @@ fn desktop_pixels_map_into_the_letterboxed_image() {
         let (px_w, px_h) = (shown.width / w as f32, shown.height / h as f32);
         let first = corner(0, 0);
         let last = corner(w - 1, h - 1);
-        assert!(first.is_some_and(|p| close(
-            p,
-            Vec2::new(shown.left + px_w / 2., shown.top + px_h / 2.)
-        )));
+        assert!(
+            first.is_some_and(|p| close(
+                p,
+                Vec2::new(shown.left + px_w / 2., shown.top + px_h / 2.)
+            ))
+        );
         assert!(last.is_some_and(|p| close(
             p,
             Vec2::new(

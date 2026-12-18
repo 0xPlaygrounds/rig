@@ -123,15 +123,18 @@ pub async fn cli_with_shutdown(
                     "--relay" => config.relay = true,
                     "--bind" => {
                         let addr = value(&mut flags, "--bind")?;
-                        config.bind = Some(addr.parse::<SocketAddr>().map_err(|e| {
-                            LinkError::Usage(format!("--bind {addr}: {e}"))
-                        })?);
+                        config.bind = Some(
+                            addr.parse::<SocketAddr>()
+                                .map_err(|e| LinkError::Usage(format!("--bind {addr}: {e}")))?,
+                        );
                     }
                     "--project" => config
                         .allowed_projects
                         .push(PathBuf::from(value(&mut flags, "--project")?)),
                     "--pidfile" => pidfile = Some(PathBuf::from(value(&mut flags, "--pidfile")?)),
-                    other => return Err(LinkError::Usage(format!("unknown flag {other}\n{USAGE}"))),
+                    other => {
+                        return Err(LinkError::Usage(format!("unknown flag {other}\n{USAGE}")));
+                    }
                 }
             }
             let gateway = Gateway::start(config).await?;

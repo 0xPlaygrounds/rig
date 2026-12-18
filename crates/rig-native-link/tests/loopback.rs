@@ -1,5 +1,10 @@
 //! Real iroh endpoints over loopback UDP, real Unix sockets standing in for owners.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -124,14 +129,21 @@ async fn admitted_peer_lists_attaches_launches_and_is_namespaced() {
 
     let secret = SecretKey::generate();
     let me = PeerKey(secret.public());
-    host.gateway.access().allow(me, Some("laptop".into())).unwrap();
+    host.gateway
+        .access()
+        .allow(me, Some("laptop".into()))
+        .unwrap();
     let laptop = client(&host, secret).await;
 
     let sessions = laptop.list().await.unwrap();
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].id.as_str(), "alpha");
     assert!(sessions[0].desktop);
-    assert_eq!(laptop.is_relayed().await, Some(false), "loopback path is direct");
+    assert_eq!(
+        laptop.is_relayed().await,
+        Some(false),
+        "loopback path is direct"
+    );
 
     // Attach: the hello's client is prefixed with the authenticated key, whatever it claims.
     let alpha = SessionId::new("alpha").unwrap();
@@ -141,7 +153,10 @@ async fn admitted_peer_lists_attaches_launches_and_is_namespaced() {
         .await
         .unwrap();
     let hello: Value = serde_json::from_str(
-        &tokio::time::timeout(WAIT, owner.recv()).await.unwrap().unwrap(),
+        &tokio::time::timeout(WAIT, owner.recv())
+            .await
+            .unwrap()
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(hello["client"], format!("{me}:other-peer:ui"));
@@ -156,9 +171,13 @@ async fn admitted_peer_lists_attaches_launches_and_is_namespaced() {
 
     // A first line that is not a hello never reaches the owner.
     let mut bad = laptop.attach(&alpha).await.unwrap();
-    bad.write_all(b"{\"type\":\"say\",\"client\":\"x\"}\n").await.unwrap();
+    bad.write_all(b"{\"type\":\"say\",\"client\":\"x\"}\n")
+        .await
+        .unwrap();
     let mut sink = Vec::new();
-    let _ = tokio::time::timeout(WAIT, bad.read_to_end(&mut sink)).await.unwrap();
+    let _ = tokio::time::timeout(WAIT, bad.read_to_end(&mut sink))
+        .await
+        .unwrap();
     assert!(sink.is_empty());
     assert!(owner.try_recv().is_err());
 
@@ -171,14 +190,23 @@ async fn admitted_peer_lists_attaches_launches_and_is_namespaced() {
     assert_eq!(frame, "frame-1\n");
 
     let missing = SessionId::new("missing").unwrap();
-    assert_eq!(refusal(laptop.attach(&missing).await), RefusalCode::UnknownSession);
+    assert_eq!(
+        refusal(laptop.attach(&missing).await),
+        RefusalCode::UnknownSession
+    );
     assert_eq!(
         refusal(laptop.launch(&host.link).await),
         RefusalCode::ProjectNotAllowed
     );
     let launched = laptop.launch(&host.project).await.unwrap();
     assert_eq!(launched.id.as_str(), "launched");
-    let ids: Vec<_> = laptop.list().await.unwrap().into_iter().map(|s| s.id).collect();
+    let ids: Vec<_> = laptop
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
     assert_eq!(ids.len(), 2);
 
     // An unlisted peer is refused before it can list anything.
@@ -209,7 +237,9 @@ async fn revocation_closes_live_streams_and_reconnect_follows_the_list() {
     stream.read_exact(&mut buf).await.unwrap();
     assert!(host.gateway.revoke(&me).unwrap());
     let mut rest = Vec::new();
-    let ended = tokio::time::timeout(WAIT, stream.read_to_end(&mut rest)).await.unwrap();
+    let ended = tokio::time::timeout(WAIT, stream.read_to_end(&mut rest))
+        .await
+        .unwrap();
     assert!(ended.is_err(), "revoked stream must fail, not end cleanly");
     assert!(!host.gateway.access().is_allowed(&me));
     // The same client reconnects on its next call and is refused at admission.
@@ -238,7 +268,9 @@ async fn revocation_closes_live_streams_and_reconnect_follows_the_list() {
     .await
     .unwrap();
     assert_eq!(out, format!("revoked {me}"));
-    let ended = tokio::time::timeout(WAIT, stream.read_to_end(&mut rest)).await.unwrap();
+    let ended = tokio::time::timeout(WAIT, stream.read_to_end(&mut rest))
+        .await
+        .unwrap();
     assert!(ended.is_err());
     assert_eq!(host.gateway.live_connections(&me), 0);
 
@@ -269,7 +301,11 @@ async fn keys_and_allow_list_persist() {
         .map(|t| t.join().unwrap())
         .collect();
     assert!(keys.iter().all(|k| *k == keys[0]));
-    assert_eq!(std::fs::read_dir(root.join("race")).unwrap().count(), 1, "no temp files left");
+    assert_eq!(
+        std::fs::read_dir(root.join("race")).unwrap().count(),
+        1,
+        "no temp files left"
+    );
 
     let peer = PeerKey(SecretKey::generate().public());
     let other = PeerKey(SecretKey::generate().public());
@@ -277,7 +313,10 @@ async fn keys_and_allow_list_persist() {
     let a = AccessList::load(&list_path).unwrap();
     a.allow(peer, Some("my laptop".into())).unwrap();
     // A second handle (another process) adds without losing the first entry.
-    AccessList::load(&list_path).unwrap().allow(other, None).unwrap();
+    AccessList::load(&list_path)
+        .unwrap()
+        .allow(other, None)
+        .unwrap();
     let reloaded = AccessList::load(&list_path).unwrap();
     assert_eq!(reloaded.peers().len(), 2);
     assert!(reloaded.peers().contains(&(peer, Some("my laptop".into()))));
@@ -308,7 +347,11 @@ async fn keys_and_allow_list_persist() {
         .unwrap();
     let listed = rig_native_link::cli(with(&["list"])).await.unwrap();
     assert!(listed.contains(&format!("{peer} desk top")));
-    assert!(rig_native_link::cli(with(&["allow", "not-a-key"])).await.is_err());
+    assert!(
+        rig_native_link::cli(with(&["allow", "not-a-key"]))
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -404,7 +447,9 @@ async fn protocol_version_mismatch_is_refused_with_version_code() {
         .await
         .unwrap();
     let (mut send, recv) = conn.open_bi().await.unwrap();
-    send.write_all(b"{\"v\":999,\"op\":\"list\"}\n").await.unwrap();
+    send.write_all(b"{\"v\":999,\"op\":\"list\"}\n")
+        .await
+        .unwrap();
     send.finish().unwrap();
     let mut line = String::new();
     let mut reader = BufReader::new(recv);

@@ -23,8 +23,7 @@ fn synthetic_speech(rate: PcmRate, duration_ms: u32) -> Vec<i16> {
 #[test]
 fn barge_in_onset_under_64ms_on_24k_stream() {
     let rate = PcmRate::Hz24000;
-    let mut detector =
-        BargeInDetector::offline_acoustic(rate, BargeInConfig::default()).unwrap();
+    let mut detector = BargeInDetector::offline_acoustic(rate, BargeInConfig::default()).unwrap();
 
     let onset_ms = 256_u32;
     let speech_ms = 320_u32;

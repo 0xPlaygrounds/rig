@@ -533,11 +533,7 @@ fn build_ui_command_envelope(
     let (quoted_span_ids, resolved_quotes, combined_verbatim_text) = match resolved_span {
         Some(span) => {
             contains_remote_or_mixed |= span.contains_remote_or_mixed;
-            (
-                span.ids,
-                span.quotes,
-                Some(span.combined_verbatim_text),
-            )
+            (span.ids, span.quotes, Some(span.combined_verbatim_text))
         }
         None => (Vec::new(), Vec::new(), None),
     };
@@ -577,7 +573,10 @@ fn parse_recipient(val: &Value) -> Option<ActionRecipient> {
     }
     let obj = val.as_object()?;
     Some(ActionRecipient {
-        host: obj.get("host").and_then(Value::as_str).map(ToOwned::to_owned),
+        host: obj
+            .get("host")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
         session: obj
             .get("session")
             .and_then(Value::as_str)
@@ -619,7 +618,9 @@ fn extract_and_resolve_quote_span(
         .to_string());
     }
 
-    let query = if let Some(ids_val) = raw_arguments.get("quoted_span_ids").filter(|v| !v.is_null())
+    let query = if let Some(ids_val) = raw_arguments
+        .get("quoted_span_ids")
+        .filter(|v| !v.is_null())
     {
         let Some(arr) = ids_val.as_array() else {
             return Err(json!({

@@ -1019,100 +1019,93 @@ impl VoiceSession {
             setup.voice = Some(voice.clone());
         }
 
-        let inner = match profile.kind {
-            VoiceProviderKind::GptLive => {
-                let key = creds
-                    .openai_api_key
-                    .clone()
-                    .ok_or(VoiceAdapterError::MissingCredentials(
-                        VoiceProviderKind::GptLive,
-                    ))?;
-                let mut config = OpenAIConfig::new(key);
-                if let Some(url) = &profile.base_url {
-                    config = config.with_base_url(url.clone());
+        let inner =
+            match profile.kind {
+                VoiceProviderKind::GptLive => {
+                    let key = creds.openai_api_key.clone().ok_or(
+                        VoiceAdapterError::MissingCredentials(VoiceProviderKind::GptLive),
+                    )?;
+                    let mut config = OpenAIConfig::new(key);
+                    if let Some(url) = &profile.base_url {
+                        config = config.with_base_url(url.clone());
+                    }
+                    let delegation = profile
+                        .gpt_live_delegation
+                        .clone()
+                        .map(|delegation| gpt_live_tools_on_backend(delegation, &mut setup));
+                    let mut machine = GptLive::new(setup);
+                    if let Some(delegation) = delegation {
+                        machine = machine.with_delegation(delegation);
+                    }
+                    if let Some(boundary) = profile.gpt_live_reply_boundary {
+                        machine = machine.with_reply_boundary(boundary);
+                    }
+                    if let Some(utterances) = profile.utterances {
+                        machine = machine.with_utterances(utterances);
+                    }
+                    let dial = config.live_socket()?;
+                    let session = LinkSession::open_validated(machine, sockets, dial)?;
+                    SessionInner::GptLive(session)
                 }
-                let delegation = profile
-                    .gpt_live_delegation
-                    .clone()
-                    .map(|delegation| gpt_live_tools_on_backend(delegation, &mut setup));
-                let mut machine = GptLive::new(setup);
-                if let Some(delegation) = delegation {
-                    machine = machine.with_delegation(delegation);
+                VoiceProviderKind::OpenAiRealtime => {
+                    let key = creds.openai_api_key.clone().ok_or(
+                        VoiceAdapterError::MissingCredentials(VoiceProviderKind::OpenAiRealtime),
+                    )?;
+                    let mut config = OpenAIConfig::new(key);
+                    if let Some(url) = &profile.base_url {
+                        config = config.with_base_url(url.clone());
+                    }
+                    let model = setup.model.clone();
+                    if !profile.realtime_manual_turns {
+                        realtime_semantic_turns(&mut setup);
+                    }
+                    let mut machine = Realtime::new(setup);
+                    if profile.realtime_manual_turns {
+                        machine = machine.manual_turns();
+                    }
+                    let dial = config.realtime_socket(&model)?;
+                    let session = LinkSession::open_validated(machine, sockets, dial)?;
+                    SessionInner::OpenAiRealtime(session)
                 }
-                if let Some(boundary) = profile.gpt_live_reply_boundary {
-                    machine = machine.with_reply_boundary(boundary);
+                VoiceProviderKind::GeminiLive => {
+                    let key = creds.gemini_api_key.clone().ok_or(
+                        VoiceAdapterError::MissingCredentials(VoiceProviderKind::GeminiLive),
+                    )?;
+                    let mut config = GeminiConfig::new(key);
+                    if let Some(url) = &profile.base_url {
+                        config = config.with_base_url(url.clone());
+                    }
+                    let mut machine =
+                        GeminiLive::new(setup).with_resumption(profile.gemini_enable_resumption);
+                    if let Some(handle) = resumption.gemini_handle() {
+                        machine = machine.with_resume(handle);
+                    }
+                    let dial = config.live_socket()?;
+                    let session = LinkSession::open_validated(machine, sockets, dial)?;
+                    SessionInner::GeminiLive(session)
                 }
-                if let Some(utterances) = profile.utterances {
-                    machine = machine.with_utterances(utterances);
+                VoiceProviderKind::GrokVoice => {
+                    let key =
+                        creds
+                            .xai_api_key
+                            .clone()
+                            .ok_or(VoiceAdapterError::MissingCredentials(
+                                VoiceProviderKind::GrokVoice,
+                            ))?;
+                    let mut config = OpenAIConfig::with_key(&xai::DIALECT, key);
+                    if let Some(url) = &profile.base_url {
+                        config = config.with_base_url(url.clone());
+                    }
+                    let model = setup.model.clone();
+                    let mut machine = xai::live::new(setup);
+                    if profile.realtime_manual_turns {
+                        machine = machine.manual_turns();
+                    }
+                    let dial = xai::live::socket(&config, &model)?;
+                    let session = LinkSession::open_validated(machine, sockets, dial)?;
+                    SessionInner::GrokVoice(session)
                 }
-                let dial = config.live_socket()?;
-                let session = LinkSession::open_validated(machine, sockets, dial)?;
-                SessionInner::GptLive(session)
-            }
-            VoiceProviderKind::OpenAiRealtime => {
-                let key = creds
-                    .openai_api_key
-                    .clone()
-                    .ok_or(VoiceAdapterError::MissingCredentials(
-                        VoiceProviderKind::OpenAiRealtime,
-                    ))?;
-                let mut config = OpenAIConfig::new(key);
-                if let Some(url) = &profile.base_url {
-                    config = config.with_base_url(url.clone());
-                }
-                let model = setup.model.clone();
-                if !profile.realtime_manual_turns {
-                    realtime_semantic_turns(&mut setup);
-                }
-                let mut machine = Realtime::new(setup);
-                if profile.realtime_manual_turns {
-                    machine = machine.manual_turns();
-                }
-                let dial = config.realtime_socket(&model)?;
-                let session = LinkSession::open_validated(machine, sockets, dial)?;
-                SessionInner::OpenAiRealtime(session)
-            }
-            VoiceProviderKind::GeminiLive => {
-                let key = creds
-                    .gemini_api_key
-                    .clone()
-                    .ok_or(VoiceAdapterError::MissingCredentials(
-                        VoiceProviderKind::GeminiLive,
-                    ))?;
-                let mut config = GeminiConfig::new(key);
-                if let Some(url) = &profile.base_url {
-                    config = config.with_base_url(url.clone());
-                }
-                let mut machine =
-                    GeminiLive::new(setup).with_resumption(profile.gemini_enable_resumption);
-                if let Some(handle) = resumption.gemini_handle() {
-                    machine = machine.with_resume(handle);
-                }
-                let dial = config.live_socket()?;
-                let session = LinkSession::open_validated(machine, sockets, dial)?;
-                SessionInner::GeminiLive(session)
-            }
-            VoiceProviderKind::GrokVoice => {
-                let key = creds
-                    .xai_api_key
-                    .clone()
-                    .ok_or(VoiceAdapterError::MissingCredentials(
-                        VoiceProviderKind::GrokVoice,
-                    ))?;
-                let mut config = OpenAIConfig::with_key(&xai::DIALECT, key);
-                if let Some(url) = &profile.base_url {
-                    config = config.with_base_url(url.clone());
-                }
-                let model = setup.model.clone();
-                let mut machine = xai::live::new(setup);
-                if profile.realtime_manual_turns {
-                    machine = machine.manual_turns();
-                }
-                let dial = xai::live::socket(&config, &model)?;
-                let session = LinkSession::open_validated(machine, sockets, dial)?;
-                SessionInner::GrokVoice(session)
-            }
-        };
+            };
 
         Ok(Self {
             provider: profile.kind,
@@ -1222,7 +1215,10 @@ impl VoiceSession {
     ///
     /// # Errors
     /// Returns [`VoiceAdapterError::Provider`] on link queue error.
-    pub fn send_end_of_speech(&mut self, now: Duration) -> Result<ControlFlow<()>, VoiceAdapterError> {
+    pub fn send_end_of_speech(
+        &mut self,
+        now: Duration,
+    ) -> Result<ControlFlow<()>, VoiceAdapterError> {
         let flow = match &mut self.inner {
             SessionInner::GptLive(s) => s.media(now, LiveMedia::EndOfSpeech)?,
             SessionInner::OpenAiRealtime(s) | SessionInner::GrokVoice(s) => {
@@ -1322,15 +1318,30 @@ impl VoiceSession {
         let call = call.into();
         let output = output.into();
         let flow = match &mut self.inner {
-            SessionInner::GptLive(s) => {
-                s.control(now, LiveControl::ToolResult { reply, call, output })?
-            }
-            SessionInner::OpenAiRealtime(s) | SessionInner::GrokVoice(s) => {
-                s.control(now, LiveControl::ToolResult { reply, call, output })?
-            }
-            SessionInner::GeminiLive(s) => {
-                s.control(now, LiveControl::ToolResult { reply, call, output })?
-            }
+            SessionInner::GptLive(s) => s.control(
+                now,
+                LiveControl::ToolResult {
+                    reply,
+                    call,
+                    output,
+                },
+            )?,
+            SessionInner::OpenAiRealtime(s) | SessionInner::GrokVoice(s) => s.control(
+                now,
+                LiveControl::ToolResult {
+                    reply,
+                    call,
+                    output,
+                },
+            )?,
+            SessionInner::GeminiLive(s) => s.control(
+                now,
+                LiveControl::ToolResult {
+                    reply,
+                    call,
+                    output,
+                },
+            )?,
         };
         self.drain_machine_events();
         Ok(flow)
@@ -1361,7 +1372,10 @@ impl VoiceSession {
     ///
     /// # Errors
     /// Returns [`VoiceAdapterError::Provider`] on link error.
-    pub fn close(&mut self, now: Duration) -> Result<ControlFlow<(), CommandId>, VoiceAdapterError> {
+    pub fn close(
+        &mut self,
+        now: Duration,
+    ) -> Result<ControlFlow<(), CommandId>, VoiceAdapterError> {
         let flow = match &mut self.inner {
             SessionInner::GptLive(s) => s.control(now, LiveControl::Close)?,
             SessionInner::OpenAiRealtime(s) | SessionInner::GrokVoice(s) => {
@@ -1498,7 +1512,9 @@ impl VoiceSession {
                     survival,
                 });
             }
-            other => self.ingest_common_event(provider, default_in, default_out, other.into_common()),
+            other => {
+                self.ingest_common_event(provider, default_in, default_out, other.into_common())
+            }
         }
     }
 
@@ -1517,7 +1533,9 @@ impl VoiceSession {
             LiveEvent::Native(GeminiLiveEvent::GoAway { time_left }) => {
                 self.events.push_back(VoiceEvent::GoAway { time_left });
             }
-            other => self.ingest_common_event(provider, default_in, default_out, other.into_common()),
+            other => {
+                self.ingest_common_event(provider, default_in, default_out, other.into_common())
+            }
         }
     }
 

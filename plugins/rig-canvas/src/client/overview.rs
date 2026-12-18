@@ -137,7 +137,10 @@ pub fn lines(client: &Client, now_ms: u64) -> Vec<Line<'static>> {
                     .slot(id)
                     .and_then(|s| s.state.as_ref())
                     .map_or(0, |s| s.agents_omitted);
-                Line::styled(format!("    (+{n} more agents not sent by the owner)"), dim())
+                Line::styled(
+                    format!("    (+{n} more agents not sent by the owner)"),
+                    dim(),
+                )
             }
         })
         .collect()
@@ -179,7 +182,11 @@ fn session_line(client: &Client, slot: &Slot) -> Line<'static> {
         Span::styled(" · ", dim()),
         Span::styled(format!("{status} {busy}/{agents}"), status_style),
         Span::styled(
-            format!(" · {}{route} · {}", slot.info.host, slot.info.project.display()),
+            format!(
+                " · {}{route} · {}",
+                slot.info.host,
+                slot.info.project.display()
+            ),
             dim(),
         ),
     ])
@@ -294,7 +301,9 @@ fn doing_full(agent: &Agent) -> (String, Style) {
         let call_args = |id: &str| {
             let committed = agent.items.iter().rev().flat_map(|i| &i.blocks);
             live.blocks.iter().chain(committed).find_map(|b| match b {
-                Block::ToolCall { id: i, arguments, .. } if i == id => Some(arguments.as_str()),
+                Block::ToolCall {
+                    id: i, arguments, ..
+                } if i == id => Some(arguments.as_str()),
                 _ => None,
             })
         };
@@ -312,7 +321,11 @@ fn doing_full(agent: &Agent) -> (String, Style) {
                 .map(|p| format!(" · {}", last_line(p)))
                 .unwrap_or_default();
             return (
-                format!("{} {} {target}{progress}", status_mark(call.status), call.name),
+                format!(
+                    "{} {} {target}{progress}",
+                    status_mark(call.status),
+                    call.name
+                ),
                 status_style(call.status),
             );
         }
@@ -361,7 +374,11 @@ fn block_summary(block: &Block, role: Role) -> (String, Style) {
             status,
             ..
         } => (
-            format!("{} {name} {}", status_mark(*status), summarize_args(arguments)),
+            format!(
+                "{} {name} {}",
+                status_mark(*status),
+                summarize_args(arguments)
+            ),
             status_style(*status),
         ),
         Block::File { label, .. } => (format!("[file {label}]"), dim()),
@@ -405,8 +422,19 @@ pub fn status_style(status: CallStatus) -> Style {
 /// may be truncated or still streaming) falls back to the raw text.
 pub fn summarize_args(arguments: &str) -> String {
     const KEYS: &[&str] = &[
-        "command", "cmd", "path", "file_path", "file", "pattern", "query", "url", "agent",
-        "name", "description", "prompt", "text",
+        "command",
+        "cmd",
+        "path",
+        "file_path",
+        "file",
+        "pattern",
+        "query",
+        "url",
+        "agent",
+        "name",
+        "description",
+        "prompt",
+        "text",
     ];
     let raw = || one_line(arguments.trim(), 120);
     let Ok(value) = serde_json::from_str::<serde_json::Value>(arguments) else {
@@ -450,10 +478,7 @@ fn last_line(text: &str) -> &str {
 
 /// `text` on one line, at most `max` characters, `…` where it was cut.
 pub fn one_line(text: &str, max: usize) -> String {
-    let flat: String = text
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() <= max {
         return flat;
     }

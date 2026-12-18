@@ -21,7 +21,11 @@ fn error_formatting_covers_all_remote_failure_modes() {
     );
     assert_eq!(unauth.kind(), io::ErrorKind::PermissionDenied);
     assert!(unauth.to_string().contains("peer not allowed"));
-    assert!(unauth.to_string().contains(&format!("rig host allow {local_key}")));
+    assert!(
+        unauth
+            .to_string()
+            .contains(&format!("rig host allow {local_key}"))
+    );
 
     let version = format_link_error(
         link::LinkError::Refused(link::Refusal {
@@ -31,7 +35,11 @@ fn error_formatting_covers_all_remote_failure_modes() {
         &local_key,
         "coder",
     );
-    assert!(version.to_string().contains("incompatible protocol version"));
+    assert!(
+        version
+            .to_string()
+            .contains("incompatible protocol version")
+    );
     assert!(version.to_string().contains("rebuild client and host"));
 
     let unreachable = format_link_error(
@@ -188,7 +196,11 @@ async fn resume_asks_status_for_its_run_and_never_resends() {
         let mut lines = BufReader::new(rd).lines();
         let mut heard = Vec::new();
         let hello = lines.next_line().await.unwrap().unwrap();
-        heard.push(serde_json::from_str::<Versioned<ClientLine>>(&hello).unwrap().line);
+        heard.push(
+            serde_json::from_str::<Versioned<ClientLine>>(&hello)
+                .unwrap()
+                .line,
+        );
         say(
             &mut wr,
             OwnerLine::Welcome {
@@ -199,7 +211,11 @@ async fn resume_asks_status_for_its_run_and_never_resends() {
         )
         .await;
         let asked = lines.next_line().await.unwrap().unwrap();
-        heard.push(serde_json::from_str::<Versioned<ClientLine>>(&asked).unwrap().line);
+        heard.push(
+            serde_json::from_str::<Versioned<ClientLine>>(&asked)
+                .unwrap()
+                .line,
+        );
         // The worker is still running across the reload, then finishes.
         for status in ["delivered", "completed"] {
             let outcome = serde_json::from_value(serde_json::json!({

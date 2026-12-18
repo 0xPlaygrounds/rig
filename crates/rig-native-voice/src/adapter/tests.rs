@@ -15,7 +15,10 @@ fn gpt_live_backend_carries_voice_tools_and_validates() {
     mine.description = "caller override".to_owned();
     backend.tools.push(mine);
     let moved = gpt_live_tools_on_backend(Delegation::responses(backend), &mut setup);
-    assert!(setup.tools.is_empty(), "top-level tools never reach GPT Live");
+    assert!(
+        setup.tools.is_empty(),
+        "top-level tools never reach GPT Live"
+    );
     let Delegation::Responses(backend) = &moved else {
         panic!("delegation kind must be preserved");
     };
@@ -23,7 +26,10 @@ fn gpt_live_backend_carries_voice_tools_and_validates() {
     assert_eq!(backend.tools.len(), voice_tools.len());
     assert_eq!(backend.tools[0].description, "caller override");
     for tool in &voice_tools {
-        assert_eq!(backend.tools.iter().filter(|t| t.name == tool.name).count(), 1);
+        assert_eq!(
+            backend.tools.iter().filter(|t| t.name == tool.name).count(),
+            1
+        );
     }
     GptLive::new(setup.clone())
         .with_delegation(moved)

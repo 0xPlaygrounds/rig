@@ -135,7 +135,12 @@ pub fn spawn_session(project: &Path) -> io::Result<SessionInfo> {
         std::env::var_os("RIG_LAUNCHER").ok_or_else(|| io::Error::other("No RIG_LAUNCHER"))?;
     // 16 hex chars (64 bits of entropy) keep Unix socket paths comfortably under
     // Linux's 108-byte sun_path limit even with longer RIG_HOME directories.
-    let id: String = Uuid::new_v4().simple().to_string().chars().take(16).collect();
+    let id: String = Uuid::new_v4()
+        .simple()
+        .to_string()
+        .chars()
+        .take(16)
+        .collect();
     let path = socket(&id)?;
     if path.as_os_str().len() + 8 > 107 {
         return Err(io::Error::other(
@@ -433,11 +438,7 @@ fn default_local_label() -> String {
 
 /// Remembers `host_key` under `alias`, ensures this machine's own key exists,
 /// and returns the exact `rig host allow` command to run on the remote host.
-pub fn pair_peer(
-    alias: &str,
-    host_key: &str,
-    local_label: Option<&str>,
-) -> io::Result<PairResult> {
+pub fn pair_peer(alias: &str, host_key: &str, local_label: Option<&str>) -> io::Result<PairResult> {
     let validated_host = validate_address(host_key)?;
     remember_peer(alias, &validated_host)?;
     let local_key = local_peer_key()?;
@@ -473,10 +474,9 @@ fn format_link_error(err: link::LinkError, local_key: &str, target: &str) -> io:
                 "incompatible protocol version with {target:?} ({}); rebuild client and host from the same rig version",
                 refusal.message
             )),
-            link::RefusalCode::ProjectNotAllowed => io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                refusal.message,
-            ),
+            link::RefusalCode::ProjectNotAllowed => {
+                io::Error::new(io::ErrorKind::PermissionDenied, refusal.message)
+            }
             link::RefusalCode::LaunchFailed => io::Error::other(refusal.message),
             link::RefusalCode::UnknownSession => io::Error::new(
                 io::ErrorKind::NotFound,

@@ -120,7 +120,8 @@ pub trait AudioInputStream: Send {
     ///
     /// # Errors
     /// Returns [`AudioError::Stream`] if the underlying audio stream failed.
-    fn take_pcm_24k(&mut self, max_samples: usize, out: &mut Vec<i16>) -> Result<usize, AudioError>;
+    fn take_pcm_24k(&mut self, max_samples: usize, out: &mut Vec<i16>)
+    -> Result<usize, AudioError>;
 }
 
 /// Live speaker output stream accepting canonical `24 kHz` mono PCM16.
@@ -182,7 +183,10 @@ pub trait AudioBackend: Send + Sync {
     ///
     /// # Errors
     /// Returns [`AudioError`] if the device is unavailable or cannot open.
-    fn open_input(&self, device_name: Option<&str>) -> Result<Box<dyn AudioInputStream>, AudioError>;
+    fn open_input(
+        &self,
+        device_name: Option<&str>,
+    ) -> Result<Box<dyn AudioInputStream>, AudioError>;
 
     /// Open a speaker playback stream (`None` = host default device).
     ///
@@ -247,7 +251,11 @@ impl AudioInputStream for CpalInputStream {
         self.device_rate
     }
 
-    fn take_pcm_24k(&mut self, max_samples: usize, out: &mut Vec<i16>) -> Result<usize, AudioError> {
+    fn take_pcm_24k(
+        &mut self,
+        max_samples: usize,
+        out: &mut Vec<i16>,
+    ) -> Result<usize, AudioError> {
         if max_samples == 0 {
             return Ok(0);
         }
@@ -302,9 +310,7 @@ pub struct CpalOutputStream {
 impl CpalOutputStream {
     fn hw_samples_to_duration(&self, samples: u64) -> Duration {
         let rate = u64::from(self.device_rate.max(1));
-        let nanos = u128::from(samples)
-            .saturating_mul(1_000_000_000)
-            / u128::from(rate);
+        let nanos = u128::from(samples).saturating_mul(1_000_000_000) / u128::from(rate);
         Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
     }
 }
@@ -403,7 +409,10 @@ impl AudioBackend for CpalAudioBackend {
             .collect())
     }
 
-    fn open_input(&self, device_name: Option<&str>) -> Result<Box<dyn AudioInputStream>, AudioError> {
+    fn open_input(
+        &self,
+        device_name: Option<&str>,
+    ) -> Result<Box<dyn AudioInputStream>, AudioError> {
         let host = cpal::default_host();
         let device = match device_name {
             Some(wanted) => host
@@ -471,10 +480,9 @@ impl AudioBackend for CpalAudioBackend {
                     }
                     for frame in data.chunks(channels) {
                         let sum: i32 = frame.iter().map(|&s| i32::from(s)).sum();
-                        let mono = (sum / (channels as i32)).clamp(
-                            i32::from(i16::MIN),
-                            i32::from(i16::MAX),
-                        ) as i16;
+                        let mono = (sum / (channels as i32))
+                            .clamp(i32::from(i16::MIN), i32::from(i16::MAX))
+                            as i16;
                         guard.push_sample(mono);
                     }
                 },
@@ -492,10 +500,9 @@ impl AudioBackend for CpalAudioBackend {
                     }
                     for frame in data.chunks(channels) {
                         let sum: i32 = frame.iter().map(|&s| i32::from(s) - 32_768).sum();
-                        let mono = (sum / (channels as i32)).clamp(
-                            i32::from(i16::MIN),
-                            i32::from(i16::MAX),
-                        ) as i16;
+                        let mono = (sum / (channels as i32))
+                            .clamp(i32::from(i16::MIN), i32::from(i16::MAX))
+                            as i16;
                         guard.push_sample(mono);
                     }
                 },
@@ -722,8 +729,8 @@ impl VirtualAudioBackend {
     /// Simulate the virtual speaker playing up to `duration` of queued audio,
     /// returning the number of `24 kHz` samples consumed.
     pub fn advance_playback(&self, duration: Duration) -> usize {
-        let count = ((duration.as_nanos() * u128::from(CANONICAL_RATE.hz())) / 1_000_000_000)
-            as usize;
+        let count =
+            ((duration.as_nanos() * u128::from(CANONICAL_RATE.hz())) / 1_000_000_000) as usize;
         let Ok(mut guard) = self.state.lock() else {
             return 0;
         };
@@ -796,7 +803,11 @@ impl AudioInputStream for VirtualInputStream {
         CANONICAL_RATE.hz()
     }
 
-    fn take_pcm_24k(&mut self, max_samples: usize, out: &mut Vec<i16>) -> Result<usize, AudioError> {
+    fn take_pcm_24k(
+        &mut self,
+        max_samples: usize,
+        out: &mut Vec<i16>,
+    ) -> Result<usize, AudioError> {
         let mut guard = self
             .state
             .lock()
@@ -897,7 +908,10 @@ impl AudioBackend for VirtualAudioBackend {
         }])
     }
 
-    fn open_input(&self, _device_name: Option<&str>) -> Result<Box<dyn AudioInputStream>, AudioError> {
+    fn open_input(
+        &self,
+        _device_name: Option<&str>,
+    ) -> Result<Box<dyn AudioInputStream>, AudioError> {
         self.input_open.store(true, Ordering::Release);
         if let Ok(mut guard) = self.state.lock() {
             guard.input_open_count = guard.input_open_count.saturating_add(1);

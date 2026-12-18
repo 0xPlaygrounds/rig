@@ -92,7 +92,11 @@ pub fn safe_flag<S: AsRef<str>>(mut args: Vec<S>) -> (bool, Vec<S>) {
 /// plugins alone ([`build::compile_safe`]) until a `/reload`; after a
 /// reload re-executed from safe mode, it also builds the user's plugins
 /// and starts that build as a trial that rolls back to the safe build.
-pub fn run(launch: Launch, args: &[impl AsRef<str>], safe: bool) -> Result<ExitCode, Box<dyn Error>> {
+pub fn run(
+    launch: Launch,
+    args: &[impl AsRef<str>],
+    safe: bool,
+) -> Result<ExitCode, Box<dyn Error>> {
     with_front(launch, args, safe, true)
 }
 
@@ -219,7 +223,11 @@ pub fn with_front(
                 .iter()
                 .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty())),
         );
-    let parsed = if native { report.invocation(&["--canvas"]) } else { report.invocation(args) };
+    let parsed = if native {
+        report.invocation(&["--canvas"])
+    } else {
+        report.invocation(args)
+    };
     let invocation = match parsed {
         Ok(invocation) => invocation,
         Err(why) => {
@@ -237,8 +245,14 @@ pub fn with_front(
     let canvas = invocation.flags.iter().any(|(name, _)| name == "canvas");
     let mut ended = run_agent(launch, run.dir(), invocation, headless, claimed, running)?;
     ended.screen.close(ended.said);
-    if canvas && ended.code != ExitCode::SUCCESS && ended.reexec.is_none() && stop::heard().is_none() {
-        eprintln!("rig: the native window exited unsuccessfully. Check your display or run `rig --terminal` for the terminal interface.");
+    if canvas
+        && ended.code != ExitCode::SUCCESS
+        && ended.reexec.is_none()
+        && stop::heard().is_none()
+    {
+        eprintln!(
+            "rig: the native window exited unsuccessfully. Check your display or run `rig --terminal` for the terminal interface."
+        );
     }
     // The run's own cleanup, before the signal ends the launcher.
     drop(run);

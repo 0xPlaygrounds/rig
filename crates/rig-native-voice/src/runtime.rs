@@ -219,7 +219,10 @@ impl std::fmt::Debug for VoiceRuntimeConfig {
             .field("initial_mic_mode", &self.initial_mic_mode)
             .field("input_device", &self.input_device)
             .field("output_device", &self.output_device)
-            .field("auto_local_hush_on_barge_in", &self.auto_local_hush_on_barge_in)
+            .field(
+                "auto_local_hush_on_barge_in",
+                &self.auto_local_hush_on_barge_in,
+            )
             .field("has_wake_callback", &self.on_event_wake.is_some())
             .finish_non_exhaustive()
     }
@@ -410,7 +413,9 @@ impl VoiceRuntime {
     ///
     /// # Errors
     /// Returns [`VoiceRuntimeError::Vad`] if VAD initialization fails.
-    pub fn spawn_native(config: VoiceRuntimeConfig) -> Result<VoiceRuntimeHandle, VoiceRuntimeError> {
+    pub fn spawn_native(
+        config: VoiceRuntimeConfig,
+    ) -> Result<VoiceRuntimeHandle, VoiceRuntimeError> {
         let audio: Arc<dyn AudioBackend> = Arc::new(CpalAudioBackend::new());
         let sockets = Sockets::new(TungsteniteClient::new());
         let clock = TokioClock::new();
@@ -585,7 +590,8 @@ struct PendingUiCall {
     retired: bool,
 }
 
-struct VoiceActor<B: WebSocketClientExt + 'static, C: SessionClock + Clone + Send + Sync + 'static> {
+struct VoiceActor<B: WebSocketClientExt + 'static, C: SessionClock + Clone + Send + Sync + 'static>
+{
     config: VoiceRuntimeConfig,
     audio: Arc<dyn AudioBackend>,
     sockets: Sockets<B>,
@@ -634,7 +640,10 @@ where
         }
         self.emit_status();
 
-        let poll_interval = self.config.audio_poll_interval.max(Duration::from_millis(2));
+        let poll_interval = self
+            .config
+            .audio_poll_interval
+            .max(Duration::from_millis(2));
         let mut audio_tick = tokio::time::interval(poll_interval);
         audio_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -820,11 +829,10 @@ where
                 self.emit(VoiceOutputEvent::MarkSet(mark));
             }
             VoiceControlCommand::SaveRegister { name, query } => {
-                match self.utterance_ring.save_register(
-                    name,
-                    &query,
-                    duration_ms(self.clock.now()),
-                ) {
+                match self
+                    .utterance_ring
+                    .save_register(name, &query, duration_ms(self.clock.now()))
+                {
                     Ok(reg) => self.emit(VoiceOutputEvent::RegisterSaved(reg)),
                     Err(err) => self.emit(VoiceOutputEvent::Error {
                         message: err.to_string(),
@@ -875,10 +883,7 @@ where
 
     fn ensure_speaker_open(&mut self) -> Option<&mut Box<dyn AudioOutputStream>> {
         if self.speaker_stream.is_none() {
-            match self
-                .audio
-                .open_output(self.config.output_device.as_deref())
-            {
+            match self.audio.open_output(self.config.output_device.as_deref()) {
                 Ok(stream) => self.speaker_stream = Some(stream),
                 Err(err) => {
                     self.emit(VoiceOutputEvent::Error {
@@ -1019,7 +1024,10 @@ where
         self.capture_pcm_scratch.clear();
         let read_result = if let Some(mic) = self.mic_stream.as_mut() {
             // Drain up to ~64 ms per tick (1,536 samples at 24 kHz) so bursts stay smooth.
-            mic.take_pcm_24k(CANONICAL_RATE.samples_for_ms(64), &mut self.capture_pcm_scratch)
+            mic.take_pcm_24k(
+                CANONICAL_RATE.samples_for_ms(64),
+                &mut self.capture_pcm_scratch,
+            )
         } else {
             return;
         };
@@ -1117,9 +1125,7 @@ where
                 self.capture_bytes_scratch
                     .extend_from_slice(&s.to_le_bytes());
             }
-            if let Err(err) =
-                session.send_audio(now, CANONICAL_RATE, &self.capture_bytes_scratch)
-            {
+            if let Err(err) = session.send_audio(now, CANONICAL_RATE, &self.capture_bytes_scratch) {
                 self.emit(VoiceOutputEvent::Error {
                     message: format!("failed to send mic audio: {err}"),
                 });
@@ -1355,7 +1361,8 @@ where
                 }
                 if let Some(session) = self.session.as_mut()
                     && self.provider_ready
-                    && let Err(err) = session.send_tool_result(now, reply_id, call_id, tool_result_json)
+                    && let Err(err) =
+                        session.send_tool_result(now, reply_id, call_id, tool_result_json)
                 {
                     self.emit(VoiceOutputEvent::Error {
                         message: format!("failed to send local tool result: {err}"),

@@ -1,8 +1,7 @@
 use std::path::PathBuf;
 
 use rig_native_voice::{
-    ActionRecipient, ResolvedUtteranceQuote, UtteranceId, UtteranceProvenance,
-    VirtualAudioBackend,
+    ActionRecipient, ResolvedUtteranceQuote, UtteranceId, UtteranceProvenance, VirtualAudioBackend,
 };
 use rig_session_protocol::{Command, CommandArgs, Item, Op, PickerItem, Role, State};
 
@@ -288,20 +287,31 @@ fn reported_failed_or_background_send_preserves_the_visible_editor() {
     let mut app = App::new();
     let editor = app.world_mut().spawn((MainEditor, Editor::default())).id();
     app.add_systems(Update, crate::client::plugin::sync_editor);
-    app.insert_resource(NativeClient(client)).insert_resource(ui);
+    app.insert_resource(NativeClient(client))
+        .insert_resource(ui);
     app.update();
     client = app.world_mut().remove_resource::<NativeClient>().unwrap().0;
     ui = app.world_mut().remove_resource::<ClientUi>().unwrap();
-    let stale = env_action("draft.send_literal", json!({"draft_id":draft.payload["draft_id"],"revision":999}));
+    let stale = env_action(
+        "draft.send_literal",
+        json!({"draft_id":draft.payload["draft_id"],"revision":999}),
+    );
     assert!(!bridge.execute_ui_action(&stale, &mut client, &mut ui).ok);
     assert!(link.sent().is_empty());
     let other = env_action("draft.create", json!({"text":"background", "focus":false}));
     let bg = bridge.execute_ui_action(&other, &mut client, &mut ui);
-    let send = env_action("draft.send_literal", json!({"draft_id":bg.payload["draft_id"],"revision":bg.payload["revision"]}));
+    let send = env_action(
+        "draft.send_literal",
+        json!({"draft_id":bg.payload["draft_id"],"revision":bg.payload["revision"]}),
+    );
     assert!(bridge.execute_ui_action(&send, &mut client, &mut ui).ok);
-    app.insert_resource(NativeClient(client)).insert_resource(ui);
+    app.insert_resource(NativeClient(client))
+        .insert_resource(ui);
     app.update();
-    assert_eq!(app.world().get::<Editor>(editor).unwrap().text(), "keep this");
+    assert_eq!(
+        app.world().get::<Editor>(editor).unwrap().text(),
+        "keep this"
+    );
     assert_eq!(link.sent().len(), 1);
 }
 
@@ -318,17 +328,22 @@ fn reported_literal_send_clears_the_real_editor_after_each_send() {
         let create = env_action("draft.create", json!({"text":text}));
         let draft = bridge.execute_ui_action(&create, &mut client, &mut ui);
         assert!(draft.ok, "{draft:?}");
-        app.insert_resource(NativeClient(client)).insert_resource(ui);
+        app.insert_resource(NativeClient(client))
+            .insert_resource(ui);
         app.update();
         assert_eq!(app.world().get::<Editor>(editor).unwrap().text(), text);
         client = app.world_mut().remove_resource::<NativeClient>().unwrap().0;
         ui = app.world_mut().remove_resource::<ClientUi>().unwrap();
-        let send = env_action("draft.send_literal", json!({
-            "draft_id": draft.payload["draft_id"], "revision": draft.payload["revision"]
-        }));
+        let send = env_action(
+            "draft.send_literal",
+            json!({
+                "draft_id": draft.payload["draft_id"], "revision": draft.payload["revision"]
+            }),
+        );
         let result = bridge.execute_ui_action(&send, &mut client, &mut ui);
         assert!(result.ok, "{result:?}");
-        app.insert_resource(NativeClient(client)).insert_resource(ui);
+        app.insert_resource(NativeClient(client))
+            .insert_resource(ui);
         app.update();
         app.update();
         assert!(app.world().get::<Editor>(editor).unwrap().text().is_empty());
@@ -353,8 +368,7 @@ fn install_keeps_mic_off_and_runtime_unspawned_by_default() {
 }
 
 #[test]
-fn draft_create_uses_verbatim_quote_over_paraphrase_and_enforces_stale_revision_and_recipient()
-{
+fn draft_create_uses_verbatim_quote_over_paraphrase_and_enforces_stale_revision_and_recipient() {
     let (mut client, link_a, _link_b) = setup_client_with_two_sessions();
     let mut ui = ClientUi::default();
     let mut bridge = VoiceBridge::default();
@@ -523,8 +537,11 @@ fn grok_reads_the_current_local_login_before_the_environment() {
         xai_api_key: Some("fixture-environment".into()),
         ..Default::default()
     };
-    let matches = |expected: &str| credentials_at(&home, fallback()).xai_api_key
-        .is_some_and(|key| key.expose() == expected);
+    let matches = |expected: &str| {
+        credentials_at(&home, fallback())
+            .xai_api_key
+            .is_some_and(|key| key.expose() == expected)
+    };
     assert!(matches("fixture-environment"));
     std::fs::write(&path, r#"{"key":"fixture-login"}"#).expect("saved key");
     assert!(matches("fixture-login"));
@@ -609,7 +626,10 @@ fn reattaching_the_same_remote_between_updates_cannot_restore_old_voice_text() {
     bridge.last_said = Some("old remote recap".into());
     bridge.pending_history = Some(7);
     client.detach("s2");
-    client.attach(make_session_info("s2", "box2"), Box::new(FakeLink::default()));
+    client.attach(
+        make_session_info("s2", "box2"),
+        Box::new(FakeLink::default()),
+    );
     bridge.sync_remote_privacy_and_context(&client, &ClientUi::default());
     assert!(bridge.last_said.is_none());
     assert!(bridge.pending_history.is_none());
@@ -634,15 +654,17 @@ fn remote_detach_forgets_voice_text_even_without_an_active_runtime() {
 fn history_and_marks_use_the_actor_without_opening_audio_or_touching_workers() {
     let (mut client, a, b) = setup_client_with_two_sessions();
     let audio = Arc::new(VirtualAudioBackend::new());
-    let handle = VoiceRuntime::spawn_virtual_detached(
-        VoiceRuntimeConfig::default(),
-        audio.clone(),
-    ).expect("virtual runtime");
-    client.voice.extend([VoiceOp::MarkSpeech, VoiceOp::RecentSpeech]);
+    let handle = VoiceRuntime::spawn_virtual_detached(VoiceRuntimeConfig::default(), audio.clone())
+        .expect("virtual runtime");
+    client
+        .voice
+        .extend([VoiceOp::MarkSpeech, VoiceOp::RecentSpeech]);
     let mut app = App::new();
     install(&mut app);
     app.world_mut().resource_mut::<NativeClient>().0 = client;
-    app.world_mut().resource_mut::<VoiceBridge>().attach_handle(handle);
+    app.world_mut()
+        .resource_mut::<VoiceBridge>()
+        .attach_handle(handle);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
         app.update();
@@ -652,12 +674,17 @@ fn history_and_marks_use_the_actor_without_opening_audio_or_touching_workers() {
         {
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "no mark or empty-ring response");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no mark or empty-ring response"
+        );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert_eq!(audio.input_open_count(), 0);
     assert!(a.sent().is_empty() && b.sent().is_empty());
-    app.world_mut().resource_mut::<VoiceBridge>().detach_and_shutdown();
+    app.world_mut()
+        .resource_mut::<VoiceBridge>()
+        .detach_and_shutdown();
 }
 
 #[test]
@@ -797,7 +824,9 @@ fn session_inspect_redacts_secret_picker_and_draft_replace_enforces_ambiguity() 
 
 #[test]
 fn voice_feedback_tracks_full_spoken_lifecycle_and_stays_bounded() {
-    use rig_native_voice::{CutSupportKind, SealedUtterance, ToolCallSurvival, UtteranceCloseReason};
+    use rig_native_voice::{
+        CutSupportKind, SealedUtterance, ToolCallSurvival, UtteranceCloseReason,
+    };
 
     let (mut client, _link_a, _link_b) = setup_client_with_two_sessions();
     let mut ui = ClientUi::default();
@@ -831,7 +860,10 @@ fn voice_feedback_tracks_full_spoken_lifecycle_and_stays_bounded() {
         &mut ui,
     );
     let connecting_rail = bridge.rail_line().expect("active rail line");
-    assert!(connecting_rail.contains("gpt_live connecting"), "{connecting_rail}");
+    assert!(
+        connecting_rail.contains("gpt_live connecting"),
+        "{connecting_rail}"
+    );
 
     bridge.apply_output_event(
         VoiceOutputEvent::Ready {
@@ -904,7 +936,10 @@ fn voice_feedback_tracks_full_spoken_lifecycle_and_stays_bounded() {
             &mut ui,
         );
     }
-    assert_eq!(bridge.last_heard.as_deref(), Some("what are my agents doing?"));
+    assert_eq!(
+        bridge.last_heard.as_deref(),
+        Some("what are my agents doing?")
+    );
     assert_eq!(client.notes.len(), notes_before_deltas);
     assert!(
         client
@@ -941,7 +976,10 @@ fn voice_feedback_tracks_full_spoken_lifecycle_and_stays_bounded() {
         &mut client,
         &mut ui,
     );
-    assert_eq!(bridge.last_heard.as_deref(), Some("what are my agents doing?"));
+    assert_eq!(
+        bridge.last_heard.as_deref(),
+        Some("what are my agents doing?")
+    );
 
     // 4. Dispatched action & outcome note (both ok and err).
     let create = env_action("draft.create", json!({ "text": "check status" }));
@@ -951,7 +989,12 @@ fn voice_feedback_tracks_full_spoken_lifecycle_and_stays_bounded() {
         client.notes.last().map(String::as_str),
         Some("voice → draft.create ok")
     );
-    assert!(bridge.rail_line().unwrap().contains("voice → draft.create ok"));
+    assert!(
+        bridge
+            .rail_line()
+            .unwrap()
+            .contains("voice → draft.create ok")
+    );
 
     let bad_stop = env_action("worker.stop_turn", json!({}));
     let bad_resp = bridge.execute_ui_action(&bad_stop, &mut client, &mut ui);
@@ -987,7 +1030,10 @@ fn voice_feedback_tracks_full_spoken_lifecycle_and_stays_bounded() {
         &mut client,
         &mut ui,
     );
-    assert_eq!(bridge.last_said.as_deref(), Some("Builder is running tests."));
+    assert_eq!(
+        bridge.last_said.as_deref(),
+        Some("Builder is running tests.")
+    );
     assert!(
         client
             .notes
@@ -1013,7 +1059,13 @@ fn voice_feedback_tracks_full_spoken_lifecycle_and_stays_bounded() {
         &mut client,
         &mut ui,
     );
-    assert!(bridge.last_error.as_deref().unwrap().contains("OPENAI_API_KEY"));
+    assert!(
+        bridge
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("OPENAI_API_KEY")
+    );
     assert!(bridge.rail_line().unwrap().contains("OPENAI_API_KEY"));
 
     bridge.apply_output_event(
@@ -1023,7 +1075,13 @@ fn voice_feedback_tracks_full_spoken_lifecycle_and_stays_bounded() {
         &mut client,
         &mut ui,
     );
-    assert!(bridge.last_error.as_deref().unwrap().contains("provider refused"));
+    assert!(
+        bridge
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("provider refused")
+    );
 
     bridge.apply_output_event(
         VoiceOutputEvent::Error {
@@ -1032,7 +1090,13 @@ fn voice_feedback_tracks_full_spoken_lifecycle_and_stays_bounded() {
         &mut client,
         &mut ui,
     );
-    assert!(bridge.last_error.as_deref().unwrap().contains("mic unavailable"));
+    assert!(
+        bridge
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("mic unavailable")
+    );
 
     // 7. Notes stay strictly bounded even under sustained event volume.
     for i in 0..40 {
@@ -1119,8 +1183,7 @@ fn voice_feedback_never_leaks_secret_picker_content() {
 }
 
 #[test]
-fn agents_overview_and_session_inspect_summarize_activity_pickers_requests_desktops_and_bounds()
-{
+fn agents_overview_and_session_inspect_summarize_activity_pickers_requests_desktops_and_bounds() {
     use rig_session_protocol::{Live, LiveCall};
 
     let (mut client, link_a, link_b) = setup_client_with_two_sessions();
@@ -1259,17 +1322,22 @@ fn agents_overview_and_session_inspect_summarize_activity_pickers_requests_deskt
         .find(|s| s["id"] == "s1")
         .unwrap();
     assert_eq!(insp_s1["pending_requests"].as_array().unwrap().len(), 1);
-    assert!(
-        insp_s1["agents"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|a| a["last_activity"].as_str().is_some_and(|s| s.chars().count() <= 160))
-    );
+    assert!(insp_s1["agents"].as_array().unwrap().iter().all(|a| {
+        a["last_activity"]
+            .as_str()
+            .is_some_and(|s| s.chars().count() <= 160)
+    }));
 
     // Bounding law: > MAX_OVERVIEW_AGENTS_PER_SESSION agents on s2 are capped and reported.
     let many_agents: Vec<Agent> = (0..30)
-        .map(|i| make_agent(&format!("b-{i}"), &format!("worker-{i}"), i == 0, i % 2 == 0))
+        .map(|i| {
+            make_agent(
+                &format!("b-{i}"),
+                &format!("worker-{i}"),
+                i == 0,
+                i % 2 == 0,
+            )
+        })
         .collect();
     link_b.push(Event::State {
         incarnation: "inc-2".to_owned(),
@@ -1278,7 +1346,11 @@ fn agents_overview_and_session_inspect_summarize_activity_pickers_requests_deskt
     });
     let _ = client.poll();
 
-    let bounded = bridge.execute_ui_action(&env_action("agents.overview", json!({ "session": "s2" })), &mut client, &mut ui);
+    let bounded = bridge.execute_ui_action(
+        &env_action("agents.overview", json!({ "session": "s2" })),
+        &mut client,
+        &mut ui,
+    );
     assert!(bounded.ok);
     let s2_bounded = &bounded.payload["sessions"][0];
     assert_eq!(
@@ -1290,8 +1362,7 @@ fn agents_overview_and_session_inspect_summarize_activity_pickers_requests_deskt
 }
 
 #[test]
-fn voice_coverage_reaches_panes_desktop_sessions_connect_detach_model_pickers_stop_switch_hush()
-{
+fn voice_coverage_reaches_panes_desktop_sessions_connect_detach_model_pickers_stop_switch_hush() {
     use crate::client::Job;
 
     let (mut client, link_a, link_b) = setup_client_with_two_sessions();
@@ -1300,14 +1371,22 @@ fn voice_coverage_reaches_panes_desktop_sessions_connect_detach_model_pickers_st
 
     // 1. Show an agent & cross-session ambiguity / focus.
     let show_builder = env_action("command.run", json!({ "line": "client:agent builder" }));
-    assert!(bridge.execute_ui_action(&show_builder, &mut client, &mut ui).ok);
+    assert!(
+        bridge
+            .execute_ui_action(&show_builder, &mut client, &mut ui)
+            .ok
+    );
     assert_eq!(
         client.focused_agent().map(|r| r.agent),
         Some("a-worker".to_owned())
     );
 
     let show_main = env_action("view.focus", json!({ "session": "s1", "agent": "main" }));
-    assert!(bridge.execute_ui_action(&show_main, &mut client, &mut ui).ok);
+    assert!(
+        bridge
+            .execute_ui_action(&show_main, &mut client, &mut ui)
+            .ok
+    );
     assert_eq!(
         client.focused_agent().map(|r| r.agent),
         Some("a-main".to_owned())
@@ -1316,40 +1395,71 @@ fn voice_coverage_reaches_panes_desktop_sessions_connect_detach_model_pickers_st
     // 2. Split, focus direction, scroll, search, and close panes immediately.
     assert!(
         bridge
-            .execute_ui_action(&env_action("view.focus", json!({ "split": "right" })), &mut client, &mut ui)
+            .execute_ui_action(
+                &env_action("view.focus", json!({ "split": "right" })),
+                &mut client,
+                &mut ui
+            )
             .ok
     );
     assert!(
         bridge
-            .execute_ui_action(&env_action("view.focus", json!({ "direction": "left" })), &mut client, &mut ui)
+            .execute_ui_action(
+                &env_action("view.focus", json!({ "direction": "left" })),
+                &mut client,
+                &mut ui
+            )
             .ok
     );
     assert!(
         bridge
-            .execute_ui_action(&env_action("view.focus", json!({ "scroll": "top" })), &mut client, &mut ui)
+            .execute_ui_action(
+                &env_action("view.focus", json!({ "scroll": "top" })),
+                &mut client,
+                &mut ui
+            )
             .ok
     );
     assert!(
         bridge
-            .execute_ui_action(&env_action("view.focus", json!({ "scroll": "half_down" })), &mut client, &mut ui)
+            .execute_ui_action(
+                &env_action("view.focus", json!({ "scroll": "half_down" })),
+                &mut client,
+                &mut ui
+            )
             .ok
     );
     assert!(
         bridge
-            .execute_ui_action(&env_action("command.run", json!({ "line": "client:search status" })), &mut client, &mut ui)
+            .execute_ui_action(
+                &env_action("command.run", json!({ "line": "client:search status" })),
+                &mut client,
+                &mut ui
+            )
             .ok
     );
     assert!(
         bridge
-            .execute_ui_action(&env_action("command.run", json!({ "line": "client:search-next" })), &mut client, &mut ui)
+            .execute_ui_action(
+                &env_action("command.run", json!({ "line": "client:search-next" })),
+                &mut client,
+                &mut ui
+            )
             .ok
     );
     assert!(
         bridge
-            .execute_ui_action(&env_action("view.focus", json!({ "close": true })), &mut client, &mut ui)
+            .execute_ui_action(
+                &env_action("view.focus", json!({ "close": true })),
+                &mut client,
+                &mut ui
+            )
             .ok
     );
-    assert!(ui.deferred.is_empty(), "scroll/search/pane ops must run immediately");
+    assert!(
+        ui.deferred.is_empty(),
+        "scroll/search/pane ops must run immediately"
+    );
 
     // 3. Open an agent's desktop in a split pane.
     let mut open_desk = env_action("view.desktop", json!({ "split": "below" }));
@@ -1358,7 +1468,11 @@ fn voice_coverage_reaches_panes_desktop_sessions_connect_detach_model_pickers_st
         agent: Some("a-worker".to_owned()),
         ..ActionRecipient::default()
     });
-    assert!(bridge.execute_ui_action(&open_desk, &mut client, &mut ui).ok);
+    assert!(
+        bridge
+            .execute_ui_action(&open_desk, &mut client, &mut ui)
+            .ok
+    );
     assert!(matches!(
         client.panes.as_ref().and_then(|p| p.focused()).map(|p| &p.buffer),
         Some(Buffer::Desktop { session, agent }) if session == "s1" && agent == "a-worker"
@@ -1367,16 +1481,34 @@ fn voice_coverage_reaches_panes_desktop_sessions_connect_detach_model_pickers_st
     // 4. New session & connect to a host by alias.
     assert!(
         bridge
-            .execute_ui_action(&env_action("command.run", json!({ "line": "client:new /tmp/proj" })), &mut client, &mut ui)
+            .execute_ui_action(
+                &env_action("command.run", json!({ "line": "client:new /tmp/proj" })),
+                &mut client,
+                &mut ui
+            )
             .ok
     );
     assert!(
         bridge
-            .execute_ui_action(&env_action("command.run", json!({ "line": "client:connect box2" })), &mut client, &mut ui)
+            .execute_ui_action(
+                &env_action("command.run", json!({ "line": "client:connect box2" })),
+                &mut client,
+                &mut ui
+            )
             .ok
     );
-    assert!(client.jobs.iter().any(|j| matches!(j, Job::Spawn { host: None, .. })));
-    assert!(client.jobs.iter().any(|j| matches!(j, Job::Connect { address } if address == "box2")));
+    assert!(
+        client
+            .jobs
+            .iter()
+            .any(|j| matches!(j, Job::Spawn { host: None, .. }))
+    );
+    assert!(
+        client
+            .jobs
+            .iter()
+            .any(|j| matches!(j, Job::Connect { address } if address == "box2"))
+    );
 
     let empty_connect = bridge.execute_ui_action(
         &env_action("command.run", json!({ "line": "client:connect" })),
@@ -1407,7 +1539,11 @@ fn voice_coverage_reaches_panes_desktop_sessions_connect_detach_model_pickers_st
     // 6. Reopen and dismiss owner picker via `Op::ClosePicker` without conflating client pickers.
     assert!(
         bridge
-            .execute_ui_action(&env_action("command.run", json!({ "line": "client:owner-picker" })), &mut client, &mut ui)
+            .execute_ui_action(
+                &env_action("command.run", json!({ "line": "client:owner-picker" })),
+                &mut client,
+                &mut ui
+            )
             .ok
     );
     assert!(ui.picker.is_some());
@@ -1424,7 +1560,10 @@ fn voice_coverage_reaches_panes_desktop_sessions_connect_detach_model_pickers_st
 
     // Dismissing with the owner picker id + revision sends Op::ClosePicker.
     let owner_dismiss = bridge.execute_ui_action(
-        &env_action("picker.dismiss", json!({ "picker_id": "pick-1", "revision": 3 })),
+        &env_action(
+            "picker.dismiss",
+            json!({ "picker_id": "pick-1", "revision": 3 }),
+        ),
         &mut client,
         &mut ui,
     );
@@ -1452,7 +1591,11 @@ fn voice_coverage_reaches_panes_desktop_sessions_connect_detach_model_pickers_st
     // 8. Switch voice provider & hush.
     assert!(
         bridge
-            .execute_ui_action(&env_action("voice.switch", json!({ "provider": "gemini_live" })), &mut client, &mut ui)
+            .execute_ui_action(
+                &env_action("voice.switch", json!({ "provider": "gemini_live" })),
+                &mut client,
+                &mut ui
+            )
             .ok
     );
     assert!(
@@ -1460,12 +1603,19 @@ fn voice_coverage_reaches_panes_desktop_sessions_connect_detach_model_pickers_st
             .execute_ui_action(&env_action("voice.hush", json!({})), &mut client, &mut ui)
             .ok
     );
-    assert!(client.voice.contains(&VoiceOp::Provider("gemini_live".to_owned())));
+    assert!(
+        client
+            .voice
+            .contains(&VoiceOp::Provider("gemini_live".to_owned()))
+    );
     assert!(client.voice.contains(&VoiceOp::Hush));
 
     // 9. Detach refuses when unsent drafts exist unless `discard` is passed,
     //    and detaching a background session preserves current focus.
-    let mut s2_draft = env_action("draft.create", json!({ "text": "unsent remote note", "focus": false }));
+    let mut s2_draft = env_action(
+        "draft.create",
+        json!({ "text": "unsent remote note", "focus": false }),
+    );
     s2_draft.recipient = Some(ActionRecipient {
         session: Some("s2".to_owned()),
         agent: Some("b-main".to_owned()),

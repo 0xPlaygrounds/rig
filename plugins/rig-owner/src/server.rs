@@ -233,7 +233,9 @@ async fn attend(stream: UnixStream, hub: &Hub) -> io::Result<()> {
     let (client, renderers) = match first? {
         None => return Ok(()),
         Some(Ok(ClientLine::Hello { client, renderers })) if is_id(&client) => {
-            let selected = renderers.into_iter().find(|r| r == crate::wire::JSON_RESULT);
+            let selected = renderers
+                .into_iter()
+                .find(|r| r == crate::wire::JSON_RESULT);
             (Arc::<str>::from(client), selected.into_iter().collect())
         }
         Some(Ok(_)) => {

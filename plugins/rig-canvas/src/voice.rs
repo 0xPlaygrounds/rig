@@ -71,14 +71,23 @@ pub(crate) fn install(app: &mut App) {
         .init_resource::<ClientUi>()
         .init_resource::<VoiceBridge>()
         .add_message::<RequestRedraw>()
-        .add_systems(Update, drive_voice.run_if(not(resource_exists::<rig_harness::prelude::ExitReason>)));
+        .add_systems(
+            Update,
+            drive_voice.run_if(not(resource_exists::<rig_harness::prelude::ExitReason>)),
+        );
 }
 
 fn local_credentials() -> ProviderCredentials {
-    credentials_at(&rig_harness::harness_protocol::Home::from_env(), ProviderCredentials::from_env())
+    credentials_at(
+        &rig_harness::harness_protocol::Home::from_env(),
+        ProviderCredentials::from_env(),
+    )
 }
 
-fn credentials_at(home: &rig_harness::harness_protocol::Home, mut keys: ProviderCredentials) -> ProviderCredentials {
+fn credentials_at(
+    home: &rig_harness::harness_protocol::Home,
+    mut keys: ProviderCredentials,
+) -> ProviderCredentials {
     use rig_core::providers::registry::ProviderId;
     for (vendor, key) in [
         ("xai", &mut keys.xai_api_key),
@@ -719,7 +728,10 @@ impl VoiceBridge {
                     self.pending_history = Some(self.history_sequence);
                     VoiceControlCommand::ResolveUtterances {
                         request_id: self.history_sequence,
-                        query: UtteranceSpanQuery::Latest { count: 32, exclude_latest: 0 },
+                        query: UtteranceSpanQuery::Latest {
+                            count: 32,
+                            exclude_latest: 0,
+                        },
                     }
                 };
                 if handle.try_send(command).is_err() {
@@ -829,9 +841,12 @@ impl VoiceBridge {
                 }
             },
             VoiceOutputEvent::Heard { text, done } => {
-                if let Some(full) =
-                    merge_stream_caption(&mut self.heard_live, &text, done, MAX_CAPTION_STORED_CHARS)
-                {
+                if let Some(full) = merge_stream_caption(
+                    &mut self.heard_live,
+                    &text,
+                    done,
+                    MAX_CAPTION_STORED_CHARS,
+                ) {
                     self.heard_in_current_speech = true;
                     if has_open_secret_picker(client, ui) {
                         self.last_heard = None;
@@ -1047,30 +1062,33 @@ impl VoiceBridge {
             .take(MAX_OVERVIEW_SESSIONS)
             .map(|slot| {
                 let ephemeral = slot.is_remote();
-                let (agents, agents_omitted) = slot.state.as_ref().map_or((Vec::new(), 0), |state| {
-                    let filtered: Vec<&Agent> = state
-                        .agents
-                        .iter()
-                        .filter(|a| filter_agent.is_none_or(|f| a.id == f || a.name == f))
-                        .collect();
-                    let omitted = state
-                        .agents_omitted
-                        .saturating_add(filtered.len().saturating_sub(MAX_OVERVIEW_AGENTS_PER_SESSION));
-                    let items: Vec<Value> = filtered
-                        .into_iter()
-                        .take(MAX_OVERVIEW_AGENTS_PER_SESSION)
-                        .map(|a| {
-                            total_agents += 1;
-                            if a.working {
-                                working_agents += 1;
-                            } else {
-                                idle_agents += 1;
-                            }
-                            agent_overview_json(client, &slot.info.id, a, ephemeral)
-                        })
-                        .collect();
-                    (items, omitted)
-                });
+                let (agents, agents_omitted) =
+                    slot.state.as_ref().map_or((Vec::new(), 0), |state| {
+                        let filtered: Vec<&Agent> = state
+                            .agents
+                            .iter()
+                            .filter(|a| filter_agent.is_none_or(|f| a.id == f || a.name == f))
+                            .collect();
+                        let omitted = state.agents_omitted.saturating_add(
+                            filtered
+                                .len()
+                                .saturating_sub(MAX_OVERVIEW_AGENTS_PER_SESSION),
+                        );
+                        let items: Vec<Value> = filtered
+                            .into_iter()
+                            .take(MAX_OVERVIEW_AGENTS_PER_SESSION)
+                            .map(|a| {
+                                total_agents += 1;
+                                if a.working {
+                                    working_agents += 1;
+                                } else {
+                                    idle_agents += 1;
+                                }
+                                agent_overview_json(client, &slot.info.id, a, ephemeral)
+                            })
+                            .collect();
+                        (items, omitted)
+                    });
 
                 let (open_pickers, pickers_omitted) =
                     slot.state.as_ref().map_or((Vec::new(), 0), |state| {
@@ -1266,7 +1284,9 @@ impl VoiceBridge {
 
         let catalog_ops: Vec<Value> = CATALOG
             .iter()
-            .map(|e| json!({ "name": e.name, "line": format!("client:{}", e.name), "help": e.help }))
+            .map(
+                |e| json!({ "name": e.name, "line": format!("client:{}", e.name), "help": e.help }),
+            )
             .collect();
 
         let onset = build_onset_context(client, ui);
@@ -2470,8 +2490,17 @@ impl VoiceBridge {
         client: &mut Client,
         ui: &mut ClientUi,
     ) -> UiActionResponse {
-        if ui.picker.as_ref().is_some_and(|p| matches!(p.source, crate::client::picker::PickSource::Client)) {
-            return err_response(envelope.request_id, "client_picker", "Use picker.dismiss to close the window picker before selecting an owner question", Value::Null);
+        if ui
+            .picker
+            .as_ref()
+            .is_some_and(|p| matches!(p.source, crate::client::picker::PickSource::Client))
+        {
+            return err_response(
+                envelope.request_id,
+                "client_picker",
+                "Use picker.dismiss to close the window picker before selecting an owner question",
+                Value::Null,
+            );
         }
         // Resolve session (explicit or active).
         let session_id = if let Some(sess_q) = envelope
@@ -2971,9 +3000,12 @@ fn drive_voice(
 
     // 2. Enforce remote detach privacy purge and sync latest visible `OnsetContext`.
     if bridge.purged_detach_epoch != client.remote_detach_epoch
-        && ui.picker.as_ref().is_some_and(|picker| picker.items.iter().any(|item| {
-            matches!(item.key, crate::client::picker::PickKey::Utterance(_))
-        }))
+        && ui.picker.as_ref().is_some_and(|picker| {
+            picker
+                .items
+                .iter()
+                .any(|item| matches!(item.key, crate::client::picker::PickKey::Utterance(_)))
+        })
     {
         ui.picker = None;
         changed = true;
@@ -3111,15 +3143,16 @@ fn provider_env_var(kind: VoiceProviderKind) -> &'static str {
 
 fn missing_key_reason(kind: Option<VoiceProviderKind>) -> String {
     match kind {
-        Some(VoiceProviderKind::GrokVoice) => "missing key: /login xai in a local session or set XAI_API_KEY".into(),
+        Some(VoiceProviderKind::GrokVoice) => {
+            "missing key: /login xai in a local session or set XAI_API_KEY".into()
+        }
         Some(provider) => format!(
             "missing key: set {} for {}",
             provider_env_var(provider),
             provider.as_str()
         ),
-        None => {
-            "missing key: /login xai, /login openai or /login gcp.gemini in a local session".to_owned()
-        }
+        None => "missing key: /login xai, /login openai or /login gcp.gemini in a local session"
+            .to_owned(),
     }
 }
 
@@ -3252,7 +3285,10 @@ fn build_onset_context(client: &Client, ui: &ClientUi) -> OnsetContext {
         None => (None, None, None),
     };
 
-    let local = ui.picker.as_ref().filter(|p| matches!(p.source, crate::client::picker::PickSource::Client));
+    let local = ui
+        .picker
+        .as_ref()
+        .filter(|p| matches!(p.source, crate::client::picker::PickSource::Client));
     let open_picker = focused_slot
         .and_then(|s| s.state.as_ref())
         .and_then(|st| st.pickers.first())
@@ -3950,15 +3986,16 @@ fn summarize_block(block: &Block) -> Option<String> {
         Block::Text { text } => {
             last_non_empty_line(text).map(|line| truncate_chars(&line, MAX_ACTIVITY_SUMMARY_CHARS))
         }
-        Block::Reasoning { text } => last_non_empty_line(text).map(|line| {
-            truncate_chars(&format!("thinking: {line}"), MAX_ACTIVITY_SUMMARY_CHARS)
-        }),
-        Block::File { label, .. } => {
-            Some(truncate_chars(&format!("[file {label}]"), MAX_ACTIVITY_SUMMARY_CHARS))
-        }
-        Block::Media { kind } => {
-            Some(truncate_chars(&format!("[{kind}]"), MAX_ACTIVITY_SUMMARY_CHARS))
-        }
+        Block::Reasoning { text } => last_non_empty_line(text)
+            .map(|line| truncate_chars(&format!("thinking: {line}"), MAX_ACTIVITY_SUMMARY_CHARS)),
+        Block::File { label, .. } => Some(truncate_chars(
+            &format!("[file {label}]"),
+            MAX_ACTIVITY_SUMMARY_CHARS,
+        )),
+        Block::Media { kind } => Some(truncate_chars(
+            &format!("[{kind}]"),
+            MAX_ACTIVITY_SUMMARY_CHARS,
+        )),
     }
 }
 
@@ -3968,7 +4005,12 @@ fn summarize_agent_activity(agent: &Agent) -> Option<String> {
     if let Some(live) = &agent.live {
         if let Some(call) = live.calls.last() {
             let base = format!("tool {} ({})", call.name, call_status_str(call.status));
-            let line = match call.progress.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let line = match call
+                .progress
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 Some(progress) => format!("{base}: {progress}"),
                 None => base,
             };

@@ -2199,9 +2199,7 @@ impl<W: LiveWire> GptLive<W> {
             self.receipts
                 .prepare(&mut self.ids, command, now, self.options.receipt_deadline)?;
         let client_event_id = &wire;
-        let create = |out: &mut _, item: ResponseItem<'_>| {
-            send(out, ItemCreate { item })
-        };
+        let create = |out: &mut _, item: ResponseItem<'_>| send(out, ItemCreate { item });
         let append = |out: &mut _, channel, content: &str, about: Option<&str>| {
             let event = ContextAppend {
                 kind: context_channel_event(channel),

@@ -19,7 +19,9 @@ use tokio::net::UnixStream;
 use tokio::task::JoinHandle;
 
 use crate::access::{AccessList, create_private_dir, load_or_generate_secret};
-use crate::wire::{Envelope, Refusal, RefusalCode, Request, Response, read_line, rewrite_hello, write_json};
+use crate::wire::{
+    Envelope, Refusal, RefusalCode, Request, Response, read_line, rewrite_hello, write_json,
+};
 use crate::{
     ALPN, CLOSE_REVOKED, CLOSE_SHUTDOWN, CLOSE_UNAUTHORIZED, CLOSE_VERSION, LinkError,
     PROTOCOL_VERSION, PeerKey, SessionId, SessionInfo,
@@ -321,7 +323,10 @@ async fn serve_stream(inner: Arc<Inner>, peer: PeerKey, mut send: SendStream, re
             Ok(Request::List) => list_sessions(&inner.sessions_dir)
                 .await
                 .and_then(|s| serde_json::to_value(s).map_err(io::Error::other))
-                .map_or_else(|e| refusal(RefusalCode::BadRequest, e.to_string()), Response::Ok),
+                .map_or_else(
+                    |e| refusal(RefusalCode::BadRequest, e.to_string()),
+                    Response::Ok,
+                ),
             Ok(Request::Launch { project }) => launch(&inner, &project).await,
             Ok(Request::Attach { session }) => {
                 let path = owner_socket(&inner.sessions_dir, &session);
@@ -416,7 +421,14 @@ async fn launch(inner: &Inner, project: &Path) -> Response {
     }
     let expanded = expand_tilde(project);
     let allowed = match tokio::fs::canonicalize(&expanded).await {
-        Ok(p) if inner.projects.iter().any(|root| p == *root || p.starts_with(root)) => p,
+        Ok(p)
+            if inner
+                .projects
+                .iter()
+                .any(|root| p == *root || p.starts_with(root)) =>
+        {
+            p
+        }
         Ok(_) => {
             return refusal(
                 RefusalCode::ProjectNotAllowed,
@@ -434,7 +446,10 @@ async fn launch(inner: &Inner, project: &Path) -> Response {
         }
     };
     let Some(launcher) = &inner.launcher else {
-        return refusal(RefusalCode::NoLauncher, "this gateway cannot launch sessions");
+        return refusal(
+            RefusalCode::NoLauncher,
+            "this gateway cannot launch sessions",
+        );
     };
     match launcher.launch(&allowed).await {
         Err(message) => refusal(RefusalCode::LaunchFailed, message),
@@ -449,8 +464,10 @@ async fn launch(inner: &Inner, project: &Path) -> Response {
             let desktop = tokio::fs::symlink_metadata(desktop_socket(&inner.sessions_dir, &id))
                 .await
                 .is_ok();
-            serde_json::to_value(SessionInfo { id, desktop })
-                .map_or_else(|e| refusal(RefusalCode::LaunchFailed, e.to_string()), Response::Ok)
+            serde_json::to_value(SessionInfo { id, desktop }).map_or_else(
+                |e| refusal(RefusalCode::LaunchFailed, e.to_string()),
+                Response::Ok,
+            )
         }
     }
 }
@@ -478,7 +495,10 @@ async fn bridge(
         }
     };
     let _ = send.set_priority(priority);
-    if write_json(&mut send, &Response::Ok(Value::Null)).await.is_err() {
+    if write_json(&mut send, &Response::Ok(Value::Null))
+        .await
+        .is_err()
+    {
         return;
     }
     let (mut owner_read, mut owner_write) = uds.into_split();

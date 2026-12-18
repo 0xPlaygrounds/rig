@@ -11,7 +11,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rig_core::live::{Activity, AudioFormat, TrackAt};
-use rig_vad::{LagPolicy, ProbScorer, SampleRate, Silero, SileroConfig, VadDetector, VadError, VadTier};
+use rig_vad::{
+    LagPolicy, ProbScorer, SampleRate, Silero, SileroConfig, VadDetector, VadError, VadTier,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -264,8 +266,7 @@ impl BargeInDetector {
         input_rate: PcmRate,
         config: BargeInConfig,
     ) -> Result<Self, BargeInError> {
-        let silero =
-            Silero::from_file_verified(path, expected_sha256, config.to_silero_config())?;
+        let silero = Silero::from_file_verified(path, expected_sha256, config.to_silero_config())?;
         Ok(Self::from_backend(input_rate, VadBackend::Silero(silero)))
     }
 
@@ -371,11 +372,7 @@ impl BargeInDetector {
 
     /// Push mono PCM16 samples at [`Self::input_rate`] using an explicit
     /// monotonic clock `now` (deterministic for tests and virtual clocks).
-    pub fn push_pcm16_with_clock(
-        &mut self,
-        pcm: &[i16],
-        now: Duration,
-    ) -> Vec<VoiceActivityEvent> {
+    pub fn push_pcm16_with_clock(&mut self, pcm: &[i16], now: Duration) -> Vec<VoiceActivityEvent> {
         if pcm.is_empty() {
             return Vec::new();
         }
@@ -387,9 +384,7 @@ impl BargeInDetector {
         } else {
             self.scratch_16k.clear();
             let written = self.resampler.process(pcm, &mut self.scratch_16k);
-            let marks = self
-                .backend
-                .push_all_with_clock(&self.scratch_16k, at, now);
+            let marks = self.backend.push_all_with_clock(&self.scratch_16k, at, now);
             (written, marks)
         };
 

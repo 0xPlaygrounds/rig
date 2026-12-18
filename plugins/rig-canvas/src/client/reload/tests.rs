@@ -9,9 +9,9 @@ use std::path::PathBuf;
 
 use bevy::prelude::*;
 use rig_basics::reload::{FrontReload, ReloadStatus};
-use rig_harness::prelude::Notice;
 use rig_harness::harness_protocol::RunDir;
 use rig_harness::harness_protocol::handoff::{Keeper, receive_from, send_to};
+use rig_harness::prelude::Notice;
 use rig_session_protocol::{Agent, Block, Item, Role, State};
 use rig_tui::{Editor, MainEditor};
 
@@ -161,10 +161,16 @@ fn round_trip_keeps_the_ordered_set_focus_panes_drafts_and_mode() {
     assert!(back.validate());
     assert_eq!(json(&back), json(&saved), "decoding loses nothing");
 
-    let ids: Vec<_> = back.attachments.iter().map(|a| a.info.id.as_str()).collect();
+    let ids: Vec<_> = back
+        .attachments
+        .iter()
+        .map(|a| a.info.id.as_str())
+        .collect();
     assert_eq!(ids, ["a", "r", "c"], "attach order is kept");
     assert_eq!(
-        back.attachments.get(back.active).map(|a| a.info.id.as_str()),
+        back.attachments
+            .get(back.active)
+            .map(|a| a.info.id.as_str()),
         Some("r"),
         "the active session is kept by position in that order"
     );
@@ -172,7 +178,9 @@ fn round_trip_keeps_the_ordered_set_focus_panes_drafts_and_mode() {
     assert_eq!(back.bound, ui.bound);
     assert_eq!(back.cursor, 3);
     assert_eq!(
-        back.drafts.get(draft).map(|d| (d.text.as_str(), &d.recipient)),
+        back.drafts
+            .get(draft)
+            .map(|d| (d.text.as_str(), &d.recipient)),
         Some((
             "unsent text",
             &Recipient {
@@ -201,7 +209,11 @@ fn local_and_remote_identity_survive_and_stay_distinct() {
         assert_eq!(attachment.link.session, slot.info.id);
         assert_eq!(attachment.link, checkpoint(&slot.info.id));
     }
-    let hosts: Vec<_> = back.attachments.iter().map(|a| a.info.host.as_str()).collect();
+    let hosts: Vec<_> = back
+        .attachments
+        .iter()
+        .map(|a| a.info.host.as_str())
+        .collect();
     assert_eq!(hosts, ["local", "peer"]);
     let clients: Vec<_> = back.attachments.iter().map(|a| &a.link.client).collect();
     assert_ne!(clients[0], clients[1], "each link keeps its own client id");
@@ -222,9 +234,11 @@ fn the_handoff_carries_identities_not_transcripts_or_status_lines() {
     let ids: Vec<_> = roster.iter().map(|a| (a.id.as_str(), a.main)).collect();
     assert_eq!(ids, [("main", true), ("rev", false)]);
     // Rows keep their identity only: nothing that claims to be current.
-    assert!(roster.iter().all(|a| {
-        !a.working && a.turn.is_none() && a.items.is_empty() && a.queued.is_empty()
-    }));
+    assert!(
+        roster.iter().all(|a| {
+            !a.working && a.turn.is_none() && a.items.is_empty() && a.queued.is_empty()
+        })
+    );
 }
 
 #[test]
@@ -244,7 +258,10 @@ fn unresolved_requests_cross_with_their_owner_run_and_nothing_is_sent_again() {
     let saved = capture(&client, &ClientUi::default(), &Editor::default()).expect("captures");
     let back = decode(&encode(&saved)).expect("decodes");
     assert!(back.validate());
-    assert_eq!(back.attachments[0].link, link, "pending and undrained outcomes");
+    assert_eq!(
+        back.attachments[0].link, link,
+        "pending and undrained outcomes"
+    );
     let known: Vec<_> = back
         .requests
         .iter()
@@ -257,15 +274,21 @@ fn unresolved_requests_cross_with_their_owner_run_and_nothing_is_sent_again() {
         "a request without a final outcome is not made final by a handoff"
     );
     assert_eq!(links[0].sent().len(), 1, "capturing sends nothing");
-    assert!(back.drafts.get(id).is_none(), "the sent draft stays retired");
+    assert!(
+        back.drafts.get(id).is_none(),
+        "the sent draft stays retired"
+    );
 }
 
 #[test]
 fn an_empty_workspace_is_a_valid_handoff() {
-    let saved = capture(&Client::default(), &ClientUi::default(), &Editor::default())
-        .expect("captures");
+    let saved =
+        capture(&Client::default(), &ClientUi::default(), &Editor::default()).expect("captures");
     let back = decode(&encode(&saved)).expect("decodes");
-    assert!(back.validate(), "no sessions is a workspace, not a fresh start");
+    assert!(
+        back.validate(),
+        "no sessions is a workspace, not a fresh start"
+    );
     assert!(back.attachments.is_empty());
     assert!(back.panes.is_none());
     assert_eq!(back.bound, None);
@@ -325,7 +348,10 @@ fn text_the_drafts_do_not_hold_refuses_the_capture() {
     // Typed with no draft bound.
     let mut loose = Editor::default();
     loose.set("typed on the last frame");
-    assert_eq!(capture(&client, &ClientUi::default(), &loose).err(), unsaved);
+    assert_eq!(
+        capture(&client, &ClientUi::default(), &loose).err(),
+        unsaved
+    );
 
     // Typed past what the bound draft holds.
     let (ui, mut editor, id) = typed(&mut client, "saved");
@@ -356,11 +382,15 @@ fn validation_refuses_another_version() {
 
 #[test]
 fn validation_refuses_an_active_session_outside_the_set() {
-    assert!(accepted_after(|saved| saved.active = saved.attachments.len() - 1));
-    assert!(!accepted_after(|saved| saved.active = saved.attachments.len()));
+    assert!(accepted_after(
+        |saved| saved.active = saved.attachments.len() - 1
+    ));
+    assert!(!accepted_after(
+        |saved| saved.active = saved.attachments.len()
+    ));
     // With no sessions only position 0 means "none".
-    let mut empty = capture(&Client::default(), &ClientUi::default(), &Editor::default())
-        .expect("captures");
+    let mut empty =
+        capture(&Client::default(), &ClientUi::default(), &Editor::default()).expect("captures");
     assert!(empty.validate());
     empty.active = 1;
     assert!(!empty.validate());
@@ -387,7 +417,9 @@ fn validation_refuses_what_names_a_session_that_is_not_attached() {
         saved.developer = Some((to("gone"), "inc1".to_owned()));
     }));
     assert!(accepted_after(|saved| saved.requests.push(request("a"))));
-    assert!(!accepted_after(|saved| saved.requests.push(request("gone"))));
+    assert!(!accepted_after(|saved| saved
+        .requests
+        .push(request("gone"))));
     // The valid workspace's draft and focused pane are for `b`, the last
     // attached: without `b` they have nowhere to go, and are not redirected.
     assert!(!accepted_after(|saved| {
@@ -445,7 +477,10 @@ fn damaged_bytes_are_refused_not_partly_restored() {
         .expect("an object")
         .retain(|key, _| key != "attachments");
     let without = serde_json::to_vec(&value).expect("encodes");
-    assert!(decode(&without).is_none(), "a missing field is not defaulted");
+    assert!(
+        decode(&without).is_none(),
+        "a missing field is not defaulted"
+    );
 }
 
 /// The bytes as the launcher's keeper moves them: offered only after the
@@ -597,10 +632,7 @@ fn restoring(client: Client, returning: Returning, editor: &str) -> App {
     app.insert_resource(NativeClient(client))
         .init_resource::<ClientUi>()
         .insert_resource(returning)
-        .add_systems(
-            Update,
-            restore_editor.run_if(resource_exists::<Returning>),
-        );
+        .add_systems(Update, restore_editor.run_if(resource_exists::<Returning>));
     let mut typed = Editor::default();
     typed.set(editor);
     app.world_mut().spawn((typed, MainEditor));

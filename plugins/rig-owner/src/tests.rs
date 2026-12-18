@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use rig_core::message::{DocumentSourceKind, Image, ImageMediaType, Message as Said, UserContent};
 use rig_core::Model;
-use rig_core::test_utils::{MockRuntime, MockScript, MockError, MockStreamEvent};
+use rig_core::message::{DocumentSourceKind, Image, ImageMediaType, Message as Said, UserContent};
+use rig_core::test_utils::{MockError, MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::ask::AskPlugin;
 use rig_harness::harness_protocol::Invocation;
 use rig_harness::pick::PickPlugin;
@@ -229,7 +229,10 @@ impl Owner {
     fn attach(&mut self, name: &str) -> Client {
         let mut client = self.connect();
         let name = name.to_owned();
-        client.send(ClientLine::Hello { client: name, renderers: Vec::new() });
+        client.send(ClientLine::Hello {
+            client: name,
+            renderers: Vec::new(),
+        });
         self.until(&mut client, |client| client.state.is_some());
         client
     }
@@ -701,23 +704,54 @@ fn an_operation_is_listed_with_its_types_and_runs_once_per_request() {
     let revision = owner.keeps();
     let mut client = owner.attach("a");
     owner.until(&mut client, |client| {
-        client.state.as_ref().is_some_and(|state| !state.operations.is_empty())
+        client
+            .state
+            .as_ref()
+            .is_some_and(|state| !state.operations.is_empty())
     });
-    let listed = client.state.clone().map(|state| state.operations).unwrap_or_default();
+    let listed = client
+        .state
+        .clone()
+        .map(|state| state.operations)
+        .unwrap_or_default();
     assert_eq!(listed.len(), 1, "{listed:?}");
     let listed = listed.first().expect("an operation");
-    assert_eq!((listed.scope.as_str(), listed.name.as_str()), ("notes", "keep"));
+    assert_eq!(
+        (listed.scope.as_str(), listed.name.as_str()),
+        ("notes", "keep")
+    );
     assert_eq!((listed.revision, &listed.unavailable), (revision, &None));
-    assert!(listed.params.pointer("/properties/title").is_some(), "{listed:?}");
-    assert!(listed.result.pointer("/properties/index").is_some(), "{listed:?}");
+    assert!(
+        listed.params.pointer("/properties/title").is_some(),
+        "{listed:?}"
+    );
+    assert!(
+        listed.result.pointer("/properties/index").is_some(),
+        "{listed:?}"
+    );
     let note = serde_json::json!({"title": "one", "tags": ["x", "y"]});
     client.request("1", owner.invoke("keep", revision, note.clone()));
     client.request("1", owner.invoke("keep", revision, note));
-    client.request("1", owner.invoke("keep", revision, serde_json::json!({"title": "other"})));
-    client.request("untitled", owner.invoke("keep", revision, serde_json::json!({"title": ""})));
-    client.request("unfit", owner.invoke("keep", revision, serde_json::json!({"tags": 3})));
-    client.request("stale", owner.invoke("keep", revision + 1, serde_json::json!({"title": "s"})));
-    client.request("nosuch", owner.invoke("lose", revision, serde_json::json!({"title": "n"})));
+    client.request(
+        "1",
+        owner.invoke("keep", revision, serde_json::json!({"title": "other"})),
+    );
+    client.request(
+        "untitled",
+        owner.invoke("keep", revision, serde_json::json!({"title": ""})),
+    );
+    client.request(
+        "unfit",
+        owner.invoke("keep", revision, serde_json::json!({"tags": 3})),
+    );
+    client.request(
+        "stale",
+        owner.invoke("keep", revision + 1, serde_json::json!({"title": "s"})),
+    );
+    client.request(
+        "nosuch",
+        owner.invoke("lose", revision, serde_json::json!({"title": "n"})),
+    );
     let nobody = Op::Invoke {
         agent: "nobody".into(),
         scope: "notes".into(),
@@ -733,24 +767,38 @@ fn an_operation_is_listed_with_its_types_and_runs_once_per_request() {
     assert_eq!(client.errors, [(Some("1".into()), ErrorCode::Conflict)]);
     let told = client.outcomes.get("1").expect("an outcome");
     assert_eq!(told.status, Status::Completed);
-    assert_eq!(told.result, Some(serde_json::json!({"index": 0, "tags": 2})));
+    assert_eq!(
+        told.result,
+        Some(serde_json::json!({"index": 0, "tags": 2}))
+    );
     for id in refused {
         assert_eq!(client.status(id), Some(Status::Refused), "{id}");
-        assert_eq!(client.outcomes.get(id).and_then(|told| told.result.clone()), None);
+        assert_eq!(
+            client.outcomes.get(id).and_then(|told| told.result.clone()),
+            None
+        );
     }
     assert!(detail(&client, "untitled").contains("needs a title"));
     assert!(detail(&client, "unfit").contains("do not fit"));
     assert!(detail(&client, "stale").contains("changed"));
     assert!(detail(&client, "nosuch").contains("no operation lose"));
     let kept = &owner.app.world().resource::<Kept>().0;
-    assert_eq!(kept.as_slice(), [("one".to_owned(), vec!["x".to_owned(), "y".to_owned()])]);
+    assert_eq!(
+        kept.as_slice(),
+        [("one".to_owned(), vec!["x".to_owned(), "y".to_owned()])]
+    );
 }
 
 #[test]
 fn another_operation_sends_the_agent_its_lines_word_for_word() {
     let mut owner = owner("ro-operation-tell", vec![reply("Read.")]);
-    let tell = owner.app.add_operation("notes", "tell", "Tell the agent", tell);
-    let tell = owner.app.world().get::<Operation>(tell.expect("registered"));
+    let tell = owner
+        .app
+        .add_operation("notes", "tell", "Tell the agent", tell);
+    let tell = owner
+        .app
+        .world()
+        .get::<Operation>(tell.expect("registered"));
     let revision = tell.expect("an operation").revision();
     let mut client = owner.attach("a");
     let lines = serde_json::json!({"lines": ["/note not a command", "\tsecond"]});
@@ -760,7 +808,10 @@ fn another_operation_sends_the_agent_its_lines_word_for_word() {
     });
     let told = client.outcomes.get("1").expect("an outcome");
     let said = "/note not a command\n\tsecond";
-    assert_eq!((told.status, &told.result), (Status::Completed, &Some(said.len().into())));
+    assert_eq!(
+        (told.status, &told.result),
+        (Status::Completed, &Some(said.len().into()))
+    );
     assert_eq!(blocks(&client, Role::User), [text(said)]);
     assert!(owner.noted().is_empty());
     assert_eq!(owner.model.request_count(), 1);
@@ -770,18 +821,29 @@ fn another_operation_sends_the_agent_its_lines_word_for_word() {
 fn an_operation_removed_or_registered_again_refuses_what_was_seen_before() {
     let mut owner = owner("ro-operation-reload", vec![]);
     let seen = owner.keeps();
-    let other = owner.app.add_operation("notes", "tell", "Tell the agent", tell);
+    let other = owner
+        .app
+        .add_operation("notes", "tell", "Tell the agent", tell);
     assert!(other.is_some());
     // The name is taken while its operation lives.
-    assert!(owner.app.add_operation("notes", "keep", "Again", keep).is_none());
+    assert!(
+        owner
+            .app
+            .add_operation("notes", "keep", "Again", keep)
+            .is_none()
+    );
     let mut client = owner.attach("a");
     let named = |client: &Client| -> Vec<(String, u64, Option<String>)> {
         let state = client.state.clone().unwrap_or_default();
         let listed = state.operations.into_iter();
-        listed.map(|it| (it.name, it.revision, it.unavailable)).collect()
+        listed
+            .map(|it| (it.name, it.revision, it.unavailable))
+            .collect()
     };
     let mut operations = owner.app.world_mut().query::<(Entity, &Operation)>();
-    let found = operations.iter(owner.app.world()).find(|(_, it)| it.name() == "keep");
+    let found = operations
+        .iter(owner.app.world())
+        .find(|(_, it)| it.name() == "keep");
     let entity = found.map(|(entity, _)| entity).expect("the operation");
     owner.app.world_mut().despawn(entity);
     owner.until(&mut client, |client| {
@@ -802,7 +864,9 @@ fn an_operation_removed_or_registered_again_refuses_what_was_seen_before() {
     assert_eq!(client.status("new"), Some(Status::Completed));
     // One that cannot run now says why, and stays listed.
     let mut operations = owner.app.world_mut().query::<(Entity, &Operation)>();
-    let found = operations.iter(owner.app.world()).find(|(_, it)| it.name() == "keep");
+    let found = operations
+        .iter(owner.app.world())
+        .find(|(_, it)| it.name() == "keep");
     let entity = found.map(|(entity, _)| entity).expect("the operation");
     let why = Unavailable("no notebook is open".into());
     owner.app.world_mut().entity_mut(entity).insert(why);
@@ -813,7 +877,14 @@ fn an_operation_removed_or_registered_again_refuses_what_was_seen_before() {
     });
     assert_eq!(client.status("shut"), Some(Status::Refused));
     assert_eq!(detail(&client, "shut"), "no notebook is open");
-    let kept: Vec<_> = owner.app.world().resource::<Kept>().0.iter().map(|it| it.0.clone()).collect();
+    let kept: Vec<_> = owner
+        .app
+        .world()
+        .resource::<Kept>()
+        .0
+        .iter()
+        .map(|it| it.0.clone())
+        .collect();
     assert_eq!(kept, ["new"]);
 }
 
@@ -851,14 +922,22 @@ fn empty_owner_reload_preserves_the_draft_target_without_replacing_restored_agen
 fn renderer_selection_is_version_exact_and_renegotiated_on_reattach() {
     use crate::wire::JSON_RESULT;
     let mut owner = owner("ro-render", vec![]);
-    for offered in [vec!["rig/json@2", JSON_RESULT, JSON_RESULT], vec!["rig/json@2"], vec![]] {
+    for offered in [
+        vec!["rig/json@2", JSON_RESULT, JSON_RESULT],
+        vec!["rig/json@2"],
+        vec![],
+    ] {
         let mut client = owner.connect();
         client.send(ClientLine::Hello {
             client: "same-client".into(),
             renderers: offered.iter().copied().map(String::from).collect(),
         });
         let welcome = client.lines.recv_timeout(DEADLINE).expect("welcome");
-        let expected: Vec<_> = offered.contains(&JSON_RESULT).then_some(JSON_RESULT).into_iter().collect();
+        let expected: Vec<_> = offered
+            .contains(&JSON_RESULT)
+            .then_some(JSON_RESULT)
+            .into_iter()
+            .collect();
         assert!(matches!(welcome, OwnerLine::Welcome { renderers, .. } if renderers == expected));
         owner.until(&mut client, |client| client.state.is_some());
     }
@@ -884,7 +963,10 @@ fn model_user_contents(model: &Model<MockScript, MockRuntime>) -> Vec<Vec<Vec<Us
 
 #[test]
 fn a_report_delivers_text_and_screenshot_attachment_to_the_model_and_never_runs_commands() {
-    let mut owner = owner("ro-report", vec![reply("Looked at it."), reply("Never asked.")]);
+    let mut owner = owner(
+        "ro-report",
+        vec![reply("Looked at it."), reply("Never asked.")],
+    );
     let mut client = owner.attach("a");
     let png = "iVBORw0KGgo=";
     let body = "/note should not execute\nwindow details";
@@ -913,7 +995,10 @@ fn a_report_delivers_text_and_screenshot_attachment_to_the_model_and_never_runs_
             && blocks(client, Role::Assistant) == [text("Looked at it.")]
     });
     assert_eq!(client.errors, [(Some("1".into()), ErrorCode::Conflict)]);
-    assert!(owner.noted().is_empty(), "a report never runs slash commands");
+    assert!(
+        owner.noted().is_empty(),
+        "a report never runs slash commands"
+    );
     assert_eq!(owner.model.request_count(), 1);
     let requests = model_user_contents(&owner.model);
     let first_request = requests.first().expect("one model request");
@@ -944,7 +1029,10 @@ fn a_report_delivers_text_and_screenshot_attachment_to_the_model_and_never_runs_
         ]
     );
     let projected = serde_json::to_string(&client.state).expect("a state");
-    assert!(!projected.contains(png), "state must not echo raw image bytes");
+    assert!(
+        !projected.contains(png),
+        "state must not echo raw image bytes"
+    );
 }
 
 #[test]
@@ -1161,16 +1249,14 @@ fn a_report_with_an_image_is_refused_visibly_for_text_only_or_unconnected_models
         .insert(connection);
     let mut client = owner.attach("a");
     let target = owner.id.clone();
-    let shot = || {
-        Op::Report {
-            agent: target.clone(),
-            text: "report text".into(),
-            images: vec![ReportImage {
-                label: "canvas window screenshot".into(),
-                media_type: PNG.into(),
-                base64: "iVBORw0KGgo=".into(),
-            }],
-        }
+    let shot = || Op::Report {
+        agent: target.clone(),
+        text: "report text".into(),
+        images: vec![ReportImage {
+            label: "canvas window screenshot".into(),
+            media_type: PNG.into(),
+            base64: "iVBORw0KGgo=".into(),
+        }],
     };
     client.request("shot", shot());
     owner.until(&mut client, |client| settled(client, &["shot"]));
@@ -1215,7 +1301,10 @@ fn a_report_with_an_image_is_refused_visibly_for_text_only_or_unconnected_models
 
 #[test]
 fn a_report_with_an_image_is_delivered_to_a_multimodal_declared_bridge_model() {
-    let mut owner = owner("ro-report-bridge-multimodal", vec![reply("Saw bridge shot.")]);
+    let mut owner = owner(
+        "ro-report-bridge-multimodal",
+        vec![reply("Saw bridge shot.")],
+    );
     let mut connection = connect(&owner.model).expect("a connection");
     let mut spec = (*connection.spec).clone();
     spec.provider =

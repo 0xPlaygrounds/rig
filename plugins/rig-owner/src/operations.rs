@@ -226,9 +226,7 @@ pub(crate) fn invoke(
     params: Value,
 ) -> Result<Value, Failure> {
     let Some((system, invoker, current, unavailable)) = find(world, scope, name) else {
-        return Err(Failure::Refused(format!(
-            "{scope} has no operation {name}"
-        )));
+        return Err(Failure::Refused(format!("{scope} has no operation {name}")));
     };
     if revision != current {
         return Err(Failure::Refused(format!(

@@ -170,7 +170,10 @@ impl ClientUi {
     fn insert_key(&mut self, key: &KeyEvent, client: &mut Client, editor: &mut Editor) -> Effect {
         match key.code {
             KeyCode::Char('/') if key.modifiers.is_empty() && editor.is_empty() => {
-                self.prompt = Some((PromptKind::Slash(Binding::current(client)), LineInput::default()));
+                self.prompt = Some((
+                    PromptKind::Slash(Binding::current(client)),
+                    LineInput::default(),
+                ));
                 self.completions.clear();
                 Effect::Handled
             }
@@ -326,11 +329,16 @@ impl ClientUi {
                     PromptKind::Command => return self.command(&text, client, editor),
                     PromptKind::Slash(bound) => {
                         if bound.is_none() || bound != Binding::current(client) {
-                            client.notes.push("Session not ready or changed; type the command again".into());
+                            client.notes.push(
+                                "Session not ready or changed; type the command again".into(),
+                            );
                         } else if !text.is_empty() {
                             let name = text.split_whitespace().next().unwrap_or_default();
                             if matches!(name, "login" | "logout")
-                                && client.focused_agent().and_then(|r| client.slot(&r.session)).is_some_and(super::Slot::is_remote)
+                                && client
+                                    .focused_agent()
+                                    .and_then(|r| client.slot(&r.session))
+                                    .is_some_and(super::Slot::is_remote)
                             {
                                 client.notes.push("Sign in from a local session. For the remote host explicitly use :owner:login or :owner:logout".into());
                             } else {
@@ -367,8 +375,12 @@ impl ClientUi {
                 let typed = line.text().to_owned();
                 if !typed.contains(' ') {
                     let names = if matches!(kind, PromptKind::Slash(_)) {
-                        client.focused_state().into_iter().flat_map(|state| &state.commands)
-                            .map(|cmd| cmd.name.clone()).collect()
+                        client
+                            .focused_state()
+                            .into_iter()
+                            .flat_map(|state| &state.commands)
+                            .map(|cmd| cmd.name.clone())
+                            .collect()
                     } else {
                         command_names(client)
                     };
@@ -388,8 +400,12 @@ impl ClientUi {
                 self.completions.clear();
             }
             // `/ ` and paths such as `/etc/hosts` are ordinary text, not commands.
-            KeyCode::Char(c) if matches!(kind, PromptKind::Slash(_)) && !ctrl
-                && ((c == '/' && !line.text().contains(' ')) || (c == ' ' && line.text().is_empty())) => {
+            KeyCode::Char(c)
+                if matches!(kind, PromptKind::Slash(_))
+                    && !ctrl
+                    && ((c == '/' && !line.text().contains(' '))
+                        || (c == ' ' && line.text().is_empty())) =>
+            {
                 line.insert(c.encode_utf8(&mut [0; 4]));
                 editor.insert(&format!("/{}", line.text()));
                 self.prompt = None;
@@ -605,7 +621,9 @@ impl ClientUi {
 
     /// Back out of a window-local picker without answering an owner question.
     pub(crate) fn dismiss_local_picker(&mut self) -> bool {
-        self.picker.take_if(|p| matches!(p.source, PickSource::Client)).is_some()
+        self.picker
+            .take_if(|p| matches!(p.source, PickSource::Client))
+            .is_some()
     }
 
     /// Runs a `:` line.
@@ -733,7 +751,9 @@ impl ClientUi {
             Action::AgentPick if args.is_empty() => self.picker = Some(agent_picker(client)),
             Action::BufferPick => self.picker = Some(buffer_picker(client)),
             Action::DraftPick => self.picker = Some(draft_picker(client)),
-            Action::CommandSearch => self.picker = Some(command_picker(client, &self.keys.bindings)),
+            Action::CommandSearch => {
+                self.picker = Some(command_picker(client, &self.keys.bindings))
+            }
             Action::OwnerPicker => {
                 self.answered.clear();
                 self.sync_owner_picker(client);
@@ -764,12 +784,14 @@ impl ClientUi {
             }
             Action::Detach => {
                 self.save_draft(client, editor);
-                if let Some(id) = focused_session(client)
-                    .or_else(|| client.active().map(|s| s.info.id.clone()))
+                if let Some(id) =
+                    focused_session(client).or_else(|| client.active().map(|s| s.info.id.clone()))
                 {
-                    let unsent = client.drafts.iter().filter(|draft| {
-                        draft.recipient.session == id && !draft.text.is_empty()
-                    }).count();
+                    let unsent = client
+                        .drafts
+                        .iter()
+                        .filter(|draft| draft.recipient.session == id && !draft.text.is_empty())
+                        .count();
                     if unsent > 0 && args.trim() != "discard" {
                         client.notes.push(format!(
                             "{unsent} unsent draft(s); :client:detach discard to discard and detach"
@@ -808,9 +830,8 @@ impl ClientUi {
         self.tainted.remove(session);
         self.search = None;
         self.completions.clear();
-        self.deferred.retain(|(_, _, target)| {
-            target.as_ref().is_none_or(|r| r.session != session)
-        });
+        self.deferred
+            .retain(|(_, _, target)| target.as_ref().is_none_or(|r| r.session != session));
         self.history
             .retain(|id, _| client.drafts.get(*id).is_some());
         if let Some(Picker {

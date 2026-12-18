@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license = "MIT"
+publish = false
 readme = "README.md"
 description = "A headless front for the rig coding agent that clients attach to: `rig --native-owner` serves the visible session and takes correlated requests on a private Unix socket."
 repository = "https://github.com/0xPlaygrounds/rig"

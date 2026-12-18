@@ -85,17 +85,38 @@ fn evicted_utterances_and_expired_marks_never_fabricate_text() {
 
     let mark = ring.set_mark(Some("start".to_owned()), 10);
     let u1 = ring
-        .seal("first", VoiceProviderKind::OpenAiRealtime, UtteranceCloseReason::Quiet, None, 20)
+        .seal(
+            "first",
+            VoiceProviderKind::OpenAiRealtime,
+            UtteranceCloseReason::Quiet,
+            None,
+            20,
+        )
         .unwrap();
     let _u2 = ring
-        .seal("second", VoiceProviderKind::OpenAiRealtime, UtteranceCloseReason::Quiet, None, 30)
+        .seal(
+            "second",
+            VoiceProviderKind::OpenAiRealtime,
+            UtteranceCloseReason::Quiet,
+            None,
+            30,
+        )
         .unwrap();
     let u3 = ring
-        .seal("third", VoiceProviderKind::OpenAiRealtime, UtteranceCloseReason::Quiet, None, 40)
+        .seal(
+            "third",
+            VoiceProviderKind::OpenAiRealtime,
+            UtteranceCloseReason::Quiet,
+            None,
+            40,
+        )
         .unwrap();
 
     assert_eq!(ring.len(), 2);
-    assert_eq!(ring.get(u1.id), Err(UtteranceLookupError::Expired { id: u1.id }));
+    assert_eq!(
+        ring.get(u1.id),
+        Err(UtteranceLookupError::Expired { id: u1.id })
+    );
     assert_eq!(
         ring.get(UtteranceId(99)),
         Err(UtteranceLookupError::NotFound {
@@ -119,9 +140,21 @@ fn evicted_utterances_and_expired_marks_never_fabricate_text() {
 fn ambiguous_mark_names_require_clarification() {
     let mut ring = UtteranceRing::default();
     let _m1 = ring.set_mark(Some("bug".to_owned()), 10);
-    let _ = ring.seal("alpha", VoiceProviderKind::GptLive, UtteranceCloseReason::Quiet, None, 20);
+    let _ = ring.seal(
+        "alpha",
+        VoiceProviderKind::GptLive,
+        UtteranceCloseReason::Quiet,
+        None,
+        20,
+    );
     let _m2 = ring.set_mark(Some("bug".to_owned()), 30);
-    let _ = ring.seal("beta", VoiceProviderKind::GptLive, UtteranceCloseReason::Quiet, None, 40);
+    let _ = ring.seal(
+        "beta",
+        VoiceProviderKind::GptLive,
+        UtteranceCloseReason::Quiet,
+        None,
+        40,
+    );
 
     let err = ring
         .resolve(&UtteranceSpanQuery::SinceMark {
@@ -154,8 +187,13 @@ fn assembler_handles_missing_finals_and_rejects_late_fragments() {
 
     // Start speaking at t=0, partial fragments arrive, provider never sends done=true.
     assert!(
-        asm.on_activity(Duration::ZERO, TrackAt(Duration::ZERO), Activity::Started, None)
-            .is_empty()
+        asm.on_activity(
+            Duration::ZERO,
+            TrackAt(Duration::ZERO),
+            Activity::Started,
+            None
+        )
+        .is_empty()
     );
     let (admitted1, closed1) = asm.on_caption(
         Duration::from_millis(100),
@@ -221,13 +259,28 @@ fn remote_material_purge_clears_ephemeral_utterances() {
         ..OnsetContext::default()
     };
     let u_local = ring
-        .seal("local thought", VoiceProviderKind::GptLive, UtteranceCloseReason::Quiet, Some(local_ctx), 10)
+        .seal(
+            "local thought",
+            VoiceProviderKind::GptLive,
+            UtteranceCloseReason::Quiet,
+            Some(local_ctx),
+            10,
+        )
         .unwrap();
     let u_vm = ring
-        .seal("vm secret prompt", VoiceProviderKind::GptLive, UtteranceCloseReason::Quiet, Some(vm_ctx), 20)
+        .seal(
+            "vm secret prompt",
+            VoiceProviderKind::GptLive,
+            UtteranceCloseReason::Quiet,
+            Some(vm_ctx),
+            20,
+        )
         .unwrap();
 
     assert_eq!(ring.purge_remote_material(), 1);
     assert_eq!(ring.get(u_local.id).unwrap().text, "local thought");
-    assert_eq!(ring.get(u_vm.id), Err(UtteranceLookupError::Expired { id: u_vm.id }));
+    assert_eq!(
+        ring.get(u_vm.id),
+        Err(UtteranceLookupError::Expired { id: u_vm.id })
+    );
 }
