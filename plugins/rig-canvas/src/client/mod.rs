@@ -176,6 +176,10 @@ pub enum VoiceOp {
     Toggle,
     /// Switch live provider.
     Provider(String),
+    /// Browse the voice runtime's retained, sealed utterances.
+    RecentSpeech,
+    /// Place a boundary after the last sealed utterance.
+    MarkSpeech,
     /// Stop playback now.
     Hush,
 }

@@ -56,6 +56,8 @@ pub fn run_action_without_editor(
         | Action::Connect
         | Action::VoiceToggle
         | Action::VoiceProvider
+        | Action::RecentSpeech
+        | Action::MarkSpeech
         | Action::Hush => super::keys::run_plain(action, args, client),
         Action::SessionPick | Action::AgentPick if !args.is_empty() => {
             super::keys::run_plain(action, args, client);

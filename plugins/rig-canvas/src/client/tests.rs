@@ -907,3 +907,15 @@ fn worker_model_shortcut_targets_the_focused_agent_not_the_voice_provider() {
     let pane = client.panes.as_ref().and_then(Panes::focused).expect("pane");
     assert!(matches!(&pane.buffer, Buffer::Desktop { session, agent } if session == "a" && agent == "rev"));
 }
+
+#[test]
+fn voice_history_shortcuts_do_not_send_text_or_toggle_the_mic() {
+    let (mut client, links) = attached(&["a"]);
+    let mut ui = ClientUi::default();
+    let mut editor = Editor::default();
+    press(&mut ui, &mut client, &mut editor, "\x1b rm rr");
+    assert_eq!(client.voice, [super::VoiceOp::MarkSpeech, super::VoiceOp::RecentSpeech]);
+    assert!(!client.voice.contains(&super::VoiceOp::Toggle));
+    assert!(links[0].sent().is_empty());
+    assert!(editor.text().is_empty());
+}

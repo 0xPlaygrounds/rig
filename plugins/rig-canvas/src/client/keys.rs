@@ -460,6 +460,7 @@ impl ClientUi {
                             LineInput::default(),
                         ));
                     }
+                    PickKey::Utterance(id) => client.notes.push(format!("Utterance #{id}")),
                     PickKey::Owner(_) => {}
                 }
             }
@@ -1271,6 +1272,8 @@ pub fn run_plain(action: Action, args: &str, client: &mut Client) {
                 client.voice.push(VoiceOp::Provider(args.trim().to_owned()));
             }
         }
+        Action::RecentSpeech => client.voice.push(VoiceOp::RecentSpeech),
+        Action::MarkSpeech => client.voice.push(VoiceOp::MarkSpeech),
         Action::Hush => client.voice.push(VoiceOp::Hush),
         _ => {}
     }

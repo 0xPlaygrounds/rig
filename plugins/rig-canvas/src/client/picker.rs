@@ -10,6 +10,8 @@ use super::prompt::LineInput;
 /// What choosing an item means, by stable identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PickKey {
+    /// A read-only voice history entry. Never interpreted as a command.
+    Utterance(u64),
     /// Focus a session.
     Session(SessionId),
     /// Show an agent.

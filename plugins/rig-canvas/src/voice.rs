@@ -110,6 +110,8 @@ pub struct VoiceBridge {
     snapshots: VecDeque<OnsetSnapshot>,
     next_snapshot_id: u64,
     purged_detach_epoch: u64,
+    history_sequence: u64,
+    pending_history: Option<u64>,
     /// Most recent user transcript text reported by the voice runtime.
     pub last_heard: Option<String>,
     /// Most recent assistant reply text reported by the voice runtime.
@@ -509,6 +511,30 @@ impl VoiceBridge {
                 }
                 true
             }
+            VoiceOp::MarkSpeech | VoiceOp::RecentSpeech => {
+                use rig_native_voice::{UtteranceSpanQuery, VoiceControlCommand};
+                let Some(handle) = &self.runtime else {
+                    push_note(client, "No voice session; listening remains off".into());
+                    return true;
+                };
+                let command = if op == VoiceOp::MarkSpeech {
+                    VoiceControlCommand::SetMark { name: None }
+                } else {
+                    self.history_sequence = self.history_sequence.wrapping_add(1);
+                    self.pending_history = Some(self.history_sequence);
+                    VoiceControlCommand::ResolveUtterances {
+                        request_id: self.history_sequence,
+                        query: UtteranceSpanQuery::Latest { count: 32, exclude_latest: 0 },
+                    }
+                };
+                if handle.try_send(command).is_err() {
+                    if op == VoiceOp::RecentSpeech {
+                        self.pending_history = None;
+                    }
+                    push_note(client, "Voice history unavailable; try again".into());
+                }
+                true
+            }
             VoiceOp::Hush => {
                 if let Some(handle) = self.runtime.as_ref() {
                     let _ = handle.try_hush();
@@ -525,6 +551,7 @@ impl VoiceBridge {
         if self.purged_detach_epoch != client.remote_detach_epoch {
             // Captions, recaps and diagnostics may contain derived text. Their
             // provenance is unknown even after the runtime has stopped.
+            self.pending_history = None;
             self.last_heard = None;
             self.last_said = None;
             self.last_error = None;
@@ -1923,6 +1950,14 @@ fn drive_voice(
     }
 
     // 2. Enforce remote detach privacy purge and sync latest visible `OnsetContext`.
+    if bridge.purged_detach_epoch != client.remote_detach_epoch
+        && ui.picker.as_ref().is_some_and(|picker| picker.items.iter().any(|item| {
+            matches!(item.key, crate::client::picker::PickKey::Utterance(_))
+        }))
+    {
+        ui.picker = None;
+        changed = true;
+    }
     bridge.sync_remote_privacy_and_context(&client);
 
     // 3. Drain non-blocking `VoiceOutputEvent`s from the active runtime.
@@ -2001,13 +2036,37 @@ fn drive_voice(
                 bridge.runtime = None;
                 bridge.status = VoiceRuntimeStatus::default();
             }
+            VoiceOutputEvent::MarkSet(mark) => {
+                push_note(&mut client, format!("Speech mark #{}", mark.id.0));
+            }
+            VoiceOutputEvent::UtterancesResolved { request_id, result } => {
+                use crate::client::picker::{PickItem, PickKey, Picker as ClientPicker};
+                if bridge.pending_history != Some(request_id) {
+                    continue;
+                }
+                bridge.pending_history = None;
+                if ui.picker.is_some() || ui.prompt.is_some() {
+                    continue;
+                }
+                match result {
+                    Ok(span) => {
+                        let items = span.quotes.into_iter().rev().map(|quote| PickItem {
+                            key: PickKey::Utterance(quote.id.0),
+                            label: format!("#{} {}", quote.id.0, quote.text),
+                            detail: Some(quote.provider.as_str().to_owned()),
+                            checked: false,
+                            parent: None,
+                        }).collect();
+                        ui.picker = Some(ClientPicker::client("Recent speech", items));
+                    }
+                    Err(why) => push_note(&mut client, format!("Voice history: {why}")),
+                }
+            }
             VoiceOutputEvent::MicActivity { .. }
             | VoiceOutputEvent::ReplyStarted { .. }
             | VoiceOutputEvent::ReplyEnded { .. }
             | VoiceOutputEvent::CutSettled { .. }
-            | VoiceOutputEvent::MarkSet(_)
-            | VoiceOutputEvent::RegisterSaved(_)
-            | VoiceOutputEvent::UtterancesResolved { .. } => {}
+            | VoiceOutputEvent::RegisterSaved(_) => {}
         }
     }
 
@@ -3379,10 +3438,12 @@ mod tests {
         let mut bridge = VoiceBridge::default();
         bridge.sync_remote_privacy_and_context(&client);
         bridge.last_said = Some("old remote recap".into());
+        bridge.pending_history = Some(7);
         client.detach("s2");
         client.attach(make_session_info("s2", "box2"), Box::new(FakeLink::default()));
         bridge.sync_remote_privacy_and_context(&client);
         assert!(bridge.last_said.is_none());
+        assert!(bridge.pending_history.is_none());
     }
 
     #[test]
@@ -3398,6 +3459,36 @@ mod tests {
         assert!(bridge.last_heard.is_none());
         assert!(bridge.last_said.is_none());
         assert!(bridge.last_error.is_none());
+    }
+
+    #[test]
+    fn history_and_marks_use_the_actor_without_opening_audio_or_touching_workers() {
+        let (mut client, a, b) = setup_client_with_two_sessions();
+        let audio = Arc::new(VirtualAudioBackend::new());
+        let handle = VoiceRuntime::spawn_virtual_detached(
+            VoiceRuntimeConfig::default(),
+            audio.clone(),
+        ).expect("virtual runtime");
+        client.voice.extend([VoiceOp::MarkSpeech, VoiceOp::RecentSpeech]);
+        let mut app = App::new();
+        install(&mut app);
+        app.world_mut().resource_mut::<NativeClient>().0 = client;
+        app.world_mut().resource_mut::<VoiceBridge>().attach_handle(handle);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            app.update();
+            let notes = &app.world().resource::<NativeClient>().notes;
+            if notes.iter().any(|n| n.starts_with("Speech mark #"))
+                && notes.iter().any(|n| n.starts_with("Voice history:"))
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "no mark or empty-ring response");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(audio.input_open_count(), 0);
+        assert!(a.sent().is_empty() && b.sent().is_empty());
+        app.world_mut().resource_mut::<VoiceBridge>().detach_and_shutdown();
     }
 
     #[test]

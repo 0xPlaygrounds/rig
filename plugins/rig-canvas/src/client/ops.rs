@@ -89,6 +89,10 @@ pub enum Action {
     VoiceToggle,
     /// Choose the live voice provider: `:voice-provider <name>`.
     VoiceProvider,
+    /// Browse the voice runtime's retained, sealed utterances.
+    RecentSpeech,
+    /// Place a boundary after the last sealed utterance.
+    MarkSpeech,
     /// Stop speaking now; work continues.
     Hush,
 }
@@ -430,6 +434,8 @@ pub const CATALOG: &[Entry] = &[
         &["SPC v m"],
         Action::VoiceProvider,
     ),
+    e("utterances", "Browse recent speech", &["SPC r r"], Action::RecentSpeech),
+    e("mark-speech", "Mark this point in speech", &["SPC r m"], Action::MarkSpeech),
     e(
         "hush",
         "Stop speaking (work continues)",
