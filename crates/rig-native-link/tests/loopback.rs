@@ -310,3 +310,117 @@ async fn keys_and_allow_list_persist() {
     assert!(listed.contains(&format!("{peer} desk top")));
     assert!(rig_native_link::cli(with(&["allow", "not-a-key"])).await.is_err());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn launch_allows_subdirectories_and_rejects_empty_allowlist_clearly() {
+    let host = host("subdir").await;
+    let sub = host.project.join("nested");
+    std::fs::create_dir_all(&sub).unwrap();
+    let secret = SecretKey::generate();
+    host.gateway
+        .access()
+        .allow(PeerKey(secret.public()), None)
+        .unwrap();
+    let laptop = client(&host, secret).await;
+
+    // Sibling is still refused, subdirectory under allowed root is allowed.
+    assert_eq!(
+        refusal(laptop.launch(&host.link).await),
+        RefusalCode::ProjectNotAllowed
+    );
+    // Custom launcher in `host()` asserts `project.ends_with("project")`, so check
+    // subdirectory with a gateway whose launcher accepts any path.
+    host.gateway.shutdown().await;
+
+    struct AnyLauncher {
+        sessions: PathBuf,
+    }
+    impl SessionLauncher for AnyLauncher {
+        fn launch<'a>(&'a self, _project: &'a Path) -> LaunchFuture<'a> {
+            Box::pin(async move {
+                let id = SessionId::new("subok").unwrap();
+                drop(spawn_owner(&self.sessions.join("subok.sock")));
+                Ok(id)
+            })
+        }
+    }
+
+    let root = scratch("subdir-ok");
+    let sessions = root.join("sessions");
+    let link = root.join("link");
+    let workspace = root.join("workspace");
+    let repo = workspace.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let mut cfg = GatewayConfig::new(&link, &sessions);
+    cfg.bind = Some("127.0.0.1:0".parse().unwrap());
+    cfg.allowed_projects = vec![workspace.clone()];
+    cfg.launcher = Some(Arc::new(AnyLauncher {
+        sessions: sessions.clone(),
+    }));
+    let gw = Gateway::start(cfg).await.unwrap();
+    let secret = SecretKey::generate();
+    gw.access().allow(PeerKey(secret.public()), None).unwrap();
+    let cli = LinkClient::new(secret, gw.local_addr(), false)
+        .await
+        .unwrap();
+    let launched = cli.launch(&repo).await.unwrap();
+    assert_eq!(launched.id.as_str(), "subok");
+    gw.shutdown().await;
+
+    // Empty allowed_projects explains how to enable remote launch.
+    let root2 = scratch("empty-projects");
+    let mut cfg2 = GatewayConfig::new(root2.join("link"), root2.join("sessions"));
+    cfg2.bind = Some("127.0.0.1:0".parse().unwrap());
+    let gw2 = Gateway::start(cfg2).await.unwrap();
+    let secret2 = SecretKey::generate();
+    gw2.access().allow(PeerKey(secret2.public()), None).unwrap();
+    let cli2 = LinkClient::new(secret2, gw2.local_addr(), false)
+        .await
+        .unwrap();
+    let err = cli2.launch(&repo).await.unwrap_err();
+    assert_eq!(err.refusal(), Some(RefusalCode::ProjectNotAllowed));
+    assert!(err.to_string().contains("--project DIR"), "{err}");
+    gw2.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn protocol_version_mismatch_is_refused_with_version_code() {
+    let host = host("version").await;
+    let secret = SecretKey::generate();
+    host.gateway
+        .access()
+        .allow(PeerKey(secret.public()), None)
+        .unwrap();
+
+    // Send a request carrying an unsupported envelope version over real iroh.
+    let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .relay_mode(iroh::RelayMode::Disabled)
+        .secret_key(secret)
+        .bind()
+        .await
+        .unwrap();
+    let conn = ep
+        .connect(host.gateway.local_addr(), rig_native_link::ALPN)
+        .await
+        .unwrap();
+    let (mut send, recv) = conn.open_bi().await.unwrap();
+    send.write_all(b"{\"v\":999,\"op\":\"list\"}\n").await.unwrap();
+    send.finish().unwrap();
+    let mut line = String::new();
+    let mut reader = BufReader::new(recv);
+    tokio::time::timeout(WAIT, reader.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let parsed: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(parsed["err"]["code"], "version", "{parsed}");
+    assert!(
+        parsed["err"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("gateway speaks v1"),
+        "{parsed}"
+    );
+    ep.close().await;
+    host.gateway.shutdown().await;
+}

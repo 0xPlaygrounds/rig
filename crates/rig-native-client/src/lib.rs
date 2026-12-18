@@ -4,8 +4,9 @@ use rig_native_link as link;
 use rig_session_protocol::{self as wire, ClientLine, Op, OwnerLine, Status, Versioned};
 use std::{
     collections::{HashSet, VecDeque},
-    fs, io,
-    os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt},
+    fs,
+    io::{self, Read as _, Write as _},
+    os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex},
@@ -131,11 +132,13 @@ pub fn spawn_session(project: &Path) -> io::Result<SessionInfo> {
     let project = project.canonicalize()?;
     let launcher =
         std::env::var_os("RIG_LAUNCHER").ok_or_else(|| io::Error::other("No RIG_LAUNCHER"))?;
-    let id = Uuid::new_v4().simple().to_string();
+    // 16 hex chars (64 bits of entropy) keep Unix socket paths comfortably under
+    // Linux's 108-byte sun_path limit even with longer RIG_HOME directories.
+    let id: String = Uuid::new_v4().simple().to_string().chars().take(16).collect();
     let path = socket(&id)?;
     if path.as_os_str().len() + 8 > 107 {
         return Err(io::Error::other(
-            "RIG_HOME too long for private Unix sockets",
+            "RIG_HOME path is too long for private Unix sockets; use a shorter RIG_HOME",
         ));
     }
     let mut command = Command::new("setsid");
@@ -145,7 +148,7 @@ pub fn spawn_session(project: &Path) -> io::Result<SessionInfo> {
         .current_dir(&project)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     for name in rig_harness_protocol::env::AGENT_ONLY
         .iter()
         .copied()
@@ -164,22 +167,49 @@ pub fn spawn_session(project: &Path) -> io::Result<SessionInfo> {
         command.env_remove(name);
     }
     let mut child = command.env(wire::SOCKET_ENV, &path).spawn()?;
+    let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stderr_reader = child.stderr.take().map(|mut stderr| {
+        let buf = Arc::clone(&stderr_buf);
+        std::thread::spawn(move || {
+            const LIMIT: usize = 4096;
+            let mut chunk = [0u8; 512];
+            while let Ok(n) = stderr.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut captured) = buf.lock()
+                    && captured.len() < LIMIT
+                {
+                    let take = (LIMIT - captured.len()).min(n);
+                    if let Some(slice) = chunk.get(..take) {
+                        captured.extend_from_slice(slice);
+                    }
+                }
+            }
+        })
+    });
     let start = Instant::now();
     while !path
         .symlink_metadata()
         .is_ok_and(|m| m.file_type().is_socket())
     {
         if let Some(status) = child.try_wait()? {
-            return Err(io::Error::other(format!(
-                "Owner launcher exited ({status}); check that rig-owner is enabled"
-            )));
+            if let Some(handle) = stderr_reader {
+                let _ = handle.join();
+            }
+            let captured = stderr_buf
+                .lock()
+                .ok()
+                .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
+                .unwrap_or_default();
+            return Err(classify_owner_exit(status, &captured));
         }
         if start.elapsed() > Duration::from_secs(90) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "Owner did not bind socket",
+                "Owner did not bind socket within 90s",
             ));
         }
         std::thread::sleep(Duration::from_millis(40));
@@ -191,6 +221,31 @@ pub fn spawn_session(project: &Path) -> io::Result<SessionInfo> {
         let _ = fs::remove_file(marker);
     });
     Ok(local(id, project))
+}
+
+fn classify_owner_exit(status: std::process::ExitStatus, stderr: &str) -> io::Error {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("unknown option `--native-owner`")
+        || (lower.contains("unknown option") && lower.contains("native-owner"))
+    {
+        return io::Error::other(
+            "host build is missing rig_owner::OwnerPlugin; add \"rig_owner::OwnerPlugin\" to [plugins].enable in settings.toml and run `rig build`",
+        );
+    }
+    let summary = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(3)
+        .collect::<Vec<_>>()
+        .join("; ");
+    if summary.is_empty() {
+        io::Error::other(format!(
+            "owner launcher exited ({status}); check that rig_owner::OwnerPlugin is enabled in settings.toml and `rig build` succeeded"
+        ))
+    } else {
+        io::Error::other(format!("owner launcher exited ({status}): {summary}"))
+    }
 }
 
 impl Outcome {
@@ -232,27 +287,229 @@ fn runtime() -> io::Result<tokio::runtime::Runtime> {
         .enable_all()
         .build()
 }
+/// Result of pairing this machine with a remote host under an alias.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairResult {
+    pub alias: String,
+    pub host_key: String,
+    pub local_key: String,
+    pub allow_command: String,
+}
+
+/// Ensures this machine's iroh identity key exists and returns its z-base-32 public key.
+pub fn local_peer_key() -> io::Result<String> {
+    let secret =
+        link::load_or_generate_secret(&private_dir(root()?.join("link"))?.join("gateway.key"))?;
+    Ok(link::PeerKey(secret.public()).to_string())
+}
+
+fn validate_address(address: &str) -> io::Result<String> {
+    let address = address.trim();
+    let (key, ip) = address
+        .split_once('@')
+        .map_or((address, None), |(key, ip)| (key, Some(ip)));
+    let key = key.parse::<link::PeerKey>().map_err(io::Error::other)?;
+    if let Some(ip) = ip {
+        let addr: std::net::SocketAddr = ip
+            .parse()
+            .map_err(|e| io::Error::other(format!("invalid host socket address {ip:?}: {e}")))?;
+        Ok(format!("{key}@{addr}"))
+    } else {
+        Ok(key.to_string())
+    }
+}
+
 fn resolve(address: &str) -> io::Result<String> {
+    let address = address.trim();
     if address
         .split('@')
         .next()
         .and_then(|k| k.parse::<link::PeerKey>().ok())
         .is_some()
     {
-        return Ok(address.to_owned());
+        return validate_address(address);
     }
-    let id = link::SessionId::new(address).map_err(io::Error::other)?;
-    let key = fs::read_to_string(root()?.join("peers").join(id.as_str()))?;
+    let id = link::SessionId::new(address).map_err(|_| {
+        io::Error::other(format!(
+            "invalid host key or alias {address:?}; pass a z-base-32 host key or an alias saved with `rig host pair`"
+        ))
+    })?;
+    let path = root()?.join("peers").join(id.as_str());
+    let key = fs::read_to_string(&path).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "unknown host alias {address:?}; run `rig host pair {address} <host-key>` first (or pass a z-base-32 host key)"
+                ),
+            )
+        } else {
+            e
+        }
+    })?;
     Ok(key.trim().to_owned())
 }
+
 pub fn remember_peer(alias: &str, key: &str) -> io::Result<()> {
+    if alias == LOCAL {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "alias \"local\" is reserved for local sessions",
+        ));
+    }
     let id = link::SessionId::new(alias).map_err(io::Error::other)?;
-    let key = key.parse::<link::PeerKey>().map_err(io::Error::other)?;
-    fs::write(
-        private_dir(root()?.join("peers"))?.join(id.as_str()),
-        key.to_string(),
+    let validated = validate_address(key)?;
+    let path = private_dir(root()?.join("peers"))?.join(id.as_str());
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)?;
+    file.write_all(validated.as_bytes())?;
+    file.sync_all()
+}
+
+/// Removes a remembered remote host alias. Returns whether it existed.
+pub fn forget_peer(alias: &str) -> io::Result<bool> {
+    let id = link::SessionId::new(alias).map_err(io::Error::other)?;
+    let path = root()?.join("peers").join(id.as_str());
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Lists remembered remote host aliases sorted by alias.
+pub fn known_peers() -> io::Result<Vec<(String, String)>> {
+    let dir = root()?.join("peers");
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut peers = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if link::SessionId::new(&name).is_err() {
+            continue;
+        }
+        if let Ok(key) = fs::read_to_string(entry.path()) {
+            let key = key.trim().to_owned();
+            if !key.is_empty() {
+                peers.push((name, key));
+            }
+        }
+    }
+    peers.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(peers)
+}
+
+fn default_local_label() -> String {
+    let raw = std::env::var("HOSTNAME")
+        .ok()
+        .or_else(|| fs::read_to_string("/etc/hostname").ok())
+        .unwrap_or_default();
+    let short = raw.trim().split('.').next().unwrap_or_default();
+    let clean: String = short
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(32)
+        .collect();
+    if clean.is_empty() {
+        "laptop".to_owned()
+    } else {
+        clean
+    }
+}
+
+/// Remembers `host_key` under `alias`, ensures this machine's own key exists,
+/// and returns the exact `rig host allow` command to run on the remote host.
+pub fn pair_peer(
+    alias: &str,
+    host_key: &str,
+    local_label: Option<&str>,
+) -> io::Result<PairResult> {
+    let validated_host = validate_address(host_key)?;
+    remember_peer(alias, &validated_host)?;
+    let local_key = local_peer_key()?;
+    let label = local_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(default_local_label, str::to_owned);
+    let allow_command = format!("rig host allow {local_key} {label}");
+    Ok(PairResult {
+        alias: alias.to_owned(),
+        host_key: validated_host,
+        local_key,
+        allow_command,
+    })
+}
+
+fn format_link_error(err: link::LinkError, local_key: &str, target: &str) -> io::Error {
+    match err {
+        link::LinkError::Refused(refusal) => match refusal.code {
+            link::RefusalCode::Unauthorized => io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "peer not allowed by host {target:?}; on the host run: rig host allow {local_key}"
+                ),
+            ),
+            link::RefusalCode::Revoked => io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "peer access was revoked by host {target:?}; on the host run: rig host allow {local_key}"
+                ),
+            ),
+            link::RefusalCode::Version => io::Error::other(format!(
+                "incompatible protocol version with {target:?} ({}); rebuild client and host from the same rig version",
+                refusal.message
+            )),
+            link::RefusalCode::ProjectNotAllowed => io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                refusal.message,
+            ),
+            link::RefusalCode::LaunchFailed => io::Error::other(refusal.message),
+            link::RefusalCode::UnknownSession => io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("session not found on {target:?}: {}", refusal.message),
+            ),
+            link::RefusalCode::NoLauncher => io::Error::other(format!(
+                "host {target:?} cannot launch sessions: {}",
+                refusal.message
+            )),
+            link::RefusalCode::BadRequest => io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid request to {target:?}: {}", refusal.message),
+            ),
+        },
+        link::LinkError::Transport(message) => io::Error::new(
+            io::ErrorKind::NotConnected,
+            format!(
+                "host {target:?} unreachable ({message}); check that the gateway is running (`rig host status`) and both machines can reach the iroh relay"
+            ),
+        ),
+        link::LinkError::Io(e) => e,
+        link::LinkError::Usage(msg) => io::Error::new(io::ErrorKind::InvalidInput, msg),
+    }
+}
+
+fn format_timeout(target: &str, secs: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "host {target:?} unreachable (timed out after {secs}s); check that `rig host start` or `rig host serve --relay` is running on the host"
+        ),
     )
 }
+
 async fn dial(address: &str) -> io::Result<link::LinkClient> {
     let (key, ip) = address
         .split_once('@')
@@ -264,39 +521,60 @@ async fn dial(address: &str) -> io::Result<link::LinkClient> {
     }
     let secret =
         link::load_or_generate_secret(&private_dir(root()?.join("link"))?.join("gateway.key"))?;
+    let local_key = link::PeerKey(secret.public()).to_string();
     link::LinkClient::new(secret, addr, ip.is_none())
         .await
-        .map_err(io::Error::other)
+        .map_err(|e| format_link_error(e, &local_key, address))
 }
-fn remote(addr: &str, id: link::SessionId) -> SessionInfo {
+
+fn remote(display_host: &str, resolved_addr: &str, id: link::SessionId) -> SessionInfo {
+    let host = if display_host == LOCAL {
+        resolved_addr
+    } else {
+        display_host
+    };
     SessionInfo {
-        id: format!("{addr}/{id}"),
+        id: format!("{resolved_addr}/{id}"),
         label: id.to_string(),
         project: PathBuf::new(),
-        host: addr.into(),
+        host: host.into(),
         attachable: true,
     }
 }
+
 pub fn remote_sessions(address: &str) -> io::Result<Vec<SessionInfo>> {
-    let address = resolve(address)?;
+    let display = address.trim();
+    let resolved = resolve(display)?;
     runtime()?.block_on(async {
-        let client = dial(&address).await?;
-        let ids = timeout(WAIT, client.list())
-            .await?
-            .map_err(io::Error::other)?;
+        let client = dial(&resolved).await?;
+        let local_key = client.id().to_string();
+        let result = match timeout(WAIT, client.list()).await {
+            Ok(Ok(ids)) => Ok(ids
+                .into_iter()
+                .map(|s| remote(display, &resolved, s.id))
+                .collect()),
+            Ok(Err(e)) => Err(format_link_error(e, &local_key, display)),
+            Err(_) => Err(format_timeout(display, WAIT.as_secs())),
+        };
         client.close().await;
-        Ok(ids.into_iter().map(|s| remote(&address, s.id)).collect())
+        result
     })
 }
+
 pub fn remote_spawn(address: &str, project: &Path) -> io::Result<SessionInfo> {
-    let address = resolve(address)?;
+    let display = address.trim();
+    let resolved = resolve(display)?;
     runtime()?.block_on(async {
-        let client = dial(&address).await?;
-        let s = timeout(Duration::from_secs(100), client.launch(project))
-            .await?
-            .map_err(io::Error::other)?;
+        let client = dial(&resolved).await?;
+        let local_key = client.id().to_string();
+        const SPAWN_WAIT: Duration = Duration::from_secs(100);
+        let result = match timeout(SPAWN_WAIT, client.launch(project)).await {
+            Ok(Ok(s)) => Ok(remote(display, &resolved, s.id)),
+            Ok(Err(e)) => Err(format_link_error(e, &local_key, display)),
+            Err(_) => Err(format_timeout(display, SPAWN_WAIT.as_secs())),
+        };
         client.close().await;
-        Ok(remote(&address, s.id))
+        result
     })
 }
 trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -307,14 +585,21 @@ struct Transport {
 }
 async fn attach(id: &str, media: bool) -> io::Result<Transport> {
     if let Some((addr, name)) = id.split_once('/') {
+        let resolved = resolve(addr)?;
         let session = link::SessionId::new(name).map_err(io::Error::other)?;
-        let client = dial(addr).await?;
-        let stream = if media {
+        let client = dial(&resolved).await?;
+        let local_key = client.id().to_string();
+        let stream = match if media {
             client.desktop(&session).await
         } else {
             client.attach(&session).await
-        }
-        .map_err(io::Error::other)?;
+        } {
+            Ok(stream) => stream,
+            Err(e) => {
+                client.close().await;
+                return Err(format_link_error(e, &local_key, addr));
+            }
+        };
         Ok(Transport {
             stream: Box::new(stream),
             _client: Some(client),
@@ -444,7 +729,10 @@ async fn supervise(id: &str, sink: &Receiver, rx: &mut mpsc::Receiver<ClientLine
                     .map_or_else(|| "disconnected".into(), |e| e.to_string())
             }
             Ok(Err(e)) => e.to_string(),
-            Err(_) => "dial timed out".into(),
+            Err(_) => format!(
+                "host unreachable (dial timed out after {}s); check that the host gateway is running",
+                WAIT.as_secs()
+            ),
         };
         sink.emit(Event::Stale { reason: why });
         while let Ok(line) = rx.try_recv() {
@@ -510,7 +798,13 @@ async fn exchange(
         read=rd.read_until(b'\n',&mut bytes)=>{
         if read?==0||bytes.last()!=Some(&b'\n'){return Err(io::Error::other("session closed or oversized response"));}
         let msg:Versioned<OwnerLine>=serde_json::from_slice(&bytes)?;bytes.clear();rd.set_limit((wire::OWNER_LINE_LIMIT+1) as u64);
-        if msg.v!=wire::VERSION{return Err(io::Error::other("incompatible owner"));}
+        if msg.v != wire::VERSION {
+            return Err(io::Error::other(format!(
+                "incompatible owner protocol version (client expects v{}, host sent v{}); rebuild client and host from the same rig version",
+                wire::VERSION,
+                msg.v
+            )));
+        }
         match msg.line {
         OwnerLine::Welcome{session,incarnation,renderers}=>{
         if generation.is_some() || renderers.iter().any(|r| r != wire::JSON_RESULT) {
@@ -533,5 +827,87 @@ async fn exchange(
         }
         }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::panic_in_result_fn
+    )]
+
+    use super::*;
+
+    #[test]
+    fn error_formatting_covers_all_remote_failure_modes() {
+        let local_key = link::PeerKey(link::SecretKey::generate().public()).to_string();
+
+        let unauth = format_link_error(
+            link::LinkError::Refused(link::Refusal {
+                code: link::RefusalCode::Unauthorized,
+                message: "unauthorized".into(),
+            }),
+            &local_key,
+            "coder",
+        );
+        assert_eq!(unauth.kind(), io::ErrorKind::PermissionDenied);
+        assert!(unauth.to_string().contains("peer not allowed"));
+        assert!(unauth.to_string().contains(&format!("rig host allow {local_key}")));
+
+        let version = format_link_error(
+            link::LinkError::Refused(link::Refusal {
+                code: link::RefusalCode::Version,
+                message: "gateway speaks v1, request has Some(99)".into(),
+            }),
+            &local_key,
+            "coder",
+        );
+        assert!(version.to_string().contains("incompatible protocol version"));
+        assert!(version.to_string().contains("rebuild client and host"));
+
+        let unreachable = format_link_error(
+            link::LinkError::Transport("timed out".into()),
+            &local_key,
+            "coder",
+        );
+        assert_eq!(unreachable.kind(), io::ErrorKind::NotConnected);
+        assert!(unreachable.to_string().contains("unreachable"));
+        assert!(unreachable.to_string().contains("rig host status"));
+
+        let timed = format_timeout("coder", 15);
+        assert_eq!(timed.kind(), io::ErrorKind::TimedOut);
+        assert!(timed.to_string().contains("unreachable"));
+    }
+
+    #[test]
+    fn classify_owner_exit_detects_missing_owner_plugin() {
+        let status = Command::new("false").status().unwrap();
+        let err = classify_owner_exit(
+            status,
+            "rig: unknown option `--native-owner`; this build's plugins take:\n  --print",
+        );
+        assert!(err.to_string().contains("rig_owner::OwnerPlugin"), "{err}");
+        assert!(err.to_string().contains("rig build"), "{err}");
+    }
+
+    #[test]
+    fn remember_peer_rejects_reserved_local_alias() {
+        let key = link::PeerKey(link::SecretKey::generate().public()).to_string();
+        let err = remember_peer("local", &key).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("reserved"));
+    }
+
+    #[test]
+    fn remote_info_preserves_display_alias_while_keying_id() {
+        let key = link::PeerKey(link::SecretKey::generate().public()).to_string();
+        let sid = link::SessionId::new("abc123").unwrap();
+        let info = remote("coder", &key, sid);
+        assert_eq!(info.host, "coder");
+        assert_eq!(info.id, format!("{key}/abc123"));
+        assert_eq!(info.label, "abc123");
     }
 }

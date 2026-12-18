@@ -1,10 +1,12 @@
 //! `rig-link`: host-side key and access management, and `serve`.
 
+use std::io::Write;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::access::{AccessList, load_or_generate_secret, load_secret};
+use crate::access::{AccessList, create_private_dir, load_or_generate_secret, load_secret};
 use crate::gateway::list_sessions;
 use crate::{Gateway, GatewayConfig, LinkError, PeerKey, SessionLauncher};
 
@@ -16,7 +18,7 @@ usage: rig-link [--sessions DIR] [--link DIR] COMMAND
   allow KEY [ALIAS...]      allow a peer (z-base-32 public key)
   revoke KEY                revoke a peer; a running gateway closes its connections
   sessions                  list live local sessions
-  serve [--bind ADDR] [--relay] [--project DIR]...
+  serve [--bind ADDR] [--relay] [--project DIR]... [--pidfile PATH]
                             run the gateway until interrupted
 Defaults: $RIG_HOME/native/sessions and $RIG_HOME/native/link ($RIG_HOME defaults to ~/.rig).";
 
@@ -114,6 +116,7 @@ pub async fn cli_with_shutdown(
         ("serve", flags) => {
             let mut config = GatewayConfig::new(link, sessions);
             config.launcher = launcher;
+            let mut pidfile: Option<PathBuf> = None;
             let mut flags = flags.iter().cloned();
             while let Some(flag) = flags.next() {
                 match flag.as_str() {
@@ -127,18 +130,25 @@ pub async fn cli_with_shutdown(
                     "--project" => config
                         .allowed_projects
                         .push(PathBuf::from(value(&mut flags, "--project")?)),
+                    "--pidfile" => pidfile = Some(PathBuf::from(value(&mut flags, "--pidfile")?)),
                     other => return Err(LinkError::Usage(format!("unknown flag {other}\n{USAGE}"))),
                 }
             }
             let gateway = Gateway::start(config).await?;
+            let _pid_guard = match pidfile {
+                Some(path) => Some(PidFileGuard::write(path)?),
+                None => None,
+            };
             let addrs: Vec<String> = gateway
                 .local_addr()
                 .ip_addrs()
                 .map(ToString::to_string)
                 .collect();
             println!("rig-link serving {} on {}", gateway.id(), addrs.join(" "));
+            let _ = std::io::stdout().flush();
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {}
+                _ = terminate_signal() => {}
                 () = gateway.closed() => {}
                 () = shutdown => {}
             }
@@ -152,4 +162,56 @@ pub async fn cli_with_shutdown(
 fn value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, LinkError> {
     args.next()
         .ok_or_else(|| LinkError::Usage(format!("{flag} needs a value")))
+}
+
+async fn terminate_signal() {
+    #[cfg(unix)]
+    {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            let _ = sig.recv().await;
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+struct PidFileGuard {
+    path: PathBuf,
+    pid: u32,
+}
+
+impl PidFileGuard {
+    fn write(path: PathBuf) -> Result<Self, LinkError> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            create_private_dir(parent)?;
+        }
+        let pid = std::process::id();
+        let tmp = path.with_extension(format!("pid.{pid}.tmp"));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        writeln!(file, "{pid}")?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(Self { path, pid })
+    }
+}
+
+impl Drop for PidFileGuard {
+    fn drop(&mut self) {
+        remove_pidfile_if_owned(&self.path, self.pid);
+    }
+}
+
+fn remove_pidfile_if_owned(path: &Path, pid: u32) {
+    if let Ok(text) = std::fs::read_to_string(path)
+        && text.trim().parse::<u32>().ok() == Some(pid)
+    {
+        let _ = std::fs::remove_file(path);
+    }
 }
