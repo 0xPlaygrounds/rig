@@ -105,8 +105,8 @@ fn a_scripted_app_lists_only_its_models_and_sends_no_http() {
     assert_eq!(references(connector.reachable()), ["corpus-test/one"]);
     // A real provider's model a test adds itself, with a key, is refused
     // before it reaches the network.
-    let openai = Catalog::builtin().resolve("openai/gpt-5").ok();
-    assert!(openai.is_some(), "the catalog lists openai/gpt-5");
+    let openai = Catalog::builtin().resolve("openai/gpt-5.4").ok();
+    assert!(openai.is_some(), "the catalog lists openai/gpt-5.4");
     let Some(openai) = openai.map(|found| found.spec.clone()) else {
         return;
     };
