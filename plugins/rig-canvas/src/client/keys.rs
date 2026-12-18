@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rig_tui::Editor;
 use rig_tui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use super::draft::DraftId;
+use super::draft::{DraftId, Recipient};
 use super::ops::{Action, CATALOG, Edit, KeySeq, Keyed};
 use super::panes::Buffer;
 use super::picker::{Accepted, PickItem, PickKey, PickSource, Picker};
@@ -19,7 +19,7 @@ use super::{Client, CommandLine, Job, Mode, SendError, VoiceOp, project};
 pub struct ClientUi {
     /// Actions that need the editor, queued by callers without it (voice),
     /// run on the next key-routing pass in order.
-    pub deferred: Vec<(Action, String)>,
+    pub deferred: Vec<(Action, String, Option<Recipient>)>,
     /// The Normal-mode sequence in progress.
     pub keys: KeySeq,
     /// Continuations of the sequence in progress (which-key).
@@ -613,7 +613,18 @@ impl ClientUi {
             }
             Action::Detach => {
                 self.save_draft(client, editor);
-                if let Some(id) = client.active().map(|s| s.info.id.clone()) {
+                if let Some(id) = focused_session(client)
+                    .or_else(|| client.active().map(|s| s.info.id.clone()))
+                {
+                    let unsent = client.drafts.iter().filter(|draft| {
+                        draft.recipient.session == id && !draft.text.is_empty()
+                    }).count();
+                    if unsent > 0 && args.trim() != "discard" {
+                        client.notes.push(format!(
+                            "{unsent} unsent draft(s); :client:detach discard to discard and detach"
+                        ));
+                        return Effect::Handled;
+                    }
                     let dropped = client.detach(&id);
                     if dropped > 0 {
                         client
@@ -644,6 +655,11 @@ impl ClientUi {
             self.prompt = None;
         }
         self.tainted.remove(session);
+        self.search = None;
+        self.completions.clear();
+        self.deferred.retain(|(_, _, target)| {
+            target.as_ref().is_none_or(|r| r.session != session)
+        });
         self.history
             .retain(|id, _| client.drafts.get(*id).is_some());
         if let Some(Picker {

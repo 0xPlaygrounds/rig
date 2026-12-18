@@ -813,3 +813,22 @@ fn scoped_outcome_rail_follows_focus_not_last_arrival() {
     client.switch_session("b");
     assert!(!super::plugin::rail_text(&client, &ui).contains("only-a"));
 }
+
+#[test]
+fn detach_warns_before_discarding_even_a_background_draft() {
+    let (mut client, _) = attached(&["a", "b"]);
+    let mut ui = ClientUi::default();
+    let mut editor = Editor::default();
+    client.switch_session("a");
+    let draft = client.draft_for_focus().expect("draft");
+    client.drafts.set_text(draft, 0, "keep me").expect("edit");
+    client.show_agent("rev");
+    ui.command("client:detach", &mut client, &mut editor);
+    assert!(client.slot("a").is_some(), "detached without warning");
+    assert_eq!(client.drafts.get(draft).expect("preserved").text, "keep me");
+    assert!(client.notes.iter().any(|n| n.contains("unsent")));
+    ui.command("client:detach discard", &mut client, &mut editor);
+    assert!(client.slot("a").is_none());
+    assert!(client.drafts.get(draft).is_none());
+    assert!(client.slot("b").is_some());
+}

@@ -1374,14 +1374,13 @@ impl VoiceBridge {
             prev
         });
 
-        let notes_before = client.notes.len();
         let result = client.command_line(raw_line);
         match result {
             Ok(CommandLine::Client(action, cmd_args)) => {
                 run_action_without_editor(action, &cmd_args, client, ui);
                 if matches!(
                     action,
-                    Action::DraftNew | Action::DraftSend | Action::DraftDiscard | Action::Detach
+                    Action::DraftNew | Action::DraftSend | Action::DraftDiscard
                 ) {
                     ui.bound = None;
                 }
@@ -1391,7 +1390,7 @@ impl VoiceBridge {
                     restore_focus(client, prev);
                 }
                 let new_notes: Vec<String> =
-                    client.notes.iter().skip(notes_before).cloned().collect();
+                    client.notes.clone();
                 UiActionResponse::ok(
                     envelope.request_id,
                     json!({

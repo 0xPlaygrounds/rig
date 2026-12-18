@@ -59,7 +59,7 @@ pub fn run_action_without_editor(
         Action::SessionPick | Action::AgentPick if !args.is_empty() => {
             super::keys::run_plain(action, args, client);
         }
-        _ => ui.deferred.push((action, args.to_owned())),
+        _ => ui.deferred.push((action, args.to_owned(), client.focused_agent())),
     }
 }
 
@@ -288,7 +288,11 @@ fn route_keys(
     let Ok(mut editor) = editor.single_mut() else {
         return;
     };
-    for (action, args) in std::mem::take(&mut ui.deferred) {
+    for (action, args, target) in std::mem::take(&mut ui.deferred) {
+        if target != client.focused_agent() {
+            client.notes.push("focus changed; action cancelled".into());
+            continue;
+        }
         if let Effect::Copy(text) =
             ui.run(action, &args, &mut client, editor.bypass_change_detection())
         {

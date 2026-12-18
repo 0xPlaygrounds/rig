@@ -386,7 +386,7 @@ pub const CATALOG: &[Entry] = &[
     ),
     e(
         "detach",
-        "Detach (the session keeps running)",
+        "Detach; add discard to drop unsent drafts (session keeps running)",
         &["SPC s d"],
         Action::Detach,
     ),
