@@ -75,6 +75,8 @@ pub enum PickSource {
 /// An open picker.
 #[derive(Clone, Debug)]
 pub struct Picker {
+    /// Identifies this opening, even when the same list is reopened.
+    pub(crate) instance: u64,
     /// Where it came from.
     pub source: PickSource,
     /// What is picked.
@@ -150,7 +152,10 @@ pub fn score(query: &str, label: &str) -> Option<i64> {
 impl Picker {
     /// A client picker over `items`.
     pub fn client(title: impl Into<String>, items: Vec<PickItem>) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         Self {
+            instance: NEXT.fetch_add(1, Ordering::Relaxed),
             source: PickSource::Client,
             title: title.into(),
             body: String::new(),

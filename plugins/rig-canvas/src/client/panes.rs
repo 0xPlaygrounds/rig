@@ -255,6 +255,22 @@ impl Panes {
         }
     }
 
+    /// Retired drafts cannot be revisited, including through jump history.
+    pub(super) fn retire_draft(&mut self, id: DraftId, to: &super::draft::Recipient) {
+        let old = Buffer::Draft(id);
+        self.back.retain(|buffer| buffer != &old);
+        self.forward.retain(|buffer| buffer != &old);
+        for pane in &mut self.panes {
+            if pane.buffer == old {
+                pane.buffer = Buffer::Transcript {
+                    session: to.session.clone(),
+                    agent: to.agent.clone(),
+                };
+                pane.reset();
+            }
+        }
+    }
+
     /// Shows `buffer` in the focused pane, remembering the old one.
     pub fn visit(&mut self, buffer: Buffer) {
         let focus = self.focus;

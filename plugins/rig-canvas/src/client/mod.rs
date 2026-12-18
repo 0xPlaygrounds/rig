@@ -446,6 +446,17 @@ impl Client {
         })
     }
 
+    /// Discard the draft and return its views to the addressed transcript.
+    pub(crate) fn discard_draft(&mut self, id: DraftId) -> bool {
+        let Some(draft) = self.drafts.discard(id) else {
+            return false;
+        };
+        if let Some(panes) = &mut self.panes {
+            panes.retire_draft(id, &draft.recipient);
+        }
+        true
+    }
+
     /// Sends draft `id` as made against `revision`, literally, to its own
     /// recipient. The draft is consumed only once the request is queued.
     pub fn send_draft(&mut self, id: DraftId, revision: u64) -> Result<RequestId, SendError> {
@@ -472,6 +483,9 @@ impl Client {
         let summary = format!("message to {}", self.agent_label(&recipient));
         let request = self.request(&recipient, op, summary)?;
         self.drafts.take(id, revision).map_err(SendError::Draft)?;
+        if let Some(panes) = &mut self.panes {
+            panes.retire_draft(id, &recipient);
+        }
         Ok(request)
     }
 

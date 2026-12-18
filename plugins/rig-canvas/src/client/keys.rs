@@ -33,6 +33,8 @@ pub struct ClientUi {
     /// Owner pickers answered or closed here, by id, at the revision acted
     /// on, so they are not reopened while the owner catches up.
     pub answered: BTreeMap<String, u64>,
+    /// A voice operation consumed the editor's draft outside the key pass.
+    pub(crate) reset_editor: bool,
     /// The draft the editor mirrors, and the revision it last saw.
     pub bound: Option<(DraftId, u64)>,
     /// The last search and its direction.
@@ -468,6 +470,20 @@ impl ClientUi {
         Effect::Handled
     }
 
+    /// Retire only the matching editor mirror, never a background draft's neighbor.
+    pub(crate) fn retire_draft(&mut self, id: DraftId) {
+        self.history.remove(&id);
+        if self.bound.is_some_and(|(bound, _)| bound == id) {
+            self.bound = None;
+            self.reset_editor = true;
+        }
+    }
+
+    /// Back out of a window-local picker without answering an owner question.
+    pub(crate) fn dismiss_local_picker(&mut self) -> bool {
+        self.picker.take_if(|p| matches!(p.source, PickSource::Client)).is_some()
+    }
+
     /// Runs a `:` line.
     pub fn command(&mut self, line: &str, client: &mut Client, editor: &mut Editor) -> Effect {
         match client.command_line(line) {
@@ -607,7 +623,7 @@ impl ClientUi {
             }
             Action::DraftDiscard => {
                 if let Some((id, _)) = self.bound.take() {
-                    client.drafts.discard(id);
+                    client.discard_draft(id);
                     self.history.remove(&id);
                     editor.take();
                 }
@@ -991,7 +1007,7 @@ fn session_picker(client: &Client) -> Picker {
     Picker::client("Switch session", items)
 }
 
-fn agent_picker(client: &Client) -> Picker {
+pub(super) fn agent_picker(client: &Client) -> Picker {
     let items = client
         .active()
         .and_then(|slot| {

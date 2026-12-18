@@ -43,6 +43,12 @@ pub fn run_action_without_editor(
 ) {
     use super::ops::Action;
     match action {
+        Action::JumpBack if ui.dismiss_local_picker() => {}
+        Action::AgentPick if args.is_empty() => {
+            if ui.picker.as_ref().is_none_or(|p| matches!(p.source, PickSource::Client)) {
+                ui.picker = Some(super::keys::agent_picker(client));
+            }
+        }
         Action::Split(_)
         | Action::Focus(_)
         | Action::ClosePane
@@ -353,7 +359,7 @@ fn route_keys(
 
 /// Keeps the editor mirroring the focused recipient's draft: on focus
 /// change the old draft keeps the editor's text and the new one's loads.
-fn sync_editor(
+pub(crate) fn sync_editor(
     mut client: ResMut<NativeClient>,
     mut ui: ResMut<ClientUi>,
     mut editor: Query<&mut Editor, With<MainEditor>>,
@@ -363,6 +369,10 @@ fn sync_editor(
     };
     let client = client.bypass_change_detection();
     let ui = ui.bypass_change_detection();
+    // A consumed editor mirror is not fresh, unbound keyboard input.
+    if std::mem::take(&mut ui.reset_editor) {
+        editor.bypass_change_detection().take();
+    }
     let want = match client
         .panes
         .as_ref()
@@ -375,10 +385,11 @@ fn sync_editor(
             .and_then(|r| client.drafts.for_recipient(&r).map(|d| d.id)),
         None => None,
     };
-    let bound = ui
-        .bound
-        .map(|(id, _)| id)
-        .filter(|id| client.drafts.get(*id).is_some());
+    // If voice edited this draft during Update, the newer revision wins.
+    // Keep its identity until now so a send in the same frame can retire it.
+    let bound = ui.bound.filter(|(id, revision)| {
+        client.drafts.get(*id).is_some_and(|d| d.revision == *revision)
+    }).map(|(id, _)| id);
     if bound.is_some() && bound == want {
         if editor.is_changed() {
             ui.save_draft(client, &editor);

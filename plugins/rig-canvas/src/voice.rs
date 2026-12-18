@@ -213,15 +213,29 @@ impl VoiceBridge {
 
         match envelope.operation.as_str() {
             "session.inspect" => self.op_session_inspect(envelope, client, ui),
-            "draft.create" => self.op_draft_create(envelope, client, ui),
-            "draft.append" => self.op_draft_append(envelope, client, ui),
-            "draft.replace" => self.op_draft_replace(envelope, client, ui),
+            "draft.create" => self.op_draft_create(envelope, client),
+            "draft.append" => self.op_draft_append(envelope, client),
+            "draft.replace" => self.op_draft_replace(envelope, client),
             "draft.read_back" => self.op_draft_read_back(envelope, client),
             "draft.send_literal" => self.op_draft_send_literal(envelope, client, ui),
             "draft.discard" => self.op_draft_discard(envelope, client, ui),
             "view.focus" => self.op_view_focus(envelope, client, ui),
-            "view.desktop" => self.op_view_desktop(envelope, client),
+            "view.desktop" => self.op_view_desktop(envelope, client, ui),
             "command.run" => self.op_command_run(envelope, client, ui),
+            "picker.dismiss" => {
+                let expected = envelope.args.get("picker_id").and_then(Value::as_str)
+                    .or_else(|| envelope.snapshot.as_ref()?.extra.get("open_picker_id")?.as_str());
+                if let Some(id) = expected
+                    && !ui.picker.as_ref().is_some_and(|p| format!("client:{}", p.instance) == id)
+                {
+                    return err_response(envelope.request_id, "stale_picker", "The picker changed", Value::Null);
+                }
+                if ui.dismiss_local_picker() {
+                    UiActionResponse::ok(envelope.request_id, json!({"dismissed": true}))
+                } else {
+                    err_response(envelope.request_id, "no_client_picker", "No local picker is open", Value::Null)
+                }
+            }
             "picker.select" => self.op_picker_select(envelope, client, ui),
             "worker.stop_turn" => self.op_worker_stop_turn(envelope, client),
             "voice.switch" => self.op_voice_switch(envelope, client),
@@ -239,15 +253,15 @@ impl VoiceBridge {
                 envelope.request_id,
                 "unknown_operation",
                 &format!(
-                    "unknown operation `{other}`; supported: session.inspect, draft.create, draft.append, draft.replace, draft.read_back, draft.send_literal, view.focus, command.run, picker.select, worker.stop_turn, voice.switch"
+                    "unknown operation `{other}`; supported: session.inspect, draft.create, draft.append, draft.replace, draft.read_back, draft.send_literal, view.focus, command.run, picker.select, picker.dismiss, worker.stop_turn, voice.switch"
                 ),
                 Value::Null,
             ),
         }
     }
 
-    fn record_snapshot(&mut self, client: &Client) -> OnsetContext {
-        let mut ctx = build_onset_context(client);
+    fn record_snapshot(&mut self, client: &Client, ui: &ClientUi) -> OnsetContext {
+        let mut ctx = build_onset_context(client, ui);
         if self.last_onset_context.as_ref().is_some_and(|prev| {
             prev.host == ctx.host
                 && prev.session == ctx.session
@@ -547,7 +561,7 @@ impl VoiceBridge {
         }
     }
 
-    fn sync_remote_privacy_and_context(&mut self, client: &Client) {
+    fn sync_remote_privacy_and_context(&mut self, client: &Client, ui: &ClientUi) {
         if self.purged_detach_epoch != client.remote_detach_epoch {
             // Captions, recaps and diagnostics may contain derived text. Their
             // provenance is unknown even after the runtime has stopped.
@@ -576,7 +590,7 @@ impl VoiceBridge {
 
         if self.runtime.is_some() {
             let prev = self.last_onset_context.clone();
-            let ctx = self.record_snapshot(client);
+            let ctx = self.record_snapshot(client, ui);
             let changed = prev.as_ref() != Some(&ctx);
             if changed && let Some(handle) = self.runtime.as_ref() {
                 let _ = handle.try_update_onset_context(ctx);
@@ -708,7 +722,7 @@ impl VoiceBridge {
             .map(|e| json!({ "name": e.name, "line":format!("client:{}",e.name), "help": e.help }))
             .collect();
 
-        let onset = build_onset_context(client);
+        let onset = build_onset_context(client, ui);
         let latest_snapshot_id = self.snapshots.back().map(|s| s.id);
 
         UiActionResponse::ok(
@@ -738,7 +752,6 @@ impl VoiceBridge {
         &self,
         envelope: &UiCommandEnvelope,
         client: &mut Client,
-        ui: &mut ClientUi,
     ) -> UiActionResponse {
         let recipient = match resolve_recipient(envelope, client, false) {
             Ok(r) => r,
@@ -777,7 +790,6 @@ impl VoiceBridge {
         if focus && let Some(panes) = &mut client.panes {
             panes.visit(Buffer::Draft(id));
         }
-        ui.bound = None;
 
         UiActionResponse::ok(
             envelope.request_id,
@@ -799,7 +811,6 @@ impl VoiceBridge {
         &self,
         envelope: &UiCommandEnvelope,
         client: &mut Client,
-        ui: &mut ClientUi,
     ) -> UiActionResponse {
         let (draft_id, expected_rev) = match resolve_draft_target(envelope, client, true) {
             Ok(pair) => pair,
@@ -839,7 +850,6 @@ impl VoiceBridge {
 
         match client.drafts.set_text(draft_id, expected_rev, new_text) {
             Ok(revision) => {
-                ui.bound = None;
                 let text = client
                     .drafts
                     .get(draft_id)
@@ -868,7 +878,6 @@ impl VoiceBridge {
         &self,
         envelope: &UiCommandEnvelope,
         client: &mut Client,
-        ui: &mut ClientUi,
     ) -> UiActionResponse {
         let (draft_id, expected_rev) = match resolve_draft_target(envelope, client, true) {
             Ok(pair) => pair,
@@ -926,7 +935,6 @@ impl VoiceBridge {
 
         match client.drafts.set_text(draft_id, expected_rev, new_text) {
             Ok(revision) => {
-                ui.bound = None;
                 let text = client
                     .drafts
                     .get(draft_id)
@@ -1060,9 +1068,7 @@ impl VoiceBridge {
         let label = recipient_label(client, &draft.recipient);
         match client.send_draft(draft_id, expected_rev) {
             Ok(request_id) => {
-                if ui.bound.is_some_and(|(bound_id, _)| bound_id == draft_id) {
-                    ui.bound = None;
-                }
+                ui.retire_draft(draft_id);
                 let outcome = client
                     .outcome(&request_id)
                     .map_or("accepted", Outcome::label);
@@ -1109,10 +1115,8 @@ impl VoiceBridge {
                 },
             );
         }
-        if client.drafts.discard(draft_id).is_some() {
-            if ui.bound.is_some_and(|(bound_id, _)| bound_id == draft_id) {
-                ui.bound = None;
-            }
+        if client.discard_draft(draft_id) {
+            ui.retire_draft(draft_id);
             UiActionResponse::ok(
                 envelope.request_id,
                 json!({ "draft_id": draft_id, "discarded": true }),
@@ -1146,7 +1150,7 @@ impl VoiceBridge {
             run_action_without_editor(Action::Focus(dir), "", client, ui);
             return UiActionResponse::ok(
                 envelope.request_id,
-                json!({ "focused": build_onset_context(client) }),
+                json!({ "focused": build_onset_context(client, ui) }),
             );
         }
         if let Some(split_str) = envelope.args.get("split").and_then(Value::as_str) {
@@ -1165,7 +1169,7 @@ impl VoiceBridge {
             run_action_without_editor(Action::Split(axis), "", client, ui);
             return UiActionResponse::ok(
                 envelope.request_id,
-                json!({ "focused": build_onset_context(client) }),
+                json!({ "focused": build_onset_context(client, ui) }),
             );
         }
         if envelope
@@ -1177,7 +1181,7 @@ impl VoiceBridge {
             run_action_without_editor(Action::ClosePane, "", client, ui);
             return UiActionResponse::ok(
                 envelope.request_id,
-                json!({ "focused": build_onset_context(client) }),
+                json!({ "focused": build_onset_context(client, ui) }),
             );
         }
         if let Some(jump) = envelope.args.get("jump").and_then(Value::as_str) {
@@ -1196,7 +1200,7 @@ impl VoiceBridge {
             run_action_without_editor(action, "", client, ui);
             return UiActionResponse::ok(
                 envelope.request_id,
-                json!({ "focused": build_onset_context(client) }),
+                json!({ "focused": build_onset_context(client, ui) }),
             );
         }
         if let Some(scroll) = envelope.args.get("scroll").and_then(Value::as_str) {
@@ -1217,7 +1221,7 @@ impl VoiceBridge {
             run_action_without_editor(action, "", client, ui);
             return UiActionResponse::ok(
                 envelope.request_id,
-                json!({ "focused": build_onset_context(client) }),
+                json!({ "focused": build_onset_context(client, ui) }),
             );
         }
 
@@ -1233,7 +1237,7 @@ impl VoiceBridge {
             }
             return UiActionResponse::ok(
                 envelope.request_id,
-                json!({ "focused": build_onset_context(client) }),
+                json!({ "focused": build_onset_context(client, ui) }),
             );
         }
         if kind.as_deref() == Some("desktop")
@@ -1243,7 +1247,7 @@ impl VoiceBridge {
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
         {
-            return self.op_view_desktop(envelope, client);
+            return self.op_view_desktop(envelope, client, ui);
         }
 
         if let Some(draft_id) = requested_draft_id(envelope) {
@@ -1258,10 +1262,9 @@ impl VoiceBridge {
             if let Some(panes) = &mut client.panes {
                 panes.visit(Buffer::Draft(draft_id));
             }
-            ui.bound = None;
             return UiActionResponse::ok(
                 envelope.request_id,
-                json!({ "focused": build_onset_context(client) }),
+                json!({ "focused": build_onset_context(client, ui) }),
             );
         }
 
@@ -1312,7 +1315,7 @@ impl VoiceBridge {
 
         UiActionResponse::ok(
             envelope.request_id,
-            json!({ "focused": build_onset_context(client) }),
+            json!({ "focused": build_onset_context(client, ui) }),
         )
     }
 
@@ -1320,6 +1323,7 @@ impl VoiceBridge {
         &self,
         envelope: &UiCommandEnvelope,
         client: &mut Client,
+        ui: &ClientUi,
     ) -> UiActionResponse {
         let recipient = match resolve_recipient(envelope, client, false) {
             Ok(r) => r,
@@ -1335,7 +1339,7 @@ impl VoiceBridge {
                     "session": recipient.session,
                     "agent": recipient.agent,
                 },
-                "focused": build_onset_context(client),
+                "focused": build_onset_context(client, ui),
             }),
         )
     }
@@ -1397,12 +1401,6 @@ impl VoiceBridge {
         match result {
             Ok(CommandLine::Client(action, cmd_args)) => {
                 run_action_without_editor(action, &cmd_args, client, ui);
-                if matches!(
-                    action,
-                    Action::DraftNew | Action::DraftSend | Action::DraftDiscard
-                ) {
-                    ui.bound = None;
-                }
                 if let Some(prev) = saved_focus
                     && !is_navigation_action(action)
                 {
@@ -1417,7 +1415,7 @@ impl VoiceBridge {
                         "command": cmd_name,
                         "args": cmd_args,
                         "notes": new_notes,
-                        "focused": build_onset_context(client),
+                        "focused": build_onset_context(client, ui),
                     }),
                 )
             }
@@ -1453,6 +1451,9 @@ impl VoiceBridge {
         client: &mut Client,
         ui: &mut ClientUi,
     ) -> UiActionResponse {
+        if ui.picker.as_ref().is_some_and(|p| matches!(p.source, crate::client::picker::PickSource::Client)) {
+            return err_response(envelope.request_id, "client_picker", "Use picker.dismiss to close the window picker before selecting an owner question", Value::Null);
+        }
         // Resolve session (explicit or active).
         let session_id = if let Some(sess_q) = envelope
             .recipient
@@ -1958,7 +1959,7 @@ fn drive_voice(
         ui.picker = None;
         changed = true;
     }
-    bridge.sync_remote_privacy_and_context(&client);
+    bridge.sync_remote_privacy_and_context(&client, &ui);
 
     // 3. Drain non-blocking `VoiceOutputEvent`s from the active runtime.
     let events = match bridge.runtime.as_mut() {
@@ -2097,7 +2098,7 @@ fn push_note(client: &mut Client, note: String) {
     }
 }
 
-fn build_onset_context(client: &Client) -> OnsetContext {
+fn build_onset_context(client: &Client, ui: &ClientUi) -> OnsetContext {
     let focused_recipient = client.focused_agent();
     let focused_slot = focused_recipient
         .as_ref()
@@ -2133,9 +2134,11 @@ fn build_onset_context(client: &Client) -> OnsetContext {
         None => (None, None, None),
     };
 
+    let local = ui.picker.as_ref().filter(|p| matches!(p.source, crate::client::picker::PickSource::Client));
     let open_picker = focused_slot
         .and_then(|s| s.state.as_ref())
-        .and_then(|st| st.pickers.first());
+        .and_then(|st| st.pickers.first())
+        .filter(|_| local.is_none());
     let picker_order = open_picker
         .map(|p| {
             p.items
@@ -2174,7 +2177,10 @@ fn build_onset_context(client: &Client) -> OnsetContext {
         ephemeral,
         captured_at_ms: 0,
         extra: json!({
-            "open_picker_id": open_picker.map(|p| p.id.as_str()),
+            "open_picker_id": local.map(|p| format!("client:{}", p.instance))
+                .or_else(|| open_picker.map(|p| p.id.clone())),
+            "open_picker_title": local.map(|p| p.title.as_str()),
+            "open_picker_source": local.map(|_| "client").or_else(|| open_picker.map(|_| "owner")),
             "open_picker_revision": open_picker.map(|p| p.revision),
             "focused_session_incarnation": focused_slot.and_then(|s| s.incarnation.as_deref()),
             "focused_agent_turn": focused_agent_turn,
@@ -3211,6 +3217,105 @@ mod tests {
     }
 
     #[test]
+    fn reported_show_agent_is_visible_to_voice_and_back_closes_it() {
+        let (mut client, _, link) = setup_client_with_two_sessions();
+        client.switch_session("s2");
+        let mut ui = ClientUi::default();
+        let mut bridge = VoiceBridge::default();
+        let mut editor = rig_tui::Editor::default();
+        ui.command("client:agent", &mut client, &mut editor);
+        assert_eq!(ui.picker.as_ref().unwrap().title, "Show agent");
+        let inspect = env_action("session.inspect", json!({}));
+        let state = bridge.execute_ui_action(&inspect, &mut client, &mut ui);
+        assert!(state.payload["focused"]["extra"]["open_picker_id"].is_string());
+        let back = env_action("command.run", json!({"line":"client:back"}));
+        assert!(bridge.execute_ui_action(&back, &mut client, &mut ui).ok);
+        assert!(ui.picker.is_none());
+        assert!(link.sent().is_empty());
+    }
+
+    #[test]
+    fn reported_picker_dismissal_is_local_and_rejects_replaced_instances() {
+        let (mut client, link, _) = setup_client_with_two_sessions();
+        let mut ui = ClientUi::default();
+        let mut bridge = VoiceBridge::default();
+        let show = env_action("command.run", json!({"line":"client:agent"}));
+        let first = bridge.execute_ui_action(&show, &mut client, &mut ui);
+        let id = &first.payload["focused"]["extra"]["open_picker_id"];
+        assert!(id.as_str().is_some_and(|s| s.starts_with("client:")));
+        let close = env_action("picker.dismiss", json!({"picker_id":id}));
+        assert!(bridge.execute_ui_action(&close, &mut client, &mut ui).ok);
+        assert!(ui.picker.is_none());
+        assert!(bridge.execute_ui_action(&show, &mut client, &mut ui).ok);
+        assert!(!bridge.execute_ui_action(&close, &mut client, &mut ui).ok);
+        assert!(ui.picker.is_some());
+        assert!(link.sent().is_empty());
+    }
+
+    #[test]
+    fn reported_failed_or_background_send_preserves_the_visible_editor() {
+        use rig_tui::{Editor, MainEditor};
+        let (mut client, link, _) = setup_client_with_two_sessions();
+        let mut bridge = VoiceBridge::default();
+        let mut ui = ClientUi::default();
+        let create = env_action("draft.create", json!({"text":"keep this"}));
+        let draft = bridge.execute_ui_action(&create, &mut client, &mut ui);
+        let mut app = App::new();
+        let editor = app.world_mut().spawn((MainEditor, Editor::default())).id();
+        app.add_systems(Update, crate::client::plugin::sync_editor);
+        app.insert_resource(NativeClient(client)).insert_resource(ui);
+        app.update();
+        client = app.world_mut().remove_resource::<NativeClient>().unwrap().0;
+        ui = app.world_mut().remove_resource::<ClientUi>().unwrap();
+        let stale = env_action("draft.send_literal", json!({"draft_id":draft.payload["draft_id"],"revision":999}));
+        assert!(!bridge.execute_ui_action(&stale, &mut client, &mut ui).ok);
+        assert!(link.sent().is_empty());
+        let other = env_action("draft.create", json!({"text":"background", "focus":false}));
+        let bg = bridge.execute_ui_action(&other, &mut client, &mut ui);
+        let send = env_action("draft.send_literal", json!({"draft_id":bg.payload["draft_id"],"revision":bg.payload["revision"]}));
+        assert!(bridge.execute_ui_action(&send, &mut client, &mut ui).ok);
+        app.insert_resource(NativeClient(client)).insert_resource(ui);
+        app.update();
+        assert_eq!(app.world().get::<Editor>(editor).unwrap().text(), "keep this");
+        assert_eq!(link.sent().len(), 1);
+    }
+
+    #[test]
+    fn reported_literal_send_clears_the_real_editor_after_each_send() {
+        use rig_tui::{Editor, MainEditor};
+        let (mut client, link, _) = setup_client_with_two_sessions();
+        let mut ui = ClientUi::default();
+        let mut bridge = VoiceBridge::default();
+        let mut app = App::new();
+        let editor = app.world_mut().spawn((MainEditor, Editor::default())).id();
+        app.add_systems(Update, crate::client::plugin::sync_editor);
+        for text in ["first literal", "second literal"] {
+            let create = env_action("draft.create", json!({"text":text}));
+            let draft = bridge.execute_ui_action(&create, &mut client, &mut ui);
+            assert!(draft.ok, "{draft:?}");
+            app.insert_resource(NativeClient(client)).insert_resource(ui);
+            app.update();
+            assert_eq!(app.world().get::<Editor>(editor).unwrap().text(), text);
+            client = app.world_mut().remove_resource::<NativeClient>().unwrap().0;
+            ui = app.world_mut().remove_resource::<ClientUi>().unwrap();
+            let send = env_action("draft.send_literal", json!({
+                "draft_id": draft.payload["draft_id"], "revision": draft.payload["revision"]
+            }));
+            let result = bridge.execute_ui_action(&send, &mut client, &mut ui);
+            assert!(result.ok, "{result:?}");
+            app.insert_resource(NativeClient(client)).insert_resource(ui);
+            app.update();
+            app.update();
+            assert!(app.world().get::<Editor>(editor).unwrap().text().is_empty());
+            client = app.world_mut().remove_resource::<NativeClient>().unwrap().0;
+            ui = app.world_mut().remove_resource::<ClientUi>().unwrap();
+            assert!(client.drafts.iter().next().is_none());
+            assert!(client.focused_agent().is_some());
+        }
+        assert_eq!(link.sent().len(), 2);
+    }
+
+    #[test]
     fn install_keeps_mic_off_and_runtime_unspawned_by_default() {
         let mut app = App::new();
         install(&mut app);
@@ -3436,12 +3541,12 @@ mod tests {
     fn reattaching_the_same_remote_between_updates_cannot_restore_old_voice_text() {
         let (mut client, _, _) = setup_client_with_two_sessions();
         let mut bridge = VoiceBridge::default();
-        bridge.sync_remote_privacy_and_context(&client);
+        bridge.sync_remote_privacy_and_context(&client, &ClientUi::default());
         bridge.last_said = Some("old remote recap".into());
         bridge.pending_history = Some(7);
         client.detach("s2");
         client.attach(make_session_info("s2", "box2"), Box::new(FakeLink::default()));
-        bridge.sync_remote_privacy_and_context(&client);
+        bridge.sync_remote_privacy_and_context(&client, &ClientUi::default());
         assert!(bridge.last_said.is_none());
         assert!(bridge.pending_history.is_none());
     }
@@ -3450,12 +3555,12 @@ mod tests {
     fn remote_detach_forgets_voice_text_even_without_an_active_runtime() {
         let (mut client, _, _) = setup_client_with_two_sessions();
         let mut bridge = VoiceBridge::default();
-        bridge.sync_remote_privacy_and_context(&client);
+        bridge.sync_remote_privacy_and_context(&client, &ClientUi::default());
         bridge.last_heard = Some("remote draft".into());
         bridge.last_said = Some("remote recap".into());
         bridge.last_error = Some("remote diagnostic".into());
         client.detach("s2");
-        bridge.sync_remote_privacy_and_context(&client);
+        bridge.sync_remote_privacy_and_context(&client, &ClientUi::default());
         assert!(bridge.last_heard.is_none());
         assert!(bridge.last_said.is_none());
         assert!(bridge.last_error.is_none());
