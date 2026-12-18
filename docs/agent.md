@@ -50,8 +50,8 @@ cargo install --locked --force --path .
 | [Sessions](agent/sessions.md) | Resuming, naming, forks and rewind, redaction, what survives a quit or a crash |
 | [Context](agent/context.md) | The project, `AGENTS.md`, skills, compaction, retries, what to do when rig seems stuck |
 | [Tools and subagents](agent/tools.md) | The default tools, background jobs, remote hosts, subagents |
-| [Scripting](agent/scripting.md) | `rig -p`, exit codes, `--json`, resuming from a script, helpers |
-| [Plugins](agent/plugins.md) | `settings.toml`, `rig plugin`, `/plugins`, the optional plugins, code mode |
+| [Scripting](agent/scripting.md) | `rig -p`, exit codes, `--json`, resuming from a script |
+| [Plugins](agent/plugins.md) | `settings.toml`, `rig plugin`, `/plugins`, the optional plugins |
 | [Updating and building](agent/builds.md) | `rig update`, `/reload`, build failures, safe mode, faster builds, running from a checkout |
 | [Files](agent/files.md) | What lives in `RIG_HOME`, what is per project, what rig cleans up |
 

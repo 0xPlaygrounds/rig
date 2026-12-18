@@ -70,11 +70,7 @@ fn a_home_without_plugins_builds_exactly_rigs_defaults() {
     assert!(main.contains("rig_harness::PluginGroupBuilder::start::<Self>()"));
     let (manifest, used) = manifest(&home, &plugins, &source).unwrap_or_default();
     assert!(manifest.contains("\nrig-tui = "), "{manifest}");
-    assert!(!manifest.contains("\nrig-steel = "), "off: {manifest}");
-    assert!(
-        !manifest.contains("\nrig-rust-codemode = "),
-        "off: {manifest}"
-    );
+    assert!(!manifest.contains("\nrig-fold = "), "off: {manifest}");
     assert!(
         manifest.contains("default-features = false, features = [\"tui\"] }\n"),
         "{manifest}"
@@ -82,8 +78,7 @@ fn a_home_without_plugins_builds_exactly_rigs_defaults() {
     for name in ["rig-memory", "rig-reqwest", "rig-tui", "rig-basics"] {
         assert!(used.contains(name), "{name} is used");
     }
-    assert!(!used.contains("rig-steel") && !used.contains("rig-agent"));
-    assert!(!used.contains("rig-rust-codemode"));
+    assert!(!used.contains("rig-fold") && !used.contains("rig-agent"));
     // No SQL driver in the default agent: the session stores come only
     // with rig-db-sessions.
     for sql in ["rig-db-sessions", "rig-sqlite", "rig-postgres"] {
@@ -108,29 +103,6 @@ fn a_home_without_plugins_builds_exactly_rigs_defaults() {
     );
 }
 
-#[cfg(unix)]
-#[test]
-fn cargo_renderer_follows_the_terminal_plugin() {
-    let home = Home::at("/home/rig");
-    for (disable, terminal) in [
-        (String::new(), true),
-        (format!("disable = [\"{TUI}\"]"), false),
-    ] {
-        let plugins = home_with(&format!(
-            "[plugins]\nenable = [\"rig_rust_codemode::RustCodeModePlugin\"]\n{disable}\n"
-        ))
-        .unwrap_or_default();
-        let (manifest, _) = manifest(&home, &plugins, &RigSource::Registry).unwrap_or_default();
-        let dependency = manifest
-            .lines()
-            .find(|line| line.starts_with("rig-rust-codemode = "));
-        assert!(
-            dependency.is_some_and(|line| line.contains("\"tui\"") == terminal),
-            "{manifest}"
-        );
-    }
-}
-
 /// Enabling the database sessions plugin adds it, and its session stores,
 /// to the agent's build.
 #[test]
@@ -152,20 +124,20 @@ fn enabling_database_sessions_builds_the_sql_stores() {
 
 #[test]
 fn enable_and_disable_change_the_programs_plugin_group() {
-    const STEEL: &str = "rig_steel::SteelPlugin";
+    const FOLD: &str = "rig_fold::FoldPlugin";
     const SKILLS: &str = "rig_basics::skills::SkillsPlugin";
     let source = RigSource::Registry;
     let home = Home::at("/home/rig");
     let plugins = home_with(&format!(
-        "[plugins]\nenable = [\"{STEEL}\"]\ndisable = [\"{SKILLS}\"]\n"
+        "[plugins]\nenable = [\"{FOLD}\"]\ndisable = [\"{SKILLS}\"]\n"
     ));
     assert!(plugins.is_ok(), "{plugins:?}");
     let plugins = plugins.unwrap_or_default();
     let main = main_rs(&home, &plugins, &source);
-    assert!(main.contains(&added(STEEL)), "{main}");
+    assert!(main.contains(&added(FOLD)), "{main}");
     assert!(!main.contains(&added(SKILLS)), "{main}");
     let (manifest, _) = manifest(&home, &plugins, &source).unwrap_or_default();
-    assert!(manifest.contains("\nrig-steel = "), "{manifest}");
+    assert!(manifest.contains("\nrig-fold = "), "{manifest}");
     // Without the terminal view, nothing builds rig-tui, though its parts,
     // such as Key hints and the terminal title, stay on.
     let headless = home_with(&format!("[plugins]\ndisable = [\"{TUI}\"]\n")).unwrap_or_default();

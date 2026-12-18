@@ -175,14 +175,6 @@ impl Limit {
         }
     }
 
-    /// What is left of it after `spent`, never below zero.
-    fn left(&self, spent: &UsageTotals) -> Self {
-        Self {
-            usd: self.usd.map(|usd| (usd - spent.cost).max(0.0)),
-            tokens: (self.tokens).map(|tokens| tokens.saturating_sub(spent.total_tokens())),
-        }
-    }
-
     /// The lower of each of its and `other`'s.
     fn lower(self, other: Self) -> Self {
         Self {
@@ -202,25 +194,6 @@ pub struct Budget(pub Limit);
 /// as a budget is, against the session's spend. Not saved.
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct HandedDown(pub(crate) Limit);
-
-/// The variables a `helper` child is started with: what is left of the
-/// session's budget and of the one handed down, after what the session
-/// spent; none without a budget.
-pub(crate) fn hand_down(
-    budget: Option<&Budget>,
-    handed: Option<&HandedDown>,
-    spent: &SessionUsage,
-) -> Vec<(&'static str, String)> {
-    let spent = &spent.0.total;
-    let own = budget.map(|budget| budget.0.left(spent));
-    let handed = handed.map(|HandedDown(limit)| limit.left(spent));
-    let left = own.unwrap_or_default().lower(handed.unwrap_or_default());
-    let usd = left.usd.map(|usd| (USD_VARIABLE, usd.to_string()));
-    let tokens = left
-        .tokens
-        .map(|tokens| (TOKENS_VARIABLE, tokens.to_string()));
-    usd.into_iter().chain(tokens).collect()
-}
 
 /// A variable's value: none when it is unset, and one that is not UTF-8
 /// as a value that is no amount, so it allows nothing.

@@ -104,24 +104,3 @@ To drive rig from a script or another agent, over pipes and nothing else:
 
 An editor can drive rig over the Agent Client Protocol instead, with the
 optional [`rig-acp`](../../plugins/rig-acp) plugin.
-
-## Helpers
-
-The optional `rig_basics::helpers::HelpersPlugin` gives the model the
-`helper` tool, which hands tasks to one-shot rig children and returns their
-final answers.
-
-- A call's tasks run four at a time while the rest wait their turn, or in
-  order as a chain.
-- Each runs for at most 600 seconds unless the call gives its own
-  `timeout`.
-- `[helpers] at_once` and `timeout_secs` in `settings.toml` change both.
-  Each is at least 1.
-
-What a child spends, its own helpers included, is the caller's as it
-reports it. `/usage` shows it live as purpose `helper`, beside what each
-agent and the agents below it spent.
-
-A helper is a fresh `rig -p --json` in the same home, so plugins changed
-since its parent started can give it another build. It gets its budget from
-its parent ([Budget](terminal.md#budget)).

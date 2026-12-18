@@ -50,11 +50,8 @@ rig-harness's public API. Each plugin is its own name in `[plugins]` of
 - `print`: `--print` and `--json`, the fronts of a run with `-p`, piped
   stdin or JSON lines (`PrintPlugin`), and the loop of any run nobody sits
   at (`AppHeadlessExt`);
-- `helpers`: the `helper` tool, which runs `rig -p --json` children
-  (`HelpersPlugin`), whose spend is the caller's as they report it;
 - `budget`: `[budget]` and `/budget`, which bound what the session spends,
-  helpers included, in dollars (priced calls only) or tokens
-  (`BudgetPlugin`);
+  in dollars (priced calls only) or tokens (`BudgetPlugin`);
 - `subagents`: the `task`, `message` and `wait` tools (`SubagentsPlugin`).
   Give `task` an existing local directory by absolute path in `cwd` to
   set the worker's `WorkDir`. Nested tasks inherit it. `/agents` shows
@@ -64,14 +61,6 @@ rig-harness's public API. Each plugin is its own name in `[plugins]` of
   `join: true` waits for a final report. Each worker can use a different
   model. See [quota fallback](../../docs/agent/tools.md#choosing-models-and-handling-exhausted-quota)
   for explicit opt-in routes.
-- `review_desk`: `evidence_review` and `trace_claim` for the main agent
-  (`ReviewDeskPlugin`, off by default). Adds Subagents. Workers have only
-  `read`. See [review workflows](../../docs/agent/tools.md#review-workflows).
-- `workflow`: register a typed async Rust policy with `register_read_only`.
-  `Workflow::join` dispatches a native task and returns a report usable as
-  evidence within that call. `probe` exercises the same policy with synthetic replies.
-- `workflow_writer`: draft, test, propose and run [saved Rust workflows](../../docs/agent/tools.md#saved-rust-workflows).
-  Adds Subagents. The worker tool limit does not sandbox native code.
 
 In TUI, print and JSON runs, `--tools=read,write` limits that run to those
 tools, and `--tools=` leaves it none. Each agent keeps its own access within
@@ -120,11 +109,11 @@ and `rig plugin enable <type>` takes it back out; `/plugins` does the same
 from inside the agent. Each module is an area of the plugin tree:
 `rig plugin disable rig-basics/sessions` turns off every plugin of
 `sessions` in one line (`[plugins] off`), and `enable` brings each back as
-it was. `ApprovalPlugin`, `PreviewPlugin`, `HelpersPlugin`, `BudgetPlugin`, `SubagentsPlugin`,
-`ReviewDeskPlugin`, `WorkflowWriterPlugin`, `EffectLogPlugin`, `DiagnosticsPlugin` and `RedactPlugin` are off by
+it was. `ApprovalPlugin`, `PreviewPlugin`, `BudgetPlugin`, `SubagentsPlugin`,
+`EffectLogPlugin`, `DiagnosticsPlugin` and `RedactPlugin` are off by
 default. A plugin that needs another adds it when it is missing, as
 `SessionsPlugin` adds `SessionPickerPlugin`, `SubagentsPlugin` adds
-`ApprovalPlugin`, and `HelpersPlugin` and `BudgetPlugin` add `UsagePlugin`.
+`ApprovalPlugin`, and `BudgetPlugin` adds `UsagePlugin`.
 
 With the default `tui` feature, each plugin also draws its part in the
 terminal view; `default-features = false` leaves that out.

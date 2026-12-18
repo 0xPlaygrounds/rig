@@ -215,52 +215,6 @@ fn retirement_while_joined_cannot_leave_the_asker_in_debt() {
 }
 
 #[test]
-fn public_inputs_are_local_to_one_program_even_for_the_same_parent() {
-    use crate::agent_picker::TeamFact;
-    let mut s = Session::scripted();
-    let parent = s.parent;
-    let program = |world: &mut World| {
-        let run = start_call(world, parent, ("look", "program"), json!({}))
-            .unwrap_or(Entity::PLACEHOLDER);
-        world.spawn(HoldOf(run));
-        run
-    };
-    let first = program(s.app.world_mut());
-    let other = program(s.app.world_mut());
-    let invoke = |s: &mut Session, run: Entity, id: &str, inputs: Vec<&str>| {
-        let args = json!({"description":"same title","prompt":"Review.","join":true,"public_inputs":inputs});
-        let call =
-            start_call(s.app.world_mut(), parent, (TASK, id), args).unwrap_or(Entity::PLACEHOLDER);
-        s.app.world_mut().entity_mut(call).insert(ChildOf(run));
-        s.passes(|_| false);
-        call
-    };
-    invoke(&mut s, first, "source", vec![]);
-    let source = s.last_child(parent);
-    s.answer(source);
-    let refused = invoke(&mut s, other, "different", vec!["source"]);
-    assert!(
-        s.app
-            .world()
-            .get::<Outcome>(refused)
-            .is_some_and(|o| !o.tool_result().is_success())
-    );
-    assert_eq!(s.children(parent), [source]);
-    invoke(&mut s, first, "consumer", vec!["source", "source"]);
-    let consumer = s.last_child(parent);
-    let w = s.app.world_mut();
-    let mut links = w.query::<&TeamFact>();
-    assert!(
-        links
-            .single(w)
-            .is_ok_and(|edge| edge.to == source && edge.from == consumer)
-    );
-    w.despawn(source);
-    w.flush();
-    assert_eq!(links.iter(w).count(), 0);
-}
-
-#[test]
 fn a_question_with_a_request_id_is_not_a_joined_report() {
     let (mut s, worker) = joined();
     let recipient = s.parent;

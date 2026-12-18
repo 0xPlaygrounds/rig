@@ -26,9 +26,7 @@ const TASK_DESCRIPTION: &str = "Start a subagent: a new agent with a conversatio
     and reports back. It suits a large, separable part of a task that a brief can state, a second \
     opinion from another model, or a user's request for a subagent; a few reads, commands or \
     edits are quicker done directly. Own the workflow. Split independent obligations, answer \
-    worker questions and integrate the results. Do not ask the user to manage workers. Prefer \
-    an installed workflow when it fits. For recurring work, write the policy as a native Rig \
-    plugin when authorized. Review it before activation. Keep one-off programs bounded. \
+    worker questions and integrate the results. Do not ask the user to manage workers. \
     Bound fan-out. Check evidence against the actual inputs and callers, not a vote or a \
     phrase in a report. On a gap seek a different observation. Reuse completed work; check \
     uncertain effects before any retry. Report the result, what you verified and only the \
@@ -153,10 +151,6 @@ struct TaskArgs {
     /// Only for self-contained work: you cannot answer questions meanwhile.
     #[serde(default)]
     join: bool,
-    /// For a joined program task, publicly declare up to 64 earlier report
-    /// handles from this run as inputs. Return JSON with handle and text.
-    /// Omit for a plain answer and no declaration.
-    public_inputs: Option<Vec<String>>,
     /// A catalog model as vendor/model for the subagent. Yours when absent.
     model: Option<String>,
     /// The subagent's reasoning setting, such as low or high. Yours when
@@ -227,42 +221,9 @@ fn on_task(
     me: Option<Res<PluginEntity<SubagentsPlugin>>>,
     defaults: Res<SubagentDefaults>,
     places: Query<&InReply>,
-    parents: Query<&ChildOf>,
-    runs: Query<&ForAgent, (With<ToolRequest>, Without<Outcome>)>,
-    reports: Query<(Entity, &super::join::Published)>,
-    mut decisions: Query<&mut Decision>,
     mut commands: Commands,
 ) {
     let args = &called.args;
-    if let Some(handles) = &args.public_inputs {
-        let run = parents
-            .get(called.call)
-            .ok()
-            .map(ChildOf::parent)
-            .filter(|run| {
-                args.join
-                    && handles.len() <= 64
-                    && runs.get(*run).is_ok_and(|of| of.0 == called.agent)
-            });
-        let inputs = run.and_then(|run| {
-            let workers = handles
-                .iter()
-                .map(|handle| {
-                    reports.iter().find_map(|(worker, receipt)| {
-                        (receipt.run == run && &receipt.request.0 == handle).then_some(worker)
-                    })
-                })
-                .collect::<Option<std::collections::BTreeSet<_>>>()?;
-            Some(super::join::Inputs { run, workers })
-        });
-        let Some(inputs) = inputs else {
-            if let Ok(mut decision) = decisions.get_mut(called.call) {
-                decision.decide(Decider::plugin(ORIGIN), refused("Expected a joined program task and up to 64 public report handles from this run.".into()));
-            }
-            return;
-        };
-        commands.entity(called.call).insert(inputs);
-    }
     let defaulted = (args.model.is_none() && defaults.model.is_some())
         || (args.tools.is_none() && defaults.tools.is_some());
     let request = SpawnSubagent {

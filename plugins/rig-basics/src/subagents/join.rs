@@ -1,91 +1,14 @@
 //! A task can keep its call open for the native report. The worker still
 //! belongs to the parent agent, even if the calling program exits.
 
-use crate::agent_picker::{Evidence, TeamFact};
-use rig_core::effect::Answered;
 use rig_harness::prelude::*;
 
 use super::lifecycle::{StoppedEarly, final_answer};
 use super::spawn::Brief;
 use super::{Awaiting, Awaits, Lifecycle, ORIGIN, Report, Request, answered, refused};
 
-#[derive(Component)]
-pub(super) struct Inputs {
-    pub(super) run: Entity,
-    pub(super) workers: std::collections::BTreeSet<Entity>,
-}
-
-#[derive(Component)]
-pub(super) struct Published {
-    pub(super) run: Entity,
-    pub(super) request: RequestId,
-}
-
-// Publish only a successful settled result, never an answer held in Review.
-fn publish(
-    settled: On<Add<Settled>>,
-    calls: Query<(&Inputs, &Join, &Awaits, &Outcome), ToolCalls>,
-    mut commands: Commands,
-) {
-    if let Ok((inputs, join, worker, outcome)) = calls.get(settled.entity)
-        && let Ok(Answered::ToolResult { result }) = &outcome.0
-        && result.is_success()
-    {
-        commands.entity(worker.0).try_insert(Published {
-            run: inputs.run,
-            request: join.request.id.clone(),
-        });
-    }
-}
-
-#[derive(Component)]
-struct Declaration;
-
-fn declare(
-    added: On<Add<Join>>,
-    declarations: Query<(&Inputs, &Awaits), Without<Outcome>>,
-    sources: Query<&Published>,
-    mut commands: Commands,
-) {
-    if let Ok((inputs, &Awaits(worker))) = declarations.get(added.entity) {
-        for &source in &inputs.workers {
-            if sources
-                .get(source)
-                .is_ok_and(|receipt| receipt.run == inputs.run)
-            {
-                commands.spawn((
-                    Declaration,
-                    ChildOf(worker),
-                    TeamFact {
-                        from: worker,
-                        relation: TeamFact::DECLARED_INPUT.into(),
-                        to: source,
-                        source: format!("task · program {}", inputs.run),
-                        evidence: Evidence::Declared,
-                    },
-                ));
-            }
-        }
-    }
-}
-
-fn forget(
-    removed: On<Remove<Published>>,
-    facts: Query<(Entity, &TeamFact), With<Declaration>>,
-    mut commands: Commands,
-) {
-    for (entity, fact) in &facts {
-        if fact.to == removed.entity {
-            commands.entity(entity).try_despawn();
-        }
-    }
-}
-
 pub(super) fn add(app: &mut App) {
-    app.add_observer(declare)
-        .add_observer(publish)
-        .add_observer(forget)
-        .add_observer(track)
+    app.add_observer(track)
         .add_observer(delivery)
         .add_observer(follow_successor::<Tracked>)
         .add_observer(worker_removed);
@@ -181,7 +104,7 @@ fn delivery(
         Has<Report>,
         Has<Outcome>,
     )>,
-    mut calls: Query<(&mut Join, &mut Decision, Has<Inputs>), Without<Outcome>>,
+    mut calls: Query<(&mut Join, &mut Decision), Without<Outcome>>,
     idle: Query<(), (With<Agent>, Without<ActiveTurn>)>,
     mut commands: Commands,
 ) {
@@ -203,7 +126,7 @@ fn delivery(
             ));
         }
     }
-    let Ok((mut join, mut decision, public)) = calls.get_mut(mail.call) else {
+    let Ok((mut join, mut decision)) = calls.get_mut(mail.call) else {
         return;
     };
     if join.result.is_some() || decision.is_decided() {
@@ -214,9 +137,6 @@ fn delivery(
     } else {
         let text = message.joined_text();
         match mail.kind {
-            Kind::Report { success: true } if public => {
-                answered(serde_json::json!({"handle": join.request.id.0, "text": text}).to_string())
-            }
             Kind::Report { success: true } => answered(text),
             _ => refused(text),
         }

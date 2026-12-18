@@ -24,8 +24,6 @@ use rig_harness_protocol::fs;
 use rig_harness_protocol::launch::Launch;
 use rig_harness_protocol::{Home, REFUSED_EXIT_CODE};
 
-mod workflow;
-
 use super::project::{
     CORE_CRATES, Manifest, PACKAGE, RigSource, crate_dir, foreign_rig_crate, quoted, quoted_path,
     rig_patch, rig_version,
@@ -83,12 +81,6 @@ pub const USAGE: &str =
                          staging the build, and name the plugins whose
                          systems in one agent-loop stage use the same data
                          with no order between them.
-  rig plugin probe-workflow <name> <revision>
-                         Agent only, after approval: run a trusted native
-                         workflow probe offline, with framed input and JSON output.
-  rig plugin stage-workflow <name> <revision> <attempt>
-                         Agent only, after approval: build a private trial
-                         without editing settings.
 ";
 
 /// Runs `rig plugin` with `args`, the words after `plugin`.
@@ -111,10 +103,6 @@ pub fn run(launch: &Launch, args: &[&str]) -> Result<ExitCode, Box<dyn Error>> {
         ["disable", type_path] => enable(home, type_path, false),
         ["check"] => check(home, source),
         ["check", "--build"] => check(home, source).and_then(|()| check_build(launch)),
-        ["probe-workflow", name, revision] => workflow::probe(launch, name, revision),
-        ["stage-workflow", name, revision, attempt] => {
-            workflow::stage(launch, name, revision, attempt)
-        }
         _ => {
             eprint!("usage:\n{USAGE}");
             return Ok(ExitCode::from(REFUSED_EXIT_CODE));

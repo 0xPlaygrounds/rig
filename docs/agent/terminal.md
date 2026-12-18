@@ -73,7 +73,7 @@ row shows the status line:
 - the model and the reasoning setting,
 - what the agent is doing, and for how long
   ([If rig seems stuck](context.md#if-rig-seems-stuck)),
-- the shown agent's tokens, its helpers' included: uncached input, output
+- the shown agent's tokens: uncached input, output
   and cache reads (`/usage` shows cache writes and reasoning),
 - its cost: the provider's figure, else the catalog's list price, with `+`
   when some calls had no price,
@@ -138,7 +138,7 @@ stays still.
 ## Budget
 
 The optional `rig_basics::budget::BudgetPlugin` bounds what a session
-spends, helpers included:
+spends:
 
 ```bash
 rig plugin enable rig_basics::budget::BudgetPlugin
@@ -153,10 +153,10 @@ sessions.
 - A model call in flight then is cancelled. It counts what its provider
   reported, else an estimate, so the bill can pass the limit by about that
   call.
-- After a stopped call or a helper whose spend is not known, the next model
-  call is refused until you set `/budget` again.
-- `RIG_BUDGET_USD` and `RIG_BUDGET_TOKENS`, which a helper gets from its
-  parent, hold a run the same way, and their refusal names them.
+- After a stopped call whose spend is not known, the next model call is
+  refused until you set `/budget` again.
+- `RIG_BUDGET_USD` and `RIG_BUDGET_TOKENS` hold a run the same way, and
+  their refusal names them.
 - Dollars count only priced calls. A subscription model's call, such as a
   `chatgpt/*` one, has no price, so bound those by tokens.
 

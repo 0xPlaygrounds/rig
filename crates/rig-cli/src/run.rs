@@ -43,21 +43,18 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use rig_harness_protocol::end::AgentEnd;
+use rig_harness_protocol::fs;
 use rig_harness_protocol::launch::{AbsPath, Agent, Carry, Launch, Purpose};
 use rig_harness_protocol::{
     AgentDescription, DescribedSecret, Home, Invocation, REFUSED_EXIT_CODE, RunDir,
     SIGNAL_EXIT_CODE, SessionDir, SessionId, Stamp, StartReason, secret_variable,
 };
-use rig_harness_protocol::{fs, workflow};
 
 use super::build::{self, BuildFailure, BuildOutput, FailedAt, Staging};
 use super::update;
 use super::{LONG_VERSION, locks};
 
 pub(crate) mod stop;
-pub(super) mod workflow_trial;
-
-use workflow_trial::WorkflowTrial;
 
 /// How often the launcher looks for the ready file while the agent runs.
 const POLL: Duration = Duration::from_millis(100);
@@ -296,7 +293,6 @@ fn run_agent(
     };
     let mut args = invocation.to_args();
     let legacy = super::legacy::warnings(home);
-    let mut workflow_trial: Option<WorkflowTrial> = None;
     loop {
         // The launch keeps answers across restarts, including a re-exec.
         // A headless command can still have someone at the terminal.
@@ -337,11 +333,6 @@ fn run_agent(
             version: LONG_VERSION,
             launcher: Some(installed),
         });
-        let child_token = SessionId::generate();
-        command.env(workflow::RELOAD_ENV, child_token.as_str());
-        if let Some(trial) = &workflow_trial {
-            command.env(workflow::TRIAL_ENV, trial.id.as_str());
-        }
         let mut watch = stop::Watch::start();
         let mut child = match command.spawn() {
             Ok(child) => child,
@@ -357,14 +348,9 @@ fn run_agent(
                     "warning: the new build cannot be started, so the previous build runs: {why}"
                 );
                 running.current = previous;
-                if workflow_trial.take().is_some() {
-                    launch.carry.notice =
-                        Some("The workflow trial could not start. It was not installed.".into());
-                }
                 continue;
             }
         };
-        let spawned = std::time::Instant::now();
         // Only the first start follows the notice, the failed build and a
         // moved session.
         claimed.moved = None;
@@ -385,23 +371,9 @@ fn run_agent(
                 watch.pass_on(&mut child);
                 exited = child.try_wait()?;
             }
-            if !started
-                && run.heard_ready()
-                && workflow_trial.as_mut().is_none_or(|trial| {
-                    exited.is_none() && stop::heard().is_none() && trial.poll(home)
-                })
-            {
+            if !started && run.heard_ready() {
                 started = true;
                 launch.carry.warned = true;
-            }
-            if !started
-                && workflow_trial.is_some()
-                && exited.is_none()
-                && spawned.elapsed() >= Duration::from_secs(60)
-            {
-                child.kill()?;
-                exited = Some(child.wait()?);
-                eprintln!("The workflow trial did not finish startup. It was not installed.");
             }
             let promoted = if started {
                 promote(home, &mut running.current)
@@ -434,10 +406,9 @@ fn run_agent(
         };
         // Persist a deferred working directory only once the agent actually
         // started or completed without refusing the run.
-        let was_workflow = workflow_trial.take().is_some();
         let accepted = match left.end {
             AgentEnd::Refused(_) => false,
-            AgentEnd::Quit | AgentEnd::Reload | AgentEnd::Switch(_) => started || !was_workflow,
+            AgentEnd::Quit | AgentEnd::Reload | AgentEnd::Switch(_) => true,
             AgentEnd::Signal | AgentEnd::Failed(_) => started,
         };
         if accepted {
@@ -451,11 +422,7 @@ fn run_agent(
             trial: running.current.is_trial(),
             previous: running.previous.is_some(),
         };
-        let step = if was_workflow && !started && !left.heard {
-            Step::RollBack
-        } else {
-            next(&runs, &left)
-        };
+        let step = next(&runs, &left);
         // A reload that restarts under this launcher leaves the jobs
         // running, listed for the next build to take over. Best effort: a
         // list that cannot be read must not keep the terminal from being
@@ -496,24 +463,6 @@ fn run_agent(
                     {
                         *prompt = String::new();
                         args = invocation.to_args();
-                    }
-                    if !switched && left.ready && left.end == AgentEnd::Reload {
-                        match WorkflowTrial::take(&launch, run, &claimed.id, &child_token) {
-                            Ok(Some((current, trial))) => {
-                                running = Running {
-                                    current,
-                                    previous: Some(running.current),
-                                };
-                                workflow_trial = Some(trial);
-                                continue;
-                            }
-                            Err(error) => {
-                                launch.carry.notice =
-                                    Some(format!("Cannot activate workflow: {error}"));
-                                continue;
-                            }
-                            Ok(None) => {}
-                        }
                     }
                     let Running { current, previous } = running;
                     let current = if rejected { previous } else { Some(current) };
@@ -566,13 +515,7 @@ fn run_agent(
                 if let Some(previous) = running.previous.take() {
                     running.current = previous;
                 }
-                let message = if was_workflow {
-                    format!(
-                        "The workflow trial stopped during startup ({status}). It was not installed."
-                    )
-                } else {
-                    rolled_back(status, &claimed.session.log())
-                };
+                let message = rolled_back(status, &claimed.session.log());
                 screen.restore();
                 eprintln!("{message}");
                 kept_screen = false;

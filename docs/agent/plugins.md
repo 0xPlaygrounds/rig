@@ -23,9 +23,8 @@ generated crate compiles again, and a plugin's own crate the first time it
 is on. Turning the terminal view on or off also rebuilds `rig-basics` and
 what depends on it.
 
-Only your `settings.toml` says which plugins run. A helper, `/reload` and
-anything else a session starts run the same home's build, as the settings
-are then.
+Only your `settings.toml` says which plugins run. `/reload` and anything
+else a session starts run the same home's build, as the settings are then.
 
 ## Quick reference
 
@@ -79,7 +78,7 @@ off.
 ### Plugins that depend on others
 
 A plugin another adds in its own `build` runs whatever its choice.
-Subagents adds Approvals, and Budget and Helpers add Usage.
+Subagents adds Approvals, and Budget adds Usage.
 
 Some plugins do nothing without another:
 
@@ -300,8 +299,6 @@ the details.
 | [`rig-bridge`](../../plugins/rig-bridge) | `rig_bridge::BridgePlugin` | `claude-code/*`, `grok-build/*`, `antigravity/*`, `codex/*`, `muse/*` and `copilot-cli/*` models, answered by the Claude Code, Grok Build, Antigravity, Codex, Meta AI Muse and GitHub Copilot programs with the sign-ins those programs already have. Each program is run for inference alone, without its own tools, instructions or memory, and calls rig's tools, which rig runs. Its README says what each program is left with. |
 | [`rig-mcp-client`](../../plugins/rig-mcp-client) | `rig_mcp_client::McpPlugin` | The tools of MCP servers, stdio or streamable HTTP, named in `$RIG_HOME/mcp.json` and in the project's `.rig/mcp.json`, which start with no question. Its README covers the file format, `/mcp`, `--tools`, which can name an MCP server's tools in every front, and `approval::McpApprovalPlugin`, which asks before a project's server starts. |
 | [`rig-acp`](../../plugins/rig-acp) | `rig_acp::AcpPlugin` | `rig acp`, which serves the Agent Client Protocol on stdin and stdout, so an editor such as Zed uses rig's models, tools, sessions and slash commands. Its README has the editor's settings. |
-| [`rig-rust-codemode`](../../plugins/rig-rust-codemode) | `rig_rust_codemode::RustCodeModePlugin` | `cargo` runs project commands or persistent Rust utilities with tool calls and optional [joined teams](tools.md#subagents). Not sandboxed. |
-| [`rig-steel`](../../plugins/rig-steel) | `rig_steel::SteelPlugin` | [Code mode](#code-mode): a `run_steel` tool whose program calls the model's tools. |
 | [`rig-watch`](../../plugins/rig-watch) | `rig_watch::WatchPlugin` | The `watch` tool and `/watch`. The agent says which files it waits on and is woken when one changes, and every few minutes while none does, until it says it is done. |
 | [`rig-db-sessions`](../../plugins/rig-db-sessions) | `rig_db_sessions::DbSessionsPlugin` | Sessions kept in a SQLite file or a Postgres database, named with `--session-db` or `[db_sessions]` in `settings.toml`. A password is taken only from a secret, `PGPASSWORD` or `~/.pgpass`. Nothing changes until a database is named. |
 | [`rig-hidden-desktop-wayland`](../../plugins/rig-hidden-desktop-wayland) | `rig_hidden_desktop_wayland::HiddenDesktopWaylandPlugin` | The `desktop` and `screen` tools and `/desktop` (Linux). Launches and drives GUI apps and disposable Firefox profiles on an isolated headless Wayland desktop with persistent virtual input, inline PNG screenshots, and crash-safe teardown. |
@@ -316,64 +313,7 @@ Some of `rig-basics`' own optional plugins:
 | Plugin | Type path | Where it is described |
 | --- | --- | --- |
 | Subagents | `rig_basics::subagents::SubagentsPlugin` | [Subagents](tools.md#subagents) |
-| Review desk | `rig_basics::review_desk::ReviewDeskPlugin` | [Read-only review workflows](tools.md#review-workflows). Adds Subagents. |
 | Forks | `rig_basics::sessions::forks::ForksPlugin` | [Forks and rewind](sessions.md#forks-and-rewind) |
 | Redaction | `rig_basics::redact::RedactPlugin` | [Redaction](sessions.md#redaction) |
 | Budget | `rig_basics::budget::BudgetPlugin` | [Budget](terminal.md#budget) |
-| Helpers | `rig_basics::helpers::HelpersPlugin` | [Helpers](scripting.md#helpers) |
 | Effect log | `rig_basics::telemetry::effect_log::EffectLogPlugin` | [Files](files.md#sign-in-and-sessions) |
-
-## Code mode
-
-[Rust code mode](../../plugins/rig-rust-codemode) adds `cargo` for the
-current project and persistent utilities in `$RIG_HOME/rust`. Use `read`,
-`write` and `edit` for the source. With Subagents, a program can collect a worker's final report even when the
-worker delegates again. See the [shared evidence example](../../plugins/rig-rust-codemode/examples/teams)
-for a Rust plan and the equivalent Bevy Scene Notation composition.
-
-For Scheme, use the optional [`rig-steel`](../../plugins/rig-steel) plugin: a
-`run_steel` tool whose [Steel](https://github.com/mattwparas/steel)
-(Scheme) program calls the model's tools, loops and branches on what they
-return, in a sandbox. Enable it with
-`rig plugin enable rig_steel::SteelPlugin`, or:
-
-```toml
-[plugins]
-enable = ["rig_steel::SteelPlugin"]
-```
-
-A program that reads three files and gathers their first lines:
-
-```scheme
-(define paths (list "crates/a/src/lib.rs" "crates/b/src/lib.rs" "crates/c/src/lib.rs"))
-(string-join (map (lambda (path) (call-tool "read" (hash 'path path 'limit 1))) paths) "\n")
-```
-
-### With subagents
-
-With Subagents on as well
-(`rig plugin enable rig_basics::subagents::SubagentsPlugin`), a program
-also spawns agents (`spawn-agent`), sends them requests (`send`) and waits
-for their answers (`reply`), and `/agents` shows them. Without Subagents
-those functions refuse and the tool's description leaves them out.
-
-A fan-out that reviews three directories at once and gathers the findings:
-
-```scheme
-(define dirs (list "crates/a" "crates/b" "crates/c"))
-(define requests (map (lambda (dir) (send (spawn-agent "reviewer") (string-append "Review the error handling in " dir ". List each finding as file:line and one sentence."))) dirs))
-(string-join (map reply requests) "\n\n")
-```
-
-### Limits
-
-`[steel]` in `RIG_HOME/settings.toml` changes each limit, with no upper
-bound (`max_seconds` is at least 1):
-
-| Key | Default | What it bounds |
-| --- | --- | --- |
-| `max_seconds` | 60 | Seconds of execution. Waits on agents and tools are not counted. |
-| `max_calls` | 1000 | Calls to agents and tools. |
-| `max_output_bytes` | `65536` (64 KiB) | What the program prints and returns. |
-
-Esc stops a program sooner.
