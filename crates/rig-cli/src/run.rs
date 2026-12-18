@@ -57,32 +57,6 @@ use super::{LONG_VERSION, locks};
 
 pub(crate) mod stop;
 
-/// The signals that end the launcher, for its other supervisor (`rig
-/// client`): heard while this lives and passed on to the child it runs, as
-/// the agent's launcher does ([`stop::Watch`]).
-pub(crate) struct Signals(stop::Watch);
-
-impl Signals {
-    pub(crate) fn listen() -> Self {
-        Self(stop::Watch::start())
-    }
-
-    /// Passes a signal heard on to `child`, and kills it when it stays.
-    pub(crate) fn pass_on(&mut self, child: &mut std::process::Child) {
-        self.0.pass_on(child);
-    }
-
-    /// Whether a signal asked the launcher to end.
-    pub(crate) fn heard() -> bool {
-        stop::heard().is_some()
-    }
-
-    /// Ends the launcher by the signal it heard, if any.
-    pub(crate) fn end_as_heard() {
-        stop::end_as_heard();
-    }
-}
-
 /// How often the launcher looks for the ready file while the agent runs.
 const POLL: Duration = Duration::from_millis(100);
 

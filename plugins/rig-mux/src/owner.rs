@@ -49,18 +49,19 @@ const PATHS: usize = 2048;
 /// How long a walk of the project serves the readers that subscribe.
 const PATHS_FRESH: Duration = Duration::from_secs(30);
 
-/// The records of one frame, written in order or not at all.
-type Batch = Arc<Vec<Record>>;
 /// The input thread also owns a sender. Dropping only the publication
 /// handle would strand a client on its last snapshot, still able to act.
 #[derive(Clone)]
 struct Output {
-    queue: Sender<Batch>,
+    queue: Sender<Arc<Vec<Record>>>,
     socket: Arc<UnixStream>,
 }
 
 impl Output {
-    fn try_send(&self, batch: Batch) -> Result<(), crossbeam_channel::TrySendError<Batch>> {
+    fn try_send(
+        &self,
+        batch: Arc<Vec<Record>>,
+    ) -> Result<(), crossbeam_channel::TrySendError<Arc<Vec<Record>>>> {
         self.queue.try_send(batch).inspect_err(|_| {
             let _ = self.socket.shutdown(Shutdown::Both);
         })
@@ -82,7 +83,7 @@ struct Input {
     event: Event,
 }
 
-fn one(record: Record) -> Batch {
+fn one(record: Record) -> Arc<Vec<Record>> {
     Arc::new(vec![record])
 }
 
@@ -317,7 +318,7 @@ struct Owner {
     /// gives back goes to it alone.
     authors: HashMap<Entity, Output>,
     /// The last walk of the project, and when.
-    paths: Arc<Mutex<Option<(Instant, Batch)>>>,
+    paths: Arc<Mutex<Option<(Instant, Arc<Vec<Record>>)>>>,
 }
 
 impl Drop for Owner {
@@ -476,7 +477,7 @@ fn attach(
         },
     )?;
     stream.set_read_timeout(None)?;
-    let (queue, out) = bounded::<Batch>(BEHIND);
+    let (queue, out) = bounded::<Arc<Vec<Record>>>(BEHIND);
     let from = Output {
         queue,
         socket: Arc::new(stream.try_clone()?),
@@ -655,7 +656,7 @@ fn relative_paths(root: &Path, files: &[PathBuf], limit: usize) -> (Vec<String>,
 /// Sends `to` the project's paths, walked off the main thread unless a
 /// walk of the last [`PATHS_FRESH`] is kept. A walk that fails sends none.
 fn send_paths(
-    kept: &Arc<Mutex<Option<(Instant, Batch)>>>,
+    kept: &Arc<Mutex<Option<(Instant, Arc<Vec<Record>>)>>>,
     workspace: Arc<dyn Workspace>,
     root: PathBuf,
     to: Output,
@@ -1183,7 +1184,7 @@ fn publish(
             sequence: owner.sequence,
             state: state.clone(),
         });
-        let batch: Batch = Arc::new(records);
+        let batch = Arc::new(records);
         owner
             .readers
             .retain(|peer| peer.try_send(batch.clone()).is_ok());
@@ -1200,7 +1201,7 @@ fn publish(
             sequence: owner.sequence,
             state,
         });
-        let batch: Batch = Arc::new(records);
+        let batch = Arc::new(records);
         for peer in owner.pending.drain(..) {
             if peer.try_send(batch.clone()).is_ok() {
                 owner.readers.push(peer);

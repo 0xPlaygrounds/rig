@@ -36,7 +36,7 @@ use rig_harness_protocol::launch::{Agent, Carry, Launch, Purpose};
 use rig_harness_protocol::{Home, RunDir, fs, is_free};
 
 use super::project::RigSource;
-use super::run::Signals;
+use super::run::stop;
 use super::{COMMIT, LONG_VERSION, build};
 
 mod generate;
@@ -246,10 +246,6 @@ fn promote(layout: &Layout, build: &Path) -> std::io::Result<()> {
     fs::rename(&temporary, good)
 }
 
-/// The command that builds the client into [`Layout::artifact`]: `live`
-/// with its output on this process's stderr, else in [`Layout::build_log`].
-type MakeBuild<'a> = &'a dyn Fn(bool) -> Result<Command, Box<dyn Error>>;
-
 /// Writes the client project from the client's settings and returns cargo
 /// building it.
 fn cargo_build(launch: &Launch, layout: &Layout, live: bool) -> Result<Command, Box<dyn Error>> {
@@ -288,7 +284,7 @@ struct Building {
 /// Starts a build; `None` while another supervisor builds.
 fn start_build(
     layout: &Layout,
-    make: MakeBuild<'_>,
+    make: &dyn Fn(bool) -> Result<Command, Box<dyn Error>>,
     live: bool,
 ) -> Result<Option<Building>, Box<dyn Error>> {
     let lock = lock_file(&layout.build_lock())?;
@@ -305,7 +301,10 @@ fn start_build(
 
 /// Builds the client before its first start, waiting for another
 /// supervisor's build first.
-fn build_first(layout: &Layout, make: MakeBuild<'_>) -> Result<File, Box<dyn Error>> {
+fn build_first(
+    layout: &Layout,
+    make: &dyn Fn(bool) -> Result<Command, Box<dyn Error>>,
+) -> Result<File, Box<dyn Error>> {
     let mut said = false;
     let mut building = loop {
         if let Some(building) = start_build(layout, make, true)? {
@@ -408,7 +407,7 @@ fn supervise(
     launch: &Launch,
     layout: &Layout,
     args: &[&str],
-    make: MakeBuild<'_>,
+    make: &dyn Fn(bool) -> Result<Command, Box<dyn Error>>,
 ) -> Result<ExitCode, Box<dyn Error>> {
     make_private(&layout.root)?;
     let mut run = Run::hold(layout)?;
@@ -440,7 +439,7 @@ fn supervise(
     let args: Vec<OsString> = args.iter().map(OsString::from).collect();
     let messages = RunDir::at(&run.dir);
     let handoff = run.file(HANDOFF);
-    let mut signals = Signals::listen();
+    let mut signals = stop::Watch::start();
     let code = loop {
         messages.clear_messages()?;
         for file in [RELOAD, BUILD, CUTOVER] {
@@ -526,7 +525,7 @@ fn supervise(
             build.cargo.kill().ok();
             build.cargo.wait().ok();
         }
-        if Signals::heard() {
+        if stop::heard().is_some() {
             break code_of(status);
         }
         // Ready, and ended before the supervisor looked.
@@ -567,7 +566,7 @@ fn supervise(
     };
     drop(signals);
     drop(run);
-    Signals::end_as_heard();
+    stop::end_as_heard();
     Ok(code)
 }
 
