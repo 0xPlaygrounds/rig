@@ -278,6 +278,7 @@ fn a_resumed_conversations_prompts_come_first_filtered_and_are_not_saved_again()
         file: Some(files.clone()),
         unsaved: Vec::new(),
         failed: None,
+        read: Default::default(),
     };
     app.add_systems(
         TuiKeys,
@@ -356,6 +357,7 @@ fn rewriting_history_deduplicates_entries_by_last_occurrence() {
         file: Some(files.clone()),
         unsaved: vec!["use sk-1".into(), "middle".into(), "use sk-2".into()],
         failed: None,
+        read: Default::default(),
     };
     history.rewrite(|prompt| prompt.contains("sk-").then(|| "use ‹SECRET›".to_owned()));
     assert_eq!(history.entries, ["middle", "use ‹SECRET›"]);
@@ -421,6 +423,7 @@ fn flaky_history_app(
         file: Some(files.clone()),
         unsaved: unsaved.iter().map(|s| (*s).to_owned()).collect(),
         failed: None,
+        read: Default::default(),
     });
     (app, flaky, files)
 }

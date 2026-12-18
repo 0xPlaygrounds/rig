@@ -22,8 +22,11 @@
 //! ```
 
 mod build;
+#[cfg(target_os = "linux")]
+mod client;
 mod legacy;
 mod locks;
+mod mux;
 mod plugin;
 mod project;
 mod run;
@@ -69,6 +72,9 @@ Headless, for scripts and agents: `rig -p \"task\"` answers and exits,
 stdin; `rig help-agents` says how.
 
   rig                    Build the agent if needed and run it in a new session.
+  rig --window           Run the native client of supervised sessions (Linux).
+  rig --terminal         Stay in the terminal even on a graphical desktop.
+  rig mux list           List running and saved sessions and environment id.
   rig <command> [args…]  Build the agent if needed and run a plugin's command.
   rig build              Regenerate the agent project, build it, and stage the
                          new binary for the next start. The agent holds only
@@ -138,6 +144,8 @@ pub fn main() -> ExitCode {
     };
     let home = launch.home();
     let (safe, args) = run::safe_flag(args);
+    let terminal = args.strip_prefix(&["--terminal"]);
+    let args = terminal.unwrap_or(&args);
     if safe
         && let Some(&first) = args.first()
         && (RESERVED_COMMANDS.contains(&first)
@@ -145,7 +153,40 @@ pub fn main() -> ExitCode {
     {
         return run::refused("`--safe` only goes with a start of the agent");
     }
-    let result = match args.as_slice() {
+    #[cfg(target_os = "linux")]
+    if !safe
+        && terminal.is_none()
+        && (args.is_empty() && launch.terminal
+            || matches!(args.first(), Some(&"--window" | &"client")))
+    {
+        let explicit = !args.is_empty();
+        let enabled = rig_harness_protocol::config::chosen(&home)
+            .is_ok_and(|p| p.on.iter().any(|name| name == "rig_mux::OwnerPlugin"));
+        if explicit && !enabled {
+            return run::refused(
+                "enable the session owner first: rig plugin enable rig_mux::OwnerPlugin",
+            );
+        }
+        if enabled && launch.display.as_ref().is_some_and(display_available) {
+            let rest = args.get(1..).unwrap_or_default();
+            if !matches!(rest, [] | ["--resume" | "-r", _]) {
+                return run::refused(
+                    "use rig --window [--resume ID] without a print, command or other front",
+                );
+            }
+            return client::run(&launch, rest).unwrap_or_else(|failure| {
+                eprintln!("rig: {failure}");
+                ExitCode::FAILURE
+            });
+        }
+        if explicit {
+            return run::refused(
+                "cannot reach the display. Check WAYLAND_DISPLAY or DISPLAY, or run rig --terminal",
+            );
+        }
+    }
+    let result = match args {
+        ["mux", action @ ..] => mux::run(&launch, action),
         ["build"] => build::build(&launch).map(|()| ExitCode::SUCCESS),
         ["update"] => Ok(update::update(&launch)),
         ["plugin", command @ ..] => plugin::run(&launch, command),
@@ -165,12 +206,65 @@ pub fn main() -> ExitCode {
             Ok(ExitCode::SUCCESS)
         }
         ["help", command] => Ok(help(&home, command)),
-        _ => run::run(launch, &args, safe),
+        _ => run::run(launch, args, safe),
     };
     result.unwrap_or_else(|failure| {
         eprintln!("error: {failure}");
         ExitCode::FAILURE
     })
+}
+
+#[cfg(target_os = "linux")]
+fn display_available(display: &rig_harness_protocol::launch::Display) -> bool {
+    use rig_harness_protocol::launch::Display;
+    use socket2::{Domain, SockAddr, Socket, Type};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+    use std::path::Path;
+    use std::time::Duration;
+
+    let local = |path: &Path| {
+        SockAddr::unix(path)
+            .and_then(|address| {
+                let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+                socket.set_nonblocking(true)?;
+                socket.connect(&address)
+            })
+            .is_ok()
+    };
+    match display {
+        Display::Wayland(path) => path.is_absolute() && local(path),
+        Display::X11(name) => {
+            let Some((host, screen)) = name.rsplit_once(':') else {
+                return false;
+            };
+            let number = screen.split_once('.').map_or(screen, |(number, _)| number);
+            let Ok(number) = number.parse::<u16>() else {
+                return false;
+            };
+            match host {
+                "" | "unix" => {
+                    let path = format!("/tmp/.X11-unix/X{number}");
+                    local(Path::new(&format!("\0{path}"))) || local(Path::new(&path))
+                }
+                "localhost" | "127.0.0.1" | "[::1]" => {
+                    let Some(port) = 6000u16.checked_add(number) else {
+                        return false;
+                    };
+                    let listening = |ip| {
+                        TcpStream::connect_timeout(
+                            &SocketAddr::new(ip, port),
+                            Duration::from_millis(100),
+                        )
+                        .is_ok()
+                    };
+                    (host != "[::1]" && listening(Ipv4Addr::LOCALHOST.into()))
+                        || (host != "127.0.0.1" && listening(Ipv6Addr::LOCALHOST.into()))
+                }
+                // Never make an extra connection to a remote X server.
+                _ => true,
+            }
+        }
+    }
 }
 
 /// The launch of the launcher at `launcher` on `home`, with nobody at its

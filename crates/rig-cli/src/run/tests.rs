@@ -547,7 +547,10 @@ printf 'rig-describe 1\\ncommand\\tstats\\t-\\theadless\\tsession\\tCount\\n' > 
     assert_eq!(old.current.description, AgentDescription::default());
     let unknown = first.invocation(&["statz"]).err().unwrap_or_default();
     assert!(
-        unknown.ends_with("commands: build, update, plugin, help, help-agents, stats"),
+        unknown.ends_with(&format!(
+            "commands: {}, stats",
+            rig_harness_protocol::RESERVED_COMMANDS.join(", ")
+        )),
         "{unknown}"
     );
 }
@@ -2596,4 +2599,62 @@ fn a_refused_resume_after_a_newer_build_leaves_the_staged_build() {
         ),
         (vec![id.clone()], vec![id.clone()], vec![id])
     );
+}
+
+/// The owner front (`rig mux`) runs as a view though nobody is at a
+/// terminal: its launcher follows a reload in the same session and a
+/// switch to another, says before each start that it holds the session,
+/// and leaves the screen its agent claimed alone.
+#[cfg(unix)]
+#[test]
+fn an_owner_front_runs_as_a_view_without_a_terminal_and_says_what_it_holds() {
+    let home = builds("mux-owner", "", "");
+    let other = need_ok!(home.saved_session());
+    let note = || {
+        sh("echo \"$RIG_SESSION $RIG_START \
+            $(ls \"$RIG_HOME/mux/$RIG_SESSION\")\" >> \"$RIG_HOME/started\"")
+    };
+    let agent = fake_agent::script(&[
+        &[
+            note(),
+            Step::Ready,
+            Step::Screen,
+            Step::End(AgentEnd::Reload),
+        ],
+        &[
+            note(),
+            Step::Ready,
+            Step::End(AgentEnd::Switch(Some(other.clone()))),
+        ],
+        &[note(), Step::Ready],
+    ]);
+    need_ok!(write_both_builds(&home, &agent));
+    let owner = Invocation {
+        flags: vec![(mux::OWNER_FLAG.to_owned(), None)],
+        ..Invocation::default()
+    };
+    let ended = need_ok!(run_claimed(&home, Start::New, owner, true));
+    assert_eq!(ended.code, ExitCode::SUCCESS);
+    assert!(!ended.screen.taken, "an owner's launcher has no screen");
+    let record = format!("holder.{}", std::process::id());
+    let started = read_home(&home, "started");
+    let starts: Vec<Vec<&str>> = started
+        .lines()
+        .map(|line| line.split(' ').collect())
+        .collect();
+    assert_eq!(starts.len(), 3, "{started}");
+    let field = |start: usize, field: usize| starts.get(start)?.get(field).copied();
+    assert_eq!(
+        (field(0, 1), field(1, 1), field(2, 1)),
+        (Some("new"), Some("reloaded"), Some("resumed"))
+    );
+    assert_eq!(field(0, 0), field(1, 0), "a reload stays in its session");
+    assert_eq!(field(2, 0), Some(other.as_str()));
+    for start in 0..3 {
+        assert_eq!(field(start, 2), Some(record.as_str()), "{started}");
+    }
+    // The records go with the sessions the launcher left.
+    for session in [field(0, 0), field(2, 0)].into_iter().flatten() {
+        assert!(!home.root().join("mux").join(session).join(&record).exists());
+    }
 }

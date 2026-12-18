@@ -94,6 +94,7 @@ pub(crate) fn needs_redraw(
             Changed<ForkedFrom>,
             Changed<Replaced>,
             Changed<ActiveTurn>,
+            Changed<AttachedTurn>,
             Changed<Calls>,
             Changed<StatusItems>,
             Changed<TuiPanel>,
@@ -265,6 +266,10 @@ pub(crate) fn lay_out_fitted(world: &mut World, panels: &mut QueryState<Ref<TuiP
 /// as tall as what it shows.
 pub(crate) fn layout(
     screens: (Option<Res<Tui>>, Option<Res<TuiTestScreen>>),
+    #[cfg(feature = "window")] window: Query<
+        &bevy_terminal_ratatui::RatatuiTerminal,
+        With<super::window::WindowScreen>,
+    >,
     (view, previewed): (
         Res<TuiView>,
         Query<(Entity, &PickerInput), With<PickPreview>>,
@@ -282,6 +287,9 @@ pub(crate) fn layout(
     let size = match screens {
         (Some(tui), _) => tui.terminal.size().ok(),
         (None, Some(test)) => Some(test.size()),
+        #[cfg(feature = "window")]
+        (None, None) => window.single().ok().and_then(|screen| screen.size().ok()),
+        #[cfg(not(feature = "window"))]
         (None, None) => None,
     };
     let Some(size) = size else {
@@ -310,6 +318,16 @@ pub(crate) fn layout(
         due: true,
         picker: previewed.map(|_| screen),
     };
+}
+
+/// Live facts of a turn executing in another process. A client attaches
+/// this to the shown agent instead of creating executable tool requests.
+#[derive(Component, Default)]
+pub struct AttachedTurn {
+    /// Per-call state and any output already available.
+    pub calls: BTreeMap<CallRef, (CallState, String)>,
+    /// The latest answer still streaming.
+    pub partial: Option<Partial>,
 }
 
 /// What the transcript reads of where a turn's tool calls stand.
@@ -458,6 +476,7 @@ struct LayoutSources<'w, 's> {
     /// The agents forked from another.
     forks: Query<'w, 's, &'static ForkedFrom>,
     active: Query<'w, 's, &'static ActiveTurn>,
+    attached: Query<'w, 's, &'static AttachedTurn>,
     turns: Query<'w, 's, &'static Calls>,
     /// The replies streaming in that nothing superseded, such as a race's
     /// running members.
@@ -579,6 +598,15 @@ fn lay_out_transcript(
             }
         }
     }
+    let attached = agent.and_then(|(entity, _)| Some((entity, from.attached.get(entity).ok()?)));
+    if let Some((_, turn)) = attached {
+        for (at, (state, output)) in &turn.calls {
+            calls.insert(*at, state.clone());
+            if !output.is_empty() {
+                outputs.insert(*at, output.clone());
+            }
+        }
+    }
     let forked_from = agent.and_then(|(entity, _)| from.forks.get(entity).ok());
     let children = agent
         .map(|(_, id)| facts.children(&from.live_calls(), &id.0, forked_from))
@@ -651,7 +679,8 @@ fn lay_out_transcript(
                 .into_iter()
                 .flat_map(Calls::iter)
                 .rev()
-                .find_map(|call| Some((call, from.partials.get(call).ok()?)));
+                .find_map(|call| Some((call, from.partials.get(call).ok()?)))
+                .or_else(|| attached.and_then(|(agent, t)| Some((agent, t.partial.as_ref()?))));
             if let Some((call, partial)) = partial {
                 extra.extend(reasoning_lines(&partial.reasoning, wrap_width, theme));
                 if !partial.text.is_empty() {
@@ -887,6 +916,10 @@ pub(crate) fn light(
 /// of the editor with the keys.
 pub(crate) fn render(
     (mut tui, mut test): (Option<ResMut<Tui>>, Option<ResMut<TuiTestScreen>>),
+    #[cfg(feature = "window")] mut window: Query<
+        &mut bevy_terminal_ratatui::RatatuiTerminal,
+        With<super::window::WindowScreen>,
+    >,
     mut drew: ResMut<TuiFrame>,
     mut view: ResMut<TuiView>,
     (state, focus, choices): (Res<InputContext>, Res<KeyFocus>, Choices),
@@ -1043,6 +1076,20 @@ pub(crate) fn render(
             test.bypass_change_detection().draw(draw_frame, &repaint);
             Ok(())
         }
+        #[cfg(feature = "window")]
+        (None, None) => {
+            if let Ok(mut screen) = window.single_mut() {
+                let mut draw_frame = draw_frame;
+                screen.draw(|frame| {
+                    draw_frame(frame);
+                    if let Some(MoveTo(x, y)) = cursor {
+                        frame.set_cursor_position((x, y));
+                    }
+                });
+            }
+            Ok(())
+        }
+        #[cfg(not(feature = "window"))]
         (None, None) => Ok(()),
     };
     drew.set_if_neq(areas);

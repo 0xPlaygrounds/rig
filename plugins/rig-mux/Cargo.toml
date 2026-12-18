@@ -1,0 +1,23 @@
+[package]
+name = "rig-mux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+repository = "https://github.com/0xPlaygrounds/rig"
+description = "Attach to a supervised Rig session without owning its execution loop."
+
+[features]
+default = ["owner"]
+owner = ["dep:bevy_ecs", "dep:crossbeam-channel"]
+
+[lints]
+workspace = true
+
+[target.'cfg(unix)'.dependencies]
+bevy_ecs = { workspace = true, optional = true }
+crossbeam-channel = { workspace = true, optional = true }
+rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.2" }
+serde = { workspace = true, features = ["derive", "rc"] }
+serde_json = { workspace = true }
+uuid = { workspace = true, features = ["v4", "serde"] }

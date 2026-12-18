@@ -331,8 +331,16 @@ impl TuiTestScreen {
     }
 }
 
-/// Whether the view has a screen to draw to: the terminal, or a test's.
-pub(crate) fn has_screen(tui: Option<Res<Tui>>, test: Option<Res<TuiTestScreen>>) -> bool {
+/// Whether the view has a screen to draw to: the terminal, a window, or a test's.
+pub(crate) fn has_screen(
+    tui: Option<Res<Tui>>,
+    test: Option<Res<TuiTestScreen>>,
+    #[cfg(feature = "window")] window: Query<(), With<super::window::WindowScreen>>,
+) -> bool {
+    #[cfg(feature = "window")]
+    if !window.is_empty() {
+        return true;
+    }
     tui.is_some() || test.is_some()
 }
 

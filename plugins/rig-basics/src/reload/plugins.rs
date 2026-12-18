@@ -32,7 +32,7 @@ use rig_harness::harness_protocol::config::{
     self, BUILT_IN, BuiltIn, Extra, Plugins, SettingsFile,
 };
 use rig_harness::harness_protocol::{self, Home};
-use rig_harness::pick::{Highlighted, PickPreview, Picked, Picker, TickBox, Ticked};
+use rig_harness::pick::{Highlighted, PickPreview, Picked, Picker, TickBox, TickOnAnswer, Ticked};
 use rig_harness::prelude::*;
 use rig_harness::services::RigHome;
 
@@ -550,7 +550,8 @@ fn open_list(commands: &mut Commands, list: PluginsPicker, on: &[bool], at: usiz
     // The terminal view gives the preview its half of the screen from the
     // first frame only when the picker comes with one.
     let shown = tree.about(at, on);
-    let mut list = commands.spawn((picker, PickPreview::Text(shown), list));
+    // Enter ticks, for every front; the terminal view is told in its keys.
+    let mut list = commands.spawn((picker, PickPreview::Text(shown), TickOnAnswer, list));
     #[cfg(feature = "tui")]
     list.insert(rig_tui::ChoiceKeys(vec![(
         rig_tui::crossterm::event::KeyCode::Enter,

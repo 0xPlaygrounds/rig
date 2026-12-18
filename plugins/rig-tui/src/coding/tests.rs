@@ -1,12 +1,12 @@
+use crate::{CallState, LookLine, ToolRender};
 use rig_harness::rig_core::serde_json::{Value, json};
 use rig_harness::rig_core::tool::{
     ContentHash, FileChange, FileRead, FilesChanged, FilesRead, Hunk, HunkLine, Lines, LinesShown,
     ToolContext, ToolResult, ToolResultContext,
 };
-use rig_tui::{CallState, LookLine, ToolRender};
 
 use super::{edit, read, shell, write};
-use crate::test_support::{need, tool_call};
+use crate::tests::{need, tool_call};
 
 /// What `look` draws for a `tool` call with `args` that answered `output`.
 fn drawn(look: fn(&ToolRender) -> Vec<LookLine>, tool: &str, args: Value, output: &str) -> String {

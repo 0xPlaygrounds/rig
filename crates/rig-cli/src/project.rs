@@ -145,7 +145,7 @@ pub fn crate_dir(checkout: &Path, name: &str) -> Option<PathBuf> {
 /// on, and what each of those that is a plugin crate depends on in turn.
 /// Without a checkout, [`CORE_CRATES`] and the crates of rig's plugins on.
 /// Fails when one of those crates' `Cargo.toml` cannot be read.
-fn rig_crates(
+pub(super) fn rig_crates(
     built_ins: BTreeSet<&str>,
     plugins: &Plugins,
     source: &RigSource,
@@ -462,6 +462,19 @@ fn manifest(
         }
         text.push_str(&format!("{name} = {{ {from} }}\n"));
     }
+    extra_dependencies(&mut text, plugins, source)?;
+    let used = rig_crates(built_ins, plugins, source)?;
+    profile(&mut text, plugins, source, &used);
+    Ok((text, used))
+}
+
+/// Adds to the `[dependencies]` of `text` the crate of each extra plugin
+/// that is on, once, from where its table says.
+pub(super) fn extra_dependencies(
+    text: &mut String,
+    plugins: &Plugins,
+    source: &RigSource,
+) -> Result<(), Box<dyn Error>> {
     let mut listed = BTreeSet::new();
     for extra in plugins.extras_on() {
         // A crate with several plugins is one dependency.
@@ -489,13 +502,16 @@ fn manifest(
         };
         text.push_str(&format!("{} = {{ {from} }}\n", extra.krate));
     }
-    let used = rig_crates(built_ins, plugins, source)?;
-    profile(&mut text, plugins, source, &used);
-    Ok((text, used))
+    Ok(())
 }
 
 /// Patch checkout packages and keep line tables for all editable dependencies.
-fn profile(text: &mut String, plugins: &Plugins, source: &RigSource, used: &BTreeSet<String>) {
+pub(super) fn profile(
+    text: &mut String,
+    plugins: &Plugins,
+    source: &RigSource,
+    used: &BTreeSet<String>,
+) {
     let empty = BTreeSet::new();
     let patched = if let RigSource::Local(checkout) = source {
         text.push('\n');
@@ -544,7 +560,7 @@ pub fn lexical(path: &Path) -> PathBuf {
 
 /// The dependency source of the rig crate `name`: its directory in the
 /// checkout, else this launcher's exact version on crates.io.
-fn rig_source(source: &RigSource, name: &str) -> Result<String, Box<dyn Error>> {
+pub(super) fn rig_source(source: &RigSource, name: &str) -> Result<String, Box<dyn Error>> {
     Ok(match source {
         RigSource::Local(checkout) => {
             let directory = crate_dir(checkout, name).ok_or_else(|| {

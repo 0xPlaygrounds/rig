@@ -275,6 +275,14 @@ impl TickBox {
 #[reflect(Component, Clone, Debug, Default, PartialEq)]
 pub struct Ticked(pub Vec<usize>);
 
+/// On a [`Picker`] of several whose ticks are its answer when it is left: a
+/// front's answering key ticks or unticks the highlighted item instead of
+/// answering, and closing the picker leaves with the ticks ([`Ticked`]). A
+/// front that binds keys of its own to a picker may be told the same in its
+/// own terms beside this.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TickOnAnswer;
+
 /// What a front shows beside a [`Picker`] of the plugin's, previewing the
 /// highlighted item ([`Highlighted`]): text, or a conversation drawn as a
 /// transcript, scrolled to entry `at` when given. Any plugin sets it on its

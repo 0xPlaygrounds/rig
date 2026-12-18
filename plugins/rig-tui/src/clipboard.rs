@@ -9,7 +9,7 @@ use bevy_tasks::{IoTaskPool, TaskPool};
 
 use super::editor::{Editor, MainEditor};
 use super::terminal::CopyToClipboard;
-use super::view::TuiView;
+use super::view::{LocalAttachments, TuiView};
 use rig_ecs::agent::Notice;
 use rig_ecs::requests::RequestOf;
 use rig_ecs::tasks::{Running, Wake};
@@ -152,19 +152,37 @@ pub(crate) fn warn_copy_missed(
 pub(crate) fn type_pasted(
     pasted: On<Insert<Pasted>>,
     found: Query<(&Pasted, &RequestOf)>,
-    (shown, mut view): (Res<ShownAgent>, ResMut<TuiView>),
+    (shown, mut view, local): (
+        Res<ShownAgent>,
+        ResMut<TuiView>,
+        Option<Res<LocalAttachments>>,
+    ),
     mut editors: Query<(&mut Editor, Has<MainEditor>)>,
     mut notices: MessageWriter<Notice>,
     mut commands: Commands,
 ) {
+    let local_ok = local.as_deref().is_none_or(|flag| flag.0);
     match found.get(pasted.entity) {
         Ok((Pasted(Ok(paste)), &RequestOf(editor))) => {
             if let Ok((mut input, main)) = editors.get_mut(editor) {
                 match paste {
-                    Paste::Image(path) => type_path(&mut input, path),
+                    Paste::Image(path) => {
+                        if local_ok && input.local_attachments() {
+                            type_path(&mut input, path);
+                        } else {
+                            notices.write(Notice::info(
+                                shown.0,
+                                "Local clipboard attachment is disabled for remote sessions.",
+                            ));
+                        }
+                    }
                     // As a bracketed paste, it opens no completion list.
                     Paste::Text(text) => {
-                        paste_text(&mut input, text);
+                        if local_ok {
+                            paste_text(&mut input, text);
+                        } else {
+                            input.insert(text);
+                        }
                         view.pasted |= main && !text.is_empty();
                     }
                 }
@@ -179,8 +197,12 @@ pub(crate) fn type_pasted(
 }
 
 /// Inserts pasted `text` at the cursor; dropped image files become one
-/// `@path` each, which attaches them.
+/// `@path` each, which attaches them unless local attachments are disabled.
 pub(crate) fn paste_text(editor: &mut Editor, text: &str) {
+    if !editor.local_attachments() {
+        editor.insert(text);
+        return;
+    }
     let images = dropped_images(text);
     if images.is_empty() {
         editor.insert(text);

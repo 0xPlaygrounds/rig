@@ -279,7 +279,22 @@ pub(crate) fn run_keys(world: &mut World) {
     {
         return;
     }
+    // An external update can withdraw the displayed question before this
+    // frame's input. Never retarget that burst (including a secret paste)
+    // at the draft or at a replacement the user has not seen yet.
+    let withdrawn = world
+        .get_resource::<TuiView>()
+        .and_then(|view| view.queue.first())
+        .is_some_and(|entity| world.get_entity(*entity).is_err());
     let mut events = world.resource_mut::<PendingInput>();
+    if withdrawn {
+        events.0.retain(|item| {
+            matches!(
+                item,
+                KeyInput::Event(Event::Resize(..) | Event::FocusGained | Event::FocusLost)
+            )
+        });
+    }
     let mut queue: VecDeque<KeyInput> = std::mem::take(&mut events.0).into();
     let mut main = world.query_filtered::<&Editor, With<MainEditor>>();
     let mut panes = world.query_filtered::<&mut TranscriptView, With<MainPane>>();
@@ -301,8 +316,13 @@ pub(crate) fn run_keys(world: &mut World) {
         done += 1;
         world.resource_mut::<PendingInput>().0.push(item);
         let text = main.single(world).ok().map(|input| input.text().to_owned());
+        let shown = world.get_resource::<ShownAgent>().and_then(|s| s.0);
         world.run_schedule(TuiKeys);
-        if main.single(world).ok().map(Editor::text) != text.as_deref() {
+        // Switching views restores a different editor, not an edit of the
+        // transcript selection just restored with it.
+        if shown == world.get_resource::<ShownAgent>().and_then(|s| s.0)
+            && main.single(world).ok().map(Editor::text) != text.as_deref()
+        {
             for mut transcript in panes.iter_mut(world) {
                 if transcript.selected.is_some() {
                     transcript.selected = None;
@@ -373,7 +393,7 @@ pub(crate) struct Context<'w, 's> {
     focus: ResMut<'w, KeyFocus>,
     panels: Query<'w, 's, (), With<TuiPanel>>,
     shown: Res<'w, ShownAgent>,
-    active: Query<'w, 's, (), With<ActiveTurn>>,
+    active: Query<'w, 's, (), Or<(With<ActiveTurn>, With<crate::AttachedTurn>)>>,
     scratch: Option<Res<'w, Scratch>>,
     processes: Option<Res<'w, Processes>>,
     wake: Res<'w, Wake>,
@@ -778,6 +798,14 @@ fn act(action: InputAction, target: &mut Target, context: &mut Context) {
         .find(|(_, choosing)| choosing.in_input())
         .map(|(entity, _)| entity);
     let answering = editing.filter(|ask| input.answering() == Some(*ask));
+    // The question may have vanished since the last layout. Until the
+    // queue restores the draft, no key can send this answer as a prompt.
+    if input.answering().is_some()
+        && answering.is_none()
+        && matches!(action, Do::Send | Do::Tab | Do::Stop)
+    {
+        return;
+    }
     if let Some(ask) = answering
         && matches!(action, Do::Send | Do::Stop)
     {

@@ -3,7 +3,8 @@ use rig_harness::prelude::*;
 use rig_harness::rig_memory::MemoryStore;
 
 use super::*;
-use crate::tests::{data, line_of, need, say, transcript, view_app};
+use crate::tests::{data, line_of, need, press, push, say, transcript, type_text, view_app};
+use crate::{KeyInput, PathCompletion, crossterm::event::Event};
 
 fn assert_order(lines: &[String], expected: &[&str]) {
     let at: Vec<Option<usize>> = expected.iter().map(|text| line_of(lines, text)).collect();
@@ -359,7 +360,7 @@ fn a_saved_notice_level_reads_only_from_a_word() {
 #[test]
 fn switching_agents_preserves_after_paste_and_dismissed_completion() {
     use crate::KeyInput;
-    use crate::tests::{press, push, type_text};
+
     use crossterm::event::Event;
 
     let (mut app, first) = view_app();
@@ -396,4 +397,213 @@ fn switching_agents_preserves_after_paste_and_dismissed_completion() {
     app.update();
     type_text(&mut app, "a");
     assert!(!completion_open(&app));
+}
+
+#[test]
+fn view_state_isolates_tabs_without_leaking_prompts_history_notices_or_completion() {
+    let (mut app, agent) = view_app();
+    app.add_command(
+        "compact",
+        "Compact the conversation",
+        |_: In<CommandArgs>| {},
+    );
+
+    // Tab A: seed history, type a draft, browse Up so Editor enters Browsing
+    // mode, open completion on another prompt, record a notice, refused text,
+    // and transcript selection.
+    app.world_mut()
+        .resource_mut::<PromptHistory>()
+        .seed(["tab a old".to_owned()]);
+    type_text(&mut app, "tab a draft");
+    press(&mut app, "ctrl+a up");
+    assert_eq!(crate::tests::input(&app).text(), "tab a old");
+
+    app.world_mut()
+        .write_message(Notice::info(Some(agent), "tab a notice"));
+    app.world_mut().resource_mut::<TuiView>().refused = Some("/bad".to_owned());
+    {
+        let mut q = app
+            .world_mut()
+            .query_filtered::<&mut TranscriptView, With<MainPane>>();
+        if let Ok(mut pane) = q.single_mut(app.world_mut()) {
+            pane.selected = Some(TranscriptItem::Notice(0));
+        }
+    }
+
+    // Capture Tab A and switch to a fresh Tab B.
+    let tab_a = ViewState::capture(app.world_mut());
+    assert_eq!(tab_a.draft, "tab a draft");
+    assert_eq!(tab_a.selected, Some(TranscriptItem::Notice(0)));
+
+    // Serialized handoff keeps draft/cursor/selected/top only—never notices,
+    // prompt history, refused text, or raw Entity IDs.
+    let encoded = serde_json::to_string(&tab_a).unwrap_or_default();
+    assert!(encoded.contains("tab a draft"));
+    assert!(!encoded.contains("tab a old"));
+    assert!(!encoded.contains("tab a notice"));
+    assert!(!encoded.contains("/bad"));
+    let decoded: ViewState = serde_json::from_str(&encoded).unwrap_or_default();
+    assert_eq!(decoded.draft, tab_a.draft);
+    assert_eq!(decoded.cursor, tab_a.cursor);
+    assert_eq!(decoded.selected, tab_a.selected);
+    assert_eq!(decoded.top, tab_a.top);
+
+    ViewState::default().apply(app.world_mut());
+    // Open completion on Tab A would also be cleared; run a frame so
+    // `history::record` executes and verify Tab A's draft/browsed prompt did
+    // NOT leak into Tab B's history.
+    app.update();
+    assert_eq!(crate::tests::input(&app).text(), "");
+    assert!(
+        app.world().resource::<PromptHistory>().entries.is_empty(),
+        "tab switch must not leak outgoing editor draft or history into new tab"
+    );
+    assert!(app.world().resource::<Notices>().shown.is_empty());
+    assert_eq!(app.world().resource::<TuiView>().refused, None);
+    assert!(
+        app.world()
+            .resource::<TuiView>()
+            .completion
+            .open()
+            .is_none()
+    );
+
+    // Tab B: open completion popup, type own draft, record own history/notice.
+    type_text(&mut app, "/comp");
+    assert!(
+        app.world()
+            .resource::<TuiView>()
+            .completion
+            .open()
+            .is_some()
+    );
+    app.world_mut()
+        .resource_mut::<PromptHistory>()
+        .seed(["tab b prompt".to_owned()]);
+    app.world_mut()
+        .write_message(Notice::warn(Some(agent), "tab b notice"));
+    let tab_b = ViewState::capture(app.world_mut());
+    assert_eq!(tab_b.draft, "/comp");
+
+    // Switch back to Tab A: completion resets cleanly, Tab A's draft/history/
+    // notices/refused/selection return without Tab B leaking in.
+    tab_a.apply(app.world_mut());
+    app.update();
+    assert_eq!(crate::tests::input(&app).text(), "tab a draft");
+    assert!(
+        app.world()
+            .resource::<TuiView>()
+            .completion
+            .open()
+            .is_none(),
+        "switching tabs must close previous tab's completion popup"
+    );
+    assert_eq!(
+        app.world().resource::<PromptHistory>().entries,
+        vec!["tab a old".to_owned()]
+    );
+    assert_eq!(app.world().resource::<Notices>().shown.len(), 1);
+    assert_eq!(
+        app.world()
+            .resource::<Notices>()
+            .shown
+            .first()
+            .map(|n| n.text.as_str()),
+        Some("tab a notice")
+    );
+    assert_eq!(
+        app.world().resource::<TuiView>().refused.as_deref(),
+        Some("/bad")
+    );
+}
+
+#[test]
+fn view_state_never_captures_question_answer_input() {
+    let (mut app, _) = view_app();
+    type_text(&mut app, "my real draft");
+    let ask_entity = app.world_mut().spawn_empty().id();
+    {
+        let mut q = app
+            .world_mut()
+            .query_filtered::<&mut Editor, With<MainEditor>>();
+        if let Ok(mut editor) = q.single_mut(app.world_mut()) {
+            editor.answer(ask_entity, "sensitive answer");
+        }
+    }
+    let captured = ViewState::capture(app.world_mut());
+    assert_eq!(captured.draft, "my real draft");
+    assert_eq!(captured.cursor, "my real draft".len());
+}
+
+#[test]
+fn path_completion_supplied_never_walks_local_fs_and_completes_agent_paths() {
+    let (mut app, _) = view_app();
+    // Simulate an attached unconnected tab: no ShownAgent, PathCompletion::loading().
+    app.world_mut().resource_mut::<ShownAgent>().0 = None;
+    app.insert_resource(PathCompletion::loading());
+
+    type_text(&mut app, "@rem");
+    assert!(
+        app.world()
+            .resource::<crate::complete::FileIndex>()
+            .root()
+            .is_none(),
+        "PathCompletion::loading must never start a local filesystem watch or walk"
+    );
+    assert!(
+        app.world()
+            .resource::<TuiView>()
+            .completion
+            .open()
+            .is_none()
+    );
+
+    // Inject agent-supplied paths: completion updates immediately without local FS access.
+    app.insert_resource(PathCompletion::supplied([
+        "remote/lib.rs".to_owned(),
+        "remote/main.rs".to_owned(),
+    ]));
+    app.update();
+    assert!(
+        app.world()
+            .resource::<crate::complete::FileIndex>()
+            .root()
+            .is_none(),
+        "PathCompletion::supplied must never touch the local filesystem"
+    );
+    let open = app.world().resource::<TuiView>().completion.open().cloned();
+    assert!(open.is_some(), "supplied paths should open @ completion");
+    if let Some(list) = open {
+        let texts: Vec<&str> = list.items.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, vec!["remote/lib.rs", "remote/main.rs"]);
+    }
+}
+
+#[test]
+fn local_attachments_disabled_skips_dropped_image_path_probing() {
+    let (mut app, _) = view_app();
+    let img = std::env::temp_dir().join(format!("rig-tui-remote-paste-{}.png", std::process::id()));
+    assert!(std::fs::write(&img, b"png").is_ok());
+    let pasted = img.to_string_lossy().into_owned();
+
+    // Remote session: LocalAttachments(false) pastes raw text instead of `@path`.
+    app.insert_resource(LocalAttachments(false));
+    app.update();
+    push(&mut app, KeyInput::Event(Event::Paste(pasted.clone())));
+    app.update();
+    assert_eq!(crate::tests::input(&app).text(), pasted);
+
+    // Local session: LocalAttachments(true) converts dropped image file into `@path `.
+    app.insert_resource(LocalAttachments(true));
+    ViewState::default().apply(app.world_mut());
+    app.update();
+    push(&mut app, KeyInput::Event(Event::Paste(pasted.clone())));
+    app.update();
+    assert!(
+        crate::tests::input(&app).text().starts_with('@'),
+        "local session should still attach dropped image files as @path, got {:?}",
+        crate::tests::input(&app).text()
+    );
+
+    let _ = std::fs::remove_file(&img);
 }

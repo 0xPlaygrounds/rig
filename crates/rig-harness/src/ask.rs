@@ -10,7 +10,8 @@
 //! Gate after [`AskSystems`], so a line the user typed wins. A plugin asks only
 //! when [`Answerers::can_answer`], else it applies its own policy, such as
 //! refusing. While a question that takes text is open, the user's next line to
-//! the agent answers it, unless the question is [`inline`](Ask::inline).
+//! the agent answers it, unless the question is [`inline`](Ask::inline)
+//! or the front requires [`ExplicitAnswers`].
 //! Choices from a list are a [`Picker`](crate::pick::Picker) instead.
 //!
 //! ```
@@ -323,6 +324,11 @@ impl Answerers<'_, '_> {
     }
 }
 
+/// A front that addresses each answer to a particular question inserts
+/// this resource. An ordinary prompt never answers an unseen question.
+#[derive(Resource)]
+pub struct ExplicitAnswers;
+
 /// Takes a line the user types as the answer to a question that takes text.
 pub struct AskPlugin;
 
@@ -338,7 +344,12 @@ impl Plugin for AskPlugin {
             AgentPass,
             AskSystems.in_set(Stage::Gate).after(CommandSystems),
         )
-        .add_systems(AgentPass, answer_with_text.in_set(AskSystems));
+        .add_systems(
+            AgentPass,
+            answer_with_text
+                .in_set(AskSystems)
+                .run_if(not(resource_exists::<ExplicitAnswers>)),
+        );
     }
 }
 
