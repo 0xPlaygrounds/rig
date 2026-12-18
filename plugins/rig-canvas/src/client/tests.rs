@@ -1498,3 +1498,35 @@ fn overview_opens_on_the_focused_panes_recipient_even_from_a_draft() {
     press(&mut ui, &mut client, &mut editor, " ao");
     assert_eq!(client.overview_row(), Some(agent_row("a", "rev")));
 }
+
+#[test]
+fn typing_slash_in_an_empty_editor_runs_the_advertised_owner_command() {
+    let (mut client, links) = attached(&["a"]);
+    let mut ui = ClientUi::default();
+    let mut editor = Editor::default();
+    let mut owner = state(vec![agent("main", "main", true)]);
+    owner.commands.push(Command { name: "login".into(), help: "Sign in".into(), args: CommandArgs::Text });
+    links[0].push(Event::State { incarnation: "inc1".into(), seq: 2, state: owner });
+    client.poll();
+    press(&mut ui, &mut client, &mut editor, "/login xai\n");
+    assert!(matches!(links[0].sent().as_slice(), [(_, Op::Command { agent, line })] if agent == "main" && line == "login xai"));
+    assert!(editor.is_empty() && client.drafts.iter().next().is_none());
+}
+
+#[test]
+fn a_typed_slash_command_cannot_follow_focus_or_run_pasted_or_quoted_text() {
+    let (mut client, links) = attached(&["a", "b"]);
+    let mut ui = ClientUi::default();
+    let mut editor = Editor::default();
+    client.switch_session("a");
+    press(&mut ui, &mut client, &mut editor, "/model");
+    client.switch_session("b");
+    press(&mut ui, &mut client, &mut editor, "\n");
+    assert!(links.iter().all(|link| link.sent().is_empty()));
+    assert!(ui.prompt.is_none());
+    press(&mut ui, &mut client, &mut editor, "/etc/");
+    assert_eq!(editor.text(), "/etc/");
+    assert!(ui.prompt.is_none());
+    editor.set("quoted ");
+    assert_eq!(press(&mut ui, &mut client, &mut editor, "/"), vec![Effect::Pass]);
+}

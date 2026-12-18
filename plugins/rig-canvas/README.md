@@ -4,7 +4,11 @@ On Linux enable `rig_canvas::CanvasPlugin` and `rig_owner::OwnerPlugin` in the s
 
 The window starts in keyboard Insert. `Esc` enters Normal, `i` returns to editing. `SPC SPC` finds commands; `:new` starts a session, `gt` cycles, and `:connect <public-key>` attaches to a trusted host using iroh discovery. Use `rig host` with the host plugin for identity and gateway management. The pane title reports the selected session path.
 
-Voice is off by default. With provider credentials configured, use `:voice-provider gemini`, `:voice` and `:hush`. For hands-free startup, explicitly set both `RIG_VOICE_HANDS_FREE=1` and `RIG_VOICE_PROVIDER` (`gpt`, `gemini`, `grok` or `realtime`). This opts in to microphone capture and sending audio to the selected cloud provider. Do not put keys in arguments. `RIG_VOICE_INPUT_DEVICE` and `RIG_VOICE_OUTPUT_DEVICE` select audio devices. Check the mic indicator before speaking. Speech is conversational, independent of the keyboard mode.
+In an empty Insert editor, type `/` for owner commands. Tab completes names. Normal-mode `/` still searches. Pasted or dictated drafts are literal, not executable commands.
+
+For Grok voice, focus a **local** session and type `/login xai`, then Enter. Wait for the masked **API key for xai** picker before typing or pasting the key (Ctrl+V or Ctrl+Shift+V). Enter saves it in Rig's private login store. Do not put a key on the command line or in a message. Use `/logout xai` to forget it. For a deliberate remote sign-in, `:owner:login xai` targets the remote host, not local voice.
+
+Voice is off by default. Voice reads the local `/login` keys for `xai`, `openai` and `gcp.gemini` before environment variables when connecting. Use `Esc`, then `:voice-provider grok` and `:voice` to listen. With provider credentials configured, use `:voice-provider gemini`, `:voice` and `:hush`. For hands-free startup, explicitly set both `RIG_VOICE_HANDS_FREE=1` and `RIG_VOICE_PROVIDER` (`gpt`, `gemini`, `grok` or `realtime`). This opts in to microphone capture and sending audio to the selected cloud provider. Do not put keys in arguments. `RIG_VOICE_INPUT_DEVICE` and `RIG_VOICE_OUTPUT_DEVICE` select audio devices. Check the mic indicator before speaking. Speech is conversational, independent of the keyboard mode.
 
 The current client uses terminal-style owner transcripts; the older local-only Markdown overlay is not available for owner sessions.
 

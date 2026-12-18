@@ -169,6 +169,11 @@ impl ClientUi {
 
     fn insert_key(&mut self, key: &KeyEvent, client: &mut Client, editor: &mut Editor) -> Effect {
         match key.code {
+            KeyCode::Char('/') if key.modifiers.is_empty() && editor.is_empty() => {
+                self.prompt = Some((PromptKind::Slash(Binding::current(client)), LineInput::default()));
+                self.completions.clear();
+                Effect::Handled
+            }
             KeyCode::Esc => {
                 self.save_draft(client, editor);
                 client.mode = Mode::Normal;
@@ -319,6 +324,20 @@ impl ClientUi {
                 self.completions.clear();
                 match kind {
                     PromptKind::Command => return self.command(&text, client, editor),
+                    PromptKind::Slash(bound) => {
+                        if bound.is_none() || bound != Binding::current(client) {
+                            client.notes.push("Session not ready or changed; type the command again".into());
+                        } else if !text.is_empty() {
+                            let name = text.split_whitespace().next().unwrap_or_default();
+                            if matches!(name, "login" | "logout")
+                                && client.focused_agent().and_then(|r| client.slot(&r.session)).is_some_and(super::Slot::is_remote)
+                            {
+                                client.notes.push("Sign in from a local session. For the remote host explicitly use :owner:login or :owner:logout".into());
+                            } else {
+                                return self.command(&format!("owner:{text}"), client, editor);
+                            }
+                        }
+                    }
                     PromptKind::Arguments {
                         binding,
                         address,
@@ -344,10 +363,15 @@ impl ClientUi {
                     }
                 }
             }
-            KeyCode::Tab if *kind == PromptKind::Command => {
+            KeyCode::Tab if matches!(kind, PromptKind::Command | PromptKind::Slash(_)) => {
                 let typed = line.text().to_owned();
                 if !typed.contains(' ') {
-                    let names = command_names(client);
+                    let names = if matches!(kind, PromptKind::Slash(_)) {
+                        client.focused_state().into_iter().flat_map(|state| &state.commands)
+                            .map(|cmd| cmd.name.clone()).collect()
+                    } else {
+                        command_names(client)
+                    };
                     let (common, matches) = complete(&typed, names.iter().map(String::as_str));
                     line.set(if matches.len() == 1 {
                         format!("{common} ")
@@ -361,6 +385,14 @@ impl ClientUi {
                 if !line.backspace() {
                     self.prompt = None;
                 }
+                self.completions.clear();
+            }
+            // `/ ` and paths such as `/etc/hosts` are ordinary text, not commands.
+            KeyCode::Char(c) if matches!(kind, PromptKind::Slash(_)) && !ctrl
+                && ((c == '/' && !line.text().contains(' ')) || (c == ' ' && line.text().is_empty())) => {
+                line.insert(c.encode_utf8(&mut [0; 4]));
+                editor.insert(&format!("/{}", line.text()));
+                self.prompt = None;
                 self.completions.clear();
             }
             KeyCode::Char('w') if ctrl => line.delete_word(),
@@ -769,7 +801,7 @@ impl ClientUi {
         {
             self.register = None;
         }
-        if matches!(&self.prompt, Some((PromptKind::Arguments { binding,.. },_)) if binding.recipient.session == session)
+        if matches!(&self.prompt, Some((PromptKind::Arguments { binding,.. } | PromptKind::Slash(Some(binding)),_)) if binding.recipient.session == session)
         {
             self.prompt = None;
         }

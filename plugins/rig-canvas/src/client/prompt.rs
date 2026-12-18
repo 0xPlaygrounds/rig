@@ -28,6 +28,8 @@ impl Binding {
 pub enum PromptKind {
     /// A `:` command line.
     Command,
+    /// A directly typed owner command, separate from literal draft contents.
+    Slash(Option<Binding>),
     /// Argument collection for an operation chosen from the catalog.
     Arguments {
         binding: Binding,

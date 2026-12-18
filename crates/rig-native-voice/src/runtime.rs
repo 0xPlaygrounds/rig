@@ -103,6 +103,8 @@ pub struct VoiceRuntimeConfig {
     pub initial_profile: Option<ProviderProfile>,
     /// API credentials for OpenAI, Gemini, and xAI.
     pub credentials: ProviderCredentials,
+    /// Re-read local sign-ins on connect and reconnect, including after a provider switch.
+    pub credential_source: Option<fn() -> ProviderCredentials>,
     /// Base conversational system instructions sent to live providers.
     pub instructions: String,
     /// Additional UI/Rig command [`ToolDefinition`]s merged with
@@ -189,6 +191,7 @@ impl Default for VoiceRuntimeConfig {
         Self {
             initial_profile: None,
             credentials: ProviderCredentials::default(),
+            credential_source: None,
             instructions: DEFAULT_VOICE_INSTRUCTIONS.to_owned(),
             extra_tools: Vec::new(),
             initial_mic_mode: MicMode::Off,
@@ -954,6 +957,9 @@ where
             ..LiveSetup::default()
         };
 
+        if let Some(source) = self.config.credential_source {
+            self.config.credentials = source();
+        }
         let target_kind = profile.kind;
         match VoiceSession::open(
             &profile,

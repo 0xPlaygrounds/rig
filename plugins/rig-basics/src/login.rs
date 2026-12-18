@@ -62,6 +62,21 @@ const PROVIDER: &str = chatgpt::PROVIDER_NAME;
 const TITLE: &str = chatgpt::PLAN_TITLE;
 
 pub(crate) mod keys;
+
+/// Read a provider's `/login` key for a local client such as live voice.
+/// A missing key permits an environment fallback. A broken store does not.
+///
+/// # Errors
+/// Returns a redacted connection error if the saved key cannot be read.
+pub fn saved_api_key(
+    home: &rig_harness::harness_protocol::Home,
+    provider: &rig_core::providers::registry::ProviderId,
+) -> Result<Option<rig_core::wire::Secret>, ConnectError> {
+    keys::Keys::at(home)
+        .load(provider.vendor())
+        .map(|key| key.map(rig_core::wire::Secret::from))
+}
+
 mod offered;
 
 use offered::Offered;

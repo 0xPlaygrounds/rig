@@ -299,6 +299,7 @@ fn route_keys(
     mut editor: Query<&mut Editor, With<MainEditor>>,
     mut redraw: MessageWriter<RequestRedraw>,
     mut copies: MessageWriter<CopyToClipboard>,
+    mut clipboard: Option<ResMut<bevy::clipboard::Clipboard>>,
 ) {
     if pending.0.is_empty() && ui.deferred.is_empty() {
         return;
@@ -339,6 +340,18 @@ fn route_keys(
                 }
             }
             KeyInput::Event(TermEvent::Key(key)) if key.kind != KeyEventKind::Release => {
+                if ui.picker.as_ref().is_some_and(|picker| picker.secret)
+                    && key.code == rig_tui::crossterm::event::KeyCode::Char('v')
+                    && key.modifiers == rig_tui::crossterm::event::KeyModifiers::CONTROL
+                {
+                    if let Some(clip) = clipboard.as_deref_mut()
+                        && let Some(Ok(text)) = clip.fetch_text().poll_result()
+                    {
+                        ui.paste(&text);
+                        redraw.write(RequestRedraw);
+                    }
+                    continue;
+                }
                 let composing = ime.ime_composing || committed;
                 if composing
                     && client.mode == Mode::Insert
@@ -667,6 +680,7 @@ pub(super) fn rail_text(client: &Client, ui: &ClientUi) -> String {
     if let Some((kind, line)) = &ui.prompt {
         let lead = match kind {
             PromptKind::Command => ":",
+            PromptKind::Slash(_) => "/",
             PromptKind::Arguments { address, field, .. } => {
                 let hint = field.as_deref().unwrap_or("JSON");
                 return format!("{address} · {hint}: {}", line.text());

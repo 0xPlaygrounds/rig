@@ -74,6 +74,28 @@ pub(crate) fn install(app: &mut App) {
         .add_systems(Update, drive_voice.run_if(not(resource_exists::<rig_harness::prelude::ExitReason>)));
 }
 
+fn local_credentials() -> ProviderCredentials {
+    credentials_at(&rig_harness::harness_protocol::Home::from_env(), ProviderCredentials::from_env())
+}
+
+fn credentials_at(home: &rig_harness::harness_protocol::Home, mut keys: ProviderCredentials) -> ProviderCredentials {
+    use rig_core::providers::registry::ProviderId;
+    for (vendor, key) in [
+        ("xai", &mut keys.xai_api_key),
+        ("openai", &mut keys.openai_api_key),
+        ("gcp.gemini", &mut keys.gemini_api_key),
+    ] {
+        if let Some(id) = ProviderId::catalog(vendor) {
+            match rig_basics::login::saved_api_key(home, &id) {
+                Ok(None) => {}
+                Ok(Some(saved)) => *key = Some(saved),
+                Err(_) => *key = None,
+            }
+        }
+    }
+    keys
+}
+
 /// Start only the explicitly named provider; a missing key never opens the mic.
 pub(crate) fn hands_free_start(mut client: ResMut<NativeClient>, mut bridge: ResMut<VoiceBridge>) {
     let Some(kind) = std::env::var("RIG_VOICE_PROVIDER")
@@ -86,7 +108,7 @@ pub(crate) fn hands_free_start(mut client: ResMut<NativeClient>, mut bridge: Res
         );
         return;
     };
-    if !rig_native_voice::ProviderCredentials::from_env().has_key(kind) {
+    if !local_credentials().has_key(kind) {
         push_note(
             &mut client,
             format!("mic off: missing credentials for {}", kind.as_str()),
@@ -515,6 +537,7 @@ impl VoiceBridge {
             return Ok(());
         }
         let mut config = VoiceRuntimeConfig::from_env();
+        config.credential_source = Some(local_credentials);
         config.initial_mic_mode = MicMode::Off;
         config.initial_profile = initial_profile;
         self.activate_native(config, wake)
@@ -525,7 +548,7 @@ impl VoiceBridge {
             VoiceOp::Toggle => {
                 let enable = !self.status.mic_mode.requires_input_stream();
                 if enable {
-                    let creds = ProviderCredentials::from_env();
+                    let creds = local_credentials();
                     let default_profile = self
                         .desired_provider
                         .map(ProviderProfile::from_env_for)
@@ -634,7 +657,7 @@ impl VoiceBridge {
                     return true;
                 };
                 self.desired_provider = Some(kind);
-                if !ProviderCredentials::from_env().has_key(kind) {
+                if !local_credentials().has_key(kind) {
                     let reason = missing_key_reason(Some(kind));
                     self.last_error = Some(reason.clone());
                     self.rail_cue = Some(format!("err: {reason}"));
@@ -3088,13 +3111,14 @@ fn provider_env_var(kind: VoiceProviderKind) -> &'static str {
 
 fn missing_key_reason(kind: Option<VoiceProviderKind>) -> String {
     match kind {
+        Some(VoiceProviderKind::GrokVoice) => "missing key: /login xai in a local session or set XAI_API_KEY".into(),
         Some(provider) => format!(
             "missing key: set {} for {}",
             provider_env_var(provider),
             provider.as_str()
         ),
         None => {
-            "missing key: set OPENAI_API_KEY, GEMINI_API_KEY, or XAI_API_KEY".to_owned()
+            "missing key: /login xai, /login openai or /login gcp.gemini in a local session".to_owned()
         }
     }
 }
@@ -4713,6 +4737,28 @@ mod tests {
             Op::Pick { picker, revision: 3, items, text: None }
             if picker == "pick-1" && items == &vec![1]
         ));
+    }
+
+    #[test]
+    fn grok_reads_the_current_local_login_before_the_environment() {
+        let dir = tempfile::tempdir().expect("test home");
+        let home = rig_harness::harness_protocol::Home::at(dir.path());
+        let keys = home.auth().join("keys");
+        std::fs::create_dir_all(&keys).expect("keys directory");
+        let path = keys.join("xai.json");
+        let fallback = || ProviderCredentials {
+            xai_api_key: Some("fixture-environment".into()),
+            ..Default::default()
+        };
+        let matches = |expected: &str| credentials_at(&home, fallback()).xai_api_key
+            .is_some_and(|key| key.expose() == expected);
+        assert!(matches("fixture-environment"));
+        std::fs::write(&path, r#"{"key":"fixture-login"}"#).expect("saved key");
+        assert!(matches("fixture-login"));
+        std::fs::write(&path, "invalid").expect("corrupt key");
+        assert!(!credentials_at(&home, fallback()).has_key(VoiceProviderKind::GrokVoice));
+        std::fs::remove_file(path).expect("logout");
+        assert!(matches("fixture-environment"));
     }
 
     #[test]
