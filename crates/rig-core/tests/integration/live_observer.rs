@@ -17,7 +17,7 @@ use rig_core::live::{
     LiveSetup, ObserverOptions, StartupOutcome, StartupPhase,
 };
 use rig_core::providers::openai::OpenAIConfig;
-use rig_core::providers::openai::gpt_live::GptLive;
+use rig_core::providers::openai::gpt_live::{GptLive, GptLiveControl};
 use rig_core::session::{Clock as SessionClock, LinkSession};
 use rig_http::tungstenite::TungsteniteClient;
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
@@ -120,7 +120,8 @@ async fn observer_sees_frames_privately_and_respects_raw_and_audio_flags() -> Re
                 json!({"type": "session.output_audio.delta", "delta": audio_b64}),
                 json!({"type": "error", "error": {"code": "input_audio_rate_limit_exceeded", "message": "rate"}}),
             ])
-            .expect(json!({"type": "response.item.create", "client_event_id": "c-1"}))
+            .expect(json!({"type": "response.item.create", "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "note"}]}}))
+            .expect(json!({"type": "session.update", "client_event_id": "c-2"}))
             .expect(json!({"type": "session.input_audio.append"}))
             .expect(json!({"type": "session.close"}))
             .send([json!({"type": "session.closed", "reason": "done"})])
@@ -154,7 +155,13 @@ async fn observer_sees_frames_privately_and_respects_raw_and_audio_flags() -> Re
                     else {
                         anyhow::bail!("session ended unexpectedly");
                     };
-                    sent_cmd = Some(id);
+                    let ControlFlow::Continue(describe) =
+                        session.native(session_clock.now(), GptLiveControl::Describe)?
+                    else {
+                        anyhow::bail!("session ended before describe");
+                    };
+                    ensure!(id != describe);
+                    sent_cmd = Some(describe);
                     let _ =
                         session.media(session_clock.now(), LiveMedia::Audio(vec![5; 64].into()))?;
                 }
@@ -191,6 +198,21 @@ async fn observer_sees_frames_privately_and_respects_raw_and_audio_flags() -> Re
             startup_count == 1,
             "expected exactly 1 Startup observation, got {startup_count}: {records:?}"
         );
+        // The observer correlates wire IDs only. Never invent one for an item.
+        let items = records
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r,
+                    Recorded::Sent { lane: LiveLane::Control, frame, command: None }
+                        if frame.contains("response.item.create") && !frame.contains("client_event_id")
+                )
+            })
+            .count();
+        ensure!(
+            items == 1,
+            "expected exactly one untagged item: {records:?}"
+        );
         let sent_count = records
             .iter()
             .filter(|r| {
@@ -198,7 +220,7 @@ async fn observer_sees_frames_privately_and_respects_raw_and_audio_flags() -> Re
                     r,
                     Recorded::Sent { lane, frame, command }
                         if *lane == LiveLane::Control
-                            && frame.contains("response.item.create")
+                            && frame.contains("session.update")
                             && *command == sent_cmd
                 )
             })

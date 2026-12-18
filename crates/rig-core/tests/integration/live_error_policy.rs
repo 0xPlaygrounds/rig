@@ -13,7 +13,9 @@ use rig_core::live::{
     LiveSetup,
 };
 use rig_core::providers::openai::OpenAIConfig;
-use rig_core::providers::openai::gpt_live::{GptLive, GptLiveEvent};
+use rig_core::providers::openai::gpt_live::{
+    ContextChannel, GptLive, GptLiveControl, GptLiveEvent,
+};
 use rig_core::session::{Clock as SessionClock, LinkSession};
 use rig_http::tungstenite::TungsteniteClient;
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
@@ -60,8 +62,8 @@ async fn default_gpt_live_policy_survives_four_classes_and_ends_on_unknown() -> 
             // Case 3: invalid_value size refusal
             json!({"type": "error", "error": {"code": "invalid_value", "message": "Input exceeds maximum of 500 tokens", "param": "content"}}),
         ])
-        // Client sends a text command; server refuses it with content_filter naming c-1.
-        .expect(json!({"type": "response.item.create", "client_event_id": "c-1"}))
+        // Use an ID-bearing context append for the correlated refusal.
+        .expect(json!({"type": "session.thinking.append", "client_event_id": "c-1", "content": "hello"}))
         .send([
             // Case 4: content_filter naming append c-1
             json!({
@@ -101,8 +103,14 @@ async fn default_gpt_live_policy_survives_four_classes_and_ends_on_unknown() -> 
                 }) if c == "invalid_value"
             ) && cmd_id.is_none()
             {
-                let ControlFlow::Continue(id) =
-                    session.control(session_clock.now(), LiveControl::Text("hello".into()))?
+                let ControlFlow::Continue(id) = session.native(
+                    session_clock.now(),
+                    GptLiveControl::Context {
+                        channel: ContextChannel::Thinking,
+                        text: "hello".into(),
+                        about: None,
+                    },
+                )?
                 else {
                     anyhow::bail!("session ended unexpectedly before content_filter");
                 };
@@ -185,7 +193,7 @@ async fn default_gpt_live_policy_survives_four_classes_and_ends_on_unknown() -> 
             json!({"type": "session.delegation.created", "delegation": {"id": "dlg_open_1", "target": "client"}}),
             json!({"type": "session.delegation.created", "delegation": {"id": "dlg_open_2", "target": "client"}}),
         ])
-        .expect(json!({"type": "response.item.create", "client_event_id": "c-1"}))
+        .expect(json!({"type": "response.item.create", "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "pending"}]}}))
         .send([
             json!({"type": "error", "error": {"code": "something_new", "message": "fatal boom", "param": "session"}}),
         ]);

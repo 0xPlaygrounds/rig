@@ -244,7 +244,11 @@ enum BackendTarget {
 
 /// The GPT Live machine.
 ///
-/// A receipt needs the command's canonical wire id and a matching acknowledgment.
+/// A tagged receipt needs the command's canonical wire id and a matching acknowledgment.
+/// `response.item.create` cannot carry a client id. An untagged `response.item.created`
+/// settles the oldest pending item, assuming one acknowledgement per item in order.
+/// If the provider silently omits one or refuses an item without identifying it,
+/// a later untagged acknowledgement cannot distinguish the two commands.
 /// Text accepts `response.item.created` or `session.thinking.appended`. Backend
 /// items accept only the former. Context requires its own channel. Describe and
 /// Update both send `session.update`. Decision items accept both `decision.item`
