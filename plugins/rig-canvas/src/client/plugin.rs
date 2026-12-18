@@ -493,10 +493,13 @@ fn draw(
         Paragraph::new("No live Rig sessions yet. `:new [path]` starts one; `:connect <host>` attaches a host.")
             .render(body, canvas.buffer_mut());
     }
-    areas.0 = drawn;
     if let Some(picker) = &ui.picker {
-        draw_picker(picker, body, canvas.buffer_mut());
+        let modal = draw_picker(picker, body, canvas.buffer_mut());
+        // The picker is in the terminal texture, below Bevy image nodes.
+        // Suspend only the overlays that would obscure it.
+        drawn.retain(|(_, _, rect)| !modal.intersects(*rect));
     }
+    areas.0 = drawn;
     let text = rail_text(client, &ui);
     let text = if let Some(voice) = voice.as_ref().filter(|v| v.is_active()) {
         let status = voice.status();
@@ -515,7 +518,7 @@ fn draw(
     Paragraph::new(text).render(rail, canvas.buffer_mut());
 }
 
-fn draw_picker(picker: &super::picker::Picker, body: Rect, buf: &mut ratatui::buffer::Buffer) {
+fn draw_picker(picker: &super::picker::Picker, body: Rect, buf: &mut ratatui::buffer::Buffer) -> Rect {
     let width = body.width.saturating_sub(4).clamp(20, 80).min(body.width);
     let height = body.height.saturating_sub(2).clamp(4, 20).min(body.height);
     let area = Rect::new(
@@ -590,6 +593,7 @@ fn draw_picker(picker: &super::picker::Picker, body: Rect, buf: &mut ratatui::bu
                 .title(format!(" {} ", picker.title)),
         )
         .render(area, buf);
+    area
 }
 
 fn cell_rect(body: Rect, area: Area) -> Rect {
