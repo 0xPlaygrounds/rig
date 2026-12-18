@@ -512,20 +512,10 @@ fn draw(
     }
     areas.0 = drawn;
     let text = rail_text(client, &ui);
-    let text = if let Some(voice) = voice.as_ref().filter(|v| v.is_active()) {
-        let status = voice.status();
-        let mic = if status.mic_stream_open {
-            "MIC OPEN"
-        } else {
-            "mic off"
-        };
-        let link = status
-            .active_provider
-            .map_or("offline", |kind| kind.as_str());
-        format!("{mic} · {link} │ {text}")
-    } else {
-        text
-    };
+    let text = voice
+        .as_ref()
+        .and_then(|v| v.rail_line())
+        .map_or(text.clone(), |v| format!("{v} │ {text}"));
     Paragraph::new(text).render(rail, canvas.buffer_mut());
 }
 
