@@ -42,6 +42,8 @@ rig
 
 It runs on Linux and macOS with Rust 1.97.1 or newer.
 
+- On Linux, the optional [native window](docs/agent/mux.md) switches between
+  local and remote sessions. Closing the window leaves work running.
 - `/plugins` lists the plugins and turns each one on or off.
 - `/help` lists every command.
 - In the terminal, drag to copy text. Double-click a word, path or URL,
