@@ -200,6 +200,49 @@ fn image_vetting_allows_only_local_images_inside_roots_and_blocks_remote_urls() 
 }
 
 #[test]
+fn mapped_text_is_not_a_physical_control_chord() {
+    use bevy::input::mouse::{MouseButtonInput, MouseWheel};
+    use bevy::window::{FileDragAndDrop, Ime, RequestRedraw, WindowFocused};
+    use rig_tui::{KeyInput, PendingInput};
+    let mut app = App::new();
+    app.init_resource::<ButtonInput<BevyKeyCode>>()
+        .insert_resource(bevy_ratatui::MouseCell(None))
+        .init_resource::<crate::screen::NativePanePlacement>()
+        .init_resource::<crate::input::CanvasInputState>()
+        .init_resource::<CanvasMode>()
+        .init_resource::<PendingInput>()
+        .add_message::<KeyboardInput>()
+        .add_message::<Ime>()
+        .add_message::<MouseButtonInput>()
+        .add_message::<MouseWheel>()
+        .add_message::<WindowFocused>()
+        .add_message::<FileDragAndDrop>()
+        .add_message::<rig_tui::RequestRedraw>()
+        .add_message::<RequestRedraw>()
+        .add_systems(Update, crate::input::translate_window_input);
+    let key = |logical_key, key_code, state| KeyboardInput {
+        key_code, logical_key, state, text: None, repeat: false, window: Entity::PLACEHOLDER,
+    };
+    let world = app.world_mut();
+    world.resource_mut::<ButtonInput<BevyKeyCode>>().press(BevyKeyCode::ControlLeft);
+    world.write_message(key(Key::Character("r".into()), BevyKeyCode::ControlLeft, ButtonState::Pressed));
+    app.update();
+    let events = &app.world().resource::<PendingInput>().0;
+    assert!(matches!(events.last(), Some(KeyInput::Event(TermEvent::Key(k))) if k.modifiers.is_empty() && k.code == TermKeyCode::Char('r')));
+    // Within one frame a genuine Ctrl chord must retain the modifier even
+    // when Ctrl has already been released by the end of the frame.
+    let world = app.world_mut();
+    world.resource_mut::<ButtonInput<BevyKeyCode>>().release(BevyKeyCode::ControlLeft);
+    world.resource_mut::<PendingInput>().0.clear();
+    world.write_message(key(Key::Control, BevyKeyCode::ControlLeft, ButtonState::Pressed));
+    world.write_message(key(Key::Character("o".into()), BevyKeyCode::KeyO, ButtonState::Pressed));
+    world.write_message(key(Key::Control, BevyKeyCode::ControlLeft, ButtonState::Released));
+    app.update();
+    let events = &app.world().resource::<PendingInput>().0;
+    assert!(events.iter().any(|event| matches!(event, KeyInput::Event(TermEvent::Key(k)) if k.modifiers == KeyModifiers::CONTROL && k.code == TermKeyCode::Char('o'))));
+}
+
+#[test]
 fn key_translation_handles_unicode_chords_and_suppresses_double_insert_during_ime() {
     let key = |logical: Key, key_code: BevyKeyCode| KeyboardInput {
         key_code,

@@ -29,6 +29,8 @@ const WHEEL_LINE_PIXELS: f32 = 36.0;
 /// Per-frame input state for Canvas routing.
 #[derive(Resource, Default, Debug)]
 pub(crate) struct CanvasInputState {
+    /// Physical positions identify held keys, not their logical meaning.
+    held: std::collections::HashMap<BevyKeyCode, KeyModifiers>,
     /// Whether an IME composition preedit is currently active.
     pub(crate) ime_composing: bool,
     /// Which mouse button is currently dragging inside the TUI surface, if any.
@@ -40,23 +42,26 @@ pub(crate) struct CanvasInputState {
     pub(crate) native_scroll_delta: f32,
 }
 
-/// Computes active crossterm [`KeyModifiers`] from Bevy's keyboard button state.
-#[must_use]
-pub fn current_modifiers(keys: &ButtonInput<BevyKeyCode>) -> KeyModifiers {
-    let mut mods = KeyModifiers::NONE;
-    if keys.any_pressed([BevyKeyCode::ControlLeft, BevyKeyCode::ControlRight]) {
-        mods |= KeyModifiers::CONTROL;
+impl CanvasInputState {
+    fn modifiers(&self) -> KeyModifiers {
+        self.held.values().copied().fold(KeyModifiers::NONE, |a, b| a | b)
     }
-    if keys.any_pressed([BevyKeyCode::AltLeft, BevyKeyCode::AltRight]) {
-        mods |= KeyModifiers::ALT;
+
+    // Observe events in order: a frame-wide ButtonInput snapshot loses short
+    // chords and mistakes remapped text keys for physical modifiers.
+    fn update_modifier(&mut self, key: &KeyboardInput) {
+        self.held.remove(&key.key_code);
+        if key.state == ButtonState::Pressed {
+            let modifier = match key.logical_key {
+                Key::Control => KeyModifiers::CONTROL,
+                Key::Alt => KeyModifiers::ALT,
+                Key::Shift => KeyModifiers::SHIFT,
+                Key::Super => KeyModifiers::SUPER,
+                _ => return,
+            };
+            self.held.insert(key.key_code, modifier);
+        }
     }
-    if keys.any_pressed([BevyKeyCode::ShiftLeft, BevyKeyCode::ShiftRight]) {
-        mods |= KeyModifiers::SHIFT;
-    }
-    if keys.any_pressed([BevyKeyCode::SuperLeft, BevyKeyCode::SuperRight]) {
-        mods |= KeyModifiers::SUPER;
-    }
-    mods
 }
 
 /// Pure translation from a Bevy [`KeyboardInput`] + active modifiers into a
@@ -219,7 +224,6 @@ fn translate_mouse_button(button: MouseButton) -> Option<TermMouseButton> {
 /// the active native Markdown pane) in `PreUpdate` before `RunKeys`.
 pub(crate) fn translate_window_input(
     window: Option<Single<&Window, With<PrimaryWindow>>>,
-    keys: Res<ButtonInput<BevyKeyCode>>,
     mouse_cell: Res<MouseCell>,
     placement: Res<NativePanePlacement>,
     mut mode: ResMut<CanvasMode>,
@@ -236,7 +240,6 @@ pub(crate) fn translate_window_input(
     mut win_redraw: MessageWriter<WindowRedraw>,
 ) {
     state.native_scroll_delta = 0.0;
-    let modifiers = current_modifiers(&keys);
     let cursor_pos = window
         .as_deref()
         .and_then(|window| window.cursor_position());
@@ -250,6 +253,7 @@ pub(crate) fn translate_window_input(
         if focused.focused {
             pending.0.push(KeyInput::Event(TermEvent::FocusGained));
         } else {
+            state.held.clear();
             state.ime_composing = false;
             state.tui_drag = None;
             state.last_drag_cell = None;
@@ -280,6 +284,8 @@ pub(crate) fn translate_window_input(
 
     // 3. Keyboard events.
     for key in key_events.read() {
+        state.update_modifier(key);
+        let modifiers = state.modifiers();
         let is_press = key.state == ButtonState::Pressed && !key.repeat;
 
         // Hot-swap transcript renderer: Alt+M or F2 (never forwarded to TUI).
@@ -321,6 +327,8 @@ pub(crate) fn translate_window_input(
             pending.0.push(KeyInput::Event(event));
         }
     }
+
+    let modifiers = state.modifiers();
 
     // 4. OS file drag-and-drop -> paste path into Rig editor (which handles
     // image attachment references natively via `clipboard::dropped_images`).
