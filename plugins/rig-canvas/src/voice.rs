@@ -535,6 +535,11 @@ impl VoiceBridge {
             .iter()
             .any(|id| !current_remote.contains(id));
         if detached_remote {
+            // Captions, recaps and diagnostics may contain derived text. Their
+            // provenance is unknown even after the runtime has stopped.
+            self.last_heard = None;
+            self.last_said = None;
+            self.last_error = None;
             // Drop any local onset snapshots that observed remote/ephemeral material.
             self.snapshots.retain(|s| !s.context.ephemeral);
             if self
@@ -544,8 +549,12 @@ impl VoiceBridge {
             {
                 self.last_onset_context = None;
             }
-            if let Some(handle) = self.runtime.as_ref() {
-                let _ = handle.try_purge_remote_material();
+            if let Some(handle) = self.runtime.as_ref()
+                && handle.try_purge_remote_material().is_err()
+            {
+                // Do not publish a local context ahead of a pending purge.
+                // Keep the detach observable on the next update.
+                return;
             }
         }
         self.known_remote_sessions = current_remote;
@@ -3378,6 +3387,21 @@ mod tests {
         let sent_before = link_a.sent().len();
         let _ = bridge.handle_voice_op(VoiceOp::Hush, &mut client, None);
         assert_eq!(link_a.sent().len(), sent_before);
+    }
+
+    #[test]
+    fn remote_detach_forgets_voice_text_even_without_an_active_runtime() {
+        let (mut client, _, _) = setup_client_with_two_sessions();
+        let mut bridge = VoiceBridge::default();
+        bridge.sync_remote_privacy_and_context(&client);
+        bridge.last_heard = Some("remote draft".into());
+        bridge.last_said = Some("remote recap".into());
+        bridge.last_error = Some("remote diagnostic".into());
+        client.detach("s2");
+        bridge.sync_remote_privacy_and_context(&client);
+        assert!(bridge.last_heard.is_none());
+        assert!(bridge.last_said.is_none());
+        assert!(bridge.last_error.is_none());
     }
 
     #[test]
