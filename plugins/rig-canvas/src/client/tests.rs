@@ -845,3 +845,21 @@ fn desktop_key_watches_the_focused_agent_without_sending_input() {
     assert!(matches!(&pane.buffer, Buffer::Desktop { session, agent } if session == "a" && agent == "rev"));
     assert!(links.iter().all(|link| link.sent().is_empty()));
 }
+
+#[test]
+fn required_arguments_from_leader_keys_wait_for_explicit_submission() {
+    let (mut client, _) = attached(&["a"]);
+    let mut ui = ClientUi::default();
+    let mut editor = Editor::default();
+    press(&mut ui, &mut client, &mut editor, "\x1b sc");
+    assert!(ui.prompt.is_some(), "connect should collect an address");
+    press(&mut ui, &mut client, &mut editor, "host-a\x1b");
+    assert!(client.jobs.is_empty());
+    press(&mut ui, &mut client, &mut editor, " schost-b\n");
+    assert!(matches!(client.jobs.as_slice(), [super::Job::Connect { address }] if address == "host-b"));
+    press(&mut ui, &mut client, &mut editor, " vmgemini");
+    assert!(client.voice.is_empty());
+    press(&mut ui, &mut client, &mut editor, "\n");
+    assert!(matches!(client.voice.as_slice(), [super::VoiceOp::Provider(name)] if name == "gemini"));
+    assert!(editor.text().is_empty());
+}

@@ -556,6 +556,15 @@ impl ClientUi {
                 self.snapshot(client, editor);
                 client.mode = Mode::Insert;
             }
+            Action::Connect | Action::VoiceProvider if args.trim().is_empty() => {
+                let mut line = LineInput::default();
+                line.set(if action == Action::Connect {
+                    "client:connect "
+                } else {
+                    "client:voice-provider "
+                });
+                self.prompt = Some((PromptKind::Command, line));
+            }
             Action::CommandLine => {
                 let mut line = LineInput::default();
                 line.set(args);
