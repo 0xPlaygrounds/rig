@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rig_tui::Editor;
 use rig_tui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use super::draft::{DraftId, Recipient};
+use super::draft::Recipient;
 use super::ops::{Action, CATALOG, Edit, KeySeq, Keyed};
 use super::panes::Buffer;
 use super::picker::{Accepted, PickItem, PickKey, PickSource, Picker};
@@ -36,13 +36,13 @@ pub struct ClientUi {
     /// A voice operation consumed the editor's draft outside the key pass.
     pub(crate) reset_editor: bool,
     /// The draft the editor mirrors, and the revision it last saw.
-    pub bound: Option<(DraftId, u64)>,
+    pub bound: Option<(u64, u64)>,
     /// The last search and its direction.
     pub search: Option<(String, bool)>,
     /// The yank register: memory only, dropped with its session.
     pub register: Option<Register>,
     /// Undo and redo snapshots per draft: memory only.
-    pub history: BTreeMap<DraftId, (Vec<String>, Vec<String>)>,
+    pub history: BTreeMap<u64, (Vec<String>, Vec<String>)>,
     /// Owner sessions whose text is held in the register.
     pub tainted: BTreeSet<String>,
     /// An overview `x` waiting for a second `x`: the agent and the turn
@@ -611,7 +611,7 @@ impl ClientUi {
     }
 
     /// Retire only the matching editor mirror, never a background draft's neighbor.
-    pub(crate) fn retire_draft(&mut self, id: DraftId) {
+    pub(crate) fn retire_draft(&mut self, id: u64) {
         self.history.remove(&id);
         if self.bound.is_some_and(|(bound, _)| bound == id) {
             self.bound = None;
@@ -1033,7 +1033,7 @@ impl ClientUi {
     }
 
     /// The bound draft, binding the focused recipient's (made if none).
-    fn bind(&mut self, client: &mut Client, editor: &Editor) -> Option<DraftId> {
+    fn bind(&mut self, client: &mut Client, editor: &Editor) -> Option<u64> {
         if let Some((id, _)) = self.bound
             && client.drafts.get(id).is_some()
         {
@@ -1240,7 +1240,7 @@ fn buffer_picker(client: &Client) -> Picker {
     Picker::client("Visit buffer", items)
 }
 
-fn draft_label(client: &Client, id: DraftId) -> String {
+fn draft_label(client: &Client, id: u64) -> String {
     let Some(draft) = client.drafts.get(id) else {
         return format!("draft {id}");
     };

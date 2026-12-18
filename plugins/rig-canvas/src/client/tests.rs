@@ -982,7 +982,7 @@ fn set_state(client: &mut Client, link: &FakeLink, seq: u64, agents: Vec<Agent>)
     client.poll();
 }
 
-fn overview_pane(client: &Client) -> Option<super::panes::PaneId> {
+fn overview_pane(client: &Client) -> Option<u32> {
     client.panes.as_ref()?.showing(&Buffer::Sessions)
 }
 

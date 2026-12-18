@@ -15,7 +15,7 @@ use rig_harness::prelude::Notice;
 use rig_session_protocol::{Agent, Block, Item, Role, State};
 use rig_tui::{Editor, MainEditor};
 
-use super::super::draft::{DraftId, Recipient};
+use super::super::draft::Recipient;
 use super::super::link::{Checkpoint, Event, FakeLink, Outcome, PendingRequest, SessionInfo};
 use super::super::panes::Axis;
 use super::super::plugin::{Attacher, ClientUi, NativeClient};
@@ -101,7 +101,7 @@ fn attached(sessions: &[(&str, &str)]) -> (Client, Vec<FakeLink>) {
 
 /// The editor as `sync_editor` leaves it: mirroring the focused agent's
 /// draft, holding `text`.
-fn typed(client: &mut Client, text: &str) -> (ClientUi, Editor, DraftId) {
+fn typed(client: &mut Client, text: &str) -> (ClientUi, Editor, u64) {
     let id = client.draft_for_focus().expect("a focused agent");
     let revision = client.drafts.set_text(id, 0, text).expect("edit");
     let ui = ClientUi {

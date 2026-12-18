@@ -215,11 +215,8 @@ pub struct Screenshot {
     pub png_bytes: Vec<u8>,
 }
 
-/// Work for the engine thread, given the engine, or why it did not run.
-type Job = Box<dyn FnOnce(Result<&mut dyn Drive, DesktopError>) + Send>;
-
 pub(crate) struct Envelope {
-    job: Job,
+    job: Box<dyn FnOnce(Result<&mut dyn Drive, DesktopError>) + Send>,
     deadline: Instant,
 }
 
@@ -295,15 +292,16 @@ impl EngineHandle {
         }
         let (reply_tx, reply_rx) = mpsc::channel();
         let token = cancel.clone();
-        let job: Job = Box::new(move |engine| {
-            let result = engine.and_then(|engine| {
-                if token.is_cancelled() {
-                    return Err(DesktopError::Cancelled);
-                }
-                work(engine)
+        let job: Box<dyn FnOnce(Result<&mut dyn Drive, DesktopError>) + Send> =
+            Box::new(move |engine| {
+                let result = engine.and_then(|engine| {
+                    if token.is_cancelled() {
+                        return Err(DesktopError::Cancelled);
+                    }
+                    work(engine)
+                });
+                let _ = reply_tx.send(result);
             });
-            let _ = reply_tx.send(result);
-        });
         let tx = lock(&self.tx)
             .clone()
             .ok_or_else(|| failed("desktop engine is shut down"))?;

@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 pub use access::{AccessList, load_or_generate_secret, load_secret};
 pub use cli::{cli, cli_with_launcher, cli_with_shutdown, default_dirs};
 pub use client::{LinkClient, SessionStream};
-pub use gateway::{Gateway, GatewayConfig, LaunchFuture, SessionLauncher};
+pub use gateway::{Gateway, GatewayConfig, SessionLauncher};
 pub use iroh::{EndpointAddr, PublicKey, SecretKey};
 pub use wire::{Refusal, RefusalCode};
 

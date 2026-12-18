@@ -1,7 +1,7 @@
 //! A pane watches one generation of the addressed agent's private desktop.
 use crate::{
     client::{
-        panes::{Buffer, PaneId},
+        panes::Buffer,
         plugin::{NativeClient, PaneAreas},
     },
     screen::{LogicalRect, cell_rect_to_logical_px},
@@ -54,7 +54,7 @@ struct View {
     click_until: Option<Instant>,
 }
 #[derive(Default, Resource)]
-struct Views(BTreeMap<PaneId, View>);
+struct Views(BTreeMap<u32, View>);
 fn decode(frame: Frame) -> Option<Image> {
     let usage = RenderAssetUsages::default();
     if frame.png {

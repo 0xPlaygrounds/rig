@@ -65,9 +65,6 @@ impl Tracking {
     }
 }
 
-/// What a request that ends at once came to: done, or why not.
-type Done = Result<Report, (Status, String)>;
-
 fn refused<T>(why: impl Into<String>) -> Result<T, (Status, String)> {
     Err((Status::Refused, why.into()))
 }
@@ -251,7 +248,7 @@ fn report_parts(
 }
 
 /// Runs the command `line` for `agent`.
-fn command(world: &mut World, agent: Entity, line: String) -> Done {
+fn command(world: &mut World, agent: Entity, line: String) -> Result<Report, (Status, String)> {
     let report = observe(world, agent, |world| {
         world.commands().queue(run_chosen(agent, line));
     });
@@ -263,7 +260,12 @@ fn command(world: &mut World, agent: Entity, line: String) -> Done {
 
 /// Runs the operation `target` names for `agent`. What its system returns
 /// decides how it went; what it said meanwhile is told with it.
-fn invoke(world: &mut World, agent: Entity, target: (&str, &str, u64), params: Value) -> Done {
+fn invoke(
+    world: &mut World,
+    agent: Entity,
+    target: (&str, &str, u64),
+    params: Value,
+) -> Result<Report, (Status, String)> {
     let mut done = None;
     let mut report = observe(world, agent, |world| {
         done = Some(operations::invoke(world, agent, target, params));
@@ -307,7 +309,11 @@ fn stop(
 }
 
 /// Picks from, or closes, the picker shown as `id` at `revision`.
-fn pick(world: &mut World, (id, revision): (&str, u64), chosen: Option<Chosen>) -> Done {
+fn pick(
+    world: &mut World,
+    (id, revision): (&str, u64),
+    chosen: Option<Chosen>,
+) -> Result<Report, (Status, String)> {
     Pickers::sync(world, None);
     let pickers = world.resource::<Pickers>();
     let Some(open) = pickers.0.iter().find(|open| open.id() == id) else {

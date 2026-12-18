@@ -52,7 +52,6 @@ pub use protocol::{
 pub use resample::{ArbitraryRateResampler, Pcm16Resampler, PcmRate, ResampleError};
 pub use runtime::{
     TokioClock, VoiceRuntime, VoiceRuntimeConfig, VoiceRuntimeError, VoiceRuntimeHandle,
-    WakeCallback,
 };
 pub use tools::{
     DEFAULT_VOICE_INSTRUCTIONS, LocalToolSideEffect, RIG_UI_OPERATIONS, TOOL_RIG_UI_ACTION,

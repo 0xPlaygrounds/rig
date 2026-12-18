@@ -7,12 +7,13 @@
 )]
 
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use rig_native_link::{
-    AccessList, Gateway, GatewayConfig, LaunchFuture, LinkClient, LinkError, PeerKey, RefusalCode,
-    SecretKey, SessionId, SessionLauncher, load_or_generate_secret,
+    AccessList, Gateway, GatewayConfig, LinkClient, LinkError, PeerKey, RefusalCode, SecretKey,
+    SessionId, SessionLauncher, load_or_generate_secret,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -73,7 +74,10 @@ struct Launcher {
 }
 
 impl SessionLauncher for Launcher {
-    fn launch<'a>(&'a self, project: &'a Path) -> LaunchFuture<'a> {
+    fn launch<'a>(
+        &'a self,
+        project: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<SessionId, String>> + Send + 'a>> {
         Box::pin(async move {
             assert!(project.ends_with("project"));
             let id = SessionId::new("launched").unwrap();
@@ -379,7 +383,10 @@ async fn launch_allows_subdirectories_and_rejects_empty_allowlist_clearly() {
         sessions: PathBuf,
     }
     impl SessionLauncher for AnyLauncher {
-        fn launch<'a>(&'a self, _project: &'a Path) -> LaunchFuture<'a> {
+        fn launch<'a>(
+            &'a self,
+            _project: &'a Path,
+        ) -> Pin<Box<dyn Future<Output = Result<SessionId, String>> + Send + 'a>> {
             Box::pin(async move {
                 let id = SessionId::new("subok").unwrap();
                 drop(spawn_owner(&self.sessions.join("subok.sock")));

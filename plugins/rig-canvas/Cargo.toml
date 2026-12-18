@@ -44,7 +44,7 @@ bevy = { workspace = true, features = [
     "webp",
     "gif",
 ] }
-bevy_ratatui = { version = "0.14.0", default-features = false, features = ["windowed"] }
+bevy_ratatui = { version = "=0.14.0", default-features = false, features = ["windowed"] }
 pulldown-cmark = { workspace = true }
 ratatui = { workspace = true }
 rig-core = { workspace = true }

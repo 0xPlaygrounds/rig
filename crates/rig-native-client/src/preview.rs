@@ -1,5 +1,5 @@
 //! A presentation-only desktop subscription, cancelled by dropping the handle.
-use super::{Wake, attach, runtime};
+use super::{attach, runtime};
 use serde_json::{Value, json};
 use std::{
     io,
@@ -32,16 +32,19 @@ pub enum Update {
     /// Read through [`Preview::pointer`], never [`Preview::take`].
     Pointer(Pointer),
 }
-type Slot = Arc<Mutex<Option<Update>>>;
 pub struct Preview {
-    slot: Slot,
+    slot: Arc<Mutex<Option<Update>>>,
     pointer: Arc<Mutex<Option<Pointer>>>,
     consumed: Arc<Notify>,
     _stop: oneshot::Sender<()>,
 }
 impl Preview {
-    pub fn start(session: String, agent: String, wake: Wake) -> io::Result<Self> {
-        let slot = Slot::default();
+    pub fn start(
+        session: String,
+        agent: String,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> io::Result<Self> {
+        let slot = Arc::new(Mutex::new(None));
         let pointer = Arc::<Mutex<Option<Pointer>>>::default();
         let consumed = Arc::new(Notify::new());
         let (stop, quit) = oneshot::channel();

@@ -257,7 +257,6 @@ enum RenderedItem {
 struct CachedEntry {
     message_id: MessageId,
     fingerprint: u64,
-    items: Vec<RenderedItem>,
     entity: Option<Entity>,
 }
 
@@ -883,7 +882,6 @@ fn reconcile_finalized_entries(
         next_cached.push(CachedEntry {
             message_id: entry.id,
             fingerprint,
-            items,
             entity: Some(entity),
         });
     }

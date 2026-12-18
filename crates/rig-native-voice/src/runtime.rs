@@ -41,11 +41,6 @@ use crate::utterance::{
 };
 use crate::vad::{BargeInConfig, BargeInDetector, BargeInError, VoiceActivity};
 
-/// Non-blocking callback invoked whenever the voice runtime enqueues a
-/// [`VoiceOutputEvent`] for the UI (for example, to wake a Bevy/winit event
-/// loop without polling).
-pub type WakeCallback = Arc<dyn Fn() + Send + Sync + 'static>;
-
 /// Monotonic wall-clock [`SessionClock`] backed by Tokio timers.
 #[derive(Clone, Debug)]
 pub struct TokioClock {
@@ -140,7 +135,7 @@ pub struct VoiceRuntimeConfig {
     pub event_channel_capacity: usize,
     /// Optional wake callback invoked whenever an event is pushed to the UI
     /// channel so GUI event loops can wake without busy polling.
-    pub on_event_wake: Option<WakeCallback>,
+    pub on_event_wake: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
 }
 
 impl VoiceRuntimeConfig {
@@ -180,7 +175,7 @@ impl VoiceRuntimeConfig {
 
     /// Attach a non-blocking wake callback invoked whenever an event is enqueued.
     #[must_use]
-    pub fn with_wake_callback(mut self, wake: WakeCallback) -> Self {
+    pub fn with_wake_callback(mut self, wake: Arc<dyn Fn() + Send + Sync + 'static>) -> Self {
         self.on_event_wake = Some(wake);
         self
     }

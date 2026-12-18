@@ -90,7 +90,7 @@ pub struct ClientPanesPanel;
 /// desktop's image) that draw over a pane. Areas are in terminal cells of
 /// the `rig-tui` grid; [`crate::screen::CanvasScreen`] maps cells to pixels.
 #[derive(Resource, Default, Debug, Clone)]
-pub struct PaneAreas(pub Vec<(super::panes::PaneId, Buffer, Rect)>);
+pub struct PaneAreas(pub Vec<(u32, Buffer, Rect)>);
 
 /// Installs the client into a running Canvas front.
 pub fn install(app: &mut App) {
@@ -163,12 +163,10 @@ fn attach_local(mut client: ResMut<NativeClient>) {
 /// Where finished jobs report: sessions to attach, or what went wrong.
 #[derive(Resource)]
 pub struct Attacher {
-    tx: Sender<Vec<Attached>>,
-    rx: Mutex<Receiver<Vec<Attached>>>,
+    tx: Sender<Vec<Result<(SessionInfo, Connection), String>>>,
+    rx: Mutex<Receiver<Vec<Result<(SessionInfo, Connection), String>>>>,
     pub(super) pending: usize,
 }
-
-type Attached = Result<(SessionInfo, Connection), String>;
 
 impl Default for Attacher {
     fn default() -> Self {
@@ -218,14 +216,20 @@ fn run_jobs(
     }
 }
 
-fn connect(info: SessionInfo, wake: &Arc<dyn Fn() + Send + Sync>) -> Attached {
+fn connect(
+    info: SessionInfo,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+) -> Result<(SessionInfo, Connection), String> {
     Connection::connect(&info.id, wake.clone())
         .map(|link| (info.clone(), link))
         .map_err(|err| format!("{}: {err}", info.label))
 }
 
 /// Blocking: what one job found.
-fn run_job(job: Job, wake: &Arc<dyn Fn() + Send + Sync>) -> Vec<Attached> {
+fn run_job(
+    job: Job,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+) -> Vec<Result<(SessionInfo, Connection), String>> {
     let infos: Result<Vec<SessionInfo>, String> = match job {
         Job::Discover { spawn_in } => match rig_native_client::discover() {
             Ok(found) if found.iter().any(|i| i.attachable) => Ok(found),

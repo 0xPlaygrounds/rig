@@ -737,9 +737,6 @@ impl Drive for Engine {
     }
 }
 
-/// Whether a viewer still wants the frame it is waiting for.
-type Wanted<'a> = &'a dyn Fn() -> bool;
-
 /// Copies `frame` into memory and destroys it. With `wanted`, waits for the output to change
 /// first, for as long as `wanted` holds, and returns `None` once it does not.
 fn capture(
@@ -748,7 +745,7 @@ fn capture(
     state: &mut WlState,
     shm: &wl_shm::WlShm,
     frame: &zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
-    wanted: Option<Wanted<'_>>,
+    wanted: Option<&dyn Fn() -> bool>,
 ) -> Result<Option<RawFrame>, DesktopError> {
     state.capture = Some(FrameCapture::default());
     let res = copy_frame(conn, queue, state, shm, frame, wanted);
@@ -764,7 +761,7 @@ fn copy_frame(
     state: &mut WlState,
     shm: &wl_shm::WlShm,
     frame: &zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
-    wanted: Option<Wanted<'_>>,
+    wanted: Option<&dyn Fn() -> bool>,
 ) -> Result<Option<RawFrame>, DesktopError> {
     let flush = |what: &str| {
         conn.flush()

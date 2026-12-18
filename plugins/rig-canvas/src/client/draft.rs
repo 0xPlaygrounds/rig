@@ -7,27 +7,22 @@
 
 use std::collections::BTreeMap;
 
-use super::link::SessionId;
-
 /// Who a draft goes to.
 #[derive(
     serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord,
 )]
 pub struct Recipient {
     /// The session.
-    pub session: SessionId,
+    pub session: String,
     /// The agent's id within it.
     pub agent: String,
 }
-
-/// A draft's id, unique for this window's run.
-pub type DraftId = u64;
 
 /// An unsent message.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Draft {
     /// Its id.
-    pub id: DraftId,
+    pub id: u64,
     /// An optional name.
     pub name: Option<String>,
     /// Who it goes to.
@@ -44,7 +39,7 @@ pub struct Draft {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DraftError {
     /// No such draft (sent or discarded).
-    Missing(DraftId),
+    Missing(u64),
     /// The draft changed since the revision named.
     Stale {
         /// The revision the edit was made against.
@@ -71,14 +66,14 @@ impl std::fmt::Display for DraftError {
 /// The window's drafts. Dropping it drops their text; nothing is written.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct Drafts {
-    next: DraftId,
-    drafts: BTreeMap<DraftId, Draft>,
+    next: u64,
+    drafts: BTreeMap<u64, Draft>,
 }
 
 impl Drafts {
     /// A handoff must leave fresh ids above every retained draft.
     pub(super) fn valid_ids(&self) -> bool {
-        self.next < DraftId::MAX
+        self.next < u64::MAX
             && self
                 .drafts
                 .iter()
@@ -86,7 +81,7 @@ impl Drafts {
     }
 
     /// A new empty draft to `recipient`.
-    pub fn create(&mut self, recipient: Recipient, name: Option<String>) -> DraftId {
+    pub fn create(&mut self, recipient: Recipient, name: Option<String>) -> u64 {
         self.next += 1;
         let id = self.next;
         self.drafts.insert(
@@ -104,7 +99,7 @@ impl Drafts {
     }
 
     /// The draft `id`.
-    pub fn get(&self, id: DraftId) -> Option<&Draft> {
+    pub fn get(&self, id: u64) -> Option<&Draft> {
         self.drafts.get(&id)
     }
 
@@ -124,7 +119,7 @@ impl Drafts {
     /// Replaces the text of `id`, made against `revision`; the new revision.
     pub fn set_text(
         &mut self,
-        id: DraftId,
+        id: u64,
         revision: u64,
         text: impl Into<String>,
     ) -> Result<u64, DraftError> {
@@ -140,7 +135,7 @@ impl Drafts {
     /// Sends `id` elsewhere: only on explicit request.
     pub fn retarget(
         &mut self,
-        id: DraftId,
+        id: u64,
         revision: u64,
         recipient: Recipient,
     ) -> Result<u64, DraftError> {
@@ -153,19 +148,19 @@ impl Drafts {
     }
 
     /// Removes `id` as made against `revision`, for sending.
-    pub fn take(&mut self, id: DraftId, revision: u64) -> Result<Draft, DraftError> {
+    pub fn take(&mut self, id: u64, revision: u64) -> Result<Draft, DraftError> {
         self.checked(id, revision)?;
         self.drafts.remove(&id).ok_or(DraftError::Missing(id))
     }
 
     /// Drops `id` whatever its revision.
-    pub fn discard(&mut self, id: DraftId) -> Option<Draft> {
+    pub fn discard(&mut self, id: u64) -> Option<Draft> {
         self.drafts.remove(&id)
     }
 
     /// Drops every draft to `session`, as on detach; how many had text.
     pub fn discard_session(&mut self, session: &str) -> usize {
-        let before: Vec<DraftId> = self
+        let before: Vec<u64> = self
             .drafts
             .values()
             .filter(|draft| draft.recipient.session == session)
@@ -178,7 +173,7 @@ impl Drafts {
             .count()
     }
 
-    fn checked(&mut self, id: DraftId, revision: u64) -> Result<&mut Draft, DraftError> {
+    fn checked(&mut self, id: u64, revision: u64) -> Result<&mut Draft, DraftError> {
         let draft = self.drafts.get_mut(&id).ok_or(DraftError::Missing(id))?;
         if draft.revision != revision {
             return Err(DraftError::Stale {

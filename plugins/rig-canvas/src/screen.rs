@@ -116,7 +116,7 @@ impl ExternalScreen for CanvasScreen {
                 }
             })
             .map(|_| ())
-            .map_err(|failure| io::Error::other(failure.to_string()))
+            .map_err(io::Error::other)
     }
 }
 
@@ -211,7 +211,7 @@ pub fn cell_rect_to_logical_px(
 ///
 /// Returns `(Option<LogicalRect>, deferred_to_overlay)`.
 #[must_use]
-pub fn compute_native_placement(
+pub(crate) fn compute_native_placement(
     mode: CanvasMode,
     frame: &TuiFrame,
     main_pane: Entity,

@@ -24,8 +24,8 @@ mod reload;
 
 use rig_session_protocol::{Agent, Op, State};
 
-use draft::{DraftError, DraftId, Drafts, Recipient};
-use link::{Event, Outcome, OwnerLink, RequestId, SessionId, SessionInfo};
+use draft::{DraftError, Drafts, Recipient};
+use link::{Event, Outcome, OwnerLink, SessionInfo};
 use ops::Action;
 use panes::{Buffer, Panes};
 
@@ -67,9 +67,9 @@ impl Slot {
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     /// Its id.
-    pub id: RequestId,
+    pub id: String,
     /// The session it went to.
-    pub session: SessionId,
+    pub session: String,
     /// The owner run it was meant for.
     pub incarnation: Option<String>,
     /// What it was, for a person.
@@ -84,7 +84,7 @@ pub enum SendError {
     /// The draft operation failed.
     Draft(DraftError),
     /// The session is not attached.
-    NoSession(SessionId),
+    NoSession(String),
     /// The connection is stale; nothing is queued or replayed.
     Stale(String),
     /// The owner has no such agent now.
@@ -154,7 +154,7 @@ pub struct Client {
     pub(crate) desktops_shown: std::collections::BTreeSet<(String, String)>,
     /// The session whose first state the focused overview pane waits on,
     /// to show its main agent once known. Any other overview stays.
-    awaiting: Option<SessionId>,
+    awaiting: Option<String>,
     /// Whether the overview was opened beside the first transcript once a
     /// second session attached. Offered once per window run.
     overview_offered: bool,
@@ -300,7 +300,7 @@ impl Client {
     }
 
     /// Puts overview pane `id`'s point on `target`'s row, or the first row.
-    fn select_in(&mut self, id: panes::PaneId, target: Option<Recipient>) {
+    fn select_in(&mut self, id: u32, target: Option<Recipient>) {
         let rows = overview::rows(self);
         let line = target
             .and_then(|t| overview::row_of(&rows, &t))
@@ -377,7 +377,7 @@ impl Client {
         &mut self,
         to: &Recipient,
         turn: Option<String>,
-    ) -> Result<RequestId, SendError> {
+    ) -> Result<String, SendError> {
         let op = Op::Stop {
             agent: to.agent.clone(),
             turn,
@@ -522,7 +522,7 @@ impl Client {
         let Some(panes) = &mut self.panes else {
             return;
         };
-        let ids: Vec<panes::PaneId> = panes
+        let ids: Vec<u32> = panes
             .panes()
             .iter()
             .filter(|p| p.buffer == Buffer::Sessions && p.cursor.is_some())
@@ -668,7 +668,7 @@ impl Client {
     }
 
     /// The draft for the focused agent, made if none.
-    pub fn draft_for_focus(&mut self) -> Option<DraftId> {
+    pub fn draft_for_focus(&mut self) -> Option<u64> {
         let recipient = self.focused_agent()?;
         Some(match self.drafts.for_recipient(&recipient) {
             Some(draft) => draft.id,
@@ -677,7 +677,7 @@ impl Client {
     }
 
     /// Discard the draft and return its views to the addressed transcript.
-    pub(crate) fn discard_draft(&mut self, id: DraftId) -> bool {
+    pub(crate) fn discard_draft(&mut self, id: u64) -> bool {
         let Some(draft) = self.drafts.discard(id) else {
             return false;
         };
@@ -689,7 +689,7 @@ impl Client {
 
     /// Sends draft `id` as made against `revision`, literally, to its own
     /// recipient. The draft is consumed only once the request is queued.
-    pub fn send_draft(&mut self, id: DraftId, revision: u64) -> Result<RequestId, SendError> {
+    pub fn send_draft(&mut self, id: u64, revision: u64) -> Result<String, SendError> {
         let draft = self
             .drafts
             .get(id)
@@ -779,7 +779,7 @@ impl Client {
     }
 
     /// Stops the focused agent's running turn, naming it.
-    pub fn stop_focused(&mut self) -> Result<RequestId, SendError> {
+    pub fn stop_focused(&mut self) -> Result<String, SendError> {
         let recipient = self.focused_agent().ok_or(SendError::Empty)?;
         let turn = self
             .slot(&recipient.session)
@@ -800,7 +800,7 @@ impl Client {
         revision: u64,
         items: Vec<usize>,
         text: Option<String>,
-    ) -> Result<RequestId, SendError> {
+    ) -> Result<String, SendError> {
         let session = self
             .active()
             .map(|s| s.info.id.clone())
@@ -816,7 +816,7 @@ impl Client {
         revision: u64,
         items: Vec<usize>,
         text: Option<String>,
-    ) -> Result<RequestId, SendError> {
+    ) -> Result<String, SendError> {
         let op = Op::Pick {
             picker: picker.to_owned(),
             revision,
@@ -832,7 +832,7 @@ impl Client {
         session: &str,
         picker: &str,
         revision: u64,
-    ) -> Result<RequestId, SendError> {
+    ) -> Result<String, SendError> {
         let op = Op::ClosePicker {
             picker: picker.to_owned(),
             revision,
@@ -845,7 +845,7 @@ impl Client {
         recipient: &Recipient,
         op: Op,
         summary: String,
-    ) -> Result<RequestId, SendError> {
+    ) -> Result<String, SendError> {
         let slot = self
             .slot(&recipient.session)
             .ok_or_else(|| SendError::NoSession(recipient.session.clone()))?;
@@ -855,7 +855,7 @@ impl Client {
         self.send_to(&recipient.session, op, summary)
     }
 
-    fn send_to(&mut self, session: &str, op: Op, summary: String) -> Result<RequestId, SendError> {
+    fn send_to(&mut self, session: &str, op: Op, summary: String) -> Result<String, SendError> {
         let slot = self
             .slot(session)
             .ok_or_else(|| SendError::NoSession(session.to_owned()))?;
@@ -898,7 +898,7 @@ pub enum CommandLine {
     /// A client operation and its argument text, for the caller to run.
     Client(Action, String),
     /// An owner command, sent as this request.
-    Owner(RequestId),
+    Owner(String),
 }
 
 fn push_bounded<T>(list: &mut Vec<T>, item: T, keep: usize) {

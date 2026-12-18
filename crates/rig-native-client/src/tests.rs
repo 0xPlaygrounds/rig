@@ -82,7 +82,7 @@ fn bare(live: Option<&str>) -> (Connection, mpsc::Receiver<ClientLine>, Receiver
     }));
     let (tx, rx) = mpsc::channel(4);
     let (stop, _) = tokio::sync::oneshot::channel();
-    let wake: Wake = Arc::new(|| {});
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
     let sink = Receiver {
         mail: mail.clone(),
         wake: wake.clone(),

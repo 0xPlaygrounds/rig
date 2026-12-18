@@ -20,17 +20,14 @@ use tokio::{
     time::timeout,
 };
 use uuid::Uuid;
-pub type SessionId = String;
-pub type RequestId = String;
-pub type HostId = String;
 const LOCAL: &str = "local";
 const WAIT: Duration = Duration::from_secs(15);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
-    pub id: SessionId,
+    pub id: String,
     pub label: String,
     pub project: PathBuf,
-    pub host: HostId,
+    pub host: String,
     pub attachable: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,7 +53,7 @@ pub enum Event {
         state: wire::State,
     },
     Outcome {
-        request: RequestId,
+        request: String,
         result: Outcome,
     },
     Stale {
@@ -272,7 +269,10 @@ impl Outcome {
 }
 pub struct Launcher;
 impl link::SessionLauncher for Launcher {
-    fn launch<'a>(&'a self, project: &'a Path) -> link::LaunchFuture<'a> {
+    fn launch<'a>(
+        &'a self,
+        project: &'a Path,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<link::SessionId, String>> + Send + 'a>> {
         let project = project.to_owned();
         Box::pin(async move {
             let session = tokio::task::spawn_blocking(move || spawn_session(&project))
@@ -622,7 +622,7 @@ async fn attach(id: &str, media: bool) -> io::Result<Transport> {
 /// run it was meant for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingRequest {
-    pub id: RequestId,
+    pub id: String,
     pub incarnation: String,
 }
 /// What a link must hand to the next process so its requests stay
@@ -631,24 +631,24 @@ pub struct PendingRequest {
 /// [`ClientLine::Status`]; it never sends a request again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Checkpoint {
-    pub session: SessionId,
+    pub session: String,
     pub client: String,
     /// Possibly in flight or carried out; ordered by id.
     pub pending: Vec<PendingRequest>,
     /// Outcome events still queued for `try_recv`, oldest first.
-    pub outcomes: Vec<(RequestId, Outcome)>,
+    pub outcomes: Vec<(String, Outcome)>,
 }
 #[derive(Default)]
 struct Mailbox {
     queue: VecDeque<Event>,
     live: Option<String>,
     /// Requests handed to the transport without a final outcome, by id.
-    pending: BTreeMap<RequestId, String>,
+    pending: BTreeMap<String, String>,
 }
 impl Mailbox {
-    fn checkpoint(&self, session: &SessionId, client: &str) -> Checkpoint {
+    fn checkpoint(&self, session: &str, client: &str) -> Checkpoint {
         Checkpoint {
-            session: session.clone(),
+            session: session.to_owned(),
             client: client.to_owned(),
             pending: self
                 .pending
@@ -684,10 +684,9 @@ impl Mailbox {
         }
     }
 }
-type Wake = Arc<dyn Fn() + Send + Sync>;
 struct Receiver {
     mail: Arc<Mutex<Mailbox>>,
-    wake: Wake,
+    wake: Arc<dyn Fn() + Send + Sync>,
 }
 impl Receiver {
     fn emit(&self, event: Event) {
@@ -733,7 +732,7 @@ impl Receiver {
         }
         (self.wake)();
     }
-    fn pending(&self) -> Vec<(RequestId, String)> {
+    fn pending(&self) -> Vec<(String, String)> {
         self.mail
             .lock()
             .map(|m| {
@@ -751,16 +750,16 @@ pub struct Connection {
     mail: Arc<Mutex<Mailbox>>,
     tx: mpsc::Sender<ClientLine>,
     _stop: tokio::sync::oneshot::Sender<()>,
-    wake: Wake,
+    wake: Arc<dyn Fn() + Send + Sync>,
 }
 impl Connection {
-    pub fn session(&self) -> &SessionId {
+    pub fn session(&self) -> &str {
         &self.id
     }
     pub fn try_recv(&self) -> Option<Event> {
         self.mail.lock().ok()?.queue.pop_front()
     }
-    pub fn send(&self, op: Op) -> RequestId {
+    pub fn send(&self, op: Op) -> String {
         let id = Uuid::new_v4().to_string();
         let mut m = self.mail.lock().unwrap_or_else(|e| e.into_inner());
         let sent = m.live.clone().filter(|incarnation| {
@@ -791,15 +790,15 @@ impl Connection {
         let m = self.mail.lock().unwrap_or_else(|e| e.into_inner());
         m.checkpoint(&self.id, &self.client)
     }
-    pub fn connect(session: &SessionId, waker: Wake) -> io::Result<Self> {
+    pub fn connect(session: &str, waker: Arc<dyn Fn() + Send + Sync>) -> io::Result<Self> {
         let client = Uuid::new_v4().to_string();
-        Self::start(session.clone(), client, Mailbox::default(), waker)
+        Self::start(session.to_owned(), client, Mailbox::default(), waker)
     }
     /// Reconnects as the checkpointed client: its undrained outcomes come
     /// first, then each pending request meant for the welcoming owner run is
     /// asked after by status; one meant for another run is [`Outcome::Unknown`].
     /// Nothing is resent. Sending waits for a fresh state as usual.
-    pub fn resume(checkpoint: Checkpoint, waker: Wake) -> io::Result<Self> {
+    pub fn resume(checkpoint: Checkpoint, waker: Arc<dyn Fn() + Send + Sync>) -> io::Result<Self> {
         let sized = |s: &str| !s.is_empty() && s.len() <= wire::ID_LIMIT;
         if !sized(&checkpoint.client) || !checkpoint.pending.iter().all(|p| sized(&p.id)) {
             return Err(io::Error::new(
@@ -819,7 +818,12 @@ impl Connection {
         }
         Ok(connection)
     }
-    fn start(id: SessionId, client: String, mail: Mailbox, waker: Wake) -> io::Result<Self> {
+    fn start(
+        id: String,
+        client: String,
+        mail: Mailbox,
+        waker: Arc<dyn Fn() + Send + Sync>,
+    ) -> io::Result<Self> {
         let mail = Arc::new(Mutex::new(mail));
         let (tx, mut rx) = mpsc::channel(32);
         let (stop, quit) = tokio::sync::oneshot::channel();

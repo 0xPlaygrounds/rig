@@ -29,7 +29,9 @@ mod server;
 mod tests;
 
 #[cfg(unix)]
-pub use plugin::OwnerPlugin;
+/// `rig --native-owner`: serve a session to clients on a private Unix socket.
+#[derive(Default)]
+pub struct OwnerPlugin;
 
 #[cfg(unix)]
 mod plugin {
@@ -61,12 +63,7 @@ mod plugin {
     #[derive(Resource)]
     struct Serving(#[expect(dead_code, reason = "removes the file when dropped")] SocketFile);
 
-    /// `rig --native-owner`: the session served to clients on a private
-    /// Unix socket.
-    #[derive(Default)]
-    pub struct OwnerPlugin;
-
-    impl Plugin for OwnerPlugin {
+    impl Plugin for super::OwnerPlugin {
         fn build(&self, app: &mut App) {
             app.ensure_plugin(RunPlugin);
             app.ensure_plugin(PickPlugin);

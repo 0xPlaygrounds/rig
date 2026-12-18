@@ -2,40 +2,34 @@
 //!
 //! Panes are views; closing one never touches what it shows.
 
-use super::draft::DraftId;
-use super::link::SessionId;
-
 /// What a pane shows.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum Buffer {
     /// An agent's transcript.
     Transcript {
         /// The session.
-        session: SessionId,
+        session: String,
         /// The agent's id.
         agent: String,
     },
     /// A draft.
-    Draft(DraftId),
+    Draft(u64),
     /// The list of sessions.
     Sessions,
     /// An agent's live desktop, drawn by the desktop overlay.
     Desktop {
         /// The session.
-        session: SessionId,
+        session: String,
         /// The agent's id.
         agent: String,
     },
 }
 
-/// A pane's id, unique for the window's run.
-pub type PaneId = u32;
-
 /// One view.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Pane {
     /// Its id.
-    pub id: PaneId,
+    pub id: u32,
     /// What it shows.
     pub buffer: Buffer,
     /// The line the point is on; `None` follows new output at the end.
@@ -50,7 +44,7 @@ pub struct Pane {
 }
 
 impl Pane {
-    fn new(id: PaneId, buffer: Buffer) -> Self {
+    fn new(id: u32, buffer: Buffer) -> Self {
         Self {
             id,
             buffer,
@@ -127,7 +121,7 @@ pub enum Dir {
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 enum Node {
-    Leaf(PaneId),
+    Leaf(u32),
     Split(Axis, Box<Node>, Box<Node>),
 }
 
@@ -149,8 +143,8 @@ pub struct Area {
 pub struct Panes {
     root: Node,
     panes: Vec<Pane>,
-    focus: PaneId,
-    next: PaneId,
+    focus: u32,
+    next: u32,
     back: Vec<Buffer>,
     forward: Vec<Buffer>,
 }
@@ -174,16 +168,16 @@ impl Panes {
     }
 
     /// The pane `id`.
-    pub fn pane(&self, id: PaneId) -> Option<&Pane> {
+    pub fn pane(&self, id: u32) -> Option<&Pane> {
         self.panes.iter().find(|pane| pane.id == id)
     }
 
-    fn pane_mut(&mut self, id: PaneId) -> Option<&mut Pane> {
+    fn pane_mut(&mut self, id: u32) -> Option<&mut Pane> {
         self.panes.iter_mut().find(|pane| pane.id == id)
     }
 
     /// Every pane with its area within `area`, in tree order.
-    pub fn layout(&self, area: Area) -> Vec<(PaneId, Area)> {
+    pub fn layout(&self, area: Area) -> Vec<(u32, Area)> {
         let mut out = Vec::new();
         lay(&self.root, area, &mut out);
         out
@@ -191,7 +185,7 @@ impl Panes {
 
     /// Splits the focused pane along `axis`; the new pane shows the same
     /// buffer at its own position and takes focus.
-    pub fn split(&mut self, axis: Axis) -> PaneId {
+    pub fn split(&mut self, axis: Axis) -> u32 {
         let buffer = self
             .focused()
             .map(|pane| pane.buffer.clone())
@@ -208,7 +202,7 @@ impl Panes {
 
     /// Opens a pane showing `buffer` to the left of the focused one and
     /// focuses it.
-    pub fn open_left(&mut self, buffer: Buffer) -> PaneId {
+    pub fn open_left(&mut self, buffer: Buffer) -> u32 {
         let id = self.next;
         self.next += 1;
         self.panes.push(Pane::new(id, buffer));
@@ -224,7 +218,7 @@ impl Panes {
     }
 
     /// The first pane showing `buffer`, in tree order.
-    pub fn showing(&self, buffer: &Buffer) -> Option<PaneId> {
+    pub fn showing(&self, buffer: &Buffer) -> Option<u32> {
         let unit = Area {
             x: 0.0,
             y: 0.0,
@@ -238,7 +232,7 @@ impl Panes {
     }
 
     /// Focuses pane `id` if it exists.
-    pub fn focus_pane(&mut self, id: PaneId) -> bool {
+    pub fn focus_pane(&mut self, id: u32) -> bool {
         let found = self.pane(id).is_some();
         if found {
             self.focus = id;
@@ -300,7 +294,7 @@ impl Panes {
     }
 
     /// Retired drafts cannot be revisited, including through jump history.
-    pub(super) fn retire_draft(&mut self, id: DraftId, to: &super::draft::Recipient) {
+    pub(super) fn retire_draft(&mut self, id: u64, to: &super::draft::Recipient) {
         let old = Buffer::Draft(id);
         self.back.retain(|buffer| buffer != &old);
         self.forward.retain(|buffer| buffer != &old);
@@ -398,7 +392,7 @@ impl Panes {
     }
 
     /// The pane `id`, to update what the view keeps between frames.
-    pub fn pane_mut_by_id(&mut self, id: PaneId) -> Option<&mut Pane> {
+    pub fn pane_mut_by_id(&mut self, id: u32) -> Option<&mut Pane> {
         self.pane_mut(id)
     }
 
@@ -422,12 +416,12 @@ impl Panes {
     }
 
     /// The focused pane's id.
-    pub fn focus(&self) -> PaneId {
+    pub fn focus(&self) -> u32 {
         self.focus
     }
 }
 
-fn lay(node: &Node, area: Area, out: &mut Vec<(PaneId, Area)>) {
+fn lay(node: &Node, area: Area, out: &mut Vec<(u32, Area)>) {
     match node {
         Node::Leaf(id) => out.push((*id, area)),
         Node::Split(Axis::Columns, a, b) => {
@@ -459,7 +453,7 @@ fn lay(node: &Node, area: Area, out: &mut Vec<(PaneId, Area)>) {
     }
 }
 
-fn replace_leaf(node: &mut Node, target: PaneId, with: &dyn Fn(PaneId) -> Node) -> bool {
+fn replace_leaf(node: &mut Node, target: u32, with: &dyn Fn(u32) -> Node) -> bool {
     match node {
         Node::Leaf(id) if *id == target => {
             *node = with(*id);
@@ -470,7 +464,7 @@ fn replace_leaf(node: &mut Node, target: PaneId, with: &dyn Fn(PaneId) -> Node) 
     }
 }
 
-fn first_leaf(node: &Node) -> PaneId {
+fn first_leaf(node: &Node) -> u32 {
     match node {
         Node::Leaf(id) => *id,
         Node::Split(_, a, _) => first_leaf(a),
@@ -478,7 +472,7 @@ fn first_leaf(node: &Node) -> PaneId {
 }
 
 /// Removes `target`, collapsing its split; the pane to focus next.
-fn remove_leaf(node: &mut Node, target: PaneId) -> Option<PaneId> {
+fn remove_leaf(node: &mut Node, target: u32) -> Option<u32> {
     let Node::Split(_, a, b) = node else {
         return None;
     };

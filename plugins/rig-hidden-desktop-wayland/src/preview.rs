@@ -121,17 +121,18 @@ enum Reply<'a> {
     },
 }
 
-/// Opens a desktop's view-only connection on the viewer's thread.
-pub(crate) type Opener = Arc<dyn Fn() -> Result<Box<dyn FrameSource>, DesktopError> + Send + Sync>;
-
 /// How to view a Wayland desktop at `socket`.
-pub(crate) fn wayland_opener(socket: PathBuf) -> Opener {
+pub(crate) fn wayland_opener(
+    socket: PathBuf,
+) -> Arc<dyn Fn() -> Result<Box<dyn FrameSource>, DesktopError> + Send + Sync> {
     let socket = PrivateSocket(socket);
     Arc::new(move || Ok(Box::new(wl::Viewer::connect(&socket)?)))
 }
 
 /// How to view an X11 desktop.
-pub(crate) fn x11_opener(server: XServer) -> Opener {
+pub(crate) fn x11_opener(
+    server: XServer,
+) -> Arc<dyn Fn() -> Result<Box<dyn FrameSource>, DesktopError> + Send + Sync> {
     Arc::new(move || Ok(Box::new(x11::Viewer::connect(&server)?)))
 }
 
@@ -222,7 +223,7 @@ struct Subscription {
 /// A listed desktop.
 struct Entry {
     listing: Listing,
-    opener: Opener,
+    opener: Arc<dyn Fn() -> Result<Box<dyn FrameSource>, DesktopError> + Send + Sync>,
     pointer: Arc<Pointer>,
 }
 
@@ -277,7 +278,11 @@ enum Step {
     Pointer(u64, String, PointerAt),
     /// Let go of the desktop connection: nothing is watched.
     Release,
-    Capture(u64, Subscription, Opener),
+    Capture(
+        u64,
+        Subscription,
+        Arc<dyn Fn() -> Result<Box<dyn FrameSource>, DesktopError> + Send + Sync>,
+    ),
 }
 
 impl Hub {
@@ -291,7 +296,7 @@ impl Hub {
         agent: String,
         backend: Backend,
         [width, height]: [u32; 2],
-        opener: Opener,
+        opener: Arc<dyn Fn() -> Result<Box<dyn FrameSource>, DesktopError> + Send + Sync>,
         pointer: Arc<Pointer>,
     ) -> Registration {
         *pointer.hub.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(self);

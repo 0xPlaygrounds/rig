@@ -33,15 +33,16 @@ const ACCESS_POLL: Duration = Duration::from_millis(250);
 const OWNER_PRIORITY: i32 = 1;
 const DESKTOP_PRIORITY: i32 = -1;
 
-pub type LaunchFuture<'a> = Pin<Box<dyn Future<Output = Result<SessionId, String>> + Send + 'a>>;
-
 /// Starts an owner session for an allowed project.
 ///
 /// The gateway only calls it with a canonical path equal to one of
 /// [`GatewayConfig::allowed_projects`]. Resolve once `<sessions>/<id>.sock`
 /// accepts connections; the gateway verifies that before answering.
 pub trait SessionLauncher: Send + Sync + 'static {
-    fn launch<'a>(&'a self, project: &'a Path) -> LaunchFuture<'a>;
+    fn launch<'a>(
+        &'a self,
+        project: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<SessionId, String>> + Send + 'a>>;
 }
 
 pub struct GatewayConfig {

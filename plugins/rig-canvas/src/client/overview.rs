@@ -11,14 +11,13 @@ use ratatui::text::{Line, Span};
 use rig_session_protocol::{Agent, Block, CallStatus, Item, Role, State};
 
 use super::draft::Recipient;
-use super::link::SessionId;
 use super::{Client, Slot, project};
 
 /// What one overview line stands for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Row {
     /// A session's header.
-    Session(SessionId),
+    Session(String),
     /// An agent, `depth` levels below a root agent.
     Agent {
         /// Where it runs.
@@ -27,7 +26,7 @@ pub enum Row {
         depth: usize,
     },
     /// Agents the owner left out of its state.
-    Omitted(SessionId),
+    Omitted(String),
 }
 
 impl Row {

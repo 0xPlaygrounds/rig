@@ -8,16 +8,13 @@ use std::sync::{Arc, Mutex};
 
 pub use rig_session_protocol::{Op, State};
 
-pub use rig_native_client::{
-    Checkpoint, Connection, Event, HostId, Outcome, PendingRequest, RequestId, SessionId,
-    SessionInfo,
-};
+pub use rig_native_client::{Checkpoint, Connection, Event, Outcome, PendingRequest, SessionInfo};
 
 /// A live connection to one session's owner.
 pub trait OwnerLink: Send + Sync + 'static {
     /// Queues `op` for the owner without blocking; the id correlates its
     /// [`Event::Outcome`]s.
-    fn send(&self, op: Op) -> RequestId;
+    fn send(&self, op: Op) -> String;
     /// The next event, without blocking.
     fn try_recv(&self) -> Option<Event>;
     /// What the next process needs to resume this link's unresolved
@@ -26,7 +23,7 @@ pub trait OwnerLink: Send + Sync + 'static {
 }
 
 impl OwnerLink for Connection {
-    fn send(&self, op: Op) -> RequestId {
+    fn send(&self, op: Op) -> String {
         Connection::send(self, op)
     }
 
@@ -47,7 +44,7 @@ pub struct FakeLink {
 
 #[derive(Default)]
 struct FakeInner {
-    sent: Vec<(RequestId, Op)>,
+    sent: Vec<(String, Op)>,
     events: VecDeque<Event>,
     checkpoint: Option<Checkpoint>,
 }
@@ -68,7 +65,7 @@ impl FakeLink {
     }
 
     /// What the client sent, in order.
-    pub fn sent(&self) -> Vec<(RequestId, Op)> {
+    pub fn sent(&self) -> Vec<(String, Op)> {
         self.inner
             .lock()
             .map(|inner| inner.sent.clone())
@@ -77,7 +74,7 @@ impl FakeLink {
 }
 
 impl OwnerLink for FakeLink {
-    fn send(&self, op: Op) -> RequestId {
+    fn send(&self, op: Op) -> String {
         let Ok(mut inner) = self.inner.lock() else {
             return String::new();
         };

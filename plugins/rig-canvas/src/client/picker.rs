@@ -2,8 +2,6 @@
 //! it opens, so "the second one" means what the user saw; an owner's picker
 //! stays bound to the id and revision it showed.
 
-use super::draft::DraftId;
-use super::link::SessionId;
 use super::panes::Buffer;
 use super::prompt::LineInput;
 
@@ -13,18 +11,18 @@ pub enum PickKey {
     /// A read-only voice history entry. Never interpreted as a command.
     Utterance(u64),
     /// Focus a session.
-    Session(SessionId),
+    Session(String),
     /// Show an agent.
     Agent {
         /// Its session.
-        session: SessionId,
+        session: String,
         /// Its id.
         agent: String,
     },
     /// Visit a buffer.
     Buffer(Buffer),
     /// Visit a draft.
-    Draft(DraftId),
+    Draft(u64),
     /// Run a client operation (`owner: false`) or an owner's command, by name.
     Command {
         /// Its name.
@@ -64,7 +62,7 @@ pub enum PickSource {
     /// An owner's, as seen.
     Owner {
         /// The session.
-        session: SessionId,
+        session: String,
         /// The picker's id.
         picker: String,
         /// The revision shown.
@@ -107,7 +105,7 @@ pub enum Accepted {
     /// An owner pick: positions ticked or chosen, and text typed.
     Owner {
         /// The session.
-        session: SessionId,
+        session: String,
         /// The picker's id.
         picker: String,
         /// The revision shown.

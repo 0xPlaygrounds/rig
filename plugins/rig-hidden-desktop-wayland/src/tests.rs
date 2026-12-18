@@ -1007,7 +1007,7 @@ mod preview {
 
     use super::*;
     use crate::pixels::{ByteOrder, FrameSource, RawFrame};
-    use crate::preview::{Hub, MAX_CLIENTS, MAX_REQUEST, Opener, Registration, Server};
+    use crate::preview::{Hub, MAX_CLIENTS, MAX_REQUEST, Registration, Server};
     use crate::schema::Backend;
 
     const SIZE: [u32; 2] = [2, 1];
@@ -1052,7 +1052,7 @@ mod preview {
         let (paint, rx) = channel();
         let rx = Arc::new(Mutex::new(rx));
         let open = Arc::new(AtomicUsize::new(0));
-        let opener: Opener = {
+        let opener: Arc<dyn Fn() -> Result<Box<dyn FrameSource>, DesktopError> + Send + Sync> = {
             let open = open.clone();
             Arc::new(move || {
                 open.fetch_add(1, Ordering::SeqCst);
@@ -1550,7 +1550,7 @@ mod preview {
         let hub = Arc::new(Hub::default());
         let (paint, rx) = channel();
         let rx = Arc::new(Mutex::new(rx));
-        let opener: Opener =
+        let opener: Arc<dyn Fn() -> Result<Box<dyn FrameSource>, DesktopError> + Send + Sync> =
             Arc::new(move || Ok(Box::new(Painted(rx.clone(), Arc::new(AtomicUsize::new(1))))));
         let pointer = Arc::new(Pointer::default());
         let _listed = hub.register(

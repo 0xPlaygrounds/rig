@@ -37,7 +37,7 @@ use rig_session_protocol::{Agent, Block, CallStatus, Picker};
 use rig_tui::RequestRedraw;
 use serde_json::{Value, json};
 
-use crate::client::draft::{DraftError, DraftId, Recipient};
+use crate::client::draft::{DraftError, Recipient};
 use crate::client::keys::focused_lines;
 use crate::client::link::Outcome;
 use crate::client::ops::{Action, CATALOG};
@@ -3738,12 +3738,12 @@ fn check_slot_host_and_stale(
     Ok(())
 }
 
-fn requested_draft_id(envelope: &UiCommandEnvelope) -> Option<DraftId> {
+fn requested_draft_id(envelope: &UiCommandEnvelope) -> Option<u64> {
     envelope
         .recipient
         .as_ref()
         .and_then(|r| r.draft_id.as_deref())
-        .and_then(|s| s.trim().parse::<DraftId>().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
         .or_else(|| envelope.args.get("draft_id").and_then(parse_u64_id))
 }
 
@@ -3751,7 +3751,7 @@ fn resolve_draft_target(
     envelope: &UiCommandEnvelope,
     client: &Client,
     check_onset_revision: bool,
-) -> Result<(DraftId, u64), UiActionResponse> {
+) -> Result<(u64, u64), UiActionResponse> {
     let draft_id = if let Some(id) = requested_draft_id(envelope) {
         if client.drafts.get(id).is_none() {
             return Err(err_response(
@@ -3764,7 +3764,7 @@ fn resolve_draft_target(
         id
     } else if has_explicit_recipient(envelope) {
         let recipient = resolve_recipient(envelope, client, false)?;
-        let matching: Vec<DraftId> = client
+        let matching: Vec<u64> = client
             .drafts
             .iter()
             .filter(|d| d.recipient == recipient)
@@ -3796,7 +3796,7 @@ fn resolve_draft_target(
         .snapshot
         .as_ref()
         .and_then(|s| s.draft_id.as_deref())
-        .and_then(|s| s.parse::<DraftId>().ok())
+        .and_then(|s| s.parse::<u64>().ok())
     {
         if client.drafts.get(onset_id).is_none() {
             return Err(err_response(
