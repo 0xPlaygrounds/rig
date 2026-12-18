@@ -1,5 +1,7 @@
 //! Opt-in live-provider smoke check. Supply synthetic mono 24 kHz s16le on stdin.
-//! Uses no hardware and emits aggregate counters only. No worker is connected.
+//! Ask the provider to inspect the session. This checks for the request and
+//! audio output, not successful execution: no UI or worker is connected.
+//! Uses no hardware and emits aggregate counters only.
 use rig_native_voice::{
     MicMode, ProviderProfile, UiActionResponse, VirtualAudioBackend, VoiceOutputEvent,
     VoiceProviderKind, VoiceRuntime, VoiceRuntimeConfig,
@@ -17,7 +19,7 @@ fn main() -> io::Result<()> {
     let mut config = VoiceRuntimeConfig::from_env();
     if !config.credentials.has_key(kind) {
         println!("{} unavailable: no credential", kind.as_str());
-        return Ok(());
+        return Err(io::Error::other("missing voice credential"));
     }
     let mut bytes = Vec::new();
     io::stdin().take(480001).read_to_end(&mut bytes)?;
@@ -66,22 +68,31 @@ fn main() -> io::Result<()> {
                 VoiceOutputEvent::Error { message } => {
                     errors += 1;
                     // Never print arbitrary provider text, request bodies or URLs.
+                    let normalized = message.to_ascii_lowercase();
                     fault = [
+                        "invalid_request_error",
+                        "unsupported_parameter",
+                        "unknown_parameter",
+                        "model_not_found",
+                        "insufficient_quota",
+                        "rate_limit_exceeded",
+                        "invalid_api_key",
+                        "invalid schema",
                         "tool result",
                         "no tool call",
                         "no reply",
                         "timed out",
                         "invalid",
-                        "provider refused",
                         "session closed",
                         "mic audio",
                         "not ready",
                         "audio",
                         "delegation",
                         "unsupported",
+                        "provider refused",
                     ]
                     .into_iter()
-                    .find(|label| message.to_lowercase().contains(label))
+                    .find(|label| normalized.contains(label))
                     .unwrap_or("other");
                 }
                 VoiceOutputEvent::ActionRequest(req) => {
@@ -106,10 +117,14 @@ fn main() -> io::Result<()> {
         std::thread::sleep(Duration::from_millis(20));
     }
     let _ = handle.try_shutdown();
+    let played = audio.total_played_samples();
     println!(
         "{} ready={ready} sent_samples={sent} captions={heard} sealed={sealed} inspect={inspect} output_samples={} errors={errors} fault={fault}",
         kind.as_str(),
-        audio.total_played_samples()
+        played
     );
+    if errors > 0 || !ready || sent < samples.len() || !inspect || played == 0 {
+        return Err(io::Error::other("voice inspection probe failed"));
+    }
     Ok(())
 }
