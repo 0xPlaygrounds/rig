@@ -14,7 +14,6 @@ use rig_harness::prelude::*;
 use rig_tools::process::{Process, STOP_GRACE};
 
 use crate::reload::{LauncherFile, Rebuild, ReloadStatus};
-use crate::workflow_writer::{Outgoing, request_reload};
 
 /// Lines of a failed build in the note to the model, from its first error.
 const MESSAGE_LINES: usize = 40;
@@ -334,15 +333,11 @@ fn finish_reload(
     status: Res<ReloadStatus>,
     turns: Query<(), With<TurnOf>>,
     mut exiting: Local<bool>,
-    mut workflow: Option<ResMut<Outgoing>>,
     reason: Option<Res<ExitReason>>,
     mut commands: Commands,
 ) {
     if !*exiting && reason.is_none() && *status == ReloadStatus::Ready && turns.is_empty() {
         *exiting = true;
-        if let Some(outgoing) = workflow.as_deref_mut() {
-            request_reload(outgoing);
-        }
         commands.trigger(Exit(ExitReason::Reload));
     }
 }

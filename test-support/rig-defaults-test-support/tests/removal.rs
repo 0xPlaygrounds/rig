@@ -31,19 +31,10 @@ const LEAVE_OUT: &str = "RIG_TEST_LEAVE_OUT";
 
 /// The `(path, how the agent adds it)` pairs of the plugins
 /// [`built_in_plugins!`](rig_harness::harness_protocol::built_in_plugins)
-/// lists as `off` except for the code-mode plugins, whose own tests build
-/// their runtimes, and the database sessions plugin, which builds the SQL
-/// stores this crate's test run leaves out.
+/// lists as `off` except for the database sessions plugin, which builds the
+/// SQL stores this crate's test run leaves out.
 macro_rules! off_by_default {
     (@keep [$($kept:tt)*]) => { &[$($kept)*] };
-    (@keep [$($kept:tt)*] off rig_steel::SteelPlugin, $krate:literal, $name:literal,
-        [$($os:literal),*], $essential:expr, $about:literal; $($more:tt)*) => {
-        off_by_default!(@keep [$($kept)*] $($more)*)
-    };
-    (@keep [$($kept:tt)*] off rig_rust_codemode::RustCodeModePlugin, $krate:literal, $name:literal,
-        [$($os:literal),*], $essential:expr, $about:literal; $($more:tt)*) => {
-        off_by_default!(@keep [$($kept)*] $($more)*)
-    };
     (@keep [$($kept:tt)*] off rig_db_sessions::DbSessionsPlugin, $krate:literal, $name:literal,
         [$($os:literal),*], $essential:expr, $about:literal; $($more:tt)*) => {
         off_by_default!(@keep [$($kept)*] $($more)*)
@@ -62,8 +53,8 @@ macro_rules! off_by_default {
     ($($entries:tt)*) => { off_by_default!(@keep [] $($entries)*) };
 }
 
-/// The built-in plugins off by default, in their order, except the code-mode
-/// and database sessions plugins.
+/// The built-in plugins off by default, in their order, except the database
+/// sessions plugin.
 const OPTIONAL: &[(&str, fn(&mut App))] =
     rig_harness::harness_protocol::built_in_plugins!(off_by_default);
 
@@ -244,19 +235,15 @@ fn every_default_plugin_can_be_left_out() {
         assert_eq!(app.run(), AppExit::Success, "without {left_out}");
         return;
     }
-    // The two lists, the code-mode plugins and the database sessions plugin
-    // are every built-in plugin, in its order.
+    // The two lists and the database sessions plugin are every built-in
+    // plugin, in its order.
     let names: Vec<&str> = DEFAULTS.iter().map(|(name, _)| *name).collect();
     let mut every: Vec<&str> = names
         .iter()
         .chain(OPTIONAL.iter().map(|(name, _)| name))
         .copied()
         .collect();
-    every.extend([
-        "rig_steel::SteelPlugin",
-        "rig_rust_codemode::RustCodeModePlugin",
-        "rig_db_sessions::DbSessionsPlugin",
-    ]);
+    every.push("rig_db_sessions::DbSessionsPlugin");
     let built_in = rig_harness::harness_protocol::config::BUILT_IN;
     every.sort_by_key(|name| built_in.iter().position(|plugin| plugin.plugin == *name));
     let listed: Vec<&str> = built_in.iter().map(|plugin| plugin.plugin).collect();

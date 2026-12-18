@@ -12,7 +12,6 @@ pub mod end;
 pub mod fake_agent;
 pub mod fs;
 pub mod launch;
-pub mod workflow;
 
 use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Write as _};
@@ -118,8 +117,6 @@ pub mod env {
         RUN,
         START,
         LAUNCHER_STAMP,
-        crate::workflow::RELOAD_ENV,
-        crate::workflow::TRIAL_ENV,
     ];
     /// On every process the agent starts for its tools: the path of the
     /// launcher's [`RunDir::groups`](super::RunDir::groups), which the
@@ -991,15 +988,12 @@ fn child(program: &str) -> std::process::Command {
     command
 }
 
-/// Removes every [`secret_variables`] name from `command`'s environment,
-/// and the workflow handoff identifiers, which only the agent itself needs.
+/// Removes every [`secret_variables`] name from `command`'s environment.
 pub fn without_secrets(command: &mut std::process::Command) -> &mut std::process::Command {
     for secret in secret_variables() {
         command.env_remove(secret);
     }
     command
-        .env_remove(workflow::RELOAD_ENV)
-        .env_remove(workflow::TRIAL_ENV)
 }
 
 /// Prefix of session directories detached from their live path while

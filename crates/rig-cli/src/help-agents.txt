@@ -112,8 +112,7 @@ Events, each with "agent" when it is an agent's:
         ends with no answer text failed), or stopped: error says why
         when rig stopped it, as on a signal, and is null after a stop
         request; usage has the turn's tokens, calls, and cost in USD,
-        with what its helpers reported while it ran, which leaves out
-        the "unpriced" calls, such as a subscription model's;
+        leaving out "unpriced" calls, such as a subscription model's;
         first_token_ms is when a reply first streamed; a turn the
         kernel or a plugin failed adds failure_class: final,
         context_overflow, rate_limited, overloaded, transport, timeout,
@@ -125,12 +124,9 @@ Events, each with "agent" when it is an agent's:
         again only if sent again, those still waiting when a turn ended
         without sending them, as after a stop, or a refused /command,
         the only one with why
-  usage {model, purpose, usage}        one per model call, its own or
-        one a helper reported, as its usage is recorded, with the agent
-        it counts for: the agent's own calls (purpose turn, compaction,
-        …), and each call its helpers (`rig -p --json` children) reported,
-        theirs and their helpers' (purpose helper, the agent that ran
-        helper); usage has its tokens and, when known, its cost
+  usage {model, purpose, usage}        one per model call, as its usage
+        is recorded, with the agent it counts for (purpose turn,
+        compaction, …); usage has its tokens and, when known, its cost
   reply {id, ok, error, state}         one per request
   exit {code, answer, error, session, usage, usage_complete}
         the last line of `rig -p --json`, and of a conversation that
@@ -138,13 +134,11 @@ Events, each with "agent" when it is an agent's:
         which nothing is written; error says why for any code but 0;
         usage is the session's total: its usage lines, and those of runs
         before when it went on with a session; usage_complete is false
-        when a helper's spend in the session (earlier runs included) was
-        not all reported, when a model call was stopped once sent with
-        nothing of its reply come, or when no usage is kept, so usage is
-        a lower bound; a model call a stop cancelled counts what its provider
-        reported, else an estimate of what it was sent and streamed
-        once anything of its reply came, else nothing: its bill the
-        provider alone knows
+        when a model call was stopped once sent with nothing of its reply
+        come, or when no usage is kept, so usage is a lower bound; a model
+        call a stop cancelled counts what its provider reported, else an
+        estimate of what it was sent and streamed once anything of its
+        reply came, else nothing: its bill the provider alone knows
 
 With rig_basics::budget::BudgetPlugin enabled, RIG_BUDGET_USD and
 RIG_BUDGET_TOKENS hold a run's session to them as a budget does, besides
@@ -152,11 +146,10 @@ its own budget, its earlier runs' spend included: once they are spent it
 refuses its model calls and stops its turns; a model call in flight then is
 cancelled, and counts what its provider reported, else an estimate, so
 the spend can pass the budget by about that call. Once a call stopped
-before anything of its reply came, or a helper, spent what is not known,
-the next model call is refused until /budget is set again. They are read
-as rig starts; an empty or garbled value allows nothing, so unset one to
-lift it (env -u RIG_BUDGET_USD). A helper child gets what its parent has
-left in them.
+before anything of its reply came, spending what is not known, the next
+model call is refused until /budget is set again. They are read as rig
+starts; an empty or garbled value allows nothing, so unset one to lift it
+(env -u RIG_BUDGET_USD).
 
 A turn's final answer is its turn_end "answer". A message sent mid-turn
 joins that turn, so one turn_end answers both.

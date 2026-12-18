@@ -58,19 +58,6 @@ It runs on Linux and macOS with Rust 1.97.1 or newer.
 The [agent guide](docs/agent.md) covers the rest, and the
 [plugin guide](crates/rig-harness/PLUGINS.md) shows how to write a plugin.
 
-The optional [Rust code mode plugin](plugins/rig-rust-codemode) lets a model
-use `cargo` in the current project or build persistent utilities in
-`$RIG_HOME/rust`. Home binaries can call gated Rig tools. With Subagents
-enabled, the program can also collect final reports from [workers on different models](docs/agent/tools.md#subagents).
-Native Rust is not sandboxed.
-
-For recurring checks, the optional [Review desk](docs/agent/tools.md#review-workflows)
-adds two read-only review workflows without requiring code mode. The optional
-[workflow writer](docs/agent/tools.md#saved-rust-workflows) lets the main agent
-write and test reusable Rust policies and propose them as native plugins.
-Both testing and installing a draft execute unsandboxed code. Use `/team`
-to watch the work without leaving the main conversation. Esc closes the overview.
-
 Already paying for another coding agent? The optional
 [`rig-bridge`](plugins/rig-bridge) plugin uses Claude Code, Codex, Grok
 Build, Antigravity, Muse or Copilot CLI as a model provider, with that

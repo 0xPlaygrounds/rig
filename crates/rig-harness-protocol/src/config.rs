@@ -241,29 +241,12 @@ over its top row, and hides it whenever that message is visible on screen.";
                 "Folded tool output in the terminal view: a finished call shows its first and last \
 lines, and Ctrl+O ([fold] key) shows the selected call, or every call, whole. Off, \
 every call is drawn whole.";
-            off rig_basics::helpers::HelpersPlugin, "rig-basics", "Helpers", [], None,
-                "The helper tool: hands tasks to other rig agents, each a `rig -p --json` child \
-process with this session's plugins, one, several side by side or a chain, and \
-returns their final answers.";
             off rig_basics::budget::BudgetPlugin, "rig-basics", "Budget", [], None,
-                "A budget for what the session spends, helpers included: [budget] usd and tokens \
-in settings.toml, and /budget.";
+                "A budget for what the session spends: [budget] usd and tokens in settings.toml, \
+and /budget.";
             off rig_basics::subagents::SubagentsPlugin, "rig-basics", "Subagents", [], None,
                 "Subagents: the task, message and wait tools, with which the agent starts other \
 agents, messages them and waits on their reports. Adds the agent picker.";
-            off rig_basics::review_desk::ReviewDeskPlugin, "rig-basics", "Review desk", [], None,
-                "The evidence_review and trace_claim tools for joined, read-only reviews. Adds \
-Subagents.";
-            off rig_basics::workflow_writer::WorkflowWriterPlugin, "rig-basics", "Workflow writer", [], None,
-                "Write, check and use saved native Rust workflows. Adds Subagents. Native Rust \
-is not sandboxed.";
-            off rig_steel::SteelPlugin, "rig-steel", "Steel programs", [], None,
-                "The run_steel tool: one Scheme program that makes several tool calls and \
-branches on their results; with Subagents on, it also runs agents.";
-            off rig_rust_codemode::RustCodeModePlugin, "rig-rust-codemode", "Rust programs",
-                ["linux", "macos"], None,
-                "The cargo tool: runs Cargo in the current project or a persistent home workspace. \
-Native and unsandboxed. Home binaries can call gated Rig tools.";
             off rig_basics::telemetry::effect_log::EffectLogPlugin, "rig-basics",
                 "Effect log", [], None,
                 "The effect log: every model call, tool call and message, as a record in the \

@@ -1,29 +1,20 @@
-use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
 use rig_core::Model;
 use rig_core::catalog::Catalog;
 use rig_core::completion::Usage;
+use rig_core::streaming::Relayed;
 use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
+use rig_ecs::inbox::Recalled;
 use rig_harness_test_support::{
-    Collected, Ended, MemoryStore, app_on, calls, collect, connect, first_agent, log_ended, reply,
-    run_until, scratch_home,
+    Collected, Ended, MemoryStore, app_on, collect, connect, first_agent, log_ended, reply,
+    run_until,
 };
-use serde_json::json;
 
 use super::*;
-use crate::helpers::{HELPER, HelperCommand, HelpersPlugin};
 use crate::telemetry::usage::tests::{reported, stalling, streaming, text};
 use crate::telemetry::usage::{Spent, StoppedUsage};
 use crate::test_support::{need, need_ok};
-use rig_core::streaming::Relayed;
-use rig_ecs::inbox::Recalled;
-
-/// A stand-in for `rig -p --json` that reports two calls of 15 tokens,
-/// notes its pid in the directory it is given and then works on.
-const SPENDER: &str = r#"d=$1
-usage='{"v":3,"type":"usage","model":"test/model","usage":{"input_tokens":10,"output_tokens":5}}'
-echo $$ > "$d/pid"; echo "$usage"; echo "$usage"; sleep 30"#;
 
 /// The text of every notice written so far.
 fn seen(app: &App) -> Vec<String> {
@@ -31,41 +22,20 @@ fn seen(app: &App) -> Vec<String> {
     notices.iter().map(|notice| notice.text.clone()).collect()
 }
 
-/// An app on `settings` with the budget and helpers, its helpers the
-/// [`SPENDER`], its agent on `model`; the directory the helpers note in.
-fn budgeted(
-    name: &str,
-    settings: &str,
-    model: &Model<MockScript, MockRuntime>,
-) -> (App, Receiver<()>, PathBuf) {
-    budgeted_on(&MemoryStore::default(), name, settings, model)
+/// An app on `settings` with the budget, its agent on `model`.
+fn budgeted(settings: &str, model: &Model<MockScript, MockRuntime>) -> (App, Receiver<()>) {
+    budgeted_on(&MemoryStore::default(), settings, model)
 }
 
 /// As [`budgeted`], on `store`.
 fn budgeted_on(
     store: &MemoryStore,
-    name: &str,
     settings: &str,
     model: &Model<MockScript, MockRuntime>,
-) -> (App, Receiver<()>, PathBuf) {
-    let dir = scratch_home(&format!("rig-basics-budget-{name}"))
-        .root()
-        .to_path_buf();
-    std::fs::create_dir_all(&dir).ok();
+) -> (App, Receiver<()>) {
     let (mut app, wakes) = app_on(store);
-    let command = HelperCommand {
-        program: "sh".into(),
-        args: vec![
-            "-c".into(),
-            SPENDER.into(),
-            "child".into(),
-            dir.clone().into(),
-        ],
-    };
     app.insert_resource(Settings::from_toml(settings))
-        .insert_resource(ProjectRoot(dir.clone()))
-        .add_plugins((AgentPlugin, SessionLogPlugin, HelpersPlugin, BudgetPlugin))
-        .insert_resource(command)
+        .add_plugins((AgentPlugin, SessionLogPlugin, BudgetPlugin))
         .init_resource::<Ended>()
         .add_observer(log_ended);
     collect::<Notice>(&mut app);
@@ -79,7 +49,7 @@ fn budgeted_on(
     if let (Some(agent), Some(connection)) = (first_agent(world), connect(model)) {
         world.entity_mut(agent).insert(connection);
     }
-    (app, wakes, dir)
+    (app, wakes)
 }
 
 /// Delivers `text` to the primary agent and waits until `ended` turns have ended.
@@ -104,28 +74,6 @@ fn command(app: &mut App, line: &str) -> Vec<String> {
     seen(app).into_iter().skip(before).collect()
 }
 
-/// Whether the process noted in `dir` still runs, where `/proc` shows it.
-fn alive(dir: &Path) -> bool {
-    let pid = std::fs::read_to_string(dir.join("pid")).unwrap_or_default();
-    !pid.trim().is_empty() && Path::new("/proc").join(pid.trim()).exists()
-}
-
-fn spend_model() -> Model<MockScript, MockRuntime> {
-    Model::from_stream_turns([
-        calls("h0", HELPER, json!({ "task": "spend" })),
-        reply("never sent"),
-    ])
-}
-
-fn wait_dead(app: &mut App, dir: &Path) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while alive(dir) && std::time::Instant::now() < deadline {
-        app.update();
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    assert!(!alive(dir), "the stop reached the helper");
-}
-
 fn record_spent(world: &mut World, agent: Option<Entity>, input: u64, output: u64) {
     world.trigger(Spent {
         agent,
@@ -136,45 +84,49 @@ fn record_spent(world: &mut World, agent: Option<Entity>, input: u64, output: u6
     });
 }
 
-/// Has the agent call `helper`, whose child reports 30 tokens and works
-/// on, past a limit of 20: the turn stops with `why`, which an error
-/// notice tells, the child is stopped, and the next turn's model call is
-/// refused.
-fn stops_the_helper_and_refuses_the_next_call(
-    name: &str,
-    settings: &str,
-    handed: Limit,
-    why: &str,
-) {
-    let model = spend_model();
-    let (mut app, wakes, dir) = budgeted(name, settings, &model);
+/// Has the agent stall mid-call while 30 tokens are recorded, past a limit of
+/// 20: the turn stops with `why`, which an error notice tells, and the next
+/// turn's model call is refused.
+fn stops_the_running_turn_and_refuses_the_next_call(settings: &str, handed: Limit, why: &str) {
+    let model = Model::from_stream_turns([reply("never sent")]);
+    let (mut app, wakes) = budgeted(settings, &model);
     app.insert_resource(HandedDown(handed));
-    deliver_turn(&mut app, &wakes, "Go.", 1);
+    let agent = need!(first_agent(app.world_mut()));
+    let connection = need!(stalling(Vec::new()));
+    app.world_mut().entity_mut(agent).insert(connection);
+    app.world_mut()
+        .trigger(Deliver::new(agent, "Go.", DeliveryMode::Steer));
+    run_until(&mut app, &wakes, |world| streaming(world, agent, None));
+    record_spent(app.world_mut(), Some(agent), 20, 10);
+    run_until(&mut app, &wakes, |world| {
+        world.resource::<Ended>().0.len() == 1
+    });
     let ended = format!("{:?}", app.world().resource::<Ended>().0);
     assert!(ended.contains("Stopped") && ended.contains(why), "{ended}");
     let spent = app.world().resource::<SessionUsage>().0.total;
-    assert_eq!(spent.total_tokens(), 30, "both reports are in");
+    assert_eq!(spent.total_tokens(), 30, "recorded spend is in");
     let errors = &app.world().resource::<Collected<Notice>>().0;
     let said = errors
         .iter()
         .any(|notice| notice.level == NoticeLevel::Error && notice.text.contains(why));
     assert!(said, "an error notice says why");
-    wait_dead(&mut app, &dir);
+    let connection = need!(connect(&model));
+    app.world_mut().entity_mut(agent).insert(connection);
     deliver_turn(&mut app, &wakes, "Again.", 2);
     let ended = format!("{:?}", app.world().resource::<Ended>().0.get(1));
     assert!(
         ended.contains("Budget reached: 30 of 20 tokens spent") && ended.contains(why),
         "{ended}"
     );
-    assert_eq!(model.request_count(), 1, "the refused call was never sent");
+    assert_eq!(model.request_count(), 0, "the refused call was never sent");
 }
 
 /// A subagent the budget stops is told why in its own view, as its idle
 /// root is.
 #[test]
 fn a_stopped_subagent_is_told_why() {
-    let model = spend_model();
-    let (mut app, wakes, _) = budgeted("subagent", "[budget]\ntokens = 20", &model);
+    let model = Model::from_stream_turns([reply("unused")]);
+    let (mut app, wakes) = budgeted("[budget]\ntokens = 20", &model);
     let world = app.world_mut();
     let root = need!(first_agent(world));
     let spec = rig_ecs::spawn::AgentSpec::default();
@@ -183,9 +135,11 @@ fn a_stopped_subagent_is_told_why() {
         rig_ecs::spawn::Origin::ChildOf(root),
         spec
     ));
-    let connection = need!(connect(&model));
+    let connection = need!(stalling(Vec::new()));
     world.entity_mut(child).insert(connection);
     world.trigger(Deliver::new(child, "Go.", DeliveryMode::Steer));
+    run_until(&mut app, &wakes, |world| streaming(world, child, None));
+    record_spent(app.world_mut(), Some(child), 20, 10);
     run_until(&mut app, &wakes, |world| {
         world.resource::<Ended>().0.len() == 1
     });
@@ -201,23 +155,23 @@ fn a_stopped_subagent_is_told_why() {
 }
 
 #[test]
-fn a_reached_budget_stops_the_running_helper_and_refuses_the_next_call() {
+fn a_reached_budget_stops_the_running_turn_and_refuses_the_next_call() {
     let why = "Raise it with /budget";
     let unlimited = Limit::default();
-    stops_the_helper_and_refuses_the_next_call("stop", "[budget]\ntokens = 20", unlimited, why);
+    stops_the_running_turn_and_refuses_the_next_call("[budget]\ntokens = 20", unlimited, why);
 }
 
-/// A child whose parent left it 20 tokens holds itself to them, with no
-/// budget of its own: so it stops even when its parent is gone.
+/// A run given 20 tokens via environment variables holds itself to them, with
+/// no budget of its own.
 #[test]
-fn a_child_holds_to_what_its_parent_left_it() {
+fn a_handed_down_limit_stops_the_running_turn_and_refuses_the_next_call() {
     let left = Limit {
         usd: None,
         tokens: Some(20),
     };
     let why = "the limit in RIG_BUDGET_TOKENS, set by a helper's parent rig or by hand: \
                start this rig again with more.";
-    stops_the_helper_and_refuses_the_next_call("handed-stop", "", left, why);
+    stops_the_running_turn_and_refuses_the_next_call("", left, why);
 }
 
 /// The end of a reply of a million output tokens, which the catalog's
@@ -239,7 +193,7 @@ fn a_dollar_budget_refuses_once_spent_and_is_kept_with_the_session() {
     ])
     .priced_as(spec);
     let store = MemoryStore::default();
-    let (mut app, wakes, _) = budgeted_on(&store, "usd", "", &model);
+    let (mut app, wakes) = budgeted_on(&store, "", &model);
     command(&mut app, "budget 0.01");
     deliver_turn(&mut app, &wakes, "Go.", 1);
     let spent = app.world().resource::<SessionUsage>().0.total.cost;
@@ -255,7 +209,7 @@ fn a_dollar_budget_refuses_once_spent_and_is_kept_with_the_session() {
     // The session keeps its budget.
     app.update();
     drop(app);
-    let (restarted, _, _) = budgeted_on(&store, "usd", "", &model);
+    let (restarted, _) = budgeted_on(&store, "", &model);
     let kept = restarted.world().resource::<Budget>().0.usd;
     assert_eq!(kept, Some(0.01));
 }
@@ -263,7 +217,7 @@ fn a_dollar_budget_refuses_once_spent_and_is_kept_with_the_session() {
 #[test]
 fn what_was_handed_down_holds_a_run_without_a_budget_of_its_own() {
     let model = Model::from_stream_turns([reply("never sent")]);
-    let (mut app, wakes, _) = budgeted("handed", "", &model);
+    let (mut app, wakes) = budgeted("", &model);
     // Garbled variables allow nothing, as a child left nothing gets.
     let handed = handed_down(Some("NaN".to_owned()), Some("lots".to_owned()));
     assert_eq!(
@@ -311,7 +265,7 @@ fn what_was_handed_down_holds_a_run_without_a_budget_of_its_own() {
 #[test]
 fn budget_sets_shows_and_removes_the_sessions_budget() {
     let model = Model::from_stream_turns([reply("unused")]);
-    let (mut app, _wakes, _) = budgeted("command", "[budget]\nusd = 5.0", &model);
+    let (mut app, _wakes) = budgeted("[budget]\nusd = 5.0", &model);
     assert_eq!(
         command(&mut app, "budget"),
         ["Budget: $0.00 of $5.00 spent."]
@@ -367,23 +321,26 @@ fn shows_in_the_status_line(app: &App) {
 }
 
 #[test]
-fn lowering_the_budget_below_what_was_spent_stops_the_running_helper() {
-    let model = Model::from_stream_turns([
-        calls("h0", HELPER, json!({ "task": "spend" })),
-        reply("never sent"),
-    ]);
-    let (mut app, wakes, dir) = budgeted("lower", "[budget]\ntokens = 100", &model);
-    if let Some(agent) = first_agent(app.world_mut()) {
-        app.world_mut()
-            .trigger(Deliver::new(agent, "Go.", DeliveryMode::Steer));
-    }
-    run_until(&mut app, &wakes, |world| {
-        world.resource::<SessionUsage>().0.total.total_tokens() == 30
-    });
+fn lowering_the_budget_below_what_was_spent_stops_the_running_turn() {
+    let model = Model::from_stream_turns([reply("unused")]);
+    let (mut app, wakes) = budgeted("[budget]\ntokens = 100", &model);
+    let agent = need!(first_agent(app.world_mut()));
+    let connection = need!(stalling(Vec::new()));
+    app.world_mut().entity_mut(agent).insert(connection);
+    app.world_mut()
+        .trigger(Deliver::new(agent, "Go.", DeliveryMode::Steer));
+    run_until(&mut app, &wakes, |world| streaming(world, agent, None));
+    record_spent(app.world_mut(), Some(agent), 20, 10);
+    app.update();
+    assert_eq!(
+        app.world()
+            .resource::<SessionUsage>()
+            .0
+            .total
+            .total_tokens(),
+        30
+    );
     assert!(app.world().resource::<Ended>().0.is_empty(), "it works on");
-    // Where processes can be seen, as on Linux, the helper is seen working.
-    let seen = Path::new("/proc/self").exists();
-    assert!(!seen || alive(&dir), "the helper works");
     assert_eq!(
         command(&mut app, "budget 25 tokens"),
         [
@@ -397,7 +354,6 @@ fn lowering_the_budget_below_what_was_spent_stops_the_running_helper() {
     });
     let ended = format!("{:?}", app.world().resource::<Ended>().0);
     assert!(ended.contains("Raise it with /budget"), "{ended}");
-    wait_dead(&mut app, &dir);
 }
 
 /// A loop of calls each stopped mid-stream on a model relaying `items`,
@@ -405,12 +361,11 @@ fn lowering_the_budget_below_what_was_spent_stops_the_running_helper() {
 /// number of them, whatever the provider reported, `streamed` being what
 /// each reply streamed before its stop, if anything.
 fn stopped_calls_reach_the_budget(
-    name: &str,
     items: &[Relayed],
     streamed: Option<&str>,
 ) -> Option<(App, Receiver<()>, Entity)> {
     let model = Model::from_stream_turns([reply("unused")]);
-    let (mut app, wakes, _) = budgeted(name, "[budget]\ntokens = 50", &model);
+    let (mut app, wakes) = budgeted("[budget]\ntokens = 50", &model);
     let connection = stalling(items.to_vec())?;
     let agent = first_agent(app.world_mut())?;
     app.world_mut().entity_mut(agent).insert(connection);
@@ -440,21 +395,20 @@ fn stopped_calls_reach_the_budget(
 #[test]
 fn stopped_calls_whose_provider_reported_usage_reach_the_budget() {
     let items = [text("The answer"), reported(30, 7), text(" is")];
-    stopped_calls_reach_the_budget("stopped-reported", &items, Some("The answer is"));
+    stopped_calls_reach_the_budget(&items, Some("The answer is"));
 }
 
 #[test]
 fn stopped_calls_with_an_estimate_reach_the_budget() {
     let items = [text("The answer is")];
-    stopped_calls_reach_the_budget("stopped-estimated", &items, Some("The answer is"));
+    stopped_calls_reach_the_budget(&items, Some("The answer is"));
 }
 
 /// A call stopped before anything came refuses the next, and setting the
 /// budget again accepts it.
 #[test]
 fn calls_stopped_before_anything_streamed_reach_the_budget() {
-    let (mut app, wakes, agent) =
-        need!(stopped_calls_reach_the_budget("stopped-unknown", &[], None));
+    let (mut app, wakes, agent) = need!(stopped_calls_reach_the_budget(&[], None));
     assert_eq!(app.world().resource::<StoppedUsage>().unknown, 1);
     let shown = command(&mut app, "budget").join("\n");
     assert!(shown.contains("Set /budget again to go on."), "{shown}");

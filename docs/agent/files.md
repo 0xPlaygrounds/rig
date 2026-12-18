@@ -78,8 +78,6 @@ The settings tables this guide describes:
 | `[retry]`, `[tools]` | [Context](context.md#retries) |
 | `[remote.hosts]` | [Remote hosts](tools.md#remote-hosts) |
 | `[subagents]` | [Subagents](tools.md#subagents) |
-| `[helpers]` | [Helpers](scripting.md#helpers) |
-| `[steel]` | [Code mode](plugins.md#limits) |
 | `[traffic]` | The [`rig-traffic` README](../../plugins/rig-traffic) |
 
 ### Sign-in and sessions
@@ -89,12 +87,11 @@ The settings tables this guide describes:
 | `auth/` | `/login`'s credentials: `chatgpt.json` and the API keys in `keys/`. |
 | `sessions/<id>/` | A session: the agent logs in `logs/`, the name `/name` gave it in `name`, its working directory in `directory`, and `files/`. |
 | `sessions/<id>/files/` | `meta.json`, the images in `blobs/`, the effect log `effects.jsonl` with `EffectLogPlugin`, opt-in `traffic.jsonl` with `TrafficPlugin`, and plugins' files. |
-| `sessions/<id>/spill/` | The whole output of a `shell` or `cargo` call that was cut. |
+| `sessions/<id>/spill/` | The whole output of a `shell` call that was cut. |
 | `sessions/<id>/images/` | The images pasted into the input. |
 | `sessions/<id>/agent.log` | The session's agent log. |
 | `sessions/<id>/saved`, `started`, `launcher.lock` | Empty markers: the session is saved, an agent started in it, and the lock the launcher running it holds. |
 | `names.lock` | Held while a rig checks and writes a session's name, so two never take one. |
-| `rust/` | Persistent [Rust tools](../../plugins/rig-rust-codemode), including user sources, support crate and Cargo lockfile. |
 | `data/` | Plugins' data across sessions and projects. |
 | `projects/` | Plugins' data per project, such as the prompt history `projects/<name>-<key>/tui/history.jsonl`. |
 
@@ -102,8 +99,6 @@ The settings tables this guide describes:
 
 | Path | What it holds |
 | --- | --- |
-| `rust/target/` | Disposable build output of the Rust workspace. |
-| `cache/rust-codemode/runs/` | Private executable copies, removed after use. |
 | `project/` | The generated agent project, regenerated before each build. |
 | `safe-project/` | The generated default-plugins project for `rig --safe`, apart from `project/`. |
 | `target/` | cargo's build of the agent project, a few gigabytes. |

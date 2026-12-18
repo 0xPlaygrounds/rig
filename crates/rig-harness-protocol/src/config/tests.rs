@@ -125,13 +125,13 @@ fn a_plugin_built_for_other_targets_only_is_unavailable() {
 
 #[test]
 fn turning_a_plugin_on_and_back_keeps_every_comment() {
-    let text = "# my settings\n[plugins] # changes\n# on as well:\nenable = [\"rig_basics::helpers::HelpersPlugin\"] # helpers\n\n[tui]\n# keep\nx = 1\n";
+    let text = "# my settings\n[plugins] # changes\n# on as well:\nenable = [\"rig_basics::subagents::SubagentsPlugin\"] # subagents\n\n[tui]\n# keep\nx = 1\n";
     let mut document: DocumentMut = text.parse().unwrap_or_default();
     assert!(set_on(&mut document, BUDGET, true, false));
     let enabled = document.to_string();
     assert!(
         enabled.contains("# my settings")
-            && enabled.contains("# helpers")
+            && enabled.contains("# subagents")
             && enabled.contains("# keep"),
         "{enabled}"
     );
@@ -156,23 +156,23 @@ fn emptying_a_list_keeps_the_users_comment_on_it() {
 #[test]
 fn a_comment_above_a_removed_name_stays() {
     let text = format!(
-        "[plugins]\nenable = [\n  # spending guard\n  \"{BUDGET}\",\n  # and helpers\n  \"rig_basics::helpers::HelpersPlugin\",\n]\n"
+        "[plugins]\nenable = [\n  # spending guard\n  \"{BUDGET}\",\n  # and subagents\n  \"rig_basics::subagents::SubagentsPlugin\",\n]\n"
     );
     let mut document: DocumentMut = text.parse().unwrap_or_default();
     assert!(set_on(&mut document, BUDGET, false, false));
     assert!(set_on(
         &mut document,
-        "rig_basics::helpers::HelpersPlugin",
+        "rig_basics::subagents::SubagentsPlugin",
         false,
         false
     ));
     let kept = document.to_string();
     assert!(
-        kept.contains("# spending guard") && kept.contains("# and helpers"),
+        kept.contains("# spending guard") && kept.contains("# and subagents"),
         "{kept}"
     );
     assert!(
-        !kept.contains(BUDGET) && !kept.contains("HelpersPlugin"),
+        !kept.contains(BUDGET) && !kept.contains("SubagentsPlugin"),
         "{kept}"
     );
     assert!(kept.parse::<DocumentMut>().is_ok(), "{kept}");
