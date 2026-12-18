@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use rig_core::message::Message as Said;
+use rig_core::message::{DocumentSourceKind, Image, ImageMediaType, Message as Said, UserContent};
 use rig_core::test_utils::{MockCompletionModel, MockError, MockStreamEvent};
 use rig_harness::ask::AskPlugin;
 use rig_harness::harness_protocol::Invocation;
@@ -28,7 +28,7 @@ use crate::operations::{AppOperationsExt, Call, Operation, Refused, Unavailable}
 use crate::plugin::{FRONT, SocketPath};
 use crate::wire::{
     Block, CLIENT_LINE_LIMIT, CallStatus, ClientLine, ErrorCode, Mode, OWNER_LINE_LIMIT, Op,
-    Outcome as Told, OwnerLine, Role, State, Status, Versioned,
+    Outcome as Told, OwnerLine, PNG, REPORT_IMAGES, ReportImage, Role, State, Status, Versioned,
 };
 
 /// How long a test waits for what must come.
@@ -861,4 +861,402 @@ fn renderer_selection_is_version_exact_and_renegotiated_on_reattach() {
         assert!(matches!(welcome, OwnerLine::Welcome { renderers, .. } if renderers == expected));
         owner.until(&mut client, |client| client.state.is_some());
     }
+}
+
+/// Every user message's content parts seen by `model`, per completion request.
+fn model_user_contents(model: &MockCompletionModel) -> Vec<Vec<Vec<UserContent>>> {
+    model
+        .requests()
+        .into_iter()
+        .map(|request| {
+            request
+                .chat_history
+                .iter()
+                .filter_map(|message| match message.as_ref() {
+                    Said::User { content } => Some(content.clone()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn a_report_delivers_text_and_screenshot_attachment_to_the_model_and_never_runs_commands() {
+    let mut owner = owner("ro-report", vec![reply("Looked at it."), reply("Never asked.")]);
+    let mut client = owner.attach("a");
+    let png = "iVBORw0KGgo=";
+    let body = "/note should not execute\nwindow details";
+    let report = Op::Report {
+        agent: owner.id.clone(),
+        text: body.into(),
+        images: vec![ReportImage {
+            label: "canvas window screenshot".into(),
+            media_type: PNG.into(),
+            base64: png.into(),
+        }],
+    };
+    client.request("1", report.clone());
+    client.request("1", report);
+    client.request(
+        "1",
+        Op::Report {
+            agent: owner.id.clone(),
+            text: "different report".into(),
+            images: Vec::new(),
+        },
+    );
+    owner.until(&mut client, |client| {
+        client.status("1") == Some(Status::Completed)
+            && !client.errors.is_empty()
+            && blocks(client, Role::Assistant) == [text("Looked at it.")]
+    });
+    assert_eq!(client.errors, [(Some("1".into()), ErrorCode::Conflict)]);
+    assert!(owner.noted().is_empty(), "a report never runs slash commands");
+    assert_eq!(owner.model.request_count(), 1);
+    let requests = model_user_contents(&owner.model);
+    let first_request = requests.first().expect("one model request");
+    let parts = first_request.first().expect("one user message");
+    assert_eq!(parts.len(), 2, "{parts:?}");
+    assert!(
+        matches!(parts.first(), Some(UserContent::Text(said)) if said.text == body),
+        "{parts:?}"
+    );
+    assert!(
+        matches!(
+            parts.get(1),
+            Some(UserContent::Image(Image {
+                data: DocumentSourceKind::Base64(data),
+                media_type: Some(ImageMediaType::PNG),
+                ..
+            })) if data == png
+        ),
+        "{parts:?}"
+    );
+    assert_eq!(
+        blocks(&client, Role::User),
+        [
+            text(body),
+            Block::Media {
+                kind: "image".into(),
+            },
+        ]
+    );
+    let projected = serde_json::to_string(&client.state).expect("a state");
+    assert!(!projected.contains(png), "state must not echo raw image bytes");
+}
+
+#[test]
+fn a_report_without_images_is_queued_literally_while_a_turn_runs() {
+    let mut owner = owner("ro-report-queue", vec![reply("First."), reply("Second.")]);
+    owner.app.insert_resource(Hold);
+    let mut client = owner.attach("a");
+    client.request("first", owner.say("first", true));
+    owner.until(&mut client, |client| {
+        client.status("first") == Some(Status::Delivered)
+    });
+    let literal_cmd = "/note not a command";
+    client.request(
+        "rep",
+        Op::Report {
+            agent: owner.id.clone(),
+            text: literal_cmd.into(),
+            images: Vec::new(),
+        },
+    );
+    owner.until(&mut client, |client| {
+        let queued = client
+            .state
+            .as_ref()
+            .and_then(|state| state.agents.first())
+            .is_some_and(|agent| agent.queued.iter().any(|item| item.text == literal_cmd));
+        client.status("rep") == Some(Status::Accepted) && queued
+    });
+    assert!(owner.noted().is_empty());
+    assert_eq!(owner.model.request_count(), 0);
+    let world = owner.app.world_mut();
+    let mut turn_calls = world.query_filtered::<Entity, With<TurnCall>>();
+    let call = turn_calls.single(world).expect("a model call");
+    world.remove_resource::<Hold>();
+    world.entity_mut(call).despawn_related::<Holds>();
+    owner.until(&mut client, |client| {
+        client.status("first") == Some(Status::Completed)
+            && client.status("rep") == Some(Status::Completed)
+            && blocks(client, Role::Assistant) == [text("First."), text("Second.")]
+    });
+    assert!(owner.noted().is_empty());
+    assert_eq!(owner.model.request_count(), 2);
+    let requests = model_user_contents(&owner.model);
+    let first_users = requests.first().expect("first request");
+    assert_eq!(first_users.len(), 1);
+    let second_users = requests.get(1).expect("second request");
+    let report_parts = second_users.last().expect("queued report message");
+    assert_eq!(report_parts.len(), 1, "{report_parts:?}");
+    assert!(
+        matches!(report_parts.first(), Some(UserContent::Text(said)) if said.text == literal_cmd),
+        "{report_parts:?}"
+    );
+    assert_eq!(
+        blocks(&client, Role::User),
+        [text("first"), text(literal_cmd)]
+    );
+}
+
+#[test]
+fn a_report_refuses_invalid_targets_empty_text_excess_images_bad_media_and_bad_base64() {
+    let mut owner = owner("ro-report-refused", vec![reply("Never asked.")]);
+    let mut client = owner.attach("a");
+    let png = "iVBORw0KGgo=";
+    let img = |media_type: &str, base64: &str| ReportImage {
+        label: "canvas window screenshot".into(),
+        media_type: media_type.into(),
+        base64: base64.into(),
+    };
+    let cases = [
+        (
+            "nobody",
+            Op::Report {
+                agent: "nobody".into(),
+                text: "hi".into(),
+                images: Vec::new(),
+            },
+            "no such agent",
+        ),
+        (
+            "empty",
+            Op::Report {
+                agent: owner.id.clone(),
+                text: " \n\t ".into(),
+                images: Vec::new(),
+            },
+            "empty",
+        ),
+        (
+            "many",
+            Op::Report {
+                agent: owner.id.clone(),
+                text: "hi".into(),
+                images: vec![img(PNG, png); REPORT_IMAGES + 1],
+            },
+            "at most",
+        ),
+        (
+            "media",
+            Op::Report {
+                agent: owner.id.clone(),
+                text: "hi".into(),
+                images: vec![img("image/jpeg", png)],
+            },
+            PNG,
+        ),
+        (
+            "b64-empty",
+            Op::Report {
+                agent: owner.id.clone(),
+                text: "hi".into(),
+                images: vec![img(PNG, "")],
+            },
+            "base64",
+        ),
+        (
+            "b64-len",
+            Op::Report {
+                agent: owner.id.clone(),
+                text: "hi".into(),
+                images: vec![img(PNG, "abc")],
+            },
+            "base64",
+        ),
+        (
+            "b64-char",
+            Op::Report {
+                agent: owner.id.clone(),
+                text: "hi".into(),
+                images: vec![img(PNG, "iVBORw0KGg-=")],
+            },
+            "base64",
+        ),
+        (
+            "b64-pad",
+            Op::Report {
+                agent: owner.id.clone(),
+                text: "hi".into(),
+                images: vec![img(PNG, "a===")],
+            },
+            "base64",
+        ),
+        (
+            "b64-mid-pad",
+            Op::Report {
+                agent: owner.id.clone(),
+                text: "hi".into(),
+                images: vec![img(PNG, "a=aa")],
+            },
+            "base64",
+        ),
+        (
+            "b64-trailing",
+            Op::Report {
+                agent: owner.id.clone(),
+                text: "hi".into(),
+                images: vec![img(PNG, "AB==")],
+            },
+            "base64",
+        ),
+        (
+            "b64-unpadded",
+            Op::Report {
+                agent: owner.id.clone(),
+                text: "hi".into(),
+                images: vec![img(PNG, "iVBORw0KGgo")],
+            },
+            "base64",
+        ),
+        (
+            "not-png",
+            Op::Report {
+                agent: owner.id.clone(),
+                text: "hi".into(),
+                images: vec![img(PNG, "AAAA")],
+            },
+            "PNG",
+        ),
+        (
+            "short-png",
+            Op::Report {
+                agent: owner.id.clone(),
+                text: "hi".into(),
+                images: vec![img(PNG, "iVBORw==")],
+            },
+            "PNG",
+        ),
+    ];
+    let ids: Vec<&str> = cases.iter().map(|(id, ..)| *id).collect();
+    for (id, op, _) in &cases {
+        client.request(id, op.clone());
+    }
+    owner.until(&mut client, |client| settled(client, &ids));
+    for (id, _, expected) in &cases {
+        assert_eq!(client.status(id), Some(Status::Refused), "{id}");
+        let why = detail(&client, id);
+        assert!(why.contains(expected), "{id}: {why:?}");
+    }
+    assert_eq!(owner.model.request_count(), 0);
+    assert!(blocks(&client, Role::User).is_empty());
+    assert!(owner.noted().is_empty());
+}
+
+#[test]
+fn a_report_with_an_image_is_refused_visibly_for_text_only_or_unconnected_models() {
+    let mut owner = owner("ro-report-model-images", vec![reply("Read text only.")]);
+    let mut connection = connect(&owner.model).expect("a connection");
+    let mut spec = (*connection.spec).clone();
+    spec.input.image = false;
+    connection.spec = std::sync::Arc::new(spec);
+    owner
+        .app
+        .world_mut()
+        .entity_mut(owner.agent)
+        .insert(connection);
+    let mut client = owner.attach("a");
+    let target = owner.id.clone();
+    let shot = || {
+        Op::Report {
+            agent: target.clone(),
+            text: "report text".into(),
+            images: vec![ReportImage {
+                label: "canvas window screenshot".into(),
+                media_type: PNG.into(),
+                base64: "iVBORw0KGgo=".into(),
+            }],
+        }
+    };
+    client.request("shot", shot());
+    owner.until(&mut client, |client| settled(client, &["shot"]));
+    assert_eq!(client.status("shot"), Some(Status::Refused));
+    assert!(detail(&client, "shot").contains("does not read images"));
+    assert_eq!(owner.model.request_count(), 0);
+    assert!(blocks(&client, Role::User).is_empty());
+    // A text-only report still goes through to the text-only model.
+    client.request(
+        "plain",
+        Op::Report {
+            agent: owner.id.clone(),
+            text: "report without shot".into(),
+            images: Vec::new(),
+        },
+    );
+    owner.until(&mut client, |client| {
+        client.status("plain") == Some(Status::Completed)
+            && blocks(client, Role::Assistant) == [text("Read text only.")]
+    });
+    assert_eq!(owner.model.request_count(), 1);
+    let requests = model_user_contents(&owner.model);
+    let first_request = requests.first().expect("one model request");
+    let parts = first_request.first().expect("one user message");
+    assert_eq!(parts.len(), 1, "{parts:?}");
+    assert!(
+        matches!(parts.first(), Some(UserContent::Text(said)) if said.text == "report without shot"),
+        "{parts:?}"
+    );
+    // An agent with no connected model also refuses an image report visibly.
+    owner
+        .app
+        .world_mut()
+        .entity_mut(owner.agent)
+        .remove::<Connection>();
+    client.request("unconnected", shot());
+    owner.until(&mut client, |client| settled(client, &["unconnected"]));
+    assert_eq!(client.status("unconnected"), Some(Status::Refused));
+    assert!(detail(&client, "unconnected").contains("no model is connected"));
+    assert_eq!(owner.model.request_count(), 1);
+}
+
+#[test]
+fn a_report_with_an_image_is_delivered_to_a_multimodal_declared_bridge_model() {
+    let mut owner = owner("ro-report-bridge-multimodal", vec![reply("Saw bridge shot.")]);
+    let mut connection = connect(&owner.model).expect("a connection");
+    let mut spec = (*connection.spec).clone();
+    spec.provider =
+        rig_core::providers::registry::ProviderId::declare("claude-code").expect("bridge vendor");
+    spec.input.image = true;
+    connection.spec = std::sync::Arc::new(spec);
+    owner
+        .app
+        .world_mut()
+        .entity_mut(owner.agent)
+        .insert(connection);
+    let mut client = owner.attach("a");
+    let png = "iVBORw0KGgo=";
+    client.request(
+        "bridge",
+        Op::Report {
+            agent: owner.id.clone(),
+            text: "bridge report".into(),
+            images: vec![ReportImage {
+                label: "canvas window screenshot".into(),
+                media_type: PNG.into(),
+                base64: png.into(),
+            }],
+        },
+    );
+    owner.until(&mut client, |client| {
+        client.status("bridge") == Some(Status::Completed)
+            && blocks(client, Role::Assistant) == [text("Saw bridge shot.")]
+    });
+    let requests = model_user_contents(&owner.model);
+    let first_request = requests.first().expect("one model request");
+    let parts = first_request.first().expect("one user message");
+    assert_eq!(parts.len(), 2, "{parts:?}");
+    assert!(
+        matches!(
+            parts.get(1),
+            Some(UserContent::Image(Image {
+                data: DocumentSourceKind::Base64(data),
+                media_type: Some(ImageMediaType::PNG),
+                ..
+            })) if data == png
+        ),
+        "{parts:?}"
+    );
 }

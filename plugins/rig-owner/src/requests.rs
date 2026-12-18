@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use base64::Engine as _;
 use bevy_ecs::lifecycle::Despawn;
 use bevy_ecs::message::Messages;
 use rig_harness::pick::Ticked;
@@ -81,6 +82,11 @@ pub(crate) fn carry_out(world: &mut World) {
                 literal,
                 mode,
             } => message(world, &key, &agent, (text, literal, mode)),
+            Op::Report {
+                agent,
+                text,
+                images,
+            } => report(world, &key, &agent, text, images),
             Op::Command { agent, line } => {
                 agent_of(world, &agent).and_then(|agent| command(world, agent, line).map(Some))
             }
@@ -158,6 +164,90 @@ fn message(
     world.spawn((message, ForAgent(agent), Requested(key.clone())));
     world.flush();
     Ok(None)
+}
+
+/// The 8-byte PNG file signature.
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+/// Sends a user's report about their client as an ordinary message: the
+/// text, then each image as an attachment. Never a command.
+fn report(
+    world: &mut World,
+    key: &Key,
+    agent: &str,
+    text: String,
+    images: Vec<wire::ReportImage>,
+) -> Result<Option<Report>, (Status, String)> {
+    let agent = agent_of(world, agent)?;
+    if text.trim().is_empty() {
+        return refused("the report is empty");
+    }
+    let parts = report_parts(text, images)?;
+    if parts.len() > 1
+        && let Some(why) = image_refusal(world.get::<Connection>(agent))
+    {
+        return refused(why);
+    }
+    let message = Incoming {
+        parts,
+        ..Incoming::new(String::new(), DeliveryMode::Queue)
+    }
+    .literal();
+    world.spawn((message, ForAgent(agent), Requested(key.clone())));
+    world.flush();
+    Ok(None)
+}
+
+/// Why `agent`'s current model cannot receive a report's images, if any.
+fn image_refusal(connection: Option<&Connection>) -> Option<String> {
+    match connection {
+        Some(Connection { spec, .. }) if spec.input.image => None,
+        Some(Connection { spec, .. }) => Some(format!(
+            "{} does not read images; send the report without a screenshot",
+            spec.display_name
+        )),
+        None => Some(
+            "no model is connected to read images; send the report without a screenshot".to_owned(),
+        ),
+    }
+}
+
+/// A report's text and images as message parts, or why they are refused.
+fn report_parts(
+    text: String,
+    images: Vec<wire::ReportImage>,
+) -> Result<Vec<MessagePart>, (Status, String)> {
+    if images.len() > wire::REPORT_IMAGES {
+        return refused(format!(
+            "a report has at most {} images",
+            wire::REPORT_IMAGES
+        ));
+    }
+    let mut parts = vec![MessagePart::Text(text)];
+    for image in images {
+        if image.media_type != wire::PNG {
+            return refused(format!("a report image is {}", wire::PNG));
+        }
+        if image.base64.is_empty() {
+            return refused("a report image is not base64");
+        }
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&image.base64) else {
+            return refused("a report image is not base64");
+        };
+        if !bytes.starts_with(PNG_SIGNATURE) {
+            return refused("a report image is not a PNG");
+        }
+        let content = UserContent::image_base64(
+            image.base64,
+            Some(rig_harness::rig_core::message::ImageMediaType::PNG),
+            None,
+        );
+        parts.push(MessagePart::Attachment(Attachment {
+            label: image.label,
+            content,
+        }));
+    }
+    Ok(parts)
 }
 
 /// Runs the command `line` for `agent`.

@@ -149,7 +149,39 @@ pub enum Op {
         /// The revision the user saw; refused once it changed.
         revision: u64,
     },
+    /// A report the user explicitly sent about the client itself: its
+    /// text, then what the client captured of its own window. The agent's
+    /// model gets it as an ordinary message, text first, never as a
+    /// command. An owner that predates it refuses the line, so an image is
+    /// never silently dropped.
+    Report {
+        /// The agent's id.
+        agent: String,
+        /// What the user describes, and the client's facts.
+        text: String,
+        /// At most [`REPORT_IMAGES`] images, in order.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ReportImage>,
+    },
 }
+
+/// The most images one [`Op::Report`] carries.
+pub const REPORT_IMAGES: usize = 1;
+
+/// An image in a [`Op::Report`]. The whole line, base64 included, stays
+/// within [`CLIENT_LINE_LIMIT`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ReportImage {
+    /// What it shows, such as `canvas window`.
+    pub label: String,
+    /// Its encoding; an owner takes `image/png` only.
+    pub media_type: String,
+    /// Its bytes, standard base64 with padding.
+    pub base64: String,
+}
+
+/// The media type [`ReportImage::media_type`] names.
+pub const PNG: &str = "image/png";
 
 /// When a busy agent's model gets a message.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

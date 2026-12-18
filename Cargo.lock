@@ -15812,6 +15812,7 @@ dependencies = [
 name = "rig-owner"
 version = "0.48.0-rc.2"
 dependencies = [
+ "base64 0.23.1",
  "bevy_ecs",
  "bevy_log",
  "rig-basics",
