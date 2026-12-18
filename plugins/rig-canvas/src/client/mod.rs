@@ -45,6 +45,10 @@ pub struct Slot {
 }
 
 impl Slot {
+    pub(crate) fn is_remote(&self) -> bool {
+        self.info.host != "local"
+    }
+
     /// The agent `id`.
     pub fn agent(&self, id: &str) -> Option<&Agent> {
         self.state.as_ref()?.agents.iter().find(|a| a.id == id)
@@ -122,6 +126,9 @@ pub enum Mode {
 #[derive(Default)]
 pub struct Client {
     slots: Vec<Slot>,
+    /// A detach must remain observable even if the same peer is reattached
+    /// before the next voice update. No remote identifiers need to be kept.
+    pub(crate) remote_detach_epoch: u64,
     active: usize,
     /// Addressed drafts.
     pub drafts: Drafts,
@@ -222,6 +229,9 @@ impl Client {
     /// Returns how many drafts with text were discarded.
     pub fn detach(&mut self, session: &str) -> usize {
         self.notes.clear();
+        if self.slot(session).is_some_and(Slot::is_remote) {
+            self.remote_detach_epoch = self.remote_detach_epoch.wrapping_add(1);
+        }
         self.slots.retain(|slot| slot.info.id != session);
         self.requests.retain(|request| request.session != session);
         if let Some(panes) = &mut self.panes {

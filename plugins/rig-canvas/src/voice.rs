@@ -22,7 +22,7 @@
 //!   - remote-session privacy (`ephemeral` tagging, secret-picker redaction, and
 //!     automatic `PurgeRemoteMaterial` on remote detach).
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use bevy::prelude::*;
@@ -43,7 +43,6 @@ use crate::client::plugin::{ClientUi, NativeClient, run_action_without_editor};
 use crate::client::{Client, CommandLine, SendError, Slot, VoiceOp};
 
 const MAX_ONSET_SNAPSHOTS: usize = 32;
-const LOCAL_HOST: &str = "local";
 
 /// Installs the Native Rig voice UI bridge into a Bevy [`App`].
 ///
@@ -110,7 +109,7 @@ pub struct VoiceBridge {
     last_onset_context: Option<OnsetContext>,
     snapshots: VecDeque<OnsetSnapshot>,
     next_snapshot_id: u64,
-    known_remote_sessions: BTreeSet<String>,
+    purged_detach_epoch: u64,
     /// Most recent user transcript text reported by the voice runtime.
     pub last_heard: Option<String>,
     /// Most recent assistant reply text reported by the voice runtime.
@@ -523,18 +522,7 @@ impl VoiceBridge {
     }
 
     fn sync_remote_privacy_and_context(&mut self, client: &Client) {
-        let current_remote: BTreeSet<String> = client
-            .slots()
-            .iter()
-            .filter(|slot| is_remote_slot(slot))
-            .map(|slot| slot.info.id.clone())
-            .collect();
-
-        let detached_remote = self
-            .known_remote_sessions
-            .iter()
-            .any(|id| !current_remote.contains(id));
-        if detached_remote {
+        if self.purged_detach_epoch != client.remote_detach_epoch {
             // Captions, recaps and diagnostics may contain derived text. Their
             // provenance is unknown even after the runtime has stopped.
             self.last_heard = None;
@@ -557,7 +545,7 @@ impl VoiceBridge {
                 return;
             }
         }
-        self.known_remote_sessions = current_remote;
+        self.purged_detach_epoch = client.remote_detach_epoch;
 
         if self.runtime.is_some() {
             let prev = self.last_onset_context.clone();
@@ -598,7 +586,7 @@ impl VoiceBridge {
                 filter_session.is_none_or(|f| slot.info.id == f || slot.info.label.contains(f))
             })
             .map(|slot| {
-                let ephemeral = is_remote_slot(slot);
+                let ephemeral = slot.is_remote();
                 let agents: Vec<Value> = slot
                     .state
                     .as_ref()
@@ -653,7 +641,7 @@ impl VoiceBridge {
             .map(|d| {
                 let ephemeral = client
                     .slot(&d.recipient.session)
-                    .is_some_and(is_remote_slot);
+                    .is_some_and(Slot::is_remote);
                 json!({
                     "draft_id": d.id,
                     "name": d.name,
@@ -2042,10 +2030,6 @@ fn drive_voice(
 // Helper functions (pure, panic-free)
 // -----------------------------------------------------------------------------
 
-fn is_remote_slot(slot: &Slot) -> bool {
-    slot.info.host != LOCAL_HOST
-}
-
 fn push_note(client: &mut Client, note: String) {
     client.notes.push(note);
     if client.notes.len() > 16 {
@@ -2114,7 +2098,7 @@ fn build_onset_context(client: &Client) -> OnsetContext {
         .and_then(|a| a.turn.clone());
 
     let ephemeral =
-        focused_slot.is_some_and(is_remote_slot) || open_picker.is_some_and(|p| p.secret);
+        focused_slot.is_some_and(Slot::is_remote) || open_picker.is_some_and(|p| p.secret);
 
     OnsetContext {
         host: focused_slot.map(|s| s.info.host.clone()),
@@ -3387,6 +3371,18 @@ mod tests {
         let sent_before = link_a.sent().len();
         let _ = bridge.handle_voice_op(VoiceOp::Hush, &mut client, None);
         assert_eq!(link_a.sent().len(), sent_before);
+    }
+
+    #[test]
+    fn reattaching_the_same_remote_between_updates_cannot_restore_old_voice_text() {
+        let (mut client, _, _) = setup_client_with_two_sessions();
+        let mut bridge = VoiceBridge::default();
+        bridge.sync_remote_privacy_and_context(&client);
+        bridge.last_said = Some("old remote recap".into());
+        client.detach("s2");
+        client.attach(make_session_info("s2", "box2"), Box::new(FakeLink::default()));
+        bridge.sync_remote_privacy_and_context(&client);
+        assert!(bridge.last_said.is_none());
     }
 
     #[test]
