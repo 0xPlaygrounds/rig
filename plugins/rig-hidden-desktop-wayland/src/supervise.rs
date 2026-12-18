@@ -23,7 +23,7 @@ use rig_harness::rig_tools::process::{Process, Scope, Spawn};
 
 use crate::engine::{Drive, EngineHandle};
 use crate::error::DesktopError;
-use crate::preview::{Hub, Registration, wayland_opener, x11_opener};
+use crate::preview::{Hub, Pointer, Registration, wayland_opener, x11_opener};
 use crate::schema::Backend;
 use crate::sway_ipc::{self, WindowInfo};
 use crate::wl::{self, PrivateSocket};
@@ -513,21 +513,24 @@ impl DesktopSession {
         let runtime_dir = res.state_dir.join("rt");
         create_fresh_dir(&runtime_dir)?;
         create_fresh_dir(&res.state_dir.join("home"))?;
+        let pointer = Arc::new(Pointer::default());
         let (display, dbus_addr, engine, opener) = match backend {
             Backend::Wayland => {
                 let (name, bus) = start_sway(&res, &runtime_dir, size, cancel)?;
                 let socket = runtime_dir.join(&name);
                 let opener = wayland_opener(socket.clone());
-                let engine =
-                    EngineHandle::spawn(move || wl::Engine::connect(&PrivateSocket(socket), size))?;
+                let engine = EngineHandle::spawn({
+                    let pointer = pointer.clone();
+                    move || wl::Engine::connect(&PrivateSocket(socket), size, pointer)
+                })?;
                 (Display::Wayland(name), bus, engine, opener)
             }
             Backend::X11 => {
                 let (server, bus) = start_xvfb(&res, &runtime_dir, size, cancel)?;
                 let opener = x11_opener(server.clone());
                 let engine = EngineHandle::spawn({
-                    let server = server.clone();
-                    move || x11::Engine::connect(&server)
+                    let (server, pointer) = (server.clone(), pointer.clone());
+                    move || x11::Engine::connect(&server, pointer)
                 })?;
                 (Display::X11(server), bus, engine, opener)
             }
@@ -540,7 +543,7 @@ impl DesktopSession {
                 engine.width, engine.height
             )));
         }
-        let preview = hub.register(agent.to_owned(), backend, size, opener);
+        let preview = hub.register(agent.to_owned(), backend, size, opener, pointer);
         Ok(Self {
             res,
             runtime_dir,
