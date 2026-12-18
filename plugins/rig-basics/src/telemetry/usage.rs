@@ -2,7 +2,7 @@
 //!
 //! - **What counts.** Every settled model call ([`ModelRequest`]), a turn's
 //!   or a plugin's, is one [`Spent`], and so is each call a plugin paid for
-//!   elsewhere, such as a `helper` child's. Each adds its usage to its
+//!   elsewhere. Each adds its usage to its
 //!   agent's [`AgentUsage`] total, to the [`below`](AgentUsage::below) of
 //!   every agent above it, to the session's [`SessionUsage`] (all saved) and
 //!   to its turn's [`TurnUsage`]. A reply the turn-failure rule rejects
@@ -54,7 +54,6 @@ impl Plugin for UsagePlugin {
             .register_required_components::<TurnOf, TurnUsage>()
             .register_required_components::<ModelRequest, Streamed>()
             .init_resource::<SessionUsage>()
-            .init_resource::<UnknownSpend>()
             .init_resource::<StoppedUsage>()
             .add_command(
                 "usage",
@@ -100,7 +99,7 @@ impl Plugin for UsagePlugin {
 )]
 #[serde(default)]
 pub struct AgentUsage {
-    /// Every call of its own, and those its helpers reported.
+    /// Every call of its own, and any a plugin recorded for it.
     pub total: UsageTotals,
     /// Every call of the agents below it ([`Spawned`]), including those
     /// since despawned; `total` and `below` added are its tree's spend.
@@ -137,9 +136,8 @@ pub struct SessionUsage(pub AgentUsage);
 
 /// One model call's usage, to record on its agent, the agents above it,
 /// its turn and the session: [`UsagePlugin`] triggers one for each settled
-/// call, and a plugin paying for a call made elsewhere, such as a `helper`
-/// child's, triggers its own. `rig -p --json` writes each as a `usage`
-/// line.
+/// call, and a plugin paying for a call made elsewhere triggers its own.
+/// `rig -p --json` writes each as a `usage` line.
 #[derive(Event, Clone, Debug, PartialEq)]
 pub struct Spent {
     /// The agent the call was for; `None` counts it for the session only.
@@ -148,19 +146,11 @@ pub struct Spent {
     pub turn: Option<Entity>,
     /// The model that answered, by catalog reference (`vendor/model`).
     pub model: Option<String>,
-    /// What it was for, such as `turn`, `compaction` or `helper`.
+    /// What it was for, such as `turn` or `compaction`.
     pub purpose: Option<String>,
     /// What it used.
     pub usage: Usage,
 }
-
-/// How many reports of spend made elsewhere left some of it unknown, such
-/// as a `helper` child's that died before it reported all of it, or whose
-/// own helpers' was not all known: [`SessionUsage`] is then a lower bound.
-/// Saved with the session.
-#[derive(Resource, Reflect, Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[reflect(opaque, Resource, Saved, Default, Clone, Serialize, Deserialize)]
-pub struct UnknownSpend(pub u64);
 
 /// How many model calls that ended without a reply, and without a count of
 /// what they used, are estimated or not known. Saved with the session.
@@ -431,7 +421,7 @@ fn usage(
     turns: Query<&TurnUsage>,
     everyone: Query<(&Name, &AgentUsage), With<Agent>>,
     families: Query<&Spawned>,
-    (session, unknown, unreported): (Res<SessionUsage>, Res<UnknownSpend>, Res<StoppedUsage>),
+    (session, unreported): (Res<SessionUsage>, Res<StoppedUsage>),
     rows: Query<&UsageRow>,
     mut notices: MessageWriter<Notice>,
 ) {
@@ -536,13 +526,6 @@ fn usage(
              so what was spent is at least these totals.",
             "calls stopped before anything of their reply came: their spend is not \
              known, so what was spent is at least these totals.",
-        ),
-        (
-            unknown.0,
-            "One helper's spend in this session is not all known: what was spent is at \
-             least these totals.",
-            "helpers' spend in this session is not all known: what was spent is at \
-             least these totals.",
         ),
     ] {
         match count {

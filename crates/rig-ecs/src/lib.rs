@@ -27,7 +27,6 @@
 //! ```
 
 pub mod agent;
-pub mod caller;
 pub mod commands;
 pub mod effects;
 pub mod fork;
@@ -67,7 +66,6 @@ pub mod prelude {
         SpawnedBy, Stop, StopReached, StopTurn, SystemPrompt, ToolAccess, Turn, TurnFailure,
         TurnOf, TurnOutcome,
     };
-    pub use crate::caller::{AgentCaller, CallerError};
     pub use crate::commands::{
         AppCommandsExt, Args, CommandArgs, CommandPlugin, CommandRuns, CommandSystems, NoArgs,
         RunCommand, SlashCommand,
@@ -98,8 +96,8 @@ pub mod prelude {
     };
     pub use crate::tasks::{DRAIN_GRACE, Done, Draining, PollTasks, Running, Wake};
     pub use crate::tools::{
-        AppToolsExt, CallHandler, DeclaredFootprint, Footprint, HostsProgram, InReply,
-        NoProgramTools, ToolCalled, ToolDef, ToolOptions, ToolRequest, WorldToolsExt,
+        AppToolsExt, CallHandler, DeclaredFootprint, Footprint, InReply, ToolCalled, ToolDef,
+        ToolOptions, ToolRequest, WorldToolsExt,
     };
     pub use crate::turn::{
         Adapted, Backoff, Exiting, FirstStreamed, ModelRequest, Rebuilt, Recovery, ReportedUsage,
@@ -202,9 +200,8 @@ pub struct Persist;
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WriteLogs;
 
-/// The kernel: agents, their turn loop, effects and the tool registry, the
-/// [`caller::AgentCaller`] that drives them from async code, and the saving of
-/// every conversation change (announced as
+/// The kernel: agents, their turn loop, effects, the tool registry, and the
+/// saving of every conversation change (announced as
 /// [`session_log::ConversationChanged`]).
 ///
 /// It spawns one agent at startup when the restored session has none, and
@@ -244,7 +241,6 @@ impl Plugin for AgentPlugin {
         }
         app.register_type::<fork::ForkBase>()
             .register_type::<model::ReportedWindow>()
-            .register_type::<tools::NoProgramTools>()
             .init_resource::<effects::Effects>()
             .init_resource::<SessionLog>()
             .init_resource::<spawn::PendingIds>()
@@ -305,7 +301,6 @@ impl Plugin for AgentPlugin {
             .add_observer(model::check_effort)
             .add_observer(model::on_set_reasoning);
         stage::build(app);
-        caller::build(app);
     }
 }
 

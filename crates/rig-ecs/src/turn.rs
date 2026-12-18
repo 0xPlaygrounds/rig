@@ -73,10 +73,7 @@ use super::stage::{
     Supersedes, Waiting, apply_decision, cancel, release, stop_running,
 };
 use super::tasks::{Draining, Leaving, Running, Wake, arrived};
-use super::tools::{
-    Footprint, HostsProgram, NoProgramTools, OriginalCall, ResultFilter, ToolDef, ToolRequest,
-    offered,
-};
+use super::tools::{Footprint, OriginalCall, ResultFilter, ToolDef, ToolRequest, offered};
 
 #[cfg(test)]
 mod tests;
@@ -1156,7 +1153,6 @@ pub(crate) struct Builder {
     effort: &'static ReasoningSetting,
     prompt: &'static SystemPrompt,
     access: &'static ToolAccess,
-    no_program_tools: Has<NoProgramTools>,
     conversation: &'static mut Conversation,
     parent: Option<&'static EffectParent>,
 }
@@ -1181,7 +1177,7 @@ pub(crate) struct Unbuilt {
 /// sections.
 #[derive(SystemParam)]
 pub(crate) struct Parts<'w, 's> {
-    tools: Query<'w, 's, (&'static ToolDef, Has<HostsProgram>), Without<super::tools::CallerOnly>>,
+    tools: Query<'w, 's, &'static ToolDef>,
     sections: Query<'w, 's, (&'static PromptSection, Option<&'static SectionOf>)>,
 }
 
@@ -1285,7 +1281,7 @@ fn build(
     connection: Option<&Connection>,
     parts: &Parts,
 ) -> ModelRequest {
-    let offered = offered(parts.tools.iter(), builder.access, builder.no_program_tools);
+    let offered = offered(parts.tools.iter(), builder.access);
     // The role, then the sections by order, then tag.
     let mut sections: Vec<&PromptSection> = parts
         .sections
