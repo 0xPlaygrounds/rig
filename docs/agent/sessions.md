@@ -62,8 +62,9 @@ prints its ID and resume command. Use `/fork m4` to cut at or before a message,
 or `/fork at` to pick one. The new session keeps image blobs, compaction
 history, and portable model settings, not other agents or scratch files.
 
-`/agents` still shows workers and subagents. Idle sibling branches are grouped
-under their family’s active row; `/agents <id>` can still show a named branch.
+`/agents` shows active workers and groups idle sibling branches under their
+family’s active row. `/agents --all` includes inactive workers and ungrouped
+branches. `/agents <id>` can still show a named branch.
 
 ## Redaction
 

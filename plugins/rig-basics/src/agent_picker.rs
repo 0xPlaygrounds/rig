@@ -1,4 +1,4 @@
-//! `/agents`, the picker of a session's agents: each listed under the
+//! `/agents` lists active work; `/agents --all` includes history. Each agent is under the
 //! agent that spawned it, marked when it is current or a fork, with the
 //! [`AgentColumn`]s other plugins add to its line. Picking one, or
 //! `/agents <id>`, shows it and makes its top-level agent the session's
@@ -30,7 +30,7 @@ use rig_ecs::agent::{ActiveTurn, Agent, AgentId, Notice, Spawned, SpawnedBy};
 use rig_ecs::commands::{AppCommandsExt, CommandArgs};
 use rig_ecs::fork::ForkedFrom;
 use rig_ecs::model::ModelChoice;
-use rig_harness::pick::{PickItem, Picker};
+use rig_harness::pick::{Highlighted, PickItem, Picker};
 use rig_harness::prelude::{
     AppPluginExt, CurrentAgentPlugin, CurrentAgentSystems, MainAgentQuery, ShownAgent, WorkDir,
     main_agent,
@@ -53,7 +53,7 @@ impl Plugin for AgentPickerPlugin {
             .init_resource::<BranchGrouping>();
         app.add_command(
             "agents",
-            "Pick an agent to show; /agents <id> shows it",
+            "Pick active work; /agents --all includes history; /agents <id> shows one",
             agents,
         );
         let relist = relist
@@ -133,8 +133,7 @@ struct Listed {
 #[derive(Resource, Default)]
 pub(crate) struct BranchGrouping(pub bool);
 
-/// What `/agents` lists: every agent, each under the agent that spawned
-/// it, with the main agent and its columns.
+/// The spawn tree and the columns of the agents in it.
 #[derive(SystemParam)]
 struct Agents<'w, 's> {
     agents: Query<'w, 's, Listed, With<Agent>>,
@@ -172,17 +171,44 @@ impl Agents<'_, '_> {
 
     /// A line per agent, top-level agents by id with the agents each
     /// spawned below it, and the position of `agent`'s line.
-    fn items(&self, agent: Option<Entity>) -> (Vec<PickItem>, usize) {
+    fn items(
+        &self,
+        agent: Option<Entity>,
+        all: bool,
+        highlighted: Option<&str>,
+    ) -> (Vec<PickItem>, usize) {
         let main = main_agent(&self.main);
         let mut roots: Vec<_> = (self.agents.iter())
             .filter(|agent| !self.parents.contains(agent.entity))
             .collect();
         roots.sort_by(|a, b| a.id.0.cmp(&b.id.0));
         let mut branches = std::collections::HashMap::new();
-        let busy = |agent| self.agents.get(agent).is_ok_and(|agent| agent.busy);
-        let working =
-            |agent| busy(agent) || self.spawned.iter_descendants_depth_first(agent).any(busy);
-        if self.grouping.0 {
+        // Walk up from live work rather than scanning every subtree for every row.
+        // Keep the path to the reader and the highlighted row too: finishing a
+        // turn must not change what Enter will open under the user's cursor.
+        let path = |entity| std::iter::once(entity).chain(self.parents.iter_ancestors(entity));
+        let mut working = std::collections::HashSet::new();
+        let mut pinned: std::collections::HashSet<_> = agent.into_iter().flat_map(path).collect();
+        for row in &self.agents {
+            if row.busy
+                || row.activity.is_some_and(Activity::is_busy)
+                || matches!(
+                    row.lifecycle,
+                    Some(Lifecycle::Working | Lifecycle::WaitingOn(_))
+                )
+            {
+                for entity in path(row.entity) {
+                    if !working.insert(entity) {
+                        break; // Its ancestors are already marked too.
+                    }
+                }
+            }
+            if highlighted == Some(row.id.0.as_str()) {
+                pinned.extend(path(row.entity));
+            }
+        }
+        let visible = |entity| all || working.contains(&entity) || pinned.contains(&entity);
+        if self.grouping.0 && !all {
             for root in &roots {
                 let (owner, _) = branches
                     .entry(family(root.id, root.from))
@@ -194,7 +220,7 @@ impl Agents<'_, '_> {
             roots.retain(|root| {
                 if let Some((owner, count)) = branches.get_mut(family(root.id, root.from))
                     && *owner != root.entity
-                    && !working(root.entity)
+                    && !working.contains(&root.entity)
                 {
                     *count += 1;
                     return false;
@@ -203,8 +229,11 @@ impl Agents<'_, '_> {
             });
         }
         let listed = roots.iter().flat_map(|root| {
-            std::iter::once(root.entity)
-                .chain(self.spawned.iter_descendants_depth_first(root.entity))
+            std::iter::once(root.entity).chain(
+                self.spawned
+                    .iter_descendants_depth_first(root.entity)
+                    .filter(|&child| visible(child)),
+            )
         });
         let (mut items, mut selected) = (Vec::new(), 0);
         for listed in listed.filter_map(|listed| self.agents.get(listed).ok()) {
@@ -213,7 +242,7 @@ impl Agents<'_, '_> {
             }
             let depth = self.parents.iter_ancestors(listed.entity).count();
             let model = listed.model.map_or("no model", |model| model.0.as_str());
-            let state = self.state(&listed, working(listed.entity));
+            let state = self.state(&listed, working.contains(&listed.entity));
             let mut label = format!(
                 "{:indent$}{} {} · {model} · {state}",
                 "",
@@ -255,7 +284,9 @@ impl Agents<'_, '_> {
 
 /// On the picker `/agents` opened, whose lines follow the agents.
 #[derive(Component)]
-struct AgentList;
+struct AgentList {
+    all: bool,
+}
 
 /// Resolve only among agents the caller may address. An exact id wins even
 /// when it is also a prefix. On ambiguity return the matching full ids.
@@ -286,7 +317,8 @@ fn agents(
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
-    if !args.args.is_empty() {
+    let all = args.args == "--all";
+    if !all && !args.args.is_empty() {
         let candidates = agents.agents.iter().map(|a| (a.entity, a.id));
         let why = match resolve(&args.args, candidates) {
             Ok(Some(agent)) => return show(agent, &mut commands),
@@ -296,23 +328,31 @@ fn agents(
         notices.write(Notice::error(args.agent, why));
         return;
     }
-    let (items, selected) = agents.items(Some(args.agent));
+    let (items, selected) = agents.items(Some(args.agent), all, None);
+    let title = if all {
+        "Show an agent · all"
+    } else {
+        "Show an agent · /agents --all for history"
+    };
     commands.spawn((
         Picker {
             items,
             selected,
-            ..Picker::new("Show an agent").for_agent(args.agent)
+            ..Picker::new(title).for_agent(args.agent)
         },
-        AgentList,
+        AgentList { all },
     ));
 }
 
 /// Keeps the lines of an open `/agents` picker current, such as an agent's
 /// state once its turn ended, before the terminal view finds its
 /// selection again.
-fn relist(mut lists: Query<&mut Picker, With<AgentList>>, agents: Agents) {
-    for mut picker in &mut lists {
-        let (items, _) = agents.items(picker.agent);
+fn relist(mut lists: Query<(&mut Picker, &AgentList, Option<&Highlighted>)>, agents: Agents) {
+    for (mut picker, list, highlighted) in &mut lists {
+        let id = highlighted
+            .and_then(|at| picker.items.get(at.0))
+            .and_then(|item| item.command.strip_prefix("agents "));
+        let (items, _) = agents.items(picker.agent, list.all, id);
         if picker.items != items {
             picker.items = items;
         }

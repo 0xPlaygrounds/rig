@@ -165,7 +165,10 @@ failure stands. This policy does not switch the main agent.
 
 ### Watching and stopping them
 
-`/agents` lists each agent's model, state, assigned directory and what it
+`/agents` shows orchestrators and active subagents. It keeps the agent you're
+reading and the path to each visible worker. Use `/agents --all` to browse
+idle or finished workers, or `/agents <id>` to jump directly to one.
+Each row lists the agent's model, state, assigned directory and what it
 and the agents below it spent. With the Activity plugin it shows open tool
 calls by name. Pick an agent to see its transcript and send it a correction
 or follow-up. Subagents and forks add the Agent picker in `/plugins`.

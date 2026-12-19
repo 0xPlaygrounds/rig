@@ -20,7 +20,8 @@ rig-harness's public API. Each plugin is its own name in `[plugins]` of
 - `session_picker`: the session and conversation lists of `/resume` and
   `/fork at` (`SessionPickerPlugin`, which the plugins of those commands
   add, so it is not listed on its own);
-- `agent_picker`: `/agents`, which lists the session's agents and shows one
+- `agent_picker`: `/agents` for orchestrators and active workers, `/agents --all`
+  to include idle and finished workers
   (`AgentPickerPlugin`, off by default; forks and subagents add it);
 - `sessions`: `/new`, `/resume` and `/name` (`SessionsPlugin`), and `/tree`, `/fork`
   and rewind (`forks::ForksPlugin`, off by default);
