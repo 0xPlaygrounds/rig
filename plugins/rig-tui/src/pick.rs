@@ -528,7 +528,13 @@ pub(crate) fn queue_choices(
     mut view: ResMut<TuiView>,
     mut editors: Query<(&mut Editor, Has<MainEditor>)>,
     (pickers, filled): (Query<Entity, Added<Picker>>, Query<(), Changed<Picker>>),
-    asks: Query<(Entity, &Effect, &Ask), Added<Ask>>,
+    asks: Query<
+        (Entity, &Effect, Ref<Ask>),
+        (Without<Outcome>, Without<Settled>, Without<SupersededBy>),
+    >,
+    positions: Option<Res<crate::AgentPositions>>,
+    selected: Res<rig_harness::main_agent::ShownAgent>,
+    parents: Query<&rig_ecs::agent::SpawnedBy>,
     (superseded, every_ask): (Query<(&Ask, &SupersededBy)>, Query<&Ask>),
     mut showing: Query<(Entity, &mut PickerInput)>,
     choices: Choices,
@@ -580,10 +586,24 @@ pub(crate) fn queue_choices(
         }
     }
     let inline_before = state.inline.clone();
-    let mut asked: Vec<(Entity, &Effect, &Ask)> = asks.iter().collect();
+    // A background Ask stays open without taking the keyboard. Reconsider it
+    // when its workspace comes to the front, even if it was added earlier.
+    let root = |agent| parents.iter_ancestors(agent).last().unwrap_or(agent);
+    let workspace = positions.and_then(|_| selected.0.map(root));
+    let visible = |entity| match (workspace, choices.agents.get(entity)) {
+        (Some(current), Ok(owner)) => root(owner.0) == current,
+        _ => true,
+    };
+    let mut asked: Vec<_> = asks
+        .iter()
+        .filter(|(entity, _, ask)| {
+            (ask.is_added() || (workspace.is_some() && selected.is_changed())) && visible(*entity)
+        })
+        .collect();
     asked.sort_by_key(|(_, effect, _)| effect.id());
-    let open =
-        |entity: &Entity| choices.pickers.contains(*entity) || choices.asks.contains(*entity);
+    let open = |entity: &Entity| {
+        choices.pickers.contains(*entity) || (choices.asks.contains(*entity) && visible(*entity))
+    };
     state.queue.retain(open);
     state.inline.retain(open);
     let added = asked

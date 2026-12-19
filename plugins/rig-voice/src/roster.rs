@@ -1,9 +1,9 @@
 //! Session numbers name roots, not entities. Only the view selects one.
 
+pub use crate::workspaces::selected;
+use crate::workspaces::{self, root, roots};
+use rig_harness::host::session::{MarkSaved, ResumeWithoutMessages};
 use rig_harness::prelude::*;
-use rig_harness::rig_ecs::spawn::spawn;
-use rig_tui::ShowAgent;
-use serde_json::Value;
 
 use crate::tools::{head, question, tail};
 
@@ -16,7 +16,7 @@ pub struct LastSent(pub String);
 /// One-based, append only: a retired agent leaves its number occupied.
 #[derive(Resource, Reflect, Default)]
 #[reflect(Resource, Saved)]
-pub struct Seats(Vec<AgentId>);
+pub struct Seats(pub(crate) Vec<AgentId>);
 
 impl Seats {
     fn assign(&mut self, id: &AgentId) {
@@ -47,12 +47,26 @@ pub fn install(app: &mut App) {
         .init_resource::<ProjectRoot>()
         .add_observer(arrived)
         .add_systems(PostStartup, startup)
+        .add_systems(
+            rig_harness::rig_ecs::Persist,
+            keep_workspace_session
+                .before(MarkSaved)
+                .run_if(resource_changed::<Seats>),
+        )
         .add_command("orchestrators", "List numbered orchestrators", list)
         .add_command(
             "orchestrator",
-            "Show N or create: new [dir] [name] [model]",
+            "Show N, next, prev or new [dir] [name] [model]",
             change,
         );
+}
+
+// A new session with only the initial agent still follows Rig's normal policy.
+// Seat assignments survive reload even when no model has been called yet.
+fn keep_workspace_session(seats: Res<Seats>, mut commands: Commands) {
+    if seats.0.len() > 1 {
+        commands.insert_resource(ResumeWithoutMessages);
+    }
 }
 
 fn arrived(
@@ -95,17 +109,6 @@ fn startup(world: &mut World) {
     });
 }
 
-fn root(world: &World, mut entity: Entity) -> Option<Entity> {
-    while let Some(parent) = world.get::<SpawnedBy>(entity) {
-        entity = parent.parent();
-    }
-    world.get::<Agent>(entity).map(|_| entity)
-}
-
-pub fn selected(world: &World) -> Option<Entity> {
-    root(world, world.resource::<ShownAgent>().0?)
-}
-
 pub fn label(world: &World, agent: Entity) -> Option<String> {
     world
         .resource::<Seats>()
@@ -119,36 +122,17 @@ pub fn selection(world: &World) -> String {
     }
 }
 
-fn roots(world: &mut World) -> Vec<(usize, Entity)> {
-    let mut agents =
-        world.query_filtered::<(Entity, &AgentId), (With<Agent>, Without<SpawnedBy>)>();
-    let seats = world.resource::<Seats>();
-    let mut roots = agents
-        .iter(world)
-        .filter_map(|(entity, id)| {
-            let number = seats.0.iter().position(|known| known == id)? + 1;
-            Some((number, entity))
-        })
-        .collect::<Vec<_>>();
-    roots.sort_unstable();
-    roots
+pub fn resolve(world: &mut World, number: Option<usize>) -> Result<Entity, String> {
+    match number {
+        Some(number) => workspaces::resolve(world, number).ok_or_else(|| unknown(world, number)),
+        None => {
+            selected(world).ok_or_else(|| format!("No orchestrator selected.\n{}", roster(world)))
+        }
+    }
 }
 
-pub fn resolve(world: &mut World, number: Option<&Value>) -> Result<Entity, String> {
-    let agent = match number {
-        None => selected(world),
-        Some(value) => roots(world)
-            .into_iter()
-            .find(|(n, _)| Some(*n as u64) == value.as_u64())
-            .map(|(_, agent)| agent),
-    };
-    agent.ok_or_else(|| {
-        let why = match number {
-            Some(value) => format!("Unknown or closed agent {value}."),
-            None => "No orchestrator selected.".to_owned(),
-        };
-        format!("{why}\n{}", roster(world))
-    })
+pub fn unknown(world: &mut World, number: impl std::fmt::Display) -> String {
+    format!("Unknown or closed agent {number}.\n{}", roster(world))
 }
 
 pub fn create(
@@ -157,61 +141,13 @@ pub fn create(
     name: &str,
     model: &str,
 ) -> Result<String, String> {
-    let Some((_, main)) = roots(world).first().copied() else {
-        return Err("No orchestrator to copy.".into());
-    };
-    let dir = if directory.is_empty() {
-        world.get::<WorkDir>(main).cloned()
-    } else {
-        let path = match std::path::Path::new(directory).strip_prefix("~") {
-            Ok(rest) => std::env::home_dir()
-                .ok_or("No home directory for ~.")?
-                .join(rest),
-            Err(_) => world.resource::<ProjectRoot>().0.join(directory),
-        };
-        let dir = path
-            .canonicalize()
-            .ok()
-            .filter(|path| path.is_dir())
-            .ok_or_else(|| format!("Not a directory: {}.", path.display()))?;
-        Some(WorkDir(dir))
-    };
-    let spec = AgentSpec {
-        name: name.into(),
-        model: (!model.is_empty()).then(|| model.into()),
-        ..Default::default()
-    };
-    let agent = spawn(world, Origin::Like(main), spec).map_err(|why| why.to_string())?;
-    if let Some(dir) = dir {
-        world.entity_mut(agent).insert(dir);
-    }
-    if !name.is_empty() {
-        world.entity_mut(agent).insert(AgentTitle(name.into()));
-    }
-    // Initial components and saved resources alone don't start an unused
-    // log. Record creation even on empty roots, without a model message.
-    for (_, entity) in roots(world) {
-        if let Some(mut log) = world.get_mut::<Conversation>(entity)
-            && log.messages().is_empty()
-            && !log.asides().any(|(_, aside)| aside.saved)
-        {
-            log.add_aside(Aside::new(
-                "voice.orchestrator",
-                Author::plugin("rig-voice"),
-                Value::Null,
-            ));
-        }
-    }
+    let agent = workspaces::create(world, directory, name, model)?;
     let who = label(world, agent).ok_or("The new orchestrator is gone.")?;
     Ok(format!("Created {who}. {}", selection(world)))
 }
 
-pub fn switch(world: &mut World, number: &Value) -> Result<String, String> {
-    let entity = resolve(world, Some(number))?;
-    world.trigger(ShowAgent { entity });
-    world
-        .resource_mut::<ShownAgent>()
-        .set_if_neq(ShownAgent(Some(entity)));
+pub fn switch(world: &mut World, number: usize) -> Result<String, String> {
+    let entity = workspaces::select(world, number).ok_or_else(|| unknown(world, number))?;
     let who = label(world, entity).ok_or("The orchestrator is gone.")?;
     let open = questions(world);
     let state = state(world, entity, &open);
@@ -422,14 +358,15 @@ fn change(In(args): In<CommandArgs>, world: &mut World) {
             let arg = |n: usize| rest.get(n).copied().unwrap_or_default();
             create(world, arg(0), arg(1), arg(2))
         }
-        [number] => switch(
-            world,
-            &number
-                .parse::<u64>()
-                .map(Value::from)
-                .unwrap_or(Value::Null),
-        ),
-        _ => Err("Use /orchestrator N or /orchestrator new [dir] [name] [model].".into()),
+        [way @ ("next" | "prev")] => {
+            workspaces::cycle(world, *way == "next");
+            return;
+        }
+        [number] => number
+            .parse()
+            .map_err(|_| unknown(world, number))
+            .and_then(|n| switch(world, n)),
+        _ => Err("Use /orchestrator N|next|prev or /orchestrator new [dir] [name] [model].".into()),
     };
     match result {
         Ok(text) => world.write_message(Notice::info(world.resource::<ShownAgent>().0, text)),

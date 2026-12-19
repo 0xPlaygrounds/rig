@@ -129,7 +129,9 @@ impl Plugin for VoicePlugin {
     fn build(&self, app: &mut App) {
         app.add_setting::<VoiceSettings>("voice")
             .register_type::<VoiceWanted>();
-        roster::install(app);
+        if !app.is_plugin_added::<crate::WorkspacesPlugin>() {
+            app.add_plugins(crate::WorkspacesPlugin);
+        }
     }
 
     fn finish(&self, app: &mut App) {

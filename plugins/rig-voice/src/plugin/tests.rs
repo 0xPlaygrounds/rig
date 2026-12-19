@@ -46,13 +46,13 @@ fn session(store: &MemoryStore, fresh: bool) -> (App, Receiver<()>) {
     (app, wakes)
 }
 
-fn create(world: &mut World, name: &str, number: u64) -> Result<Entity, String> {
+fn create(world: &mut World, name: &str, number: usize) -> Result<Entity, String> {
     let result = tools::call(world, "new_agent", &json!({"name":name}));
     assert!(
         result.contains(&format!("Created agent {number} ({name})")),
         "{result}"
     );
-    roster::resolve(world, Some(&json!(number)))
+    roster::resolve(world, Some(number))
 }
 
 #[test]
@@ -145,6 +145,11 @@ fn questions_belong_to_their_roots_and_answers_to_their_ids() -> Result<(), Stri
     };
     let (a, b) = (id(first)?, id(second)?);
     assert_ne!(a, b);
+    let bar = crate::workspaces::bar(world);
+    assert!(
+        bar.contains(&format!("[1:main?{a}]")) && bar.contains(&format!("2:api?{b}")),
+        "{bar}"
+    );
     let refused = tools::call(world, "answer_question", &json!({"choice":"yes"}));
     assert!(refused.contains(a) && refused.contains(b));
     let status = tools::call(world, "agent_status", &json!({"agent":2}));
@@ -269,7 +274,7 @@ fn unused_roots_survive_resume_without_model_messages() -> Result<(), String> {
     let main = roster::resolve(world, None)?;
     let run = rig_harness::rig_ecs::commands::run_chosen;
     run(main, "orchestrator new . api test/other").apply(world);
-    let api = roster::resolve(world, Some(&json!(2)))?;
+    let api = roster::resolve(world, Some(2))?;
     let id = world.get::<AgentId>(api).cloned();
     create(world, "docs", 3)?;
     run(main, "orchestrator 2").apply(world);
@@ -287,7 +292,7 @@ fn unused_roots_survive_resume_without_model_messages() -> Result<(), String> {
         "{text}"
     );
     for number in 1..=3 {
-        let agent = roster::resolve(world, Some(&json!(number)))?;
+        let agent = roster::resolve(world, Some(number))?;
         assert!(tools::conversation(world, agent).is_empty());
     }
     Ok(())
@@ -429,7 +434,7 @@ fn home_directories_expand_and_missing_directories_do_not_take_a_seat() -> Resul
     for (number, directory) in [(2, "~"), (3, "~/.")] {
         let result = tools::call(world, "new_agent", &json!({"directory":directory}));
         assert!(result.contains("Created"), "{result}");
-        let agent = roster::resolve(world, Some(&json!(number)))?;
+        let agent = roster::resolve(world, Some(number))?;
         assert_eq!(world.get::<WorkDir>(agent).map(|dir| &dir.0), Some(&home));
     }
     Ok(())
@@ -570,5 +575,27 @@ fn remind_only_while_blocked_and_cancel_queued_reminders() -> Result<(), String>
             .iter()
             .any(|e| e.text.contains("still waits") && e.text.contains("again?"))
     );
+    Ok(())
+}
+
+#[test]
+fn keyboard_cycles_live_seats_without_reassigning_closed_numbers() -> Result<(), String> {
+    use rig_harness::rig_ecs::commands::run_chosen;
+    let (mut app, _) = session(&MemoryStore::default(), true);
+    let world = app.world_mut();
+    let main = roster::resolve(world, None)?;
+    let gone = create(world, "gone", 2)?;
+    let other = create(world, "other", 3)?;
+    world.despawn(gone);
+    for (from, way, to) in [
+        (main, "next", other),
+        (other, "next", main),
+        (main, "prev", other),
+    ] {
+        run_chosen(from, format!("orchestrator {way}")).apply(world);
+        assert_eq!(roster::selected(world), Some(to));
+    }
+    assert!(crate::workspaces::resolve(world, 2).is_none());
+    assert!(crate::workspaces::resolve(world, 0).is_none());
     Ok(())
 }

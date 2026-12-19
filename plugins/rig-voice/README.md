@@ -69,6 +69,33 @@ Looking at a sub-agent selects its top-level orchestrator for voice tasks.
   The keyboard and voice use the same selection. A switch is never `/new`
   or `/resume`.
 
+## Workspace controls
+
+`VoicePlugin` includes `rig_voice::WorkspacesPlugin`. For keyboard-only use,
+load the latter instead. Use `rig-harness` and `rig-tui` from this branch. When
+there is more than one live workspace, the status line shows their numbers
+and names. Brackets mark the current workspace, `/child` means the keyboard
+is on a sub-agent, `●` indicates work in the tree, and `?qN` names an open
+question. A background question stays with its workspace. Switch there to
+answer it, or answer by voice without switching.
+
+F6 and F7 run `/orchestrator prev` and `/orchestrator next`. They wrap and
+skip closed numbers. Rebind in `settings.toml` using Rig key sequences;
+`""` disables a binding. For example:
+
+```toml
+[workspaces]
+prev = "f8 p"
+next = "f8 n"
+```
+
+Each agent keeps its own unsent text, cursor and main transcript position.
+On exit these are written to `tui/positions.json` in the session's plugin
+data, keyed by stable agent ID. Treat unsent drafts as session data. A
+question's answer is not a draft. Creating a second workspace makes a logged
+session resumable even before sending the first prompt. Without workspace controls the default
+terminal keeps its existing shared editor.
+
 ## What the model can do
 
 - `send_prompt` requires `agent` and `text`. The operator supplies the number
@@ -160,7 +187,8 @@ does not record websockets, so it shows nothing of a live session.
   `Voice` machines. It gates the microphone by loudness, closes it while the
   speaker sounds, plays replies, hands tool calls to its holder, and passes
   notes to the model once it is silent.
-- `roster.rs`: saved numbers, selection, status and orchestrator commands.
+- `workspaces.rs`: typed addressing, creation, selection, dispatch and workspace controls.
+- `roster.rs`: saved numbers, open questions, status and orchestrator commands.
 - `tools.rs`: the model's tools and the guard on session-ending actions.
 - `log.rs`: the voice log, its file and its panel.
 - `plugin.rs`: settings, `/voice`, the key, the briefing and the events.

@@ -111,6 +111,7 @@ pub use terminal::{
 };
 pub use theme::Theme;
 pub use transcript::{PastEffects, Replaced};
+pub use view::positions::AgentPositions;
 pub use view::{
     CallItem, DrawnLine, DrawnRow, DrawnTranscript, Highlight, ItemRow, LineSpan, MarkIn, RowWrap,
     ScrollTo, ShowAgent, TextMark, TranscriptItem, TranscriptView,
@@ -277,9 +278,19 @@ pub fn add_view(app: &mut App) {
             Startup,
             (
                 view::load_notices,
-                view::load_draft,
+                view::load_draft.run_if(not(resource_exists::<AgentPositions>)),
                 keys::tell_refused.after(view::load_notices),
             ),
+        )
+        .add_systems(
+            PostStartup,
+            view::positions::load_draft.run_if(resource_exists::<AgentPositions>),
+        )
+        .add_systems(
+            PreUpdate,
+            view::positions::sync_position
+                .before(input::run_keys)
+                .run_if(resource_exists::<AgentPositions>),
         )
         .add_systems(TuiKeys, history::seed_shown.in_set(HistorySystems::Seed))
         .add_systems(
@@ -372,7 +383,10 @@ pub fn add_view(app: &mut App) {
         )
         .add_systems(
             Last,
-            view::keep_draft
+            (
+                view::keep_draft.run_if(not(resource_exists::<AgentPositions>)),
+                view::positions::keep_draft.run_if(resource_exists::<AgentPositions>),
+            )
                 .in_set(bevy_app::OnAppExitSystems)
                 .run_if(on_message::<AppExit>),
         )

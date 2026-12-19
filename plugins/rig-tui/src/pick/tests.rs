@@ -1507,3 +1507,22 @@ fn r1_a_narrow_branch_picker_is_not_painted_over_by_its_conversation_preview() {
     assert!(screen.contains("the current branch tip"), "{screen}");
     assert!(!screen.contains("preview-only transcript"), "{screen}");
 }
+
+#[test]
+fn background_question_waits_for_its_workspace_without_taking_typing() {
+    let (mut app, first) = pick_app();
+    let other = rig_harness::rig_ecs::spawn::spawn_root(app.world_mut(), ()).id();
+    app.init_resource::<crate::AgentPositions>()
+        .insert_resource(ShownAgent(Some(first)));
+    app.update();
+    spawn_ask(&mut app, other, Ask::yes_no("Publish?"));
+    assert_eq!(shown(&mut app), None);
+    type_text(&mut app, "not an answer");
+    app.world_mut().trigger(crate::ShowAgent { entity: other });
+    app.update();
+    assert_eq!(shown(&mut app).as_deref(), Some("Publish?"));
+    press(&mut app, "esc");
+    app.world_mut().trigger(crate::ShowAgent { entity: first });
+    app.update();
+    assert_eq!(input(&app).text(), "not an answer");
+}

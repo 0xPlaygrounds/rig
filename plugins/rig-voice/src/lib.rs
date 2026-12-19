@@ -13,3 +13,6 @@ pub mod trace;
 
 pub use log::{Entry, Kind, VoiceLog};
 pub use plugin::{VoicePlugin, VoiceSettings, VoiceWanted};
+
+pub mod workspaces;
+pub use workspaces::WorkspacesPlugin;

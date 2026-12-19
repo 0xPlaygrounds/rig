@@ -1355,3 +1355,22 @@ fn the_default_store_refuses_a_session_another_backend_keeps() {
     assert!(StoreOpener::default().open(&dir).is_err());
     fs::remove_dir_all(home.root()).ok();
 }
+
+#[test]
+fn a_plugin_can_keep_logged_work_resumable_before_the_first_message() {
+    let home = scratch_home("rig-session-work");
+    let Some((mut app, session)) = new_session(&home, "1700000000-81") else {
+        return;
+    };
+    app.insert_resource(super::ResumeWithoutMessages);
+    app.update();
+    assert!(!session.is_saved(), "nothing was logged yet");
+    assert!(change_a_setting(&mut app));
+    assert!(session.is_saved());
+    app.world_mut()
+        .remove_resource::<super::ResumeWithoutMessages>();
+    app.update();
+    assert!(!session.is_saved());
+    drop(app);
+    fs::remove_dir_all(home.root()).ok();
+}

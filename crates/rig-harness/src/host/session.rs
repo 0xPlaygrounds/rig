@@ -74,8 +74,9 @@ impl Deref for SessionPaths {
 /// this, and reads it before writing; a run whose session does not open or
 /// read is refused, unchanged. The harness marks the running session saved
 /// once its log wrote and an agent's conversation has a user or assistant
-/// message, so `/resume` lists it (not a sessionless run's), and unmarks
-/// it while none has; a program that saves a new session through this
+/// message or a plugin requests [`ResumeWithoutMessages`], so `/resume`
+/// lists it (not a sessionless run's), and unmarks it while neither holds.
+/// A program that saves a new session through this
 /// marks it itself ([`SessionDir::mark_saved`]). [`Self::relist`] keeps
 /// the listing of a session no rig runs current. Opening, reading and
 /// writing a store may block the frame: do it in commands and at startup,
@@ -403,19 +404,26 @@ pub(crate) fn leave_session(world: &mut World) {
 }
 
 /// The system in [`Persist`], after the logs are written, that marks the
-/// session saved once it holds a conversation. A system in [`Persist`]
+/// session saved once it holds resumable work. A system in [`Persist`]
 /// that reads `SessionPaths::is_saved` goes `.after(MarkSaved)`.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MarkSaved;
 
+/// A plugin has durable work worth returning to before the first message,
+/// such as a set of workspaces. Does not itself write a log or change
+/// sessionless runs. Re-establish this from the plugin's state on resume.
+#[derive(Resource)]
+pub struct ResumeWithoutMessages;
+
 /// Keeps the session's saved marker equal to whether it holds a
-/// conversation: marked once its log wrote and it does, unmarked once it
-/// no longer does. Once a log write failed, the log on disk may hold more
+/// conversation or other resumable work: marked only after a write,
+/// unmarked when no such work remains. Once a log write failed, the log on disk may hold more
 /// than the agents do, so the marker stays as it is. `marked` is the
 /// marker as last set, read from the session the first time, so the
 /// marker is touched only on a change; a change that failed is tried
 /// again each frame, and said once until one succeeds.
 fn track_saved(
+    requested: Option<Res<ResumeWithoutMessages>>,
     log: Option<Res<SessionLog>>,
     conversations: Query<&Conversation, With<Agent>>,
     paths: Res<SessionPaths>,
@@ -425,7 +433,7 @@ fn track_saved(
         return;
     };
     let marked = marked.get_or_insert_with(|| paths.is_saved());
-    let holds = holds_conversation(conversations.iter());
+    let holds = requested.is_some() || holds_conversation(conversations.iter());
     // Marked only once the log holds what it marks.
     let written = log.has_written();
     let change = match (*marked, holds) {

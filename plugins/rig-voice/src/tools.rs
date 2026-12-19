@@ -212,7 +212,13 @@ pub fn conversation(world: &World, agent: Entity) -> Vec<(&'static str, String)>
 /// Resolve a number once, at the action boundary. Only screen tools use the
 /// shown entity itself, which may be a child.
 pub fn call(world: &mut World, name: &str, arguments: &Value) -> String {
-    let number = arguments.get("agent");
+    let number = match arguments.get("agent") {
+        Some(value) => match value.as_u64().and_then(|n| usize::try_from(n).ok()) {
+            Some(n) => Some(n),
+            None => return roster::unknown(world, value),
+        },
+        None => None,
+    };
     match name {
         "list_agents" => roster::roster(world),
         "new_agent" => {
@@ -226,7 +232,7 @@ pub fn call(world: &mut World, name: &str, arguments: &Value) -> String {
             roster::create(world, text("directory"), text("name"), text("model"))
                 .unwrap_or_else(|why| why)
         }
-        "switch_agent" => match roster::switch(world, number.unwrap_or(&Value::Null)) {
+        "switch_agent" => match roster::switch(world, number.unwrap_or_default()) {
             Ok(result) => {
                 crate::plugin::switch_reported(world);
                 result
@@ -255,20 +261,9 @@ pub fn call(world: &mut World, name: &str, arguments: &Value) -> String {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .trim();
-                if prompt.is_empty() {
-                    format!("Not sent to {who}: no text was given.")
-                } else if roster::questions(world).iter().any(|q| {
-                    q.agent == Some(agent)
-                        && world
-                            .get::<Ask>(q.entity)
-                            .is_some_and(|ask| ask.free_text && !ask.inline)
-                }) {
-                    format!(
-                        "Not sent to {who}: answer the open question with answer_question first."
-                    )
+                if let Err(why) = crate::workspaces::send(world, agent, prompt) {
+                    format!("Not sent to {who}: {why}.")
                 } else {
-                    // Slash commands go through run_command and its guard.
-                    world.trigger(Deliver::new(agent, prompt, DeliveryMode::Steer).literal());
                     world.insert_resource(roster::LastSent(who.clone()));
                     return format!(
                         "Sent to {who}. {} You will be told when its turn ends.",
