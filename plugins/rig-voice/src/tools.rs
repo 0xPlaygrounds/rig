@@ -1,5 +1,6 @@
 //! The live model's tools: what each is, and what it does in rig.
 
+use crate::roster;
 use rig_harness::pick::Picker;
 use rig_harness::prelude::*;
 use rig_harness::rig_core::completion::ToolDefinition;
@@ -77,21 +78,32 @@ fn refusal(what: &str) -> String {
 pub fn definitions() -> Vec<ToolDefinition> {
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
         let schema = json!({"type": "object", "properties": properties, "required": required});
-        Some(ToolDefinition::new(name.try_into().ok()?, description, schema))
+        Some(ToolDefinition::new(
+            name.try_into().ok()?,
+            description,
+            schema,
+        ))
     };
     let text = |about: &str| json!({"type": "string", "description": about});
+    let agent = json!({"type":"integer", "description":"Orchestrator number, as in list_agents."});
     [
+        tool("list_agents", "List numbered orchestrators, selection, work, sub-agents and questions.", json!({}), &[]),
+        tool("new_agent", "Create another orchestrator without switching.", json!({
+            "name": text("Name to show."), "directory": text("Existing working directory."), "model": text("Catalog vendor/model.")
+        }), &[]),
+        tool("switch_agent", "Show and select this orchestrator, keeping all work and this voice session.", json!({"agent":agent}), &["agent"]),
+        tool("agent_status", "What this orchestrator (default selected) is doing: task, tools, text, sub-agents and questions.", json!({"agent":agent}), &[]),
         tool(
             "stop_turn",
             "Stop what the coding agent is doing right now: interrupt, cancel, halt. Rig stays open.",
-            json!({}),
+            json!({"agent":agent}),
             &[],
         ),
         tool(
             "send_prompt",
             "Send a message to the coding agent as the user, starting or steering its work.",
-            json!({"text": text("The message.")}),
-            &["text"],
+            json!({"agent":agent, "text": text("The message.")}),
+            &["agent", "text"],
         ),
         tool(
             "run_command",
@@ -104,6 +116,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
             "read_conversation",
             "Read the session's conversation between the user and the coding agent: its latest messages, or those that mention a text.",
             json!({
+                "agent": agent,
                 "last": {"type": "integer", "description": "How many of the latest messages to read; 6 if left out."},
                 "search": text("Only messages that contain this text, whatever its case."),
             }),
@@ -125,6 +138,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
             "answer_question",
             "Answer the question rig has open, as the person said: one of its choices, text, or both.",
             json!({
+                "question": text("Question id from rig. Required if several are open."),
                 "choice": text("The choice to take, by its label, such as Allow."),
                 "text": text("Text to answer with, or a note on the choice, where the question takes text."),
             }),
@@ -194,9 +208,93 @@ pub fn conversation(world: &World, agent: Entity) -> Vec<(&'static str, String)>
     said.filter(|(_, text)| !text.trim().is_empty()).collect()
 }
 
-/// Does one tool call for `agent` and answers what the model reads.
-pub fn call(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> String {
-    let text = |field: &str| arguments.get(field).and_then(Value::as_str).unwrap_or_default();
+/// Resolve a number once, at the action boundary. Only screen tools use the
+/// shown entity itself, which may be a child.
+pub fn call(world: &mut World, name: &str, arguments: &Value) -> String {
+    let number = arguments.get("agent");
+    match name {
+        "list_agents" => roster::roster(world),
+        "new_agent" => {
+            let text = |field| {
+                arguments
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+            };
+            roster::create(world, text("directory"), text("name"), text("model"))
+                .unwrap_or_else(|why| why)
+        }
+        "switch_agent" => {
+            roster::switch(world, number.unwrap_or(&Value::Null)).unwrap_or_else(|why| why)
+        }
+        "answer_question" => answer_question(world, arguments),
+        "send_prompt" | "stop_turn" | "read_conversation" | "agent_status" => {
+            if name == "send_prompt" && number.is_none() {
+                return format!("An agent number is required.\n{}", roster::roster(world));
+            }
+            let agent = match roster::resolve(world, number) {
+                Ok(agent) => agent,
+                Err(why) => return why,
+            };
+            let who = roster::label(world, agent).unwrap_or_default();
+            let result = if name == "send_prompt" {
+                let prompt = arguments
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim();
+                if prompt.is_empty() {
+                    format!("Not sent to {who}: no text was given.")
+                } else if roster::questions(world).iter().any(|q| {
+                    q.agent == Some(agent)
+                        && world
+                            .get::<Ask>(q.entity)
+                            .is_some_and(|ask| ask.free_text && !ask.inline)
+                }) {
+                    format!(
+                        "Not sent to {who}: answer the open question with answer_question first."
+                    )
+                } else {
+                    world.trigger(Deliver::new(agent, prompt, DeliveryMode::Steer));
+                    format!("Sent to {who}. You will be told when its turn ends.")
+                }
+            } else if name == "agent_status" {
+                roster::status(world, agent)
+            } else {
+                format!("For {who}: {}", act(world, agent, name, arguments))
+            };
+            with_selection(world, Some(agent), result)
+        }
+        _ => {
+            let Some(agent) = world.resource::<ShownAgent>().0 else {
+                return "No agent is shown.".into();
+            };
+            let result = act(world, agent, name, arguments);
+            if matches!(name, "look" | "type_text" | "press_keys" | "run_command") {
+                format!("On screen. {} {result}", roster::selection(world))
+            } else {
+                result
+            }
+        }
+    }
+}
+
+fn with_selection(world: &World, agent: Option<Entity>, result: String) -> String {
+    if agent == roster::selected(world) {
+        result
+    } else {
+        format!("{result} {}", roster::selection(world))
+    }
+}
+
+fn act(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> String {
+    let text = |field: &str| {
+        arguments
+            .get(field)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    };
     match name {
         "stop_turn" => {
             if world.get::<ActiveTurn>(agent).is_none() {
@@ -207,13 +305,19 @@ pub fn call(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> 
         }
         "run_command" => {
             let line = text("line").trim().trim_start_matches('/').to_owned();
-            let command = line.split_whitespace().next().unwrap_or_default().to_owned();
+            let command = line
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_owned();
             if command.is_empty() {
                 return "No command line was given.".to_owned();
             }
             let guarded = GUARDED.iter().find(|(name, _)| *name == command);
             if let Some((_, words)) = guarded
-                && !world.resource_mut::<Guard>().allows(&format!("/{line}"), words)
+                && !world
+                    .resource_mut::<Guard>()
+                    .allows(&format!("/{line}"), words)
             {
                 return refusal(&format!("/{command}"));
             }
@@ -236,18 +340,14 @@ pub fn call(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> 
             lines.sort();
             lines.join("\n")
         }
-        "send_prompt" => {
-            let prompt = text("text").trim().to_owned();
-            if prompt.is_empty() {
-                return "No text was given.".to_owned();
-            }
-            world.trigger(Deliver::new(agent, prompt, DeliveryMode::Steer));
-            "Sent to the agent. You will be told when its turn ends.".to_owned()
-        }
         "read_conversation" => {
             let said = conversation(world, agent);
             let search = text("search").trim().to_lowercase();
-            let last = arguments.get("last").and_then(Value::as_u64).unwrap_or(6).clamp(1, 30);
+            let last = arguments
+                .get("last")
+                .and_then(Value::as_u64)
+                .unwrap_or(6)
+                .clamp(1, 30);
             let found: Vec<String> = said
                 .iter()
                 .enumerate()
@@ -260,37 +360,10 @@ pub fn call(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> 
                     let of = format!("{} of {} messages", shown.len(), said.len());
                     format!("{of}, oldest first:\n\n{}", shown.join("\n\n"))
                 }
-                _ if said.is_empty() => "The conversation is empty: nothing was said yet.".to_owned(),
+                _ if said.is_empty() => {
+                    "The conversation is empty: nothing was said yet.".to_owned()
+                }
                 _ => format!("None of the {} messages mentions that.", said.len()),
-            }
-        }
-        "answer_question" => {
-            let Some((entity, ask)) = open_question(world) else {
-                return "No question is open.".to_owned();
-            };
-            let wanted = text("choice").trim().to_lowercase();
-            let choice = ask.choices.iter().find(|choice| {
-                !wanted.is_empty()
-                    && (choice.label.to_lowercase() == wanted || choice.id.to_lowercase() == wanted)
-            });
-            let labels: Vec<&str> = ask.choices.iter().map(|choice| choice.label.as_str()).collect();
-            if choice.is_none() && !wanted.is_empty() {
-                return format!("The question has no choice {wanted}. Its choices: {}.", labels.join(" | "));
-            }
-            let mut answer = choice.map_or_else(Answer::default, |choice| Answer::choice(&choice.id));
-            let note = text("text").trim();
-            if !note.is_empty() {
-                answer = answer.with_text(note);
-            }
-            if let Err(why) = ask.check(&answer) {
-                return format!("That does not answer it: {why}. Its choices: {}.", labels.join(" | "));
-            }
-            let decided = world
-                .get_mut::<Decision>(entity)
-                .is_some_and(|mut decision| decision.decide(Decider::Person, answer.outcome()));
-            match decided {
-                true => "Answered.".to_owned(),
-                false => "The question was already answered.".to_owned(),
             }
         }
         "read_instructions" => {
@@ -333,11 +406,85 @@ pub fn call(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> 
             world.resource_mut::<PendingInput>().0.extend(events);
             match unknown.is_empty() {
                 true => format!("Pressed {pressed} keys. Call look to see the result."),
-                false => format!("Pressed {pressed} keys; unknown keys: {}.", unknown.join(", ")),
+                false => format!(
+                    "Pressed {pressed} keys; unknown keys: {}.",
+                    unknown.join(", ")
+                ),
             }
         }
         "look" => look(world, agent),
         other => format!("There is no tool {other}."),
+    }
+}
+
+fn answer_question(world: &mut World, arguments: &Value) -> String {
+    let open = roster::questions(world);
+    let question = match arguments.get("question") {
+        Some(value) => open.iter().find(|q| Some(q.id.as_str()) == value.as_str()),
+        None if open.len() == 1 => open.first(),
+        None => None,
+    };
+    let Some(q) = question else {
+        if open.is_empty() {
+            return "No question is open.".into();
+        }
+        let choices = open.iter().map(|q| q.describe(world)).collect::<Vec<_>>();
+        return format!(
+            "Not answered. Give an open question id:\n{}",
+            choices.join("\n")
+        );
+    };
+    let result = decide(world, q.entity, arguments);
+    with_selection(
+        world,
+        q.root,
+        format!("{}, question {}: {result}", q.who(world), q.id),
+    )
+}
+
+fn decide(world: &mut World, entity: Entity, arguments: &Value) -> String {
+    let Some(ask) = world.get::<Ask>(entity) else {
+        return "The question closed.".into();
+    };
+    let text = |field| {
+        arguments
+            .get(field)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    };
+    let wanted = text("choice").trim().to_lowercase();
+    let choice = ask.choices.iter().find(|choice| {
+        !wanted.is_empty()
+            && (choice.label.to_lowercase() == wanted || choice.id.to_lowercase() == wanted)
+    });
+    let labels: Vec<&str> = ask
+        .choices
+        .iter()
+        .map(|choice| choice.label.as_str())
+        .collect();
+    if choice.is_none() && !wanted.is_empty() {
+        return format!(
+            "The question has no choice {wanted}. Its choices: {}.",
+            labels.join(" | ")
+        );
+    }
+    let mut answer = choice.map_or_else(Answer::default, |choice| Answer::choice(&choice.id));
+    let note = text("text").trim();
+    if !note.is_empty() {
+        answer = answer.with_text(note);
+    }
+    if let Err(why) = ask.check(&answer) {
+        return format!(
+            "That does not answer it: {why}. Its choices: {}.",
+            labels.join(" | ")
+        );
+    }
+    let decided = world
+        .get_mut::<Decision>(entity)
+        .is_some_and(|mut decision| decision.decide(Decider::Person, answer.outcome()));
+    match decided {
+        true => "Answered.".to_owned(),
+        false => "The question was already answered.".to_owned(),
     }
 }
 
@@ -353,22 +500,38 @@ fn sections(written: &str, search: &str) -> String {
     }
     if search.is_empty() {
         let headings: Vec<&str> = parts.iter().skip(1).map(|(heading, _)| *heading).collect();
-        return format!("Headings; call again with a search to read a section:\n{}", headings.join("\n"));
+        return format!(
+            "Headings; call again with a search to read a section:\n{}",
+            headings.join("\n")
+        );
     }
     // The sections that hold the most of the search's words, the best first: a search need not be a phrase.
     let wanted = search.to_lowercase();
-    let words: Vec<&str> = wanted.split_whitespace().filter(|word| word.len() > 2).collect();
+    let words: Vec<&str> = wanted
+        .split_whitespace()
+        .filter(|word| word.len() > 2)
+        .collect();
     let mut found: Vec<(usize, usize, String)> = parts
         .iter()
         .enumerate()
         .filter_map(|(at, (heading, body))| {
             let text = format!("{heading}\n{}", body.join("\n")).to_lowercase();
             let hits = words.iter().filter(|word| text.contains(**word)).count();
-            (hits > 0).then(|| (hits, at, format!("## {heading}\n{}", body.join("\n").trim())))
+            (hits > 0).then(|| {
+                (
+                    hits,
+                    at,
+                    format!("## {heading}\n{}", body.join("\n").trim()),
+                )
+            })
         })
         .collect();
     found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    let best: Vec<String> = found.into_iter().take(3).map(|(_, _, section)| section).collect();
+    let best: Vec<String> = found
+        .into_iter()
+        .take(3)
+        .map(|(_, _, section)| section)
+        .collect();
     match best.is_empty() {
         true => format!("No section mentions {search}. Call with no search for the headings."),
         false => head(&best.join("\n\n"), 6000),
@@ -377,7 +540,9 @@ fn sections(written: &str, search: &str) -> String {
 
 /// The agent's model and whether it works, in a line.
 pub fn agent_state(world: &World, agent: Entity) -> String {
-    let model = world.get::<ModelChoice>(agent).map(|choice| choice.0.as_str());
+    let model = world
+        .get::<ModelChoice>(agent)
+        .map(|choice| choice.0.as_str());
     let working = world.get::<ActiveTurn>(agent).is_some();
     format!(
         "The coding agent uses the model {} and is {}.",
@@ -398,8 +563,14 @@ fn look(world: &mut World, agent: Entity) -> String {
     if !status.is_empty() {
         out.push(format!("Status line: {}", status.join(", ")));
     }
-    if let Some((_, ask)) = open_question(world) {
-        out.push(question(&ask));
+    if let Some(context) = world.get_resource::<InputContext>() {
+        let shown = [context.answering(), context.picking()];
+        for q in roster::questions(world)
+            .iter()
+            .filter(|q| shown.contains(&Some(q.entity)))
+        {
+            out.push(q.describe(world));
+        }
     }
     let context = world.get_resource::<InputContext>();
     let picking = context.and_then(|context| context.picking());
@@ -432,34 +603,42 @@ fn look(world: &mut World, agent: Entity) -> String {
     }
     // The pane that shows the most: a view may hold panes with nothing drawn.
     let mut transcripts = world.query::<&DrawnTranscript>();
-    let drawn = transcripts.iter(world).max_by_key(|drawn| drawn.rows().len());
-    let lines: Vec<String> = drawn.into_iter().flat_map(DrawnTranscript::lines).map(|line| line.text).collect();
+    let drawn = transcripts
+        .iter(world)
+        .max_by_key(|drawn| drawn.rows().len());
+    let lines: Vec<String> = drawn
+        .into_iter()
+        .flat_map(DrawnTranscript::lines)
+        .map(|line| line.text)
+        .collect();
     if !lines.is_empty() {
         let from = lines.len().saturating_sub(30);
         let shown = lines.get(from..).unwrap_or_default().join("\n");
-        out.push(format!("The latest lines on screen:\n{}", tail(&shown, 2500)));
+        out.push(format!(
+            "The latest lines on screen:\n{}",
+            tail(&shown, 2500)
+        ));
     }
     out.push("read_conversation reads what the user and the agent said, in full.".to_owned());
     out.join("\n\n")
 }
 
-/// The question the view has open, whether it shows it in the input or as
-/// a list.
-pub fn open_question(world: &World) -> Option<(Entity, Ask)> {
-    let context = world.get_resource::<InputContext>()?;
-    let open = [context.answering(), context.picking()];
-    let mut open = open.into_iter().flatten();
-    open.find_map(|entity| Some((entity, world.get::<Ask>(entity)?.clone())))
-}
-
 /// An open question, as the model reads it.
 pub fn question(ask: &Ask) -> String {
-    let choices: Vec<&str> = ask.choices.iter().map(|choice| choice.label.as_str()).collect();
+    let choices: Vec<&str> = ask
+        .choices
+        .iter()
+        .map(|choice| choice.label.as_str())
+        .collect();
     format!(
-        "A question is open: {} {}\nChoices: {}.{} Answer it with answer_question.",
+        "{} {}\nChoices: {}.{} Answer it with answer_question.",
         ask.title,
         head(&ask.body, 600),
         choices.join(" | "),
-        if ask.free_text { " It takes text too." } else { "" }
+        if ask.free_text {
+            " It takes text too."
+        } else {
+            ""
+        }
     )
 }

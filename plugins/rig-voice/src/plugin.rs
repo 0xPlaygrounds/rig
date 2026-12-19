@@ -9,14 +9,15 @@ use std::sync::Mutex;
 use rig_harness::prelude::*;
 use rig_harness::rig_ecs::session_log::ReflectSaved;
 use rig_tui::{
-    AppKeyBindingsExt, AppKeyHintsExt, AppStatus, AppStatusPartsExt, FRONT,
-    KeyBinding, KeyHint, KeyPressed, Keys, Side, StatusItem, StatusSystems, Tone, TuiSystems,
+    AppKeyBindingsExt, AppKeyHintsExt, AppStatus, AppStatusPartsExt, FRONT, KeyBinding, KeyHint,
+    KeyPressed, Keys, Side, StatusItem, StatusSystems, Tone, TuiSystems,
 };
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::engine::{self, Config, Down, Handle, Provider, Source, Up};
 use crate::log::{self, Kind, PanelState, VoiceLog};
+use crate::roster::{self, Seats};
 use crate::tools::{self, Guard};
 use crate::trace::{self, Trace};
 
@@ -92,6 +93,9 @@ enum Phase {
 struct Live {
     session: Option<(Provider, Mutex<Handle>)>,
     phase: Phase,
+    /// News already sent, never used for routing.
+    announced: Option<Entity>,
+    questions: Vec<Entity>,
     /// The running session's debug trace.
     trace: Trace,
 }
@@ -117,7 +121,9 @@ const DEFAULT_KEY: &str = "ctrl+t";
 
 impl Plugin for VoicePlugin {
     fn build(&self, app: &mut App) {
-        app.add_setting::<VoiceSettings>("voice");
+        app.add_setting::<VoiceSettings>("voice")
+            .register_type::<VoiceWanted>();
+        roster::install(app);
     }
 
     fn finish(&self, app: &mut App) {
@@ -129,13 +135,15 @@ impl Plugin for VoicePlugin {
         let keys = key.parse::<Keys>().or_else(|_| DEFAULT_KEY.parse::<Keys>());
         if let Ok(keys) = keys {
             let binding = KeyBinding::new(keys, "Voice: open or close the microphone");
-            app.add_key_binding(binding, |_: On<KeyPressed>, mut wanted: ResMut<VoiceWanted>| {
-                wanted.open = !wanted.open;
-            });
+            app.add_key_binding(
+                binding,
+                |_: On<KeyPressed>, mut wanted: ResMut<VoiceWanted>| {
+                    wanted.open = !wanted.open;
+                },
+            );
         }
         app.add_key_hint(KeyHint::new("Ctrl+T voice", 4));
-        app.register_type::<VoiceWanted>()
-            .init_resource::<VoiceWanted>()
+        app.init_resource::<VoiceWanted>()
             .init_resource::<Live>()
             .init_resource::<VoiceLog>()
             .init_resource::<PanelState>()
@@ -148,11 +156,24 @@ impl Plugin for VoicePlugin {
                 voice,
             )
             .add_systems(Startup, log::spawn_panel)
-            .add_systems(Update, (log::follow_session, reconcile, pump, tell_question).chain())
+            .add_systems(
+                Update,
+                (log::follow_session, reconcile, pump, tell_changes)
+                    .chain()
+                    .after(CurrentAgentSystems),
+            )
             .add_systems(PostUpdate, show.in_set(StatusSystems::Show))
-            .add_systems(PostUpdate, (panel_state, log::place_panel).chain().in_set(TuiSystems::Prepare))
+            .add_systems(
+                PostUpdate,
+                (panel_state, log::place_panel)
+                    .chain()
+                    .in_set(TuiSystems::Prepare),
+            )
             .add_systems(PostUpdate, log::redraw.run_if(resource_changed::<VoiceLog>))
-            .add_systems(PostUpdate, log::redraw.run_if(resource_changed::<PanelState>))
+            .add_systems(
+                PostUpdate,
+                log::redraw.run_if(resource_changed::<PanelState>),
+            )
             .add_systems(PostUpdate, log::draw_panel.in_set(TuiSystems::Draw))
             .add_observer(tell_turn_end);
     }
@@ -185,7 +206,9 @@ fn voice(
 /// The provider's API key: the one `/login <provider>` saved, else the
 /// environment's.
 fn api_key(home: &std::path::Path, provider: Provider) -> Result<String, String> {
-    let saved = home.join("auth/keys").join(format!("{}.json", provider.name()));
+    let saved = home
+        .join("auth/keys")
+        .join(format!("{}.json", provider.name()));
     if let Ok(text) = std::fs::read_to_string(&saved) {
         let key = serde_json::from_str::<Value>(&text).ok();
         let key = key.and_then(|value| Some(value.get("key")?.as_str()?.to_owned()));
@@ -203,7 +226,11 @@ fn reconcile(world: &mut World) {
     let settings = world.resource::<VoiceSettings>().clone();
     let named = wanted.provider.as_deref().or(settings.provider.as_deref());
     let provider = named.and_then(Provider::named).unwrap_or(Provider::OpenAi);
-    let running = world.resource::<Live>().session.as_ref().map(|(provider, _)| *provider);
+    let running = world
+        .resource::<Live>()
+        .session
+        .as_ref()
+        .map(|(provider, _)| *provider);
     if running.is_some() && (!wanted.open || running != Some(provider)) {
         let mut live = world.resource_mut::<Live>();
         (live.session, live.phase) = (None, Phase::Off);
@@ -229,18 +256,26 @@ fn reconcile(world: &mut World) {
     };
     let record = voice_dir.filter(|_| settings.record);
     let record = record.map(|dir| dir.join(format!("mic-{}.wav", trace::now_ms())));
-    let model = model.clone().unwrap_or_else(|| provider.default_model().to_owned());
+    let model = model
+        .clone()
+        .unwrap_or_else(|| provider.default_model().to_owned());
     let key = match settings.script {
         Some(_) => Ok(String::new()),
         None => api_key(&home, provider),
     };
     let opened = key.and_then(|key| {
-        let background = settings.background.clone().unwrap_or_else(|| home.join(BACKGROUND));
+        let background = settings
+            .background
+            .clone()
+            .unwrap_or_else(|| home.join(BACKGROUND));
         let background = std::fs::read_to_string(&background).unwrap_or_default();
-        let briefing = format!("{}{}", background_section(&background), briefing(world, agent));
+        let briefing = format!("{}{}", background_section(&background), briefing(world));
         let instructions = instructions(settings.instructions.as_deref(), &briefing);
         let gate = settings.gate.unwrap_or(350);
-        let voice = settings.voice.clone().unwrap_or_else(|| provider.default_voice().to_owned());
+        let voice = settings
+            .voice
+            .clone()
+            .unwrap_or_else(|| provider.default_voice().to_owned());
         trace.record(
             "session_open",
             serde_json::json!({
@@ -274,14 +309,19 @@ fn reconcile(world: &mut World) {
     });
     match opened {
         Ok(handle) => {
+            let selected = roster::selected(world);
             let mut live = world.resource_mut::<Live>();
             live.session = Some((provider, Mutex::new(handle)));
             live.phase = Phase::Connecting;
+            live.announced = selected;
+            live.questions.clear();
             live.trace = trace;
         }
         Err(why) => {
             world.resource_mut::<VoiceWanted>().open = false;
-            world.resource_mut::<VoiceLog>().push(Kind::Error, why.clone());
+            world
+                .resource_mut::<VoiceLog>()
+                .push(Kind::Error, why.clone());
             world.write_message(Notice::error(agent, format!("Voice: {why}.")));
         }
     }
@@ -306,30 +346,41 @@ fn pump(world: &mut World) {
             Up::Connecting => world.resource_mut::<Live>().phase = Phase::Connecting,
             Up::Listening => world.resource_mut::<Live>().phase = Phase::Listening,
             Up::Heard(text) => {
-                world.resource::<Live>().trace.record("heard", serde_json::json!({"text": text}));
+                world
+                    .resource::<Live>()
+                    .trace
+                    .record("heard", serde_json::json!({"text": text}));
                 world.resource_mut::<Guard>().heard();
                 world.resource_mut::<VoiceLog>().push(Kind::Heard, text);
             }
             Up::Said(text) => {
-                world.resource::<Live>().trace.record("said", serde_json::json!({"text": text}));
+                world
+                    .resource::<Live>()
+                    .trace
+                    .record("said", serde_json::json!({"text": text}));
                 world.resource_mut::<Guard>().said(&text);
                 world.resource_mut::<VoiceLog>().push(Kind::Said, text);
             }
             Up::Usage(_) => {}
             Up::Problem(why) => world.resource_mut::<VoiceLog>().push(Kind::Error, why),
-            Up::Call { id, name, arguments } => {
+            Up::Call {
+                id,
+                name,
+                arguments,
+            } => {
                 let arguments = serde_json::from_str::<Value>(&arguments).unwrap_or(Value::Null);
                 let given = match arguments.as_object() {
                     Some(fields) if !fields.is_empty() => format!(" {arguments}"),
                     _ => String::new(),
                 };
-                let did = tools::head(&format!("{name}{given}"), 200);
-                world.resource_mut::<VoiceLog>().push(Kind::Call, did);
+                tell_changes(world);
                 let began = std::time::Instant::now();
-                let output = match agent {
-                    Some(agent) => tools::call(world, agent, &name, &arguments),
-                    None => "No agent is shown.".to_owned(),
-                };
+                let output = tools::call(world, &name, &arguments);
+                let did = tools::head(
+                    &format!("{name} → {}{given}", tools::head(&output, 90)),
+                    240,
+                );
+                world.resource_mut::<VoiceLog>().push(Kind::Call, did);
                 let took = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
                 world.resource::<Live>().trace.record(
                     "tool",
@@ -352,7 +403,9 @@ fn pump(world: &mut World) {
                 // Asked to stop, the wish already says so: a provider change reopens.
                 if let Err(why) = ended {
                     world.resource_mut::<VoiceWanted>().open = false;
-                    world.resource_mut::<VoiceLog>().push(Kind::Error, why.clone());
+                    world
+                        .resource_mut::<VoiceLog>()
+                        .push(Kind::Error, why.clone());
                     world.write_message(Notice::error(agent, format!("Voice ended: {why}.")));
                 }
             }
@@ -362,73 +415,99 @@ fn pump(world: &mut World) {
 
 /// Tells the listening model something the person did not say, and logs it.
 fn note(live: &Live, log: &mut VoiceLog, shown: &str, told: String) {
-    if live.phase != Phase::Listening {
+    if live.phase == Phase::Off {
         return;
     }
     if let Some(Ok(handle)) = live.session.as_ref().map(|(_, handle)| handle.lock()) {
         handle.send(Down::Note(told));
-        log.push(Kind::Event, shown);
     }
+    log.push(Kind::Event, shown);
 }
 
 /// What a note to the model starts with, so it is not taken for speech.
 const FROM_RIG: &str = "[From rig, not spoken by the person]";
 
-/// Tells the model how the shown agent's turn ended, unless it was stopped.
+/// Only roots announce turn ends, even while another is shown.
 fn tell_turn_end(
     settled: On<Add<Settled>>,
     turns: Query<(&TurnOutcome, &ForAgent)>,
-    (live, shown): (Res<Live>, Res<ShownAgent>),
+    roots: Query<(&AgentId, &Name), (With<Agent>, Without<SpawnedBy>)>,
+    live: Res<Live>,
+    seats: Res<Seats>,
     mut log: ResMut<VoiceLog>,
 ) {
     let Ok((outcome, &ForAgent(agent))) = turns.get(settled.entity) else {
         return;
     };
-    if shown.0 != Some(agent) {
+    let Ok((id, name)) = roots.get(agent) else {
         return;
-    }
+    };
+    let Some(label) = seats.label(id, name) else {
+        return;
+    };
+    let who = label.replacen("agent", "Agent", 1);
     let (shown, told) = match outcome {
         TurnOutcome::Answered(message) => {
             let answer = message.final_answer().unwrap_or_default();
             let told = format!(
-                "{FROM_RIG} The coding agent finished its turn. Tell the person in one short \
+                "{FROM_RIG} {who} finished its turn. Tell the person in one short \
                 sentence. Its answer was:\n{}",
                 tools::head(&answer, 1200)
             );
-            ("the agent finished its turn", told)
+            (format!("{who} finished its turn."), told)
         }
         TurnOutcome::Failed(failure) => {
             let why = tools::head(&format!("{failure:?}"), 400);
-            let told = format!("{FROM_RIG} The coding agent's turn failed. Tell the person briefly. {why}");
-            ("the agent's turn failed", told)
+            let told = format!("{FROM_RIG} {who}'s turn failed. Tell the person briefly. {why}");
+            (format!("{who}'s turn failed."), told)
         }
-        TurnOutcome::Stopped(_) => return,
+        TurnOutcome::Stopped(_) => (
+            format!("{who} stopped."),
+            format!("{FROM_RIG} {who} stopped."),
+        ),
     };
-    note(&live, &mut log, shown, told);
+    note(&live, &mut log, &shown, told);
 }
 
-/// Tells the model when rig opens a question for the person.
-fn tell_question(world: &mut World, mut told: Local<Option<Entity>>) {
-    let open = tools::open_question(world);
-    let entity = open.as_ref().map(|(entity, _)| *entity);
-    if *told == entity {
+/// Track keyboard switches too, including looking at a child of a different root.
+fn tell_changes(world: &mut World) {
+    if world.resource::<Live>().phase == Phase::Off {
         return;
     }
-    *told = entity;
-    if let Some((_, ask)) = open {
-        let text = format!(
-            "{FROM_RIG} Rig asks the person a question and waits for their answer. Read it to \
-            them in a few words, wait for what they say, then answer it. {}",
-            tools::question(&ask)
-        );
-        world.resource_scope(|world, mut log: Mut<VoiceLog>| {
-            note(world.resource::<Live>(), &mut log, &format!("asks: {}", ask.title), text);
-        });
+    let current = roster::selected(world);
+    let mut news = Vec::new();
+    if current != world.resource::<Live>().announced {
+        world.resource_mut::<Live>().announced = current;
+        news.push(roster::selection(world));
     }
+    let open = roster::questions(world);
+    for question in &open {
+        if !world
+            .resource::<Live>()
+            .questions
+            .contains(&question.entity)
+        {
+            news.push(question.describe(world));
+        }
+    }
+    world.resource_mut::<Live>().questions = open.iter().map(|q| q.entity).collect();
+    world.resource_scope(|world, mut log: Mut<VoiceLog>| {
+        for text in news {
+            note(
+                world.resource::<Live>(),
+                &mut log,
+                &text,
+                format!("{FROM_RIG} {text}"),
+            );
+        }
+    });
 }
 
 fn show(live: Res<Live>, wanted: Res<VoiceWanted>, mut status: ResMut<AppStatus>) {
-    let provider = live.session.as_ref().map_or("", |(provider, _)| provider.name());
+    let provider = live
+        .session
+        .as_ref()
+        .map_or("", |(provider, _)| provider.name());
     let item = match live.phase {
         Phase::Off if wanted.open => ITEM.says("mic …", Tone::Yellow),
         Phase::Off => ITEM.says("", Tone::Plain),
@@ -447,7 +526,10 @@ fn panel_state(
     settings: Res<VoiceSettings>,
     mut state: ResMut<PanelState>,
 ) {
-    let provider = live.session.as_ref().map_or("", |(provider, _)| provider.name());
+    let provider = live
+        .session
+        .as_ref()
+        .map_or("", |(provider, _)| provider.name());
     let title = match live.phase {
         Phase::Off => "voice · mic off".to_owned(),
         Phase::Connecting => format!("voice · connecting {provider}"),
@@ -467,6 +549,15 @@ fn instructions(more: Option<&str>, briefing: &str) -> String {
     let mut text = "You are the voice operator of rig, a coding agent running in a terminal. The \
         person speaking is its user: they cannot type right now, so you are their hands and \
         eyes. Do what they ask with your tools at once, then say what happened in a few words.\n\
+        - You stay with the person across numbered orchestrators. With one, use agent 1 \
+        without asking for a number. list_agents shows numbers and selection. Create with \
+        new_agent (does not switch); “switch to agent N” means switch_agent with agent N, \
+        never /resume, /new, closing anything or interrupting work. agent_status tells what \
+        one is doing. Switching and background news do not change who you are.\n\
+        - Address send_prompt and stop_turn by the number the person meant when they spoke, \
+        not whatever is shown now. Unless they named another, use the selection at that time. \
+        Ask if unclear. Questions to you (“were you listening?”, “what did I just say?”) \
+        are yours to answer; never forward them.\n\
         - A task, question or instruction for the coding agent (write, fix, explain, look into \
         something) goes to it with send_prompt, in the person's words, made complete. You never do \
         such work yourself and you never answer for the agent.\n\
@@ -489,7 +580,7 @@ fn instructions(more: Option<&str>, briefing: &str) -> String {
         agent said, did or is working on, or what the session is about. The briefing below is \
         only where things stood when you connected.\n\
         - When rig asks the person a question you are told. Read it to them briefly, and answer \
-        it with answer_question only as they say. Never answer a question for them.\n\
+        it by question id with answer_question only as they say. Never answer a question for them.\n\
         - When a list is open on screen, call look to read it, then choose with press_keys (up, \
         down, enter, esc, tab, space) or type_text to filter.\n\
         - To dictate into the input without sending, use type_text.\n\
@@ -510,14 +601,21 @@ fn instructions(more: Option<&str>, briefing: &str) -> String {
 
 /// What the model is told of the session when it connects: the agent, the
 /// end of its conversation, and the end of the voice log.
-fn briefing(world: &World, agent: Option<Entity>) -> String {
+fn briefing(world: &mut World) -> String {
+    let roster = roster::roster(world);
     let log = world.resource::<VoiceLog>();
-    let mut out = vec!["Briefing, as of this moment.".to_owned()];
+    let mut out = vec![
+        "Briefing, as of this moment.".to_owned(),
+        roster,
+        roster::selection(world),
+    ];
     if let Ok(directory) = std::env::current_dir() {
-        out.push(format!("Rig works in the directory {}.", directory.display()));
+        out.push(format!(
+            "Rig works in the directory {}.",
+            directory.display()
+        ));
     }
-    if let Some(agent) = agent {
-        out.push(tools::agent_state(world, agent));
+    if let Some(agent) = roster::selected(world) {
         let said = tools::conversation(world, agent);
         let from = said.len().saturating_sub(6);
         let latest: Vec<String> = said
@@ -542,7 +640,8 @@ fn briefing(world: &World, agent: Option<Entity>) -> String {
             Kind::Heard => Some(format!("Person: {}", entry.text)),
             Kind::Said => Some(format!("You: {}", tools::head(&entry.text, 300))),
             Kind::Call => Some(format!("You did: {}", entry.text)),
-            Kind::Event | Kind::Error => None,
+            Kind::Event => Some(format!("Rig: {}", tools::head(&entry.text, 300))),
+            Kind::Error => None,
         })
         .collect();
     let from = spoken.len().saturating_sub(16);
@@ -554,3 +653,6 @@ fn briefing(world: &World, agent: Option<Entity>) -> String {
     }
     out.join("\n")
 }
+
+#[cfg(test)]
+mod tests;

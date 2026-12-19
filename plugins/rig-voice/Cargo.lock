@@ -3247,6 +3247,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio-tungstenite",
  "tracing",
+ "tracing-subscriber",
  "url",
  "uuid",
  "web-time",
@@ -3320,6 +3321,19 @@ name = "rig-harness-protocol"
 version = "0.48.0-rc.2"
 dependencies = [
  "toml_edit",
+]
+
+[[package]]
+name = "rig-harness-test-support"
+version = "0.0.0"
+dependencies = [
+ "bevy_ecs",
+ "bevy_time",
+ "rig-core",
+ "rig-ecs",
+ "rig-harness",
+ "rig-memory",
+ "serde_json",
 ]
 
 [[package]]
@@ -3433,7 +3447,9 @@ dependencies = [
  "bevy_reflect",
  "cpal",
  "futures",
+ "regex",
  "rig-harness",
+ "rig-harness-test-support",
  "rig-http",
  "rig-tui",
  "serde",

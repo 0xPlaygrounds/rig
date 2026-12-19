@@ -6,6 +6,7 @@ pub mod audio;
 pub mod engine;
 mod log;
 mod plugin;
+mod roster;
 pub mod script;
 mod tools;
 pub mod trace;

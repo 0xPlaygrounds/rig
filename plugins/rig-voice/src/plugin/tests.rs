@@ -1,0 +1,294 @@
+use super::*;
+use rig_harness::ask::AskPlugin;
+use rig_harness::rig_core::Model;
+use rig_harness::rig_ecs::spawn::spawn;
+use rig_harness_test_support::{MemoryStore, app_on, reply, run_until, scripted_models};
+use serde_json::json;
+use std::sync::mpsc::Receiver;
+
+fn session(store: &MemoryStore, fresh: bool) -> (App, Receiver<()>) {
+    let (mut app, wakes) = app_on(store);
+    let model = Model::from_stream_turns([reply("compiled cleanly")]);
+    app.insert_resource(scripted_models([
+        ("test/model", &model),
+        ("test/other", &model),
+    ]))
+    .add_plugins((
+        AgentPlugin,
+        SessionLogPlugin,
+        CurrentAgentPlugin,
+        CommandPlugin,
+        AskPlugin,
+    ))
+    .init_resource::<Live>()
+    .init_resource::<VoiceLog>()
+    .init_resource::<Guard>()
+    .add_observer(tell_turn_end)
+    .add_systems(Update, tell_changes.after(CurrentAgentSystems));
+    roster::install(&mut app);
+    if fresh {
+        spawn_root(
+            app.world_mut(),
+            (
+                Name::new("main"),
+                ModelChoice("test/model".into()),
+                SystemPrompt("build it".into()),
+                ToolAccess::only(["read"]),
+            ),
+        );
+    }
+    app.finish();
+    app.update();
+    let current = roster::selected(app.world());
+    let mut live = app.world_mut().resource_mut::<Live>();
+    live.phase = Phase::Listening;
+    live.announced = current;
+    (app, wakes)
+}
+
+fn create(world: &mut World, name: &str, number: u64) -> Result<Entity, String> {
+    let result = tools::call(world, "new_agent", &json!({"name":name}));
+    assert!(
+        result.contains(&format!("Created agent {number} ({name})")),
+        "{result}"
+    );
+    roster::resolve(world, Some(&json!(number)))
+}
+
+#[test]
+fn delayed_prompt_and_background_completion_do_not_follow_the_view() -> Result<(), String> {
+    let (mut app, wakes) = session(&MemoryStore::default(), true);
+    let world = app.world_mut();
+    let main = roster::resolve(world, None)?;
+    let api = create(world, "api", 2)?;
+    let docs = create(world, "docs", 3)?;
+    let ui = create(world, "ui", 4)?;
+    assert_eq!(roster::selected(world), Some(main));
+    assert!(world.get::<SpawnedBy>(api).is_none());
+    assert!(world.get::<Connection>(api).is_some());
+    assert_eq!(
+        world.get::<ModelChoice>(api),
+        world.get::<ModelChoice>(main)
+    );
+    assert_eq!(world.get::<ToolAccess>(api), world.get::<ToolAccess>(main));
+    assert_eq!(
+        world.get::<SystemPrompt>(api).map(|p| p.0.as_str()),
+        Some("build it")
+    );
+    tools::call(world, "switch_agent", &json!({"agent":2}));
+    tools::call(world, "switch_agent", &json!({"agent":4}));
+    let sent = tools::call(
+        world,
+        "send_prompt",
+        &json!({"agent":2,"text":"check build"}),
+    );
+    assert!(
+        sent.contains("Sent to agent 2 (api)") && sent.contains("Selected: agent 4 (ui)"),
+        "{sent}"
+    );
+    run_until(&mut app, &wakes, |world| {
+        world
+            .resource::<VoiceLog>()
+            .entries()
+            .iter()
+            .any(|e| e.text.contains("finished its turn"))
+    });
+    let world = app.world_mut();
+    assert_eq!(roster::selected(world), Some(ui));
+    assert_eq!(
+        Some(&world.resource::<CurrentAgent>().0),
+        world.get::<AgentId>(ui).map(|id| &id.0)
+    );
+    for other in [main, docs, ui] {
+        assert!(tools::conversation(world, other).is_empty());
+    }
+    assert!(
+        world
+            .resource::<VoiceLog>()
+            .entries()
+            .iter()
+            .any(|e| e.text.contains("Agent 2 (api) finished its turn"))
+    );
+    let status = tools::call(world, "agent_status", &json!({"agent":2}));
+    assert!(
+        status.contains("check build") && status.contains("compiled cleanly"),
+        "{status}"
+    );
+    assert!(!tools::call(world, "read_conversation", &json!({})).contains("check build"));
+    Ok(())
+}
+
+#[test]
+fn questions_belong_to_their_roots_and_answers_to_their_ids() -> Result<(), String> {
+    let (mut app, _) = session(&MemoryStore::default(), true);
+    let world = app.world_mut();
+    let main = roster::resolve(world, None)?;
+    let api = create(world, "api", 2)?;
+    let child = spawn(
+        world,
+        Origin::ChildOf(api),
+        AgentSpec {
+            name: "worker".into(),
+            ..Default::default()
+        },
+    )
+    .map_err(|why| why.to_string())?;
+    let first = world.spawn((Ask::yes_no("deploy?"), ForAgent(main))).id();
+    let second = world.spawn((Ask::yes_no("publish?"), ForAgent(child))).id();
+    tell_changes(world);
+    let open = roster::questions(world);
+    let id = |entity| {
+        open.iter()
+            .find(|q| q.entity == entity)
+            .map(|q| &q.id)
+            .ok_or("missing question")
+    };
+    let (a, b) = (id(first)?, id(second)?);
+    assert_ne!(a, b);
+    let refused = tools::call(world, "answer_question", &json!({"choice":"yes"}));
+    assert!(refused.contains(a) && refused.contains(b));
+    let status = tools::call(world, "agent_status", &json!({"agent":2}));
+    assert!(status.contains(b) && status.contains("worker: waiting on a question"));
+    let log = world.resource::<VoiceLog>();
+    assert!(
+        log.entries()
+            .iter()
+            .any(|e| e.text.contains(&format!("Agent 2 (api) asks question {b}")))
+    );
+    let answer = |world: &World, entity| {
+        world
+            .get::<Decision>(entity)
+            .and_then(Decision::get)
+            .and_then(Answer::of)
+    };
+    assert_eq!(answer(world, first), None);
+    assert_eq!(answer(world, second), None);
+    tools::call(
+        world,
+        "answer_question",
+        &json!({"question":b,"choice":"no"}),
+    );
+    tools::call(
+        world,
+        "answer_question",
+        &json!({"question":b,"choice":"no"}),
+    );
+    assert_eq!(answer(world, first), None);
+    tools::call(
+        world,
+        "answer_question",
+        &json!({"question":a,"choice":"yes"}),
+    );
+    assert_eq!(answer(world, first), Some(Answer::choice("yes")));
+    assert_eq!(answer(world, second), Some(Answer::choice("no")));
+    world.resource_mut::<ShownAgent>().0 = Some(child);
+    tell_changes(world);
+    assert_eq!(roster::selected(world), Some(api));
+    assert!(
+        world
+            .resource::<VoiceLog>()
+            .entries()
+            .iter()
+            .any(|e| e.text == "Selected: agent 2 (api).")
+    );
+    let count = world.resource::<VoiceLog>().entries().len();
+    world.spawn((
+        ForAgent(child),
+        TurnOutcome::Failed(TurnFailure::final_failure("failed")),
+        Settled,
+    ));
+    assert_eq!(world.resource::<VoiceLog>().entries().len(), count);
+    Ok(())
+}
+
+#[test]
+fn invalid_closed_and_missing_addresses_never_redirect() -> Result<(), String> {
+    let (mut app, _) = session(&MemoryStore::default(), true);
+    let world = app.world_mut();
+    let main = roster::selected(world);
+    let bad = tools::call(
+        world,
+        "new_agent",
+        &json!({"directory":"Cargo.toml/not-a-directory"}),
+    );
+    assert!(bad.contains("Not a directory"));
+    let gone = create(world, "gone", 2)?;
+    world.trigger(Retire { entity: gone });
+    create(world, "other", 3)?;
+    for number in [json!(2), json!(42), json!(null), json!("1")] {
+        for name in [
+            "send_prompt",
+            "switch_agent",
+            "agent_status",
+            "read_conversation",
+            "stop_turn",
+        ] {
+            let result = tools::call(world, name, &json!({"agent":number,"text":"never"}));
+            assert!(
+                result.contains("Unknown or closed")
+                    && result.contains("Agent 1 (main) [selected]"),
+                "{result}"
+            );
+        }
+    }
+    tools::call(world, "send_prompt", &json!({"text":"never"}));
+    assert_eq!(roster::selected(world), main);
+    assert!(world.query::<&Incoming>().iter(world).next().is_none());
+    Ok(())
+}
+
+#[test]
+fn one_agent_defaults_and_guard() -> Result<(), String> {
+    let (mut app, wakes) = session(&MemoryStore::default(), true);
+    let world = app.world_mut();
+    let main = roster::resolve(world, None)?;
+    let refuse = tools::call(world, "run_command", &json!({"line":"/resume"}));
+    assert!(refuse.contains("spoken yes"));
+    let q = world.spawn((Ask::yes_no("go?"), ForAgent(main))).id();
+    tools::call(world, "answer_question", &json!({"choice":"yes"}));
+    assert!(world.get::<Decision>(q).is_some_and(Decision::is_decided));
+    let stop = tools::call(world, "stop_turn", &json!({}));
+    assert!(stop.contains("agent 1") && stop.contains("nothing to stop"));
+    tools::call(world, "send_prompt", &json!({"agent":1,"text":"build"}));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<VoiceLog>().entries().is_empty()
+    });
+    let text = tools::call(app.world_mut(), "read_conversation", &json!({}));
+    assert!(
+        text.contains("agent 1") && text.contains("compiled cleanly"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn unused_roots_survive_resume_without_model_messages() -> Result<(), String> {
+    let store = MemoryStore::default();
+    let (mut app, _) = session(&store, true);
+    let world = app.world_mut();
+    let main = roster::resolve(world, None)?;
+    let run = rig_harness::rig_ecs::commands::run_chosen;
+    run(main, "orchestrator new . api test/other").apply(world);
+    let api = roster::resolve(world, Some(&json!(2)))?;
+    let id = world.get::<AgentId>(api).cloned();
+    create(world, "docs", 3)?;
+    run(main, "orchestrator 2").apply(world);
+    app.update();
+    drop(app);
+    let (mut app, _) = session(&store, false);
+    let world = app.world_mut();
+    let restored = roster::resolve(world, None)?;
+    assert_eq!(world.get::<AgentId>(restored), id.as_ref());
+    assert!(world.get::<WorkDir>(restored).is_some());
+    assert!(world.get::<Connection>(restored).is_some());
+    let text = briefing(world);
+    assert!(
+        text.contains("Agent 2 (api) [selected]") && text.contains("test/other"),
+        "{text}"
+    );
+    for number in 1..=3 {
+        let agent = roster::resolve(world, Some(&json!(number)))?;
+        assert!(tools::conversation(world, agent).is_empty());
+    }
+    Ok(())
+}
