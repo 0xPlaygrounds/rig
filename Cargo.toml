@@ -164,6 +164,8 @@ default-members = [
 exclude = [
     # Only the generated changelog remains.
     "crates/rig-tungstenite",
+    # A prototype built as a user plugin, in a workspace of its own for now.
+    "plugins/rig-voice",
     # Data/infra dirs under examples/ that are not Cargo packages.
     "examples/documents",
     "examples/otel",

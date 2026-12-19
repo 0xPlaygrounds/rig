@@ -1,0 +1,173 @@
+//! The default microphone and speaker, each a queue of mono 16-bit samples
+//! shared with its device's audio thread, and a WAV clip in the
+//! microphone's place for tests.
+
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+/// Mono samples at another rate, by linear interpolation.
+pub fn resample(samples: &[i16], from: u32, to: u32) -> Vec<i16> {
+    if from == to || samples.is_empty() || from == 0 {
+        return samples.to_vec();
+    }
+    let count = (samples.len() as u64 * u64::from(to) / u64::from(from)) as usize;
+    (0..count)
+        .map(|i| {
+            let at = i as f64 * f64::from(from) / f64::from(to);
+            let (low, part) = (at.floor() as usize, at.fract());
+            let first = f64::from(samples.get(low).copied().unwrap_or_default());
+            let next = f64::from(samples.get(low + 1).copied().unwrap_or(first as i16));
+            (first + (next - first) * part) as i16
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct Shared {
+    samples: VecDeque<i16>,
+    failed: Option<String>,
+}
+
+/// A device's stream and the samples between it and this side.
+pub struct Device {
+    /// Samples a second of the device.
+    pub rate: u32,
+    shared: Arc<Mutex<Shared>>,
+    _stream: cpal::Stream,
+}
+
+impl Device {
+    fn shared(&self) -> Result<MutexGuard<'_, Shared>, String> {
+        let shared = self.shared.lock();
+        let shared = shared.map_err(|_| "the audio thread panicked".to_owned())?;
+        match &shared.failed {
+            Some(error) => Err(format!("the audio device failed: {error}")),
+            None => Ok(shared),
+        }
+    }
+
+    /// Take up to `count` of the samples held, the oldest first.
+    pub fn take(&self, count: usize) -> Result<Vec<i16>, String> {
+        let mut shared = self.shared()?;
+        let count = count.min(shared.samples.len());
+        Ok(shared.samples.drain(..count).collect())
+    }
+
+    /// Give the speaker `samples` to play after what it holds.
+    pub fn give(&self, samples: Vec<i16>) -> Result<(), String> {
+        self.shared()?.samples.extend(samples);
+        Ok(())
+    }
+
+    /// How many samples it holds.
+    pub fn held(&self) -> usize {
+        self.shared().map_or(0, |shared| shared.samples.len())
+    }
+}
+
+fn failing(shared: &Arc<Mutex<Shared>>) -> impl FnMut(cpal::StreamError) + Send + 'static {
+    let shared = shared.clone();
+    move |error| {
+        if let Ok(mut shared) = shared.lock() {
+            shared.failed = Some(error.to_string());
+        }
+    }
+}
+
+/// The default microphone, its first channel. It keeps the newest two
+/// seconds when nobody reads it.
+pub fn microphone() -> Result<Device, String> {
+    let device = cpal::default_host().default_input_device();
+    let device = device.ok_or("no default microphone")?;
+    let config = device.default_input_config().map_err(|e| e.to_string())?;
+    let (rate, channels) = (config.sample_rate(), usize::from(config.channels()));
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    let filled = shared.clone();
+    let take = move |data: &[f32], _: &cpal::InputCallbackInfo| {
+        let Ok(mut shared) = filled.lock() else {
+            return;
+        };
+        let first = data.iter().step_by(channels.max(1));
+        let samples = first.map(|sample| (sample.clamp(-1.0, 1.0) * 32_767.0) as i16);
+        shared.samples.extend(samples);
+        let over = shared.samples.len().saturating_sub(2 * rate as usize);
+        shared.samples.drain(..over);
+    };
+    let stream = device
+        .build_input_stream(&config.config(), take, failing(&shared), None)
+        .map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| e.to_string())?;
+    Ok(Device {
+        rate,
+        shared,
+        _stream: stream,
+    })
+}
+
+/// The default speaker: each sample on every channel, silence when it holds none.
+pub fn speaker() -> Result<Device, String> {
+    let device = cpal::default_host().default_output_device();
+    let device = device.ok_or("no default speaker")?;
+    let config = device.default_output_config().map_err(|e| e.to_string())?;
+    let (rate, channels) = (config.sample_rate(), usize::from(config.channels()));
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    let held = shared.clone();
+    let give = move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+        let mut shared = held.lock().ok();
+        for frame in data.chunks_mut(channels.max(1)) {
+            let sample = shared
+                .as_mut()
+                .and_then(|shared| shared.samples.pop_front());
+            frame.fill(f32::from(sample.unwrap_or_default()) / 32_768.0);
+        }
+    };
+    let stream = device
+        .build_output_stream(&config.config(), give, failing(&shared), None)
+        .map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| e.to_string())?;
+    Ok(Device {
+        rate,
+        shared,
+        _stream: stream,
+    })
+}
+
+/// The samples and rate of a 16-bit PCM WAV file, its first channel.
+pub fn read_wav(path: &Path) -> Result<(Vec<i16>, u32), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bad = || format!("{}: not a 16-bit PCM WAV file", path.display());
+    if bytes.get(..4) != Some(b"RIFF") || bytes.get(8..12) != Some(b"WAVE") {
+        return Err(bad());
+    }
+    let word = |at: usize| -> Option<u32> {
+        let four = bytes.get(at..at + 4)?;
+        Some(u32::from_le_bytes(four.try_into().ok()?))
+    };
+    let (mut at, mut format, mut data) = (12, None, None);
+    while let (Some(id), Some(size)) = (bytes.get(at..at + 4), word(at + 4)) {
+        let body = at + 8;
+        let end = (body + size as usize).min(bytes.len());
+        match id {
+            b"fmt " => {
+                let channels = bytes.get(body + 2..body + 4).map(|b| u16::from_le_bytes([b[0], b[1]]));
+                let bits = bytes.get(body + 14..body + 16).map(|b| u16::from_le_bytes([b[0], b[1]]));
+                format = Some((channels.ok_or_else(bad)?, word(body + 4).ok_or_else(bad)?, bits.ok_or_else(bad)?));
+            }
+            b"data" => data = bytes.get(body..end),
+            _ => {}
+        }
+        at = end + (size as usize & 1);
+    }
+    let ((channels, rate, bits), data) = (format.ok_or_else(bad)?, data.ok_or_else(bad)?);
+    if bits != 16 || channels == 0 {
+        return Err(bad());
+    }
+    let samples = data
+        .chunks_exact(2 * usize::from(channels))
+        .map(|frame| i16::from_le_bytes([frame[0], frame[1]]))
+        .collect();
+    Ok((samples, rate))
+}

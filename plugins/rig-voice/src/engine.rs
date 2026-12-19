@@ -1,0 +1,494 @@
+//! A live voice session on its own thread, the same for every provider: it
+//! streams the microphone to the model, plays what the model says, and hands
+//! the model's tool calls to whoever holds the [`Handle`]. Nothing here knows
+//! what the tools do.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::pin::pin;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::time::{Duration, Instant};
+
+use futures::future::{Either, select};
+use rig_harness::rig_core::completion::ToolDefinition;
+use rig_harness::rig_core::http_client::{NoBody, Request};
+use rig_harness::rig_core::link::socket::Sockets;
+use rig_harness::rig_core::link::{Ordered, Protocol};
+use rig_harness::rig_core::live::{
+    LiveControl, LiveEvent, LiveLane, LiveMedia, LiveSetup, Voice, VoiceId,
+};
+use rig_harness::rig_core::providers::gemini::{GeminiConfig, live::GeminiLive};
+use rig_harness::rig_core::providers::openai::{OpenAIConfig, realtime::Realtime};
+use rig_harness::rig_core::providers::xai;
+use rig_harness::rig_core::session::{Clock, LinkSession};
+use rig_http::tungstenite::TungsteniteClient;
+
+use crate::audio::{self, Device};
+
+/// Whose live model answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Provider {
+    OpenAi,
+    Gemini,
+    Xai,
+}
+
+impl Provider {
+    pub const ALL: [Self; 3] = [Self::OpenAi, Self::Gemini, Self::Xai];
+
+    /// Its name in settings, in `/voice` and in `RIG_HOME/auth/keys`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::Gemini => "gemini",
+            Self::Xai => "xai",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "openai" | "gpt" => Some(Self::OpenAi),
+            "gemini" | "google" => Some(Self::Gemini),
+            "xai" | "grok" => Some(Self::Xai),
+            _ => None,
+        }
+    }
+
+    /// The variable its API key is read from when none is saved.
+    pub fn key_env(self) -> &'static str {
+        match self {
+            Self::OpenAi => "OPENAI_API_KEY",
+            Self::Gemini => "GEMINI_API_KEY",
+            Self::Xai => "XAI_API_KEY",
+        }
+    }
+
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Self::OpenAi => "gpt-realtime",
+            Self::Gemini => "gemini-2.5-flash-native-audio-latest",
+            Self::Xai => xai::GROK_VOICE_LATEST,
+        }
+    }
+}
+
+/// Where the person's audio comes from.
+#[derive(Clone, Debug)]
+pub enum Source {
+    Microphone,
+    /// A WAV clip played once as a microphone would, then silence: for tests.
+    Clip(PathBuf),
+}
+
+/// What a session is opened with.
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub provider: Provider,
+    pub model: String,
+    pub voice: Option<String>,
+    pub key: String,
+    pub instructions: String,
+    pub tools: Vec<ToolDefinition>,
+    pub source: Source,
+    /// Play the replies on the speaker; without it they are dropped.
+    pub speaker: bool,
+    /// Keep the microphone open while a reply plays, so the person can speak
+    /// over it. Off, the model never hears itself through loudspeakers.
+    pub barge_in: bool,
+    /// The loudness (RMS of 16-bit samples) that opens the microphone's gate;
+    /// 0 sends everything. A closed gate sends, and costs, nothing.
+    pub gate: u32,
+    /// End the session after this long with nothing heard, said or called.
+    pub idle_close: Option<Duration>,
+}
+
+/// What the session tells its holder.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Up {
+    Connecting,
+    Listening,
+    /// What the model heard the person say, whole.
+    Heard(String),
+    /// What the model said, whole.
+    Said(String),
+    Call { id: u64, name: String, arguments: String },
+    /// Cumulative usage, as the provider reports it.
+    Usage(String),
+    /// The session is over: `Ok` when it was asked to stop.
+    Ended(Result<(), String>),
+}
+
+/// What the holder tells the session.
+#[derive(Clone, Debug)]
+pub enum Down {
+    Result { id: u64, output: String },
+    Stop,
+}
+
+/// A running session. Dropping it stops the session.
+pub struct Handle {
+    pub up: Receiver<Up>,
+    down: Sender<Down>,
+}
+
+impl Handle {
+    pub fn send(&self, down: Down) {
+        let _ = self.down.send(down);
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        let _ = self.down.send(Down::Stop);
+    }
+}
+
+/// Open a session on a thread of its own. `wake` is called after each [`Up`].
+pub fn spawn(config: Config, wake: impl Fn() + Send + 'static) -> std::io::Result<Handle> {
+    let (up, ups) = channel();
+    let (down, downs) = channel();
+    std::thread::Builder::new()
+        .name("rig-voice".to_owned())
+        .spawn(move || {
+            let tell = move |event: Up| {
+                let _ = up.send(event);
+                wake();
+            };
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            let ended = match runtime {
+                Ok(runtime) => runtime.block_on(sessions(&config, &downs, &tell)),
+                Err(error) => Err(error.to_string()),
+            };
+            tell(Up::Ended(ended));
+        })?;
+    Ok(Handle { up: ups, down })
+}
+
+/// One session after another: a provider that ends a session that worked,
+/// as each does after some minutes, gets a new one.
+async fn sessions(config: &Config, downs: &Receiver<Down>, tell: &impl Fn(Up)) -> Result<(), String> {
+    let mut io = Io::open(config)?;
+    loop {
+        let began = Instant::now();
+        tell(Up::Connecting);
+        match dial(config, &mut io, downs, tell).await {
+            Ok(Over::Stopped) => return Ok(()),
+            Ok(Over::Provider(_)) | Err(_) if began.elapsed() > Duration::from_secs(60) => {}
+            Ok(Over::Provider(why)) => return Err(format!("the provider ended the session: {why}")),
+            Err(why) => return Err(why),
+        }
+    }
+}
+
+enum Over {
+    Stopped,
+    Provider(String),
+}
+
+async fn dial(
+    config: &Config,
+    io: &mut Io,
+    downs: &Receiver<Down>,
+    tell: &impl Fn(Up),
+) -> Result<Over, String> {
+    let setup = LiveSetup {
+        model: config.model.clone(),
+        instructions: config.instructions.clone(),
+        voice: config.voice.clone().map(VoiceId::Named),
+        tools: config.tools.clone(),
+        ..LiveSetup::default()
+    };
+    let text = |error: &dyn std::fmt::Display| error.to_string();
+    match config.provider {
+        Provider::OpenAi => {
+            let provider = OpenAIConfig::new(config.key.clone());
+            let dial = provider.realtime_socket(&config.model).map_err(|e| text(&e))?;
+            converse(Realtime::new(setup), dial, config, io, downs, tell).await
+        }
+        Provider::Gemini => {
+            let dial = GeminiConfig::new(config.key.clone()).live_socket();
+            let dial = dial.map_err(|e| text(&e))?;
+            converse(GeminiLive::new(setup), dial, config, io, downs, tell).await
+        }
+        Provider::Xai => {
+            let provider = OpenAIConfig::with_key(&xai::DIALECT, config.key.clone());
+            let dial = xai::live::socket(&provider, &config.model).map_err(|e| text(&e))?;
+            converse(xai::live::new(setup), dial, config, io, downs, tell).await
+        }
+    }
+}
+
+/// A frame of the microphone, in milliseconds.
+const FRAME_MS: u64 = 40;
+/// How long the gate stays open after the last loud frame: the silence a
+/// provider needs to hear before it takes the turn as ended.
+const HANG: Duration = Duration::from_millis(1400);
+/// How long the microphone stays closed after the speaker's queue emptied:
+/// the device still plays its own buffer, and the room rings.
+const ECHO_TAIL: Duration = Duration::from_millis(700);
+/// How much is sent of what came just before the gate opened.
+const PRE_ROLL: usize = 10;
+
+/// The devices, kept across sessions.
+struct Io {
+    microphone: Option<Device>,
+    clip: Option<(VecDeque<i16>, u32)>,
+    speaker: Option<Device>,
+}
+
+impl Io {
+    fn open(config: &Config) -> Result<Self, String> {
+        let (mut microphone, mut clip) = (None, None);
+        match &config.source {
+            Source::Microphone => microphone = Some(audio::microphone()?),
+            Source::Clip(path) => {
+                let (samples, rate) = audio::read_wav(path)?;
+                clip = Some((samples.into(), rate));
+            }
+        }
+        let speaker = config.speaker.then(audio::speaker).transpose()?;
+        Ok(Self {
+            microphone,
+            clip,
+            speaker,
+        })
+    }
+
+    /// The next `count` samples at `rate`: what the microphone took, or the
+    /// clip's and then silence.
+    fn frame(&mut self, rate: u32, count: usize) -> Result<Vec<i16>, String> {
+        let mut frame = if let Some(microphone) = &self.microphone {
+            let wanted = count as u64 * u64::from(microphone.rate) / u64::from(rate.max(1));
+            // The microphone runs from before the session is ready, and this
+            // side takes it at its own rate: what it holds beyond a few frames
+            // is a delay that never shrinks. Drop it, so a frame read now was
+            // spoken now, which the echo gate relies on.
+            let late = microphone.held().saturating_sub(3 * wanted as usize);
+            microphone.take(late)?;
+            audio::resample(&microphone.take(wanted as usize)?, microphone.rate, rate)
+        } else if let Some((clip, clip_rate)) = &mut self.clip {
+            let wanted = count as u64 * u64::from(*clip_rate) / u64::from(rate.max(1));
+            let wanted = (wanted as usize).min(clip.len());
+            let taken: Vec<i16> = clip.drain(..wanted).collect();
+            audio::resample(&taken, *clip_rate, rate)
+        } else {
+            Vec::new()
+        };
+        frame.resize(count, 0);
+        Ok(frame)
+    }
+
+    fn play(&self, pcm: &[u8], rate: u32) -> Result<(), String> {
+        let Some(speaker) = &self.speaker else {
+            return Ok(());
+        };
+        let samples: Vec<i16> = pcm
+            .chunks_exact(2)
+            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        speaker.give(audio::resample(&samples, rate, speaker.rate))
+    }
+
+    /// Drop what the microphone holds: it heard the speaker.
+    fn deafen(&self) {
+        if let Some(microphone) = &self.microphone {
+            let _ = microphone.take(usize::MAX);
+        }
+    }
+
+    fn hush(&self) {
+        if let Some(speaker) = &self.speaker {
+            let _ = speaker.take(usize::MAX);
+        }
+    }
+
+    fn playing(&self) -> bool {
+        self.speaker.as_ref().is_some_and(|speaker| speaker.held() > 0)
+    }
+}
+
+fn loudness(frame: &[i16]) -> u32 {
+    let sum: f64 = frame.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+    (sum / frame.len().max(1) as f64).sqrt() as u32
+}
+
+async fn converse<M>(
+    machine: M,
+    dial: Request<NoBody>,
+    config: &Config,
+    io: &mut Io,
+    downs: &Receiver<Down>,
+    tell: &impl Fn(Up),
+) -> Result<Over, String>
+where
+    M: Voice,
+    M::Link: Protocol<Dial = Request<NoBody>, Up = String, Down = String, Lane = LiveLane, Mode = Ordered>,
+{
+    let failed = |error: &dyn std::fmt::Display| error.to_string();
+    let (input_rate, output_rate) = (machine.input_format().rate(), machine.output_format().rate());
+    let frame_len = (u64::from(input_rate) * FRAME_MS / 1000) as usize;
+    let clock = Instant::now();
+    let mut session = LinkSession::open(machine, &Sockets::new(TungsteniteClient::new()), dial);
+    let frame = Duration::from_millis(FRAME_MS);
+    let mut next_frame = None::<Duration>;
+    // The calls that wait for a result, by the id the holder knows them by.
+    let (mut calls, mut next_call) = (HashMap::<u64, (u64, String)>::new(), 0_u64);
+    // The gate: when it was last loud, and the frames from just before it.
+    let (mut loud_at, mut recent) = (None::<Duration>, VecDeque::<Vec<u8>>::new());
+    // When the speaker last held something, for the echo that follows it.
+    let mut played_at = None::<Duration>;
+    let (mut active_at, mut stopping, mut over) = (Duration::ZERO, false, None::<Over>);
+    // Transcript pieces of a provider that marks none whole.
+    let (mut heard, mut said) = (String::new(), String::new());
+    // A provider may send the pieces and then the whole: say each text once.
+    let last = std::cell::RefCell::new(String::new());
+    let flush = |text: &mut String, up: fn(String) -> Up| {
+        let whole = std::mem::take(text).trim().to_owned();
+        if !whole.is_empty() && *last.borrow() != whole {
+            last.replace(whole.clone());
+            tell(up(whole));
+        }
+    };
+    let connect_by = Duration::from_secs(20);
+    loop {
+        let turned = {
+            let turn = pin!(session.turn(&clock));
+            let tick = pin!(clock.wait_until(next_frame.unwrap_or(connect_by)));
+            match select(tick, turn).await {
+                Either::Left(((), _)) => None,
+                Either::Right((turned, _)) => Some(turned.map_err(|e| failed(&e))?),
+            }
+        };
+        let now = clock.now();
+        let ended = turned.is_some_and(|turned| turned.is_break());
+        if turned.is_none() {
+            let Some(due) = next_frame else {
+                return Err("no answer from the provider in 20 seconds".to_owned());
+            };
+            next_frame = Some(due + frame);
+            loop {
+                match downs.try_recv() {
+                    Ok(Down::Result { id, output }) => {
+                        if let Some((reply, call)) = calls.remove(&id) {
+                            let result = LiveControl::ToolResult { reply, call, output };
+                            if session.control(now, result).map_err(|e| failed(&e))?.is_break() {
+                                over.get_or_insert(Over::Provider("the session closed".to_owned()));
+                            }
+                            active_at = now;
+                        }
+                    }
+                    Ok(Down::Stop) | Err(TryRecvError::Disconnected) => {
+                        if !stopping {
+                            stopping = true;
+                            over = Some(Over::Stopped);
+                            io.hush();
+                            let _ = session.control(now, LiveControl::Close);
+                        }
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                }
+            }
+            if config.idle_close.is_some_and(|idle| now > active_at + idle) && !stopping {
+                stopping = true;
+                over = Some(Over::Stopped);
+                let _ = session.control(now, LiveControl::Close);
+            }
+            let samples = io.frame(input_rate, frame_len)?;
+            if io.playing() {
+                played_at = Some(now);
+            }
+            // Loudspeakers feed the reply back into the microphone, and for
+            // a moment after the last sample left the queue.
+            let echo = !config.barge_in && played_at.is_some_and(|at| now < at + ECHO_TAIL);
+            if echo {
+                io.deafen();
+            }
+            if loudness(&samples) >= config.gate && !echo {
+                loud_at = Some(now);
+            }
+            let open = !echo && loud_at.is_some_and(|at| now < at + HANG);
+            let bytes: Vec<u8> = samples.into_iter().flat_map(i16::to_le_bytes).collect();
+            if stopping {
+            } else if open {
+                active_at = now;
+                for audio in recent.drain(..).chain([bytes]) {
+                    let media = LiveMedia::Audio(audio.into());
+                    if session.media(now, media).map_err(|e| failed(&e))?.is_break() {
+                        over.get_or_insert(Over::Provider("the session closed".to_owned()));
+                    }
+                }
+            } else {
+                if loud_at.take().is_some() {
+                    let _ = session.media(now, LiveMedia::EndOfSpeech);
+                }
+                recent.push_back(bytes);
+                if echo {
+                    recent.clear();
+                }
+                while recent.len() > PRE_ROLL {
+                    recent.pop_front();
+                }
+            }
+        }
+        while let Some(event) = session.event() {
+            match event {
+                LiveEvent::Ready { .. } => {
+                    next_frame = Some(now);
+                    active_at = now;
+                    tell(Up::Listening);
+                }
+                LiveEvent::Heard { text, done, .. } => {
+                    if done {
+                        heard.clear();
+                    }
+                    heard.push_str(&text);
+                    if done {
+                        flush(&mut heard, Up::Heard);
+                    }
+                }
+                LiveEvent::Said { text, done, .. } => {
+                    flush(&mut heard, Up::Heard);
+                    if done {
+                        said.clear();
+                    }
+                    said.push_str(&text);
+                    if done {
+                        flush(&mut said, Up::Said);
+                    }
+                }
+                LiveEvent::ReplyStarted { .. } => flush(&mut heard, Up::Heard),
+                LiveEvent::ReplyEnded { .. } => flush(&mut said, Up::Said),
+                LiveEvent::PersonStarted { .. } => io.hush(),
+                LiveEvent::Audio(chunk) => {
+                    active_at = now;
+                    played_at = Some(now);
+                    io.play(&chunk.data, output_rate)?;
+                }
+                LiveEvent::ToolCall { reply, call, name, arguments } => {
+                    flush(&mut heard, Up::Heard);
+                    active_at = now;
+                    next_call += 1;
+                    calls.insert(next_call, (reply, call));
+                    tell(Up::Call {
+                        id: next_call,
+                        name: name.to_string(),
+                        arguments: arguments.to_string(),
+                    });
+                }
+                LiveEvent::Usage { usage, .. } => tell(Up::Usage(format!("{usage:?}"))),
+                LiveEvent::Error(error) => return Err(error.to_string()),
+                LiveEvent::Ended(reason) => {
+                    over.get_or_insert(Over::Provider(reason));
+                }
+                _ => {}
+            }
+        }
+        if ended {
+            return Ok(over.unwrap_or(Over::Provider("the link closed".to_owned())));
+        }
+    }
+}
+
