@@ -1,9 +1,9 @@
 //! The plugin: its tools, slash command, and settings, and the systems that guard batched
 //! `screen` calls, gate privileged ones, and elide old screenshots.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use bevy_tasks::IoTaskPool;
@@ -15,10 +15,10 @@ use rig_harness::rig_core::message::{ImageMediaType, ToolResultContent};
 use rig_harness::rig_core::tool::{CancelScope, ToolOutput};
 use serde::Deserialize;
 
-use crate::error::{DesktopError, cancelled, failed};
-use crate::lock;
+use crate::error::DesktopError;
+use crate::preview::{Hub, OWNER_SOCKET_ENV, Server};
 use crate::schema::{
-    DesktopArgs, DesktopCmd, MAX_CLIPBOARD_BYTES, MAX_TYPE_CHARS, ScreenArgs, ScreenInput,
+    Backend, DesktopArgs, DesktopCmd, MAX_CLIPBOARD_BYTES, MAX_TYPE_CHARS, ScreenArgs, ScreenInput,
     ScreenOp, validate_size,
 };
 use crate::supervise::DesktopSession;
@@ -31,17 +31,18 @@ pub const DESKTOP_TOOL: &str = "desktop";
 /// Name of the screenshot and virtual input tool.
 pub const SCREEN_TOOL: &str = "screen";
 
-const DESKTOP_DESCRIPTION: &str = "Manage an isolated, invisible headless Wayland desktop for GUI \
+const DESKTOP_DESCRIPTION: &str = "Manage an isolated, invisible desktop (headless Wayland by default) for GUI \
     apps and browsers without touching the user's real display, focus, clipboard, or browser \
     profile. Actions: `launch` (exact `argv` array, no shell; starts the desktop automatically on \
     first call), `browser` (starts Firefox on a fresh disposable profile, or an approved disposable \
-    `copy_profile` deleted on close), `windows` (list open windows with ids and geometry), `focus` \
+    `copy_profile` deleted on close), both with optional `backend` `x11` to start a private X11 \
+    desktop instead, for programs that cannot run on Wayland, `windows` (list open windows with ids and geometry), `focus` \
     (focus a window by id), `clipboard_get` (read exact UTF-8 text from the isolated clipboard; \
     always use this instead of OCR for URLs, codes, or tokens), `clipboard_set` (write text or a \
     secret from `secret_file`/`secret_env`), and `close` (tear down the desktop, all child \
-    processes, and temporary profiles). Always call `close` when finished.";
+    processes, and temporary profiles). The user may be watching this desktop live. Leave it open when they asked to see or watch it; otherwise call `close` once it is no longer needed.";
 
-const SCREEN_DESCRIPTION: &str = "See and drive the running isolated Wayland desktop using 1:1 \
+const SCREEN_DESCRIPTION: &str = "See and drive the running isolated desktop using 1:1 \
     screenshot pixel coordinates (origin top-left). Perform ONE action per reply (`screenshot`, \
     `click`, `move`, `drag`, `scroll`, `key`, or `type`); batched `screen` calls in one reply are \
     refused so you inspect each screenshot before acting again. Text typing uses a persistent \
@@ -50,7 +51,7 @@ const SCREEN_DESCRIPTION: &str = "See and drive the running isolated Wayland des
     or outward actions (OAuth authorize, payments, sending messages, account changes, 2FA), verify \
     the signed-in account and stop to ask the user.";
 
-const CMD_HELP: &str = "Inspect or close the hidden Wayland desktop: /desktop or /desktop close";
+const CMD_HELP: &str = "Inspect or close the hidden desktop: /desktop or /desktop close";
 
 /// `[desktop]` settings table in `RIG_HOME/settings.toml`.
 #[derive(Resource, Deserialize, Clone, Debug)]
@@ -89,6 +90,10 @@ pub struct DesktopElideSystems;
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DesktopGateSystems;
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn not_running() -> DesktopError {
     DesktopError::InvalidArgs(
         "no hidden desktop is running; call `desktop` with `launch` or `browser` first".to_owned(),
@@ -98,18 +103,26 @@ fn not_running() -> DesktopError {
 /// One agent's desktop: running at most once and closed at most once, without holding a lock
 /// that status or input would wait on across slow compositor startup. A failed start leaves
 /// it reusable: the next `launch` or `browser` retries.
-#[derive(Default)]
 pub(crate) struct DesktopSlot {
-    session: OnceLock<DesktopSession>,
+    session: Mutex<Option<Arc<DesktopSession>>>,
     closed: AtomicBool,
     failed: AtomicBool,
     start: Mutex<()>,
 }
 
 impl DesktopSlot {
+    pub(crate) fn new() -> Self {
+        Self {
+            session: Mutex::new(None),
+            closed: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            start: Mutex::new(()),
+        }
+    }
+
     /// Whether it holds or is starting a desktop, and so counts toward `max_desktops`.
     pub(crate) fn is_active(&self) -> bool {
-        !self.is_closed() && !self.failed.load(Ordering::Acquire)
+        !self.closed.load(Ordering::Acquire) && !self.failed.load(Ordering::Acquire)
     }
 
     /// Whether `close()` has permanently closed this slot.
@@ -119,50 +132,49 @@ impl DesktopSlot {
 
     /// Synchronously reserves a previously failed slot for retry at admission so concurrent
     /// agents observe the updated `max_desktops` count before the worker thread starts.
-    fn claim_retry(&self) -> bool {
-        !self.is_closed() && self.failed.swap(false, Ordering::AcqRel)
+    pub(crate) fn claim_retry(&self) -> bool {
+        !self.closed.load(Ordering::Acquire) && self.failed.swap(false, Ordering::AcqRel)
     }
 
     /// Marks an unstarted, non-closed slot failed if its launching task is dropped before
     /// storing a running session (e.g. cancelled before `IoTaskPool` polls it).
-    fn mark_failed_if_unstarted(&self) {
-        let _start = match self.start.try_lock() {
-            Ok(guard) => guard,
-            Err(TryLockError::Poisoned(error)) => error.into_inner(),
-            Err(TryLockError::WouldBlock) => return,
-        };
-        if self.session.get().is_none() && !self.is_closed() {
+    pub(crate) fn mark_failed_if_unstarted(&self) {
+        let slot = lock(&self.session);
+        if slot.is_none() && !self.closed.load(Ordering::Acquire) {
             self.failed.store(true, Ordering::Release);
         }
     }
 
     /// A one-line status that never blocks.
     pub(crate) fn describe(&self) -> String {
-        if self.is_closed() {
+        if self.closed.load(Ordering::Acquire) {
             return "Hidden desktop is closing.".to_owned();
         }
         if self.failed.load(Ordering::Acquire) {
             return "Hidden desktop failed to start; the next `desktop` launch retries.".to_owned();
         }
-        match self.session.get() {
-            Some(s) => format!(
+        match self.session.try_lock().as_deref() {
+            Ok(Some(s)) => format!(
                 "Hidden desktop running: {}x{} ({}, state {}).",
                 s.width,
                 s.height,
-                s.wayland_display,
+                s.display_name(),
                 s.state_dir().display()
             ),
-            None => "Hidden desktop is starting.".to_owned(),
+            _ => "Hidden desktop is starting.".to_owned(),
         }
     }
 
     /// The running session.
-    pub(crate) fn session(&self) -> Result<&DesktopSession, DesktopError> {
+    pub(crate) fn session(&self) -> Result<Arc<DesktopSession>, DesktopError> {
         if !self.is_active() {
             return Err(not_running());
         }
-        self.session.get().ok_or_else(|| {
-            failed("hidden desktop is still starting; wait for `desktop` launch to finish first")
+        lock(&self.session).clone().ok_or_else(|| {
+            DesktopError::Failed(
+                "hidden desktop is still starting; wait for `desktop` launch to finish first"
+                    .to_owned(),
+            )
         })
     }
 
@@ -173,12 +185,12 @@ impl DesktopSlot {
         requested: Option<[u32; 2]>,
         default_size: [u32; 2],
         start: impl FnOnce([u32; 2]) -> Result<DesktopSession, DesktopError>,
-    ) -> Result<(&DesktopSession, bool), DesktopError> {
+    ) -> Result<(Arc<DesktopSession>, bool), DesktopError> {
         let _start = lock(&self.start);
-        if self.is_closed() {
+        if self.closed.load(Ordering::Acquire) {
             return Err(not_running());
         }
-        if let Some(existing) = self.session.get() {
+        if let Some(existing) = lock(&self.session).clone() {
             if let Some([w, h]) = requested
                 && [w, h] != [existing.width, existing.height]
             {
@@ -190,15 +202,27 @@ impl DesktopSlot {
             return Ok((existing, false));
         }
         self.failed.store(false, Ordering::Release);
-        let session = requested
-            .map_or_else(|| validate_size(default_size), Ok)
-            .and_then(start)
-            .inspect_err(|_| self.failed.store(true, Ordering::Release))?;
-        if self.is_closed() {
-            let _ = session.close();
-            return Err(failed("hidden desktop was closed while starting"));
+        let started = match requested {
+            Some(size) => Ok(size),
+            None => validate_size(default_size),
         }
-        let session = self.session.get_or_init(|| session);
+        .and_then(start);
+        let session = match started {
+            Ok(session) => Arc::new(session),
+            Err(e) => {
+                self.failed.store(true, Ordering::Release);
+                return Err(e);
+            }
+        };
+        let mut slot = lock(&self.session);
+        if self.closed.load(Ordering::Acquire) {
+            drop(slot);
+            let _ = session.close();
+            return Err(DesktopError::Failed(
+                "hidden desktop was closed while starting".to_owned(),
+            ));
+        }
+        *slot = Some(session.clone());
         Ok((session, true))
     }
 
@@ -206,7 +230,8 @@ impl DesktopSlot {
     pub(crate) fn close(&self) -> Result<(), DesktopError> {
         self.closed.store(true, Ordering::Release);
         drop(lock(&self.start));
-        self.session.get().map_or(Ok(()), DesktopSession::close)
+        let session = lock(&self.session).clone();
+        session.map_or(Ok(()), |session| session.close())
     }
 }
 
@@ -224,9 +249,24 @@ impl Drop for LiveDesktop {
     }
 }
 
+/// The desktops open to live previews.
+#[derive(Resource, Clone, Default)]
+struct Previews(Arc<Hub>);
+
+/// The socket serving [`Previews`], when this process owns a session that names one.
+#[derive(Resource)]
+struct PreviewSocket(Server);
+
 /// Adds the plugin's tools, command, settings, and systems to `app`.
 pub(crate) fn build(app: &mut App) {
     rig_harness::load::<ApprovalPlugin>(app, "rig-basics", "");
+
+    let previews = Previews::default();
+    if let Some(owner) = std::env::var_os(OWNER_SOCKET_ENV).filter(|path| !path.is_empty()) {
+        let path = Server::path_beside(owner.as_ref());
+        app.insert_resource(PreviewSocket(Server::start(path, previews.0.clone())));
+    }
+    app.insert_resource(previews);
 
     let write_opts = ToolOptions {
         footprint: Some(Touches::Writes(Scope::Anything)),
@@ -272,27 +312,30 @@ pub(crate) fn build(app: &mut App) {
 /// against a fresh screenshot. The first is found among every call still present, and a
 /// same-slot successor is refused if an earlier call in that slot already [`Started`].
 pub(crate) fn refuse_batched_screen_calls(
-    all: Query<(&ForAgent, &InReply, &ToolRequest, Has<Started>), ToolCalls>,
+    all: Query<(Entity, &ForAgent, &InReply, &ToolRequest, Has<Started>), ToolCalls>,
     mut calls: Query<
-        (&ForAgent, &InReply, &ToolRequest, &mut Decision),
+        (Entity, &ForAgent, &InReply, &ToolRequest, &mut Decision),
         (Added<Admitted>, ToolCalls),
     >,
 ) {
     let is_screen = |request: &ToolRequest| request.call.function.name.as_str() == SCREEN_TOOL;
-    let mut first = HashMap::new();
-    for (agent, place, request, started) in &all {
-        if !is_screen(request) {
-            continue;
+    let mut first: HashMap<(Entity, MessageId), u32> = HashMap::new();
+    let mut started_slots: HashSet<(Entity, MessageId, u32)> = HashSet::new();
+    for (_, agent, place, request, started) in &all {
+        if is_screen(request) {
+            let at = place.at();
+            let index = first.entry((agent.0, at.reply)).or_insert(at.index);
+            *index = (*index).min(at.index);
+            if started {
+                started_slots.insert((agent.0, at.reply, at.index));
+            }
         }
-        let at = place.at();
-        // At equal indices, a started call wins the tie and closes the slot.
-        let candidate = (at.index, !started);
-        let slot = first.entry((agent.0, at.reply)).or_insert(candidate);
-        *slot = (*slot).min(candidate);
     }
-    for (agent, place, request, mut decision) in &mut calls {
+    for (_, agent, place, request, mut decision) in &mut calls {
         let at = place.at();
-        if is_screen(request) && first.get(&(agent.0, at.reply)) != Some(&(at.index, true)) {
+        let not_first = first.get(&(agent.0, at.reply)) != Some(&at.index);
+        let slot_already_started = started_slots.contains(&(agent.0, at.reply, at.index));
+        if is_screen(request) && (not_first || slot_already_started) {
             decision.decide(
                 Decider::plugin(PLUGIN_NAME),
                 Outcome::refused(
@@ -310,33 +353,31 @@ fn gate_privileged_desktop_calls(
 ) {
     for (call, request) in &calls {
         let name = request.call.function.name.as_str();
-        if !matches!(name, DESKTOP_TOOL | SCREEN_TOOL) {
-            continue;
-        }
         let args = &request.call.function.arguments;
-        let arg = |key: &str| args.get(key).and_then(|v| v.as_str());
-        let mut require = |reason: String| {
-            commands
-                .entity(call)
-                .queue(NeedsApproval::add(PLUGIN_NAME, reason));
-        };
         if name == DESKTOP_TOOL
-            && let Some(profile) = arg("copy_profile")
+            && let Some(profile) = args.get("copy_profile").and_then(|v| v.as_str())
         {
-            require(format!(
-                "Copies Firefox profile `{profile}` (which may contain saved logins/cookies) \
-                 into a disposable hidden desktop profile."
+            commands.entity(call).queue(NeedsApproval::add(
+                PLUGIN_NAME,
+                format!(
+                    "Copies Firefox profile `{profile}` (which may contain saved logins/cookies) \
+                     into a disposable hidden desktop profile."
+                ),
             ));
         }
-        if let Some(path) = arg("secret_file") {
-            require(format!(
-                "Injects secret contents of `{path}` into the hidden desktop."
-            ));
-        }
-        if let Some(var) = arg("secret_env") {
-            require(format!(
-                "Injects secret environment variable `{var}` into the hidden desktop."
-            ));
+        if matches!(name, DESKTOP_TOOL | SCREEN_TOOL) {
+            if let Some(path) = args.get("secret_file").and_then(|v| v.as_str()) {
+                commands.entity(call).queue(NeedsApproval::add(
+                    PLUGIN_NAME,
+                    format!("Injects secret contents of `{path}` into the hidden desktop."),
+                ));
+            }
+            if let Some(var) = args.get("secret_env").and_then(|v| v.as_str()) {
+                commands.entity(call).queue(NeedsApproval::add(
+                    PLUGIN_NAME,
+                    format!("Injects secret environment variable `{var}` into the hidden desktop."),
+                ));
+            }
         }
     }
 }
@@ -357,51 +398,56 @@ fn elide_old_screenshots(
 /// Replaces older `desktop` and `screen` image blocks beyond `keep` with a one-line text
 /// marker while preserving entry IDs, order, and all non-desktop images.
 pub fn elide_conversation_screenshots(history: &mut Conversation, keep: usize) {
-    let mut edits: Option<Vec<Entry>> = None;
+    let mut entries: Vec<Entry> = (0..history.messages().len())
+        .filter_map(|i| history.entry(i))
+        .collect();
     let mut remaining = keep;
-    for (index, message) in history.messages().iter().enumerate().rev() {
-        let Message::User { content } = message.as_ref() else {
+    let mut changed = false;
+
+    for entry in entries.iter_mut().rev() {
+        let has_desktop_img = matches!(
+            entry.message.as_ref(),
+            Message::User { content } if content.iter().any(|uc| matches!(
+                uc,
+                UserContent::ToolResult(tr)
+                    if matches!(tr.name.as_str(), DESKTOP_TOOL | SCREEN_TOOL)
+                        && tr.content.iter().any(|p| matches!(p, ToolResultContent::Image(_)))
+            ))
+        );
+        if !has_desktop_img {
             continue;
-        };
-        for (block, item) in content.iter().enumerate().rev() {
-            let UserContent::ToolResult(result) = item else {
-                continue;
-            };
-            if !matches!(result.name.as_str(), DESKTOP_TOOL | SCREEN_TOOL) {
-                continue;
-            }
-            for (at, part) in result.content.iter().enumerate().rev() {
-                if !matches!(part, ToolResultContent::Image(_)) {
+        }
+        if let Message::User { content } = Arc::make_mut(&mut entry.message) {
+            for uc in content.iter_mut().rev() {
+                let UserContent::ToolResult(tr) = uc else {
+                    continue;
+                };
+                if !matches!(tr.name.as_str(), DESKTOP_TOOL | SCREEN_TOOL) {
                     continue;
                 }
-                if remaining > 0 {
-                    remaining -= 1;
-                    continue;
-                }
-                // Copy only on the first omission, never for a retained image.
-                let entries = edits.get_or_insert_with(|| {
-                    (0..history.messages().len())
-                        .filter_map(|i| history.entry(i))
-                        .collect()
-                });
-                if let Some(entry) = entries.get_mut(index)
-                    && let Message::User { content } = Arc::make_mut(&mut entry.message)
-                    && let Some(UserContent::ToolResult(result)) = content.get_mut(block)
-                    && let Some(image) = result.content.get_mut(at)
-                {
-                    *image = ToolResultContent::text(
-                        "[earlier hidden-desktop screenshot omitted to save context]",
-                    );
+                for part in tr.content.iter_mut().rev() {
+                    if matches!(part, ToolResultContent::Image(_)) {
+                        if remaining > 0 {
+                            remaining -= 1;
+                        } else {
+                            *part = ToolResultContent::text(
+                                "[earlier hidden-desktop screenshot omitted to save context]",
+                            );
+                            changed = true;
+                        }
+                    }
                 }
             }
         }
     }
-    if let Some(entries) = edits {
+
+    if changed {
         history.set_entries(entries, Author::plugin(PLUGIN_NAME));
     }
 }
 
-fn close_all_on_exit(desktops: Query<&LiveDesktop>) {
+fn close_all_on_exit(desktops: Query<&LiveDesktop>, mut commands: Commands) {
+    commands.remove_resource::<PreviewSocket>();
     for live in &desktops {
         let _ = live.0.close();
     }
@@ -410,13 +456,20 @@ fn close_all_on_exit(desktops: Query<&LiveDesktop>) {
 fn desktop_command(
     In(args): In<CommandArgs>,
     desktops: Query<&LiveDesktop>,
+    previews: Option<Res<PreviewSocket>>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
     let agent = args.agent;
     let live = desktops.get(agent).ok();
     let notice = match (args.args.trim(), live) {
-        ("" | "status", Some(live)) => Notice::info(agent, live.0.describe()),
+        ("" | "status", Some(live)) => {
+            let mut status = live.0.describe();
+            if let Some(socket) = previews {
+                status = format!("{status} {}", socket.0.describe());
+            }
+            Notice::info(agent, status)
+        }
         ("" | "status", None) => {
             Notice::info(agent, "No hidden desktop is running for this agent.")
         }
@@ -457,37 +510,34 @@ fn answer(
 
 /// Releases a reserved `DesktopSlot` back to `failed` if the launching task is dropped before
 /// storing a live session (for example, cancelled before `IoTaskPool` polls it).
-pub(crate) struct StartGuard {
-    slot: Option<Arc<DesktopSlot>>,
-    pub(crate) reserved: bool,
-}
+struct StartGuard(Option<Arc<DesktopSlot>>);
 
 impl Drop for StartGuard {
     fn drop(&mut self) {
-        if self.reserved
-            && let Some(slot) = &self.slot
-        {
+        if let Some(slot) = self.0.take() {
             slot.mark_failed_if_unstarted();
         }
     }
 }
 
 /// The agent's desktop slot for `cmd`: a new or synchronously reclaimed one for a start within
-/// `max_desktops`, and the one `close` removes from the agent. The guard owns any reservation.
+/// `max_desktops`, and the one `close` removes from the agent. The bool indicates whether this
+/// call reserved capacity and should release it if dropped before starting.
 pub(crate) fn slot_for(
     cmd: &DesktopCmd,
     agent: Entity,
     max_desktops: usize,
     desktops: &Query<&LiveDesktop>,
     commands: &mut Commands,
-) -> Result<StartGuard, DesktopError> {
-    let mut slot = desktops.get(agent).ok().map(|live| live.0.clone());
-    let reserved = match cmd {
-        DesktopCmd::Close if slot.is_some() => {
+) -> Result<(Option<Arc<DesktopSlot>>, bool), DesktopError> {
+    let existing = desktops.get(agent).ok().map(|live| live.0.clone());
+    match cmd {
+        DesktopCmd::Close if existing.is_some() => {
             commands.entity(agent).remove::<LiveDesktop>();
-            false
         }
-        DesktopCmd::Launch { .. } if slot.as_ref().is_none_or(|s| !s.is_active()) => {
+        DesktopCmd::Launch { .. } | DesktopCmd::Browser { .. }
+            if existing.as_ref().is_none_or(|slot| !slot.is_active()) =>
+        {
             if max_desktops == 0 {
                 return Err(DesktopError::InvalidArgs(
                     "`[desktop] max_desktops` is 0; desktop starts are disabled".to_owned(),
@@ -498,43 +548,49 @@ pub(crate) fn slot_for(
                     "maximum concurrent hidden desktops ({max_desktops}) reached; close one first"
                 )));
             }
-            if !slot.as_ref().is_some_and(|s| s.claim_retry()) {
-                let fresh = Arc::new(DesktopSlot::default());
-                commands.entity(agent).insert(LiveDesktop(fresh.clone()));
-                slot = Some(fresh);
+            if let Some(slot) = existing.filter(|slot| !slot.is_closed())
+                && slot.claim_retry()
+            {
+                return Ok((Some(slot), true));
             }
-            true
+            let slot = Arc::new(DesktopSlot::new());
+            commands.entity(agent).insert(LiveDesktop(slot.clone()));
+            return Ok((Some(slot), true));
         }
-        _ => false,
-    };
-    Ok(StartGuard { slot, reserved })
+        _ => {}
+    }
+    Ok((existing, false))
 }
 
 fn on_desktop(
     called: On<ToolCalled<DesktopArgs>>,
     settings: Res<DesktopSettings>,
+    previews: Res<Previews>,
+    agents: Query<&AgentId>,
     desktops: Query<&LiveDesktop>,
     cancels: Query<&CallCancel>,
     wake: Res<Wake>,
     mut commands: Commands,
 ) {
     let prepared = DesktopCmd::try_from(called.args.clone()).and_then(|cmd| {
-        let guard = slot_for(
+        let (slot, reserved) = slot_for(
             &cmd,
             called.agent,
             settings.max_desktops,
             &desktops,
             &mut commands,
         )?;
-        Ok((cmd, guard))
+        let guard = StartGuard(reserved.then(|| slot.clone()).flatten());
+        Ok((cmd, slot, guard))
     });
     let default_size = [settings.width, settings.height];
+    let hub = previews.0.clone();
+    let owner = agents
+        .get(called.agent)
+        .map_or_else(|_| String::new(), |id| id.0.clone());
     answer(&mut commands, &wake, &cancels, called.call, move |cancel| {
-        let (cmd, mut guard) = prepared?;
-        let result = run_desktop(cmd, guard.slot.as_deref(), default_size, cancel);
-        // Startup already recorded its outcome. A retry may own the slot by now.
-        guard.reserved = false;
-        result
+        let (cmd, slot, _guard) = prepared?;
+        run_desktop(cmd, slot, default_size, (&hub, &owner), cancel)
     });
 }
 
@@ -549,15 +605,16 @@ fn on_screen(
     let slot = desktops.get(called.agent).ok().map(|live| live.0.clone());
     answer(&mut commands, &wake, &cancels, called.call, move |cancel| {
         let op = op?;
-        let slot = slot.ok_or_else(not_running)?;
-        run_screen(slot.session()?, op, cancel)
+        let session = slot.ok_or_else(not_running)?.session()?;
+        run_screen(&session, op, cancel)
     });
 }
 
 fn run_desktop(
     cmd: DesktopCmd,
-    slot: Option<&DesktopSlot>,
+    slot: Option<Arc<DesktopSlot>>,
     default_size: [u32; 2],
+    previews: (&Arc<Hub>, &str),
     cancel: &CancelToken,
 ) -> Result<ToolOutput, DesktopError> {
     let Some(slot) = slot else {
@@ -566,36 +623,83 @@ fn run_desktop(
             _ => Err(not_running()),
         };
     };
-    match cmd {
-        DesktopCmd::Launch { program, size } => {
-            let (session, fresh) = slot.get_or_start(size, default_size, |size| {
-                DesktopSession::start(size, cancel)
-            })?;
-            let mut note = session.launch(program, cancel)?;
-            if fresh {
-                note = format!(
-                    "started {}x{} hidden desktop; {note}",
-                    session.width, session.height
-                );
-            }
-            visual(session, &note, None, cancel)
+    let started = |session: &DesktopSession, fresh: bool| {
+        if fresh {
+            format!(
+                "started {}x{} hidden desktop; ",
+                session.width, session.height
+            )
+        } else {
+            String::new()
         }
-        DesktopCmd::Windows { focus } => {
-            if focus.is_some() {
-                cancelled(cancel)?;
+    };
+    let open = |size, backend: Option<Backend>| {
+        let (session, fresh) = slot.get_or_start(size, default_size, |size| {
+            DesktopSession::start(backend.unwrap_or_default(), size, previews, cancel)
+        })?;
+        match backend.filter(|wanted| *wanted != session.backend()) {
+            Some(wanted) => Err(DesktopError::InvalidArgs(format!(
+                "desktop already running on {:?}; close it before requesting {wanted:?}",
+                session.backend()
+            ))),
+            None => Ok((session, fresh)),
+        }
+    };
+    match cmd {
+        DesktopCmd::Launch {
+            argv,
+            size,
+            backend,
+        } => {
+            let (session, fresh) = open(size, backend)?;
+            let note = session.launch_argv(&argv, cancel)?;
+            visual(
+                &session,
+                &format!("{}{note}", started(&session, fresh)),
+                None,
+                cancel,
+            )
+        }
+        DesktopCmd::Browser {
+            url,
+            copy_profile,
+            size,
+            backend,
+        } => {
+            let (session, fresh) = open(size, backend)?;
+            let note = session.launch_browser(&url, copy_profile.as_deref(), cancel)?;
+            let profile = if copy_profile.is_some() {
+                " (disposable profile copy; deleted on close)"
+            } else {
+                " (fresh disposable profile)"
+            };
+            let summary = format!("{}{note}{profile}", started(&session, fresh));
+            visual(&session, &summary, None, cancel)
+        }
+        DesktopCmd::Windows => {
+            let session = slot.session()?;
+            let windows = session.windows()?;
+            Ok(ToolOutput::text(format!(
+                "{}x{}; {}",
+                session.width,
+                session.height,
+                sway_ipc::format_windows(&windows)
+            )))
+        }
+        DesktopCmd::Focus { window } => {
+            if cancel.is_cancelled() {
+                return Err(DesktopError::Cancelled);
             }
             let session = slot.session()?;
-            let prefix = if let Some(window) = focus {
-                sway_ipc::focus_window(session.swaysock(), window)?;
-                format!("focused window {window}")
-            } else {
-                format!("{}x{}", session.width, session.height)
-            };
-            let windows = sway_ipc::format_windows(session.swaysock())?;
-            Ok(ToolOutput::text(format!("{prefix}; {windows}")))
+            session.focus(window)?;
+            let windows = session.windows()?;
+            Ok(ToolOutput::text(format!(
+                "focused window {window}; {}",
+                sway_ipc::format_windows(&windows)
+            )))
         }
         DesktopCmd::ClipboardGet => {
-            let text = slot.session()?.engine(cancel, |e, _| e.clipboard_get())?;
+            let text = slot.session()?.engine(cancel, |e| e.clipboard_get())?;
             Ok(ToolOutput::text(text))
         }
         DesktopCmd::ClipboardSet { source } => {
@@ -603,7 +707,7 @@ fn run_desktop(
             let secret = source.is_secret();
             let text = source.resolve(MAX_CLIPBOARD_BYTES)?;
             let chars = text.chars().count();
-            session.engine(cancel, move |e, _| e.clipboard_set(text, secret))?;
+            session.engine(cancel, move |e| e.clipboard_set(text, secret))?;
             Ok(ToolOutput::text(sent(
                 "set the clipboard to",
                 secret,
@@ -636,34 +740,36 @@ fn run_screen(
     let (summary, region) = match input {
         ScreenInput::Screenshot(region) => ("screenshot".to_owned(), region),
         ScreenInput::Click(at, button, clicks) => {
-            session.engine(cancel, move |e, token| e.click(at, button, clicks, token))?;
+            let token = cancel.clone();
+            session.engine(cancel, move |e| e.click(at, button, clicks, &token))?;
             (format!("clicked {button:?} x{clicks} at {at:?}"), None)
         }
         ScreenInput::Move(at) => {
-            session.engine(cancel, move |e, _| e.move_to(at))?;
+            session.engine(cancel, move |e| e.move_to(at))?;
             (format!("moved to {at:?}"), None)
         }
         ScreenInput::Drag(from, to, button) => {
-            session.engine(cancel, move |e, token| e.drag(from, to, button, token))?;
+            let token = cancel.clone();
+            session.engine(cancel, move |e| e.drag(from, to, button, &token))?;
             (format!("dragged {button:?} from {from:?} to {to:?}"), None)
         }
         ScreenInput::Scroll(at, direction, amount) => {
-            session.engine(cancel, move |e, token| {
-                e.scroll(at, direction, amount, token)
-            })?;
+            let token = cancel.clone();
+            session.engine(cancel, move |e| e.scroll(at, direction, amount, &token))?;
             (format!("scrolled {direction:?} {amount} at {at:?}"), None)
         }
         ScreenInput::Key(keys, stroke) => {
-            session.engine(cancel, move |e, _| e.key(stroke))?;
+            session.engine(cancel, move |e| e.key(stroke))?;
             (format!("key `{keys}`"), None)
         }
         ScreenInput::Type(source) => {
-            let secret = source.is_secret();
             let text = source.resolve(MAX_TYPE_CHARS * 4)?;
+            let secret = source.is_secret();
             let per_char = Duration::from_millis(15).saturating_mul(text.chars().count() as u32);
             let deadline = DesktopSession::deadline(per_char);
-            let typed = session.engine_until(deadline, cancel, move |e, token| {
-                e.type_text(&text, secret, deadline, token)
+            let token = cancel.clone();
+            let typed = session.engine_until(deadline, cancel, move |e| {
+                e.type_text(&text, secret, deadline, &token)
             })?;
             (sent("typed", secret, typed), None)
         }
@@ -693,7 +799,9 @@ pub(crate) fn sent(verb: &str, secret: bool, chars: usize) -> String {
 pub(crate) fn pause(ms: u32, cancel: &CancelToken) -> Result<(), DesktopError> {
     let end = Instant::now() + Duration::from_millis(ms.into());
     loop {
-        cancelled(cancel)?;
+        if cancel.is_cancelled() {
+            return Err(DesktopError::Cancelled);
+        }
         let left = end.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Ok(());
@@ -703,7 +811,9 @@ pub(crate) fn pause(ms: u32, cancel: &CancelToken) -> Result<(), DesktopError> {
 }
 
 fn windows(session: &DesktopSession) -> String {
-    sway_ipc::format_windows(session.swaysock())
+    session
+        .windows()
+        .map(|w| sway_ipc::format_windows(&w))
         .unwrap_or_else(|_| "windows: unavailable".to_owned())
 }
 
@@ -713,7 +823,7 @@ fn visual(
     region: Option<[u32; 4]>,
     cancel: &CancelToken,
 ) -> Result<ToolOutput, DesktopError> {
-    let shot = session.engine(cancel, move |e, _| e.screenshot(region))?;
+    let shot = session.engine(cancel, move |e| e.screenshot(region))?;
     let kb = shot.png_bytes.len().div_ceil(1024);
     let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &shot.png_bytes);
     let text = format!(
@@ -726,5 +836,5 @@ fn visual(
         ToolResultContent::text(text),
         ToolResultContent::image_base64(b64, Some(ImageMediaType::PNG), None),
     ])
-    .map_err(|e| failed(e.to_string()))
+    .map_err(|e| DesktopError::Failed(e.to_string()))
 }

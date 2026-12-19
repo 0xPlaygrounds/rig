@@ -1,0 +1,68 @@
+[package]
+name = "rig-canvas"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+publish = false
+readme = "README.md"
+description = "A rig-harness plugin: opt-in Bevy Canvas windowed front with hot-swappable TUI and native streaming Markdown."
+repository = "https://github.com/0xPlaygrounds/rig"
+
+[lints]
+workspace = true
+
+[dependencies]
+rig-basics = { path = "../rig-basics", version = "0.48.0-rc.2", default-features = false }
+rig-session-protocol = { path = "../../crates/rig-session-protocol" }
+image = { workspace = true, features = ["png"] }
+base64 = { workspace = true }
+bevy = { workspace = true, features = [
+    "std",
+    "multi_threaded",
+    "async_executor",
+    "bevy_asset",
+    "bevy_window",
+    "bevy_winit",
+    "x11",
+    "wayland",
+    "default_font",
+    "bevy_text",
+    "bevy_ui",
+    "bevy_render",
+    "bevy_core_pipeline",
+    "bevy_ui_render",
+    "bevy_ui_widgets",
+    "bevy_picking",
+    "ui_picking",
+    "bevy_input_focus",
+    "bevy_clipboard",
+    "system_clipboard",
+    "system_font_discovery",
+    "png",
+    "jpeg",
+    "webp",
+    "gif",
+] }
+bevy_ratatui = { version = "=0.14.0", default-features = false, features = ["windowed"] }
+pulldown-cmark = { workspace = true }
+ratatui = { workspace = true }
+rig-core = { workspace = true }
+rig-ecs = { path = "../../crates/rig-ecs", version = "0.48.0-rc.2" }
+rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.2" }
+rig-markdown = { path = "../../crates/rig-markdown", version = "0.48.0-rc.2" }
+rig-tui = { path = "../rig-tui", version = "0.48.0-rc.2" }
+rig-native-client = { path = "../../crates/rig-native-client" }
+rig-native-voice = { path = "../../crates/rig-native-voice" }
+tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+syntect = { workspace = true }
+two-face = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Load libfontconfig at runtime so `bevy/system_font_discovery` builds without fontconfig-devel.
+fontique = { version = "0.11", default-features = false, features = ["fontconfig-dlopen"] }
+
+[dev-dependencies]
+tempfile = "3"

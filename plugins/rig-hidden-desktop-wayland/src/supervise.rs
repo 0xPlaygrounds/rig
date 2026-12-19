@@ -14,24 +14,37 @@ use std::io::{PipeWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use rig_harness::rig_core::tool::CancelToken;
 use rig_harness::rig_tools::process::{Process, Scope, Spawn};
 
-use crate::error::{DesktopError, cancelled, failed};
-use crate::lock;
-use crate::schema::Program;
-use crate::sway_ipc;
-use crate::wl::{Engine, EngineHandle, PrivateSocket};
+use crate::engine::{Drive, EngineHandle};
+use crate::error::DesktopError;
+use crate::preview::{Hub, Pointer, Registration, wayland_opener, x11_opener};
+use crate::schema::Backend;
+use crate::sway_ipc::{self, WindowInfo};
+use crate::wl::{self, PrivateSocket};
+use crate::x11::{self, XServer};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const HELPER_TIMEOUT: Duration = Duration::from_secs(30);
 const ENGINE_TIMEOUT: Duration = Duration::from_secs(15);
 const LAUNCH_WAIT: Duration = Duration::from_secs(8);
 const UNIT_PREFIX: &str = "rig-hd-";
+
+fn failed(why: impl Into<String>) -> DesktopError {
+    DesktopError::Failed(why.into())
+}
+
+fn cancelled(cancel: &CancelToken) -> Result<(), DesktopError> {
+    if cancel.is_cancelled() {
+        return Err(DesktopError::Cancelled);
+    }
+    Ok(())
+}
 
 /// Runs `work` in a process scope of its own, so processes it starts are not stopped with the
 /// calling tool's scope; the session stops them itself.
@@ -312,9 +325,13 @@ impl SessionResources {
                     .map_err(|e| failed(format!("cannot write unit.name: {e}")))?;
                 Ok((lock, Watchdog::spawn(&unit_prefix, &state_dir)?))
             });
-        let (lock, watchdog) = created.inspect_err(|_| {
-            let _ = fs::remove_dir_all(&state_dir);
-        })?;
+        let (lock, watchdog) = match created {
+            Ok(created) => created,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&state_dir);
+                return Err(e);
+            }
+        };
         drop(sweep);
         Ok(Self {
             swaysock: state_dir.join("rt/sway.sock"),
@@ -330,19 +347,23 @@ impl SessionResources {
         })
     }
 
+    fn live(&self) -> MutexGuard<'_, Option<Live>> {
+        self.live.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Runs `work` while the session is open, keeping [`cleanup`](Self::cleanup) from removing
     /// the state directory meanwhile. Refuses once the session is closed.
     fn while_open<T>(
         &self,
-        cancel: &CancelToken,
-        work: impl FnOnce(&mut Live) -> Result<T, DesktopError>,
+        work: impl FnOnce() -> Result<T, DesktopError>,
     ) -> Result<T, DesktopError> {
-        let mut live = lock(&self.live);
-        let live = live
-            .as_mut()
-            .ok_or_else(|| failed("hidden desktop is closed"))?;
-        cancelled(cancel)?;
-        work(live)
+        let live = self.live();
+        if live.is_none() {
+            return Err(failed("hidden desktop is closed"));
+        }
+        let out = work();
+        drop(live);
+        out
     }
 
     /// Spawns `program` logging to `log`, in scope `<unit_prefix>-<unit>` when systemd is
@@ -357,37 +378,27 @@ impl SessionResources {
         log: &Path,
         cancel: &CancelToken,
     ) -> Result<u32, DesktopError> {
-        self.while_open(cancel, |live| {
-            let out = File::create(log)
-                .map_err(|e| failed(format!("cannot create `{}`: {e}", log.display())))?;
-            let err = out
-                .try_clone()
-                .map_err(|e| failed(format!("cannot clone log fd: {e}")))?;
-            let mut cmd = if self.use_systemd {
-                let mut cmd = Command::new("systemd-run");
-                cmd.args(["--user", "--scope", "--quiet"])
-                    .arg(format!("--unit={}-{unit}", self.unit_prefix))
-                    .args(["--", "env", "-i"])
-                    .args(env.iter().map(|(k, v)| format!("{k}={v}")))
-                    .arg(program);
-                cmd
-            } else {
-                let mut cmd = Command::new(program);
-                cmd.env_clear().envs(env);
-                cmd
-            };
-            cmd.args(args).stdin(Stdio::null()).stdout(out).stderr(err);
-            let proc = detached(|| Process::start_with_stdio(cmd))
-                .map_err(|e| failed(format!("failed to spawn `{program}`: {e}")))?;
-            let pid = proc.id();
-            live.children.push(proc);
-            Ok(pid)
-        })
+        let mut live = self.live();
+        let live = live
+            .as_mut()
+            .ok_or_else(|| failed("hidden desktop is closed"))?;
+        cancelled(cancel)?;
+        let out = File::create(log)
+            .map_err(|e| failed(format!("cannot create `{}`: {e}", log.display())))?;
+        let err = out
+            .try_clone()
+            .map_err(|e| failed(format!("cannot clone log fd: {e}")))?;
+        let unit = format!("{}-{unit}", self.unit_prefix);
+        let proc =
+            detached(|| spawn_isolated(self.use_systemd, &unit, env, program, args, out, err))?;
+        let pid = proc.id();
+        live.children.push(proc);
+        Ok(pid)
     }
 
     /// Tells the watchdog which process group to stop if rig dies.
     fn watch(&self, pgid: u32) {
-        if let Some(live) = lock(&self.live).as_mut() {
+        if let Some(live) = self.live().as_mut() {
             let _ = writeln!(live.watchdog.pipe, "{pgid}");
             live.watched = Some(pgid);
         }
@@ -396,7 +407,7 @@ impl SessionResources {
     /// Takes the exit status of child `pid` once it has exited, and makes the watchdog forget
     /// its group, whose id may be reused once reaped.
     fn exited(&self, pid: u32) -> Option<ExitStatus> {
-        let mut live = lock(&self.live);
+        let mut live = self.live();
         let live = live.as_mut()?;
         let pos = live.children.iter().position(|c| c.id() == pid)?;
         let status = live.children.get_mut(pos)?.try_wait().ok()??;
@@ -409,14 +420,14 @@ impl SessionResources {
     }
 
     fn is_closed(&self) -> bool {
-        lock(&self.live).is_none()
+        self.live().is_none()
     }
 
     /// Stops the compositor, scopes, and children first, so blocked Wayland waits end, then
     /// deletes the state directory and disarms the watchdog. A concurrent caller waits for the
     /// first; each learns whether the state directory is gone.
     fn cleanup(&self) -> Result<(), DesktopError> {
-        let mut live = lock(&self.live);
+        let mut live = self.live();
         if let Some(Live {
             lock,
             children,
@@ -462,14 +473,20 @@ impl Drop for SessionResources {
     }
 }
 
-/// Live isolated Wayland desktop session. Closing or dropping it tears everything down.
+/// Where a session's programs and windows live.
+enum Display {
+    /// The compositor's Wayland socket name inside the runtime directory.
+    Wayland(String),
+    X11(XServer),
+}
+
+/// Live isolated desktop session. Closing or dropping it tears everything down.
 pub struct DesktopSession {
-    // Declared first so it drops first: stopping the compositor unblocks the engine.
+    // Declared first so it drops first: stopping the display server unblocks the engine.
     res: SessionResources,
     /// Private `XDG_RUNTIME_DIR` holding Wayland and sway IPC sockets.
     pub runtime_dir: PathBuf,
-    /// Compositor's Wayland socket name inside `runtime_dir`.
-    pub wayland_display: String,
+    display: Display,
     dbus_addr: String,
     /// Verified output width in pixels.
     pub width: u32,
@@ -477,89 +494,118 @@ pub struct DesktopSession {
     pub height: u32,
     engine: EngineHandle,
     app_counter: AtomicU64,
+    /// Lists it for previews until it closes.
+    preview: Mutex<Option<Registration>>,
 }
 
 impl DesktopSession {
-    /// Starts a fresh isolated headless sway desktop and connects the persistent Wayland engine.
-    /// Gives up with [`DesktopError::Cancelled`], cleaning up, once `cancel` fires.
-    pub fn start(size: [u32; 2], cancel: &CancelToken) -> Result<Self, DesktopError> {
+    /// Starts a fresh isolated desktop on `backend`, connects its persistent engine, and lists
+    /// it in `previews` under the given agent id. Gives up with [`DesktopError::Cancelled`],
+    /// cleaning up, once `cancel` fires.
+    pub fn start(
+        backend: Backend,
+        size: [u32; 2],
+        (hub, agent): (&Arc<Hub>, &str),
+        cancel: &CancelToken,
+    ) -> Result<Self, DesktopError> {
         cancelled(cancel)?;
         let res = SessionResources::create()?;
-        let state_dir = &res.state_dir;
-        let runtime_dir = state_dir.join("rt");
+        let runtime_dir = res.state_dir.join("rt");
         create_fresh_dir(&runtime_dir)?;
-        create_fresh_dir(&state_dir.join("home"))?;
-        let env_file = runtime_dir.join("session.env");
-        let env_tmp = runtime_dir.join("session.env.tmp");
-        let cfg_file = state_dir.join("sway.cfg");
-        let sway_log = state_dir.join("sway.log");
-
-        let [width, height] = size;
-        let cfg = format!(
-            "output HEADLESS-1 mode {width}x{height} scale 1\n\
-             xwayland disable\n\
-             default_border none\n\
-             focus_follows_mouse no\n\
-             mouse_warping none\n\
-             workspace_layout tabbed\n\
-             exec sh -c 'printf \"WAYLAND_DISPLAY=%s\\nDBUS_SESSION_BUS_ADDRESS=%s\\n\" \"$WAYLAND_DISPLAY\" \"$DBUS_SESSION_BUS_ADDRESS\" > \"$HD_ENV_TMP\" && mv \"$HD_ENV_TMP\" \"$HD_ENV_FILE\"'\n"
-        );
-        fs::write(&cfg_file, cfg).map_err(|e| failed(format!("cannot write sway config: {e}")))?;
-
-        let mut env = build_allowlist_env(state_dir, &runtime_dir, &res.swaysock, None, None);
-        for (k, v) in [
-            ("WLR_BACKENDS", "headless"),
-            ("WLR_LIBINPUT_NO_DEVICES", "1"),
-            ("WLR_RENDERER", "pixman"),
-        ] {
-            env.insert(k.to_owned(), v.to_owned());
-        }
-        env.insert(
-            "HD_ENV_TMP".to_owned(),
-            env_tmp.to_string_lossy().into_owned(),
-        );
-        env.insert(
-            "HD_ENV_FILE".to_owned(),
-            env_file.to_string_lossy().into_owned(),
-        );
-
-        let args = [
-            "--".to_owned(),
-            "sway".to_owned(),
-            "-c".to_owned(),
-            cfg_file.to_string_lossy().into_owned(),
-        ];
-        let sway = res.spawn(
-            "compositor",
-            &env,
-            "dbus-run-session",
-            &args,
-            &sway_log,
-            cancel,
-        )?;
-        res.watch(sway);
-        let (wayland_display, dbus_addr) =
-            wait_for_readiness(&res, sway, &runtime_dir, &env_file, &sway_log, cancel)?;
-
-        let engine =
-            EngineHandle::connect(PrivateSocket(runtime_dir.join(&wayland_display)), size)?;
+        create_fresh_dir(&res.state_dir.join("home"))?;
+        let pointer = Arc::new(Pointer::default());
+        let (display, dbus_addr, engine, opener) = match backend {
+            Backend::Wayland => {
+                let (name, bus) = start_sway(&res, &runtime_dir, size, cancel)?;
+                let socket = runtime_dir.join(&name);
+                let opener = wayland_opener(socket.clone());
+                let engine = EngineHandle::spawn({
+                    let pointer = pointer.clone();
+                    move || wl::Engine::connect(&PrivateSocket(socket), size, pointer)
+                })?;
+                (Display::Wayland(name), bus, engine, opener)
+            }
+            Backend::X11 => {
+                let (server, bus) = start_xvfb(&res, &runtime_dir, size, cancel)?;
+                let opener = x11_opener(server.clone());
+                let engine = EngineHandle::spawn({
+                    let (server, pointer) = (server.clone(), pointer.clone());
+                    move || x11::Engine::connect(&server, pointer)
+                })?;
+                (Display::X11(server), bus, engine, opener)
+            }
+        };
         cancelled(cancel)?;
+        let [width, height] = size;
         if [engine.width, engine.height] != size {
             return Err(failed(format!(
-                "compositor output size {}x{} did not match requested {width}x{height}",
+                "display size {}x{} did not match requested {width}x{height}",
                 engine.width, engine.height
             )));
         }
+        let preview = hub.register(agent.to_owned(), backend, size, opener, pointer);
         Ok(Self {
             res,
             runtime_dir,
-            wayland_display,
+            display,
             dbus_addr,
             width,
             height,
             engine,
             app_counter: AtomicU64::new(1),
+            preview: Mutex::new(Some(preview)),
         })
+    }
+
+    /// Its display server.
+    pub fn backend(&self) -> Backend {
+        match self.display {
+            Display::Wayland(_) => Backend::Wayland,
+            Display::X11(_) => Backend::X11,
+        }
+    }
+
+    /// Its `WAYLAND_DISPLAY` or `DISPLAY`.
+    pub fn display_name(&self) -> String {
+        match &self.display {
+            Display::Wayland(name) => name.clone(),
+            Display::X11(server) => server.display(),
+        }
+    }
+
+    /// Lists its open windows.
+    pub fn windows(&self) -> Result<Vec<WindowInfo>, DesktopError> {
+        match &self.display {
+            Display::Wayland(_) => sway_ipc::get_windows(self.swaysock()),
+            Display::X11(server) => server.windows(),
+        }
+    }
+
+    /// Focuses one of its [`windows`](Self::windows).
+    pub fn focus(&self, window: i64) -> Result<(), DesktopError> {
+        match &self.display {
+            Display::Wayland(_) => sway_ipc::focus_window(self.swaysock(), window),
+            Display::X11(server) => server.focus(window),
+        }
+    }
+
+    /// The environment of a program on this desktop.
+    fn app_env(&self) -> BTreeMap<String, String> {
+        let wayland = match &self.display {
+            Display::Wayland(name) => Some(name.as_str()),
+            Display::X11(_) => None,
+        };
+        let mut env = build_allowlist_env(
+            self.state_dir(),
+            &self.runtime_dir,
+            self.swaysock(),
+            wayland,
+            Some(&self.dbus_addr),
+        );
+        if let Display::X11(server) = &self.display {
+            add_x11_env(&mut env, server);
+        }
+        env
     }
 
     /// Private disk-backed state directory.
@@ -572,23 +618,23 @@ impl DesktopSession {
         &self.res.swaysock
     }
 
-    /// Runs `work` on the Wayland engine, giving up at `deadline` or when `cancel` fires. Work
+    /// Runs `work` on the engine, giving up at `deadline` or when `cancel` fires. Work
     /// not yet started when `cancel` fires never runs.
     pub fn engine_until<T: Send + 'static>(
         &self,
         deadline: Instant,
         cancel: &CancelToken,
-        work: impl FnOnce(&mut Engine, &CancelToken) -> Result<T, DesktopError> + Send + 'static,
+        work: impl FnOnce(&mut dyn Drive) -> Result<T, DesktopError> + Send + 'static,
     ) -> Result<T, DesktopError> {
         self.engine.run(deadline, cancel, work)
     }
 
-    /// Runs `work` on the Wayland engine within the default command timeout, as
+    /// Runs `work` on the engine within the default command timeout, as
     /// [`engine_until`](Self::engine_until).
     pub fn engine<T: Send + 'static>(
         &self,
         cancel: &CancelToken,
-        work: impl FnOnce(&mut Engine, &CancelToken) -> Result<T, DesktopError> + Send + 'static,
+        work: impl FnOnce(&mut dyn Drive) -> Result<T, DesktopError> + Send + 'static,
     ) -> Result<T, DesktopError> {
         self.engine_until(Instant::now() + ENGINE_TIMEOUT, cancel, work)
     }
@@ -598,31 +644,41 @@ impl DesktopSession {
         Instant::now() + ENGINE_TIMEOUT + extra
     }
 
-    /// Launches an exact argv array, or Firefox on a fresh or copied disposable profile.
-    pub fn launch(&self, program: Program, cancel: &CancelToken) -> Result<String, DesktopError> {
-        let (url, copy_profile) = match program {
-            Program::Argv(argv) => {
-                let Some((program, args)) = argv.split_first() else {
-                    return Err(DesktopError::InvalidArgs("empty argv".to_owned()));
-                };
-                if is_firefox_program(program) {
-                    return Err(DesktopError::InvalidArgs(
-                        "use `desktop` action `browser` for Firefox so it always runs on an isolated disposable profile"
-                            .to_owned(),
-                    ));
-                }
-                return self.spawn_app(program, args, cancel);
-            }
-            Program::Browser { url, copy_profile } => (url, copy_profile),
+    /// Launches a program by exact argv array inside the isolated desktop.
+    pub fn launch_argv(
+        &self,
+        argv: &[String],
+        cancel: &CancelToken,
+    ) -> Result<String, DesktopError> {
+        let Some((program, args)) = argv.split_first() else {
+            return Err(DesktopError::InvalidArgs("empty argv".to_owned()));
         };
+        if is_firefox_program(program) {
+            return Err(DesktopError::InvalidArgs(
+                "use `desktop` action `browser` for Firefox so it always runs on an isolated disposable profile"
+                    .to_owned(),
+            ));
+        }
+        self.spawn_app(program, args, cancel)
+    }
+
+    /// Launches Firefox on a fresh disposable profile or a disposable copy of `copy_profile`.
+    pub fn launch_browser(
+        &self,
+        url: &str,
+        copy_profile: Option<&Path>,
+        cancel: &CancelToken,
+    ) -> Result<String, DesktopError> {
         let idx = self.app_counter.fetch_add(1, Ordering::Relaxed);
         let profile_dir = self.state_dir().join(format!("ff-profile-{idx}"));
-        self.res
-            .while_open(cancel, |_| match copy_profile.as_deref() {
+        self.res.while_open(|| {
+            cancelled(cancel)?;
+            match copy_profile {
                 Some(src) => prepare_copied_firefox_profile(src, &profile_dir),
                 None => create_fresh_dir(&profile_dir)
                     .and_then(|()| write_disposable_firefox_prefs(&profile_dir)),
-            })?;
+            }
+        })?;
         let args = [
             "--no-remote".to_owned(),
             "--profile".to_owned(),
@@ -631,15 +687,9 @@ impl DesktopSession {
             self.width.to_string(),
             "--height".to_owned(),
             self.height.to_string(),
-            url,
+            url.to_owned(),
         ];
-        let mut note = self.spawn_app("firefox", &args, cancel)?;
-        note.push_str(if copy_profile.is_some() {
-            " (disposable profile copy; deleted on close)"
-        } else {
-            " (fresh disposable profile)"
-        });
-        Ok(note)
+        self.spawn_app("firefox", &args, cancel)
     }
 
     fn spawn_app(
@@ -648,17 +698,17 @@ impl DesktopSession {
         args: &[String],
         cancel: &CancelToken,
     ) -> Result<String, DesktopError> {
-        let window_ids = || sway_ipc::window_ids(self.swaysock()).unwrap_or_default();
+        let window_ids = || -> Vec<i64> {
+            self.windows()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|w| w.id)
+                .collect()
+        };
         let before = window_ids();
         let n = self.app_counter.fetch_add(1, Ordering::Relaxed);
         let log_path = self.state_dir().join(format!("app-{n}.log"));
-        let env = build_allowlist_env(
-            self.state_dir(),
-            &self.runtime_dir,
-            self.swaysock(),
-            Some(&self.wayland_display),
-            Some(&self.dbus_addr),
-        );
+        let env = self.app_env();
         let pid = self
             .res
             .spawn(&format!("app-{n}"), &env, program, args, &log_path, cancel)?;
@@ -693,20 +743,195 @@ impl DesktopSession {
     /// Idempotent teardown that returns only once cleanup finished, failing when the state
     /// directory remains.
     pub fn close(&self) -> Result<(), DesktopError> {
+        // Unlisted first, so viewers are told it closed rather than that it failed.
+        drop(
+            self.preview
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
         let res = self.res.cleanup();
         self.engine.shutdown();
         res
     }
 }
 
+/// Points `env` at `server` and away from Wayland.
+pub(crate) fn add_x11_env(env: &mut BTreeMap<String, String>, server: &XServer) {
+    env.remove("SWAYSOCK");
+    let auth = server.authority().to_string_lossy().into_owned();
+    for (k, v) in [
+        ("DISPLAY", server.display()),
+        ("XAUTHORITY", auth),
+        ("GDK_BACKEND", "x11".to_owned()),
+        ("QT_QPA_PLATFORM", "xcb".to_owned()),
+        ("SDL_VIDEODRIVER", "x11".to_owned()),
+        ("MOZ_ENABLE_WAYLAND", "0".to_owned()),
+        ("ELECTRON_OZONE_PLATFORM_HINT", "x11".to_owned()),
+    ] {
+        env.insert(k.to_owned(), v);
+    }
+}
+
+/// Starts headless sway on a private bus, returning its socket name and the bus address.
+fn start_sway(
+    res: &SessionResources,
+    runtime_dir: &Path,
+    [width, height]: [u32; 2],
+    cancel: &CancelToken,
+) -> Result<(String, String), DesktopError> {
+    let state_dir = &res.state_dir;
+    let env_file = runtime_dir.join("session.env");
+    let env_tmp = runtime_dir.join("session.env.tmp");
+    let cfg_file = state_dir.join("sway.cfg");
+    let sway_log = state_dir.join("sway.log");
+    let cfg = format!(
+        "output HEADLESS-1 mode {width}x{height} scale 1\n\
+         xwayland disable\n\
+         default_border none\n\
+         focus_follows_mouse no\n\
+         mouse_warping none\n\
+         workspace_layout tabbed\n\
+         exec sh -c 'printf \"WAYLAND_DISPLAY=%s\\nDBUS_SESSION_BUS_ADDRESS=%s\\n\" \"$WAYLAND_DISPLAY\" \"$DBUS_SESSION_BUS_ADDRESS\" > \"$HD_ENV_TMP\" && mv \"$HD_ENV_TMP\" \"$HD_ENV_FILE\"'\n"
+    );
+    fs::write(&cfg_file, cfg).map_err(|e| failed(format!("cannot write sway config: {e}")))?;
+
+    let mut env = build_allowlist_env(state_dir, runtime_dir, &res.swaysock, None, None);
+    for (k, v) in [
+        ("WLR_BACKENDS", "headless".to_owned()),
+        ("WLR_LIBINPUT_NO_DEVICES", "1".to_owned()),
+        ("WLR_RENDERER", "pixman".to_owned()),
+        ("HD_ENV_TMP", env_tmp.to_string_lossy().into_owned()),
+        ("HD_ENV_FILE", env_file.to_string_lossy().into_owned()),
+    ] {
+        env.insert(k.to_owned(), v);
+    }
+    let cfg_arg = cfg_file.to_string_lossy();
+    let args = ["--", "sway", "-c", &cfg_arg].map(str::to_owned);
+    let sway = res.spawn(
+        "compositor",
+        &env,
+        "dbus-run-session",
+        &args,
+        &sway_log,
+        cancel,
+    )?;
+    res.watch(sway);
+    wait_until(res, ("sway", sway, &sway_log), cancel, || {
+        let text = fs::read_to_string(&env_file).ok()?;
+        let name = env_value(&text, "WAYLAND_DISPLAY=")?;
+        let bus = env_value(&text, "DBUS_SESSION_BUS_ADDRESS=")?;
+        (runtime_dir.join(&name).exists() && sway_ipc::ping_version(&res.swaysock).is_ok())
+            .then_some((name, bus))
+    })
+}
+
+/// Openbox with no key bindings to take an application's, no decorations, and its main
+/// windows maximized, as sway's tabbed layout shows them.
+const OPENBOX_CONFIG: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<openbox_config xmlns="http://openbox.org/3.4/rc">
+  <focus><focusNew>yes</focusNew><followMouse>no</followMouse></focus>
+  <desktops><number>1</number><popupTime>0</popupTime></desktops>
+  <keyboard></keyboard>
+  <mouse>
+    <context name="Client">
+      <mousebind button="Left" action="Press"><action name="Focus"/><action name="Raise"/></mousebind>
+      <mousebind button="Middle" action="Press"><action name="Focus"/><action name="Raise"/></mousebind>
+      <mousebind button="Right" action="Press"><action name="Focus"/><action name="Raise"/></mousebind>
+    </context>
+  </mouse>
+  <applications>
+    <application type="normal"><decor>no</decor><maximized>yes</maximized></application>
+  </applications>
+</openbox_config>
+"#;
+
+/// Starts Xvfb on a private bus and display number of its choosing, then openbox, returning
+/// the server and the bus address.
+fn start_xvfb(
+    res: &SessionResources,
+    runtime_dir: &Path,
+    size: [u32; 2],
+    cancel: &CancelToken,
+) -> Result<(XServer, String), DesktopError> {
+    let state_dir = &res.state_dir;
+    let auth = state_dir.join("xauthority");
+    let cookie = x11::write_authority(&auth)?;
+    let display_file = runtime_dir.join("display");
+    let bus_file = runtime_dir.join("session.env");
+    let (x_log, wm_log) = (state_dir.join("xvfb.log"), state_dir.join("openbox.log"));
+    let wm_config = state_dir.join("openbox.xml");
+    fs::write(&wm_config, OPENBOX_CONFIG)
+        .map_err(|e| failed(format!("cannot write openbox config: {e}")))?;
+
+    let mut env = build_allowlist_env(state_dir, runtime_dir, &res.swaysock, None, None);
+    env.remove("SWAYSOCK");
+    let [width, height] = size;
+    // Xvfb picks a free number itself and reports it once it accepts connections.
+    let script = r#"printf 'DBUS_SESSION_BUS_ADDRESS=%s\n' "$DBUS_SESSION_BUS_ADDRESS" > "$1" && exec Xvfb -displayfd 3 -screen 0 "$2" -auth "$3" -nolisten tcp -noreset 3> "$4""#;
+    let args = [
+        "--".to_owned(),
+        "sh".to_owned(),
+        "-c".to_owned(),
+        script.to_owned(),
+        "hd-xvfb".to_owned(),
+        bus_file.to_string_lossy().into_owned(),
+        format!("{width}x{height}x24"),
+        auth.to_string_lossy().into_owned(),
+        display_file.to_string_lossy().into_owned(),
+    ];
+    let xvfb = res.spawn(
+        "compositor",
+        &env,
+        "dbus-run-session",
+        &args,
+        &x_log,
+        cancel,
+    )?;
+    res.watch(xvfb);
+    let (display, bus) = wait_until(res, ("Xvfb", xvfb, &x_log), cancel, || {
+        let number = fs::read_to_string(&display_file).ok()?;
+        let number = number.strip_suffix('\n')?.parse::<u32>().ok()?;
+        let bus = env_value(
+            &fs::read_to_string(&bus_file).ok()?,
+            "DBUS_SESSION_BUS_ADDRESS=",
+        )?;
+        Some((number, bus))
+    })?;
+    let server = XServer::new(display, auth, cookie, size);
+    // Says why at once if the server is not the one just started.
+    server.is_managed()?;
+
+    env.insert("DBUS_SESSION_BUS_ADDRESS".to_owned(), bus.clone());
+    add_x11_env(&mut env, &server);
+    let args = [
+        "--config-file".to_owned(),
+        wm_config.to_string_lossy().into_owned(),
+    ];
+    let wm = res.spawn("wm", &env, "openbox", &args, &wm_log, cancel)?;
+    wait_until(res, ("openbox", wm, &wm_log), cancel, || {
+        server.is_managed().ok()?.then_some(())
+    })?;
+    Ok((server, bus))
+}
+
+/// The non-empty value of the line starting with `key`.
+fn env_value(text: &str, key: &str) -> Option<String> {
+    text.lines()
+        .find_map(|line| line.strip_prefix(key))
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+}
+
 fn remove_any(path: &Path) -> Result<(), DesktopError> {
-    match fs::symlink_metadata(path) {
+    let removed = match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
         Ok(_) => fs::remove_file(path),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
-    }
-    .map_err(|e| {
+    };
+    removed.map_err(|e| {
         failed(format!(
             "cannot remove `{}` from copied profile: {e}",
             path.display()
@@ -731,20 +956,24 @@ pub fn prepare_copied_firefox_profile(src: &Path, dst: &Path) -> Result<(), Desk
             src.display()
         )));
     }
-    copy_profile(&real_src, dst).inspect_err(|_| remove_tree_forcing_writable(dst))
-}
-
-fn copy_profile(src: &Path, dst: &Path) -> Result<(), DesktopError> {
     let mut cmd = Command::new("cp");
-    cmd.args(["-a", "--reflink=auto"]).arg(src).arg(dst);
-    let out = Process::start(cmd, Spawn::default())
+    cmd.args(["-a", "--reflink=auto"]).arg(&real_src).arg(dst);
+    let copied = Process::start(cmd, Spawn::default())
         .and_then(|p| p.output(Some(Duration::from_secs(60))))
-        .map_err(|e| failed(format!("failed to copy Firefox profile: {e}")))?;
-    if !out.status.success() {
-        return Err(failed(format!(
-            "`cp -a --reflink=auto` failed with {}",
-            out.status
-        )));
+        .map_err(|e| failed(format!("failed to copy Firefox profile: {e}")))
+        .and_then(|out| {
+            if out.status.success() {
+                Ok(())
+            } else {
+                Err(failed(format!(
+                    "`cp -a --reflink=auto` failed with {}",
+                    out.status
+                )))
+            }
+        });
+    if let Err(err) = copied {
+        remove_tree_forcing_writable(dst);
+        return Err(err);
     }
     let is_real_dir = fs::symlink_metadata(dst).is_ok_and(|m| m.is_dir());
     if !is_real_dir {
@@ -753,18 +982,23 @@ fn copy_profile(src: &Path, dst: &Path) -> Result<(), DesktopError> {
             "copied Firefox profile destination is not a real directory",
         ));
     }
-    sanitize_copied_profile(dst)?;
-    for entry in fs::read_dir(dst).map_err(|e| copy_io("list", dst, e))? {
-        let entry = entry.map_err(|e| copy_io("list", dst, e))?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if matches!(name.as_ref(), "lock" | ".parentlock" | "cache2")
-            || name.starts_with("sessionstore")
-        {
-            remove_any(&entry.path())?;
+    let prepared = sanitize_copied_profile(dst).and_then(|()| {
+        for entry in fs::read_dir(dst).map_err(|e| copy_io("list", dst, e))? {
+            let entry = entry.map_err(|e| copy_io("list", dst, e))?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if matches!(name.as_ref(), "lock" | ".parentlock" | "cache2")
+                || name.starts_with("sessionstore")
+            {
+                remove_any(&entry.path())?;
+            }
         }
+        write_disposable_firefox_prefs(dst)
+    });
+    if prepared.is_err() {
+        remove_tree_forcing_writable(dst);
     }
-    write_disposable_firefox_prefs(dst)
+    prepared
 }
 
 fn copy_io(what: &str, path: &Path, e: std::io::Error) -> DesktopError {
@@ -826,45 +1060,64 @@ fn write_disposable_firefox_prefs(profile_dir: &Path) -> Result<(), DesktopError
     .map_err(|e| failed(format!("cannot write user.js prefs: {e}")))
 }
 
-fn wait_for_readiness(
+fn spawn_isolated(
+    use_systemd: bool,
+    unit: &str,
+    env: &BTreeMap<String, String>,
+    program: &str,
+    args: &[String],
+    stdout: File,
+    stderr: File,
+) -> Result<Process, DesktopError> {
+    let mut cmd = if use_systemd {
+        let mut c = Command::new("systemd-run");
+        c.args([
+            "--user",
+            "--scope",
+            "--quiet",
+            &format!("--unit={unit}"),
+            "--",
+        ])
+        .args(["env", "-i"])
+        .args(env.iter().map(|(k, v)| format!("{k}={v}")))
+        .arg(program);
+        c
+    } else {
+        let mut c = Command::new(program);
+        c.env_clear().envs(env);
+        c
+    };
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr);
+    Process::start_with_stdio(cmd).map_err(|e| failed(format!("failed to spawn `{program}`: {e}")))
+}
+
+/// Polls `ready` while the starting program `(name, pid, log)` runs.
+fn wait_until<T>(
     res: &SessionResources,
-    sway: u32,
-    runtime_dir: &Path,
-    env_file: &Path,
-    sway_log: &Path,
+    (name, pid, log): (&str, u32, &Path),
     cancel: &CancelToken,
-) -> Result<(String, String), DesktopError> {
+    ready: impl Fn() -> Option<T>,
+) -> Result<T, DesktopError> {
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     while Instant::now() < deadline {
         cancelled(cancel)?;
-        if let Some(status) = res.exited(sway) {
-            let tail = read_log_tail(sway_log, 1200);
+        if let Some(status) = res.exited(pid) {
+            let tail = read_log_tail(log, 1200);
             return Err(failed(format!(
-                "headless sway exited early ({status}). Log:\n{tail}"
+                "{name} exited early ({status}). Log:\n{tail}"
             )));
         }
-        if let Ok(text) = fs::read_to_string(env_file) {
-            let value = |key: &str| {
-                text.lines()
-                    .find_map(|line| line.strip_prefix(key))
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                    .map(str::to_owned)
-            };
-            if let (Some(wd), Some(dbus)) = (
-                value("WAYLAND_DISPLAY="),
-                value("DBUS_SESSION_BUS_ADDRESS="),
-            ) && runtime_dir.join(&wd).exists()
-                && sway_ipc::ping_version(&res.swaysock).is_ok()
-            {
-                return Ok((wd, dbus));
-            }
+        if let Some(value) = ready() {
+            return Ok(value);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let tail = read_log_tail(sway_log, 1200);
+    let tail = read_log_tail(log, 1200);
     Err(failed(format!(
-        "timed out waiting for headless sway to start. Log:\n{tail}"
+        "timed out waiting for {name} to start. Log:\n{tail}"
     )))
 }
 

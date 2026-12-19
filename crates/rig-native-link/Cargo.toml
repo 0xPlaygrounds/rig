@@ -1,0 +1,25 @@
+[package]
+name = "rig-native-link"
+version = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = "MIT"
+publish = false
+description = "Authenticated iroh link between Native Rig clients and owner sessions on a host."
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "rig-link"
+path = "src/bin/rig-link.rs"
+
+[dependencies]
+iroh = { version = "1.7", default-features = false, features = ["tls-ring"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }

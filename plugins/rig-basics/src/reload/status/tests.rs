@@ -4,7 +4,7 @@ use super::*;
 #[test]
 fn a_queued_update_shows_as_an_update() {
     let queued = |rebuild| ReloadStatus::Queued {
-        agent: Entity::PLACEHOLDER,
+        agent: Some(Entity::PLACEHOLDER),
         rebuild,
     };
     let update = text(&queued(Rebuild::Update));

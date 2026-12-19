@@ -11,7 +11,7 @@ use rig_core::live::{
     CommandId, LiveControl, LiveError, LiveEvent, LiveSetup, MAX_PENDING_RECEIPTS, Receipt,
 };
 use rig_core::providers::openai::OpenAIConfig;
-use rig_core::providers::openai::gpt_live::GptLive;
+use rig_core::providers::openai::gpt_live::{ContextChannel, GptLive, GptLiveControl};
 use rig_core::session::{Clock as SessionClock, LinkSession};
 use rig_http::tungstenite::TungsteniteClient;
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
@@ -31,6 +31,15 @@ impl SessionClock for FakeClock {
             clock.reach(at).await;
         }
     }
+}
+
+// Context appends carry client_event_id. Response item creates do not.
+fn thinking(text: &str) -> LiveControl<GptLiveControl> {
+    LiveControl::Native(GptLiveControl::Context {
+        channel: ContextChannel::Thinking,
+        text: text.into(),
+        about: None,
+    })
 }
 
 fn setup() -> LiveSetup {
@@ -56,15 +65,15 @@ async fn receipts_correlate_out_of_order_by_id_and_timeout_on_deadline() -> Resu
                 "session": {"id": "live_rcpt", "model": "gpt-live-1"}
             })])
             .expect(json!({
-                "type": "response.item.create",
+                "type": "session.thinking.append",
                 "client_event_id": "c-1"
             }))
             .expect(json!({
-                "type": "response.item.create",
+                "type": "session.thinking.append",
                 "client_event_id": "c-2"
             }))
             .expect(json!({
-                "type": "response.item.create",
+                "type": "session.thinking.append",
                 "client_event_id": "c-3"
             }))
             // Answer second command FIRST, then first command, and NEVER answer third.
@@ -111,18 +120,16 @@ async fn receipts_correlate_out_of_order_by_id_and_timeout_on_deadline() -> Resu
         }
 
         // Send 3 commands back-to-back at t = 0.
-        let ControlFlow::Continue(id1) =
-            session.control(session_clock.now(), LiveControl::Text("first".into()))?
+        let ControlFlow::Continue(id1) = session.control(session_clock.now(), thinking("first"))?
         else {
             anyhow::bail!("session ended early on first command");
         };
         let ControlFlow::Continue(id2) =
-            session.control(session_clock.now(), LiveControl::Text("second".into()))?
+            session.control(session_clock.now(), thinking("second"))?
         else {
             anyhow::bail!("session ended early on second command");
         };
-        let ControlFlow::Continue(id3) =
-            session.control(session_clock.now(), LiveControl::Text("third".into()))?
+        let ControlFlow::Continue(id3) = session.control(session_clock.now(), thinking("third"))?
         else {
             anyhow::bail!("session ended early on third command");
         };
@@ -257,11 +264,11 @@ async fn pending_receipts_are_bounded_and_custom_prefix_isolates_wire_ids() -> R
             "session": {"id": "live_cap", "model": "gpt-live-1"}
         })])
         .expect(json!({
-            "type": "response.item.create",
+            "type": "session.thinking.append",
             "client_event_id": "sb-1"
         }))
         .send([json!({
-            "type": "response.item.created",
+            "type": "session.thinking.appended",
             "event_id": "evt_sb1",
             "client_event_id": "sb-1"
         })])
@@ -290,10 +297,8 @@ async fn pending_receipts_are_bounded_and_custom_prefix_isolates_wire_ids() -> R
         }
     }
 
-    let ControlFlow::Continue(sb1) = session.control(
-        session_clock.now(),
-        LiveControl::Text("from sideband".into()),
-    )?
+    let ControlFlow::Continue(sb1) =
+        session.control(session_clock.now(), thinking("from sideband"))?
     else {
         anyhow::bail!("session ended early");
     };
@@ -437,17 +442,17 @@ async fn staggered_receipt_deadlines_rearm_and_noncanonical_ids_never_correlate(
             "type": "session.started",
             "session": {"id": "live_stagger", "model": "gpt-live-1"}
         })])
-        .expect(json!({"type": "response.item.create", "client_event_id": "c-1"}))
+        .expect(json!({"type": "session.thinking.append", "client_event_id": "c-1"}))
         // Non-canonical and foreign-prefix acks must NOT settle c-1.
         .send([
-            json!({"type": "response.item.created", "event_id": "e0", "client_event_id": "c-01"}),
-            json!({"type": "response.item.created", "event_id": "e1", "client_event_id": "c-+1"}),
-            json!({"type": "response.item.created", "event_id": "e2", "client_event_id": "sb-1"}),
+            json!({"type": "session.thinking.appended", "event_id": "e0", "client_event_id": "c-01"}),
+            json!({"type": "session.thinking.appended", "event_id": "e1", "client_event_id": "c-+1"}),
+            json!({"type": "session.thinking.appended", "event_id": "e2", "client_event_id": "sb-1"}),
             // Error naming an unissued id must NOT emit Refused, only Error.
             json!({"type": "error", "client_event_id": "c-999", "error": {"code": "content_filter", "message": "unmatched"}}),
         ])
-        .expect(json!({"type": "response.item.create", "client_event_id": "c-2"}))
-        .expect(json!({"type": "response.item.create", "client_event_id": "c-3"}))
+        .expect(json!({"type": "session.thinking.append", "client_event_id": "c-2"}))
+        .expect(json!({"type": "session.thinking.append", "client_event_id": "c-3"}))
         .expect(json!({"type": "session.close"}))
         .send([json!({"type": "session.closed", "reason": "done"})])
         .close(1000, "");
@@ -474,9 +479,7 @@ async fn staggered_receipt_deadlines_rearm_and_noncanonical_ids_never_correlate(
     }
 
     // Issue 3 commands at t = 0ms, t = 100ms, t = 200ms (due at 500ms, 600ms, 700ms).
-    let ControlFlow::Continue(id1) =
-        session.control(session_clock.now(), LiveControl::Text("one".into()))?
-    else {
+    let ControlFlow::Continue(id1) = session.control(session_clock.now(), thinking("one"))? else {
         anyhow::bail!("session ended early");
     };
     let mut saw_unmatched_error = false;
@@ -501,14 +504,11 @@ async fn staggered_receipt_deadlines_rearm_and_noncanonical_ids_never_correlate(
     }
 
     clock.advance(Duration::from_millis(100));
-    let ControlFlow::Continue(id2) =
-        session.control(session_clock.now(), LiveControl::Text("two".into()))?
-    else {
+    let ControlFlow::Continue(id2) = session.control(session_clock.now(), thinking("two"))? else {
         anyhow::bail!("session ended early");
     };
     clock.advance(Duration::from_millis(100));
-    let ControlFlow::Continue(id3) =
-        session.control(session_clock.now(), LiveControl::Text("three".into()))?
+    let ControlFlow::Continue(id3) = session.control(session_clock.now(), thinking("three"))?
     else {
         anyhow::bail!("session ended early");
     };

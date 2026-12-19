@@ -18,7 +18,7 @@ fn without_the_reload_plugin_update_runs_and_reload_is_no_command() {
     );
 
     let queued = ReloadStatus::Queued {
-        agent,
+        agent: Some(agent),
         rebuild: Rebuild::Update,
     };
     app.world_mut().insert_resource(queued.clone());

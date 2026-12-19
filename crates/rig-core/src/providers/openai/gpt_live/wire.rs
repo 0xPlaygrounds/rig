@@ -405,10 +405,7 @@ fn delegation_fields(
 }
 
 fn encode_responses_backend(backend: &ResponsesBackend) -> Result<Value, SetupError> {
-    let mut fields = set_fields([
-        ("type", Some("responses".into())),
-        ("model", Some(backend.model.clone().into())),
-    ]);
+    let mut fields = set_fields([("model", Some(backend.model.clone().into()))]);
     fields.extend(delegation_fields([
         backend.instructions.clone().map(Value::String),
         (!backend.tools.is_empty())
@@ -432,7 +429,9 @@ fn encode_responses_backend(backend: &ResponsesBackend) -> Result<Value, SetupEr
         backend.reasoning_summary.clone().map(Value::String),
         backend.verbosity.map(|v| v.as_str().into()),
     ]));
-    Ok(merged(Value::Object(fields), backend.extra.clone()))
+    Ok(
+        object! {"type": "responses", "responses": merged(Value::Object(fields), backend.extra.clone())},
+    )
 }
 
 fn encode_delegation(setup: &LiveSetup, config: &GptConfig) -> Result<Option<Value>, SetupError> {
@@ -603,11 +602,12 @@ pub(super) struct GptLiveId<'a> {
     pub(super) id: OptStr<'a>,
 }
 
+/// The provider refuses a `client_event_id` on this event as an unknown
+/// parameter, so its `response.item.created` acknowledgement settles the
+/// oldest pending item instead.
 #[derive(Serialize)]
 #[serde(tag = "type", rename = "response.item.create")]
 pub(super) struct ItemCreate<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) client_event_id: Option<&'a str>,
     pub(super) item: ResponseItem<'a>,
 }
 

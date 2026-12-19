@@ -2597,3 +2597,332 @@ fn a_refused_resume_after_a_newer_build_leaves_the_staged_build() {
         (vec![id.clone()], vec![id.clone()], vec![id])
     );
 }
+
+#[test]
+fn only_bare_interactive_graphical_launch_uses_the_installed_front() {
+    let mut report = AgentDescription::default();
+    let none: &[&str] = &[];
+    assert!(!default_canvas(&report, true, none, true));
+    report.flags.push(rig_harness_protocol::DescribedFlag {
+        name: "canvas".into(),
+        value: None,
+        help: String::new(),
+    });
+    assert!(default_canvas(&report, true, none, true));
+    assert!(!default_canvas(&report, false, none, true));
+    assert!(!default_canvas(&report, true, none, false));
+    for arg in [
+        "--terminal",
+        "--json",
+        "-p",
+        "--native-owner",
+        "host",
+        "--resume",
+    ] {
+        assert!(!default_canvas(&report, true, &[arg], true));
+    }
+}
+
+/// A reload that hands a window's state over stays under this launcher,
+/// which alone holds it, though the launcher's file was replaced; one
+/// that hands nothing over goes on to the new launcher, and every other
+/// step is left as it is.
+#[test]
+fn a_reload_handing_over_stays_under_the_launcher_that_holds_it() {
+    use super::Step as Next;
+
+    let stay = |step: Next| keeping_handoff(step, true);
+    assert_eq!(
+        stay(Next::Restart {
+            to: None,
+            reexec: true,
+        }),
+        Next::Restart {
+            to: None,
+            reexec: false,
+        }
+    );
+    assert_eq!(
+        stay(Next::Restart {
+            to: Some(Start::New),
+            reexec: true,
+        }),
+        Next::Restart {
+            to: Some(Start::New),
+            reexec: false,
+        }
+    );
+    assert_eq!(
+        keeping_handoff(
+            Next::Restart {
+                to: None,
+                reexec: true,
+            },
+            false
+        ),
+        Next::Restart {
+            to: None,
+            reexec: true,
+        }
+    );
+    assert_eq!(stay(Next::RollBack), Next::RollBack);
+}
+
+/// Stands in for the window's own sends and receives, which a shell
+/// script cannot make: the fake agent touches `RIG_HOME/send` or
+/// `RIG_HOME/ask` and waits for `RIG_HOME/done`; this thread answers over
+/// the launcher's socket, appending what it received to `RIG_HOME/got`,
+/// until `stop` is set.
+#[cfg(unix)]
+fn window_proxy(
+    home: PathBuf,
+    run: RunDir,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    use rig_harness_protocol::handoff;
+    use std::sync::atomic::Ordering;
+
+    std::thread::spawn(move || {
+        while !stop.load(Ordering::Acquire) {
+            let (send, ask) = (home.join("send"), home.join("ask"));
+            if fs::remove_file(&send).is_ok() {
+                let sent = handoff::send_to(&run, b"window state");
+                fs::write(home.join("sent"), format!("{}\n", sent.is_ok())).ok();
+                fs::write(home.join("done"), "").ok();
+            }
+            if fs::remove_file(&ask).is_ok() {
+                let got = match handoff::receive_from(&run) {
+                    Ok(Some(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+                    Ok(None) => "none".to_owned(),
+                    Err(_) => "error".to_owned(),
+                };
+                let line = format!("{got}\n");
+                let mut file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(home.join("got"));
+                if let Ok(file) = file.as_mut() {
+                    file.write_all(line.as_bytes()).ok();
+                }
+                fs::write(home.join("done"), "").ok();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    })
+}
+
+/// The shell commands a fake agent runs to have [`window_proxy`] do
+/// `what` (`send` or `ask`) and wait for it, at most ten seconds.
+#[cfg(unix)]
+fn by_proxy(what: &str) -> String {
+    format!(
+        "touch \"$RIG_HOME/{what}\"; i=0; while [ ! -e \"$RIG_HOME/done\" ] && [ $i -lt 500 ]; \
+         do sleep 0.02; i=$((i+1)); done; rm -f \"$RIG_HOME/done\""
+    )
+}
+
+/// Notes whether the agent was told to expect a handoff and whether the
+/// launcher's socket exists, in `RIG_HOME/flags`.
+#[cfg(unix)]
+const NOTE_HANDOFF: &str = "echo \"${RIG_HANDOFF:-unset} $([ -S \"$RIG_RUN/handoff\" ] && echo socket || echo none)\" >> \"$RIG_HOME/flags\"";
+
+/// Runs `home`'s good build as a native window (`--canvas` when `window`)
+/// or not, with the fake agent's starts in `agent`, a proxy answering for
+/// it, and a script `RIG_HOME/failing` of `failing`'s body when given;
+/// returns the home's `flags`, `got` and `ran` files, and whether the
+/// socket outlived the run.
+#[cfg(unix)]
+fn handed_over(
+    home: &Home,
+    window: bool,
+    agent: &str,
+    failing: Option<&str>,
+) -> Result<(String, String, String, bool), Box<dyn Error>> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let run = locks::hold_run(home)?;
+    if let Some(failing) = failing {
+        let path = home.root().join("failing");
+        write_script(&path, failing)?;
+    }
+    fs::write(home.good(), agent)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let proxy = window_proxy(
+        home.root().to_path_buf(),
+        run.dir().clone(),
+        Arc::clone(&stop),
+    );
+    let invocation = Invocation {
+        flags: if window {
+            vec![("canvas".to_owned(), None)]
+        } else {
+            Vec::new()
+        },
+        ..Invocation::default()
+    };
+    let ran = run_agent_with(
+        home,
+        no_launcher(home)?,
+        run.dir(),
+        Start::New,
+        None,
+        invocation,
+        false,
+    );
+    stop.store(true, Ordering::Release);
+    proxy.join().ok();
+    ran?;
+    let socket = run.dir().path().join("handoff").exists();
+    Ok((
+        read_home(home, "flags"),
+        read_home(home, "got"),
+        read_home(home, "ran"),
+        socket,
+    ))
+}
+
+/// Removes the agent's session directory as a sessionless front's reload
+/// does, so the launcher restarts a session that left nothing behind.
+#[cfg(unix)]
+const SESSIONLESS: &str = "rm -rf \"$RIG_HOME/sessions/$RIG_SESSION\"";
+
+/// A sessionless window's state sent before a reload reaches the new
+/// build, told to expect it; the new build that stops before it is ready
+/// is rolled back, and the previous build is offered the very same bytes;
+/// ready, the window's next start is offered nothing. Nothing of it is a
+/// file.
+#[cfg(unix)]
+#[test]
+fn a_window_handoff_reaches_the_new_build_and_survives_its_rollback() {
+    let home = builds("handoff", "", "");
+    let failing = home.root().join("failing");
+    let failing_body = format!(
+        "[ -n \"$RIG_DESCRIBE\" ] && exit 0\necho failing >> \"$RIG_HOME/ran\"\n{NOTE_HANDOFF}\n{}\nexit 1",
+        by_proxy("ask")
+    );
+    let swap = format!(
+        "cp {} \"$RIG_HOME/bin/staged-$RIG_SESSION\"",
+        failing.display()
+    );
+    let own = || sh("echo own >> \"$RIG_HOME/ran\"");
+    let agent = fake_agent::script(&[
+        &[
+            own(),
+            sh(NOTE_HANDOFF),
+            Step::Ready,
+            sh(&swap),
+            sh(&by_proxy("send")),
+            sh(SESSIONLESS),
+            Step::End(AgentEnd::Reload),
+        ],
+        &[
+            own(),
+            sh(NOTE_HANDOFF),
+            sh(&by_proxy("ask")),
+            Step::Ready,
+            sh(SESSIONLESS),
+            Step::End(AgentEnd::Reload),
+        ],
+        &[own(), sh(NOTE_HANDOFF), sh(&by_proxy("ask"))],
+    ]);
+    let checked = fs::remove_file(home.staged())
+        .map_err(Into::into)
+        .and_then(|()| handed_over(&home, true, &agent, Some(&failing_body)));
+    // `got` is the test's own record; no other file holds the bytes.
+    let unwritten = std::process::Command::new("grep")
+        .args(["-rl", "--exclude=got", "window state"])
+        .arg(home.root())
+        .output()
+        .map(|out| out.stdout.is_empty())
+        .map_err(|failure| failure.to_string());
+    fs::remove_dir_all(home.root()).ok();
+    assert_eq!(unwritten, Ok(true));
+    let checked = checked.map_err(|failure| failure.to_string());
+    assert_eq!(
+        checked,
+        Ok((
+            "unset socket\n1 socket\n1 socket\nunset socket\n".to_owned(),
+            "window state\nwindow state\nnone\n".to_owned(),
+            "own\nfailing\nown\nown\n".to_owned(),
+            false
+        ))
+    );
+}
+
+/// An agent that is not a native window gets neither a socket nor the
+/// flag.
+#[cfg(unix)]
+#[test]
+fn only_a_window_has_a_handoff_socket() {
+    let home = builds("no-handoff", "", "");
+    let agent = fake_agent::script(&[&[sh(NOTE_HANDOFF), Step::Ready]]);
+    let checked = fs::remove_file(home.staged())
+        .map_err(Into::into)
+        .and_then(|()| handed_over(&home, false, &agent, None));
+    fs::remove_dir_all(home.root()).ok();
+    let flags = checked
+        .map(|(flags, ..)| flags)
+        .map_err(|failure| failure.to_string());
+    assert_eq!(flags, Ok("unset none\n".to_owned()));
+}
+
+/// Only a Canvas launch inherits the launcher's detected local checkout as
+/// `RIG_SOURCE` when `launch.source` is unset; explicit `RIG_SOURCE` wins,
+/// and other fronts stay unset.
+#[cfg(unix)]
+#[test]
+fn canvas_launch_inherits_detected_local_source_only_when_unset() {
+    let Ok(RigSource::Local(detected)) = RigSource::detect(None) else {
+        return;
+    };
+    let agent = fake_agent::script(&[&[
+        sh("echo \"${RIG_SOURCE:-unset}\" > \"$RIG_HOME/source\""),
+        Step::Ready,
+    ]]);
+    let run_with =
+        |name: &str, canvas: bool, explicit: Option<PathBuf>| -> Result<String, String> {
+            (|| -> Result<String, Box<dyn Error>> {
+                let home = builds(name, "", "");
+                fs::remove_file(home.staged())?;
+                fs::write(home.good(), &agent)?;
+                let mut launch = no_launcher(&home)?;
+                if let Some(path) = explicit {
+                    launch.source = Some(AbsPath::new(path)?);
+                }
+                let invocation = Invocation {
+                    flags: if canvas {
+                        vec![("canvas".to_owned(), None)]
+                    } else {
+                        Vec::new()
+                    },
+                    ..Invocation::default()
+                };
+                let run = locks::hold_run(&home)?;
+                run_agent_with(
+                    &home,
+                    launch,
+                    run.dir(),
+                    Start::New,
+                    None,
+                    invocation,
+                    false,
+                )?;
+                Ok(read_home(&home, "source").trim().to_owned())
+            })()
+            .map_err(|why| why.to_string())
+        };
+    let custom = detected.join("custom");
+    assert_eq!(
+        run_with("canvas-source-detected", true, None),
+        Ok(detected.display().to_string())
+    );
+    assert_eq!(
+        run_with("canvas-source-explicit", true, Some(custom.clone())),
+        Ok(custom.display().to_string())
+    );
+    assert_eq!(
+        run_with("terminal-source-unset", false, None),
+        Ok("unset".to_owned())
+    );
+}

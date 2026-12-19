@@ -47,10 +47,11 @@ use rig_harness_protocol::fs;
 use rig_harness_protocol::launch::{AbsPath, Agent, Carry, Launch, Purpose};
 use rig_harness_protocol::{
     AgentDescription, DescribedSecret, Home, Invocation, REFUSED_EXIT_CODE, RunDir,
-    SIGNAL_EXIT_CODE, SessionDir, SessionId, Stamp, StartReason, secret_variable,
+    SIGNAL_EXIT_CODE, SessionDir, SessionId, Stamp, StartReason, env, secret_variable,
 };
 
 use super::build::{self, BuildFailure, BuildOutput, FailedAt, Staging};
+use super::project::RigSource;
 use super::update;
 use super::{LONG_VERSION, locks};
 
@@ -92,9 +93,20 @@ pub fn safe_flag<S: AsRef<str>>(mut args: Vec<S>) -> (bool, Vec<S>) {
 /// reload re-executed from safe mode, it also builds the user's plugins
 /// and starts that build as a trial that rolls back to the safe build.
 pub fn run(
+    launch: Launch,
+    args: &[impl AsRef<str>],
+    safe: bool,
+) -> Result<ExitCode, Box<dyn Error>> {
+    with_front(launch, args, safe, true)
+}
+
+/// As [`run`], selecting an installed native window on bare interactive
+/// graphical starts only when `auto_window` is true.
+pub fn with_front(
     mut launch: Launch,
     args: &[impl AsRef<str>],
     safe: bool,
+    auto_window: bool,
 ) -> Result<ExitCode, Box<dyn Error>> {
     let home = &launch.home();
     let terminal = launch.terminal;
@@ -200,7 +212,23 @@ pub fn run(
         .flatten()
         .reduce(|a, b| a + "\n" + &b);
     launch.carry.build_failure = failure.map(|why| why.details());
-    let invocation = match report.invocation(args) {
+    // Select after reading the actual plugin build, but before Bevy installs
+    // its runner. Do not turn a command, a pipe, or a resume into a window.
+    let native = auto_window
+        && default_canvas(
+            report,
+            terminal,
+            args,
+            ["WAYLAND_DISPLAY", "DISPLAY"]
+                .iter()
+                .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty())),
+        );
+    let parsed = if native {
+        report.invocation(&["--canvas"])
+    } else {
+        report.invocation(args)
+    };
+    let invocation = match parsed {
         Ok(invocation) => invocation,
         Err(why) => {
             drop(claimed);
@@ -214,8 +242,18 @@ pub fn run(
         .and_then(|command| report.command(command));
     let headless =
         invocation.is_headless() || !terminal || command.is_some_and(|command| !command.terminal);
+    let canvas = invocation.flags.iter().any(|(name, _)| name == "canvas");
     let mut ended = run_agent(launch, run.dir(), invocation, headless, claimed, running)?;
     ended.screen.close(ended.said);
+    if canvas
+        && ended.code != ExitCode::SUCCESS
+        && ended.reexec.is_none()
+        && stop::heard().is_none()
+    {
+        eprintln!(
+            "rig: the native window exited unsuccessfully. Check your display or run `rig --terminal` for the terminal interface."
+        );
+    }
     // The run's own cleanup, before the signal ends the launcher.
     drop(run);
     stop::end_as_heard();
@@ -291,6 +329,19 @@ fn run_agent(
         (true, false) => Mode::Prompt,
         (true, true) => Mode::Command,
     };
+    let canvas = invocation.flags.iter().any(|(name, _)| name == "canvas");
+    // Only a native window hands over across a reload, so only its
+    // launcher listens for one.
+    let handoff = Handoff::new(run, canvas);
+    // Tell a Canvas agent which local checkout installed this launcher so
+    // its pinned developer target works without a manual RIG_SOURCE.
+    let canvas_source = (canvas && launch.source.is_none())
+        .then(|| RigSource::detect(None).ok())
+        .flatten()
+        .and_then(|source| match source {
+            RigSource::Local(checkout) => Some(checkout),
+            RigSource::Registry => None,
+        });
     let mut args = invocation.to_args();
     let legacy = super::legacy::warnings(home);
     loop {
@@ -333,6 +384,12 @@ fn run_agent(
             version: LONG_VERSION,
             launcher: Some(installed),
         });
+        if handoff.starting() {
+            command.env(env::HANDOFF, "1");
+        }
+        if let Some(checkout) = &canvas_source {
+            command.env(env::SOURCE, checkout);
+        }
         let mut watch = stop::Watch::start();
         let mut child = match command.spawn() {
             Ok(child) => child,
@@ -373,6 +430,7 @@ fn run_agent(
             }
             if !started && run.heard_ready() {
                 started = true;
+                handoff.accepted();
                 launch.carry.warned = true;
             }
             let promoted = if started {
@@ -422,7 +480,7 @@ fn run_agent(
             trial: running.current.is_trial(),
             previous: running.previous.is_some(),
         };
-        let step = next(&runs, &left);
+        let step = keeping_handoff(next(&runs, &left), handoff.sent());
         // A reload that restarts under this launcher leaves the jobs
         // running, listed for the next build to take over. Best effort: a
         // list that cannot be read must not keep the terminal from being
@@ -434,6 +492,15 @@ fn run_agent(
         let rejected = runs.rejected(&left);
         if rejected {
             build::reject(home, &running.current.executable)?;
+        }
+        match (&step, rejected) {
+            // A trial rejected before it was ready hands on what it was
+            // offered, not what it sent.
+            (Step::Restart { reexec: false, .. }, false) => handoff.restarting(),
+            (Step::Restart { reexec: false, .. }, true) | (Step::RollBack, _) => {
+                handoff.rolling_back()
+            }
+            _ => handoff.forget(),
         }
         let session = claimed.id.clone();
         let said = match step {
@@ -557,6 +624,94 @@ fn run_agent(
             reexec: None,
         });
     }
+}
+
+/// `step`, but a restart under this launcher instead of a re-exec of its
+/// replaced file when the agent `handing_off` a native window's handoff:
+/// the handoff lives in this launcher's memory alone, which an exec ends.
+/// The next reload that hands nothing over goes on to the new launcher.
+fn keeping_handoff(step: Step, handing_off: bool) -> Step {
+    match step {
+        Step::Restart { to, reexec: true } if handing_off => Step::Restart { to, reexec: false },
+        step => step,
+    }
+}
+
+/// The native window's in-memory handoff across a reload
+/// ([`handoff`](rig_harness_protocol::handoff)), kept by a launcher that runs a
+/// window and nothing for any other: no socket, no flag. A keeper that
+/// cannot listen is none either, so the window's send fails and it does
+/// not reload without its state.
+struct Handoff(#[cfg(unix)] Option<rig_harness_protocol::handoff::Keeper>);
+
+#[cfg(unix)]
+impl Handoff {
+    fn new(run: &RunDir, window: bool) -> Self {
+        Self(
+            window
+                .then(|| rig_harness_protocol::handoff::Keeper::listen(run).ok())
+                .flatten(),
+        )
+    }
+
+    /// An agent starts; whether it is told to expect a handoff.
+    fn starting(&self) -> bool {
+        self.0.as_ref().is_some_and(|keeper| {
+            keeper.starting();
+            keeper.offers()
+        })
+    }
+
+    fn accepted(&self) {
+        if let Some(keeper) = &self.0 {
+            keeper.accepted();
+        }
+    }
+
+    fn sent(&self) -> bool {
+        self.0.as_ref().is_some_and(|keeper| keeper.sent())
+    }
+
+    fn restarting(&self) {
+        if let Some(keeper) = &self.0 {
+            keeper.restarting();
+        }
+    }
+
+    fn rolling_back(&self) {
+        if let Some(keeper) = &self.0 {
+            keeper.rolling_back();
+        }
+    }
+
+    fn forget(&self) {
+        if let Some(keeper) = &self.0 {
+            keeper.forget();
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl Handoff {
+    fn new(_run: &RunDir, _window: bool) -> Self {
+        Self()
+    }
+
+    fn starting(&self) -> bool {
+        false
+    }
+
+    fn accepted(&self) {}
+
+    fn sent(&self) -> bool {
+        false
+    }
+
+    fn restarting(&self) {}
+
+    fn rolling_back(&self) {}
+
+    fn forget(&self) {}
 }
 
 /// What the launcher says when it rolls a new build that stopped during
@@ -1495,6 +1650,15 @@ fn promote(home: &Home, build: &mut BuildRef) -> Result<bool, Box<dyn Error>> {
     }
     build.role = Role::Proven;
     Ok(true)
+}
+
+fn default_canvas(
+    report: &AgentDescription,
+    terminal: bool,
+    args: &[impl AsRef<str>],
+    display: bool,
+) -> bool {
+    terminal && display && args.is_empty() && report.flags.iter().any(|flag| flag.name == "canvas")
 }
 
 #[cfg(test)]

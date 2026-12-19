@@ -1,7 +1,8 @@
 //! The protocol between the `rig` launcher (the `rig-cli` crate) and the
 //! rig-harness agent it builds and runs: the `RIG_HOME` layout, session ids,
 //! the environment the launcher passes to the agent ([`launch`]), how the
-//! agent ended ([`end`]), and the settings both read ([`config`]). The
+//! agent ended ([`end`]), a native window's in-memory handoff across a
+//! reload ([`handoff`]), and the settings both read ([`config`]). The
 //! launcher and `rig-harness` both use this crate, so the two sides cannot
 //! drift apart. It uses std and `toml_edit`, and it changes with
 //! rig-harness.
@@ -11,6 +12,8 @@ pub mod end;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod fake_agent;
 pub mod fs;
+#[cfg(unix)]
+pub mod handoff;
 pub mod launch;
 
 use std::ffi::{OsStr, OsString};
@@ -104,6 +107,11 @@ pub mod env {
     /// started, as [`Stamp::text`](super::Stamp::text) writes it: the
     /// agent tells from it whether the launcher was replaced since.
     pub const LAUNCHER_STAMP: &str = "RIG_LAUNCHER_STAMP";
+    /// `1` when the launcher holds a native window's handoff for the agent
+    /// it starts, which must then take it or fail
+    /// ([`handoff::receive`](super::handoff::receive)); unset otherwise.
+    /// Only whether, never the bytes.
+    pub const HANDOFF: &str = "RIG_HANDOFF";
     /// What the launcher tells the agent it runs, and only that agent: a
     /// command the agent runs, such as a nested agent while working on
     /// rig-harness itself, must not act as this agent. Without [`SESSION`]
@@ -117,6 +125,7 @@ pub mod env {
         RUN,
         START,
         LAUNCHER_STAMP,
+        HANDOFF,
     ];
     /// On every process the agent starts for its tools: the path of the
     /// launcher's [`RunDir::groups`](super::RunDir::groups), which the

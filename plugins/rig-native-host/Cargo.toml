@@ -1,0 +1,18 @@
+[package]
+name = "rig-native-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+publish = false
+description = "`rig host`: expose this machine's Native Rig sessions to allowed peers over iroh."
+
+[lints]
+workspace = true
+
+[dependencies]
+bevy_ecs = { workspace = true }
+rig-harness = { path = "../../crates/rig-harness" }
+rig-native-client = { path = "../../crates/rig-native-client" }
+rig-native-link = { path = "../../crates/rig-native-link" }
+tokio = { workspace = true, features = ["rt", "sync"] }

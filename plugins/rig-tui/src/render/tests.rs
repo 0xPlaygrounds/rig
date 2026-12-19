@@ -439,3 +439,139 @@ fn a_queued_messages_tab_is_spacing() {
         "{rows:#?}"
     );
 }
+
+#[test]
+fn external_screen_draws_tracks_generation_cursor_resize_and_same_frame_keys() {
+    use std::io;
+    use std::process::Command;
+
+    use bevy_app::prelude::*;
+    use bevy_ecs::prelude::*;
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::backend::TestBackend;
+    use ratatui::layout::{Position, Rect, Size};
+    use ratatui::{Frame, Terminal};
+    use rig_ecs::AgentPlugin;
+    use rig_harness::ask::AskPlugin;
+    use rig_harness::pick::PickPlugin;
+    use rig_harness::prelude::Invoked;
+
+    use crate::{
+        Editor, ExternalScreen, KeyInput, MainEditor, PendingInput, RunInTerminal, TerminalExit,
+        TuiDrawState, TuiFrame, TuiPlugin, TuiPreUpdateSystems, add_external_view,
+    };
+
+    #[derive(Resource)]
+    struct MockHost {
+        terminal: Terminal<TestBackend>,
+        fitted: bool,
+        draws: u64,
+        last_cursor: Option<Position>,
+    }
+
+    struct MockScreen;
+
+    impl ExternalScreen for MockScreen {
+        type Res = MockHost;
+
+        fn screen_size(screen: &Self::Res) -> Option<Size> {
+            screen
+                .fitted
+                .then(|| screen.terminal.backend().buffer().area.as_size())
+        }
+
+        fn draw_screen(
+            screen: &mut Self::Res,
+            cursor: Option<Position>,
+            draw: impl FnOnce(&mut Frame),
+        ) -> io::Result<()> {
+            let Ok(_) = screen.terminal.draw(draw);
+            screen.draws += 1;
+            screen.last_cursor = cursor;
+            Ok(())
+        }
+    }
+
+    #[derive(Resource, Default)]
+    struct Inject(Option<char>);
+
+    fn inject_key(mut inject: ResMut<Inject>, mut pending: ResMut<PendingInput>) {
+        if let Some(c) = inject.0.take() {
+            pending.0.push(KeyInput::Event(Event::Key(KeyEvent::new(
+                KeyCode::Char(c),
+                KeyModifiers::NONE,
+            ))));
+        }
+    }
+
+    let mut app = App::new();
+    app.insert_resource(Invoked::default()).add_plugins((
+        AgentPlugin,
+        AskPlugin,
+        PickPlugin,
+        TuiPlugin,
+    ));
+    add_external_view::<MockScreen>(&mut app);
+    app.init_resource::<Inject>()
+        .add_systems(PreUpdate, inject_key.before(TuiPreUpdateSystems::RunKeys));
+    app.finish();
+    let Ok(terminal) = Terminal::new(TestBackend::new(80, 24));
+    app.insert_resource(MockHost {
+        terminal,
+        fitted: false,
+        draws: 0,
+        last_cursor: None,
+    });
+
+    // Before the host fits, nothing draws.
+    app.update();
+    assert_eq!(app.world().resource::<MockHost>().draws, 0);
+    assert_eq!(app.world().resource::<TuiDrawState>().generation, 0);
+
+    // Once fitted, the first draw happens and publishes generation + cursor.
+    app.world_mut().resource_mut::<MockHost>().fitted = true;
+    app.update();
+    assert_eq!(app.world().resource::<MockHost>().draws, 1);
+    let state = *app.world().resource::<TuiDrawState>();
+    assert_eq!(state.generation, 1);
+    assert!(state.cursor.is_some());
+    assert_eq!(app.world().resource::<MockHost>().last_cursor, state.cursor);
+
+    // Same-frame PreUpdate input runs before RunKeys and updates the editor + draw generation
+    // even when TuiFrame layout geometry does not change.
+    let frame_before = app.world().resource::<TuiFrame>().clone();
+    app.world_mut().resource_mut::<Inject>().0 = Some('x');
+    app.update();
+    let text = app
+        .world_mut()
+        .query_filtered::<&Editor, With<MainEditor>>()
+        .single(app.world())
+        .map(Editor::text)
+        .unwrap_or_default()
+        .to_owned();
+    assert_eq!(text, "x");
+    assert_eq!(app.world().resource::<TuiDrawState>().generation, 2);
+    assert_eq!(*app.world().resource::<TuiFrame>(), frame_before);
+
+    // Resizing the host triggers a fresh frame at the new size.
+    app.world_mut()
+        .resource_mut::<MockHost>()
+        .terminal
+        .backend_mut()
+        .resize(100, 30);
+    app.update();
+    assert_eq!(app.world().resource::<TuiDrawState>().generation, 3);
+    assert_eq!(
+        app.world().resource::<TuiFrame>().screen,
+        Rect::new(0, 0, 100, 30)
+    );
+
+    // RunInTerminal fails visibly rather than spawning without a TTY.
+    let run = app
+        .world_mut()
+        .spawn(RunInTerminal(Command::new("true")))
+        .id();
+    app.update();
+    let exit = app.world().get::<TerminalExit>(run);
+    assert!(matches!(exit, Some(TerminalExit(Err(_)))));
+}

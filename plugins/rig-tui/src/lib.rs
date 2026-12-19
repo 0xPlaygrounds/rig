@@ -85,7 +85,7 @@ pub use crossterm;
 pub use editor::{Editor, MainEditor};
 pub use hints::{AppKeyHintsExt, HintWhen, KeyHint};
 pub use history::{HistorySystems, PromptHistory, Sent};
-pub use input::{InputContext, InputSystems, KeyInput, PendingInput, TuiKeys};
+pub use input::{InputContext, InputSystems, KeyInput, PendingInput, TuiKeys, TuiPreUpdateSystems};
 pub use keys::{
     AppKeyBindingsExt, InputAction, KeyBinding, KeyFocus, KeyPress, KeyPressed, KeyScope, Keys,
     run_command,
@@ -96,7 +96,7 @@ pub use panel::{
 };
 pub use pick::{ChoiceAction, ChoiceKeys, ChoiceSystems, InlineStrip, PickerInput};
 pub use ratatui;
-pub use render::{TranscriptLayout, TuiFrame};
+pub use render::{TranscriptLayout, TuiDrawState, TuiFrame};
 pub use renderers::{
     AsideRender, CallState, ChildCall, ContentKind, ContentRender, EntryRender, LookLine,
     OUTPUT_INDENT, RenderBatch, RenderContent, RenderInput, RenderKey, RenderOutput, RenderRequest,
@@ -107,7 +107,8 @@ pub use status::{
     AppStatus, AppStatusPartsExt, Side, StatusItem, StatusItems, StatusLine, StatusSystems, Tone,
 };
 pub use terminal::{
-    CopyToClipboard, RunInTerminal, TerminalExit, TerminalFocus, TerminalWrite, TuiTestScreen,
+    CopyToClipboard, ExternalScreen, RunInTerminal, TerminalExit, TerminalFocus, TerminalWrite,
+    TuiTestScreen,
 };
 pub use theme::Theme;
 pub use transcript::{PastEffects, Replaced};
@@ -182,6 +183,7 @@ impl Plugin for TuiViewPlugin {
         app.keeps_files("tui");
         app.init_resource::<render::FrameLayout>()
             .init_resource::<TuiFrame>()
+            .init_resource::<TuiDrawState>()
             .init_resource::<view::Notices>()
             .init_resource::<transcript::CallFacts>()
             .init_resource::<TerminalSize>()
@@ -206,7 +208,10 @@ impl Plugin for TuiViewPlugin {
                 )
                     .chain(),
             )
-            .add_systems(PreUpdate, input::run_keys)
+            .add_systems(
+                PreUpdate,
+                input::run_keys.in_set(TuiPreUpdateSystems::RunKeys),
+            )
             .add_systems(
                 TuiKeys,
                 input::clear_events
@@ -367,7 +372,7 @@ pub fn add_view(app: &mut App) {
                 )
                     .chain()
                     .in_set(TuiSystems::Render)
-                    .run_if(terminal::has_screen),
+                    .run_if(terminal::has_builtin_screen),
             ),
         )
         .add_systems(
@@ -395,7 +400,7 @@ pub fn add_view(app: &mut App) {
         .add_systems(
             Last,
             (
-                terminal::write_to_terminal.run_if(terminal::has_screen),
+                terminal::write_to_terminal.run_if(terminal::has_builtin_screen),
                 clipboard::copy_to_system.run_if(resource_exists::<terminal::Tui>),
             )
                 .after(bevy_app::OnAppExitSystems),
@@ -404,6 +409,31 @@ pub fn add_view(app: &mut App) {
         .add_observer(view::on_focus)
         .add_observer(view::on_scroll_to)
         .add_observer(transcript::note_agent_name);
+}
+
+/// Adds the view for an [`ExternalScreen`] front (such as a Bevy window)
+/// without opening a TTY: shared view systems, prompt history loading,
+/// syntax-grammar warm-up, external grid size sync, and direct rendering
+/// into `S::Res`.
+pub fn add_external_view<S: ExternalScreen>(app: &mut App) {
+    add_view(app);
+    app.init_resource::<terminal::ExternalScreenSize>()
+        .add_systems(PreStartup, history::load)
+        .add_systems(Startup, warm_up_highlight)
+        .add_systems(
+            PostUpdate,
+            terminal::sync_external_size::<S>.in_set(TuiSystems::Prepare),
+        )
+        .add_systems(
+            PostUpdate,
+            render::render_external::<S>
+                .in_set(TuiSystems::Render)
+                .run_if(resource_exists::<S::Res>),
+        );
+}
+
+fn warm_up_highlight() {
+    highlight::warm_up(std::thread::Builder::new());
 }
 
 /// The system that draws a failed build's note, in

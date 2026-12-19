@@ -46,7 +46,7 @@ pub(crate) struct ReloadBuild {
     /// In a mutex only to be `Sync`, as a resource is.
     process: Mutex<Process>,
     /// The agent that asked, whose model is told when the build fails.
-    agent: Entity,
+    agent: Option<Entity>,
     rebuild: Rebuild,
     lines: Receiver<String>,
     /// This build's output so far. Not read back from the build log, which
@@ -62,7 +62,7 @@ impl ReloadBuild {
     fn start(
         launcher: &std::ffi::OsStr,
         rebuild: Rebuild,
-        agent: Entity,
+        agent: Option<Entity>,
         wake: Wake,
         reader: Builder,
     ) -> std::io::Result<Self> {
@@ -307,7 +307,9 @@ fn drain_reload(
                 format!("The update failed{first}; this rig keeps running."),
             ));
         }
-        launcher::inform_build_failure(&mut commands, build.agent, output);
+        if let Some(agent) = build.agent {
+            launcher::inform_build_failure(&mut commands, agent, output);
+        }
         return;
     }
     let what = match build.rebuild {
@@ -325,18 +327,26 @@ fn drain_reload(
         ),
     ));
     let text = launcher::build_failure_message(&home, what, &output);
-    launcher::inform_build_failure(&mut commands, build.agent, text);
+    if let Some(agent) = build.agent {
+        launcher::inform_build_failure(&mut commands, agent, text);
+    }
 }
 
 /// Exits to reload once the build is ready and no turn runs, at most once.
 fn finish_reload(
     status: Res<ReloadStatus>,
     turns: Query<(), With<TurnOf>>,
+    front: Option<Res<super::FrontReload>>,
     mut exiting: Local<bool>,
     reason: Option<Res<ExitReason>>,
     mut commands: Commands,
 ) {
-    if !*exiting && reason.is_none() && *status == ReloadStatus::Ready && turns.is_empty() {
+    if front.is_none()
+        && !*exiting
+        && reason.is_none()
+        && *status == ReloadStatus::Ready
+        && turns.is_empty()
+    {
         *exiting = true;
         commands.trigger(Exit(ExitReason::Reload));
     }

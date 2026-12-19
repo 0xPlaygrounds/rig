@@ -1,8 +1,8 @@
-//! Isolated headless Wayland desktop plugin for the rig coding agent.
+//! Isolated hidden desktop plugin for the rig coding agent.
 //!
 //! On Linux, adds the `desktop` and `screen` tools and the `/desktop` slash command so an
 //! agent can launch, see, and drive graphical applications and browsers on a private headless
-//! Wayland compositor without disturbing the host display, focus, clipboard, or browser
+//! Wayland compositor or X11 server without disturbing the host display, focus, clipboard, or browser
 //! profile. On other targets the plugin adds nothing.
 //!
 //! ```no_run
@@ -15,9 +15,15 @@
 //! ```
 
 #[cfg(target_os = "linux")]
+mod engine;
+#[cfg(target_os = "linux")]
 mod error;
 #[cfg(target_os = "linux")]
+mod pixels;
+#[cfg(target_os = "linux")]
 mod plugin;
+#[cfg(target_os = "linux")]
+mod preview;
 #[cfg(target_os = "linux")]
 mod schema;
 #[cfg(target_os = "linux")]
@@ -26,19 +32,14 @@ mod supervise;
 mod sway_ipc;
 #[cfg(target_os = "linux")]
 mod wl;
+#[cfg(target_os = "linux")]
+mod x11;
 
 #[cfg(target_os = "linux")]
 pub use plugin::{
     DESKTOP_TOOL, DesktopElideSystems, DesktopGateSystems, DesktopGuardSystems, DesktopSettings,
     PLUGIN_NAME, SCREEN_TOOL, elide_conversation_screenshots,
 };
-
-#[cfg(target_os = "linux")]
-fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
 
 /// Optional rig-harness plugin providing the `desktop` and `screen` tools and `/desktop` on
 /// Linux. Elsewhere, where headless sway is not available, it adds nothing.

@@ -1,0 +1,22 @@
+[package]
+name = "rig-attach"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+publish = false
+readme = "README.md"
+description = "`rig attach`: a terminal front for a persistent Native Rig session, served by the same owner the graphical client attaches to."
+
+[lints]
+workspace = true
+
+[dependencies]
+bevy_ecs = { workspace = true }
+ratatui = { workspace = true }
+rig-harness = { path = "../../crates/rig-harness" }
+rig-native-client = { path = "../../crates/rig-native-client" }
+rig-session-protocol = { path = "../../crates/rig-session-protocol" }
+serde_json = { workspace = true }
+unicode-segmentation = { workspace = true }
+unicode-width = { workspace = true }

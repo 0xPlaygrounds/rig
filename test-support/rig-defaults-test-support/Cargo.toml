@@ -32,6 +32,10 @@ rig-inspect = { path = "../../plugins/rig-inspect" }
 rig-fold = { path = "../../plugins/rig-fold" }
 rig-bridge = { path = "../../plugins/rig-bridge" }
 rig-watch = { path = "../../plugins/rig-watch" }
+rig-attach = { path = "../../plugins/rig-attach" }
+rig-canvas = { path = "../../plugins/rig-canvas" }
+rig-native-host = { path = "../../plugins/rig-native-host" }
+rig-owner = { path = "../../plugins/rig-owner" }
 rig-hidden-desktop-wayland = { path = "../../plugins/rig-hidden-desktop-wayland" }
 rig-mcp-client = { path = "../../plugins/rig-mcp-client" }
 rig-acp = { path = "../../plugins/rig-acp" }

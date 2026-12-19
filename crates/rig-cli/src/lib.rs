@@ -69,6 +69,7 @@ Headless, for scripts and agents: `rig -p \"task\"` answers and exits,
 stdin; `rig help-agents` says how.
 
   rig                    Build the agent if needed and run it in a new session.
+  rig --terminal         Use the terminal even with the native front enabled.
   rig <command> [args…]  Build the agent if needed and run a plugin's command.
   rig build              Regenerate the agent project, build it, and stage the
                          new binary for the next start. The agent holds only
@@ -165,6 +166,7 @@ pub fn main() -> ExitCode {
             Ok(ExitCode::SUCCESS)
         }
         ["help", command] => Ok(help(&home, command)),
+        ["--terminal", rest @ ..] => run::with_front(launch, rest, safe, false),
         _ => run::run(launch, &args, safe),
     };
     result.unwrap_or_else(|failure| {

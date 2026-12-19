@@ -46,6 +46,16 @@ impl Plugin for ReloadPlugin {
     }
 }
 
+/// A sessionless front takes over the exit at Ready so it can hand off its workspace.
+#[derive(Resource)]
+pub struct FrontReload;
+
+/// Install the shared builder without installing an agent slash command.
+pub fn front_reload(app: &mut App) {
+    app.ensure_plugin(RebuildPlugin);
+    app.insert_resource(FrontReload);
+}
+
 /// [`ReloadStatus`], the rebuild's process and the restart.
 struct RebuildPlugin;
 
@@ -80,8 +90,8 @@ pub enum ReloadStatus {
     /// runs. `/reload cancel`, `/update cancel` or [`CancelReload`] drops
     /// it.
     Queued {
-        /// The agent that asked.
-        agent: Entity,
+        /// The agent that asked, or None for a sessionless front.
+        agent: Option<Entity>,
         /// What runs before the restart.
         rebuild: Rebuild,
     },
@@ -122,6 +132,15 @@ impl ReloadStatus {
     /// Queues a reload for `agent` that runs `rebuild` once no turn runs.
     /// Refused without the launcher, or with a reload queued or running.
     pub fn ask(&mut self, agent: Entity, rebuild: Rebuild) -> Result<(), &'static str> {
+        self.queue(Some(agent), rebuild)
+    }
+
+    /// Rebuild the front itself, not an attached agent.
+    pub fn ask_front(&mut self, _: &FrontReload) -> Result<(), &'static str> {
+        self.queue(None, Rebuild::Build)
+    }
+
+    fn queue(&mut self, agent: Option<Entity>, rebuild: Rebuild) -> Result<(), &'static str> {
         match self {
             ReloadStatus::Idle | ReloadStatus::Failed if harness_protocol::launcher().is_some() => {
                 *self = ReloadStatus::Queued { agent, rebuild };

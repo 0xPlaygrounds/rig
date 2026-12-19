@@ -1,0 +1,30 @@
+[package]
+name = "rig-native-voice"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+publish = false
+description = "Native Rig real voice subsystem: native cpal audio I/O, offline Silero VAD barge-in, 4-provider live adapter (GPT Live, OpenAI Realtime, Gemini Live, xAI Grok Voice), bounded retrospective utterance handles, runtime provider switching, and JSON action channels."
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+cpal = "0.17"
+rig-core = { path = "../rig-core", version = "0.48.0-rc.2", default-features = false, features = ["tungstenite", "rustls"] }
+rig-http = { path = "../rig-http", version = "0.48.0-rc.2", features = ["tungstenite-rustls"] }
+rig-vad = { path = "../rig-vad", version = "0.48.0-rc.2" }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+base64 = { workspace = true }
+rig-live-fakes = { path = "../../test-support/rig-live-fakes" }
+tokio = { workspace = true, features = ["full"] }

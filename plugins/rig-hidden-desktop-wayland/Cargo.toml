@@ -30,6 +30,7 @@ uuid = { workspace = true, features = ["v4"] }
 wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wayland-scanner = "0.31.2"
+x11rb = { version = "0.13.2", features = ["damage", "xfixes", "xtest"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rig-core = { workspace = true, features = ["test-utils"] }
