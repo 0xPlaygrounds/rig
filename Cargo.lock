@@ -14963,6 +14963,7 @@ version = "0.48.0-rc.2"
 dependencies = [
  "futures",
  "ort",
+ "ort-sys",
  "rig-core",
  "serde",
  "serde_json",
