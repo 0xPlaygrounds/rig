@@ -134,3 +134,146 @@ fn the_command_sends_to_a_numbered_workspace_without_moving_the_view() -> Result
     assert_eq!(tools::conversation(app.world_mut(), api).len(), 2);
     Ok(())
 }
+
+/// The terminal view with the workspace controls, drawn to a test screen.
+fn screen(width: u16, height: u16) -> App {
+    let (mut app, _) = app_on(&MemoryStore::default());
+    let model = Model::from_stream_turns([reply("received")]);
+    app.insert_resource(scripted_models([("test/model", &model)]))
+        .insert_resource(Invoked::default())
+        .add_plugins((
+            AgentPlugin,
+            SessionLogPlugin,
+            CurrentAgentPlugin,
+            CommandPlugin,
+            AskPlugin,
+            rig_harness::pick::PickPlugin,
+            rig_tui::TuiPlugin,
+            rig_tui::status::StatusLinePlugin,
+        ))
+        .init_resource::<Live>()
+        .init_resource::<VoiceLog>()
+        .init_resource::<workspaces::Keys>();
+    roster::install(&mut app);
+    workspaces::install(&mut app);
+    workspaces::install_bar(&mut app);
+    spawn_root(
+        app.world_mut(),
+        (Name::new("main"), ModelChoice("test/model".into())),
+    );
+    app.finish();
+    rig_tui::add_view(&mut app);
+    app.insert_resource(rig_tui::TuiTestScreen::new(width, height));
+    app.update();
+    app
+}
+
+/// The screen's rows after the frames that settle a change.
+fn rows(app: &mut App) -> Vec<String> {
+    app.update();
+    app.update();
+    app.world().resource::<rig_tui::TuiTestScreen>().rows()
+}
+
+/// The rows that show `label`.
+fn rows_with(rows: &[String], label: &str) -> Vec<usize> {
+    let found = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.contains(label));
+    found.map(|(at, _)| at).collect()
+}
+
+#[test]
+fn the_bar_is_drawn_in_rows_of_its_own_under_the_input() -> Result<(), String> {
+    let mut app = screen(72, 20);
+    let drawn = rows(&mut app);
+    let none: [usize; 0] = [];
+    assert_eq!(
+        rows_with(&drawn, "1:main"),
+        none,
+        "one workspace: {drawn:?}"
+    );
+
+    let api = create(app.world_mut(), "api", 2)?;
+    let drawn = rows(&mut app);
+    let last = drawn.len().saturating_sub(1);
+    // One row, the bottom one, and nothing of it in the status line above.
+    assert_eq!(rows_with(&drawn, "1:main"), [last], "{drawn:?}");
+    assert_eq!(rows_with(&drawn, "2:api"), [last], "{drawn:?}");
+
+    // A sub-agent on screen adds the agents' row under the workspaces' row.
+    let spec = AgentSpec {
+        name: "reviewer".into(),
+        ..Default::default()
+    };
+    let child = spawn(app.world_mut(), Origin::ChildOf(api), spec).map_err(|e| e.to_string())?;
+    workspaces::select(app.world_mut(), 2);
+    app.world_mut().resource_mut::<ShownAgent>().0 = Some(child);
+    let drawn = rows(&mut app);
+    let last = drawn.len().saturating_sub(1);
+    assert_eq!(
+        rows_with(&drawn, "2:api/child"),
+        [last.saturating_sub(1)],
+        "{drawn:?}"
+    );
+    assert_eq!(rows_with(&drawn, "reviewer"), [last], "{drawn:?}");
+
+    // Back to one workspace, the bar goes away.
+    workspaces::select(app.world_mut(), 1);
+    let closed = tools::call(app.world_mut(), "close_agent", &json!({"agent": 2}));
+    assert!(closed.starts_with("Closed"), "{closed}");
+    let drawn = rows(&mut app);
+    assert_eq!(rows_with(&drawn, "1:main"), none, "{drawn:?}");
+    Ok(())
+}
+
+#[test]
+fn a_bar_wider_than_the_terminal_keeps_the_current_workspace_in_view() -> Result<(), String> {
+    let mut app = screen(40, 20);
+    for number in 2..=9 {
+        create(app.world_mut(), &format!("workspace-{number}"), number)?;
+    }
+    for (number, cut_before, cut_after) in [(1, false, true), (5, true, true), (9, true, false)] {
+        workspaces::select(app.world_mut(), number);
+        let drawn = rows(&mut app);
+        let bar = drawn.last().cloned().unwrap_or_default();
+        let current = match number {
+            1 => "1:main".to_owned(),
+            _ => format!("{number}:workspace-{number}"),
+        };
+        assert!(bar.contains(&current), "{number}: {bar:?}");
+        assert_eq!(bar.contains('‹'), cut_before, "{number}: {bar:?}");
+        assert_eq!(bar.contains('›'), cut_after, "{number}: {bar:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_terminal_is_asked_to_notify_once_for_a_background_question() -> Result<(), String> {
+    let mut app = screen(72, 20);
+    let api = create(app.world_mut(), "api", 2)?;
+    let asked = |app: &App| {
+        let written = app.world().resource::<rig_tui::TuiTestScreen>().written();
+        String::from_utf8_lossy(written)
+            .matches("\u{1b}]9;")
+            .count()
+    };
+    rows(&mut app);
+    assert_eq!(asked(&app), 0);
+    let ask = app
+        .world_mut()
+        .spawn((Ask::yes_no("deploy?"), ForAgent(api)))
+        .id();
+    rows(&mut app);
+    rows(&mut app);
+    assert_eq!(asked(&app), 1, "once, however many frames pass");
+    // A question of the workspace on screen needs no notification.
+    app.world_mut().despawn(ask);
+    let main = roster::resolve(app.world_mut(), Some(1))?;
+    app.world_mut()
+        .spawn((Ask::yes_no("here?"), ForAgent(main)));
+    rows(&mut app);
+    assert_eq!(asked(&app), 1);
+    Ok(())
+}

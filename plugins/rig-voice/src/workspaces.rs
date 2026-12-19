@@ -423,7 +423,7 @@ use rig_tui::{
 /// for none, and whether the terminal is asked to notify.
 #[derive(Resource, Default, serde::Deserialize, Clone)]
 #[serde(default, deny_unknown_fields)]
-struct Keys {
+pub(crate) struct Keys {
     next: Option<String>,
     prev: Option<String>,
     close: Option<String>,
@@ -436,7 +436,7 @@ struct Keys {
     notify: Option<bool>,
 }
 
-fn install_bar(app: &mut App) {
+pub(crate) fn install_bar(app: &mut App) {
     let keys = app.world().resource::<Keys>().clone();
     for (action, key) in [
         ("prev", keys.prev.as_deref().unwrap_or("f6")),
