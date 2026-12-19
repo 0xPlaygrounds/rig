@@ -190,7 +190,9 @@ fn recover_permission_before_two_followups_once() -> Result<(), String> {
     burst.observe(&caption(" ask him", false));
     burst.observe(&end(8, ReplyStatus::Completed));
     burst.observe(&caption("What did I just ask him to do?", true));
-    let note = burst.settle(&trace).ok_or("missed permission")?;
+    let Some(FollowUp::Recover(note)) = burst.settle(&trace) else {
+        return Err("missed permission".into());
+    };
     assert!(note.contains("1. Yeah, allow it. 2. Hey bud, were you listening? 3. What did I just ask him to do? Since then you called: no tools"));
     assert_eq!(burst.settle(&trace), None);
     burst.observe(&said(9));
@@ -222,7 +224,9 @@ fn recover_switch_without_repeating_dispatch() -> Result<(), String> {
     burst.observe(&LiveEvent::<()>::ReplyStarted { reply: 14 });
     burst.observe(&said(14));
     burst.observe(&end(14, ReplyStatus::Completed));
-    let note = burst.settle(&Trace::default()).ok_or("missed switch")?;
+    let Some(FollowUp::Recover(note)) = burst.settle(&Trace::default()) else {
+        return Err("missed switch".into());
+    };
     assert!(note.contains("2. Go to agent four."));
     assert!(note.contains(r#"5. Don't switch. Since then you called: send_prompt {"agent":3"#));
     Ok(())
@@ -241,7 +245,9 @@ fn normal_turn_is_forgotten_and_fully_handled_burst_lists_both_calls() -> Result
     burst.observe(&call(2, "list_agents", "{}"));
     burst.observe(&call(2, "switch_agent", r#"{"agent":2}"#));
     burst.observe(&end(2, ReplyStatus::Completed));
-    let note = burst.settle(&trace).ok_or("missing reconciliation")?;
+    let Some(FollowUp::Recover(note)) = burst.settle(&trace) else {
+        return Err("missing reconciliation".into());
+    };
     assert!(!note.contains("Hello"));
     assert!(note.contains(r#"list_agents {}; switch_agent {"agent":2}"#));
     assert!(note.contains("If nothing is missing, say nothing."));
@@ -261,5 +267,83 @@ fn empty_cut_alone_is_enough_but_an_interrupted_spoken_reply_is_not() {
         burst.observe(&said(2));
         burst.observe(&end(2, ReplyStatus::Completed));
         assert_eq!(burst.settle(&Trace::default()).is_some(), expected);
+    }
+}
+
+#[test]
+fn claims_are_direct_actions_not_recaps_questions_or_status() {
+    for claim in [
+        "All right, switching over to agent 2 now.",
+        "Switched to agent 2, called \"api\".",
+        "Sent that to agent 3.",
+        "You're now on agent 4.",
+        "Now on agent 4.",
+        "I'm sending it now.",
+        "I just stopped it.",
+        "Stopping agent 4.",
+        "Allowed it.",
+        "DENIED.",
+        "I’ve answered that question.",
+        "Created agent 5.",
+    ] {
+        assert!(claims_action(claim), "{claim}");
+    }
+    for other in [
+        "You asked agent 2 to run sleep 25…",
+        "Agent 2 finished, and its answer was: pineapple.",
+        "You're on agent 4 right now.",
+        "Agent 3 is asking to run the pwd shell command. Do you want to allow it or deny it?",
+        "You asked me to switch, so I switched to agent 2.",
+        "I can send that to agent 3.",
+        "Agent 2 stopped.",
+    ] {
+        assert!(!claims_action(other), "{other}");
+    }
+}
+
+#[test]
+fn check_a_completed_claim_once_unless_called_or_recovering() {
+    let trace = Trace::default();
+    let text = "All right, switching over to agent 2 now.";
+    let mut burst = Burst::default();
+    for (called, recovering, status) in [
+        (false, false, ReplyStatus::Completed),
+        (true, false, ReplyStatus::Completed),
+        (false, true, ReplyStatus::Completed),
+        (false, false, ReplyStatus::Cut),
+    ] {
+        burst.observe(&LiveEvent::<()>::ReplyStarted { reply: 1 });
+        burst.observe(&heard("Switch to agent number two."));
+        if recovering {
+            burst.observe(&heard("Were you listening?"));
+        }
+        if called {
+            burst.observe(&call(1, "switch_agent", r#"{"agent":2}"#));
+        }
+        burst.observe(&LiveEvent::<()>::Said {
+            reply: 1,
+            item: None,
+            content_index: None,
+            text: "All right,".into(),
+            done: false,
+        });
+        burst.observe(&end(1, status.clone()));
+        // The whole caption can arrive after response.done.
+        burst.observe(&LiveEvent::<()>::Said {
+            reply: 1,
+            item: None,
+            content_index: None,
+            text: text.into(),
+            done: true,
+        });
+        let action = burst.settle(&trace);
+        if called || status == ReplyStatus::Cut {
+            assert_eq!(action, None);
+        } else if recovering {
+            assert!(matches!(action, Some(FollowUp::Recover(_))));
+        } else {
+            assert_eq!(action, Some(FollowUp::Check(text.into())));
+        }
+        assert_eq!(burst.settle(&trace), None);
     }
 }

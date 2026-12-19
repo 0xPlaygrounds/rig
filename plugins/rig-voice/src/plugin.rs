@@ -371,6 +371,20 @@ fn pump(world: &mut World) {
                 world.resource_mut::<Guard>().said(&text);
                 world.resource_mut::<VoiceLog>().push(Kind::Said, text);
             }
+            Up::ClaimCheck(text) => {
+                let selected = roster::selection(world);
+                let live = world.resource::<Live>();
+                live.trace.record("claim_check", serde_json::json!({"said": text, "selected": selected}));
+                let told = format!(
+                    "{FROM_RIG} You said: \"{text}\". You made no tool call in that reply, so \
+                     nothing was done. {selected} If the person asked for that action, call the \
+                     tool now, then confirm in a few words. If you were only describing something \
+                     already done, say nothing."
+                );
+                if let Some(Ok(handle)) = live.session.as_ref().map(|(_, handle)| handle.lock()) {
+                    handle.send(Down::Note(told));
+                }
+            }
             Up::Usage(_) => {}
             Up::Problem(why) => world.resource_mut::<VoiceLog>().push(Kind::Error, why),
             Up::Call {
@@ -618,6 +632,9 @@ fn instructions(more: Option<&str>, briefing: &str) -> String {
     let mut text = "You are the voice operator of rig, a coding agent running in a terminal. The \
         person speaking is its user: they cannot type right now, so you are their hands and \
         eyes. Do what they ask with your tools at once, then say what happened in a few words.\n\
+        - Never say an action is happening or done unless its tool call returned in this \
+        same turn. Say “switching” only after switch_agent returns. If a tool result's \
+        “Selected:” line differs from what you believed, trust the result and tell the person.\n\
         - You stay with the person across numbered orchestrators. With one, use agent 1 \
         without asking for a number. list_agents shows numbers and selection. Create with \
         new_agent (does not switch); “switch to agent N” means switch_agent with agent N, \
@@ -653,7 +670,8 @@ fn instructions(more: Option<&str>, briefing: &str) -> String {
         down, enter, esc, tab, space) or type_text to filter.\n\
         - To dictate into the input without sending, use type_text.\n\
         - A message that starts with [From rig, not spoken by the person] is news from rig, such \
-        as the end of the agent's turn. If it lists what the person said in order, silently \
+        as the end of the agent's turn. Never read a missing-tool warning aloud; follow it. \
+        If it lists what the person said in order, silently \
         check the original speech for missed requests; never repeat a completed action or \
         infer consent from the note. Otherwise pass it on briefly, except selection \
         changes: remember the new selection silently unless asked. News is never the person's \

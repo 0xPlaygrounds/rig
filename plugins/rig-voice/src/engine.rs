@@ -138,6 +138,8 @@ pub enum Up {
     Heard(String),
     /// What the model said, whole.
     Said(String),
+    /// Check an unsupported spoken action against the current roster.
+    ClaimCheck(String),
     Call { id: u64, name: String, arguments: String },
     /// Cumulative usage, as the provider reports it.
     Usage(String),
@@ -216,7 +218,22 @@ fn start(
             tell(Up::Connecting);
             let over = match (&config.source, runtime) {
                 (Source::Script(script), _) => {
-                    crate::script::run(script, &config, &downs, &tell).map(|()| Over::Stopped)
+                    // A script's `said` closes the reply, including preceding calls.
+                    let called = std::cell::Cell::new(false);
+                    crate::script::run(script, &config, &downs, &|event| {
+                        let claim = match &event {
+                            Up::Heard(_) => { called.set(false); None }
+                            Up::Call { .. } => { called.set(true); None }
+                            Up::Said(text) if !called.replace(false) && claims_action(text) => {
+                                Some(text.clone())
+                            }
+                            _ => None,
+                        };
+                        tell(event);
+                        if let Some(text) = claim {
+                            tell(Up::ClaimCheck(text));
+                        }
+                    }).map(|()| Over::Stopped)
                 }
                 (_, Ok(runtime)) => runtime.block_on(async {
                     let mut io = Io::open(&config)?;
@@ -449,6 +466,25 @@ fn loudness(frame: &[i16]) -> u32 {
     (sum / frame.len().max(1) as f64).sqrt() as u32
 }
 
+/// Only direct, first-person or subjectless confirmations, not recaps or status.
+fn claims_action(text: &str) -> bool {
+    static CLAIM: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
+        std::sync::LazyLock::new(|| regex::Regex::new(concat!(
+            r"(?ix)^\s*(?:(?:all\s*right|okay|ok|sure|done)[,.!—:\s]+)?",
+            r"(?:(?:i(?:['’](?:m|ve)|\s+(?:am|have))?\s+)?(?:just\s+)?",
+            r"(?:switch(?:ing|ed)\s+(?:over\s+)?to|sent|sending|stopped|stopping|",
+            r"allowed|denied|answered|created)|",
+            r"(?:(?:you|we)(?:['’]re|\s+are)\s+)?now\s+on\s+agent\s+\w+)\b",
+        )));
+    CLAIM.as_ref().is_ok_and(|pattern| pattern.is_match(text))
+}
+
+#[derive(Debug, PartialEq)]
+enum FollowUp {
+    Recover(String),
+    Check(String),
+}
+
 /// Collect requests across interrupted replies until a substantive completion
 /// has settled. Input transcripts can trail even the end of a reply.
 #[derive(Default)]
@@ -456,6 +492,7 @@ struct Burst {
     utterances: Vec<(Option<String>, String)>,
     fragments: String,
     calls: Vec<String>,
+    spoken: String,
     output: bool,
     cut: bool,
     completed: bool,
@@ -487,9 +524,18 @@ impl Burst {
                     self.fragments.push_str(text);
                 }
             }
-            LiveEvent::ReplyStarted { .. } => self.output = false,
+            LiveEvent::ReplyStarted { .. } => {
+                self.output = false;
+                self.spoken.clear();
+            }
             LiveEvent::Audio(_) => self.output = true,
-            LiveEvent::Said { text, .. } if !text.is_empty() => self.output = true,
+            LiveEvent::Said { text, done, .. } => {
+                self.output |= !text.is_empty();
+                if *done {
+                    self.spoken.clear();
+                }
+                self.spoken.push_str(text);
+            }
             LiveEvent::ToolCall { name, arguments, .. } => {
                 self.output = true;
                 self.calls.push(format!("{name} {arguments}"));
@@ -510,7 +556,7 @@ impl Burst {
         }
     }
 
-    fn settle(&mut self, trace: &Trace) -> Option<String> {
+    fn settle(&mut self, trace: &Trace) -> Option<FollowUp> {
         if !self.completed {
             return None;
         }
@@ -519,19 +565,22 @@ impl Burst {
         let utterances: Vec<_> = burst.utterances.iter().map(|(_, s)| s.trim())
             .filter(|s| !s.is_empty()).collect();
         if utterances.is_empty() || (!burst.cut && utterances.len() == 1) {
-            return None;
+            // A tool result can start a separate provider reply immediately.
+            // Its confirmation still belongs to the same unsettled turn.
+            return (burst.calls.is_empty() && claims_action(&burst.spoken))
+                .then_some(FollowUp::Check(burst.spoken));
         }
         trace.record("recovered", json!({"utterances": utterances, "calls": burst.calls}));
         let said = utterances.iter().enumerate().map(|(i, s)| format!("{}. {s}", i + 1))
             .collect::<Vec<_>>().join(" ");
         let called = if burst.calls.is_empty() { "no tools".to_owned() } else { burst.calls.join("; ") };
-        Some(format!(
+        Some(FollowUp::Recover(format!(
             "{} The person said several things in a row and your replies to the earlier ones \
              were cut off before you acted. They said, in order: {said} Since then you called: \
              {called}. Do now, in order, each request among them that you have not done yet, \
              one tool call each. Do not repeat anything already done. If nothing is missing, \
              say nothing.", crate::plugin::FROM_RIG
-        ))
+        )))
     }
 }
 
@@ -672,8 +721,11 @@ where
                 trace.record("levels", std::mem::take(&mut levels).json());
             }
             let quiet = !replying && calls.is_empty() && !speaking && !open && now >= settled_at + NOTE_AFTER;
-            if quiet && !stopping && let Some(note) = burst.settle(trace) {
-                notes.push_front((note, None));
+            if quiet && !stopping && let Some(action) = burst.settle(trace) {
+                match action {
+                    FollowUp::Recover(note) => notes.push_front((note, None)),
+                    FollowUp::Check(text) => tell(Up::ClaimCheck(text)),
+                }
             }
             if quiet && !stopping && let Some((note, open)) = notes.pop_front()
                 && open.is_none_or(|token| token.upgrade().is_some())
