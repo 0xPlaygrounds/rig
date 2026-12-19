@@ -1,39 +1,574 @@
 [package]
-name = "rig-voice"
-version = "0.1.0"
-edition = "2024"
-publish = false
+name = "rig"
+version.workspace = true
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = "MIT"
+readme = "README.md"
+description = "An opinionated library for building LLM powered applications."
+repository = "https://github.com/0xPlaygrounds/rig"
+# Examples now live in their own packages under `examples/*`; don't auto-discover
+# them as examples of this crate.
+autoexamples = false
+# The published tarball no longer sweeps the provider cassettes: they live with
+# the engine that reads them (`crates/rig-cassette/fixtures/cassettes`), which
+# Cargo skips here because it is its own package.
+#
+# This manifest is both the workspace root and the `rig` facade package, so the
+# package directory is the whole repository and `cargo package` sweeps it: CI
+# workflows, README artwork, the Nix flake, release tooling, `examples/` data
+# and a `tests/` tree that cannot compile from the tarball at all, since its
+# `rig-test-support` dev dependency is path-only and Cargo strips it when
+# publishing. The facade's own source is one file of re-exports.
+#
+# An allowlist, not an exclude list (#2349): "not shipped" is the safe default,
+# so this does not need extending every time the repository grows a directory,
+# and it is the only form that keeps out untracked-but-unignored files - cargo
+# packages whatever happens to be lying next to the manifest at publish time.
+#
+# NOTE: this is [package].include and must stay ABOVE the [workspace] header.
+# Below it, it parses as `workspace.include` and is ignored with only an
+# unused-key warning. The `exclude` further down is [workspace].exclude, which
+# is member discovery - a different key. `include` and `exclude` cannot coexist
+# on [package]: `include` wins and `exclude` goes inert.
+#
+# Patterns need the leading `/`. Cargo's globs are gitignore-style and match at
+# any depth, so an unanchored "README.md" would also pull in
+# `examples/README.md` and `tests/README.md`.
+#
+# LICENSE must be listed explicitly: `license = "MIT"` is an SPDX expression,
+# not `license-file`, so cargo does not add the file on its own.
+#
+# Packaging emits a `warning: ignoring test 'x'` line per test target. Do NOT
+# silence those with `autotests = false`: that stops local discovery too and
+# recreates the "tests run in no CI job" hole in the `default-members` comment
+# below (#2258). `cargo xtask check-packaging` gates the result.
+include = [
+    "/src/**",
+    "/README.md",
+    "/LICENSE",
+    "/CHANGELOG.md",
+    "/MIGRATING.md",
+    # Referenced by README.md, which registries render from the tarball. Every
+    # other img/ file (generators, the gear accent, old logos) stays out.
+    "/img/pixel-logo/blade-zoom-dark.webp",
+    "/img/pixel-logo/blade-zoom-light.webp",
+    "/img/pixel-logo/blade-zoom-dark-still.webp",
+    "/img/pixel-logo/blade-zoom-light-still.webp",
+    "/img/built-by-playgrounds.svg",
+    "/img/ryzome-badge.svg",
+]
 
-# Its own workspace for now: not yet a member of the rig workspace, so the
-# workspace lints and lockfile do not cover it. See README.md.
+# docs.rs builds with a current nightly, on which `surrealdb`'s `diskann`
+# dependency does not compile, so every feature but `surrealdb` is documented.
+# `cargo xtask check-packaging` requires the list to cover every other feature.
+[package.metadata.docs.rs]
+features = [
+    "agent",
+    "bedrock",
+    "candle",
+    "cassette",
+    "cli",
+    "derive",
+    "epub",
+    "fastembed",
+    "fastembed-hf-hub",
+    "fastembed-ort-download-binaries",
+    "gemini-grpc",
+    "helixdb",
+    "lancedb",
+    "memory",
+    "milvus",
+    "mongodb",
+    "native-tls",
+    "neo4j",
+    "pdf",
+    "postgres",
+    "qdrant",
+    "reqwest",
+    "reqwest-middleware",
+    "reqwest-middleware-native-tls",
+    "reqwest-middleware-rustls",
+    "rmcp",
+    "rustls",
+    "s3vectors",
+    "scylladb",
+    "socks",
+    "sqlite",
+    "test-utils",
+    "typesafeai",
+    "vad",
+    "vectorize",
+    "vertexai",
+    "webrtc",
+    "websocket",
+    "websocket-native-tls",
+    "websocket-rustls",
+]
+rustdoc-args = ["--cfg", "docsrs"]
+
 [workspace]
+resolver = "3"
+members = [
+    "crates/*",
+    # The rig agent's plugin crates, built on rig-harness's public API.
+    "plugins/*",
+    # The plugin corpus: plugins written to shape and prove the kernel.
+    "corpus/*",
+    "crates/rig-cassette/tests/minimal",
+    "examples/*",
+    "xtask",
+    "test-support/service-tests",
+    "test-support/rig-test-support",
+    "test-support/rig-history-conformance",
+    "test-support/rig-harness-test-support",
+    "test-support/rig-defaults-test-support",
+    "test-support/rig-live-fakes",
+]
+# The root manifest is itself the `rig` facade package, so without an
+# explicit `default-members` a bare `cargo nextest run` resolved to the
+# facade alone and every `crates/*` unit test ran only where a CI step named
+# its package (#2258: ~1,200 rig-core lib unit tests executed in no step).
+# The default set is the facade plus the crates whose unit tests must always
+# run; the service-backed vector-store integrations and examples stay
+# opt-in.
+# rig-derive is deliberately absent: a proc-macro crate's test binary links
+# libstd dynamically, which breaks under toolchains installed without the
+# dylib component. Absent from the default set is not absent from CI — its
+# own suite (trybuild cases and the dependency-rename fixtures) runs in the
+# `stable / test rig-derive` job, which names `-p rig-derive` explicitly, and
+# the macro-hygiene consumer runs in the `test guards` job's
+# `macro-hygiene` check (the `macro_hygiene` suite of rig-core's tests). Both are required for
+# this exclusion to stay honest: until the first existed, every test in
+# rig-derive ran nowhere.
+# The nested cassette runner is selected separately by bus-verification:
+# default-member feature unification defeats its minimal JSON graph.
+default-members = [
+    ".",
+    "crates/rig-core",
+    "crates/rig-cassette",
+    "crates/rig-agent",
+    "crates/rig-http",
+    "crates/rig-reqwest",
+    "crates/rig-typesafeai",
+    "crates/rig-bedrock",
+    "crates/rig-candle",
+    "crates/rig-gemini-grpc",
+    "test-support/service-tests",
+    "test-support/rig-test-support",
+    "test-support/rig-history-conformance",
+    "test-support/rig-live-fakes",
+    # The design record's Frozen API programs: clippy compiles them.
+    "examples/frozen_api",
+]
+exclude = [
+    # Only the generated changelog remains.
+    "crates/rig-tungstenite",
+    # A prototype built as a user plugin, in a workspace of its own for now.
+    "plugins/rig-voice",
+    # Data/infra dirs under examples/ that are not Cargo packages.
+    "examples/documents",
+    "examples/otel",
+]
+
+[workspace.lints.clippy]
+dbg_macro = "forbid"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+expect_used = "deny"
+expect_fun_call = "deny"
+indexing_slicing = "deny"
+panic = "deny"
+panic_in_result_fn = "deny"
+todo = "forbid"
+unimplemented = "forbid"
+unreachable = "deny"
+unwrap_used = "deny"
+
+# Size and shape heuristics, not correctness: in this tree each one only ever
+# produced a suppression, a box inside a public enum variant, or a type alias
+# that shortened a signature instead of naming a concept.
+large_enum_variant = "allow"
+result_large_err = "allow"
+type_complexity = "allow"
+too_many_arguments = "allow"
+should_implement_trait = "allow"
+
+# Line tables keep file and line numbers in backtraces of workspace code while
+# emitting far less debuginfo, so linking the test binaries is faster.
+[profile.dev]
+debug = "line-tables-only"
+
+# Dependency debuginfo dominates the target directory and link time, and
+# dependency frames are rarely read. DEVELOPING.md shows how to restore it.
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = true
+opt-level = "s"
+
+
+[workspace.package]
+version = "0.48.0-rc.2"
+edition = "2024"
+# The toolchain in rust-toolchain.toml, the only one CI builds with.
+rust-version = "1.97.1"
+
+[workspace.dependencies]
+# Every requirement below is a FLOOR, not a pin: `tokio = "1"` means `^1`,
+# and a downstream resolves anywhere inside that range — usually to whatever
+# its own lockfile already holds. So each floor is the lowest version rig's
+# own code needs, to the best it can be verified: a bare major (or `0.minor`)
+# where rig uses only long-stable API, and `major.minor[.patch]` only where a
+# feature or API rig relies on first appeared (each such floor says which).
+# Do not raise a floor because a newer release exists — Dependabot is
+# configured (`versioning-strategy: increase-if-necessary`) to move only
+# `Cargo.lock` for in-range releases, and every rig release used to ship the
+# raised floors, forcing downstream users to `cargo update` a dozen crates
+# just to take a point release (#2195). Raise a floor when rig starts using
+# an API the old floor lacks, and say so in the changelog.
+# `scripts/check-dependency-floors.py` (CI: `stable / dependency floors`)
+# downgrades every direct dependency to its floor and builds the workspace,
+# so a floor that has silently rotted fails there rather than downstream.
+#
+# The `rig` facade is the workspace-root package; examples depend on it via
+# `rig.workspace = true` (add per-example features at the use site).
+rig = { path = ".", version = "0.48.0-rc.2" }
+rig-agent = { path = "crates/rig-agent", version = "0.48.0-rc.2" }
+rig-reqwest = { path = "crates/rig-reqwest", version = "0.48.0-rc.2" }
+rig-rmcp = { path = "crates/rig-rmcp", version = "0.48.0-rc.2" }
+rig-core = { path = "crates/rig-core", version = "0.48.0-rc.2" }
+rig-cassette = { path = "crates/rig-cassette", version = "0.48.0-rc.2", default-features = false }
+anyhow = "1"
+arrow-array = "58"
+# 58.2: decodes `FixedSizeList` columns, which rig-lancedb inserts embeddings through.
+arrow-json = "58.2"
+assert_fs = "1"
+# 2.3: `force_send`, which Bevy Remote answers an in-process request with
+# (`BrpMessage::sender`).
+async-channel = "2.3"
+async-stream = "0.3"
+axum = "0.8"
+aws-config = { version = "1", default-features = false }
+# 1.124: `OutputConfig`/`ServiceTier`/citations types rig-bedrock maps.
+aws-sdk-bedrockruntime = { version = "1.124", default-features = false }
+aws-smithy-eventstream = "0.61"
+aws-smithy-http-client = { version = "1", default-features = false }
+aws-smithy-runtime-api = "1"
+aws-smithy-types = "1"
+base64 = "0.23.1"
+# Bevy is pinned exactly: a Bevy plugin only links against the one Bevy
+# version of its app, and rig-harness is the app. `bevy_tasks` is also the
+# runtime-agnostic executor of the `agent_no_tokio` example. crates.io, never
+# git; the tooling check verifies Bevy sources, and that these requirements
+# are `rig_harness_protocol::BEVY_VERSION`, the version the launcher enforces.
+# `bevy` itself only for `MinimalPlugins` (in `bevy_internal`, no feature
+# needed); default features off keeps render, window and audio out.
+# `bevy_remote` without `http`, `bevy_asset` or `bevy_render`: in-process
+# BRP only, never a server. `reflect_documentation` puts doc comments in
+# the type registry.
+bevy = { version = "=0.20.1", default-features = false }
+bevy_app = { version = "=0.20.1", default-features = false, features = ["std", "bevy_reflect", "reflect_auto_register"] }
+bevy_ecs = { version = "=0.20.1", default-features = false, features = ["std", "multi_threaded", "bevy_reflect", "reflect_auto_register"] }
+bevy_log = "=0.20.1"
+bevy_reflect = { version = "=0.20.1", default-features = false, features = ["std", "auto_register_inventory", "reflect_documentation"] }
+bevy_remote = { version = "=0.20.1", default-features = false }
+bevy_tasks = { version = "=0.20.1", default-features = false, features = ["multi_threaded"] }
+bevy_time = { version = "=0.20.1", default-features = false, features = ["std", "bevy_reflect"] }
+bytes = "1"
+candle-core = "0.11.1"
+candle-nn = "0.11.1"
+candle-transformers = "0.11.1"
+chrono = "0.4"
+convert_case = "0.11"
+crossbeam-channel = "0.5.15"
+crossterm = "0.29"
+# Benchmarks (`benches/`, compiled in CI, never run there). 0.1.15: timings
+# net of the allocation counter (`AllocProfiler`).
+divan = "0.1.15"
+ctrlc = "3.4.4"
+dotenvy = "0.15"
+epub = "2.1.6"
+# 4.5: the `hf-hub-*` feature split rig-fastembed forwards.
+fastembed = { version = "4.5", default-features = false }
+fastrand = "2"
+futures = "0.3"
+futures-timer = "3"
+glob = "0.3"
+google-cloud-auth = "1"
+# 1.15: `streaming::ResponseStream`.
+google-cloud-gax = "1.15"
+# 1.7: `ThinkingLevel`, `ImageConfig`, `FunctionResponse{Blob,FileData}`.
+# 1.8: `generate_content_response::UsageMetadata::tool_use_prompt_tokens_details`.
+# 1.17: `PredictionService::stream_generate_content`.
+# `default-rustls-provider`: required with `default-features = false` in 1.17+
+# so the SDK installs a rustls crypto provider for TLS calls.
+google-cloud-aiplatform-v1 = { version = "1.17", default-features = false, features = [
+    "default-rustls-provider",
+    "prediction-service",
+] }
+hmac = "0.13"
+http = "1"
+http-body = "1"
+httpdate = "1"
+# 0.8.2: `Recording::export_async` (cassette harness).
+httpmock = "0.8.2"
+ignore = "0.4.25"
+# Decodes the JPEG frames of rig-candle's pose test and example.
+image = { version = "0.25.10", default-features = false }
+indexmap = "2"
+lancedb = { version = "0.30", default-features = false }
+libc = "0.2.186"
+log = "0.4"
+lopdf = { version = "0.44", default-features = false, features = ["rayon"] }
+memchr = "2"
+mime = "0.3"
+mime_guess = "2"
+# 3.4.1: `Client::append_metadata`, which rig-mongodb tags its handshake with.
+mongodb = "3.4.1"
+neo4rs = "0.8"
+# rig-tools' `Local::watch`: file events instead of polling.
+notify = "8"
+opentelemetry = "0.32"
+opentelemetry-otlp = "0.32"
+opentelemetry_sdk = "0.32"
+ordered-float = "5"
+ort = { version = "=2.0.0-rc.9", default-features = false }
+# 0.4.2: the first release whose `sqlx` feature accepts sqlx 0.9.
+pgvector = "0.4.2"
+proc-macro2 = "1"
+pulldown-cmark = { version = "0.13", default-features = false }
+# 1.10: the `Qdrant` client, `Payload`, and the query/upsert builders.
+qdrant-client = { version = "1.10", default-features = false, features = [
+    "serde",
+] }
+quick-xml = "0.41"
+quote = "1"
+ratatui = "0.30.2"
+ratatui-core = { version = "0.1.2", features = ["std"] }
+redis = "1"
+regex = "1.12.3"
+reqwest = { version = "0.13", default-features = false }
+reqwest-middleware = { version = "0.5", default-features = false }
+reqwest-retry = "0.9"
+rmcp = "3.9"
+url = "2"
+# Decoding the user and password of a session database URL.
+percent-encoding = "2"
+rusqlite = "0.32"
+scylla = "1"
+schemars = "1"
+serde = "1.0.181"
+serde_yaml = "0.9"
+# 1.0.54: the `float_roundtrip` feature.
+serde_json = "1.0.54"
+safetensors = "0.8"
+sha2 = "0.11.1"
+signal-hook = "0.4.6"
+# 0.6.3: the version tokio resolves to; `all` holds `set_tcp_notsent_lowat`.
+socket2 = "0.6.3"
+similar = "3.2.1"
+syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy"] }
+terminal-colorsaurus = "1.0"
+two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
+serde_path_to_error = "0.1"
+sqlite-vec = "0.1"
+# Members name the features they use; the defaults add macros, migrations and `any`.
+sqlx = { version = "0.9", default-features = false }
+# At least 3.2.5: earlier releases no longer build against the newest
+# `surrealdb-core` their requirement accepts.
+surrealdb = "3.3.5"
+syn = "3"
+term_size = "0.3"
+testcontainers = "0.28.0"
+textwrap = "0.16"
+thiserror = "2"
+tokio = "1"
+tokio-rusqlite = { version = "0.6", default-features = false }
+tokio-test = "0.4"
+tokio-tungstenite = { version = "0.29", default-features = false }
+toml = "1"
+toml_edit = "0.25"
+tokenizers = { version = "0.23", default-features = false }
+tonic = "0.14"
+tonic-build = "0.14"
+tonic-prost = "0.14"
+tonic-prost-build = "0.14"
+prost = "0.14"
+prost-reflect = { version = "0.16", features = ["serde"] }
+prost-types = "0.14"
+tracing = "0.1"
+# 0.2.5: `Instrumented<S>: Stream` under `futures-03` for futures 0.3 stable.
+tracing-futures = "0.2.5"
+tracing-opentelemetry = "0.33"
+tracing-subscriber = "0.3"
+unicode-segmentation = "1.13"
+unicode-width = "0.2"
+uuid = "1"
+wasm-bindgen-futures = "0.4"
+wasm-bindgen = "0.2"
+web-time = "1"
+webpki-root-certs = "1"
+
+[workspace.metadata.cargo-autoinherit]
+# Skip cargo-autoinherit for these packages
+exclude-members = ["crates/rig-core", "crates/rig-derive"]
+
+[lints]
+workspace = true
+
+# The launcher (rig-cli), so `cargo install rig` installs the `rig` command.
+# `doc = false`: it shares the library's name, so its docs would overwrite the
+# library's.
+[[bin]]
+name = "rig"
+path = "src/main.rs"
+required-features = ["cli"]
+doc = false
 
 [dependencies]
-rig-harness = "0.48.0-rc.2"
-rig-tui = "0.48.0-rc.2"
-# The WebSocket backend of the live sessions.
-rig-http = { version = "0.48.0-rc.2", features = ["tungstenite-rustls"] }
-bevy_ecs = { version = "0.20", default-features = false }
-bevy_reflect = { version = "0.20", default-features = false }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-regex = "1"
-# The default microphone and speaker.
-cpal = "0.17"
-tokio = { version = "1", features = ["rt", "time"] }
-futures = "0.3"
+rig-typesafeai = { path = "crates/rig-typesafeai", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-core = { path = "crates/rig-core", version = "0.48.0-rc.2", default-features = false }
+rig-cassette = { path = "crates/rig-cassette", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-reqwest = { path = "crates/rig-reqwest", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-agent = { path = "crates/rig-agent", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-rmcp = { path = "crates/rig-rmcp", version = "0.48.0-rc.2", optional = true }
+rig-bedrock = { path = "crates/rig-bedrock", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-candle = { path = "crates/rig-candle", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-fastembed = { path = "crates/rig-fastembed", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-gemini-grpc = { path = "crates/rig-gemini-grpc", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-helixdb = { path = "crates/rig-helixdb", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-lancedb = { path = "crates/rig-lancedb", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-memory = { path = "crates/rig-memory", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-derive = { path = "crates/rig-derive", version = "0.48.0-rc.2", optional = true }
+rig-milvus = { path = "crates/rig-milvus", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-mongodb = { path = "crates/rig-mongodb", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-neo4j = { path = "crates/rig-neo4j", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-postgres = { path = "crates/rig-postgres", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-qdrant = { path = "crates/rig-qdrant", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-s3vectors = { path = "crates/rig-s3vectors", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-scylladb = { path = "crates/rig-scylladb", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-sqlite = { path = "crates/rig-sqlite", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-surrealdb = { path = "crates/rig-surrealdb", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-vectorize = { path = "crates/rig-vectorize", version = "0.48.0-rc.2", optional = true, default-features = false }
+rig-vertexai = { path = "crates/rig-vertexai", version = "0.48.0-rc.2", optional = true, default-features = false }
 
-# Built on its own (the examples), this crate takes rig from this checkout.
-# The agent project patches these itself.
-[patch.crates-io]
-rig-core = { path = "../../crates/rig-core" }
-rig-derive = { path = "../../crates/rig-derive" }
-rig-ecs = { path = "../../crates/rig-ecs" }
-rig-harness = { path = "../../crates/rig-harness" }
-rig-harness-protocol = { path = "../../crates/rig-harness-protocol" }
-rig-http = { path = "../../crates/rig-http" }
-rig-markdown = { path = "../../crates/rig-markdown" }
-rig-memory = { path = "../../crates/rig-memory" }
-rig-reqwest = { path = "../../crates/rig-reqwest" }
-rig-tools = { path = "../../crates/rig-tools" }
-rig-tui = { path = "../../plugins/rig-tui" }
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+rig-http = { path = "crates/rig-http", version = "0.48.0-rc.2", optional = true, features = ["tungstenite-rustls"] }
+# The WebRTC edge is native-only: its stack needs sockets and builds a C
+# crypto library, both confined to that crate.
+rig-webrtc = { path = "crates/rig-webrtc", version = "0.48.0-rc.2", optional = true }
+# Local Silero ONNX voice activity detection is native-only too.
+rig-vad = { path = "crates/rig-vad", version = "0.48.0-rc.2", optional = true }
+# The launcher starts and signals processes, so it is native-only too.
+rig-cli = { path = "crates/rig-cli", version = "0.48.0-rc.2", optional = true }
+
+[dev-dependencies]
+rig-test-support = { path = "test-support/rig-test-support" }
+rig-history-conformance = { path = "test-support/rig-history-conformance" }
+# The facade's tests use the recorder directly, whatever `cassette` is set to.
+rig-cassette = { path = "crates/rig-cassette", default-features = false, features = ["agent"] }
+anyhow = { workspace = true }
+assert_fs = { workspace = true }
+rig-core = { path = "crates/rig-core", version = "0.48.0-rc.2", default-features = false, features = [
+  "test-utils",
+] }
+rig-agent = { path = "crates/rig-agent", version = "0.48.0-rc.2", default-features = false, features = [
+  "test-utils",
+] }
+tokio = { workspace = true, features = ["full"] }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+base64 = { workspace = true }
+bytes = { workspace = true }
+futures = { workspace = true }
+httpmock = { workspace = true }
+reqwest = { workspace = true, features = ["json", "stream"] }
+schemars = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+# float_roundtrip keeps cassette scrubbing idempotent on float-heavy bodies
+# (e.g. embedding vectors): without it, parse→print can oscillate between two
+# representations of the same decimal and the recorded YAML never stabilizes.
+# Golden logs preserve JSON object insertion order. Declare that requirement
+# directly instead of inheriting it from a database driver's feature graph.
+serde_json = { workspace = true, features = ["float_roundtrip", "preserve_order"] }
+serde_yaml = { workspace = true }
+syn = { workspace = true, features = ["full", "visit"] }
+tracing = { workspace = true }
+[features]
+typesafeai = ["dep:rig-typesafeai"]
+default = ["rig-core/default", "reqwest", "agent", "derive", "rustls", "cli"]
+# The `rig` binary, the launcher of the rig coding agent (rig-cli). On wasm it
+# adds nothing.
+cli = ["dep:rig-cli"]
+agent = ["dep:rig-agent", "rig-cassette?/agent"]
+# `rig::cassette`: effect-log recording and replay. With `agent`, also the
+# classic-agent adapter (`rig::cassette::agent`).
+cassette = ["dep:rig-cassette"]
+test-utils = ["rig-core/test-utils", "rig-agent?/test-utils"]
+bedrock = ["dep:rig-bedrock"]
+candle = ["dep:rig-candle"]
+fastembed = [
+  "dep:rig-fastembed",
+  "rig-fastembed/hf-hub",
+  "rig-fastembed/ort-download-binaries",
+]
+fastembed-hf-hub = ["dep:rig-fastembed", "rig-fastembed/hf-hub"]
+fastembed-ort-download-binaries = ["dep:rig-fastembed", "rig-fastembed/ort-download-binaries"]
+gemini-grpc = ["dep:rig-gemini-grpc"]
+helixdb = ["dep:rig-helixdb"]
+lancedb = ["dep:rig-lancedb"]
+# With `sqlite` or `postgres`, also their rig-memory session stores.
+memory = ["dep:rig-memory", "rig-postgres?/memory", "rig-sqlite?/memory"]
+milvus = ["dep:rig-milvus"]
+mongodb = ["dep:rig-mongodb"]
+neo4j = ["dep:rig-neo4j"]
+postgres = ["dep:rig-postgres"]
+qdrant = ["dep:rig-qdrant"]
+s3vectors = ["dep:rig-s3vectors"]
+scylladb = ["dep:rig-scylladb"]
+sqlite = ["dep:rig-sqlite"]
+surrealdb = ["dep:rig-surrealdb"]
+vectorize = ["dep:rig-vectorize"]
+vertexai = ["dep:rig-vertexai"]
+derive = ["dep:rig-derive", "rig-core/derive", "rig-agent?/derive"]
+pdf = ["rig-core/pdf"]
+epub = ["rig-core/epub"]
+rmcp = ["dep:rig-rmcp"]
+socks = ["reqwest", "rig-reqwest/socks"]
+# Provider clients built with no transport named (`OpenAI::from_env()`) send
+# through the bundled reqwest client: rig-core's `reqwest` feature.
+reqwest = ["dep:rig-reqwest", "rig-core/reqwest", "rig-typesafeai?/reqwest"]
+# Provider clients use reqwest, but the socket itself needs only rig-http.
+# Bare `websocket` gets wss from rig-http even without defaults. The facade
+# adds native TLS to rustls. For native TLS alone use rig-http directly.
+websocket = ["reqwest", "dep:rig-http", "rig-core/tungstenite"]
+websocket-rustls = ["websocket", "rustls"]
+websocket-native-tls = ["websocket", "native-tls"]
+# A WebRTC peer connection as links (`rig-webrtc`): a data channel and an
+# audio track each way. Native-only; on wasm it adds nothing.
+webrtc = ["dep:rig-webrtc"]
+# Local Silero ONNX voice activity detection (`rig-vad`). Native-only; on wasm
+# it adds nothing.
+vad = ["dep:rig-vad"]
+rustls = [
+  "rig-core/rustls",
+  "rig-reqwest?/rustls",
+  "rig-fastembed?/hf-hub-rustls-tls",
+  "rig-helixdb?/rustls",
+  "rig-lancedb?/rig-rustls",
+  "rig-milvus?/rustls",
+  "rig-vectorize?/rustls",
+]
+native-tls = [
+  "rig-core/native-tls",
+  "rig-reqwest?/native-tls",
+  "rig-fastembed?/hf-hub-native-tls",
+  "rig-helixdb?/native-tls",
+  "rig-lancedb?/rig-native-tls",
+  "rig-milvus?/native-tls",
+  "rig-vectorize?/native-tls",
+]
+reqwest-middleware = ["reqwest", "rig-reqwest/reqwest-middleware"]
+reqwest-middleware-rustls = ["reqwest", "rig-reqwest/reqwest-middleware-rustls"]
+reqwest-middleware-native-tls = ["reqwest", "rig-reqwest/reqwest-middleware-native-tls"]
