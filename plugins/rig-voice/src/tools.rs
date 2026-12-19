@@ -110,6 +110,12 @@ pub fn definitions() -> Vec<ToolDefinition> {
             &[],
         ),
         tool(
+            "read_instructions",
+            "Read the person's standing instructions for their agents (AGENTS.md): the headings, or the sections that mention a text.",
+            json!({"search": text("A few words; the sections that hold most of them are returned. Left out, the headings are listed.")}),
+            &[],
+        ),
+        tool(
             "look",
             "Read rig's screen as it is now: the agent's state, the status line, an open question or list, the input's draft and the latest lines shown.",
             json!({}),
@@ -287,6 +293,14 @@ pub fn call(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> 
                 false => "The question was already answered.".to_owned(),
             }
         }
+        "read_instructions" => {
+            let home = RigHome::of(world);
+            let file = home.root().join("AGENTS.md");
+            match std::fs::read_to_string(&file) {
+                Ok(written) => sections(&written, text("search").trim()),
+                Err(why) => format!("{} could not be read: {why}.", file.display()),
+            }
+        }
         "type_text" => {
             let mut keys = vec![KeyInput::Event(Event::Paste(text("text").to_owned()))];
             if arguments.get("submit").and_then(Value::as_bool) == Some(true) {
@@ -324,6 +338,40 @@ pub fn call(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> 
         }
         "look" => look(world, agent),
         other => format!("There is no tool {other}."),
+    }
+}
+
+/// The sections of a Markdown text that mention `search`, each under its heading, or with no search its
+/// headings: at most 6000 characters, and a word on what was left out.
+fn sections(written: &str, search: &str) -> String {
+    let mut parts: Vec<(&str, Vec<&str>)> = vec![("(before the first heading)", Vec::new())];
+    for line in written.lines() {
+        match (line.starts_with('#'), parts.last_mut()) {
+            (false, Some((_, body))) => body.push(line),
+            _ => parts.push((line.trim_start_matches('#').trim(), Vec::new())),
+        }
+    }
+    if search.is_empty() {
+        let headings: Vec<&str> = parts.iter().skip(1).map(|(heading, _)| *heading).collect();
+        return format!("Headings; call again with a search to read a section:\n{}", headings.join("\n"));
+    }
+    // The sections that hold the most of the search's words, the best first: a search need not be a phrase.
+    let wanted = search.to_lowercase();
+    let words: Vec<&str> = wanted.split_whitespace().filter(|word| word.len() > 2).collect();
+    let mut found: Vec<(usize, usize, String)> = parts
+        .iter()
+        .enumerate()
+        .filter_map(|(at, (heading, body))| {
+            let text = format!("{heading}\n{}", body.join("\n")).to_lowercase();
+            let hits = words.iter().filter(|word| text.contains(**word)).count();
+            (hits > 0).then(|| (hits, at, format!("## {heading}\n{}", body.join("\n").trim())))
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let best: Vec<String> = found.into_iter().take(3).map(|(_, _, section)| section).collect();
+    match best.is_empty() {
+        true => format!("No section mentions {search}. Call with no search for the headings."),
+        false => head(&best.join("\n\n"), 6000),
     }
 }
 

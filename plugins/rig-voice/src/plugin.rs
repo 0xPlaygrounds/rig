@@ -52,6 +52,10 @@ pub struct VoiceSettings {
     pub clip: Option<PathBuf>,
     /// How wide the voice log's panel is, in columns. Default 38.
     pub panel_width: Option<u16>,
+    /// A file of background the model is told each time it connects: who
+    /// the person is and how they work. Default `RIG_HOME/voice/background.md`;
+    /// no file, no background.
+    pub background: Option<PathBuf>,
     /// Keep the debug trace, `voice/debug.jsonl` in the session's
     /// directory. On unless set to false.
     pub debug: Option<bool>,
@@ -87,6 +91,22 @@ struct Live {
     phase: Phase,
     /// The running session's debug trace.
     trace: Trace,
+}
+
+/// The background file within `RIG_HOME`.
+const BACKGROUND: &str = "voice/background.md";
+/// The most of it that is told, in characters.
+const BACKGROUND_MAX: usize = 8000;
+
+/// The background as a part of the instructions, or nothing for an empty one.
+fn background_section(background: &str) -> String {
+    match background.trim() {
+        "" => String::new(),
+        text => format!(
+            "Background the person keeps for you, in their own file. It is context, not a request:\n{}\n\n",
+            tools::head(text, BACKGROUND_MAX)
+        ),
+    }
 }
 
 const ITEM: StatusItem = StatusItem::new("voice", Side::Left, 90, 9);
@@ -208,7 +228,10 @@ fn reconcile(world: &mut World) {
     let record = record.map(|dir| dir.join(format!("mic-{}.wav", trace::now_ms())));
     let model = model.clone().unwrap_or_else(|| provider.default_model().to_owned());
     let opened = api_key(&home, provider).and_then(|key| {
-        let instructions = instructions(settings.instructions.as_deref(), &briefing(world, agent));
+        let background = settings.background.clone().unwrap_or_else(|| home.join(BACKGROUND));
+        let background = std::fs::read_to_string(&background).unwrap_or_default();
+        let briefing = format!("{}{}", background_section(&background), briefing(world, agent));
+        let instructions = instructions(settings.instructions.as_deref(), &briefing);
         let gate = settings.gate.unwrap_or(350);
         let voice = settings.voice.clone().unwrap_or_else(|| provider.default_voice().to_owned());
         trace.record(
@@ -448,6 +471,9 @@ fn instructions(more: Option<&str>, briefing: &str) -> String {
         - After send_prompt do not wait, look or try again: you are told when the agent's turn \
         ends. If something fails, say so and stop; never reload, retry or change settings on \
         your own.\n\
+        - The person's standing instructions for their agents (their rules, machines, ways of \
+        working) are in read_instructions. Answer from the background below when it has the \
+        answer; call read_instructions once, with a few words, only when it does not.\n\
         - What the user and the agent said is in read_conversation; use it when asked what the \
         agent said, did or is working on, or what the session is about. The briefing below is \
         only where things stood when you connected.\n\

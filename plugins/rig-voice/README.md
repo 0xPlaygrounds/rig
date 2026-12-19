@@ -43,6 +43,9 @@ file in the microphone's place, for tests).
 - `read_conversation` for what the user and the agent said, and `look` for
   the screen. On connect the model is briefed on the session: the agent's
   state, the latest messages, and the end of the voice log.
+- `read_instructions` for the person's own `RIG_HOME/AGENTS.md`, by heading or search. A short background
+  file, `RIG_HOME/voice/background.md` (or `[voice] background`), is told to the model whole at each connect:
+  who the person is, how they work, the names it will hear.
 - `answer_question` for a question rig asks; `type_text` and `press_keys`.
 - Rig tells it when the agent's turn ends or fails and when a question opens.
 
