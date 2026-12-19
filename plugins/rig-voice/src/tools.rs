@@ -131,6 +131,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
         }), &[]),
         tool("switch_agent", "Show and select this orchestrator, keeping all work and this voice session.", json!({"agent": agent}), &["agent"]),
         tool("close_agent", "Close the explicitly requested idle orchestrator and its sub-agents, keeping saved history. Never stop work or quit Rig to close one.", json!({"agent": agent}), &["agent"]),
+        tool("rename_agent", "Give this orchestrator a new name. Its number, work and history stay.", json!({"agent": agent, "name": text("The new name.")}), &["agent", "name"]),
         tool("agent_status", "What this orchestrator (default selected) is doing: task, tools, text, sub-agents and questions.", json!({"agent": agent}), &[]),
         tool(
             "stop_turn",
@@ -308,6 +309,13 @@ pub fn call(world: &mut World, name: &str, arguments: &Value) -> String {
                 }
                 Err(why) => why,
             }
+        }
+        "rename_agent" => {
+            let Some(number) = number else {
+                return "Nothing renamed. An agent number is required.".into();
+            };
+            let name = arguments.get("name").and_then(Value::as_str);
+            roster::rename(world, number, name.unwrap_or_default()).unwrap_or_else(|why| why)
         }
         "switch_agent" => match roster::switch(world, number.unwrap_or_default()) {
             Ok(result) => {

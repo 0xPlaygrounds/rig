@@ -2,6 +2,13 @@
 
 `rig_voice::WorkspacesPlugin` provides the terminal controls. `VoicePlugin` includes it. The keyboard and the voice operator control the same agents in one ECS world.
 
+## Rename an agent
+
+- Run `/orchestrator rename NAME` to rename the agent on screen. On a workspace that is its orchestrator; on a sub-agent it is that sub-agent, as a multiplexer renames the current tab.
+- Run `/orchestrator rename 2 NAME` to rename workspace 2 from anywhere. A leading number is an address only when a name follows it. Say **“Rename agent two to billing.”** and the operator calls `rename_agent` with the explicit number.
+- The name is a label. The number, the agent id, running work, drafts and history do not change, and messages between agents keep using ids. The new name is saved with the session and shown in the status bar, `/orchestrators`, the close picker and `/agents`.
+- A name is one line of at most 40 characters with a letter in it, so it cannot be mistaken for an agent number. A refusal changes nothing.
+
 ## Close an agent
 
 - Press **F9** or run `/orchestrator close` to choose a numbered agent. The selection starts on the current workspace. Enter closes it; Esc cancels. Use `/orchestrator close 2` to address a workspace directly, even in the background.

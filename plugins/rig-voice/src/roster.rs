@@ -63,7 +63,7 @@ pub fn install(app: &mut App) {
         .add_command("orchestrators", "List numbered orchestrators", list)
         .add_command(
             "orchestrator",
-            "Show N, next, prev, close [N] or new [dir] [name] [model]",
+            "Show N, next, prev, close [N], rename [N] NAME or new [dir] [name] [model]",
             change,
         );
 }
@@ -167,6 +167,28 @@ pub fn close(world: &mut World, number: usize) -> Result<String, String> {
         "Closed agent {number}. History retained. {}",
         selection(world)
     ))
+}
+
+/// Rename the orchestrator `number`, wherever the view is.
+pub fn rename(world: &mut World, number: usize, name: &str) -> Result<String, String> {
+    let agent = workspaces::resolve(world, number).ok_or_else(|| unknown(world, number))?;
+    let name = workspaces::rename(world, agent, name)?;
+    Ok(format!("Renamed agent {number} to {name}."))
+}
+
+/// Rename the agent on screen, which may be a sub-agent.
+fn rename_shown(world: &mut World, name: &str) -> Result<String, String> {
+    let shown = world.resource::<ShownAgent>().0;
+    let agent = shown.ok_or("No agent is shown.")?;
+    if root(world, agent) == Some(agent)
+        && let Some(number) = world
+            .get::<AgentId>(agent)
+            .and_then(|id| world.resource::<Seats>().number(id))
+    {
+        return rename(world, number, name);
+    }
+    let name = workspaces::rename(world, agent, name)?;
+    Ok(format!("Renamed this sub-agent to {name}."))
 }
 
 /// Rows carry stable addresses, not positions: recheck liveness and work on Enter.
@@ -396,6 +418,15 @@ fn change(In(args): In<CommandArgs>, world: &mut World) {
             .parse()
             .map_err(|_| unknown(world, number))
             .and_then(|n| close(world, n)),
+        // A leading number is an address only when a name follows it.
+        ["rename", number, name @ ..] if !name.is_empty() && number.parse::<usize>().is_ok() => {
+            let name = name.join(" ");
+            number
+                .parse()
+                .map_err(|_| unknown(world, number))
+                .and_then(|n| rename(world, n, &name))
+        }
+        ["rename", name @ ..] => rename_shown(world, &name.join(" ")),
         [way @ ("next" | "prev")] => {
             workspaces::cycle(world, *way == "next");
             return;
@@ -405,7 +436,8 @@ fn change(In(args): In<CommandArgs>, world: &mut World) {
             .map_err(|_| unknown(world, number))
             .and_then(|n| switch(world, n)),
         _ => Err(
-            "Use /orchestrator N|next|prev|close [N] or /orchestrator new [dir] [name] [model]."
+            "Use /orchestrator N|next|prev|close [N]|rename [N] NAME or /orchestrator new [dir] \
+             [name] [model]."
                 .into(),
         ),
     };

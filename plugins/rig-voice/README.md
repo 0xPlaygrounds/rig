@@ -68,6 +68,11 @@ Looking at a sub-agent selects its top-level orchestrator for voice tasks.
 - `/orchestrator N` or `switch_agent` with `agent: N` selects and shows N.
   The keyboard and voice use the same selection. A switch is never `/new`
   or `/resume`.
+- `/orchestrator rename NAME` renames the agent on screen, a workspace or
+  one of its sub-agents. `/orchestrator rename 2 NAME` and “Rename agent two
+  to …” (`rename_agent` with `agent: 2`) rename a workspace by number
+  without switching. Numbers, ids, work and history stay. A name has a
+  letter in it and at most 40 characters.
 - **F9** or `/orchestrator close` opens a close picker. Select a workspace
   and press Enter, or Esc to cancel. `/orchestrator close 2` and “Close agent
   two” (`close_agent` with `agent: 2`) close by stable number without first

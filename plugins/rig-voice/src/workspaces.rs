@@ -118,6 +118,36 @@ pub fn create(
     Ok(agent)
 }
 
+/// The longest name an agent can be given.
+const NAME_MAX: usize = 40;
+
+/// Rename a live agent, an orchestrator or a sub-agent, and return the new
+/// name. Its number and id stay, so nothing addressed to it moves. The
+/// saved title is the name's one owner; `Name` follows it here too, for an
+/// app without the subagents plugin.
+pub fn rename(world: &mut World, agent: Entity, name: &str) -> Result<String, String> {
+    let name: String = name.chars().filter(|c| !c.is_control()).collect();
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() {
+        return Err("Give the new name.".into());
+    }
+    if name.chars().all(|c| c.is_ascii_digit()) {
+        return Err(format!(
+            "`{name}` would read as an agent number. Use a name with a letter in it."
+        ));
+    }
+    if name.chars().count() > NAME_MAX {
+        return Err(format!("A name is at most {NAME_MAX} characters."));
+    }
+    if world.get::<Agent>(agent).is_none() {
+        return Err("That agent is gone.".into());
+    }
+    world
+        .entity_mut(agent)
+        .insert((AgentTitle(name.clone()), Name::new(name.clone())));
+    Ok(name)
+}
+
 /// Change the terminal selection. The harness alone has no ShowAgent observer.
 pub fn select(world: &mut World, number: usize) -> Option<Entity> {
     let entity = resolve(world, number)?;

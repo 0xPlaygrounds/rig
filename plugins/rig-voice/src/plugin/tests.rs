@@ -1,5 +1,6 @@
 mod close;
 mod ordering;
+mod rename;
 
 use super::*;
 use rig_harness::ask::AskPlugin;
