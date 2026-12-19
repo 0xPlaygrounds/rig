@@ -48,6 +48,7 @@ use rig_ecs::retry::RetryPolicy;
 use rig_ecs::stage::{AgentLoop, Effect, Outcome, Settled, Started};
 use rig_ecs::tasks::{PollTasks, Running, Wake};
 use rig_ecs::tools::{ToolDef, UnavailableCalls};
+use rig_ecs::turn::Patience;
 
 use crate::host::cli::{self, AppCliExt, Flag};
 use crate::host::exit::{ExitReason, ExitRequest};
@@ -188,12 +189,16 @@ impl Default for RetrySettings {
 struct ToolsSettings {
     /// Calls of one unavailable tool name in a turn that fail the turn.
     max_unavailable_calls: std::num::NonZeroU32,
+    /// Seconds a reply waits for its tool calls before the unfinished ones
+    /// go on in the background ([`Patience`]).
+    patience_secs: u64,
 }
 
 impl Default for ToolsSettings {
     fn default() -> Self {
         Self {
             max_unavailable_calls: UnavailableCalls::default().0,
+            patience_secs: 15,
         }
     }
 }
@@ -221,6 +226,9 @@ impl Plugin for RunPlugin {
             .world()
             .resource::<ToolsSettings>();
         app.insert_resource(UnavailableCalls(tools.max_unavailable_calls));
+        app.insert_resource(Patience(Some(std::time::Duration::from_secs(
+            tools.patience_secs,
+        ))));
         start(app);
     }
 

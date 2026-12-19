@@ -1761,16 +1761,12 @@ fn a_driver_sends_a_message_mid_turn_and_reads_the_answer() {
     let mut run = JsonTestRun::new(&model);
     run.send_text_id(1, "Fix the tests.");
     run.wait_for(waits);
-    // While the tool call runs: it reaches the turn's next model call.
+    // While the tool call runs: it reaches the turn's next model call at
+    // once, and the call is left running.
     run.send_text_id(2, "Also the docs.");
     run.wait_replies(2);
-    let world = run.app.world_mut();
-    let mut waiting = world.query_filtered::<&mut Decision, With<Waiting>>();
-    for mut decision in waiting.iter_mut(world) {
-        let waited = rig_core::tool::ToolResult::success("Waited.".into());
-        decision.decide(Decider::plugin("test"), Outcome::from(waited));
-    }
     run.wait_kind("turn_end");
+    assert!(waits(run.app.world()));
 
     let parsed = run.lines.parsed();
     assert!(
@@ -1783,7 +1779,6 @@ fn a_driver_sends_a_message_mid_turn_and_reads_the_answer() {
         "ready",
         "turn_start",
         "tool_call",
-        "tool_result",
         "text",
         "turn_end",
     ] {

@@ -316,6 +316,7 @@ fn spawn_requested(
             };
             if let Some(call) = joining {
                 commands.entity(call).try_insert((
+                    Foreground,
                     super::Awaits(child.id()),
                     Join {
                         request: Request {

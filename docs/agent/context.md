@@ -209,6 +209,13 @@ wait a provider may ask for (60 seconds by default). The 30-second cap stays.
 A model that calls a tool it does not have three times in a turn fails the
 turn. `[tools] max_unavailable_calls` changes that.
 
+A reply waits 15 seconds for its tool calls. A call still running then goes
+on in the background: the model reads that it is not finished, carries on,
+and gets the result as a message when the call is done, which starts a turn
+if the agent is idle. A message you send while a call runs does the same at
+once. Waiting for another agent is never cut short. Stopping the agent stops
+its background calls too. `[tools] patience_secs` changes the wait.
+
 When a turn fails, your message goes back into the input. Press Enter to
 send it again, or switch models first.
 

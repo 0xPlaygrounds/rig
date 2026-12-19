@@ -472,7 +472,10 @@ fn on_wait(called: On<ToolCalled<WaitArgs>>, mut agents: Agents) {
     } else if let Some(woke) = agents.pending_steer(caller, target.id) {
         answered(woke)
     } else {
-        agents.commands.entity(call).insert(Awaits(target.entity));
+        agents
+            .commands
+            .entity(call)
+            .insert((Awaits(target.entity), Foreground));
         return;
     };
     agents.answer(call, output);
