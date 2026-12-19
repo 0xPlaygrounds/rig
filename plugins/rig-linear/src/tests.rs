@@ -880,7 +880,39 @@ fn waiting_for_input_keeps_the_run_open_until_a_reply_or_the_deadline() {
 }
 
 #[test]
-fn a_message_from_outside_linear_also_ends_the_wait() {
+fn a_message_from_outside_linear_ends_the_wait_even_after_it_ran_out() {
+    fn ask(app: &mut App, main: Entity) -> Option<Entity> {
+        let args = OutcomeArgs {
+            status: OutcomeKind::NeedsInput,
+            summary: "Which database?".to_owned(),
+            options: Vec::new(),
+        };
+        call_outcome(app, main, args);
+        app.world().resource::<Linear>().input_wait
+    }
+    // As JSON stdin's `send` does: the main agent accepts a message that
+    // never went through the webhook.
+    fn accept(app: &mut App, main: Entity) {
+        let message = app
+            .world_mut()
+            .spawn((
+                Incoming::new("Use SQLite.", DeliveryMode::Steer),
+                ForAgent(main),
+            ))
+            .id();
+        app.world_mut()
+            .entity_mut(message)
+            .insert(rig_harness::rig_ecs::prelude::Started {
+                at: std::time::SystemTime::now(),
+            });
+        app.update();
+    }
+    fn resumed(app: &App) -> bool {
+        app.world().resource::<Linear>().input_wait.is_none()
+            && !app.world().contains_resource::<ReportedOutcome>()
+            && !app.world().resource::<Linear>().reported
+    }
+
     let Ok(runtime) = tokio::runtime::Runtime::new() else {
         return;
     };
@@ -892,36 +924,25 @@ fn a_message_from_outside_linear_also_ends_the_wait() {
     let Some(main) = main_agent_of(&mut app) else {
         return;
     };
-    call_outcome(
-        &mut app,
-        main,
-        OutcomeArgs {
-            status: OutcomeKind::NeedsInput,
-            summary: "Which database?".to_owned(),
-            options: Vec::new(),
-        },
-    );
-    let wait = app.world().resource::<Linear>().input_wait;
+
+    // While the wait runs.
+    let wait = ask(&mut app, main);
     assert!(wait.is_some(), "the run should wait for the reply");
-    // As JSON stdin's `send` does: the main agent accepts a message that
-    // never went through the webhook.
-    let message = app
-        .world_mut()
-        .spawn((
-            Incoming::new("Use SQLite.", DeliveryMode::Steer),
-            ForAgent(main),
-        ))
-        .id();
-    app.world_mut()
-        .entity_mut(message)
-        .insert(rig_harness::rig_ecs::prelude::Started {
-            at: std::time::SystemTime::now(),
-        });
+    accept(&mut app, main);
+    assert!(resumed(&app));
+    assert!(wait.is_some_and(|wait| app.world().get::<KeepRunning>(wait).is_none()));
+
+    // After it ran out, in a session that stays open: the `needs_input`
+    // is spent all the same, so devlog saves the work that follows.
+    let wait = ask(&mut app, main);
+    assert!(wait.is_some(), "the next question should have its own wait");
+    let Some(wait) = wait else { return };
+    app.world_mut().entity_mut(wait).insert(Due);
     app.update();
     assert!(app.world().resource::<Linear>().input_wait.is_none());
-    assert!(wait.is_some_and(|wait| app.world().get::<KeepRunning>(wait).is_none()));
-    assert!(!app.world().contains_resource::<ReportedOutcome>());
-    assert!(!app.world().resource::<Linear>().reported);
+    assert!(app.world().contains_resource::<ReportedOutcome>());
+    accept(&mut app, main);
+    assert!(resumed(&app));
 }
 
 #[test]

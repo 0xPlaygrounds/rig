@@ -445,10 +445,11 @@ impl Linear {
         false
     }
 
-    /// A reply ends the wait for input: the reported outcome is spent, and
-    /// the run may report again.
-    fn resume(&mut self, commands: &mut Commands) {
-        if self.clear_input_wait(commands) {
+    /// A reply ends the wait for input, running or ran out: the
+    /// `needs_input` it answers is spent, and the run may report again.
+    fn resume(&mut self, reported: Option<&ReportedOutcome>, commands: &mut Commands) {
+        let asked = reported.is_some_and(|outcome| outcome.status == OutcomeKind::NeedsInput);
+        if self.clear_input_wait(commands) || asked {
             self.reported = false;
             commands.remove_resource::<ReportedOutcome>();
         }
@@ -1018,6 +1019,7 @@ fn take_told(
     mut external: Option<ResMut<ExternalSession>>,
     agents: MainAgentQuery,
     starting: Query<Entity, With<LinearStarting>>,
+    reported: Option<Res<ReportedOutcome>>,
     mut commands: Commands,
 ) {
     while let Ok(told) = linear.told.try_recv() {
@@ -1034,7 +1036,7 @@ fn take_told(
                 let quoted = quote(&body, &linear.redactor);
                 let ack = match main_agent(&agents) {
                     Some(agent) => {
-                        linear.resume(&mut commands);
+                        linear.resume(reported.as_deref(), &mut commands);
                         let title = format!("{} on Linear", by.as_deref().unwrap_or("a person"));
                         let author = Author::plugin(ORIGIN).titled(title);
                         let message = Deliver::new(agent, body, DeliveryMode::Steer);
@@ -1192,6 +1194,7 @@ fn resume_on_input(
     accepted: On<Add<rig_harness::rig_ecs::prelude::Started>>,
     messages: Query<(&Incoming, &ForAgent)>,
     agents: MainAgentQuery,
+    reported: Option<Res<ReportedOutcome>>,
     mut linear: ResMut<Linear>,
     mut commands: Commands,
 ) {
@@ -1199,7 +1202,7 @@ fn resume_on_input(
         && message.mode != DeliveryMode::Inform
         && main_agent(&agents) == Some(agent)
     {
-        linear.resume(&mut commands);
+        linear.resume(reported.as_deref(), &mut commands);
     }
 }
 
