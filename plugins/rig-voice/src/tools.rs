@@ -13,34 +13,56 @@ use rig_tui::{
 use serde_json::{Value, json};
 
 /// The slash commands that end or replace the session, or change what rig
-/// is: each needs the person's spoken yes.
-const GUARDED: [&str; 5] = ["quit", "new", "resume", "update", "logout"];
+/// is, each with the words a question about it would hold. Each needs the
+/// person's spoken yes.
+const GUARDED: [(&str, &[&str]); 5] = [
+    ("quit", QUIT_WORDS),
+    ("new", &["new"]),
+    ("resume", &["resume"]),
+    ("update", &["update"]),
+    ("logout", &["log out", "logout", "sign out"]),
+];
+const QUIT_WORDS: &[&str] = &["quit", "exit", "close", "leave"];
 
-/// An action that waits for the person's yes, and whether they have spoken
-/// since the model was told to ask.
+/// What decides whether a guarded action has the person's yes. It goes
+/// ahead only after the person spoke in answer to a question about it:
+/// either rig refused the same call before, which tells the model to ask,
+/// or the model asked by itself in words that name the action.
 #[derive(Resource, Default)]
 pub struct Guard {
+    /// The action rig refused, and whether the person has spoken since.
     pending: Option<String>,
     spoke: bool,
+    /// What the model said since the person last spoke, and what it had
+    /// said just before they did, in lower case.
+    saying: String,
+    answered: String,
 }
 
 impl Guard {
     /// The person said something.
     pub fn heard(&mut self) {
         self.spoke = self.pending.is_some();
+        self.answered = std::mem::take(&mut self.saying);
     }
 
-    /// Whether `action` may go ahead: only when it was refused before and
-    /// the person has spoken since. Otherwise it now waits for them.
-    fn allows(&mut self, action: &str) -> bool {
-        if self.pending.as_deref() == Some(action) && self.spoke {
+    /// The model said something.
+    pub fn said(&mut self, text: &str) {
+        self.saying.push_str(&text.to_lowercase());
+        self.saying.push(' ');
+    }
+
+    /// Whether `action` may go ahead. Otherwise it now waits for the
+    /// person's answer.
+    fn allows(&mut self, action: &str, words: &[&str]) -> bool {
+        let refused_before = self.pending.as_deref() == Some(action) && self.spoke;
+        let asked = words.iter().any(|word| self.answered.contains(word));
+        if refused_before || asked {
             *self = Self::default();
             return true;
         }
-        *self = Self {
-            pending: Some(action.to_owned()),
-            spoke: false,
-        };
+        self.pending = Some(action.to_owned());
+        self.spoke = false;
         false
     }
 }
@@ -91,6 +113,15 @@ pub fn definitions() -> Vec<ToolDefinition> {
             "look",
             "Read rig's screen as it is now: the agent's state, the status line, an open question or list, the input's draft and the latest lines shown.",
             json!({}),
+            &[],
+        ),
+        tool(
+            "answer_question",
+            "Answer the question rig has open, as the person said: one of its choices, text, or both.",
+            json!({
+                "choice": text("The choice to take, by its label, such as Allow."),
+                "text": text("Text to answer with, or a note on the choice, where the question takes text."),
+            }),
             &[],
         ),
         tool(
@@ -174,8 +205,9 @@ pub fn call(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> 
             if command.is_empty() {
                 return "No command line was given.".to_owned();
             }
-            if GUARDED.contains(&command.as_str())
-                && !world.resource_mut::<Guard>().allows(&format!("/{line}"))
+            let guarded = GUARDED.iter().find(|(name, _)| *name == command);
+            if let Some((_, words)) = guarded
+                && !world.resource_mut::<Guard>().allows(&format!("/{line}"), words)
             {
                 return refusal(&format!("/{command}"));
             }
@@ -226,6 +258,35 @@ pub fn call(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> 
                 _ => format!("None of the {} messages mentions that.", said.len()),
             }
         }
+        "answer_question" => {
+            let Some((entity, ask)) = open_question(world) else {
+                return "No question is open.".to_owned();
+            };
+            let wanted = text("choice").trim().to_lowercase();
+            let choice = ask.choices.iter().find(|choice| {
+                !wanted.is_empty()
+                    && (choice.label.to_lowercase() == wanted || choice.id.to_lowercase() == wanted)
+            });
+            let labels: Vec<&str> = ask.choices.iter().map(|choice| choice.label.as_str()).collect();
+            if choice.is_none() && !wanted.is_empty() {
+                return format!("The question has no choice {wanted}. Its choices: {}.", labels.join(" | "));
+            }
+            let mut answer = choice.map_or_else(Answer::default, |choice| Answer::choice(&choice.id));
+            let note = text("text").trim();
+            if !note.is_empty() {
+                answer = answer.with_text(note);
+            }
+            if let Err(why) = ask.check(&answer) {
+                return format!("That does not answer it: {why}. Its choices: {}.", labels.join(" | "));
+            }
+            let decided = world
+                .get_mut::<Decision>(entity)
+                .is_some_and(|mut decision| decision.decide(Decider::Person, answer.outcome()));
+            match decided {
+                true => "Answered.".to_owned(),
+                false => "The question was already answered.".to_owned(),
+            }
+        }
         "type_text" => {
             let mut keys = vec![KeyInput::Event(Event::Paste(text("text").to_owned()))];
             if arguments.get("submit").and_then(Value::as_bool) == Some(true) {
@@ -247,7 +308,7 @@ pub fn call(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> 
             }
             // Ctrl+D on an empty input quits rig.
             let quits = keys.iter().any(|press| *press == KeyPress::ctrl('d'));
-            if quits && !world.resource_mut::<Guard>().allows("ctrl+d") {
+            if quits && !world.resource_mut::<Guard>().allows("ctrl+d", QUIT_WORDS) {
                 return refusal("Ctrl+D");
             }
             let pressed = keys.len();
@@ -289,13 +350,12 @@ fn look(world: &mut World, agent: Entity) -> String {
     if !status.is_empty() {
         out.push(format!("Status line: {}", status.join(", ")));
     }
+    if let Some((_, ask)) = open_question(world) {
+        out.push(question(&ask));
+    }
     let context = world.get_resource::<InputContext>();
-    let asked = context.and_then(|context| context.answering());
     let picking = context.and_then(|context| context.picking());
     let selection = context.and_then(|context| context.selection());
-    if let Some(ask) = asked.and_then(|entity| world.get::<Ask>(entity)) {
-        out.push(question(ask));
-    }
     if let Some(picker) = picking.and_then(|entity| world.get::<Picker>(entity)) {
         let items: Vec<String> = picker
             .items
@@ -335,14 +395,23 @@ fn look(world: &mut World, agent: Entity) -> String {
     out.join("\n\n")
 }
 
+/// The question the view has open, whether it shows it in the input or as
+/// a list.
+pub fn open_question(world: &World) -> Option<(Entity, Ask)> {
+    let context = world.get_resource::<InputContext>()?;
+    let open = [context.answering(), context.picking()];
+    let mut open = open.into_iter().flatten();
+    open.find_map(|entity| Some((entity, world.get::<Ask>(entity)?.clone())))
+}
+
 /// An open question, as the model reads it.
 pub fn question(ask: &Ask) -> String {
     let choices: Vec<&str> = ask.choices.iter().map(|choice| choice.label.as_str()).collect();
     format!(
-        "A question is open: {} {}\nChoices, in order: {}.{}",
+        "A question is open: {} {}\nChoices: {}.{} Answer it with answer_question.",
         ask.title,
         head(&ask.body, 600),
         choices.join(" | "),
-        if ask.free_text { " Text may be typed too." } else { "" }
+        if ask.free_text { " It takes text too." } else { "" }
     )
 }

@@ -66,7 +66,7 @@ impl Provider {
     pub fn default_model(self) -> &'static str {
         match self {
             Self::OpenAi => "gpt-realtime",
-            Self::Gemini => "gemini-2.5-flash-native-audio-latest",
+            Self::Gemini => "gemini-3.1-flash-live-preview",
             Self::Xai => xai::GROK_VOICE_LATEST,
         }
     }
@@ -234,6 +234,8 @@ const HANG: Duration = Duration::from_millis(1400);
 /// How long the microphone stays closed after the speaker's queue emptied:
 /// the device still plays its own buffer, and the room rings.
 const ECHO_TAIL: Duration = Duration::from_millis(700);
+/// How long the model must have been silent before it is told a note.
+const NOTE_AFTER: Duration = Duration::from_millis(1200);
 /// How much is sent of what came just before the gate opened.
 const PRE_ROLL: usize = 10;
 
@@ -358,6 +360,9 @@ where
         }
     };
     let mut problem = None::<String>;
+    // Notes wait until the model is silent: a provider refuses text sent
+    // while it replies. `settled_at` is when it was last busy.
+    let (mut notes, mut replying, mut settled_at) = (VecDeque::<String>::new(), false, Duration::ZERO);
     let connect_by = Duration::from_secs(20);
     loop {
         let turned = {
@@ -379,6 +384,7 @@ where
                 match downs.try_recv() {
                     Ok(Down::Result { id, output }) => {
                         if let Some((reply, call)) = calls.remove(&id) {
+                            settled_at = now;
                             let result = LiveControl::ToolResult { reply, call, output };
                             if session.control(now, result).map_err(|e| failed(&e))?.is_break() {
                                 over.get_or_insert(Over::Provider("the session closed".to_owned()));
@@ -386,12 +392,7 @@ where
                             active_at = now;
                         }
                     }
-                    Ok(Down::Note(note)) => {
-                        if session.control(now, LiveControl::Text(note)).map_err(|e| failed(&e))?.is_break() {
-                            over.get_or_insert(Over::Provider("the session closed".to_owned()));
-                        }
-                        active_at = now;
-                    }
+                    Ok(Down::Note(note)) => notes.push_back(note),
                     Ok(Down::Stop) | Err(TryRecvError::Disconnected) => {
                         if !stopping {
                             stopping = true;
@@ -423,6 +424,15 @@ where
                 loud_at = Some(now);
             }
             let open = !echo && loud_at.is_some_and(|at| now < at + HANG);
+            let quiet = !replying && calls.is_empty() && !open && now >= settled_at + NOTE_AFTER;
+            if quiet && !stopping && let Some(note) = notes.pop_front() {
+                // The answer to it takes a moment to begin.
+                settled_at = now + NOTE_AFTER;
+                active_at = now;
+                if session.control(now, LiveControl::Text(note)).map_err(|e| failed(&e))?.is_break() {
+                    over.get_or_insert(Over::Provider("the session closed".to_owned()));
+                }
+            }
             let bytes: Vec<u8> = samples.into_iter().flat_map(i16::to_le_bytes).collect();
             if stopping {
             } else if open {
@@ -472,8 +482,14 @@ where
                         flush(&mut said, Up::Said);
                     }
                 }
-                LiveEvent::ReplyStarted { .. } => flush(&mut heard, Up::Heard),
-                LiveEvent::ReplyEnded { .. } => flush(&mut said, Up::Said),
+                LiveEvent::ReplyStarted { .. } => {
+                    (replying, settled_at) = (true, now);
+                    flush(&mut heard, Up::Heard);
+                }
+                LiveEvent::ReplyEnded { .. } => {
+                    (replying, settled_at) = (false, now);
+                    flush(&mut said, Up::Said);
+                }
                 LiveEvent::PersonStarted { .. } => io.hush(),
                 LiveEvent::Audio(chunk) => {
                     active_at = now;

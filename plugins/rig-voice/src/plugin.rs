@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use rig_harness::prelude::*;
 use rig_harness::rig_ecs::session_log::ReflectSaved;
 use rig_tui::{
-    AppKeyBindingsExt, AppKeyHintsExt, AppStatus, AppStatusPartsExt, FRONT, InputContext,
+    AppKeyBindingsExt, AppKeyHintsExt, AppStatus, AppStatusPartsExt, FRONT,
     KeyBinding, KeyHint, KeyPressed, Keys, Side, StatusItem, StatusSystems, Tone, TuiSystems,
 };
 use serde::Deserialize;
@@ -240,7 +240,10 @@ fn pump(world: &mut World) {
                 world.resource_mut::<Guard>().heard();
                 world.resource_mut::<VoiceLog>().push(Kind::Heard, text);
             }
-            Up::Said(text) => world.resource_mut::<VoiceLog>().push(Kind::Said, text),
+            Up::Said(text) => {
+                world.resource_mut::<Guard>().said(&text);
+                world.resource_mut::<VoiceLog>().push(Kind::Said, text);
+            }
             Up::Usage(_) => {}
             Up::Problem(why) => world.resource_mut::<VoiceLog>().push(Kind::Error, why),
             Up::Call { id, name, arguments } => {
@@ -328,25 +331,22 @@ fn tell_turn_end(
 }
 
 /// Tells the model when rig opens a question for the person.
-fn tell_question(
-    context: Option<Res<InputContext>>,
-    asks: Query<&Ask>,
-    live: Res<Live>,
-    mut log: ResMut<VoiceLog>,
-    mut told: Local<Option<Entity>>,
-) {
-    let open = context.and_then(|context| context.answering());
-    if *told == open {
+fn tell_question(world: &mut World, mut told: Local<Option<Entity>>) {
+    let open = tools::open_question(world);
+    let entity = open.as_ref().map(|(entity, _)| *entity);
+    if *told == entity {
         return;
     }
-    *told = open;
-    if let Some(ask) = open.and_then(|entity| asks.get(entity).ok()) {
-        let question = tools::question(ask);
+    *told = entity;
+    if let Some((_, ask)) = open {
         let text = format!(
-            "{FROM_RIG} Rig asks the person a question and waits. Read it to them briefly, then \
-            answer it as they say, with press_keys or type_text. {question}"
+            "{FROM_RIG} Rig asks the person a question and waits for their answer. Read it to \
+            them in a few words, wait for what they say, then answer it. {}",
+            tools::question(&ask)
         );
-        note(&live, &mut log, &format!("rig asks: {}", ask.title), text);
+        world.resource_scope(|world, mut log: Mut<VoiceLog>| {
+            note(world.resource::<Live>(), &mut log, &format!("asks: {}", ask.title), text);
+        });
     }
 }
 
@@ -408,8 +408,10 @@ fn instructions(more: Option<&str>, briefing: &str) -> String {
         - What the user and the agent said is in read_conversation; use it when asked what the \
         agent said, did or is working on, or what the session is about. The briefing below is \
         only where things stood when you connected.\n\
-        - When a list or a question is open on screen, call look to read it, then answer with \
-        press_keys (up, down, enter, esc, tab, space) or type_text.\n\
+        - When rig asks the person a question you are told. Read it to them briefly, and answer \
+        it with answer_question only as they say. Never answer a question for them.\n\
+        - When a list is open on screen, call look to read it, then choose with press_keys (up, \
+        down, enter, esc, tab, space) or type_text to filter.\n\
         - To dictate into the input without sending, use type_text.\n\
         - A message that starts with [From rig, not spoken by the person] is news from rig, such \
         as the end of the agent's turn. Pass it on in one short sentence. It is never the \
