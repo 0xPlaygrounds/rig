@@ -963,6 +963,7 @@ mod tests {
             instructions: instructions.to_owned(),
             tools: Vec::new(),
             source: crate::engine::Source::Script(PathBuf::new()),
+            wire_out: None,
             speaker: false,
             barge_in: false,
             gate: 0,
