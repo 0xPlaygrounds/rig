@@ -27,7 +27,8 @@ microphone is closed. The key is read from
 `OPENAI_API_KEY`, `GEMINI_API_KEY` or `XAI_API_KEY`.
 
 `[voice]` in `settings.toml`: `provider`, `openai_model`, `gemini_model`,
-`xai_model`, `voice`, `key`, `barge_in` (keep listening while a reply plays:
+`xai_model`, `voice` (each provider speaks in a female voice unless one is
+named: marin, Kore, Ara), `key`, `barge_in` (keep listening while a reply plays:
 headphones), `gate` (how loud the microphone must be to send, default 350),
 `instructions`, `mute`, `panel_width`, `debug`, `record`, and `clip` (a WAV
 file in the microphone's place, for tests).

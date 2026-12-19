@@ -66,6 +66,15 @@ impl Provider {
         }
     }
 
+    /// The voice it speaks in unless another is named: a female one.
+    pub fn default_voice(self) -> &'static str {
+        match self {
+            Self::OpenAi => "marin",
+            Self::Gemini => "Kore",
+            Self::Xai => "Ara",
+        }
+    }
+
     pub fn default_model(self) -> &'static str {
         match self {
             Self::OpenAi => "gpt-realtime",

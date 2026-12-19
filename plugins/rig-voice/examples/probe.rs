@@ -22,7 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config {
         provider,
         model,
-        voice: None,
+        voice: Some(provider.default_voice().to_owned()),
         key: std::env::var(provider.key_env())?,
         instructions: "You operate the rig coding agent for the person speaking. Do what they ask \
             with your tools, then confirm in a few words."

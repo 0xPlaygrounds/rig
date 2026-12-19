@@ -34,7 +34,8 @@ pub struct VoiceSettings {
     pub openai_model: Option<String>,
     pub gemini_model: Option<String>,
     pub xai_model: Option<String>,
-    /// The provider's voice, by name.
+    /// The provider's voice, by name, in place of its default, which is a
+    /// female voice on each provider (marin, Kore, Ara).
     pub voice: Option<String>,
     /// The key that opens and closes the microphone. Default `ctrl+t`.
     pub key: Option<String>,
@@ -209,10 +210,11 @@ fn reconcile(world: &mut World) {
     let opened = api_key(&home, provider).and_then(|key| {
         let instructions = instructions(settings.instructions.as_deref(), &briefing(world, agent));
         let gate = settings.gate.unwrap_or(350);
+        let voice = settings.voice.clone().unwrap_or_else(|| provider.default_voice().to_owned());
         trace.record(
             "session_open",
             serde_json::json!({
-                "provider": provider.name(), "model": model, "voice": settings.voice,
+                "provider": provider.name(), "model": model, "voice": voice,
                 "gate": gate, "barge_in": settings.barge_in, "mute": settings.mute,
                 "recording": record.as_ref().map(|file| file.display().to_string()),
                 "instructions": instructions,
@@ -221,7 +223,7 @@ fn reconcile(world: &mut World) {
         let config = Config {
             provider,
             model,
-            voice: settings.voice.clone(),
+            voice: Some(voice.clone()),
             key,
             instructions,
             tools: tools::definitions(),
