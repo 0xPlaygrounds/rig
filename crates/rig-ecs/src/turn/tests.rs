@@ -664,6 +664,20 @@ fn conversation_mentions(world: &World, agent: Entity, needle: &str) -> bool {
         })
 }
 
+/// Whether the harness's agent owns background work, read both ways: as a
+/// system reads it and as code holding the world does. They must agree.
+#[track_caller]
+fn background_agrees(h: &mut TurnHarness) -> bool {
+    use bevy_ecs::system::RunSystemOnce;
+    let agent = h.agent;
+    let world = h.app.world_mut();
+    let system = move |work: super::BackgroundWork| work.for_agent(agent);
+    let as_system = world.run_system_once(system).ok();
+    let as_world = super::BackgroundWork::owned_by(world, agent);
+    assert_eq!(as_system, Some(as_world));
+    as_world
+}
+
 #[test]
 fn overdue_reply_detaches_its_call_and_the_result_wakes_the_agent_once() {
     let model = Model::from_stream_turns([
@@ -686,6 +700,7 @@ fn overdue_reply_detaches_its_call_and_the_result_wakes_the_agent_once() {
     assert!(h.app.world().get::<CallOf>(entity).is_none());
     assert!(h.app.world().get::<Detached>(entity).is_some());
     assert_eq!(need!(h.app.world().get::<ForAgent>(entity)).0, h.agent);
+    assert!(background_agrees(&mut h), "it owns work in no turn");
     let requests = model.requests();
     let receipts = tool_results_in(need!(requests.get(1)));
     let (call, failed, receipt) = need!(receipts.first());
@@ -713,6 +728,7 @@ fn overdue_reply_detaches_its_call_and_the_result_wakes_the_agent_once() {
     );
     assert_eq!(h.started_ids(), ["c1"]);
     assert!(h.app.world().get_entity(entity).is_err());
+    assert!(!background_agrees(&mut h), "delivered: nothing is owed");
 }
 
 /// A handler tool that answers once released.

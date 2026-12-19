@@ -3,7 +3,7 @@ use crate::roster::Seats;
 use rig_harness::prelude::*;
 use rig_harness::rig_ecs::session_log::SessionLog;
 use rig_harness::rig_ecs::spawn::spawn;
-use rig_harness::rig_ecs::turn::BackgroundResult;
+use rig_harness::rig_ecs::turn::BackgroundWork;
 use rig_tui::{AgentPositions, Editor, MainEditor, ShowAgent};
 
 /// Install the workspace controls independently of voice.
@@ -482,21 +482,9 @@ pub(crate) fn install_bar(app: &mut App) {
     }
 }
 
-/// The work link stays with the agent through handoff to its inbox.
+/// Whether `agent` still owns background work, as the kernel reads it.
 pub(crate) fn background(world: &World, agent: Entity) -> bool {
-    world
-        .get::<AgentWork>(agent)
-        .into_iter()
-        .flat_map(AgentWork::iter)
-        .any(|call| {
-            world
-                .get::<Detached>(call)
-                .is_some_and(|d| d.agent() == agent)
-                || (world
-                    .get::<BackgroundResult>(call)
-                    .is_some_and(|r| r.agent() == agent)
-                    && world.get::<Settled>(call).is_none())
-        })
+    BackgroundWork::owned_by(world, agent)
 }
 
 /// StopTurn targets the same tree the activity indicator describes. A second

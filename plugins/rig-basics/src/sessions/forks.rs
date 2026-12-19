@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 use std::io;
 
-use bevy_ecs::system::SystemState;
 use rig_core::conversation::{Entry, Lineage};
 use rig_core::serde_json;
 use rig_ecs::commands::{AppCommandsExt, CommandArgs};
@@ -305,11 +304,8 @@ fn version(world: &World, agent: Entity) -> Option<(Lineage, u64)> {
 }
 
 fn background_pending(world: &mut World, agent: Entity, source: Entity) -> bool {
-    let mut state = SystemState::<super::BackgroundWork>::new(world);
-    if state
-        .get(world)
-        .is_ok_and(|work| !work.owners().any(|owner| owner == agent || owner == source))
-    {
+    let owns = |agent| super::BackgroundWork::owned_by(world, agent);
+    if !owns(agent) && !owns(source) {
         return false;
     }
     world.write_message(Notice::error(agent, super::BACKGROUND_PENDING));

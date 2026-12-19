@@ -1,6 +1,6 @@
 //! A receipt keeps its owner busy through the handoff to the inbox.
 use super::{BackgroundResult, Detached};
-use crate::stage::{Outcome, Settled, Started};
+use crate::stage::{AgentWork, Outcome, Settled, Started};
 use bevy_ecs::prelude::*;
 use bevy_ecs::system::SystemParam;
 
@@ -23,6 +23,19 @@ impl BackgroundWork<'_, '_> {
     /// Whether `agent` still owns at least one receipt.
     pub fn for_agent(&self, agent: Entity) -> bool {
         self.owners().any(|owner| owner == agent)
+    }
+
+    /// [`for_agent`](Self::for_agent) for code that holds the world, such
+    /// as a command: the same answer, read from the agent's own work.
+    pub fn owned_by(world: &World, agent: Entity) -> bool {
+        let work = world.get::<AgentWork>(agent);
+        work.into_iter().flat_map(AgentWork::iter).any(|item| {
+            let call = world.get::<Detached>(item);
+            let result = world.get::<BackgroundResult>(item);
+            call.is_some_and(|call| call.agent() == agent)
+                || (result.is_some_and(|result| result.agent() == agent)
+                    && world.get::<Settled>(item).is_none())
+        })
     }
 
     /// Whether a worker must still wait before reporting its final answer.
