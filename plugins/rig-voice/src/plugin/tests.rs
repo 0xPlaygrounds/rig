@@ -423,3 +423,61 @@ fn home_directories_expand_and_missing_directories_do_not_take_a_seat() -> Resul
     }
     Ok(())
 }
+
+fn events(world: &World) -> Vec<&str> {
+    world
+        .resource::<VoiceLog>()
+        .entries()
+        .iter()
+        .filter(|entry| entry.kind == Kind::Event)
+        .map(|entry| entry.text.as_str())
+        .collect()
+}
+
+#[test]
+fn own_switch_result_replaces_the_selection_note() -> Result<(), String> {
+    let (mut app, _) = session(&MemoryStore::default(), true);
+    let world = app.world_mut();
+    create(world, "api", 2)?;
+    let result = tools::call(world, "switch_agent", &json!({"agent":2}));
+    assert!(result.contains("Selected: agent 2 (api)"));
+    tell_changes(world);
+    app.update();
+    assert!(events(app.world()).is_empty());
+    Ok(())
+}
+
+#[test]
+fn keyboard_switch_emits_one_selection_note() -> Result<(), String> {
+    let (mut app, _) = session(&MemoryStore::default(), true);
+    let world = app.world_mut();
+    let main = roster::resolve(world, None)?;
+    create(world, "api", 2)?;
+    rig_harness::rig_ecs::commands::run_chosen(main, "orchestrator 2").apply(world);
+    app.update();
+    app.update();
+    assert_eq!(events(app.world()), ["Selected: agent 2 (api)."]);
+    Ok(())
+}
+
+#[test]
+fn closing_selected_agent_announces_only_the_fallback() -> Result<(), String> {
+    let (mut app, _) = session(&MemoryStore::default(), true);
+    let world = app.world_mut();
+    let api = create(world, "api", 2)?;
+    tools::call(world, "switch_agent", &json!({"agent":2}));
+    app.update();
+    let world = app.world_mut();
+    let before = events(world).len();
+    world.trigger(Retire { entity: api });
+    world.flush();
+    assert_eq!(roster::selected(world), None);
+    tell_changes(world);
+    app.update();
+    app.update();
+    assert_eq!(
+        events(app.world()).get(before..),
+        Some(["Selected: agent 1 (main)."].as_slice())
+    );
+    Ok(())
+}

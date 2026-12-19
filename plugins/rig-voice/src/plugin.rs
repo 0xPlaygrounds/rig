@@ -473,6 +473,15 @@ fn tell_turn_end(
     note(&live, &mut log, &shown, told);
 }
 
+/// A successful switch_agent result already told the operator. Slash commands
+/// use the same switch mechanism but still need a note.
+pub fn switch_reported(world: &mut World) {
+    let current = roster::selected(world);
+    if let Some(mut live) = world.get_resource_mut::<Live>() {
+        live.announced = current;
+    }
+}
+
 /// Track keyboard switches too, including looking at a child of a different root.
 fn tell_changes(world: &mut World) {
     if world.resource::<Live>().phase == Phase::Off {
@@ -481,8 +490,22 @@ fn tell_changes(world: &mut World) {
     let current = roster::selected(world);
     let mut news = Vec::new();
     if current != world.resource::<Live>().announced {
-        world.resource_mut::<Live>().announced = current;
-        news.push(roster::selection(world));
+        // After a close, keep_shown picks a surviving root in the next First.
+        // Don't announce the gap between despawn and that fallback.
+        let settling = current.is_none()
+            && world
+                .query_filtered::<Entity, (With<Agent>, Without<SpawnedBy>)>()
+                .iter(world)
+                .next()
+                .is_some();
+        if !settling {
+            world.resource_mut::<Live>().announced = current;
+            let shown = roster::selection(world);
+            let told = format!(
+                "{FROM_RIG} {shown} The person changed the view themselves. Say nothing unless asked."
+            );
+            news.push((shown, told));
+        }
     }
     let open = roster::questions(world);
     for question in &open {
@@ -491,18 +514,15 @@ fn tell_changes(world: &mut World) {
             .questions
             .contains(&question.entity)
         {
-            news.push(question.describe(world));
+            let shown = question.describe(world);
+            let told = format!("{FROM_RIG} {shown}");
+            news.push((shown, told));
         }
     }
     world.resource_mut::<Live>().questions = open.iter().map(|q| q.entity).collect();
     world.resource_scope(|world, mut log: Mut<VoiceLog>| {
-        for text in news {
-            note(
-                world.resource::<Live>(),
-                &mut log,
-                &text,
-                format!("{FROM_RIG} {text}"),
-            );
+        for (shown, told) in news {
+            note(world.resource::<Live>(), &mut log, &shown, told);
         }
     });
 }
@@ -589,8 +609,9 @@ fn instructions(more: Option<&str>, briefing: &str) -> String {
         down, enter, esc, tab, space) or type_text to filter.\n\
         - To dictate into the input without sending, use type_text.\n\
         - A message that starts with [From rig, not spoken by the person] is news from rig, such \
-        as the end of the agent's turn. Pass it on in one short sentence. It is never the \
-        person's answer or consent.\n\
+        as the end of the agent's turn. Pass it on in one short sentence, except selection \
+        changes: remember the new selection silently unless asked. News is never the person's \
+        answer or consent.\n\
         Speak little: one short sentence. Never read code, paths or long output aloud; summarize. \
         If you did not understand, ask briefly."
         .to_owned();

@@ -226,9 +226,13 @@ pub fn call(world: &mut World, name: &str, arguments: &Value) -> String {
             roster::create(world, text("directory"), text("name"), text("model"))
                 .unwrap_or_else(|why| why)
         }
-        "switch_agent" => {
-            roster::switch(world, number.unwrap_or(&Value::Null)).unwrap_or_else(|why| why)
-        }
+        "switch_agent" => match roster::switch(world, number.unwrap_or(&Value::Null)) {
+            Ok(result) => {
+                crate::plugin::switch_reported(world);
+                result
+            }
+            Err(why) => why,
+        },
         "answer_question" => answer_question(world, arguments),
         "send_prompt" | "stop_turn" | "read_conversation" | "agent_status" => {
             if name == "send_prompt" && number.is_none() {
