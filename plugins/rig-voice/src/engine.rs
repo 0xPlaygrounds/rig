@@ -478,7 +478,7 @@ fn claims_action(text: &str) -> bool {
             r"(?ix)^\s*(?:(?:all\s*right|okay|ok|sure|done)[,.!—:\s]+)?",
             r"(?:(?:i(?:['’](?:m|ve)|\s+(?:am|have))?\s+)?(?:just\s+)?",
             r"(?:switch(?:ing|ed)\s+(?:over\s+)?to|sent|sending|stopped|stopping|",
-            r"allowed|denied|answered|created)|",
+            r"allowed|denied|answered|created|clos(?:ed|ing)\s+agent)|",
             r"(?:(?:you|we)(?:['’]re|\s+are)\s+)?now\s+on\s+agent\s+\w+)\b",
         )));
     CLAIM.as_ref().is_ok_and(|pattern| pattern.is_match(text))

@@ -1,9 +1,10 @@
 //! Numbered orchestrators. No microphone or model connection is required.
 use crate::roster::Seats;
 use rig_harness::prelude::*;
+use rig_harness::rig_ecs::session_log::SessionLog;
 use rig_harness::rig_ecs::spawn::spawn;
 use rig_harness::rig_ecs::turn::BackgroundResult;
-use rig_tui::ShowAgent;
+use rig_tui::{AgentPositions, Editor, MainEditor, ShowAgent};
 
 /// Install the workspace controls independently of voice.
 #[derive(Default)]
@@ -40,7 +41,7 @@ pub fn roots(world: &mut World) -> Vec<(usize, Entity)> {
     let mut roots = agents
         .iter(world)
         .filter_map(|(entity, id)| {
-            let number = seats.0.iter().position(|known| known == id)? + 1;
+            let number = seats.number(id)?;
             Some((number, entity))
         })
         .collect::<Vec<_>>();
@@ -52,7 +53,11 @@ pub fn roots(world: &mut World) -> Vec<(usize, Entity)> {
 pub fn resolve(world: &mut World, number: usize) -> Option<Entity> {
     let mut agents =
         world.query_filtered::<(Entity, &AgentId), (With<Agent>, Without<SpawnedBy>)>();
-    let id = world.resource::<Seats>().0.get(number.checked_sub(1)?)?;
+    let id = world
+        .resource::<Seats>()
+        .0
+        .get(number.checked_sub(1)?)?
+        .as_ref()?;
     agents
         .iter(world)
         .find_map(|(entity, got)| (got == id).then_some(entity))
@@ -123,6 +128,82 @@ pub fn select(world: &mut World, number: usize) -> Option<Entity> {
     Some(entity)
 }
 
+/// Retire an idle numbered root, including its completed descendants. The
+/// address remains reserved; history stays in the session's agent logs.
+pub fn close(world: &mut World, number: usize) -> Result<(), String> {
+    let live = roots(world);
+    let agent = live
+        .iter()
+        .find(|(n, _)| *n == number)
+        .map(|(_, e)| *e)
+        .ok_or_else(|| crate::roster::unknown(world, number))?;
+    let Some(&(next, _)) = live
+        .iter()
+        .find(|(n, _)| *n > number)
+        .or_else(|| live.iter().rev().find(|(n, _)| *n < number))
+    else {
+        return Err(
+            "Cannot close the last agent. Create another agent first, or use /quit to leave Rig."
+                .into(),
+        );
+    };
+    if let Some(why) = world.resource::<SessionLog>().failure() {
+        return Err(format!(
+            "Cannot close agent {number}: history is not being saved: {why}"
+        ));
+    }
+    if crate::roster::questions(world)
+        .iter()
+        .any(|q| q.root == Some(agent))
+    {
+        return Err(format!(
+            "Agent {number} or a sub-agent has an open question. Answer it or stop the work before closing."
+        ));
+    }
+    // A just-sent prompt may not have started a turn yet. A typed close
+    // command itself is already decided at the command gate.
+    let mut pending = world.query_filtered::<(&ForAgent, &Decision), (Without<Outcome>, Without<Settled>, Without<SupersededBy>)>();
+    if busy_roots(world).contains(&agent)
+        || pending
+            .iter(world)
+            .any(|(of, decision)| !decision.is_decided() && root(world, of.0) == Some(agent))
+    {
+        return Err(format!(
+            "Closing agent {number} would interrupt work in its tree. Wait for it to finish or stop agent {number} first, then close it."
+        ));
+    }
+    let mut agents = world.query_filtered::<(Entity, &AgentId), With<Agent>>();
+    let ids: Vec<_> = agents
+        .iter(world)
+        .filter(|(e, _)| root(world, *e) == Some(agent))
+        .map(|(_, id)| id.clone())
+        .collect();
+    let mut editors = world.query_filtered::<&Editor, With<MainEditor>>();
+    if let Some(positions) = world.get_resource::<AgentPositions>() {
+        let editor = editors.single(world).ok();
+        if ids.iter().any(|id| positions.has_draft(id, editor)) {
+            return Err(format!(
+                "Agent {number} or a sub-agent has an unsent draft. Send or clear it before closing."
+            ));
+        }
+    }
+    if selected(world) == Some(agent) {
+        select(world, next).ok_or("The replacement agent is gone.")?;
+    }
+    // Even a later root with the same AgentId cannot inherit this address.
+    if let Some(slot) = world.resource_mut::<Seats>().0.get_mut(number - 1) {
+        *slot = None;
+    }
+    world.trigger(Retire { entity: agent });
+    world.flush();
+    if let Some(mut positions) = world.get_resource_mut::<AgentPositions>() {
+        for id in &ids {
+            positions.forget(id);
+        }
+    }
+    Ok(())
+}
+
 /// Send literal work without changing the view or interpreting slash commands.
 pub fn send(world: &mut World, agent: Entity, text: &str) -> Result<(), &'static str> {
     if root(world, agent) != Some(agent) {
@@ -173,6 +254,7 @@ use rig_tui::{
 struct Keys {
     next: Option<String>,
     prev: Option<String>,
+    close: Option<String>,
 }
 
 const BAR: StatusItem = StatusItem::new("workspaces", Side::Left, 1, 24).shrinks_to(12);
@@ -182,16 +264,21 @@ fn install_bar(app: &mut App) {
     for (action, key) in [
         ("prev", keys.prev.as_deref().unwrap_or("f6")),
         ("next", keys.next.as_deref().unwrap_or("f7")),
+        ("close", keys.close.as_deref().unwrap_or("f9")),
     ] {
         if key.is_empty() {
             continue;
         }
         match key.parse::<rig_tui::Keys>() {
             Ok(binding) => {
-                app.add_key_binding(
+                let bound = app.add_key_binding(
                     KeyBinding::new(binding, format!("Workspace: {action}")),
                     rig_tui::run_command(format!("orchestrator {action}")),
                 );
+                if bound.is_some() && action == "close" && key == "f9" {
+                    use rig_tui::{AppKeyHintsExt, KeyHint};
+                    app.add_key_hint(KeyHint::new("F9 close agent", 5));
+                }
             }
             Err(why) => {
                 app.world_mut()

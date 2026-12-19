@@ -16,17 +16,24 @@ pub struct LastSent(pub String);
 /// One-based, append only: a retired agent leaves its number occupied.
 #[derive(Resource, Reflect, Default)]
 #[reflect(Resource, Saved)]
-pub struct Seats(pub(crate) Vec<AgentId>);
+pub struct Seats(pub(crate) Vec<Option<AgentId>>);
 
 impl Seats {
+    pub(crate) fn number(&self, id: &AgentId) -> Option<usize> {
+        self.0
+            .iter()
+            .position(|known| known.as_ref() == Some(id))
+            .map(|index| index + 1)
+    }
+
     fn assign(&mut self, id: &AgentId) {
-        if !self.0.contains(id) {
-            self.0.push(id.clone());
+        if self.number(id).is_none() {
+            self.0.push(Some(id.clone()));
         }
     }
 
     pub fn label(&self, id: &AgentId, name: &Name) -> Option<String> {
-        let number = self.0.iter().position(|known| known == id)? + 1;
+        let number = self.number(id)?;
         Some(format!("agent {number} ({name})"))
     }
 }
@@ -56,7 +63,7 @@ pub fn install(app: &mut App) {
         .add_command("orchestrators", "List numbered orchestrators", list)
         .add_command(
             "orchestrator",
-            "Show N, next, prev or new [dir] [name] [model]",
+            "Show N, next, prev, close [N] or new [dir] [name] [model]",
             change,
         );
 }
@@ -152,6 +159,33 @@ pub fn switch(world: &mut World, number: usize) -> Result<String, String> {
     let open = questions(world);
     let state = state(world, entity, &open);
     Ok(format!("Selected: {who} — {state}."))
+}
+
+pub fn close(world: &mut World, number: usize) -> Result<String, String> {
+    workspaces::close(world, number)?;
+    Ok(format!(
+        "Closed agent {number}. History retained. {}",
+        selection(world)
+    ))
+}
+
+/// Rows carry stable addresses, not positions: recheck liveness and work on Enter.
+fn close_picker(world: &mut World) {
+    let mut picker = rig_harness::pick::Picker::new("Close an agent · Esc cancels")
+        .body("Closes the agent and its idle sub-agents. Saved conversations stay in history.");
+    let current = selected(world);
+    let open = questions(world);
+    for (number, agent) in roots(world) {
+        if current == Some(agent) {
+            picker.selected = picker.items.len();
+        }
+        let who = label(world, agent).unwrap_or_default();
+        picker = picker.item(
+            format!("{who} · {}", state(world, agent, &open)),
+            format!("orchestrator close {number}"),
+        );
+    }
+    world.spawn(picker);
 }
 
 /// Dispatcher effect IDs start over on reload. Numbers in the voice log must not.
@@ -357,6 +391,11 @@ fn change(In(args): In<CommandArgs>, world: &mut World) {
             let arg = |n: usize| rest.get(n).copied().unwrap_or_default();
             create(world, arg(0), arg(1), arg(2))
         }
+        ["close"] => return close_picker(world),
+        ["close", number] => number
+            .parse()
+            .map_err(|_| unknown(world, number))
+            .and_then(|n| close(world, n)),
         [way @ ("next" | "prev")] => {
             workspaces::cycle(world, *way == "next");
             return;
@@ -365,7 +404,10 @@ fn change(In(args): In<CommandArgs>, world: &mut World) {
             .parse()
             .map_err(|_| unknown(world, number))
             .and_then(|n| switch(world, n)),
-        _ => Err("Use /orchestrator N|next|prev or /orchestrator new [dir] [name] [model].".into()),
+        _ => Err(
+            "Use /orchestrator N|next|prev|close [N] or /orchestrator new [dir] [name] [model]."
+                .into(),
+        ),
     };
     match result {
         Ok(text) => world.write_message(Notice::info(world.resource::<ShownAgent>().0, text)),

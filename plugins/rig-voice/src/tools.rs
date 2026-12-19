@@ -130,6 +130,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
             "name": text("Name to show."), "directory": text("Existing working directory."), "model": text("Catalog vendor/model.")
         }), &[]),
         tool("switch_agent", "Show and select this orchestrator, keeping all work and this voice session.", json!({"agent": agent}), &["agent"]),
+        tool("close_agent", "Close the explicitly requested idle orchestrator and its sub-agents, keeping saved history. Never stop work or quit Rig to close one.", json!({"agent": agent}), &["agent"]),
         tool("agent_status", "What this orchestrator (default selected) is doing: task, tools, text, sub-agents and questions.", json!({"agent": agent}), &[]),
         tool(
             "stop_turn",
@@ -295,6 +296,18 @@ pub fn call(world: &mut World, name: &str, arguments: &Value) -> String {
             };
             roster::create(world, text("directory"), text("name"), text("model"))
                 .unwrap_or_else(|why| why)
+        }
+        "close_agent" => {
+            let Some(number) = number else {
+                return "Nothing closed. An agent number is required.".into();
+            };
+            match roster::close(world, number) {
+                Ok(result) => {
+                    crate::plugin::switch_reported(world);
+                    result
+                }
+                Err(why) => why,
+            }
         }
         "switch_agent" => match roster::switch(world, number.unwrap_or_default()) {
             Ok(result) => {

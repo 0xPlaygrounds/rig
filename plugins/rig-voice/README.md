@@ -68,6 +68,14 @@ Looking at a sub-agent selects its top-level orchestrator for voice tasks.
 - `/orchestrator N` or `switch_agent` with `agent: N` selects and shows N.
   The keyboard and voice use the same selection. A switch is never `/new`
   or `/resume`.
+- **F9** or `/orchestrator close` opens a close picker. Select a workspace
+  and press Enter, or Esc to cancel. `/orchestrator close 2` and “Close agent
+  two” (`close_agent` with `agent: 2`) close by stable number without first
+  switching. This retires the idle tree, not its saved conversation history.
+  Resolve questions, finish or stop outstanding work and clear drafts first.
+  The last agent cannot be closed. If the current tree closes, the next live
+  number is selected, or the previous one at the end. See the [workspace
+  model](../../docs/agent/workspaces.md).
 
 ## Workspace controls
 
@@ -80,13 +88,14 @@ question. A background question stays with its workspace. Switch there to
 answer it, or answer by voice without switching.
 
 F6 and F7 run `/orchestrator prev` and `/orchestrator next`. They wrap and
-skip closed numbers. Rebind in `settings.toml` using Rig key sequences;
+skip closed numbers. F9 runs `/orchestrator close`. Rebind in `settings.toml` using Rig key sequences;
 `""` disables a binding. For example:
 
 ```toml
 [workspaces]
 prev = "f8 p"
 next = "f8 n"
+close = "f8 x"
 ```
 
 Each agent keeps its own unsent text, cursor and main transcript position.

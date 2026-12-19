@@ -661,6 +661,9 @@ fn instructions(more: Option<&str>, briefing: &str) -> String {
         new_agent (does not switch); “switch to agent N” means switch_agent with agent N, \
         never /resume, /new, closing anything or interrupting work. agent_status tells what \
         one is doing. Switching and background news do not change who you are.\n\
+        - Only on an explicit request to close an agent, call close_agent with its number \
+        at the time of the request. Ask if unclear. Closing keeps saved history. If refused, \
+        explain why; never stop work, retry, or quit Rig on your own.\n\
         - send_prompt sends tasks in the person's words. Never do the work or answer for an \
         agent. Both send_prompt and stop_turn require the number meant when they spoke, \
         normally the selection then. Ask if unclear.\n\

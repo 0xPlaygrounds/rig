@@ -285,6 +285,8 @@ fn claims_are_direct_actions_not_recaps_questions_or_status() {
         "DENIED.",
         "I’ve answered that question.",
         "Created agent 5.",
+        "Closed agent 2.",
+        "I’m closing agent 3.",
     ] {
         assert!(claims_action(claim), "{claim}");
     }

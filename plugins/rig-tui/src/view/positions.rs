@@ -27,6 +27,23 @@ pub struct AgentPositions {
 }
 
 impl AgentPositions {
+    /// Whether closing this agent would discard unsent text. The live editor
+    /// owns the current draft; history previews and question answers aren't drafts.
+    pub fn has_draft(&self, id: &AgentId, editor: Option<&Editor>) -> bool {
+        if self.owner.as_ref() == Some(id) {
+            editor.is_some_and(|input| !input.unsent().is_empty())
+        } else {
+            self.parked
+                .get(id)
+                .is_some_and(|position| !position.text.is_empty())
+        }
+    }
+
+    /// Release the parked view of a retired agent after moving focus away.
+    pub fn forget(&mut self, id: &AgentId) {
+        self.parked.remove(id);
+    }
+
     pub(super) fn switch(
         &mut self,
         id: AgentId,
