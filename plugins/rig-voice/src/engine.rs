@@ -90,6 +90,9 @@ pub enum Source {
     Microphone,
     /// A WAV clip played once as a microphone would, then silence: for tests.
     Clip(PathBuf),
+    /// A script in the live model's place, for tests that cost nothing: no
+    /// provider is dialed and no device opened. See [`crate::script`].
+    Script(PathBuf),
 }
 
 /// What a session is opened with.
@@ -183,12 +186,15 @@ pub fn spawn(config: Config, wake: impl Fn() + Send + 'static) -> std::io::Resul
                 .build();
             let began = Instant::now();
             tell(Up::Connecting);
-            let over = match runtime {
-                Ok(runtime) => runtime.block_on(async {
+            let over = match (&config.source, runtime) {
+                (Source::Script(script), _) => {
+                    crate::script::run(script, &config, &downs, &tell).map(|()| Over::Stopped)
+                }
+                (_, Ok(runtime)) => runtime.block_on(async {
                     let mut io = Io::open(&config)?;
                     dial(&config, &mut io, &downs, &tell).await
                 }),
-                Err(error) => Err(error.to_string()),
+                (_, Err(error)) => Err(error.to_string()),
             };
             let how = match &over {
                 Ok(Over::Stopped) => "stopped".to_owned(),
@@ -277,6 +283,7 @@ impl Io {
                 let (samples, rate) = audio::read_wav(path)?;
                 clip = Some((samples.into(), rate));
             }
+            Source::Script(_) => {}
         }
         let speaker = config.speaker.then(audio::speaker).transpose()?;
         Ok(Self {

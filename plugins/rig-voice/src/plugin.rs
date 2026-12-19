@@ -50,6 +50,9 @@ pub struct VoiceSettings {
     pub mute: bool,
     /// A WAV file spoken in the microphone's place, once: for tests.
     pub clip: Option<PathBuf>,
+    /// A script in the live model's place, for tests: no provider is dialed
+    /// and no key is needed. See the crate's `script` module.
+    pub script: Option<PathBuf>,
     /// How wide the voice log's panel is, in columns. Default 38.
     pub panel_width: Option<u16>,
     /// A file of background the model is told each time it connects: who
@@ -227,7 +230,11 @@ fn reconcile(world: &mut World) {
     let record = voice_dir.filter(|_| settings.record);
     let record = record.map(|dir| dir.join(format!("mic-{}.wav", trace::now_ms())));
     let model = model.clone().unwrap_or_else(|| provider.default_model().to_owned());
-    let opened = api_key(&home, provider).and_then(|key| {
+    let key = match settings.script {
+        Some(_) => Ok(String::new()),
+        None => api_key(&home, provider),
+    };
+    let opened = key.and_then(|key| {
         let background = settings.background.clone().unwrap_or_else(|| home.join(BACKGROUND));
         let background = std::fs::read_to_string(&background).unwrap_or_default();
         let briefing = format!("{}{}", background_section(&background), briefing(world, agent));
@@ -250,7 +257,11 @@ fn reconcile(world: &mut World) {
             key,
             instructions,
             tools: tools::definitions(),
-            source: settings.clip.clone().map_or(Source::Microphone, Source::Clip),
+            source: match (&settings.script, &settings.clip) {
+                (Some(script), _) => Source::Script(script.clone()),
+                (None, Some(clip)) => Source::Clip(clip.clone()),
+                (None, None) => Source::Microphone,
+            },
             speaker: !settings.mute,
             barge_in: settings.barge_in,
             gate,
