@@ -213,8 +213,10 @@ A reply waits 15 seconds for its tool calls. A call still running then goes
 on in the background: the model reads that it is not finished, carries on,
 and gets the result as a message when the call is done, which starts a turn
 if the agent is idle. A message you send while a call runs does the same at
-once. Waiting for another agent is never cut short. Stopping the agent stops
-its background calls too. `[tools] patience_secs` changes the wait.
+once. Started waits and joined tasks stay in the foreground. Stopping the
+agent stops its background calls too. `[tools] patience_secs` changes the wait.
+`/reload` and `/update` wait for detached calls as well as turns. Quitting
+cancels background calls; a receipt is not a resumable job.
 
 When a turn fails, your message goes back into the input. Press Enter to
 send it again, or switch models first.

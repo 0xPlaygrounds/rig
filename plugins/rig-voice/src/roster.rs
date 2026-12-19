@@ -218,6 +218,8 @@ fn state(world: &World, entity: Entity, open: &[Question]) -> &'static str {
         .any(|q| q.agent == Some(entity) || q.root == Some(entity))
     {
         "waiting on a question"
+    } else if workspaces::background(world, entity) {
+        "working in the background"
     } else if world.get::<ActiveTurn>(entity).is_some() {
         "working"
     } else {

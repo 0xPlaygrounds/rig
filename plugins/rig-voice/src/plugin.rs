@@ -457,6 +457,7 @@ pub(crate) const FROM_RIG: &str = "[From rig, not spoken by the person]";
 fn tell_turn_end(
     settled: On<Add<Settled>>,
     turns: Query<(&TurnOutcome, &ForAgent)>,
+    background: Query<&Detached, Without<Settled>>,
     roots: Query<(&AgentId, &Name), (With<Agent>, Without<SpawnedBy>)>,
     live: Res<Live>,
     seats: Res<Seats>,
@@ -492,7 +493,17 @@ fn tell_turn_end(
             format!("{FROM_RIG} {who} stopped."),
         ),
     };
-    note(&live, &mut log, &shown, told);
+    if background.iter().any(|call| call.agent() == agent) {
+        let remaining = "A tool is still running in the background.";
+        note(
+            &live,
+            &mut log,
+            &format!("{shown} {remaining}"),
+            format!("{told}\n{remaining} Do not report the whole task complete."),
+        );
+    } else {
+        note(&live, &mut log, &shown, told);
+    }
 }
 
 /// A successful switch_agent result already told the operator. Slash commands

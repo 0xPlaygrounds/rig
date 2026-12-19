@@ -308,11 +308,11 @@ fn act(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> Strin
     };
     match name {
         "stop_turn" => {
-            if world.get::<ActiveTurn>(agent).is_none() {
+            if !crate::workspaces::busy_roots(world).contains(&agent) {
                 return "The agent was not working: there was nothing to stop.".to_owned();
             }
             world.trigger(StopTurn::new(agent));
-            "Stopped the agent's turn. Rig is still open.".to_owned()
+            "Stopped the agent's work. Rig is still open.".to_owned()
         }
         "run_command" => {
             let line = text("line").trim().trim_start_matches('/').to_owned();
@@ -554,11 +554,17 @@ pub fn agent_state(world: &World, agent: Entity) -> String {
     let model = world
         .get::<ModelChoice>(agent)
         .map(|choice| choice.0.as_str());
-    let working = world.get::<ActiveTurn>(agent).is_some();
+    let state = if world.get::<ActiveTurn>(agent).is_some() {
+        "working on a turn"
+    } else if crate::workspaces::background(world, agent) {
+        "working in the background"
+    } else {
+        "idle"
+    };
     format!(
         "The coding agent uses the model {} and is {}.",
         model.unwrap_or("none"),
-        if working { "working on a turn" } else { "idle" }
+        state
     )
 }
 

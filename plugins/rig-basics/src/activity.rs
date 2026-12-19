@@ -132,6 +132,7 @@ pub const UNNAMED_HOLD: &str = "unnamed hold";
 fn update_activity(
     mut agents: Query<(&mut Activity, Option<&ActiveTurn>, Option<&AgentWork>), With<Agent>>,
     turns: Query<&Calls>,
+    detached: Query<(), (With<Detached>, Without<Settled>)>,
     tools: Query<
         (
             &ToolRequest,
@@ -167,7 +168,9 @@ fn update_activity(
             .flatten()
             .find(|ask| turn.is_none() || !ask.inline)
             .map(|ask| ActivityStatus::Asking(ask.title.clone()));
-        let Some(turn) = turn else {
+        // Detached tools belong to the agent, not to its current turn.
+        let background = || work().filter(|&call| detached.contains(call));
+        if turn.is_none() && background().next().is_none() {
             let named = work().find_map(|effect| others.get(effect).ok());
             let status = asking
                 .or_else(|| named.map(|name| ActivityStatus::Busy(name.as_str().to_owned())))
@@ -177,9 +180,9 @@ fn update_activity(
                 tools: Vec::new(),
             });
             continue;
-        };
-        let calls = turns.get(turn.turn()).ok();
-        let calls = || calls.into_iter().flat_map(Calls::iter);
+        }
+        let calls = turn.and_then(|turn| turns.get(turn.turn()).ok());
+        let calls = || calls.into_iter().flat_map(Calls::iter).chain(background());
         // A failed model call waits for its retry, held by its backoff.
         let backoff = holds
             .iter_many(calls())
