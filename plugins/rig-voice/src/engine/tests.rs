@@ -347,3 +347,31 @@ fn check_a_completed_claim_once_unless_called_or_recovering() {
         assert_eq!(burst.settle(&trace), None);
     }
 }
+
+#[test]
+fn wire_reclaims_only_stale_sockets_and_drops_only_its_own() -> Result<(), String> {
+    use std::os::unix::net::UnixDatagram;
+
+    let dir = rig_harness_test_support::scratch_dir("wire-reuse");
+    let (a, b) = (dir.join("a"), dir.join("b"));
+    let bind = || UnixDatagram::bind(&a).map_err(|e| e.to_string());
+    // Simulate a process exiting without Wire::drop.
+    drop(bind()?);
+    assert!(a.exists());
+    let owner = endpoint(&a, &b)?;
+    assert!(endpoint(&a, &b).is_err_and(|why| why.contains("live")));
+    let probe = UnixDatagram::unbound().map_err(|e| e.to_string())?;
+    probe.connect(&a).map_err(|e| e.to_string())?;
+    std::fs::remove_file(&a).map_err(|e| e.to_string())?;
+    let replacement = bind()?;
+    drop(owner);
+    probe.connect(&a).map_err(|e| e.to_string())?;
+    drop(replacement);
+    drop(endpoint(&a, &b)?);
+    assert!(!a.exists());
+    std::fs::write(&a, "keep").map_err(|e| e.to_string())?;
+    assert!(endpoint(&a, &b).is_err());
+    assert_eq!(std::fs::read(&a).map_err(|e| e.to_string())?, b"keep");
+    std::fs::remove_file(&a).map_err(|e| e.to_string())?;
+    std::fs::remove_dir(dir).map_err(|e| e.to_string())
+}

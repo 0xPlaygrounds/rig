@@ -227,9 +227,22 @@ impl Drop for WavWriter {
 pub(crate) struct Wire {
     #[cfg(unix)]
     socket: std::os::unix::net::UnixDatagram,
+    #[cfg(unix)]
+    identity: (u64, u64),
     input: std::path::PathBuf,
     output: std::path::PathBuf,
     playing: VecDeque<i16>,
+}
+
+#[cfg(unix)]
+fn socket_identity(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let meta = path.symlink_metadata()?;
+    if !meta.file_type().is_socket() {
+        return Err(std::io::Error::other("wire path is not a socket"));
+    }
+    Ok((meta.dev(), meta.ino()))
 }
 
 impl Wire {
@@ -241,10 +254,35 @@ impl Wire {
         if input == output {
             return Err("wire input and output must be different sockets".into());
         }
-        let socket = std::os::unix::net::UnixDatagram::bind(input)
-            .map_err(|why| format!("{}: {why}", input.display()))?;
+        use std::io::ErrorKind;
+        use std::os::unix::net::UnixDatagram;
+
+        // Serialize stale-socket reclamation between simultaneous restarts.
+        let error = |why: std::io::Error| format!("{}: {why}", input.display());
+        let parent = input.parent().filter(|p| !p.as_os_str().is_empty());
+        let directory = std::fs::File::open(parent.unwrap_or(Path::new("."))).map_err(error)?;
+        directory.lock().map_err(error)?;
+        let socket = match UnixDatagram::bind(input) {
+            Err(why) if why.kind() == ErrorKind::AddrInUse => {
+                let stale = socket_identity(input).map_err(error)?;
+                let probe = UnixDatagram::unbound().map_err(error)?;
+                match probe.connect(input) {
+                    Ok(()) => return Err(format!("{}: wire has a live owner", input.display())),
+                    Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+                        if socket_identity(input).map_err(error)? == stale {
+                            std::fs::remove_file(input).map_err(error)?;
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => return Err(error(e)),
+                }
+                UnixDatagram::bind(input).map_err(error)?
+            }
+            other => other.map_err(error)?,
+        };
         let wire = Self {
             socket,
+            identity: socket_identity(input).map_err(error)?,
             input: input.into(),
             output: output.into(),
             playing: VecDeque::new(),
@@ -301,8 +339,11 @@ impl Wire {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Wire {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.input);
+        if socket_identity(&self.input).ok() == Some(self.identity) {
+            let _ = std::fs::remove_file(&self.input);
+        }
     }
 }
