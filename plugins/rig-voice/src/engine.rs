@@ -114,6 +114,11 @@ pub enum Up {
     Call { id: u64, name: String, arguments: String },
     /// Cumulative usage, as the provider reports it.
     Usage(String),
+    /// The provider refused something; the session goes on.
+    Problem(String),
+    /// The provider ended a session that had worked, as each does after
+    /// some minutes: open another to go on.
+    Expired,
     /// The session is over: `Ok` when it was asked to stop.
     Ended(Result<(), String>),
 }
@@ -122,6 +127,9 @@ pub enum Up {
 #[derive(Clone, Debug)]
 pub enum Down {
     Result { id: u64, output: String },
+    /// Text for the model that the person did not say, such as news of
+    /// the agent's turn. The model answers it aloud.
+    Note(String),
     Stop,
 }
 
@@ -157,29 +165,27 @@ pub fn spawn(config: Config, wake: impl Fn() + Send + 'static) -> std::io::Resul
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build();
-            let ended = match runtime {
-                Ok(runtime) => runtime.block_on(sessions(&config, &downs, &tell)),
+            let began = Instant::now();
+            tell(Up::Connecting);
+            let over = match runtime {
+                Ok(runtime) => runtime.block_on(async {
+                    let mut io = Io::open(&config)?;
+                    dial(&config, &mut io, &downs, &tell).await
+                }),
                 Err(error) => Err(error.to_string()),
             };
-            tell(Up::Ended(ended));
+            tell(match over {
+                Ok(Over::Stopped) => Up::Ended(Ok(())),
+                Ok(Over::Provider(_)) | Err(_) if began.elapsed() > Duration::from_secs(60) => {
+                    Up::Expired
+                }
+                Ok(Over::Provider(why)) => {
+                    Up::Ended(Err(format!("the provider ended the session: {why}")))
+                }
+                Err(why) => Up::Ended(Err(why)),
+            });
         })?;
     Ok(Handle { up: ups, down })
-}
-
-/// One session after another: a provider that ends a session that worked,
-/// as each does after some minutes, gets a new one.
-async fn sessions(config: &Config, downs: &Receiver<Down>, tell: &impl Fn(Up)) -> Result<(), String> {
-    let mut io = Io::open(config)?;
-    loop {
-        let began = Instant::now();
-        tell(Up::Connecting);
-        match dial(config, &mut io, downs, tell).await {
-            Ok(Over::Stopped) => return Ok(()),
-            Ok(Over::Provider(_)) | Err(_) if began.elapsed() > Duration::from_secs(60) => {}
-            Ok(Over::Provider(why)) => return Err(format!("the provider ended the session: {why}")),
-            Err(why) => return Err(why),
-        }
-    }
 }
 
 enum Over {
@@ -351,6 +357,7 @@ where
             tell(up(whole));
         }
     };
+    let mut problem = None::<String>;
     let connect_by = Duration::from_secs(20);
     loop {
         let turned = {
@@ -378,6 +385,12 @@ where
                             }
                             active_at = now;
                         }
+                    }
+                    Ok(Down::Note(note)) => {
+                        if session.control(now, LiveControl::Text(note)).map_err(|e| failed(&e))?.is_break() {
+                            over.get_or_insert(Over::Provider("the session closed".to_owned()));
+                        }
+                        active_at = now;
                     }
                     Ok(Down::Stop) | Err(TryRecvError::Disconnected) => {
                         if !stopping {
@@ -479,7 +492,11 @@ where
                     });
                 }
                 LiveEvent::Usage { usage, .. } => tell(Up::Usage(format!("{usage:?}"))),
-                LiveEvent::Error(error) => return Err(error.to_string()),
+                // A refusal need not end the session: the link's end says so.
+                LiveEvent::Error(error) => {
+                    problem = Some(error.to_string());
+                    tell(Up::Problem(error.to_string()));
+                }
                 LiveEvent::Ended(reason) => {
                     over.get_or_insert(Over::Provider(reason));
                 }
@@ -487,7 +504,13 @@ where
             }
         }
         if ended {
-            return Ok(over.unwrap_or(Over::Provider("the link closed".to_owned())));
+            // What the provider refused says more than how the link closed.
+            return Ok(match (over, problem) {
+                (Some(Over::Stopped), _) => Over::Stopped,
+                (_, Some(problem)) => Over::Provider(problem),
+                (Some(over), None) => over,
+                (None, None) => Over::Provider("the link closed".to_owned()),
+            });
         }
     }
 }

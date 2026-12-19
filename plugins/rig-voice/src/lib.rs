@@ -1,8 +1,12 @@
 //! Voice control of rig through a live model (OpenAI Realtime, Gemini Live
-//! or Grok Voice). `engine` is the provider-generic session; `plugin` gives
-//! the model rig's controls.
+//! or Grok Voice). `engine` is the provider-generic session, `tools` what
+//! the model can do in rig, `log` what was said and its panel, and `plugin`
+//! joins them.
 pub mod audio;
 pub mod engine;
+mod log;
 mod plugin;
+mod tools;
 
+pub use log::{Entry, Kind, VoiceLog};
 pub use plugin::{VoicePlugin, VoiceSettings, VoiceWanted};
