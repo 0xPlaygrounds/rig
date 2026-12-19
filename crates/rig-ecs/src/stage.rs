@@ -81,8 +81,9 @@ use super::tools::{
 use super::turn::{
     Adapted, ModelRequest, NO_MODEL, ReplyCall, SentTo, StreamDelta, WaitingCall, back_off,
     build_requests, carry_on_called, commit_replies, commit_turn_calls, end_turns, feed,
-    judge_failures, keeps_settled, model_pool, reply_calls_if, reply_order, route_calls,
-    skip_steered, stop_calls, stream_partials, stream_reply, wait_in_order, write_unstreamed,
+    judge_failures, keeps_settled, model_pool, reply_calls_if, reply_order, report_detached,
+    route_calls, skip_steered, stop_calls, stream_partials, stream_reply, wait_in_order,
+    write_unstreamed,
 };
 
 /// One pass over the stages. Plugins add their systems to it in a
@@ -915,6 +916,7 @@ pub(crate) fn build(app: &mut App) {
                     back_off.run_if(passed(Stage::Review)),
                     write_unstreamed.run_if(passed(Stage::Review)),
                     settle,
+                    report_detached,
                     commit_replies,
                     end_turns.run_if(passed(Stage::Review)),
                     commit_turn_calls,

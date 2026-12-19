@@ -100,8 +100,9 @@ pub mod prelude {
         ToolOptions, ToolRequest, WorldToolsExt,
     };
     pub use crate::turn::{
-        Adapted, Backoff, Exiting, FirstStreamed, ModelRequest, Rebuilt, Recovery, ReportedUsage,
-        RetryVerdict, SentTo, SideCall, StreamDelta, StreamTiming, TurnCall,
+        Adapted, Backoff, Detached, Exiting, FirstStreamed, Foreground, ModelRequest, Patience,
+        Rebuilt, Recovery, ReportedUsage, RetryVerdict, SentTo, SideCall, StreamDelta,
+        StreamTiming, TurnCall,
     };
     pub use crate::{AgentPlugin, AppPluginExt};
     pub use rig_core::conversation::{
@@ -251,6 +252,7 @@ impl Plugin for AgentPlugin {
             .init_resource::<Wake>()
             .init_resource::<model::Models>()
             .init_resource::<retry::RetryPolicy>()
+            .init_resource::<turn::Patience>()
             .init_resource::<tools::UnavailableCalls>()
             .add_message::<Notice>()
             .add_message::<session_log::ConversationChanged>()
