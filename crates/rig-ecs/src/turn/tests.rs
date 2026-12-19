@@ -633,6 +633,141 @@ fn user_texts_in(request: &CompletionRequest) -> Vec<String> {
     texts
 }
 
+/// The execution still belongs to its agent, but no longer owes a protocol answer.
+#[derive(Component)]
+struct Receipted;
+
+/// Probe the single started call case, leaving batches and replacements to the kernel.
+fn acknowledge_open_call(
+    mut turns: Query<
+        (
+            Entity,
+            &crate::agent::TurnOf,
+            &mut crate::agent::Turn,
+            &crate::agent::Calls,
+        ),
+        Without<TurnOutcome>,
+    >,
+    replies: Query<super::ReplyCall, With<Decision>>,
+    mut agents: Query<&mut Conversation>,
+    mut commands: Commands,
+) {
+    for (turn, owner, mut state, calls) in &mut turns {
+        let Some(reply) = state.reply else { continue };
+        let mut slots = super::reply_slots(reply, calls, &replies);
+        let Some(slot) = slots.next() else { continue };
+        let call = slot.call;
+        if slots.next().is_some()
+            || !call.started
+            || call.outcome.is_some()
+            || call.original.is_none()
+            || call.settled
+        {
+            continue;
+        }
+        let Ok(mut conversation) = agents.get_mut(owner.0) else {
+            continue;
+        };
+        let receipt = ok_outcome(format!("Running #{}", call.effect.id()));
+        let Some(entry) = super::tool_results_entry([(
+            slot.original,
+            slot.asked,
+            None,
+            Some(std::borrow::Cow::Owned(receipt)),
+        )]) else {
+            continue;
+        };
+        super::commit_results(&mut conversation, entry);
+        state.reply = None;
+        commands
+            .entity(call.entity)
+            .remove::<CallOf>()
+            .insert(Receipted);
+        commands.spawn(super::turn_call(turn, owner.0));
+    }
+}
+
+fn report_completion(
+    completed: Query<(&ForAgent, &Effect, &Outcome), (With<Receipted>, Added<Settled>)>,
+    mut commands: Commands,
+) {
+    for (agent, effect, outcome) in &completed {
+        let output = outcome.tool_result().output().render();
+        let text = format!("Finished #{}: {output}", effect.id());
+        commands.trigger(
+            Deliver::new(agent.0, text, DeliveryMode::Steer)
+                .with_author(Author::plugin("tools"))
+                .literal(),
+        );
+    }
+}
+
+#[test]
+fn receipt_experiment_continues_before_release_then_wakes_once() {
+    for receipts in [false, true] {
+        let model = Model::from_stream_turns([
+            step_turn(&["c1"]),
+            text_turn("independent work"),
+            text_turn("processed completion"),
+        ]);
+        let mut h = need!(TurnHarness::new(&model));
+        if receipts {
+            h.app.add_systems(
+                AgentPass,
+                (acknowledge_open_call, report_completion)
+                    .chain()
+                    .in_set(Stage::Commit)
+                    .after(super::commit_replies)
+                    .before(super::end_turns),
+            );
+        }
+        h.start_first("start work");
+        let entity = need!(h.started_entity(0));
+        let id = need!(h.app.world().get::<Effect>(entity)).id();
+        if !receipts {
+            assert_eq!(model.request_count(), 1);
+            assert!(h.results().is_empty());
+            h.finish_started(0, "payload");
+            h.run_until_ended();
+            assert_eq!(model.request_count(), 2);
+            let requests = model.requests();
+            assert_tool_results(need!(requests.get(1)), &[("c1", false, "payload")]);
+            continue;
+        }
+
+        // The only code capable of releasing the tool is below these assertions.
+        h.run_until_ended();
+        h.app.update(); // Collect the ended turn before releasing its former call.
+        assert!(h.has_assistant_text("independent work"));
+        assert_eq!(model.request_count(), 2);
+        assert!(h.app.world().get::<ActiveTurn>(h.agent).is_none());
+        assert_eq!(h.unsettled_call("c1"), Some(entity));
+        assert!(h.app.world().get::<CallOf>(entity).is_none());
+        assert_eq!(need!(h.app.world().get::<ForAgent>(entity)).0, h.agent);
+        let receipt = format!("Running #{id}");
+        let requests = model.requests();
+        assert_tool_results(need!(requests.get(1)), &[("c1", false, &receipt)]);
+
+        h.finish_started(0, "payload");
+        h.run_until(|world| world.resource::<Ended>().0.len() == 2);
+        h.app.update();
+        assert!(h.has_assistant_text("processed completion"));
+        assert_eq!(model.request_count(), 3);
+        let requests = model.requests();
+        let third = need!(requests.get(2));
+        assert_tool_results(third, &[("c1", false, &receipt)]);
+        let completion = format!("Finished #{id}: payload");
+        assert_eq!(
+            user_texts_in(third)
+                .iter()
+                .map(|text| text.matches(&completion).count())
+                .sum::<usize>(),
+            1
+        );
+        assert_eq!(h.started_ids(), ["c1"]);
+    }
+}
+
 #[test]
 fn user_steer_skips_unstarted_calls_in_conflicting_batch() {
     let model = Model::from_stream_turns([

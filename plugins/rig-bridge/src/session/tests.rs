@@ -542,6 +542,26 @@ async fn a_tool_call_is_rig_s_to_run_and_its_result_continues_the_same_harness_t
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn receipt_experiment_releases_mcp_before_the_completion_prompt() {
+    let (model, seen, ended) = model(4);
+    let mut history = vec![Message::user("call read a.txt")];
+    let called = answer(&model, asks("Be brief.", &history)).await;
+    history.extend([
+        turn(called.as_ref()),
+        results(called.as_ref(), |_| "Running #42".to_owned()),
+    ]);
+    let continued = answer(&model, asks("Be brief.", &history)).await;
+    assert_eq!(said(continued.as_ref()).0, "read said: Running #42");
+
+    let completion = "Finished #42: alpha";
+    history.extend([turn(continued.as_ref()), Message::user(completion)]);
+    let resumed = answer(&model, asks("Be brief.", &history)).await;
+    assert_eq!(said(resumed.as_ref()).0, format!("echo: {completion}"));
+    assert_eq!(prompts(&seen), vec![vec!["call read a.txt", completion]]);
+    assert_eq!(ended.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn calls_made_together_are_one_reply_and_each_gets_its_own_result() {
     let (model, _, _) = model(4);
     let mut history = vec![Message::user("call read a.txt and call read b.txt")];
