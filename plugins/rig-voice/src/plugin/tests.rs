@@ -247,7 +247,7 @@ fn one_agent_defaults_and_guard() -> Result<(), String> {
     let q = world.spawn((Ask::yes_no("go?"), ForAgent(main))).id();
     tools::call(world, "answer_question", &json!({"choice":"yes"}));
     assert!(world.get::<Decision>(q).is_some_and(Decision::is_decided));
-    let stop = tools::call(world, "stop_turn", &json!({}));
+    let stop = tools::call(world, "stop_turn", &json!({"agent":1}));
     assert!(stop.contains("agent 1") && stop.contains("nothing to stop"));
     tools::call(world, "send_prompt", &json!({"agent":1,"text":"build"}));
     run_until(&mut app, &wakes, |world| {
@@ -353,6 +353,17 @@ fn stopping_a_background_turn_leaves_selected_work_running() -> Result<(), Strin
             &json!({"agent":number, "text":"build"}),
         );
     }
+    app.update();
+    let world = app.world_mut();
+    assert!(world.get::<ActiveTurn>(api).is_some());
+    assert!(world.get::<ActiveTurn>(main).is_some());
+    let refused = tools::call(world, "stop_turn", &json!({}));
+    assert!(
+        refused.contains("An agent number is required.")
+            && refused.contains("Agent 1 (main) [selected] — working")
+            && refused.contains("Agent 2 (api) — working"),
+        "{refused}"
+    );
     app.update();
     let world = app.world_mut();
     assert!(world.get::<ActiveTurn>(api).is_some());
@@ -479,5 +490,36 @@ fn closing_selected_agent_announces_only_the_fallback() -> Result<(), String> {
         events(app.world()).get(before..),
         Some(["Selected: agent 1 (main)."].as_slice())
     );
+    Ok(())
+}
+
+#[test]
+fn last_dispatch_is_not_the_selection_or_a_refused_send() -> Result<(), String> {
+    let store = MemoryStore::default();
+    let (mut app, wakes) = session(&store, true);
+    let world = app.world_mut();
+    create(world, "api", 2)?;
+    tools::call(world, "switch_agent", &json!({"agent":2}));
+    let result = tools::call(world, "send_prompt", &json!({"agent":2,"text":"build"}));
+    assert!(
+        result.contains("Sent to agent 2 (api). Selected: agent 2 (api)."),
+        "{result}"
+    );
+    tools::call(world, "switch_agent", &json!({"agent":1}));
+    tools::call(world, "send_prompt", &json!({"agent":1,"text":""}));
+    for result in [
+        tools::call(world, "list_agents", &json!({})),
+        briefing(world),
+    ] {
+        assert!(
+            result.contains("Agent 1 (main) [selected]")
+                && result.contains("Last task you sent: to agent 2 (api)."),
+            "{result}"
+        );
+    }
+    run_until(&mut app, &wakes, |world| !events(world).is_empty());
+    drop(app);
+    let (mut resumed, _) = session(&store, false);
+    assert!(briefing(resumed.world_mut()).contains("Last task you sent: to agent 2 (api)."));
     Ok(())
 }

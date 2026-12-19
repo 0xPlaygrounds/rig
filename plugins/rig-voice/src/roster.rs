@@ -7,6 +7,12 @@ use serde_json::Value;
 
 use crate::tools::{head, question, tail};
 
+/// The last successful voice dispatch, even if that agent has since closed.
+/// Historical label only; never a routing default.
+#[derive(Resource, Reflect)]
+#[reflect(Resource, Saved)]
+pub struct LastSent(pub String);
+
 /// One-based, append only: a retired agent leaves its number occupied.
 #[derive(Resource, Reflect, Default)]
 #[reflect(Resource, Saved)]
@@ -33,6 +39,7 @@ struct Arrivals(Vec<Entity>);
 pub fn install(app: &mut App) {
     app.register_type::<Seats>()
         .init_resource::<Seats>()
+        .register_type::<LastSent>()
         .register_type::<LastQuestion>()
         .init_resource::<LastQuestion>()
         .add_observer(number_question)
@@ -327,6 +334,9 @@ pub fn roster(world: &mut World) -> String {
             .filter(|q| q.root.is_none())
             .map(|q| q.describe(world)),
     );
+    if let Some(LastSent(who)) = world.get_resource::<LastSent>() {
+        lines.push(format!("Last task you sent: to {who}."));
+    }
     lines.join("\n")
 }
 

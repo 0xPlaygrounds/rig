@@ -63,7 +63,9 @@ Looking at a sub-agent selects its top-level orchestrator for voice tasks.
 
 - `send_prompt` requires `agent` and `text`. The operator supplies the number
   intended when the person spoke, even if the view has since moved.
-  `stop_turn`, `agent_status` and `read_conversation` take optional `agent`,
+  The roster remembers the last recipient separately from the selection.
+  `stop_turn` also requires `agent`: asking the operator to be quiet should
+  leave agents working. `agent_status` and `read_conversation` take optional `agent`,
   defaulting to the selected orchestrator. Status includes the last task,
   open or recent tools with arguments and the end of the latest reply.
 - `run_command` for any slash command. `/quit`, `/new`, `/resume`, `/update`

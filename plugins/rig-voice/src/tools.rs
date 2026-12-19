@@ -88,7 +88,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
     let agent =
         json!({"type": "integer", "description": "Orchestrator number, as in list_agents."});
     [
-        tool("list_agents", "List numbered orchestrators, selection, work, sub-agents and questions.", json!({}), &[]),
+        tool("list_agents", "Show selected agent, last send_prompt recipient, work, sub-agents and questions.", json!({}), &[]),
         tool("new_agent", "Create without switching. Copy settings from agent 1 (or the oldest surviving orchestrator), not the selection.", json!({
             "name": text("Name to show."), "directory": text("Existing working directory."), "model": text("Catalog vendor/model.")
         }), &[]),
@@ -96,19 +96,19 @@ pub fn definitions() -> Vec<ToolDefinition> {
         tool("agent_status", "What this orchestrator (default selected) is doing: task, tools, text, sub-agents and questions.", json!({"agent": agent}), &[]),
         tool(
             "stop_turn",
-            "Stop what the coding agent is doing right now: interrupt, cancel, halt. Rig stays open.",
+            "Only for an explicit request to stop this agent's work. Never for silence or a pause in conversation.",
             json!({"agent": agent}),
-            &[],
+            &["agent"],
         ),
         tool(
             "send_prompt",
-            "Send a message to the coding agent as the user, starting or steering its work.",
+            "Send work to the intended agent. Reports the recipient and the selection separately.",
             json!({"agent": agent, "text": text("The message.")}),
             &["agent", "text"],
         ),
         tool(
             "run_command",
-            "Run one of rig's slash commands, as if typed in its input. Returns what rig said.",
+            "Run a requested Rig slash command. Quit, new, resume, update and logout require explicit requests, never goodbyes.",
             json!({"line": text("The command line without its slash, such as `reload`, `plugins`, `model xai/grok-4`.")}),
             &["line"],
         ),
@@ -235,6 +235,12 @@ pub fn call(world: &mut World, name: &str, arguments: &Value) -> String {
         },
         "answer_question" => answer_question(world, arguments),
         "send_prompt" | "stop_turn" | "read_conversation" | "agent_status" => {
+            if name == "stop_turn" && number.is_none() {
+                return format!(
+                    "Nothing stopped. An agent number is required. Ask which agent to stop.\n{}",
+                    roster::roster(world)
+                );
+            }
             if name == "send_prompt" && number.is_none() {
                 return format!("An agent number is required.\n{}", roster::roster(world));
             }
@@ -263,7 +269,11 @@ pub fn call(world: &mut World, name: &str, arguments: &Value) -> String {
                 } else {
                     // Slash commands go through run_command and its guard.
                     world.trigger(Deliver::new(agent, prompt, DeliveryMode::Steer).literal());
-                    format!("Sent to {who}. You will be told when its turn ends.")
+                    world.insert_resource(roster::LastSent(who.clone()));
+                    return format!(
+                        "Sent to {who}. {} You will be told when its turn ends.",
+                        roster::selection(world)
+                    );
                 }
             } else if name == "agent_status" {
                 roster::status(world, agent)
