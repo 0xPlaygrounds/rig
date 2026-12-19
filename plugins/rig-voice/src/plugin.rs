@@ -128,7 +128,8 @@ const DEFAULT_KEY: &str = "ctrl+t";
 impl Plugin for VoicePlugin {
     fn build(&self, app: &mut App) {
         app.add_setting::<VoiceSettings>("voice")
-            .register_type::<VoiceWanted>();
+            .register_type::<VoiceWanted>()
+            .add_observer(tools::guard_typed);
         if !app.is_plugin_added::<crate::WorkspacesPlugin>() {
             app.add_plugins(crate::WorkspacesPlugin);
         }
@@ -168,7 +169,8 @@ impl Plugin for VoicePlugin {
                 Update,
                 (log::follow_session, reconcile, pump, tell_changes)
                     .chain()
-                    .after(CurrentAgentSystems),
+                    .after(CurrentAgentSystems)
+                    .before(rig_tui::ChoiceSystems),
             )
             .add_systems(PostUpdate, show.in_set(StatusSystems::Show))
             .add_systems(
@@ -342,6 +344,12 @@ fn reconcile(world: &mut World) {
 /// Takes what the session tells: logs what was heard and said, and does
 /// the model's tool calls.
 fn pump(world: &mut World) {
+    // A terminal backlog still belongs to the screen that received it. Don't
+    // switch that screen out from under the remainder of a terminal frame.
+    if world.get_resource::<rig_tui::PendingInput>().is_some_and(|input| !input.0.is_empty()) {
+        world.resource::<Wake>().wake();
+        return;
+    }
     let events: Vec<Up> = {
         let live = world.resource::<Live>();
         let Some((_, handle)) = &live.session else {
@@ -352,7 +360,6 @@ fn pump(world: &mut World) {
         };
         handle.up.try_iter().collect()
     };
-    let agent = world.resource::<ShownAgent>().0;
     for event in events {
         match event {
             Up::Connecting => world.resource_mut::<Live>().phase = Phase::Connecting,
@@ -432,6 +439,7 @@ fn pump(world: &mut World) {
                     world
                         .resource_mut::<VoiceLog>()
                         .push(Kind::Error, why.clone());
+                    let agent = world.resource::<ShownAgent>().0;
                     world.write_message(Notice::error(agent, format!("Voice ended: {why}.")));
                 }
             }
@@ -457,7 +465,7 @@ pub(crate) const FROM_RIG: &str = "[From rig, not spoken by the person]";
 fn tell_turn_end(
     settled: On<Add<Settled>>,
     turns: Query<(&TurnOutcome, &ForAgent)>,
-    background: Query<&Detached, Without<Settled>>,
+    (background, parents): (rig_harness::rig_ecs::turn::BackgroundWork, Query<&SpawnedBy>),
     roots: Query<(&AgentId, &Name), (With<Agent>, Without<SpawnedBy>)>,
     live: Res<Live>,
     seats: Res<Seats>,
@@ -493,7 +501,7 @@ fn tell_turn_end(
             format!("{FROM_RIG} {who} stopped."),
         ),
     };
-    if background.iter().any(|call| call.agent() == agent) {
+    if background.owners().any(|owner| parents.iter_ancestors(owner).last().unwrap_or(owner) == agent) {
         let remaining = "A tool is still running in the background.";
         note(
             &live,

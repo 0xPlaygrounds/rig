@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use bevy_ecs::prelude::*;
-use bevy_ecs::schedule::ScheduleLabel;
+use bevy_ecs::schedule::{ScheduleLabel, Schedules};
 use bevy_ecs::system::SystemParam;
 use bevy_log::error;
 use crossbeam_channel::Receiver;
@@ -266,6 +266,139 @@ pub(crate) fn clear_events(mut events: ResMut<PendingInput>) {
     }
 }
 
+#[derive(Resource, Default)]
+pub(crate) struct FrameKeys(usize);
+
+pub(crate) fn reset_budget(mut keys: ResMut<FrameKeys>) {
+    keys.0 = 0;
+}
+
+/// One schedule owns the change ticks of the picker queue. A frontend may
+/// reach it between two actions, not just at the end of the agent loop.
+#[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ReconcileInput;
+
+/// Reconcile pending pickers, questions and input focus before a synchronous
+/// screen read. This does not redraw the transcript or advance the agent loop.
+pub fn refresh_input(world: &mut World) {
+    if world.contains_resource::<TuiView>() {
+        world.run_schedule(ReconcileInput);
+    }
+}
+
+/// Frontend input to dispatch now, rather than queue for the next frame.
+#[derive(Debug)]
+pub enum InputBatch {
+    /// Paste the text. Optionally press Enter on the same input.
+    Paste { text: String, submit: bool },
+    /// Press keys in order, following any changes of focus they make.
+    Keys(Vec<KeyPress>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Route {
+    agent: Entity,
+    focus: Option<Entity>,
+    editor: Entity,
+    answering: Option<Entity>,
+    picker: Option<(Entity, bool)>,
+}
+
+impl Route {
+    fn current(world: &mut World) -> Option<Self> {
+        let agent = world.get_resource::<ShownAgent>()?.0?;
+        world.get::<rig_ecs::agent::Agent>(agent)?;
+        let mut showing = world.query::<(Entity, &PickerInput)>();
+        let mut choices = showing.iter(world);
+        let picker = choices
+            .next()
+            .map(|(entity, state)| (entity, state.in_input()));
+        if choices.next().is_some() {
+            return None;
+        }
+        let focus = world.get_resource::<KeyFocus>()?.0;
+        let mut editors = world.query::<(Entity, &Editor, Has<MainEditor>)>();
+        let (editor, input, _) = match focus {
+            Some(panel) if editors.get(world, panel).is_ok() => editors.get(world, panel).ok()?,
+            Some(_) if !matches!(picker, Some((_, false))) => return None,
+            _ => editors.iter(world).find(|(.., main)| *main)?,
+        };
+        Some(Self {
+            agent,
+            focus,
+            editor,
+            answering: input.answering(),
+            picker,
+        })
+    }
+}
+
+#[derive(Resource)]
+pub(crate) struct PasteGuard {
+    route: Route,
+    enter: bool,
+}
+
+/// A filter may move focus or swallow a paste. Do not submit an unrelated draft.
+pub(crate) fn protect_paste(world: &mut World) {
+    let route = Route::current(world);
+    let guard = world.resource::<PasteGuard>();
+    let events = &world.resource::<PendingInput>().0;
+    let intact = match events.as_slice() {
+        [KeyInput::Event(Event::Paste(_))] => !guard.enter,
+        [KeyInput::Event(Event::Key(key))] => guard.enter && *key == KeyEvent::from(KeyCode::Enter),
+        _ => false,
+    };
+    if !intact || route != Some(guard.route) {
+        world.resource_mut::<PendingInput>().0.clear();
+        world.remove_resource::<PasteGuard>();
+    }
+}
+
+/// Dispatches a batch through [`TuiKeys`] in `Update`, after terminal input.
+/// Refuses a missing or busy view, a pending copy or insufficient frame budget.
+/// A filtered or redirected paste with submit can stop partway through. No
+/// remaining keys are queued and earlier input is not rolled back.
+pub fn dispatch_input(world: &mut World, batch: InputBatch) -> Result<(), &'static str> {
+    if !world.contains_resource::<TuiView>()
+        || !world
+            .get_resource::<Schedules>()
+            .is_some_and(|s| s.contains(TuiKeys))
+    {
+        return Err("No terminal view available for input.");
+    }
+    if !world.resource::<PendingInput>().0.is_empty() {
+        return Err("Earlier terminal input is still pending.");
+    }
+    let count = match &batch {
+        InputBatch::Keys(keys) => keys.len(),
+        InputBatch::Paste { submit, .. } => 1 + usize::from(*submit),
+    };
+    if count > KEYS_PER_FRAME - world.resource::<FrameKeys>().0 {
+        return Err("Not enough input budget left this frame.");
+    }
+    refresh_input(world);
+    let mut queue = VecDeque::with_capacity(count);
+    let dispatch = match batch {
+        InputBatch::Paste { text, submit } => {
+            queue.push_back(KeyInput::Event(Event::Paste(text)));
+            if submit {
+                queue.push_back(KeyInput::Event(Event::Key(KeyCode::Enter.into())));
+            }
+            Dispatch::Paste(Route::current(world).ok_or("No destination for paste.")?)
+        }
+        InputBatch::Keys(keys) => {
+            queue.extend(keys.into_iter().map(|press| {
+                KeyInput::Event(Event::Key(KeyEvent::new(press.code, press.modifiers)))
+            }));
+            Dispatch::Keys
+        }
+    };
+    let result = run_queue(world, queue, dispatch);
+    refresh_input(world);
+    result
+}
+
 /// Runs [`TuiKeys`] for each item of the frame's [`PendingInput`], in
 /// order, with that item alone in them; what a run leaves goes next. A run
 /// that changed the input's text ends the reading of the transcript: the
@@ -279,26 +412,50 @@ pub(crate) fn run_keys(world: &mut World) {
     {
         return;
     }
-    let mut events = world.resource_mut::<PendingInput>();
-    let mut queue: VecDeque<KeyInput> = std::mem::take(&mut events.0).into();
+    let queue = std::mem::take(&mut world.resource_mut::<PendingInput>().0);
+    let _ = run_queue(world, queue.into(), Dispatch::Queued);
+}
+
+enum Dispatch {
+    Queued,
+    Keys,
+    Paste(Route),
+}
+
+fn run_queue(
+    world: &mut World,
+    mut queue: VecDeque<KeyInput>,
+    dispatch: Dispatch,
+) -> Result<(), &'static str> {
+    let immediate = !matches!(dispatch, Dispatch::Queued);
     let mut main = world.query_filtered::<&Editor, With<MainEditor>>();
     let mut panes = world.query_filtered::<&mut TranscriptView, With<MainPane>>();
-    let mut done = 0;
     while let Some(item) = queue.pop_front() {
+        let done = world.resource::<FrameKeys>().0;
         let view = world.get_resource::<TuiView>();
         let copying = matches!(
             view.and_then(|view| view.selection.as_ref()),
             Some(Selection::CopyPending(_))
         );
-        if done == KEYS_PER_FRAME || (done > 0 && copying) {
+        if done == KEYS_PER_FRAME || ((immediate || done > 0) && copying) {
+            if immediate {
+                return Err("Input interrupted by pending copy or frame limit.");
+            }
             queue.push_front(item);
             world.resource_mut::<PendingInput>().0 = queue.into();
             if let Some(wake) = world.get_resource::<Wake>() {
                 wake.wake();
             }
-            return;
+            return Ok(());
         }
-        done += 1;
+        if let Dispatch::Paste(route) = dispatch {
+            let enter = matches!(item, KeyInput::Event(Event::Key(_)));
+            if enter && Route::current(world) != Some(route) {
+                return Err("Input changed after paste. Not submitting.");
+            }
+            world.insert_resource(PasteGuard { route, enter });
+        }
+        world.resource_mut::<FrameKeys>().0 += 1;
         world.resource_mut::<PendingInput>().0.push(item);
         let text = main.single(world).ok().map(|input| input.text().to_owned());
         world.run_schedule(TuiKeys);
@@ -310,10 +467,16 @@ pub(crate) fn run_keys(world: &mut World) {
             }
         }
         let left = std::mem::take(&mut world.resource_mut::<PendingInput>().0);
+        if matches!(dispatch, Dispatch::Paste(_))
+            && (world.remove_resource::<PasteGuard>().is_none() || !left.is_empty())
+        {
+            return Err("Paste or submission interrupted by an input filter.");
+        }
         for item in left.into_iter().rev() {
             queue.push_front(item);
         }
     }
+    Ok(())
 }
 
 /// Notes the [`InputContext`] for the next key's filters, and after the

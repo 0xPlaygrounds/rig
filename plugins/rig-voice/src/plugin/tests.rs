@@ -1,3 +1,5 @@
+mod ordering;
+
 use super::*;
 use rig_harness::ask::AskPlugin;
 use rig_harness::rig_core::Model;

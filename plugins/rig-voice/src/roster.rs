@@ -299,10 +299,7 @@ pub fn status(world: &mut World, agent: Entity) -> String {
         .map(|(reply, _)| reply.text.clone());
     if let Some(log) = world.get::<Conversation>(agent) {
         let task = log.entries().rev().find_map(|entry| {
-            if entry
-                .author
-                .is_some_and(|author| author.kind != AuthorKind::User)
-            {
+            if crate::tools::non_user_author(entry).is_some() {
                 return None;
             }
             let message::Message::User { content } = entry.message else {

@@ -171,6 +171,12 @@ pub struct Handle {
 }
 
 impl Handle {
+    pub(crate) fn channels() -> (Self, Sender<Up>, Receiver<Down>) {
+        let (up, ups) = channel();
+        let (down, downs) = channel();
+        (Self { up: ups, down }, up, downs)
+    }
+
     pub fn send(&self, down: Down) {
         let _ = self.down.send(down);
     }
@@ -202,8 +208,7 @@ fn start(
     wake: impl Fn() + Send + 'static,
     deadline: Option<Instant>,
 ) -> std::io::Result<Handle> {
-    let (up, ups) = channel();
-    let (down, downs) = channel();
+    let (handle, up, downs) = Handle::channels();
     std::thread::Builder::new()
         .name("rig-voice".to_owned())
         .spawn(move || {
@@ -258,7 +263,7 @@ fn start(
                 Err(why) => Up::Ended(Err(why)),
             });
         })?;
-    Ok(Handle { up: ups, down })
+    Ok(handle)
 }
 
 async fn bounded(

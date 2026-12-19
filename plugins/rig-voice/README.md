@@ -117,7 +117,15 @@ terminal keeps its existing shared editor.
   who the person is, how they work, the names it will hear.
 - `answer_question` with `question` (an id like `q7`), `choice` and/or `text`.
   Only a lone question can be answered without its id. `type_text` and
-  `press_keys` always operate on the screen.
+  `press_keys` operate on the screen at execution, not on a numbered root.
+  A voice paste and its optional Enter go through the regular key filters
+  before the next voice action. If the destination changes, Enter is refused;
+  any text already entered stays put. Explicit key sequences can still move
+  focus. An interrupted batch is not retried. Use `send_prompt` for a task
+  meant for a particular agent, even if the view changes.
+- History and the briefing identify Rig, plugin and agent messages by
+  their recorded authors, even when the provider calls their role `user`.
+  `look` reads the current input, but the status line is from the last draw.
 - Rig names the orchestrator when its turn ends or fails, when it or one
   of its sub-agents asks a question, and when the selection changes.
 

@@ -2,6 +2,7 @@
 use crate::roster::Seats;
 use rig_harness::prelude::*;
 use rig_harness::rig_ecs::spawn::spawn;
+use rig_harness::rig_ecs::turn::BackgroundResult;
 use rig_tui::ShowAgent;
 
 /// Install the workspace controls independently of voice.
@@ -204,27 +205,34 @@ fn install_bar(app: &mut App) {
         .add_systems(PostUpdate, show_bar.in_set(StatusSystems::Show));
 }
 
-/// A receipt ends the reply's wait, not the tool's work.
+/// The work link stays with the agent through handoff to its inbox.
 pub(crate) fn background(world: &World, agent: Entity) -> bool {
     world
         .get::<AgentWork>(agent)
         .into_iter()
         .flat_map(AgentWork::iter)
-        .any(|call| world.get::<Detached>(call).is_some() && world.get::<Settled>(call).is_none())
+        .any(|call| {
+            world
+                .get::<Detached>(call)
+                .is_some_and(|d| d.agent() == agent)
+                || (world
+                    .get::<BackgroundResult>(call)
+                    .is_some_and(|r| r.agent() == agent)
+                    && world.get::<Settled>(call).is_none())
+        })
 }
 
-/// StopTurn targets the same tree the activity indicator describes.
+/// StopTurn targets the same tree the activity indicator describes. A second
+/// stop can force the cleanup of a cancelled handler that is still draining.
 pub(crate) fn busy_roots(world: &mut World) -> std::collections::HashSet<Entity> {
-    let mut active = world.query_filtered::<Entity, (With<Agent>, With<ActiveTurn>)>();
-    let mut busy: std::collections::HashSet<_> =
-        active.iter(world).filter_map(|e| root(world, e)).collect();
-    let mut calls = world.query_filtered::<&Detached, Without<Settled>>();
-    busy.extend(
-        calls
-            .iter(world)
-            .filter_map(|call| root(world, call.agent())),
-    );
-    busy
+    let mut agents = world.query_filtered::<Entity, With<Agent>>();
+    let mut drains = world.query::<&Draining>();
+    agents
+        .iter(world)
+        .filter(|&e| world.get::<ActiveTurn>(e).is_some() || background(world, e))
+        .chain(drains.iter(world).filter_map(Draining::agent))
+        .filter_map(|agent| root(world, agent))
+        .collect()
 }
 
 pub(crate) fn bar(world: &mut World) -> String {

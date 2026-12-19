@@ -26,8 +26,9 @@ use rig_harness::rig_ecs::spawn::spawn_root;
 
 use crate::selection::{ClickClock, MULTI_CLICK_WINDOW};
 use crate::{
-    InputAction, InputContext, InputSystems, KeyFocus, KeyInput, PendingInput, Placement,
-    TranscriptPane, TranscriptSource, TuiKeys, TuiPanel, TuiTestScreen,
+    AppKeyBindingsExt, InputAction, InputBatch, InputContext, InputSystems, KeyBinding, KeyFocus,
+    KeyInput, KeyPress, KeyPressed, PendingInput, Placement, TranscriptPane, TranscriptSource,
+    TuiKeys, TuiPanel, TuiTestScreen, dispatch_input,
 };
 use ratatui::layout::Constraint;
 
@@ -429,6 +430,144 @@ fn a_paste_goes_to_the_panel_with_the_keys_not_the_input() {
     set_focus(&mut app, None);
     paste(&mut app, "cargo test");
     assert_eq!(typed(&app), "cargo test");
+}
+
+fn submit(text: &str) -> InputBatch {
+    InputBatch::Paste {
+        text: text.to_owned(),
+        submit: true,
+    }
+}
+
+#[test]
+fn immediate_input_never_jumps_the_queue_or_spills_into_another_frame() {
+    let (mut app, _) = view_app();
+    let key = KeyPress::key(KeyCode::Char('x'));
+    let too_many = InputBatch::Keys(vec![key; super::KEYS_PER_FRAME + 1]);
+    assert!(dispatch_input(app.world_mut(), too_many).is_err());
+    push(&mut app, KeyInput::Action(InputAction::Left));
+    assert!(dispatch_input(app.world_mut(), submit("later")).is_err());
+    app.world_mut().resource_mut::<super::FrameKeys>().0 = super::KEYS_PER_FRAME - 2;
+    super::run_keys(app.world_mut());
+    assert!(dispatch_input(app.world_mut(), submit("too late")).is_err());
+    assert_eq!(
+        dispatch_input(app.world_mut(), InputBatch::Keys(vec![key])),
+        Ok(())
+    );
+    assert_eq!(typed(&app), "x");
+    app.update();
+    assert_eq!(typed(&app), "x");
+    assert!(accepted(&app).is_empty());
+}
+
+#[test]
+fn immediate_input_cannot_cancel_a_pending_drag_copy() {
+    let (mut app, _) = view_app();
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 1, 1);
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 3, 1);
+    super::run_keys(app.world_mut());
+    let key = KeyPress::key(KeyCode::Char('x'));
+    assert!(dispatch_input(app.world_mut(), InputBatch::Keys(vec![key])).is_err());
+    assert!(app.world().resource::<PendingInput>().0.is_empty());
+    assert_eq!(typed(&app), "");
+}
+
+#[test]
+fn immediate_keys_follow_the_panel_opened_by_the_first_key() {
+    let (mut app, _) = view_app();
+    let panel = search_panel(&mut app);
+    let open = KeyPress::key(KeyCode::F(7));
+    app.add_key_binding(
+        KeyBinding::new(open, "Search"),
+        move |_: On<KeyPressed>, mut focus: ResMut<KeyFocus>| {
+            focus.0 = Some(panel);
+        },
+    );
+    let keys = InputBatch::Keys(vec![open, KeyPress::key(KeyCode::Char('x'))]);
+    assert_eq!(dispatch_input(app.world_mut(), keys), Ok(()));
+    assert_eq!(
+        app.world().get::<Editor>(panel).map(Editor::text),
+        Some("x")
+    );
+    assert_eq!(typed(&app), "");
+}
+
+#[test]
+fn even_a_paste_without_submit_is_bound_to_its_original_route() {
+    for swallow in [false, true] {
+        let (mut app, _) = view_app();
+        let panel = search_panel(&mut app);
+        let redirect = move |mut events: ResMut<PendingInput>, mut focus: ResMut<KeyFocus>| {
+            if swallow {
+                events.0.clear();
+            } else {
+                focus.0 = Some(panel);
+            }
+        };
+        app.add_systems(TuiKeys, redirect.in_set(InputSystems::Filter));
+        let paste = InputBatch::Paste {
+            text: "private".into(),
+            submit: false,
+        };
+        assert!(dispatch_input(app.world_mut(), paste).is_err());
+        assert_eq!(app.world().get::<Editor>(panel).map(Editor::text), Some(""));
+        assert!(app.world().resource::<PendingInput>().0.is_empty());
+    }
+}
+
+#[test]
+fn implicit_enter_does_not_follow_focus_changed_by_its_own_filter() {
+    let (mut app, _) = view_app();
+    let panel = search_panel(&mut app);
+    set_focus(&mut app, Some(panel));
+    type_text(&mut app, "unrelated");
+    set_focus(&mut app, None);
+    let redirect = move |events: Res<PendingInput>, mut focus: ResMut<KeyFocus>| {
+        if matches!(events.0.first(), Some(KeyInput::Event(Event::Key(_)))) {
+            focus.0 = Some(panel);
+        }
+    };
+    app.add_systems(TuiKeys, redirect.in_set(InputSystems::Filter));
+    assert!(dispatch_input(app.world_mut(), submit("draft")).is_err());
+    app.update();
+    assert_eq!(typed(&app), "draft");
+    assert_eq!(
+        app.world().get::<Editor>(panel).map(Editor::text),
+        Some("unrelated")
+    );
+    assert!(accepted(&app).is_empty());
+}
+
+#[test]
+fn changing_agents_after_paste_stops_before_even_filtering_enter() {
+    let (mut app, agent) = view_app();
+    app.insert_resource(ShownAgent(Some(agent)));
+    let other = spawn_root(app.world_mut(), Conversation::default()).id();
+    let switch = move |mut shown: ResMut<ShownAgent>| shown.0 = Some(other);
+    app.init_resource::<Seen>().add_systems(
+        TuiKeys,
+        (
+            note_input.in_set(InputSystems::Filter),
+            switch.after(InputSystems::Dispatch),
+        ),
+    );
+    assert!(dispatch_input(app.world_mut(), submit("draft")).is_err());
+    app.update();
+    assert_eq!(app.world().resource::<Seen>().0.len(), 1);
+    assert_eq!(typed(&app), "draft");
+    assert!(accepted(&app).is_empty());
+}
+
+#[test]
+fn a_filtered_picker_can_be_submitted_without_touching_the_draft() {
+    let (mut app, _) = view_app();
+    type_text(&mut app, "draft");
+    let picker = Picker::new("Size").item("small", "").item("large", "");
+    let picker = app.world_mut().spawn(picker).id();
+    // No frame between opening the picker and submitting into it.
+    assert_eq!(dispatch_input(app.world_mut(), submit("large")), Ok(()));
+    assert!(app.world().get::<PickerInput>(picker).is_none());
+    assert_eq!(typed(&app), "draft");
 }
 
 /// Keys a modal filter turned into actions, one at a time, as vim's

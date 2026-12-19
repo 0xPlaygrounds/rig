@@ -7,11 +7,12 @@ use rig_harness::rig_core::completion::ToolDefinition;
 use rig_harness::rig_core::message::{AssistantContent, Message, UserContent};
 use rig_harness::rig_ecs::agent::Conversation;
 use rig_harness::rig_ecs::commands::{SlashCommand, run_chosen};
-use rig_tui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use rig_tui::{
-    AppStatus, DrawnTranscript, Editor, InputContext, KeyInput, KeyPress, MainEditor, PendingInput,
+    AppStatus, DrawnTranscript, Editor, InputBatch, InputContext, KeyPress, MainEditor,
+    dispatch_input,
 };
 use serde_json::{Value, json};
+use std::borrow::Cow;
 
 /// The slash commands that end or replace the session, or change what rig
 /// is, each with the words a question about it would hold. Each needs the
@@ -66,6 +67,42 @@ impl Guard {
         self.spoke = false;
         false
     }
+}
+
+/// Present only while the operator is dispatching a synchronous key batch.
+/// Check the actual command assembled in the editor, not just the last paste.
+#[derive(Resource, Default)]
+pub(super) struct VoiceInput(Option<String>);
+
+fn command_refusal(guard: &mut Guard, line: &str) -> Option<String> {
+    let command = line.split_whitespace().next()?;
+    let (_, words) = GUARDED.iter().find(|(name, _)| *name == command)?;
+    (!guard.allows(&format!("/{line}"), words)).then(|| refusal(&format!("/{command}")))
+}
+
+pub(super) fn guard_typed(
+    added: On<Add<Incoming>>,
+    active: Option<ResMut<VoiceInput>>,
+    guard: Option<ResMut<Guard>>,
+    mut messages: Query<(&Incoming, &mut Decision)>,
+) {
+    if let (Some(mut input), Some(mut guard)) = (active, guard)
+        && let Ok((message, mut decision)) = messages.get_mut(added.entity)
+        && let Some(line) = message.command()
+        && let Some(why) = command_refusal(&mut guard, line.trim())
+    {
+        decision.decide(Decider::plugin("rig-voice"), Outcome::custom("refused"));
+        input.0 = Some(why);
+    }
+}
+
+fn screen_input(world: &mut World, batch: InputBatch) -> Result<(), String> {
+    world.insert_resource(VoiceInput::default());
+    let result = dispatch_input(world, batch);
+    if let Some(VoiceInput(Some(why))) = world.remove_resource::<VoiceInput>() {
+        return Err(why);
+    }
+    result.map_err(str::to_owned)
 }
 
 fn refusal(what: &str) -> String {
@@ -187,25 +224,52 @@ pub fn tail(text: &str, limit: usize) -> String {
     }
 }
 
+/// The writer of user-role text when it did not come from the user.
+pub(super) fn non_user_author(entry: EntryRef<'_>) -> Option<&Author> {
+    entry
+        .author
+        .filter(|author| author.kind != AuthorKind::User)
+}
+
+fn speaker(author: &Author) -> String {
+    let mut label = match (&author.kind, &author.from) {
+        // Two senders can share the short id used in the model's header.
+        (AuthorKind::Agent, Some(id)) => match &author.title {
+            Some(title) => format!("agent {id} \"{title}\""),
+            None => format!("agent {id}"),
+        },
+        _ => author.label(),
+    };
+    label.retain(|c| !c.is_control());
+    label
+}
+
 /// The conversation of `agent` as who said what, oldest first: the text of
 /// each message, without tool calls and their results.
-pub fn conversation(world: &World, agent: Entity) -> Vec<(&'static str, String)> {
+pub fn conversation(world: &World, agent: Entity) -> Vec<(Cow<'static, str>, String)> {
     let Some(conversation) = world.get::<Conversation>(agent) else {
         return Vec::new();
     };
-    let said = |message: &Message| match message {
-        Message::User { content } => {
-            let parts: Vec<&str> = content.iter().filter_map(UserContent::as_text).collect();
-            Some(("User", parts.join("\n")))
-        }
-        Message::Assistant(reply) => {
-            let parts = reply.content.iter().filter_map(AssistantContent::as_text);
-            Some(("Agent", parts.collect::<Vec<&str>>().join("\n")))
-        }
-        Message::System { .. } => None,
-    };
-    let messages = conversation.messages().iter();
-    let said = messages.filter_map(|message| said(message));
+    let said = conversation
+        .entries()
+        .filter_map(|entry| match entry.message {
+            Message::User { content } => {
+                let parts: Vec<&str> = content.iter().filter_map(UserContent::as_text).collect();
+                let who = match non_user_author(entry) {
+                    Some(author) => Cow::Owned(speaker(author)),
+                    None => Cow::Borrowed("User"),
+                };
+                Some((who, parts.join("\n")))
+            }
+            Message::Assistant(reply) => {
+                let parts = reply.content.iter().filter_map(AssistantContent::as_text);
+                Some((
+                    Cow::Borrowed("Agent"),
+                    parts.collect::<Vec<&str>>().join("\n"),
+                ))
+            }
+            Message::System { .. } => None,
+        });
     said.filter(|(_, text)| !text.trim().is_empty()).collect()
 }
 
@@ -316,21 +380,11 @@ fn act(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> Strin
         }
         "run_command" => {
             let line = text("line").trim().trim_start_matches('/').to_owned();
-            let command = line
-                .split_whitespace()
-                .next()
-                .unwrap_or_default()
-                .to_owned();
-            if command.is_empty() {
+            if line.is_empty() {
                 return "No command line was given.".to_owned();
             }
-            let guarded = GUARDED.iter().find(|(name, _)| *name == command);
-            if let Some((_, words)) = guarded
-                && !world
-                    .resource_mut::<Guard>()
-                    .allows(&format!("/{line}"), words)
-            {
-                return refusal(&format!("/{command}"));
+            if let Some(why) = command_refusal(&mut world.resource_mut::<Guard>(), &line) {
+                return why;
             }
             let mut cursor = world.resource::<Messages<Notice>>().get_cursor_current();
             run_chosen(agent, line.clone()).apply(world);
@@ -386,12 +440,19 @@ fn act(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> Strin
             }
         }
         "type_text" => {
-            let mut keys = vec![KeyInput::Event(Event::Paste(text("text").to_owned()))];
-            if arguments.get("submit").and_then(Value::as_bool) == Some(true) {
-                keys.push(KeyInput::Event(Event::Key(KeyEvent::from(KeyCode::Enter))));
+            let value = text("text");
+            let submit = arguments.get("submit").and_then(Value::as_bool) == Some(true);
+            if value.is_empty() || (submit && value.trim().is_empty()) {
+                return "Nothing typed: no text was given.".to_owned();
             }
-            world.resource_mut::<PendingInput>().0.extend(keys);
-            "Typed.".to_owned()
+            let batch = InputBatch::Paste {
+                text: value.to_owned(),
+                submit,
+            };
+            match screen_input(world, batch) {
+                Ok(()) => "Typed.".to_owned(),
+                Err(why) => format!("Input not completed: {why}"),
+            }
         }
         "press_keys" => {
             let named = arguments.get("keys").and_then(Value::as_array);
@@ -410,11 +471,9 @@ fn act(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> Strin
                 return refusal("Ctrl+D");
             }
             let pressed = keys.len();
-            let events = keys.into_iter().map(|press| {
-                let modifiers: KeyModifiers = press.modifiers;
-                KeyInput::Event(Event::Key(KeyEvent::new(press.code, modifiers)))
-            });
-            world.resource_mut::<PendingInput>().0.extend(events);
+            if let Err(why) = screen_input(world, InputBatch::Keys(keys)) {
+                return format!("Input not completed: {why}");
+            }
             match unknown.is_empty() {
                 true => format!("Pressed {pressed} keys. Call look to see the result."),
                 false => format!(
@@ -570,6 +629,7 @@ pub fn agent_state(world: &World, agent: Entity) -> String {
 
 /// What the person would read on rig's screen, as text.
 fn look(world: &mut World, agent: Entity) -> String {
+    rig_tui::refresh_input(world);
     let mut out = vec![agent_state(world, agent)];
     let status = world.get_resource::<AppStatus>();
     let status: Vec<String> = status
@@ -578,7 +638,7 @@ fn look(world: &mut World, agent: Entity) -> String {
         .map(|item| format!("{}={}", item.name, item.text))
         .collect();
     if !status.is_empty() {
-        out.push(format!("Status line: {}", status.join(", ")));
+        out.push(format!("Last drawn status line: {}", status.join(", ")));
     }
     if let Some(context) = world.get_resource::<InputContext>() {
         let shown = [context.answering(), context.picking()];
@@ -622,6 +682,7 @@ fn look(world: &mut World, agent: Entity) -> String {
     let mut transcripts = world.query::<&DrawnTranscript>();
     let drawn = transcripts
         .iter(world)
+        .filter(|drawn| drawn.agent() == Some(agent))
         .max_by_key(|drawn| drawn.rows().len());
     let lines: Vec<String> = drawn
         .into_iter()
@@ -659,3 +720,6 @@ pub fn question(ask: &Ask) -> String {
         }
     )
 }
+
+#[cfg(test)]
+mod tests;
