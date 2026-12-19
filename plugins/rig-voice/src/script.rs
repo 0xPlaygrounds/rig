@@ -210,7 +210,7 @@ impl<F: Fn(Up)> Runner<'_, F> {
             }
             match self.downs.recv_timeout(remaining) {
                 Ok(Down::Stop) | Err(RecvTimeoutError::Disconnected) => return Flow::Stop,
-                Ok(Down::Note(text)) => self.queue_note(text),
+                Ok(Down::Note(text) | Down::Reminder { text, .. }) => self.queue_note(text),
                 Ok(Down::Result { id, output }) => {
                     self.trace.record(
                         "script_unexpected_result",
@@ -281,7 +281,7 @@ impl<F: Fn(Up)> Runner<'_, F> {
             }
             match self.downs.recv_timeout(remaining) {
                 Ok(Down::Stop) | Err(RecvTimeoutError::Disconnected) => return Flow::Stop,
-                Ok(Down::Note(text)) => self.queue_note(text),
+                Ok(Down::Note(text) | Down::Reminder { text, .. }) => self.queue_note(text),
                 Ok(Down::Result { id, output }) if id == call_id => break output,
                 Ok(Down::Result { id, output }) => {
                     self.trace.record(
@@ -358,7 +358,7 @@ impl<F: Fn(Up)> Runner<'_, F> {
                 }
                 match self.downs.recv_timeout(remaining) {
                     Ok(Down::Stop) | Err(RecvTimeoutError::Disconnected) => return Flow::Stop,
-                    Ok(Down::Note(text)) => {
+                    Ok(Down::Note(text) | Down::Reminder { text, .. }) => {
                         if matcher.is_match(&text) {
                             break Some(text);
                         }
@@ -449,7 +449,7 @@ impl<F: Fn(Up)> Runner<'_, F> {
             }
             match self.downs.recv_timeout(remaining) {
                 Ok(Down::Stop) | Err(RecvTimeoutError::Disconnected) => return Flow::Stop,
-                Ok(Down::Note(text)) => {
+                Ok(Down::Note(text) | Down::Reminder { text, .. }) => {
                     if matcher.is_match(&text) {
                         fields.insert("note".to_owned(), json!(text));
                         fields.insert(
@@ -568,7 +568,7 @@ impl<F: Fn(Up)> Runner<'_, F> {
         while let Ok(down) = self.downs.recv() {
             match down {
                 Down::Stop => break,
-                Down::Note(text) => {
+                Down::Note(text) | Down::Reminder { text, .. } => {
                     self.trace
                         .record("script_note_trailing", json!({"text": text}));
                 }
@@ -970,6 +970,8 @@ mod tests {
             idle_close: None,
             trace: Trace::open(trace_path),
             record: None,
+            turn_detection: None,
+            recover_bursts: false,
         }
     }
 
