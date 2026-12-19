@@ -181,7 +181,7 @@ The caller reads only its provider's key environment variable. For example,
 from the plugin directory:
 
 ```sh
-cargo run --locked --example caller -- xai grok-voice-latest /absolute/dir \
+cargo run --example caller -- xai grok-voice-latest /absolute/dir \
   /absolute/persona.txt /absolute/caller.jsonl --idle 20 --max-seconds 90
 ```
 
