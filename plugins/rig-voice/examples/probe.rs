@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use rig_harness::rig_core::completion::ToolDefinition;
 use rig_voice::engine::{Config, Down, Provider, Source, Up, spawn};
+use rig_voice::trace as voice_trace;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
@@ -32,6 +33,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         barge_in: false,
         gate: 300,
         idle_close: Some(Duration::from_secs(6)),
+        trace: std::env::var_os("PROBE_TRACE").map_or_else(Default::default, |file| {
+            voice_trace::Trace::open(std::path::Path::new(&file))
+        }),
+        record: std::env::var_os("PROBE_RECORD").map(Into::into),
     };
     let started = std::time::Instant::now();
     let session = spawn(config, || {})?;

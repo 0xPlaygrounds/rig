@@ -29,8 +29,8 @@ microphone is closed. The key is read from
 `[voice]` in `settings.toml`: `provider`, `openai_model`, `gemini_model`,
 `xai_model`, `voice`, `key`, `barge_in` (keep listening while a reply plays:
 headphones), `gate` (how loud the microphone must be to send, default 350),
-`instructions`, `mute`, `panel_width`, and `clip` (a WAV file in the
-microphone's place, for tests).
+`instructions`, `mute`, `panel_width`, `debug`, `record`, and `clip` (a WAV
+file in the microphone's place, for tests).
 
 ## What the model can do
 
@@ -50,6 +50,30 @@ directory, apart from the agent's conversation, and shown in a panel on the
 right. It survives `/reload` and resuming the session, and its end briefs the
 next live session, which otherwise remembers nothing.
 
+## Finding out what went wrong
+
+Beside the voice log, the session's `voice` directory holds:
+
+- `debug.jsonl`, unless `debug = false`: one JSON object a line with `at_ms`
+  and `t`. `session_open` has the settings and the instructions with their
+  briefing; `gate` each time the microphone's gate or the echo hold changed,
+  with the loudness; `levels` every five seconds (frames, how many were sent,
+  peak and mean loudness: what to choose `gate` from); `person_started`,
+  `person_stopped`, `reply_started`, `reply_sounded` and `reply_ended` for
+  latency; `heard` and `said`; `call`, `tool` (arguments, the result, how long
+  it took) and `result_sent`; `note_sent`; `usage` where the machine reports
+  it; `problem`; `session_over`; and `wire_startup`, `wire_sent` and
+  `wire_received`, the provider's frames without their audio, which hold its
+  own usage counts. It holds what was said and the session's briefing: treat
+  it as the session itself.
+- `mic-<time>.wav` with `record = true`: everything the microphone took in
+  while it was open, sent or not. Off by default: it records the room.
+
+The agent's side is in rig's effect log
+(`rig plugin enable rig_basics::telemetry::effect_log::EffectLogPlugin`):
+the prompts voice sent and what the agent did with them. Rig's traffic log
+does not record websockets, so it shows nothing of a live session.
+
 ## How it is built
 
 - `engine.rs`: one live session on its own thread, generic over rig-core's
@@ -59,6 +83,7 @@ next live session, which otherwise remembers nothing.
 - `tools.rs`: the model's tools and the guard on session-ending actions.
 - `log.rs`: the voice log, its file and its panel.
 - `plugin.rs`: settings, `/voice`, the key, the briefing and the events.
+- `trace.rs`: the debug trace.
 - `audio.rs`: the default microphone and speaker through `cpal`.
 - `examples/probe.rs` speaks a clip to one provider and prints what it heard,
   said and called; `examples/devices.rs` checks the microphone and speaker.

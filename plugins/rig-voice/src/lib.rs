@@ -7,6 +7,7 @@ pub mod engine;
 mod log;
 mod plugin;
 mod tools;
+pub mod trace;
 
 pub use log::{Entry, Kind, VoiceLog};
 pub use plugin::{VoicePlugin, VoiceSettings, VoiceWanted};

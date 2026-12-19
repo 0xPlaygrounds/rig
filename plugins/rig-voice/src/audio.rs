@@ -3,6 +3,7 @@
 //! microphone's place for tests.
 
 use std::collections::VecDeque;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -170,4 +171,53 @@ pub fn read_wav(path: &Path) -> Result<(Vec<i16>, u32), String> {
         .map(|frame| i16::from_le_bytes([frame[0], frame[1]]))
         .collect();
     Ok((samples, rate))
+}
+
+/// A 16-bit mono PCM WAV file written as the samples come. Its header says
+/// how long it is once it is dropped; a file never closed still plays.
+pub struct WavWriter {
+    file: std::fs::File,
+    bytes: u32,
+}
+
+impl WavWriter {
+    pub fn create(path: &Path, rate: u32) -> std::io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = std::fs::File::create(path)?;
+        let mut header = Vec::with_capacity(44);
+        header.extend_from_slice(b"RIFF");
+        header.extend_from_slice(&u32::MAX.to_le_bytes());
+        header.extend_from_slice(b"WAVEfmt ");
+        header.extend_from_slice(&16_u32.to_le_bytes());
+        header.extend_from_slice(&1_u16.to_le_bytes());
+        header.extend_from_slice(&1_u16.to_le_bytes());
+        header.extend_from_slice(&rate.to_le_bytes());
+        header.extend_from_slice(&(rate * 2).to_le_bytes());
+        header.extend_from_slice(&2_u16.to_le_bytes());
+        header.extend_from_slice(&16_u16.to_le_bytes());
+        header.extend_from_slice(b"data");
+        header.extend_from_slice(&u32::MAX.to_le_bytes());
+        file.write_all(&header)?;
+        Ok(Self { file, bytes: 0 })
+    }
+
+    /// Adds little-endian 16-bit samples.
+    pub fn write(&mut self, pcm: &[u8]) {
+        if self.file.write_all(pcm).is_ok() {
+            self.bytes = self.bytes.saturating_add(u32::try_from(pcm.len()).unwrap_or(u32::MAX));
+        }
+    }
+}
+
+impl Drop for WavWriter {
+    fn drop(&mut self) {
+        let sizes = [(4, self.bytes.saturating_add(36)), (40, self.bytes)];
+        for (at, size) in sizes {
+            if self.file.seek(SeekFrom::Start(at)).is_ok() {
+                drop(self.file.write_all(&size.to_le_bytes()));
+            }
+        }
+    }
 }

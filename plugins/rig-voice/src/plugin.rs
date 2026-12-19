@@ -18,6 +18,7 @@ use serde_json::Value;
 use crate::engine::{self, Config, Down, Handle, Provider, Source, Up};
 use crate::log::{self, Kind, PanelState, VoiceLog};
 use crate::tools::{self, Guard};
+use crate::trace::{self, Trace};
 
 /// Voice control of rig through a live model: `[voice]` in settings.toml.
 #[derive(Default)]
@@ -50,6 +51,12 @@ pub struct VoiceSettings {
     pub clip: Option<PathBuf>,
     /// How wide the voice log's panel is, in columns. Default 38.
     pub panel_width: Option<u16>,
+    /// Keep the debug trace, `voice/debug.jsonl` in the session's
+    /// directory. On unless set to false.
+    pub debug: Option<bool>,
+    /// Keep everything the microphone takes in as WAV files in the
+    /// session's `voice` directory. Off unless set: it records the room.
+    pub record: bool,
 }
 
 /// Whether the microphone is meant to be open, and to whom. Kept with the
@@ -77,6 +84,8 @@ enum Phase {
 struct Live {
     session: Option<(Provider, Mutex<Handle>)>,
     phase: Phase,
+    /// The running session's debug trace.
+    trace: Trace,
 }
 
 const ITEM: StatusItem = StatusItem::new("voice", Side::Left, 90, 9);
@@ -186,20 +195,43 @@ fn reconcile(world: &mut World) {
     };
     let agent = world.resource::<ShownAgent>().0;
     let home = world.resource::<RigHome>().0.root().to_path_buf();
+    // The session's own files, where it has a directory.
+    let paths = world.get_resource::<SessionPaths>();
+    let voice_dir = paths.map(|paths| paths.path()).filter(|dir| dir.is_dir());
+    let voice_dir = voice_dir.map(|dir| dir.join("voice"));
+    let trace = match (&voice_dir, settings.debug.unwrap_or(true)) {
+        (Some(dir), true) => Trace::open(&dir.join("debug.jsonl")),
+        _ => Trace::default(),
+    };
+    let record = voice_dir.filter(|_| settings.record);
+    let record = record.map(|dir| dir.join(format!("mic-{}.wav", trace::now_ms())));
+    let model = model.clone().unwrap_or_else(|| provider.default_model().to_owned());
     let opened = api_key(&home, provider).and_then(|key| {
-        let briefing = briefing(world, agent);
+        let instructions = instructions(settings.instructions.as_deref(), &briefing(world, agent));
+        let gate = settings.gate.unwrap_or(350);
+        trace.record(
+            "session_open",
+            serde_json::json!({
+                "provider": provider.name(), "model": model, "voice": settings.voice,
+                "gate": gate, "barge_in": settings.barge_in, "mute": settings.mute,
+                "recording": record.as_ref().map(|file| file.display().to_string()),
+                "instructions": instructions,
+            }),
+        );
         let config = Config {
             provider,
-            model: model.clone().unwrap_or_else(|| provider.default_model().to_owned()),
+            model,
             voice: settings.voice.clone(),
             key,
-            instructions: instructions(settings.instructions.as_deref(), &briefing),
+            instructions,
             tools: tools::definitions(),
             source: settings.clip.clone().map_or(Source::Microphone, Source::Clip),
             speaker: !settings.mute,
             barge_in: settings.barge_in,
-            gate: settings.gate.unwrap_or(350),
+            gate,
             idle_close: None,
+            trace: trace.clone(),
+            record,
         };
         let wake = world.resource::<Wake>().clone();
         engine::spawn(config, move || wake.wake()).map_err(|error| error.to_string())
@@ -209,6 +241,7 @@ fn reconcile(world: &mut World) {
             let mut live = world.resource_mut::<Live>();
             live.session = Some((provider, Mutex::new(handle)));
             live.phase = Phase::Connecting;
+            live.trace = trace;
         }
         Err(why) => {
             world.resource_mut::<VoiceWanted>().open = false;
@@ -237,10 +270,12 @@ fn pump(world: &mut World) {
             Up::Connecting => world.resource_mut::<Live>().phase = Phase::Connecting,
             Up::Listening => world.resource_mut::<Live>().phase = Phase::Listening,
             Up::Heard(text) => {
+                world.resource::<Live>().trace.record("heard", serde_json::json!({"text": text}));
                 world.resource_mut::<Guard>().heard();
                 world.resource_mut::<VoiceLog>().push(Kind::Heard, text);
             }
             Up::Said(text) => {
+                world.resource::<Live>().trace.record("said", serde_json::json!({"text": text}));
                 world.resource_mut::<Guard>().said(&text);
                 world.resource_mut::<VoiceLog>().push(Kind::Said, text);
             }
@@ -254,10 +289,16 @@ fn pump(world: &mut World) {
                 };
                 let did = tools::head(&format!("{name}{given}"), 200);
                 world.resource_mut::<VoiceLog>().push(Kind::Call, did);
+                let began = std::time::Instant::now();
                 let output = match agent {
                     Some(agent) => tools::call(world, agent, &name, &arguments),
                     None => "No agent is shown.".to_owned(),
                 };
+                let took = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+                world.resource::<Live>().trace.record(
+                    "tool",
+                    serde_json::json!({"id": id, "name": name, "arguments": arguments, "output": output, "took_us": took}),
+                );
                 let live = world.resource::<Live>();
                 if let Some(Ok(handle)) = live.session.as_ref().map(|(_, handle)| handle.lock()) {
                     handle.send(Down::Result { id, output });

@@ -23,7 +23,10 @@ use rig_harness::rig_core::providers::xai;
 use rig_harness::rig_core::session::{Clock, LinkSession};
 use rig_http::tungstenite::TungsteniteClient;
 
-use crate::audio::{self, Device};
+use crate::audio::{self, Device, WavWriter};
+use crate::trace::Trace;
+use serde_json::json;
+use std::sync::Arc;
 
 /// Whose live model answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +103,10 @@ pub struct Config {
     pub gate: u32,
     /// End the session after this long with nothing heard, said or called.
     pub idle_close: Option<Duration>,
+    /// Where the session's debug records go.
+    pub trace: Trace,
+    /// A WAV file to keep everything the microphone took in, sent or not.
+    pub record: Option<PathBuf>,
 }
 
 /// What the session tells its holder.
@@ -174,6 +181,12 @@ pub fn spawn(config: Config, wake: impl Fn() + Send + 'static) -> std::io::Resul
                 }),
                 Err(error) => Err(error.to_string()),
             };
+            let how = match &over {
+                Ok(Over::Stopped) => "stopped".to_owned(),
+                Ok(Over::Provider(why)) | Err(why) => why.clone(),
+            };
+            let lasted = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+            config.trace.record("session_over", json!({"why": how, "lasted_ms": lasted}));
             tell(match over {
                 Ok(Over::Stopped) => Up::Ended(Ok(())),
                 Ok(Over::Provider(_)) | Err(_) if began.elapsed() > Duration::from_secs(60) => {
@@ -317,6 +330,29 @@ impl Io {
     }
 }
 
+/// The microphone's loudness over some frames: for choosing the gate.
+#[derive(Default)]
+struct Levels {
+    frames: u32,
+    sent: u32,
+    peak: u32,
+    sum: u64,
+}
+
+impl Levels {
+    fn note(&mut self, loudness: u32, sent: bool) {
+        self.frames += 1;
+        self.sent += u32::from(sent);
+        self.peak = self.peak.max(loudness);
+        self.sum += u64::from(loudness);
+    }
+
+    fn json(self) -> serde_json::Value {
+        let mean = self.sum / u64::from(self.frames.max(1));
+        json!({"frames": self.frames, "sent": self.sent, "peak": self.peak, "mean": mean})
+    }
+}
+
 fn loudness(frame: &[i16]) -> u32 {
     let sum: f64 = frame.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
     (sum / frame.len().max(1) as f64).sqrt() as u32
@@ -339,6 +375,15 @@ where
     let frame_len = (u64::from(input_rate) * FRAME_MS / 1000) as usize;
     let clock = Instant::now();
     let mut session = LinkSession::open(machine, &Sockets::new(TungsteniteClient::new()), dial);
+    let trace = &config.trace;
+    if trace.on() {
+        session = session.with_observer(Arc::new(trace.clone()));
+    }
+    let record = config.record.as_deref();
+    let mut recording = record.and_then(|path| WavWriter::create(path, input_rate).ok());
+    // The gate as last traced, and the microphone's levels since.
+    let (mut traced, mut levels, mut levels_at) = ((false, false), Levels::default(), Duration::ZERO);
+    let mut sounded = true;
     let frame = Duration::from_millis(FRAME_MS);
     let mut next_frame = None::<Duration>;
     // The calls that wait for a result, by the id the holder knows them by.
@@ -385,6 +430,7 @@ where
                     Ok(Down::Result { id, output }) => {
                         if let Some((reply, call)) = calls.remove(&id) {
                             settled_at = now;
+                            trace.record("result_sent", json!({"id": id}));
                             let result = LiveControl::ToolResult { reply, call, output };
                             if session.control(now, result).map_err(|e| failed(&e))?.is_break() {
                                 over.get_or_insert(Over::Provider("the session closed".to_owned()));
@@ -424,8 +470,19 @@ where
                 loud_at = Some(now);
             }
             let open = !echo && loud_at.is_some_and(|at| now < at + HANG);
+            let loud = loudness(&samples);
+            levels.note(loud, open);
+            if traced != (open, echo) {
+                traced = (open, echo);
+                trace.record("gate", json!({"open": open, "echo": echo, "loudness": loud, "gate": config.gate}));
+            }
+            if now >= levels_at + Duration::from_secs(5) {
+                levels_at = now;
+                trace.record("levels", std::mem::take(&mut levels).json());
+            }
             let quiet = !replying && calls.is_empty() && !open && now >= settled_at + NOTE_AFTER;
             if quiet && !stopping && let Some(note) = notes.pop_front() {
+                trace.record("note_sent", json!({"text": note}));
                 // The answer to it takes a moment to begin.
                 settled_at = now + NOTE_AFTER;
                 active_at = now;
@@ -434,6 +491,9 @@ where
                 }
             }
             let bytes: Vec<u8> = samples.into_iter().flat_map(i16::to_le_bytes).collect();
+            if let Some(recording) = &mut recording {
+                recording.write(&bytes);
+            }
             if stopping {
             } else if open {
                 active_at = now;
@@ -459,6 +519,8 @@ where
         while let Some(event) = session.event() {
             match event {
                 LiveEvent::Ready { .. } => {
+                    let took = u64::try_from(now.as_millis()).unwrap_or(u64::MAX);
+                    trace.record("ready", json!({"connect_ms": took, "input_rate": input_rate, "output_rate": output_rate}));
                     next_frame = Some(now);
                     active_at = now;
                     tell(Up::Listening);
@@ -482,16 +544,26 @@ where
                         flush(&mut said, Up::Said);
                     }
                 }
-                LiveEvent::ReplyStarted { .. } => {
+                LiveEvent::ReplyStarted { reply, .. } => {
+                    trace.record("reply_started", json!({"reply": reply}));
+                    sounded = false;
                     (replying, settled_at) = (true, now);
                     flush(&mut heard, Up::Heard);
                 }
-                LiveEvent::ReplyEnded { .. } => {
+                LiveEvent::ReplyEnded { reply, status, .. } => {
+                    trace.record("reply_ended", json!({"reply": reply, "status": format!("{status:?}")}));
                     (replying, settled_at) = (false, now);
                     flush(&mut said, Up::Said);
                 }
-                LiveEvent::PersonStarted { .. } => io.hush(),
+                LiveEvent::PersonStarted { .. } => {
+                    trace.record("person_started", json!({}));
+                    io.hush();
+                }
+                LiveEvent::PersonStopped => trace.record("person_stopped", json!({})),
                 LiveEvent::Audio(chunk) => {
+                    if !std::mem::replace(&mut sounded, true) {
+                        trace.record("reply_sounded", json!({}));
+                    }
                     active_at = now;
                     played_at = Some(now);
                     io.play(&chunk.data, output_rate)?;
@@ -500,6 +572,7 @@ where
                     flush(&mut heard, Up::Heard);
                     active_at = now;
                     next_call += 1;
+                    trace.record("call", json!({"id": next_call, "name": name.to_string()}));
                     calls.insert(next_call, (reply, call));
                     tell(Up::Call {
                         id: next_call,
@@ -507,9 +580,21 @@ where
                         arguments: arguments.to_string(),
                     });
                 }
-                LiveEvent::Usage { usage, .. } => tell(Up::Usage(format!("{usage:?}"))),
+                LiveEvent::Usage { usage, .. } => {
+                    trace.record("usage", json!({
+                        "input_tokens": usage.input_tokens,
+                        "output_tokens": usage.output_tokens,
+                        "input_audio_tokens": usage.input_audio_tokens,
+                        "output_audio_tokens": usage.output_audio_tokens,
+                        "input_text_tokens": usage.input_text_tokens,
+                        "output_text_tokens": usage.output_text_tokens,
+                        "input_cached_tokens": usage.input_cached_tokens,
+                    }));
+                    tell(Up::Usage(format!("{usage:?}")));
+                }
                 // A refusal need not end the session: the link's end says so.
                 LiveEvent::Error(error) => {
+                    trace.record("problem", json!({"error": error.to_string()}));
                     problem = Some(error.to_string());
                     tell(Up::Problem(error.to_string()));
                 }
