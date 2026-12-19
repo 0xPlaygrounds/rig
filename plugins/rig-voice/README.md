@@ -87,6 +87,37 @@ directory, apart from the agent's conversation, and shown in a panel on the
 right. It survives `/reload` and resuming the session, and its end briefs the
 next live session, which otherwise remembers nothing.
 
+## Testing with a second voice
+
+On Unix, two live providers can talk without microphones or speakers. Both
+sessions incur provider charges. Use a **private** test home and a fresh,
+short, absolute directory (mode 0700) for the two sockets. Set `[voice]`
+`wire = "/absolute/dir"` in that home's settings, with no `script` configured.
+Start Rig, turn voice on, and wait for `● mic` before starting the caller.
+The caller reads only its provider's key environment variable. For example,
+from the plugin directory:
+
+```sh
+cargo run --locked --example caller -- xai grok-voice-latest /absolute/dir \
+  /absolute/persona.txt /absolute/caller.jsonl --idle 20 --max-seconds 90
+```
+
+The persona file is plain text, for example:
+
+> You're a developer at a keyboard you cannot use. Ask which agent is
+> selected. Ask to switch to agent two. Ask what it is doing. Report whether
+> the operator named agent two and described its state.
+
+The caller starts speaking, waits for spoken replies, and ends with
+`done {verdict, notes}`. It defaults to 20 seconds idle and 90 seconds total.
+**Stop the operator separately** with `/voice off`; the caller limits do not
+limit Rig. The sockets `operator.sock` and `caller.sock` carry one 40 ms
+frame per datagram (24 kHz mono s16le). Missing peers sound like silence;
+a slow reader loses packets. Keep both traces private. Provider usage, when
+reported in a non-audio frame, is copied to `t: "usage"` under `usage`
+before the frame text is shortened. Don't count the same usage again from
+`wire_received` or aggregate cumulative updates as deltas.
+
 ## Finding out what went wrong
 
 Beside the voice log, the session's `voice` directory holds:

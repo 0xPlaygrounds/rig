@@ -51,6 +51,8 @@ pub struct VoiceSettings {
     pub mute: bool,
     /// A WAV file spoken in the microphone's place, once: for tests.
     pub clip: Option<PathBuf>,
+    /// Private directory for a spoken test with `examples/caller`, no devices.
+    pub wire: Option<PathBuf>,
     /// A script in the live model's place, for tests: no provider is dialed
     /// and no key is needed. See the crate's `script` module.
     pub script: Option<PathBuf>,
@@ -292,11 +294,13 @@ fn reconcile(world: &mut World) {
             key,
             instructions,
             tools: tools::definitions(),
-            source: match (&settings.script, &settings.clip) {
-                (Some(script), _) => Source::Script(script.clone()),
-                (None, Some(clip)) => Source::Clip(clip.clone()),
-                (None, None) => Source::Microphone,
+            source: match (&settings.script, &settings.wire, &settings.clip) {
+                (Some(script), _, _) => Source::Script(script.clone()),
+                (_, Some(dir), _) => Source::Wire(dir.join("operator.sock")),
+                (_, _, Some(clip)) => Source::Clip(clip.clone()),
+                _ => Source::Microphone,
             },
+            wire_out: settings.wire.as_ref().map(|dir| dir.join("caller.sock")),
             speaker: !settings.mute,
             barge_in: settings.barge_in,
             gate,

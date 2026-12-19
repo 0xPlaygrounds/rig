@@ -88,6 +88,8 @@ impl Provider {
 #[derive(Clone, Debug)]
 pub enum Source {
     Microphone,
+    /// A local datagram socket to hear instead of a microphone. No devices.
+    Wire(PathBuf),
     /// A WAV clip played once as a microphone would, then silence: for tests.
     Clip(PathBuf),
     /// A script in the live model's place, for tests that cost nothing: no
@@ -105,8 +107,10 @@ pub struct Config {
     pub instructions: String,
     pub tools: Vec<ToolDefinition>,
     pub source: Source,
-    /// Play the replies on the speaker; without it they are dropped.
+    /// Play replies on a speaker (ignored on a wire).
     pub speaker: bool,
+    /// With `Source::Wire`, send playback to this socket instead of a speaker.
+    pub wire_out: Option<PathBuf>,
     /// Keep the microphone open while a reply plays, so the person can speak
     /// over it. Off, the model never hears itself through loudspeakers.
     pub barge_in: bool,
@@ -172,6 +176,24 @@ impl Drop for Handle {
 
 /// Open a session on a thread of its own. `wake` is called after each [`Up`].
 pub fn spawn(config: Config, wake: impl Fn() + Send + 'static) -> std::io::Result<Handle> {
+    start(config, wake, None)
+}
+
+/// Like `spawn`, but drop the provider connection and devices at the deadline,
+/// even if connecting or waiting for a graceful close.
+pub fn spawn_until(
+    config: Config,
+    wake: impl Fn() + Send + 'static,
+    deadline: Instant,
+) -> std::io::Result<Handle> {
+    start(config, wake, Some(deadline))
+}
+
+fn start(
+    config: Config,
+    wake: impl Fn() + Send + 'static,
+    deadline: Option<Instant>,
+) -> std::io::Result<Handle> {
     let (up, ups) = channel();
     let (down, downs) = channel();
     std::thread::Builder::new()
@@ -192,7 +214,7 @@ pub fn spawn(config: Config, wake: impl Fn() + Send + 'static) -> std::io::Resul
                 }
                 (_, Ok(runtime)) => runtime.block_on(async {
                     let mut io = Io::open(&config)?;
-                    dial(&config, &mut io, &downs, &tell).await
+                    bounded(deadline, dial(&config, &mut io, &downs, &tell)).await
                 }),
                 (_, Err(error)) => Err(error.to_string()),
             };
@@ -214,6 +236,18 @@ pub fn spawn(config: Config, wake: impl Fn() + Send + 'static) -> std::io::Resul
             });
         })?;
     Ok(Handle { up: ups, down })
+}
+
+async fn bounded(
+    deadline: Option<Instant>,
+    session: impl Future<Output = Result<Over, String>>,
+) -> Result<Over, String> {
+    match deadline {
+        Some(end) => tokio::time::timeout_at(end.into(), session)
+            .await
+            .map_err(|_| "voice session reached its time limit".to_owned())?,
+        None => session.await,
+    }
 }
 
 enum Over {
@@ -255,7 +289,7 @@ async fn dial(
 }
 
 /// A frame of the microphone, in milliseconds.
-const FRAME_MS: u64 = 40;
+pub(crate) const FRAME_MS: u64 = 40;
 /// How long the gate stays open after the last loud frame: the silence a
 /// provider needs to hear before it takes the turn as ended.
 const HANG: Duration = Duration::from_millis(1400);
@@ -272,12 +306,18 @@ struct Io {
     microphone: Option<Device>,
     clip: Option<(VecDeque<i16>, u32)>,
     speaker: Option<Device>,
+    wire: Option<audio::Wire>,
 }
 
 impl Io {
     fn open(config: &Config) -> Result<Self, String> {
         let (mut microphone, mut clip) = (None, None);
+        let mut wire = None;
         match &config.source {
+            Source::Wire(input) => {
+                let output = config.wire_out.as_deref().ok_or("missing wire output path")?;
+                wire = Some(audio::Wire::open(input, output)?);
+            }
             Source::Microphone => microphone = Some(audio::microphone()?),
             Source::Clip(path) => {
                 let (samples, rate) = audio::read_wav(path)?;
@@ -285,18 +325,30 @@ impl Io {
             }
             Source::Script(_) => {}
         }
-        let speaker = config.speaker.then(audio::speaker).transpose()?;
+        let speaker = (config.speaker && wire.is_none()).then(audio::speaker).transpose()?;
         Ok(Self {
             microphone,
             clip,
             speaker,
+            wire,
         })
     }
 
-    /// The next `count` samples at `rate`: what the microphone took, or the
-    /// clip's and then silence.
+    /// A stalled loop must not burst a backlog of wire audio.
+    fn next_tick(&self, due: Duration, now: Duration) -> Duration {
+        let frame = Duration::from_millis(FRAME_MS);
+        if self.wire.is_some() && now >= due + frame {
+            now + frame
+        } else {
+            due + frame
+        }
+    }
+
+    /// The next `count` samples at `rate`, padded with silence.
     fn frame(&mut self, rate: u32, count: usize) -> Result<Vec<i16>, String> {
-        let mut frame = if let Some(microphone) = &self.microphone {
+        let mut frame = if let Some(wire) = &mut self.wire {
+            wire.tick(rate)
+        } else if let Some(microphone) = &self.microphone {
             let wanted = count as u64 * u64::from(microphone.rate) / u64::from(rate.max(1));
             // The microphone runs from before the session is ready, and this
             // side takes it at its own rate: what it holds beyond a few frames
@@ -317,15 +369,20 @@ impl Io {
         Ok(frame)
     }
 
-    fn play(&self, pcm: &[u8], rate: u32) -> Result<(), String> {
-        let Some(speaker) = &self.speaker else {
+    fn play(&mut self, pcm: &[u8], rate: u32) -> Result<(), String> {
+        if self.speaker.is_none() && self.wire.is_none() {
             return Ok(());
-        };
+        }
         let samples: Vec<i16> = pcm
             .chunks_exact(2)
             .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
             .collect();
-        speaker.give(audio::resample(&samples, rate, speaker.rate))
+        if let Some(wire) = &mut self.wire {
+            wire.give(&samples, rate);
+        } else if let Some(speaker) = &self.speaker {
+            speaker.give(audio::resample(&samples, rate, speaker.rate))?;
+        }
+        Ok(())
     }
 
     /// Drop what the microphone holds: it heard the speaker.
@@ -335,14 +392,18 @@ impl Io {
         }
     }
 
-    fn hush(&self) {
+    fn hush(&mut self) {
+        if let Some(wire) = &mut self.wire {
+            wire.hush();
+        }
         if let Some(speaker) = &self.speaker {
             let _ = speaker.take(usize::MAX);
         }
     }
 
     fn playing(&self) -> bool {
-        self.speaker.as_ref().is_some_and(|speaker| speaker.held() > 0)
+        self.wire.as_ref().is_some_and(audio::Wire::playing)
+            || self.speaker.as_ref().is_some_and(|speaker| speaker.held() > 0)
     }
 }
 
@@ -400,7 +461,6 @@ where
     // The gate as last traced, and the microphone's levels since.
     let (mut traced, mut levels, mut levels_at) = ((false, false), Levels::default(), Duration::ZERO);
     let mut sounded = true;
-    let frame = Duration::from_millis(FRAME_MS);
     let mut next_frame = None::<Duration>;
     // The calls that wait for a result, by the id the holder knows them by.
     let (mut calls, mut next_call) = (HashMap::<u64, (u64, String)>::new(), 0_u64);
@@ -440,7 +500,7 @@ where
             let Some(due) = next_frame else {
                 return Err("no answer from the provider in 20 seconds".to_owned());
             };
-            next_frame = Some(due + frame);
+            next_frame = Some(io.next_tick(due, now));
             loop {
                 match downs.try_recv() {
                     Ok(Down::Result { id, output }) => {
@@ -472,14 +532,24 @@ where
                 over = Some(Over::Stopped);
                 let _ = session.control(now, LiveControl::Close);
             }
-            let samples = io.frame(input_rate, frame_len)?;
-            if io.playing() {
+            let playing = io.playing();
+            let mut samples = io.frame(input_rate, frame_len)?;
+            if playing {
                 played_at = Some(now);
             }
             // Loudspeakers feed the reply back into the microphone, and for
             // a moment after the last sample left the queue.
-            let echo = !config.barge_in && played_at.is_some_and(|at| now < at + ECHO_TAIL);
+            // Wires never loop playback back into the input, so a peer can
+            // answer immediately after the last packet, with no echo tail.
+            let echo = !config.barge_in
+                && match &io.wire {
+                    Some(_) => playing,
+                    None => played_at.is_some_and(|at| now < at + ECHO_TAIL),
+                };
             if echo {
+                if io.wire.is_some() {
+                    samples.fill(0);
+                }
                 io.deafen();
             }
             if loudness(&samples) >= config.gate && !echo {
@@ -632,3 +702,6 @@ where
     }
 }
 
+
+#[cfg(all(test, unix))]
+mod tests;

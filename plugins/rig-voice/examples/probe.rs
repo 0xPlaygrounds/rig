@@ -29,6 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .to_owned(),
         tools,
         source: Source::Clip(clip.into()),
+        wire_out: None,
         speaker: std::env::var_os("PROBE_SPEAKER").is_some(),
         barge_in: false,
         gate: 300,

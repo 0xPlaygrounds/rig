@@ -80,7 +80,22 @@ impl LinkObserver for Trace {
         match observation {
             LinkObservation::Startup { frame } => self.record("wire_startup", json!({"frame": frame})),
             LinkObservation::Sent { frame, .. } => self.record("wire_sent", json!({"frame": frame})),
-            LinkObservation::Received { frame } => self.record("wire_received", json!({"frame": frame})),
+            LinkObservation::Received { frame } => {
+                // A long response.done can put usage beyond the trace's text limit.
+                // The link observer already withholds audio frames.
+                if let Ok(value) = serde_json::from_str::<Value>(frame)
+                    && let Some(usage) = value.pointer("/response/usage")
+                        .or_else(|| value.get("usageMetadata"))
+                        .or_else(|| value.get("usage"))
+                        .filter(|usage| usage.is_object())
+                {
+                    self.record("usage", json!({
+                        "event": value.get("type"), "response_id": value.pointer("/response/id"),
+                        "usage": usage,
+                    }));
+                }
+                self.record("wire_received", json!({"frame": frame}));
+            }
             LinkObservation::StartupOutcome(outcome) => {
                 self.record("startup", json!({"outcome": format!("{outcome:?}")}));
             }
@@ -91,3 +106,6 @@ impl LinkObserver for Trace {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

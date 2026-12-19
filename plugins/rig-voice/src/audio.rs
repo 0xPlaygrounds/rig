@@ -221,3 +221,88 @@ impl Drop for WavWriter {
         }
     }
 }
+
+/// A pair of private Unix datagram paths. Only the receiving end binds;
+/// each tick sends at most one frame, even if a whole reply arrived at once.
+pub(crate) struct Wire {
+    #[cfg(unix)]
+    socket: std::os::unix::net::UnixDatagram,
+    input: std::path::PathBuf,
+    output: std::path::PathBuf,
+    playing: VecDeque<i16>,
+}
+
+impl Wire {
+    const RATE: u32 = 24_000;
+    const SAMPLES: usize = Self::RATE as usize * crate::engine::FRAME_MS as usize / 1000;
+
+    #[cfg(unix)]
+    pub fn open(input: &Path, output: &Path) -> Result<Self, String> {
+        if input == output {
+            return Err("wire input and output must be different sockets".into());
+        }
+        let socket = std::os::unix::net::UnixDatagram::bind(input)
+            .map_err(|why| format!("{}: {why}", input.display()))?;
+        let wire = Self {
+            socket,
+            input: input.into(),
+            output: output.into(),
+            playing: VecDeque::new(),
+        };
+        wire.socket.set_nonblocking(true).map_err(|why| why.to_string())?;
+        Ok(wire)
+    }
+
+    #[cfg(not(unix))]
+    pub fn open(_: &Path, _: &Path) -> Result<Self, String> {
+        Err("voice wires require Unix datagram sockets".into())
+    }
+
+    pub fn give(&mut self, samples: &[i16], rate: u32) {
+        self.playing.extend(resample(samples, rate, Self::RATE));
+    }
+
+    pub fn playing(&self) -> bool {
+        !self.playing.is_empty()
+    }
+
+    pub fn hush(&mut self) {
+        self.playing.clear();
+    }
+
+    /// One 40 ms frame each way, mono s16le. An absent or backed-up reader
+    /// loses the frame, never stalls the clock. No incoming packet is silence.
+    #[cfg(unix)]
+    pub fn tick(&mut self, rate: u32) -> Vec<i16> {
+        let mut pcm = [0; Self::SAMPLES * 2];
+        let count = self.playing.len().min(Self::SAMPLES);
+        if count > 0 {
+            for (sample, bytes) in self.playing.drain(..count).zip(pcm.chunks_exact_mut(2)) {
+                bytes.copy_from_slice(&sample.to_le_bytes());
+            }
+            let _ = self.socket.send_to(&pcm, &self.output);
+        }
+        let Ok((size, from)) = self.socket.recv_from(&mut pcm) else {
+            return Vec::new();
+        };
+        if size != pcm.len() || from.as_pathname() != Some(&self.output) {
+            return Vec::new();
+        }
+        let samples: Vec<_> = pcm
+            .chunks_exact(2)
+            .map(|bytes| i16::from_le_bytes([bytes[0], bytes[1]]))
+            .collect();
+        resample(&samples, Self::RATE, rate)
+    }
+
+    #[cfg(not(unix))]
+    pub fn tick(&mut self, _: u32) -> Vec<i16> {
+        Vec::new()
+    }
+}
+
+impl Drop for Wire {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.input);
+    }
+}
