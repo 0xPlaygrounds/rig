@@ -11,8 +11,7 @@ import tomllib
 
 
 def main(args):
-    cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
-    checker = cargo_home / "bin" / "cargo-semver-checks"
+    checker = Path(__file__).with_name("cargo-semver-checks-real")
     if "--baseline-root" not in args or "rig-vad" not in args:
         os.execv(checker, [checker, *args])
 
