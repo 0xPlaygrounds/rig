@@ -39,6 +39,12 @@ jobs:
         with:
           protoc: "true"
           alsa: "true"
+      # Remove after rig-vad RC2 is no longer the registry baseline. The action
+      # installs the real checker in Cargo's bin directory.
+      - name: Pin the ONNX dependency for the rig-vad RC2 semver comparison
+        run: |
+          install -Dm755 .github/scripts/vad-baseline.py "$RUNNER_TEMP/semver/cargo-semver-checks"
+          echo "$RUNNER_TEMP/semver" >> "$GITHUB_PATH"
       # No cache: a 1 GB entry only this job reads does not fit the repository's
       # cache budget, and no cached executable can run next to the registry token.
       - uses: MarcoIeni/release-plz-action@v0.5
