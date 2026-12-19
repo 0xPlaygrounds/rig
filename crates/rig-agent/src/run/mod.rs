@@ -1405,6 +1405,8 @@ impl AgentRun {
     /// Apply answers for the pending [`AgentRunStep::CallTools`], all or none.
     /// The run builds each result; once every call is answered they are
     /// committed as one user message in call order.
+    /// Drivers must route answers to the correct run. Independent runs can
+    /// issue identical calls at the same turn and position.
     ///
     /// # Errors
     /// A protocol violation, storing nothing, for an answer whose call is not
