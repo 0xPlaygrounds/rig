@@ -292,3 +292,46 @@ fn unused_roots_survive_resume_without_model_messages() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn stale_question_id_cannot_answer_a_new_question_after_resume() -> Result<(), String> {
+    let store = MemoryStore::default();
+    let (mut app, _) = session(&store, true);
+    let world = app.world_mut();
+    create(world, "api", 2)?;
+    let first = roster::resolve(world, None)?;
+    world.spawn((Ask::yes_no("first?"), ForAgent(first)));
+    let old = roster::questions(world)
+        .pop()
+        .ok_or("missing first question")?
+        .id;
+    tools::call(
+        world,
+        "answer_question",
+        &json!({"question":old, "choice":"yes"}),
+    );
+    app.update();
+    drop(app);
+
+    let (mut app, _) = session(&store, false);
+    let world = app.world_mut();
+    let agent = roster::resolve(world, None)?;
+    let next = world.spawn((Ask::yes_no("second?"), ForAgent(agent))).id();
+    let result = tools::call(
+        world,
+        "answer_question",
+        &json!({"question":old, "choice":"yes"}),
+    );
+    assert!(result.contains("Not answered"), "{result}");
+    assert!(
+        !world
+            .get::<Decision>(next)
+            .is_some_and(Decision::is_decided)
+    );
+    let new = roster::questions(world)
+        .pop()
+        .ok_or("missing new question")?
+        .id;
+    assert_ne!(old, new);
+    Ok(())
+}

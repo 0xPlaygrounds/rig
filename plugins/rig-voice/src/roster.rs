@@ -33,6 +33,9 @@ struct Arrivals(Vec<Entity>);
 pub fn install(app: &mut App) {
     app.register_type::<Seats>()
         .init_resource::<Seats>()
+        .register_type::<LastQuestion>()
+        .init_resource::<LastQuestion>()
+        .add_observer(number_question)
         .init_resource::<Arrivals>()
         .init_resource::<ProjectRoot>()
         .add_observer(arrived)
@@ -203,6 +206,23 @@ pub fn switch(world: &mut World, number: &Value) -> Result<String, String> {
     Ok(format!("Selected: {who} — {state}."))
 }
 
+/// Dispatcher effect IDs start over on reload. Numbers in the voice log must not.
+#[derive(Resource, Reflect, Default)]
+#[reflect(Resource, Saved)]
+struct LastQuestion(u64);
+
+#[derive(Component)]
+struct QuestionNumber(u64);
+
+fn number_question(added: On<Add<Ask>>, mut last: ResMut<LastQuestion>, mut commands: Commands) {
+    if let Some(number) = last.0.checked_add(1) {
+        last.0 = number;
+        commands
+            .entity(added.entity)
+            .try_insert(QuestionNumber(number));
+    }
+}
+
 pub struct Question {
     pub entity: Entity,
     pub id: String,
@@ -228,15 +248,15 @@ impl Question {
 }
 
 pub fn questions(world: &mut World) -> Vec<Question> {
-    let mut open = world.query_filtered::<(Entity, &Effect, &Decision, Option<&ForAgent>),
+    let mut open = world.query_filtered::<(Entity, &QuestionNumber, &Decision, Option<&ForAgent>),
         (With<Ask>, Without<Outcome>, Without<SupersededBy>)>();
     open.iter(world)
         .filter(|(_, _, decision, _)| !decision.is_decided())
-        .map(|(entity, effect, _, owner)| {
+        .map(|(entity, number, _, owner)| {
             let agent = owner.map(|of| of.0);
             Question {
                 entity,
-                id: format!("q{}", effect.id().as_u64()),
+                id: format!("q{}", number.0),
                 agent,
                 root: agent.and_then(|agent| root(world, agent)),
             }
