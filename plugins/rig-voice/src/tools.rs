@@ -85,24 +85,25 @@ pub fn definitions() -> Vec<ToolDefinition> {
         ))
     };
     let text = |about: &str| json!({"type": "string", "description": about});
-    let agent = json!({"type":"integer", "description":"Orchestrator number, as in list_agents."});
+    let agent =
+        json!({"type": "integer", "description": "Orchestrator number, as in list_agents."});
     [
         tool("list_agents", "List numbered orchestrators, selection, work, sub-agents and questions.", json!({}), &[]),
-        tool("new_agent", "Create another orchestrator without switching.", json!({
+        tool("new_agent", "Create without switching. Copy settings from agent 1 (or the oldest surviving orchestrator), not the selection.", json!({
             "name": text("Name to show."), "directory": text("Existing working directory."), "model": text("Catalog vendor/model.")
         }), &[]),
-        tool("switch_agent", "Show and select this orchestrator, keeping all work and this voice session.", json!({"agent":agent}), &["agent"]),
-        tool("agent_status", "What this orchestrator (default selected) is doing: task, tools, text, sub-agents and questions.", json!({"agent":agent}), &[]),
+        tool("switch_agent", "Show and select this orchestrator, keeping all work and this voice session.", json!({"agent": agent}), &["agent"]),
+        tool("agent_status", "What this orchestrator (default selected) is doing: task, tools, text, sub-agents and questions.", json!({"agent": agent}), &[]),
         tool(
             "stop_turn",
             "Stop what the coding agent is doing right now: interrupt, cancel, halt. Rig stays open.",
-            json!({"agent":agent}),
+            json!({"agent": agent}),
             &[],
         ),
         tool(
             "send_prompt",
             "Send a message to the coding agent as the user, starting or steering its work.",
-            json!({"agent":agent, "text": text("The message.")}),
+            json!({"agent": agent, "text": text("The message.")}),
             &["agent", "text"],
         ),
         tool(
@@ -256,7 +257,8 @@ pub fn call(world: &mut World, name: &str, arguments: &Value) -> String {
                         "Not sent to {who}: answer the open question with answer_question first."
                     )
                 } else {
-                    world.trigger(Deliver::new(agent, prompt, DeliveryMode::Steer));
+                    // Slash commands go through run_command and its guard.
+                    world.trigger(Deliver::new(agent, prompt, DeliveryMode::Steer).literal());
                     format!("Sent to {who}. You will be told when its turn ends.")
                 }
             } else if name == "agent_status" {

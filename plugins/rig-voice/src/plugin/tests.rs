@@ -335,3 +335,71 @@ fn stale_question_id_cannot_answer_a_new_question_after_resume() -> Result<(), S
     assert_ne!(old, new);
     Ok(())
 }
+
+#[test]
+fn stopping_a_background_turn_leaves_selected_work_running() -> Result<(), String> {
+    let (mut app, _) = session(&MemoryStore::default(), true);
+    app.add_systems(
+        AgentPass,
+        rig_harness_test_support::hold_turn_calls.in_set(Stage::Gate),
+    );
+    let world = app.world_mut();
+    let main = roster::resolve(world, None)?;
+    let api = create(world, "api", 2)?;
+    for number in 1..=2 {
+        tools::call(
+            world,
+            "send_prompt",
+            &json!({"agent":number, "text":"build"}),
+        );
+    }
+    app.update();
+    let world = app.world_mut();
+    assert!(world.get::<ActiveTurn>(api).is_some());
+    assert!(world.get::<ActiveTurn>(main).is_some());
+    let stopped = tools::call(world, "stop_turn", &json!({"agent":2}));
+    assert!(
+        stopped.contains("agent 2") && stopped.contains("Selected: agent 1"),
+        "{stopped}"
+    );
+    app.update();
+    assert!(app.world().get::<ActiveTurn>(api).is_none());
+    assert!(app.world().get::<ActiveTurn>(main).is_some());
+    assert_eq!(roster::selected(app.world()), Some(main));
+    Ok(())
+}
+
+#[test]
+fn status_distinguishes_open_and_recent_tools_and_streamed_text() -> Result<(), String> {
+    let (mut app, _) = session(&MemoryStore::default(), true);
+    let world = app.world_mut();
+    let main = roster::resolve(world, None)?;
+    let name = "read".try_into().map_err(|_| "invalid tool name")?;
+    let content = AssistantContent::tool_call("c1", name, json!({"path":"src/lib.rs"}));
+    let call = content.as_tool_call().ok_or("not a tool")?.clone();
+    let reply = AssistantMessage::new(vec![content]);
+    let mut log = world
+        .get_mut::<Conversation>(main)
+        .ok_or("no conversation")?;
+    log.push(message::Message::Assistant(reply));
+    let tool = world.spawn((ForAgent(main), ToolRequest { call })).id();
+    let open = tools::call(world, "agent_status", &json!({}));
+    assert!(
+        open.contains("Open tools: read") && open.contains("src/lib.rs"),
+        "{open}"
+    );
+    world.despawn(tool);
+    world.spawn((
+        ForAgent(main),
+        Partial {
+            text: "still reading".into(),
+            ..Default::default()
+        },
+    ));
+    let recent = tools::call(world, "agent_status", &json!({}));
+    assert!(
+        recent.contains("Last tools: read") && recent.contains("still reading"),
+        "{recent}"
+    );
+    Ok(())
+}
