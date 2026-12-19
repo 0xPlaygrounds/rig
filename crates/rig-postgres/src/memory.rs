@@ -23,8 +23,14 @@
 
 use std::io;
 
-use rig_memory::{AsyncStore, LogWriteError, check_log_name, check_name};
-use sqlx::{PgPool, Postgres, Transaction, postgres::PgArguments, query::Query};
+use rig_core::conversation::Conversation;
+use rig_memory::{AsyncStore, LogWriteError, SessionError, check_log_name, check_name, save_async};
+use sqlx::{
+    Acquire, PgConnection, PgPool, Postgres, Transaction,
+    postgres::{PgArguments, PgExecutor},
+    query::Query,
+};
+use tokio::sync::Mutex;
 
 /// A log's head (its length) and its appends. A log is the bytes of its
 /// chunks in `start` order; an append inserts one chunk, so it writes only
@@ -48,7 +54,7 @@ CREATE TABLE IF NOT EXISTS rig_memory_files (
 );
 ";
 
-/// Every write is READ COMMITTED, whatever the server's default: a writer
+/// The pool uses READ COMMITTED, whatever the server's default: a writer
 /// that waited on a racing one then checks the row that one committed, so
 /// it is refused, or replaces a file, instead of failing to serialize.
 const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
@@ -56,13 +62,13 @@ const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 /// rig-memory sessions in PostgreSQL: one log per conversation and the
 /// files, such as image blobs, they name. Cloning shares the pool.
 ///
-/// Each log write is one transaction whose first statement moves the log's
+/// Each pool-backed log write starts a transaction that moves the log's
 /// length only if it is still the length the writer read, so of two
 /// writers that read a log at one length, on any connection, one writes
 /// and the other gets [`LogWriteError::Changed`], at any default isolation
-/// level. A crash or a dropped
-/// call leaves the whole write or none of it, durable once committed under
-/// the server's default `synchronous_commit`.
+/// level. A crash or a dropped call leaves the whole write or none of it,
+/// durable once committed under the server's default `synchronous_commit`.
+/// [`Self::save_in_tx`] instead uses the caller's transaction and isolation level.
 #[derive(Clone, Debug)]
 pub struct PostgresSessionStore {
     prefix: Option<String>,
@@ -122,6 +128,59 @@ impl PostgresSessionStore {
         })
     }
 
+    /// Saves one conversation alongside the caller's writes in `tx`, including
+    /// any image blobs. Use a transaction in the store's database and schema.
+    /// At `READ COMMITTED`, a competing append returns [`SessionError::Changed`].
+    /// At stronger isolation levels PostgreSQL can report a serialization error.
+    ///
+    /// Adopt the returned conversation only after committing `tx`. On rollback,
+    /// discard it and retry with the original, which keeps its pending changes.
+    /// If the commit outcome is unknown, check the database before retrying.
+    ///
+    /// ```no_run
+    /// # use rig_core::conversation::Conversation;
+    /// # use rig_postgres::PostgresSessionStore;
+    /// # use sqlx::PgPool;
+    /// # async fn finish(pool: &PgPool, store: &PostgresSessionStore, run_id: i64,
+    /// #     revision: i64, checkpoint: &[u8], conversation: &mut Conversation) -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut tx = pool.begin().await?;
+    /// let update = sqlx::query(
+    ///     "UPDATE runs SET checkpoint = $1, completed = true
+    ///      WHERE id = $2 AND revision = $3 AND NOT completed"
+    /// )
+    /// .bind(checkpoint).bind(run_id).bind(revision)
+    /// .execute(&mut *tx).await?;
+    /// if update.rows_affected() != 1 {
+    ///     return Err("run is no longer current".into());
+    /// }
+    /// let saved = store.save_in_tx(&mut tx, "chat", conversation).await?;
+    /// tx.commit().await?;
+    /// *conversation = saved;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::Changed`] for a stale conversation, or an error
+    /// if the log cannot be read or saved. Roll back `tx` on error or cancellation.
+    pub async fn save_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        log: &str,
+        conversation: &Conversation,
+    ) -> Result<Conversation, SessionError> {
+        let mut saved = conversation.clone();
+        // Contain blob writes and log repairs if a later append fails.
+        let mut savepoint = tx.begin().await.map_err(io::Error::other)?;
+        let store = TransactionStore {
+            store: self,
+            connection: Mutex::new(&mut savepoint),
+        };
+        save_async(&store, log, &mut saved).await?;
+        savepoint.commit().await.map_err(io::Error::other)?;
+        Ok(saved)
+    }
+
     /// Removes every log and file of this store's session in one
     /// transaction, leaving every other session and the unscoped keys
     /// alone. Removing a session that holds nothing succeeds, so a delete
@@ -163,20 +222,6 @@ impl PostgresSessionStore {
         self.pool.begin_with(BEGIN).await.map_err(io::Error::other)
     }
 
-    async fn mutate_file<'a>(
-        &self,
-        name: &str,
-        query: impl FnOnce(String) -> Query<'a, Postgres, PgArguments>,
-    ) -> io::Result<()> {
-        check_name(name)?;
-        let mut tx = self.begin_write().await?;
-        query(self.key(name))
-            .execute(&mut *tx)
-            .await
-            .map_err(io::Error::other)?;
-        tx.commit().await.map_err(io::Error::other)
-    }
-
     fn key(&self, name: &str) -> String {
         match &self.prefix {
             Some(prefix) => format!("{prefix}{name}"),
@@ -184,10 +229,10 @@ impl PostgresSessionStore {
         }
     }
 
-    async fn names(&self, sql: &'static str) -> io::Result<Vec<String>> {
+    async fn names(&self, db: impl PgExecutor<'_>, sql: &'static str) -> io::Result<Vec<String>> {
         let names: Vec<String> = sqlx::query_scalar(sql)
             .bind(self.prefix.as_deref())
-            .fetch_all(&self.pool)
+            .fetch_all(db)
             .await
             .map_err(io::Error::other)?;
         Ok(match &self.prefix {
@@ -203,6 +248,7 @@ impl PostgresSessionStore {
     /// the chunks it keeps, or in their place with `replace`.
     async fn write_log(
         &self,
+        connection: Option<&mut PgConnection>,
         name: &str,
         len: u64,
         bytes: &[u8],
@@ -220,7 +266,11 @@ impl PostgresSessionStore {
         ) else {
             return Err(LogWriteError::Changed);
         };
-        let mut tx = self.begin_write().await?;
+        let mut owned: Option<Transaction<'_, Postgres>> = None;
+        let db: &mut PgConnection = match connection {
+            Some(db) => db,
+            None => owned.insert(self.begin_write().await?),
+        };
         // A log not there yet is started by an insert that a racing one
         // turns into the conditional update, so one of them wins either way.
         let head = if held == 0 {
@@ -237,14 +287,14 @@ impl PostgresSessionStore {
                 .bind(end)
                 .bind(held)
         };
-        let moved = head.execute(&mut *tx).await.map_err(io::Error::other)?;
+        let moved = head.execute(&mut *db).await.map_err(io::Error::other)?;
         if moved.rows_affected() != 1 {
             return Err(LogWriteError::Changed);
         }
         if replace {
             sqlx::query("DELETE FROM rig_memory_log_chunks WHERE name = $1")
                 .bind(&name)
-                .execute(&mut *tx)
+                .execute(&mut *db)
                 .await
                 .map_err(io::Error::other)?;
         }
@@ -255,29 +305,29 @@ impl PostgresSessionStore {
             .bind(&name)
             .bind(start)
             .bind(bytes)
-            .execute(&mut *tx)
+            .execute(&mut *db)
             .await
             .map_err(io::Error::other)?;
         }
-        tx.commit().await.map_err(io::Error::other)?;
+        if let Some(tx) = owned {
+            tx.commit().await.map_err(io::Error::other)?;
+        }
         Ok(())
     }
-}
 
-impl AsyncStore for PostgresSessionStore {
-    async fn logs_async(&self) -> io::Result<Vec<String>> {
-        self.names("SELECT name FROM rig_memory_logs
+    async fn logs(&self, db: impl PgExecutor<'_>) -> io::Result<Vec<String>> {
+        self.names(db, "SELECT name FROM rig_memory_logs
                     WHERE CASE WHEN $1::text IS NULL THEN NOT starts_with(name, chr(92)) ELSE starts_with(name, $1) END").await
     }
 
-    async fn files_async(&self) -> io::Result<Vec<String>> {
-        self.names("SELECT name FROM rig_memory_files
+    async fn files(&self, db: impl PgExecutor<'_>) -> io::Result<Vec<String>> {
+        self.names(db, "SELECT name FROM rig_memory_files
                     WHERE CASE WHEN $1::text IS NULL THEN NOT starts_with(name, chr(92)) ELSE starts_with(name, $1) END").await
     }
 
     /// The head and the chunks are read by one statement, so a log is read
     /// as one write left it.
-    async fn read_log_async(&self, name: &str) -> io::Result<Vec<u8>> {
+    async fn read_log(&self, db: impl PgExecutor<'_>, name: &str) -> io::Result<Vec<u8>> {
         check_log_name(name)?;
         let name = self.key(name);
         let rows: Vec<(i64, Option<Vec<u8>>)> = sqlx::query_as(
@@ -286,7 +336,7 @@ impl AsyncStore for PostgresSessionStore {
              WHERE l.name = $1 ORDER BY c.start",
         )
         .bind(&name)
-        .fetch_all(&self.pool)
+        .fetch_all(db)
         .await
         .map_err(io::Error::other)?;
         let Some(&(len, _)) = rows.first() else {
@@ -304,13 +354,98 @@ impl AsyncStore for PostgresSessionStore {
         Ok(log)
     }
 
+    async fn read_file(&self, db: impl PgExecutor<'_>, name: &str) -> io::Result<Vec<u8>> {
+        check_name(name)?;
+        sqlx::query_scalar("SELECT bytes FROM rig_memory_files WHERE name = $1")
+            .bind(self.key(name))
+            .fetch_optional(db)
+            .await
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+
+    async fn mutate_file(&self, query: Query<'_, Postgres, PgArguments>) -> io::Result<()> {
+        let mut tx = self.begin_write().await?;
+        query.execute(&mut *tx).await.map_err(io::Error::other)?;
+        tx.commit().await.map_err(io::Error::other)
+    }
+
+    fn write_file<'a>(
+        &self,
+        name: &str,
+        bytes: &'a [u8],
+    ) -> io::Result<Query<'a, Postgres, PgArguments>> {
+        check_name(name)?;
+        Ok(sqlx::query(
+            "INSERT INTO rig_memory_files (name, bytes) VALUES ($1, $2)
+             ON CONFLICT (name) DO UPDATE SET bytes = EXCLUDED.bytes",
+        )
+        .bind(self.key(name))
+        .bind(bytes))
+    }
+
+    fn append_file<'a>(
+        &self,
+        name: &str,
+        bytes: &'a [u8],
+    ) -> io::Result<Query<'a, Postgres, PgArguments>> {
+        check_name(name)?;
+        Ok(sqlx::query(
+            "INSERT INTO rig_memory_files (name, bytes) VALUES ($1, $2)
+             ON CONFLICT (name) DO UPDATE SET bytes = rig_memory_files.bytes || EXCLUDED.bytes",
+        )
+        .bind(self.key(name))
+        .bind(bytes))
+    }
+
+    fn remove_file(&self, name: &str) -> io::Result<Query<'static, Postgres, PgArguments>> {
+        check_name(name)?;
+        Ok(sqlx::query("DELETE FROM rig_memory_files WHERE name = $1").bind(self.key(name)))
+    }
+}
+
+/// One save borrows one connection. `AsyncStore` takes shared references
+/// while SQLx needs exclusive access for each query.
+struct TransactionStore<'a> {
+    store: &'a PostgresSessionStore,
+    connection: Mutex<&'a mut PgConnection>,
+}
+
+impl TransactionStore<'_> {
+    async fn execute(&self, query: Query<'_, Postgres, PgArguments>) -> io::Result<()> {
+        query
+            .execute(&mut **self.connection.lock().await)
+            .await
+            .map_err(io::Error::other)?;
+        Ok(())
+    }
+}
+
+impl AsyncStore for TransactionStore<'_> {
+    async fn logs_async(&self) -> io::Result<Vec<String>> {
+        self.store.logs(&mut **self.connection.lock().await).await
+    }
+
+    async fn files_async(&self) -> io::Result<Vec<String>> {
+        self.store.files(&mut **self.connection.lock().await).await
+    }
+
+    async fn read_log_async(&self, name: &str) -> io::Result<Vec<u8>> {
+        self.store
+            .read_log(&mut **self.connection.lock().await, name)
+            .await
+    }
+
     async fn append_log_async(
         &self,
         name: &str,
         len: u64,
         bytes: &[u8],
     ) -> Result<(), LogWriteError> {
-        self.write_log(name, len, bytes, false).await
+        let mut db = self.connection.lock().await;
+        self.store
+            .write_log(Some(&mut db), name, len, bytes, false)
+            .await
     }
 
     async fn replace_log_async(
@@ -319,48 +454,76 @@ impl AsyncStore for PostgresSessionStore {
         len: u64,
         bytes: &[u8],
     ) -> Result<(), LogWriteError> {
-        self.write_log(name, len, bytes, true).await
+        let mut db = self.connection.lock().await;
+        self.store
+            .write_log(Some(&mut db), name, len, bytes, true)
+            .await
     }
 
     async fn read_file_async(&self, name: &str) -> io::Result<Vec<u8>> {
-        check_name(name)?;
-        sqlx::query_scalar("SELECT bytes FROM rig_memory_files WHERE name = $1")
-            .bind(self.key(name))
-            .fetch_optional(&self.pool)
+        self.store
+            .read_file(&mut **self.connection.lock().await, name)
             .await
-            .map_err(io::Error::other)?
-            .ok_or_else(|| io::ErrorKind::NotFound.into())
     }
 
     async fn write_file_async(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-        self.mutate_file(name, |key| {
-            sqlx::query(
-                "INSERT INTO rig_memory_files (name, bytes) VALUES ($1, $2)
-                 ON CONFLICT (name) DO UPDATE SET bytes = EXCLUDED.bytes",
-            )
-            .bind(key)
-            .bind(bytes)
-        })
-        .await
+        self.execute(self.store.write_file(name, bytes)?).await
     }
 
     async fn append_file_async(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-        self.mutate_file(name, |key| {
-            sqlx::query(
-                "INSERT INTO rig_memory_files (name, bytes) VALUES ($1, $2)
-                 ON CONFLICT (name) DO UPDATE SET bytes = rig_memory_files.bytes || EXCLUDED.bytes",
-            )
-            .bind(key)
-            .bind(bytes)
-        })
-        .await
+        self.execute(self.store.append_file(name, bytes)?).await
     }
 
     async fn remove_file_async(&self, name: &str) -> io::Result<()> {
-        self.mutate_file(name, |key| {
-            sqlx::query("DELETE FROM rig_memory_files WHERE name = $1").bind(key)
-        })
-        .await
+        self.execute(self.store.remove_file(name)?).await
+    }
+}
+
+impl AsyncStore for PostgresSessionStore {
+    async fn logs_async(&self) -> io::Result<Vec<String>> {
+        self.logs(&self.pool).await
+    }
+
+    async fn files_async(&self) -> io::Result<Vec<String>> {
+        self.files(&self.pool).await
+    }
+
+    async fn read_log_async(&self, name: &str) -> io::Result<Vec<u8>> {
+        self.read_log(&self.pool, name).await
+    }
+
+    async fn read_file_async(&self, name: &str) -> io::Result<Vec<u8>> {
+        self.read_file(&self.pool, name).await
+    }
+
+    async fn append_log_async(
+        &self,
+        name: &str,
+        len: u64,
+        bytes: &[u8],
+    ) -> Result<(), LogWriteError> {
+        self.write_log(None, name, len, bytes, false).await
+    }
+
+    async fn replace_log_async(
+        &self,
+        name: &str,
+        len: u64,
+        bytes: &[u8],
+    ) -> Result<(), LogWriteError> {
+        self.write_log(None, name, len, bytes, true).await
+    }
+
+    async fn write_file_async(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.mutate_file(self.write_file(name, bytes)?).await
+    }
+
+    async fn append_file_async(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.mutate_file(self.append_file(name, bytes)?).await
+    }
+
+    async fn remove_file_async(&self, name: &str) -> io::Result<()> {
+        self.mutate_file(self.remove_file(name)?).await
     }
 }
 

@@ -87,6 +87,159 @@ async fn session_store_keeps_the_contract() {
     assert!(first.session("a/b").is_err());
 }
 
+/// A host checkpoint, the scoped log and its image are visible together.
+/// The caller can roll back and retry the original conversation unchanged.
+#[tokio::test]
+async fn session_store_commits_the_log_and_blobs_with_a_checkpoint() {
+    use rig::AgentRun;
+    use rig::message::{AssistantContent, ImageMediaType, Message, UserContent};
+    use rig::run::{AgentRunStep, ModelTurn};
+    use rig_memory::{AsyncStore, load_async};
+
+    let container = start_container().await;
+    let host = container.get_host().await.unwrap().to_string();
+    let port = container.get_host_port_ipv4(POSTGRES_PORT).await.unwrap();
+    let pool = connect_to_postgres(host, port).await;
+    let db = PostgresSessionStore::open(pool.clone()).await.unwrap();
+    let store = db.session("support").unwrap();
+    sqlx::query("CREATE TABLE checkpoints (state BYTEA NOT NULL)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let checkpoint =
+        || sqlx::query_scalar::<_, Vec<u8>>("SELECT state FROM checkpoints").fetch_optional(&pool);
+
+    let mut run = AgentRun::new(Message::User {
+        content: vec![UserContent::image_base64(
+            "cG5n",
+            Some(ImageMediaType::PNG),
+            None,
+        )],
+    });
+    assert!(matches!(
+        run.next_step().unwrap(),
+        AgentRunStep::CallModel { .. }
+    ));
+    run.model_response(ModelTurn::new(
+        Default::default(),
+        vec![AssistantContent::text("An image")],
+        Default::default(),
+        Default::default(),
+        json!({}),
+    ))
+    .unwrap();
+    assert!(matches!(run.next_step().unwrap(), AgentRunStep::Done(_)));
+    let mut original = load_async(&store, "chat").await.unwrap();
+    original.extend(run.messages().iter().cloned());
+    for commit in [false, true] {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("INSERT INTO checkpoints VALUES ($1)")
+            .bind(serde_json::to_vec(&run).unwrap())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let saved = store.save_in_tx(&mut tx, "chat", &original).await.unwrap();
+        assert!(saved.unsaved().is_empty());
+        assert!(!original.unsaved().is_empty());
+        // The pool must use a second connection while tx holds the first.
+        assert!(checkpoint().await.unwrap().is_none());
+        assert!(store.logs_async().await.unwrap().is_empty());
+        assert!(store.files_async().await.unwrap().is_empty());
+        if commit {
+            tx.commit().await.unwrap();
+            let bytes = checkpoint().await.unwrap().unwrap();
+            let restored: AgentRun = serde_json::from_slice(&bytes).unwrap();
+            let visible = load_async(&store, "chat").await.unwrap();
+            assert!(restored.is_done());
+            assert_eq!(visible.messages(), restored.messages());
+            assert_eq!(visible, saved);
+            assert_eq!(store.files_async().await.unwrap().len(), 1);
+            assert!(db.logs_async().await.unwrap().is_empty());
+            assert!(db.files_async().await.unwrap().is_empty());
+        } else {
+            tx.rollback().await.unwrap();
+            assert!(checkpoint().await.unwrap().is_none());
+            assert!(store.logs_async().await.unwrap().is_empty());
+            assert!(store.files_async().await.unwrap().is_empty());
+        }
+    }
+}
+
+/// Saves see earlier writes on the caller's connection and reject a stale
+/// writer. Rolling back the host transaction undoes the whole batch.
+#[tokio::test]
+async fn session_store_detects_conflicts_inside_a_transaction() {
+    use rig::message::Message;
+    use rig_memory::{SessionError, load_async, save_async};
+
+    let container = start_container().await;
+    let host = container.get_host().await.unwrap().to_string();
+    let port = container.get_host_port_ipv4(POSTGRES_PORT).await.unwrap();
+    let pool = connect_to_postgres(host, port).await;
+    let store = PostgresSessionStore::open(pool.clone()).await.unwrap();
+    let mut base = load_async(&store, "chat").await.unwrap();
+    base.push(Message::user("Question"));
+    save_async(&store, "chat", &mut base).await.unwrap();
+    let mut first = base.clone();
+    let mut stale = base.clone();
+    first.push(Message::assistant("First"));
+    stale.push(Message::assistant("Stale"));
+
+    sqlx::query("CREATE TABLE checkpoints (revision INT PRIMARY KEY)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO checkpoints VALUES (1)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    store.save_in_tx(&mut tx, "chat", &first).await.unwrap();
+    let result = store.save_in_tx(&mut tx, "chat", &stale).await;
+    assert!(matches!(result, Err(SessionError::Changed { log }) if log == "chat"));
+    tx.rollback().await.unwrap();
+    assert_eq!(load_async(&store, "chat").await.unwrap(), base);
+    assert_eq!(stale.unsaved().len(), 1);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM checkpoints")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+/// Force a failure after writing a blob and moving the log head. The
+/// savepoint must undo both writes before control returns to the caller.
+#[tokio::test]
+async fn session_store_failed_chunk_insert_rolls_back_the_savepoint() {
+    use rig::message::{Message, UserContent};
+    use rig_memory::{SessionError, load_async};
+
+    let container = start_container().await;
+    let host = container.get_host().await.unwrap().to_string();
+    let port = container.get_host_port_ipv4(POSTGRES_PORT).await.unwrap();
+    let pool = connect_to_postgres(host, port).await;
+    let store = PostgresSessionStore::open(pool.clone()).await.unwrap();
+    let mut conversation = load_async(&store, "chat").await.unwrap();
+    conversation.push(Message::User {
+        content: vec![UserContent::image_base64("cG5n", None, None)],
+    });
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("ALTER TABLE rig_memory_log_chunks ADD CHECK (false)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let failed = store.save_in_tx(&mut tx, "chat", &conversation).await;
+    assert!(matches!(failed, Err(SessionError::Io(_))));
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM rig_memory_logs), (SELECT count(*) FROM rig_memory_files)",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(counts, (0, 0));
+    tx.rollback().await.unwrap();
+}
+
 /// Destroying one session removes its logs and files only (not one its
 /// `_` or `%` would match as a pattern), again succeeds, leaves no chunk a
 /// recreated log would read, and an unscoped store refuses.

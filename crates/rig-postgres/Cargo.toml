@@ -14,13 +14,14 @@ workspace = true
 [features]
 default = []
 # `PostgresSessionStore`: rig-memory sessions kept in PostgreSQL.
-memory = ["dep:rig-memory"]
+memory = ["dep:rig-memory", "dep:tokio"]
 
 [dependencies]
 rig-core = { path = "../rig-core", version = "0.48.0-rc.2", default-features = false, features = [
   "derive",
 ] }
 rig-memory = { path = "../rig-memory", version = "0.48.0-rc.2", optional = true, default-features = false }
+tokio = { workspace = true, features = ["sync"], optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 
