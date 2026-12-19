@@ -50,7 +50,8 @@ Looking at a sub-agent selects its top-level orchestrator for voice tasks.
   or the oldest surviving orchestrator, **not** whichever is on screen.
   The command takes whitespace-separated words; the tool accepts spaces
   in paths and names. Models are catalog names like `vendor/model`.
-- A directory must exist. Relative paths start at the session directory.
+- A directory must exist. `~` and `~/…` start at home; other relative
+  paths start at the session directory.
   An explicit `WorkDir` confines file tools and sets the shell's starting
   directory; it is not a shell sandbox. It does **not** reload project
   instructions: Rig's `AGENTS.md` section is shared across the session.

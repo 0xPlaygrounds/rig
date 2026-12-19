@@ -156,7 +156,12 @@ pub fn create(
     let dir = if directory.is_empty() {
         world.get::<WorkDir>(main).cloned()
     } else {
-        let path = world.resource::<ProjectRoot>().0.join(directory);
+        let path = match std::path::Path::new(directory).strip_prefix("~") {
+            Ok(rest) => std::env::home_dir()
+                .ok_or("No home directory for ~.")?
+                .join(rest),
+            Err(_) => world.resource::<ProjectRoot>().0.join(directory),
+        };
         let dir = path
             .canonicalize()
             .ok()

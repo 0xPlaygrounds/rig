@@ -403,3 +403,23 @@ fn status_distinguishes_open_and_recent_tools_and_streamed_text() -> Result<(), 
     );
     Ok(())
 }
+
+#[test]
+fn home_directories_expand_and_missing_directories_do_not_take_a_seat() -> Result<(), String> {
+    let (mut app, _) = session(&MemoryStore::default(), true);
+    let world = app.world_mut();
+    let home = std::env::home_dir()
+        .ok_or("no home")?
+        .canonicalize()
+        .map_err(|why| why.to_string())?;
+    let missing = format!("~/rig-voice-missing-{}", AgentId::default().0);
+    let bad = tools::call(world, "new_agent", &json!({"directory":missing}));
+    assert!(bad.contains("Not a directory"), "{bad}");
+    for (number, directory) in [(2, "~"), (3, "~/.")] {
+        let result = tools::call(world, "new_agent", &json!({"directory":directory}));
+        assert!(result.contains("Created"), "{result}");
+        let agent = roster::resolve(world, Some(&json!(number)))?;
+        assert_eq!(world.get::<WorkDir>(agent).map(|dir| &dir.0), Some(&home));
+    }
+    Ok(())
+}
