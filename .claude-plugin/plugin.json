@@ -1,0 +1,22 @@
+{
+  "name": "rig",
+  "version": "0.47.1",
+  "description": "Build Rust LLM applications with Rig: agents, providers, tools, RAG/vector stores, extractors, and MCP client tools.",
+  "author": {
+    "name": "0xPlaygrounds",
+    "url": "https://github.com/0xPlaygrounds"
+  },
+  "homepage": "https://rig.rs",
+  "repository": "https://github.com/0xPlaygrounds/rig",
+  "license": "MIT",
+  "keywords": [
+    "rig",
+    "rust",
+    "llm",
+    "agents",
+    "rag",
+    "mcp",
+    "vector-store",
+    "agent-skills"
+  ]
+}
