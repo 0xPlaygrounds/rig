@@ -937,6 +937,156 @@ fn a_persons_message_goes_to_the_main_agent_and_is_acknowledged() {
 }
 
 #[test]
+fn waiting_for_input_keeps_the_run_open_until_a_reply_or_the_deadline() {
+    let Ok(runtime) = tokio::runtime::Runtime::new() else {
+        return;
+    };
+    let linear = StandIn::start();
+    let mut app = active_app(&linear.url, "wait_for_input_secs = 900\n", &runtime);
+    let addr = listen(&mut app);
+    wait_until_started(&mut app);
+    let main = main_agent_of(&mut app);
+    assert!(main.is_some(), "missing main agent");
+    let Some(main) = main else { return };
+    let ask = || OutcomeArgs {
+        status: OutcomeKind::NeedsInput,
+        summary: "Which database?".to_owned(),
+        options: Vec::new(),
+    };
+    call_outcome(&mut app, main, ask());
+    let first = app.world().resource::<Linear>().input_wait;
+    assert!(first.is_some(), "the run should wait for the reply");
+    let Some(first) = first else { return };
+    assert!(app.world().get::<KeepRunning>(first).is_some());
+    assert!(app.world().get::<SessionInputWait>(first).is_none());
+    assert!(app.world().resource::<Linear>().reported);
+    ana_says(&addr, "warm-reply", Some("Use SQLite."));
+    update_until(&mut app, |app| {
+        app.world().get::<KeepRunning>(first).is_none()
+    });
+    assert!(!app.world().contains_resource::<ReportedOutcome>());
+    assert!(!app.world().resource::<Linear>().reported);
+
+    call_outcome(&mut app, main, ask());
+    let second = app.world().resource::<Linear>().input_wait;
+    assert!(
+        second.is_some(),
+        "the next question should have its own wait"
+    );
+    let Some(second) = second else { return };
+    app.world_mut().trigger(HeadlessTurnEnded {
+        agent: main,
+        answer: None,
+    });
+    app.update();
+    assert!(app.world().get::<SessionInputWait>(second).is_some());
+    app.world_mut().entity_mut(second).insert(Due);
+    app.update();
+    assert!(app.world().get::<KeepRunning>(second).is_none());
+    assert_eq!(
+        app.world().resource::<ReportedOutcome>().status,
+        OutcomeKind::NeedsInput
+    );
+}
+
+#[test]
+fn a_message_from_outside_linear_ends_the_wait_even_after_it_ran_out() {
+    fn ask(app: &mut App, main: Entity) -> Option<Entity> {
+        let args = OutcomeArgs {
+            status: OutcomeKind::NeedsInput,
+            summary: "Which database?".to_owned(),
+            options: Vec::new(),
+        };
+        call_outcome(app, main, args);
+        app.world().resource::<Linear>().input_wait
+    }
+    // As JSON stdin's `send` does: the main agent accepts a message that
+    // never went through the webhook.
+    fn accept(app: &mut App, main: Entity) {
+        let message = app
+            .world_mut()
+            .spawn((
+                Incoming::new("Use SQLite.", DeliveryMode::Steer),
+                ForAgent(main),
+            ))
+            .id();
+        app.world_mut()
+            .entity_mut(message)
+            .insert(rig_harness::rig_ecs::prelude::Started {
+                at: std::time::SystemTime::now(),
+            });
+        app.update();
+    }
+    fn resumed(app: &App) -> bool {
+        app.world().resource::<Linear>().input_wait.is_none()
+            && !app.world().contains_resource::<ReportedOutcome>()
+            && !app.world().resource::<Linear>().reported
+    }
+
+    let Ok(runtime) = tokio::runtime::Runtime::new() else {
+        return;
+    };
+    let linear = StandIn::start();
+    let mut app = active_app(&linear.url, "wait_for_input_secs = 900\n", &runtime);
+    wait_until_started(&mut app);
+    // Listening without a port: only the wait matters here.
+    app.world_mut().resource_mut::<Linear>().listening = true;
+    let Some(main) = main_agent_of(&mut app) else {
+        return;
+    };
+
+    // While the wait runs.
+    let wait = ask(&mut app, main);
+    assert!(wait.is_some(), "the run should wait for the reply");
+    accept(&mut app, main);
+    assert!(resumed(&app));
+    assert!(wait.is_some_and(|wait| app.world().get::<KeepRunning>(wait).is_none()));
+
+    // After it ran out, in a session that stays open: the `needs_input`
+    // is spent all the same, so devlog saves the work that follows.
+    let wait = ask(&mut app, main);
+    assert!(wait.is_some(), "the next question should have its own wait");
+    let Some(wait) = wait else { return };
+    app.world_mut().entity_mut(wait).insert(Due);
+    app.update();
+    assert!(app.world().resource::<Linear>().input_wait.is_none());
+    assert!(app.world().contains_resource::<ReportedOutcome>());
+    accept(&mut app, main);
+    assert!(resumed(&app));
+}
+
+#[test]
+fn a_run_that_waits_for_input_holds_its_start_without_prefetch() {
+    let Ok(runtime) = tokio::runtime::Runtime::new() else {
+        return;
+    };
+    let linear = StandIn::start();
+    let mut app = App::new();
+    app.insert_resource(Settings::from_toml(&format!(
+        "[linear]\napi_url = \"{}\"\nprefetch_issue = false\nlisten = \"{}\"\nwait_for_input_secs = 900\n",
+        linear.url,
+        stand_in::free_addr()
+    )))
+    .insert_resource(Secrets::from_iter([
+        (TOKEN_SECRET, "lin_api_key"),
+        (WEBHOOK_SECRET_SECRET, WEBHOOK_SECRET),
+    ]))
+    .insert_resource(invoked(&[(ISSUE_FLAG, "ENG-1")]))
+    .insert_resource(TokioRuntime(runtime.handle().clone()))
+    .add_message::<EffectRecorded>()
+    .add_plugins(LinearPlugin);
+    app.finish();
+    let mut starting = app
+        .world_mut()
+        .query_filtered::<Entity, With<LinearStarting>>();
+    assert_eq!(
+        starting.iter(app.world()).count(),
+        1,
+        "a needs_input before the webhook port opens would not wait for the reply"
+    );
+}
+
+#[test]
 fn a_stop_from_linear_exits_as_a_signal_and_posts_only_the_stop() {
     with_runtime(|runtime| {
         let linear = StandIn::start();
