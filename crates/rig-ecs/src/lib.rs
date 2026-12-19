@@ -293,6 +293,7 @@ impl Plugin for AgentPlugin {
             .add_observer(requests::end_with_settled)
             .add_observer(requests::refuse_ended)
             .add_observer(inbox::on_deliver)
+            .add_observer(inbox::keep_recipient)
             .add_observer(turn::on_stop_turn)
             .add_observer(turn::reach_once_gone)
             .add_observer(inbox::unsent_on_turn_end)

@@ -53,6 +53,7 @@ use bevy_ecs::message::{MessageCursor, Messages};
 use bevy_ecs::system::SystemParam;
 use ratatui_core::style::Style;
 use rig_core::json_utils::remove_preserving_order;
+use rig_ecs::turn::BackgroundWork;
 use rig_ecs::{Persist, StartupSystems, StopTurnsOnExit, WriteLogs};
 use rig_harness::harness_protocol::REFUSED_EXIT_CODE;
 use rig_harness::host::launcher::Refused;
@@ -1710,6 +1711,7 @@ enum Request {
 /// What a request needs of the app.
 #[derive(SystemParam)]
 struct Requested<'w, 's> {
+    background: BackgroundWork<'w, 's>,
     agents: Query<
         'w,
         's,
@@ -1754,7 +1756,8 @@ impl Requested<'_, '_> {
         let agents: Vec<Value> = self
             .agents
             .iter()
-            .map(|(_, id, working, model)| {
+            .map(|(agent, id, active, model)| {
+                let working = active || self.background.for_agent(agent);
                 json!({ "agent": id.0, "working": working, "model": model.map(|model| &model.0) })
             })
             .collect();

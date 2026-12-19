@@ -10,6 +10,8 @@ use super::tools::{MESSAGE, PEER_ROLE, SUBAGENT_ROLE, WAIT};
 use super::{
     AwaitedBy, Awaiting, Awaits, Environment, Lifecycle, ORIGIN, Peers, Report, Subtask, answered,
 };
+use rig_ecs::StopTurnsOnExit;
+use rig_ecs::turn::{BackgroundResult, BackgroundWork};
 use rig_harness::prelude::*;
 
 /// What every report that holds no answer ends with.
@@ -42,10 +44,43 @@ pub(super) fn add(app: &mut App) {
             }
         },
     )
+    .add_observer(background_ended)
+    .add_observer(
+        |stop: On<StopReached>,
+         workers: Query<&Lifecycle, (With<Subtask>, Without<ActiveTurn>)>,
+         background: BackgroundWork,
+         mut commands: Commands| {
+            // A gate may hold a result indefinitely. The stop ends the join
+            // now, without overriding the gate or waiting for its release.
+            let agent = stop.event_target();
+            if !stop.idle()
+                && matches!(workers.get(agent), Ok(Lifecycle::Working))
+                && background.awaiting(agent)
+            {
+                commands.entity(agent).insert(stopped_result());
+            }
+        },
+    )
+    .add_observer(
+        |built: On<Add<ModelRequest>>,
+         calls: Query<&CallOf, With<TurnCall>>,
+         mut commands: Commands| {
+            if let Ok(of) = calls.get(built.entity) {
+                commands.entity(of.0).try_remove::<LostResult>();
+            }
+        },
+    )
     .add_observer(step_on_turn_end)
     .add_observer(report_when_finished)
     .add_observer(settle_report)
-    .add_systems(PostStartup, report_after_restore);
+    .add_systems(PostStartup, report_after_restore)
+    .add_systems(
+        Last,
+        stop_background_workers
+            .in_set(OnAppExitSystems)
+            .before(StopTurnsOnExit)
+            .run_if(on_message::<AppExit>),
+    );
 }
 
 /// An agent as the subagent tools see it.
@@ -66,6 +101,7 @@ pub(super) struct AgentData {
 pub(super) struct Agents<'w, 's> {
     pub(super) agents: Query<'w, 's, AgentData>,
     ledgers: Query<'w, 's, &'static mut Awaiting>,
+    background: BackgroundWork<'w, 's>,
     work: Query<'w, 's, &'static AgentWork>,
     /// The messages to each agent its model has not read yet: accepted
     /// (`true`), or on their way.
@@ -356,17 +392,75 @@ fn role(agent: Entity, after: i32, tag: &'static str, text: &str) -> impl Bundle
 #[derive(Component)]
 pub(super) struct StoppedEarly;
 
-/// A subagent whose turn ended, and that has not started another, is
-/// [`Lifecycle::WaitingOn`] an agent that owes it a report, else
-/// [`Lifecycle::Finished`] with what it [`finished`] with. One a stop
-/// reached is [`StoppedEarly`] and waits on no one.
+/// A result was lost after the turn's latest model request was built.
+/// An answer to that request cannot report the unfinished work as done.
+#[derive(Component)]
+struct LostResult;
+
+/// Silent delivery, gate takeover and supersession can all leave the
+/// worker without a next turn. Supersession settles without an outcome.
+fn background_ended(
+    event: On<Add<(Started, Outcome, Settled)>>,
+    results: Query<(&BackgroundResult, Has<Started>, Has<Outcome>, Has<Settled>)>,
+    workers: Query<(Option<&ActiveTurn>, &Lifecycle), With<Subtask>>,
+    mut agents: Agents,
+) {
+    // Only the first of the three transitions retires the receipt.
+    let agent = match results.get(event.entity) {
+        Ok((result, true, false, false))
+            if agents
+                .inboxes
+                .get(event.entity)
+                .is_ok_and(|(m, ..)| m.mode == DeliveryMode::Inform) =>
+        {
+            result.agent()
+        }
+        Ok((result, false, true, false) | (result, false, false, true)) => result.agent(),
+        _ => return,
+    };
+    let Ok((turn, Lifecycle::Working)) = workers.get(agent) else {
+        return;
+    };
+    if let Some(turn) = turn {
+        agents.commands.entity(turn.turn()).insert(LostResult);
+    } else {
+        agents.park(agent, true);
+    }
+}
+
+/// Emit idle workers' stop notes before the kernel snapshots the inboxes.
+/// Acceptance of its cancellation messages would be too late to save them.
+fn stop_background_workers(
+    workers: Query<(Entity, &Lifecycle), (With<Subtask>, Without<ActiveTurn>)>,
+    background: BackgroundWork,
+    mut commands: Commands,
+) {
+    for (agent, state) in &workers {
+        if matches!(state, Lifecycle::Working) && background.awaiting(agent) {
+            commands.entity(agent).insert(stopped_result());
+        }
+    }
+}
+
+fn stopped_result() -> impl Bundle {
+    let why = "the last result did not resume the waiting agent";
+    let stopped = not_finished(why, true, &Touches::Independent);
+    (
+        Lifecycle::Finished(format!("{stopped} {NO_ANSWER}")),
+        StoppedEarly,
+    )
+}
+
+/// A subagent stays working until its background calls return, then waits
+/// for any outstanding reports. One a stop reached is [`StoppedEarly`]
+/// and waits on no one.
 fn step_on_turn_end(
     settled: On<Add<Settled>>,
-    turns: Query<(&TurnOutcome, &ForAgent, Has<Restored>)>,
+    turns: Query<(&TurnOutcome, &ForAgent, Has<Restored>, Has<LostResult>)>,
     idle: Query<&Conversation, (With<Subtask>, Without<ActiveTurn>)>,
     mut agents: Agents,
 ) {
-    let Ok((outcome, &ForAgent(agent), restored)) = turns.get(settled.entity) else {
+    let Ok((outcome, &ForAgent(agent), restored, lost)) = turns.get(settled.entity) else {
         return;
     };
     agents.release_waits(agent, WaitEnd::Turn);
@@ -376,7 +470,7 @@ fn step_on_turn_end(
     // A restored turn that ends stopped ended with the restart.
     let early = matches!(outcome, TurnOutcome::Stopped(stop)
         if restored || !stop.alone());
-    if !early && agents.park(agent, false) {
+    if !early && agents.park(agent, lost && matches!(outcome, TurnOutcome::Answered(_))) {
         return;
     }
     let step = Lifecycle::Finished(finished(conversation).0);
@@ -436,9 +530,13 @@ impl Agents<'_, '_> {
     /// A held steering report will wake the asker. A stopped worker's note
     /// will not, whether it appears before or after the asker's turn ends.
     fn park(&mut self, agent: Entity, settled: bool) -> bool {
-        let Ok(ledger) = self.ledgers.get(agent) else {
-            return false;
-        };
+        // A receipt is not an answer. The call hands this obligation to
+        // its message before a gate can hold or take the result.
+        if self.background.awaiting(agent) {
+            return true;
+        }
+        let empty = Awaiting::default();
+        let ledger = self.ledgers.get(agent).unwrap_or(&empty);
         if !settled && ledger.0.is_empty() {
             return false;
         }
@@ -458,12 +556,7 @@ impl Agents<'_, '_> {
                 .entity(agent)
                 .insert(Lifecycle::WaitingOn(next));
         } else {
-            let why = "the last report did not resume the waiting agent";
-            let stopped = not_finished(why, true, &Touches::Independent);
-            self.commands.entity(agent).insert((
-                Lifecycle::Finished(format!("{stopped} {NO_ANSWER}")),
-                StoppedEarly,
-            ));
+            self.commands.entity(agent).insert(stopped_result());
         }
         true
     }

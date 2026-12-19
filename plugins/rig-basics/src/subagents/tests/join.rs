@@ -35,6 +35,206 @@ fn result(s: &Session) -> Option<&str> {
 }
 
 #[test]
+fn waits_and_joins_are_foreground_before_gate() {
+    let mut s = Session::silent();
+    let hold = |calls: Query<Entity, (With<ToolRequest>, Added<Admitted>)>,
+                mut commands: Commands| {
+        for call in &calls {
+            commands.spawn(HoldOf(call));
+        }
+    };
+    s.app.add_systems(AgentPass, hold.in_set(Stage::Gate));
+    for (name, args, foreground) in [
+        (WAIT, json!({"agent":"peer"}), true),
+        (TASK, join_args("joined"), true),
+        (TASK, json!({"description":"other", "prompt":"Go."}), false),
+    ] {
+        let world = s.app.world_mut();
+        let call = start_call(world, s.parent, (name, name), args).unwrap_or(Entity::PLACEHOLDER);
+        world.run_schedule(AgentPass);
+        assert!(world.get::<Holds>(call).is_some());
+        assert!(world.get::<Started>(call).is_none());
+        assert_eq!(world.get::<Foreground>(call).is_some(), foreground);
+    }
+}
+
+fn slow_session(store: &MemoryStore, model: &Model<MockScript, MockRuntime>) -> Session {
+    Session::with(store, Some(model), |app| {
+        app.insert_resource(Patience(Some(std::time::Duration::ZERO)))
+            .init_resource::<SlowCalls>()
+            .init_resource::<ToolOutputs>()
+            .add_observer(log_tool_outputs)
+            .add_open_tool("slow", "Slow.", read_only(), slow);
+    })
+}
+
+#[test]
+fn quitting_with_an_idle_detached_worker_preserves_only_the_stop_note() {
+    let store = MemoryStore::default();
+    let model = Model::from_stream_turns([calls("child", "slow", json!({})), reply("WAITING")]);
+    let mut s = slow_session(&store, &model);
+    s.commit_user("Review.");
+    s.call(s.parent, TASK, "join", join_args("worker"));
+    let worker = s.last_child(s.parent);
+    s.until(|world| model.request_count() == 2 && world.get::<ActiveTurn>(worker).is_none());
+    assert_eq!(s.awaiting_len(s.parent), 1);
+    s.quit();
+    drop(s);
+
+    let restored = Session::new(&store, None);
+    let reports = restored.to(restored.parent);
+    assert!(
+        matches!(reports.as_slice(), [("join", DeliveryMode::Inform, text)] if text.starts_with("Stopped:")),
+        "{reports:?}"
+    );
+    assert_eq!(restored.awaiting_len(restored.parent), 0);
+}
+
+#[test]
+fn a_join_waits_for_the_workers_detached_result_not_the_roots() {
+    use rig_core::error::{ErrorKind, ErrorReport};
+
+    for end in [
+        "complete",
+        "stop",
+        "cancel",
+        "take",
+        "supersede",
+        "during",
+        "held",
+    ] {
+        let root = Model::from_stream_turns([
+            calls("root", "slow", json!({})),
+            reply("Other work."),
+            reply("Noted."),
+        ]);
+        let mut s = slow_session(&MemoryStore::default(), &root);
+        let parent = s.parent;
+        s.app
+            .world_mut()
+            .trigger(Deliver::new(parent, "go", DeliveryMode::Steer));
+        s.until(|world| root.request_count() == 2 && world.get::<ActiveTurn>(parent).is_none());
+        s.call(parent, TASK, "join", join_args("worker"));
+        let worker = s.last_child(parent);
+        let model = Model::from_stream_turns([
+            calls("child", "slow", json!({})),
+            reply("WAITING"),
+            reply("Reviewed."),
+        ]);
+        s.answer_by(worker, &model);
+        if end == "during" {
+            // The worker's provisional answer is in review when cancellation arrives.
+            s.app
+                .add_observer(|added: On<Add<TurnOutcome>>, mut commands: Commands| {
+                    commands.spawn(HoldOf(added.entity));
+                });
+            s.until(|world| {
+                world
+                    .get::<ActiveTurn>(worker)
+                    .is_some_and(|turn| world.get::<Holds>(turn.turn()).is_some())
+            });
+        } else {
+            s.until(|world| {
+                model.request_count() == 2 && world.get::<ActiveTurn>(worker).is_none()
+            });
+        }
+        let world = s.app.world();
+        let calls = &world.resource::<SlowCalls>().0;
+        assert_eq!(calls.len(), 2);
+        let root_call = calls.first().copied().unwrap_or(Entity::PLACEHOLDER);
+        let call = calls.last().copied().unwrap_or(Entity::PLACEHOLDER);
+        assert!(
+            world
+                .get::<Detached>(call)
+                .is_some_and(|d| d.agent() == worker)
+        );
+        assert_eq!(world.get::<Lifecycle>(worker), Some(&Lifecycle::Working));
+        assert_eq!(s.awaiting_len(parent), 1);
+        assert!(s.to(parent).iter().all(|(request, ..)| request.is_empty()));
+        assert_eq!(result(&s), None);
+
+        if end == "held" {
+            s.app.add_observer(
+                |result: On<Add<rig_ecs::turn::BackgroundResult>>, mut commands: Commands| {
+                    commands.spawn(HoldOf(result.entity));
+                },
+            );
+        } else if end == "take" {
+            let take = |mut results: Query<
+                &mut Decision,
+                (With<rig_ecs::turn::BackgroundResult>, ReadyToStart),
+            >| {
+                for mut decision in &mut results {
+                    decision.decide(Decider::plugin("consumer"), Outcome::custom(json!(null)));
+                }
+            };
+            s.app.add_systems(AgentPass, take.in_set(Stage::Gate));
+        } else if end == "supersede" {
+            let replace = |results: Query<
+                (Entity, &ForAgent),
+                (With<rig_ecs::turn::BackgroundResult>, ReadyToStart),
+            >,
+                           mut commands: Commands| {
+                for (result, agent) in &results {
+                    let next = commands
+                        .spawn((
+                            Incoming::new("Handled.", DeliveryMode::Inform),
+                            ForAgent(agent.0),
+                        ))
+                        .id();
+                    commands.entity(result).insert(SupersededBy(next));
+                }
+            };
+            s.app.add_systems(AgentPass, replace.in_set(Stage::Gate));
+        }
+        let world = s.app.world_mut();
+        if end == "stop" {
+            world.trigger(StopTurn::new(worker));
+        } else {
+            let outcome = if matches!(end, "cancel" | "during") {
+                Outcome(Err(ErrorReport::new(ErrorKind::Cancelled, "cancelled")))
+            } else {
+                answered("evidence".into())
+            };
+            world.entity_mut(call).insert(outcome);
+        }
+        if end == "held" {
+            s.advance();
+            assert_eq!(result(&s), None);
+            s.app.world_mut().trigger(StopTurn::new(worker));
+            s.advance();
+            assert!(result(&s).is_some(), "stop must not wait on a held result");
+        }
+        if end == "during" {
+            s.advance();
+            s.release::<TurnOutcome>(worker);
+        }
+        s.until(|world| world.resource::<ToolOutputs>().0.contains_key("join"));
+        s.advance();
+        let reports: Vec<_> = s
+            .to(parent)
+            .into_iter()
+            .filter(|(id, ..)| *id == "join")
+            .collect();
+        if end == "complete" {
+            assert_eq!(reports, [("join", DeliveryMode::Steer, "Reviewed.")]);
+            assert_eq!(result(&s), Some("Reviewed."));
+            assert!(format!("{:?}", model.requests().last()).contains("evidence"));
+        } else {
+            assert!(
+                matches!(reports.as_slice(), [(_, DeliveryMode::Inform, text)] if text.starts_with("Stopped:")),
+                "{end}: {reports:?}"
+            );
+            assert_eq!(model.request_count(), 2);
+            assert_eq!(root.request_count(), 2);
+        }
+        assert_eq!(s.awaiting_len(parent), 0);
+        assert!(s.app.world().get::<Detached>(root_call).is_some());
+        assert!(s.app.world().get::<Lifecycle>(parent).is_none());
+    }
+}
+
+#[test]
 fn joining_requires_a_report_not_a_question_or_a_turn_end() {
     let (mut s, lead) = joined();
     // A busy parent could normally answer at its next step. The joined

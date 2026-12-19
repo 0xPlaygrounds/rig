@@ -171,12 +171,22 @@ pub struct CancelReload;
 
 // A detached call outlives its turn, but exit still cancels it. Use the
 // same boundary when queuing, starting the build and committing the restart.
-type LiveWork = Or<(With<TurnOf>, With<Detached>)>;
+#[derive(bevy_ecs::system::SystemParam)]
+struct LiveWork<'w, 's> {
+    turns: Query<'w, 's, (), With<TurnOf>>,
+    background: rig_ecs::turn::BackgroundWork<'w, 's>,
+}
+
+impl LiveWork<'_, '_> {
+    fn is_empty(&self) -> bool {
+        self.turns.is_empty() && self.background.is_empty()
+    }
+}
 
 /// Queues `rebuild` for `/reload` or `/update`, or cancels on `cancel`.
 fn queue(
     In((args, rebuild)): In<(CommandArgs, Rebuild)>,
-    work: Query<(), LiveWork>,
+    work: LiveWork,
     mut status: ResMut<ReloadStatus>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,

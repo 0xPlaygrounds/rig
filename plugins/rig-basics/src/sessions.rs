@@ -33,6 +33,7 @@ use rig_ecs::commands::{AppCommandsExt, CommandArgs, NoArgs};
 use rig_ecs::model::ModelChoice;
 use rig_ecs::prelude::{SavedKeys, now_ms};
 use rig_ecs::session_log::{ConversationChanged, SessionStore};
+use rig_ecs::turn::BackgroundWork;
 use rig_ecs::{Persist, WriteLogs};
 use rig_harness::host::session::MarkSaved;
 use rig_harness::pick::Picker;
@@ -562,10 +563,14 @@ fn name_conflict(home: &Home, target: Option<&SessionDir>, name: &str) -> Option
     ))
 }
 
+const BACKGROUND_PENDING: &str =
+    "A background call is pending. Wait for its result or stop it first.";
+
 /// Exits to run the session asked for next.
 fn on_switch_session(
     switch: On<SwitchSession>,
     turns: Query<(), With<TurnOf>>,
+    background: BackgroundWork,
     paths: Option<Res<SessionPaths>>,
     home: Res<RigHome>,
     mut notices: MessageWriter<Notice>,
@@ -581,6 +586,10 @@ fn on_switch_session(
     let Some(paths) = paths else {
         return;
     };
+    if !background.is_empty() {
+        notices.write(Notice::error(None, BACKGROUND_PENDING));
+        return;
+    }
     let target = match &switch.session {
         None => None,
         Some(name_or_id) => match home.0.find(name_or_id) {

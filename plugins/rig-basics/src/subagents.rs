@@ -266,7 +266,8 @@ pub struct Environment(pub String);
 #[component(immutable)]
 #[reflect(Component, Clone, Debug)]
 pub enum Lifecycle {
-    /// A turn of it runs, or its task is about to start one.
+    /// A turn runs, its task is about to start one, or a background
+    /// call still owes it a result.
     Working,
     /// One agent whose report can carry it on. [`Awaiting`] holds the
     /// full set of outstanding requests. It reports nothing meanwhile.

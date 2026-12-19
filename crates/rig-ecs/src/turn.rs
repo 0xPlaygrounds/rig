@@ -61,9 +61,7 @@ use super::agent::{
     LastUsage, Notice, Partial, Spawned, Stop, StopReached, StopScope, StopTurn, SystemPrompt,
     ToolAccess, Turn, TurnFailure, TurnOf, TurnOutcome,
 };
-use super::inbox::{
-    Deliver, DeliveryMode, Inboxes, Incoming, Unanswered, deliver, keep_on_the_way,
-};
+use super::inbox::{DeliveryMode, Inboxes, Incoming, Unanswered, deliver, keep_on_the_way};
 use super::model::{Connection, ReasoningSetting};
 use super::prompt::{PromptSection, SectionOf};
 use super::requests::Requests;
@@ -80,8 +78,11 @@ use super::stage::{
 use super::tasks::{Draining, Leaving, Running, Wake, arrived};
 use super::tools::{Footprint, OriginalCall, ResultFilter, ToolDef, ToolRequest, offered};
 
+mod background;
 #[cfg(test)]
 mod tests;
+
+pub use background::BackgroundWork;
 
 /// The purpose of the effect of an agent's own model call in a turn.
 pub const PURPOSE: &str = "turn";
@@ -624,7 +625,11 @@ pub(crate) fn on_stop_turn(
         stopper.commands.trigger(StopReached {
             entity: agent,
             cause: cause.clone(),
-            idle: true,
+            idle: !stopper.detached.iter().any(|(_, call)| call.agent == agent)
+                && !stopper
+                    .reports
+                    .iter()
+                    .any(|(_, report)| report.agent() == agent),
         });
     }
     let agents = reached.iter().map(|&(agent, _)| agent);
@@ -679,6 +684,8 @@ pub(crate) struct Stopper<'w, 's> {
     replies: Query<'w, 's, ReplyCall, With<Decision>>,
     decisions: Query<'w, 's, &'static Decision>,
     detached: Query<'w, 's, (Entity, &'static Detached), Without<Settled>>,
+    reports:
+        Query<'w, 's, (Entity, &'static BackgroundResult), (Without<Outcome>, Without<Settled>)>,
     partials:
         Query<'w, 's, &'static Partial, (With<TurnCall>, Without<Settled>, Without<SupersededBy>)>,
     commands: Commands<'w, 's>,
@@ -728,6 +735,19 @@ impl Stopper<'_, '_> {
     pub(crate) fn stop(&mut self, agent: Entity, cause: StopCause, alone: bool) -> bool {
         // A stop that is not of the turn alone ends what the agent left
         // running too, turn or no turn.
+        if !alone {
+            for (message, report) in &self.reports {
+                if report.agent() == agent {
+                    self.commands
+                        .entity(message)
+                        .queue_silenced(|mut entity: EntityWorldMut| {
+                            if let Some(mut incoming) = entity.get_mut::<Incoming>() {
+                                incoming.mode = DeliveryMode::Inform;
+                            }
+                        });
+                }
+            }
+        }
         let left: Vec<Entity> = self
             .detached
             .iter()
@@ -2018,6 +2038,7 @@ pub(crate) struct ReplyCall {
     started: Has<Started>,
     waiting: Has<Waiting>,
     queued: Has<ReplyWait>,
+    held: Has<Holds>,
     agent: Option<&'static ForAgent>,
     foreground: Has<Foreground>,
     detached: Option<&'static Detached>,
@@ -2026,6 +2047,7 @@ pub(crate) struct ReplyCall {
 
 /// The identity and editable request of one original, paired with its active call.
 struct ReplySlot<'a> {
+    id: EffectId,
     original: &'a OriginalCall,
     asked: &'a ToolRequest,
     call: ReplyCallItem<'a, 'a>,
@@ -2052,6 +2074,7 @@ fn reply_slots<'a>(
             return None;
         }
         let asked = call.request;
+        let id = call.effect.id();
         // A replacement can be outside the turn. Only a repeated link is a cycle.
         let mut path = EntityHashSet::new();
         while let Some(by) = call.successor {
@@ -2064,6 +2087,7 @@ fn reply_slots<'a>(
             call = next;
         }
         Some(ReplySlot {
+            id,
             original,
             asked,
             call,
@@ -2099,8 +2123,14 @@ pub(crate) fn reply_order<'a>(
     let mut earlier: HashMap<Entity, Vec<_>> = HashMap::new();
     if conflicts {
         for call in replies {
-            if let Some(detached) = call.detached.filter(|_| !call.settled) {
-                earlier.entry(detached.agent).or_default().push(call);
+            if let Some(detached) = call.detached
+                && let Some(winner) = detached.winner(call.entity, replies)
+                && !winner.settled
+            {
+                earlier
+                    .entry(detached.agent)
+                    .or_default()
+                    .push((detached.first, winner));
             }
         }
     }
@@ -2116,19 +2146,22 @@ pub(crate) fn reply_order<'a>(
             .map(|(agent, before)| (agent, before, None)),
     );
     for (agent, mut sequence, reply) in sequences {
-        sequence.sort_unstable_by_key(|call| call.effect.id());
+        sequence.sort_unstable_by_key(|(id, _)| *id);
         if let Some((reply, calls)) = reply {
-            for ReplySlot { call, original, .. } in reply_slots(reply, calls, replies) {
+            for ReplySlot {
+                id, call, original, ..
+            } in reply_slots(reply, calls, replies)
+            {
                 if let Some(slots) = order.replacements.get_mut(&call.entity) {
                     slots.push((agent, original));
                 }
-                sequence.push(call);
+                sequence.push((id, call));
             }
         }
         let mut running = Vec::new();
         let mut queued = Vec::new();
         let mut seen = EntityHashSet::new();
-        for call in sequence {
+        for (_, call) in sequence {
             if !conflicts || call.settled || !seen.insert(call.entity) {
                 continue;
             }
@@ -2156,8 +2189,9 @@ pub(crate) fn reply_order<'a>(
 }
 
 /// How long a reply's tool calls keep their agent from its next model call.
-/// A call unfinished by then is [`Detached`]; `None` waits for every call.
-/// A call marked [`Foreground`] is always waited for.
+/// An unfinished call can be [`Detached`] once started or queued behind
+/// conflicting work. Holds and [`Foreground`] keep it with the reply.
+/// `None` waits for every call unless the user steers.
 #[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Patience(pub Option<Duration>);
 
@@ -2173,25 +2207,26 @@ impl Default for Patience {
 pub(crate) struct Overdue(EffectId);
 
 /// On a tool call its agent asked to wait for, such as a wait for another
-/// agent: its reply waits for it however long it takes. Insert it before
-/// the call outlasts [`Patience`], such as when it starts.
+/// agent: its reply waits for it however long it takes. Mark calls in
+/// Prepare if they must also wait when queued behind conflicting work.
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct Foreground;
 
 /// On a tool call that outlived its reply. The model was answered with a
-/// receipt naming the call's effect id, the call is no longer [`CallOf`] a
-/// turn but still [`ForAgent`] its agent, and it keeps its place in the
-/// order conflicting calls run in. Once it settles its result is delivered
+/// receipt naming the original effect id. The call is no longer [`CallOf`]
+/// its old turn but still [`ForAgent`] its agent, and it keeps its place in
+/// the order conflicting calls run in. Once it settles its result is delivered
 /// to its agent as a message, which starts a turn if the agent is idle,
 /// and this is removed. A stop of its agent that reaches the agents below
 /// it, or the exit, cancels it; its agent then reads that it was stopped
 /// with its next model call and is not woken for it.
-#[derive(Component, Clone, Copy, Debug)]
+#[derive(Component, Clone, Debug)]
 #[component(on_insert = super::stage::moved::<Detached>)]
 pub struct Detached {
-    /// The agent whose reply it was a call of.
     agent: Entity,
-    /// Whether a stop cancelled it.
+    // The first promise fixes conflict order even if a later effect replaces it.
+    first: EffectId,
+    others: Vec<EffectId>,
     stopped: bool,
 }
 
@@ -2200,6 +2235,93 @@ impl Detached {
     pub fn agent(&self) -> Entity {
         self.agent
     }
+
+    fn new(agent: Entity, first: EffectId) -> Self {
+        Self {
+            agent,
+            first,
+            others: Vec::new(),
+            stopped: false,
+        }
+    }
+
+    /// A shared winner owes one answer per receipt, not one per effect.
+    fn attach(mut self, world: &mut World, call: Entity) {
+        // A winner may also owe a result to the agent's current reply.
+        let active = is_reply_root(world, call);
+        let Ok(mut winner) = world.get_entity_mut(call) else {
+            return;
+        };
+        if !active {
+            winner.remove::<CallOf>();
+        }
+        if let Some(mut prior) = winner.get_mut::<Self>() {
+            if self.first < prior.first {
+                std::mem::swap(&mut self.first, &mut prior.first);
+            }
+            prior.others.push(self.first);
+            prior.others.extend(self.others);
+            prior.stopped |= self.stopped;
+        } else {
+            winner.insert(self);
+        }
+    }
+
+    /// A replacement cannot transfer ownership or expose another agent's output.
+    fn target(
+        &self,
+        mut call: Entity,
+        link: impl Fn(Entity) -> Option<(Entity, Option<Entity>)>,
+    ) -> Option<Entity> {
+        let mut seen = EntityHashSet::new();
+        loop {
+            let (owner, next) = link(call)?;
+            if owner != self.agent {
+                return None;
+            }
+            let Some(next) = next else { return Some(call) };
+            if !seen.insert(call) {
+                return None;
+            }
+            call = next;
+        }
+    }
+
+    fn winner<'a>(
+        &self,
+        call: Entity,
+        replies: &'a Query<ReplyCall, With<Decision>>,
+    ) -> Option<ReplyCallItem<'a, 'a>> {
+        let winner = self.target(call, |entity| {
+            let item = replies.get(entity).ok()?;
+            Some((item.agent?.0, item.successor.map(SupersededBy::successor)))
+        })?;
+        replies.get(winner).ok()
+    }
+}
+
+/// Moves all outstanding promises straight to their owner's final replacement.
+/// A broken chain is reported as stopped, without the replacement's output.
+fn follow_detached(world: &mut World, call: Entity) -> Option<Entity> {
+    let detached = world.get::<Detached>(call)?;
+    let target = detached.target(call, |entity| {
+        world.get::<ToolRequest>(entity)?;
+        Some((
+            world.get::<ForAgent>(entity)?.0,
+            world
+                .get::<SupersededBy>(entity)
+                .map(SupersededBy::successor),
+        ))
+    });
+    let Some(target) = target else {
+        world.get_mut::<Detached>(call)?.stopped = true;
+        return Some(call);
+    };
+    if target != call {
+        let detached = world.entity_mut(call).take::<Detached>()?;
+        detached.attach(world, target);
+    }
+    Some(target)
 }
 
 /// Cancels each of `calls`, detached and unsettled, for `cause`: answered
@@ -2207,18 +2329,10 @@ impl Detached {
 fn stop_detached(world: &mut World, calls: Vec<Entity>, cause: &StopCause) {
     let why = cause.to_string();
     let reason = CancelReason::from(cause.clone());
-    for mut call in calls {
-        // A call that was replaced is stopped as the call that answers for it.
-        let mut seen = EntityHashSet::new();
-        while let Some(by) = world.get::<SupersededBy>(call)
-            && seen.insert(call)
-            && let Some(&detached) = world.get::<Detached>(call)
-        {
-            call = by.successor();
-            if let Ok(mut successor) = world.get_entity_mut(call) {
-                successor.remove::<CallOf>().insert(detached);
-            }
-        }
+    for call in calls {
+        let Some(call) = follow_detached(world, call) else {
+            continue;
+        };
         if world.get::<Settled>(call).is_some() {
             continue;
         }
@@ -2242,10 +2356,15 @@ fn stop_detached(world: &mut World, calls: Vec<Entity>, cause: &StopCause) {
 }
 
 /// What the model reads in place of the result of a call that is detached.
-fn receipt(effect: EffectId) -> Outcome {
+fn receipt(effect: EffectId, started: bool) -> Outcome {
+    let status = if started {
+        format!("This call continues in the background as `{effect}`.")
+    } else {
+        format!("This call is queued as `{effect}`. It has not started and may need approval.")
+    };
     Outcome::from(ToolResult::success(
         format!(
-            "Not finished yet: this call continues in the background as `{effect}`. Its result \
+            "Not finished yet. {status} Its result \
              will arrive as a message when it is done, so do not repeat it or poll for it. \
              Carry on with work that does not need it, or end your turn to wait."
         )
@@ -2253,67 +2372,107 @@ fn receipt(effect: EffectId) -> Outcome {
     ))
 }
 
-/// Delivers the result of each settled [`Detached`] call to its agent, in
-/// [`Stage::Commit`], and takes the mark off. A call that was replaced
-/// hands the mark to its successor. A cancelled call only informs, so a
-/// stop is not undone by the calls it cancelled.
+/// On the [`Incoming`] message that answers a background receipt. A stopped
+/// call sends an [`Inform`](DeliveryMode::Inform) instead of waking its agent.
+#[derive(Component, Debug)]
+pub struct BackgroundResult(pub(crate) Entity);
+
+impl BackgroundResult {
+    /// The agent promised this result, independent of edits to the message.
+    pub fn agent(&self) -> Entity {
+        self.0
+    }
+}
+
+/// Resolves replacements before taking any receipt, even when the winner
+/// already settled or several calls share it. A cancellation only informs.
 pub(crate) fn report_detached(
-    done: Query<
-        (
-            Entity,
-            &Detached,
-            Option<&Effect>,
-            Option<&ToolRequest>,
-            Option<&Outcome>,
-            Option<&SupersededBy>,
-        ),
-        With<Settled>,
-    >,
-    mut commands: Commands,
+    world: &mut World,
+    done: &mut QueryState<Entity, (With<Detached>, With<Settled>)>,
 ) {
-    for (call, &detached, effect, request, outcome, successor) in &done {
-        commands.entity(call).try_remove::<Detached>();
-        if let Some(by) = successor {
-            commands
-                .entity(by.successor())
-                .try_remove::<CallOf>()
-                .try_insert(detached);
+    let mut calls: Vec<_> = done.iter(world).collect();
+    for call in &mut calls {
+        if let Some(target) = follow_detached(world, *call) {
+            *call = target;
+        }
+    }
+    for call in calls {
+        if world.get::<Settled>(call).is_none() {
             continue;
         }
+        let Some(detached) = world.entity_mut(call).take::<Detached>() else {
+            continue;
+        };
+        if world.get::<Agent>(detached.agent).is_none() {
+            continue;
+        }
+        let request = world.get::<ToolRequest>(call);
+        let outcome = world
+            .get::<Outcome>(call)
+            .filter(|_| world.get::<SupersededBy>(call).is_none());
         let result = outcome.map(Outcome::tool_result);
         let cancelled = detached.stopped
             || matches!(outcome, Some(Outcome(Err(report))) if report.kind == ErrorKind::Cancelled);
         let how = match &result {
             _ if cancelled => "was stopped before it finished",
+            Some(result) if result.is_skipped() => "was skipped",
             Some(result) if result.is_error() => "failed",
             Some(_) => "finished",
             None => "ended",
         };
         let name = request.map_or("tool", |request| request.call.function.name.as_str());
-        let id = effect.map(|effect| format!(" `{}`", effect.id()));
+        let ids = std::iter::once(detached.first)
+            .chain(detached.others)
+            .map(|id| format!("`{id}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
         let output = result.map_or_else(
             || "the call had no result".to_owned(),
             |result| result.output().render(),
         );
-        let text = format!(
-            "Background call{} (`{name}`) {how}:\n{output}",
-            id.unwrap_or_default()
-        );
+        let text = format!("Background call {ids} (`{name}`) {how}:\n{output}");
         let mode = if cancelled {
             DeliveryMode::Inform
         } else {
             DeliveryMode::Steer
         };
-        commands.trigger(
-            Deliver::new(detached.agent, text, mode)
+        world.spawn((
+            Incoming::new(text, mode)
                 .with_author(Author::rig().titled(name))
                 .literal(),
-        );
+            ForAgent(detached.agent),
+            BackgroundResult(detached.agent),
+        ));
     }
 }
 
 /// Why an unstarted tool call is skipped when a user steering message arrives.
 const STEERED_SKIP: &str = "Skipped because a steering message arrived before this call started.";
+
+/// An idle agent consumes a steer as soon as it accepts it. Skip queued
+/// background work at that boundary, before Start can dispatch it.
+pub(crate) fn skip_steered_detached(
+    accepted: Query<(&ForAgent, &Incoming), Added<Started>>,
+    replies: Query<ReplyCall, With<Decision>>,
+    mut open: Query<&mut Decision, (PendingDecision, Without<Incoming>, Without<Interrupted>)>,
+) {
+    for (&ForAgent(agent), message) in &accepted {
+        if message.mode != DeliveryMode::Steer || message.author.kind != AuthorKind::User {
+            continue;
+        }
+        for call in &replies {
+            if let Some(detached) = call.detached.filter(|d| d.agent == agent)
+                && let Some(winner) = detached.winner(call.entity, &replies)
+                && let Ok(mut decision) = open.get_mut(winner.entity)
+            {
+                decision.decide(
+                    Decider::plugin("rig-ecs"),
+                    ToolResult::skipped(STEERED_SKIP),
+                );
+            }
+        }
+    }
+}
 
 /// Includes previous winners no longer answering any reply. A `Waiting`
 /// inserted by a plugin alone is not a kernel wait.
@@ -2409,6 +2568,7 @@ pub(crate) fn commit_replies(
         Option<&Overdue>,
     )>,
     replies: Query<ReplyCall, With<Decision>>,
+    decisions: Query<&Decision>,
     mut agents: Query<&mut Conversation>,
     inboxes: Inboxes,
     mut commands: Commands,
@@ -2423,14 +2583,20 @@ pub(crate) fn commit_replies(
         // A call not started leaves only when it waits its turn behind
         // another, not when someone holds it, such as for an approval.
         let overdue = overdue.is_some_and(|overdue| overdue.0 == reply);
+        // A steer accepted at Start still owes unstarted calls a Gate pass.
+        let steering = inboxes.user_steering(agent);
         let leaves = |call: &ReplyCallItem| {
+            // An approval may decide and release between passes. Only Start
+            // applies its decision, after this Commit.
             call.outcome.is_none()
+                && !decisions.get(call.entity).is_ok_and(Decision::is_decided)
+                && !call.held
                 && !call.foreground
                 && call.agent.is_some_and(|of| of.0 == agent)
-                && (call.started || (overdue && call.waiting && call.queued))
+                && (call.started || (overdue && !steering && call.waiting && call.queued))
         };
         if ending.is_none()
-            && (overdue || inboxes.user_steering(agent))
+            && (overdue || steering)
             && calls.iter().any(|slot| !slot.call.settled)
             && calls
                 .iter()
@@ -2445,7 +2611,7 @@ pub(crate) fn commit_replies(
                     _ if call.settled => Cow::Owned(Outcome::from(ToolResult::failed(
                         ToolExecutionError::other("the call had no result"),
                     ))),
-                    _ => Cow::Owned(receipt(call.effect.id())),
+                    _ => Cow::Owned(receipt(slot.id, call.started)),
                 };
                 let kept = facts(call.published, call.kept);
                 (slot.original, slot.asked, kept, Some(outcome))
@@ -2454,13 +2620,11 @@ pub(crate) fn commit_replies(
                 commit_results(&mut conversation, results);
             }
             for slot in calls.iter().filter(|slot| !slot.call.settled) {
-                commands
-                    .entity(slot.call.entity)
-                    .try_remove::<CallOf>()
-                    .try_insert(Detached {
-                        agent,
-                        stopped: false,
-                    });
+                let call = slot.call.entity;
+                let id = slot.id;
+                commands.queue(move |world: &mut World| {
+                    Detached::new(agent, id).attach(world, call);
+                });
             }
             commands.entity(turn).try_remove::<Overdue>();
             commands.spawn(turn_call(turn, agent));
@@ -2616,7 +2780,7 @@ pub(crate) fn keeps_settled(world: &World, entity: Entity) -> bool {
         if !seen.insert(prev) {
             continue;
         }
-        if is_reply_root(world, prev) {
+        if is_reply_root(world, prev) || world.get::<Detached>(prev).is_some() {
             return true;
         }
         if let Some(earlier) = world.get::<Supersedes>(prev) {

@@ -1807,6 +1807,28 @@ fn a_driver_sends_a_message_mid_turn_and_reads_the_answer() {
 }
 
 #[test]
+fn state_marks_only_the_agent_with_a_detached_call_as_working() {
+    let model = Model::from_stream_turns([calls("c1", "wait", json!({})), reply("Waiting.")]);
+    let mut run = JsonTestRun::new(&model);
+    run.app
+        .insert_resource(Patience(Some(std::time::Duration::ZERO)));
+    run.send_text("Wait.");
+    run.wait_kind("turn_end");
+    let world = run.app.world_mut();
+    let owner = need_ok!(world.query::<&Detached>().single(world)).agent();
+    assert!(world.get::<ActiveTurn>(owner).is_none());
+    rig_ecs::spawn::spawn_root(world, AgentId("idle".into()));
+
+    run.send(json!({ "v": VERSION, "type": "state", "id": "s" }));
+    let state = run.reply_to("s");
+    let agents = state.pointer("/state/agents").and_then(Value::as_array);
+    assert_eq!(agents.map(Vec::len), Some(2), "{state}");
+    for agent in agents.into_iter().flatten() {
+        assert_eq!(at(agent, "working"), &json!(at(agent, "agent") != "idle"));
+    }
+}
+
+#[test]
 fn an_approval_is_answered_over_the_pipe_and_eof_ends_the_run() {
     let model = Model::from_stream_turns([calls("c1", "wait", json!({})), reply("ok")]);
     let mut run = JsonTestRun::approved(&model);

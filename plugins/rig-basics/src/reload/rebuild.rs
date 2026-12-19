@@ -175,7 +175,7 @@ fn forward(stderr: ChildStderr, lines: Sender<String>, wake: Wake) {
 /// Starts the queued reload's build once turns and background calls have finished.
 fn start_queued_reload(
     mut status: ResMut<ReloadStatus>,
-    work: Query<(), super::LiveWork>,
+    work: super::LiveWork,
     wake: Res<Wake>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
@@ -331,7 +331,7 @@ fn drain_reload(
 /// Exits to reload once the build is ready and turns and background calls have finished, at most once.
 fn finish_reload(
     status: Res<ReloadStatus>,
-    work: Query<(), super::LiveWork>,
+    work: super::LiveWork,
     mut exiting: Local<bool>,
     reason: Option<Res<ExitReason>>,
     mut commands: Commands,

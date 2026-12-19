@@ -55,3 +55,27 @@ fn a_command_is_a_slash_and_a_name_with_no_other_slash() {
         assert_eq!(message.command(), command, "{text}");
     }
 }
+
+#[test]
+fn only_ordinary_messages_can_be_redirected_by_a_gate() {
+    use crate::spawn::spawn_root;
+    let mut app = bevy_app::App::new();
+    app.add_plugins(crate::AgentPlugin);
+    let world = app.world_mut();
+    let owner = spawn_root(world, ()).id();
+    let other = spawn_root(world, ()).id();
+    let ordinary = steer(world, owner, "redirect me");
+    let result = steer(world, owner, "original receipt");
+    world.entity_mut(result).insert(BackgroundResult(owner));
+    for id in [ordinary, result] {
+        world.entity_mut(id).insert(ForAgent(other));
+    }
+    world.flush();
+    assert_eq!(world.get::<ForAgent>(ordinary).map(|of| of.0), Some(other));
+    assert_eq!(world.get::<ForAgent>(result).map(|of| of.0), Some(owner));
+    world.entity_mut(result).remove::<ForAgent>();
+    world.flush();
+    assert_eq!(world.get::<ForAgent>(result).map(|of| of.0), Some(owner));
+    world.despawn(owner);
+    assert!(world.get_entity(result).is_err());
+}

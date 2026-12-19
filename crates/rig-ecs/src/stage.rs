@@ -82,8 +82,8 @@ use super::turn::{
     Adapted, ModelRequest, NO_MODEL, ReplyCall, SentTo, StreamDelta, WaitingCall, back_off,
     build_requests, carry_on_called, commit_replies, commit_turn_calls, end_turns, feed,
     judge_failures, keeps_settled, model_pool, reply_calls_if, reply_order, report_detached,
-    route_calls, skip_steered, stop_calls, stream_partials, stream_reply, wait_in_order,
-    write_unstreamed,
+    route_calls, skip_steered, skip_steered_detached, stop_calls, stream_partials, stream_reply,
+    wait_in_order, write_unstreamed,
 };
 
 /// One pass over the stages. Plugins add their systems to it in a
@@ -947,7 +947,12 @@ pub(crate) fn build(app: &mut App) {
                     .chain()
                     .in_set(GateSystems::Fallback),
                 apply_decisions.in_set(Enter(Stage::Start)),
-                (accept.run_if(passed(Stage::Gate)), carry_on_accepted, start)
+                (
+                    accept.run_if(passed(Stage::Gate)),
+                    skip_steered_detached,
+                    carry_on_accepted,
+                    start,
+                )
                     .chain()
                     .in_set(Stage::Start),
             ),

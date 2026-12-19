@@ -209,14 +209,20 @@ wait a provider may ask for (60 seconds by default). The 30-second cap stays.
 A model that calls a tool it does not have three times in a turn fails the
 turn. `[tools] max_unavailable_calls` changes that.
 
-A reply waits 15 seconds for its tool calls. A call still running then goes
-on in the background: the model reads that it is not finished, carries on,
-and gets the result as a message when the call is done, which starts a turn
-if the agent is idle. A message you send while a call runs does the same at
-once. Started waits and joined tasks stay in the foreground. Stopping the
-agent stops its background calls too. `[tools] patience_secs` changes the wait.
-`/reload` and `/update` wait for detached calls as well as turns. Quitting
-cancels background calls; a receipt is not a resumable job.
+A reply normally waits up to 15 seconds for its tool calls. Change the wait
+with `[tools] patience_secs`. If the remaining calls can run in the background,
+the model gets a receipt for each and can continue. Queued work is not yet
+running or necessarily approved. A call held for approval, `wait` or a
+joined task keeps the reply open. Steering can let a running call continue
+in the background and skip calls that have not started.
+
+A result goes back to the original agent and can start a new turn. A worker
+that ends a turn while it still owes a result has not finished its task.
+Stopping an agent also stops its background work; a cancellation note alone
+does not wake it. `/reload` and `/update` wait for outstanding results as
+well as turns. Switching sessions is refused while results are pending,
+as is forking or rewinding affected agents. Quitting cancels background
+calls; a receipt is not a crash-durable job.
 
 When a turn fails, your message goes back into the input. Press Enter to
 send it again, or switch models first.

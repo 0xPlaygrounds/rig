@@ -48,7 +48,7 @@ use super::stage::{
     SupersededBy, moved,
 };
 use super::tasks::Wake;
-use super::turn::{Exiting, take_outcome, turn_call};
+use super::turn::{BackgroundResult, Detached, Exiting, take_outcome, turn_call};
 
 /// When a message goes to the agent's model, and whether it asks for an
 /// answer. An idle agent starts a turn with a [`Steer`](Self::Steer) or
@@ -382,6 +382,37 @@ fn sent(mut world: DeferredWorld, context: HookContext) {
     if let Some(wake) = world.get_resource::<Wake>() {
         wake.wake();
     }
+}
+
+/// An ordinary incoming message may be redirected. A receipt has already
+/// promised its result to one particular agent. Keep the reverse work link
+/// bound to that agent, even if a gate replaces or removes the relationship.
+pub(crate) fn keep_recipient(
+    changed: On<Discard<ForAgent>>,
+    bound: Query<(), Or<(With<BackgroundResult>, With<Detached>)>>,
+    mut commands: Commands,
+) {
+    let entity = changed.entity;
+    if !bound.contains(entity) {
+        return;
+    }
+    commands.queue(move |world: &mut World| {
+        let Some(owner) = world
+            .get::<BackgroundResult>(entity)
+            .map(BackgroundResult::agent)
+            .or_else(|| world.get::<Detached>(entity).map(Detached::agent))
+        else {
+            return;
+        };
+        if world.get::<ForAgent>(entity).map(|of| of.0) == Some(owner) {
+            return;
+        }
+        if world.get::<Agent>(owner).is_some() {
+            world.entity_mut(entity).insert(ForAgent(owner));
+        } else {
+            world.despawn(entity);
+        }
+    });
 }
 
 /// Accepts each message about to start, in the order they were sent, unless a
