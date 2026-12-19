@@ -39,14 +39,14 @@ static HEARD: AtomicI32 = AtomicI32::new(0);
 static TIMES: AtomicUsize = AtomicUsize::new(0);
 
 /// The signal heard while the agent ran, if one was.
-pub(super) fn heard() -> Option<i32> {
+pub(crate) fn heard() -> Option<i32> {
     Some(HEARD.load(Ordering::SeqCst)).filter(|signal| *signal != 0)
 }
 
 /// Passes each heard signal on to the agent it watches, as a terminal
 /// would (a repeat ends an agent's clean exit at once), and kills the agent
 /// if it has not ended [`STOP_WAIT`] after the first.
-pub(super) struct Watch {
+pub(crate) struct Watch {
     told: Option<Instant>,
     /// How many signals it passed on.
     passed: usize,
@@ -58,7 +58,7 @@ pub(super) struct Watch {
 impl Watch {
     /// Hears the ending signals until dropped; if one was heard by then,
     /// they stay heard, so the launcher's cleanup is not cut short.
-    pub(super) fn start() -> Self {
+    pub(crate) fn start() -> Self {
         #[cfg(not(any(unix, target_family = "wasm")))]
         console::listen();
         Self {
@@ -73,7 +73,7 @@ impl Watch {
 
     /// Called as the launcher waits for `child`: tells it of each signal
     /// heard, and kills it once it had [`STOP_WAIT`] to end.
-    pub(super) fn pass_on(&mut self, child: &mut Child) {
+    pub(crate) fn pass_on(&mut self, child: &mut Child) {
         let Some(signal) = heard() else {
             return;
         };
@@ -129,7 +129,7 @@ impl std::io::Read for Stdin {
 
 /// Ends the launcher as the signal heard while the agent ran would have,
 /// after its cleanup; returns when none was, or elsewhere than unix.
-pub(super) fn end_as_heard() {
+pub(crate) fn end_as_heard() {
     #[cfg(unix)]
     if let Some(signal) = heard() {
         unix::raise(signal);

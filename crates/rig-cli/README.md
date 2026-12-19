@@ -8,6 +8,11 @@ crate. `cargo install rig-cli` installs no binary. The
 [agent guide](https://github.com/0xPlaygrounds/rig/blob/main/docs/agent.md#install-and-run)
 says how to install it.
 
+On Linux, `rig --window` runs the optional
+[native client](https://github.com/0xPlaygrounds/rig/blob/main/docs/agent/mux.md).
+It has its own build and plugin settings under `RIG_HOME/client`.
+`rig --terminal` keeps the standalone terminal front.
+
 To update, run `rig update` (`/update` in the agent): it reinstalls `rig`
 from where it came from, crates.io or the checkout as it is now (`git pull`
 first is yours), printing the cargo command first, and builds the agent at the

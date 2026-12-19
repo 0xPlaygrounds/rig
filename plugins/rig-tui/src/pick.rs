@@ -132,6 +132,11 @@ pub struct PickerInput {
 }
 
 impl PickerInput {
+    /// The checked positions after the most recent key, in list order.
+    pub fn ticks(&self) -> &[usize] {
+        &self.ticked
+    }
+
     /// Whether it is a question answered in the input rather than over the
     /// transcript.
     pub fn in_input(&self) -> bool {
@@ -400,11 +405,18 @@ impl Row {
     }
 }
 
+/// A question shown for an attached agent. Unlike inserting [`Ask`], this
+/// creates no local effect. The front forwards the resulting [`Pick`](rig_harness::pick::Pick) to
+/// the owner of the question.
+#[derive(Component)]
+pub struct AttachedQuestion(pub Ask);
+
 /// The pickers and open questions the view can show.
 #[derive(SystemParam)]
 pub(crate) struct Choices<'w, 's> {
     pickers: Query<'w, 's, &'static Picker>,
     asks: Query<'w, 's, &'static Ask, (Without<Outcome>, Without<Settled>, Without<SupersededBy>)>,
+    attached: Query<'w, 's, &'static AttachedQuestion>,
     keys: Query<'w, 's, &'static ChoiceKeys>,
     agents: Query<'w, 's, &'static ForAgent>,
 }
@@ -449,7 +461,12 @@ impl Choices<'_, '_> {
                 finds_more: true,
             });
         }
-        Some(listing(self.asks.get(entity).ok()?, keys))
+        let ask = self
+            .asks
+            .get(entity)
+            .ok()
+            .or_else(|| self.attached.get(entity).ok().map(|a| &a.0))?;
+        Some(listing(ask, keys))
     }
 }
 
@@ -519,6 +536,15 @@ fn carried(choosing: PickerInput, old: &Ask, new: &Ask) -> PickerInput {
     }
 }
 
+/// One change cursor for pickers opened during input and by the agent loop.
+/// Separate systems would each refill a changed picker on their next run.
+#[derive(bevy_ecs::schedule::ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct QueueChoices;
+
+pub(crate) fn refresh_choices(world: &mut World) {
+    world.run_schedule(QueueChoices);
+}
+
 /// Keeps the queue of pickers and questions in the order they came, and
 /// the first one shown: a new one waits, one closed or answered elsewhere
 /// leaves, a changed question's successor takes its place with what the
@@ -529,6 +555,7 @@ pub(crate) fn queue_choices(
     mut editors: Query<(&mut Editor, Has<MainEditor>)>,
     (pickers, filled): (Query<Entity, Added<Picker>>, Query<(), Changed<Picker>>),
     asks: Query<(Entity, &Effect, &Ask), Added<Ask>>,
+    attached: Query<(Entity, &AttachedQuestion), Added<AttachedQuestion>>,
     (superseded, every_ask): (Query<(&Ask, &SupersededBy)>, Query<&Ask>),
     mut showing: Query<(Entity, &mut PickerInput)>,
     choices: Choices,
@@ -582,13 +609,17 @@ pub(crate) fn queue_choices(
     let inline_before = state.inline.clone();
     let mut asked: Vec<(Entity, &Effect, &Ask)> = asks.iter().collect();
     asked.sort_by_key(|(_, effect, _)| effect.id());
-    let open =
-        |entity: &Entity| choices.pickers.contains(*entity) || choices.asks.contains(*entity);
+    let open = |entity: &Entity| {
+        choices.pickers.contains(*entity)
+            || choices.asks.contains(*entity)
+            || choices.attached.contains(*entity)
+    };
     state.queue.retain(open);
     state.inline.retain(open);
     let added = asked
         .into_iter()
-        .map(|(entity, _, ask)| (entity, ask.inline));
+        .map(|(entity, _, ask)| (entity, ask.inline))
+        .chain(attached.iter().map(|(e, q)| (e, q.0.inline)));
     for (entity, inline) in pickers.iter().map(|entity| (entity, false)).chain(added) {
         let queue = if inline {
             &mut state.inline

@@ -1,0 +1,25 @@
+[package]
+name = "rig-mux-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+repository = "https://github.com/0xPlaygrounds/rig"
+description = "Rig's native session selector and interactive read model."
+
+[lints]
+workspace = true
+
+[features]
+default = ["window"]
+window = ["rig-tui/window"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+bevy_ecs = { workspace = true }
+crossbeam-channel = { workspace = true }
+rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.2" }
+rig-tui = { path = "../rig-tui", version = "0.48.0-rc.2" }
+rig-mux = { path = "../rig-mux", default-features = false, version = "0.48.0-rc.2" }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+uuid = { workspace = true, features = ["v4", "serde"] }

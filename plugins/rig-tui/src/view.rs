@@ -9,6 +9,7 @@ use std::ops::Range;
 
 use bevy_ecs::message::MessageCursor;
 use bevy_ecs::prelude::*;
+use bevy_ecs::system::RunSystemOnce;
 use bevy_log::warn;
 use bevy_reflect::prelude::*;
 use ratatui::style::Style;
@@ -20,9 +21,10 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use super::complete::CompletionState;
 use super::editor::{Editor, MainEditor};
+use super::history::PromptHistory;
 use super::jsonl::{self, Kept};
 use super::keys::KeyPress;
-use super::pane::{PaneState, TranscriptPane, TranscriptSource};
+use super::pane::{MainPane, PaneState, TranscriptPane, TranscriptSource};
 use super::selection::{ClickStreak, Selection, Surfaces};
 use super::transcript::ShownEntries;
 use rig_ecs::agent::{Agent, AgentId, Conversation, Notice, NoticeLevel};
@@ -42,6 +44,190 @@ const NOTICES_FILE: &str = "tui/notices.jsonl";
 /// The file of the session's [`PluginData`] that keeps what was typed and
 /// not sent for the build a reload starts.
 const DRAFT_FILE: &str = "tui/draft.txt";
+
+/// Whether pasting or dropping local image paths may attach them as `@path`
+/// references. Defaults to `true`; set to `false` for remote sessions so local
+/// filesystem probing and local clipboard image attachments are disabled.
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalAttachments(pub bool);
+
+impl Default for LocalAttachments {
+    fn default() -> Self {
+        Self(true)
+    }
+}
+
+/// Keeps each [`Editor`]'s local-attachment policy in sync with
+/// [`LocalAttachments`] without triggering editor change detection.
+pub(crate) fn sync_local_attachments(
+    local: Res<LocalAttachments>,
+    mut editors: Query<&mut Editor>,
+) {
+    for mut editor in &mut editors {
+        if editor.local_attachments() != local.0 {
+            editor
+                .bypass_change_detection()
+                .set_local_attachments(local.0);
+        }
+    }
+}
+
+/// Per-tab terminal view state for local tab switching.
+///
+/// Serializes only `draft`, `cursor`, `selected`, and `top` for handoff.
+/// Prompt history, notices, and refused-command state remain in memory per tab
+/// (`#[serde(skip)]`) and are never written to disk. Never stores secret
+/// picker/question answers or raw `Entity` IDs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewState {
+    /// Unsent draft in the main editor (never a question's answer or an
+    /// unmodified recalled history entry).
+    #[serde(default)]
+    pub draft: String,
+    /// Byte offset of the cursor in [`Self::draft`].
+    #[serde(default)]
+    pub cursor: usize,
+    /// Selected item on the main transcript pane.
+    #[serde(default)]
+    pub selected: Option<TranscriptItem>,
+    /// Scrolled-up top item and row on the main transcript pane (`None` =
+    /// following newest output).
+    #[serde(default)]
+    pub top: Option<(TranscriptItem, usize)>,
+    #[serde(skip)]
+    refused: Option<String>,
+    #[serde(skip)]
+    history: Vec<String>,
+    #[serde(skip)]
+    notices: Vec<ShownNotice>,
+    #[serde(skip)]
+    dropped_notices: usize,
+}
+
+impl ViewState {
+    /// Captures the active tab's view state from `world`, flushing unread
+    /// notices and pending dropped prompts into the outgoing tab first so
+    /// nothing leaks to the next tab.
+    pub fn capture(world: &mut World) -> Self {
+        if world.contains_resource::<Messages<Notice>>()
+            && world.contains_resource::<Notices>()
+            && world.contains_resource::<ShownAgent>()
+        {
+            let _ = world.run_system_once(collect_notices);
+        }
+        // A tab switch can happen between two keys, before Update records
+        // the outgoing editor's Sent messages. Advance the same cursor now.
+        if world.contains_resource::<Messages<crate::history::Sent>>()
+            && world.contains_resource::<PromptHistory>()
+        {
+            let _ = world.run_system_once(crate::history::record);
+        }
+        let (draft, cursor) = world
+            .query_filtered::<&Editor, With<MainEditor>>()
+            .single(world)
+            .map(|editor| {
+                let draft = editor.unsent().to_owned();
+                let cursor = if draft == editor.text() {
+                    editor.cursor()
+                } else {
+                    draft.len()
+                };
+                (draft, cursor)
+            })
+            .unwrap_or_default();
+        let history = world
+            .get_resource::<PromptHistory>()
+            .map(|h| h.entries.clone())
+            .unwrap_or_default();
+        let refused = world
+            .get_resource::<TuiView>()
+            .and_then(|view| view.refused.clone());
+        let (notices, dropped_notices) = world
+            .get_resource::<Notices>()
+            .map_or_else(|| (Vec::new(), 0), |n| (n.shown.clone(), n.dropped));
+        let (selected, top) = {
+            let mut query = world.query_filtered::<&TranscriptView, With<MainPane>>();
+            match query.single(world) {
+                Ok(view) => (view.selected.clone(), view.top().cloned()),
+                Err(_) => (None, None),
+            }
+        };
+        Self {
+            draft,
+            cursor,
+            selected,
+            top,
+            refused,
+            history,
+            notices,
+            dropped_notices,
+        }
+    }
+
+    /// Restores this tab's view state into `world`, replacing the main editor
+    /// without recording the previous tab's text into history, resetting
+    /// transient completion/input state, restoring history and notices, and
+    /// scrolling the main pane.
+    pub fn apply(&self, world: &mut World) {
+        {
+            let mut query = world.query_filtered::<&mut Editor, With<MainEditor>>();
+            if let Ok(mut editor) = query.single_mut(world) {
+                editor.replace_without_history(&self.draft, self.cursor);
+            }
+        }
+        if let Some(mut view) = world.get_resource_mut::<TuiView>() {
+            view.completion = CompletionState::Idle;
+            view.pasted = false;
+            view.pending.clear();
+            view.selection = None;
+            view.click_streak = None;
+            view.refused = self.refused.clone();
+        }
+        if let Some(mut history) = world.get_resource_mut::<PromptHistory>() {
+            history.entries.clear();
+            history.seed(self.history.iter().cloned());
+        }
+        if world.contains_resource::<Notices>() {
+            let read = world
+                .get_resource::<Messages<Notice>>()
+                .map(|messages| {
+                    let mut cursor = MessageCursor::default();
+                    cursor.read(messages).for_each(drop);
+                    cursor
+                })
+                .unwrap_or_default();
+            if let Some(mut notices) = world.get_resource_mut::<Notices>() {
+                notices.shown = self.notices.clone();
+                notices.dropped = self.dropped_notices;
+                notices.read = read;
+            }
+        }
+        self.apply_transcript(world);
+    }
+
+    /// Applies only the saved selection and scroll position. A history page
+    /// arriving after the editor became usable must not replace its input.
+    pub fn apply_transcript(&self, world: &mut World) {
+        let pane = {
+            let mut query = world.query_filtered::<(Entity, &mut TranscriptView), With<MainPane>>();
+            query.single_mut(world).ok().map(|(pane, mut view)| {
+                view.selected = self.selected.clone();
+                pane
+            })
+        };
+        if let Some(pane) = pane {
+            let (item, row) = self
+                .top
+                .clone()
+                .map_or((None, 0), |(item, row)| (Some(item), row));
+            world.trigger(ScrollTo {
+                pane,
+                item,
+                row: ItemRow::Top(row),
+            });
+        }
+    }
+}
 
 /// Ask the view to show the agent and send what is typed to it, such as
 /// a subagent picked with `/agents`.
@@ -79,7 +265,7 @@ pub(crate) struct TuiView {
 }
 
 /// An item of a transcript, as plugins name it.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum TranscriptItem {
     /// A message, by id.
     Message(MessageId),
@@ -107,7 +293,7 @@ pub enum TranscriptItem {
 /// call by its place, which a reply that repeats a provider's call id does
 /// not share; a call still streaming in, which has none yet, by its
 /// position among the streaming reply's calls.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum CallItem {
     /// A call of a reply of the shown conversation.
     Reply(CallRef),

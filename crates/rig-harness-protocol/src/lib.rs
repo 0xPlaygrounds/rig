@@ -62,6 +62,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// holds the workspace's Bevy requirements to it.
 pub const BEVY_VERSION: &str = "0.20.1";
 
+/// The session wire version this supervisor requires from either release unit.
+pub const MUX_VERSION: u32 = 1;
+
 /// The environment variables of the protocol.
 pub mod env {
     /// The root of every rig directory, `~/.rig` when unset. The launcher
@@ -80,6 +83,12 @@ pub mod env {
     /// was built in a rig checkout. Read it with
     /// [`long_version`](super::long_version).
     pub const VERSION: &str = "RIG_VERSION";
+    /// The local launcher used to open supervised session bridges.
+    pub const MUX_LAUNCHER: &str = "RIG_MUX_LAUNCHER";
+    /// A private client workspace transferred once at cutover.
+    pub const CLIENT_HANDOFF: &str = "RIG_CLIENT_HANDOFF";
+    /// The session contract the launcher pinned for this run and its replacements.
+    pub const MUX_VERSION: &str = "RIG_MUX_VERSION";
     /// A line the agent shows at startup, such as a rollback.
     pub const NOTICE: &str = "RIG_NOTICE";
     /// What the agent warns of at startup, which a run nobody sits at
@@ -117,6 +126,9 @@ pub mod env {
         RUN,
         START,
         LAUNCHER_STAMP,
+        MUX_VERSION,
+        MUX_LAUNCHER,
+        CLIENT_HANDOFF,
     ];
     /// On every process the agent starts for its tools: the path of the
     /// launcher's [`RunDir::groups`](super::RunDir::groups), which the
@@ -1715,15 +1727,23 @@ pub const UPDATE_SAYS: &str = "rig update: ";
 pub const BUILD_SAYS: &str = "rig build: ";
 
 /// The launcher's own first words, which no plugin's command may take.
-pub const RESERVED_COMMANDS: &[&str] = &["build", "update", "plugin", "help", "help-agents"];
+pub const RESERVED_COMMANDS: &[&str] = &[
+    "build",
+    "update",
+    "plugin",
+    "help",
+    "help-agents",
+    "mux",
+    "client",
+];
 
 /// The command line that runs the launcher's own `command`, given in
 /// place of an agent's command, with `arguments` after it: `rig`, the command
-/// and the words it takes, as POSIX shell words. `plugin` takes every
+/// and the words it takes, as POSIX shell words. `plugin`, `mux` and `client` take every
 /// word, `help` one, the others none; options before it are dropped.
 fn launcher_command_line(command: &str, arguments: &[String]) -> String {
     let takes = match command {
-        "plugin" => arguments.len(),
+        "plugin" | "mux" | "client" => arguments.len(),
         "help" => 1,
         _ => 0,
     };

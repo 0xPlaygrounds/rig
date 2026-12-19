@@ -5,13 +5,54 @@
 //! the whole change it published ([`FilesChanged`]) as a diff; and `shell`
 //! the command, as bash, and its output.
 
+use crate::highlight::{Code, Language, code_rows};
+use crate::ratatui::style::{Style, Stylize};
+use crate::ratatui::text::{Line, Span};
+use crate::{LookLine, OUTPUT_INDENT, ToolRender, text_rows};
 use rig_harness::rig_core::tool::{FilesChanged, FilesRead, LinesShown};
-use rig_tui::highlight::{Code, Language, code_rows};
-use rig_tui::ratatui::style::{Style, Stylize};
-use rig_tui::ratatui::text::{Line, Span};
-use rig_tui::{LookLine, OUTPUT_INDENT, ToolRender, text_rows};
 
-pub(super) fn read(view: &ToolRender) -> Vec<LookLine> {
+use crate::{RenderBatch, RenderSystems, TranscriptRender};
+use bevy_app::App;
+use bevy_ecs::prelude::*;
+use rig_harness::prelude::Tool;
+use rig_tools::{Edit, Read, Shell, Write};
+
+/// The systems that draw the coding tools' calls. A plugin that draws them
+/// its own way runs after this set in [`RenderSystems::Render`].
+#[derive(SystemSet, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CodingToolLooks;
+
+/// A standard tool renderer, independent of the tool's execution plugin.
+#[derive(Clone, Copy)]
+pub enum CodingTool {
+    Read,
+    Edit,
+    Write,
+    Shell,
+}
+
+impl CodingTool {
+    /// Installs the renderer for this tool without registering a tool.
+    pub fn install(self, app: &mut App) {
+        let (tool, look): (_, fn(&ToolRender) -> Vec<LookLine>) = match self {
+            Self::Read => (Read::NAME, read),
+            Self::Edit => (Edit::NAME, edit),
+            Self::Write => (Write::NAME, write),
+            Self::Shell => (Shell::NAME, shell),
+        };
+        let draw = move |mut batch: ResMut<RenderBatch>| {
+            for (call, output) in batch.tools_mut(tool) {
+                output.lines = look(call);
+            }
+        };
+        app.add_systems(
+            TranscriptRender,
+            draw.in_set(CodingToolLooks).in_set(RenderSystems::Render),
+        );
+    }
+}
+
+fn read(view: &ToolRender) -> Vec<LookLine> {
     let path = view.argument("path").unwrap_or_default();
     let shown = view.facts.as_ref().and_then(|facts| {
         let FilesRead(files) = facts.get().ok().flatten()?;
@@ -79,7 +120,7 @@ fn span(shown: LinesShown) -> String {
 /// change the call published, as a diff under the header that names the
 /// file; just the reply when it published no hunks, such as for a change
 /// too large for the session to keep or one with a secret across lines.
-pub(super) fn edit(view: &ToolRender) -> Vec<LookLine> {
+fn edit(view: &ToolRender) -> Vec<LookLine> {
     let path = view.argument("path").unwrap_or_default();
     let mut lines = vec![view.header(format!("edit {path}"), "").into()];
     if !view.failed()
@@ -96,7 +137,7 @@ pub(super) fn edit(view: &ToolRender) -> Vec<LookLine> {
                 .map(LookLine::from),
         );
         for change in &changes {
-            lines.extend(rig_tui::diff::change_lines(change, &view.theme));
+            lines.extend(crate::diff::change_lines(change, &view.theme));
         }
     } else {
         lines.extend(view.result_lines());
@@ -104,7 +145,7 @@ pub(super) fn edit(view: &ToolRender) -> Vec<LookLine> {
     lines
 }
 
-pub(super) fn write(view: &ToolRender) -> Vec<LookLine> {
+fn write(view: &ToolRender) -> Vec<LookLine> {
     let path = view.argument("path").unwrap_or_default();
     let content = view.argument("content").unwrap_or_default();
     let header = view.header(format!("write {path}"), lines(content.lines().count()));
@@ -117,7 +158,7 @@ pub(super) fn write(view: &ToolRender) -> Vec<LookLine> {
     rows
 }
 
-pub(super) fn shell(view: &ToolRender) -> Vec<LookLine> {
+fn shell(view: &ToolRender) -> Vec<LookLine> {
     let command = view.argument("command").unwrap_or_default();
     let code = Code::new(command, Language::Named("bash"));
     let mut lines = Vec::new();
@@ -125,7 +166,7 @@ pub(super) fn shell(view: &ToolRender) -> Vec<LookLine> {
         lines.push(if index == 0 {
             view.header_code("$", &code, index)
         } else {
-            code.line(index, vec![Span::from(super::COMMAND_INDENT)])
+            code.line(index, vec![Span::from("    ")])
         });
     }
     if lines.is_empty() {

@@ -26,6 +26,9 @@ and exits.
 The agent needs Rust 1.97.1 or newer and runs on Linux and macOS. Windows is
 not supported.
 
+On Linux you can also [open a native window](agent/mux.md) and switch
+between local and remote sessions without stopping their work.
+
 ### Which version this describes
 
 `cargo install rig` installs the latest release. This guide describes the

@@ -67,6 +67,9 @@ pub struct Editor {
     /// The texts for the history, in the order the editor gave them up:
     /// the person's dropped unsent and those sent (`true`).
     kept: Vec<(String, bool)>,
+    /// Whether local clipboard/dropped-file image path attachment is disabled
+    /// for this editor (e.g. while viewing a remote session).
+    forbid_local_attachments: bool,
 }
 
 /// What the editor is currently holding besides its visible text.
@@ -129,6 +132,25 @@ impl Editor {
             self.stop_browsing();
         }
         self.show(text);
+    }
+
+    /// Replaces the editor's visible text and cursor for a tab/view switch
+    /// without keeping the previous draft or recalled prompt in history.
+    pub(crate) fn replace_without_history(&mut self, text: impl Into<String>, cursor: usize) {
+        self.mode = Mode::Composing;
+        self.kept.clear();
+        self.text = newlines(text.into());
+        self.set_cursor(cursor);
+    }
+
+    /// Whether local clipboard/dropped-file image path attachment is allowed.
+    pub(crate) fn local_attachments(&self) -> bool {
+        !self.forbid_local_attachments
+    }
+
+    /// Enables or disables local clipboard/dropped-file image path attachment.
+    pub(crate) fn set_local_attachments(&mut self, allowed: bool) {
+        self.forbid_local_attachments = !allowed;
     }
 
     /// Puts the cursor at byte `offset`, or the nearest grapheme boundary

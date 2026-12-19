@@ -262,6 +262,8 @@ tools as <server>__<tool>, and /mcp.";
                 "MCP approval", [], None,
                 "With McpPlugin on, asks before a server of the project's .rig/mcp.json starts, \
 and again once its entry changes: /mcp approve and /mcp deny.";
+            off rig_mux::OwnerPlugin, "rig-mux", "Session owner", ["linux"], None,
+                "Keep a session running for local and SSH clients with rig mux.";
             off rig_acp::AcpPlugin, "rig-acp", "Editor protocol (ACP)", [], None,
                 "ACP: `rig acp` serves the Agent Client Protocol on stdin and stdout, so an editor \
 such as Zed uses rig, each session in a process of its own, with the MCP servers \

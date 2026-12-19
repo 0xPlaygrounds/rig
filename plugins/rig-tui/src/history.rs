@@ -59,6 +59,7 @@ pub struct PromptHistory {
     /// Exact byte range left behind when the last append failed, so a
     /// retry reconciles only what this session wrote.
     failed: Option<FailedAppend>,
+    read: bevy_ecs::message::MessageCursor<Sent>,
 }
 
 impl PromptHistory {
@@ -85,6 +86,7 @@ impl PromptHistory {
             file: Some(files),
             unsaved: Vec::new(),
             failed: None,
+            read: Default::default(),
         }
     }
 
@@ -192,7 +194,7 @@ pub struct Sent(pub String);
 /// Up browses this history), in its order, then each other prompt
 /// [`Sent`], to the history as the newest.
 pub(crate) fn record(
-    mut sent: MessageReader<Sent>,
+    sent: Res<Messages<Sent>>,
     mut editors: Query<&mut Editor>,
     mut history: ResMut<PromptHistory>,
 ) {
@@ -207,7 +209,8 @@ pub(crate) fn record(
         .filter(|(_, sent)| *sent)
         .map(|(text, _)| text)
         .collect();
-    let others = sent.read().filter_map(|Sent(text)| {
+    let mut read = std::mem::take(&mut history.bypass_change_detection().read);
+    let others = read.read(&sent).filter_map(|Sent(text)| {
         let at = by_editors.iter().position(|sent| *sent == text);
         at.map(|at| by_editors.swap_remove(at))
             .is_none()
@@ -221,6 +224,7 @@ pub(crate) fn record(
         history.newest(text.to_owned());
         history.unsaved.push(text.to_owned());
     }
+    history.bypass_change_detection().read = read;
 }
 
 /// Adds the prompts recorded since the last save that are still kept to

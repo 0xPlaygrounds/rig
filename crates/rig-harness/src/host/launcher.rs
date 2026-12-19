@@ -78,10 +78,9 @@ impl Invoked {
         }
     }
 
-    /// Whether someone sits at the terminal: no `--print` and stdin is a
-    /// terminal. The terminal view runs then, `--print` otherwise.
+    /// Whether a person controls this run through a terminal or an attached client.
     pub fn interactive(&self) -> bool {
-        !self.args.is_headless() && self.terminal
+        !self.args.is_headless() && (self.terminal || self.flag("mux-owner"))
     }
 }
 
@@ -482,11 +481,19 @@ fn deliver_build_failure(
 /// deliberate, such as a finished replay or a plugin's refusal to start,
 /// so it counts as started.
 fn signal_ready(
+    invoked: Option<Res<Invoked>>,
     mut signalled: Local<bool>,
     exits: MessageReader<AppExit>,
     reason: Option<Res<ExitReason>>,
     run: Option<Res<LauncherRun>>,
 ) {
+    // A replacement that cannot host the session must not displace the
+    // last working build, even if it deliberately refused startup.
+    if invoked.is_some_and(|run| run.flag("mux-owner"))
+        && matches!(reason.as_deref(), Some(ExitReason::Refused(_)))
+    {
+        return;
+    }
     if *signalled || (!exits.is_empty() && reason.is_none()) {
         return;
     }

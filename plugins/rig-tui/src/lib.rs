@@ -45,6 +45,7 @@
 //!   [`Theme`].
 
 mod clipboard;
+pub mod coding;
 mod complete;
 pub mod diff;
 mod editor;
@@ -69,6 +70,8 @@ mod theme;
 pub mod title;
 mod transcript;
 mod view;
+#[cfg(feature = "window")]
+mod window;
 pub use rig_markdown::wrap;
 
 use bevy_app::prelude::*;
@@ -80,7 +83,9 @@ use rig_harness::prelude::{
     Answerer, AppCliExt, AppKeepsExt, AppPluginExt, Front, RigHome, ShownAgent,
 };
 
-pub use complete::{Candidate, Completion, CompletionKind, CompletionSource, CompletionTrigger};
+pub use complete::{
+    Candidate, Completion, CompletionKind, CompletionSource, CompletionTrigger, PathCompletion,
+};
 pub use crossterm;
 pub use editor::{Editor, MainEditor};
 pub use hints::{AppKeyHintsExt, HintWhen, KeyHint};
@@ -94,9 +99,11 @@ pub use pane::{MainPane, PaneKeys, TranscriptPane, TranscriptSource};
 pub use panel::{
     PanelCanvas, Placement, RedrawArea, RequestRedraw, TerminalSize, TuiPanel, TuiSystems,
 };
-pub use pick::{ChoiceAction, ChoiceKeys, ChoiceSystems, InlineStrip, PickerInput};
+pub use pick::{
+    AttachedQuestion, ChoiceAction, ChoiceKeys, ChoiceSystems, InlineStrip, PickerInput,
+};
 pub use ratatui;
-pub use render::{TranscriptLayout, TuiFrame};
+pub use render::{AttachedTurn, TranscriptLayout, TuiFrame};
 pub use renderers::{
     AsideRender, CallState, ChildCall, ContentKind, ContentRender, EntryRender, LookLine,
     OUTPUT_INDENT, RenderBatch, RenderContent, RenderInput, RenderKey, RenderOutput, RenderRequest,
@@ -112,9 +119,11 @@ pub use terminal::{
 pub use theme::Theme;
 pub use transcript::{PastEffects, Replaced};
 pub use view::{
-    CallItem, DrawnLine, DrawnRow, DrawnTranscript, Highlight, ItemRow, LineSpan, MarkIn, RowWrap,
-    ScrollTo, ShowAgent, TextMark, TranscriptItem, TranscriptView,
+    CallItem, DrawnLine, DrawnRow, DrawnTranscript, Highlight, ItemRow, LineSpan, LocalAttachments,
+    MarkIn, RowWrap, ScrollTo, ShowAgent, TextMark, TranscriptItem, TranscriptView, ViewState,
 };
+#[cfg(feature = "window")]
+pub use window::WindowPlugin;
 
 /// The terminal view's name as a front.
 pub const FRONT: &str = "tui";
@@ -187,6 +196,8 @@ impl Plugin for TuiViewPlugin {
             .init_resource::<TerminalSize>()
             .init_resource::<Theme>()
             .init_resource::<PromptHistory>()
+            .init_resource::<view::LocalAttachments>()
+            .init_resource::<complete::PathCompletion>()
             .init_resource::<TerminalFocus>()
             .init_resource::<PendingInput>()
             .init_resource::<selection::ClickClock>()
@@ -240,7 +251,12 @@ impl Plugin for TuiViewPlugin {
             return;
         }
         add_view(app);
-        app.add_systems(PreStartup, history::load)
+        app.add_systems(PreStartup, history::load);
+        #[cfg(feature = "window")]
+        if app.is_plugin_added::<WindowPlugin>() {
+            return;
+        }
+        app
             // A refused run exits after its first frame, its refusal on
             // stderr, which the full screen would hide.
             .add_systems(
@@ -281,6 +297,7 @@ pub fn add_view(app: &mut App) {
                 keys::tell_refused.after(view::load_notices),
             ),
         )
+        .add_systems(pick::QueueChoices, pick::queue_choices)
         .add_systems(TuiKeys, history::seed_shown.in_set(HistorySystems::Seed))
         .add_systems(
             PreUpdate,
@@ -299,11 +316,18 @@ pub fn add_view(app: &mut App) {
         .add_systems(
             TuiKeys,
             (
+                view::sync_local_attachments.before(InputSystems::Filter),
                 input::note_input_context.before(InputSystems::Filter),
                 input::read_input.in_set(InputSystems::Dispatch),
                 // The next key of the frame acts on the list for what this
                 // one typed.
                 complete::follow_input.after(InputSystems::Dispatch),
+                // A binding can open a picker in the middle of a burst.
+                pick::refresh_choices.after(InputSystems::Dispatch).run_if(
+                    any_match_filter::<
+                        Or<(Added<rig_harness::pick::Picker>, Added<AttachedQuestion>)>,
+                    >,
+                ),
             ),
         )
         .add_systems(
@@ -313,7 +337,7 @@ pub fn add_view(app: &mut App) {
                 // its picker, its notices and a refusal come back in this
                 // frame, and so does a question asked there.
                 (
-                    (pick::queue_choices, pick::mark_highlighted)
+                    (pick::refresh_choices, pick::mark_highlighted)
                         .chain()
                         .in_set(ChoiceSystems),
                     pick::follow_previews,

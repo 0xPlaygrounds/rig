@@ -180,6 +180,14 @@ fn the_command_line_is_read_against_the_report() {
         (&["--yes", "build"][..], "rig build"),
         (&["-m", "ollama/qwen3", "update"], "rig update"),
         (&["update", "now"], "rig update"),
+        (
+            &["--yes", "mux", "new", "a workspace"],
+            "rig mux new 'a workspace'",
+        ),
+        (
+            &["--yes", "client", "--resume", "abc"],
+            "rig client --resume abc",
+        ),
         (&["-r", "fix", "--yes", "help-agents"], "rig help-agents"),
         (
             &["--remote=h:/p", "help", "stats", "more"],
@@ -205,7 +213,7 @@ fn the_command_line_is_read_against_the_report() {
     let unknown = refused(&["statz"]);
     assert!(
         unknown.contains(
-            "unknown command `statz`; commands: build, update, plugin, help, help-agents, stats, import"
+            "unknown command `statz`; commands: build, update, plugin, help, help-agents, mux, client, stats, import"
         ),
         "{unknown}"
     );

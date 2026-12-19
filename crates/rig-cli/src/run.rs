@@ -51,6 +51,7 @@ use rig_harness_protocol::{
 };
 
 use super::build::{self, BuildFailure, BuildOutput, FailedAt, Staging};
+use super::mux;
 use super::update;
 use super::{LONG_VERSION, locks};
 
@@ -284,9 +285,14 @@ fn run_agent(
     let installed = Stamp::of(&launch.launcher)?;
     let mut screen = Screen::new(&launch);
     let mut kept_screen = false;
+    // The owner front (`rig mux`) is a view nobody sits at: its launcher
+    // has no terminal, follows every reload, rollback and switch, asks for
+    // no secret and never touches a screen.
+    let owner = mux::is_owner(&invocation);
+    let mut held = None;
     // Reload keeps the original mode even when the staged build declares
     // other fronts. Only a prompt already answered leaves the argument list.
-    let mode = match (headless, invocation.command.is_some()) {
+    let mode = match (headless && !owner, invocation.command.is_some()) {
         (false, _) => Mode::View,
         (true, false) => Mode::Prompt,
         (true, true) => Mode::Command,
@@ -296,7 +302,7 @@ fn run_agent(
     loop {
         // The launch keeps answers across restarts, including a re-exec.
         // A headless command can still have someone at the terminal.
-        if launch.terminal {
+        if launch.terminal && !owner {
             for secret in &running.current.description.secrets {
                 let variable = OsString::from(secret_variable(&secret.name));
                 if launch.secrets.contains_key(&variable) {
@@ -324,6 +330,9 @@ fn run_agent(
             launch.carry.warnings.extend_from_slice(&legacy);
         }
         launch.carry.session = Some(claimed.id.clone());
+        if owner {
+            mux::Held::announce(&mut held, home, &claimed.id)?;
+        }
         let reason = *launch.carry.reason.get_or_insert(claimed.reason);
         let mut command = launch.agent(&Agent {
             program: &running.current.executable,
@@ -333,6 +342,9 @@ fn run_agent(
             version: LONG_VERSION,
             launcher: Some(installed),
         });
+        if owner {
+            mux::pin_version(&mut command);
+        }
         let mut watch = stop::Watch::start();
         let mut child = match command.spawn() {
             Ok(child) => child,
@@ -399,7 +411,7 @@ fn run_agent(
         let left = Left {
             end: AgentEnd::read(run, status),
             ready: started,
-            screen: screen.took(run.took_screen()),
+            screen: !owner && screen.took(run.took_screen()),
             heard: stop::heard().is_some(),
             replaced: Stamp::of(&launch.launcher).is_ok_and(|now| installed.replaced(&now)),
             saved: claimed.session.is_saved(),

@@ -297,6 +297,46 @@ impl CompletionState {
     }
 }
 
+/// How `@` path completion obtains candidate paths.
+///
+/// Defaults to [`Self::Local`], which watches and walks the shown agent's
+/// project root on this machine. An attached or remote view inserts
+/// [`Self::loading`] (and updates via [`Self::supplied`]) so local filesystem
+/// watching and walking never run, even while unconnected.
+#[derive(Resource, Clone, Debug, Default, PartialEq, Eq)]
+pub enum PathCompletion {
+    /// Watch and walk the local workspace / project root.
+    #[default]
+    Local,
+    /// Complete `@` exclusively from agent-supplied relative paths without
+    /// touching the local filesystem or spawning a [`FileWatch`].
+    Supplied {
+        /// Agent-supplied paths relative to the supervised/remote root.
+        paths: Vec<String>,
+        /// Whether the supplied path list has finished loading.
+        complete: bool,
+    },
+}
+
+impl PathCompletion {
+    /// Agent-supplied mode while unconnected or waiting for paths: disables
+    /// all local filesystem watching and walking.
+    pub fn loading() -> Self {
+        Self::Supplied {
+            paths: Vec::new(),
+            complete: false,
+        }
+    }
+
+    /// Agent-supplied mode completing `@` exclusively from `paths`.
+    pub fn supplied(paths: impl Into<Vec<String>>) -> Self {
+        Self::Supplied {
+            paths: paths.into(),
+            complete: true,
+        }
+    }
+}
+
 /// The project's paths for `@` completion.
 #[derive(Resource, Default)]
 pub(crate) struct FileIndex(Option<IndexedRoot>);
@@ -320,6 +360,15 @@ impl FileIndex {
 
     pub(crate) fn root(&self) -> Option<&Path> {
         self.0.as_ref().map(|state| state.root.as_path())
+    }
+
+    fn clear(&mut self, commands: &mut Commands) {
+        if let Some(old) = self.0.take() {
+            commands.entity(old.watch).try_despawn();
+            if let Some(walk) = old.walk {
+                commands.entity(walk).try_despawn();
+            }
+        }
     }
 
     /// Watches `root`, then starts a walk of it in `workspace` unless one
@@ -474,6 +523,7 @@ fn token<'a>(
 pub(crate) struct Sources<'w, 's> {
     commands: Query<'w, 's, (&'static Name, &'static SlashCommand)>,
     added: Query<'w, 's, &'static CompletionSource>,
+    paths: Option<Res<'w, PathCompletion>>,
     workspace: Option<Res<'w, ProjectWorkspace>>,
     root: Option<Res<'w, ProjectRoot>>,
     shown: Option<Res<'w, ShownAgent>>,
@@ -481,6 +531,15 @@ pub(crate) struct Sources<'w, 's> {
 }
 
 impl Sources<'_, '_> {
+    fn supplied_paths(&self) -> Option<(&[String], bool)> {
+        match self.paths.as_deref() {
+            Some(PathCompletion::Supplied { paths, complete }) => {
+                Some((paths.as_slice(), *complete))
+            }
+            Some(PathCompletion::Local) | None => None,
+        }
+    }
+
     /// Where the shown agent's references resolve from: its [`WorkDir`],
     /// else the project's root, else the working directory.
     fn project_root(&self) -> &Path {
@@ -547,9 +606,17 @@ pub(crate) fn update(
         if prev == CompletionState::DismissedAt(start) {
             return prev;
         }
-        let switched =
-            kind == CompletionKind::Path && index.refresh(wake, sources.project(), commands);
-        let complete = index.0.as_ref().is_none_or(|state| state.walk.is_none());
+        let supplied = sources.supplied_paths();
+        if supplied.is_some() {
+            index.clear(commands);
+        }
+        let switched = kind == CompletionKind::Path
+            && supplied.is_none()
+            && index.refresh(wake, sources.project(), commands);
+        let complete = match supplied {
+            Some((_, complete)) => complete,
+            None => index.0.as_ref().is_none_or(|state| state.walk.is_none()),
+        };
         // Only the list for this very input is kept: the same word after
         // another command or an opened quote lists other items, and a
         // paste is still to be judged.
@@ -592,7 +659,10 @@ pub(crate) fn update(
                 ranked.sort_by_key(|(at, _)| *at);
                 ranked.into_iter().map(|(_, item)| item.clone()).collect()
             }
-            CompletionKind::Path => path_items(index.paths(), &lower),
+            CompletionKind::Path => {
+                let paths = supplied.map_or_else(|| index.paths(), |(paths, _)| paths);
+                path_items(paths, &lower)
+            }
         };
         // A list listed again keeps the item selected, where it still is.
         let selected = prev
@@ -672,6 +742,13 @@ pub(crate) fn receive_paths(
     let Ok(input) = input.single() else {
         return;
     };
+    if sources.supplied_paths().is_some() {
+        index.clear(&mut commands);
+        for (walk, _) in &walks {
+            commands.entity(walk).try_despawn();
+        }
+        return;
+    }
     let watch = index.0.as_ref().map(|state| state.watch);
     let changed = changes
         .read()
@@ -728,11 +805,20 @@ pub(crate) fn follow_input(
     let Ok(input) = input.single() else {
         return;
     };
+    let paths_changed = sources
+        .paths
+        .as_ref()
+        .is_some_and(|paths| paths.is_changed());
+    let supplied = sources.supplied_paths().is_some();
+    if supplied {
+        index.clear(&mut commands);
+    }
     // Another root is walked while an `@` path is typed, with or without a
     // list open: a walk that failed left none.
-    let root_changed = index
-        .root()
-        .is_some_and(|root| root != sources.project_root())
+    let root_changed = !supplied
+        && index
+            .root()
+            .is_some_and(|root| root != sources.project_root())
         && matches!(
             token(&input, &sources.added),
             Some((CompletionKind::Path, ..))
@@ -740,7 +826,7 @@ pub(crate) fn follow_input(
     if root_changed {
         index.refresh(&wake, sources.project(), &mut commands);
     }
-    let renewed = renewed || root_changed;
+    let renewed = renewed || root_changed || paths_changed;
     if input.is_changed() || renewed {
         update(
             &mut view,

@@ -14,6 +14,13 @@ user message scrolled above the top of a transcript pane over its top row, and
 hides it while that message is visible. An app or test that adds the view
 itself adds `TuiPlugins`, the view with such parts.
 
+The optional `window` feature adds `WindowPlugin`. It presents the same
+frame with `bevy_terminal_ratatui` and routes window events through the
+view’s input schedule. Add `WindowPlugin::surface_slot()` to a Bevy UI node
+to give the surface a rectangle instead of the full window. See the
+[native client guide](https://github.com/0xPlaygrounds/rig/blob/main/docs/agent/mux.md)
+for installing presentation plugins separately from agent plugins.
+
 `TerminalTitlePlugin` (`rig_tui::title`, on by default) tells the terminal when
 a turn of an agent nothing spawned runs, as a shell does a command: OSC 133 marks (`C` as it starts, `D;1` as it fails or
 `D;0` as it answers or stops, then `A` and `B`), a state report

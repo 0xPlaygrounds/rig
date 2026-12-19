@@ -182,3 +182,30 @@ fn a_choice_keeps_its_tick_and_more_through_serde() {
         Some(Choice::new("yes", "Yes"))
     );
 }
+
+#[test]
+fn an_explicit_front_never_answers_a_new_question_with_an_in_flight_prompt() {
+    let (mut app, agent) = app();
+    app.insert_resource(super::ExplicitAnswers);
+    let question = app
+        .world_mut()
+        .spawn((Ask::yes_no("Run?").free_text(), ForAgent(agent)))
+        .id();
+    app.update();
+    app.world_mut().trigger(Deliver::new(
+        agent,
+        "unrelated follow-up",
+        DeliveryMode::Steer,
+    ));
+    app.update();
+    assert!(app.world().get::<Outcome>(question).is_none());
+    app.world_mut()
+        .trigger(Pick::person(question, Some(Chosen::item(0))));
+    app.update();
+    assert!(
+        app.world()
+            .get::<Outcome>(question)
+            .and_then(Answer::of)
+            .is_some_and(|a| a.is("yes"))
+    );
+}
