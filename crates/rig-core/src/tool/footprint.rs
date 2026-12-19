@@ -12,6 +12,9 @@
 //! assert!(edit.conflicts_with(&Touches::Reads(paths("/work/src"))));
 //! assert!(edit.conflicts_with(&Touches::Independent));
 //! assert!(!Touches::Reads(Scope::Anything).conflicts_with(&Touches::Independent));
+//! // A call that touches no file waits for no writer.
+//! let nothing = Touches::Reads(Scope::Paths(Vec::new()));
+//! assert!(!nothing.conflicts_with(&Touches::Writes(Scope::Anything)));
 //! ```
 
 use std::path::{Component, PathBuf};
@@ -57,7 +60,9 @@ pub enum Scope {
 impl Scope {
     /// Whether the two name something in common: a path is, or is under, a
     /// path of the other, compared component by component; `Anything`
-    /// meets everything.
+    /// meets every scope that names a path. No paths name nothing, so
+    /// `Paths(vec![])` meets no scope, `Anything` included: a call that
+    /// touches no file declares it and waits for no writer.
     pub fn overlaps(&self, other: &Scope) -> bool {
         match (self, other) {
             (Self::Paths(ours), Self::Paths(theirs)) => ours.iter().any(|ours| {
@@ -65,7 +70,10 @@ impl Scope {
                     .iter()
                     .any(|theirs| ours.starts_with(theirs) || theirs.starts_with(ours))
             }),
-            (Self::Anything, _) | (_, Self::Anything) => true,
+            (Self::Anything, Self::Paths(paths)) | (Self::Paths(paths), Self::Anything) => {
+                !paths.is_empty()
+            }
+            (Self::Anything, Self::Anything) => true,
         }
     }
 

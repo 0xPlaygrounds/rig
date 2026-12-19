@@ -827,6 +827,61 @@ fn later_conflicting_call_waits_for_a_detached_one() {
     assert!(conversation_mentions(h.app.world(), h.agent, "c2 ok"));
 }
 
+/// A handler tool that touches no file and answers at once.
+struct Aside;
+crate::test_support::test_tool!(
+    Aside,
+    name = "aside",
+    desc = "Answers.",
+    footprint(self, _) => rig_core::tool::Touches::Reads(rig_core::tool::Scope::Paths(Vec::new())),
+    call(self, _, _) => Ok("aside ok".to_owned())
+);
+
+/// A writer of anything left running holds back the agent's later calls
+/// that may read what it writes, and not a call that touches no file.
+#[test]
+fn a_call_that_touches_nothing_runs_beside_a_detached_writer() {
+    let model = Model::from_stream_turns([
+        vec![
+            MockStreamEvent::tool_call("s1", "slow", serde_json::json!({})),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+        vec![
+            MockStreamEvent::tool_call("a1", "aside", serde_json::json!({})),
+            MockStreamEvent::tool_call("q1", "quick", serde_json::json!({})),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+        text_turn("carried on"),
+        text_turn("heard of one"),
+        text_turn("heard of the other"),
+    ]);
+    let (release, released) = async_channel::bounded(1);
+    let mut h = need!(with_patience(&model, Some(Duration::ZERO)));
+    h.app.add_tool(Slow(released));
+    h.app.add_tool(Aside);
+    h.app.add_tool(Quick);
+    h.deliver("start work", DeliveryMode::Steer);
+    h.run_until_ended();
+    h.app.update();
+    assert_eq!(model.request_count(), 3);
+    assert!(h.unsettled_call("s1").is_some());
+    let requests = model.requests();
+    let results = tool_results_in(need!(requests.get(2)));
+    let read = |id: &str| {
+        let found = results.iter().find(|(call, ..)| call == id);
+        found.map(|(_, _, text)| text.clone()).unwrap_or_default()
+    };
+    assert_eq!(read("a1"), "aside ok");
+    // `quick` is `Independent`: it may read what the writer writes.
+    assert!(read("q1").contains("has not started"), "{}", read("q1"));
+    assert!(h.unsettled_call("q1").is_some());
+
+    assert!(release.try_send(()).is_ok());
+    let agent = h.agent;
+    h.run_until(|world| conversation_mentions(world, agent, "quick"));
+    assert!(conversation_mentions(h.app.world(), h.agent, "payload"));
+}
+
 #[test]
 fn user_stop_cancels_a_detached_call_without_waking_the_agent() {
     let model = Model::from_stream_turns([
