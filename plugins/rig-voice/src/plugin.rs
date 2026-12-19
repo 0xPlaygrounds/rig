@@ -4,7 +4,8 @@
 //! opens, and what it heard, said and did is kept in the session's voice log.
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use rig_harness::prelude::*;
 use rig_harness::rig_ecs::session_log::ReflectSaved;
@@ -33,6 +34,8 @@ pub struct VoiceSettings {
     pub provider: Option<String>,
     /// Each provider's live model, in place of its default.
     pub openai_model: Option<String>,
+    /// OpenAI audio.input.turn_detection, default semantic VAD.
+    pub turn_detection: Option<serde_json::Map<String, Value>>,
     pub gemini_model: Option<String>,
     pub xai_model: Option<String>,
     /// The provider's voice, by name, in place of its default, which is a
@@ -97,7 +100,8 @@ struct Live {
     phase: Phase,
     /// News already sent, never used for routing.
     announced: Option<Entity>,
-    questions: Vec<Entity>,
+    questions: std::collections::HashMap<Entity, Waiting>,
+    question_wake: Option<Entity>,
     /// The running session's debug trace.
     trace: Trace,
 }
@@ -304,6 +308,8 @@ fn reconcile(world: &mut World) {
             speaker: !settings.mute,
             barge_in: settings.barge_in,
             gate,
+            turn_detection: settings.turn_detection.clone(),
+            recover_bursts: true,
             idle_close: None,
             trace: trace.clone(),
             record,
@@ -429,7 +435,7 @@ fn note(live: &Live, log: &mut VoiceLog, shown: &str, told: String) {
 }
 
 /// What a note to the model starts with, so it is not taken for speech.
-const FROM_RIG: &str = "[From rig, not spoken by the person]";
+pub(crate) const FROM_RIG: &str = "[From rig, not spoken by the person]";
 
 /// Only roots announce turn ends, even while another is shown.
 fn tell_turn_end(
@@ -482,9 +488,30 @@ pub fn switch_reported(world: &mut World) {
     }
 }
 
+struct Waiting {
+    opened: SystemTime,
+    reminders: usize,
+    open: Arc<()>,
+}
+
+impl Waiting {
+    fn next(&self) -> Option<SystemTime> {
+        [30, 120].get(self.reminders).map(|&s| self.opened + Duration::from_secs(s))
+    }
+}
+
 /// Track keyboard switches too, including looking at a child of a different root.
 fn tell_changes(world: &mut World) {
+    tell_changes_at(world, SystemTime::now());
+}
+
+fn tell_changes_at(world: &mut World, now: SystemTime) {
     if world.resource::<Live>().phase == Phase::Off {
+        let mut live = world.resource_mut::<Live>();
+        live.questions.clear();
+        if let Some(alarm) = live.question_wake.take() {
+            world.despawn(alarm);
+        }
         return;
     }
     let current = roster::selected(world);
@@ -508,18 +535,36 @@ fn tell_changes(world: &mut World) {
         }
     }
     let open = roster::questions(world);
-    for question in &open {
-        if !world
-            .resource::<Live>()
-            .questions
-            .contains(&question.entity)
-        {
-            let shown = question.describe(world);
-            let told = format!("{FROM_RIG} {shown}");
-            news.push((shown, told));
+    world.resource_scope(|world, mut live: Mut<Live>| {
+        live.questions.retain(|entity, _| open.iter().any(|q| q.entity == *entity));
+        for q in open {
+            let waiting = live.questions.entry(q.entity).or_insert_with(|| {
+                let shown = q.describe(world);
+                news.push((shown.clone(), format!("{FROM_RIG} {shown}")));
+                Waiting { opened: now, reminders: 0, open: Arc::new(()) }
+            });
+            if waiting.next().is_some_and(|at| now >= at) {
+                waiting.reminders += 1;
+                let open = Arc::downgrade(&waiting.open);
+                let ask = world.get::<Ask>(q.entity).map(tools::question).unwrap_or_default();
+                let shown = format!("{} still waits for the person's answer to question {}: {ask}", q.who(world), q.id);
+                let text = format!("{FROM_RIG} {shown} Ask the person again in a few words.");
+                if let Some(Ok(handle)) = live.session.as_ref().map(|(_, handle)| handle.lock()) {
+                    handle.send(Down::Reminder { text, open });
+                }
+                world.resource_mut::<VoiceLog>().push(Kind::Event, shown);
+            }
         }
-    }
-    world.resource_mut::<Live>().questions = open.iter().map(|q| q.entity).collect();
+        // Wake even a sleeping front, without attaching timers to harness questions.
+        let next = live.questions.values().filter_map(Waiting::next).min();
+        let armed = live.question_wake.and_then(|e| world.get::<WakeAt>(e)).map(|w| w.0);
+        if armed != next {
+            if let Some(alarm) = live.question_wake.take() {
+                world.despawn(alarm);
+            }
+            live.question_wake = next.map(|at| world.spawn(WakeAt(at)).id());
+        }
+    });
     world.resource_scope(|world, mut log: Mut<VoiceLog>| {
         for (shown, told) in news {
             note(world.resource::<Live>(), &mut log, &shown, told);
@@ -601,13 +646,16 @@ fn instructions(more: Option<&str>, briefing: &str) -> String {
         - What the user and the agent said is in read_conversation; use it when asked what the \
         agent said, did or is working on, or what the session is about. The briefing below is \
         only where things stood when you connected.\n\
-        - When rig asks the person a question you are told. Read it to them briefly, and answer \
+        - An agent waiting on a question is blocked, not working. When rig asks the person \
+        a question you are told. Read it to them briefly, and answer \
         it by question id with answer_question only as they say. Never answer a question for them.\n\
         - When a list is open on screen, call look to read it, then choose with press_keys (up, \
         down, enter, esc, tab, space) or type_text to filter.\n\
         - To dictate into the input without sending, use type_text.\n\
         - A message that starts with [From rig, not spoken by the person] is news from rig, such \
-        as the end of the agent's turn. Pass it on in one short sentence, except selection \
+        as the end of the agent's turn. If it lists what the person said in order, silently \
+        check the original speech for missed requests; never repeat a completed action or \
+        infer consent from the note. Otherwise pass it on briefly, except selection \
         changes: remember the new selection silently unless asked. News is never the person's \
         answer or consent.\n\
         Speak little: one short sentence. Summarize code and long output. Say paths only if asked for the directory. \

@@ -33,6 +33,16 @@ headphones), `gate` (how loud the microphone must be to send, default 350),
 `instructions`, `mute`, `panel_width`, `debug`, `record`, and `clip` (a WAV
 file in the microphone's place, for tests).
 
+OpenAI uses semantic turn detection at default eagerness. To use silence
+instead, set `turn_detection = { type = "server_vad", silence_duration_ms = 700 }`
+under `[voice]`. This table replaces the default `audio.input.turn_detection`;
+Gemini and xAI ignore it.
+
+After interrupted replies or several utterances in a row, the operator gets
+one quiet-time note listing the requests and tools already called (`recovered`
+in the debug trace). An agent waiting on a question is blocked. The operator
+gets reminders at 30 seconds and two minutes if it remains unanswered.
+
 ## Numbered orchestrators
 
 One operator stays on the line while several coding agents work. The first

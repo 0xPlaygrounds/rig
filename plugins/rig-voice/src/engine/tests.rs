@@ -14,6 +14,8 @@ fn endpoint(input: &Path, output: &Path) -> Result<Io, String> {
         speaker: false,
         barge_in: false,
         gate: 300,
+        turn_detection: None,
+        recover_bursts: false,
         idle_close: None,
         trace: Trace::default(),
         record: None,
@@ -112,4 +114,152 @@ fn hard_deadline_drops_even_a_stalled_session_and_its_socket() -> Result<(), Str
     assert!(outcome.is_err() && Instant::now() >= end);
     assert!(!a.exists());
     std::fs::remove_dir(dir).map_err(|e| e.to_string())
+}
+
+#[test]
+fn only_openai_gets_semantic_vad_or_the_whole_override() -> Result<(), String> {
+    let default = session_extra(Provider::OpenAi, None).ok_or("no default")?;
+    assert_eq!(
+        default["audio"]["input"]["turn_detection"],
+        json!({"type":"semantic_vad"})
+    );
+    let vad = json!({"type":"server_vad", "silence_duration_ms":700, "interrupt_response":false});
+    let extra = session_extra(Provider::OpenAi, vad.as_object()).ok_or("no override")?;
+    assert_eq!(extra["audio"]["input"]["turn_detection"], vad);
+    for provider in [Provider::Gemini, Provider::Xai] {
+        assert_eq!(session_extra(provider, vad.as_object()), None);
+    }
+    Ok(())
+}
+
+fn heard(text: &str) -> LiveEvent {
+    LiveEvent::Heard {
+        item: None,
+        content_index: None,
+        text: text.into(),
+        done: true,
+    }
+}
+
+fn end(reply: u64, status: ReplyStatus) -> LiveEvent {
+    LiveEvent::ReplyEnded {
+        reply,
+        status,
+        why: rig_harness::rig_core::live::ReplyEndReason::Provider,
+    }
+}
+
+fn said(reply: u64) -> LiveEvent {
+    LiveEvent::Said {
+        reply,
+        item: None,
+        content_index: None,
+        text: "Yes.".into(),
+        done: true,
+    }
+}
+
+fn call(reply: u64, name: &str, arguments: &str) -> LiveEvent {
+    LiveEvent::ToolCall {
+        reply,
+        call: reply.to_string(),
+        name: name.into(),
+        arguments: arguments.into(),
+    }
+}
+
+#[test]
+fn recover_permission_before_two_followups_once() -> Result<(), String> {
+    let mut burst = Burst::default();
+    let trace = Trace::default();
+    for (reply, text) in [(6, "Yeah, allow it."), (7, "Hey bud, were you listening?")] {
+        burst.observe(&LiveEvent::<()>::ReplyStarted { reply });
+        burst.observe(&end(reply, ReplyStatus::Cut));
+        burst.observe(&heard(text));
+        assert_eq!(burst.settle(&trace), None);
+    }
+    burst.observe(&LiveEvent::<()>::ReplyStarted { reply: 8 });
+    let caption = |text: &str, done| LiveEvent::<()>::Heard {
+        item: Some("last".into()),
+        content_index: Some(0),
+        text: text.into(),
+        done,
+    };
+    burst.observe(&caption("What did I just", false));
+    burst.observe(&said(8));
+    burst.observe(&caption(" ask him", false));
+    burst.observe(&end(8, ReplyStatus::Completed));
+    burst.observe(&caption("What did I just ask him to do?", true));
+    let note = burst.settle(&trace).ok_or("missed permission")?;
+    assert!(note.contains("1. Yeah, allow it. 2. Hey bud, were you listening? 3. What did I just ask him to do? Since then you called: no tools"));
+    assert_eq!(burst.settle(&trace), None);
+    burst.observe(&said(9));
+    burst.observe(&end(9, ReplyStatus::Completed));
+    assert_eq!(burst.settle(&trace), None);
+    Ok(())
+}
+
+#[test]
+fn recover_switch_without_repeating_dispatch() -> Result<(), String> {
+    let mut burst = Burst::default();
+    for (reply, text) in (9..).zip([
+        "OK.",
+        "Go to agent four.",
+        "While I'm here...",
+        "Tell Agent 3 to print his working directory.",
+    ]) {
+        burst.observe(&LiveEvent::<()>::ReplyStarted { reply });
+        burst.observe(&end(reply, ReplyStatus::Cut));
+        burst.observe(&heard(text));
+    }
+    burst.observe(&heard("Don't switch."));
+    burst.observe(&call(
+        13,
+        "send_prompt",
+        r#"{"agent":3,"text":"Print your working directory."}"#,
+    ));
+    burst.observe(&end(13, ReplyStatus::Completed));
+    burst.observe(&LiveEvent::<()>::ReplyStarted { reply: 14 });
+    burst.observe(&said(14));
+    burst.observe(&end(14, ReplyStatus::Completed));
+    let note = burst.settle(&Trace::default()).ok_or("missed switch")?;
+    assert!(note.contains("2. Go to agent four."));
+    assert!(note.contains(r#"5. Don't switch. Since then you called: send_prompt {"agent":3"#));
+    Ok(())
+}
+
+#[test]
+fn normal_turn_is_forgotten_and_fully_handled_burst_lists_both_calls() -> Result<(), String> {
+    let mut burst = Burst::default();
+    let trace = Trace::default();
+    burst.observe(&heard("Hello"));
+    burst.observe(&said(1));
+    burst.observe(&end(1, ReplyStatus::Completed));
+    assert_eq!(burst.settle(&trace), None);
+    burst.observe(&heard("List agents."));
+    burst.observe(&heard("Switch to two."));
+    burst.observe(&call(2, "list_agents", "{}"));
+    burst.observe(&call(2, "switch_agent", r#"{"agent":2}"#));
+    burst.observe(&end(2, ReplyStatus::Completed));
+    let note = burst.settle(&trace).ok_or("missing reconciliation")?;
+    assert!(!note.contains("Hello"));
+    assert!(note.contains(r#"list_agents {}; switch_agent {"agent":2}"#));
+    assert!(note.contains("If nothing is missing, say nothing."));
+    Ok(())
+}
+
+#[test]
+fn empty_cut_alone_is_enough_but_an_interrupted_spoken_reply_is_not() {
+    for (spoke, expected) in [(true, false), (false, true)] {
+        let mut burst = Burst::default();
+        if spoke {
+            burst.observe(&said(1));
+        }
+        burst.observe(&end(1, ReplyStatus::Cut));
+        burst.observe(&heard("Switch to four."));
+        burst.observe(&LiveEvent::<()>::ReplyStarted { reply: 2 });
+        burst.observe(&said(2));
+        burst.observe(&end(2, ReplyStatus::Completed));
+        assert_eq!(burst.settle(&Trace::default()).is_some(), expected);
+    }
 }

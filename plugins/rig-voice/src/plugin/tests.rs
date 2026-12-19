@@ -523,3 +523,52 @@ fn last_dispatch_is_not_the_selection_or_a_refused_send() -> Result<(), String> 
     assert!(briefing(resumed.world_mut()).contains("Last task you sent: to agent 2 (api)."));
     Ok(())
 }
+
+#[test]
+fn remind_only_while_blocked_and_cancel_queued_reminders() -> Result<(), String> {
+    let (mut app, _) = session(&MemoryStore::default(), true);
+    let world = app.world_mut();
+    let api = create(world, "api", 2)?;
+    let entity = world.spawn((Ask::yes_no("publish?"), ForAgent(api))).id();
+    let start = SystemTime::now();
+    for (elapsed, expected) in [
+        (0, 0),
+        (29, 0),
+        (30, 1),
+        (31, 1),
+        (119, 1),
+        (120, 2),
+        (240, 2),
+    ] {
+        tell_changes_at(world, start + Duration::from_secs(elapsed));
+        let count = world
+            .resource::<VoiceLog>()
+            .entries()
+            .iter()
+            .filter(|e| {
+                e.text
+                    .contains("Agent 2 (api) still waits for the person's answer to question q1")
+                    && e.text.contains("publish?")
+            })
+            .count();
+        assert_eq!(count, expected);
+    }
+    let token = Arc::downgrade(&world.resource::<Live>().questions[&entity].open);
+    assert!(token.upgrade().is_some());
+    tools::call(world, "answer_question", &json!({"choice":"no"}));
+    tell_changes_at(world, start + Duration::from_secs(241));
+    assert!(token.upgrade().is_none());
+    world.spawn((Ask::yes_no("again?"), ForAgent(api)));
+    tell_changes_at(world, start + Duration::from_secs(242));
+    tools::call(world, "answer_question", &json!({"choice":"yes"}));
+    tell_changes_at(world, start + Duration::from_secs(400));
+    assert!(world.resource::<Live>().question_wake.is_none());
+    assert!(
+        !world
+            .resource::<VoiceLog>()
+            .entries()
+            .iter()
+            .any(|e| e.text.contains("still waits") && e.text.contains("again?"))
+    );
+    Ok(())
+}

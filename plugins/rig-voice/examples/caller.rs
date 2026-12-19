@@ -74,6 +74,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         speaker: false,
         barge_in: false,
         gate: 300,
+        turn_detection: None,
+        recover_bursts: false,
         idle_close: Some(Duration::from_secs(idle.min(max))),
         trace: trace.clone(),
         record: None,

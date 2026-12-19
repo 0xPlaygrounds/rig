@@ -15,7 +15,7 @@ use rig_harness::rig_core::http_client::{NoBody, Request};
 use rig_harness::rig_core::link::socket::Sockets;
 use rig_harness::rig_core::link::{Ordered, Protocol};
 use rig_harness::rig_core::live::{
-    LiveControl, LiveEvent, LiveLane, LiveMedia, LiveSetup, Voice, VoiceId,
+    LiveControl, LiveEvent, LiveLane, LiveMedia, LiveSetup, ReplyStatus, Voice, VoiceId,
 };
 use rig_harness::rig_core::providers::gemini::{GeminiConfig, live::GeminiLive};
 use rig_harness::rig_core::providers::openai::{OpenAIConfig, realtime::Realtime};
@@ -25,7 +25,7 @@ use rig_http::tungstenite::TungsteniteClient;
 
 use crate::audio::{self, Device, WavWriter};
 use crate::trace::Trace;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 /// Whose live model answers.
@@ -117,6 +117,10 @@ pub struct Config {
     /// The loudness (RMS of 16-bit samples) that opens the microphone's gate;
     /// 0 sends everything. A closed gate sends, and costs, nothing.
     pub gate: u32,
+    /// OpenAI audio.input.turn_detection, default semantic VAD.
+    pub turn_detection: Option<serde_json::Map<String, Value>>,
+    /// Reconcile interrupted requests for the operator, not a test caller.
+    pub recover_bursts: bool,
     /// End the session after this long with nothing heard, said or called.
     pub idle_close: Option<Duration>,
     /// Where the session's debug records go.
@@ -153,6 +157,8 @@ pub enum Down {
     /// Text for the model that the person did not say, such as news of
     /// the agent's turn. The model answers it aloud.
     Note(String),
+    /// Discard this note if its question closes before the line goes quiet.
+    Reminder { text: String, open: std::sync::Weak<()> },
     Stop,
 }
 
@@ -255,6 +261,13 @@ enum Over {
     Provider(String),
 }
 
+fn session_extra(provider: Provider, detection: Option<&serde_json::Map<String, Value>>) -> Option<Value> {
+    (provider == Provider::OpenAi).then(|| {
+        let vad = detection.map_or_else(|| json!({"type":"semantic_vad"}), |map| json!(map));
+        json!({"audio": {"input": {"turn_detection": vad}}})
+    })
+}
+
 async fn dial(
     config: &Config,
     io: &mut Io,
@@ -266,6 +279,7 @@ async fn dial(
         instructions: config.instructions.clone(),
         voice: config.voice.clone().map(VoiceId::Named),
         tools: config.tools.clone(),
+        extra: session_extra(config.provider, config.turn_detection.as_ref()),
         ..LiveSetup::default()
     };
     let text = |error: &dyn std::fmt::Display| error.to_string();
@@ -435,6 +449,92 @@ fn loudness(frame: &[i16]) -> u32 {
     (sum / frame.len().max(1) as f64).sqrt() as u32
 }
 
+/// Collect requests across interrupted replies until a substantive completion
+/// has settled. Input transcripts can trail even the end of a reply.
+#[derive(Default)]
+struct Burst {
+    utterances: Vec<(Option<String>, String)>,
+    fragments: String,
+    calls: Vec<String>,
+    output: bool,
+    cut: bool,
+    completed: bool,
+}
+
+impl Burst {
+    fn observe<E>(&mut self, event: &LiveEvent<E>) {
+        match event {
+            // Reserve the spoken order even if transcriptions finish out of order.
+            LiveEvent::PersonStarted { item: Some(id) } => {
+                self.utterances.push((Some(id.clone()), String::new()));
+            }
+            LiveEvent::Heard { item, text, done, .. } => {
+                if let Some(id) = item {
+                    // A partial transcription is not a request.
+                    if !done {
+                        return;
+                    }
+                    let slot = self.utterances.iter_mut().find(|(key, _)| key.as_ref() == Some(id));
+                    if let Some((_, words)) = slot {
+                        words.clone_from(text);
+                    } else {
+                        self.utterances.push((item.clone(), text.clone()));
+                    }
+                } else if *done {
+                    self.fragments.clear();
+                    self.utterances.push((None, text.clone()));
+                } else {
+                    self.fragments.push_str(text);
+                }
+            }
+            LiveEvent::ReplyStarted { .. } => self.output = false,
+            LiveEvent::Audio(_) => self.output = true,
+            LiveEvent::Said { text, .. } if !text.is_empty() => self.output = true,
+            LiveEvent::ToolCall { name, arguments, .. } => {
+                self.output = true;
+                self.calls.push(format!("{name} {arguments}"));
+            }
+            LiveEvent::ReplyEnded { status, .. } => {
+                // Providers without item ids or final captions (Gemini).
+                self.finish_fragments();
+                self.cut |= *status == ReplyStatus::Cut && !self.output;
+                self.completed = *status == ReplyStatus::Completed && self.output;
+            }
+            _ => {}
+        }
+    }
+
+    fn finish_fragments(&mut self) {
+        if !self.fragments.is_empty() {
+            self.utterances.push((None, std::mem::take(&mut self.fragments)));
+        }
+    }
+
+    fn settle(&mut self, trace: &Trace) -> Option<String> {
+        if !self.completed {
+            return None;
+        }
+        self.finish_fragments();
+        let burst = std::mem::take(self);
+        let utterances: Vec<_> = burst.utterances.iter().map(|(_, s)| s.trim())
+            .filter(|s| !s.is_empty()).collect();
+        if utterances.is_empty() || (!burst.cut && utterances.len() == 1) {
+            return None;
+        }
+        trace.record("recovered", json!({"utterances": utterances, "calls": burst.calls}));
+        let said = utterances.iter().enumerate().map(|(i, s)| format!("{}. {s}", i + 1))
+            .collect::<Vec<_>>().join(" ");
+        let called = if burst.calls.is_empty() { "no tools".to_owned() } else { burst.calls.join("; ") };
+        Some(format!(
+            "{} The person said several things in a row and your replies to the earlier ones \
+             were cut off before you acted. They said, in order: {said} Since then you called: \
+             {called}. Do now, in order, each request among them that you have not done yet, \
+             one tool call each. Do not repeat anything already done. If nothing is missing, \
+             say nothing.", crate::plugin::FROM_RIG
+        ))
+    }
+}
+
 async fn converse<M>(
     machine: M,
     dial: Request<NoBody>,
@@ -483,7 +583,9 @@ where
     let mut problem = None::<String>;
     // Notes wait until the model is silent: a provider refuses text sent
     // while it replies. `settled_at` is when it was last busy.
-    let (mut notes, mut replying, mut settled_at) = (VecDeque::<String>::new(), false, Duration::ZERO);
+    let (mut notes, mut replying, mut settled_at) = (VecDeque::new(), false, Duration::ZERO);
+    let mut burst = Burst::default();
+    let mut speaking = false;
     let connect_by = Duration::from_secs(20);
     loop {
         let turned = {
@@ -514,7 +616,8 @@ where
                             active_at = now;
                         }
                     }
-                    Ok(Down::Note(note)) => notes.push_back(note),
+                    Ok(Down::Note(note)) => notes.push_back((note, None)),
+                    Ok(Down::Reminder { text, open }) => notes.push_back((text, Some(open))),
                     Ok(Down::Stop) | Err(TryRecvError::Disconnected) => {
                         if !stopping {
                             stopping = true;
@@ -555,7 +658,9 @@ where
             if loudness(&samples) >= config.gate && !echo {
                 loud_at = Some(now);
             }
-            let open = !echo && loud_at.is_some_and(|at| now < at + HANG);
+            // Semantic VAD can need more silence than HANG. Automatic turns
+            // ignore EndOfSpeech, so keep feeding frames until speech_stopped.
+            let open = !echo && (speaking || loud_at.is_some_and(|at| now < at + HANG));
             let loud = loudness(&samples);
             levels.note(loud, open);
             if traced != (open, echo) {
@@ -566,8 +671,13 @@ where
                 levels_at = now;
                 trace.record("levels", std::mem::take(&mut levels).json());
             }
-            let quiet = !replying && calls.is_empty() && !open && now >= settled_at + NOTE_AFTER;
-            if quiet && !stopping && let Some(note) = notes.pop_front() {
+            let quiet = !replying && calls.is_empty() && !speaking && !open && now >= settled_at + NOTE_AFTER;
+            if quiet && !stopping && let Some(note) = burst.settle(trace) {
+                notes.push_front((note, None));
+            }
+            if quiet && !stopping && let Some((note, open)) = notes.pop_front()
+                && open.is_none_or(|token| token.upgrade().is_some())
+            {
                 trace.record("note_sent", json!({"text": note}));
                 // The answer to it takes a moment to begin.
                 settled_at = now + NOTE_AFTER;
@@ -603,6 +713,9 @@ where
             }
         }
         while let Some(event) = session.event() {
+            if config.recover_bursts {
+                burst.observe(&event);
+            }
             match event {
                 LiveEvent::Ready { .. } => {
                     let took = u64::try_from(now.as_millis()).unwrap_or(u64::MAX);
@@ -642,10 +755,15 @@ where
                     flush(&mut said, Up::Said);
                 }
                 LiveEvent::PersonStarted { .. } => {
+                    speaking = config.provider == Provider::OpenAi;
                     trace.record("person_started", json!({}));
                     io.hush();
                 }
-                LiveEvent::PersonStopped => trace.record("person_stopped", json!({})),
+                LiveEvent::PersonStopped => {
+                    speaking = false;
+                    settled_at = now;
+                    trace.record("person_stopped", json!({}));
+                }
                 LiveEvent::Audio(chunk) => {
                     if !std::mem::replace(&mut sounded, true) {
                         trace.record("reply_sounded", json!({}));

@@ -33,6 +33,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         speaker: std::env::var_os("PROBE_SPEAKER").is_some(),
         barge_in: false,
         gate: 300,
+        turn_detection: None,
+        recover_bursts: false,
         idle_close: Some(Duration::from_secs(6)),
         trace: std::env::var_os("PROBE_TRACE").map_or_else(Default::default, |file| {
             voice_trace::Trace::open(std::path::Path::new(&file))
