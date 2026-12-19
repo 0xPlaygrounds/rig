@@ -1775,13 +1775,7 @@ fn a_driver_sends_a_message_mid_turn_and_reads_the_answer() {
     );
     let kinds = run.kinds();
     let mut rest = kinds.iter().map(String::as_str);
-    for kind in [
-        "ready",
-        "turn_start",
-        "tool_call",
-        "text",
-        "turn_end",
-    ] {
+    for kind in ["ready", "turn_start", "tool_call", "text", "turn_end"] {
         assert!(
             rest.any(|seen| seen == kind),
             "{kind} in order in {kinds:?}"
