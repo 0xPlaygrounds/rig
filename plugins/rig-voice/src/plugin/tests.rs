@@ -1,4 +1,5 @@
 mod close;
+mod navigate;
 mod ordering;
 mod rename;
 
@@ -30,6 +31,7 @@ fn session(store: &MemoryStore, fresh: bool) -> (App, Receiver<()>) {
     .add_observer(tell_turn_end)
     .add_systems(Update, tell_changes.after(CurrentAgentSystems));
     roster::install(&mut app);
+    crate::workspaces::install(&mut app);
     if fresh {
         spawn_root(
             app.world_mut(),

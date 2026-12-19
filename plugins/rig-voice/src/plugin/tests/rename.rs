@@ -97,7 +97,10 @@ fn a_refused_rename_changes_nothing() -> Result<(), String> {
 
     // A lone number is not a name for the shown agent either.
     run_chosen(main, "orchestrator rename 2").apply(world);
-    assert_eq!((name(world, main), name(world, api)), ("main".into(), "api".into()));
+    assert_eq!(
+        (name(world, main), name(world, api)),
+        ("main".into(), "api".into())
+    );
 
     // A closed number is never renamed, and no later agent inherits it.
     let closed = tools::call(world, "close_agent", &json!({"agent": 2}));

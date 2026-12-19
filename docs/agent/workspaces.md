@@ -2,6 +2,14 @@
 
 `rig_voice::WorkspacesPlugin` provides the terminal controls. `VoicePlugin` includes it. The keyboard and the voice operator control the same agents in one ECS world.
 
+## Move between agents
+
+- The workspace bar sits in its own row under the input. It lists every live workspace by number and name, with `●` for work in its tree, `*` for a turn that finished while it was off screen and `?qN` for an open question. A second row lists the agents of the current workspace that are shown, working or asking.
+- **F6** and **F7** move to the previous and next workspace. **Shift+F6** and **Shift+F7** move between the agents inside the current workspace, in spawn order, the orchestrator first.
+- **F8** (`/orchestrator attention`) goes to the next workspace that needs you: one with an open question first, then one that finished unseen. **Shift+F8** (`/orchestrator last`) returns to the workspace shown before. A closed workspace is never returned to.
+- `/orchestrator send 2 TEXT` sends work to workspace 2 without moving the view, as the voice operator's `send_prompt` does.
+- A question or a finished turn in a workspace that is not on screen asks the terminal for a desktop notification once. Set `notify = false` under `[workspaces]` to turn that off.
+
 ## Rename an agent
 
 - Run `/orchestrator rename NAME` to rename the agent on screen. On a workspace that is its orchestrator; on a sub-agent it is that sub-agent, as a multiplexer renames the current tab.

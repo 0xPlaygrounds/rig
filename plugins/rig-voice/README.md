@@ -85,22 +85,44 @@ Looking at a sub-agent selects its top-level orchestrator for voice tasks.
 ## Workspace controls
 
 `VoicePlugin` includes `rig_voice::WorkspacesPlugin`. For keyboard-only use,
-load the latter instead. Use `rig-harness` and `rig-tui` from this branch. When
-there is more than one live workspace, the status line shows their numbers
-and names. Brackets mark the current workspace, `/child` means the keyboard
-is on a sub-agent, `●` indicates work in the tree, and `?qN` names an open
-question. A background question stays with its workspace. Switch there to
-answer it, or answer by voice without switching.
+load the latter instead. Use `rig-harness` and `rig-tui` from this branch.
 
-F6 and F7 run `/orchestrator prev` and `/orchestrator next`. They wrap and
-skip closed numbers. F9 runs `/orchestrator close`. Rebind in `settings.toml` using Rig key sequences;
-`""` disables a binding. For example:
+The workspace bar is a row of its own under the input, as in a terminal
+multiplexer, so it no longer shares the status line. It shows every live
+workspace as `number:name` once there is more than one. The current one is
+highlighted, `/child` means the keyboard is on a sub-agent, `●` indicates
+work in the tree, `*` a turn that finished while you were elsewhere, and
+`?qN` names an open question. A second row lists the agents of the current
+workspace that are on screen, working or asking, and counts the idle rest.
+When the row is wider than the terminal it keeps the entries around the
+current one and marks the cut with `‹` and `›`.
+
+| Key | Command | What it does |
+| --- | --- | --- |
+| F6, F7 | `/orchestrator prev`, `next` | Previous or next workspace; wraps and skips closed numbers |
+| F8 | `/orchestrator attention` | Next workspace with an open question, else one that finished unseen |
+| Shift+F8 | `/orchestrator last` | The workspace shown before this one |
+| Shift+F6, Shift+F7 | `/orchestrator tab-prev`, `tab-next` | Previous or next agent inside the current workspace |
+| F9 | `/orchestrator close` | The close picker |
+| | `/orchestrator send 2 TEXT` | Send TEXT to workspace 2 without switching |
+
+A background question stays with its workspace. Switch there to answer it,
+or answer by voice without switching. When a workspace that is not on
+screen asks a question or finishes a turn, the terminal is asked for a
+desktop notification (OSC 9), once each; terminals without it ignore the
+request. Rebind in `settings.toml` using Rig key sequences; `""` disables a
+binding. For example:
 
 ```toml
 [workspaces]
 prev = "f8 p"
 next = "f8 n"
 close = "f8 x"
+attention = "f8 a"
+last = "f8 l"
+tab_prev = "f8 ["
+tab_next = "f8 ]"
+notify = false
 ```
 
 Each agent keeps its own unsent text, cursor and main transcript position.

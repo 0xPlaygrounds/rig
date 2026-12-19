@@ -63,7 +63,8 @@ pub fn install(app: &mut App) {
         .add_command("orchestrators", "List numbered orchestrators", list)
         .add_command(
             "orchestrator",
-            "Show N, next, prev, close [N], rename [N] NAME or new [dir] [name] [model]",
+            "Show N, next, prev, last, attention, tab-next, tab-prev, send N TEXT, close [N], \
+             rename [N] NAME or new [dir] [name] [model]",
             change,
         );
 }
@@ -167,6 +168,14 @@ pub fn close(world: &mut World, number: usize) -> Result<String, String> {
         "Closed agent {number}. History retained. {}",
         selection(world)
     ))
+}
+
+/// Send `text` to the orchestrator `number` without moving the view.
+fn send(world: &mut World, number: usize, text: &str) -> Result<String, String> {
+    let agent = workspaces::resolve(world, number).ok_or_else(|| unknown(world, number))?;
+    workspaces::send(world, agent, text).map_err(|why| format!("Not sent: {why}."))?;
+    let who = label(world, agent).unwrap_or_default();
+    Ok(format!("Sent to {who}."))
 }
 
 /// Rename the orchestrator `number`, wherever the view is.
@@ -431,13 +440,37 @@ fn change(In(args): In<CommandArgs>, world: &mut World) {
             workspaces::cycle(world, *way == "next");
             return;
         }
+        // Moving the view says where it went by showing it.
+        ["last"] => match workspaces::last(world) {
+            Ok(_) => return,
+            Err(why) => Err(why),
+        },
+        ["attention"] => match workspaces::attention(world) {
+            Ok(_) => return,
+            Err(why) => Err(why),
+        },
+        [way @ ("tab-next" | "tab-prev")] => match workspaces::cycle_tab(world, *way == "tab-next")
+        {
+            Ok(_) => return,
+            Err(why) => Err(why),
+        },
+        ["send", number, _, ..] => {
+            // The text as typed, not its words joined again.
+            let rest = args.args.trim_start();
+            let rest = rest.strip_prefix("send").unwrap_or(rest).trim_start();
+            let text = rest.strip_prefix(number).unwrap_or(rest).trim_start();
+            number
+                .parse()
+                .map_err(|_| unknown(world, number))
+                .and_then(|n| send(world, n, text))
+        }
         [number] => number
             .parse()
             .map_err(|_| unknown(world, number))
             .and_then(|n| switch(world, n)),
         _ => Err(
-            "Use /orchestrator N|next|prev|close [N]|rename [N] NAME or /orchestrator new [dir] \
-             [name] [model]."
+            "Use /orchestrator N|next|prev|last|attention|tab-next|tab-prev|send N TEXT|close \
+             [N]|rename [N] NAME or /orchestrator new [dir] [name] [model]."
                 .into(),
         ),
     };

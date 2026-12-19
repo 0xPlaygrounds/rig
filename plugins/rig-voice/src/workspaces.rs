@@ -13,6 +13,7 @@ pub struct WorkspacesPlugin;
 impl Plugin for WorkspacesPlugin {
     fn build(&self, app: &mut App) {
         crate::roster::install(app);
+        install(app);
         app.add_setting::<Keys>("workspaces");
     }
 
@@ -21,6 +22,13 @@ impl Plugin for WorkspacesPlugin {
             install_bar(app);
         }
     }
+}
+
+/// What follows the selection, for any front.
+pub(crate) fn install(app: &mut App) {
+    app.init_resource::<Visited>()
+        .add_observer(mark_unseen)
+        .add_systems(PostUpdate, track_selection);
 }
 
 pub fn root(world: &World, mut entity: Entity) -> Option<Entity> {
@@ -151,11 +159,140 @@ pub fn rename(world: &mut World, agent: Entity, name: &str) -> Result<String, St
 /// Change the terminal selection. The harness alone has no ShowAgent observer.
 pub fn select(world: &mut World, number: usize) -> Option<Entity> {
     let entity = resolve(world, number)?;
+    show(world, entity);
+    Some(entity)
+}
+
+/// Put `entity`, an orchestrator or a sub-agent, on screen.
+fn show(world: &mut World, entity: Entity) {
     world.trigger(ShowAgent { entity });
     world
         .resource_mut::<ShownAgent>()
         .set_if_neq(ShownAgent(Some(entity)));
-    Some(entity)
+}
+
+/// The workspace on screen and the one before it, by id, so a closed one
+/// is never returned to.
+#[derive(Resource, Default)]
+struct Visited {
+    current: Option<AgentId>,
+    previous: Option<AgentId>,
+}
+
+/// On an orchestrator that finished a turn while another workspace was on
+/// screen. Looking at the workspace takes it off.
+#[derive(Component)]
+pub(crate) struct Unseen;
+
+/// Follows the selection however it changed: a key, a picker or voice.
+fn track_selection(world: &mut World) {
+    let current = selected(world);
+    let id = current.and_then(|agent| world.get::<AgentId>(agent).cloned());
+    if let Some(agent) = current
+        && world.get::<Unseen>(agent).is_some()
+    {
+        world.entity_mut(agent).remove::<Unseen>();
+    }
+    let mut visited = world.resource_mut::<Visited>();
+    if id.is_some() && visited.current != id {
+        visited.previous = std::mem::replace(&mut visited.current, id);
+    }
+}
+
+/// A turn of a workspace that is not on screen ended.
+fn mark_unseen(
+    settled: On<Add<Settled>>,
+    turns: Query<&ForAgent, With<TurnOutcome>>,
+    parents: Query<&SpawnedBy>,
+    agents: Query<(), With<Agent>>,
+    shown: Option<Res<ShownAgent>>,
+    mut commands: Commands,
+) {
+    let Ok(&ForAgent(agent)) = turns.get(settled.entity) else {
+        return;
+    };
+    let top = |mut entity: Entity| {
+        while let Ok(parent) = parents.get(entity) {
+            entity = parent.parent();
+        }
+        entity
+    };
+    // A sub-agent's turn is its orchestrator's business, not yet the person's.
+    let looking = shown.and_then(|shown| shown.0).map(top);
+    if !parents.contains(agent) && looking != Some(agent) && agents.contains(agent) {
+        commands.entity(agent).try_insert(Unseen);
+    }
+}
+
+/// Return to the workspace shown before this one.
+pub fn last(world: &mut World) -> Result<Entity, String> {
+    let previous = world.resource::<Visited>().previous.clone();
+    let number = previous.and_then(|id| world.resource::<Seats>().number(&id));
+    number
+        .and_then(|number| select(world, number))
+        .ok_or_else(|| "No earlier workspace to return to.".into())
+}
+
+/// Go to the next workspace that needs the person: one with an open
+/// question first, then one that finished while it was not on screen.
+pub fn attention(world: &mut World) -> Result<Entity, String> {
+    let live = roots(world);
+    let current = selected(world);
+    let at = live.iter().position(|(_, agent)| Some(*agent) == current);
+    let after = at.map_or(0, |at| at + 1);
+    let order: Vec<_> = live.iter().cycle().skip(after).take(live.len()).collect();
+    let open = crate::roster::questions(world);
+    let asking = |agent: &Entity| open.iter().any(|q| q.root == Some(*agent));
+    let needs = order
+        .iter()
+        .find(|(_, agent)| Some(*agent) != current && asking(agent))
+        .or_else(|| {
+            order
+                .iter()
+                .find(|(_, agent)| world.get::<Unseen>(*agent).is_some())
+        });
+    match needs {
+        Some(&&(number, _)) => select(world, number).ok_or_else(|| "That agent is gone.".into()),
+        None => Err("No other agent needs you.".into()),
+    }
+}
+
+/// The agents of `root`'s tree, itself first, each parent before the
+/// agents it spawned, in the order it spawned them.
+pub(crate) fn tree(world: &World, root: Entity) -> Vec<Entity> {
+    let mut order = Vec::new();
+    let mut stack = vec![root];
+    while let Some(agent) = stack.pop() {
+        if world.get::<Agent>(agent).is_none() || order.contains(&agent) {
+            continue;
+        }
+        order.push(agent);
+        if let Some(children) = world.get::<Spawned>(agent) {
+            let children: Vec<Entity> = children.iter().collect();
+            stack.extend(children.into_iter().rev());
+        }
+    }
+    order
+}
+
+/// Show the next or previous agent of the workspace on screen, as a
+/// multiplexer moves between the tabs of one session.
+pub fn cycle_tab(world: &mut World, forward: bool) -> Result<Entity, String> {
+    let shown = world.resource::<ShownAgent>().0;
+    let top = shown.and_then(|agent| root(world, agent));
+    let (Some(shown), Some(top)) = (shown, top) else {
+        return Err("No agent is shown.".into());
+    };
+    let tabs = tree(world, top);
+    if tabs.len() < 2 {
+        return Err("This workspace has no sub-agents.".into());
+    }
+    let at = tabs.iter().position(|tab| *tab == shown).unwrap_or(0);
+    let step = if forward { 1 } else { tabs.len() - 1 };
+    let next = tabs.get((at + step) % tabs.len()).copied();
+    let next = next.ok_or("That agent is gone.")?;
+    show(world, next);
+    Ok(next)
 }
 
 /// Retire an idle numbered root, including its completed descendants. The
@@ -274,26 +411,40 @@ pub fn cycle(world: &mut World, forward: bool) {
     }
 }
 
+use rig_tui::ratatui::layout::Constraint;
+use rig_tui::ratatui::style::{Modifier, Style};
+use rig_tui::ratatui::text::{Line, Span};
 use rig_tui::{
-    AppKeyBindingsExt, AppStatus, AppStatusPartsExt, KeyBinding, Side, StatusItem, StatusSystems,
-    Tone,
+    AppKeyBindingsExt, KeyBinding, PanelCanvas, Placement, RequestRedraw, TerminalWrite, TuiPanel,
+    TuiSystems,
 };
 
+/// `[workspaces]` in `settings.toml`: a key sequence for each action, `""`
+/// for none, and whether the terminal is asked to notify.
 #[derive(Resource, Default, serde::Deserialize, Clone)]
 #[serde(default, deny_unknown_fields)]
 struct Keys {
     next: Option<String>,
     prev: Option<String>,
     close: Option<String>,
+    attention: Option<String>,
+    last: Option<String>,
+    tab_next: Option<String>,
+    tab_prev: Option<String>,
+    /// Ask the terminal for a desktop notification when a workspace that
+    /// is not on screen asks a question or finishes. On unless `false`.
+    notify: Option<bool>,
 }
-
-const BAR: StatusItem = StatusItem::new("workspaces", Side::Left, 1, 24).shrinks_to(12);
 
 fn install_bar(app: &mut App) {
     let keys = app.world().resource::<Keys>().clone();
     for (action, key) in [
         ("prev", keys.prev.as_deref().unwrap_or("f6")),
         ("next", keys.next.as_deref().unwrap_or("f7")),
+        ("attention", keys.attention.as_deref().unwrap_or("f8")),
+        ("last", keys.last.as_deref().unwrap_or("shift+f8")),
+        ("tab-prev", keys.tab_prev.as_deref().unwrap_or("shift+f6")),
+        ("tab-next", keys.tab_next.as_deref().unwrap_or("shift+f7")),
         ("close", keys.close.as_deref().unwrap_or("f9")),
     ] {
         if key.is_empty() {
@@ -317,9 +468,18 @@ fn install_bar(app: &mut App) {
         }
     }
     app.init_resource::<rig_tui::AgentPositions>()
-        .init_resource::<AppStatus>()
-        .add_status_part(&BAR, "Workspace numbers, activity and open questions")
-        .add_systems(PostUpdate, show_bar.in_set(StatusSystems::Show));
+        .init_resource::<Bar>()
+        .add_systems(
+            PostUpdate,
+            (
+                show_bar.in_set(TuiSystems::Prepare),
+                draw_bar.in_set(TuiSystems::Draw),
+            ),
+        );
+    if keys.notify != Some(false) {
+        app.init_resource::<Notified>()
+            .add_systems(PostUpdate, notify.after(track_selection));
+    }
 }
 
 /// The work link stays with the agent through handoff to its inbox.
@@ -352,44 +512,264 @@ pub(crate) fn busy_roots(world: &mut World) -> std::collections::HashSet<Entity>
         .collect()
 }
 
-pub(crate) fn bar(world: &mut World) -> String {
+/// One entry of a bar row: a workspace, or an agent of the one on screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Tab {
+    pub(crate) label: String,
+    pub(crate) current: bool,
+}
+
+/// The rows under the input, as last shown: the workspaces, then the
+/// agents of the one on screen. Kept so a frame is drawn only on a change.
+#[derive(Resource, Default, PartialEq, Eq)]
+struct Bar(Vec<Vec<Tab>>);
+
+/// The bar's panel, there while there is a row to show.
+#[derive(Component)]
+struct BarPanel;
+
+/// The longest name a bar entry shows.
+const TAB_NAME: usize = 20;
+
+fn tab_name(world: &World, agent: Entity) -> String {
+    let name = world.get::<Name>(agent).map_or("agent", Name::as_str);
+    name.chars()
+        .filter(|c| !c.is_control())
+        .take(TAB_NAME)
+        .collect()
+}
+
+/// The workspaces, in number order; none while there is only one.
+pub(crate) fn workspace_tabs(world: &mut World) -> Vec<Tab> {
     let live = roots(world);
     if live.len() < 2 {
-        return String::new();
+        return Vec::new();
     }
     let shown = world.resource::<ShownAgent>().0;
     let current = selected(world);
     let open = crate::roster::questions(world);
     let busy = busy_roots(world);
-    let mut labels = Vec::new();
+    let mut tabs = Vec::new();
     for (number, entity) in live {
-        let name = world.get::<Name>(entity).map_or("agent", Name::as_str);
-        let name: String = name.chars().filter(|c| !c.is_control()).take(12).collect();
-        let mut label = format!("{number}:{name}");
+        let mut label = format!("{number}:{}", tab_name(world, entity));
         if Some(entity) == current && shown != current {
             label.push_str("/child");
         }
         if busy.contains(&entity) {
             label.push('●');
         }
+        if world.get::<Unseen>(entity).is_some() {
+            label.push('*');
+        }
         for q in open.iter().filter(|q| q.root == Some(entity)) {
             label.push('?');
             label.push_str(&q.id);
         }
-        labels.push(if Some(entity) == current {
-            format!("[{label}]")
-        } else {
-            label
+        tabs.push(Tab {
+            label,
+            current: Some(entity) == current,
         });
     }
+    tabs
+}
+
+/// The agents of the workspace on screen that are shown, working or
+/// asking, the orchestrator first, then a count of the idle rest. None
+/// while the workspace has no sub-agent worth a row.
+pub(crate) fn agent_tabs(world: &mut World) -> Vec<Tab> {
+    let shown = world.resource::<ShownAgent>().0;
+    let Some(top) = selected(world) else {
+        return Vec::new();
+    };
+    let open = crate::roster::questions(world);
+    let mut tabs = Vec::new();
+    let mut idle = 0;
+    for agent in tree(world, top) {
+        let working = world.get::<ActiveTurn>(agent).is_some() || background(world, agent);
+        let asking: Vec<_> = open.iter().filter(|q| q.agent == Some(agent)).collect();
+        let current = shown == Some(agent);
+        if agent != top && !current && !working && asking.is_empty() {
+            idle += 1;
+            continue;
+        }
+        let mut label = tab_name(world, agent);
+        if working {
+            label.push('●');
+        }
+        for q in asking {
+            label.push('?');
+            label.push_str(&q.id);
+        }
+        tabs.push(Tab { label, current });
+    }
+    if tabs.len() < 2 {
+        return Vec::new();
+    }
+    if idle > 0 {
+        tabs.push(Tab {
+            label: format!("+{idle} idle"),
+            current: false,
+        });
+    }
+    tabs
+}
+
+/// A row as plain text, the current entry in brackets.
+#[cfg(test)]
+fn plain(tabs: &[Tab]) -> String {
+    let labels: Vec<_> = tabs
+        .iter()
+        .map(|tab| match tab.current {
+            true => format!("[{}]", tab.label),
+            false => tab.label.clone(),
+        })
+        .collect();
     labels.join(" ")
 }
 
+/// The workspace row as plain text.
+#[cfg(test)]
+pub(crate) fn bar(world: &mut World) -> String {
+    plain(&workspace_tabs(world))
+}
+
+/// The entries of `tabs` that fit `width` columns, kept around the current
+/// one, and whether some were left out before and after them.
+fn window(tabs: &[Tab], width: usize) -> (std::ops::Range<usize>, bool, bool) {
+    let cost = |tab: &Tab| tab.label.chars().count() + 3;
+    let at = tabs.iter().position(|tab| tab.current).unwrap_or(0);
+    let (mut from, mut to) = (at, (at + 1).min(tabs.len()));
+    let mut used: usize = tabs.get(at).map_or(0, cost);
+    // Room for the two marks that say entries were left out.
+    let room = width.saturating_sub(4);
+    loop {
+        let after = tabs.get(to).map(cost).filter(|more| used + more <= room);
+        if let Some(more) = after {
+            used += more;
+            to += 1;
+        }
+        let before = from.checked_sub(1).and_then(|i| tabs.get(i)).map(cost);
+        let before = before.filter(|more| used + more <= room);
+        if let Some(more) = before {
+            used += more;
+            from -= 1;
+        }
+        if after.is_none() && before.is_none() {
+            break;
+        }
+    }
+    (from..to, from > 0, to < tabs.len())
+}
+
+/// A row drawn in `width` columns: the current entry reversed, the others
+/// dim, `lead` before them.
+fn row(tabs: &[Tab], lead: &'static str, width: usize) -> Line<'static> {
+    let width = width.saturating_sub(lead.chars().count());
+    let (shown, before, after) = window(tabs, width);
+    let dim = Style::new().add_modifier(Modifier::DIM);
+    let here = Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD);
+    let mut spans = vec![Span::styled(lead, dim)];
+    if before {
+        spans.push(Span::styled("‹ ", dim));
+    }
+    for tab in tabs.get(shown).unwrap_or_default() {
+        let style = if tab.current { here } else { Style::new() };
+        spans.push(Span::styled(format!(" {} ", tab.label), style));
+        spans.push(Span::raw(" "));
+    }
+    if after {
+        spans.push(Span::styled("›", dim));
+    }
+    Line::from(spans)
+}
+
+/// Keeps the bar's rows and its panel under the input as tall as they are.
 fn show_bar(world: &mut World) {
-    let text = bar(world);
-    let mut status = world.resource_mut::<AppStatus>();
-    let current = status.0.iter().find(|item| item.name == BAR.name);
-    if current.map_or(!text.is_empty(), |item| item.text != text) {
-        status.0.show(BAR.says(text, Tone::Plain));
+    let rows: Vec<_> = [workspace_tabs(world), agent_tabs(world)]
+        .into_iter()
+        .filter(|row| !row.is_empty())
+        .collect();
+    if world.resource::<Bar>().0 == rows {
+        return;
+    }
+    let height = u16::try_from(rows.len()).unwrap_or(u16::MAX);
+    let placed = TuiPanel::new(Placement::BelowInput(Constraint::Length(height)));
+    let mut panels = world.query_filtered::<(Entity, &TuiPanel), With<BarPanel>>();
+    let panel = panels.iter(world).next().map(|(e, at)| (e, at.clone()));
+    match panel {
+        Some((panel, _)) if rows.is_empty() => {
+            world.despawn(panel);
+        }
+        Some((panel, at)) if at != placed => {
+            world.entity_mut(panel).insert(placed);
+        }
+        None if !rows.is_empty() => {
+            world.spawn((Name::new("tui:workspaces"), BarPanel, placed));
+        }
+        _ => {}
+    }
+    world.resource_mut::<Bar>().0 = rows;
+    world.write_message(RequestRedraw);
+}
+
+fn draw_bar(mut panels: Query<&mut PanelCanvas, With<BarPanel>>, bar: Res<Bar>) {
+    for mut canvas in &mut panels {
+        let area = canvas.area();
+        let width = usize::from(area.width);
+        // The agents' row has a lead only under a workspace row.
+        let both = bar.0.len() > 1;
+        for (line, tabs) in (area.y..area.bottom()).zip(&bar.0) {
+            let lead = if both && line > area.y { " ↳" } else { "" };
+            let text = row(tabs, lead, width);
+            canvas
+                .buffer_mut()
+                .set_line(area.x, line, &text, area.width);
+        }
+    }
+}
+
+/// What the terminal was last asked to notify, so each is asked once.
+#[derive(Resource, Default)]
+struct Notified {
+    questions: Vec<Entity>,
+    finished: Vec<Entity>,
+}
+
+/// A desktop notification, as terminals take it (OSC 9).
+fn notification(text: &str) -> TerminalWrite {
+    let text: String = text.chars().filter(|c| !c.is_control()).collect();
+    TerminalWrite(format!("\x1b]9;{text}\x1b\\").into_bytes())
+}
+
+/// Asks the terminal to notify once for each question and each finished
+/// turn of a workspace that is not on screen.
+fn notify(world: &mut World) {
+    let current = selected(world);
+    let open = crate::roster::questions(world);
+    let mut unseen = world.query_filtered::<Entity, (With<Unseen>, With<Agent>)>();
+    let finished: Vec<Entity> = unseen.iter(world).collect();
+    let mut told = Vec::new();
+    world.resource_scope(|world, mut notified: Mut<Notified>| {
+        notified
+            .questions
+            .retain(|q| open.iter().any(|o| o.entity == *q));
+        notified.finished.retain(|agent| finished.contains(agent));
+        for q in &open {
+            let elsewhere = q.root.is_some() && q.root != current;
+            if elsewhere && !notified.questions.contains(&q.entity) {
+                notified.questions.push(q.entity);
+                told.push(format!("Rig: {}", q.describe(world)));
+            }
+        }
+        for agent in finished {
+            if !notified.finished.contains(&agent) {
+                notified.finished.push(agent);
+                let who = crate::roster::label(world, agent).unwrap_or_default();
+                told.push(format!("Rig: {who} finished."));
+            }
+        }
+    });
+    for text in told {
+        world.write_message(notification(&text));
     }
 }
