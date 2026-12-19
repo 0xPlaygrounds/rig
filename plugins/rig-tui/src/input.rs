@@ -250,11 +250,64 @@ impl Drop for TerminalInput {
     }
 }
 
-/// Passes on what the input thread read.
-pub(crate) fn receive_events(input: Res<TerminalInput>, mut events: ResMut<PendingInput>) {
-    let mut read = input.events.try_iter().peekable();
-    if read.peek().is_some() {
-        events.0.extend(read.map(KeyInput::Event));
+/// Keep the waking reader as the only consumer of stdin. The adapter's
+/// EventPlugin would poll it again and would turn Ctrl+C into an exit.
+pub(crate) fn terminal_events(app: &mut bevy_app::App) {
+    use bevy_ratatui::{TerminalKeysPlugin, TerminalMousePlugin, event::InputSet};
+    app.add_plugins((TerminalKeysPlugin, TerminalMousePlugin))
+        // A view driven directly through PendingInput has no device, even
+        // when it models an interactive run without finishing the plugins.
+        .configure_sets(
+            bevy_app::PreUpdate,
+            InputSet::EmitBevy.run_if(resource_exists::<TerminalInput>),
+        )
+        .add_systems(
+            bevy_app::PreUpdate,
+            publish
+                .in_set(InputSet::EmitCrossterm)
+                .before(receive_events)
+                .run_if(resource_exists::<TerminalInput>),
+        );
+}
+
+fn publish(
+    input: Res<TerminalInput>,
+    mut ordered: MessageWriter<bevy_ratatui::event::CrosstermMessage>,
+    mut keys: MessageWriter<bevy_ratatui::event::KeyMessage>,
+    mut mouse: MessageWriter<bevy_ratatui::event::MouseMessage>,
+    mut focus: MessageWriter<bevy_ratatui::event::FocusMessage>,
+) {
+    use bevy_ratatui::event::{CrosstermMessage, FocusMessage, KeyMessage, MouseMessage};
+    for event in input.events.try_iter() {
+        match event {
+            Event::Key(key) => {
+                keys.write(KeyMessage(key));
+            }
+            Event::Mouse(button) => {
+                mouse.write(MouseMessage(button));
+            }
+            Event::FocusGained => {
+                focus.write(FocusMessage::Gained);
+            }
+            Event::FocusLost => {
+                focus.write(FocusMessage::Lost);
+            }
+            _ => {}
+        }
+        ordered.write(CrosstermMessage(event));
+    }
+}
+
+/// Dispatch only the ordered stream. Bevy's separate keyboard and mouse
+/// messages cannot place a paste or focus change between two presses.
+pub(crate) fn receive_events(
+    mut read: MessageReader<bevy_ratatui::event::CrosstermMessage>,
+    mut events: ResMut<PendingInput>,
+) {
+    if !read.is_empty() {
+        events
+            .0
+            .extend(read.read().map(|e| KeyInput::Event(e.0.clone())));
     }
 }
 

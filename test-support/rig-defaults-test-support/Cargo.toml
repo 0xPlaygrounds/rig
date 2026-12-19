@@ -23,6 +23,7 @@ rig-tui = { path = "../../plugins/rig-tui" }
 rig-traffic = { path = "../../plugins/rig-traffic" }
 
 [dev-dependencies]
+rig-tui = { path = "../../plugins/rig-tui", features = ["window"] }
 rig-core = { workspace = true, features = ["test-utils"] }
 rig-ecs = { path = "../../crates/rig-ecs" }
 rig-harness-test-support = { path = "../rig-harness-test-support" }

@@ -23,6 +23,10 @@ use super::{LONG_VERSION, VERSION};
 /// The other plugins of its crate are parts of it.
 const TUI: &str = "rig_tui::TuiPlugin";
 
+/// The window view, whose plugin alone needs rig-tui's `window` feature:
+/// the window, renderer and font crates build only with it.
+const WINDOW: &str = "rig_tui::WindowPlugin";
+
 /// The generated package's name, and so its binary's.
 pub const PACKAGE: &str = "rig-harness-agent";
 
@@ -451,8 +455,13 @@ fn manifest(
     let built_ins: BTreeSet<_> = built(plugins)
         .filter_map(|(_, krate, extra)| extra.is_none().then_some(krate))
         .collect();
+    // Built only with the terminal view, as every plugin of rig-tui is.
+    let window = built(plugins).any(|(plugin, _, _)| plugin == WINDOW);
     for name in ["rig-harness"].into_iter().chain(built_ins.iter().copied()) {
         let mut from = rig_source(source, name)?;
+        if name == "rig-tui" && window {
+            from.push_str(", features = [\"window\"]");
+        }
         // Only terminal builds need tool renderers.
         if name == "rig-basics" {
             from.push_str(", default-features = false");
