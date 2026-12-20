@@ -1,9 +1,11 @@
 #[cfg(unix)]
+pub(crate) mod socket;
+
+#[cfg(unix)]
 mod integration {
-    use std::io::{self, BufRead, BufReader, Read, Write};
+    use std::io::{self, Read, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::path::Path;
     use std::time::{Duration, Instant};
 
     use rig_harness::ask::AskPlugin;
@@ -22,53 +24,13 @@ mod integration {
     };
     use serde_json::json;
 
+    use super::socket::{TIMEOUT, TempHome, accept, need_ok, request};
     use crate::protocol::{
         TAG_DATA, TAG_EXIT, TAG_RESIZE, WorkspaceTarget, control_socket_path, services_dir,
     };
     use crate::{
         ActiveWorkspace, DiscoveryState, WorkspacePane, WorkspacesPlugin, is_workspace_shown,
     };
-
-    macro_rules! need_ok {
-        ($expr:expr $(,)?) => {{
-            let result = $expr;
-            assert!(
-                result.is_ok(),
-                "{}: {:?}",
-                stringify!($expr),
-                result.as_ref().err()
-            );
-            let Ok(value) = result else { return };
-            value
-        }};
-    }
-
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-    struct TempHome {
-        root: PathBuf,
-    }
-
-    impl TempHome {
-        fn new(tag: &str) -> Self {
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let pid = std::process::id();
-            let root = std::env::temp_dir().join(format!("rw-it-{tag}-{pid}-{n}"));
-            let _ = std::fs::remove_dir_all(&root);
-            let _ = std::fs::create_dir_all(services_dir(&root));
-            Self { root }
-        }
-
-        fn path(&self) -> &Path {
-            &self.root
-        }
-    }
-
-    impl Drop for TempHome {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.root);
-        }
-    }
 
     #[derive(Component)]
     struct FakeBar;
@@ -142,8 +104,6 @@ mod integration {
         app.update();
     }
 
-    const TIMEOUT: Duration = Duration::from_secs(3);
-
     #[track_caller]
     fn pump_until(app: &mut App, done: impl Fn(&App) -> bool) {
         let deadline = Instant::now() + TIMEOUT;
@@ -168,47 +128,9 @@ mod integration {
         });
     }
 
-    // Serve one request on the test thread. Keep the socket alive until the
-    // app has observed the response, rather than racing a server's teardown.
-    fn accept(app: &mut App, listener: &UnixListener) -> io::Result<UnixStream> {
-        listener.set_nonblocking(true)?;
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    stream.set_nonblocking(false)?;
-                    stream.set_read_timeout(Some(TIMEOUT))?;
-                    stream.set_write_timeout(Some(TIMEOUT))?;
-                    return Ok(stream);
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    if Instant::now() >= deadline {
-                        return Err(io::ErrorKind::TimedOut.into());
-                    }
-                    app.update();
-                }
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
-    fn request(
-        app: &mut App,
-        listener: &UnixListener,
-        expected: serde_json::Value,
-    ) -> io::Result<UnixStream> {
-        let stream = accept(app, listener)?;
-        let mut line = String::new();
-        BufReader::new(&stream).read_line(&mut line)?;
-        if serde_json::from_str::<serde_json::Value>(&line)? != expected {
-            return Err(io::Error::other(format!("expected {expected}, got {line}")));
-        }
-        Ok(stream)
-    }
-
     fn open(app: &mut App, listener: &UnixListener, name: &str) -> io::Result<UnixStream> {
         request(
-            app,
+            || app.update(),
             listener,
             json!({"open":{"peer":"box2", "service":format!("term-{name}")}}),
         )
@@ -253,7 +175,7 @@ mod integration {
         assert!(!is_workspace_shown(app.world()));
         run_command(&mut app, agent, "workspace show dev");
         assert!(is_workspace_shown(app.world()));
-        let mut stream = need_ok!(accept(&mut app, &listener));
+        let mut stream = need_ok!(accept(|| app.update(), &listener));
         expect_resize(&mut stream, 80, 23);
         need_ok!(write_output_frame(
             &mut stream,
@@ -325,7 +247,7 @@ mod integration {
         );
 
         run_command(&mut app, agent, "workspace show k");
-        let mut stream = need_ok!(accept(&mut app, &listener));
+        let mut stream = need_ok!(accept(|| app.update(), &listener));
         expect_resize(&mut stream, 80, 23);
         need_ok!(write_output_frame(&mut stream, b"\x1b[?2004h\x1b[?1hready"));
         wait_for_row(&mut app, "ready");
@@ -378,7 +300,7 @@ mod integration {
         let listener = need_ok!(UnixListener::bind(sock));
         let (mut app, agent) = test_app(home.path(), "[workspaces]\nprefix = \"ctrl+a\"\n");
         run_command(&mut app, agent, "workspace show p");
-        let mut stream = need_ok!(accept(&mut app, &listener));
+        let mut stream = need_ok!(accept(|| app.update(), &listener));
         expect_resize(&mut stream, 80, 23);
         pump_until(&mut app, |app| {
             app.world().resource::<ActiveWorkspace>().is_connected()
@@ -401,7 +323,7 @@ mod integration {
         run_command(&mut app, agent, "workspace show bye");
         assert!(is_workspace_shown(app.world()));
 
-        let mut stream = need_ok!(accept(&mut app, &listener));
+        let mut stream = need_ok!(accept(|| app.update(), &listener));
         expect_resize(&mut stream, 80, 23);
         need_ok!(stream.write_all(&[TAG_EXIT, 0, 0, 0, 0]));
         pump_until(&mut app, |app| !is_workspace_shown(app.world()));
@@ -452,7 +374,7 @@ mod integration {
         let silent_listener = need_ok!(UnixListener::bind(silent_sock));
         let (mut app, agent) = test_app(home.path(), "");
         run_command(&mut app, agent, "workspace show silent");
-        let _silent = need_ok!(accept(&mut app, &silent_listener));
+        let _silent = need_ok!(accept(|| app.update(), &silent_listener));
 
         let start = Instant::now();
         for _ in 0..5 {
@@ -486,7 +408,7 @@ mod integration {
         // Now start the server and verify automatic backoff reconnect succeeds.
         let later_sock = services_dir(home.path()).join("term-later.sock");
         let later_listener = need_ok!(UnixListener::bind(later_sock));
-        let mut stream = need_ok!(accept(&mut app, &later_listener));
+        let mut stream = need_ok!(accept(|| app.update(), &later_listener));
         expect_resize(&mut stream, 80, 23);
         need_ok!(write_output_frame(&mut stream, b"BACK-ONLINE"));
         wait_for_row(&mut app, "BACK-ONLINE");
@@ -504,10 +426,10 @@ mod integration {
         let listener = need_ok!(UnixListener::bind(control_socket_path(home.path())));
         let (mut app, agent) = test_app(home.path(), "");
         run_command(&mut app, agent, "workspace");
-        let mut peers = need_ok!(request(&mut app, &listener, json!({"peers":{}})));
+        let mut peers = need_ok!(request(|| app.update(), &listener, json!({"peers":{}})));
         need_ok!(peers.write_all(ONLINE));
         let mut services = need_ok!(request(
-            &mut app,
+            || app.update(),
             &listener,
             json!({"services":{"peer":"box2"}})
         ));
@@ -586,6 +508,25 @@ mod integration {
         wait_for_row(&mut app, "BOX2-HELLO");
     }
 
+    fn refusals(app: &App) -> usize {
+        app.world()
+            .resource::<RecordedNotices>()
+            .0
+            .iter()
+            .filter(|(level, text)| *level == NoticeLevel::Error && text == crate::NOT_SENT)
+            .count()
+    }
+
+    #[test]
+    fn paste_limit_counts_utf8_and_both_bracket_markers() {
+        for bracketed in [false, true] {
+            let bytes = crate::keys::encode_paste("é", bracketed);
+            let limit = bytes.len();
+            assert_eq!(crate::bounded_paste("é", bracketed, limit), Some(bytes));
+            assert_eq!(crate::bounded_paste("é", bracketed, limit - 1), None);
+        }
+    }
+
     #[test]
     fn busy_workspace_refuses_a_whole_paste_without_blocking_local_control() {
         let home = TempHome::new("busy");
@@ -608,14 +549,6 @@ mod integration {
                 Some(crate::NOT_SENT)
             );
         };
-        let refusals = |app: &App| {
-            app.world()
-                .resource::<RecordedNotices>()
-                .0
-                .iter()
-                .filter(|(level, text)| *level == NoticeLevel::Error && text == crate::NOT_SENT)
-                .count()
-        };
         assert_eq!(refusals(&app), 1);
         // A late handshake must drain admitted input without erasing the warning.
         let connected = |app: &App| app.world().resource::<ActiveWorkspace>().is_connected();
@@ -633,8 +566,14 @@ mod integration {
         pump_until(&mut app, connected);
         expect_resize(&mut retry, 96, 31);
         refused(&app);
-        send_key(&mut app, KeyCode::Char('b'), KeyModifiers::NONE);
-        assert_eq!(refusals(&app), 2);
+        // A burst after reconnect must neither flood the transcript nor submit
+        // the partial command. Reopening below closes this stream at EOF.
+        for _ in 0..599 {
+            push_event(&mut app, Event::Key(KeyCode::Char('b').into()));
+        }
+        send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(refusals(&app), 1);
+        refused(&app);
         run_command(&mut app, agent, "workspace show box2:busy");
         assert_eq!(need_ok!(retry.read(&mut [0])), 0);
         let mut fresh = need_ok!(open(&mut app, &listener, "busy"));
@@ -657,7 +596,7 @@ mod integration {
         let (mut app, agent) = test_app(home.path(), "");
         run_command(&mut app, agent, "workspace show retry");
         let connected = |app: &App| app.world().resource::<ActiveWorkspace>().is_connected();
-        let mut first = need_ok!(accept(&mut app, &listener));
+        let mut first = need_ok!(accept(|| app.update(), &listener));
         pump_until(&mut app, connected);
         expect_resize(&mut first, 80, 23);
         send_key(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
@@ -671,7 +610,7 @@ mod integration {
         need_ok!(first.shutdown(std::net::Shutdown::Write));
         assert_eq!(need_ok!(first.read(&mut [0])), 0);
         pump_until(&mut app, |app| !connected(app));
-        let mut second = need_ok!(accept(&mut app, &listener));
+        let mut second = need_ok!(accept(|| app.update(), &listener));
         pump_until(&mut app, connected);
         send_key(&mut app, KeyCode::Char('c'), KeyModifiers::NONE);
         expect_resize(&mut second, 80, 23);
@@ -700,7 +639,9 @@ mod integration {
             app.world().resource::<ActiveWorkspace>().is_connected()
         });
         expect_resize(&mut retry, 80, 23);
+        assert_eq!(refusals(&app), 1);
         send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(refusals(&app), 1);
         assert_eq!(
             app.world().resource::<ActiveWorkspace>().status(),
             Some(crate::NOT_SENT)
@@ -718,14 +659,14 @@ mod integration {
         let (mut app, agent) = test_app(home.path(), "");
         run_command(&mut app, agent, "workspace show test");
         let connected = |app: &App| app.world().resource::<ActiveWorkspace>().is_connected();
-        let mut first = need_ok!(accept(&mut app, &listener));
+        let mut first = need_ok!(accept(|| app.update(), &listener));
         pump_until(&mut app, connected);
         expect_resize(&mut first, 80, 23);
         drop(first);
         pump_until(&mut app, |app| !connected(app));
         push_event(&mut app, Event::Paste("missing text".into()));
         app.update();
-        let mut second = need_ok!(accept(&mut app, &listener));
+        let mut second = need_ok!(accept(|| app.update(), &listener));
         pump_until(&mut app, connected);
         expect_resize(&mut second, 80, 23);
         send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
@@ -762,11 +703,15 @@ mod integration {
     }
 
     fn cold_refresh(app: &mut App, listener: &UnixListener) -> io::Result<UnixStream> {
-        request(app, listener, json!({"peers":{}}))?
+        request(|| app.update(), listener, json!({"peers":{}}))?
             .write_all(b"{\"peers\":[{\"alias\":\"box2\",\"id\":\"p1\",\"connected\":false}]}\n")?;
-        request(app, listener, json!({"services":{"peer":"box2"}}))?
-            .write_all(b"{\"services\":[\"term-beta\",\"term-alpha\"]}\n")?;
-        request(app, listener, json!({"peers":{}}))
+        request(
+            || app.update(),
+            listener,
+            json!({"services":{"peer":"box2"}}),
+        )?
+        .write_all(b"{\"services\":[\"term-beta\",\"term-alpha\"]}\n")?;
+        request(|| app.update(), listener, json!({"peers":{}}))
     }
 
     fn finish_discovery(app: &mut App, mut refresh: UnixStream) {
@@ -783,7 +728,7 @@ mod integration {
         let control = UnixListener::bind(control_socket_path(home))?;
         let (mut app, agent) = test_app(home, "");
         run_command(&mut app, agent, "workspace show build");
-        let mut shell = accept(&mut app, &local)?;
+        let mut shell = accept(|| app.update(), &local)?;
         write_output_frame(&mut shell, b"BUILD-OK")?;
         wait_for_row(&mut app, "BUILD-OK");
         run_command(&mut app, agent, "workspace");

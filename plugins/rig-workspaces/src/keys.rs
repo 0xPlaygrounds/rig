@@ -58,15 +58,19 @@ pub fn encode_key(event: &KeyEvent, modes: InputModes) -> Option<Vec<u8>> {
     }
 }
 
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+pub(super) const PASTE_OVERHEAD: usize = PASTE_START.len() + PASTE_END.len();
+
 /// Encodes pasted text, wrapping in bracketed paste markers when enabled.
 pub fn encode_paste(text: &str, bracketed_paste: bool) -> Vec<u8> {
     if !bracketed_paste {
         return text.as_bytes().to_vec();
     }
-    let mut out = Vec::with_capacity(text.len().saturating_add(12));
-    out.extend_from_slice(b"\x1b[200~");
+    let mut out = Vec::with_capacity(text.len().saturating_add(PASTE_OVERHEAD));
+    out.extend_from_slice(PASTE_START);
     out.extend_from_slice(text.as_bytes());
-    out.extend_from_slice(b"\x1b[201~");
+    out.extend_from_slice(PASTE_END);
     out
 }
 

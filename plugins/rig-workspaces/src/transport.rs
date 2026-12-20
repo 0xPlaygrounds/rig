@@ -53,7 +53,7 @@ pub enum SessionEvent {
         /// `true` for local sockets and direct remote links; `false` for relayed links.
         direct: bool,
     },
-    /// Raw terminal output bytes decoded from a `0x00` frame.
+    /// Ordered terminal bytes. A large frame may span several events.
     Output(Vec<u8>),
     /// The held program exited cleanly with this status (`0x02` frame).
     Exited(i32),
@@ -77,17 +77,28 @@ struct Pending {
 }
 
 impl Input {
-    fn push(&self, bytes: &[u8]) -> bool {
+    fn push(&self, bytes: Vec<u8>) -> bool {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         // A missing key could change the meaning of every subsequent command.
         if pending.overflow || bytes.len() > INPUT_BYTES - pending.in_flight - pending.bytes.len() {
             pending.overflow = true;
             return false;
         }
-        let wake = pending.bytes.is_empty();
-        pending.bytes.extend_from_slice(bytes);
-        if wake {
+        if pending.bytes.is_empty() {
+            // A caller may have truncated a very large paste to one key.
+            pending.bytes = if bytes.capacity() > INPUT_BYTES {
+                bytes.into_boxed_slice().into_vec()
+            } else {
+                bytes
+            };
             self.ready.notify_one();
+        } else {
+            let queued = &mut pending.bytes;
+            if queued.len() + bytes.len() > queued.capacity() && queued.capacity() > INPUT_BYTES / 2
+            {
+                queued.reserve_exact(INPUT_BYTES - queued.len());
+            }
+            queued.extend(bytes);
         }
         true
     }
@@ -160,7 +171,7 @@ impl WorkspaceSession {
     /// drain normally but are never replayed on reconnect.
     #[must_use]
     pub fn send_input(&self, bytes: Vec<u8>) -> bool {
-        bytes.is_empty() || (!self.size.is_closed() && self.input.push(&bytes))
+        bytes.is_empty() || (!self.size.is_closed() && self.input.push(bytes))
     }
 
     /// After disconnect the writer is gone. Any queued or unfinished write
@@ -345,6 +356,13 @@ async fn run_session(
             decoder.push(chunk.split_at(n).0);
             while let Some(frame) = decoder.next_server_frame().map_err(io::Error::other)? {
                 match frame {
+                    // The event count also bounds the UI queue to 2 MiB, even
+                    // for peers using frames larger than the holder's reads.
+                    ServerFrame::Output(bytes) if bytes.len() > READ_CHUNK => {
+                        for part in bytes.chunks(READ_CHUNK) {
+                            events.post(SessionEvent::Output(part.to_vec())).await?;
+                        }
+                    }
                     ServerFrame::Output(bytes) => events.post(SessionEvent::Output(bytes)).await?,
                     ServerFrame::Exit(code) => return Ok(SessionEvent::Exited(code)),
                 }
@@ -361,9 +379,13 @@ async fn run_session(
                     timeout(CONTROL_TIMEOUT, writer.write_all(&encode_resize(cols, rows))).await??;
                 }
                 _ = keys.ready.notified() => {
-                    encoded.clear();
-                    encode_data_frame(&keys.take(), &mut encoded);
-                    timeout(CONTROL_TIMEOUT, writer.write_all(&encoded)).await??;
+                    // Reuse one frame of scratch, not the largest paste so far.
+                    for part in keys.take().chunks(rig_hold::MAX_FRAME_LEN) {
+                        encoded.clear();
+                        encoded.reserve_exact(5 + part.len());
+                        encode_data_frame(part, &mut encoded);
+                        timeout(CONTROL_TIMEOUT, writer.write_all(&encoded)).await??;
+                    }
                     keys.pending.lock().unwrap_or_else(|e| e.into_inner()).in_flight = 0;
                 }
             }

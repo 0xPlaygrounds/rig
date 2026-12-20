@@ -114,6 +114,14 @@ enum Link {
 }
 
 impl Workspace {
+    // The banner persists across reconnects; the transcript needs just one notice.
+    fn refuse_input(&mut self, notices: &mut MessageWriter<Notice>) {
+        if !self.refused {
+            self.refused = true;
+            notices.write(Notice::error(None, NOT_SENT));
+        }
+    }
+
     fn session(&self) -> Option<&WorkspaceSession> {
         match &self.link {
             Link::Stream(session, _) => Some(session),
@@ -640,6 +648,12 @@ fn poll_discovery(
     }
 }
 
+// Don't allocate a second copy of text that could never fit even an empty queue.
+fn bounded_paste(text: &str, bracketed: bool, limit: usize) -> Option<Vec<u8>> {
+    let markers = if bracketed { keys::PASTE_OVERHEAD } else { 0 };
+    (text.len().saturating_add(markers) <= limit).then(|| encode_paste(text, bracketed))
+}
+
 /// Intercepts keys and pastes while a workspace is shown, keeping the reserved
 /// prefix chord local and forwarding double-prefix once.
 fn workspace_keys(
@@ -692,24 +706,30 @@ fn workspace_keys(
                     active.prefix_pending = true;
                     return true;
                 }
-                encode_key(key, modes)
+                if active.refused {
+                    return false;
+                }
+                let Some(bytes) = encode_key(key, modes) else {
+                    return false;
+                };
+                Some(bytes)
             }
             KeyInput::Event(Event::Paste(text)) => {
                 active.prefix_pending = false;
-                Some(encode_paste(text, modes.bracketed_paste))
+                if active.refused {
+                    return false;
+                }
+                bounded_paste(text, modes.bracketed_paste, transport::INPUT_BYTES)
             }
             _ => return true,
         };
-        if let Some(bytes) = bytes
-            && !bytes.is_empty()
-            && (active.refused
-                || !active
+        if !bytes.is_some_and(|bytes| {
+            bytes.is_empty()
+                || active
                     .session()
-                    .is_some_and(|session| session.send_input(bytes)))
-        {
-            // Even a later reconnect must not submit an incomplete command.
-            active.refused = true;
-            notices.write(Notice::error(None, NOT_SENT));
+                    .is_some_and(|session| session.send_input(bytes))
+        }) {
+            active.refuse_input(&mut notices);
             redraw.write(RequestRedraw);
         }
         false
@@ -767,7 +787,7 @@ fn poll_workspace(
                 break;
             }
             SessionEvent::Disconnected(reason) => {
-                pane.refused |= session.unfinished_input();
+                let unfinished = session.unfinished_input();
                 let delay = pane.delay;
                 pane.delay = (delay * 2).min(MAX_BACKOFF);
                 let secs = delay.as_secs_f32();
@@ -775,6 +795,9 @@ fn poll_workspace(
                     WakeAt::after(delay),
                     format!("Disconnected from {target}: {reason}. Retrying in {secs:.2}s..."),
                 );
+                if unfinished {
+                    pane.refuse_input(&mut notices);
+                }
                 break;
             }
         }

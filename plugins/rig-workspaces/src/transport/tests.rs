@@ -1,244 +1,152 @@
 #[cfg(unix)]
 mod unix_tests {
-    use std::io::{self, BufRead, BufReader, Read, Write};
+    use std::io::{self, Read, Write};
     use std::net::Shutdown;
     use std::os::unix::net::{UnixListener, UnixStream};
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use rig_harness::rig_ecs::tasks::Wake;
     use rig_hold::ClientFrame;
+    use serde_json::json;
 
     use crate::protocol::{
         MAX_JSON_LINE, TAG_DATA, TAG_EXIT, TAG_RESIZE, WorkspaceTarget, control_socket_path,
         services_dir,
     };
+    use crate::tests::socket::{TIMEOUT, TempHome, accept, need_ok, request};
     use crate::transport::{
         CHANNEL_CAPACITY, INPUT_BYTES, SessionEvent, WorkspaceSession, discover_remote_async,
         list_local_workspaces,
     };
 
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-    struct TempHome {
-        root: PathBuf,
-    }
-
-    impl TempHome {
-        fn new(tag: &str) -> Self {
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let pid = std::process::id();
-            let root = std::env::temp_dir().join(format!("rw-{tag}-{pid}-{n}"));
-            let _ = std::fs::remove_dir_all(&root);
-            let _ = std::fs::create_dir_all(services_dir(&root));
-            Self { root }
-        }
-
-        fn path(&self) -> &Path {
-            &self.root
-        }
-    }
-
-    impl Drop for TempHome {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.root);
-        }
-    }
-
     #[test]
     fn first_frame_is_resize_and_chunked_output_and_exit_decode() {
         let home = TempHome::new("tr1");
-        let sock_path = services_dir(home.path()).join("term-demo.sock");
-        let bound = UnixListener::bind(&sock_path);
-        assert!(
-            bound.is_ok(),
-            "failed to bind {}: {bound:?}",
-            sock_path.display()
-        );
-        let Ok(listener) = bound else {
-            return;
-        };
-
-        let server = thread::spawn(move || {
-            let Ok((mut stream, _)) = listener.accept() else {
-                return Vec::new();
-            };
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut first_five = [0u8; 5];
-            if stream.read_exact(&mut first_five).is_err() {
-                return Vec::new();
-            }
-            // Send output frame 1 byte at a time, then an exit frame.
-            let mut payload = Vec::new();
-            payload.push(TAG_DATA);
-            payload.extend_from_slice(&5u32.to_le_bytes());
-            payload.extend_from_slice(b"hello");
-            payload.push(TAG_EXIT);
-            payload.extend_from_slice(&42i32.to_le_bytes());
-            for b in &payload {
-                let _ = stream.write_all(&[*b]);
-                let _ = stream.flush();
-            }
-            first_five.to_vec()
-        });
-
+        let listener = need_ok!(UnixListener::bind(
+            services_dir(home.path()).join("term-demo.sock")
+        ));
         let session = WorkspaceSession::connect(
-            home.path().to_path_buf(),
+            home.path().to_owned(),
             WorkspaceTarget::local("demo"),
             90,
             30,
             Wake::default(),
         );
+        let mut stream = need_ok!(accept(thread::yield_now, &listener));
+        let mut first = [0; 5];
+        need_ok!(stream.read_exact(&mut first));
+        assert_eq!(first, [TAG_RESIZE, 90, 0, 30, 0]);
 
-        let got = collect(&session, 3);
-
-        let first = server.join().unwrap_or_default();
-        assert_eq!(first, vec![TAG_RESIZE, 90, 0, 30, 0]);
-        assert!(got.contains(&SessionEvent::Connected { direct: true }));
-        assert!(got.contains(&SessionEvent::Output(b"hello".to_vec())));
-        assert!(got.contains(&SessionEvent::Exited(42)));
+        for byte in [TAG_DATA, 5, 0, 0, 0]
+            .into_iter()
+            .chain(*b"hello")
+            .chain([TAG_EXIT, 42, 0, 0, 0])
+        {
+            need_ok!(stream.write_all(&[byte]));
+        }
+        assert_eq!(
+            collect(&session, 3),
+            [
+                SessionEvent::Connected { direct: true },
+                SessionEvent::Output(b"hello".to_vec()),
+                SessionEvent::Exited(42),
+            ]
+        );
     }
 
     #[test]
     fn remote_open_error_and_discovery_work_over_control_sock() {
         let home = TempHome::new("tr2");
-        let control = control_socket_path(home.path());
-        let bound = UnixListener::bind(&control);
-        assert!(
-            bound.is_ok(),
-            "failed to bind {}: {bound:?}",
-            control.display()
-        );
-        let Ok(listener) = bound else {
-            return;
-        };
-
-        // Also create a local socket file so local listing picks it up.
-        let local_sock = services_dir(home.path()).join("term-alpha.sock");
-        let _local_listener = UnixListener::bind(&local_sock);
+        let listener = need_ok!(UnixListener::bind(control_socket_path(home.path())));
         let dir = services_dir(home.path());
-        assert!(std::fs::write(dir.join("term-file.sock"), []).is_ok());
-        assert!(std::os::unix::fs::symlink(&local_sock, dir.join("term-link.sock")).is_ok());
+        let local_sock = dir.join("term-alpha.sock");
+        let _local = need_ok!(UnixListener::bind(&local_sock));
+        need_ok!(std::fs::write(dir.join("term-file.sock"), []));
+        need_ok!(std::os::unix::fs::symlink(
+            &local_sock,
+            dir.join("term-link.sock")
+        ));
+        assert_eq!(list_local_workspaces(home.path()), ["alpha"]);
 
-        let server = thread::spawn(move || {
-            for _ in 0..3 {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    break;
-                };
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut line = String::new();
-                let mut byte = [0u8; 1];
-                while stream.read_exact(&mut byte).is_ok() {
-                    let [b] = byte;
-                    if b == b'\n' {
-                        break;
-                    }
-                    line.push(char::from(b));
-                }
-                let reply = if line.contains("\"peers\"") {
-                    "{\"peers\":[{\"alias\":\"box2\",\"id\":\"p1\",\"connected\":true,\"direct\":true}]}\n"
-                } else if line.contains("\"services\"") {
-                    "{\"services\":[\"term-main\",\"agents\"]}\n"
-                } else if line.contains("\"open\"") {
-                    "{\"error\":\"peer box2 refused\"}\n"
-                } else {
-                    "{\"error\":\"unexpected\"}\n"
-                };
-                let _ = stream.write_all(reply.as_bytes());
-                let _ = stream.flush();
-            }
-        });
-
-        assert_eq!(list_local_workspaces(home.path()), vec!["alpha".to_owned()]);
-
-        let rx = discover_remote_async(home.path().to_path_buf(), Wake::default());
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let discovery = loop {
-            match rx.try_recv() {
-                Err(async_channel::TryRecvError::Empty) if Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(1))
-                }
-                result => break result,
-            }
+        let rx = discover_remote_async(home.path().to_owned(), Wake::default());
+        let reply = |expected, bytes: &[u8]| {
+            request(thread::yield_now, &listener, expected)?.write_all(bytes)
         };
-        assert!(discovery.is_ok(), "{discovery:?}");
-        if let Ok(discovery) = discovery {
-            assert_eq!(discovery.error, None);
-            assert_eq!(discovery.peers.len(), 1);
-            if let Some(peer) = discovery.peers.first() {
-                assert_eq!(peer.peer.alias, "box2");
-                assert!(peer.peer.connected);
-                assert!(peer.peer.direct);
-                assert_eq!(peer.names, vec!["main".to_owned()]);
-            }
+        need_ok!(reply(json!({"peers":{}}), b"{\"peers\":[{\"alias\":\"box2\",\"id\":\"p1\",\"connected\":true,\"direct\":true}]}\n"));
+        need_ok!(reply(
+            json!({"services":{"peer":"box2"}}),
+            b"{\"services\":[\"term-main\",\"agents\"]}\n"
+        ));
+        wait_until(|| !rx.is_empty() || rx.is_closed());
+        let discovery = need_ok!(rx.try_recv());
+        assert_eq!(discovery.error, None);
+        assert_eq!(discovery.peers.len(), 1);
+        for peer in discovery.peers {
+            assert_eq!(peer.peer.alias, "box2");
+            assert!(peer.peer.connected && peer.peer.direct);
+            assert_eq!(peer.names, ["main"]);
         }
 
         let session = WorkspaceSession::connect(
-            home.path().to_path_buf(),
+            home.path().to_owned(),
             WorkspaceTarget::remote("box2", "missing"),
             80,
             24,
             Wake::default(),
         );
+        need_ok!(reply(
+            json!({"open":{"peer":"box2", "service":"term-missing"}}),
+            b"{\"error\":\"peer box2 refused\"}\n"
+        ));
         assert_eq!(
             collect(&session, 1),
             [SessionEvent::OpenError("peer box2 refused".to_owned())]
         );
-        let _ = server.join();
     }
 
-    const LIMIT: Duration = Duration::from_secs(3);
-
-    fn accepted(home: &Path, remote: bool) -> io::Result<(WorkspaceSession, UnixStream)> {
+    fn pair(remote: bool) -> io::Result<(WorkspaceSession, UnixStream)> {
+        let home = TempHome::new("pressure");
         let target = if remote {
             WorkspaceTarget::remote("peer", "demo")
         } else {
             WorkspaceTarget::local("demo")
         };
         let path = target
-            .local_socket_path(home)
-            .unwrap_or_else(|| control_socket_path(home));
+            .local_socket_path(home.path())
+            .unwrap_or_else(|| control_socket_path(home.path()));
         let listener = UnixListener::bind(path)?;
-        listener.set_nonblocking(true)?;
-        let session = WorkspaceSession::connect(home.to_owned(), target, 80, 24, Wake::default());
-        let deadline = Instant::now() + LIMIT;
-        let mut stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(err)
-                    if err.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
-                {
-                    thread::sleep(Duration::from_millis(1))
-                }
-                Err(err) => return Err(err),
-            }
-        };
-        stream.set_read_timeout(Some(LIMIT))?;
-        stream.set_write_timeout(Some(LIMIT))?;
-        if remote {
-            BufReader::new(&stream).read_line(&mut String::new())?;
+        let session =
+            WorkspaceSession::connect(home.path().to_owned(), target, 80, 24, Wake::default());
+        let stream = if remote {
+            request(
+                thread::yield_now,
+                &listener,
+                json!({"open":{"peer":"peer", "service":"term-demo"}}),
+            )?
         } else {
+            let mut stream = accept(thread::yield_now, &listener)?;
             stream.read_exact(&mut [0; 5])?;
-        }
+            stream
+        };
         Ok((session, stream))
     }
 
-    fn pair(remote: bool) -> Option<(WorkspaceSession, UnixStream)> {
-        let home = TempHome::new("pressure");
-        let result = accepted(home.path(), remote);
-        assert!(result.is_ok(), "{:?}", result.as_ref().err());
-        result.ok()
+    #[track_caller]
+    fn wait_until(mut ready: impl FnMut() -> bool) {
+        let deadline = Instant::now() + TIMEOUT;
+        while !ready() {
+            assert!(Instant::now() < deadline, "timed out waiting for transport");
+            thread::yield_now();
+        }
     }
 
     fn collect(session: &WorkspaceSession, count: usize) -> Vec<SessionEvent> {
         let mut got = Vec::new();
-        let deadline = Instant::now() + LIMIT;
-        while got.len() < count && Instant::now() < deadline {
+        wait_until(|| {
             got.extend(session.drain_events());
-            thread::sleep(Duration::from_millis(1));
-        }
+            got.len() >= count
+        });
         got
     }
 
@@ -263,9 +171,7 @@ mod unix_tests {
     #[test]
     fn open_reply_limit_counts_newline_but_not_the_binary_stream() {
         for len in [MAX_JSON_LINE - 1, MAX_JSON_LINE, MAX_JSON_LINE + 1] {
-            let Some((session, mut stream)) = pair(true) else {
-                return;
-            };
+            let (session, mut stream) = need_ok!(pair(true));
             let mut line = b"{\"ok\":true,\"direct\":true}".to_vec();
             line.resize(len.min(MAX_JSON_LINE), b' ');
             if len > MAX_JSON_LINE {
@@ -281,24 +187,37 @@ mod unix_tests {
                 continue;
             }
             let mut tail = vec![b'\n'];
-            let bytes = vec![0xff; MAX_JSON_LINE + 1];
+            // A maximum binary frame immediately after the last legal newline
+            // is distinct from the bounded JSON line. Drain it before Exit.
+            let bytes: Vec<_> = (0..=250u8).cycle().take(rig_hold::MAX_FRAME_LEN).collect();
             rig_hold::encode_data_frame(&bytes, &mut tail);
-            assert!(stream.write_all(&tail).is_ok());
-            assert_eq!(
-                collect(&session, 2),
-                [
-                    SessionEvent::Connected { direct: true },
-                    SessionEvent::Output(bytes)
-                ]
+            tail.extend([TAG_EXIT, 0, 0, 0, 0]);
+            need_ok!(stream.write_all(&tail));
+            let mut events = collect(
+                &session,
+                2 + bytes.len().div_ceil(crate::transport::READ_CHUNK),
             );
+            assert_eq!(events.pop(), Some(SessionEvent::Exited(0)));
+            assert_eq!(
+                events.first(),
+                Some(&SessionEvent::Connected { direct: true })
+            );
+            let mut got = Vec::new();
+            for event in events.into_iter().skip(1) {
+                assert!(
+                    matches!(&event, SessionEvent::Output(part) if part.len() <= crate::transport::READ_CHUNK)
+                );
+                if let SessionEvent::Output(part) = event {
+                    got.extend(part);
+                }
+            }
+            assert!(got == bytes);
         }
     }
 
     #[test]
     fn disconnect_follows_full_output_queue() {
-        let Some((session, mut stream)) = pair(false) else {
-            return;
-        };
+        let (session, mut stream) = need_ok!(pair(false));
         assert_eq!(
             collect(&session, 1),
             [SessionEvent::Connected { direct: true }]
@@ -308,8 +227,8 @@ mod unix_tests {
         assert!(stream.shutdown(Shutdown::Write).is_ok());
         // EOF proves the session observed closure before we free any queue slots.
         assert!(matches!(stream.read(&mut [0]), Ok(0)));
-        // Allow any delayed writer teardown to run before freeing a slot.
-        thread::sleep(Duration::from_millis(200));
+        wait_until(|| session.size.is_closed());
+        assert!(session.in_rx.is_full());
         let mut got = collect(&session, CHANNEL_CAPACITY + 1);
         assert!(matches!(got.pop(), Some(SessionEvent::Disconnected(_))));
         assert_eq!(
@@ -320,10 +239,19 @@ mod unix_tests {
     }
 
     #[test]
+    fn a_short_input_does_not_pin_an_oversized_allocation() {
+        let (session, _stream) = need_ok!(pair(true));
+        let mut short = Vec::with_capacity(INPUT_BYTES + 1);
+        short.push(b'x');
+        assert!(session.send_input(short));
+        let queued = session.input.take();
+        assert_eq!(queued, b"x");
+        assert!(queued.capacity() <= INPUT_BYTES);
+    }
+
+    #[test]
     fn six_hundred_keys_during_handshake_arrive_in_order() {
-        let Some((session, mut stream)) = pair(true) else {
-            return;
-        };
+        let (session, mut stream) = need_ok!(pair(true));
         // Withhold the open reply until the entire burst is queued.
         let expected: Vec<_> = (0..=255u8).cycle().take(600).collect();
         for (index, &byte) in expected.iter().enumerate() {
@@ -338,7 +266,7 @@ mod unix_tests {
         let mut decoder = rig_hold::FrameDecoder::new();
         let mut got = Vec::new();
         let mut buf = [0; 4096];
-        let deadline = Instant::now() + LIMIT;
+        let deadline = Instant::now() + TIMEOUT;
         while got.len() < expected.len() && Instant::now() < deadline {
             let Ok(n @ 1..) = stream.read(&mut buf) else {
                 break;
@@ -353,9 +281,7 @@ mod unix_tests {
 
     #[test]
     fn buffered_exit_survives_writer_failure_under_output_pressure() {
-        let Some((session, mut stream)) = pair(false) else {
-            return;
-        };
+        let (session, mut stream) = need_ok!(pair(false));
         assert_eq!(
             collect(&session, 1),
             [SessionEvent::Connected { direct: true }]
@@ -365,19 +291,12 @@ mod unix_tests {
         let mut frames = [TAG_DATA, 1, 0, 0, 0, b'x'].repeat(count);
         frames.extend([TAG_EXIT, 42, 0, 0, 0]);
         assert!(stream.write_all(&frames).is_ok());
-        let deadline = Instant::now() + LIMIT;
-        while !session.in_rx.is_full() && Instant::now() < deadline {
-            thread::yield_now();
-        }
-        assert!(session.in_rx.is_full());
+        wait_until(|| session.in_rx.is_full());
         assert!(stream.shutdown(Shutdown::Read).is_ok());
         assert!(session.send_input(vec![1]));
         // The writer owns the resize receiver. Wait for it to die before
         // freeing output slots, so write failure races a blocked reader.
-        while !session.size.is_closed() && Instant::now() < deadline {
-            thread::yield_now();
-        }
-        assert!(session.size.is_closed());
+        wait_until(|| session.size.is_closed());
         let mut got = collect(&session, count + 1);
         assert_eq!(got.pop(), Some(SessionEvent::Exited(42)));
         assert_eq!(got, vec![SessionEvent::Output(vec![b'x']); count]);
@@ -386,9 +305,7 @@ mod unix_tests {
 
     #[test]
     fn input_burst_during_handshake_survives_and_binary_read_ahead_is_kept() {
-        let Some((session, mut stream)) = pair(true) else {
-            return;
-        };
+        let (session, mut stream) = need_ok!(pair(true));
         let mut expected = vec![1, 80, 0, 24, 0];
         let burst: Vec<_> = (0..=255u8).collect();
         for &byte in &burst {
@@ -423,15 +340,11 @@ mod unix_tests {
 
     #[test]
     fn dropping_session_closes_silent_handshake_blocked_writer_and_backpressured_reader() {
-        let Some((opening, mut waiting)) = pair(true) else {
-            return;
-        };
+        let (opening, mut waiting) = need_ok!(pair(true));
         drop(opening);
         assert!(matches!(waiting.read(&mut [0]), Ok(0)));
 
-        let Some((session, mut stream)) = pair(false) else {
-            return;
-        };
+        let (session, mut stream) = need_ok!(pair(false));
         assert!(session.send_input(vec![7; INPUT_BYTES]));
         let mut header = [0; 5];
         assert!(stream.read_exact(&mut header).is_ok());
@@ -448,28 +361,20 @@ mod unix_tests {
         let received = io::copy(&mut stream, &mut io::sink());
         assert!(received.is_ok_and(|n| n < INPUT_BYTES as u64));
 
-        let Some((session, mut stream)) = pair(false) else {
-            return;
-        };
+        let (session, mut stream) = need_ok!(pair(false));
         assert!(
             stream
                 .write_all(&[0, 1, 0, 0, 0, b'a'].repeat(CHANNEL_CAPACITY + 1))
                 .is_ok()
         );
-        let deadline = Instant::now() + LIMIT;
-        while !session.in_rx.is_full() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(1));
-        }
-        assert!(session.in_rx.is_full());
+        wait_until(|| session.in_rx.is_full());
         drop(session);
         assert!(matches!(stream.read(&mut [0]), Ok(0)));
     }
 
     #[test]
     fn paste_split_at_holder_limit_and_resize_survives_full_byte_budget() {
-        let Some((session, mut stream)) = pair(true) else {
-            return;
-        };
+        let (session, mut stream) = need_ok!(pair(true));
         let bytes = vec![9; rig_hold::MAX_FRAME_LEN + 1];
         assert!(session.send_input(bytes.clone()));
         assert!(!session.send_input(vec![7; INPUT_BYTES]));

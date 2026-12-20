@@ -15,34 +15,27 @@ mod tests;
 /// memory) that draws into a `ratatui` [`Buffer`].
 pub struct TerminalEmulator {
     parser: vt100::Parser,
-    cols: u16,
-    rows: u16,
 }
 
 impl TerminalEmulator {
     /// Creates a terminal emulator sized to `cols` x `rows` (clamped to at least 1x1).
     pub fn new(cols: u16, rows: u16) -> Self {
-        let cols = cols.max(1);
-        let rows = rows.max(1);
         let nz_rows = NonZeroU16::new(rows).unwrap_or(NonZeroU16::MIN);
         let nz_cols = NonZeroU16::new(cols).unwrap_or(NonZeroU16::MIN);
         Self {
             parser: vt100::Parser::new(nz_rows, nz_cols, 0),
-            cols,
-            rows,
         }
     }
 
     /// Current `(cols, rows)` dimensions.
     pub fn size(&self) -> (u16, u16) {
-        (self.cols, self.rows)
+        let (rows, cols) = self.parser.screen().size();
+        (cols.get(), rows.get())
     }
 
     /// Feeds raw PTY output bytes into the emulator.
     pub fn process(&mut self, bytes: &[u8]) {
-        if !bytes.is_empty() {
-            self.parser.process(bytes);
-        }
+        self.parser.process(bytes);
     }
 
     /// Resizes the emulator when `(cols, rows)` changed and both are non-zero.
@@ -51,11 +44,9 @@ impl TerminalEmulator {
         let (Some(nz_cols), Some(nz_rows)) = (NonZeroU16::new(cols), NonZeroU16::new(rows)) else {
             return false;
         };
-        if self.cols == cols && self.rows == rows {
+        if self.size() == (cols, rows) {
             return false;
         }
-        self.cols = cols;
-        self.rows = rows;
         self.parser.set_size(nz_rows, nz_cols);
         true
     }
@@ -76,11 +67,10 @@ impl TerminalEmulator {
             return;
         }
         let screen = self.parser.screen();
-        let rows = area.height.min(self.rows);
-        let cols = area.width.min(self.cols);
+        let (cols, rows) = self.size();
 
-        for row in 0..rows {
-            for col in 0..cols {
+        for row in 0..area.height.min(rows) {
+            for col in 0..area.width.min(cols) {
                 let Some(cell) = screen.cell(row, col) else {
                     continue;
                 };
