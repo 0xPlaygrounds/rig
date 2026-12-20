@@ -1008,6 +1008,7 @@ mod integration {
         assert!(context(&app).picking().is_some());
         let refresh = need_ok!(cold_refresh(&mut app, &control));
         paste(&mut app, "bet".into());
+        assert!(screen_text(&app).contains("Looking for remote terminals"));
         finish_discovery(&mut app, refresh);
         assert!(screen_text(&app).contains("box2:beta"));
         send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);

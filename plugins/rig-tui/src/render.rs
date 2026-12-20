@@ -1237,7 +1237,9 @@ fn draw_choice(
     );
     // Room for the body, the typed line and the rows, up to 3/4 of the
     // screen.
-    let wanted = body.len() + usize::from(!body.is_empty()) + 1 + rows.len() + 2;
+    // The list reserves one row even when filtering hides every item.
+    let list_rows = rows.len().max(1);
+    let wanted = body.len() + usize::from(!body.is_empty()) + 1 + list_rows + 2;
     let height = u16::try_from(wanted)
         .unwrap_or(u16::MAX)
         .min(area.height.saturating_mul(3) / 4)
@@ -1257,7 +1259,7 @@ fn draw_choice(
     let inner = theme.raised("").inner(popup);
     // The body takes what the typed line, a gap and the list's least
     // leave, and scrolls when that is not all of it.
-    let list_least = rows.len().clamp(1, LEAST_LIST);
+    let list_least = list_rows.min(LEAST_LIST);
     let room = usize::from(inner.height).saturating_sub(2 + list_least);
     let body_height = body.len().min(room);
     choosing.scroll = choosing.scroll.min(body.len() - body_height);
