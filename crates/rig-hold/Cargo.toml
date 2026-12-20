@@ -16,7 +16,9 @@ thiserror = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+rustix = { workspace = true, features = ["fs", "process", "pty", "stdio", "termios"] }
 signal-hook = { workspace = true }
+socket2 = { workspace = true }
 
 [dev-dependencies]
 crossterm = { workspace = true }

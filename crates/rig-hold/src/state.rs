@@ -1,8 +1,7 @@
-//! Holder lockfiles, state files, liveness probes, `list`, and `stop`.
+//! Per-session ownership and the local-only control socket for `list` and `stop`.
 //!
-//! Each held session keeps its exclusive lock (`<name>.lock`) and runtime
-//! metadata (`<name>.state`) under `$RIG_HOME/link/hold/` so
-//! `$RIG_HOME/link/services/` contains only `term-<name>.sock` sockets.
+//! The control socket is outside the forwarded services directory. A stop request
+//! and its completion stay on the same connection, even across a name reuse.
 
 use std::time::Duration;
 
@@ -22,315 +21,272 @@ pub struct SessionInfo {
     pub attached: bool,
 }
 
-/// Default grace window passed to [`stop_session`] when waiting for a holder
-/// to terminate its held program after `SIGTERM`.
+/// Default timeout for a stop request, including the held program's grace period.
 pub const DEFAULT_STOP_WAIT: Duration = Duration::from_secs(5);
 
 #[cfg(unix)]
 mod unix {
-    use std::fs::{self, File, OpenOptions};
-    use std::io::{self, Write as _};
-    use std::os::fd::AsRawFd as _;
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-    use std::os::unix::net::UnixStream;
+    use std::fs::{self, File, TryLockError};
+    use std::io::{self, Read as _, Write as _};
+    use std::os::fd::{AsRawFd as _, OwnedFd};
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
-    use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+
+    use socket2::{Domain, SockAddr, Socket, Type};
 
     use crate::HoldError;
-    use crate::paths::{HoldLayout, parse_socket_name, set_private_file_mode, validate_name};
+    use crate::paths::{HoldLayout, parse_socket_name, set_private_file_mode};
 
     use super::SessionInfo;
 
-    /// Runtime metadata written atomically by the holder.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) struct HolderState {
-        pub(crate) holder_pid: u32,
-        pub(crate) child_pid: u32,
-        pub(crate) attached: usize,
+    const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+    const STATUS: u8 = b'?';
+    const STOP: u8 = b'!';
+    const DONE: u8 = b'.';
+
+    fn connect(path: &Path, timeout: Duration) -> io::Result<UnixStream> {
+        let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+        socket.connect_timeout(&SockAddr::unix(path)?, timeout)?;
+        socket.set_read_timeout(Some(timeout))?;
+        socket.set_write_timeout(Some(timeout))?;
+        Ok(UnixStream::from(OwnedFd::from(socket)))
     }
 
-    impl HolderState {
-        pub(crate) fn write_atomic(&self, path: &Path) -> io::Result<()> {
-            let tmp = path.with_extension(format!("state.{}.tmp", std::process::id()));
-            let mut file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            writeln!(file, "holder_pid={}", self.holder_pid)?;
-            writeln!(file, "child_pid={}", self.child_pid)?;
-            writeln!(file, "attached={}", self.attached)?;
-            file.flush()?;
-            drop(file);
-            set_private_file_mode(&tmp)?;
-            fs::rename(&tmp, path)?;
-            Ok(())
-        }
-
-        pub(crate) fn read(path: &Path) -> Option<Self> {
-            let text = fs::read_to_string(path).ok()?;
-            let mut holder_pid = None;
-            let mut child_pid = None;
-            let mut attached = None;
-            for line in text.lines() {
-                let Some((key, val)) = line.split_once('=') else {
-                    continue;
-                };
-                match key {
-                    "holder_pid" => holder_pid = val.parse().ok(),
-                    "child_pid" => child_pid = val.parse().ok(),
-                    "attached" => attached = val.parse().ok(),
-                    _ => {}
-                }
-            }
-            Some(Self {
-                holder_pid: holder_pid?,
-                child_pid: child_pid?,
-                attached: attached.unwrap_or(0),
-            })
-        }
-    }
-
-    /// Exclusive non-blocking advisory lock on `$RIG_HOME/link/hold/<name>.lock`.
-    ///
-    /// Verifies inode identity after `flock` so unlinking on clean exit is race-free.
-    pub(crate) struct LockGuard {
-        _file: File,
+    /// A path owned by this open lock or listener. The name lock serializes
+    /// cleanup. Check identity too, in case a path was replaced out of band.
+    pub(crate) struct Binding<T> {
+        pub(crate) handle: T,
         path: PathBuf,
+        identity: (u64, u64),
     }
+
+    fn identity(path: &Path) -> io::Result<(u64, u64)> {
+        let meta = fs::symlink_metadata(path)?;
+        Ok((meta.dev(), meta.ino()))
+    }
+
+    impl<T> Drop for Binding<T> {
+        fn drop(&mut self) {
+            if identity(&self.path).ok() == Some(self.identity) {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    pub(crate) type LockGuard = Binding<File>;
+    type Listener = Binding<UnixListener>;
 
     impl LockGuard {
-        pub(crate) fn acquire(path: PathBuf, name: &str) -> Result<Self, HoldError> {
+        pub(crate) fn acquire(layout: &HoldLayout, name: &str) -> Result<Self, HoldError> {
+            let path = layout.lock_path(name)?;
             loop {
-                let file = OpenOptions::new()
+                let file = File::options()
                     .create(true)
                     .truncate(false)
                     .read(true)
                     .write(true)
                     .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
                     .open(&path)?;
-                // SAFETY: `flock` operates on a valid open file descriptor.
-                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-                if rc == -1 {
-                    let err = io::Error::last_os_error();
-                    if err.kind() == io::ErrorKind::WouldBlock
-                        || err.raw_os_error() == Some(libc::EWOULDBLOCK)
-                    {
+                match file.try_lock() {
+                    Ok(()) => {}
+                    Err(TryLockError::WouldBlock) => {
                         return Err(HoldError::AlreadyHeld(name.to_owned()));
                     }
-                    return Err(HoldError::Io(err));
+                    Err(TryLockError::Error(err)) => return Err(err.into()),
                 }
-                let fd_meta = file.metadata()?;
-                let Ok(path_meta) = fs::metadata(&path) else {
-                    continue;
+                // A holder may have unlinked the old inode between open and lock.
+                let current = match identity(&path) {
+                    Ok(meta) => meta,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                    Err(err) => return Err(err.into()),
                 };
-                if fd_meta.ino() == path_meta.ino() && fd_meta.dev() == path_meta.dev() {
-                    return Ok(Self { _file: file, path });
+                let locked = file.metadata()?;
+                if (locked.dev(), locked.ino()) == current {
+                    return Ok(Self {
+                        handle: file,
+                        path,
+                        identity: current,
+                    });
                 }
             }
         }
-    }
 
-    impl Drop for LockGuard {
-        fn drop(&mut self) {
-            // Unlink while the lock is still held so no concurrent opener can
-            // lock the same inode after removal.
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-
-    /// Result of probing an existing Unix domain socket path.
-    pub(crate) enum SocketProbe {
-        /// No socket file exists at the path.
-        Missing,
-        /// A socket file exists, but nobody is listening on it.
-        Stale,
-        /// A live process accepted the connection; carries peer PID if known.
-        Live(Option<u32>),
-    }
-
-    /// Probe `path` without sending any protocol frames.
-    ///
-    /// A real holder treats a connection that closes before sending a resize
-    /// frame as a no-op, so probing never disturbs the held program.
-    pub(crate) fn probe_socket(path: &Path) -> io::Result<SocketProbe> {
-        if fs::symlink_metadata(path).is_err() {
-            return Ok(SocketProbe::Missing);
-        }
-        match UnixStream::connect(path) {
-            Ok(stream) => {
-                let pid = peer_pid(&stream);
-                drop(stream);
-                Ok(SocketProbe::Live(pid))
+        fn reclaim(&self, path: &Path, name: &str) -> Result<bool, HoldError> {
+            match connect(path, PROBE_TIMEOUT) {
+                Ok(_) => return Err(HoldError::AlreadyHeld(name.to_owned())),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {}
+                Err(err) => return Err(err.into()),
             }
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-                ) =>
+            if !fs::symlink_metadata(path)?.file_type().is_socket() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    path.display().to_string(),
+                )
+                .into());
+            }
+            fs::remove_file(path)?;
+            Ok(true)
+        }
+
+        pub(crate) fn bind(&self, path: PathBuf, name: &str) -> Result<Listener, HoldError> {
+            self.reclaim(&path, name)?;
+            let handle = UnixListener::bind(&path)?;
+            let listener = Listener {
+                handle,
+                identity: identity(&path)?,
+                path,
+            };
+            set_private_file_mode(&listener.path)?;
+            listener.handle.set_nonblocking(true)?;
+            Ok(listener)
+        }
+    }
+
+    #[derive(Default)]
+    pub(crate) struct Control {
+        pending: Vec<UnixStream>,
+        stopping: Vec<UnixStream>,
+    }
+
+    impl Control {
+        pub(crate) fn poll(&self, listener: &Listener, fds: &mut Vec<libc::pollfd>) {
+            let incoming = std::iter::once(listener.handle.as_raw_fd());
+            fds.extend(
+                incoming
+                    .chain(self.pending.iter().map(|s| s.as_raw_fd()))
+                    .map(|fd| libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    }),
+            );
+        }
+
+        pub(crate) fn serve(&mut self, listener: &Listener, attached: bool) -> bool {
+            if let Ok((stream, _)) = listener.handle.accept()
+                && stream.set_nonblocking(true).is_ok()
             {
-                Ok(SocketProbe::Stale)
+                self.pending.push(stream);
             }
-            Err(err) => Err(err),
+            for i in (0..self.pending.len()).rev() {
+                let mut stream = self.pending.swap_remove(i);
+                let mut command = [0];
+                match stream.read(&mut command) {
+                    Ok(1) if command == [STATUS] => {
+                        let _ = stream.write_all(&std::process::id().to_le_bytes());
+                        let _ = stream.write_all(&[u8::from(attached)]);
+                    }
+                    Ok(1) if command == [STOP] => self.stopping.push(stream),
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        self.pending.push(stream)
+                    }
+                    _ => {}
+                }
+            }
+            !self.stopping.is_empty()
+        }
+
+        pub(crate) fn finish(self) {
+            for mut stream in self.stopping {
+                let _ = stream.write_all(&[DONE]);
+            }
         }
     }
 
-    /// Read the listening peer's PID via `SO_PEERCRED` on Linux.
-    #[cfg(target_os = "linux")]
-    fn peer_pid(stream: &UnixStream) -> Option<u32> {
-        let mut cred = libc::ucred {
-            pid: 0,
-            uid: 0,
-            gid: 0,
-        };
-        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        // SAFETY: `getsockopt(SO_PEERCRED)` writes a `libc::ucred` into `cred`.
-        let rc = unsafe {
-            libc::getsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                (&raw mut cred).cast(),
-                &raw mut len,
-            )
-        };
-        if rc == 0 && cred.pid > 0 {
-            u32::try_from(cred.pid).ok()
-        } else {
-            None
-        }
+    fn query(layout: &HoldLayout, name: &str) -> Result<SessionInfo, HoldError> {
+        let mut stream = connect(&layout.control_path(name)?, PROBE_TIMEOUT)?;
+        stream.write_all(&[STATUS])?;
+        let mut pid = [0; 4];
+        let mut attached = [0];
+        stream.read_exact(&mut pid)?;
+        stream.read_exact(&mut attached)?;
+        Ok(SessionInfo {
+            name: name.to_owned(),
+            pid: u32::from_le_bytes(pid),
+            attached: attached == [1],
+        })
     }
 
-    /// Fallback peer PID lookup on non-Linux Unix platforms.
-    #[cfg(not(target_os = "linux"))]
-    fn peer_pid(_stream: &UnixStream) -> Option<u32> {
-        None
-    }
-
-    /// List live held sessions in `layout`, sorted by name.
-    ///
-    /// Stale sockets whose holder died are skipped.
+    /// List responsive held sessions in `layout`, sorted by name.
     ///
     /// # Errors
     ///
-    /// Returns [`HoldError::Io`] if the services directory exists but cannot be
-    /// read.
+    /// Returns [`HoldError::Io`] if the services directory exists but cannot be read.
     pub fn list_sessions(layout: &HoldLayout) -> Result<Vec<SessionInfo>, HoldError> {
-        let services = layout.services_dir();
-        let entries = match fs::read_dir(&services) {
+        let entries = match fs::read_dir(layout.services_dir()) {
             Ok(entries) => entries,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(err) => return Err(HoldError::Io(err)),
+            Err(err) => return Err(err.into()),
         };
-
-        let mut sessions = Vec::new();
-        for entry in entries.flatten() {
-            let file_name = entry.file_name();
-            let Some(file_str) = file_name.to_str() else {
-                continue;
-            };
-            let Some(name) = parse_socket_name(file_str) else {
-                continue;
-            };
-            let path = entry.path();
-            let Ok(SocketProbe::Live(cred_pid)) = probe_socket(&path) else {
-                continue;
-            };
-            let state = layout
-                .state_path(name)
-                .ok()
-                .and_then(|p| HolderState::read(&p));
-            let pid = state.map(|s| s.holder_pid).or(cred_pid).unwrap_or(0);
-            let attached = state.is_some_and(|s| s.attached > 0);
-            sessions.push(SessionInfo {
-                name: name.to_owned(),
-                pid,
-                attached,
-            });
-        }
+        let mut sessions: Vec<_> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let file = entry.file_name();
+                let name = parse_socket_name(file.to_str()?)?;
+                query(layout, name).ok()
+            })
+            .collect();
         sessions.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(sessions)
     }
 
-    /// Stop a held session by name, waiting up to `wait_timeout` for graceful
-    /// shutdown before falling back to `SIGKILL` and removing the socket.
+    /// Ask the current holder to stop and wait for it to release the session name.
     ///
     /// # Errors
     ///
-    /// Returns [`HoldError::InvalidName`] for invalid names,
-    /// [`HoldError::NotFound`] if no socket exists for `name`, or
-    /// [`HoldError::Io`] on filesystem or signaling errors.
+    /// Returns [`HoldError::InvalidName`] for invalid names, [`HoldError::NotFound`]
+    /// for missing sessions, [`HoldError::AlreadyHeld`] if the holder has no control
+    /// socket, or [`HoldError::Io`] if the request times out or fails.
     pub fn stop_session(
         layout: &HoldLayout,
         name: &str,
         wait_timeout: Duration,
     ) -> Result<(), HoldError> {
-        validate_name(name)?;
-        let sock_path = layout.socket_path(name)?;
-        let state_path = layout.state_path(name)?;
-        let state = HolderState::read(&state_path);
-
-        match probe_socket(&sock_path)? {
-            SocketProbe::Missing => Err(HoldError::NotFound(name.to_owned())),
-            SocketProbe::Stale => {
-                let _ = fs::remove_file(&sock_path);
-                let _ = fs::remove_file(&state_path);
-                Ok(())
-            }
-            SocketProbe::Live(cred_pid) => {
-                let holder_pid = cred_pid.or_else(|| state.map(|s| s.holder_pid));
-                if let Some(pid) = holder_pid
-                    && let Ok(raw) = i32::try_from(pid)
-                {
-                    // SAFETY: `kill` takes plain integers; SIGTERM triggers the
-                    // holder's SIGHUP -> grace -> SIGKILL shutdown path.
-                    unsafe {
-                        libc::kill(raw, libc::SIGTERM);
-                    }
-                    let deadline = Instant::now() + wait_timeout;
-                    while Instant::now() < deadline {
-                        if !process_exists(raw) && !sock_path.exists() {
-                            return Ok(());
-                        }
-                        if matches!(probe_socket(&sock_path), Ok(SocketProbe::Missing))
-                            && !process_exists(raw)
-                        {
-                            return Ok(());
-                        }
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    // Holder wedged past wait timeout: force-kill child group and holder.
-                    if let Some(st) = state
-                        && let Ok(child) = i32::try_from(st.child_pid)
-                    {
-                        // SAFETY: `kill` takes plain integers.
-                        unsafe {
-                            libc::kill(-child, libc::SIGKILL);
-                        }
-                    }
-                    // SAFETY: `kill` takes plain integers.
-                    unsafe {
-                        libc::kill(raw, libc::SIGKILL);
-                    }
+        let control = layout.control_path(name)?;
+        let mut stream = match connect(&control, wait_timeout) {
+            Ok(stream) => stream,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                let terminal = layout.socket_path(name)?;
+                if !terminal.try_exists()? && !control.try_exists()? {
+                    return Err(HoldError::NotFound(name.to_owned()));
                 }
-                let _ = fs::remove_file(&sock_path);
-                let _ = fs::remove_file(&state_path);
-                Ok(())
+                layout.ensure_dirs()?;
+                let lock = LockGuard::acquire(layout, name)?;
+                let reclaimed = lock.reclaim(&control, name)? | lock.reclaim(&terminal, name)?;
+                return if reclaimed {
+                    Ok(())
+                } else {
+                    Err(HoldError::NotFound(name.to_owned()))
+                };
             }
+            Err(err) => return Err(err.into()),
+        };
+        stream.write_all(&[STOP])?;
+        let mut reply = [0];
+        stream.read_exact(&mut reply)?;
+        if reply != [DONE] {
+            return Err(HoldError::Disconnected);
         }
-    }
-
-    fn process_exists(pid: i32) -> bool {
-        // SAFETY: `kill(pid, 0)` checks process existence without sending a signal.
-        let rc = unsafe { libc::kill(pid, 0) };
-        rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        Ok(())
     }
 }
 
 #[cfg(unix)]
-pub(crate) use unix::{HolderState, LockGuard, SocketProbe, probe_socket};
+pub(crate) use unix::{Control, LockGuard};
 #[cfg(unix)]
 pub use unix::{list_sessions, stop_session};
 

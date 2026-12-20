@@ -1,6 +1,7 @@
 //! Command-line interface for the `rig-hold` binary.
 
 use std::ffi::OsString;
+use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -192,7 +193,13 @@ fn parse_launch_args(
 /// Run the `rig-hold` binary using the current process's arguments and environment.
 pub fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let command = match parse_args(&args) {
+    let (launch, args) = match args.as_slice() {
+        [flag, limit, grace, bounce, rest @ ..] if flag == crate::holder::READY_FLAG => {
+            (Some([limit, grace, bounce]), rest)
+        }
+        args => (None, args),
+    };
+    let command = match parse_args(args) {
         Ok(cmd) => cmd,
         Err(msg) => {
             eprintln!("error: {msg}");
@@ -213,7 +220,7 @@ pub fn main() -> ExitCode {
         }
     };
 
-    match execute(&layout, command) {
+    match execute(&layout, command, launch) {
         Ok(code) => code,
         Err(err) => {
             eprintln!("error: {err}");
@@ -222,7 +229,11 @@ pub fn main() -> ExitCode {
     }
 }
 
-fn execute(layout: &HoldLayout, command: Command) -> Result<ExitCode, crate::HoldError> {
+fn execute(
+    layout: &HoldLayout,
+    command: Command,
+    launch: Option<[&OsString; 3]>,
+) -> Result<ExitCode, crate::HoldError> {
     match command {
         Command::Help => {
             print!("{USAGE}");
@@ -238,7 +249,7 @@ fn execute(layout: &HoldLayout, command: Command) -> Result<ExitCode, crate::Hol
             if let Some(dir) = cwd {
                 config = config.with_cwd(dir);
             }
-            start_detached(layout, &config)?;
+            start_detached(layout, &config, &std::env::current_exe()?)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Run {
@@ -251,8 +262,29 @@ fn execute(layout: &HoldLayout, command: Command) -> Result<ExitCode, crate::Hol
             if let Some(dir) = cwd {
                 config = config.with_cwd(dir);
             }
-            let code = run_holder(layout, &config, None)?;
-            Ok(exit_code_from_i32(code))
+            let Some([limit, grace, bounce]) = launch else {
+                return run_holder(layout, &config, None).map(exit_code_from_i32);
+            };
+            let parse = |arg: &OsString| {
+                arg.to_string_lossy()
+                    .parse::<u64>()
+                    .map_err(io::Error::other)
+            };
+            config.client_queue_limit = usize::try_from(parse(limit)?).map_err(io::Error::other)?;
+            config.stop_grace = std::time::Duration::from_nanos(parse(grace)?);
+            config.bounce_delay = std::time::Duration::from_nanos(parse(bounce)?);
+            let ready = Box::new(|| {
+                let _ = writeln!(io::stdout(), "OK");
+            });
+            run_holder(layout, &config, Some(ready))
+                .map(exit_code_from_i32)
+                .inspect_err(|err| {
+                    let detail = match err {
+                        crate::HoldError::AlreadyHeld(_) => "ALREADY_HELD".to_owned(),
+                        other => other.to_string(),
+                    };
+                    let _ = writeln!(io::stdout(), "ERR:{detail}");
+                })
         }
         Command::List => {
             let sessions = list_sessions(layout)?;

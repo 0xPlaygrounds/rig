@@ -10,6 +10,8 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
+pub(crate) const READY_FLAG: &str = "--notify-ready";
+
 /// Default maximum queued outbound bytes per client before eviction (256 KiB).
 pub const DEFAULT_CLIENT_QUEUE_LIMIT: usize = 256 * 1024;
 
@@ -64,13 +66,12 @@ impl HolderConfig {
 #[cfg(unix)]
 mod unix {
     use std::collections::VecDeque;
-    use std::fs::{self, File};
-    use std::io::{self, Read as _, Write as _};
-    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
-    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
+    use std::os::fd::{AsRawFd as _, RawFd};
+    use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt as _;
-    use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
@@ -79,12 +80,12 @@ mod unix {
     use signal_hook::consts::{SIGCHLD, SIGHUP, SIGINT, SIGTERM};
 
     use crate::HoldError;
-    use crate::paths::{HoldLayout, set_private_file_mode, validate_name};
+    use crate::paths::{HoldLayout, validate_name};
     use crate::protocol::{
         ClientFrame, FrameDecoder, ServerFrame, encode_data_frame, encode_server_frame,
     };
-    use crate::pty::{PtyChild, READY_FD_ENV, set_cloexec};
-    use crate::state::{HolderState, LockGuard, SocketProbe, probe_socket};
+    use crate::pty::PtyChild;
+    use crate::state::{Control, LockGuard};
 
     use super::HolderConfig;
 
@@ -92,8 +93,9 @@ mod unix {
     /// starves client input, accepts, or shutdown signals.
     const PTY_READ_BUDGET: usize = 64 * 1024;
 
-    /// Maximum buffered input bytes waiting to be written into the PTY.
-    const PTY_INPUT_LIMIT: usize = 256 * 1024;
+    /// Pause reads at this threshold. One read can complete at most one buffered
+    /// frame plus the new bytes, so the queue stays below threshold + 1 MiB + 8 KiB.
+    const PTY_INPUT_HIGH_WATER: usize = 256 * 1024;
 
     /// Maximum time to drain lingering PTY output after child exit if a
     /// background grandchild kept the slave descriptor open.
@@ -169,40 +171,43 @@ mod unix {
         }
     }
 
-    /// Cleanup guard ensuring the bound socket and state file are removed on exit.
-    struct SocketCleanup {
-        socket_path: PathBuf,
-        state_path: PathBuf,
-    }
-
-    impl Drop for SocketCleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_file(&self.socket_path);
-            let _ = fs::remove_file(&self.state_path);
-        }
+    #[derive(PartialEq, Eq)]
+    enum ClientState {
+        Handshake,
+        Attached,
+        Draining,
+        Closed,
     }
 
     struct Client {
         stream: UnixStream,
-        attached: bool,
+        state: ClientState,
         decoder: FrameDecoder,
         out_queue: VecDeque<u8>,
-        drop_me: bool,
     }
 
     impl Client {
         fn new(stream: UnixStream) -> Self {
             Self {
                 stream,
-                attached: false,
+                state: ClientState::Handshake,
                 decoder: FrameDecoder::new(),
                 out_queue: VecDeque::new(),
-                drop_me: false,
             }
         }
 
-        fn fd(&self) -> RawFd {
-            self.stream.as_raw_fd()
+        fn can_read(&self, queued: usize) -> bool {
+            self.state == ClientState::Handshake || queued < PTY_INPUT_HIGH_WATER
+        }
+
+        /// A client can disconnect with input still in its kernel send buffer.
+        fn hang_up(&mut self) {
+            self.out_queue.clear();
+            let mut probe = [std::mem::MaybeUninit::uninit()];
+            self.state = match socket2::SockRef::from(&self.stream).peek(&mut probe) {
+                Ok(1) => ClientState::Draining,
+                _ => ClientState::Closed,
+            };
         }
 
         /// Attempt to write buffered outbound bytes without blocking.
@@ -215,7 +220,7 @@ mod unix {
                 }
                 match self.stream.write(front) {
                     Ok(0) => {
-                        self.drop_me = true;
+                        self.hang_up();
                         break;
                     }
                     Ok(written) => {
@@ -224,7 +229,7 @@ mod unix {
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                     Err(_) => {
-                        self.drop_me = true;
+                        self.hang_up();
                         break;
                     }
                 }
@@ -234,14 +239,14 @@ mod unix {
         /// Enqueue an already-encoded wire frame, dropping this client if its
         /// queue would overflow `limit`.
         fn enqueue_encoded(&mut self, frame: &[u8], limit: usize) {
-            if self.drop_me {
-                return;
-            }
             if self.out_queue.len().saturating_add(frame.len()) > limit {
                 self.flush_nonblocking();
             }
-            if self.drop_me || self.out_queue.len().saturating_add(frame.len()) > limit {
-                self.drop_me = true;
+            if self.state != ClientState::Attached {
+                return;
+            }
+            if self.out_queue.len().saturating_add(frame.len()) > limit {
+                self.state = ClientState::Closed;
                 return;
             }
             self.out_queue.extend(frame);
@@ -256,38 +261,35 @@ mod unix {
         rows: u16,
     }
 
-    /// Start a detached holder in its own session (`rig-hold start`) and block
-    /// until its socket is bound and listening or startup fails.
+    /// Launch `executable` (a trusted `rig-hold` binary) in its own session and
+    /// wait until the holder is ready. The caller owns reaping the returned child.
     ///
     /// # Errors
     ///
     /// Returns an error if `name` is invalid, another live holder already owns
-    /// `name`, the working directory or program is invalid, or the holder exits
+    /// `name`, the working directory or program is invalid, a delay exceeds
+    /// `u64::MAX` nanoseconds, or the holder exits
     /// before reporting readiness.
-    pub fn start_detached(layout: &HoldLayout, config: &HolderConfig) -> Result<(), HoldError> {
+    pub fn start_detached(
+        layout: &HoldLayout,
+        config: &HolderConfig,
+        executable: &Path,
+    ) -> Result<Child, HoldError> {
         validate_name(&config.name)?;
-        if let Some(dir) = &config.cwd
-            && !dir.is_dir()
-        {
-            return Err(HoldError::Io(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("working directory does not exist: {}", dir.display()),
-            )));
-        }
-
-        let (read_fd, write_fd) = create_ready_pipe()?;
-        let exe = std::env::current_exe()?;
-
-        let mut cmd = Command::new(exe);
-        cmd.arg("run").arg(&config.name);
+        let mut cmd = Command::new(executable);
+        cmd.arg(super::READY_FLAG)
+            .arg(config.client_queue_limit.to_string())
+            .arg(config.stop_grace.as_nanos().to_string())
+            .arg(config.bounce_delay.as_nanos().to_string())
+            .arg("run")
+            .arg(&config.name);
         if let Some(dir) = &config.cwd {
             cmd.arg("--cwd").arg(dir);
         }
         cmd.arg("--").arg(&config.program).args(&config.args);
         cmd.env(crate::paths::RIG_HOME_ENV, layout.rig_home());
-        cmd.env(READY_FD_ENV, write_fd.as_raw_fd().to_string());
         cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null());
 
         // SAFETY: runs in the forked child before `exec` and only calls
@@ -303,17 +305,15 @@ mod unix {
         }
 
         let mut child = cmd.spawn()?;
-        // Close our copy of the write end so EOF arrives immediately if `run` crashes.
-        drop(write_fd);
-
-        let mut reader = File::from(read_fd);
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("missing readiness pipe"))?;
         let mut msg = String::new();
-        reader.read_to_string(&mut msg)?;
-        drop(reader);
-
+        BufReader::new(stdout).read_line(&mut msg)?;
         let trimmed = msg.trim();
         if trimmed == "OK" {
-            return Ok(());
+            return Ok(child);
         }
         let _ = child.wait();
         if let Some(detail) = trimmed.strip_prefix("ERR:") {
@@ -331,7 +331,8 @@ mod unix {
     /// program's exit code.
     ///
     /// If `on_ready` is provided, it is invoked once the socket is bound,
-    /// permissions are set, and the child process is spawned.
+    /// permissions are set, and the child process is spawned. The caller must
+    /// not automatically reap children or wait on this holder's PTY child.
     ///
     /// # Errors
     ///
@@ -343,63 +344,26 @@ mod unix {
         on_ready: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<i32, HoldError> {
         validate_name(&config.name)?;
-        let mut ready_pipe = take_ready_pipe_from_env();
-
-        let result = run_holder_inner(layout, config, &mut ready_pipe, on_ready);
-        if let Err(ref err) = result
-            && let Some(mut pipe) = ready_pipe.take()
-        {
-            let line = match err {
-                HoldError::AlreadyHeld(_) => "ERR:ALREADY_HELD\n".to_owned(),
-                other => format!("ERR:{other}\n"),
-            };
-            let _ = pipe.write_all(line.as_bytes());
-            let _ = pipe.flush();
-        }
-        result
+        let mut control = Control::default();
+        let code = run_holder_inner(layout, config, &mut control, on_ready)?;
+        // Acknowledgement is a barrier: both listeners and the name lock have dropped.
+        control.finish();
+        Ok(code)
     }
 
     fn run_holder_inner(
         layout: &HoldLayout,
         config: &HolderConfig,
-        ready_pipe: &mut Option<File>,
+        control: &mut Control,
         on_ready: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<i32, HoldError> {
         layout.ensure_dirs()?;
-        let lock_path = layout.lock_path(&config.name)?;
-        let socket_path = layout.socket_path(&config.name)?;
-        let state_path = layout.state_path(&config.name)?;
-
-        let _lock = LockGuard::acquire(lock_path, &config.name)?;
-
-        match probe_socket(&socket_path)? {
-            SocketProbe::Live(_) => return Err(HoldError::AlreadyHeld(config.name.clone())),
-            SocketProbe::Stale => {
-                let _ = fs::remove_file(&socket_path);
-            }
-            SocketProbe::Missing => {}
-        }
-
-        let listener = UnixListener::bind(&socket_path)?;
-        set_private_file_mode(&socket_path)?;
-        listener.set_nonblocking(true)?;
-
-        let _cleanup = SocketCleanup {
-            socket_path: socket_path.clone(),
-            state_path: state_path.clone(),
-        };
-
+        let lock = LockGuard::acquire(layout, &config.name)?;
+        let admin = lock.bind(layout.control_path(&config.name)?, &config.name)?;
+        let listener = lock.bind(layout.socket_path(&config.name)?, &config.name)?;
         let mut signals = SignalGuard::install()?;
         let mut pty = PtyChild::spawn(&config.program, &config.args, config.cwd.as_deref())?;
 
-        let holder_pid = std::process::id();
-        let child_pid = pty.pid();
-        write_state(&state_path, holder_pid, child_pid, 0);
-
-        if let Some(mut pipe) = ready_pipe.take() {
-            let _ = pipe.write_all(b"OK\n");
-            let _ = pipe.flush();
-        }
         if let Some(cb) = on_ready {
             cb();
         }
@@ -414,9 +378,8 @@ mod unix {
         let mut exit_drain_deadline: Option<Instant> = None;
         let mut exit_broadcast_sent = false;
         let mut flush_deadline: Option<Instant> = None;
-        let mut last_attached_count: usize = 0;
 
-        let listener_fd = listener.as_raw_fd();
+        let listener_fd = listener.handle.as_raw_fd();
         let sig_fd = signals.fd();
 
         loop {
@@ -441,9 +404,12 @@ mod unix {
                 stop_killed = true;
             }
 
-            // 3. Reap child if it exited.
+            // During grace the unreaped leader pins the session ID even if it
+            // exits before a job that ignored SIGHUP.
+            let in_grace = stop_kill_deadline.is_some() && !stop_killed;
             if child_exit.is_none()
-                && let Ok(Some(code)) = pty.try_wait_code()
+                && (!in_grace || (pty_eof && !pty.has_jobs()))
+                && let Some(code) = pty.try_wait_code()?
             {
                 child_exit = Some(code);
                 exit_drain_deadline = Some(now + EXIT_DRAIN_TIMEOUT);
@@ -458,23 +424,17 @@ mod unix {
                 let mut exit_wire = Vec::with_capacity(5);
                 encode_server_frame(&ServerFrame::Exit(code), &mut exit_wire);
                 for client in &mut clients {
-                    if client.attached {
+                    if client.state == ClientState::Attached {
                         client.enqueue_encoded(&exit_wire, config.client_queue_limit);
                     } else {
-                        client.drop_me = true;
+                        client.state = ClientState::Closed;
                     }
                 }
                 exit_broadcast_sent = true;
                 flush_deadline = Some(now + EXIT_FLUSH_TIMEOUT);
             }
 
-            // 5. Remove dropped clients and keep state file attached count fresh.
-            clients.retain(|c| !c.drop_me);
-            let attached_count = clients.iter().filter(|c| c.attached).count();
-            if attached_count != last_attached_count {
-                last_attached_count = attached_count;
-                write_state(&state_path, holder_pid, child_pid, attached_count);
-            }
+            clients.retain(|c| c.state != ClientState::Closed);
 
             // 6. Finish once exit frame has been broadcast and flushed (or timed out).
             if exit_broadcast_sent {
@@ -491,7 +451,15 @@ mod unix {
                 events: libc::POLLIN,
                 revents: 0,
             });
-            let listen_idx = if !exit_broadcast_sent {
+            // A closed sender with unread input must stay until the PTY drains.
+            // Backpressure new connections too while such senders are waiting.
+            let draining = pty_in_buf.len() >= PTY_INPUT_HIGH_WATER
+                && clients
+                    .iter()
+                    .filter(|c| c.state == ClientState::Draining)
+                    .count()
+                    >= 16;
+            let listen_idx = if !exit_broadcast_sent && !draining {
                 let idx = pollfds.len();
                 pollfds.push(libc::pollfd {
                     fd: listener_fd,
@@ -517,17 +485,24 @@ mod unix {
             } else {
                 None
             };
+            let control_base = pollfds.len();
+            control.poll(&admin, &mut pollfds);
             let client_base = pollfds.len();
             for client in &clients {
                 let mut events = 0;
-                if !exit_broadcast_sent {
+                if !exit_broadcast_sent && client.can_read(pty_in_buf.len()) {
                     events |= libc::POLLIN;
                 }
                 if !client.out_queue.is_empty() {
                     events |= libc::POLLOUT;
                 }
                 pollfds.push(libc::pollfd {
-                    fd: client.fd(),
+                    // Observe a hangup even while paused, but only once.
+                    fd: if events == 0 && client.state == ClientState::Draining {
+                        -1
+                    } else {
+                        client.stream.as_raw_fd()
+                    },
                     events,
                     revents: 0,
                 });
@@ -566,11 +541,20 @@ mod unix {
                 .is_some_and(|p| (p.revents & libc::POLLIN) != 0)
             {
                 signals.drain_pipe();
-                if signals.stop_requested() && stop_kill_deadline.is_none() && child_exit.is_none()
-                {
-                    pty.hang_up();
-                    stop_kill_deadline = Some(Instant::now() + config.stop_grace);
-                }
+            }
+            if pollfds
+                .get(control_base..client_base)
+                .is_some_and(|fds| fds.iter().any(|p| p.revents != 0))
+                && control.serve(
+                    &admin,
+                    clients.iter().any(|c| c.state == ClientState::Attached),
+                )
+            {
+                signals.stop_requested.store(true, Ordering::SeqCst);
+            }
+            if signals.stop_requested() && stop_kill_deadline.is_none() && child_exit.is_none() {
+                pty.hang_up();
+                stop_kill_deadline = Some(Instant::now() + config.stop_grace);
             }
 
             // 9. Accept new clients.
@@ -578,19 +562,10 @@ mod unix {
                 && pollfds
                     .get(idx)
                     .is_some_and(|p| (p.revents & libc::POLLIN) != 0)
+                && let Ok((stream, _)) = listener.handle.accept()
+                && stream.set_nonblocking(true).is_ok()
             {
-                loop {
-                    match listener.accept() {
-                        Ok((stream, _)) => {
-                            if stream.set_nonblocking(true).is_ok() {
-                                clients.push(Client::new(stream));
-                            }
-                        }
-                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
-                    }
-                }
+                clients.push(Client::new(stream));
             }
 
             // 10. Read PTY output and fan out to attached clients (or discard if detached).
@@ -615,11 +590,11 @@ mod unix {
                             Ok(n) => {
                                 read_total = read_total.saturating_add(n);
                                 let chunk = buf.get(..n).unwrap_or_default();
-                                if clients.iter().any(|c| c.attached && !c.drop_me) {
+                                if clients.iter().any(|c| c.state == ClientState::Attached) {
                                     let mut wire = Vec::with_capacity(5 + chunk.len());
                                     encode_data_frame(chunk, &mut wire);
                                     for client in &mut clients {
-                                        if client.attached {
+                                        if client.state == ClientState::Attached {
                                             client
                                                 .enqueue_encoded(&wire, config.client_queue_limit);
                                         }
@@ -650,7 +625,8 @@ mod unix {
                     client.flush_nonblocking();
                 }
                 if (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
-                    && !client.drop_me
+                    && client.state != ClientState::Closed
+                    && client.can_read(pty_in_buf.len())
                 {
                     handle_client_read(
                         client,
@@ -660,8 +636,15 @@ mod unix {
                         config.bounce_delay,
                     );
                 }
-                if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
-                    client.drop_me = true;
+                // On Linux closing with unread output can report POLLERR as
+                // well as POLLHUP while the peer's input is still readable.
+                if pfd.revents & (libc::POLLHUP | libc::POLLERR) != 0
+                    && client.state == ClientState::Attached
+                {
+                    client.hang_up();
+                }
+                if pfd.revents & libc::POLLNVAL != 0 {
+                    client.state = ClientState::Closed;
                 }
             }
 
@@ -679,23 +662,39 @@ mod unix {
         bounce_delay: Duration,
     ) {
         let mut buf = [0u8; 8192];
-        let mut eof = false;
-        loop {
-            match client.stream.read(&mut buf) {
-                Ok(0) => {
-                    eof = true;
-                    break;
-                }
-                Ok(n) => {
-                    let chunk = buf.get(..n).unwrap_or_default();
-                    client.decoder.push(chunk);
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => {
-                    client.drop_me = true;
+        // Keep the initial resize independent of PTY backpressure. Never let a
+        // new client smuggle input into a full queue with its handshake.
+        let limit = if pty_in_buf.len() < PTY_INPUT_HIGH_WATER {
+            buf.len()
+        } else {
+            5
+        };
+        match client.stream.read(buf.get_mut(..limit).unwrap_or_default()) {
+            Ok(0) => {
+                client.state = ClientState::Closed;
+                return;
+            }
+            Ok(n) => {
+                if client.state == ClientState::Handshake
+                    && !client.decoder.has_buffered_bytes()
+                    && buf.first() != Some(&crate::protocol::TAG_RESIZE)
+                {
+                    client.state = ClientState::Closed;
                     return;
                 }
+                client.decoder.push(buf.get(..n).unwrap_or_default());
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return;
+            }
+            Err(_) => {
+                client.state = ClientState::Closed;
+                return;
             }
         }
 
@@ -704,8 +703,8 @@ mod unix {
                 Ok(Some(ClientFrame::Resize { cols, rows })) => {
                     let cols = cols.max(1);
                     let rows = rows.max(1);
-                    if !client.attached {
-                        client.attached = true;
+                    if client.state == ClientState::Handshake {
+                        client.state = ClientState::Attached;
                         apply_first_resize(pty, cols, rows, pending_bounce, bounce_delay);
                     } else {
                         *pending_bounce = None;
@@ -715,27 +714,14 @@ mod unix {
                     }
                 }
                 Ok(Some(ClientFrame::Input(bytes))) => {
-                    if !client.attached {
-                        // Contract: the first frame a client sends must be a resize.
-                        client.drop_me = true;
-                        return;
-                    }
-                    let space = PTY_INPUT_LIMIT.saturating_sub(pty_in_buf.len());
-                    let take = bytes.len().min(space);
-                    if let Some(slice) = bytes.get(..take) {
-                        pty_in_buf.extend(slice);
-                    }
+                    pty_in_buf.extend(bytes);
                 }
                 Ok(None) => break,
                 Err(_) => {
-                    client.drop_me = true;
+                    client.state = ClientState::Closed;
                     return;
                 }
             }
-        }
-
-        if eof {
-            client.drop_me = true;
         }
     }
 
@@ -816,43 +802,6 @@ mod unix {
             }
         }
     }
-
-    fn write_state(path: &Path, holder_pid: u32, child_pid: u32, attached: usize) {
-        let state = HolderState {
-            holder_pid,
-            child_pid,
-            attached,
-        };
-        let _ = state.write_atomic(path);
-    }
-
-    fn create_ready_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-        let mut fds = [0 as RawFd; 2];
-        // SAFETY: `pipe` initializes the two-element array `fds`.
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } == -1 {
-            return Err(io::Error::last_os_error());
-        }
-        let read_raw = fds.first().copied().unwrap_or(-1);
-        let write_raw = fds.get(1).copied().unwrap_or(-1);
-        // SAFETY: both descriptors were freshly created by `pipe`.
-        let read_fd = unsafe { OwnedFd::from_raw_fd(read_raw) };
-        // SAFETY: both descriptors were freshly created by `pipe`.
-        let write_fd = unsafe { OwnedFd::from_raw_fd(write_raw) };
-        set_cloexec(read_fd.as_raw_fd())?;
-        Ok((read_fd, write_fd))
-    }
-
-    fn take_ready_pipe_from_env() -> Option<File> {
-        let raw = std::env::var_os(READY_FD_ENV)?;
-        let fd: RawFd = raw.to_str()?.parse().ok()?;
-        if fd <= 2 {
-            return None;
-        }
-        // Mark CLOEXEC immediately so the spawned PTY child never inherits it.
-        let _ = set_cloexec(fd);
-        // SAFETY: `start_detached` intentionally passed this open pipe write fd.
-        Some(unsafe { File::from_raw_fd(fd) })
-    }
 }
 
 #[cfg(unix)]
@@ -867,7 +816,8 @@ pub use unix::{run_holder, start_detached};
 pub fn start_detached(
     _layout: &crate::paths::HoldLayout,
     _config: &HolderConfig,
-) -> Result<(), crate::HoldError> {
+    _executable: &std::path::Path,
+) -> Result<std::process::Child, crate::HoldError> {
     Err(crate::HoldError::UnsupportedPlatform)
 }
 

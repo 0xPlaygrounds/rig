@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use rig_hold::{
     ClientFrame, HoldError, HoldLayout, HolderConfig, RIG_HOME_ENV, ServerFrame, list_sessions,
-    read_server_frame, run_holder, stop_session, write_client_frame,
+    read_server_frame, run_holder, start_detached, stop_session, write_client_frame,
 };
 
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -196,6 +196,31 @@ fn output_and_input_reach_client_and_program() {
 }
 
 #[test]
+fn backpressured_input_reaches_raw_pty_in_order() {
+    let home = TempRigHome::new("paste");
+    let layout = home.layout();
+    let mut bytes = vec![b'x'; rig_hold::MAX_FRAME_LEN];
+    bytes.extend_from_slice(b"tail");
+    let expected = home.path().join("expected");
+    assert!(fs::write(&expected, &bytes).is_ok());
+    let config = HolderConfig::new(
+        "paste",
+        "sh",
+        vec![
+            "-c".into(),
+            "read -r _; stty raw -echo; printf READY; sleep 1; head -c $(wc -c <expected) | cmp - expected".into(),
+        ],
+    ).with_cwd(home.path());
+    let handle = spawn_holder_thread(layout.clone(), config);
+    let mut client = connect_client(&layout, "paste", 80, 24);
+    assert!(write_client_frame(&mut client, &ClientFrame::Input(vec![b'\n'])).is_ok());
+    read_until_contains(&mut client, "READY");
+    assert!(write_client_frame(&mut client, &ClientFrame::Input(bytes)).is_ok());
+    assert_eq!(read_until_exit(&mut client).1, Some(0));
+    assert!(matches!(handle.join(), Ok(Ok(0))));
+}
+
+#[test]
 fn resize_is_seen_by_program_via_stty_size() {
     let home = TempRigHome::new("resize");
     let layout = home.layout();
@@ -233,6 +258,7 @@ fn program_survives_disconnect_and_second_client_triggers_same_size_repaint() {
     let layout = home.layout();
     // POSIX `wait` is immediately interrupted by trapped signals (unlike `read` in dash).
     let script = "\
+read -r ready
 trap 'printf \"WINCH:%s\\n\" \"$(stty size)\"' WINCH
 trap 'exit 0' TERM
 printf 'BOOT\\n'
@@ -249,6 +275,8 @@ done";
 
     // First client attaches at 90x30 and waits until `sh` has installed its WINCH trap.
     let mut c1 = connect_client(&layout, "reattach", 90, 30);
+    // A detached holder discards output. Release the script only after attaching.
+    assert!(write_client_frame(&mut c1, &ClientFrame::Input(vec![b'\n'])).is_ok());
     let boot = read_until_contains(&mut c1, "BOOT");
     assert!(boot.contains("BOOT"));
     drop(c1);
@@ -550,6 +578,14 @@ fn first_frame_must_be_resize() {
     // Holder must close the misbehaving client without sending frames.
     assert!(matches!(read_server_frame(&mut bad), Ok(None)));
 
+    // Local control commands must not work over forwarded terminal sockets.
+    let Ok(mut forwarded) = UnixStream::connect(&sock) else {
+        std::process::abort();
+    };
+    assert!(forwarded.set_read_timeout(Some(IO_TIMEOUT)).is_ok());
+    assert!(forwarded.write_all(b"!").is_ok());
+    assert!(matches!(read_server_frame(&mut forwarded), Ok(None)));
+
     // Good client still gets clean input/output.
     let mut good = connect_client(&layout, "strict", 80, 24);
     assert!(write_client_frame(&mut good, &ClientFrame::Input(b"good\n".to_vec())).is_ok());
@@ -640,6 +676,179 @@ fn permissions_and_term_and_cwd_match_contract() {
 }
 
 #[test]
+fn a_full_input_queue_does_not_hide_a_detach() {
+    let home = TempRigHome::new("pressure");
+    let layout = home.layout();
+    let config = HolderConfig::new(
+        "full",
+        "sh",
+        vec![
+            "-c".into(),
+            "read -r _; stty raw -echo; printf READY; exec sleep 10".into(),
+        ],
+    );
+    let handle = spawn_holder_thread(layout.clone(), config);
+    let mut client = connect_client(&layout, "full", 80, 24);
+    assert!(write_client_frame(&mut client, &ClientFrame::Input(vec![b'\n'])).is_ok());
+    read_until_contains(&mut client, "READY");
+    assert!(
+        write_client_frame(
+            &mut client,
+            &ClientFrame::Input(vec![b'p'; rig_hold::MAX_FRAME_LEN])
+        )
+        .is_ok()
+    );
+    assert!(list_sessions(&layout).is_ok_and(|s| matches!(s.as_slice(), [info] if info.attached)));
+    drop(client);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let detached = loop {
+        if list_sessions(&layout).is_ok_and(|s| matches!(s.as_slice(), [info] if !info.attached)) {
+            break true;
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert!(stop_session(&layout, "full", IO_TIMEOUT).is_ok());
+    assert!(handle.join().is_ok());
+    assert!(
+        detached,
+        "disconnected client still listed under PTY pressure"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stop_escalates_after_the_session_leader_exits() {
+    let home = TempRigHome::new("jobs");
+    let layout = home.layout();
+    let script = r#"read -r _; set -m; sh -c 'trap "" HUP; echo READY; sleep 1; touch escaped'; :"#;
+    let mut config =
+        HolderConfig::new("jobs", "sh", vec!["-c".into(), script.into()]).with_cwd(home.path());
+    config.stop_grace = Duration::from_millis(150);
+    let Ok(mut holder) = start_detached(&layout, &config, &rig_hold_bin()) else {
+        std::process::abort();
+    };
+    let mut client = connect_client(&layout, "jobs", 80, 24);
+    assert!(write_client_frame(&mut client, &ClientFrame::Input(vec![b'\n'])).is_ok());
+    read_until_contains(&mut client, "READY");
+    let result = stop_session(&layout, "jobs", Duration::from_millis(900));
+    assert!(
+        holder
+            .wait()
+            .is_ok_and(|status| status.code() == Some(128 + libc::SIGHUP))
+    );
+    assert!(
+        result.is_ok(),
+        "launcher must preserve the configured grace: {result:?}"
+    );
+    thread::sleep(Duration::from_millis(1100));
+    assert!(
+        !home.path().join("escaped").exists(),
+        "foreground job survived stop"
+    );
+}
+
+#[test]
+fn holder_exit_does_not_unlink_a_rebound_socket() -> io::Result<()> {
+    let home = TempRigHome::new("rebind");
+    let layout = home.layout();
+    let config = HolderConfig::new("rebind", "sh", vec!["-c".into(), "read -r _".into()]);
+    let handle = spawn_holder_thread(layout.clone(), config);
+    let mut client = connect_client(&layout, "rebind", 80, 24);
+    let path = layout.socket_path("rebind").map_err(io::Error::other)?;
+    fs::rename(&path, home.path().join("old.sock"))?;
+    let _replacement = UnixListener::bind(&path)?;
+    write_client_frame(&mut client, &ClientFrame::Input(vec![b'\n']))?;
+    handle
+        .join()
+        .map_err(|_| io::Error::other("holder panicked"))?
+        .map_err(io::Error::other)?;
+    UnixStream::connect(path)?;
+    Ok(())
+}
+
+#[test]
+fn stop_timeout_leaves_the_owner_in_charge_of_cleanup() -> io::Result<()> {
+    let home = TempRigHome::new("timeout");
+    let layout = home.layout();
+    layout.ensure_dirs().map_err(io::Error::other)?;
+    let terminal = layout.socket_path("wedged").map_err(io::Error::other)?;
+    let control = layout.control_path("wedged").map_err(io::Error::other)?;
+    let lock = layout.lock_path("wedged").map_err(io::Error::other)?;
+    let owner = fs::File::create(&lock)?;
+    owner.lock()?;
+    let service = UnixListener::bind(&terminal)?;
+    let admin = UnixListener::bind(&control)?;
+    let result = stop_session(&layout, "wedged", Duration::from_millis(30));
+    if !matches!(result, Err(HoldError::Io(ref err)) if matches!(err.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock))
+    {
+        return Err(io::Error::other(format!(
+            "expected timeout, got {result:?}"
+        )));
+    }
+    let _service = UnixStream::connect(&terminal)?;
+    let _admin = UnixStream::connect(&control)?;
+    drop((admin, service));
+    if !matches!(
+        stop_session(&layout, "wedged", IO_TIMEOUT),
+        Err(HoldError::AlreadyHeld(_))
+    ) {
+        return Err(io::Error::other(
+            "reclaimed sockets while the name was locked",
+        ));
+    }
+    drop(owner);
+    stop_session(&layout, "wedged", IO_TIMEOUT).map_err(io::Error::other)?;
+    if terminal.exists() || control.exists() || lock.exists() {
+        return Err(io::Error::other("stale session was not reclaimed"));
+    }
+    Ok(())
+}
+
+#[test]
+fn stop_cannot_remove_a_replacement_while_the_old_holder_is_unreaped() {
+    let home = TempRigHome::new("reuse");
+    let layout = home.layout();
+    let Ok(lock) = layout.lock_path("reuse") else {
+        std::process::abort();
+    };
+    let Ok(sock) = layout.socket_path("reuse") else {
+        std::process::abort();
+    };
+    let config = HolderConfig::new(
+        "reuse",
+        "sh",
+        vec!["-c".into(), "read -r _; echo READY; read -r _".into()],
+    );
+    let first = start_detached(&layout, &config, &rig_hold_bin());
+    assert!(first.is_ok(), "library launch failed: {first:?}");
+    let Ok(mut first) = first else {
+        return;
+    };
+    let deadline = Instant::now() + IO_TIMEOUT;
+    let mut client = connect_client(&layout, "reuse", 80, 24);
+    assert!(write_client_frame(&mut client, &ClientFrame::Input(vec![b'\n'])).is_ok());
+    read_until_contains(&mut client, "READY");
+    let old_layout = layout.clone();
+    let stop = thread::spawn(move || stop_session(&old_layout, "reuse", Duration::from_secs(2)));
+    while lock.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let config = HolderConfig::new("reuse", "sh", vec!["-c".into(), "read -r _".into()]);
+    let second = spawn_holder_thread(layout.clone(), config);
+    let mut replacement = connect_client(&layout, "reuse", 80, 24);
+    let result = stop.join();
+    let still_serving = sock.exists();
+    assert!(first.wait().is_ok());
+    assert!(write_client_frame(&mut replacement, &ClientFrame::Input(vec![b'\n'])).is_ok());
+    assert!(matches!(second.join(), Ok(Ok(0))));
+    assert!(matches!(result, Ok(Ok(()))), "stop: {result:?}");
+    assert!(still_serving, "stop unlinked the replacement's socket");
+}
+
+#[test]
 fn cli_start_survives_sighup_list_reports_state_and_stop_cleans_up() {
     let home = TempRigHome::new("cli");
     let layout = home.layout();
@@ -720,6 +929,57 @@ fn cli_start_survives_sighup_list_reports_state_and_stop_cleans_up() {
     let sock = layout.socket_path("demo");
     assert!(sock.is_ok_and(|p| !p.exists()));
     assert!(list_sessions(&layout).is_ok_and(|s| s.is_empty()));
+}
+
+#[test]
+fn cli_attach_flushes_a_backpressured_paste_before_detaching() {
+    let home = TempRigHome::new("prefix");
+    let layout = home.layout();
+    assert!(layout.ensure_dirs().is_ok());
+    let Ok(path) = layout.socket_path("prefix") else {
+        std::process::abort();
+    };
+    let Ok(listener) = UnixListener::bind(path) else {
+        std::process::abort();
+    };
+    let Ok(mut attach) = Command::new(rig_hold_bin())
+        .args(["attach", "prefix"])
+        .env(RIG_HOME_ENV, home.path())
+        .stdin(Stdio::piped())
+        .spawn()
+    else {
+        std::process::abort();
+    };
+    let Some(mut stdin) = attach.stdin.take() else {
+        std::process::abort();
+    };
+    let Ok((mut stream, _)) = listener.accept() else {
+        std::process::abort();
+    };
+    assert!(stream.set_read_timeout(Some(IO_TIMEOUT)).is_ok());
+    let paste_len = 4 * rig_hold::MAX_FRAME_LEN;
+    let writer = thread::spawn(move || {
+        stdin.write_all(&vec![b'p'; paste_len])?;
+        stdin.write_all(&[0x1c, 0x1c])
+    });
+    thread::sleep(Duration::from_millis(250));
+    let mut wire = Vec::new();
+    assert!(stream.read_to_end(&mut wire).is_ok());
+    assert!(matches!(writer.join(), Ok(Ok(()))));
+    assert!(attach.wait().is_ok_and(|status| status.success()));
+    let mut decoder = rig_hold::FrameDecoder::new();
+    decoder.push(&wire);
+    assert!(matches!(
+        decoder.next_client_frame(),
+        Ok(Some(ClientFrame::Resize { .. }))
+    ));
+    let mut received = 0;
+    while let Ok(Some(ClientFrame::Input(bytes))) = decoder.next_client_frame() {
+        received += bytes.len();
+        assert!(bytes.iter().all(|&byte| byte == b'p'));
+    }
+    assert_eq!(received, paste_len);
+    assert!(!decoder.has_buffered_bytes());
 }
 
 #[test]

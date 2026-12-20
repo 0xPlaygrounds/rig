@@ -10,7 +10,9 @@
 //!
 //! let layout = HoldLayout::from_env()?;
 //! let config = HolderConfig::new("dev", "sh", Vec::new());
-//! start_detached(&layout, &config)?;
+//! let mut holder = start_detached(&layout, &config, std::path::Path::new("/usr/bin/rig-hold"))?;
+//! // Other work can run here while the session is active.
+//! holder.wait()?;
 //! # Ok::<(), rig_hold::HoldError>(())
 //! ```
 

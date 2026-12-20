@@ -17,13 +17,12 @@ pub enum AttachOutcome {
 
 #[cfg(unix)]
 mod unix {
-    use std::collections::VecDeque;
     use std::io::{self, Read as _, Write as _};
     use std::os::fd::{AsRawFd as _, RawFd};
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use signal_hook::SigId;
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGWINCH};
@@ -157,7 +156,20 @@ mod unix {
         }
     }
 
+    const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+    #[derive(PartialEq, Eq)]
+    enum Input {
+        Open,
+        Detaching,
+        Broken,
+    }
+
     /// Attach the current process's terminal to the held session `name`.
+    ///
+    /// Two seconds without socket write progress, or two seconds flushing
+    /// input after recognizing a detach, returns a timed-out I/O error. An
+    /// unknown prefix may still reach the program; input is not retried.
     ///
     /// # Errors
     ///
@@ -184,33 +196,61 @@ mod unix {
         let mut raw_guard = RawModeGuard::enter(stdin_fd)?;
         let mut signals = AttachSignals::install()?;
 
-        let mut out_queue: VecDeque<u8> = VecDeque::new();
+        let mut out_queue = Vec::new();
         let (cols, rows) = query_terminal_size(stdout_fd, stdin_fd);
-        enqueue_client_frame(&ClientFrame::Resize { cols, rows }, &mut out_queue);
-        flush_socket(&mut stream, &mut out_queue)?;
+        encode_client_frame(&ClientFrame::Resize { cols, rows }, &mut out_queue);
 
         let mut decoder = FrameDecoder::new();
         let mut filter = DetachFilter::new();
         let mut stdin_eof = false;
+        let mut input = Input::Open;
+        let mut deadline = None;
         let mut stdout = io::stdout();
 
         loop {
-            let now = Instant::now();
-            if let Some(byte) = filter.flush_expired(now) {
-                let mut wire = Vec::with_capacity(6);
-                encode_data_frame(&[byte], &mut wire);
-                out_queue.extend(wire);
-                flush_socket(&mut stream, &mut out_queue)?;
-            }
-
             if signals.terminate.load(Ordering::SeqCst) {
                 return Ok(AttachOutcome::Detached);
             }
-
-            if signals.winch.swap(false, Ordering::SeqCst) {
-                let (cols, rows) = query_terminal_size(stdout_fd, stdin_fd);
-                enqueue_client_frame(&ClientFrame::Resize { cols, rows }, &mut out_queue);
-                flush_socket(&mut stream, &mut out_queue)?;
+            let now = Instant::now();
+            if deadline.is_some_and(|end| now >= end) {
+                if input == Input::Broken {
+                    return Err(HoldError::Disconnected);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "socket write timed out; some input may still reach the program",
+                )
+                .into());
+            }
+            if input == Input::Open
+                && let Some(byte) = filter.flush_expired(now)
+            {
+                encode_data_frame(&[byte], &mut out_queue);
+            }
+            if !out_queue.is_empty() {
+                let pending = out_queue.len();
+                if flush_socket(&mut stream, &mut out_queue).is_err() {
+                    // A broken write side does not invalidate queued output or
+                    // Exit. Drain one read per poll turn, with a fixed deadline.
+                    input = Input::Broken;
+                    out_queue.clear();
+                    deadline = Some(now + WRITE_TIMEOUT);
+                } else if out_queue.is_empty() {
+                    deadline = None;
+                } else if deadline.is_none() || (input == Input::Open && out_queue.len() < pending)
+                {
+                    deadline = Some(now + WRITE_TIMEOUT);
+                }
+            }
+            if out_queue.is_empty() {
+                if input == Input::Detaching {
+                    return Ok(AttachOutcome::Detached);
+                }
+                if input == Input::Open && signals.winch.swap(false, Ordering::SeqCst) {
+                    let (cols, rows) = query_terminal_size(stdout_fd, stdin_fd);
+                    encode_client_frame(&ClientFrame::Resize { cols, rows }, &mut out_queue);
+                    deadline = Some(now + WRITE_TIMEOUT);
+                }
             }
 
             let mut pollfds = Vec::with_capacity(3);
@@ -228,7 +268,7 @@ mod unix {
                 events: sock_events,
                 revents: 0,
             });
-            let stdin_idx = if !stdin_eof {
+            let stdin_idx = if input == Input::Open && !stdin_eof && out_queue.is_empty() {
                 let idx = pollfds.len();
                 pollfds.push(libc::pollfd {
                     fd: stdin_fd,
@@ -240,7 +280,14 @@ mod unix {
                 None
             };
 
-            let timeout_ms = match filter.next_timeout(Instant::now()) {
+            let now = Instant::now();
+            let filter_timeout = if input == Input::Open {
+                filter.next_timeout(now)
+            } else {
+                None
+            };
+            let write_timeout = deadline.map(|end| end.saturating_duration_since(now));
+            let timeout_ms = match filter_timeout.into_iter().chain(write_timeout).min() {
                 None => -1,
                 Some(dur) => {
                     let ms = dur.as_millis();
@@ -270,47 +317,36 @@ mod unix {
                 signals.drain_pipe();
             }
 
-            if let Some(sock_pfd) = pollfds.get(1) {
-                if (sock_pfd.revents & libc::POLLOUT) != 0 {
-                    flush_socket(&mut stream, &mut out_queue)?;
-                }
-                if (sock_pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
-                    let mut buf = [0u8; 8192];
-                    let mut eof = false;
-                    loop {
-                        match stream.read(&mut buf) {
-                            Ok(0) => {
-                                eof = true;
-                                break;
-                            }
-                            Ok(n) => {
-                                decoder.push(buf.get(..n).unwrap_or_default());
-                            }
-                            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                            Err(_) => return Err(HoldError::Disconnected),
-                        }
-                    }
-
-                    while let Some(frame) =
-                        decoder.next_server_frame().map_err(HoldError::Protocol)?
+            if let Some(sock_pfd) = pollfds.get(1)
+                && (sock_pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+            {
+                let mut buf = [0u8; 8192];
+                match stream.read(&mut buf) {
+                    Ok(0) => return Err(HoldError::Disconnected),
+                    Ok(n) => decoder.push(buf.get(..n).unwrap_or_default()),
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                        ) =>
                     {
-                        match frame {
-                            ServerFrame::Output(bytes) => {
-                                stdout.write_all(&bytes)?;
-                                stdout.flush()?;
-                            }
-                            ServerFrame::Exit(code) => {
-                                if let Some(guard) = &mut raw_guard {
-                                    guard.program_exited_cleanly();
-                                }
-                                return Ok(AttachOutcome::Exited(code));
-                            }
-                        }
+                        continue;
                     }
+                    Err(_) => return Err(HoldError::Disconnected),
+                }
 
-                    if eof {
-                        return Err(HoldError::Disconnected);
+                while let Some(frame) = decoder.next_server_frame().map_err(HoldError::Protocol)? {
+                    match frame {
+                        ServerFrame::Output(bytes) => {
+                            stdout.write_all(&bytes)?;
+                            stdout.flush()?;
+                        }
+                        ServerFrame::Exit(code) => {
+                            if let Some(guard) = &mut raw_guard {
+                                guard.program_exited_cleanly();
+                            }
+                            return Ok(AttachOutcome::Exited(code));
+                        }
                     }
                 }
             }
@@ -334,47 +370,24 @@ mod unix {
                 } else {
                     let count = usize::try_from(n).unwrap_or(0);
                     let chunk = buf.get(..count).unwrap_or_default();
-                    match filter.feed(chunk, Instant::now()) {
-                        FilterOutcome::Forward(bytes) => {
-                            if !bytes.is_empty() {
-                                let mut wire = Vec::with_capacity(5 + bytes.len());
-                                encode_data_frame(&bytes, &mut wire);
-                                out_queue.extend(wire);
-                                flush_socket(&mut stream, &mut out_queue)?;
-                            }
-                        }
+                    let bytes = match filter.feed(chunk, Instant::now()) {
+                        FilterOutcome::Forward(bytes) => bytes,
                         FilterOutcome::Detach(prefix) => {
-                            if !prefix.is_empty() {
-                                let mut wire = Vec::with_capacity(5 + prefix.len());
-                                encode_data_frame(&prefix, &mut wire);
-                                out_queue.extend(wire);
-                                let _ = flush_socket(&mut stream, &mut out_queue);
-                            }
-                            return Ok(AttachOutcome::Detached);
+                            input = Input::Detaching;
+                            prefix
                         }
+                    };
+                    if !bytes.is_empty() {
+                        encode_data_frame(&bytes, &mut out_queue);
                     }
                 }
             }
         }
     }
 
-    fn enqueue_client_frame(frame: &ClientFrame, out_queue: &mut VecDeque<u8>) {
-        let mut wire = Vec::new();
-        encode_client_frame(frame, &mut wire);
-        out_queue.extend(wire);
-    }
-
-    fn flush_socket(
-        stream: &mut UnixStream,
-        out_queue: &mut VecDeque<u8>,
-    ) -> Result<(), HoldError> {
+    fn flush_socket(stream: &mut UnixStream, out_queue: &mut Vec<u8>) -> Result<(), HoldError> {
         while !out_queue.is_empty() {
-            let (front, _) = out_queue.as_slices();
-            if front.is_empty() {
-                out_queue.make_contiguous();
-                continue;
-            }
-            match stream.write(front) {
+            match stream.write(out_queue) {
                 Ok(0) => return Err(HoldError::Disconnected),
                 Ok(n) => {
                     out_queue.drain(..n);

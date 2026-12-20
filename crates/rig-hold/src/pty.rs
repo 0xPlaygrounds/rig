@@ -1,23 +1,21 @@
 //! Pseudo-terminal allocation and child process management on Unix.
 //!
-//! Uses `libc` directly (matching the workspace's existing PTY and process
-//! helpers) so the child starts in its own session with the PTY slave as its
-//! controlling terminal and its own process group.
+//! The child starts in its own session with the PTY slave as its controlling
+//! terminal and its own process group.
 
 #[cfg(unix)]
 mod unix {
     use std::ffi::OsString;
-    use std::fs::{self, File, OpenOptions};
+    use std::fs::File;
     use std::io::{self, Read as _, Write as _};
     use std::os::fd::{AsRawFd as _, RawFd};
-    use std::os::unix::fs::OpenOptionsExt as _;
     use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
 
-    /// Internal environment variable passed from `start` to `run` for readiness
-    /// signaling; always stripped before spawning the held program.
-    pub(crate) const READY_FD_ENV: &str = "RIG_HOLD_READY_FD";
+    use rustix::fs::{Mode, OFlags, open};
+    use rustix::process::{Pid, Signal};
+    use rustix::{process, pty, stdio, termios};
 
     /// Default `TERM` value when the holder's environment has none.
     pub(crate) const DEFAULT_TERM: &str = "xterm-256color";
@@ -32,7 +30,6 @@ mod unix {
     pub(crate) struct PtyChild {
         master: File,
         child: Child,
-        pid: u32,
         size: (u16, u16),
     }
 
@@ -43,26 +40,36 @@ mod unix {
             args: &[OsString],
             cwd: Option<&Path>,
         ) -> io::Result<Self> {
-            let master = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(libc::O_NOCTTY)
-                .open("/dev/ptmx")?;
-            let slave_path = slave_of(&master)?;
+            // Open both ends close-on-exec, including during concurrent spawns.
+            let flags = OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC;
+            let master = File::from(open("/dev/ptmx", flags | OFlags::NONBLOCK, Mode::empty())?);
+            pty::grantpt(&master)?;
+            pty::unlockpt(&master)?;
+            #[cfg(target_os = "netbsd")]
+            let path = {
+                // rustix exposes grantpt/unlockpt but not ptsname on NetBSD.
+                let mut bytes = [0u8; 128];
+                // SAFETY: bytes is writable for the full length passed to ptsname_r.
+                let rc = unsafe {
+                    libc::ptsname_r(master.as_raw_fd(), bytes.as_mut_ptr().cast(), bytes.len())
+                };
+                if rc != 0 {
+                    return Err(io::Error::from_raw_os_error(rc));
+                }
+                std::ffi::CStr::from_bytes_until_nul(&bytes)
+                    .map_err(io::Error::other)?
+                    .to_owned()
+            };
+            #[cfg(not(target_os = "netbsd"))]
+            let path = pty::ptsname(&master, Vec::new())?;
+            let slave = File::from(open(path, flags, Mode::empty())?);
             apply_winsize(&master, DEFAULT_COLS, DEFAULT_ROWS)?;
-
-            let slave = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(libc::O_NOCTTY)
-                .open(&slave_path)?;
 
             let mut cmd = Command::new(program);
             cmd.args(args);
             if let Some(dir) = cwd {
                 cmd.current_dir(dir);
             }
-            cmd.env_remove(READY_FD_ENV);
             let has_term = std::env::var_os("TERM").is_some_and(|v| !v.is_empty());
             if !has_term {
                 cmd.env("TERM", DEFAULT_TERM);
@@ -72,9 +79,8 @@ mod unix {
                 .stdout(Stdio::from(slave.try_clone()?))
                 .stderr(Stdio::from(slave));
 
-            // SAFETY: runs in the forked child before `exec` and calls only
-            // async-signal-safe libc functions (`sigemptyset`, `sigprocmask`,
-            // `signal`, `setsid`, `ioctl(TIOCSCTTY)`).
+            // SAFETY: after fork, reset signals and make the slave installed
+            // on fd 0 our controlling terminal without allocating or locking.
             unsafe {
                 cmd.pre_exec(|| {
                     let mut empty: libc::sigset_t = std::mem::zeroed();
@@ -92,12 +98,8 @@ mod unix {
                     ] {
                         libc::signal(sig, libc::SIG_DFL);
                     }
-                    if libc::setsid() == -1 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    if libc::ioctl(0, libc::TIOCSCTTY, 0) == -1 {
-                        return Err(io::Error::last_os_error());
-                    }
+                    process::setsid()?;
+                    process::ioctl_tiocsctty(stdio::stdin())?;
                     Ok(())
                 });
             }
@@ -107,20 +109,11 @@ mod unix {
             // holder keeps no open slave descriptors.
             drop(cmd);
 
-            set_nonblocking(master.as_raw_fd())?;
-            let pid = child.id();
-
             Ok(Self {
                 master,
                 child,
-                pid,
                 size: (DEFAULT_COLS, DEFAULT_ROWS),
             })
-        }
-
-        /// Child PID (also its session ID and initial process group ID).
-        pub(crate) fn pid(&self) -> u32 {
-            self.pid
         }
 
         /// Raw file descriptor of the non-blocking PTY master.
@@ -164,131 +157,118 @@ mod unix {
             Ok(Some(code))
         }
 
-        /// Send `SIGHUP` (and `SIGCONT`) to the program's process group and
-        /// the PTY foreground process group.
+        pub(crate) fn has_jobs(&self) -> bool {
+            #[cfg(target_os = "linux")]
+            {
+                jobs(Pid::from_child(&self.child)).next().is_some()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                false
+            }
+        }
+
         pub(crate) fn hang_up(&self) {
-            // SAFETY: `tcgetpgrp` reads the foreground pgrp of an open PTY fd.
-            let foreground = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
-            let own = i32::try_from(self.pid).unwrap_or(0);
-            for group in [foreground, own] {
-                if group > 0 {
-                    // SAFETY: `kill` takes plain integers; negative pid signals the group.
-                    unsafe {
-                        libc::kill(-group, libc::SIGHUP);
-                        libc::kill(-group, libc::SIGCONT);
-                    }
-                }
-            }
+            self.signal(&[Signal::HUP, Signal::CONT]);
         }
 
-        /// Send `SIGKILL` to the program's process group, foreground group,
-        /// and any remaining processes in its session.
         pub(crate) fn kill_all(&self) {
-            // SAFETY: `tcgetpgrp` reads the foreground pgrp of an open PTY fd.
-            let foreground = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
-            let own = i32::try_from(self.pid).unwrap_or(0);
-            for group in [foreground, own] {
-                if group > 0 {
-                    // SAFETY: `kill` takes plain integers; negative pid signals the group.
+            self.signal(&[Signal::KILL]);
+        }
+
+        /// Only called before reaping the child, which pins its process group ID.
+        fn signal(&self, signals: &[Signal]) {
+            let own = Pid::from_child(&self.child);
+            #[cfg(any(
+                target_os = "linux",
+                target_vendor = "apple",
+                target_os = "freebsd",
+                target_os = "netbsd"
+            ))]
+            let foreground = {
+                // SAFETY: only inspect the open master. An orphaned PTY can report zero.
+                let raw = unsafe { libc::tcgetpgrp(self.master_fd()) };
+                if raw > 1 && raw != own.as_raw_pid() {
+                    Pid::from_raw(raw)
+                } else {
+                    None
+                }
+            };
+            #[cfg(target_os = "linux")]
+            signal_jobs(own, foreground, signals);
+            for &signal in signals {
+                #[cfg(any(target_vendor = "apple", target_os = "freebsd", target_os = "netbsd"))]
+                if foreground.is_some() {
+                    #[cfg(target_os = "netbsd")]
+                    let request = libc::_IO(b't'.into(), 95); // TIOCSIG from sys/ttycom.h
+                    #[cfg(not(target_os = "netbsd"))]
+                    let request = libc::TIOCSIG as libc::c_ulong;
+                    // SAFETY: TIOCSIG targets the PTY's current foreground group, not a saved PID.
                     unsafe {
-                        libc::kill(-group, libc::SIGKILL);
+                        libc::ioctl(self.master_fd(), request, signal.as_raw());
                     }
                 }
-            }
-            if own > 0 {
-                for pid in processes_in_session(own) {
-                    // SAFETY: `kill` takes plain integers.
-                    unsafe {
-                        libc::kill(pid, libc::SIGKILL);
-                    }
-                }
+                let _ = process::kill_process_group(own, signal);
             }
         }
     }
 
-    /// Unlock `master` and resolve the path to its slave device.
-    fn slave_of(master: &File) -> io::Result<String> {
-        let fd = master.as_raw_fd();
-        let mut name = [0 as libc::c_char; 128];
-        // SAFETY: `grantpt` and `unlockpt` operate on an open PTY master fd;
-        // `ptsname_r` writes a NUL-terminated path into `name`.
-        let failed = unsafe {
-            libc::grantpt(fd) != 0
-                || libc::unlockpt(fd) != 0
-                || libc::ptsname_r(fd, name.as_mut_ptr(), name.len()) != 0
-        };
-        if failed {
-            return Err(io::Error::last_os_error());
-        }
-        let bytes: Vec<u8> = name
-            .iter()
-            .take_while(|&&byte| byte != 0)
-            .map(|&byte| byte.to_ne_bytes().first().copied().unwrap_or_default())
-            .collect();
-        String::from_utf8(bytes).map_err(io::Error::other)
+    // Linux kernel threads in /proc can have session ID 0. That is not a
+    // rustix Pid, so compare the raw result without constructing one.
+    #[cfg(target_os = "linux")]
+    fn in_session(pid: Pid, session: Pid) -> bool {
+        // SAFETY: getsid only inspects the supplied numeric process ID.
+        unsafe { libc::getsid(pid.as_raw_pid()) == session.as_raw_pid() }
     }
 
-    /// Apply `TIOCSWINSZ` to `master`.
+    #[cfg(target_os = "linux")]
+    fn jobs(session: Pid) -> impl Iterator<Item = Pid> {
+        std::fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(move |entry| {
+                let pid = Pid::from_raw(entry.file_name().to_str()?.parse().ok()?)?;
+                (pid != session && in_session(pid, session)).then_some(pid)
+            })
+    }
+
+    /// Pin each candidate, then recheck membership before signalling. The leader's
+    /// process group is already covered, even when pidfds are unavailable.
+    #[cfg(target_os = "linux")]
+    fn signal_jobs(session: Pid, foreground: Option<Pid>, signals: &[Signal]) {
+        let all = signals.contains(&Signal::KILL);
+        if !all && foreground.is_none() {
+            return;
+        }
+        for pid in jobs(session) {
+            let Ok(fd) = process::pidfd_open(pid, process::PidfdFlags::empty()) else {
+                continue;
+            };
+            // SAFETY: as with getsid, a numeric result need not be a valid Pid.
+            let group = unsafe { libc::getpgid(pid.as_raw_pid()) };
+            if group <= 0
+                || group == session.as_raw_pid()
+                || (!all && group != Pid::as_raw(foreground))
+                || !in_session(pid, session)
+            {
+                continue;
+            }
+            for &signal in signals {
+                let _ = process::pidfd_send_signal(&fd, signal);
+            }
+        }
+    }
+
     fn apply_winsize(master: &File, cols: u16, rows: u16) -> io::Result<()> {
-        let ws = libc::winsize {
+        let size = termios::Winsize {
             ws_row: rows,
             ws_col: cols,
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
-        // SAFETY: `TIOCSWINSZ` reads a single `winsize` from `&ws`.
-        if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &ws) } == -1 {
-            return Err(io::Error::last_os_error());
-        }
+        termios::tcsetwinsize(master, size)?;
         Ok(())
-    }
-
-    /// Mark an open file descriptor non-blocking.
-    pub(crate) fn set_nonblocking(fd: RawFd) -> io::Result<()> {
-        // SAFETY: `fcntl(F_GETFL/F_SETFL)` on a valid open descriptor.
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            if flags == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            if libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) == -1 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(())
-    }
-
-    /// Set `FD_CLOEXEC` on an open file descriptor.
-    pub(crate) fn set_cloexec(fd: RawFd) -> io::Result<()> {
-        // SAFETY: `fcntl(F_GETFD/F_SETFD)` on a valid open descriptor.
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFD);
-            if flags == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            if libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) == -1 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(())
-    }
-
-    /// Find all processes belonging to session `session` via `/proc` on Linux.
-    fn processes_in_session(session: i32) -> Vec<i32> {
-        let Ok(entries) = fs::read_dir("/proc") else {
-            return Vec::new();
-        };
-        entries
-            .flatten()
-            .filter_map(|entry| {
-                let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
-                let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-                let (_, rest) = stat.rsplit_once(')')?;
-                // Field 3 after `)` is session ID (0: state, 1: ppid, 2: pgrp, 3: sid).
-                let sid: i64 = rest.split_whitespace().nth(3)?.parse().ok()?;
-                (sid == i64::from(session)).then_some(i32::try_from(pid).ok()?)
-            })
-            .collect()
     }
 }
 

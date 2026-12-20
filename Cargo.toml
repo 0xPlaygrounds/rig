@@ -360,6 +360,7 @@ url = "2"
 # Decoding the user and password of a session database URL.
 percent-encoding = "2"
 rusqlite = "0.32"
+rustix = "1.1.4"
 scylla = "1"
 schemars = "1"
 serde = "1.0.181"

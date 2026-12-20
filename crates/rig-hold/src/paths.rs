@@ -2,7 +2,7 @@
 //!
 //! Held terminal sockets live at `$RIG_HOME/link/services/term-<name>.sock`
 //! (mode `0600`) inside `link/` and `link/services/` directories created with
-//! mode `0700`. Internal lock and state files live in `$RIG_HOME/link/hold/`
+//! mode `0700`. Internal locks and control sockets live in `$RIG_HOME/link/hold/`
 //! so `link/services/` contains only service sockets.
 
 use std::env;
@@ -115,7 +115,7 @@ impl HoldLayout {
         self.link_dir().join("services")
     }
 
-    /// `$RIG_HOME/link/hold` for holder locks and state (mode `0700`).
+    /// `$RIG_HOME/link/hold` for holder locks and control sockets (mode `0700`).
     pub fn hold_dir(&self) -> PathBuf {
         self.link_dir().join("hold")
     }
@@ -142,14 +142,14 @@ impl HoldLayout {
         Ok(self.hold_dir().join(format!("{name}.lock")))
     }
 
-    /// `$RIG_HOME/link/hold/<name>.state`.
+    /// Local-only control socket `$RIG_HOME/link/hold/<name>.sock`.
     ///
     /// # Errors
     ///
     /// Returns [`HoldError::InvalidName`] if `name` is invalid.
-    pub fn state_path(&self, name: &str) -> Result<PathBuf, HoldError> {
+    pub fn control_path(&self, name: &str) -> Result<PathBuf, HoldError> {
         validate_name(name)?;
-        Ok(self.hold_dir().join(format!("{name}.state")))
+        Ok(self.hold_dir().join(format!("{name}.sock")))
     }
 
     /// Create `link/`, `link/services/`, and `link/hold/` with mode `0700`.
@@ -171,9 +171,10 @@ fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-        if !dir.exists() {
-            fs::DirBuilder::new().mode(0o700).create(dir)?;
-        }
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
     #[cfg(not(unix))]

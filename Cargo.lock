@@ -15258,7 +15258,9 @@ dependencies = [
  "crossterm",
  "libc",
  "ratatui",
+ "rustix 1.1.4",
  "signal-hook 0.4.6",
+ "socket2 0.6.3",
  "thiserror 2.0.21",
 ]
 

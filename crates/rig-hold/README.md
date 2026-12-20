@@ -9,6 +9,12 @@ defaulting to `~/.rig`). `link/` and `link/services/` are created with mode
 `0700`, and each socket is created with mode `0600`. Session names match
 `[a-z0-9-]{1,59}`.
 
+Each holder owns a name lock and a private control socket in
+`$RIG_HOME/link/hold/`. Only the terminal socket is forwarded. `list` and
+`stop` contact the holder directly instead of reading PID files. When upgrading,
+exit older sessions through `attach` and restart them. They have no control
+socket, so the new `list` skips them and `stop` cannot manage them.
+
 ## Commands
 
 ```text
@@ -37,14 +43,31 @@ rig-hold attach NAME
 Attach the current terminal in raw mode: stdin bytes go to the program, output
 goes to stdout, and `SIGWINCH` is forwarded as resize frames. Press `Ctrl+\`
 (`0x1c`) twice within one second to detach while leaving the program running.
-Restores the terminal on every exit path.
+If the socket stops accepting input for two seconds, or the final detach
+flush takes longer than two seconds, `attach` reports an error and restores
+the terminal. This assumes stdout is draining. Some input may already have
+reached the program; check before resending.
 
 ```text
 rig-hold stop NAME
 ```
-Stop the held session by asking the program to exit (`SIGHUP` to its process
-group and foreground job, followed by `SIGKILL` after a 2-second grace period)
-and removing the socket.
+Ask the holder to stop the program (`SIGHUP` to its process group and
+foreground job, then `SIGKILL` after a 2-second grace period). The holder
+acknowledges shutdown after releasing the name. If the holder is unresponsive,
+`stop` reports an error instead of signaling a saved PID or unlinking a live
+socket. A timed-out request may still complete.
+
+Stopping separate job-control groups is best effort. On Linux it requires
+`/proc` and kernel support for pidfds. Apple, FreeBSD and NetBSD use the
+PTY to signal its foreground job. Other systems signal only the held
+leader’s process group rather than risk targeting a reused group ID.
+
+## Library launcher
+
+Pass a trusted path to the matching `rig-hold` binary as the third argument to
+`start_detached(&layout, &config, executable)`. The launcher waits for readiness
+and returns a `std::process::Child`. A long-lived caller should reap it with
+`wait` or `try_wait` once the session exits. The CLI uses its own binary.
 
 ## Protocol
 
@@ -67,6 +90,13 @@ Rules:
   change and redraw).
 - Multiple clients may attach at once; all attached clients receive output and
   the last resize wins.
+- When the PTY is full the holder pauses socket reads rather than truncating
+  input frames. `attach` pauses stdin in turn and flushes preceding input before
+  detaching. If a socket write makes no progress for two seconds, or flushing
+  after a recognized detach takes more than two seconds, `attach` reports a
+  timeout and disconnects without stopping the program. An unknown prefix of
+  the paste may still reach the program. Check its state before sending more
+  input; `attach` does not retry the paste.
 - Each client has a bounded outbound queue (256 KiB by default); a slow client
   that falls behind is dropped so it never stalls the program or other clients.
 
