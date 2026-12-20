@@ -2119,32 +2119,30 @@ pub(crate) fn reply_order<'a>(
         return order;
     }
     let anything = Touches::default();
-    // An agent's detached calls keep their place before its reply's, oldest first.
-    let mut earlier: HashMap<Entity, Vec<_>> = HashMap::new();
+    // A call its reply left behind still waits for that reply's conflicting
+    // calls, oldest first, and for no other reply's.
+    let mut left: HashMap<(Entity, EffectId), Vec<_>> = HashMap::new();
     if conflicts {
         for call in replies {
             if let Some(detached) = call.detached
                 && let Some(winner) = detached.winner(call.entity, replies)
                 && !winner.settled
             {
-                earlier
-                    .entry(detached.agent)
+                left.entry((detached.agent, detached.reply))
                     .or_default()
                     .push((detached.first, winner));
             }
         }
     }
-    let mut sequences = Vec::new();
+    let mut sequences: Vec<_> = left
+        .into_iter()
+        .map(|((agent, _), calls)| (agent, calls, None))
+        .collect();
     for (&TurnOf(agent), state, calls, _) in turns {
-        let Some(reply) = state.reply else { continue };
-        let before = earlier.remove(&agent).unwrap_or_default();
-        sequences.push((agent, before, Some((reply, calls))));
+        if let Some(reply) = state.reply {
+            sequences.push((agent, Vec::new(), Some((reply, calls))));
+        }
     }
-    sequences.extend(
-        earlier
-            .into_iter()
-            .map(|(agent, before)| (agent, before, None)),
-    );
     for (agent, mut sequence, reply) in sequences {
         sequence.sort_unstable_by_key(|(id, _)| *id);
         if let Some((reply, calls)) = reply {
@@ -2214,8 +2212,9 @@ pub struct Foreground;
 
 /// On a tool call that outlived its reply. The model was answered with a
 /// receipt naming the original effect id. The call is no longer [`CallOf`]
-/// its old turn but still [`ForAgent`] its agent, and it keeps its place in
-/// the order conflicting calls run in. Once it settles its result is delivered
+/// its old turn but still [`ForAgent`] its agent, and it keeps its place
+/// among its own reply's conflicting calls; a later reply's calls do not
+/// wait for it. Once it settles its result is delivered
 /// to its agent as a message, which starts a turn if the agent is idle,
 /// and this is removed. A stop of its agent that reaches the agents below
 /// it, or the exit, cancels it; its agent then reads that it was stopped
@@ -2224,7 +2223,9 @@ pub struct Foreground;
 #[component(on_insert = super::stage::moved::<Detached>)]
 pub struct Detached {
     agent: Entity,
-    // The first promise fixes conflict order even if a later effect replaces it.
+    // The reply and the first promise fix conflict order, within that reply,
+    // even if a later effect replaces the call.
+    reply: EffectId,
     first: EffectId,
     others: Vec<EffectId>,
     stopped: bool,
@@ -2236,9 +2237,10 @@ impl Detached {
         self.agent
     }
 
-    fn new(agent: Entity, first: EffectId) -> Self {
+    fn new(agent: Entity, reply: EffectId, first: EffectId) -> Self {
         Self {
             agent,
+            reply,
             first,
             others: Vec::new(),
             stopped: false,
@@ -2258,6 +2260,7 @@ impl Detached {
         if let Some(mut prior) = winner.get_mut::<Self>() {
             if self.first < prior.first {
                 std::mem::swap(&mut self.first, &mut prior.first);
+                prior.reply = self.reply;
             }
             prior.others.push(self.first);
             prior.others.extend(self.others);
@@ -2623,7 +2626,7 @@ pub(crate) fn commit_replies(
                 let call = slot.call.entity;
                 let id = slot.id;
                 commands.queue(move |world: &mut World| {
-                    Detached::new(agent, id).attach(world, call);
+                    Detached::new(agent, reply, id).attach(world, call);
                 });
             }
             commands.entity(turn).try_remove::<Overdue>();

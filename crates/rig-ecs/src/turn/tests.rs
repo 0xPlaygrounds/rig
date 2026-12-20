@@ -816,31 +816,30 @@ fn user_steer_detaches_a_running_call() {
     assert!(h.app.world().get::<Detached>(entity).is_some());
 }
 
+/// A call left running holds back no call of a later reply, even one it
+/// conflicts with: each reply orders only its own calls.
 #[test]
-fn later_conflicting_call_waits_for_a_detached_one() {
+fn a_later_replys_call_does_not_wait_for_one_left_running() {
     let model = Model::from_stream_turns([
         step_turn(&["c1"]),
         step_turn(&["c2"]),
         text_turn("both left running"),
-        text_turn("heard of c1"),
         text_turn("heard of c2"),
+        text_turn("heard of c1"),
     ]);
     let mut h = need!(with_patience(&model, Some(Duration::ZERO)));
     h.start_first("start work");
     h.run_until_ended();
     h.app.update();
     assert_eq!(model.request_count(), 3);
-    assert_eq!(h.started_ids(), ["c1"]);
-    assert!(h.unsettled_call("c2").is_some());
-
-    h.finish_started(0, "c1 ok");
-    h.run_until_started(2);
     assert_eq!(h.started_ids(), ["c1", "c2"]);
+
     h.finish_started(1, "c2 ok");
     let agent = h.agent;
     h.run_until(|world| conversation_mentions(world, agent, "c2 ok"));
-    assert!(conversation_mentions(h.app.world(), h.agent, "c1 ok"));
-    assert!(conversation_mentions(h.app.world(), h.agent, "c2 ok"));
+    assert!(h.unsettled_call("c1").is_some());
+    h.finish_started(0, "c1 ok");
+    h.run_until(|world| conversation_mentions(world, agent, "c1 ok"));
 }
 
 /// A handler tool that touches no file and answers at once.
@@ -853,16 +852,14 @@ crate::test_support::test_tool!(
     call(self, _, _) => Ok("aside ok".to_owned())
 );
 
-/// A writer of anything left running holds back the agent's later calls
-/// that may read what it writes, and not a call that touches no file.
+/// A writer of anything holds back the calls after it in its reply that
+/// may read what it writes, running or left behind, and not a call that
+/// touches no file.
 #[test]
-fn a_call_that_touches_nothing_runs_beside_a_detached_writer() {
+fn a_call_that_touches_nothing_runs_beside_a_writer_of_its_reply() {
     let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("s1", "slow", serde_json::json!({})),
-            MockStreamEvent::final_response_with_default_usage(),
-        ],
-        vec![
             MockStreamEvent::tool_call("a1", "aside", serde_json::json!({})),
             MockStreamEvent::tool_call("q1", "quick", serde_json::json!({})),
             MockStreamEvent::final_response_with_default_usage(),
@@ -879,10 +876,10 @@ fn a_call_that_touches_nothing_runs_beside_a_detached_writer() {
     h.deliver("start work", DeliveryMode::Steer);
     h.run_until_ended();
     h.app.update();
-    assert_eq!(model.request_count(), 3);
+    assert_eq!(model.request_count(), 2);
     assert!(h.unsettled_call("s1").is_some());
     let requests = model.requests();
-    let results = tool_results_in(need!(requests.get(2)));
+    let results = tool_results_in(need!(requests.get(1)));
     let read = |id: &str| {
         let found = results.iter().find(|(call, ..)| call == id);
         found.map(|(_, _, text)| text.clone()).unwrap_or_default()
