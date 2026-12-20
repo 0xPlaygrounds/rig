@@ -1804,8 +1804,8 @@ fn a_driver_sends_a_message_mid_turn_and_reads_the_answer() {
 fn state_marks_only_the_agent_with_a_detached_call_as_working() {
     let model = Model::from_stream_turns([calls("c1", "wait", json!({})), reply("Waiting.")]);
     let mut run = JsonTestRun::new(&model);
-    run.app
-        .insert_resource(Patience(Some(std::time::Duration::ZERO)));
+    let after = std::time::Duration::ZERO;
+    NudgePlugin { after }.install(run.app.world_mut());
     run.send_text("Wait.");
     run.wait_kind("turn_end");
     let world = run.app.world_mut();

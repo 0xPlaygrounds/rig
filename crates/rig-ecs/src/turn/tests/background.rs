@@ -297,3 +297,49 @@ fn stop_never_adopts_or_cancels_a_foreign_winner() {
     assert_eq!(*mode, DeliveryMode::Inform);
     assert!(!text.contains("private"));
 }
+
+/// The nudges posted so far.
+#[derive(Resource, Default)]
+struct Nudges(usize);
+
+fn count_nudges(_: On<Add<crate::nudge::Nudge>>, mut nudges: ResMut<Nudges>) {
+    nudges.0 += 1;
+}
+
+/// A reply answered in time gets no nudge, so no model call is made with
+/// nothing to read; and one nudge frees a reply, however many of its calls
+/// are unfinished.
+#[test]
+fn an_answered_reply_is_never_nudged_and_an_unanswered_one_once() {
+    let model = Model::from_stream_turns([
+        vec![
+            MockStreamEvent::tool_call("q1", "quick", serde_json::json!({})),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+        text_turn("done"),
+    ]);
+    let after = Duration::from_millis(40);
+    let mut h = need!(with_patience(&model, Some(after)));
+    h.app.init_resource::<Nudges>().add_observer(count_nudges);
+    h.app.add_tool(Quick);
+    h.deliver("start", DeliveryMode::Steer);
+    h.run_until_ended();
+    std::thread::sleep(after * 3);
+    for _ in 0..8 {
+        h.app.update();
+    }
+    assert_eq!(h.app.world().resource::<Nudges>().0, 0);
+    assert_eq!(model.request_count(), 2);
+    assert!(h.app.world().get::<ActiveTurn>(h.agent).is_none());
+
+    let model = Model::from_stream_turns([step_turn(&["a", "b"]), text_turn("carrying on")]);
+    let mut h = need!(with_patience(&model, Some(Duration::ZERO)));
+    h.app.init_resource::<Nudges>().add_observer(count_nudges);
+    h.start_first("start");
+    h.run_until_ended();
+    for _ in 0..8 {
+        h.app.update();
+    }
+    assert_eq!(h.app.world().resource::<Nudges>().0, 1);
+    assert_eq!(model.request_count(), 2);
+}

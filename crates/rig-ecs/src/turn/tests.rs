@@ -19,8 +19,8 @@ use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_core::tool::ToolResult;
 
 use super::{
-    Detached, Fed, Foreground, ModelRequest, Patience, StreamDelta, TurnCall, feed,
-    stream_partials, write_unstreamed,
+    Detached, Fed, Foreground, ModelRequest, StreamDelta, TurnCall, feed, stream_partials,
+    write_unstreamed,
 };
 use crate::AgentPlugin;
 use crate::agent::{ActiveTurn, CallOf, Conversation, StopTurn, TurnFailure, TurnOutcome};
@@ -643,7 +643,9 @@ fn with_patience(
     patience: Option<Duration>,
 ) -> Option<TurnHarness> {
     let mut h = TurnHarness::new(model)?;
-    h.app.insert_resource(Patience(patience));
+    if let Some(after) = patience {
+        crate::nudge::NudgePlugin { after }.install(h.app.world_mut());
+    }
     Some(h)
 }
 

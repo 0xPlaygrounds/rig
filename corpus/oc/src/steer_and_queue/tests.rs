@@ -33,9 +33,6 @@ fn start(
         .add_plugins((AgentPlugin, SessionLogPlugin, PickPlugin, SteerQueuePlugin))
         .add_open_tool("shell", "Run a command.", ToolOptions::default(), shell)
         .init_resource::<Shells>()
-        // A reply waits for its calls as long as they take, so only a
-        // steering message can free the turn here.
-        .insert_resource(Patience(None))
         .init_resource::<Thinking>()
         .add_systems(AgentPass, think.in_set(Stage::Gate))
         .init_resource::<Ended>()

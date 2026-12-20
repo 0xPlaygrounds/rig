@@ -7,9 +7,10 @@
 //! calls are [`ToolRequest`] effects that run side by side unless their
 //! [`Footprint`]s conflict ([`Waiting`]); once all settled, their results go
 //! back in call order and the next `TurnCall` is spawned. A reply waits for
-//! its calls no longer than [`Patience`], or until a steering message comes: a call
+//! its calls until a steering message comes, whoever sends it: a call
 //! unfinished then is [`Detached`], answered with a receipt, and its result
-//! reaches its agent as a message when it settles.
+//! reaches its agent as a message when it settles. The kernel keeps no
+//! clock; [`NudgePlugin`](crate::nudge::NudgePlugin) is one.
 //!
 //! A failed call gets the [`RetryPolicy`]'s [`RetryVerdict`] in Arrive,
 //! which Review may edit or act on; Commit then backs off ([`Backoff`]) and
@@ -1844,7 +1845,6 @@ pub(crate) fn commit_turn_calls(
     mut turns: Query<(&TurnOf, &mut Recovery, &mut Turn, Option<&TurnOutcome>)>,
     mut agents: Query<Answered>,
     inboxes: Inboxes,
-    patience: Res<Patience>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
@@ -1881,17 +1881,6 @@ pub(crate) fn commit_turn_calls(
                         state.reply = Some(effect.id());
                         let reply = (effect.id(), asked);
                         spawn_reply(&mut commands, (agent, turn), reply, response);
-                        if let Some(patience) = patience.0 {
-                            let reply = effect.id();
-                            commands.delayed().duration(patience).queue(
-                                move |world: &mut World| {
-                                    let running = |turn: &Turn| turn.reply == Some(reply);
-                                    if world.get::<Turn>(turn).is_some_and(running) {
-                                        world.entity_mut(turn).insert(Overdue(reply));
-                                    }
-                                },
-                            );
-                        }
                     }
                     continue;
                 }
@@ -2183,24 +2172,6 @@ pub(crate) fn reply_order<'a>(
     }
     order
 }
-
-/// How long a reply's tool calls keep their agent from its next model call.
-/// An unfinished call can be [`Detached`] once started or queued behind
-/// conflicting work. Holds and [`Foreground`] keep it with the reply.
-/// `None` waits for every call unless a steering message comes.
-#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Patience(pub Option<Duration>);
-
-impl Default for Patience {
-    fn default() -> Self {
-        Self(Some(Duration::from_secs(15)))
-    }
-}
-
-/// On a turn whose running reply, the one it names, outlasted [`Patience`].
-#[derive(Component)]
-#[component(on_insert = super::stage::moved::<Overdue>)]
-pub(crate) struct Overdue(EffectId);
 
 /// On a tool call its agent asked to wait for, such as a wait for another
 /// agent: its reply waits for it however long it takes. Mark calls in
@@ -2498,37 +2469,29 @@ pub(crate) fn reply_calls_if(
 /// settled that pass's effects. Until then, the mark of each call that
 /// settled says its result, for a restart.
 pub(crate) fn commit_replies(
-    mut turns: Query<(
-        Entity,
-        &TurnOf,
-        &mut Turn,
-        &Calls,
-        Option<&TurnOutcome>,
-        Option<&Overdue>,
-    )>,
+    mut turns: Query<(Entity, &TurnOf, &mut Turn, &Calls, Option<&TurnOutcome>)>,
     replies: Query<ReplyCall, With<Decision>>,
     mut agents: Query<&mut Conversation>,
     inboxes: Inboxes,
     mut commands: Commands,
 ) {
-    for (turn, &TurnOf(agent), mut state, calls, ending, overdue) in &mut turns {
+    for (turn, &TurnOf(agent), mut state, calls, ending) in &mut turns {
         let Some(reply) = state.reply else {
             continue;
         };
         let calls: Vec<_> = reply_slots(reply, calls, &replies).collect();
         // A turn going on leaves its unfinished calls behind, started or not,
-        // held or not, once the reply is overdue or a steering message waits,
-        // from the user, another agent, a watch or a late result. What a
+        // held or not, once a steering message waits, from the user, another
+        // agent, a watch, a late result or the nudge. What a
         // call does is not changed by it: nothing is skipped or released. A
         // call with its answer in hand is waited for: a result is never
         // traded for a receipt.
-        let overdue = overdue.is_some_and(|overdue| overdue.0 == reply);
         let steering = inboxes.steering(agent);
         let leaves = |call: &ReplyCallItem| {
             call.outcome.is_none() && !call.foreground && call.agent.is_some_and(|of| of.0 == agent)
         };
         if ending.is_none()
-            && (overdue || steering)
+            && steering
             && calls.iter().any(|slot| !slot.call.settled)
             && calls
                 .iter()
@@ -2558,7 +2521,6 @@ pub(crate) fn commit_replies(
                     Detached::new(agent, reply, id).attach(world, call);
                 });
             }
-            commands.entity(turn).try_remove::<Overdue>();
             commands.spawn(turn_call(turn, agent));
             continue;
         }

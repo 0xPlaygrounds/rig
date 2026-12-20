@@ -209,9 +209,10 @@ wait a provider may ask for (60 seconds by default). The 30-second cap stays.
 A model that calls a tool it does not have three times in a turn fails the
 turn. `[tools] max_unavailable_calls` changes that.
 
-A reply normally waits up to 15 seconds for its tool calls. Change the wait
-with `[tools] patience_secs`. If the remaining calls can run in the background,
-the model gets a receipt for each and can continue. A call left behind goes
+A reply waits for its tool calls until a steering message comes: yours,
+another agent's, a watch firing, a late result, or the nudge Rig posts when a
+call has been unfinished for 15 seconds (`[tools] patience_secs`). The model
+then gets a receipt for each unfinished call and can continue. A call left behind goes
 on as it was: one that waits for another call of its reply still runs after
 it, and one held for approval stays held. `wait` or a joined task keeps the
 reply open. Steering lets the reply's unfinished calls continue in the

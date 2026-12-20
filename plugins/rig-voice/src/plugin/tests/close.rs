@@ -124,8 +124,8 @@ fn close_cannot_cancel_a_tool_that_outlived_its_turn() -> Result<(), String> {
     use rig_harness_test_support::calls;
     let (mut app, wakes) = session(&MemoryStore::default(), true);
     let model = Model::from_stream_turns([calls("slow", "read", json!({})), reply("waiting")]);
+    NudgePlugin { after: Duration::ZERO }.install(app.world_mut());
     app.insert_resource(scripted_models([("test/slow", &model)]))
-        .insert_resource(Patience(Some(Duration::ZERO)))
         .add_open_tool(
             "read",
             "Wait for a decision.",

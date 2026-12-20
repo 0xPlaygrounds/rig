@@ -32,6 +32,7 @@ pub mod effects;
 pub mod fork;
 pub mod inbox;
 pub mod model;
+pub mod nudge;
 pub mod prompt;
 pub mod requests;
 pub mod restore;
@@ -79,6 +80,7 @@ pub mod prelude {
         ChoiceKind, ChoiceTaken, ConnectWording, Connection, ModelChoice, ModelRefused, Models,
         ReasoningSetting, SetModel, SetReasoning,
     };
+    pub use crate::nudge::{Nudge, NudgePlugin};
     pub use crate::prompt::{AgentSections, PromptSection, SectionOf};
     pub use crate::requests::{RequestOf, Requests};
     pub use crate::restore::{CarryOn, Interrupted, Restored, SavedKeys};
@@ -100,9 +102,9 @@ pub mod prelude {
         ToolOptions, ToolRequest, WorldToolsExt,
     };
     pub use crate::turn::{
-        Adapted, Backoff, Detached, Exiting, FirstStreamed, Foreground, ModelRequest, Patience,
-        Rebuilt, Recovery, ReportedUsage, RetryVerdict, SentTo, SideCall, StreamDelta,
-        StreamTiming, TurnCall,
+        Adapted, Backoff, Detached, Exiting, FirstStreamed, Foreground, ModelRequest, Rebuilt,
+        Recovery, ReportedUsage, RetryVerdict, SentTo, SideCall, StreamDelta, StreamTiming,
+        TurnCall,
     };
     pub use crate::{AgentPlugin, AppPluginExt};
     pub use rig_core::conversation::{
@@ -252,7 +254,6 @@ impl Plugin for AgentPlugin {
             .init_resource::<Wake>()
             .init_resource::<model::Models>()
             .init_resource::<retry::RetryPolicy>()
-            .init_resource::<turn::Patience>()
             .init_resource::<tools::UnavailableCalls>()
             .add_message::<Notice>()
             .add_message::<session_log::ConversationChanged>()
