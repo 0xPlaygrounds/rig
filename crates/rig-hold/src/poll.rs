@@ -1,8 +1,11 @@
 //! Fixed poll slots: disabling a descriptor never shifts a later slot.
 
 use std::collections::VecDeque;
-use std::io::{self, BufRead};
-use std::os::fd::RawFd;
+use std::io::{self, BufRead, Read};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 /// `None` ignores even hangups. A present fd with no interests still reports them.
@@ -61,6 +64,63 @@ pub(crate) fn flush(
         }
     }
     Ok(())
+}
+
+/// A pollable wakeup. Flags record meaning; pipe bytes only interrupt the wait.
+pub(crate) struct Signals {
+    ids: Vec<signal_hook::SigId>,
+    reader: UnixStream,
+}
+
+impl Signals {
+    pub(crate) fn install(signals: &[(i32, Option<&Arc<AtomicBool>>)]) -> io::Result<Self> {
+        let (reader, writer) = UnixStream::pair()?;
+        reader.set_nonblocking(true)?;
+        writer.set_nonblocking(true)?;
+        // Own each registration immediately so a later failure rolls it back.
+        let mut guard = Self {
+            ids: Vec::with_capacity(2 * signals.len()),
+            reader,
+        };
+        // A handler must set its flag before waking the reader.
+        for &(signal, flag) in signals {
+            if let Some(flag) = flag {
+                guard
+                    .ids
+                    .push(signal_hook::flag::register(signal, Arc::clone(flag))?);
+            }
+        }
+        for &(signal, _) in signals {
+            guard.ids.push(signal_hook::low_level::pipe::register(
+                signal,
+                writer.try_clone()?,
+            )?);
+        }
+        Ok(guard)
+    }
+
+    pub(crate) fn fd(&self) -> RawFd {
+        self.reader.as_raw_fd()
+    }
+
+    pub(crate) fn drain_pipe(&mut self) {
+        loop {
+            match self.reader.read(&mut [0; 64]) {
+                Ok(0) => break,
+                Ok(_) => (),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+impl Drop for Signals {
+    fn drop(&mut self) {
+        for id in self.ids.drain(..) {
+            signal_hook::low_level::unregister(id);
+        }
+    }
 }
 
 #[cfg(test)]

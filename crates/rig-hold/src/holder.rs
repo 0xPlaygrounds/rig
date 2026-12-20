@@ -67,7 +67,7 @@ impl HolderConfig {
 mod unix {
     use std::collections::VecDeque;
     use std::io::{self, Read, Write as _};
-    use std::os::fd::{AsRawFd, RawFd};
+    use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt as _;
     use std::path::Path;
@@ -77,12 +77,11 @@ mod unix {
     use std::time::{Duration, Instant};
 
     use rustix::process::{Pid, Signal, kill_process};
-    use signal_hook::SigId;
     use signal_hook::consts::{SIGCHLD, SIGHUP, SIGINT, SIGTERM};
 
     use crate::HoldError;
     use crate::paths::{HoldLayout, validate_name};
-    use crate::poll::{flush, slot, wait};
+    use crate::poll::{Signals, flush, slot, wait};
     use crate::protocol::{ClientFrame, FrameDecoder, data_header, encode_exit};
     use crate::pty::PtyChild;
     use crate::state::{Binding, Control};
@@ -103,69 +102,6 @@ mod unix {
 
     /// Maximum time to flush queued exit frames to clients before closing.
     const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
-
-    /// RAII guard that unregisters all `signal-hook` handlers on drop.
-    struct SignalGuard {
-        ids: Vec<SigId>,
-        read_end: UnixStream,
-        stop_requested: Arc<AtomicBool>,
-    }
-
-    impl SignalGuard {
-        fn install() -> io::Result<Self> {
-            let (read_end, write_end) = UnixStream::pair()?;
-            read_end.set_nonblocking(true)?;
-            write_end.set_nonblocking(true)?;
-
-            let stop_requested = Arc::new(AtomicBool::new(false));
-            let mut ids = Vec::with_capacity(6);
-
-            ids.push(signal_hook::flag::register(
-                SIGTERM,
-                Arc::clone(&stop_requested),
-            )?);
-            ids.push(signal_hook::flag::register(
-                SIGINT,
-                Arc::clone(&stop_requested),
-            )?);
-
-            for sig in [SIGCHLD, SIGTERM, SIGINT, SIGHUP] {
-                let writer = write_end.try_clone()?;
-                ids.push(signal_hook::low_level::pipe::register(sig, writer)?);
-            }
-
-            Ok(Self {
-                ids,
-                read_end,
-                stop_requested,
-            })
-        }
-
-        fn fd(&self) -> RawFd {
-            self.read_end.as_raw_fd()
-        }
-
-        fn drain_pipe(&mut self) {
-            let mut buf = [0u8; 64];
-            loop {
-                match self.read_end.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(_) => continue,
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
-            }
-        }
-    }
-
-    impl Drop for SignalGuard {
-        fn drop(&mut self) {
-            for id in self.ids.drain(..) {
-                signal_hook::low_level::unregister(id);
-            }
-        }
-    }
 
     #[derive(PartialEq, Eq)]
     enum ClientState {
@@ -464,7 +400,13 @@ mod unix {
         let lock = Binding::acquire(layout, &config.name)?;
         let admin = lock.bind(layout.control_path(&config.name)?, &config.name)?;
         let listener = lock.bind(layout.socket_path(&config.name)?, &config.name)?;
-        let mut signals = SignalGuard::install()?;
+        let stop_requested = Arc::new(AtomicBool::new(false));
+        let mut signals = Signals::install(&[
+            (SIGCHLD, None),
+            (SIGTERM, Some(&stop_requested)),
+            (SIGINT, Some(&stop_requested)),
+            (SIGHUP, None),
+        ])?;
         let mut pty = PtyChild::spawn(&config.program, &config.args, config.cwd.as_deref())?;
 
         if let Err(error) = ready() {
@@ -591,7 +533,7 @@ mod unix {
                     &admin,
                     clients.iter().any(|c| c.state == ClientState::Attached),
                 );
-            if matches!(phase, Running) && (stop || signals.stop_requested.load(Ordering::SeqCst)) {
+            if matches!(phase, Running) && (stop || stop_requested.load(Ordering::SeqCst)) {
                 pty.hang_up();
                 phase = Grace(Instant::now());
             }

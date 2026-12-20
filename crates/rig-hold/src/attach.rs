@@ -25,13 +25,12 @@ mod unix {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    use signal_hook::SigId;
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGWINCH};
 
     use crate::HoldError;
     use crate::detach::{DetachFilter, FilterOutcome};
     use crate::paths::{HoldLayout, validate_name};
-    use crate::poll::{flush, slot, wait};
+    use crate::poll::{Signals, flush, slot, wait};
     use crate::protocol::{FrameDecoder, ServerFrame, data_header, encode_resize};
 
     use super::AttachOutcome;
@@ -96,66 +95,6 @@ mod unix {
         }
     }
 
-    struct AttachSignals {
-        ids: Vec<SigId>,
-        read_end: UnixStream,
-        winch: Arc<AtomicBool>,
-        terminate: Arc<AtomicBool>,
-    }
-
-    impl AttachSignals {
-        fn install() -> io::Result<Self> {
-            let (read_end, write_end) = UnixStream::pair()?;
-            read_end.set_nonblocking(true)?;
-            write_end.set_nonblocking(true)?;
-
-            let winch = Arc::new(AtomicBool::new(false));
-            let terminate = Arc::new(AtomicBool::new(false));
-            let mut ids = Vec::with_capacity(8);
-
-            ids.push(signal_hook::flag::register(SIGWINCH, Arc::clone(&winch))?);
-            for sig in [SIGTERM, SIGINT, SIGHUP] {
-                ids.push(signal_hook::flag::register(sig, Arc::clone(&terminate))?);
-            }
-            for sig in [SIGWINCH, SIGTERM, SIGINT, SIGHUP] {
-                let writer = write_end.try_clone()?;
-                ids.push(signal_hook::low_level::pipe::register(sig, writer)?);
-            }
-
-            Ok(Self {
-                ids,
-                read_end,
-                winch,
-                terminate,
-            })
-        }
-
-        fn fd(&self) -> RawFd {
-            self.read_end.as_raw_fd()
-        }
-
-        fn drain_pipe(&mut self) {
-            let mut buf = [0u8; 64];
-            loop {
-                match self.read_end.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(_) => continue,
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
-            }
-        }
-    }
-
-    impl Drop for AttachSignals {
-        fn drop(&mut self) {
-            for id in self.ids.drain(..) {
-                signal_hook::low_level::unregister(id);
-            }
-        }
-    }
-
     const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
     #[derive(PartialEq, Eq)]
@@ -194,7 +133,14 @@ mod unix {
         let stdin_fd = io::stdin().as_raw_fd();
         let stdout_fd = io::stdout().as_raw_fd();
         let mut raw_guard = RawModeGuard::enter(stdin_fd)?;
-        let mut signals = AttachSignals::install()?;
+        let winch = Arc::new(AtomicBool::new(false));
+        let terminate = Arc::new(AtomicBool::new(false));
+        let mut signals = Signals::install(&[
+            (SIGWINCH, Some(&winch)),
+            (SIGTERM, Some(&terminate)),
+            (SIGINT, Some(&terminate)),
+            (SIGHUP, Some(&terminate)),
+        ])?;
 
         let (cols, rows) = query_terminal_size(stdout_fd, stdin_fd);
         let mut out_queue = VecDeque::from(encode_resize(cols, rows));
@@ -207,7 +153,7 @@ mod unix {
         let mut stdout = io::stdout();
 
         loop {
-            if signals.terminate.load(Ordering::SeqCst) {
+            if terminate.load(Ordering::SeqCst) {
                 return Ok(AttachOutcome::Detached);
             }
             let now = Instant::now();
@@ -246,7 +192,7 @@ mod unix {
                 if input == Input::Detaching {
                     return Ok(AttachOutcome::Detached);
                 }
-                if input == Input::Open && signals.winch.swap(false, Ordering::SeqCst) {
+                if input == Input::Open && winch.swap(false, Ordering::SeqCst) {
                     let (cols, rows) = query_terminal_size(stdout_fd, stdin_fd);
                     out_queue.extend(encode_resize(cols, rows));
                     deadline = Some(now + WRITE_TIMEOUT);
