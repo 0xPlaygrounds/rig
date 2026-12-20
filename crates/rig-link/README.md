@@ -1,6 +1,6 @@
 # rig-link
 
-`rig-link` runs one foreground daemon per `RIG_HOME` (default `~/.rig`). It
+`rig-link` requires Unix. It runs one foreground daemon per `RIG_HOME` (default `~/.rig`). It
 connects private Unix sockets over authenticated iroh streams. Only this crate
 links iroh. Services and clients speak their own protocols, not iroh or Rust.
 

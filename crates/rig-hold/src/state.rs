@@ -29,7 +29,9 @@ mod unix {
     use std::fs::{self, File, TryLockError};
     use std::io::{self, Read as _, Write as _};
     use std::os::fd::{AsRawFd as _, OwnedFd};
-    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
+    use std::os::unix::fs::{
+        FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+    };
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -37,7 +39,7 @@ mod unix {
     use socket2::{Domain, SockAddr, Socket, Type};
 
     use crate::HoldError;
-    use crate::paths::{HoldLayout, parse_socket_name, set_private_file_mode};
+    use crate::paths::{HoldLayout, parse_socket_name};
     use crate::poll::slot;
 
     use super::SessionInfo;
@@ -142,7 +144,7 @@ mod unix {
                 identity: identity(&path)?,
                 path,
             };
-            set_private_file_mode(&listener.path)?;
+            fs::set_permissions(&listener.path, fs::Permissions::from_mode(0o600))?;
             listener.handle.set_nonblocking(true)?;
             Ok(listener)
         }

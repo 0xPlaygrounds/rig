@@ -9,7 +9,7 @@ description = "Authenticated streams between Rig Unix sockets over iroh"
 [lints]
 workspace = true
 
-[dependencies]
+[target.'cfg(unix)'.dependencies]
 anyhow.workspace = true
 base64.workspace = true
 getrandom = { workspace = true, features = ["std"] }

@@ -8,10 +8,9 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rig_hold::{
-    ClientFrame, HoldLayout, HolderConfig, MAX_FRAME_LEN, RIG_HOME_ENV, ServerFrame,
-    start_detached, write_client_frame, write_server_frame,
-};
+#[cfg(target_os = "linux")]
+use rig_hold::{ClientFrame, HolderConfig, start_detached, write_client_frame};
+use rig_hold::{HoldLayout, MAX_FRAME_LEN, RIG_HOME_ENV, ServerFrame, write_server_frame};
 
 const BIN: &str = env!("CARGO_BIN_EXE_rig-hold");
 const WAIT: Duration = Duration::from_secs(6);

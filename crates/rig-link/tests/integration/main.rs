@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD as BASE64};
 use iroh::{Endpoint, EndpointAddr, RelayMode, endpoint::presets};

@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! An iroh daemon for forwarding opaque streams to local Unix sockets.
 //!
 //! ```no_run
