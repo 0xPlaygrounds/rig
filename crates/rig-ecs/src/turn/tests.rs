@@ -1076,32 +1076,39 @@ fn a_steer_skips_no_call() {
     assert_eq!(h.started_ids(), ["c1", "c2", "c3"]);
 }
 
+/// Whoever sends a steering message, it frees the turn as the user's
+/// does, and skips no call.
 #[test]
-fn agent_steer_does_not_skip_unstarted_calls() {
-    let model = Model::from_stream_turns([step_turn(&["c1", "c2"]), text_turn("all done")]);
-    let mut h = need!(TurnHarness::new(&model));
+fn another_agents_steer_frees_the_turn_and_skips_no_call() {
+    let model = Model::from_stream_turns([
+        step_turn(&["c1", "c2"]),
+        text_turn("noted"),
+        text_turn("heard of c1"),
+        text_turn("heard of c2"),
+    ]);
+    let mut h = need!(with_patience(&model, None));
 
     h.start_first("run two steps");
     assert_eq!(h.started_ids(), ["c1"]);
 
-    // Background subagent report arrives with DeliveryMode::Steer.
+    // A subagent's report arrives with DeliveryMode::Steer while c1 runs.
     h.deliver_msg(
         Deliver::new(h.agent, "subagent finished", DeliveryMode::Steer)
             .with_author(Author::agent("sub-1", None)),
     );
-    h.app.update();
-
-    h.finish_started(0, "c1 ok");
-    h.run_until_started(2);
-    assert_eq!(h.started_ids(), ["c1", "c2"]);
-
-    h.finish_started(1, "c2 ok");
     h.run_until_ended();
 
     assert_eq!(model.request_count(), 2);
     let requests = model.requests();
     let second = need!(requests.get(1), "expected second model request");
-    assert_tool_results(second, &[("c1", false, "c1 ok"), ("c2", false, "c2 ok")]);
+    let results = tool_results_in(second);
+    assert_eq!(results.len(), 2);
+    assert!(
+        results
+            .iter()
+            .all(|(_, failed, text)| !failed && text.contains("Not finished yet")),
+        "{results:?}"
+    );
     let texts = user_texts_in(second);
     assert!(
         texts
@@ -1109,6 +1116,10 @@ fn agent_steer_does_not_skip_unstarted_calls() {
             .is_some_and(|t| t.contains("subagent finished")),
         "{texts:?}"
     );
+
+    h.finish_started(0, "c1 ok");
+    h.run_until_started(2);
+    assert_eq!(h.started_ids(), ["c1", "c2"]);
 }
 
 #[test]

@@ -575,12 +575,11 @@ impl Inboxes<'_, '_> {
             })
     }
 
-    /// Whether `agent` accepted a user steering message not yet given to its
-    /// model.
-    pub(crate) fn user_steering(&self, agent: Entity) -> bool {
-        self.pending(agent).any(|(_, _, message)| {
-            message.mode == DeliveryMode::Steer && message.author.kind == AuthorKind::User
-        })
+    /// Whether `agent` accepted a steering message, whoever sent it, not
+    /// yet given to its model.
+    pub(crate) fn steering(&self, agent: Entity) -> bool {
+        self.pending(agent)
+            .any(|(_, _, message)| message.mode == DeliveryMode::Steer)
     }
 
     /// A steer carries the turn on before anything queued. Inform messages

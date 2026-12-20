@@ -7,7 +7,7 @@
 //! calls are [`ToolRequest`] effects that run side by side unless their
 //! [`Footprint`]s conflict ([`Waiting`]); once all settled, their results go
 //! back in call order and the next `TurnCall` is spawned. A reply waits for
-//! its calls no longer than [`Patience`], or until the user steers: a call
+//! its calls no longer than [`Patience`], or until a steering message comes: a call
 //! unfinished then is [`Detached`], answered with a receipt, and its result
 //! reaches its agent as a message when it settles.
 //!
@@ -2187,7 +2187,7 @@ pub(crate) fn reply_order<'a>(
 /// How long a reply's tool calls keep their agent from its next model call.
 /// An unfinished call can be [`Detached`] once started or queued behind
 /// conflicting work. Holds and [`Foreground`] keep it with the reply.
-/// `None` waits for every call unless the user steers.
+/// `None` waits for every call unless a steering message comes.
 #[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Patience(pub Option<Duration>);
 
@@ -2517,12 +2517,13 @@ pub(crate) fn commit_replies(
         };
         let calls: Vec<_> = reply_slots(reply, calls, &replies).collect();
         // A turn going on leaves its unfinished calls behind, started or not,
-        // held or not, once the reply is overdue or the user steers. What a
+        // held or not, once the reply is overdue or a steering message waits,
+        // from the user, another agent, a watch or a late result. What a
         // call does is not changed by it: nothing is skipped or released. A
         // call with its answer in hand is waited for: a result is never
         // traded for a receipt.
         let overdue = overdue.is_some_and(|overdue| overdue.0 == reply);
-        let steering = inboxes.user_steering(agent);
+        let steering = inboxes.steering(agent);
         let leaves = |call: &ReplyCallItem| {
             call.outcome.is_none() && !call.foreground && call.agent.is_some_and(|of| of.0 == agent)
         };
