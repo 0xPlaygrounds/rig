@@ -397,9 +397,9 @@ fn is_key(action: &Action, code: KeyCode, modifiers: KeyModifiers) -> bool {
 /// every key: one filter of the terminal view's keys.
 pub(crate) fn keys(world: &mut World) {
     let first = world.resource::<PendingInput>().0.first().cloned();
-    let (code, modifiers) = match first {
+    let (code, modifiers, kind) = match first {
         Some(KeyInput::Event(Event::Key(key))) if key.kind != KeyEventKind::Release => {
-            (key.code, key.modifiers)
+            (key.code, key.modifiers, key.kind)
         }
         Some(KeyInput::Event(Event::Paste(text))) => {
             // A paste is text for a prompt, and never a row of commands.
@@ -431,7 +431,9 @@ pub(crate) fn keys(world: &mut World) {
             state.picking().is_none() && state.answering().is_none()
         };
         if is_prefix && quiet {
-            world.resource_mut::<Menu>().0 = Some(Mode::Column { selected: 0 });
+            if kind != KeyEventKind::Repeat {
+                world.resource_mut::<Menu>().0 = Some(Mode::Column { selected: 0 });
+            }
             taken(world);
         }
         return;
@@ -439,6 +441,7 @@ pub(crate) fn keys(world: &mut World) {
     world.resource_mut::<Said>().0 = None;
     let next = match mode {
         // The prefix twice is the key itself, for the input.
+        Mode::Column { .. } if is_prefix && kind == KeyEventKind::Repeat => Some(mode),
         Mode::Column { .. } if is_prefix => {
             world.write_message(RequestRedraw);
             return;

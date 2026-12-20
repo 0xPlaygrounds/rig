@@ -516,6 +516,25 @@ fn even_a_paste_without_submit_is_bound_to_its_original_route() {
 }
 
 #[test]
+fn a_guarded_paste_rejects_an_expanded_replacement_before_dispatch() {
+    let (mut app, _) = view_app();
+    type_text(&mut app, "draft");
+    let append_enter = |mut events: ResMut<PendingInput>| {
+        if matches!(events.0.first(), Some(KeyInput::Event(Event::Paste(_)))) {
+            events
+                .0
+                .push(KeyInput::Event(Event::Key(KeyCode::Enter.into())));
+        }
+    };
+    app.add_systems(TuiKeys, append_enter.in_set(InputSystems::Filter));
+    assert!(dispatch_input(app.world_mut(), submit("private")).is_err());
+    assert!(app.world().resource::<PendingInput>().0.is_empty());
+    app.update();
+    assert_eq!(typed(&app), "draft");
+    assert!(accepted(&app).is_empty());
+}
+
+#[test]
 fn implicit_enter_does_not_follow_focus_changed_by_its_own_filter() {
     let (mut app, _) = view_app();
     let panel = search_panel(&mut app);
@@ -536,6 +555,28 @@ fn implicit_enter_does_not_follow_focus_changed_by_its_own_filter() {
         Some("unrelated")
     );
     assert!(accepted(&app).is_empty());
+}
+
+#[test]
+fn a_release_goes_to_the_agent_that_received_the_press() {
+    use crossterm::event::KeyEventKind;
+    #[derive(Resource, Default)]
+    struct Heard(Vec<(Option<Entity>, bool)>);
+    let (mut app, agent) = view_app();
+    let other = spawn_root(app.world_mut(), Conversation::default()).id();
+    app.insert_resource(ShownAgent(Some(agent)))
+        .init_resource::<Heard>()
+        .add_key_binding(
+            KeyBinding::new(KeyPress::ctrl(' '), "Talk").with_releases(),
+            |key: On<KeyPressed>, mut heard: ResMut<Heard>| heard.0.push((key.agent, key.released)),
+        );
+    crate::tests::key_events(&mut app, "ctrl+space", KeyEventKind::Press);
+    app.insert_resource(ShownAgent(Some(other)));
+    crate::tests::key_events(&mut app, "ctrl+space", KeyEventKind::Release);
+    assert_eq!(
+        app.world().resource::<Heard>().0,
+        [(Some(agent), false), (Some(agent), true)]
+    );
 }
 
 #[test]
@@ -1033,6 +1074,35 @@ fn search_panel(app: &mut App) -> Entity {
     };
     let search = (Editor::default(), TuiPanel::new(placement));
     app.world_mut().spawn(search).id()
+}
+
+#[test]
+fn a_binding_leaves_fresh_input_after_the_whole_filter_replacement() {
+    let (mut app, _) = view_app();
+    let key = |code: KeyCode| KeyInput::Event(Event::Key(code.into()));
+    let expand = move |mut events: ResMut<PendingInput>| {
+        if events.0.first() == Some(&key(KeyCode::F(5))) {
+            events.0 = [KeyCode::F(6), KeyCode::Char('b'), KeyCode::Char('c')]
+                .map(key)
+                .into();
+        } else if let Some(KeyInput::Event(Event::Key(event))) = events.0.first_mut()
+            && let KeyCode::Char(c) = event.code
+        {
+            event.code = KeyCode::Char(c.to_ascii_uppercase());
+        }
+    };
+    app.add_systems(TuiKeys, expand.in_set(InputSystems::Filter));
+    app.add_key_binding(
+        KeyBinding::new(KeyPress::key(KeyCode::F(6)), "Queue x"),
+        move |_: On<KeyPressed>, mut events: ResMut<PendingInput>| {
+            events.0.push(key(KeyCode::Char('x')));
+        },
+    );
+    push(&mut app, key(KeyCode::F(5)));
+    push(&mut app, key(KeyCode::Char('z')));
+    app.update();
+    // Only the fresh input and the following physical key go through the filter.
+    assert_eq!(typed(&app), "bcXZ");
 }
 
 /// The keys a filter puts in place of one act as if typed one by one: each

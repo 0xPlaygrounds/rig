@@ -87,7 +87,7 @@ pub use hints::{AppKeyHintsExt, HintWhen, KeyHint};
 pub use history::{HistorySystems, PromptHistory, Sent};
 pub use input::{
     CommandPrefix, ForwardInput, InputBatch, InputContext, InputSystems, KeyInput, PendingInput,
-    TuiKeys, dispatch_input, refresh_input,
+    TuiKeys, cancel_key_sequence, dispatch_input, refresh_input,
 };
 pub use keys::{
     AppKeyBindingsExt, InputAction, KeyBinding, KeyFocus, KeyPress, KeyPressed, KeyScope, Keys,
@@ -207,11 +207,19 @@ impl Plugin for TuiViewPlugin {
                 TuiKeys,
                 (
                     HistorySystems::Seed,
-                    InputSystems::Filter,
+                    InputSystems::Filter.run_if(not(resource_exists::<input::Expansion>)),
                     ForwardInput,
                     InputSystems::Dispatch,
                 )
                     .chain(),
+            )
+            .add_systems(
+                TuiKeys,
+                input::split_expansion
+                    .after(InputSystems::Filter)
+                    .before(ForwardInput)
+                    .run_if(not(resource_exists::<input::Expansion>))
+                    .run_if(not(resource_exists::<input::PasteGuard>)),
             )
             .add_systems(PreUpdate, input::run_keys)
             .add_systems(

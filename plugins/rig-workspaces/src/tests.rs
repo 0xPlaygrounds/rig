@@ -13,7 +13,7 @@ mod integration {
     use rig_harness::pick::PickPlugin;
     use rig_harness::prelude::*;
     use rig_harness::rig_ecs::commands::run_chosen;
-    use rig_tui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use rig_tui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
     use rig_tui::ratatui::layout::{Constraint, Position};
     use rig_tui::ratatui::style::{Color, Modifier};
     use rig_tui::ratatui::text::Line;
@@ -336,6 +336,166 @@ mod integration {
         assert_eq!(editor_text, "");
 
         expect_input(&mut stream, b"xyh\x1bOA\x1b[200~clip\x1b[201~\x02")
+    }
+
+    #[test]
+    fn standalone_prefix_can_open_the_picker_and_return_without_leaking_input() {
+        let (_home, listener, mut app, agent) = need_ok!(local("solo", "test", ""));
+        run_command(&mut app, agent, "workspace show test");
+        let mut stream = need_ok!(accept(|| app.update(), &listener));
+        expect_resize(&mut stream, 80, 23);
+        pump_until(&mut app, connected);
+        let prefix = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
+        push_event(&mut app, Event::Key(prefix));
+        send_key(&mut app, KeyCode::Char('w'), KeyModifiers::NONE);
+        assert!(context(&app).picking().is_some());
+        send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(active(&app).is_connected());
+        push_event(&mut app, Event::Key(prefix));
+        push_event(&mut app, Event::Key(KeyCode::Char('W').into()));
+        paste(&mut app, "local draft".into());
+        assert!(!is_workspace_shown(app.world()));
+        assert!(screen_text(&app).contains("local draft"));
+        assert_eq!(need_ok!(stream.read(&mut [0])), 0);
+    }
+
+    #[track_caller]
+    fn assert_main_editor(app: &mut App, expected: &str) {
+        let world = app.world_mut();
+        let editor = need_ok!(
+            world
+                .query_filtered::<&Editor, With<MainEditor>>()
+                .single(world)
+        );
+        assert_eq!(editor.text(), expected);
+    }
+
+    #[test]
+    fn standalone_detach_routes_the_rest_of_a_filter_expansion_locally() {
+        let (_home, listener, mut app, agent) = need_ok!(local("expand", "test", ""));
+        run_command(&mut app, agent, "workspace show test");
+        let mut stream = need_ok!(accept(|| app.update(), &listener));
+        expect_resize(&mut stream, 80, 23);
+        pump_until(&mut app, connected);
+        let expand = |mut events: ResMut<PendingInput>| {
+            if matches!(events.0.first(), Some(KeyInput::Event(Event::Key(k))) if k.code == KeyCode::F(5))
+            {
+                let prefix = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
+                events.0 = vec![
+                    KeyInput::Event(Event::Key(prefix)),
+                    KeyInput::Event(Event::Key(KeyCode::Char('W').into())),
+                    KeyInput::Event(Event::Paste("local".into())),
+                ];
+            }
+        };
+        app.add_systems(
+            rig_tui::TuiKeys,
+            expand.in_set(rig_tui::InputSystems::Filter),
+        );
+        send_key(&mut app, KeyCode::F(5), KeyModifiers::NONE);
+        assert!(!active(&app).is_shown());
+        assert_main_editor(&mut app, "local");
+        assert_eq!(need_ok!(stream.read(&mut [0])), 0);
+    }
+
+    #[test]
+    fn standalone_prefix_binding_receives_its_release() {
+        let (_home, _listener, mut app, agent) = need_ok!(local("release", "test", ""));
+        #[derive(Resource, Default)]
+        struct Heard(Vec<bool>);
+        app.init_resource::<Heard>().add_key_binding(
+            KeyBinding::new(KeyPress::ctrl('b'), "Hold").with_releases(),
+            |event: On<KeyPressed>, mut heard: ResMut<Heard>| heard.0.push(event.released),
+        );
+        run_command(&mut app, agent, "workspace show test");
+        let mut prefix = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
+        push_event(&mut app, Event::Key(prefix));
+        prefix.kind = rig_tui::crossterm::event::KeyEventKind::Release;
+        push_event(&mut app, Event::Key(prefix));
+        app.update();
+        assert_eq!(app.world().resource::<Heard>().0, [false, true]);
+    }
+
+    #[test]
+    fn standalone_prefix_repeat_does_not_disarm_detach_or_send_a_literal() {
+        let (_home, listener, mut app, agent) = need_ok!(local("repeat", "test", ""));
+        run_command(&mut app, agent, "workspace show test");
+        let mut stream = need_ok!(accept(|| app.update(), &listener));
+        expect_resize(&mut stream, 80, 23);
+        pump_until(&mut app, connected);
+        let mut prefix = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
+        push_event(&mut app, Event::Key(prefix));
+        prefix.kind = KeyEventKind::Repeat;
+        push_event(&mut app, Event::Key(prefix));
+        prefix.kind = KeyEventKind::Release;
+        push_event(&mut app, Event::Key(prefix));
+        send_key(&mut app, KeyCode::Char('W'), KeyModifiers::NONE);
+        assert!(!active(&app).is_shown());
+        assert_eq!(need_ok!(stream.read(&mut [0])), 0);
+    }
+
+    #[test]
+    fn standalone_double_prefix_releases_only_the_local_press() {
+        let (_home, listener, mut app, agent) = need_ok!(local("double", "test", ""));
+        #[derive(Resource, Default)]
+        struct Heard(Vec<bool>);
+        app.init_resource::<Heard>().add_key_binding(
+            KeyBinding::new(KeyPress::ctrl('b'), "Hold").with_releases(),
+            |event: On<KeyPressed>, mut heard: ResMut<Heard>| heard.0.push(event.released),
+        );
+        run_command(&mut app, agent, "workspace show test");
+        let mut stream = need_ok!(accept(|| app.update(), &listener));
+        expect_resize(&mut stream, 80, 23);
+        pump_until(&mut app, connected);
+        for _ in 0..2 {
+            let mut prefix = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
+            push_event(&mut app, Event::Key(prefix));
+            prefix.kind = KeyEventKind::Release;
+            push_event(&mut app, Event::Key(prefix));
+            app.update();
+        }
+        assert_eq!(app.world().resource::<Heard>().0, [false, true]);
+        send_key(&mut app, KeyCode::Char('!'), KeyModifiers::NONE);
+        expect_input(&mut stream, b"\x02!");
+    }
+
+    #[test]
+    fn standalone_detach_does_not_leave_a_local_key_sequence_armed() {
+        let (_home, _listener, mut app, agent) = need_ok!(local("armed", "test", ""));
+        let keys = [KeyPress::ctrl('b'), KeyPress::key(KeyCode::Char('x'))];
+        app.add_key_binding(KeyBinding::new(keys, "Local chord"), |_: On<KeyPressed>| {});
+        run_command(&mut app, agent, "workspace show test");
+        send_key(&mut app, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        send_key(&mut app, KeyCode::Char('W'), KeyModifiers::NONE);
+        assert!(!active(&app).is_shown());
+        send_key(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+        assert_main_editor(&mut app, "x");
+    }
+
+    #[test]
+    fn standalone_command_keys_as_prefix_fall_back_to_ctrl_b() {
+        for raw in ["w", "shift+w"] {
+            let settings = format!("[workspaces]\nprefix = \"{raw}\"\n");
+            let (_home, _listener, mut app, agent) =
+                need_ok!(local("collision", "test", &settings));
+            let notices = &app.world().resource::<RecordedNotices>().0;
+            assert!(
+                notices
+                    .iter()
+                    .any(|(level, text)| *level == NoticeLevel::Error
+                        && text.contains("workspaces.prefix")
+                        && text.contains(raw)),
+                "expected a diagnostic for {raw}: {notices:?}"
+            );
+            run_command(&mut app, agent, "workspace show test");
+            send_key(&mut app, KeyCode::Char('b'), KeyModifiers::CONTROL);
+            send_key(&mut app, KeyCode::Char('w'), KeyModifiers::NONE);
+            assert!(context(&app).picking().is_some(), "prefix {raw}");
+            send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            send_key(&mut app, KeyCode::Char('b'), KeyModifiers::CONTROL);
+            send_key(&mut app, KeyCode::Char('W'), KeyModifiers::NONE);
+            assert!(!active(&app).is_shown(), "prefix {raw}");
+        }
     }
 
     #[test]

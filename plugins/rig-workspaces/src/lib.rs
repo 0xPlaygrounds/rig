@@ -5,7 +5,8 @@
 //! terminal emulator pane placed with [`Placement::Cover`] above the
 //! multiplexer's bar, and raw key/paste pass-through while a workspace is
 //! shown. The local command menu owns its prefix; without a menu the
-//! standalone prefix defaults to `ctrl+b`. Press twice to forward one copy.
+//! standalone prefix defaults to `ctrl+b`. Follow it with `w` to pick or
+//! `W` to detach. Press twice to forward one copy.
 //!
 //! ```no_run
 //! use rig_harness::prelude::*;
@@ -29,7 +30,7 @@ use async_channel::Receiver;
 use bevy_log::warn;
 use rig_harness::clock::WakeAt;
 use rig_harness::prelude::*;
-use rig_tui::crossterm::event::{Event, KeyEventKind};
+use rig_tui::crossterm::event::{Event, KeyCode, KeyEventKind};
 use rig_tui::ratatui::layout::Rect;
 use rig_tui::ratatui::style::{Modifier, Style};
 use rig_tui::ratatui::text::Line;
@@ -137,6 +138,9 @@ impl Workspace {
     }
 
     fn status(&self) -> Option<&str> {
+        if self.prefix_pending {
+            return Some("Workspace: w list · W return · repeat prefix to send it");
+        }
         if self.refused {
             return Some(NOT_SENT);
         }
@@ -357,6 +361,17 @@ fn return_to_agent(
     }
 }
 
+fn shortcut(key: KeyPress) -> Option<&'static str> {
+    if !key.modifiers.is_empty() {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char('w') => Some("workspace"),
+        KeyCode::Char('W') => Some("workspace local"),
+        _ => None,
+    }
+}
+
 fn load_prefix_setting(
     menu: Option<Res<rig_tui::CommandPrefix>>,
     settings: Option<Res<WorkspaceSettings>>,
@@ -369,7 +384,13 @@ fn load_prefix_setting(
     prefix.0 = match settings.as_deref().and_then(|s| s.prefix.as_deref()) {
         None => fallback,
         Some("") => None,
-        Some(raw) => match raw.parse::<KeyPress>() {
+        Some(raw) => match raw.parse::<KeyPress>().and_then(|key| {
+            if shortcut(key).is_some() {
+                Err("reserved for workspace list and return".to_owned())
+            } else {
+                Ok(key)
+            }
+        }) {
             Ok(key) => Some(key),
             Err(why) => {
                 warn!("workspaces.prefix `{raw}`: {why}");
@@ -704,6 +725,8 @@ fn workspace_keys(
     mut notices: MessageWriter<Notice>,
     mut active: ResMut<ActiveWorkspace>,
     prefix: Res<WorkspacePrefix>,
+    shown: Res<ShownAgent>,
+    mut commands: Commands,
     input_context: Res<InputContext>,
     mut focus: ResMut<KeyFocus>,
     panes: Query<(), With<WorkspacePane>>,
@@ -730,23 +753,35 @@ fn workspace_keys(
     }
     let modes = active.terminal.input_modes();
 
-    // One filter can expand a key into several events. Dispatch the whole
-    // replacement, not just the first byte of a command or paste.
     events.0.retain(|item| {
         let bytes = match item {
             KeyInput::Event(Event::Key(key)) => {
+                let is_prefix = prefix.0.is_some_and(|p| KeyPress::of(key) == p);
                 if key.kind == KeyEventKind::Release {
+                    return true;
+                }
+                if is_prefix && key.kind == KeyEventKind::Repeat {
                     return false;
                 }
-                let is_prefix = prefix.0.is_some_and(|p| KeyPress::of(key) == p);
                 if active.prefix_pending {
                     active.prefix_pending = false;
-                    if !is_prefix {
-                        return true;
-                    }
                     redraw.write(RequestRedraw);
+                    if !is_prefix {
+                        // A standalone viewer must be escapable without rig-voice.
+                        let Some(command) = shortcut(KeyPress::of(key)) else {
+                            return true;
+                        };
+                        commands.queue(rig_tui::cancel_key_sequence);
+                        if let Some(agent) = shown.0 {
+                            commands
+                                .queue(rig_harness::rig_ecs::commands::run_chosen(agent, command));
+                        }
+                        return false;
+                    }
+                    commands.queue(rig_tui::cancel_key_sequence);
                 } else if is_prefix {
                     active.prefix_pending = true;
+                    redraw.write(RequestRedraw);
                     return true;
                 }
                 if active.refused {

@@ -5,6 +5,7 @@
 //! where it is scrolled, and the recent notices ([`Notices`]), which a
 //! reload keeps in the session's [`PluginData`] for the build it starts.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use bevy_ecs::message::MessageCursor;
@@ -21,7 +22,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use super::complete::CompletionState;
 use super::editor::{Editor, MainEditor};
 use super::jsonl::{self, Kept};
-use super::keys::KeyPress;
+use super::keys::{KeyPress, KeyPressed};
 use super::pane::{PaneState, TranscriptPane, TranscriptSource};
 use super::selection::{ClickStreak, Selection, Surfaces};
 use super::transcript::ShownEntries;
@@ -66,6 +67,8 @@ pub(crate) struct TuiView {
     pub(crate) queue: Vec<Entity>,
     /// The keys pressed so far of a binding of several.
     pub(crate) pending: Vec<KeyPress>,
+    /// A release belongs to the binding that saw the press, even across focus changes.
+    pub(crate) held: HashMap<KeyPress, KeyPressed>,
     /// A refused command put back in the input: sent again unchanged, it
     /// goes to the model as a message. Forgotten once the input changes.
     pub(crate) refused: Option<String>,

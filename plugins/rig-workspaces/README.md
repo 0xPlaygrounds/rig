@@ -122,10 +122,13 @@ With the multiplexer, press `Ctrl+B` to open the local menu, then `W` to
 return to this Rig. Press `Ctrl+B` twice to send it once to the held terminal.
 Changing or disabling `[multiplexer].prefix` also applies while viewing a workspace.
 
-Without the multiplexer, `Ctrl+B` and the next command key stay local by
-default. Set `[workspaces].prefix` in `$RIG_HOME/settings.toml` to change this
-chord (`""` disables it). With the multiplexer, a distinct explicit value
-reserves an additional local chord; it does not replace the menu prefix.
+Without the multiplexer, press `Ctrl+B`, then `w` to pick a workspace or
+`W` to detach. Press the prefix twice to send one copy to the program.
+Set `[workspaces].prefix` in `$RIG_HOME/settings.toml` to change this chord.
+The standalone prefix cannot be `w` or `W`, which select the two commands.
+With the multiplexer, a distinct value reserves an additional local chord;
+it does not replace the menu prefix. Set `""` to disable the standalone
+chord only if you have another way to return to the local Rig.
 
 ```toml
 [workspaces]

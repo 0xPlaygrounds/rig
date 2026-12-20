@@ -1,7 +1,7 @@
 use super::*;
 use crate::{MultiplexerPlugin, menu::Menu, multiplexer};
 use rig_harness::{harness_protocol::Home, rig_ecs::commands::run_chosen};
-use rig_tui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use rig_tui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use rig_tui::ratatui::layout::Constraint;
 use rig_tui::{
     Editor, KeyFocus, KeyInput, MainEditor, PendingInput, Placement, TuiPanel, TuiPlugin,
@@ -132,10 +132,34 @@ fn shifted_prefix_opens_the_menu_then_sends_one_literal() {
         return;
     };
     let prefix = Event::Key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
-    send(&mut app, [prefix.clone()]);
+    let repeat =
+        KeyEvent::new_with_kind(KeyCode::BackTab, KeyModifiers::SHIFT, KeyEventKind::Repeat);
+    send(&mut app, [prefix.clone(), Event::Key(repeat)]);
     assert!(app.world().resource::<Menu>().0.is_some());
     send(&mut app, [prefix, key('!')]);
     assert_eq!(through_marker(stream).ok(), Some(b"\x1b[Z!".to_vec()));
+}
+
+#[test]
+fn a_printable_prefix_still_repeats_inside_a_menu_prompt() {
+    let setup = connected(false, "[multiplexer]\nprefix='q'");
+    assert!(setup.is_ok(), "{:?}", setup.as_ref().err());
+    let Ok((mut app, agent, _stream)) = setup else {
+        return;
+    };
+    let repeat =
+        KeyEvent::new_with_kind(KeyCode::Char('q'), KeyModifiers::NONE, KeyEventKind::Repeat);
+    send(
+        &mut app,
+        [
+            key('q'),
+            key('r'),
+            key('q'),
+            Event::Key(repeat),
+            Event::Key(KeyCode::Enter.into()),
+        ],
+    );
+    assert_eq!(app.world().get::<Name>(agent).map(Name::as_str), Some("qq"));
 }
 
 #[test]

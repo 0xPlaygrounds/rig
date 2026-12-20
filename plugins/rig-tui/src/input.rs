@@ -53,7 +53,10 @@ const KEYS_PER_FRAME: usize = 1024;
 /// or replace it (with the main [`Editor`](crate::Editor) and
 /// [`InputContext`] as the keys before it left them). [`ForwardInput`] can
 /// route unclaimed items elsewhere before [`InputSystems::Dispatch`] handles
-/// the remainder. The picker or question shown takes
+/// the remainder. A replacement counts as one item for the frame budget.
+/// Its events run one by one without reapplying filters, before any input
+/// they enqueue. A guarded paste must remain a single event.
+/// The picker or question shown takes
 /// it first, then a [`KeyBinding`](crate::KeyBinding), then the input.
 /// Items left by a run are done next; a push outside [`TuiKeys`] waits for
 /// the next frame. A modal input is one filter, and `/` starts a slash
@@ -103,6 +106,26 @@ pub struct CommandPrefix(pub Option<KeyPress>);
 /// A menu opened or closed by the last key need not have been drawn yet.
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ForwardInput;
+
+// A filter replacement may change focus midway. Route its items one at a
+// time, without applying the same filters recursively to their own output.
+#[derive(Resource)]
+pub(crate) struct Expansion(std::vec::IntoIter<KeyInput>);
+
+pub(crate) fn split_expansion(mut input: ResMut<PendingInput>, mut commands: Commands) {
+    if input.0.len() > 1 {
+        commands.insert_resource(Expansion(input.0.split_off(1).into_iter()));
+    }
+}
+
+/// Ends any partial local binding when another input handler takes the chord.
+pub fn cancel_key_sequence(world: &mut World) {
+    if let Some(mut view) = world.get_resource_mut::<TuiView>()
+        && !view.pending.is_empty()
+    {
+        view.pending.clear();
+    }
+}
 
 /// An item of the [`PendingInput`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -470,6 +493,16 @@ fn run_queue(
         world.resource_mut::<PendingInput>().0.push(item);
         let text = main.single(world).ok().map(|input| input.text().to_owned());
         world.run_schedule(TuiKeys);
+        let mut left = std::mem::take(&mut world.resource_mut::<PendingInput>().0);
+        if world.contains_resource::<Expansion>() {
+            while let Some(next) = world.resource_mut::<Expansion>().0.next() {
+                world.resource_mut::<PendingInput>().0.push(next);
+                world.run_schedule(TuiKeys);
+                // Synthetic input runs after the entire replacement, through filters.
+                left.append(&mut world.resource_mut::<PendingInput>().0);
+            }
+            world.remove_resource::<Expansion>();
+        }
         if main.single(world).ok().map(Editor::text) != text.as_deref() {
             for mut transcript in panes.iter_mut(world) {
                 if transcript.selected.is_some() {
@@ -477,7 +510,6 @@ fn run_queue(
                 }
             }
         }
-        let left = std::mem::take(&mut world.resource_mut::<PendingInput>().0);
         if matches!(dispatch, Dispatch::Paste(_))
             && (world.remove_resource::<PasteGuard>().is_none() || !left.is_empty())
         {
@@ -689,7 +721,11 @@ pub(crate) fn read_input(
                 continue;
             }
             KeyInput::Event(Event::Key(key)) if key.kind == KeyEventKind::Release => {
-                released(key, reading, &mut context);
+                if let Some(release) = target.view.held.remove(&KeyPress::of(&key))
+                    && context.bindings.contains(release.entity)
+                {
+                    context.commands.trigger(release);
+                }
                 continue;
             }
             KeyInput::Event(Event::Resize(width, height)) => {
@@ -900,30 +936,23 @@ fn pressed(
     }
     match action.copied() {
         Some(action) => act(action, target, context),
-        None => context.commands.trigger(KeyPressed {
-            entity,
-            agent: context.shown.0,
-            released: false,
-        }),
-    }
-}
-
-/// Tells a binding that asked for releases that its key was let go, the
-/// person `reading` the transcript or not.
-fn released(key: KeyEvent, reading: bool, context: &mut Context) {
-    let press = KeyPress::of(&key);
-    let scope = context.scope(reading);
-    let released = context.bindings.iter().find(|(_, binding, _)| {
-        binding.releases
-            && binding.keys.presses() == [press]
-            && scope.applying().any(|applying| applying == binding.scope)
-    });
-    if let Some((entity, ..)) = released {
-        context.commands.trigger(KeyPressed {
-            entity,
-            agent: context.shown.0,
-            released: true,
-        });
+        None => {
+            let event = KeyPressed {
+                entity,
+                agent: context.shown.0,
+                released: false,
+            };
+            if binding.releases && !sequence {
+                view.held.insert(
+                    press,
+                    KeyPressed {
+                        released: true,
+                        ..event
+                    },
+                );
+            }
+            context.commands.trigger(event);
+        }
     }
 }
 
