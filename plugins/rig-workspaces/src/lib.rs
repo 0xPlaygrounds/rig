@@ -36,8 +36,8 @@ use rig_tui::ratatui::style::{Modifier, Style};
 use rig_tui::ratatui::text::Line;
 use rig_tui::ratatui::widgets::{Clear, Widget};
 use rig_tui::{
-    ForwardInput, InputContext, InputSystems, KeyFocus, KeyInput, KeyPress, PanelCanvas,
-    PendingInput, Placement, RequestRedraw, Theme, TuiKeys, TuiPanel, TuiSystems,
+    ForwardInput, InputContext, KeyFocus, KeyInput, KeyPress, PanelCanvas, PendingInput, Placement,
+    RequestRedraw, Theme, TuiKeys, TuiPanel, TuiSystems,
 };
 use serde::Deserialize;
 
@@ -104,13 +104,17 @@ struct Workspace {
     terminal: TerminalEmulator,
     link: Link,
     delay: Duration,
-    prefix_pending: bool,
+    prefix_hint: Option<&'static str>,
     // Input integrity belongs to the selected workspace, not a single connection.
     refused: bool,
 }
 
 const NOT_SENT: &str =
     "Workspace input not sent. Check the remote terminal before reopening this workspace.";
+
+const NO_TERMINALS: &str = "No held terminals. In another shell with the same RIG_HOME, run:
+rig-hold start demo -- /bin/cat
+Reopen /workspace pick. Stop the demo with rig-hold stop demo.";
 
 enum Link {
     // No session until layout supplies the actual dimensions.
@@ -137,8 +141,8 @@ impl Workspace {
     }
 
     fn status(&self) -> Option<&str> {
-        if self.prefix_pending {
-            return Some("Workspace: w list · W return · repeat prefix to send it");
+        if self.prefix_hint.is_some() {
+            return self.prefix_hint;
         }
         if self.refused {
             return Some(NOT_SENT);
@@ -206,7 +210,7 @@ impl ActiveWorkspace {
             target,
             terminal: TerminalEmulator::new(1, 1),
             delay: INITIAL_BACKOFF,
-            prefix_pending: false,
+            prefix_hint: None,
             refused: false,
         });
     }
@@ -359,11 +363,7 @@ impl Plugin for WorkspacesPlugin {
             // batch. Assign the cover its focus before dispatch, not on draw.
             .add_systems(
                 TuiKeys,
-                (
-                    cancel_pending_cycle,
-                    place_workspace_panel.run_if(needs_focus),
-                )
-                    .before(InputSystems::Filter),
+                (cancel_pending_cycle, place_workspace_panel).in_set(rig_tui::PrepareInput),
             )
             .add_systems(
                 TuiKeys,
@@ -374,7 +374,7 @@ impl Plugin for WorkspacesPlugin {
             .add_systems(
                 PostUpdate,
                 (
-                    (poll_discovery, poll_workspace, place_workspace_panel)
+                    (poll_discovery, poll_workspace, place_workspace_panel.in_set(rig_tui::PrepareInput))
                         .chain()
                         .in_set(TuiSystems::Prepare),
                     draw_workspace_panel.in_set(TuiSystems::Draw),
@@ -618,7 +618,7 @@ fn append_targets(
         item
     }));
     if picker.items.len() == 1 && picker.body.is_empty() {
-        picker.body = "No held terminals available.".into();
+        picker.body = NO_TERMINALS.into();
     }
 }
 
@@ -664,6 +664,9 @@ fn format_listing(
                 }
             }
         }
+    }
+    if local.is_empty() && remote.is_empty() && control_error.is_none() {
+        lines.push(NO_TERMINALS.into());
     }
     lines.join("\n")
 }
@@ -771,6 +774,7 @@ fn workspace_keys(
     mut notices: MessageWriter<Notice>,
     mut active: ResMut<ActiveWorkspace>,
     prefix: Res<WorkspacePrefix>,
+    menu: Option<Res<rig_tui::CommandPrefix>>,
     shown: Res<ShownAgent>,
     mut commands: Commands,
     input_context: Res<InputContext>,
@@ -791,7 +795,7 @@ fn workspace_keys(
         || focus.0.is_some_and(|panel| !panes.contains(panel))
         || events.0.is_empty()
     {
-        active.prefix_pending = false;
+        active.prefix_hint = None;
         return;
     }
     let modes = active.terminal.input_modes();
@@ -806,8 +810,7 @@ fn workspace_keys(
                 if is_prefix && key.kind == KeyEventKind::Repeat {
                     return false;
                 }
-                if active.prefix_pending {
-                    active.prefix_pending = false;
+                if active.prefix_hint.take().is_some() {
                     redraw.write(RequestRedraw);
                     if !is_prefix {
                         // A standalone viewer must be escapable without rig-voice.
@@ -823,7 +826,14 @@ fn workspace_keys(
                     }
                     commands.queue(rig_tui::cancel_key_sequence);
                 } else if is_prefix {
-                    active.prefix_pending = true;
+                    active.prefix_hint =
+                        Some(match menu.as_ref().and_then(|p| p.0).and_then(shortcut) {
+                            Some("workspace local") => {
+                                "Workspace: w list · repeat prefix to send it"
+                            }
+                            Some(_) => "Workspace: W return · repeat prefix to send it",
+                            None => "Workspace: w list · W return · repeat prefix to send it",
+                        });
                     redraw.write(RequestRedraw);
                     return true;
                 }
@@ -836,7 +846,7 @@ fn workspace_keys(
                 Some(bytes)
             }
             KeyInput::Event(Event::Paste(text)) => {
-                active.prefix_pending = false;
+                active.prefix_hint = None;
                 if active.refused {
                     return false;
                 }
@@ -926,14 +936,6 @@ fn poll_workspace(
             }
         }
     }
-}
-
-fn needs_focus(
-    active: Res<ActiveWorkspace>,
-    focus: Res<KeyFocus>,
-    panes: Query<(), With<WorkspacePane>>,
-) -> bool {
-    active.is_shown() && !focus.0.is_some_and(|panel| panes.contains(panel))
 }
 
 /// Spawns or despawns the [`Placement::Cover`] panel and coordinates [`KeyFocus`].
@@ -1027,6 +1029,8 @@ fn draw_workspace_panel(
     home: Option<Res<RigHome>>,
     wake: Option<Res<Wake>>,
     theme: Option<Res<Theme>>,
+    prefix: Res<WorkspacePrefix>,
+    menu: Option<Res<rig_tui::CommandPrefix>>,
     mut active: ResMut<ActiveWorkspace>,
     mut panels: Query<&mut PanelCanvas, With<WorkspacePane>>,
 ) {
@@ -1060,22 +1064,26 @@ fn draw_workspace_panel(
 
     let buf = canvas.buffer_mut();
     pane.terminal.render(area, buf);
-    if let Some(status) = pane.status() {
-        let banner_area = Rect::new(area.x, area.y, area.width, 1);
-        let style = theme
-            .as_deref()
-            .map_or(Style::new().add_modifier(Modifier::REVERSED), |t| {
-                Style::new()
-                    .bg(t.panel_surface)
-                    .add_modifier(Modifier::BOLD)
-            });
-        Clear.render(banner_area, buf);
-        buf.set_style(banner_area, style);
-        buf.set_line(
-            area.x,
-            area.y,
-            &Line::styled(format!(" {status}"), style),
-            area.width,
-        );
-    }
+    let status = match pane.status() {
+        Some(status) => format!(" {status}"),
+        None if pane.terminal.has_output() => return,
+        None => match menu.and_then(|menu| menu.0).or(prefix.0) {
+            Some(key) if shortcut(key).is_none() => {
+                format!(" {key} W to detach · Attached to {}", pane.target)
+            }
+            Some(key) => format!(" {key} opens the menu · Attached to {}", pane.target),
+            None => format!(" Attached to {} · Local prefix disabled", pane.target),
+        },
+    };
+    let banner_area = Rect::new(area.x, area.y, area.width, 1);
+    let style = theme
+        .as_deref()
+        .map_or(Style::new().add_modifier(Modifier::REVERSED), |t| {
+            Style::new()
+                .bg(t.panel_surface)
+                .add_modifier(Modifier::BOLD)
+        });
+    Clear.render(banner_area, buf);
+    buf.set_style(banner_area, style);
+    buf.set_line(area.x, area.y, &Line::styled(status, style), area.width);
 }

@@ -56,19 +56,22 @@ mod integration {
     }
 
     fn test_app(home: &Path, settings_toml: &str) -> (App, Entity) {
+        test_app_order(home, settings_toml, false)
+    }
+
+    fn test_app_order(home: &Path, settings_toml: &str, workspace_first: bool) -> (App, Entity) {
         let mut app = App::new();
         app.set_error_handler(rig_harness::error::panic)
             .insert_resource(Invoked::default())
             .insert_resource(RigHome(Home::at(home)))
             .insert_resource(Settings::from_toml(settings_toml))
             .insert_resource(RecordedNotices::default())
-            .add_plugins((
-                AgentPlugin,
-                AskPlugin,
-                PickPlugin,
-                TuiPlugin,
-                WorkspacesPlugin,
-            ));
+            .add_plugins((AgentPlugin, AskPlugin, PickPlugin));
+        if workspace_first {
+            app.add_plugins((WorkspacesPlugin, TuiPlugin));
+        } else {
+            app.add_plugins((TuiPlugin, WorkspacesPlugin));
+        }
         app.finish();
         add_view(&mut app);
         app.add_systems(PostUpdate, draw_fake_bar.in_set(TuiSystems::Draw));
@@ -1171,9 +1174,49 @@ mod integration {
         let home = TempHome::new("pick-empty");
         let (mut app, agent) = test_app(home.path(), "");
         run_command(&mut app, agent, "workspace pick");
-        assert!(screen_text(&app).contains("No held terminals"));
+        let screen = screen_text(&app);
+        assert!(screen.contains("No held terminals"));
+        assert!(screen.contains("rig-hold start"), "{screen}");
         send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert!(context(&app).picking().is_none());
+        run_command(&mut app, agent, "workspace");
+        assert!(
+            app.world()
+                .resource::<RecordedNotices>()
+                .0
+                .iter()
+                .any(|(_, text)| text.contains("rig-hold start"))
+        );
+    }
+
+    #[test]
+    fn filtering_and_opening_a_quiet_terminal_explain_the_next_action() {
+        let (_home, listener, mut app, agent) =
+            need_ok!(local("quiet", "demo", "[workspaces]\nprefix='ctrl+a'"));
+        run_command(&mut app, agent, "workspace pick");
+        paste(&mut app, "x".into());
+        let empty = screen_text(&app);
+        assert!(empty.contains("No matches"), "{empty}");
+        assert!(!empty.contains("Enter picks"));
+        send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(context(&app).picking().is_some());
+        send_key(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        paste(&mut app, "demo".into());
+        send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let mut stream = need_ok!(accept(|| app.update(), &listener));
+        expect_resize(&mut stream, 80, 23);
+        pump_until(&mut app, connected);
+        let ready = screen_text(&app);
+        assert!(
+            ready.contains("demo") && ready.contains("ctrl+a W"),
+            "{ready}"
+        );
+        need_ok!(write_output_frame(&mut stream, b"ready"));
+        wait_for_row(&mut app, "ready");
+        assert!(!screen_text(&app).contains("ctrl+a W"));
+        send_key(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        send_key(&mut app, KeyCode::Char('W'), KeyModifiers::NONE);
+        assert_eq!(need_ok!(stream.read(&mut [0])), 0);
     }
 
     #[test]
@@ -1344,6 +1387,22 @@ mod integration {
     }
 
     #[test]
+    fn an_inline_question_cancels_a_cold_cycle_even_if_it_disappears() {
+        let _ = interrupt_cycle("askcycle", |app| {
+            let Some(agent) = app.world().resource::<ShownAgent>().0 else {
+                return;
+            };
+            let question = app
+                .world_mut()
+                .spawn((Ask::new("Title?").initial("draft"), ForAgent(agent)))
+                .id();
+            app.update();
+            assert_eq!(context(app).answering(), Some(question));
+            app.world_mut().despawn(question);
+        });
+    }
+
+    #[test]
     fn switching_agents_cancels_a_cold_cycle() {
         let _ = interrupt_cycle("switch", |app| {
             let entity = spawn_root(app.world_mut(), ()).id();
@@ -1454,6 +1513,102 @@ mod integration {
                 Some("local again")
             );
             assert!(screen_text(&app).contains("local again"));
+        }
+    }
+
+    #[test]
+    fn filter_sees_workspace_focus_on_the_next_key_after_public_show() {
+        use rig_tui::{InputContext, InputSystems, KeyFocus, KeyScope, TuiKeys};
+
+        #[derive(Resource, Default, Debug)]
+        struct Seen(Vec<(Option<Entity>, KeyScope, Option<Entity>)>);
+
+        for workspace_first in [false, true] {
+            for same_batch in [false, true] {
+                let home = TempHome::new("scope");
+                let _listener = need_ok!(UnixListener::bind(
+                    services_dir(home.path()).join("term-t.sock")
+                ));
+                let (mut app, _) = test_app_order(home.path(), "", workspace_first);
+                let side = app
+                    .world_mut()
+                    .spawn((
+                        Editor::default(),
+                        TuiPanel::new(Placement::Bottom(Constraint::Length(3))),
+                    ))
+                    .id();
+                app.world_mut().resource_mut::<KeyFocus>().0 = Some(side);
+                paste(&mut app, "side".into());
+                assert_eq!(context(&app).scope(), KeyScope::Panel(side));
+                let record = |events: Res<PendingInput>,
+                              focus: Res<KeyFocus>,
+                              context: Res<InputContext>,
+                              mut seen: ResMut<Seen>| {
+                    if matches!(events.0.first(), Some(KeyInput::Event(Event::Key(key))) if key.code == KeyCode::Char('x'))
+                    {
+                        seen.0.push((focus.0, context.scope(), context.editor()));
+                    }
+                };
+                app.init_resource::<Seen>()
+                    .add_systems(TuiKeys, record.in_set(InputSystems::Filter))
+                    .add_key_binding(
+                        KeyBinding::new(KeyPress::key(KeyCode::F(5)), "Show workspace"),
+                        |_: On<KeyPressed>, mut active: ResMut<ActiveWorkspace>| {
+                            active.show(WorkspaceTarget::local("t"))
+                        },
+                    );
+                if same_batch {
+                    push_event(&mut app, Event::Key(KeyCode::F(5).into()));
+                } else {
+                    app.world_mut()
+                        .resource_mut::<ActiveWorkspace>()
+                        .show(WorkspaceTarget::local("t"));
+                }
+                send_key(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+                assert_eq!(refusals(&app), 1);
+                assert_main_editor(&mut app, "");
+                assert_eq!(
+                    app.world().get::<Editor>(side).map(Editor::text),
+                    Some("side")
+                );
+                let world = app.world_mut();
+                let pane = need_ok!(
+                    world
+                        .query_filtered::<Entity, With<WorkspacePane>>()
+                        .single(world)
+                );
+                let main = need_ok!(
+                    world
+                        .query_filtered::<Entity, With<MainEditor>>()
+                        .single(world)
+                );
+                assert_eq!(
+                    world.resource::<Seen>().0,
+                    [(Some(pane), KeyScope::Panel(pane), Some(main))]
+                );
+                world
+                    .resource_mut::<ActiveWorkspace>()
+                    .show(WorkspaceTarget::local("other"));
+                send_key(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+                let world = app.world_mut();
+                let other = need_ok!(
+                    world
+                        .query_filtered::<Entity, With<WorkspacePane>>()
+                        .single(world)
+                );
+                assert_ne!(pane, other);
+                assert_eq!(
+                    world.resource::<Seen>().0.last(),
+                    Some(&(Some(other), KeyScope::Panel(other), Some(main)))
+                );
+                world.resource_mut::<ActiveWorkspace>().show_local();
+                send_key(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+                assert_eq!(
+                    app.world().resource::<Seen>().0.last(),
+                    Some(&(None, KeyScope::Input, Some(main)))
+                );
+                assert_main_editor(&mut app, "x");
+            }
         }
     }
 

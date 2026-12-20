@@ -87,7 +87,7 @@ pub use hints::{AppKeyHintsExt, HintWhen, KeyHint};
 pub use history::{HistorySystems, PromptHistory, Sent};
 pub use input::{
     CommandPrefix, ForwardInput, InputBatch, InputContext, InputSystems, KeyInput, PendingInput,
-    TuiKeys, cancel_key_sequence, dispatch_input, refresh_input,
+    PrepareInput, TuiKeys, cancel_key_sequence, dispatch_input, refresh_input,
 };
 pub use keys::{
     AppKeyBindingsExt, InputAction, KeyBinding, KeyFocus, KeyPress, KeyPressed, KeyScope, Keys,
@@ -207,6 +207,7 @@ impl Plugin for TuiViewPlugin {
                 TuiKeys,
                 (
                     HistorySystems::Seed,
+                    PrepareInput,
                     InputSystems::Filter.run_if(input::fresh_key),
                     ForwardInput,
                     InputSystems::Dispatch,
@@ -332,7 +333,9 @@ pub fn add_view(app: &mut App) {
         .add_systems(
             TuiKeys,
             (
-                input::note_input_context.before(InputSystems::Filter),
+                input::note_input_context
+                    .after(PrepareInput)
+                    .before(InputSystems::Filter),
                 input::protect_paste
                     .after(ForwardInput)
                     .before(InputSystems::Dispatch)
@@ -379,7 +382,9 @@ pub fn add_view(app: &mut App) {
                     .run_if(any_match_filter::<(With<RunInTerminal>, Without<TerminalExit>)>)
                     .before(TuiSystems::Layout),
                 transcript::note_effects.in_set(TuiSystems::Prepare),
-                input::note_input_context.in_set(TuiSystems::Prepare),
+                input::note_input_context
+                    .in_set(TuiSystems::Prepare)
+                    .after(PrepareInput),
                 input::show_copied
                     .run_if(resource_exists_and_changed::<view::TuiView>)
                     .in_set(StatusSystems::Show),

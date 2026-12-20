@@ -15,6 +15,7 @@ mod tests;
 /// memory) that draws into a `ratatui` [`Buffer`].
 pub struct TerminalEmulator {
     parser: vt100::Parser,
+    has_output: bool,
 }
 
 impl TerminalEmulator {
@@ -24,6 +25,7 @@ impl TerminalEmulator {
         let nz_cols = NonZeroU16::new(cols).unwrap_or(NonZeroU16::MIN);
         Self {
             parser: vt100::Parser::new(nz_rows, nz_cols, 0),
+            has_output: false,
         }
     }
 
@@ -35,7 +37,13 @@ impl TerminalEmulator {
 
     /// Feeds raw PTY output bytes into the emulator.
     pub fn process(&mut self, bytes: &[u8]) {
+        self.has_output |= !bytes.is_empty();
         self.parser.process(bytes);
+    }
+
+    // A program that clears its screen has still taken ownership of it.
+    pub(super) fn has_output(&self) -> bool {
+        self.has_output
     }
 
     /// Resizes the emulator when `(cols, rows)` changed and both are non-zero.

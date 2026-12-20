@@ -550,8 +550,12 @@ pub(crate) enum Look {
 }
 
 /// How a key is written in the column.
-fn key_name(key: &str) -> &str {
-    match key {
+fn key_name(action: &Action, prefix: Option<rig_tui::KeyPress>) -> &'static str {
+    // Repeating the prefix sends it literally, even when it names this row.
+    if prefix.is_some_and(|key| is_key(action, key.code, key.modifiers)) {
+        return "↑↓ ↵";
+    }
+    match action.key {
         "backspace" => "⌫",
         "tab" => "tab",
         "shift+tab" => "⇧tab",
@@ -565,6 +569,7 @@ pub(crate) fn rows(world: &mut World, mode: &Mode) -> (Vec<(String, Look)>, Opti
     let mut at = None;
     match mode {
         Mode::Column { selected } => {
+            let prefix = world.get_resource::<CommandPrefix>().and_then(|p| p.0);
             lines.push(("Commands".to_owned(), Look::Heading));
             for group in Group::ALL {
                 lines.push((group.label().to_owned(), Look::Heading));
@@ -577,7 +582,7 @@ pub(crate) fn rows(world: &mut World, mode: &Mode) -> (Vec<(String, Look)>, Opti
                         at = Some(lines.len());
                     }
                     let dim = unavailable(world, action).is_some();
-                    let text = format!("{:>4}  {}", key_name(action.key), action.label);
+                    let text = format!("{:>4}  {}", key_name(action, prefix), action.label);
                     lines.push((text, Look::Row { selected, dim }));
                 }
             }

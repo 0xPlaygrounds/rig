@@ -180,6 +180,34 @@ fn shifted_prefix_opens_the_menu_then_sends_one_literal() {
 }
 
 #[test]
+fn a_menu_prefix_that_shadows_return_offers_navigation_instead() {
+    let setup = connected(
+        false,
+        "[multiplexer]\nprefix='W'\n[workspaces]\nprefix='ctrl+x'",
+    );
+    assert!(setup.is_ok(), "{:?}", setup.as_ref().err());
+    let Ok((mut app, _, stream)) = setup else {
+        return;
+    };
+    send(&mut app, [ctrl('x')]);
+    let rows = app.world().resource::<TuiTestScreen>().rows();
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("w list") && !row.contains("W return")),
+        "{rows:?}"
+    );
+    send(&mut app, [key('W')]);
+    let rows = app.world().resource::<TuiTestScreen>().rows();
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("↑↓ ↵  back to this rig")),
+        "{rows:?}"
+    );
+    send(&mut app, [key('W'), key('!')]);
+    assert_eq!(through_marker(stream).ok(), Some(b"W!".to_vec()));
+}
+
+#[test]
 fn a_printable_prefix_still_repeats_inside_a_menu_prompt() {
     let setup = connected(false, "[multiplexer]\nprefix='q'");
     assert!(setup.is_ok(), "{:?}", setup.as_ref().err());
