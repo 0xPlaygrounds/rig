@@ -1,17 +1,43 @@
 # rig-workspaces
 
-`rig-workspaces` lets a running Rig terminal UI display another Rig process held
-in a pseudo-terminal, either locally or on a linked remote peer, inside a
-full-area pane above the multiplexer bar, and forward keystrokes and pastes to
-it.
+Open a program running here or on a linked machine inside Rig. Detach with
+`Ctrl+B W` and the program keeps running. Use `/workspace pick` to return.
 
-Remote panes need a matching **local** [rig-link daemon](../../crates/rig-link/README.md#pair-two-homes).
-`show` uses the peer ID from the current selection or a previous listing.
-Only an unbound alias is pinned on the first successful open. Reconnecting
-or switching terminals on the same alias keeps that ID. After changing a
-pairing, return to the local Rig and wait for `/workspace` to list the peer
-successfully before reopening it. This identifies the peer, not the program:
-the same machine can restart a held terminal under the same name.
+## Try it on one machine
+
+Start at the root of the Rig checkout on Linux or macOS. This uses a fresh
+Rig home, does not install anything and needs no daemon, pairing, model,
+microphone or audio libraries. The first build can take several minutes.
+
+```sh
+(
+  set -e
+  RIG_HOME=$(mktemp -d "$HOME/rig-demo.XXXXXXXX")
+  export RIG_HOME RIG_SOURCE="$PWD"
+  echo "Demo files: $RIG_HOME"
+  cargo build --locked --target-dir "$RIG_HOME/tools" --no-default-features \
+    --features rig/cli -p rig -p rig-hold --bins
+  export PATH="$RIG_HOME/tools/debug:$PATH"
+  rig plugin add rig_workspaces::WorkspacesPlugin --path plugins/rig-workspaces
+  rig-hold start demo -- /bin/cat
+  trap 'rig-hold stop demo' EXIT
+  rig
+)
+```
+
+1. In Rig, run `/workspace pick`, type `demo` and press Enter. Wait for
+   **Attached to demo**. This program waits for input instead of printing a prompt.
+2. Type `hello` and press Enter. Expect two copies: the terminal echoes your
+   typing, then `cat` writes the line back. No model is involved.
+3. Press `Ctrl+B`, then uppercase `W` to detach. Run `/workspace show demo`
+   to reopen the same program. Previously printed lines are not replayed.
+4. Detach again and press `Ctrl+D` on an empty local input to quit. The
+   subshell stops `demo` and restores your environment. The printed directory
+   contains the demo build and session files; remove it when no longer needed.
+
+To hold an actual Rig instead, use `rig-hold start main -- rig` in a shell
+with the same `RIG_HOME` and both binaries on `PATH`. `rig-hold list` shows
+what is running. `rig-hold stop main` ends the held program.
 
 ## What it does
 
@@ -29,66 +55,72 @@ the same machine can restart a held terminal under the same name.
 
 ## From a laptop to a box
 
-**Both Unix machines:** start at the root of the same Rig checkout on each
-machine. Keep these shells open. Use a fresh home so you don't expose your
-usual Rig services; stop if `mkdir` fails. The laptop needs the audio library
-headers for `rig-voice` (ALSA on Linux), even for keyboard-only use.
+**Before pairing:** an enrolled peer can use **every service in the other
+home**, including typing into its terminals. Use two trusted machines, each
+with a fresh home. Start in the same Rig checkout on both machines and keep
+both shells open. Stop if `mkdir` fails. Nothing needs to be installed.
+
+**Both machines:**
 
 ```sh
 export RIG_HOME="$HOME/.rig-ws" RIG_SOURCE="$PWD"
 mkdir -m 700 "$RIG_HOME" &&
 cargo build --locked --target-dir "$RIG_HOME/tools" --no-default-features \
   --features rig/cli -p rig -p rig-link -p rig-hold --bins &&
-bin="$RIG_HOME/tools/debug"
+export PATH="$RIG_HOME/tools/debug:$PATH"
 ```
 
-**Laptop only:** add the viewer and the keyboard menu. No microphone or model
-is needed. For messaging instead of screen sharing, see the separate
-[remote agents plugin](../rig-remote-agents/README.md) to enable on both ends.
+**Box:** start a [held Rig](../../crates/rig-hold/README.md) and its daemon.
 
 ```sh
-"$bin/rig" plugin add rig_workspaces::WorkspacesPlugin --path plugins/rig-workspaces
-"$bin/rig" plugin add rig_voice::MultiplexerPlugin --path plugins/rig-voice
-"$bin/rig" plugin check
-"$bin/rig" build
-```
-
-**Box:** start a [held Rig](../../crates/rig-hold/README.md) and its link daemon.
-
-```sh
-"$bin/rig" build
-"$bin/rig-hold" start main --cwd "$HOME" -- "$bin/rig"
-"$bin/rig-hold" list
-"$bin/rig-link" serve --name box2 &
+rig build && rig-hold start main --cwd "$HOME" -- rig
+rig-hold list
+rig-link serve --name box2 &
 link_pid=$!
 ```
 
-**Laptop:** replace `box2` after `ssh -T` with your trusted SSH destination.
-Wait for each daemon to print its public key before pairing. Pairing grants
-access to **all services in both homes**. Never log or tee the invitation.
+**Laptop:** add just the viewer. The keyboard multiplexer is optional.
 
 ```sh
-"$bin/rig-link" serve --name laptop &
+rig plugin add rig_workspaces::WorkspacesPlugin --path plugins/rig-workspaces
+rig-link serve --name laptop &
 link_pid=$!
 ```
 
-Once both daemons are ready, still on the laptop:
+Wait for each daemon to print its public key. On the laptop replace `box2`
+after `ssh -T` with your trusted SSH destination. Do not log or tee the pipe.
 
 ```sh
-ssh -T box2 'export RIG_HOME="$HOME/.rig-ws"; "$RIG_HOME/tools/debug/rig-link" invite' | "$bin/rig-link" join -
-"$bin/rig-link" peers
-"$bin/rig"
+ssh -T box2 'export RIG_HOME="$HOME/.rig-ws"; "$RIG_HOME/tools/debug/rig-link" invite' | rig-link join -
+rig-link services box2
 ```
 
-In the laptop Rig, press `Ctrl+B w` and type `box2:main`. When the terminal
-appears, press Enter to open it. You can also run `/workspace show box2:main`.
-`Ctrl+B W` detaches without stopping it.
+Look for `term-main`. Unlike `rig-link peers`, this contacts the other daemon.
+If the list is empty, check `rig-hold list` on the box and make sure both
+programs there use the same `RIG_HOME`. A socket name alone does not prove
+the program is responsive.
 
-**Revoke** while the daemons are running: `"$bin/rig-link" revoke box2` on
-the laptop and `"$bin/rig-link" revoke laptop` on the box. Check
-`"$bin/rig-link" peers` on both. To end the held Rig too, run
-`"$bin/rig-hold" stop main` on the box. Stop each daemon with
-`kill "$link_pid"` in the shell that started it.
+Run `rig` on the laptop. In `/workspace pick`, filter to `box2:main` and
+press Enter, or use `/workspace show box2:main`. `Ctrl+B W` detaches.
+
+**Revoke** while both daemons are running: `rig-link revoke box2` on the
+laptop and `rig-link revoke laptop` on the box. Check `rig-link peers` on
+both. Run `rig-hold stop main` on the box and `kill "$link_pid"` in each
+shell that started a daemon.
+
+Remote panes need a matching **local** [rig-link daemon](../../crates/rig-link/README.md#pair-two-homes).
+`show` uses the peer ID from the current selection or a previous listing.
+Only an unbound alias is pinned on the first successful open. Reconnecting
+or switching terminals on the same alias keeps that ID. After changing a
+pairing, return to the local Rig and wait for `/workspace` to list the peer
+successfully before reopening it. This identifies the peer, not the program:
+the same machine can restart a held terminal under the same name.
+
+For the optional keyboard menu, run `rig plugin add rig_voice::MultiplexerPlugin
+--path plugins/rig-voice` on the laptop before launching Rig. This plugin
+requires the audio library headers (ALSA on Linux), even in keyboard-only
+mode. For messaging instead of driving a terminal, enable the separate
+[remote agents plugin](../rig-remote-agents/README.md) on both machines.
 
 ## Commands
 
