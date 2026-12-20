@@ -581,7 +581,7 @@ pub(crate) fn note_input_context(
 pub(crate) struct Context<'w, 's> {
     bindings: Query<'w, 's, (Entity, &'static KeyBinding, Option<&'static InputAction>)>,
     focus: ResMut<'w, KeyFocus>,
-    panels: Query<'w, 's, (), With<TuiPanel>>,
+    panels: Query<'w, 's, &'static TuiPanel>,
     shown: Res<'w, ShownAgent>,
     active: Query<'w, 's, (), With<ActiveTurn>>,
     scratch: Option<Res<'w, Scratch>>,
@@ -700,7 +700,7 @@ pub(crate) fn read_input(
             Some((_, editor, main)) => (editor, *main),
             None => (&mut none, false),
         };
-        let pane = context
+        let pane_entity = context
             .focus
             .0
             .filter(|e| panes.contains(*e))
@@ -708,7 +708,7 @@ pub(crate) fn read_input(
         let reading = panes
             .iter()
             .any(|(_, view, _, main)| main && view.selected.is_some());
-        let pane = pane
+        let pane = pane_entity
             .and_then(|p| panes.get_mut(p).ok())
             .map(|(_, v, s, _)| (v, s));
         let mut target = Target {
@@ -754,12 +754,16 @@ pub(crate) fn read_input(
                     };
                     Event::Key(code.into())
                 } else {
-                    moused(
-                        mouse,
-                        &clock,
-                        target.view,
-                        target.pane.map(|(_, state)| state),
-                    );
+                    // A focused cover without a transcript hides the fallback pane.
+                    let cover = context
+                        .focus
+                        .0
+                        .and_then(|e| context.panels.get(e).ok())
+                        .is_some_and(|p| matches!(p.placement, crate::Placement::Cover));
+                    let scroll = target
+                        .pane
+                        .filter(|_| !cover || pane_entity == context.focus.0);
+                    moused(mouse, &clock, target.view, scroll.map(|(_, state)| state));
                     continue;
                 }
             }

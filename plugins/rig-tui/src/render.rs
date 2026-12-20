@@ -1002,7 +1002,14 @@ pub(crate) fn render(
         let pane = |entity: Option<Entity>| panes.get(entity?).ok();
         let buffer = frame.buffer_mut();
         match &view.selection {
-            Some(Selection::Dragging(drag)) | Some(Selection::CopyPending(drag)) => {
+            // A disappearing cover must not turn a drag into a copy from
+            // whatever panel happens to be underneath on release.
+            Some(Selection::Dragging(drag) | Selection::CopyPending(drag))
+                if view.surfaces.surface_at(drag.from) != surfaces.surface_at(drag.from) =>
+            {
+                view.bypass_change_detection().selection = None;
+            }
+            Some(Selection::Dragging(drag) | Selection::CopyPending(drag)) => {
                 let hit = pane(surfaces.panel_at(drag.from));
                 let resolved = drag.resolve(buffer, &surfaces, hit);
                 if let Some(resolved) = &resolved {

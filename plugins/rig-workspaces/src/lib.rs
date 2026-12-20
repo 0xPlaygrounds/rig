@@ -887,7 +887,7 @@ fn place_workspace_panel(
     mut active: ResMut<ActiveWorkspace>,
     questions: Query<&rig_tui::PickerInput>,
     lists: Query<Entity, With<WorkspaceList>>,
-    panels: Query<(Entity, &WorkspacePane, Option<&WakeAt>)>,
+    panels: Query<(Entity, &WorkspacePane, &PanelCanvas, Option<&WakeAt>)>,
     mut focus: ResMut<KeyFocus>,
     mut commands: Commands,
 ) {
@@ -895,35 +895,40 @@ fn place_workspace_panel(
     if questions.iter().any(rig_tui::PickerInput::in_input) {
         active.show_local();
     }
-    let existing = panels.iter().next();
-    let Some(pane) = active.pane.as_ref() else {
-        dismiss_list(&lists, &mut commands);
-        if let Some((entity, ..)) = existing {
+    // A drag belongs to the terminal it started on. Give each replacement
+    // its own surface, even on reconnect to the same name.
+    let existing = panels
+        .iter()
+        .next()
+        .and_then(|(entity, shown, canvas, alarm)| {
+            if let Some(pane) = &active.pane
+                && shown.target == pane.target
+                && (!matches!(pane.link, Link::Opening(_)) || canvas.area().is_empty())
+            {
+                return Some((entity, alarm));
+            }
             if focus.0 == Some(entity) {
                 focus.0 = None;
             }
             commands.entity(entity).despawn();
-        }
+            None
+        });
+    let Some(pane) = active.pane.as_ref() else {
+        dismiss_list(&lists, &mut commands);
         return;
     };
-    let marker = || WorkspacePane {
-        target: pane.target.clone(),
-    };
-    let (entity, alarm) = if let Some((entity, shown, alarm)) = existing {
-        if shown.target != pane.target {
-            commands.entity(entity).insert(marker());
-        }
-        (entity, alarm)
-    } else {
+    let (entity, alarm) = existing.unwrap_or_else(|| {
         let entity = commands
             .spawn((
                 Name::new("tui:workspace"),
-                marker(),
+                WorkspacePane {
+                    target: pane.target.clone(),
+                },
                 TuiPanel::new(Placement::Cover),
             ))
             .id();
         (entity, None)
-    };
+    });
     if focus.0.is_none() {
         focus.0 = Some(entity);
     }

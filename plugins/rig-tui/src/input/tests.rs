@@ -163,6 +163,22 @@ fn the_wheel_scrolls_the_transcript_or_moves_a_lists_choice() {
 }
 
 #[test]
+fn the_wheel_does_not_scroll_the_transcript_behind_a_focused_cover() {
+    let mut app = transcript_app(30);
+    let cover = app.world_mut().spawn(TuiPanel::new(Placement::Cover)).id();
+    set_focus(&mut app, Some(cover));
+    app.update();
+    mouse(&mut app, MouseEventKind::ScrollUp, 10, 5);
+    app.update();
+    app.world_mut().despawn(cover);
+    app.update();
+    assert!(main_view(&app).top().is_none());
+    mouse(&mut app, MouseEventKind::ScrollUp, 10, 5);
+    app.update();
+    assert!(main_view(&app).top().is_some());
+}
+
+#[test]
 fn wheel_does_not_hit_hidden_completion_when_a_panel_is_focused() {
     let (mut app, _) = view_screen(60, 20);
     app.add_command("model", "Choose the model", |_: In<CommandArgs>| {})
@@ -1522,6 +1538,41 @@ fn adjacent_click_jitter_cannot_walk_the_streak_anchor() {
         1,
         "two columns from the first press starts over"
     );
+}
+
+#[test]
+fn a_drag_does_not_copy_the_transcript_revealed_when_a_cover_closes() {
+    for release_in_same_frame in [false, true] {
+        let mut app = transcript_app(3);
+        let at = need!(
+            screen_position(&app, "question 1"),
+            "missing transcript row"
+        );
+        let cover = app.world_mut().spawn(TuiPanel::new(Placement::Cover)).id();
+        app.update();
+        assert!(screen_position(&app, "question 1").is_none());
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            at.x,
+            at.y,
+        );
+        app.update();
+        app.world_mut().despawn(cover);
+        if !release_in_same_frame {
+            app.update();
+        }
+        mouse(
+            &mut app,
+            MouseEventKind::Up(MouseButton::Left),
+            at.x + 2,
+            at.y,
+        );
+        app.update();
+        assert_eq!(copy_count(&app), 0, "copied {:?}", last_copied(&app));
+        drag(&mut app, (at.x, at.y), (at.x + 2, at.y));
+        assert_eq!(last_copied(&app).as_deref(), Some("que"));
+    }
 }
 
 #[test]

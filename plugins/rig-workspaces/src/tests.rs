@@ -219,6 +219,47 @@ mod integration {
     }
 
     #[test]
+    fn a_drag_cannot_follow_a_reopened_terminal_even_under_the_same_name() {
+        use rig_tui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let (_home, listener, mut app, agent) = need_ok!(local("drag", "dev", ""));
+        let open = |app: &mut App, label: &str| -> io::Result<UnixStream> {
+            run_command(app, agent, "workspace show dev");
+            let mut stream = accept(|| app.update(), &listener)?;
+            expect_resize(&mut stream, 80, 23);
+            write_output_frame(&mut stream, label.as_bytes())?;
+            wait_for_row(app, label);
+            Ok(stream)
+        };
+        let mouse = |app: &mut App, kind, column| {
+            push_event(
+                app,
+                Event::Mouse(MouseEvent {
+                    kind,
+                    column,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                }),
+            );
+            app.update();
+        };
+        let first = need_ok!(open(&mut app, "first"));
+        let left = MouseButton::Left;
+        mouse(&mut app, MouseEventKind::Down(left), 0);
+        let _second = need_ok!(open(&mut app, "second"));
+        drop(first);
+        mouse(&mut app, MouseEventKind::Up(left), 3);
+        let copies = |app: &App| {
+            app.world()
+                .resource::<Messages<rig_tui::CopyToClipboard>>()
+                .len()
+        };
+        assert_eq!(copies(&app), 0);
+        mouse(&mut app, MouseEventKind::Down(left), 0);
+        mouse(&mut app, MouseEventKind::Up(left), 3);
+        assert_eq!(copies(&app), 1);
+    }
+
+    #[test]
     fn renders_scripted_output_preserves_bar_and_resizes_on_screen_change() {
         let (_home, listener, mut app, agent) = need_ok!(local("render", "dev", ""));
         assert!(!is_workspace_shown(app.world()));
