@@ -60,11 +60,13 @@ fn waits_and_joins_are_foreground_before_gate() {
 
 fn slow_session(store: &MemoryStore, model: &Model<MockScript, MockRuntime>) -> Session {
     Session::with(store, Some(model), |app| {
-        app.add_plugins(NudgePlugin { after: std::time::Duration::ZERO })
-            .init_resource::<SlowCalls>()
-            .init_resource::<ToolOutputs>()
-            .add_observer(log_tool_outputs)
-            .add_open_tool("slow", "Slow.", read_only(), slow);
+        app.add_plugins(NudgePlugin {
+            after: std::time::Duration::ZERO,
+        })
+        .init_resource::<SlowCalls>()
+        .init_resource::<ToolOutputs>()
+        .add_observer(log_tool_outputs)
+        .add_open_tool("slow", "Slow.", read_only(), slow);
     })
 }
 

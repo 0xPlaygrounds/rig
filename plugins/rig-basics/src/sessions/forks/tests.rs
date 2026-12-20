@@ -461,7 +461,9 @@ fn detached_call_blocks_session_switch_extraction_and_rewind() {
         ))
         .init_resource::<Ended>()
         .add_observer(log_ended)
-        .add_plugins(NudgePlugin { after: std::time::Duration::ZERO })
+        .add_plugins(NudgePlugin {
+            after: std::time::Duration::ZERO,
+        })
         .add_open_tool(
             "wait",
             "Wait.",

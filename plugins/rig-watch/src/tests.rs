@@ -246,7 +246,9 @@ fn a_watch_is_armed_beside_a_call_left_running_in_the_background() {
     ]);
     let (mut app, wakes) = app_on(&MemoryStore::default());
     app.add_plugins((AgentPlugin, SessionLogPlugin, WatchPlugin))
-        .add_plugins(NudgePlugin { after: Duration::ZERO })
+        .add_plugins(NudgePlugin {
+            after: Duration::ZERO,
+        })
         .init_resource::<SlowCalls>()
         // As a shell command is: it may change anything.
         .add_open_tool("slow", "Slow.", ToolOptions::default(), slow);
