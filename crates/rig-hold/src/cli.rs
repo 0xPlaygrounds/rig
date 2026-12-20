@@ -70,7 +70,7 @@ pub enum Command {
     Help,
 }
 
-/// Parse command-line arguments (excluding argv[0]).
+/// Parse command-line arguments (excluding `argv[0]`).
 ///
 /// # Errors
 ///
