@@ -334,16 +334,23 @@ fn commands_list_peers_and_send_literal_text() {
             .lines()
             .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
             .collect();
+        let Some((address, rows)) = rows.split_first() else {
+            return Err(io::Error::other("empty listing"));
+        };
+        assert!(
+            address
+                .strip_prefix("box2/")
+                .is_some_and(|suffix| uuid::Uuid::parse_str(suffix).is_ok())
+        );
         assert_eq!(
             rows,
             [
-                "box2:",
                 "1 working worker",
                 "3 asking review parser",
                 r"12 idle docs\nnew"
             ]
         );
-        rig.ask("/remote send box2 1 /test  spaces");
+        rig.ask(&format!("/remote send {address} 1 /test  spaces"));
         let send = wire.read(&mut rig)?;
         assert_eq!(send.pointer("/send/text"), Some(&json!("/test  spaces")));
         assert_eq!(model.request_count(), 0);
@@ -353,6 +360,41 @@ fn commands_list_peers_and_send_literal_text() {
         )?;
         rig.ended(1)?;
         assert!(format!("{:?}", model.requests()).contains("findings"));
+
+        // Observe stream death before trying the old address. A subsequent
+        // bare alias establishes a replacement, not a new route for that address.
+        rig.ask(&format!("/remote send {address} 1 pending"));
+        let pending = wire.read(&mut rig)?;
+        wire.write(json!({"id":pending.get("id"),"sent":true,"request":"r-two"}))?;
+        drop(wire);
+        rig.until(|world| {
+            world
+                .resource::<MessagesSeen>()
+                .0
+                .iter()
+                .any(|(_, msg)| msg.mode == DeliveryMode::Inform && msg.text().contains("r-two"))
+                .then_some(())
+        })?;
+        rig.ask("/remote send box2 1 fresh");
+        let mut replacement = rig.open(&daemon)?;
+        assert_eq!(
+            replacement.read(&mut rig)?.pointer("/send/text"),
+            Some(&json!("fresh"))
+        );
+        rig.ask(&format!("/remote send {address} 1 stale"));
+        rig.until(|world| {
+            world
+                .resource::<Collected<Notice>>()
+                .0
+                .iter()
+                .any(|note| note.text.contains("address expired"))
+                .then_some(())
+        })?;
+        rig.ask("/remote send box2 1 barrier");
+        assert_eq!(
+            replacement.read(&mut rig)?.pointer("/send/text"),
+            Some(&json!("barrier"))
+        );
         Ok(())
     });
 }

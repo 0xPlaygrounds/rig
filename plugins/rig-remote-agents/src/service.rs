@@ -71,7 +71,7 @@ pub(super) fn listing(peer: &str, agents: &Value) -> io::Result<String> {
     if rows.is_empty() {
         return Ok(format!("{peer}: no agents"));
     }
-    let mut text = format!("{peer}:");
+    let mut text = peer.to_owned();
     for row in rows {
         let status = row.status.escape_debug().to_string();
         let name = row.name.escape_debug();

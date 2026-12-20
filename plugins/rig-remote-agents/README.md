@@ -6,6 +6,10 @@
 - `/remote send box2 1 Review my branch` sends the text to agent 1 on `box2`. The report goes to the local agent where you typed the command.
 - The model can call `remote_list` with `{"peer":"box2"}` and `remote_send` with `{"peer":"box2","agent":1,"text":"Review my branch"}`.
 
+`/remote` prints a live address like `box2/…` above each roster. In Rig's terminal view, double-click the address to copy it. Paste it after `/remote send `, then type the agent number and message. Use the **whole listed address**: the suffix identifies a live stream in this Rig, not a peer ID or credential. If it expires, list again. Even the same machine may now serve a different session.
+
+A bare alias still selects the current service. `remote_list` keeps its JSON result; a tool using only the alias does not get the same-stream guarantee.
+
 Only top-level agents get numbers. They start at 1 and match the local multiplexer. Install the plugin before creating agents to number them in creation order. Roots already present at installation are numbered in query order unless restored from the session. Retiring an agent leaves a gap, even if nobody listed the agents before it closed. Resuming the same session preserves the numbers. List again before sending to a different session.
 
 A send returns a request ID when the other Rig accepts the message. It does not wait for the answer. The message starts a turn or steers one already in progress. The final answer of that turn is the report. Several requests can share a turn and each gets its own report. A stopped or failed turn reports why. The report wakes the asking agent, even if it has already finished its own turn.

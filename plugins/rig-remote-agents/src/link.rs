@@ -67,6 +67,8 @@ pub(super) async fn run(
                 continue;
             },
         };
+        // A numbered roster belongs to the live service stream, not just the
+        // enrolled machine. Never dial a replacement for a listed address.
         let peer = job.peer.clone();
         let job = match peers.get(&peer) {
             Some(sender) => match sender.send(job) {
@@ -75,10 +77,19 @@ pub(super) async fn run(
             },
             None => job,
         };
+        if peer.contains('/') {
+            let error = io::Error::other(format!(
+                "{peer}: address expired; list agents again before sending"
+            ));
+            inbox.post(Event::Answer(job.caller, Err(error)));
+            continue;
+        }
+        let address = format!("{peer}/{}", uuid::Uuid::new_v4().simple());
         let (sender, rx) = unbounded_channel();
         let _ = sender.send(job);
+        peers.insert(address.clone(), sender.clone());
         peers.insert(peer.clone(), sender);
-        tasks.spawn(client(control.clone(), peer, rx, inbox.clone()));
+        tasks.spawn(client(control.clone(), peer, address, rx, inbox.clone()));
     }
 }
 
@@ -250,6 +261,7 @@ struct Report {
 
 #[derive(Default)]
 struct Outstanding {
+    address: String,
     last_id: u64,
     // Equal response budgets put deadlines in issuance order, even with out-of-order replies.
     pending: BTreeMap<u64, (Instant, Caller)>,
@@ -350,7 +362,7 @@ impl Outstanding {
         } else if let Some(agents) = line.get("agents") {
             match caller.call {
                 Some(_) => Ok(format!("{peer}: {agents}")),
-                None => super::service::listing(peer, agents),
+                None => super::service::listing(&self.address, agents),
             }
         } else if let Some(request) = line.get("request").and_then(Value::as_str)
             && line.get("sent") == Some(&Value::Bool(true))
@@ -373,21 +385,35 @@ impl Outstanding {
     }
 }
 
-async fn client(path: PathBuf, peer: String, mut jobs: UnboundedReceiver<Job>, inbox: Inbox) {
-    let mut requests = Outstanding::default();
+async fn client(
+    path: PathBuf,
+    peer: String,
+    address: String,
+    mut jobs: UnboundedReceiver<Job>,
+    inbox: Inbox,
+) {
+    let mut requests = Outstanding {
+        address,
+        ..Default::default()
+    };
     let result = exchange(&path, &peer, &mut jobs, &inbox, &mut requests).await;
     jobs.close();
     let Err(error) = result else {
         return;
     };
-    let pending = requests.pending.into_values().map(|(_, caller)| caller);
-    for caller in pending.chain(std::iter::from_fn(|| {
-        jobs.try_recv().ok().map(|j| j.caller)
-    })) {
+    let fail = |caller| {
         inbox.post(Event::Answer(
             caller,
             Err(io::Error::other(format!("{peer}: {error}"))),
         ));
+    };
+    for (_, caller) in requests.pending.into_values() {
+        fail(caller);
+    }
+    // A sender can have reserved a slot before close without publishing
+    // the job yet. Only recv(None) proves that every admitted job is out.
+    while let Some(job) = jobs.recv().await {
+        fail(job.caller);
     }
     for (request, agent) in requests.reports {
         let text = format!("Link to {peer} broke. Report {request} was lost: {error}");
