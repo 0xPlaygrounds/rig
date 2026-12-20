@@ -15252,6 +15252,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rig-hold"
+version = "0.48.0-rc.2"
+dependencies = [
+ "crossterm",
+ "libc",
+ "ratatui",
+ "signal-hook 0.4.6",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "rig-http"
 version = "0.48.0-rc.2"
 dependencies = [
