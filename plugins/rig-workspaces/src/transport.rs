@@ -36,6 +36,9 @@ pub(super) const INPUT_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum wait for a single JSON line from `control.sock`.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Maximum number of concurrent discovery queries and replies applied per frame.
+pub(super) const DISCOVERY_WINDOW: usize = 8;
+
 /// Timeout for listing discovery queries on `control.sock`.
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -262,27 +265,56 @@ pub fn list_local_workspaces(rig_home: &Path) -> Vec<String> {
 }
 
 /// Starts an off-thread query of `$RIG_HOME/link/control.sock` for peers and
-/// their `term-*` services, waking the app when finished.
+/// their `term-*` services, waking the app once with the sorted result.
 pub fn discover_remote_async(rig_home: PathBuf, wake: Wake) -> Receiver<RemoteDiscovery> {
-    let (tx, rx) = bounded(1);
+    let mut peers = Vec::new();
+    discover(rig_home, wake, move |update| match update {
+        DiscoveryUpdate::Peer(peer) => {
+            peers.push(peer);
+            None
+        }
+        DiscoveryUpdate::Done(error) => {
+            peers.sort_by(|a, b| a.peer.alias.cmp(&b.peer.alias));
+            Some(RemoteDiscovery {
+                peers: std::mem::take(&mut peers),
+                error,
+            })
+        }
+    })
+}
+
+pub(super) enum DiscoveryUpdate {
+    Peer(RemotePeerWorkspaces),
+    Done(Option<String>),
+}
+
+// Pickers consume peer arrivals. The public one-shot API collects the same
+// stream without allocating a second queue or waking once per peer.
+pub(super) fn discover<T: Send + 'static>(
+    home: PathBuf,
+    wake: Wake,
+    mut emit: impl FnMut(DiscoveryUpdate) -> Option<T> + Send + 'static,
+) -> Receiver<T> {
+    let (tx, rx) = bounded(DISCOVERY_WINDOW);
     match rig_http::runtime::handle() {
         Ok(handle) => {
             handle.spawn(async move {
                 tokio::select! {
                     _ = tx.closed() => (),
-                    result = discover_remote(&rig_home) => {
-                        let _ = tx.try_send(result);
-                        wake.wake();
+                    result = discover_remote(&home, &tx, &wake, &mut emit) => {
+                        if let Some(value) = emit(DiscoveryUpdate::Done(result.err())) {
+                            let _ = tx.send(value).await;
+                            wake.wake();
+                        }
                     }
                 }
             });
         }
         Err(error) => {
-            let _ = tx.try_send(RemoteDiscovery {
-                peers: Vec::new(),
-                error: Some(error.to_string()),
-            });
-            wake.wake();
+            if let Some(value) = emit(DiscoveryUpdate::Done(Some(error.to_string()))) {
+                let _ = tx.try_send(value);
+                wake.wake();
+            }
         }
     }
     rx
@@ -491,33 +523,32 @@ async fn control_roundtrip(path: &Path, request: &str) -> Result<String, String>
 }
 
 #[cfg(unix)]
-async fn discover_remote(rig_home: &Path) -> RemoteDiscovery {
+async fn discover_remote<T>(
+    rig_home: &Path,
+    tx: &Sender<T>,
+    wake: &Wake,
+    emit: &mut impl FnMut(DiscoveryUpdate) -> Option<T>,
+) -> Result<(), String> {
     let control = control_socket_path(rig_home);
     if !control.exists() {
-        return RemoteDiscovery::default();
+        return Ok(());
     }
-    let peers = match control_roundtrip(&control, encode_peers_request())
-        .await
-        .and_then(|line| parse_peers_reply(&line))
-    {
-        Ok(peers) => peers,
-        Err(err) => {
-            return RemoteDiscovery {
-                peers: Vec::new(),
-                error: Some(err),
-            };
-        }
-    };
-
-    // Services dials enrolled peers on demand. A disconnected peer is not
-    // necessarily offline. Query in parallel, preserving the sorted order.
+    let line = control_roundtrip(&control, encode_peers_request()).await?;
+    let peers = parse_peers_reply(&line)?;
+    // A slow dial must neither hide ready terminals nor block the next dial.
     use futures::{StreamExt, stream};
-    let peers = stream::iter(peers)
+    let mut replies = stream::iter(peers)
         .map(|peer| discover_peer(&control, peer))
-        .buffered(8)
-        .collect()
-        .await;
-    RemoteDiscovery { peers, error: None }
+        .buffer_unordered(DISCOVERY_WINDOW);
+    while let Some(peer) = replies.next().await {
+        if let Some(value) = emit(DiscoveryUpdate::Peer(peer)) {
+            if tx.send(value).await.is_err() {
+                break;
+            }
+            wake.wake();
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -547,6 +578,11 @@ async fn discover_peer(control: &Path, mut peer: PeerInfo) -> RemotePeerWorkspac
 }
 
 #[cfg(not(unix))]
-async fn discover_remote(_rig_home: &Path) -> RemoteDiscovery {
-    RemoteDiscovery::default()
+async fn discover_remote<T>(
+    _: &Path,
+    _: &Sender<T>,
+    _: &Wake,
+    _: &mut impl FnMut(DiscoveryUpdate) -> Option<T>,
+) -> Result<(), String> {
+    Ok(())
 }

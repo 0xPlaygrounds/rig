@@ -1025,6 +1025,147 @@ mod integration {
         assert_main_editor(&mut app, "draft");
     }
 
+    // Let box2 reply first while the alphabetically earlier peer stays silent.
+    fn partial_scan(control: &UnixListener) -> io::Result<UnixStream> {
+        use std::io::{BufRead, BufReader};
+        let mut peers = request(std::thread::yield_now, control, json!({"peers":{}}))?;
+        writeln!(
+            peers,
+            "{}",
+            json!({"peers":[
+                {"alias":"aaa","id":"p0","connected":false},
+                {"alias":"box2","id":"p1","connected":true}
+            ]})
+        )?;
+        let mut slow = None;
+        for _ in 0..2 {
+            let mut stream = accept(std::thread::yield_now, control)?;
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line)?;
+            let req: serde_json::Value = serde_json::from_str(&line)?;
+            match req.pointer("/services/peer/id").and_then(|v| v.as_str()) {
+                Some("p0") => slow = Some(stream),
+                Some("p1") => stream
+                    .write_all(b"{\"services\":[\"term-beta\"],\"id\":\"p1\",\"direct\":true}\n")?,
+                _ => return Err(io::Error::other("missing pin")),
+            }
+        }
+        slow.ok_or_else(|| io::Error::other("missing slow peer"))
+    }
+
+    #[test]
+    fn one_shot_discovery_returns_only_the_complete_sorted_list() {
+        let home = TempHome::new("sorted");
+        let control = need_ok!(UnixListener::bind(control_socket_path(home.path())));
+        let rx = crate::transport::discover_remote_async(home.path().into(), Wake::default());
+        let mut slow = need_ok!(partial_scan(&control));
+        need_ok!(slow.write_all(b"{\"services\":[],\"id\":\"p0\",\"direct\":false}\n"));
+        let deadline = Instant::now() + TIMEOUT;
+        while !rx.is_closed() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let result = need_ok!(rx.try_recv());
+        let names: Vec<_> = result.peers.into_iter().map(|p| p.peer.alias).collect();
+        assert_eq!(names, ["aaa", "box2"]);
+        assert!(rx.is_empty());
+
+        let rx = crate::transport::discover_remote_async(home.path().into(), Wake::default());
+        let mut pending = need_ok!(partial_scan(&control));
+        drop(rx);
+        assert_eq!(need_ok!(pending.read(&mut [0])), 0);
+    }
+
+    #[test]
+    fn reopening_a_picker_checks_partial_rows_against_the_newly_visible_terminal() {
+        let (_home, control, mut app, agent) = need_ok!(remote("repick"));
+        run_command(&mut app, agent, "workspace pick");
+        let _slow = need_ok!(partial_scan(&control));
+        pump_until(&mut app, |app| screen_text(app).contains("box2:beta"));
+        send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        let mut old = need_ok!(
+            discovery(&app)
+                .arrivals()
+                .first()
+                .cloned()
+                .ok_or("missing fast peer")
+        );
+        old.peer.id = "previous".into();
+        old.names = vec!["alpha".into()];
+        app.world_mut()
+            .resource_mut::<DiscoveryState>()
+            .remote
+            .push(old);
+        run_command(&mut app, agent, "workspace next");
+        let _opened = need_ok!(request(
+            || app.update(),
+            &control,
+            json!({"open":{"peer":{"alias":"box2","id":"previous"},"service":"term-alpha"}})
+        ));
+        run_command(&mut app, agent, "workspace pick");
+        assert!(!screen_text(&app).contains("box2:beta"));
+    }
+
+    #[test]
+    fn a_ready_terminal_is_selectable_before_a_slow_peer_and_stays_selected() {
+        for (wait_for_both, interrupt) in [(false, false), (true, false), (false, true)] {
+            let (_home, control, mut app, agent) = need_ok!(remote("partial"));
+            run_command(&mut app, agent, "workspace pick");
+            paste(&mut app, "beta".into());
+            let mut slow = need_ok!(partial_scan(&control));
+            pump_until(&mut app, |app| screen_text(app).contains("box2:beta"));
+            assert!(
+                !discovery_done(&app),
+                "fast terminal waited for slow discovery"
+            );
+            let finish =
+                |app: &mut App, slow: &mut UnixStream| {
+                    need_ok!(slow.write_all(
+                        b"{\"services\":[\"term-beta\"],\"id\":\"p0\",\"direct\":true}\n"
+                    ));
+                    pump_until(app, discovery_done);
+                    assert!(
+                        discovery(app)
+                            .remote
+                            .first()
+                            .is_some_and(|entry| entry.peer.alias == "aaa")
+                    );
+                };
+            let mut old = need_ok!(
+                discovery(&app)
+                    .arrivals()
+                    .first()
+                    .cloned()
+                    .ok_or("missing result")
+            );
+            old.peer.id = "previous".into();
+            old.names.push("omega".into());
+            app.world_mut()
+                .resource_mut::<DiscoveryState>()
+                .remote
+                .push(old);
+            if interrupt {
+                let scan = need_ok!(discovery(&app).in_flight.as_ref().ok_or("no active scan"));
+                scan.updates.close();
+                pump_until(&mut app, discovery_done);
+            }
+            if wait_for_both {
+                finish(&mut app, &mut slow);
+                assert!(screen_text(&app).contains("aaa:beta"));
+            }
+            send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            let _opened = need_ok!(pinned_open(&mut app, &control, "beta"));
+            if !wait_for_both && !interrupt {
+                // Never use the previous peer's next terminal under the fresh pin.
+                run_command(&mut app, agent, "workspace next");
+                assert!(active(&app).pending_cycle.is_some());
+                finish(&mut app, &mut slow);
+                assert!(!active(&app).is_shown());
+            }
+            assert!(context(&app).picking().is_none());
+        }
+    }
+
     #[test]
     fn empty_local_picker_explains_what_is_missing() {
         let home = TempHome::new("pick-empty");

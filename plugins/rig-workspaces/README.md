@@ -96,9 +96,11 @@ the laptop and `"$bin/rig-link" revoke laptop` on the box. Check
   transcript. If a held terminal covers it, open the picker instead.
 - `/workspace pick`: Search terminals from the local Rig or a held pane.
   With the multiplexer, `Ctrl+B w` opens the picker from either view. Without
-  it, the shortcut works only inside a held pane. Type immediately, even while
-  remote peers connect. Enter switches, Esc cancels without changing your
-  draft. Closing the picker leaves the background refresh running.
+  it, the shortcut works only inside a held pane. Type immediately. Each peer’s
+  terminals appear as it responds, without waiting for slower peers. New rows
+  append below existing choices. Enter switches, Esc cancels without changing
+  your draft. Closing the picker leaves the background refresh running.
+  Transcript listings and cycling use the complete list in alias order.
 - `/workspace show [PEER:]NAME`: Show a local workspace (`NAME`) or a remote
   workspace (`PEER:NAME`).
 - `/workspace local`: Close the active workspace connection and return to the

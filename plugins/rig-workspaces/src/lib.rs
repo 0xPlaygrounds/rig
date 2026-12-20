@@ -45,8 +45,7 @@ use crate::keys::{encode_key, encode_paste};
 use crate::protocol::WorkspaceTarget;
 use crate::screen::TerminalEmulator;
 use crate::transport::{
-    RemoteDiscovery, RemotePeerWorkspaces, SessionEvent, WorkspaceSession, discover_remote_async,
-    list_local_workspaces,
+    DiscoveryUpdate, RemotePeerWorkspaces, SessionEvent, WorkspaceSession, list_local_workspaces,
 };
 
 #[cfg(test)]
@@ -177,10 +176,14 @@ impl ActiveWorkspace {
 
     /// Switches the active view to `target`, closing any prior connection.
     pub fn show(&mut self, target: WorkspaceTarget) {
-        self.select(target, &[]);
+        self.select(target, []);
     }
 
-    fn select(&mut self, target: WorkspaceTarget, peers: &[RemotePeerWorkspaces]) {
+    fn select<'a>(
+        &mut self,
+        target: WorkspaceTarget,
+        peers: impl IntoIterator<Item = &'a RemotePeerWorkspaces>,
+    ) {
         let binding = self
             .pane
             .as_ref()
@@ -188,7 +191,7 @@ impl ActiveWorkspace {
             .map(|shown| shown.binding.clone())
             .unwrap_or_default();
         if let Some(peer) = peers
-            .iter()
+            .into_iter()
             .find(|entry| Some(entry.peer.alias.as_str()) == target.peer())
         {
             let _ = binding.set(peer.peer.id.clone());
@@ -244,9 +247,42 @@ fn dismiss_list(lists: &Query<(Entity, &WorkspaceList)>, commands: &mut Commands
 #[derive(Resource, Default)]
 struct DiscoveryState {
     remote: Vec<RemotePeerWorkspaces>,
-    in_flight: Option<Receiver<RemoteDiscovery>>,
+    in_flight: Option<Scan>,
     /// Agents waiting for a `/workspace` listing notice once discovery completes.
     pending_list_notices: Vec<Entity>,
+}
+
+// A picker can show arrivals immediately. Only completed, sorted passes drive cycling.
+struct Scan {
+    updates: Receiver<DiscoveryUpdate>,
+    arrivals: Vec<RemotePeerWorkspaces>,
+}
+
+impl Scan {
+    // Never present a different endpoint under the alias of the visible
+    // terminal. A fresh local selection may resolve the alias again.
+    fn check_binding(&mut self, active: &ActiveWorkspace, from: usize) {
+        if let Some(pane) = &active.pane
+            && let Some(alias) = pane.target.peer()
+            && let Some(entry) = self
+                .arrivals
+                .split_at_mut(from)
+                .1
+                .iter_mut()
+                .find(|entry| entry.peer.alias == alias)
+        {
+            let bound = pane.binding.get_or_init(|| entry.peer.id.clone());
+            if bound != &entry.peer.id {
+                // Remember the rejected address as unavailable, not as a new pin.
+                entry.peer.id.clone_from(bound);
+                entry.peer.connected = false;
+                entry.peer.direct = false;
+                entry.names.clear();
+                entry.error =
+                    Some("peer identity changed; return to local Rig and list again".into());
+            }
+        }
+    }
 }
 
 impl DiscoveryState {
@@ -259,6 +295,25 @@ impl DiscoveryState {
         }
     }
 
+    // A picker may have opened a terminal before its scan replaced the cache.
+    // Its neighbors must come from the same peer, not a previous alias owner.
+    fn has_neighbors(&self, active: &ActiveWorkspace, local: &[String]) -> bool {
+        if let Some(pane) = &active.pane
+            && let Some(alias) = pane.target.peer()
+        {
+            return self.remote.iter().any(|entry| {
+                entry.peer.alias == alias
+                    && pane.binding.get() == Some(&entry.peer.id)
+                    && entry.names.iter().any(|name| name == pane.target.name())
+            });
+        }
+        !local.is_empty() || self.remote.iter().any(|p| !p.names.is_empty())
+    }
+
+    fn arrivals(&self) -> &[RemotePeerWorkspaces] {
+        self.in_flight.as_ref().map_or(&[], |scan| &scan.arrivals)
+    }
+
     /// Starts background remote discovery when `control.sock` exists and none
     /// is currently running. Returns `true` when discovery is in flight.
     fn ensure_in_flight(&mut self, rig_home: &Path, wake: Option<&Wake>) -> bool {
@@ -268,7 +323,10 @@ impl DiscoveryState {
         }
         if self.in_flight.is_none() {
             let wake = wake.cloned().unwrap_or_default();
-            self.in_flight = Some(discover_remote_async(rig_home.to_path_buf(), wake));
+            self.in_flight = Some(Scan {
+                updates: transport::discover(rig_home.to_path_buf(), wake, Some),
+                arrivals: Vec::new(),
+            });
         }
         true
     }
@@ -442,7 +500,10 @@ fn workspace_command(
                 here = here.detail("shown");
             }
             picker.items.push(here);
-            append_targets(&mut picker, &local, &[], active.target());
+            if let Some(scan) = &mut discovery.in_flight {
+                scan.check_binding(&active, 0);
+            }
+            append_targets(&mut picker, &local, discovery.arrivals(), active.target());
             if loading {
                 picker.body = "Looking for remote terminals…".into();
             }
@@ -480,14 +541,14 @@ fn workspace_command(
     dismiss_list(&lists, &mut commands);
     active.pending_cycle = None;
     if let Some(target) = target {
-        active.select(target, &discovery.remote);
+        active.select(target, discovery.arrivals().iter().chain(&discovery.remote));
     } else if sub == "local" {
         active.show_local();
     } else {
         let forward = sub == "next";
         let local = list_local_workspaces(&rig_home);
         let loading = discovery.ensure_in_flight(&rig_home, wake.as_deref());
-        if loading && local.is_empty() && discovery.remote.iter().all(|p| p.names.is_empty()) {
+        if loading && !discovery.has_neighbors(&active, &local) {
             active.pending_cycle = Some(PendingCycle {
                 agent: args.agent,
                 forward,
@@ -633,81 +694,79 @@ fn poll_discovery(
     mut notices: MessageWriter<Notice>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    let Some(rx) = discovery.in_flight.as_ref() else {
+    let Some(scan) = &mut discovery.in_flight else {
         return;
     };
-    let mut result = match rx.try_recv() {
-        Ok(res) => res,
-        Err(async_channel::TryRecvError::Empty) => return,
-        Err(async_channel::TryRecvError::Closed) => RemoteDiscovery {
-            peers: Vec::new(),
-            error: Some("Remote discovery stopped".into()),
-        },
-    };
-    discovery.in_flight = None;
-    // Never present a different endpoint under the alias of the visible
-    // terminal. A fresh local selection may resolve the alias again.
-    if let Some(pane) = &active.pane
-        && let Some(alias) = pane.target.peer()
-        && let Some(entry) = result
-            .peers
-            .iter_mut()
-            .find(|entry| entry.peer.alias == alias)
-    {
-        let bound = pane.binding.get_or_init(|| entry.peer.id.clone());
-        if bound != &entry.peer.id {
-            // Remember the rejected address as unavailable, not as a new pin.
-            entry.peer.id.clone_from(bound);
-            entry.peer.connected = false;
-            entry.peer.direct = false;
-            entry.names.clear();
-            entry.error = Some("peer identity changed; return to local Rig and list again".into());
+    let before = scan.arrivals.len();
+    let done = loop {
+        if scan.arrivals.len() - before == transport::DISCOVERY_WINDOW {
+            break None;
         }
+        match scan.updates.try_recv() {
+            Ok(DiscoveryUpdate::Peer(peer)) => scan.arrivals.push(peer),
+            Ok(DiscoveryUpdate::Done(error)) => break Some(error),
+            Err(async_channel::TryRecvError::Empty) if scan.arrivals.len() == before => return,
+            Err(async_channel::TryRecvError::Empty) => break None,
+            Err(async_channel::TryRecvError::Closed) => {
+                break Some(Some("Remote discovery stopped".into()));
+            }
+        }
+    };
+    scan.check_binding(&active, if done.is_some() { 0 } else { before });
+    let fresh = scan.arrivals.split_at(before).1;
+    if done.is_none() && fresh.iter().all(|peer| peer.names.is_empty()) {
+        return;
     }
+    for mut picker in &mut lists {
+        // Keep the initial local rows, even if a terminal disappeared. Replacing
+        // them by index could turn Enter into a selection of a different host.
+        if let Some(error) = &done {
+            picker.body = error
+                .iter()
+                .cloned()
+                .chain(scan.arrivals.iter().filter_map(|entry| {
+                    entry
+                        .error
+                        .as_ref()
+                        .map(|error| format!("{}: {error}", entry.peer.alias))
+                }))
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        append_targets(&mut picker, &[], fresh, active.target());
+        commands.queue(rig_tui::refresh_input);
+    }
+    let Some(error) = done else { return };
+    let mut peers = std::mem::take(&mut scan.arrivals);
+    discovery.in_flight = None;
+    peers.sort_by(|a, b| a.peer.alias.cmp(&b.peer.alias));
     let needs_local = !discovery.pending_list_notices.is_empty() || active.pending_cycle.is_some();
     let local = if needs_local {
         list_local_workspaces(&rig_home_root(home.as_deref()))
     } else {
         Vec::new()
     };
-    for mut picker in &mut lists {
-        // Keep the initial local rows, even if a terminal disappeared. Replacing
-        // them by index could turn Enter into a selection of a different host.
-        picker.body = result
-            .error
-            .iter()
-            .cloned()
-            .chain(result.peers.iter().filter_map(|entry| {
-                entry
-                    .error
-                    .as_ref()
-                    .map(|error| format!("{}: {error}", entry.peer.alias))
-            }))
-            .collect::<Vec<_>>()
-            .join("\n");
-        append_targets(&mut picker, &[], &result.peers, active.target());
-        commands.queue(rig_tui::refresh_input);
-    }
     if !discovery.pending_list_notices.is_empty() {
-        let text = format_listing(
-            &local,
-            &result.peers,
-            result.error.as_deref(),
-            active.target(),
-        );
+        let text = format_listing(&local, &peers, error.as_deref(), active.target());
         for agent in discovery.pending_list_notices.drain(..) {
             notices.write(Notice::info(agent, text.clone()));
         }
     }
-    if result.error.is_some() {
+    if error.is_some() {
+        // Even an interrupted scan may have published selectable rows. Keep
+        // their pins ahead of older aliases, but don't cycle through stale names.
+        peers.append(&mut discovery.remote);
+        peers.sort_by(|a, b| a.peer.alias.cmp(&b.peer.alias));
+        peers.dedup_by(|a, b| a.peer.alias == b.peer.alias);
+    }
+    discovery.remote = peers;
+    if error.is_some() {
         discovery.offline();
-    } else {
-        discovery.remote = result.peers;
     }
     if let Some(pending) = active.pending_cycle.take() {
         if step_cycle(&local, &discovery.remote, &mut active, pending.forward) {
             redraw.write(RequestRedraw);
-        } else if let Some(err) = result.error.as_deref() {
+        } else if let Some(err) = error.as_deref() {
             notices.write(Notice::error(
                 pending.agent,
                 format!("No workspaces available (remote peers unavailable: {err})."),
