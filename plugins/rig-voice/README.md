@@ -146,7 +146,11 @@ terminal keeps its existing shared editor.
   question about them aloud: rig refuses the first call, or the model asked
   in words that name the action.
 - `read_conversation` for what the user and the agent said, and `look` for
-  the screen. On connect the model is briefed on the roster and selection,
+  the screen. A list shows the first 1,500 characters of each message, or
+  the text around a search's match, and says how many there are; `message`
+  (the number in brackets) and `from` read one message in parts of up to
+  6,000 characters, so a long answer or code block is read whole. A turn-end
+  note that cut an answer says so. On connect the model is briefed on the roster and selection,
   the selected agent's latest messages and the end of the voice log.
 - `read_instructions` for the person's own `RIG_HOME/AGENTS.md`, by heading or search. A short background
   file, `RIG_HOME/voice/background.md` (or `[voice] background`), is told to the model whole at each connect:

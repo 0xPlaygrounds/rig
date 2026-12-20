@@ -154,11 +154,13 @@ pub fn definitions() -> Vec<ToolDefinition> {
         tool("list_commands", "List every slash command rig has, each with its help.", json!({}), &[]),
         tool(
             "read_conversation",
-            "Read the session's conversation between the user and the coding agent: its latest messages, or those that mention a text.",
+            "Read the session's conversation between the user and the coding agent: its latest messages, or those that mention a text. A long message is cut and says how many characters it has; read the rest of it with `message` and `from`.",
             json!({
                 "agent": agent,
                 "last": {"type": "integer", "description": "How many of the latest messages to read; 6 if left out."},
                 "search": text("Only messages that contain this text, whatever its case."),
+                "message": {"type": "integer", "description": "Read this one message, by the number in brackets a list shows, up to 6000 characters a call."},
+                "from": {"type": "integer", "description": "The character to read that message from; 0 if left out. Given alone, it reads the latest message."},
             }),
             &[],
         ),
@@ -215,6 +217,67 @@ pub fn head(text: &str, limit: usize) -> String {
         Some((at, _)) => format!("{}…", text.get(..at).unwrap_or_default()),
         None => text.to_owned(),
     }
+}
+
+/// The characters `from..from + limit` of `text`, and how many it has.
+pub fn part(text: &str, from: usize, limit: usize) -> (&str, usize) {
+    let total = text.chars().count();
+    let byte = |n: usize| text.char_indices().nth(n).map_or(text.len(), |(at, _)| at);
+    let start = byte(from.min(total));
+    let end = byte(from.saturating_add(limit).min(total));
+    (text.get(start..end).unwrap_or_default(), total)
+}
+
+/// How much of one message a list of messages shows.
+const EXCERPT: usize = 1500;
+/// How much of one message a call for that message alone returns.
+const PART: usize = 6000;
+
+/// Message `number` of `said` from its character `from`, with where the
+/// part ends and how to read on.
+fn one_message(said: &[(Cow<'static, str>, String)], number: usize, from: usize) -> String {
+    let found = number.checked_sub(1).and_then(|at| said.get(at));
+    let Some((who, text)) = found else {
+        return format!(
+            "There is no message {number}: the conversation has {}.",
+            said.len()
+        );
+    };
+    let (shown, total) = part(text, from, PART);
+    if shown.is_empty() {
+        return format!("Message {number} has {total} characters: there is nothing from {from}.");
+    }
+    let end = from + shown.chars().count();
+    let more = match end < total {
+        true => format!("\n\n(More: read_conversation with message: {number}, from: {end}.)"),
+        false => String::new(),
+    };
+    format!("[{number}] {who}, characters {from} to {end} of {total}:\n{shown}{more}")
+}
+
+/// Message `number` as a list shows it: its start, or the text around the
+/// first place it mentions `search`, and what was left out.
+fn excerpt(number: usize, who: &str, text: &str, search: &str) -> String {
+    let lower = text.to_lowercase();
+    let found = lower.find(search).filter(|_| !search.is_empty());
+    let at = found.map_or(0, |at| {
+        lower.get(..at).map_or(0, |before| before.chars().count())
+    });
+    // A mention the start already shows needs no other window.
+    let from = match at + search.chars().count() <= EXCERPT {
+        true => 0,
+        false => at.saturating_sub(200),
+    };
+    let (shown, total) = part(text, from, EXCERPT);
+    let end = from + shown.chars().count();
+    if from == 0 && end == total {
+        return format!("[{number}] {who}: {shown}");
+    }
+    let lead = if from > 0 { "…" } else { "" };
+    format!(
+        "[{number}] {who}: {lead}{shown}… (characters {from} to {end} of {total}; read any part \
+         with message: {number}, from: {end})"
+    )
 }
 
 /// `text`, its end kept, in at most `limit` characters.
@@ -434,11 +497,27 @@ fn act(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> Strin
                 .and_then(Value::as_u64)
                 .unwrap_or(6)
                 .clamp(1, 30);
+            let whole = |field: &str| {
+                let given = arguments.get(field).and_then(Value::as_u64);
+                given.and_then(|n| usize::try_from(n).ok())
+            };
+            let mentions = |text: &String| text.to_lowercase().contains(&search);
+            // One message in parts: the one numbered, or with only `from`
+            // the latest, such as the answer a turn-end note cut short.
+            let latest = || said.iter().rposition(|(_, text)| mentions(text));
+            let one = match (whole("message"), whole("from")) {
+                (Some(number), _) => Some(number),
+                (None, Some(_)) => latest().map(|at| at + 1),
+                (None, None) => None,
+            };
+            if let Some(number) = one {
+                return one_message(&said, number, whole("from").unwrap_or(0));
+            }
             let found: Vec<String> = said
                 .iter()
                 .enumerate()
-                .filter(|(_, (_, text))| text.to_lowercase().contains(&search))
-                .map(|(at, (who, text))| format!("[{}] {who}: {}", at + 1, head(text, 1500)))
+                .filter(|(_, (_, text))| mentions(text))
+                .map(|(at, (who, text))| excerpt(at + 1, who, text, &search))
                 .collect();
             let from = found.len().saturating_sub(last as usize);
             match found.get(from..) {

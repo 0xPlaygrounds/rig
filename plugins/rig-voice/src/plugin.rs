@@ -484,10 +484,20 @@ fn tell_turn_end(
     let (shown, told) = match outcome {
         TurnOutcome::Answered(message) => {
             let answer = message.final_answer().unwrap_or_default();
+            let (start, total) = tools::part(&answer, 0, 1200);
+            // A cut answer says so, and where the rest is read.
+            let rest = match (start.chars().count() < total, seats.number(id)) {
+                (true, Some(number)) => format!(
+                    "…\n(The first 1200 of {total} characters. It is the agent's latest \
+                     message: read_conversation with agent: {number}, last: 1 gives its \
+                     number, and message and from read the rest.)"
+                ),
+                (true, None) => "…".to_owned(),
+                (false, _) => String::new(),
+            };
             let told = format!(
                 "{FROM_RIG} {who} finished its turn. Tell the person in one short \
-                sentence. Its answer was:\n{}",
-                tools::head(&answer, 1200)
+                sentence. Its answer was:\n{start}{rest}"
             );
             (format!("{who} finished its turn."), told)
         }
@@ -685,8 +695,9 @@ fn instructions(more: Option<&str>, briefing: &str) -> String {
         working) are in read_instructions. Answer from the background below when it has the \
         answer; call read_instructions once, with a few words, only when it does not.\n\
         - What the user and the agent said is in read_conversation; use it when asked what the \
-        agent said, did or is working on, or what the session is about. The briefing below is \
-        only where things stood when you connected.\n\
+        agent said, did or is working on, or what the session is about. A long message is cut \
+        and says how to read the rest: never ask an agent to repeat what it already said. \
+        The briefing below is only where things stood when you connected.\n\
         - An agent waiting on a question is blocked, not working. When rig asks the person \
         a question you are told. Read it to them briefly, and answer \
         it by question id with answer_question only as they say. Never answer a question for them.\n\
