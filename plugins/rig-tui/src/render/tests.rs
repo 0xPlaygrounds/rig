@@ -116,6 +116,28 @@ fn a_question_shows_its_body_choices_and_typed_answer() {
     assert_eq!(choosing.scroll, 30 - 8);
 }
 
+#[test]
+fn a_filter_without_matches_offers_only_available_actions() {
+    let mut choosing = PickerInput {
+        filter: "absent".into(),
+        ..PickerInput::default()
+    };
+    for multiple in [false, true] {
+        let shown = Listing {
+            free_text: false,
+            multiple,
+            ticks: multiple,
+            ..listing("Terminals", "Searching", Vec::new())
+        };
+        let screen = drawn_choice(&mut choosing, &shown);
+        assert!(screen.contains("No matches") && screen.contains("Searching"));
+        assert!(
+            !screen.contains("Enter picks") && !screen.contains("Tab ticks"),
+            "{screen}"
+        );
+    }
+}
+
 /// A secret, such as an API key, is drawn as dots wherever it shows.
 #[test]
 fn a_secret_is_drawn_hidden() {

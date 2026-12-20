@@ -1264,7 +1264,8 @@ fn draw_choice(
     }
     let enter_ticks = (shown.keys.iter())
         .any(|(code, action)| *code == KeyCode::Enter && *action == ChoiceAction::Tick);
-    if shown.ticks && !enter_ticks {
+    let unmatched = rows.is_empty() && !choosing.filter.trim().is_empty();
+    if shown.ticks && !enter_ticks && !unmatched {
         keys.push("Tab ticks");
     }
     // A picker whose Enter ticks closes only to say what to do next.
@@ -1273,6 +1274,7 @@ fn draw_choice(
     } else {
         ("Enter picks", "Esc closes")
     };
+    let enter = if unmatched { "Backspace edits" } else { enter };
     let width = usize::from(inner.width);
     let tree = shown.tree();
     // A tree's rows start with a fold mark, `▸ ` or `▾ `, or room for one.
@@ -1286,9 +1288,9 @@ fn draw_choice(
     };
     if more.is_some() {
         keys.push("← hides more");
-    } else if tree {
+    } else if !unmatched && tree {
         keys.push("→ opens ← closes");
-    } else if shown.items.iter().any(says_more) {
+    } else if !unmatched && shown.items.iter().any(says_more) {
         keys.push("→ shows more");
     }
     let title = theme.raised(shown.title);
@@ -1318,6 +1320,10 @@ fn draw_choice(
     frame.render_widget(Paragraph::new(body).scroll((scroll, 0)), body_area);
     let typed_text = shown.typed(&choosing.filter);
     frame.render_widget(Line::from(format!("› {typed_text}▏")), typed);
+    if unmatched {
+        frame.render_widget(Line::from("No matches").dim(), list);
+        return boxed.map_or(popup, |(whole, ..)| whole);
+    }
     // A branch is drawn open while the row after it sits under it.
     let opens = |at: usize, index: usize| matches!(rows.get(at + 1), Some(Row::Item(next)) if shown.parent(*next) == Some(index));
     let items: Vec<Line<'static>> = (rows.iter().enumerate())

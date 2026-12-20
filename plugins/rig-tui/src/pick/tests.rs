@@ -1037,6 +1037,13 @@ fn a_picker_whose_enter_ticks_mirrors_the_ticks_and_esc_closes_it() {
     press(&mut app, "enter enter enter");
     type_text(&mut app, "fold");
     press(&mut app, "enter");
+    let rows = screen_rows(&app);
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("Enter ticks, Esc leaves"))
+            && !rows.iter().any(|row| row.contains("Enter picks")),
+        "{rows:#?}"
+    );
     type_text(&mut app, "zzz");
     press(&mut app, "enter");
     app.update();
@@ -1045,8 +1052,8 @@ fn a_picker_whose_enter_ticks_mirrors_the_ticks_and_esc_closes_it() {
     let rows = screen_rows(&app);
     assert!(
         rows.iter()
-            .any(|row| row.contains("Enter ticks, Esc leaves"))
-            && !rows.iter().any(|row| row.contains("Enter picks")),
+            .any(|row| row.contains("Backspace edits, Esc leaves"))
+            && !rows.iter().any(|row| row.contains("Enter")),
         "{rows:#?}"
     );
     press(&mut app, "esc");
