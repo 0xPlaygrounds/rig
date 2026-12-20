@@ -5,7 +5,7 @@
 ## Find and use the commands
 
 - Press **Ctrl+B**. A list opens in the bottom right corner with every workspace command and its key. Press the key, or move with the arrows and press Enter. Esc closes it. Nothing else needs to be remembered; the hints over an empty input say `Ctrl+B commands`.
-- The bar on the last row is always there. It shows the workspace on screen and its sub-agents that are shown, working or asking, the one on screen highlighted, and after a `│` the other workspaces with `●` for work, `*` for a turn that finished off screen and `?qN` for an open question.
+- The bar on the last row is always there and shows only workspaces, never sub-agents: each as `number:name`, the one on screen highlighted, with `●` for work in its tree, `*` for a turn that finished off screen and `?qN` for an open question. It takes a second row only when one does not hold them.
 - `[` and `]` move between the agents of a workspace, `{` and `}` between workspaces, `T` and `W` choose one from a list, `a` goes to the next workspace that needs you and Backspace returns to the one shown before.
 - `w` makes a workspace: type its name, and a directory after it if it is not the first workspace's. `s` sends work to a workspace without moving the view.
 - A command that cannot be done now is dim in the list and says why in the bar. The F-keys of earlier builds still work.

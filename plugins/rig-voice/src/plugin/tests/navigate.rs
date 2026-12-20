@@ -86,10 +86,8 @@ fn the_agents_of_a_workspace_are_its_tabs() -> Result<(), String> {
     let test = spawn(world, Origin::ChildOf(api), spec("test")).map_err(|e| e.to_string())?;
     let deep = spawn(world, Origin::ChildOf(lint), spec("deep")).map_err(|e| e.to_string())?;
 
-    // A workspace with no sub-agent has no tabs to move between: the bar
-    // shows it alone.
+    // A workspace with no sub-agent has no agents to move between.
     assert!(workspaces::cycle_tab(world, true).is_err());
-    assert_eq!(labels(&workspaces::bar_now(world).tabs), [("1:main", true)]);
 
     // Each parent before the agents it spawned, in the order it spawned them.
     workspaces::select(world, 2);
@@ -101,16 +99,21 @@ fn the_agents_of_a_workspace_are_its_tabs() -> Result<(), String> {
     }
     assert_eq!(workspaces::cycle_tab(world, false)?, test);
 
-    // The bar shows the workspace, the agent on screen and who asks; the
-    // idle rest is counted, and the other workspace is on the right.
+    // The bar never names a sub-agent, whichever is on screen and whoever
+    // asks: its workspace is the current one, and carries the question.
     let ask = world.spawn((Ask::yes_no("ship?"), ForAgent(deep))).id();
     let bar = workspaces::bar_now(world);
     let shown = labels(&bar.tabs);
-    assert_eq!(shown.first(), Some(&("2:api", false)));
-    assert!(shown.iter().any(|(label, _)| label.starts_with("deep?q")));
-    assert!(shown.contains(&("test", true)), "{shown:?}");
-    assert_eq!(shown.last(), Some(&("+1 idle", false)));
-    assert_eq!(bar.others, ("1:main".to_owned(), "1".to_owned()));
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    assert_eq!(shown.first(), Some(&("1:main", false)));
+    let (label, current) = shown.last().copied().unwrap_or_default();
+    assert!(label.starts_with("2:api?q") && current, "{shown:?}");
+    for agent in ["lint", "deep", "test", "idle"] {
+        assert!(
+            shown.iter().all(|(label, _)| !label.contains(agent)),
+            "{shown:?}"
+        );
+    }
     world.despawn(ask);
     assert_eq!(roster::selected(world), Some(api));
     assert_ne!(roster::selected(world), Some(main));
@@ -191,7 +194,7 @@ fn rows_with(rows: &[String], label: &str) -> Vec<usize> {
 }
 
 #[test]
-fn the_bar_is_always_the_last_row_under_the_input() -> Result<(), String> {
+fn the_bar_is_always_the_last_row_and_shows_only_workspaces() -> Result<(), String> {
     let mut app = screen(72, 20);
     let drawn = rows(&mut app);
     let last = drawn.len().saturating_sub(1);
@@ -202,92 +205,129 @@ fn the_bar_is_always_the_last_row_under_the_input() -> Result<(), String> {
 
     let api = create(app.world_mut(), "api", 2)?;
     let drawn = rows(&mut app);
-    // The workspace on screen on the left, the other after the rule.
+    // Both workspaces in the one row, in number order, and nowhere else.
     let bar = drawn.last().cloned().unwrap_or_default();
-    let (left, right) = bar.split_once('\u{2502}').unwrap_or_default();
-    assert!(
-        left.contains("1:main") && right.contains("2:api"),
-        "{bar:?}"
-    );
+    let (first, second) = (bar.find("1:main"), bar.find("2:api"));
+    assert!(first.zip(second).is_some_and(|(a, b)| a < b), "{bar:?}");
     assert_eq!(
         rows_with(&drawn, "2:api"),
         [last],
-        "nothing of it in the status line"
+        "one row, none in the status line"
     );
+    assert!(style_at(&app, last, "1:main").contains(Modifier::REVERSED));
 
-    // A sub-agent on screen is a tab of the same row, after its workspace.
-    let spec = AgentSpec {
-        name: "reviewer".into(),
+    // A sub-agent on screen, and another that works: neither is in the bar,
+    // which stays one row. Their workspace is the highlighted one.
+    let named = |name: &str| AgentSpec {
+        name: name.into(),
         ..Default::default()
     };
-    let child = spawn(app.world_mut(), Origin::ChildOf(api), spec).map_err(|e| e.to_string())?;
-    workspaces::select(app.world_mut(), 2);
-    app.world_mut().resource_mut::<ShownAgent>().0 = Some(child);
+    let world = app.world_mut();
+    let child = spawn(world, Origin::ChildOf(api), named("reviewer")).map_err(|e| e.to_string())?;
+    let busy = spawn(world, Origin::ChildOf(api), named("builder")).map_err(|e| e.to_string())?;
+    world.spawn((Ask::yes_no("ok?"), ForAgent(busy)));
+    workspaces::select(world, 2);
+    world.resource_mut::<ShownAgent>().0 = Some(child);
     let drawn = rows(&mut app);
+    let last = drawn.len().saturating_sub(1);
     let bar = drawn.last().cloned().unwrap_or_default();
-    let (left, right) = bar.split_once('\u{2502}').unwrap_or_default();
-    let (workspace, tab) = (left.find("2:api"), left.find("reviewer"));
-    assert!(workspace.zip(tab).is_some_and(|(w, t)| w < t), "{bar:?}");
-    assert!(right.contains("1:main"), "{bar:?}");
-    assert_eq!(rows_with(&drawn, "reviewer"), [last], "{drawn:?}");
-    // The tab on screen is the reversed one.
-    let (reversed, plain) = (
-        style_at(&app, last, "reviewer"),
-        style_at(&app, last, "2:api"),
+    for agent in ["reviewer", "builder", "idle", "\u{21b3}"] {
+        assert!(!bar.contains(agent), "{agent}: {bar:?}");
+    }
+    assert_eq!(
+        rows_with(&drawn, "1:main"),
+        [last],
+        "still one row: {drawn:?}"
     );
-    assert!(reversed.contains(Modifier::REVERSED) && !plain.contains(Modifier::REVERSED));
+    assert!(
+        bar.contains("2:api?q"),
+        "its question is the workspace's: {bar:?}"
+    );
+    let (here, there) = (
+        style_at(&app, last, "2:api"),
+        style_at(&app, last, "1:main"),
+    );
+    assert!(here.contains(Modifier::REVERSED) && !there.contains(Modifier::REVERSED));
     Ok(())
 }
 
 #[test]
-fn a_narrow_bar_keeps_the_workspace_on_screen_and_shortens_the_rest() -> Result<(), String> {
-    let mut app = screen(40, 20);
-    for number in 2..=9 {
+fn the_bar_grows_to_a_second_row_only_when_one_does_not_hold_the_workspaces() -> Result<(), String>
+{
+    let mut app = screen(72, 20);
+    // Three fit one row.
+    for number in 2..=3 {
         create(app.world_mut(), &format!("workspace-{number}"), number)?;
     }
-    for number in [1, 5, 9] {
+    let drawn = rows(&mut app);
+    let last = drawn.len().saturating_sub(1);
+    assert_eq!(rows_with(&drawn, "workspace-"), [last], "{drawn:?}");
+    // Eight do not: two rows hold them all, and no more than two.
+    for number in 4..=8 {
+        create(app.world_mut(), &format!("workspace-{number}"), number)?;
+    }
+    let drawn = rows(&mut app);
+    let last = drawn.len().saturating_sub(1);
+    assert_eq!(
+        rows_with(&drawn, "workspace-"),
+        [last - 1, last],
+        "{drawn:?}"
+    );
+    let both = format!(
+        "{}{}",
+        drawn.get(last - 1).cloned().unwrap_or_default(),
+        bar_of(&drawn)
+    );
+    for number in 2..=8 {
+        assert!(
+            both.contains(&format!("{number}:workspace-{number}")),
+            "{number}: {both:?}"
+        );
+    }
+    assert!(both.contains("1:main") && !both.contains('\u{2039}') && !both.contains('\u{203a}'));
+
+    // More than two rows hold: still two, with the one on screen among
+    // them and a mark for what is left out on each side.
+    for number in 9..=20 {
+        create(app.world_mut(), &format!("workspace-{number}"), number)?;
+    }
+    for (number, before, after) in [(1, false, true), (10, true, true), (20, true, false)] {
         workspaces::select(app.world_mut(), number);
         let drawn = rows(&mut app);
-        let bar = drawn.last().cloned().unwrap_or_default();
+        let last = drawn.len().saturating_sub(1);
+        assert_eq!(
+            rows_with(&drawn, "workspace-"),
+            [last - 1, last],
+            "{number}: {drawn:?}"
+        );
+        let both = format!(
+            "{}{}",
+            drawn.get(last - 1).cloned().unwrap_or_default(),
+            bar_of(&drawn)
+        );
         let current = match number {
             1 => "1:main".to_owned(),
             _ => format!("{number}:workspace-{number}"),
         };
-        let (left, right) = bar.split_once('\u{2502}').unwrap_or_default();
-        assert!(left.contains(&current), "{number}: {bar:?}");
-        // The others by number alone: their names do not fit.
-        let others: Vec<String> = (1..=9)
-            .filter(|n| *n != number)
-            .map(|n| n.to_string())
-            .collect();
-        assert_eq!(
-            right.split_whitespace().collect::<Vec<_>>(),
-            others,
-            "{bar:?}"
-        );
+        assert!(both.contains(&current), "{number}: {both:?}");
+        assert_eq!(both.contains('\u{2039}'), before, "{number}: {both:?}");
+        assert_eq!(both.contains('\u{203a}'), after, "{number}: {both:?}");
     }
-    // Sub-agents that ask do not fit either: the row keeps those around the
-    // one on screen and marks the cut.
-    let top = roster::resolve(app.world_mut(), Some(9))?;
-    let mut asking = Vec::new();
-    for n in 0..8 {
-        let spec = AgentSpec {
-            name: format!("helper-{n}"),
-            ..Default::default()
-        };
-        let child =
-            spawn(app.world_mut(), Origin::ChildOf(top), spec).map_err(|e| e.to_string())?;
-        app.world_mut().spawn((Ask::yes_no("ok?"), ForAgent(child)));
-        asking.push(child);
+    // Back to few, back to one row.
+    for number in (4..=20).rev() {
+        workspaces::select(app.world_mut(), 1);
+        let closed = tools::call(app.world_mut(), "close_agent", &json!({"agent": number}));
+        assert!(closed.starts_with("Closed"), "{closed}");
     }
-    app.world_mut().resource_mut::<ShownAgent>().0 = asking.last().copied();
     let drawn = rows(&mut app);
-    let bar = drawn.last().cloned().unwrap_or_default();
-    assert!(
-        bar.contains("helper-7") && bar.contains('\u{2039}'),
-        "{bar:?}"
-    );
+    let last = drawn.len().saturating_sub(1);
+    assert_eq!(rows_with(&drawn, "workspace-"), [last], "{drawn:?}");
     Ok(())
+}
+
+/// The last row of the screen.
+fn bar_of(drawn: &[String]) -> String {
+    drawn.last().cloned().unwrap_or_default()
 }
 
 #[test]

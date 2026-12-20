@@ -529,8 +529,7 @@ pub(crate) fn busy_roots(world: &mut World) -> std::collections::HashSet<Entity>
         .collect()
 }
 
-/// One entry of the bar's left side: the workspace on screen, or one of
-/// its sub-agents.
+/// One entry of the bar: a workspace, by its orchestrator.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Tab {
     pub(crate) label: String,
@@ -540,22 +539,25 @@ pub(crate) struct Tab {
 /// What the bar shows, kept so a frame is drawn only on a change.
 #[derive(Resource, Default, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Bar {
-    /// The workspace on screen, then its sub-agents that are shown, working
-    /// or asking, then a count of the idle rest.
+    /// Every workspace, in number order. Never a sub-agent: those are
+    /// reached through the list of commands.
     pub(crate) tabs: Vec<Tab>,
-    /// The other workspaces, with their names and with numbers alone.
-    pub(crate) others: (String, String),
-    /// The last action's word, shown in place of the other workspaces,
-    /// and whether it was a refusal.
+    /// The last action's word, at the right until the next key, and
+    /// whether it was a refusal.
     pub(crate) said: Option<(String, bool)>,
+    /// The columns the rows were fitted to.
+    width: u16,
 }
 
-/// The bar's panel: the last row, always there.
+/// The bar's panel: the last row, always there, and a second row above it
+/// only while the workspaces do not fit one.
 #[derive(Component)]
 struct BarPanel;
 
 /// The longest name a bar entry shows.
 const TAB_NAME: usize = 20;
+/// The rows the bar may take.
+const BAR_ROWS: usize = 2;
 
 pub(crate) fn tab_name(world: &World, agent: Entity) -> String {
     let name = world.get::<Name>(agent).map_or("agent", Name::as_str);
@@ -572,89 +574,53 @@ pub(crate) fn number(world: &World, agent: Entity) -> Option<usize> {
         .number(world.get::<AgentId>(agent)?)
 }
 
-/// What the bar is to show now.
+/// What the bar is to show now: each workspace with the marks of its whole
+/// tree, the one on screen current whichever of its agents is shown.
 pub(crate) fn bar_now(world: &mut World) -> Bar {
-    let shown = world.resource::<ShownAgent>().0;
     let current = selected(world);
     let open = crate::roster::questions(world);
-    // An agent's own state: working, and each question it asks.
-    let marks = |world: &World, agent: Entity| {
-        let mut marks = String::new();
-        if world.get::<ActiveTurn>(agent).is_some() || background(world, agent) {
-            marks.push('●');
-        }
-        for q in open.iter().filter(|q| q.agent == Some(agent)) {
-            marks.push('?');
-            marks.push_str(&q.id);
-        }
-        marks
-    };
-    let mut tabs = Vec::new();
-    if let Some(top) = current {
-        let name = tab_name(world, top);
-        let label = match number(world, top) {
-            Some(number) => format!("{number}:{name}{}", marks(world, top)),
-            None => format!("{name}{}", marks(world, top)),
-        };
-        tabs.push(Tab {
-            label,
-            current: shown == Some(top),
-        });
-        let mut idle = 0;
-        for agent in tree(world, top).into_iter().skip(1) {
-            let state = marks(world, agent);
-            let on = shown == Some(agent);
-            if !on && state.is_empty() {
-                idle += 1;
-                continue;
-            }
-            tabs.push(Tab {
-                label: format!("{}{state}", tab_name(world, agent)),
-                current: on,
-            });
-        }
-        if idle > 0 {
-            tabs.push(Tab {
-                label: format!("+{idle} idle"),
-                current: false,
-            });
-        }
-    }
-    // A workspace off screen is marked for its whole tree.
     let busy = busy_roots(world);
-    let (mut named, mut short) = (Vec::new(), Vec::new());
+    let mut tabs = Vec::new();
     for (number, entity) in roots(world) {
-        if Some(entity) == current {
-            continue;
-        }
-        let mut marks = String::new();
+        let mut label = format!("{number}:{}", tab_name(world, entity));
         if busy.contains(&entity) {
-            marks.push('●');
+            label.push('●');
         }
         if world.get::<Unseen>(entity).is_some() {
-            marks.push('*');
+            label.push('*');
         }
         for q in open.iter().filter(|q| q.root == Some(entity)) {
-            marks.push('?');
-            marks.push_str(&q.id);
+            label.push('?');
+            label.push_str(&q.id);
         }
-        named.push(format!("{number}:{}{marks}", tab_name(world, entity)));
-        short.push(format!("{number}{marks}"));
+        tabs.push(Tab {
+            label,
+            current: Some(entity) == current,
+        });
+    }
+    // The terminal's width, or where it is not said, such as on a screen
+    // that is no terminal, the width the bar was last drawn at.
+    let size = world.get_resource::<rig_tui::TerminalSize>();
+    let mut width = size.map_or(0, |size| size.0.width);
+    if width == 0 {
+        let mut drawn = world.query_filtered::<&PanelCanvas, With<BarPanel>>();
+        width = drawn
+            .iter(world)
+            .next()
+            .map_or(0, |canvas| canvas.area().width);
     }
     let said = world.get_resource::<crate::menu::Said>();
     Bar {
         tabs,
-        others: (named.join("  "), short.join(" ")),
         said: said.and_then(|said| said.0.clone()),
+        width,
     }
 }
 
-/// The bar as plain text: the entry on screen in brackets, then the other
-/// workspaces.
+/// The bar as plain text: the workspace on screen in brackets.
 #[cfg(test)]
 pub(crate) fn bar(world: &mut World) -> String {
-    let bar = bar_now(world);
-    let tabs: Vec<_> = bar
+    let tabs: Vec<_> = bar_now(world)
         .tabs
         .iter()
         .map(|tab| match tab.current {
@@ -662,10 +628,7 @@ pub(crate) fn bar(world: &mut World) -> String {
             false => tab.label.clone(),
         })
         .collect();
-    match bar.others.0.is_empty() {
-        true => tabs.join(" "),
-        false => format!("{} │ {}", tabs.join(" "), bar.others.0),
-    }
+    tabs.join(" ")
 }
 
 /// The entries of `tabs` that fit `width` columns, kept around the current
@@ -707,23 +670,94 @@ fn cut(text: &str, room: usize) -> String {
     }
 }
 
-/// Keeps what the bar shows, and its panel on the last row.
-fn show_bar(world: &mut World) {
-    let mut panels = world.query_filtered::<(), With<BarPanel>>();
-    if panels.iter(world).next().is_none() {
-        let placed = TuiPanel::new(Placement::BelowInput(Constraint::Length(1)));
-        world.spawn((Name::new("tui:workspaces"), BarPanel, placed));
+/// The last action's word as the right of a row `width` columns wide
+/// shows it, in half the row at most.
+fn word(bar: &Bar, width: usize) -> String {
+    let room = (width / 2).saturating_sub(3);
+    match &bar.said {
+        Some((said, _)) if width >= 12 => cut(said, room),
+        _ => String::new(),
     }
+}
+
+/// The bar's rows in `width` columns, top first: the workspaces in one
+/// row, in two when one does not hold them, and when two do not either
+/// those around the one on screen, with whether some were left out before
+/// and after.
+pub(crate) fn bar_rows(bar: &Bar, width: usize) -> (Vec<Vec<Tab>>, bool, bool) {
+    let said = word(bar, width);
+    // The word takes the right of every row, so the rows stay as they are
+    // while it shows.
+    let room = match said.is_empty() {
+        true => width,
+        false => width.saturating_sub(said.chars().count() + 3),
+    };
+    let cost = |tab: &Tab| tab.label.chars().count() + 3;
+    let wrap = |tabs: &[Tab], room: usize| {
+        let mut rows: Vec<Vec<Tab>> = vec![Vec::new()];
+        let mut used = 0;
+        for tab in tabs {
+            let full = used + cost(tab) > room;
+            match rows.last_mut() {
+                Some(row) if !full || row.is_empty() => row.push(tab.clone()),
+                _ => {
+                    rows.push(vec![tab.clone()]);
+                    used = 0;
+                }
+            }
+            used += cost(tab);
+        }
+        rows
+    };
+    let all = wrap(&bar.tabs, room);
+    if all.len() <= BAR_ROWS {
+        return (all, false, false);
+    }
+    // Too many for two rows: fewer and fewer around the one on screen,
+    // until two rows hold them and their marks.
+    let marked = room.saturating_sub(4);
+    let mut budget = marked * BAR_ROWS;
+    loop {
+        let (shown, before, after) = window(&bar.tabs, budget + 4);
+        let rows = wrap(bar.tabs.get(shown).unwrap_or_default(), marked);
+        if rows.len() <= BAR_ROWS || budget == 0 {
+            let rows = rows.into_iter().take(BAR_ROWS).collect();
+            return (rows, before, after);
+        }
+        budget = budget.saturating_sub(4);
+    }
+}
+
+/// Keeps what the bar shows, and its panel as many rows as that takes.
+fn show_bar(world: &mut World) {
     let now = bar_now(world);
+    // Before the terminal said its size, one row.
+    let width = match now.width {
+        0 => usize::MAX,
+        width => usize::from(width),
+    };
+    let (rows, ..) = bar_rows(&now, width);
+    let height = u16::try_from(rows.len().clamp(1, BAR_ROWS)).unwrap_or(1);
+    let placed = TuiPanel::new(Placement::BelowInput(Constraint::Length(height)));
+    let mut panels = world.query_filtered::<(Entity, &TuiPanel), With<BarPanel>>();
+    let panel = panels.iter(world).next().map(|(e, at)| (e, at.clone()));
+    match panel {
+        Some((panel, at)) if at != placed => {
+            world.entity_mut(panel).insert(placed);
+        }
+        None => {
+            world.spawn((Name::new("tui:workspaces"), BarPanel, placed));
+        }
+        Some(_) => {}
+    }
     if *world.resource::<Bar>() != now {
         *world.resource_mut::<Bar>() = now;
         world.write_message(RequestRedraw);
     }
 }
 
-/// One row on a surface of its own: the workspace and its agents on the
-/// left, the one on screen reversed, and after a rule the other
-/// workspaces, or the last action's word.
+/// The workspaces on a surface of their own, the one on screen reversed,
+/// and at the right of the last row the last action's word.
 fn draw_bar(
     mut panels: Query<&mut PanelCanvas, With<BarPanel>>,
     bar: Res<Bar>,
@@ -740,53 +774,38 @@ fn draw_bar(
             continue;
         }
         canvas.buffer_mut().set_style(area, base);
-        // The right side has half the row at most, and none on a narrow one.
-        let wanted = match &bar.said {
-            Some((said, _)) => said.as_str(),
-            None => bar.others.0.as_str(),
-        };
-        let room = (width / 2).saturating_sub(3);
-        let right = match (wanted.is_empty() || width < 12, &bar.said) {
-            (true, _) => String::new(),
-            (false, Some(_)) => cut(wanted, room),
-            (false, None) if wanted.chars().count() <= room => wanted.to_owned(),
-            (false, None) => cut(&bar.others.1, room),
-        };
-        let allowance = match right.is_empty() {
-            true => width,
-            false => width - right.chars().count() - 3,
-        };
-        let (shown, before, after) = window(&bar.tabs, allowance);
-        let mut spans = Vec::new();
-        if before {
-            spans.push(Span::styled("‹ ", dim));
+        let (rows, before, after) = bar_rows(&bar, width);
+        let last = rows.len().saturating_sub(1);
+        for (at, (y, tabs)) in (area.y..area.bottom()).zip(&rows).enumerate() {
+            let mut spans = Vec::new();
+            if before && at == 0 {
+                spans.push(Span::styled("‹ ", dim));
+            }
+            for tab in tabs {
+                let style = if tab.current { here } else { base };
+                spans.push(Span::styled(format!(" {} ", tab.label), style));
+                spans.push(Span::styled(" ", base));
+            }
+            if after && at == last {
+                spans.push(Span::styled("›", dim));
+            }
+            canvas
+                .buffer_mut()
+                .set_line(area.x, y, &Line::from(spans), area.width);
         }
-        for tab in bar.tabs.get(shown).unwrap_or_default() {
-            let style = if tab.current { here } else { base };
-            spans.push(Span::styled(format!(" {} ", tab.label), style));
-            spans.push(Span::styled(" ", base));
-        }
-        if after {
-            spans.push(Span::styled("›", dim));
-        }
-        let left = u16::try_from(allowance).unwrap_or(area.width);
-        canvas
-            .buffer_mut()
-            .set_line(area.x, area.y, &Line::from(spans), left);
-        if right.is_empty() {
+        let said = word(&bar, width);
+        if said.is_empty() {
             continue;
         }
         let style = match &bar.said {
             Some((_, true)) => base.fg(Color::Red),
-            Some((_, false)) => base.fg(Color::Yellow),
-            None => base,
+            _ => base.fg(Color::Yellow),
         };
-        let text = vec![Span::styled("│ ", dim), Span::styled(right.clone(), style)];
-        let taken = u16::try_from(right.chars().count() + 3).unwrap_or(area.width);
+        let taken = u16::try_from(said.chars().count() + 3).unwrap_or(area.width);
+        let text = vec![Span::styled("│ ", dim), Span::styled(said, style)];
         let x = area.right().saturating_sub(taken);
-        canvas
-            .buffer_mut()
-            .set_line(x, area.y, &Line::from(text), taken);
+        let y = area.bottom().saturating_sub(1);
+        canvas.buffer_mut().set_line(x, y, &Line::from(text), taken);
     }
 }
 

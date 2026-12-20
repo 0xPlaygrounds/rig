@@ -113,13 +113,15 @@ key to know. One table in `src/menu.rs` is the list, the words
 The same corner asks for what a command needs: a name to type, a workspace
 or agent to choose, a yes before a close.
 
-**The bar is the last row, always.** On the left, the workspace on screen
-as `number:name`, then its sub-agents that are on screen, working (`●`) or
-asking (`?qN`), then a count of the idle rest; the one on screen is
-highlighted. After a `│`, the other workspaces, with `●` for work in their
-tree, `*` for a turn that finished while off screen and `?qN` for an open
-question, by number alone where their names do not fit. What the last
-command said replaces them until the next key.
+**The bar is the last row, always, and shows only workspaces.** Each is
+`number:name`, in number order, with `●` for work anywhere in its tree, `*`
+for a turn that finished while it was off screen and `?qN` for an open
+question of any of its agents. The one on screen is highlighted, whichever
+of its agents is shown. Sub-agents are never in the bar: `[`, `]` and `T`
+after Ctrl+B reach them. The bar takes a second row only when one does not
+hold the workspaces, and never a third: past two rows it keeps those around
+the one on screen and marks the cut with `‹` and `›`. What the last command
+said shows at the right until the next key.
 
 A background question stays with its workspace. Switch there to answer it,
 or answer by voice without switching. When a workspace that is not on
