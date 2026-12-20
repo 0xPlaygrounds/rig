@@ -350,3 +350,40 @@ fn an_answered_reply_is_never_nudged_and_an_unanswered_one_once() {
     assert_eq!(h.app.world().resource::<Nudges>().0, 1);
     assert_eq!(model.request_count(), 2);
 }
+
+/// Leaving a held call behind releases nothing: it has not been approved,
+/// and starts only once whoever holds it lets go.
+#[test]
+fn a_held_call_left_behind_starts_only_when_released() {
+    let model = Model::from_stream_turns([
+        step_turn(&["a"]),
+        text_turn("carrying on"),
+        text_turn("heard"),
+    ]);
+    let mut h = need!(with_patience(&model, Some(Duration::ZERO)));
+    h.app.add_systems(
+        AgentPass,
+        (|calls: Query<Entity, (With<ToolRequest>, Added<Admitted>)>, mut commands: Commands| {
+            for call in &calls {
+                commands.spawn(HoldOf(call));
+            }
+        })
+        .in_set(Stage::Prepare),
+    );
+    h.deliver("start", DeliveryMode::Steer);
+    h.run_until_ended();
+    for _ in 0..8 {
+        h.app.update();
+    }
+    let held = need!(h.unsettled_call("a"));
+    assert!(h.app.world().get::<Detached>(held).is_some());
+    assert!(h.app.world().get::<crate::stage::Holds>(held).is_some());
+    assert!(h.started_ids().is_empty());
+
+    h.app
+        .world_mut()
+        .entity_mut(held)
+        .despawn_related::<crate::stage::Holds>();
+    h.run_until_started(1);
+    assert_eq!(h.started_ids(), ["a"]);
+}
