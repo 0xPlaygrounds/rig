@@ -361,21 +361,43 @@ async fn run_session(
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (failed, mut failure) = tokio::sync::oneshot::channel();
     let read = async {
+        use futures::FutureExt as _;
         let mut decoder = FrameDecoder::new();
         let mut chunk = [0u8; READ_CHUNK];
+        let mut stopped = None;
         loop {
-            // A failed write is terminal only after consuming available output.
-            // In particular, never cancel a pending event or a buffered exit.
-            let n = tokio::select! {
-                biased;
-                result = reader.read(&mut chunk) => result?,
-                result = &mut failure => return result.map_err(|_| io::ErrorKind::BrokenPipe)?,
+            // Never cancel a pending event or a buffered exit. After a write
+            // failure, drain only immediately available output. Bound both
+            // short frames and partial reads so a busy peer cannot hide failure.
+            let next = reader.read(&mut chunk);
+            let n = if let Some((error, remaining)) = stopped.take() {
+                if remaining == 0 {
+                    return error;
+                }
+                // Don't mistake a cooperative yield for an empty socket.
+                let Some(n) = tokio::task::unconstrained(next).now_or_never() else {
+                    return error;
+                };
+                stopped = Some((error, remaining - 1));
+                n?
+            } else {
+                tokio::select! {
+                    biased;
+                    result = &mut failure => {
+                        stopped = Some((result.map_err(|_| io::ErrorKind::BrokenPipe)?, CHANNEL_CAPACITY));
+                        continue;
+                    }
+                    result = next => result?,
+                }
             };
             if n == 0 {
                 return Err(io::Error::other("connection closed by remote"));
             }
             decoder.push(chunk.split_at(n).0);
             while let Some(frame) = decoder.next_server_frame().map_err(io::Error::other)? {
+                if let Some((_, remaining)) = &mut stopped {
+                    *remaining = remaining.saturating_sub(1);
+                }
                 match frame {
                     // The event count also bounds the UI queue to 2 MiB, even
                     // for peers using frames larger than the holder's reads.

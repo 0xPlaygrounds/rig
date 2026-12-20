@@ -318,6 +318,45 @@ mod unix_tests {
     }
 
     #[test]
+    fn sustained_output_cannot_hide_a_failed_writer() {
+        let (session, mut stream) = need_ok!(pair(false));
+        assert_eq!(
+            collect(&session, 1),
+            [SessionEvent::Connected { direct: true }]
+        );
+        // Start with a full read: a short read can clear Tokio's readiness
+        // even if the peer writes again before we release the blocked post.
+        let burst = [TAG_DATA, 3, 0, 0, 0, b'x', b'x', b'x'].repeat(4 * CHANNEL_CAPACITY);
+        need_ok!(stream.write_all(&burst));
+        wait_until(|| session.in_rx.is_full());
+        need_ok!(stream.shutdown(Shutdown::Read));
+        assert!(session.send_input(vec![1]));
+        wait_until(|| session.size.is_closed());
+
+        // Feed another full read while the first is still being posted. Each
+        // read spans several UI drains, so the task yields between reads.
+        let deadline = Instant::now() + TIMEOUT;
+        let disconnected = (0..16).any(|round| {
+            while !session.in_rx.is_full() && !session.in_rx.is_closed() {
+                assert!(Instant::now() < deadline, "reader stopped making progress");
+                thread::yield_now();
+            }
+            if round % 4 == 0 {
+                // The session may already be posting its final event.
+                let _ = stream.write_all(&burst);
+            }
+            session
+                .drain_events()
+                .iter()
+                .any(|event| matches!(event, SessionEvent::Disconnected(_)))
+        });
+        assert!(
+            disconnected,
+            "reader kept accepting output after writer failure"
+        );
+    }
+
+    #[test]
     fn input_burst_during_handshake_survives_and_binary_read_ahead_is_kept() {
         let (session, mut stream) = need_ok!(pair(true));
         let mut expected = vec![1, 80, 0, 24, 0];
