@@ -10,8 +10,8 @@ use rig_core::Model;
 use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::services::ServicesPlugin;
 use rig_harness_test_support::{
-    Collected, Ended, MemoryStore, app_on, calls, collect, connect, first_agent, hold_turn_calls,
-    log_ended, reply, scratch_dir,
+    Collected, Ended, MemoryStore, ToolOutputs, app_on, calls, collect, connect, first_agent,
+    hold_turn_calls, log_ended, log_tool_outputs, reply, scratch_dir,
 };
 use serde_json::{Value, json};
 
@@ -317,17 +317,32 @@ fn commands_list_peers_and_send_literal_text() {
         )?;
         let mut wire = rig.open(&daemon)?;
         let list = wire.read(&mut rig)?;
-        wire.write(
-            json!({"id":list.get("id"),"agents":[{"name":"worker","number":1,"status":"working"}]}),
-        )?;
-        rig.until(|world| {
+        wire.write(json!({"id":list.get("id"),"agents":[
+            {"name":"worker","number":1,"status":"working"},
+            {"name":"review parser","number":3,"status":"asking"},
+            {"name":"docs\nnew","number":12,"status":"idle"}
+        ]}))?;
+        let listing = rig.until(|world| {
             world
                 .resource::<Collected<Notice>>()
                 .0
                 .iter()
-                .any(|note| note.text.contains("box2") && note.text.contains("worker"))
-                .then_some(())
+                .find(|note| note.text.contains("box2") && note.text.contains("worker"))
+                .map(|note| note.text.clone())
         })?;
+        let rows: Vec<_> = listing
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "box2:",
+                "1 working worker",
+                "3 asking review parser",
+                r"12 idle docs\nnew"
+            ]
+        );
         rig.ask("/remote send box2 1 /test  spaces");
         let send = wire.read(&mut rig)?;
         assert_eq!(send.pointer("/send/text"), Some(&json!("/test  spaces")));
@@ -360,6 +375,9 @@ fn a_report_wakes_the_asker_once_and_a_silent_peer_never_holds_a_frame() {
             reply("heard"),
         ]);
         let mut rig = Rig::new(scratch_dir("ra3"), &model);
+        rig.app
+            .init_resource::<ToolOutputs>()
+            .add_observer(log_tool_outputs);
         let daemon = rig.daemon()?;
         rig.ask("go");
         let mut wire = rig.open(&daemon)?;
@@ -370,9 +388,8 @@ fn a_report_wakes_the_asker_once_and_a_silent_peer_never_holds_a_frame() {
             rig.app.update();
         }
         assert!(start.elapsed() < Duration::from_secs(1));
-        wire.write(
-            json!({"id":list.get("id"),"agents":[{"name":"worker","number":1,"status":"idle"}]}),
-        )?;
+        let agents = json!([{"name":"worker","number":1,"status":"idle","extra":"kept"}]);
+        wire.write(json!({"id":list.get("id"),"agents":agents}))?;
         let send = wire.read(&mut rig)?;
         assert_eq!(send.pointer("/send/from"), Some(&json!("laptop")));
         wire.write(json!({"id":send.get("id"),"sent":true,"request":"r-one"}))?;
@@ -381,6 +398,12 @@ fn a_report_wakes_the_asker_once_and_a_silent_peer_never_holds_a_frame() {
         assert!(
             requests.contains("worker") && requests.contains("r-one"),
             "{requests}"
+        );
+        let outputs = &rig.app.world().resource::<ToolOutputs>().0;
+        assert_eq!(outputs.get("list"), Some(&format!("box2: {agents}")));
+        assert_eq!(
+            outputs.get("send").map(String::as_str),
+            Some("Sent to box2. Request: r-one")
         );
         for _ in 0..2 {
             wire.write(

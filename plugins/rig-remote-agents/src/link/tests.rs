@@ -91,3 +91,77 @@ fn a_silent_request_expires_without_losing_other_replies_or_reports() {
         );
     }
 }
+
+#[test]
+fn two_receipts_cannot_share_one_report_address() {
+    let (tx, mut events) = unbounded_channel();
+    let inbox = Inbox(tx, Wake::default());
+    let mut requests = Outstanding::default();
+    let caller = Caller {
+        agent: Entity::PLACEHOLDER,
+        call: None,
+    };
+    let receipt = |id| json!({"id":id, "sent":true, "request":"same"});
+    let (first, _) = requests.issue(caller, Instant::now());
+    let (second, _) = requests.issue(caller, Instant::now());
+    assert!(requests.reply("box", receipt(first), &inbox).is_ok());
+    assert!(matches!(events.try_recv(), Ok(Event::Answer(_, Ok(_)))));
+    assert!(requests.reply("box", receipt(second), &inbox).is_err());
+    // Disconnect handling owes a loss note for the first and an error for the second.
+    assert!(requests.reports.contains_key("same"));
+    assert!(requests.pending.contains_key(&second));
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_reply_allows_reads_and_releases_routes_on_timeout_or_cancellation() {
+    let result: io::Result<()> = async {
+        for cancel in [false, true] {
+            let (service, mut peer) = UnixStream::pair()?;
+            // Fill the socket before the first response, without relying on kernel buffer sizes.
+            service.writable().await?;
+            loop {
+                match service.try_write(&[0; 8192]) {
+                    Ok(_) => (),
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(err) => return Err(err),
+                }
+            }
+            let (tx, mut events) = unbounded_channel();
+            let task = tokio::spawn(connection(service, Inbox(tx, Wake::default())));
+            peer.write_all(b"{\"id\":1,\"send\":{}}\n").await?;
+            let Some(Event::Request(Request::Call {
+                receipt: Some(ack),
+                report: Some(report),
+                ..
+            })) = timeout(RESPONSE_TIMEOUT, events.recv()).await?
+            else {
+                return Err(io::Error::other("missing reply slots"));
+            };
+            let stream = ack.send(json!({"id":1,"sent":true,"request":"one"}));
+            // Wait for the writer to dequeue and start the blocked reply.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert_eq!(stream.capacity(), REPLY_WINDOW - 1);
+            peer.write_all(b"{\"id\":2,\"list\":{}}\n").await?;
+            assert!(matches!(
+                timeout(RESPONSE_TIMEOUT, events.recv()).await?,
+                Some(Event::Request(Request::Call { .. }))
+            ));
+            if cancel {
+                task.abort();
+                assert!(task.await.is_err_and(|err| err.is_cancelled()));
+            } else {
+                let done = timeout(RESPONSE_TIMEOUT + Duration::from_secs(1), task).await?;
+                assert!(matches!(done, Ok(Err(err)) if err.kind() == io::ErrorKind::TimedOut));
+            }
+            assert!(
+                matches!(events.try_recv(), Ok(Event::Request(Request::Closed(sender)))
+                if sender.same_channel(&stream))
+            );
+            drop(report);
+        }
+        Ok(())
+    }
+    .await;
+    assert!(result.is_ok(), "{result:?}");
+}

@@ -12,6 +12,8 @@ A send returns a request ID when the other Rig accepts the message. It does not 
 
 Once a list or send starts writing, the peer has ten seconds to acknowledge it. A timeout means delivery is unknown. Check before resending: Rig does not retry, and ignores late acknowledgments and their reports. Accepted requests have no turn deadline. If a target disappears before finishing, its caller receives a failure report.
 
+Each service stream has 128 reply slots. A request reserves one for its receipt; a send also needs one for its report. If that second slot is unavailable the service rejects the message before delivery. A full queue pauses reads. A reply that cannot finish writing within ten seconds closes the stream.
+
 Requests to a peer share a stream through `$RIG_HOME/link/control.sock`. If it breaks, the other Rig can keep working but drops reports it can no longer send. Each accepted request still waiting for a report leaves a note on the asking agent without waking it. There is no replay after a disconnect or restart. If the link broke before acceptance was confirmed, check before resending: the message may have arrived.
 
 Treat enrolled peers as trusted users of this machine. The daemon authenticates the peer and forwards an opaque stream. The `from` label is self-declared, not proof of identity. Rig uses the daemon's `whoami` alias, falling back to `HOSTNAME`, `/etc/hostname`, then `remote`. Messages are literal text, not slash commands. The addressed model can act on them with its usual tools.

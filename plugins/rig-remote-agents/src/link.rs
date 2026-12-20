@@ -123,19 +123,43 @@ async fn serve(path: PathBuf, inbox: &Inbox) -> io::Result<()> {
     }
 }
 
+const REPLY_WINDOW: usize = 128;
+
+// Also release unanswered routes if the service task is cancelled.
+struct OnDisconnect<'a>(&'a Inbox, &'a tokio::sync::mpsc::Sender<Value>);
+
+impl Drop for OnDisconnect<'_> {
+    fn drop(&mut self) {
+        if self.1.capacity() < REPLY_WINDOW {
+            self.0.post(Event::Request(Request::Closed(self.1.clone())));
+        }
+    }
+}
+
 async fn connection(stream: UnixStream, inbox: Inbox) -> io::Result<()> {
     let (read, mut write) = stream.into_split();
     let mut lines = BufReader::new(read).lines();
-    let (tx, mut rx) = unbounded_channel::<Value>();
-    loop {
-        tokio::select! {
-            line = lines.next_line() => {
-                let Some(line) = line? else { return Ok(()); };
-                let request = Request(serde_json::from_str(&line)?, tx.clone());
-                inbox.post(Event::Request(request));
-            }
-            Some(reply) = rx.recv() => write.write_all(format!("{reply}\n").as_bytes()).await?,
+    // A request owns a slot until its receipt reaches the writer. A send
+    // needs another for its eventual report, even if the turn never finishes.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(REPLY_WINDOW);
+    let _cleanup = OnDisconnect(&inbox, &tx);
+    let requests = async {
+        while let Some(line) = lines.next_line().await? {
+            let request = Request::call(serde_json::from_str(&line)?, &tx).await?;
+            inbox.post(Event::Request(request));
         }
+        Ok(())
+    };
+    let replies = async {
+        while let Some(reply) = rx.recv().await {
+            let line = format!("{reply}\n");
+            timeout(RESPONSE_TIMEOUT, write.write_all(line.as_bytes())).await??;
+        }
+        Ok(())
+    };
+    tokio::select! {
+        result = requests => result,
+        result = replies => result,
     }
 }
 
@@ -247,9 +271,13 @@ impl Outstanding {
                 return Some(deadline);
             }
             entry.remove();
+            let advice = match caller.call {
+                Some(_) => "Delivery unknown; check before resending.",
+                None => "If you sent a message, check delivery before retrying.",
+            };
             let error = io::Error::new(
                 io::ErrorKind::TimedOut,
-                format!("{peer}: response timed out. Delivery unknown; check before resending."),
+                format!("{peer}: response timed out. {advice}"),
             );
             inbox.post(Event::Answer(caller, Err(error)));
         }
@@ -314,21 +342,32 @@ impl Outstanding {
             .filter(|id| (1..=self.last_id).contains(id))
             .ok_or_else(|| io::Error::other("Unknown response ID"))?;
         // A late or duplicate receipt owes neither another answer nor a new report route.
-        let Some((_, caller)) = self.pending.remove(&id) else {
+        let Some(&(_, caller)) = self.pending.get(&id) else {
             return Ok(());
         };
         let result = if let Some(error) = line.get("error").and_then(Value::as_str) {
             Err(io::Error::other(format!("{peer}: {error}")))
         } else if let Some(agents) = line.get("agents") {
-            Ok(format!("{peer}: {agents}"))
+            match caller.call {
+                Some(_) => Ok(format!("{peer}: {agents}")),
+                None => super::service::listing(peer, agents),
+            }
         } else if let Some(request) = line.get("request").and_then(Value::as_str)
             && line.get("sent") == Some(&Value::Bool(true))
         {
-            self.reports.insert(request.to_owned(), caller.agent);
+            // If two receipts claim one report, neither route is trustworthy.
+            // Leave both obligations intact for disconnect cleanup.
+            let std::collections::hash_map::Entry::Vacant(route) =
+                self.reports.entry(request.to_owned())
+            else {
+                return Err(io::Error::other("duplicate outstanding report ID"));
+            };
+            route.insert(caller.agent);
             Ok(format!("Sent to {peer}. Request: {request}"))
         } else {
             Err(io::Error::other("Invalid agents response"))
         };
+        self.pending.remove(&id);
         inbox.post(Event::Answer(caller, result));
         Ok(())
     }

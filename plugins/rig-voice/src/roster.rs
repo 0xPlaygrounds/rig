@@ -15,10 +15,8 @@ use crate::tools::{head, question, tail};
 pub struct LastSent(pub String);
 
 pub fn install(app: &mut App) {
-    if !app.is_plugin_added::<RosterPlugin>() {
-        app.add_plugins(RosterPlugin);
-    }
-    app.register_type::<LastSent>()
+    app.ensure_plugin(RosterPlugin)
+        .register_type::<LastSent>()
         .register_type::<LastQuestion>()
         .init_resource::<LastQuestion>()
         .add_observer(number_question)
