@@ -114,7 +114,7 @@ const NOT_SENT: &str =
 
 enum Link {
     // No session until layout supplies the actual dimensions.
-    Opening(String),
+    Opening { status: String, take_focus: bool },
     // The opening banner lasts until the transport reports Connected.
     Stream(WorkspaceSession, Option<String>),
     Backoff(WakeAt, String),
@@ -144,7 +144,7 @@ impl Workspace {
             return Some(NOT_SENT);
         }
         match &self.link {
-            Link::Opening(message) | Link::Backoff(_, message) => Some(message),
+            Link::Opening { status, .. } | Link::Backoff(_, status) => Some(status),
             Link::Stream(_, connecting) => connecting.as_deref(),
         }
     }
@@ -199,7 +199,10 @@ impl ActiveWorkspace {
         self.pending_cycle = None;
         self.pane = Some(Workspace {
             binding,
-            link: Link::Opening(format!("Connecting to {target}...")),
+            link: Link::Opening {
+                status: format!("Connecting to {target}..."),
+                take_focus: true,
+            },
             target,
             terminal: TerminalEmulator::new(1, 1),
             delay: INITIAL_BACKOFF,
@@ -361,11 +364,7 @@ impl Plugin for WorkspacesPlugin {
                 TuiKeys,
                 (
                     cancel_pending_cycle,
-                    place_workspace_panel.run_if(
-                        |active: Res<ActiveWorkspace>, focus: Res<KeyFocus>| {
-                            active.is_shown() && focus.0.is_none()
-                        },
-                    ),
+                    place_workspace_panel.run_if(needs_focus),
                 )
                     .before(InputSystems::Filter),
             )
@@ -476,6 +475,7 @@ fn rig_home_root(home: Option<&RigHome>) -> std::path::PathBuf {
 fn workspace_command(
     In(args): In<CommandArgs>,
     lists: Query<(Entity, &WorkspaceList)>,
+    covers: Query<&PanelCanvas, With<WorkspacePane>>,
     mut commands: Commands,
     home: Option<Res<RigHome>>,
     wake: Option<Res<Wake>>,
@@ -491,7 +491,9 @@ fn workspace_command(
             return;
         }
         let loading = discovery.ensure_in_flight(&rig_home, wake.as_deref());
-        if trimmed == "pick" || active.is_shown() {
+        // A headless front can select a target without ever drawing a cover.
+        let covered = active.is_shown() && covers.iter().any(|canvas| !canvas.area().is_empty());
+        if trimmed == "pick" || covered {
             active.pending_cycle = None;
             let local = list_local_workspaces(&rig_home);
             let mut picker = Picker::new("Workspaces").for_agent(args.agent);
@@ -893,7 +895,10 @@ fn poll_workspace(
     let target = &pane.target;
     let (session, connecting) = match &mut pane.link {
         Link::Backoff(at, _) if SystemTime::now() >= at.0 => {
-            pane.link = Link::Opening(format!("Reconnecting to {target}..."));
+            pane.link = Link::Opening {
+                status: format!("Reconnecting to {target}..."),
+                take_focus: false,
+            };
             redraw.write(RequestRedraw);
             return;
         }
@@ -947,18 +952,51 @@ fn poll_workspace(
     }
 }
 
+fn needs_focus(
+    active: Res<ActiveWorkspace>,
+    focus: Res<KeyFocus>,
+    panes: Query<(), With<WorkspacePane>>,
+) -> bool {
+    active.is_shown() && !focus.0.is_some_and(|panel| panes.contains(panel))
+}
+
 /// Spawns or despawns the [`Placement::Cover`] panel and coordinates [`KeyFocus`].
 fn place_workspace_panel(
     mut active: ResMut<ActiveWorkspace>,
     questions: Query<&rig_tui::PickerInput>,
     lists: Query<(Entity, &WorkspaceList)>,
     panels: Query<(Entity, &WorkspacePane, &PanelCanvas, Option<&WakeAt>)>,
+    others: Query<&TuiPanel, Without<WorkspacePane>>,
     mut focus: ResMut<KeyFocus>,
     mut commands: Commands,
 ) {
+    // Only an explicit selection can take focus, and only on first placement.
+    let entering = match active.pane.as_mut().map(|pane| &mut pane.link) {
+        Some(Link::Opening { take_focus, .. }) => std::mem::take(take_focus),
+        _ => false,
+    };
     // Inline questions own the main editor, which a Cover would hide.
     if questions.iter().any(rig_tui::PickerInput::in_input) {
         active.show_local();
+    } else if active.is_shown()
+        && let Some(panel) = focus.0.and_then(|entity| others.get(entity).ok())
+        && matches!(
+            panel.placement,
+            Placement::Top(_)
+                | Placement::Bottom(_)
+                | Placement::Left(_)
+                | Placement::Right(_)
+                | Placement::Cover
+                | Placement::Rest
+        )
+    {
+        // Opening takes focus from an editor the cover will hide. A later
+        // request to focus that editor must instead reveal it.
+        if entering {
+            focus.0 = None;
+        } else {
+            active.show_local();
+        }
     }
     // A drag belongs to the terminal it started on. Give each replacement
     // its own surface, even on reconnect to the same name.
@@ -968,7 +1006,7 @@ fn place_workspace_panel(
         .and_then(|(entity, shown, canvas, alarm)| {
             if let Some(pane) = &active.pane
                 && shown.target == pane.target
-                && (!matches!(pane.link, Link::Opening(_)) || canvas.area().is_empty())
+                && (!matches!(pane.link, Link::Opening { .. }) || canvas.area().is_empty())
             {
                 return Some((entity, alarm));
             }
@@ -1035,7 +1073,7 @@ fn draw_workspace_panel(
         return;
     }
 
-    if let Link::Opening(status) = &mut pane.link {
+    if let Link::Opening { status, .. } = &mut pane.link {
         pane.terminal = TerminalEmulator::new(area.width, area.height);
         let session = WorkspaceSession::connect_bound(
             rig_home_root(home.as_deref()),

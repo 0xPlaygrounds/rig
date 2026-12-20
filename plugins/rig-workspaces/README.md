@@ -100,13 +100,14 @@ the laptop and `"$bin/rig-link" revoke laptop` on the box. Check
   terminals appear as it responds, without waiting for slower peers. New rows
   append below existing choices. Enter switches, Esc cancels without changing
   your draft. Closing the picker leaves the background refresh running.
-  Transcript listings and cycling use the complete list in alias order.
+  Transcript listings and cycling use alias order, not arrival order.
 - `/workspace show [PEER:]NAME`: Show a local workspace (`NAME`) or a remote
   workspace (`PEER:NAME`).
 - `/workspace local`: Close the active workspace connection and return to the
   local Rig.
 - `/workspace next`: Cycle `local Rig -> each known workspace -> local Rig`
-  (triggering remote discovery first when the cache is empty).
+  using local terminals and the last completed remote list. Local terminals
+  can open while discovery runs. With no known choices, wait for discovery.
 - `/workspace prev`: Cycle in reverse order.
 
 A local draft, answer or agent switch cancels a pending cycle. Selecting a
@@ -149,6 +150,8 @@ on screen with `rig_workspaces::is_workspace_shown(world)` or by reading the
 pass-through runs in `TuiKeys` under `rig_workspaces::WorkspaceInput` inside
 `rig_tui::ForwardInput`, after `InputSystems::Filter`. Local menus consume keys
 and pastes in the filter; drawing a panel alone does not claim input.
+Opening a workspace takes focus from a side editor it covers. Focusing that
+editor again reveals the local Rig. An editor above the cover can keep focus.
 
 The input queue holds at most 8 MiB, including writes in flight. A paste
 that will not fit is refused in full. After any refusal, including typing

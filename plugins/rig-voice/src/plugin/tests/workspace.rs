@@ -25,7 +25,11 @@ impl Drop for TestHome {
     }
 }
 
-fn connected(workspace_first: bool, settings: &str) -> io::Result<(App, Entity, UnixStream)> {
+fn configured(
+    workspace_first: bool,
+    settings: &str,
+    keyboard: bool,
+) -> io::Result<(App, Entity, UnixListener)> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let home = loop {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -60,15 +64,50 @@ fn connected(workspace_first: bool, settings: &str) -> io::Result<(App, Entity, 
         app.add_plugins(WorkspacesPlugin);
     }
     app.add_plugins(MultiplexerPlugin);
-    multiplexer::install_bar(&mut app);
+    if keyboard {
+        multiplexer::install_bar(&mut app);
+    }
     if !workspace_first {
         app.add_plugins(WorkspacesPlugin);
     }
     let agent = spawn_root(app.world_mut(), Name::new("main")).id();
     app.finish();
-    rig_tui::add_view(&mut app);
-    app.insert_resource(TuiTestScreen::new(100, 40));
+    if keyboard {
+        rig_tui::add_view(&mut app);
+        app.insert_resource(TuiTestScreen::new(100, 40));
+    }
     app.update();
+    Ok((app, agent, listener))
+}
+
+#[test]
+fn workspace_listing_without_a_menu_does_not_require_a_picker() {
+    let setup = configured(false, "", false);
+    assert!(setup.is_ok(), "{:?}", setup.as_ref().err());
+    let Ok((mut app, agent, _listener)) = setup else {
+        return;
+    };
+    for select in [false, true] {
+        if select {
+            run_chosen(agent, "workspace show shell").apply(app.world_mut());
+            app.update();
+        }
+        let world = app.world_mut();
+        let mut notes = world.resource::<Messages<Notice>>().get_cursor_current();
+        run_chosen(agent, "agent ws-list").apply(world);
+        let mut notices = notes.read(world.resource::<Messages<Notice>>());
+        assert!(
+            notices
+                .any(|n| n.level == NoticeLevel::Info
+                    && n.text.contains("Local workspaces:\n  shell")),
+            "select={select}"
+        );
+        assert_eq!(world.query::<&Picker>().iter(world).count(), 0);
+    }
+}
+
+fn connected(workspace_first: bool, settings: &str) -> io::Result<(App, Entity, UnixStream)> {
+    let (mut app, agent, listener) = configured(workspace_first, settings, true)?;
     run_chosen(agent, "workspace show shell").apply(app.world_mut());
     let limit = Duration::from_secs(2);
     let deadline = Instant::now() + limit;

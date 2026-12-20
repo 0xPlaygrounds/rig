@@ -145,7 +145,7 @@ pub(crate) const ACTIONS: &[Action] = &[
     action("subs", "p", "choose sub-agent", Group::SubAgents, Does::ChooseSub),
     action("ws-prev", "{", "previous workspace", Group::Workspaces, Does::Command("workspace prev")),
     action("ws-next", "}", "next workspace", Group::Workspaces, Does::Command("workspace next")),
-    action("ws-list", "w", "list workspaces", Group::Workspaces, Does::Command("workspace pick")),
+    action("ws-list", "w", "list workspaces", Group::Workspaces, Does::Command("workspace")),
     action("ws-local", "W", "back to this rig", Group::Workspaces, Does::Command("workspace local")),
     action("agents", "A", "every agent", Group::Session, Does::Command("agents --all")),
     action("model", "m", "choose model", Group::Session, Does::Command("model")),
@@ -323,6 +323,12 @@ pub(crate) fn act(world: &mut World, action: &Action) -> Option<Mode> {
         }
         Does::Command(line) => {
             if let Some(agent) = world.resource::<ShownAgent>().0 {
+                // The keyboard menu can open a picker. Headless /agent ws-list
+                // needs the plain transcript listing instead.
+                let line = match line {
+                    "workspace" if world.contains_resource::<Menu>() => "workspace pick",
+                    line => line,
+                };
                 run_chosen(agent, line).apply(world);
             }
             Ok(String::new())

@@ -1406,6 +1406,58 @@ mod integration {
     }
 
     #[test]
+    fn a_covered_editor_does_not_keep_input_on_workspace_entry() {
+        let side = Placement::Bottom(Constraint::Length(3));
+        for (before_draw, placement) in [(true, side), (false, side), (false, Placement::Cover)] {
+            let (_home, listener, mut app, agent) = need_ok!(local("bottom", "t", ""));
+            let panel = app
+                .world_mut()
+                .spawn((Editor::default(), TuiPanel::new(placement)))
+                .id();
+            app.world_mut().resource_mut::<rig_tui::KeyFocus>().0 = Some(panel);
+            paste(&mut app, "local".into());
+            run_chosen(agent, "workspace show t").apply(app.world_mut());
+            if before_draw {
+                paste(&mut app, "too early".into());
+                assert_eq!(refusals(&app), 1);
+            } else {
+                let mut stream = need_ok!(accept(|| app.update(), &listener));
+                expect_resize(&mut stream, 80, 23);
+                pump_until(&mut app, connected);
+                paste(&mut app, "remote".into());
+                assert_eq!(
+                    app.world().get::<Editor>(panel).map(Editor::text),
+                    Some("local")
+                );
+                expect_input(&mut stream, b"remote");
+            }
+            assert!(active(&app).is_shown());
+            assert_eq!(
+                app.world().get::<Editor>(panel).map(Editor::text),
+                Some("local")
+            );
+            // A later local focus request must reveal the editor it activates.
+            app.world_mut().resource_mut::<rig_tui::KeyFocus>().0 = Some(panel);
+            if !before_draw {
+                // A retry coming due in this frame is not an explicit selection.
+                let mut active = app.world_mut().resource_mut::<ActiveWorkspace>();
+                let pane = need_ok!(active.pane.as_mut().ok_or("missing pane"));
+                pane.link =
+                    crate::Link::Backoff(crate::WakeAt(std::time::UNIX_EPOCH), String::new());
+                app.update();
+                assert_eq!(app.world().resource::<rig_tui::KeyFocus>().0, Some(panel));
+            }
+            paste(&mut app, " again".into());
+            assert!(!active(&app).is_shown());
+            assert_eq!(
+                app.world().get::<Editor>(panel).map(Editor::text),
+                Some("local again")
+            );
+            assert!(screen_text(&app).contains("local again"));
+        }
+    }
+
+    #[test]
     fn pre_layout_input_does_not_edit_a_hidden_draft() {
         let (_home, _listener, mut app, agent) = need_ok!(local("predraw", "t", ""));
         run_chosen(agent, "workspace show t").apply(app.world_mut());
