@@ -22,3 +22,4 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync"
 [dev-dependencies]
 rig-core = { workspace = true, features = ["test-utils"] }
 rig-harness-test-support = { path = "../../test-support/rig-harness-test-support", default-features = false }
+tokio = { workspace = true, features = ["test-util"] }

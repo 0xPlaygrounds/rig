@@ -4,7 +4,7 @@ use super::{Caller, Event, Job, Work, service::Request};
 use rig_harness::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, Permissions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
@@ -13,7 +13,12 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::{UnixListener, UnixStream, unix::OwnedReadHalf};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinSet;
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep_until, timeout, timeout_at};
+
+#[cfg(test)]
+mod tests;
+
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 struct Inbox(UnboundedSender<Event>, Wake);
@@ -150,7 +155,7 @@ async fn control(
     Lines<BufReader<OwnedReadHalf>>,
     tokio::net::unix::OwnedWriteHalf,
 )> {
-    timeout(Duration::from_secs(10), async {
+    timeout(RESPONSE_TIMEOUT, async {
         let (read_half, mut write) = UnixStream::connect(path).await?.into_split();
         write.write_all(format!("{request}\n").as_bytes()).await?;
         let mut lines = BufReader::new(read_half).lines();
@@ -221,11 +226,63 @@ struct Report {
 
 #[derive(Default)]
 struct Outstanding {
-    pending: HashMap<u64, Caller>,
+    last_id: u64,
+    // Equal response budgets put deadlines in issuance order, even with out-of-order replies.
+    pending: BTreeMap<u64, (Instant, Caller)>,
     reports: HashMap<String, Entity>,
 }
 
 impl Outstanding {
+    fn issue(&mut self, caller: Caller, now: Instant) -> (u64, Instant) {
+        self.last_id += 1;
+        let deadline = now + RESPONSE_TIMEOUT;
+        self.pending.insert(self.last_id, (deadline, caller));
+        (self.last_id, deadline)
+    }
+
+    fn expire(&mut self, now: Instant, peer: &str, inbox: &Inbox) -> Option<Instant> {
+        while let Some(entry) = self.pending.first_entry() {
+            let (deadline, caller) = *entry.get();
+            if deadline > now {
+                return Some(deadline);
+            }
+            entry.remove();
+            let error = io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{peer}: response timed out. Delivery unknown; check before resending."),
+            );
+            inbox.post(Event::Answer(caller, Err(error)));
+        }
+        None
+    }
+
+    // Keep reading and expiring earlier requests even during a backpressured write.
+    async fn drive<F: Future>(
+        &mut self,
+        peer: &str,
+        lines: &mut Lines<BufReader<OwnedReadHalf>>,
+        inbox: &Inbox,
+        work: F,
+    ) -> io::Result<F::Output> {
+        tokio::pin!(work);
+        loop {
+            let deadline = self.expire(Instant::now(), peer, inbox);
+            tokio::select! {
+                result = &mut work => return Ok(result),
+                response = read(lines) => {
+                    self.expire(Instant::now(), peer, inbox);
+                    self.reply(peer, response?, inbox)?;
+                }
+                _ = async {
+                    match deadline {
+                        Some(at) => sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => (),
+            }
+        }
+    }
+
     fn reply(&mut self, peer: &str, line: Value, inbox: &Inbox) -> io::Result<()> {
         if let Some(value) = line.get("report") {
             let Report {
@@ -251,12 +308,14 @@ impl Outstanding {
             }
             return Ok(());
         }
-        let Some(caller) = line
+        let id = line
             .get("id")
             .and_then(Value::as_u64)
-            .and_then(|id| self.pending.remove(&id))
-        else {
-            return Err(io::Error::other("Unknown response ID"));
+            .filter(|id| (1..=self.last_id).contains(id))
+            .ok_or_else(|| io::Error::other("Unknown response ID"))?;
+        // A late or duplicate receipt owes neither another answer nor a new report route.
+        let Some((_, caller)) = self.pending.remove(&id) else {
+            return Ok(());
         };
         let result = if let Some(error) = line.get("error").and_then(Value::as_str) {
             Err(io::Error::other(format!("{peer}: {error}")))
@@ -282,7 +341,8 @@ async fn client(path: PathBuf, peer: String, mut jobs: UnboundedReceiver<Job>, i
     let Err(error) = result else {
         return;
     };
-    for caller in requests.pending.into_values().chain(std::iter::from_fn(|| {
+    let pending = requests.pending.into_values().map(|(_, caller)| caller);
+    for caller in pending.chain(std::iter::from_fn(|| {
         jobs.try_recv().ok().map(|j| j.caller)
     })) {
         inbox.post(Event::Answer(
@@ -311,20 +371,16 @@ async fn exchange(
     if response.get("ok") != Some(&Value::Bool(true)) {
         return Err(io::Error::other("Link refused"));
     }
-    let mut id = 0;
-    loop {
-        tokio::select! {
-            response = read(&mut lines) => requests.reply(peer, response?, inbox)?,
-            next = jobs.recv() => {
-                let Some(job) = next else { return Ok(()); };
-                id += 1;
-                let request = match job.send {
-                    Some((to, text)) => json!({"id":id,"send":{"to":to,"text":text,"from":from}}),
-                    None => json!({"id":id,"list":{}}),
-                };
-                requests.pending.insert(id, job.caller);
-                timeout(Duration::from_secs(10), write.write_all(format!("{request}\n").as_bytes())).await??;
-            }
-        }
+    while let Some(job) = requests.drive(peer, &mut lines, inbox, jobs.recv()).await? {
+        let (id, deadline) = requests.issue(job.caller, Instant::now());
+        let request = match job.send {
+            Some((to, text)) => json!({"id":id,"send":{"to":to,"text":text,"from":from}}),
+            None => json!({"id":id,"list":{}}),
+        };
+        let frame = format!("{request}\n");
+        let send = write.write_all(frame.as_bytes());
+        let written = timeout_at(deadline, requests.drive(peer, &mut lines, inbox, send)).await?;
+        written??;
     }
+    Ok(())
 }

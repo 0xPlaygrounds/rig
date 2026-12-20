@@ -6,9 +6,11 @@
 - `/remote send box2 1 Review my branch` sends the text to agent 1 on `box2`. The report goes to the local agent where you typed the command.
 - The model can call `remote_list` with `{"peer":"box2"}` and `remote_send` with `{"peer":"box2","agent":1,"text":"Review my branch"}`.
 
-Only top-level agents get numbers. They start at 1 in creation order. A closed agent's number is not reused in the running session. List again after a restart.
+Only top-level agents get numbers. They start at 1 and match the local multiplexer. Install the plugin before creating agents to number them in creation order. Roots already present at installation are numbered in query order unless restored from the session. Retiring an agent leaves a gap, even if nobody listed the agents before it closed. Resuming the same session preserves the numbers. List again before sending to a different session.
 
 A send returns a request ID when the other Rig accepts the message. It does not wait for the answer. The message starts a turn or steers one already in progress. The final answer of that turn is the report. Several requests can share a turn and each gets its own report. A stopped or failed turn reports why. The report wakes the asking agent, even if it has already finished its own turn.
+
+Once a list or send starts writing, the peer has ten seconds to acknowledge it. A timeout means delivery is unknown. Check before resending: Rig does not retry, and ignores late acknowledgments and their reports. Accepted requests have no turn deadline. If a target disappears before finishing, its caller receives a failure report.
 
 Requests to a peer share a stream through `$RIG_HOME/link/control.sock`. If it breaks, the other Rig can keep working but drops reports it can no longer send. Each accepted request still waiting for a report leaves a note on the asking agent without waking it. There is no replay after a disconnect or restart. If the link broke before acceptance was confirmed, check before resending: the message may have arrived.
 
