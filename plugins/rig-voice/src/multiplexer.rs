@@ -484,7 +484,7 @@ pub(crate) fn install_bar(app: &mut App) {
         .init_resource::<Bar>()
         .init_resource::<crate::menu::Menu>()
         .init_resource::<crate::menu::Said>()
-        .insert_resource(crate::menu::Prefix(parsed))
+        .insert_resource(rig_tui::CommandPrefix(parsed))
         .add_systems(
             rig_tui::TuiKeys,
             crate::menu::keys.in_set(rig_tui::InputSystems::Filter),

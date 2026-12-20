@@ -86,8 +86,8 @@ pub use editor::{Editor, MainEditor};
 pub use hints::{AppKeyHintsExt, HintWhen, KeyHint};
 pub use history::{HistorySystems, PromptHistory, Sent};
 pub use input::{
-    InputBatch, InputContext, InputSystems, KeyInput, PendingInput, TuiKeys, dispatch_input,
-    refresh_input,
+    CommandPrefix, ForwardInput, InputBatch, InputContext, InputSystems, KeyInput, PendingInput,
+    TuiKeys, dispatch_input, refresh_input,
 };
 pub use keys::{
     AppKeyBindingsExt, InputAction, KeyBinding, KeyFocus, KeyPress, KeyPressed, KeyScope, Keys,
@@ -208,6 +208,7 @@ impl Plugin for TuiViewPlugin {
                 (
                     HistorySystems::Seed,
                     InputSystems::Filter,
+                    ForwardInput,
                     InputSystems::Dispatch,
                 )
                     .chain(),
@@ -326,7 +327,7 @@ pub fn add_view(app: &mut App) {
             (
                 input::note_input_context.before(InputSystems::Filter),
                 input::protect_paste
-                    .after(InputSystems::Filter)
+                    .after(ForwardInput)
                     .before(InputSystems::Dispatch)
                     .run_if(resource_exists::<input::PasteGuard>),
                 input::read_input.in_set(InputSystems::Dispatch),

@@ -4,9 +4,8 @@
 //! [`WorkspacesPlugin`] adds the `/workspace` slash command, a full-screen
 //! terminal emulator pane placed with [`Placement::Cover`] above the
 //! multiplexer's bar, and raw key/paste pass-through while a workspace is
-//! shown. One reserved chord (default `ctrl+b`, configurable under
-//! `[workspaces]` in `settings.toml`) still reaches the local Rig; pressing it
-//! twice forwards one copy to the remote terminal.
+//! shown. The local command menu owns its prefix; without a menu the
+//! standalone prefix defaults to `ctrl+b`. Press twice to forward one copy.
 //!
 //! ```no_run
 //! use rig_harness::prelude::*;
@@ -22,10 +21,11 @@ pub mod protocol;
 pub mod screen;
 pub mod transport;
 
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
+use async_channel::Receiver;
 use bevy_log::warn;
-use crossbeam_channel::Receiver;
 use rig_harness::clock::WakeAt;
 use rig_harness::prelude::*;
 use rig_tui::crossterm::event::{Event, KeyEventKind};
@@ -33,8 +33,8 @@ use rig_tui::ratatui::layout::Rect;
 use rig_tui::ratatui::style::{Modifier, Style};
 use rig_tui::ratatui::text::Line;
 use rig_tui::{
-    InputContext, InputSystems, KeyFocus, KeyInput, KeyPress, PanelCanvas, PendingInput, Placement,
-    RequestRedraw, TerminalSize, Theme, TuiFrame, TuiKeys, TuiPanel, TuiSystems, TuiTestScreen,
+    ForwardInput, InputContext, InputSystems, KeyFocus, KeyInput, KeyPress, PanelCanvas,
+    PendingInput, Placement, RequestRedraw, Theme, TuiKeys, TuiPanel, TuiSystems,
 };
 use serde::Deserialize;
 
@@ -59,12 +59,12 @@ const MAX_BACKOFF: Duration = Duration::from_secs(5);
 #[derive(Resource, Default, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkspaceSettings {
-    /// Reserved local prefix chord; defaults to `ctrl+b`. Set to `""` to disable.
+    /// Additional local prefix. Defaults to `ctrl+b` only without a command menu.
     pub prefix: Option<String>,
 }
 
 /// System set for [`WorkspacesPlugin`]'s key pass-through filter in
-/// [`TuiKeys`] / [`InputSystems::Filter`].
+/// [`TuiKeys`] / [`ForwardInput`].
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct WorkspaceInput;
 
@@ -75,10 +75,6 @@ pub struct WorkspacePane {
     /// The workspace currently displayed in this panel.
     pub target: WorkspaceTarget,
 }
-
-/// Marker component for the internal reconnect timer entity.
-#[derive(Component)]
-struct ReconnectAlarm;
 
 /// Resolved local prefix key parsed from [`WorkspaceSettings`].
 #[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,67 +90,87 @@ impl Default for WorkspacePrefix {
 ///
 /// A workspace that is not on screen holds no open socket connection.
 #[derive(Resource, Default)]
-pub struct ActiveWorkspace {
-    target: Option<WorkspaceTarget>,
-    session: Option<WorkspaceSession>,
-    emulator: Option<TerminalEmulator>,
-    connected: bool,
-    direct: bool,
-    status: Option<String>,
-    retry_attempt: u32,
-    retry_at: Option<SystemTime>,
+pub struct ActiveWorkspace(Option<Workspace>);
+
+struct Workspace {
+    target: WorkspaceTarget,
+    terminal: TerminalEmulator,
+    link: Link,
+    delay: Duration,
     prefix_pending: bool,
-    panel_size: (u16, u16),
+    // Input integrity belongs to the selected workspace, not a single connection.
+    refused: bool,
+}
+
+const NOT_SENT: &str =
+    "Workspace input not sent. Check the remote terminal before reopening this workspace.";
+
+enum Link {
+    // No session until layout supplies the actual dimensions.
+    Opening(String),
+    // The opening banner lasts until the transport reports Connected.
+    Stream(WorkspaceSession, Option<String>),
+    Backoff(WakeAt, String),
+}
+
+impl Workspace {
+    fn session(&self) -> Option<&WorkspaceSession> {
+        match &self.link {
+            Link::Stream(session, _) => Some(session),
+            _ => None,
+        }
+    }
+
+    fn status(&self) -> Option<&str> {
+        if self.refused {
+            return Some(NOT_SENT);
+        }
+        match &self.link {
+            Link::Opening(message) | Link::Backoff(_, message) => Some(message),
+            Link::Stream(_, connecting) => connecting.as_deref(),
+        }
+    }
 }
 
 impl ActiveWorkspace {
-    /// The workspace currently shown on screen, or `None` when viewing the
-    /// local Rig.
+    /// The workspace currently shown, or `None` when viewing the local Rig.
     pub fn target(&self) -> Option<&WorkspaceTarget> {
-        self.target.as_ref()
+        self.0.as_ref().map(|pane| &pane.target)
     }
 
     /// Whether a remote or held workspace is currently shown on screen.
     pub fn is_shown(&self) -> bool {
-        self.target.is_some()
+        self.0.is_some()
     }
 
     /// Whether the active workspace connection is currently open.
     pub fn is_connected(&self) -> bool {
-        self.connected
+        matches!(
+            self.0.as_ref().map(|p| &p.link),
+            Some(Link::Stream(_, None))
+        )
     }
 
-    /// Current status banner when connecting or disconnected, if any.
+    /// Connection status or a latched input refusal, if any.
     pub fn status(&self) -> Option<&str> {
-        self.status.as_deref()
+        self.0.as_ref()?.status()
     }
 
     /// Switches the active view to `target`, closing any prior connection.
     pub fn show(&mut self, target: WorkspaceTarget) {
-        self.session = None;
-        self.emulator = None;
-        self.connected = false;
-        self.direct = false;
-        self.status = Some(format!("Connecting to {target}..."));
-        self.retry_attempt = 0;
-        self.retry_at = None;
-        self.prefix_pending = false;
-        self.panel_size = (0, 0);
-        self.target = Some(target);
+        self.0 = Some(Workspace {
+            link: Link::Opening(format!("Connecting to {target}...")),
+            target,
+            terminal: TerminalEmulator::new(1, 1),
+            delay: INITIAL_BACKOFF,
+            prefix_pending: false,
+            refused: false,
+        });
     }
 
     /// Returns to the local Rig, closing any open connection immediately.
     pub fn show_local(&mut self) {
-        self.target = None;
-        self.session = None;
-        self.emulator = None;
-        self.connected = false;
-        self.direct = false;
-        self.status = None;
-        self.retry_attempt = 0;
-        self.retry_at = None;
-        self.prefix_pending = false;
-        self.panel_size = (0, 0);
+        self.0 = None;
     }
 }
 
@@ -167,6 +183,17 @@ pub fn is_workspace_shown(world: &World) -> bool {
         .is_some_and(ActiveWorkspace::is_shown)
 }
 
+#[derive(Clone, Copy)]
+struct PendingCycle {
+    agent: Entity,
+    forward: bool,
+}
+
+/// The same picker is refilled when remote discovery finishes. Dismissing
+/// it destroys the recipient, so a late reply cannot reopen the menu.
+#[derive(Component)]
+struct WorkspaceList;
+
 /// Cached remote peers and in-flight discovery requests from `control.sock`.
 #[derive(Resource, Default)]
 struct DiscoveryState {
@@ -174,6 +201,23 @@ struct DiscoveryState {
     in_flight: Option<Receiver<RemoteDiscovery>>,
     /// Agents waiting for a `/workspace` listing notice once discovery completes.
     pending_list_notices: Vec<Option<Entity>>,
+    /// Deferred `/workspace next` or `/workspace prev` waiting for cold discovery.
+    pending_cycle: Option<PendingCycle>,
+}
+
+impl DiscoveryState {
+    /// Starts background remote discovery when `control.sock` exists and none
+    /// is currently running. Returns `true` when discovery is in flight.
+    fn ensure_in_flight(&mut self, rig_home: &Path, wake: Option<&Wake>) -> bool {
+        if !protocol::control_socket_path(rig_home).exists() {
+            return false;
+        }
+        if self.in_flight.is_none() {
+            let wake = wake.cloned().unwrap_or_default();
+            self.in_flight = Some(discover_remote_async(rig_home.to_path_buf(), wake));
+        }
+        true
+    }
 }
 
 /// Plugin that adds held-terminal workspace viewing and `/workspace` commands.
@@ -182,7 +226,8 @@ pub struct WorkspacesPlugin;
 
 impl Plugin for WorkspacesPlugin {
     fn build(&self, app: &mut App) {
-        app.add_setting::<WorkspaceSettings>("workspaces")
+        app.ensure_plugin(rig_harness::pick::PickPlugin)
+            .add_setting::<WorkspaceSettings>("workspaces")
             .init_resource::<ActiveWorkspace>()
             .init_resource::<WorkspacePrefix>()
             .init_resource::<DiscoveryState>()
@@ -196,18 +241,19 @@ impl Plugin for WorkspacesPlugin {
                 "List or view held terminal workspaces: /workspace [show [PEER:]NAME | local | next | prev]",
                 workspace_command,
             )
-            .add_systems(Startup, (load_prefix_setting, kick_off_discovery))
+            .add_observer(return_to_agent)
+            .add_systems(Startup, load_prefix_setting)
+            .add_systems(TuiKeys, cancel_pending_cycle.before(InputSystems::Filter))
             .add_systems(
                 TuiKeys,
                 workspace_keys
                     .in_set(WorkspaceInput)
-                    .in_set(InputSystems::Filter),
+                    .in_set(ForwardInput),
             )
-            .add_systems(PreUpdate, poll_discovery)
             .add_systems(
                 PostUpdate,
                 (
-                    (poll_workspace, place_workspace_panel)
+                    (poll_discovery, poll_workspace, place_workspace_panel)
                         .chain()
                         .in_set(TuiSystems::Prepare),
                     draw_workspace_panel.in_set(TuiSystems::Draw),
@@ -216,29 +262,68 @@ impl Plugin for WorkspacesPlugin {
     }
 }
 
+// A delayed discovery result must never redirect an editor mid-draft.
+fn cancel_pending_cycle(input: Res<PendingInput>, mut discovery: ResMut<DiscoveryState>) {
+    if discovery.pending_cycle.is_some()
+        && input.0.iter().any(|event| match event {
+            KeyInput::Event(Event::Key(key)) => key.kind != KeyEventKind::Release,
+            KeyInput::Event(Event::Paste(_)) | KeyInput::Action(_) => true,
+            _ => false,
+        })
+    {
+        discovery.pending_cycle = None;
+    }
+}
+
+fn return_to_agent(
+    event: On<rig_tui::ShowAgent>,
+    lists: Query<Entity, With<WorkspaceList>>,
+    mut commands: Commands,
+    agents: Query<(), With<Agent>>,
+    panes: Query<(), With<WorkspacePane>>,
+    mut focus: ResMut<KeyFocus>,
+    mut discovery: ResMut<DiscoveryState>,
+    mut active: ResMut<ActiveWorkspace>,
+) {
+    if agents.contains(event.entity) {
+        for entity in &lists {
+            commands.entity(entity).try_despawn();
+        }
+        discovery.pending_cycle = None;
+        active.show_local();
+        // A paste can arrive before the panel is removed in PostUpdate.
+        if focus.0.is_some_and(|entity| panes.contains(entity)) {
+            focus.0 = None;
+        }
+    }
+}
+
 fn load_prefix_setting(
+    menu: Option<Res<rig_tui::CommandPrefix>>,
     settings: Option<Res<WorkspaceSettings>>,
     mut prefix: ResMut<WorkspacePrefix>,
     mut notices: MessageWriter<Notice>,
 ) {
-    let raw = settings
-        .as_deref()
-        .and_then(|s| s.prefix.as_deref())
-        .unwrap_or("ctrl+b");
-    if raw.is_empty() {
+    // A command menu already handles both presses. Only reserve a second
+    // prefix if configured explicitly, never reinterpreting its literal key.
+    let fallback = menu.is_none().then_some(KeyPress::ctrl('b'));
+    prefix.0 = match settings.as_deref().and_then(|s| s.prefix.as_deref()) {
+        None => fallback,
+        Some("") => None,
+        Some(raw) => match raw.parse::<KeyPress>() {
+            Ok(key) => Some(key),
+            Err(why) => {
+                warn!("workspaces.prefix `{raw}`: {why}");
+                notices.write(Notice::error(
+                    None,
+                    format!("workspaces.prefix `{raw}`: {why}"),
+                ));
+                fallback
+            }
+        },
+    };
+    if menu.is_some_and(|owner| owner.0 == prefix.0) {
         prefix.0 = None;
-        return;
-    }
-    match raw.parse::<KeyPress>() {
-        Ok(key) => prefix.0 = Some(key),
-        Err(why) => {
-            warn!("workspaces.prefix `{raw}`: {why}");
-            notices.write(Notice::error(
-                None,
-                format!("workspaces.prefix `{raw}`: {why}"),
-            ));
-            prefix.0 = Some(KeyPress::ctrl('b'));
-        }
     }
 }
 
@@ -249,21 +334,11 @@ fn rig_home_root(home: Option<&RigHome>) -> std::path::PathBuf {
     )
 }
 
-fn kick_off_discovery(
-    home: Option<Res<RigHome>>,
-    wake: Option<Res<Wake>>,
-    mut discovery: ResMut<DiscoveryState>,
-) {
-    let rig_home = rig_home_root(home.as_deref());
-    if protocol::control_socket_path(&rig_home).exists() && discovery.in_flight.is_none() {
-        let wake = wake.map(|w| w.clone()).unwrap_or_default();
-        discovery.in_flight = Some(discover_remote_async(rig_home, wake));
-    }
-}
-
 /// Handles `/workspace [show [PEER:]NAME | local | next | prev]`.
 fn workspace_command(
     In(args): In<CommandArgs>,
+    lists: Query<Entity, With<WorkspaceList>>,
+    mut commands: Commands,
     home: Option<Res<RigHome>>,
     wake: Option<Res<Wake>>,
     mut active: ResMut<ActiveWorkspace>,
@@ -274,11 +349,20 @@ fn workspace_command(
     let rig_home = rig_home_root(home.as_deref());
     let trimmed = args.args.trim();
     if trimmed.is_empty() {
-        if protocol::control_socket_path(&rig_home).exists() {
-            if discovery.in_flight.is_none() {
-                let wake = wake.map(|w| w.clone()).unwrap_or_default();
-                discovery.in_flight = Some(discover_remote_async(rig_home, wake));
+        let loading = discovery.ensure_in_flight(&rig_home, wake.as_deref());
+        if active.is_shown() {
+            if lists.is_empty() {
+                let local = list_local_workspaces(&rig_home);
+                let mut picker = Picker::new("Workspaces").for_agent(args.agent);
+                fill_list(&mut picker, &local, &[], active.target());
+                if loading {
+                    picker.body = "Looking for remote terminals…".into();
+                }
+                commands.spawn((picker, WorkspaceList));
+                // The rest of this input batch belongs to the picker, not the shell.
+                commands.queue(rig_tui::refresh_input);
             }
+        } else if loading {
             discovery.pending_list_notices.push(Some(args.agent));
         } else {
             let local = list_local_workspaces(&rig_home);
@@ -306,6 +390,7 @@ fn workspace_command(
             let spec = rest.first().copied().unwrap_or_default();
             match spec.parse::<WorkspaceTarget>() {
                 Ok(target) => {
+                    discovery.pending_cycle = None;
                     active.show(target);
                     redraw.write(RequestRedraw);
                 }
@@ -322,6 +407,7 @@ fn workspace_command(
                 ));
                 return;
             }
+            discovery.pending_cycle = None;
             active.show_local();
             redraw.write(RequestRedraw);
         }
@@ -335,29 +421,24 @@ fn workspace_command(
             }
             let forward = sub == "next";
             let local = list_local_workspaces(&rig_home);
-            let cycle = build_cycle(&local, &discovery.remote);
-            if cycle.len() <= 1 {
-                notices.write(Notice::info(args.agent, "No workspaces available."));
+            if local.is_empty() && discovery.remote.iter().all(|p| p.names.is_empty()) {
+                if discovery.ensure_in_flight(&rig_home, wake.as_deref()) {
+                    discovery.pending_cycle = Some(PendingCycle {
+                        agent: args.agent,
+                        forward,
+                    });
+                } else if step_cycle(&local, &discovery.remote, &mut active, forward) {
+                    redraw.write(RequestRedraw);
+                } else {
+                    notices.write(Notice::info(args.agent, "No workspaces available."));
+                }
                 return;
             }
-            let current_idx = cycle
-                .iter()
-                .position(|slot| slot.as_ref() == active.target())
-                .unwrap_or(0);
-            let next_idx = if forward {
-                (current_idx + 1) % cycle.len()
-            } else {
-                (current_idx + cycle.len() - 1) % cycle.len()
-            };
-            match cycle.get(next_idx).and_then(Clone::clone) {
-                Some(target) => active.show(target),
-                None => active.show_local(),
+            discovery.pending_cycle = None;
+            if step_cycle(&local, &discovery.remote, &mut active, forward) {
+                redraw.write(RequestRedraw);
             }
-            redraw.write(RequestRedraw);
-            if protocol::control_socket_path(&rig_home).exists() && discovery.in_flight.is_none() {
-                let wake = wake.map(|w| w.clone()).unwrap_or_default();
-                discovery.in_flight = Some(discover_remote_async(rig_home, wake));
-            }
+            discovery.ensure_in_flight(&rig_home, wake.as_deref());
         }
         other => {
             notices.write(Notice::error(
@@ -368,6 +449,36 @@ fn workspace_command(
             ));
         }
     }
+}
+
+fn step_cycle(
+    local: &[String],
+    remote: &[RemotePeerWorkspaces],
+    active: &mut ActiveWorkspace,
+    forward: bool,
+) -> bool {
+    let cycle = build_cycle(local, remote);
+    if cycle.len() <= 1 {
+        if active.is_shown() {
+            active.show_local();
+            return true;
+        }
+        return false;
+    }
+    let current_idx = cycle
+        .iter()
+        .position(|slot| slot.as_ref() == active.target())
+        .unwrap_or(0);
+    let next_idx = if forward {
+        (current_idx + 1) % cycle.len()
+    } else {
+        (current_idx + cycle.len() - 1) % cycle.len()
+    };
+    match cycle.get(next_idx).and_then(Clone::clone) {
+        Some(target) => active.show(target),
+        None => active.show_local(),
+    }
+    true
 }
 
 fn build_cycle(local: &[String], remote: &[RemotePeerWorkspaces]) -> Vec<Option<WorkspaceTarget>> {
@@ -382,6 +493,27 @@ fn build_cycle(local: &[String], remote: &[RemotePeerWorkspaces]) -> Vec<Option<
         }
     }
     cycle
+}
+
+fn fill_list(
+    picker: &mut Picker,
+    local: &[String],
+    remote: &[RemotePeerWorkspaces],
+    current: Option<&WorkspaceTarget>,
+) {
+    picker.items = build_cycle(local, remote)
+        .into_iter()
+        .map(|target| {
+            let Some(target) = target else {
+                return PickItem::new("local Rig", "workspace local");
+            };
+            let mut item = PickItem::new(target.to_string(), format!("workspace show {target}"));
+            if Some(&target) == current {
+                item = item.detail("shown");
+            }
+            item
+        })
+        .collect();
 }
 
 fn format_listing(
@@ -416,26 +548,20 @@ fn format_listing(
     } else {
         lines.push("Remote peers:".to_owned());
         for entry in remote {
-            let conn = if entry.peer.connected {
-                "connected"
+            let status = if entry.peer.connected {
+                let path = if entry.peer.direct {
+                    "direct"
+                } else {
+                    "relayed"
+                };
+                format!("connected, {path}")
             } else {
-                "disconnected"
-            };
-            let path = if entry.peer.direct {
-                "direct"
-            } else {
-                "relayed"
+                "disconnected".to_owned()
             };
             if let Some(err) = &entry.error {
-                lines.push(format!(
-                    "  {} [{conn}, {path}]: error ({err})",
-                    entry.peer.alias
-                ));
+                lines.push(format!("  {} [{status}]: error ({err})", entry.peer.alias));
             } else if entry.names.is_empty() {
-                lines.push(format!(
-                    "  {} [{conn}, {path}]: no terminals",
-                    entry.peer.alias
-                ));
+                lines.push(format!("  {} [{status}]: no terminals", entry.peer.alias));
             } else {
                 for name in &entry.names {
                     let target = WorkspaceTarget::remote(&entry.peer.alias, name);
@@ -444,10 +570,7 @@ fn format_listing(
                     } else {
                         ""
                     };
-                    lines.push(format!(
-                        "  {}:{name} [{conn}, {path}]{shown}",
-                        entry.peer.alias
-                    ));
+                    lines.push(format!("  {}:{name} [{status}]{shown}", entry.peer.alias));
                 }
             }
         }
@@ -456,29 +579,43 @@ fn format_listing(
 }
 
 fn poll_discovery(
+    mut lists: Query<&mut Picker, With<WorkspaceList>>,
+    mut commands: Commands,
     home: Option<Res<RigHome>>,
-    active: Res<ActiveWorkspace>,
+    mut active: ResMut<ActiveWorkspace>,
     mut discovery: ResMut<DiscoveryState>,
     mut notices: MessageWriter<Notice>,
+    mut redraw: MessageWriter<RequestRedraw>,
 ) {
     let Some(rx) = discovery.in_flight.as_ref() else {
         return;
     };
     let result = match rx.try_recv() {
         Ok(res) => res,
-        Err(crossbeam_channel::TryRecvError::Empty) => return,
-        Err(crossbeam_channel::TryRecvError::Disconnected) => {
-            discovery.in_flight = None;
-            return;
-        }
+        Err(async_channel::TryRecvError::Empty) => return,
+        Err(async_channel::TryRecvError::Closed) => RemoteDiscovery {
+            peers: Vec::new(),
+            error: Some("Remote discovery stopped".into()),
+        },
     };
     discovery.in_flight = None;
     if result.error.is_none() {
         discovery.remote = result.peers.clone();
     }
+    let needs_local = !discovery.pending_list_notices.is_empty()
+        || discovery.pending_cycle.is_some()
+        || !lists.is_empty();
+    let local = if needs_local {
+        list_local_workspaces(&rig_home_root(home.as_deref()))
+    } else {
+        Vec::new()
+    };
+    for mut picker in &mut lists {
+        fill_list(&mut picker, &local, &result.peers, active.target());
+        picker.body = result.error.clone().unwrap_or_default();
+        commands.queue(rig_tui::refresh_input);
+    }
     if !discovery.pending_list_notices.is_empty() {
-        let rig_home = rig_home_root(home.as_deref());
-        let local = list_local_workspaces(&rig_home);
         let text = format_listing(
             &local,
             &result.peers,
@@ -489,312 +626,219 @@ fn poll_discovery(
             notices.write(Notice::info(agent, text.clone()));
         }
     }
+    if let Some(pending) = discovery.pending_cycle.take() {
+        if step_cycle(&local, &discovery.remote, &mut active, pending.forward) {
+            redraw.write(RequestRedraw);
+        } else if let Some(err) = result.error.as_deref() {
+            notices.write(Notice::error(
+                pending.agent,
+                format!("No workspaces available (remote peers unavailable: {err})."),
+            ));
+        } else {
+            notices.write(Notice::info(pending.agent, "No workspaces available."));
+        }
+    }
 }
 
 /// Intercepts keys and pastes while a workspace is shown, keeping the reserved
 /// prefix chord local and forwarding double-prefix once.
 fn workspace_keys(
     mut events: ResMut<PendingInput>,
+    mut notices: MessageWriter<Notice>,
     mut active: ResMut<ActiveWorkspace>,
     prefix: Res<WorkspacePrefix>,
     input_context: Res<InputContext>,
-    overlays: Query<&TuiPanel, Without<WorkspacePane>>,
+    mut focus: ResMut<KeyFocus>,
+    panes: Query<(), With<WorkspacePane>>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    if !active.is_shown() {
+    let Some(active) = active.0.as_mut() else {
+        // Local input can follow the switch in the same batch, before the
+        // cover is removed at draw time. Only give up our own focus.
+        if focus.0.is_some_and(|panel| panes.contains(panel)) {
+            focus.0 = None;
+        }
+        return;
+    };
+    if input_context.picking().is_some()
+        || input_context.answering().is_some()
+        || focus.0.is_some_and(|panel| !panes.contains(panel))
+    {
         active.prefix_pending = false;
         return;
     }
-    if input_context.picking().is_some() || input_context.answering().is_some() {
+    if events.0.is_empty() {
+        active.prefix_pending = false;
         return;
     }
-    let Some(first) = events.0.first().cloned() else {
-        return;
-    };
-    let has_overlay = overlays.iter().any(|panel| {
-        matches!(
-            panel.placement,
-            Placement::Corner { .. } | Placement::Over { .. }
-        )
-    });
-    let modes = active
-        .emulator
-        .as_ref()
-        .map(TerminalEmulator::input_modes)
-        .unwrap_or_default();
+    let modes = active.terminal.input_modes();
 
-    match first {
-        KeyInput::Event(Event::Key(key)) => {
-            if key.kind == KeyEventKind::Release {
-                events.0.remove(0);
-                return;
-            }
-            let is_prefix = prefix.0.is_some_and(|p| KeyPress::of(&key) == p);
-            if has_overlay {
-                // If an overlay (such as a multiplexer corner menu) already handled
-                // double-prefix by closing itself and leaving the prefix event in
-                // PendingInput, forward that one prefix key to the remote.
-                if is_prefix {
-                    events.0.remove(0);
+    // One filter can expand a key into several events. Dispatch the whole
+    // replacement, not just the first byte of a command or paste.
+    events.0.retain(|item| {
+        let bytes = match item {
+            KeyInput::Event(Event::Key(key)) => {
+                if key.kind == KeyEventKind::Release {
+                    return false;
+                }
+                let is_prefix = prefix.0.is_some_and(|p| KeyPress::of(key) == p);
+                if active.prefix_pending {
                     active.prefix_pending = false;
-                    if let Some(bytes) = encode_key(&key, modes)
-                        && let Some(session) = active.session.as_ref()
-                    {
-                        session.send_input(bytes);
+                    if !is_prefix {
+                        return true;
                     }
                     redraw.write(RequestRedraw);
+                } else if is_prefix {
+                    active.prefix_pending = true;
+                    return true;
                 }
-                return;
+                encode_key(key, modes)
             }
-            if active.prefix_pending {
+            KeyInput::Event(Event::Paste(text)) => {
                 active.prefix_pending = false;
-                if is_prefix {
-                    events.0.remove(0);
-                    if let Some(bytes) = encode_key(&key, modes)
-                        && let Some(session) = active.session.as_ref()
-                    {
-                        session.send_input(bytes);
-                    }
-                    redraw.write(RequestRedraw);
-                }
-                // Any non-prefix key immediately following the prefix reaches the local Rig.
-                return;
+                Some(encode_paste(text, modes.bracketed_paste))
             }
-            if is_prefix {
-                active.prefix_pending = true;
-                return;
-            }
-            events.0.remove(0);
-            if let Some(bytes) = encode_key(&key, modes)
-                && let Some(session) = active.session.as_ref()
-            {
-                session.send_input(bytes);
-            }
+            _ => return true,
+        };
+        if let Some(bytes) = bytes
+            && !bytes.is_empty()
+            && (active.refused
+                || !active
+                    .session()
+                    .is_some_and(|session| session.send_input(bytes)))
+        {
+            // Even a later reconnect must not submit an incomplete command.
+            active.refused = true;
+            notices.write(Notice::error(None, NOT_SENT));
+            redraw.write(RequestRedraw);
         }
-        KeyInput::Event(Event::Paste(text)) => {
-            if has_overlay {
-                return;
-            }
-            active.prefix_pending = false;
-            events.0.remove(0);
-            let bytes = encode_paste(&text, modes.bracketed_paste);
-            if let Some(session) = active.session.as_ref() {
-                session.send_input(bytes);
-            }
-        }
-        _ => {}
-    }
+        false
+    });
 }
 
-fn backoff_for(attempt: u32) -> Duration {
-    let shift = attempt.min(5);
-    let factor = 1u32.checked_shl(shift).unwrap_or(32);
-    INITIAL_BACKOFF.saturating_mul(factor).min(MAX_BACKOFF)
-}
-
-fn initial_dimensions(
-    active: &ActiveWorkspace,
-    test_screen: Option<&TuiTestScreen>,
-    terminal_size: Option<&TerminalSize>,
-    frame: Option<&TuiFrame>,
-) -> Option<(u16, u16)> {
-    if active.panel_size.0 > 0 && active.panel_size.1 > 0 {
-        return Some(active.panel_size);
-    }
-    if let Some(test) = test_screen {
-        let size = test.size();
-        if size.width > 0 && size.height > 0 {
-            return Some((size.width, size.height));
-        }
-    }
-    if let Some(size) = terminal_size
-        && size.0.width > 0
-        && size.0.height > 0
-    {
-        return Some((size.0.width, size.0.height));
-    }
-    if let Some(frame) = frame
-        && frame.screen.width > 0
-        && frame.screen.height > 0
-    {
-        return Some((frame.screen.width, frame.screen.height));
-    }
-    None
-}
-
-/// Drains background session events, updates the terminal emulator, and drives
-/// reconnect backoff without blocking.
+/// Disconnect keeps the last frame, but the next connection starts with a fresh terminal.
 fn poll_workspace(
-    home: Option<Res<RigHome>>,
-    wake: Option<Res<Wake>>,
     shown: Option<Res<ShownAgent>>,
-    test_screen: Option<Res<TuiTestScreen>>,
-    terminal_size: Option<Res<TerminalSize>>,
-    frame: Option<Res<TuiFrame>>,
     mut active: ResMut<ActiveWorkspace>,
     mut notices: MessageWriter<Notice>,
     mut redraw: MessageWriter<RequestRedraw>,
-    alarms: Query<Entity, With<ReconnectAlarm>>,
-    mut commands: Commands,
 ) {
+    let Some(pane) = active.0.as_mut() else {
+        return;
+    };
     let agent = shown.and_then(|s| s.0);
-    let events = active
-        .session
-        .as_ref()
-        .map(WorkspaceSession::drain_events)
-        .unwrap_or_default();
-
-    let mut needs_redraw = false;
-    let mut returned_local = false;
-
+    let target = &pane.target;
+    let (session, connecting) = match &mut pane.link {
+        Link::Backoff(at, _) if SystemTime::now() >= at.0 => {
+            pane.link = Link::Opening(format!("Reconnecting to {target}..."));
+            redraw.write(RequestRedraw);
+            return;
+        }
+        Link::Stream(session, connecting) => (session, connecting),
+        _ => return,
+    };
+    let events = session.drain_events();
+    if !events.is_empty() {
+        redraw.write(RequestRedraw);
+    }
     for event in events {
         match event {
-            SessionEvent::Connected { direct } => {
-                active.connected = true;
-                active.direct = direct;
-                active.status = None;
-                active.retry_attempt = 0;
-                active.retry_at = None;
-                for alarm in &alarms {
-                    commands.entity(alarm).despawn();
-                }
-                needs_redraw = true;
+            SessionEvent::Connected { .. } => {
+                *connecting = None;
+                pane.delay = INITIAL_BACKOFF;
             }
-            SessionEvent::Output(bytes) => {
-                let (cols, rows) = active.panel_size;
-                let emu = active
-                    .emulator
-                    .get_or_insert_with(|| TerminalEmulator::new(cols.max(1), rows.max(1)));
-                emu.process(&bytes);
-                needs_redraw = true;
-            }
+            SessionEvent::Output(bytes) => pane.terminal.process(&bytes),
             SessionEvent::Exited(code) => {
-                let name = active
-                    .target()
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| "workspace".to_owned());
-                let msg = format!("Workspace `{name}` exited with status {code}.");
-                if code == 0 {
-                    notices.write(Notice::info(agent, msg));
+                let msg = format!("Workspace `{target}` exited with status {code}.");
+                notices.write(if code == 0 {
+                    Notice::info(agent, msg)
                 } else {
-                    notices.write(Notice::error(agent, msg));
-                }
+                    Notice::error(agent, msg)
+                });
                 active.show_local();
-                returned_local = true;
-                needs_redraw = true;
                 break;
             }
             SessionEvent::OpenError(err) => {
-                let name = active
-                    .target()
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| "workspace".to_owned());
                 notices.write(Notice::error(
                     agent,
-                    format!("Could not open workspace `{name}`: {err}"),
+                    format!("Could not open workspace `{target}`: {err}"),
                 ));
                 active.show_local();
-                returned_local = true;
-                needs_redraw = true;
                 break;
             }
             SessionEvent::Disconnected(reason) => {
-                active.session = None;
-                active.connected = false;
-                let delay = backoff_for(active.retry_attempt);
-                active.retry_attempt = active.retry_attempt.saturating_add(1);
-                let retry_at = SystemTime::now() + delay;
-                active.retry_at = Some(retry_at);
-                let target = active
-                    .target()
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| "workspace".to_owned());
+                pane.refused |= session.unfinished_input();
+                let delay = pane.delay;
+                pane.delay = (delay * 2).min(MAX_BACKOFF);
                 let secs = delay.as_secs_f32();
-                active.status = Some(format!(
-                    "Disconnected from {target}: {reason}. Retrying in {secs:.2}s..."
-                ));
-                for alarm in &alarms {
-                    commands.entity(alarm).despawn();
-                }
-                commands.spawn((ReconnectAlarm, WakeAt(retry_at)));
-                needs_redraw = true;
+                pane.link = Link::Backoff(
+                    WakeAt::after(delay),
+                    format!("Disconnected from {target}: {reason}. Retrying in {secs:.2}s..."),
+                );
                 break;
             }
         }
-    }
-
-    if returned_local || !active.is_shown() {
-        for alarm in &alarms {
-            commands.entity(alarm).despawn();
-        }
-    } else if active.session.is_none()
-        && let Some(retry_at) = active.retry_at
-        && SystemTime::now() >= retry_at
-        && let Some(target) = active.target.clone()
-        && let Some((cols, rows)) = initial_dimensions(
-            &active,
-            test_screen.as_deref(),
-            terminal_size.as_deref(),
-            frame.as_deref(),
-        )
-    {
-        active.retry_at = None;
-        active.status = Some(format!("Reconnecting to {target}..."));
-        let rig_home = rig_home_root(home.as_deref());
-        let wake = wake.map(|w| w.clone()).unwrap_or_default();
-        active.emulator = Some(TerminalEmulator::new(cols, rows));
-        active.session = Some(WorkspaceSession::connect(
-            rig_home, target, cols, rows, wake,
-        ));
-        for alarm in &alarms {
-            commands.entity(alarm).despawn();
-        }
-        needs_redraw = true;
-    }
-
-    if needs_redraw {
-        redraw.write(RequestRedraw);
     }
 }
 
 /// Spawns or despawns the [`Placement::Cover`] panel and coordinates [`KeyFocus`].
 fn place_workspace_panel(
-    active: Res<ActiveWorkspace>,
-    panels: Query<(Entity, &WorkspacePane)>,
+    mut active: ResMut<ActiveWorkspace>,
+    mut discovery: ResMut<DiscoveryState>,
+    questions: Query<&rig_tui::PickerInput>,
+    lists: Query<Entity, With<WorkspaceList>>,
+    panels: Query<(Entity, &WorkspacePane, Option<&WakeAt>)>,
     mut focus: ResMut<KeyFocus>,
     mut commands: Commands,
 ) {
+    // Inline questions own the main editor, which a Cover would hide.
+    if questions.iter().any(rig_tui::PickerInput::in_input) {
+        discovery.pending_cycle = None;
+        active.show_local();
+    }
     let existing = panels.iter().next();
-    match (active.target(), existing) {
-        (Some(target), None) => {
-            let entity = commands
-                .spawn((
-                    Name::new("tui:workspace"),
-                    WorkspacePane {
-                        target: target.clone(),
-                    },
-                    TuiPanel::new(Placement::Cover),
-                ))
-                .id();
-            focus.0 = Some(entity);
+    let Some(pane) = active.0.as_ref() else {
+        for entity in &lists {
+            commands.entity(entity).try_despawn();
         }
-        (Some(target), Some((entity, pane))) => {
-            if &pane.target != target {
-                commands.entity(entity).insert(WorkspacePane {
-                    target: target.clone(),
-                });
-            }
-            if focus.0 != Some(entity) {
-                focus.0 = Some(entity);
-            }
-        }
-        (None, Some((entity, _))) => {
+        if let Some((entity, ..)) = existing {
             if focus.0 == Some(entity) {
                 focus.0 = None;
             }
             commands.entity(entity).despawn();
         }
-        (None, None) => {}
+        return;
+    };
+    let marker = || WorkspacePane {
+        target: pane.target.clone(),
+    };
+    let (entity, alarm) = if let Some((entity, shown, alarm)) = existing {
+        if shown.target != pane.target {
+            commands.entity(entity).insert(marker());
+        }
+        (entity, alarm)
+    } else {
+        let entity = commands
+            .spawn((
+                Name::new("tui:workspace"),
+                marker(),
+                TuiPanel::new(Placement::Cover),
+            ))
+            .id();
+        (entity, None)
+    };
+    if focus.0.is_none() {
+        focus.0 = Some(entity);
+    }
+    // The pane owns the wake, so closing it cancels the retry too.
+    if let Link::Backoff(at, _) = &pane.link {
+        if alarm != Some(at) {
+            commands.entity(entity).insert(*at);
+        }
+    } else if alarm.is_some() {
+        commands
+            .entity(entity)
+            .remove::<(WakeAt, rig_harness::clock::Due)>();
     }
 }
 
@@ -808,7 +852,7 @@ fn draw_workspace_panel(
     mut active: ResMut<ActiveWorkspace>,
     mut panels: Query<&mut PanelCanvas, With<WorkspacePane>>,
 ) {
-    let Some(target) = active.target.clone() else {
+    let Some(pane) = active.0.as_mut() else {
         return;
     };
     let Some(mut canvas) = panels.iter_mut().next() else {
@@ -819,44 +863,25 @@ fn draw_workspace_panel(
         return;
     }
 
-    // Start the first connection once the real Cover area is known so the very
-    // first frame sent to the holder has the exact panel dimensions.
-    if active.session.is_none() && active.retry_at.is_none() {
-        active.panel_size = (area.width, area.height);
-        active.emulator = Some(TerminalEmulator::new(area.width, area.height));
-        let rig_home = rig_home_root(home.as_deref());
-        let wake = wake.map(|w| w.clone()).unwrap_or_default();
-        active.session = Some(WorkspaceSession::connect(
-            rig_home,
-            target.clone(),
+    if let Link::Opening(status) = &mut pane.link {
+        pane.terminal = TerminalEmulator::new(area.width, area.height);
+        let session = WorkspaceSession::connect(
+            rig_home_root(home.as_deref()),
+            pane.target.clone(),
             area.width,
             area.height,
-            wake,
-        ));
-    } else if active.panel_size != (area.width, area.height) {
-        active.panel_size = (area.width, area.height);
-        if let Some(emu) = active.emulator.as_mut() {
-            emu.resize(area.width, area.height);
-        }
-        if let Some(session) = active.session.as_ref() {
-            session.send_resize(area.width, area.height);
-        }
+            wake.map(|w| w.clone()).unwrap_or_default(),
+        );
+        pane.link = Link::Stream(session, Some(std::mem::take(status)));
+    } else if pane.terminal.resize(area.width, area.height)
+        && let Some(session) = pane.session()
+    {
+        session.send_resize(area.width, area.height);
     }
 
     let buf = canvas.buffer_mut();
-    if let Some(emu) = active.emulator.as_ref()
-        && active.connected
-    {
-        emu.render(area, buf);
-        return;
-    }
-
-    // While connecting or disconnected, draw any last screen beneath a plain
-    // top-line banner (or a clean message when nothing was received yet).
-    if let Some(emu) = active.emulator.as_ref() {
-        emu.render(area, buf);
-    }
-    if let Some(status) = active.status.as_deref() {
+    pane.terminal.render(area, buf);
+    if let Some(status) = pane.status() {
         let banner_area = Rect::new(area.x, area.y, area.width, 1);
         let style = theme
             .as_deref()

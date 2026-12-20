@@ -21,14 +21,20 @@ it.
 
 ## Commands
 
-- `/workspace`: List local held terminals and remote peers' terminals (with
-  connected/disconnected and direct/relayed status).
+- `/workspace`: List held terminals and their connection status. While a pane
+  covers the transcript, `Ctrl+B w` opens a searchable picker instead. Search
+  immediately, even while remote peers connect. Enter switches, Esc cancels.
+  Closing the picker cancels selection, not the background refresh.
 - `/workspace show [PEER:]NAME`: Show a local workspace (`NAME`) or a remote
   workspace (`PEER:NAME`).
 - `/workspace local`: Close the active workspace connection and return to the
   local Rig.
-- `/workspace next`: Cycle `local Rig -> each known workspace -> local Rig`.
+- `/workspace next`: Cycle `local Rig -> each known workspace -> local Rig`
+  (triggering remote discovery first when the cache is empty).
 - `/workspace prev`: Cycle in reverse order.
+
+A local draft, answer or agent switch cancels a pending cycle. Selecting a
+local agent or answering a question in the main editor reveals the local Rig.
 
 ## Keys
 
@@ -42,13 +48,14 @@ remote terminal instead of the local Rig:
 - `Ctrl+<letter>` and `Alt+<key>` (as an ESC prefix or xterm modifier).
 - Bracketed paste when the remote terminal enabled it (`CSI ? 2004 h`).
 
-One chord is reserved for the local Rig, defaulting to `ctrl+b` (the multiplexer
-prefix). Pressing it once reaches the local Rig (and any command key immediately
-following it, or any open corner/overlay menu). Pressing the reserved chord twice
-in a row sends one copy of that chord to the remote terminal.
+With the multiplexer, press `Ctrl+B` to open the local menu, then `W` to
+return to this Rig. Press `Ctrl+B` twice to send it once to the held terminal.
+Changing or disabling `[multiplexer].prefix` also applies while viewing a workspace.
 
-Configure the reserved chord in `$RIG_HOME/settings.toml` (set to `""` to
-disable):
+Without the multiplexer, `Ctrl+B` and the next command key stay local by
+default. Set `[workspaces].prefix` in `$RIG_HOME/settings.toml` to change this
+chord (`""` disables it). With the multiplexer, a distinct explicit value
+reserves an additional local chord; it does not replace the menu prefix.
 
 ```toml
 [workspaces]
@@ -61,7 +68,14 @@ Other plugins (such as a multiplexer) can check whether a workspace is currently
 on screen with `rig_workspaces::is_workspace_shown(world)` or by reading the
 `rig_workspaces::ActiveWorkspace` resource (or querying `&WorkspacePane`). Key
 pass-through runs in `TuiKeys` under `rig_workspaces::WorkspaceInput` inside
-`InputSystems::Filter`.
+`rig_tui::ForwardInput`, after `InputSystems::Filter`. Local menus consume keys
+and pastes in the filter; drawing a panel alone does not claim input.
+
+The input queue holds at most 8 MiB, including writes in flight. A paste
+that will not fit is refused in full. After any refusal, including typing
+during a disconnect, reopen the workspace
+to resume typing; otherwise a later Enter could submit a partial command.
+Disconnects never replay input. Check the remote state before resending.
 
 ## Limits (v1)
 
@@ -74,4 +88,4 @@ pass-through runs in `TuiKeys` under `rig_workspaces::WorkspaceInput` inside
 - **No local scrollback:** the embedded `vt100` screen uses zero scrollback
   lines; scrolling relies on the remote program itself.
 - **One live connection:** only the workspace currently on screen stays
-  connected; switching away closes the socket immediately.
+  connected; switching away cancels the task that owns the socket.

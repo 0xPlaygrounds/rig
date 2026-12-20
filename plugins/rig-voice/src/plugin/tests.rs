@@ -3,6 +3,8 @@ mod config;
 mod navigate;
 mod ordering;
 mod rename;
+#[cfg(unix)]
+mod workspace;
 
 use super::*;
 use rig_harness::ask::AskPlugin;

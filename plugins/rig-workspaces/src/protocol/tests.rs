@@ -3,61 +3,65 @@ use super::*;
 #[test]
 fn decodes_frames_across_arbitrary_chunk_boundaries() {
     let mut stream = Vec::new();
-    // Output frame 1: "hello"
-    stream.push(TAG_DATA);
-    stream.extend_from_slice(&5u32.to_le_bytes());
-    stream.extend_from_slice(b"hello");
-    // Empty output frame
-    stream.push(TAG_DATA);
-    stream.extend_from_slice(&0u32.to_le_bytes());
-    // Output frame 2: UTF-8 payload
-    let utf8 = "café 🦀".as_bytes();
-    stream.push(TAG_DATA);
-    stream.extend_from_slice(&u32::try_from(utf8.len()).unwrap_or(0).to_le_bytes());
-    stream.extend_from_slice(utf8);
-    // Exit frame with negative exit code
+    let mut expected = Vec::new();
+    for bytes in [b"hello".as_slice(), b"", "café 🦀".as_bytes()] {
+        stream.push(TAG_DATA);
+        stream.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        stream.extend_from_slice(bytes);
+        expected.push(ServerFrame::Output(bytes.to_vec()));
+    }
     stream.push(TAG_EXIT);
     stream.extend_from_slice(&(-15i32).to_le_bytes());
-
-    let expected = vec![
-        ServerFrame::Output(b"hello".to_vec()),
-        ServerFrame::Output(Vec::new()),
-        ServerFrame::Output(utf8.to_vec()),
-        ServerFrame::Exit(-15),
-    ];
+    expected.push(ServerFrame::Exit(-15));
 
     for chunk_size in [1usize, 2, 3, 4, 5, 7, 13, stream.len()] {
         let mut decoder = FrameDecoder::new();
         let mut got = Vec::new();
         for chunk in stream.chunks(chunk_size) {
             decoder.push(chunk);
-            loop {
-                let decoded = decoder.next_frame();
-                assert!(decoded.is_ok(), "chunk_size={chunk_size}: {decoded:?}");
-                match decoded {
-                    Ok(Some(frame)) => got.push(frame),
-                    Ok(None) | Err(_) => break,
-                }
+            while let Ok(Some(frame)) = decoder.next_server_frame() {
+                got.push(frame);
             }
         }
         assert_eq!(got, expected, "chunk_size={chunk_size}");
+        assert!(!decoder.has_buffered_bytes());
     }
 }
 
 #[test]
 fn rejects_unknown_tag_and_oversized_frame() {
+    assert_eq!(MAX_FRAME_LEN, 1024 * 1024);
+
     let mut bad_tag = FrameDecoder::new();
     bad_tag.push(&[0x7f, 0, 0, 0, 0]);
-    assert_eq!(bad_tag.next_frame(), Err(DecodeError::UnknownTag(0x7f)));
-
-    let mut huge = FrameDecoder::new();
-    huge.push(&[TAG_DATA]);
-    let over = u32::try_from(MAX_FRAME_LEN + 1).unwrap_or(u32::MAX);
-    huge.push(&over.to_le_bytes());
     assert_eq!(
-        huge.next_frame(),
+        bad_tag.next_server_frame(),
+        Err(DecodeError::UnknownTag(0x7f))
+    );
+
+    let mut decoder = FrameDecoder::new();
+    decoder.push(&[TAG_DATA, 0, 0, 16, 0]); // 1 MiB, little endian
+    let payload = vec![b'a'; MAX_FRAME_LEN];
+    decoder.push(&payload);
+    assert_eq!(
+        decoder.next_server_frame(),
+        Ok(Some(ServerFrame::Output(payload)))
+    );
+    decoder.push(&[TAG_DATA, 1, 0, 16, 0]);
+    assert_eq!(
+        decoder.next_server_frame(),
         Err(DecodeError::FrameTooLarge(MAX_FRAME_LEN + 1))
     );
+}
+
+#[test]
+fn encode_input_chunks_at_one_mib() {
+    let input = vec![b'z'; MAX_FRAME_LEN + 17];
+    let encoded = encode_input(&input);
+    let (first, second) = encoded.split_at(5 + MAX_FRAME_LEN);
+    assert!(first.starts_with(&[TAG_DATA, 0, 0, 16, 0]));
+    assert!(second.starts_with(&[TAG_DATA, 17, 0, 0, 0]));
+    assert_eq!(second.len(), 5 + 17);
 }
 
 #[test]
@@ -94,10 +98,28 @@ fn parses_targets_and_rejects_invalid_ones() {
 }
 
 #[test]
-fn json_line_preserves_trailing_binary_frame_bytes() {
-    let mut buf = b"{\"ok\":true,\"direct\":true}\n\x00\x02\x00\x00\x00hi".to_vec();
-    let line = take_json_line(&mut buf);
-    assert_eq!(line, Ok(Some("{\"ok\":true,\"direct\":true}".to_owned())));
+fn terminal_names_use_holder_grammar_not_peer_alias_grammar() {
+    let max = "x".repeat(rig_hold::MAX_NAME_LEN);
+    for name in ["-", "Build", "a.b", "é", &max, &format!("{max}x")] {
+        let valid = rig_hold::validate_name(name).is_ok();
+        let expected = valid.then_some(name);
+        assert_eq!(name.parse::<WorkspaceTarget>().is_ok(), valid);
+        assert_eq!(
+            format!("Host_A.test:{name}")
+                .parse::<WorkspaceTarget>()
+                .is_ok(),
+            valid
+        );
+        assert_eq!(
+            parse_local_socket_name(&format!("term-{name}.sock")),
+            expected
+        );
+        assert_eq!(parse_remote_service_name(&format!("term-{name}")), expected);
+    }
+}
+
+#[test]
+fn open_reply_distinguishes_success_and_refusal() {
     assert_eq!(
         parse_open_reply("{\"ok\":true,\"direct\":true}"),
         Ok(OpenReply::Ok { direct: true })
@@ -105,11 +127,5 @@ fn json_line_preserves_trailing_binary_frame_bytes() {
     assert_eq!(
         parse_open_reply("{\"error\":\"no such peer\"}"),
         Ok(OpenReply::Error("no such peer".to_owned()))
-    );
-
-    let mut decoder = FrameDecoder::with_initial(buf);
-    assert_eq!(
-        decoder.next_frame(),
-        Ok(Some(ServerFrame::Output(b"hi".to_vec())))
     );
 }

@@ -51,8 +51,9 @@ const KEYS_PER_FRAME: usize = 1024;
 /// actions plugins pushed. The view does one item at a time, running
 /// [`TuiKeys`] for each: [`InputSystems::Filter`] systems may change, drop
 /// or replace it (with the main [`Editor`](crate::Editor) and
-/// [`InputContext`] as the keys before it left them), and
-/// [`InputSystems::Dispatch`] does it. The picker or question shown takes
+/// [`InputContext`] as the keys before it left them). [`ForwardInput`] can
+/// route unclaimed items elsewhere before [`InputSystems::Dispatch`] handles
+/// the remainder. The picker or question shown takes
 /// it first, then a [`KeyBinding`](crate::KeyBinding), then the input.
 /// Items left by a run are done next; a push outside [`TuiKeys`] waits for
 /// the next frame. A modal input is one filter, and `/` starts a slash
@@ -93,6 +94,16 @@ const KEYS_PER_FRAME: usize = 1024;
 #[derive(Resource, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PendingInput(pub Vec<KeyInput>);
 
+/// A local command menu owns this prefix in [`InputSystems::Filter`]. A
+/// second press left in [`PendingInput`] is a literal key, not a new chord.
+#[derive(Resource, Clone, Copy, Debug)]
+pub struct CommandPrefix(pub Option<KeyPress>);
+
+/// Forward unclaimed input after local filters and before the view's dispatch.
+/// A menu opened or closed by the last key need not have been drawn yet.
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ForwardInput;
+
 /// An item of the [`PendingInput`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyInput {
@@ -107,8 +118,8 @@ pub enum KeyInput {
 /// [`PendingInput`], in order, in `PreUpdate`, with that one item in
 /// them: filters see one key (and what earlier filters made of it) with
 /// the input and the [`InputContext`] as the keys before it left them.
-/// Its sets, in this order, are [`InputSystems`]; the commands of a run
-/// are applied before the next, so a panel a key opens takes the next.
+/// [`ForwardInput`] runs between the two [`InputSystems`] sets. The commands
+/// of a run apply before the next, so a panel a key opens takes the next.
 #[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TuiKeys;
 

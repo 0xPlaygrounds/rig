@@ -15837,13 +15837,17 @@ dependencies = [
 name = "rig-workspaces"
 version = "0.48.0-rc.2"
 dependencies = [
+ "async-channel",
  "bevy_ecs",
  "bevy_log",
- "crossbeam-channel",
+ "futures",
  "rig-harness",
+ "rig-hold",
+ "rig-http",
  "rig-tui",
  "serde",
  "serde_json",
+ "tokio",
  "vt100",
 ]
 

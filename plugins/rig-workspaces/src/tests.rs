@@ -1,11 +1,9 @@
 #[cfg(unix)]
 mod integration {
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixListener;
+    use std::io::{self, BufRead, BufReader, Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::thread;
     use std::time::{Duration, Instant};
 
     use rig_harness::ask::AskPlugin;
@@ -22,11 +20,28 @@ mod integration {
         PanelCanvas, PendingInput, Placement, TuiPanel, TuiPlugin, TuiSystems, TuiTestScreen,
         add_view,
     };
+    use serde_json::json;
 
     use crate::protocol::{
         TAG_DATA, TAG_EXIT, TAG_RESIZE, WorkspaceTarget, control_socket_path, services_dir,
     };
-    use crate::{ActiveWorkspace, WorkspacePane, WorkspacesPlugin, is_workspace_shown};
+    use crate::{
+        ActiveWorkspace, DiscoveryState, WorkspacePane, WorkspacesPlugin, is_workspace_shown,
+    };
+
+    macro_rules! need_ok {
+        ($expr:expr $(,)?) => {{
+            let result = $expr;
+            assert!(
+                result.is_ok(),
+                "{}: {:?}",
+                stringify!($expr),
+                result.as_ref().err()
+            );
+            let Ok(value) = result else { return };
+            value
+        }};
+    }
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -78,7 +93,7 @@ mod integration {
         }
     }
 
-    fn test_app(home: &Path, settings_toml: &str, width: u16, height: u16) -> (App, Entity) {
+    fn test_app(home: &Path, settings_toml: &str) -> (App, Entity) {
         let mut app = App::new();
         app.set_error_handler(rig_harness::error::panic)
             .insert_resource(Invoked::default())
@@ -96,7 +111,7 @@ mod integration {
         add_view(&mut app);
         app.add_systems(PostUpdate, draw_fake_bar.in_set(TuiSystems::Draw));
         app.add_systems(Last, record_notices);
-        app.insert_resource(TuiTestScreen::new(width, height));
+        app.insert_resource(TuiTestScreen::new(80, 24));
         app.world_mut().spawn((
             FakeBar,
             TuiPanel::new(Placement::BelowInput(Constraint::Length(1))),
@@ -127,136 +142,124 @@ mod integration {
         app.update();
     }
 
-    fn pump_until(app: &mut App, timeout: Duration, mut pred: impl FnMut(&App) -> bool) -> bool {
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
+    const TIMEOUT: Duration = Duration::from_secs(3);
+
+    #[track_caller]
+    fn pump_until(app: &mut App, done: impl Fn(&App) -> bool) {
+        let deadline = Instant::now() + TIMEOUT;
+        while !done(app) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out, notices: {:?}",
+                app.world().resource::<RecordedNotices>().0
+            );
             app.update();
-            if pred(app) {
-                return true;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        false
-    }
-
-    fn write_output_frame(stream: &mut impl Write, data: &[u8]) {
-        let mut buf = Vec::with_capacity(5 + data.len());
-        buf.push(TAG_DATA);
-        let len = u32::try_from(data.len()).unwrap_or(0);
-        buf.extend_from_slice(&len.to_le_bytes());
-        buf.extend_from_slice(data);
-        let _ = stream.write_all(&buf);
-        let _ = stream.flush();
-    }
-
-    fn write_exit_frame(stream: &mut impl Write, code: i32) {
-        let [b0, b1, b2, b3] = code.to_le_bytes();
-        let buf = [TAG_EXIT, b0, b1, b2, b3];
-        let _ = stream.write_all(&buf);
-        let _ = stream.flush();
-    }
-
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    enum ClientFrame {
-        Input(Vec<u8>),
-        Resize(u16, u16),
-    }
-
-    fn read_client_frame(stream: &mut impl Read) -> Option<ClientFrame> {
-        let mut tag = [0u8; 1];
-        stream.read_exact(&mut tag).ok()?;
-        let [tag] = tag;
-        match tag {
-            TAG_DATA => {
-                let mut len_bytes = [0u8; 4];
-                stream.read_exact(&mut len_bytes).ok()?;
-                let len = u32::from_le_bytes(len_bytes) as usize;
-                let mut data = vec![0u8; len];
-                stream.read_exact(&mut data).ok()?;
-                Some(ClientFrame::Input(data))
-            }
-            TAG_RESIZE => {
-                let mut dims = [0u8; 4];
-                stream.read_exact(&mut dims).ok()?;
-                let [c0, c1, r0, r1] = dims;
-                let cols = u16::from_le_bytes([c0, c1]);
-                let rows = u16::from_le_bytes([r0, r1]);
-                Some(ClientFrame::Resize(cols, rows))
-            }
-            _ => None,
         }
     }
 
-    fn read_line(stream: &mut impl Read) -> String {
+    #[track_caller]
+    fn wait_for_row(app: &mut App, text: &str) {
+        pump_until(app, |app| {
+            app.world()
+                .resource::<TuiTestScreen>()
+                .rows()
+                .first()
+                .is_some_and(|row| row.contains(text))
+        });
+    }
+
+    // Serve one request on the test thread. Keep the socket alive until the
+    // app has observed the response, rather than racing a server's teardown.
+    fn accept(app: &mut App, listener: &UnixListener) -> io::Result<UnixStream> {
+        listener.set_nonblocking(true)?;
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false)?;
+                    stream.set_read_timeout(Some(TIMEOUT))?;
+                    stream.set_write_timeout(Some(TIMEOUT))?;
+                    return Ok(stream);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                    app.update();
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn request(
+        app: &mut App,
+        listener: &UnixListener,
+        expected: serde_json::Value,
+    ) -> io::Result<UnixStream> {
+        let stream = accept(app, listener)?;
         let mut line = String::new();
-        let mut byte = [0u8; 1];
-        while stream.read_exact(&mut byte).is_ok() {
-            let [b] = byte;
-            if b == b'\n' {
-                break;
-            }
-            line.push(char::from(b));
+        BufReader::new(&stream).read_line(&mut line)?;
+        if serde_json::from_str::<serde_json::Value>(&line)? != expected {
+            return Err(io::Error::other(format!("expected {expected}, got {line}")));
         }
-        line
+        Ok(stream)
     }
 
-    fn bind_listener(path: &Path) -> Option<UnixListener> {
-        let bound = UnixListener::bind(path);
-        assert!(
-            bound.is_ok(),
-            "failed to bind {}: {bound:?}",
-            path.display()
-        );
-        bound.ok()
+    fn open(app: &mut App, listener: &UnixListener, name: &str) -> io::Result<UnixStream> {
+        request(
+            app,
+            listener,
+            json!({"open":{"peer":"box2", "service":format!("term-{name}")}}),
+        )
+    }
+
+    fn write_output_frame(stream: &mut impl Write, data: &[u8]) -> io::Result<()> {
+        let mut frame = Vec::new();
+        rig_hold::protocol::encode_data_frame(data, &mut frame);
+        stream.write_all(&frame)
+    }
+
+    fn expect_resize(stream: &mut UnixStream, cols: u8, rows: u8) {
+        let mut frame = [0; 5];
+        need_ok!(stream.read_exact(&mut frame));
+        assert_eq!(frame, [TAG_RESIZE, cols, 0, rows, 0]);
+    }
+
+    // Adjacent input events may share a frame. Compare the byte stream, not
+    // the transport task's scheduling relative to app updates.
+    fn expect_input(stream: &mut UnixStream, expected: &[u8]) {
+        let mut keys = Vec::new();
+        while keys.len() < expected.len() {
+            let mut header = [0; 5];
+            need_ok!(stream.read_exact(&mut header));
+            let [tag, a, b, c, d] = header;
+            assert_eq!(tag, TAG_DATA);
+            let len = u32::from_le_bytes([a, b, c, d]) as usize;
+            assert!((1..=expected.len() - keys.len()).contains(&len));
+            let start = keys.len();
+            keys.resize(start + len, 0);
+            need_ok!(stream.read_exact(keys.split_at_mut(start).1));
+        }
+        assert_eq!(keys, expected);
     }
 
     #[test]
     fn renders_scripted_output_preserves_bar_and_resizes_on_screen_change() {
         let home = TempHome::new("render");
         let sock = services_dir(home.path()).join("term-dev.sock");
-        let Some(listener) = bind_listener(&sock) else {
-            return;
-        };
-
-        let received = Arc::new(Mutex::new(Vec::<ClientFrame>::new()));
-        let rec_clone = Arc::clone(&received);
-        let server = thread::spawn(move || {
-            let Ok((mut stream, _)) = listener.accept() else {
-                return;
-            };
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-            if let Some(first) = read_client_frame(&mut stream)
-                && let Ok(mut guard) = rec_clone.lock()
-            {
-                guard.push(first);
-            }
-            // Print styled content at known row/col coordinates and move cursor.
-            write_output_frame(
-                &mut stream,
-                b"\x1b[2J\x1b[1;1H\x1b[1;38;2;10;200;30mREMOTE-RIG\x1b[0m\x1b[3;5HReady>\x1b[3;11H",
-            );
-            // Wait for resize frame after test resizes the screen.
-            if let Some(second) = read_client_frame(&mut stream)
-                && let Ok(mut guard) = rec_clone.lock()
-            {
-                guard.push(second);
-            }
-        });
-
-        let (mut app, agent) = test_app(home.path(), "", 80, 24);
+        let listener = need_ok!(UnixListener::bind(sock));
+        let (mut app, agent) = test_app(home.path(), "");
         assert!(!is_workspace_shown(app.world()));
-
         run_command(&mut app, agent, "workspace show dev");
         assert!(is_workspace_shown(app.world()));
-
-        let rendered = pump_until(&mut app, Duration::from_secs(2), |app| {
-            app.world()
-                .resource::<TuiTestScreen>()
-                .rows()
-                .first()
-                .is_some_and(|row| row.contains("REMOTE-RIG"))
-        });
-        assert!(rendered, "expected REMOTE-RIG on row 0");
+        let mut stream = need_ok!(accept(&mut app, &listener));
+        expect_resize(&mut stream, 80, 23);
+        need_ok!(write_output_frame(
+            &mut stream,
+            b"\x1b[2J\x1b[1;1H\x1b[1;38;2;10;200;30mREMOTE-RIG\x1b[0m\x1b[3;5HReady>\x1b[3;11H",
+        ));
+        wait_for_row(&mut app, "REMOTE-RIG");
 
         let screen = app.world().resource::<TuiTestScreen>();
         let buf = screen.buffer();
@@ -301,48 +304,15 @@ mod integration {
             .resize(100, 30);
         app.update();
 
-        let resized = pump_until(&mut app, Duration::from_secs(2), |_| {
-            received.lock().is_ok_and(|frames| frames.len() >= 2)
-        });
-        assert!(resized, "expected resize frame after screen resize");
-
-        let _ = server.join();
-        let frames = received.lock().map(|g| g.clone()).unwrap_or_default();
-        assert_eq!(
-            frames,
-            vec![ClientFrame::Resize(80, 23), ClientFrame::Resize(100, 29)]
-        );
+        expect_resize(&mut stream, 100, 29)
     }
 
     #[test]
     fn forwards_keys_and_paste_reserves_prefix_and_double_prefix_sends_one() {
         let home = TempHome::new("keys");
         let sock = services_dir(home.path()).join("term-k.sock");
-        let Some(listener) = bind_listener(&sock) else {
-            return;
-        };
-
-        let received = Arc::new(Mutex::new(Vec::<ClientFrame>::new()));
-        let rec_clone = Arc::clone(&received);
-        let server = thread::spawn(move || {
-            let Ok((mut stream, _)) = listener.accept() else {
-                return;
-            };
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-            // Enable bracketed paste and application cursor mode on the remote.
-            write_output_frame(&mut stream, b"\x1b[?2004h\x1b[?1hready");
-            while let Some(frame) = read_client_frame(&mut stream) {
-                let done = matches!(&frame, ClientFrame::Input(b) if b == b"\x02");
-                if let Ok(mut guard) = rec_clone.lock() {
-                    guard.push(frame);
-                }
-                if done {
-                    break;
-                }
-            }
-        });
-
-        let (mut app, agent) = test_app(home.path(), "", 80, 24);
+        let listener = need_ok!(UnixListener::bind(sock));
+        let (mut app, agent) = test_app(home.path(), "");
         // Install a local binding on Ctrl+B to prove single prefix still reaches local Rig.
         #[derive(Resource, Default)]
         struct PrefixHits(usize);
@@ -355,15 +325,26 @@ mod integration {
         );
 
         run_command(&mut app, agent, "workspace show k");
-        let ready = pump_until(&mut app, Duration::from_secs(2), |app| {
-            app.world()
-                .resource::<TuiTestScreen>()
-                .rows()
-                .first()
-                .is_some_and(|r| r.contains("ready"))
-        });
-        assert!(ready);
+        let mut stream = need_ok!(accept(&mut app, &listener));
+        expect_resize(&mut stream, 80, 23);
+        need_ok!(write_output_frame(&mut stream, b"\x1b[?2004h\x1b[?1hready"));
+        wait_for_row(&mut app, "ready");
 
+        // A local filter can expand one physical key into several events.
+        let expand = |mut events: ResMut<PendingInput>| {
+            if matches!(events.0.first(), Some(KeyInput::Event(Event::Key(k))) if k.code == KeyCode::F(5))
+            {
+                events.0 = "xy"
+                    .chars()
+                    .map(|c| KeyInput::Event(Event::Key(KeyCode::Char(c).into())))
+                    .collect();
+            }
+        };
+        app.add_systems(
+            rig_tui::TuiKeys,
+            expand.in_set(rig_tui::InputSystems::Filter),
+        );
+        send_key(&mut app, KeyCode::F(5), KeyModifiers::NONE);
         // Send normal text, arrow in application cursor mode, bracketed paste.
         send_key(&mut app, KeyCode::Char('h'), KeyModifiers::NONE);
         send_key(&mut app, KeyCode::Up, KeyModifiers::NONE);
@@ -387,94 +368,43 @@ mod integration {
             .unwrap_or_default();
         assert_eq!(editor_text, "");
 
-        let _ = server.join();
-        let frames = received.lock().map(|g| g.clone()).unwrap_or_default();
-        assert_eq!(
-            frames,
-            vec![
-                ClientFrame::Resize(80, 23),
-                ClientFrame::Input(b"h".to_vec()),
-                ClientFrame::Input(b"\x1bOA".to_vec()),
-                ClientFrame::Input(b"\x1b[200~clip\x1b[201~".to_vec()),
-                ClientFrame::Input(vec![0x02]),
-            ]
-        );
+        expect_input(&mut stream, b"xyh\x1bOA\x1b[200~clip\x1b[201~\x02")
     }
 
     #[test]
     fn custom_prefix_setting_is_honored() {
         let home = TempHome::new("pref");
         let sock = services_dir(home.path()).join("term-p.sock");
-        let Some(listener) = bind_listener(&sock) else {
-            return;
-        };
-
-        let received = Arc::new(Mutex::new(Vec::<ClientFrame>::new()));
-        let rec_clone = Arc::clone(&received);
-        let server = thread::spawn(move || {
-            let Ok((mut stream, _)) = listener.accept() else {
-                return;
-            };
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-            for _ in 0..3 {
-                if let Some(frame) = read_client_frame(&mut stream)
-                    && let Ok(mut guard) = rec_clone.lock()
-                {
-                    guard.push(frame);
-                }
-            }
-        });
-
-        let (mut app, agent) = test_app(home.path(), "[workspaces]\nprefix = \"ctrl+a\"\n", 80, 24);
+        let listener = need_ok!(UnixListener::bind(sock));
+        let (mut app, agent) = test_app(home.path(), "[workspaces]\nprefix = \"ctrl+a\"\n");
         run_command(&mut app, agent, "workspace show p");
-        let connected = pump_until(&mut app, Duration::from_secs(2), |app| {
+        let mut stream = need_ok!(accept(&mut app, &listener));
+        expect_resize(&mut stream, 80, 23);
+        pump_until(&mut app, |app| {
             app.world().resource::<ActiveWorkspace>().is_connected()
         });
-        assert!(connected);
 
         // Ctrl+B is now forwarded immediately (not reserved), while Ctrl+A Ctrl+A sends one 0x01.
         send_key(&mut app, KeyCode::Char('b'), KeyModifiers::CONTROL);
         send_key(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
         send_key(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
 
-        let _ = server.join();
-        let frames = received.lock().map(|g| g.clone()).unwrap_or_default();
-        assert_eq!(
-            frames,
-            vec![
-                ClientFrame::Resize(80, 23),
-                ClientFrame::Input(vec![0x02]),
-                ClientFrame::Input(vec![0x01]),
-            ]
-        );
+        expect_input(&mut stream, b"\x02\x01")
     }
 
     #[test]
     fn exit_frame_reports_message_and_returns_to_local() {
         let home = TempHome::new("exit");
         let sock = services_dir(home.path()).join("term-bye.sock");
-        let Some(listener) = bind_listener(&sock) else {
-            return;
-        };
-
-        let server = thread::spawn(move || {
-            let Ok((mut stream, _)) = listener.accept() else {
-                return;
-            };
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let _ = read_client_frame(&mut stream);
-            write_exit_frame(&mut stream, 0);
-        });
-
-        let (mut app, agent) = test_app(home.path(), "", 80, 24);
+        let listener = need_ok!(UnixListener::bind(sock));
+        let (mut app, agent) = test_app(home.path(), "");
         run_command(&mut app, agent, "workspace show bye");
         assert!(is_workspace_shown(app.world()));
 
-        let returned = pump_until(&mut app, Duration::from_secs(2), |app| {
-            !is_workspace_shown(app.world())
-        });
-        assert!(returned, "expected exit frame to return to local");
-        let _ = server.join();
+        let mut stream = need_ok!(accept(&mut app, &listener));
+        expect_resize(&mut stream, 80, 23);
+        need_ok!(stream.write_all(&[TAG_EXIT, 0, 0, 0, 0]));
+        pump_until(&mut app, |app| !is_workspace_shown(app.world()));
 
         let panes = app
             .world_mut()
@@ -497,44 +427,12 @@ mod integration {
     #[test]
     fn control_sock_open_error_is_reported_and_returns_to_local() {
         let home = TempHome::new("openerr");
-        let control = control_socket_path(home.path());
-        let Some(listener) = bind_listener(&control) else {
-            return;
-        };
-
-        let server = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(3);
-            let _ = listener.set_nonblocking(true);
-            while Instant::now() < deadline {
-                if let Ok((mut stream, _)) = listener.accept() {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let line = read_line(&mut stream);
-                    let reply = if line.contains("\"open\"") {
-                        "{\"error\":\"peer box2 is offline\"}\n"
-                    } else if line.contains("\"peers\"") {
-                        "{\"peers\":[]}\n"
-                    } else {
-                        "{\"error\":\"unexpected\"}\n"
-                    };
-                    let _ = stream.write_all(reply.as_bytes());
-                    let _ = stream.flush();
-                    if line.contains("\"open\"") {
-                        break;
-                    }
-                } else {
-                    thread::sleep(Duration::from_millis(5));
-                }
-            }
-        });
-
-        let (mut app, agent) = test_app(home.path(), "", 80, 24);
+        let (mut app, agent) = test_app(home.path(), "");
+        let listener = need_ok!(UnixListener::bind(control_socket_path(home.path())));
         run_command(&mut app, agent, "workspace show box2:main");
-
-        let returned = pump_until(&mut app, Duration::from_secs(2), |app| {
-            !is_workspace_shown(app.world())
-        });
-        assert!(returned, "expected open error to return to local");
-        let _ = server.join();
+        let mut stream = need_ok!(open(&mut app, &listener, "main"));
+        need_ok!(stream.write_all(b"{\"error\":\"peer box2 is offline\"}\n"));
+        pump_until(&mut app, |app| !is_workspace_shown(app.world()));
 
         let notices = &app.world().resource::<RecordedNotices>().0;
         assert!(
@@ -551,21 +449,10 @@ mod integration {
     fn silent_and_missing_servers_never_block_app_update_and_missing_retries() {
         let home = TempHome::new("nonblock");
         let silent_sock = services_dir(home.path()).join("term-silent.sock");
-        let Some(silent_listener) = bind_listener(&silent_sock) else {
-            return;
-        };
-        let keep_open = Arc::new(Mutex::new(Vec::new()));
-        let keep_clone = Arc::clone(&keep_open);
-        let _silent_thread = thread::spawn(move || {
-            if let Ok((stream, _)) = silent_listener.accept()
-                && let Ok(mut guard) = keep_clone.lock()
-            {
-                guard.push(stream);
-            }
-        });
-
-        let (mut app, agent) = test_app(home.path(), "", 80, 24);
+        let silent_listener = need_ok!(UnixListener::bind(silent_sock));
+        let (mut app, agent) = test_app(home.path(), "");
         run_command(&mut app, agent, "workspace show silent");
+        let _silent = need_ok!(accept(&mut app, &silent_listener));
 
         let start = Instant::now();
         for _ in 0..5 {
@@ -588,77 +475,44 @@ mod integration {
         run_command(&mut app, agent, "workspace show later");
         assert!(t1.elapsed() < Duration::from_millis(200));
 
-        let saw_disconnect = pump_until(&mut app, Duration::from_secs(2), |app| {
+        pump_until(&mut app, |app| {
             app.world()
                 .resource::<TuiTestScreen>()
                 .rows()
                 .first()
                 .is_some_and(|row| row.contains("Disconnected") && row.contains("later"))
         });
-        assert!(saw_disconnect, "expected disconnect banner in pane");
 
         // Now start the server and verify automatic backoff reconnect succeeds.
         let later_sock = services_dir(home.path()).join("term-later.sock");
-        let Some(later_listener) = bind_listener(&later_sock) else {
-            return;
-        };
-        let later_server = thread::spawn(move || {
-            let Ok((mut stream, _)) = later_listener.accept() else {
-                return;
-            };
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let _ = read_client_frame(&mut stream);
-            write_output_frame(&mut stream, b"BACK-ONLINE");
-            thread::sleep(Duration::from_millis(100));
-        });
-
-        let reconnected = pump_until(&mut app, Duration::from_secs(3), |app| {
-            app.world()
-                .resource::<TuiTestScreen>()
-                .rows()
-                .first()
-                .is_some_and(|row| row.contains("BACK-ONLINE"))
-        });
-        assert!(reconnected, "expected reconnect backoff to pick up server");
-        let _ = later_server.join();
+        let later_listener = need_ok!(UnixListener::bind(later_sock));
+        let mut stream = need_ok!(accept(&mut app, &later_listener));
+        expect_resize(&mut stream, 80, 23);
+        need_ok!(write_output_frame(&mut stream, b"BACK-ONLINE"));
+        wait_for_row(&mut app, "BACK-ONLINE");
     }
 
     #[test]
     fn listing_cycling_and_invalid_command_errors() {
         let home = TempHome::new("list");
-        let _l1 = UnixListener::bind(services_dir(home.path()).join("term-alpha.sock"));
-        let _l2 = UnixListener::bind(services_dir(home.path()).join("term-beta.sock"));
-
-        let control = control_socket_path(home.path());
-        let Some(control_listener) = bind_listener(&control) else {
-            return;
-        };
-        let _ctrl = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(3);
-            let _ = control_listener.set_nonblocking(true);
-            while Instant::now() < deadline {
-                if let Ok((mut stream, _)) = control_listener.accept() {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-                    let line = read_line(&mut stream);
-                    let reply = if line.contains("\"peers\"") {
-                        "{\"peers\":[{\"alias\":\"box2\",\"id\":\"p1\",\"connected\":true,\"direct\":true}]}\n"
-                    } else if line.contains("\"services\"") {
-                        "{\"services\":[\"term-main\",\"agents\"]}\n"
-                    } else {
-                        "{\"error\":\"unexpected\"}\n"
-                    };
-                    let _ = stream.write_all(reply.as_bytes());
-                    let _ = stream.flush();
-                } else {
-                    thread::sleep(Duration::from_millis(5));
-                }
-            }
-        });
-
-        let (mut app, agent) = test_app(home.path(), "", 80, 24);
+        let _l1 = need_ok!(UnixListener::bind(
+            services_dir(home.path()).join("term-alpha.sock")
+        ));
+        let _l2 = need_ok!(UnixListener::bind(
+            services_dir(home.path()).join("term-beta.sock")
+        ));
+        let listener = need_ok!(UnixListener::bind(control_socket_path(home.path())));
+        let (mut app, agent) = test_app(home.path(), "");
         run_command(&mut app, agent, "workspace");
-
-        let listed = pump_until(&mut app, Duration::from_secs(2), |app| {
+        let mut peers = need_ok!(request(&mut app, &listener, json!({"peers":{}})));
+        need_ok!(peers.write_all(ONLINE));
+        let mut services = need_ok!(request(
+            &mut app,
+            &listener,
+            json!({"services":{"peer":"box2"}})
+        ));
+        need_ok!(services.write_all(b"{\"services\":[\"term-main\",\"agents\"]}\n"));
+        pump_until(&mut app, |app| {
             app.world()
                 .resource::<RecordedNotices>()
                 .0
@@ -672,11 +526,6 @@ mod integration {
                         && text.contains("direct")
                 })
         });
-        assert!(
-            listed,
-            "expected listing notice, got {:?}",
-            app.world().resource::<RecordedNotices>().0
-        );
 
         // Cycle forward: local -> alpha -> beta -> box2:main -> local.
         run_command(&mut app, agent, "workspace next");
@@ -725,64 +574,402 @@ mod integration {
     #[test]
     fn remote_open_switches_from_json_line_to_binary_frames() {
         let home = TempHome::new("remoteok");
-        let control = control_socket_path(home.path());
-        let Some(listener) = bind_listener(&control) else {
-            return;
-        };
-
-        let first_frame = Arc::new(Mutex::new(None::<ClientFrame>));
-        let first_clone = Arc::clone(&first_frame);
-        let server = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(3);
-            let _ = listener.set_nonblocking(true);
-            while Instant::now() < deadline {
-                if let Ok((mut stream, _)) = listener.accept() {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let line = read_line(&mut stream);
-                    if line.contains("\"peers\"") {
-                        let _ = stream.write_all(b"{\"peers\":[]}\n");
-                        let _ = stream.flush();
-                        continue;
-                    }
-                    if line.contains("\"open\"") && line.contains("\"term-work\"") {
-                        // Send JSON ok line AND an initial output frame in one coalesced write.
-                        let mut combined = b"{\"ok\":true,\"direct\":true}\n".to_vec();
-                        combined.push(TAG_DATA);
-                        combined.extend_from_slice(&10u32.to_le_bytes());
-                        combined.extend_from_slice(b"BOX2-HELLO");
-                        let _ = stream.write_all(&combined);
-                        let _ = stream.flush();
-                        if let Some(frame) = read_client_frame(&mut stream)
-                            && let Ok(mut guard) = first_clone.lock()
-                        {
-                            *guard = Some(frame);
-                        }
-                        thread::sleep(Duration::from_millis(50));
-                        break;
-                    }
-                } else {
-                    thread::sleep(Duration::from_millis(5));
-                }
-            }
-        });
-
-        let (mut app, agent) = test_app(home.path(), "", 80, 24);
+        let (mut app, agent) = test_app(home.path(), "");
+        let listener = need_ok!(UnixListener::bind(control_socket_path(home.path())));
         run_command(&mut app, agent, "workspace show box2:work");
+        let mut stream = need_ok!(open(&mut app, &listener, "work"));
+        // The JSON reader may buffer part of the first binary frame.
+        let mut combined = OPEN_OK.to_vec();
+        rig_hold::protocol::encode_data_frame(b"BOX2-HELLO", &mut combined);
+        need_ok!(stream.write_all(&combined));
+        expect_resize(&mut stream, 80, 23);
+        wait_for_row(&mut app, "BOX2-HELLO");
+    }
 
-        let rendered = pump_until(&mut app, Duration::from_secs(2), |app| {
+    #[test]
+    fn busy_workspace_refuses_a_whole_paste_without_blocking_local_control() {
+        let home = TempHome::new("busy");
+        let (mut app, agent) = test_app(home.path(), "");
+        // Delay open so the transport cannot dequeue any input.
+        let listener = need_ok!(UnixListener::bind(control_socket_path(home.path())));
+        run_command(&mut app, agent, "workspace show box2:busy");
+        let mut first = need_ok!(open(&mut app, &listener, "busy"));
+        send_key(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+        push_event(
+            &mut app,
+            Event::Paste("x".repeat(crate::transport::INPUT_BYTES)),
+        );
+        app.update();
+        let refused = |app: &App| {
+            let screen = app.world().resource::<TuiTestScreen>().rows();
+            assert!(screen.first().is_some_and(|s| s.contains("input not sent")));
+            assert_eq!(
+                app.world().resource::<ActiveWorkspace>().status(),
+                Some(crate::NOT_SENT)
+            );
+        };
+        let refusals = |app: &App| {
+            app.world()
+                .resource::<RecordedNotices>()
+                .0
+                .iter()
+                .filter(|(level, text)| *level == NoticeLevel::Error && text == crate::NOT_SENT)
+                .count()
+        };
+        assert_eq!(refusals(&app), 1);
+        // A late handshake must drain admitted input without erasing the warning.
+        let connected = |app: &App| app.world().resource::<ActiveWorkspace>().is_connected();
+        need_ok!(first.write_all(OPEN_OK));
+        pump_until(&mut app, connected);
+        expect_resize(&mut first, 80, 23);
+        expect_input(&mut first, b"a");
+        refused(&app);
+        drop(first);
+        app.world_mut()
+            .resource_mut::<TuiTestScreen>()
+            .resize(96, 32);
+        let mut retry = need_ok!(open(&mut app, &listener, "busy"));
+        need_ok!(retry.write_all(OPEN_OK));
+        pump_until(&mut app, connected);
+        expect_resize(&mut retry, 96, 31);
+        refused(&app);
+        send_key(&mut app, KeyCode::Char('b'), KeyModifiers::NONE);
+        assert_eq!(refusals(&app), 2);
+        run_command(&mut app, agent, "workspace show box2:busy");
+        assert_eq!(need_ok!(retry.read(&mut [0])), 0);
+        let mut fresh = need_ok!(open(&mut app, &listener, "busy"));
+        need_ok!(fresh.write_all(OPEN_OK));
+        pump_until(&mut app, connected);
+        assert_eq!(app.world().resource::<ActiveWorkspace>().status(), None);
+        expect_resize(&mut fresh, 96, 31);
+        send_key(&mut app, KeyCode::Char('c'), KeyModifiers::NONE);
+        expect_input(&mut fresh, b"c");
+        run_command(&mut app, agent, "workspace local");
+        assert!(!is_workspace_shown(app.world()));
+    }
+
+    #[test]
+    fn saturated_workspace_reconnects_resize_first_without_replaying_keys() {
+        let home = TempHome::new("retry");
+        let listener = need_ok!(UnixListener::bind(
+            services_dir(home.path()).join("term-retry.sock")
+        ));
+        let (mut app, agent) = test_app(home.path(), "");
+        run_command(&mut app, agent, "workspace show retry");
+        let connected = |app: &App| app.world().resource::<ActiveWorkspace>().is_connected();
+        let mut first = need_ok!(accept(&mut app, &listener));
+        pump_until(&mut app, connected);
+        expect_resize(&mut first, 80, 23);
+        send_key(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+        expect_input(&mut first, b"a");
+        // Stop pumping frames until the reader observes EOF behind a full queue.
+        need_ok!(
+            first.write_all(
+                &[TAG_DATA, 1, 0, 0, 0, b'x'].repeat(crate::transport::CHANNEL_CAPACITY)
+            )
+        );
+        need_ok!(first.shutdown(std::net::Shutdown::Write));
+        assert_eq!(need_ok!(first.read(&mut [0])), 0);
+        pump_until(&mut app, |app| !connected(app));
+        let mut second = need_ok!(accept(&mut app, &listener));
+        pump_until(&mut app, connected);
+        send_key(&mut app, KeyCode::Char('c'), KeyModifiers::NONE);
+        expect_resize(&mut second, 80, 23);
+        expect_input(&mut second, b"c");
+    }
+
+    #[test]
+    fn paste_lost_during_open_blocks_enter_after_reconnect() {
+        let home = TempHome::new("lost");
+        let listener = need_ok!(UnixListener::bind(control_socket_path(home.path())));
+        let (mut app, agent) = test_app(home.path(), "");
+        run_command(&mut app, agent, "workspace show box2:lost");
+        let first = need_ok!(open(&mut app, &listener, "lost"));
+        // The paste is admitted but cannot be written before the open reply.
+        push_event(&mut app, Event::Paste("missing text".into()));
+        app.update();
+        assert_ne!(
+            app.world().resource::<ActiveWorkspace>().status(),
+            Some(crate::NOT_SENT)
+        );
+        drop(first);
+
+        let mut retry = need_ok!(open(&mut app, &listener, "lost"));
+        need_ok!(retry.write_all(OPEN_OK));
+        pump_until(&mut app, |app| {
+            app.world().resource::<ActiveWorkspace>().is_connected()
+        });
+        expect_resize(&mut retry, 80, 23);
+        send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            app.world().resource::<ActiveWorkspace>().status(),
+            Some(crate::NOT_SENT)
+        );
+        run_command(&mut app, agent, "workspace local");
+        assert_eq!(need_ok!(retry.read(&mut [0])), 0);
+    }
+
+    #[test]
+    fn a_refused_paste_during_backoff_blocks_enter_after_reconnect() {
+        let home = TempHome::new("refusal");
+        let listener = need_ok!(UnixListener::bind(
+            services_dir(home.path()).join("term-test.sock")
+        ));
+        let (mut app, agent) = test_app(home.path(), "");
+        run_command(&mut app, agent, "workspace show test");
+        let connected = |app: &App| app.world().resource::<ActiveWorkspace>().is_connected();
+        let mut first = need_ok!(accept(&mut app, &listener));
+        pump_until(&mut app, connected);
+        expect_resize(&mut first, 80, 23);
+        drop(first);
+        pump_until(&mut app, |app| !connected(app));
+        push_event(&mut app, Event::Paste("missing text".into()));
+        app.update();
+        let mut second = need_ok!(accept(&mut app, &listener));
+        pump_until(&mut app, connected);
+        expect_resize(&mut second, 80, 23);
+        send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            app.world().resource::<ActiveWorkspace>().status(),
+            Some(crate::NOT_SENT)
+        );
+        run_command(&mut app, agent, "workspace local");
+        assert_eq!(need_ok!(second.read(&mut [0])), 0);
+    }
+
+    const ONLINE: &[u8] =
+        b"{\"peers\":[{\"alias\":\"box2\",\"id\":\"p1\",\"connected\":true,\"direct\":true}]}\n";
+    const OPEN_OK: &[u8] = b"{\"ok\":true,\"direct\":true}\n";
+
+    // Hold the peer refresh reply so the test decides when discovery finishes.
+    fn defer_cold_cycle(
+        app: &mut App,
+        agent: Entity,
+        listener: &UnixListener,
+        command: &str,
+    ) -> io::Result<UnixStream> {
+        run_command(app, agent, command);
+        if app
+            .world()
+            .resource::<DiscoveryState>()
+            .pending_cycle
+            .is_none()
+            || is_workspace_shown(app.world())
+        {
+            return Err(io::Error::other("expected a deferred workspace cycle"));
+        }
+        cold_refresh(app, listener)
+    }
+
+    fn cold_refresh(app: &mut App, listener: &UnixListener) -> io::Result<UnixStream> {
+        request(app, listener, json!({"peers":{}}))?
+            .write_all(b"{\"peers\":[{\"alias\":\"box2\",\"id\":\"p1\",\"connected\":false}]}\n")?;
+        request(app, listener, json!({"services":{"peer":"box2"}}))?
+            .write_all(b"{\"services\":[\"term-beta\",\"term-alpha\"]}\n")?;
+        request(app, listener, json!({"peers":{}}))
+    }
+
+    fn finish_discovery(app: &mut App, mut refresh: UnixStream) {
+        need_ok!(refresh.write_all(ONLINE));
+        pump_until(app, |app| {
+            app.world().resource::<DiscoveryState>().in_flight.is_none()
+        });
+        let state = app.world().resource::<DiscoveryState>();
+        assert!(state.pending_cycle.is_none() && state.remote.len() == 1);
+    }
+
+    fn cold_picker(home: &Path) -> io::Result<(App, UnixStream, UnixListener, UnixStream)> {
+        let local = UnixListener::bind(services_dir(home).join("term-build.sock"))?;
+        let control = UnixListener::bind(control_socket_path(home))?;
+        let (mut app, agent) = test_app(home, "");
+        run_command(&mut app, agent, "workspace show build");
+        let mut shell = accept(&mut app, &local)?;
+        write_output_frame(&mut shell, b"BUILD-OK")?;
+        wait_for_row(&mut app, "BUILD-OK");
+        run_command(&mut app, agent, "workspace");
+        let refresh = cold_refresh(&mut app, &control)?;
+        if app
+            .world()
+            .resource::<rig_tui::InputContext>()
+            .picking()
+            .is_none()
+        {
+            return Err(io::Error::other("workspace picker did not take input"));
+        }
+        Ok((app, shell, control, refresh))
+    }
+
+    #[test]
+    fn cold_picker_keeps_its_filter_and_opens_the_matching_remote() {
+        let home = TempHome::new("picker");
+        let (mut app, _shell, control, refresh) = need_ok!(cold_picker(home.path()));
+        push_event(&mut app, Event::Paste("bet".into()));
+        app.update();
+        finish_discovery(&mut app, refresh);
+        pump_until(&mut app, |app| {
             app.world()
                 .resource::<TuiTestScreen>()
                 .rows()
-                .first()
-                .is_some_and(|row| row.contains("BOX2-HELLO"))
+                .iter()
+                .any(|row| row.contains("box2:beta"))
         });
-        assert!(
-            rendered,
-            "expected BOX2-HELLO from remote control.sock open"
-        );
-        let _ = server.join();
+        let screen = app.world().resource::<TuiTestScreen>().rows().join("\n");
+        assert!(screen.contains("BUILD-OK"), "{screen}");
+        assert!(!screen.contains("box2:alpha"), "{screen}");
+        send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let _remote = need_ok!(open(&mut app, &control, "beta"));
+    }
 
-        let got = first_frame.lock().ok().and_then(|g| g.clone());
-        assert_eq!(got, Some(ClientFrame::Resize(80, 23)));
+    #[test]
+    fn late_discovery_does_not_reopen_a_dismissed_or_switched_picker() {
+        for switch in [false, true] {
+            let home = TempHome::new("dismiss");
+            let (mut app, _shell, _control, refresh) = need_ok!(cold_picker(home.path()));
+            if switch {
+                let entity = spawn_root(app.world_mut(), ()).id();
+                app.world_mut().trigger(rig_tui::ShowAgent { entity });
+                app.update();
+            } else {
+                send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            }
+            finish_discovery(&mut app, refresh);
+            app.update();
+            assert!(
+                app.world()
+                    .resource::<rig_tui::InputContext>()
+                    .picking()
+                    .is_none()
+            );
+            assert_eq!(is_workspace_shown(app.world()), !switch);
+        }
+    }
+
+    #[test]
+    fn cold_next_and_prev_render_first_and_last_remote() {
+        for (command, name) in [("workspace next", "alpha"), ("workspace prev", "beta")] {
+            let home = TempHome::new("coldcycle");
+            let listener = need_ok!(UnixListener::bind(control_socket_path(home.path())));
+            let (mut app, agent) = test_app(home.path(), "");
+            let refresh = need_ok!(defer_cold_cycle(&mut app, agent, &listener, command));
+            finish_discovery(&mut app, refresh);
+            assert_eq!(
+                app.world().resource::<ActiveWorkspace>().target(),
+                Some(&WorkspaceTarget::remote("box2", name))
+            );
+
+            let mut stream = need_ok!(open(&mut app, &listener, name));
+            need_ok!(stream.write_all(OPEN_OK));
+            expect_resize(&mut stream, 80, 23);
+            need_ok!(write_output_frame(&mut stream, b"COLD-OK"));
+            wait_for_row(&mut app, "COLD-OK");
+        }
+    }
+
+    #[test]
+    fn explicit_show_cancels_pending_cold_cycle() {
+        let home = TempHome::new("cancelcycle");
+        let listener = need_ok!(UnixListener::bind(control_socket_path(home.path())));
+        let (mut app, agent) = test_app(home.path(), "");
+        let refresh = need_ok!(defer_cold_cycle(
+            &mut app,
+            agent,
+            &listener,
+            "workspace next"
+        ));
+        run_command(&mut app, agent, "workspace show box2:explicit");
+        finish_discovery(&mut app, refresh);
+        assert_eq!(
+            app.world().resource::<ActiveWorkspace>().target(),
+            Some(&WorkspaceTarget::remote("box2", "explicit"))
+        );
+    }
+
+    #[test]
+    fn a_local_answer_must_be_visible_when_it_takes_the_keys() {
+        let home = TempHome::new("ask");
+        let (mut app, agent) = test_app(home.path(), "");
+        app.world_mut()
+            .trigger(rig_tui::ShowAgent { entity: agent });
+        run_command(&mut app, agent, "workspace show build");
+        assert!(is_workspace_shown(app.world()));
+        let question = app
+            .world_mut()
+            .spawn((Ask::new("Title?").initial("proposed"), ForAgent(agent)))
+            .id();
+        app.update();
+        assert_eq!(
+            app.world().resource::<rig_tui::InputContext>().answering(),
+            Some(question)
+        );
+        let screen = app.world().resource::<TuiTestScreen>().rows().join("\n");
+        assert!(screen.contains("proposed"), "hidden answer: {screen}");
+        assert!(!is_workspace_shown(app.world()));
+        push_event(&mut app, Event::Paste(" answer".into()));
+        app.update();
+        let screen = app.world().resource::<TuiTestScreen>().rows().join("\n");
+        assert!(screen.contains("proposed answer"), "lost answer: {screen}");
+    }
+
+    #[track_caller]
+    fn interrupt_cycle(tag: &str, interrupt: impl FnOnce(&mut App)) -> App {
+        let home = TempHome::new(tag);
+        let (mut app, agent) = test_app(home.path(), "");
+        app.world_mut()
+            .trigger(rig_tui::ShowAgent { entity: agent });
+        let result = (|| {
+            let listener = UnixListener::bind(control_socket_path(home.path()))?;
+            let refresh = defer_cold_cycle(&mut app, agent, &listener, "workspace next")?;
+            interrupt(&mut app);
+            app.update();
+            finish_discovery(&mut app, refresh);
+            Ok::<_, io::Error>(())
+        })();
+        assert!(result.is_ok(), "{result:?}");
+        assert!(!is_workspace_shown(app.world()));
+        app
+    }
+
+    #[test]
+    fn a_local_draft_cancels_a_cold_cycle() {
+        let mut app = interrupt_cycle("draft", |app| {
+            push_event(app, Event::Paste("my draft".into()));
+        });
+        push_event(&mut app, Event::Paste(" continues".into()));
+        app.update();
+        let screen = app.world().resource::<TuiTestScreen>().rows().join("\n");
+        assert!(screen.contains("my draft continues"), "{screen}");
+    }
+
+    #[test]
+    fn switching_agents_cancels_a_cold_cycle() {
+        let _ = interrupt_cycle("switch", |app| {
+            let entity = spawn_root(app.world_mut(), ()).id();
+            app.world_mut().trigger(rig_tui::ShowAgent { entity });
+            assert_eq!(app.world().resource::<ShownAgent>().0, Some(entity));
+        });
+    }
+
+    #[test]
+    fn selecting_an_agent_releases_the_workspace_before_the_next_paste() {
+        let home = TempHome::new("show-agent");
+        let (mut app, agent) = test_app(home.path(), "");
+        run_command(&mut app, agent, "workspace show build");
+        let world = app.world_mut();
+        let entity = spawn_root(world, ()).id();
+        world.trigger(rig_tui::ShowAgent { entity });
+        let paste = rig_tui::InputBatch::Paste {
+            text: "local draft".into(),
+            submit: false,
+        };
+        need_ok!(rig_tui::dispatch_input(world, paste));
+        app.update();
+        assert!(!is_workspace_shown(app.world()));
+        assert!(
+            app.world()
+                .resource::<TuiTestScreen>()
+                .rows()
+                .join("\n")
+                .contains("local draft")
+        );
     }
 }

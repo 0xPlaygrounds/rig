@@ -4,8 +4,8 @@
 //!
 //! The levels are a terminal multiplexer's. A tab is a top-level agent,
 //! and the bar shows the tabs. A pane is a sub-agent of the agent on
-//! screen. A workspace would be a whole rig, such as a remote one: there
-//! is none yet, and its keys (`w`, `W`, `{`, `}`) are left free for it.
+//! screen. A workspace is a whole rig, local or remote, controlled through
+//! `rig-workspaces` with `w`, `W`, `{` and `}`.
 //!
 //! [`ACTIONS`] is the one table of what can be done: the column, the
 //! `/agent` command and its help read it.
@@ -17,8 +17,8 @@ use rig_tui::ratatui::layout::Constraint;
 use rig_tui::ratatui::style::{Modifier, Style};
 use rig_tui::ratatui::text::Line;
 use rig_tui::{
-    InputContext, KeyInput, KeyPress, PanelCanvas, PendingInput, Placement, RequestRedraw, Theme,
-    TuiPanel,
+    CommandPrefix, InputContext, KeyInput, PanelCanvas, PendingInput, Placement, RequestRedraw,
+    Theme, TuiPanel,
 };
 
 use crate::{multiplexer, roster};
@@ -229,10 +229,6 @@ pub(crate) struct Menu(pub(crate) Option<Mode>);
 #[derive(Resource, Default, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Said(pub(crate) Option<(String, bool)>);
 
-/// The key that opens the column.
-#[derive(Resource, Clone, Copy, Debug)]
-pub(crate) struct Prefix(pub(crate) Option<KeyPress>);
-
 /// The corner surface's panel, there while it is open.
 #[derive(Component)]
 struct MenuPanel;
@@ -422,8 +418,8 @@ pub(crate) fn keys(world: &mut World) {
         }
         _ => return,
     };
-    let prefix = world.resource::<Prefix>().0;
-    let is_prefix = prefix.is_some_and(|key| key.code == code && key.modifiers == modifiers);
+    let prefix = world.resource::<CommandPrefix>().0;
+    let is_prefix = prefix == Some(rig_tui::KeyPress::new(code, modifiers));
     let Some(mode) = world.resource_mut::<Menu>().0.take() else {
         // The last action's word stays until the next key.
         if world.resource::<Said>().0.is_some() {
