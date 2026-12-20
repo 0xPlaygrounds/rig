@@ -165,3 +165,82 @@ async fn stalled_reply_allows_reads_and_releases_routes_on_timeout_or_cancellati
     .await;
     assert!(result.is_ok(), "{result:?}");
 }
+
+fn open(peer: &str) -> Control<'_> {
+    Control::Open {
+        peer,
+        service: "agents",
+    }
+}
+
+#[tokio::test]
+async fn only_control_lines_are_bounded_including_the_newline() {
+    let result: io::Result<()> = async {
+        let path = rig_harness_test_support::scratch_dir("ra-ctl").join("c");
+        let limit = 65_536;
+        let empty = serde_json::to_vec(&open(""))?.len() + 1;
+        let peer = "a".repeat(limit - empty);
+        // A quote expands by one byte. The oversize line must not reach connect.
+        let escaped = peer.replacen('a', "\"", 1);
+        assert!(
+            control(&path, open(&escaped))
+                .await
+                .is_err_and(|e| e.kind() == io::ErrorKind::InvalidInput)
+        );
+
+        let daemon = UnixListener::bind(&path)?;
+        let report = json!({"report":{"text":"a".repeat(limit+1)}});
+        for (len, newline) in [
+            (2, true),
+            (limit - 1, true),
+            (limit, true),
+            (limit, false),
+            (2, false),
+        ] {
+            let accepted = len < limit && newline;
+            let serve = async {
+                let (mut stream, _) = daemon.accept().await?;
+                let n = BufReader::new(&mut stream)
+                    .read_line(&mut String::new())
+                    .await?;
+                assert_eq!(n, limit);
+                let mut line = b"{}".to_vec();
+                line.resize(len, b' ');
+                if newline {
+                    line.push(b'\n');
+                }
+                if accepted {
+                    line.extend_from_slice(format!("{report}\n").as_bytes());
+                    line.extend([255, 0]);
+                }
+                stream.write_all(&line).await?;
+                if !newline && len == limit {
+                    // A full line without LF must be rejected even before EOF.
+                    assert_eq!(stream.read(&mut [0]).await?, 0);
+                }
+                Ok::<_, io::Error>(())
+            };
+            let client = async {
+                let reply = control(&path, open(&peer)).await;
+                if accepted {
+                    let (_, reader, _) = reply?;
+                    let mut lines = reader.lines();
+                    assert_eq!(read(&mut lines).await?, report);
+                    let mut tail = [0; 2];
+                    lines.into_inner().read_exact(&mut tail).await?;
+                    assert_eq!(tail, [255, 0]);
+                } else {
+                    assert!(
+                        reply.is_err_and(|e| e.kind() == io::ErrorKind::InvalidData),
+                        "len={len}, newline={newline}"
+                    );
+                }
+                Ok::<_, io::Error>(())
+            };
+            tokio::try_join!(serve, client)?;
+        }
+        Ok(())
+    }
+    .await;
+    assert!(result.is_ok(), "{result:?}");
+}

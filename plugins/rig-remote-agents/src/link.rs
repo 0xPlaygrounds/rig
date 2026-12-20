@@ -2,14 +2,14 @@
 
 use super::{Caller, Event, Job, Work, service::Request};
 use rig_harness::prelude::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, Permissions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::{UnixListener, UnixStream, unix::OwnedReadHalf};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinSet;
@@ -182,30 +182,62 @@ async fn read(lines: &mut Lines<BufReader<OwnedReadHalf>>) -> io::Result<Value> 
     Ok(serde_json::from_str(&line)?)
 }
 
+// rig-link counts the newline in its header limit. Agent messages use a separate protocol.
+const CONTROL_LIMIT: usize = 65_536;
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Control<'a> {
+    Peers {},
+    Whoami {},
+    Open { peer: &'a str, service: &'a str },
+}
+
 async fn control(
     path: &Path,
-    request: Value,
+    request: Control<'_>,
 ) -> io::Result<(
     Value,
-    Lines<BufReader<OwnedReadHalf>>,
+    BufReader<OwnedReadHalf>,
     tokio::net::unix::OwnedWriteHalf,
 )> {
     timeout(RESPONSE_TIMEOUT, async {
+        // Serialize into a fixed slice so even JSON escaping cannot exceed the budget.
+        let mut line = vec![0; CONTROL_LIMIT];
+        let (mut space, _) = line.split_at_mut(CONTROL_LIMIT - 1);
+        serde_json::to_writer(&mut space, &request).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "oversized control request")
+        })?;
+        let used = CONTROL_LIMIT - 1 - space.len();
+        line.truncate(used);
+        line.push(b'\n');
         let (read_half, mut write) = UnixStream::connect(path).await?.into_split();
-        write.write_all(format!("{request}\n").as_bytes()).await?;
-        let mut lines = BufReader::new(read_half).lines();
-        let response = read(&mut lines).await?;
+        write.write_all(&line).await?;
+
+        line.clear();
+        let mut reader = BufReader::new(read_half);
+        (&mut reader)
+            .take(CONTROL_LIMIT as u64)
+            .read_until(b'\n', &mut line)
+            .await?;
+        if line.pop() != Some(b'\n') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated or oversized control reply",
+            ));
+        }
+        let response: Value = serde_json::from_slice(&line)?;
         if let Some(error) = response.get("error").and_then(Value::as_str) {
             return Err(io::Error::other(error.to_owned()));
         }
-        Ok((response, lines, write))
+        Ok((response, reader, write))
     })
     .await?
 }
 
 async fn list_peers(agent: Entity, path: PathBuf, jobs: UnboundedSender<Job>, inbox: Inbox) {
     let caller = Caller { agent, call: None };
-    let result = control(&path, json!({"peers":{}})).await;
+    let result = control(&path, Control::Peers {}).await;
     let (value, ..) = match result {
         Ok(result) => result,
         Err(error) => {
@@ -235,7 +267,7 @@ async fn list_peers(agent: Entity, path: PathBuf, jobs: UnboundedSender<Job>, in
 }
 
 async fn identity(path: &Path) -> String {
-    let alias = control(path, json!({"whoami":{}}))
+    let alias = control(path, Control::Whoami {})
         .await
         .ok()
         .and_then(|(v, ..)| v.get("alias")?.as_str().map(str::to_owned));
@@ -431,11 +463,15 @@ async fn exchange(
     requests: &mut Outstanding,
 ) -> io::Result<()> {
     let from = identity(path).await;
-    let (response, mut lines, mut write) =
-        control(path, json!({"open":{"peer":peer,"service":"agents"}})).await?;
+    let request = Control::Open {
+        peer,
+        service: "agents",
+    };
+    let (response, reader, mut write) = control(path, request).await?;
     if response.get("ok") != Some(&Value::Bool(true)) {
         return Err(io::Error::other("Link refused"));
     }
+    let mut lines = reader.lines();
     while let Some(job) = requests.drive(peer, &mut lines, inbox, jobs.recv()).await? {
         let (id, deadline) = requests.issue(job.caller, Instant::now());
         let request = match job.send {
