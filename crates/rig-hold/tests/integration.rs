@@ -21,6 +21,9 @@ use rig_hold::{
     read_server_frame, run_holder, start_detached, stop_session, write_client_frame,
 };
 
+mod common;
+use common::{Process, drain, until};
+
 const BIN: &str = env!("CARGO_BIN_EXE_rig-hold");
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const RAT_HELPER_ENV: &str = "RIG_HOLD_TEST_RATATUI_HELPER";
@@ -61,6 +64,12 @@ impl TempRigHome {
 
 impl Drop for TempRigHome {
     fn drop(&mut self) {
+        let layout = self.layout();
+        if let Ok(sessions) = list_sessions(&layout) {
+            for session in sessions {
+                let _ = stop_session(&layout, &session.name, IO_TIMEOUT);
+            }
+        }
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
@@ -481,10 +490,10 @@ fn stale_socket_is_reclaimed_and_live_socket_is_refused() {
     assert!(sock.exists());
 
     let config = shell("reclaim", "IFS= read -r _; exit 0");
-    let handle = spawn_holder_thread(layout.clone(), config.clone());
+    let handle = spawn_holder_thread(layout.clone(), config);
 
     // A second holder for the same live name must be refused.
-    let second = run_holder(&layout, &config, None);
+    let second = run_holder(&layout, &shell("reclaim", "exit 0"), None);
     assert!(
         matches!(second, Err(HoldError::AlreadyHeld(ref n)) if n == "reclaim"),
         "expected AlreadyHeld, got {second:?}"
@@ -633,14 +642,14 @@ fn stop_escalates_after_the_session_leader_exits() {
     let script = r#"read -r _; set -m; sh -c 'trap "" HUP; echo READY; sleep 1; touch escaped'; :"#;
     let mut config = shell("jobs", script).with_cwd(home.path());
     config.stop_grace = Duration::from_millis(150);
-    let mut holder = checked(start_detached(&layout, &config, Path::new(BIN)));
+    let mut holder = Process(checked(start_detached(&layout, &config, Path::new(BIN))));
     let mut client = connect_client(&layout, "jobs", 80, 24);
     input(&mut client, b"\n");
     read_until_contains(&mut client, "READY");
     let result = stop_session(&layout, "jobs", Duration::from_millis(900));
     assert!(
         holder
-            .wait()
+            .wait(IO_TIMEOUT)
             .is_ok_and(|status| status.code() == Some(128 + libc::SIGHUP))
     );
     assert!(
@@ -771,7 +780,7 @@ fn stop_cannot_remove_a_replacement_while_the_old_holder_is_unreaped() {
     let lock = checked(layout.lock_path("reuse"));
     let sock = checked(layout.socket_path("reuse"));
     let config = shell("reuse", "read -r _; echo READY; read -r _");
-    let mut first = checked(start_detached(&layout, &config, Path::new(BIN)));
+    let mut first = Process(checked(start_detached(&layout, &config, Path::new(BIN))));
     let deadline = Instant::now() + IO_TIMEOUT;
     let mut client = connect_client(&layout, "reuse", 80, 24);
     input(&mut client, b"\n");
@@ -786,7 +795,7 @@ fn stop_cannot_remove_a_replacement_while_the_old_holder_is_unreaped() {
     let mut replacement = connect_client(&layout, "reuse", 80, 24);
     let result = stop.join();
     let still_serving = sock.exists();
-    assert!(first.wait().is_ok());
+    assert!(first.wait(IO_TIMEOUT).is_ok());
     input(&mut replacement, b"\n");
     assert!(matches!(second.join(), Ok(Ok(0))));
     assert!(matches!(result, Ok(Ok(()))), "stop: {result:?}");
@@ -871,15 +880,14 @@ fn cli_attach_flushes_a_backpressured_paste_before_detaching() {
     assert!(layout.ensure_dirs().is_ok());
     let path = checked(layout.socket_path("prefix"));
     let listener = checked(UnixListener::bind(path));
-    let mut attach = checked(
+    let mut attach = Process(checked(
         home.command()
             .args(["attach", "prefix"])
             .stdin(Stdio::piped())
             .spawn(),
-    );
-    let mut stdin = checked(attach.stdin.take().ok_or("missing stdin pipe"));
-    let (mut stream, _) = checked(listener.accept());
-    assert!(stream.set_read_timeout(Some(IO_TIMEOUT)).is_ok());
+    ));
+    let mut stdin = checked(attach.0.stdin.take().ok_or("missing stdin pipe"));
+    let mut stream = checked(attach.accept(listener, IO_TIMEOUT));
     let paste_len = 4 * rig_hold::MAX_FRAME_LEN;
     let writer = thread::spawn(move || {
         stdin.write_all(&vec![b'p'; paste_len])?;
@@ -887,9 +895,15 @@ fn cli_attach_flushes_a_backpressured_paste_before_detaching() {
     });
     thread::sleep(Duration::from_millis(250));
     let mut wire = Vec::new();
-    assert!(stream.read_to_end(&mut wire).is_ok());
+    checked(until(IO_TIMEOUT, || {
+        let eof = drain(&mut stream, &mut wire)?;
+        if wire.len() > 6 * paste_len + 5 {
+            return Err(io::Error::other("more than one frame per input byte"));
+        }
+        Ok(eof.then_some(()))
+    }));
+    assert!(attach.wait(IO_TIMEOUT).is_ok_and(|status| status.success()));
     assert!(matches!(writer.join(), Ok(Ok(()))));
-    assert!(attach.wait().is_ok_and(|status| status.success()));
     let mut decoder = rig_hold::FrameDecoder::new();
     decoder.push(&wire);
     assert!(matches!(
@@ -922,38 +936,37 @@ fn cli_attach_detaches_on_double_ctrl_backslash_leaving_program_running() {
         .status();
     assert!(start.is_ok_and(|s| s.success()));
 
-    let mut child = checked(
+    let mut child = Process(checked(
         home.command()
             .args(["attach", "att"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn(),
-    );
-    let mut stdin = checked(child.stdin.take().ok_or("missing stdin pipe"));
-    let mut stdout = checked(child.stdout.take().ok_or("missing stdout pipe"));
+    ));
+    let mut stdin = checked(child.0.stdin.take().ok_or("missing stdin pipe"));
+    let mut stdout = checked(child.0.stdout.take().ok_or("missing stdout pipe"));
 
     // Send input, wait for echoed reply, then send double Ctrl+\ (0x1c, 0x1c).
     assert!(stdin.write_all(b"ping\n").is_ok());
     assert!(stdin.flush().is_ok());
 
-    let mut seen = String::new();
-    let mut buf = [0u8; 256];
-    let deadline = Instant::now() + IO_TIMEOUT;
-    while Instant::now() < deadline && !seen.contains("R:ping") {
-        match stdout.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => seen.push_str(&String::from_utf8_lossy(buf.get(..n).unwrap_or_default())),
-            Err(_) => break,
+    let mut seen = Vec::new();
+    checked(until(IO_TIMEOUT, || {
+        let eof = drain(&mut stdout, &mut seen)?;
+        if seen.len() > 64 * 1024 {
+            return Err(io::Error::other("excessive output waiting for ping"));
         }
-    }
-    assert!(seen.contains("R:ping"), "attach stdout was: {seen:?}");
+        Ok((eof || seen.windows(6).any(|w| w == b"R:ping")).then_some(()))
+    }));
+    let text = String::from_utf8_lossy(&seen);
+    assert!(text.contains("R:ping"), "attach stdout was: {text:?}");
 
     assert!(stdin.write_all(&[0x1c, 0x1c]).is_ok());
     assert!(stdin.flush().is_ok());
     drop(stdin);
 
-    let status = child.wait();
+    let status = child.wait(IO_TIMEOUT);
     assert!(
         status.as_ref().is_ok_and(|s| s.success()),
         "attach exit: {status:?}"
