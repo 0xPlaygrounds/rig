@@ -105,7 +105,7 @@ fn a_drag_clamps_to_the_surface_and_never_marks_an_overlay() {
     let area = Rect::new(0, 2, 5, 2);
     let surfaces = Surfaces(vec![
         (SurfaceId::Screen, buf.area),
-        (SurfaceId::Overlay(0), area),
+        (SurfaceId::Choice(Entity::PLACEHOLDER), area),
     ]);
     let drag = Gesture {
         from: Position::new(0, 2),
@@ -125,8 +125,8 @@ fn a_drag_clamps_to_the_surface_and_never_marks_an_overlay() {
     let covered = Rect::new(1, 2, 2, 1);
     let layers = Surfaces(vec![
         (SurfaceId::Screen, buf.area),
-        (SurfaceId::Overlay(0), area),
-        (SurfaceId::Overlay(2), covered),
+        (SurfaceId::Choice(Entity::PLACEHOLDER), area),
+        (SurfaceId::Completion, covered),
     ]);
     buf.set_string(1, 2, "xy", Style::default());
     if let Some(result) = result {
@@ -157,7 +157,7 @@ fn a_character_drag_reaches_visible_and_covered_heads_on_the_anchor_surface() {
     buf.set_string(3, 1, "POP", Style::default());
     let layers = Surfaces(vec![
         (SurfaceId::Panel(world.spawn_empty().id()), area),
-        (SurfaceId::Overlay(2), popup),
+        (SurfaceId::Completion, popup),
     ]);
     let copied = [Some(&pane), None].map(|pane| {
         [2, 4].map(|x| {
@@ -187,7 +187,7 @@ fn a_logical_line_clips_a_wide_glyph_at_an_overlay_and_rejects_a_repainted_hit_r
     buf.set_string(1, 1, "p", Style::default());
     let layers = Surfaces(vec![
         (SurfaceId::Panel(pane_id), area),
-        (SurfaceId::Overlay(2), popup),
+        (SurfaceId::Completion, popup),
     ]);
     let at = Position::new(1, 0);
     let pick = Gesture {

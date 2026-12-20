@@ -965,19 +965,19 @@ pub(crate) fn render(
         // own bookkeeping, not a change to redraw for.
         let shown = picker.and_then(|picker| {
             let (_, choosing, preview) = showing.get_mut(picker).ok()?;
-            Some((choices.shown(picker)?, choosing, preview))
+            Some((picker, choices.shown(picker)?, choosing, preview))
         });
         let mut over = body.into_iter().collect::<Vec<_>>();
-        surfaces
-            .0
-            .extend(body.map(|area| (SurfaceId::Overlay(0), area)));
+        if let Some((ask, area)) = state.answering().zip(body) {
+            surfaces.0.push((SurfaceId::Choice(ask), area));
+        }
         match (shown, view.completion.open(), keyed) {
-            (Some((shown, mut choosing, preview)), ..) => {
+            (Some((picker, shown, mut choosing, preview)), ..) => {
                 let preview = preview.zip(frame_layout.picker);
                 let choosing = choosing.bypass_change_detection();
                 let area = draw_choice(frame, &theme, choosing, &shown, preview);
                 over.push(area);
-                surfaces.0.push((SurfaceId::Overlay(1), area));
+                surfaces.0.push((SurfaceId::Choice(picker), area));
                 if side_by_side(&shown, preview) {
                     for panel in over_picker {
                         copy(frame, panel, &mut surfaces);
@@ -986,7 +986,7 @@ pub(crate) fn render(
             }
             (None, Some(completion), Some(at)) if focus.0.is_none() => {
                 if let Some(area) = draw_completion(frame, &theme, completion, at) {
-                    surfaces.0.push((SurfaceId::Overlay(2), area));
+                    surfaces.0.push((SurfaceId::Completion, area));
                     over.push(area);
                 }
             }

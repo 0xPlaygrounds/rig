@@ -1576,6 +1576,27 @@ fn a_drag_does_not_copy_the_transcript_revealed_when_a_cover_closes() {
 }
 
 #[test]
+fn replacing_a_picker_cancels_a_drag_even_at_the_same_coordinates() {
+    let mut app = transcript_app(3);
+    let picker = |label| Picker::new("Workspaces").item(label, "");
+    let first = app.world_mut().spawn(picker("alpha")).id();
+    app.update();
+    let at = need!(screen_position(&app, "alpha"));
+    let left = MouseButton::Left;
+    mouse(&mut app, MouseEventKind::Down(left), at.x, at.y);
+    app.update();
+    app.world_mut().despawn(first);
+    app.world_mut().spawn(picker("bravo"));
+    app.update();
+    assert_eq!(screen_position(&app, "bravo"), Some(at));
+    mouse(&mut app, MouseEventKind::Up(left), at.x + 2, at.y);
+    app.update();
+    assert_eq!(copy_count(&app), 0, "copied {:?}", last_copied(&app));
+    drag(&mut app, (at.x, at.y), (at.x + 2, at.y));
+    assert_eq!(last_copied(&app).as_deref(), Some("bra"));
+}
+
+#[test]
 fn an_overlay_opening_under_the_mouse_breaks_a_click_streak() {
     use crate::selection::{SelectUnit, Selection};
     use ratatui::layout::Constraint;
