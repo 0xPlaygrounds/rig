@@ -32,7 +32,7 @@ enum Relay {
 }
 
 const USAGE: &str = "Usage: rig-link serve [--name ALIAS] [--relay default|none]
-       rig-link id | invite | peers | revoke ALIAS
+       rig-link id | invite | peers | services PEER | revoke ALIAS
        rig-link join TICKET|- [--name ALIAS]  (- reads one line from a pipe or file)
        rig-link connect PEER SERVICE";
 
@@ -110,6 +110,9 @@ async fn execute(dir: PathBuf, args: &[String]) -> Result<()> {
             Control::Join { ticket, name }
         }
         "peers" => Control::Peers {},
+        "services" => Control::Services {
+            peer: wire::Target::Alias(value()?),
+        },
         "revoke" => Control::Revoke { alias: value()? },
         "connect" => Control::Open {
             peer: wire::Target::Alias(value()?),

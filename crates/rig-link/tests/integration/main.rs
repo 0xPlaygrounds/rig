@@ -132,6 +132,8 @@ async fn pinned_services_and_open_report_the_authenticated_peer() -> Result<()> 
         list == json!({"services":["echo"],"id":id,"direct":true}),
         "{list}"
     );
+    let listed: Value = serde_json::from_str(&cli(client.path(), &["services", "host"])?)?;
+    ensure!(listed == list);
     pinned_echo(client.path(), &id, listener).await
 }
 

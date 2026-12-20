@@ -17,7 +17,8 @@ ssh -T box2 'rig-link invite' | rig-link join -
 
 This keeps the ticket out of shell history and process arguments. Don't log
 or tee the pipe. `rig-link peers` shows the enrolled keys and aliases on each
-machine. If a service on box2 listens on
+machine. Run `rig-link services box2` on the laptop to check the connection
+and list the host's service names. If a service on box2 listens on
 `$RIG_HOME/link/services/term-main.sock`, run `rig-link connect box2 term-main`
 on the laptop to pipe its raw bytes to stdin and stdout.
 
@@ -47,6 +48,10 @@ reply can leave only the host enrolled. Check both peer lists before retrying.
   A new key cannot replace an existing alias. Revoke the old one first.
 - `rig-link peers` prints JSON. A peer can be enrolled but disconnected. A
   service request opens a connection if needed.
+- `rig-link services PEER` contacts the enrolled alias and prints JSON with
+  `services`, the authenticated peer `id` and `direct`. An empty list means
+  the peer answered but has no matching socket files. Listing does not open
+  a service or check that its listener is alive.
 - `rig-link revoke ALIAS` removes the key locally and closes its live links.
   To remove the entry on both machines, revoke on each.
 - `rig-link connect PEER SERVICE` pipes stdin and stdout. Input EOF propagates
