@@ -21,6 +21,8 @@ pub mod cli;
 pub mod detach;
 pub mod holder;
 pub mod paths;
+#[cfg(unix)]
+mod poll;
 pub mod protocol;
 mod pty;
 pub mod state;

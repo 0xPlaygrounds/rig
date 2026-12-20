@@ -30,6 +30,7 @@ mod unix {
     use crate::HoldError;
     use crate::detach::{DetachFilter, FilterOutcome};
     use crate::paths::{HoldLayout, validate_name};
+    use crate::poll::{slot, wait};
     use crate::protocol::{
         ClientFrame, FrameDecoder, ServerFrame, encode_client_frame, encode_data_frame,
     };
@@ -253,33 +254,12 @@ mod unix {
                 }
             }
 
-            let mut pollfds = Vec::with_capacity(3);
-            pollfds.push(libc::pollfd {
-                fd: signals.fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            });
-            let mut sock_events = libc::POLLIN;
-            if !out_queue.is_empty() {
-                sock_events |= libc::POLLOUT;
-            }
-            pollfds.push(libc::pollfd {
-                fd: stream.as_raw_fd(),
-                events: sock_events,
-                revents: 0,
-            });
-            let stdin_idx = if input == Input::Open && !stdin_eof && out_queue.is_empty() {
-                let idx = pollfds.len();
-                pollfds.push(libc::pollfd {
-                    fd: stdin_fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                });
-                Some(idx)
-            } else {
-                None
-            };
-
+            let read_stdin = input == Input::Open && !stdin_eof && out_queue.is_empty();
+            let mut fds = [
+                slot(Some(signals.fd()), true, false),
+                slot(Some(stream.as_raw_fd()), true, !out_queue.is_empty()),
+                slot(read_stdin.then_some(stdin_fd), true, false),
+            ];
             let now = Instant::now();
             let filter_timeout = if input == Input::Open {
                 filter.next_timeout(now)
@@ -287,39 +267,20 @@ mod unix {
                 None
             };
             let write_timeout = deadline.map(|end| end.saturating_duration_since(now));
-            let timeout_ms = match filter_timeout.into_iter().chain(write_timeout).min() {
-                None => -1,
-                Some(dur) => {
-                    let ms = dur.as_millis();
-                    if ms == 0 {
-                        1
-                    } else {
-                        libc::c_int::try_from(ms).unwrap_or(libc::c_int::MAX)
-                    }
-                }
-            };
-
-            let nfds = libc::nfds_t::try_from(pollfds.len()).unwrap_or(libc::nfds_t::MAX);
-            // SAFETY: `pollfds` is a valid mutable slice of `pollfd` structs.
-            let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), nfds, timeout_ms) };
-            if rc == -1 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(HoldError::Io(err));
+            let timeout = filter_timeout
+                .into_iter()
+                .chain(write_timeout)
+                .min()
+                .map(|d| d.max(Duration::from_millis(1)));
+            if !wait(&mut fds, timeout)? {
+                continue;
             }
-
-            if pollfds
-                .first()
-                .is_some_and(|p| (p.revents & libc::POLLIN) != 0)
-            {
+            let [signal, socket, stdin] = fds;
+            if signal.revents & libc::POLLIN != 0 {
                 signals.drain_pipe();
             }
 
-            if let Some(sock_pfd) = pollfds.get(1)
-                && (sock_pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
-            {
+            if socket.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
                 let mut buf = [0u8; 8192];
                 match stream.read(&mut buf) {
                     Ok(0) => return Err(HoldError::Disconnected),
@@ -351,10 +312,7 @@ mod unix {
                 }
             }
 
-            if let Some(idx) = stdin_idx
-                && let Some(pfd) = pollfds.get(idx)
-                && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
-            {
+            if stdin.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
                 let mut buf = [0u8; 4096];
                 // SAFETY: `read` into `buf` on valid `stdin_fd` after `poll` indicated readiness.
                 let n = unsafe { libc::read(stdin_fd, buf.as_mut_ptr().cast(), buf.len()) };

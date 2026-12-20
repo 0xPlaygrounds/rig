@@ -38,6 +38,7 @@ mod unix {
 
     use crate::HoldError;
     use crate::paths::{HoldLayout, parse_socket_name, set_private_file_mode};
+    use crate::poll::slot;
 
     use super::SessionInfo;
 
@@ -75,10 +76,7 @@ mod unix {
         }
     }
 
-    pub(crate) type LockGuard = Binding<File>;
-    type Listener = Binding<UnixListener>;
-
-    impl LockGuard {
+    impl Binding<File> {
         pub(crate) fn acquire(layout: &HoldLayout, name: &str) -> Result<Self, HoldError> {
             let path = layout.lock_path(name)?;
             loop {
@@ -132,10 +130,14 @@ mod unix {
             Ok(true)
         }
 
-        pub(crate) fn bind(&self, path: PathBuf, name: &str) -> Result<Listener, HoldError> {
+        pub(crate) fn bind(
+            &self,
+            path: PathBuf,
+            name: &str,
+        ) -> Result<Binding<UnixListener>, HoldError> {
             self.reclaim(&path, name)?;
             let handle = UnixListener::bind(&path)?;
-            let listener = Listener {
+            let listener = Binding {
                 handle,
                 identity: identity(&path)?,
                 path,
@@ -153,20 +155,16 @@ mod unix {
     }
 
     impl Control {
-        pub(crate) fn poll(&self, listener: &Listener, fds: &mut Vec<libc::pollfd>) {
+        pub(crate) fn poll(&self, listener: &Binding<UnixListener>, fds: &mut Vec<libc::pollfd>) {
             let incoming = std::iter::once(listener.handle.as_raw_fd());
             fds.extend(
                 incoming
                     .chain(self.pending.iter().map(|s| s.as_raw_fd()))
-                    .map(|fd| libc::pollfd {
-                        fd,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    }),
+                    .map(|fd| slot(Some(fd), true, false)),
             );
         }
 
-        pub(crate) fn serve(&mut self, listener: &Listener, attached: bool) -> bool {
+        pub(crate) fn serve(&mut self, listener: &Binding<UnixListener>, attached: bool) -> bool {
             if let Ok((stream, _)) = listener.handle.accept()
                 && stream.set_nonblocking(true).is_ok()
             {
@@ -265,7 +263,7 @@ mod unix {
                     return Err(HoldError::NotFound(name.to_owned()));
                 }
                 layout.ensure_dirs()?;
-                let lock = LockGuard::acquire(layout, name)?;
+                let lock = Binding::acquire(layout, name)?;
                 let reclaimed = lock.reclaim(&control, name)? | lock.reclaim(&terminal, name)?;
                 return if reclaimed {
                     Ok(())
@@ -286,7 +284,7 @@ mod unix {
 }
 
 #[cfg(unix)]
-pub(crate) use unix::{Control, LockGuard};
+pub(crate) use unix::{Binding, Control};
 #[cfg(unix)]
 pub use unix::{list_sessions, stop_session};
 

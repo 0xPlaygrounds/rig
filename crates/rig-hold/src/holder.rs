@@ -81,11 +81,12 @@ mod unix {
 
     use crate::HoldError;
     use crate::paths::{HoldLayout, validate_name};
+    use crate::poll::{slot, wait};
     use crate::protocol::{
         ClientFrame, FrameDecoder, ServerFrame, encode_data_frame, encode_server_frame,
     };
     use crate::pty::PtyChild;
-    use crate::state::{Control, LockGuard};
+    use crate::state::{Binding, Control};
 
     use super::HolderConfig;
 
@@ -358,7 +359,7 @@ mod unix {
         on_ready: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<i32, HoldError> {
         layout.ensure_dirs()?;
-        let lock = LockGuard::acquire(layout, &config.name)?;
+        let lock = Binding::acquire(layout, &config.name)?;
         let admin = lock.bind(layout.control_path(&config.name)?, &config.name)?;
         let listener = lock.bind(layout.socket_path(&config.name)?, &config.name)?;
         let mut signals = SignalGuard::install()?;
@@ -379,13 +380,12 @@ mod unix {
         let mut exit_broadcast_sent = false;
         let mut flush_deadline: Option<Instant> = None;
 
-        let listener_fd = listener.handle.as_raw_fd();
-        let sig_fd = signals.fd();
+        let mut fds = Vec::new();
 
         loop {
             let now = Instant::now();
 
-            // 1. Apply scheduled same-size repaint bounce restoration.
+            // Apply scheduled same-size repaint bounce restoration.
             if let Some(bounce) = &pending_bounce
                 && now >= bounce.deadline
             {
@@ -394,7 +394,7 @@ mod unix {
                 let _ = pty.resize(cols, rows);
             }
 
-            // 2. Escalate graceful stop from SIGHUP to SIGKILL after grace.
+            // Escalate graceful stop from SIGHUP to SIGKILL after grace.
             if let Some(deadline) = stop_kill_deadline
                 && !stop_killed
                 && child_exit.is_none()
@@ -415,8 +415,8 @@ mod unix {
                 exit_drain_deadline = Some(now + EXIT_DRAIN_TIMEOUT);
             }
 
-            // 4. Once child has exited and PTY is drained (EOF or drain deadline),
-            //    broadcast the exit frame to attached clients and flush.
+            // Once child has exited and PTY is drained (EOF or drain deadline),
+            // broadcast the exit frame to attached clients and flush.
             if let Some(code) = child_exit
                 && !exit_broadcast_sent
                 && (pty_eof || exit_drain_deadline.is_some_and(|d| now >= d))
@@ -436,7 +436,7 @@ mod unix {
 
             clients.retain(|c| c.state != ClientState::Closed);
 
-            // 6. Finish once exit frame has been broadcast and flushed (or timed out).
+            // Finish once exit frame has been broadcast and flushed (or timed out).
             if exit_broadcast_sent {
                 let any_pending = clients.iter().any(|c| !c.out_queue.is_empty());
                 if !any_pending || flush_deadline.is_some_and(|d| now >= d) {
@@ -444,13 +444,6 @@ mod unix {
                 }
             }
 
-            // 7. Build pollfd array.
-            let mut pollfds = Vec::with_capacity(3 + clients.len());
-            pollfds.push(libc::pollfd {
-                fd: sig_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            });
             // A closed sender with unread input must stay until the PTY drains.
             // Backpressure new connections too while such senders are waiting.
             let draining = pty_in_buf.len() >= PTY_INPUT_HIGH_WATER
@@ -459,92 +452,49 @@ mod unix {
                     .filter(|c| c.state == ClientState::Draining)
                     .count()
                     >= 16;
-            let listen_idx = if !exit_broadcast_sent && !draining {
-                let idx = pollfds.len();
-                pollfds.push(libc::pollfd {
-                    fd: listener_fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                });
-                Some(idx)
-            } else {
-                None
-            };
-            let pty_idx = if !pty_eof && !exit_broadcast_sent {
-                let mut events = libc::POLLIN;
-                if !pty_in_buf.is_empty() && child_exit.is_none() {
-                    events |= libc::POLLOUT;
-                }
-                let idx = pollfds.len();
-                pollfds.push(libc::pollfd {
-                    fd: pty.master_fd(),
-                    events,
-                    revents: 0,
-                });
-                Some(idx)
-            } else {
-                None
-            };
-            let control_base = pollfds.len();
-            control.poll(&admin, &mut pollfds);
-            let client_base = pollfds.len();
-            for client in &clients {
-                let mut events = 0;
-                if !exit_broadcast_sent && client.can_read(pty_in_buf.len()) {
-                    events |= libc::POLLIN;
-                }
-                if !client.out_queue.is_empty() {
-                    events |= libc::POLLOUT;
-                }
-                pollfds.push(libc::pollfd {
-                    // Observe a hangup even while paused, but only once.
-                    fd: if events == 0 && client.state == ClientState::Draining {
-                        -1
-                    } else {
-                        client.stream.as_raw_fd()
-                    },
-                    events,
-                    revents: 0,
-                });
-            }
+            let listen = !exit_broadcast_sent && !draining;
+            let poll_pty = !pty_eof && !exit_broadcast_sent;
+            fds.clear();
+            fds.extend([
+                slot(Some(signals.fd()), true, false),
+                slot(listen.then_some(listener.handle.as_raw_fd()), true, false),
+                slot(
+                    poll_pty.then_some(pty.master_fd()),
+                    true,
+                    !pty_in_buf.is_empty() && child_exit.is_none(),
+                ),
+            ]);
+            fds.extend(clients.iter().map(|client| {
+                let read = !exit_broadcast_sent && client.can_read(pty_in_buf.len());
+                let write = !client.out_queue.is_empty();
+                // Observe a hangup even while paused, but only once.
+                let watch = read || write || client.state != ClientState::Draining;
+                slot(watch.then_some(client.stream.as_raw_fd()), read, write)
+            }));
+            control.poll(&admin, &mut fds);
 
-            let timeout_ms = next_poll_timeout_ms(
-                now,
+            let timeout = [
                 pending_bounce.as_ref().map(|b| b.deadline),
-                if !stop_killed && child_exit.is_none() {
-                    stop_kill_deadline
-                } else {
-                    None
-                },
-                if !exit_broadcast_sent {
-                    exit_drain_deadline
-                } else {
-                    None
-                },
+                stop_kill_deadline.filter(|_| !stop_killed && child_exit.is_none()),
+                exit_drain_deadline.filter(|_| !exit_broadcast_sent),
                 flush_deadline,
-            );
-
-            let nfds = libc::nfds_t::try_from(pollfds.len()).unwrap_or(libc::nfds_t::MAX);
-            // SAFETY: `pollfds` is a valid mutable slice of `pollfd` structs.
-            let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), nfds, timeout_ms) };
-            if rc == -1 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(HoldError::Io(err));
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|d| d.saturating_duration_since(now));
+            if !wait(&mut fds, timeout)? {
+                continue;
             }
-
-            // 8. Handle signals (SIGCHLD, SIGTERM, SIGINT, SIGHUP).
-            if pollfds
-                .first()
-                .is_some_and(|p| (p.revents & libc::POLLIN) != 0)
-            {
+            let [signal, incoming, pfd, rest @ ..] = fds.as_slice() else {
+                return Err(io::Error::other("missing holder poll slots").into());
+            };
+            // Split before accepting: a new client has no events this turn.
+            let (client_fds, control_fds) = rest.split_at(clients.len());
+            if signal.revents & libc::POLLIN != 0 {
                 signals.drain_pipe();
             }
-            if pollfds
-                .get(control_base..client_base)
-                .is_some_and(|fds| fds.iter().any(|p| p.revents != 0))
+            if control_fds.iter().any(|p| p.revents != 0)
                 && control.serve(
                     &admin,
                     clients.iter().any(|c| c.state == ClientState::Attached),
@@ -557,70 +507,58 @@ mod unix {
                 stop_kill_deadline = Some(Instant::now() + config.stop_grace);
             }
 
-            // 9. Accept new clients.
-            if let Some(idx) = listen_idx
-                && pollfds
-                    .get(idx)
-                    .is_some_and(|p| (p.revents & libc::POLLIN) != 0)
+            // Accept new clients.
+            if incoming.revents & libc::POLLIN != 0
                 && let Ok((stream, _)) = listener.handle.accept()
                 && stream.set_nonblocking(true).is_ok()
             {
                 clients.push(Client::new(stream));
             }
 
-            // 10. Read PTY output and fan out to attached clients (or discard if detached).
-            if let Some(idx) = pty_idx
-                && let Some(pfd) = pollfds.get(idx)
-            {
-                if (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
-                    let mut read_total = 0usize;
-                    let mut buf = [0u8; 8192];
-                    let max_chunk = buf
-                        .len()
-                        .min(config.client_queue_limit.saturating_sub(5).max(1));
-                    while read_total < PTY_READ_BUDGET {
-                        let Some(slice) = buf.get_mut(..max_chunk) else {
+            // Read PTY output and fan out to attached clients (or discard if detached).
+            if (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                let mut read_total = 0usize;
+                let mut buf = [0u8; 8192];
+                let max_chunk = buf
+                    .len()
+                    .min(config.client_queue_limit.saturating_sub(5).max(1));
+                while read_total < PTY_READ_BUDGET {
+                    let Some(slice) = buf.get_mut(..max_chunk) else {
+                        break;
+                    };
+                    match pty.read_nonblocking(slice) {
+                        Ok(0) => {
+                            pty_eof = true;
                             break;
-                        };
-                        match pty.read_nonblocking(slice) {
-                            Ok(0) => {
-                                pty_eof = true;
-                                break;
-                            }
-                            Ok(n) => {
-                                read_total = read_total.saturating_add(n);
-                                let chunk = buf.get(..n).unwrap_or_default();
-                                if clients.iter().any(|c| c.state == ClientState::Attached) {
-                                    let mut wire = Vec::with_capacity(5 + chunk.len());
-                                    encode_data_frame(chunk, &mut wire);
-                                    for client in &mut clients {
-                                        if client.state == ClientState::Attached {
-                                            client
-                                                .enqueue_encoded(&wire, config.client_queue_limit);
-                                        }
+                        }
+                        Ok(n) => {
+                            read_total = read_total.saturating_add(n);
+                            let chunk = buf.get(..n).unwrap_or_default();
+                            if clients.iter().any(|c| c.state == ClientState::Attached) {
+                                let mut wire = Vec::with_capacity(5 + chunk.len());
+                                encode_data_frame(chunk, &mut wire);
+                                for client in &mut clients {
+                                    if client.state == ClientState::Attached {
+                                        client.enqueue_encoded(&wire, config.client_queue_limit);
                                     }
                                 }
                             }
-                            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                            Err(_) => {
-                                // EIO on Linux once every slave fd has closed.
-                                pty_eof = true;
-                                break;
-                            }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            // EIO on Linux once every slave fd has closed.
+                            pty_eof = true;
+                            break;
                         }
                     }
                 }
-                if (pfd.revents & libc::POLLOUT) != 0 && !pty_in_buf.is_empty() {
-                    flush_pty_input(&mut pty, &mut pty_in_buf);
-                }
+            }
+            if (pfd.revents & libc::POLLOUT) != 0 && !pty_in_buf.is_empty() {
+                flush_pty_input(&mut pty, &mut pty_in_buf);
             }
 
-            // 11. Process client reads and writes.
-            for (offset, client) in clients.iter_mut().enumerate() {
-                let Some(pfd) = pollfds.get(client_base + offset) else {
-                    continue;
-                };
+            for (client, pfd) in clients.iter_mut().zip(client_fds) {
                 if (pfd.revents & libc::POLLOUT) != 0 {
                     client.flush_nonblocking();
                 }
@@ -776,28 +714,6 @@ mod unix {
                 Err(_) => {
                     pty_in_buf.clear();
                     break;
-                }
-            }
-        }
-    }
-
-    fn next_poll_timeout_ms(
-        now: Instant,
-        a: Option<Instant>,
-        b: Option<Instant>,
-        c: Option<Instant>,
-        d: Option<Instant>,
-    ) -> libc::c_int {
-        let earliest = [a, b, c, d].into_iter().flatten().min();
-        match earliest {
-            None => -1,
-            Some(deadline) => {
-                let dur = deadline.saturating_duration_since(now);
-                let ms = dur.as_millis();
-                if ms == 0 && deadline > now {
-                    1
-                } else {
-                    libc::c_int::try_from(ms).unwrap_or(libc::c_int::MAX)
                 }
             }
         }

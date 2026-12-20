@@ -8,7 +8,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -429,12 +429,16 @@ done";
 fn slow_client_is_dropped_without_stalling_fast_client() {
     let home = TempRigHome::new("slow");
     let layout = home.layout();
-    // Produce ~1 MiB of output after `go\n` so an unread client overflows both
-    // the kernel Unix socket buffer and the holder's per-client queue.
-    let script = "\
-IFS= read -r go
-dd if=/dev/zero bs=4096 count=256 2>/dev/null | tr '\\0' 'A'
-printf '\\nDONE_BURST\\n'";
+    // Request a full MiB in bounded bursts. The fast reader acknowledges each
+    // burst before the next, so descheduling it cannot make it a second slow client.
+    let script = r#"
+read -r _
+stty -echo
+printf READY
+while read -r cmd && [ "$cmd" = go ]; do
+    printf '%8192s:END' ''
+done
+printf DONE_BURST"#;
     let mut config = HolderConfig::new(
         "slow",
         "sh",
@@ -443,12 +447,27 @@ printf '\\nDONE_BURST\\n'";
     config.client_queue_limit = 16 * 1024;
     let handle = spawn_holder_thread(layout.clone(), config);
 
-    // Slow client connects, sends resize, and never reads.
     let mut slow = connect_client(&layout, "slow", 80, 24);
-    // Fast client connects, triggers the burst, and drains output continuously.
+    assert!(write_client_frame(&mut slow, &ClientFrame::Input(b"ready\n".to_vec())).is_ok());
+    read_until_contains(&mut slow, "READY");
+    // The slow client is now attached and stops reading for the entire burst.
     let mut fast = connect_client(&layout, "slow", 80, 24);
-    assert!(write_client_frame(&mut fast, &ClientFrame::Input(b"go\n".to_vec())).is_ok());
+    let burst = format!("{}:END", " ".repeat(8192));
+    for _ in 0..128 {
+        assert!(write_client_frame(&mut fast, &ClientFrame::Input(b"go\n".to_vec())).is_ok());
+        assert_eq!(read_until_contains(&mut fast, ":END"), burst);
+    }
 
+    // Observe eviction while the program is still waiting for input. Otherwise
+    // the exit flush timeout could close an unbounded queue and mask the bug.
+    let mut slow_bytes = 0;
+    let termination = loop {
+        match read_server_frame(&mut slow) {
+            Ok(Some(ServerFrame::Output(bytes))) => slow_bytes += bytes.len(),
+            other => break other,
+        }
+    };
+    assert!(write_client_frame(&mut fast, &ClientFrame::Input(b"end\n".to_vec())).is_ok());
     let (fast_out, fast_exit) = read_until_exit(&mut fast);
     assert!(
         fast_out.contains("DONE_BURST"),
@@ -457,23 +476,13 @@ printf '\\nDONE_BURST\\n'";
     assert_eq!(fast_exit, Some(0));
     assert!(matches!(handle.join(), Ok(Ok(0))));
 
-    // Drain whatever the kernel buffered for `slow`; it must hit EOF without Exit(0)
-    // because the holder evicted it on queue overflow (or closed it early).
-    let mut saw_exit = false;
-    let mut slow_bytes = 0usize;
-    while let Ok(Some(frame)) = read_server_frame(&mut slow) {
-        match frame {
-            ServerFrame::Output(b) => slow_bytes += b.len(),
-            ServerFrame::Exit(_) => {
-                saw_exit = true;
-                break;
-            }
-        }
-    }
+    // Eviction may interrupt a frame, but must close the slow client without Exit.
     assert!(
-        !saw_exit,
-        "slow client should have been dropped before Exit frame (read {slow_bytes} bytes)"
+        matches!(termination, Ok(None))
+            || matches!(&termination, Err(err) if err.kind() == io::ErrorKind::UnexpectedEof),
+        "expected eviction before program exit, got {termination:?} after {slow_bytes} bytes"
     );
+    assert!((1..128 * burst.len()).contains(&slow_bytes));
 }
 
 #[test]
@@ -781,6 +790,10 @@ fn stop_timeout_leaves_the_owner_in_charge_of_cleanup() -> io::Result<()> {
     owner.lock()?;
     let service = UnixListener::bind(&terminal)?;
     let admin = UnixListener::bind(&control)?;
+    let identity = |path: &Path| fs::symlink_metadata(path).map(|m| (m.dev(), m.ino()));
+    let identities =
+        || -> io::Result<_> { Ok([identity(&terminal)?, identity(&control)?, identity(&lock)?]) };
+    let original = identities()?;
     let result = stop_session(&layout, "wedged", Duration::from_millis(30));
     if !matches!(result, Err(HoldError::Io(ref err)) if matches!(err.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock))
     {
@@ -788,18 +801,35 @@ fn stop_timeout_leaves_the_owner_in_charge_of_cleanup() -> io::Result<()> {
             "expected timeout, got {result:?}"
         )));
     }
-    let _service = UnixStream::connect(&terminal)?;
-    let _admin = UnixStream::connect(&control)?;
-    drop((admin, service));
-    if !matches!(
-        stop_session(&layout, "wedged", IO_TIMEOUT),
-        Err(HoldError::AlreadyHeld(_))
-    ) {
-        return Err(io::Error::other(
-            "reclaimed sockets while the name was locked",
-        ));
+    let probes = [
+        UnixStream::connect(&terminal)?,
+        UnixStream::connect(&control)?,
+    ];
+    drop((service, admin));
+    // A parallel fork can keep a listener alive until exec. Its queued connection
+    // closes only when the last listener copy is gone, leaving a stale socket.
+    for mut probe in probes {
+        probe.set_read_timeout(Some(IO_TIMEOUT))?;
+        match probe.read(&mut [0]) {
+            Ok(0) => {}
+            Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {}
+            Err(err) => return Err(err),
+            Ok(_) => return Err(io::Error::other("unexpected data on listener probe")),
+        }
     }
-    drop(owner);
+    let result = stop_session(&layout, "wedged", IO_TIMEOUT);
+    if !matches!(&result, Err(HoldError::AlreadyHeld(name)) if name == "wedged")
+        || identities()? != original
+        || !matches!(
+            fs::File::open(&lock)?.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        )
+    {
+        return Err(io::Error::other(format!(
+            "expected intact locked session, got {result:?}"
+        )));
+    }
+    owner.unlock()?;
     stop_session(&layout, "wedged", IO_TIMEOUT).map_err(io::Error::other)?;
     if terminal.exists() || control.exists() || lock.exists() {
         return Err(io::Error::other("stale session was not reclaimed"));
