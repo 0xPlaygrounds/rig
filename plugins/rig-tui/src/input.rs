@@ -490,25 +490,29 @@ fn run_queue(
             world.insert_resource(PasteGuard { route, enter });
         }
         world.resource_mut::<FrameKeys>().0 += 1;
-        world.resource_mut::<PendingInput>().0.push(item);
-        let text = main.single(world).ok().map(|input| input.text().to_owned());
-        world.run_schedule(TuiKeys);
-        let mut left = std::mem::take(&mut world.resource_mut::<PendingInput>().0);
-        if world.contains_resource::<Expansion>() {
-            while let Some(next) = world.resource_mut::<Expansion>().0.next() {
-                world.resource_mut::<PendingInput>().0.push(next);
-                world.run_schedule(TuiKeys);
-                // Synthetic input runs after the entire replacement, through filters.
-                left.append(&mut world.resource_mut::<PendingInput>().0);
-            }
-            world.remove_resource::<Expansion>();
-        }
-        if main.single(world).ok().map(Editor::text) != text.as_deref() {
-            for mut transcript in panes.iter_mut(world) {
-                if transcript.selected.is_some() {
-                    transcript.selected = None;
+        let mut next = item;
+        let mut left = Vec::new();
+        loop {
+            world.resource_mut::<PendingInput>().0.push(next);
+            let text = main.single(world).ok().map(|input| input.text().to_owned());
+            world.run_schedule(TuiKeys);
+            if main.single(world).ok().map(Editor::text) != text.as_deref() {
+                for mut transcript in panes.iter_mut(world) {
+                    if transcript.selected.is_some() {
+                        transcript.selected = None;
+                    }
                 }
             }
+            // Synthetic input runs after the entire replacement, through filters.
+            left.append(&mut world.resource_mut::<PendingInput>().0);
+            let Some(mut expansion) = world.get_resource_mut::<Expansion>() else {
+                break;
+            };
+            let Some(item) = expansion.0.next() else {
+                world.remove_resource::<Expansion>();
+                break;
+            };
+            next = item;
         }
         if matches!(dispatch, Dispatch::Paste(_))
             && (world.remove_resource::<PasteGuard>().is_none() || !left.is_empty())

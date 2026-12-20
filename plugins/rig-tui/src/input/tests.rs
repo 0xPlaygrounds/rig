@@ -747,6 +747,21 @@ fn the_transcript_has_the_keys_while_an_item_is_selected_until_typing() {
     select(&mut app);
     press(&mut app, "esc");
     assert_eq!((selected(&app), typed(&app)), (None, "x/".to_owned()));
+
+    // A single replacement can leave the transcript before its last key.
+    select(&mut app);
+    app.add_systems(
+        TuiKeys,
+        (|mut events: ResMut<PendingInput>| {
+            events.0 = ['x', '/']
+                .map(|c| KeyInput::Event(Event::Key(KeyCode::Char(c).into())))
+                .into();
+        })
+        .in_set(InputSystems::Filter),
+    );
+    press(&mut app, "f5");
+    assert_eq!(typed(&app), "x/x/");
+    assert_eq!(app.world().resource::<Searched>().0, 1);
 }
 
 #[test]
