@@ -88,12 +88,8 @@ new agent in the same process with its own conversation.
   sandboxed. Without `cwd` the worker inherits its parent's directory.
   Once assigned, a directory also applies to nested tasks. They cannot
   replace it.
-- By default `task` returns the subagent's id at once. For self-contained
-  work, `join: true` keeps the tool call open until the final report reaches
-  the caller and returns its text. The caller still receives the ordinary
-  report. A question or the end of an intermediate turn does not complete
-  a join. The caller cannot answer questions meanwhile. Failure, stop or
-  intercepted delivery fails the call.
+- `task` returns the subagent's id at once. Its final report arrives as a
+  message, which wakes the caller if its turn has ended.
 - `message` sends one of the model's own subagents a follow-up, which it
   reads with its conversation kept.
 - A subagent can start subagents of its own, as deep as they go.
@@ -165,7 +161,10 @@ failure stands. This policy does not switch the main agent.
 
 ### Watching and stopping them
 
-`/agents` lists each agent's model, state, assigned directory and what it
+`/agents` shows orchestrators and active subagents. It keeps the agent you're
+reading and the path to each visible worker. Use `/agents --all` to browse
+idle or finished workers, or `/agents <id>` to jump directly to one.
+Each row lists the agent's model, state, assigned directory and what it
 and the agents below it spent. With the Activity plugin it shows open tool
 calls by name. Pick an agent to see its transcript and send it a correction
 or follow-up. Subagents and forks add the Agent picker in `/plugins`.
@@ -180,7 +179,7 @@ press Enter to inspect a participant or follow a link and Right to see
 its evidence.
 Select **Links** to filter all current edges by endpoint or relation.
 A pending request is not necessarily blocking the caller. A wait for a
-message and a join for a final report are different links. A parked agent
+message is a link of its own. A parked agent
 may have more than one outstanding request. Follow the links to see held
 work, then choose **Open live conversation** to steer the right worker.
 **History** shows metadata for retained messages, not when they were read.

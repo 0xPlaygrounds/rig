@@ -94,12 +94,13 @@ pub(crate) struct Gesture {
     pub(crate) unit: SelectUnit,
 }
 
-/// The screen, a panel, or one of the view's built-in overlay slots.
+/// The owner of a painted region, stable for the lifetime of the surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SurfaceId {
     Screen,
     Panel(Entity),
-    Overlay(u8),
+    Choice(Entity),
+    Completion,
 }
 
 impl SurfaceId {

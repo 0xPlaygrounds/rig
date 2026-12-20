@@ -3,8 +3,8 @@
 //! turns on then. The build runs as a child process whose latest line of
 //! output is the progress; quitting during the build kills it.
 //!
-//! `/reload` typed while a turn runs is queued: the build starts once no
-//! turn runs, and `/reload cancel` drops it. A plugin
+//! `/reload` waits for running turns and detached calls before the build
+//! and again before restarting, and `/reload cancel` drops it. A plugin
 //! queues one with [`ReloadStatus::ask`], and views read progress from that
 //! resource. A turn started while the build runs delays the restart until it
 //! ends. A stop that reaches an idle agent no agent spawned (Esc in the
@@ -39,7 +39,7 @@ impl Plugin for ReloadPlugin {
         app.add_command(
             "reload",
             "Rebuild what changed and restart with the plugins settings.toml turns on once no \
-             turn runs; `/reload cancel` cancels",
+             turn or background call runs; `/reload cancel` cancels",
             (|In(args): In<CommandArgs>| (args, Rebuild::Build)).pipe(queue),
         );
         app.ensure_plugin(RebuildPlugin);
@@ -76,8 +76,8 @@ pub enum ReloadStatus {
     #[default]
     Idle,
     /// Asked for by `/reload`, `/update` or a plugin, for `agent`, whose
-    /// model is told when the build fails: the build starts once no turn
-    /// runs. `/reload cancel`, `/update cancel` or [`CancelReload`] drops
+    /// model is told when the build fails: the build waits for turns
+    /// and detached calls. `/reload cancel`, `/update cancel` or [`CancelReload`] drops
     /// it.
     Queued {
         /// The agent that asked.
@@ -119,7 +119,7 @@ impl Rebuild {
 }
 
 impl ReloadStatus {
-    /// Queues a reload for `agent` that runs `rebuild` once no turn runs.
+    /// Queues a reload for `agent` that runs `rebuild` when work finishes.
     /// Refused without the launcher, or with a reload queued or running.
     pub fn ask(&mut self, agent: Entity, rebuild: Rebuild) -> Result<(), &'static str> {
         match self {
@@ -132,16 +132,12 @@ impl ReloadStatus {
                 Rebuild::Update => "/update needs the rig launcher: start the agent with `rig`.",
             }),
             ReloadStatus::Queued { rebuild, .. } => Err(match rebuild {
-                Rebuild::Build => {
-                    "A reload is already queued for when no turn runs; /reload cancel cancels it."
-                }
-                Rebuild::Update => {
-                    "An update is already queued for when no turn runs; /update cancel cancels it."
-                }
+                Rebuild::Build => "A reload is already queued; /reload cancel cancels it.",
+                Rebuild::Update => "An update is already queued; /update cancel cancels it.",
             }),
             ReloadStatus::Building { .. } => Err("A rebuild is already running; Esc cancels it."),
             ReloadStatus::Ready => {
-                Err("The rebuild already succeeded; restarting once no turn runs.")
+                Err("The rebuild already succeeded; restarting when work finishes.")
             }
         }
     }
@@ -173,10 +169,24 @@ impl LauncherFile {
 #[reflect(Event, Clone, Debug, Default)]
 pub struct CancelReload;
 
+// A detached call outlives its turn, but exit still cancels it. Use the
+// same boundary when queuing, starting the build and committing the restart.
+#[derive(bevy_ecs::system::SystemParam)]
+struct LiveWork<'w, 's> {
+    turns: Query<'w, 's, (), With<TurnOf>>,
+    background: rig_ecs::turn::BackgroundWork<'w, 's>,
+}
+
+impl LiveWork<'_, '_> {
+    fn is_empty(&self) -> bool {
+        self.turns.is_empty() && self.background.is_empty()
+    }
+}
+
 /// Queues `rebuild` for `/reload` or `/update`, or cancels on `cancel`.
 fn queue(
     In((args, rebuild)): In<(CommandArgs, Rebuild)>,
-    turns: Query<(), With<TurnOf>>,
+    work: LiveWork,
     mut status: ResMut<ReloadStatus>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
@@ -191,13 +201,13 @@ fn queue(
     }
     let notice = match (asked, rebuild) {
         // The build starts this frame, with its own notice.
-        (Ok(()), _) if turns.is_empty() => return,
+        (Ok(()), _) if work.is_empty() => return,
         (Ok(()), Rebuild::Build) => {
-            "A turn is running: the agent rebuilds and restarts once no turn runs. \
+            "Work is running: the agent rebuilds and restarts once turns and background calls finish. \
              /reload cancel cancels it."
         }
         (Ok(()), Rebuild::Update) => {
-            "A turn is running: rig updates and restarts once no turn runs. \
+            "Work is running: rig updates and restarts once turns and background calls finish. \
              /update cancel cancels it."
         }
         (Err(why), _) => why,

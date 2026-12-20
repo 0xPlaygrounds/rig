@@ -365,7 +365,7 @@ impl KeyBinding {
 pub struct KeyPressed {
     /// The binding.
     pub entity: Entity,
-    /// The shown agent, if any.
+    /// The agent shown at press time, also for the matching release.
     pub agent: Option<Entity>,
     /// Whether the key was let go rather than pressed.
     pub released: bool,

@@ -4366,7 +4366,8 @@ struct Delivery {
 #[test]
 fn a_message_names_the_turn_it_went_with_and_starts_its_first_call() {
     let mut app = app();
-    let model = Model::from_stream_turns([reply(&[("look", "l1")]), answer("done")]);
+    let model =
+        Model::from_stream_turns([reply(&[("look", "l1")]), answer("done"), answer("read")]);
     let read_only = ToolOptions {
         footprint: Some(Touches::Reads(Scope::Anything)),
     };
@@ -4387,9 +4388,13 @@ fn a_message_names_the_turn_it_went_with_and_starts_its_first_call() {
                 }
             },
         )
-        // A message that steers the turn while its tool call runs.
+        // A message that steers the turn as its tool call answers: the
+        // result goes with the turn's next call, and the message, accepted
+        // after that call was built, with the one after.
         .add_observer(
-            |call: On<Add<ToolRequest>>, calls: Query<&ForAgent>, mut commands: Commands| {
+            |call: On<Add<Outcome>>,
+             calls: Query<&ForAgent, With<ToolRequest>>,
+             mut commands: Commands| {
                 if let Ok(&ForAgent(agent)) = calls.get(call.entity) {
                     commands.trigger(Deliver::new(agent, "and then", DeliveryMode::Steer));
                 }
@@ -4423,9 +4428,9 @@ fn a_message_names_the_turn_it_went_with_and_starts_its_first_call() {
         "both went with the one turn"
     );
     assert_ne!(steering, first);
-    // The turn's first call is the message's work; the next is the agent's.
+    // The turn's first call is the message's work; the next are the agent's.
     let first_call = message.map(|(id, _)| id);
-    assert_eq!(delivery.parents, [first_call, Some(task)]);
+    assert_eq!(delivery.parents, [first_call, Some(task), Some(task)]);
     // A user's message keeps its title, and goes to the model as typed.
     let conversation = app.world().get::<Conversation>(agent);
     let author = conversation.and_then(|conversation| conversation.author(0));

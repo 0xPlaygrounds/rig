@@ -27,11 +27,11 @@ fn text(reload: &ReloadStatus) -> String {
         ReloadStatus::Queued {
             rebuild: Rebuild::Build,
             ..
-        } => "Reload queued: once no turn runs (/reload cancel)".to_owned(),
+        } => "Reload queued: waiting for work (/reload cancel)".to_owned(),
         ReloadStatus::Queued {
             rebuild: Rebuild::Update,
             ..
-        } => "Update queued: once no turn runs (/update cancel)".to_owned(),
+        } => "Update queued: waiting for work (/update cancel)".to_owned(),
         ReloadStatus::Ready => "Reloading: restarting…".to_owned(),
         // The launcher's phase, then cargo's latest line.
         ReloadStatus::Building { latest } => format!(

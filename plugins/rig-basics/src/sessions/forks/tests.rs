@@ -441,6 +441,71 @@ fn r1_sessionless_front_refuses_fork_even_with_session_resources() {
     assert!(!picker);
 }
 
+#[test]
+fn detached_call_blocks_session_switch_extraction_and_rewind() {
+    use rig_harness_test_support::{app_in, calls, scratch_home};
+
+    let home = scratch_home("branch-detached");
+    let (id, _) = need_ok!(home.new_session());
+    let (mut app, wakes) = app_in(&home, &id);
+    let model = Model::from_stream_turns([
+        calls("c1", "wait", serde_json::json!({})),
+        reply("Waiting."),
+    ]);
+    app.insert_resource(scripted_models([("test/model", &model)]))
+        .add_plugins((
+            AgentPlugin,
+            SessionLogPlugin,
+            crate::sessions::SessionsPlugin,
+            ForksPlugin,
+        ))
+        .init_resource::<Ended>()
+        .add_observer(log_ended)
+        .add_plugins(NudgePlugin {
+            after: std::time::Duration::ZERO,
+        })
+        .add_open_tool(
+            "wait",
+            "Wait.",
+            ToolOptions::default(),
+            |called: On<ToolCalled<serde_json::Value>>, mut commands: Commands| {
+                commands.entity(called.call).insert(Waiting);
+            },
+        );
+    let agent = spawn_root(app.world_mut(), ModelChoice("test/model".into())).id();
+    app.finish();
+    app.update();
+    ask(&mut app, &wakes, (agent, "Wait."), 1);
+    app.update();
+    let world = app.world_mut();
+    assert!(world.query::<&TurnOf>().iter(world).next().is_none());
+    assert_eq!(
+        need_ok!(world.query::<&Detached>().single(world)).agent(),
+        agent
+    );
+    let other = spawn_root(world, AgentId("other".into())).id();
+    for (who, command) in [(other, "new"), (other, "resume previous"), (agent, "fork")] {
+        let mut recalls = world.resource::<Messages<Recalled>>().get_cursor_current();
+        world.trigger(RunCommand::new(who, command));
+        world.flush();
+        let refused = recalls
+            .read(world.resource::<Messages<Recalled>>())
+            .filter_map(|recall| recall.why.as_deref())
+            .any(|why| why.contains("background"));
+        assert!(refused, "{command}");
+    }
+    let first = need!(world.get::<Conversation>(agent).and_then(|c| c.id(0)));
+    let mut notices = world.resource::<Messages<Notice>>().get_cursor_current();
+    rewind_at(world, agent, first);
+    assert!(
+        notices
+            .read(world.resource::<Messages<Notice>>())
+            .any(|n| n.text.contains("background"))
+    );
+    drop(app);
+    assert!(std::fs::remove_dir_all(home.root()).is_ok());
+}
+
 fn extraction_fixture(name: &str) -> io::Result<(Home, App, Entity)> {
     let home = rig_harness_test_support::scratch_home(name);
     let (id, _) = home.new_session()?;

@@ -172,10 +172,10 @@ fn forward(stderr: ChildStderr, lines: Sender<String>, wake: Wake) {
     wake.wake();
 }
 
-/// Starts the queued reload's build once no turn runs.
+/// Starts the queued reload's build once turns and background calls have finished.
 fn start_queued_reload(
     mut status: ResMut<ReloadStatus>,
-    turns: Query<(), With<TurnOf>>,
+    work: super::LiveWork,
     wake: Res<Wake>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
@@ -183,7 +183,7 @@ fn start_queued_reload(
     let ReloadStatus::Queued { agent, rebuild } = *status else {
         return;
     };
-    if !turns.is_empty() {
+    if !work.is_empty() {
         return;
     }
     *status = ReloadStatus::Idle;
@@ -328,15 +328,15 @@ fn drain_reload(
     launcher::inform_build_failure(&mut commands, build.agent, text);
 }
 
-/// Exits to reload once the build is ready and no turn runs, at most once.
+/// Exits to reload once the build is ready and turns and background calls have finished, at most once.
 fn finish_reload(
     status: Res<ReloadStatus>,
-    turns: Query<(), With<TurnOf>>,
+    work: super::LiveWork,
     mut exiting: Local<bool>,
     reason: Option<Res<ExitReason>>,
     mut commands: Commands,
 ) {
-    if !*exiting && reason.is_none() && *status == ReloadStatus::Ready && turns.is_empty() {
+    if !*exiting && reason.is_none() && *status == ReloadStatus::Ready && work.is_empty() {
         *exiting = true;
         commands.trigger(Exit(ExitReason::Reload));
     }

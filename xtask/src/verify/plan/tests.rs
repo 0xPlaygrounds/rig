@@ -208,6 +208,23 @@ fn a_launcher_change_runs_the_process_tests() {
 }
 
 #[test]
+fn holder_process_tests_run_on_macos_beside_the_normal_linux_suite() {
+    let id = "holder-process-tests";
+    assert_eq!(checks::job(id), "macos");
+    for path in [
+        "crates/rig-hold/src/pty.rs",
+        "crates/rig-hold/tests/pressure.rs",
+    ] {
+        let plan = planned(&[path]);
+        assert!(plan.contains_key(id));
+        assert!(packages(&plan, "tests").contains_key("rig-hold"));
+        assert!(!plan.contains_key("process-tests"));
+    }
+    assert!(!planned(&["crates/rig-cli/src/run.rs"]).contains_key(id));
+    assert!(!planned(&["crates/rig-qdrant/src/lib.rs"]).contains_key(id));
+}
+
+#[test]
 fn the_plan_round_trips_through_its_ci_encoding() {
     let plan = planned(&["crates/rig-qdrant/src/lib.rs"]);
     assert_eq!(decode(&encode(&plan)).unwrap(), plan);

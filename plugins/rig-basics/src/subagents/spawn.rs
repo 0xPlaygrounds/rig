@@ -9,11 +9,10 @@ use rig_core::effect::EffectKind;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::join::Join;
 use super::tools::{MESSAGE, WAIT};
 use super::{
-    Awaiting, Environment, Helper, Lifecycle, ORIGIN, Peers, Request, SubagentsPlugin, Subtask,
-    answered, refused,
+    Awaiting, Environment, Helper, Lifecycle, ORIGIN, Peers, SubagentsPlugin, Subtask, answered,
+    refused,
 };
 use rig_ecs::session_log::Never;
 use rig_harness::prelude::*;
@@ -158,13 +157,12 @@ pub(super) struct TaskCall {
     pub(super) id: RequestId,
     /// The model or tool defaults to mention on refusal.
     pub(super) defaulted: bool,
-    pub(super) join: Option<Entity>,
 }
 
 /// On a subagent just spawned: its first message, sent once the other
 /// subagents spawned with it are there too, so that it names its peers.
 #[derive(Component)]
-pub(super) struct Brief(pub(super) Deliver, pub(super) Option<Entity>);
+pub(super) struct Brief(pub(super) Deliver);
 
 pub(super) fn add(app: &mut App) {
     app.keeps_saved::<Once>()
@@ -221,7 +219,6 @@ fn spawn_requested(
         &mut Decision,
     )>,
     parents: Query<Parent>,
-    callers: Query<&ForAgent, ToolCalls>,
     workspace: Res<ProjectWorkspace>,
     tools: Query<&ToolDef>,
     wake: Res<Wake>,
@@ -241,15 +238,6 @@ fn spawn_requested(
     let Ok(from) = parents.get(parent) else {
         return refuse("its parent is not an agent".to_owned());
     };
-    let joining = task.and_then(|task| task.join);
-    if let Some(call) = joining
-        && !callers.get(call).is_ok_and(|of| of.0 == parent)
-    {
-        return refuse("A joined task cannot change its parent".into());
-    }
-    if joining.is_some() && request.role != Role::Task {
-        return refuse("A joined task must return a report".into());
-    }
     let briefless = request.role == Role::Task && request.brief.trim().is_empty();
     if request.title.trim().is_empty() || briefless {
         return refuse(
@@ -314,19 +302,6 @@ fn spawn_requested(
                 Some(call) => call.id.clone(),
                 None => RequestId(format!("{SUBAGENT}-{}", effect.id())),
             };
-            if let Some(call) = joining {
-                commands.entity(call).try_insert((
-                    super::Awaits(child.id()),
-                    Join {
-                        request: Request {
-                            id: asked.clone(),
-                            to: id.clone(),
-                        },
-                        spawned: false,
-                        result: None,
-                    },
-                ));
-            }
             Some(Awaiting::ask(&mut commands, parent, &id, asked))
         }
         Role::Helper => {
@@ -339,11 +314,7 @@ fn spawn_requested(
     if !brief.is_empty() {
         let author = Author::agent(from.id.clone(), asked);
         let brief = Deliver::new(child.id(), brief, DeliveryMode::Queue);
-        let mut brief = brief.with_author(author);
-        if joining.is_some() {
-            brief.message.text_mut().push_str("\n\nYour parent is blocked on this report. Do not wait on it. Report any blockers in your final answer.");
-        }
-        child.insert(Brief(brief, joining));
+        child.insert(Brief(brief.with_author(author)));
     }
     let environment = request.environment.as_deref().map(str::trim);
     let environment = environment.or(from.environment.map(|known| known.0.as_str()));
@@ -375,13 +346,13 @@ fn answer_task(
         Option<&SpawnedAgent>,
     )>,
     agents: Query<(&AgentId, &ReasoningSetting)>,
-    mut calls: Query<(&mut Decision, Option<&mut Join>), ToolCalls>,
+    mut calls: Query<&mut Decision, ToolCalls>,
 ) {
     let Ok((request, outcome, of, &ForAgent(parent), task, agent)) = requests.get(settled.entity)
     else {
         return;
     };
-    let Ok((mut call, join)) = calls.get_mut(of.parent()) else {
+    let Ok(mut call) = calls.get_mut(of.parent()) else {
         return;
     };
     let child = agent.and_then(|agent| agents.get(agent.0).ok());
@@ -396,16 +367,6 @@ fn answer_task(
         _ => "",
     };
     let output = match (&outcome.0, child.map(|(id, _)| id)) {
-        (Ok(_), Some(_)) if task.join.is_some() => match join {
-            Some(mut join) => {
-                join.spawned = true;
-                let Some(result) = join.result.take() else {
-                    return;
-                };
-                result
-            }
-            None => refused("The joined worker is unavailable.".into()),
-        },
         (Ok(_), Some(id)) => answered(format!(
             "Started subagent `{}` on \"{}\". It works in the background; its report will \
              arrive as a message when it is done. Continue it with `message`; /agents shows \

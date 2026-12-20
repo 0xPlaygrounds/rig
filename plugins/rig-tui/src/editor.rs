@@ -248,6 +248,17 @@ impl Editor {
         }
     }
 
+    /// Switch the underlying draft, leaving a question's editor bound to its question.
+    pub(crate) fn replace_draft(&mut self, text: String, cursor: usize) {
+        if let Mode::Answering { draft, .. } = &mut self.mode {
+            *draft = text;
+        } else {
+            self.mode = Mode::Composing;
+            self.show(text);
+            self.set_cursor(cursor);
+        }
+    }
+
     /// Records `text`, which the caller sent, for the history, after what
     /// the editor dropped before it.
     pub(crate) fn sent(&mut self, text: String) {

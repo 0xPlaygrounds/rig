@@ -1,0 +1,22 @@
+[package]
+name = "rig-link"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Authenticated streams between Rig Unix sockets over iroh"
+
+[lints]
+workspace = true
+
+[target.'cfg(unix)'.dependencies]
+anyhow.workspace = true
+base64.workspace = true
+getrandom = { workspace = true, features = ["std"] }
+hex.workspace = true
+iroh.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+subtle.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "time"] }

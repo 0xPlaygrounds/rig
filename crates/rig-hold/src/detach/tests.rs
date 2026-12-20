@@ -1,0 +1,84 @@
+use std::time::{Duration, Instant};
+
+use super::{DETACH_BYTE, DETACH_WINDOW, DetachFilter, FilterOutcome};
+
+#[test]
+fn normal_bytes_pass_through_immediately() {
+    let mut filter = DetachFilter::new();
+    let t0 = Instant::now();
+    assert_eq!(
+        filter.feed(b"hello", t0),
+        FilterOutcome::Forward(b"hello".to_vec())
+    );
+    assert_eq!(filter.next_timeout(t0), None);
+}
+
+#[test]
+fn double_ctrl_backslash_within_window_detaches_without_forwarding() {
+    let mut filter = DetachFilter::new();
+    let t0 = Instant::now();
+    assert_eq!(
+        filter.feed(&[DETACH_BYTE], t0),
+        FilterOutcome::Forward(Vec::new())
+    );
+    assert!(filter.next_timeout(t0).is_some());
+
+    let t1 = t0 + Duration::from_millis(500);
+    assert_eq!(
+        filter.feed(&[DETACH_BYTE], t1),
+        FilterOutcome::Detach(Vec::new())
+    );
+    assert_eq!(filter.next_timeout(t1), None);
+}
+
+#[test]
+fn double_ctrl_backslash_in_single_chunk_detaches_preserving_prefix() {
+    let mut filter = DetachFilter::new();
+    let t0 = Instant::now();
+    assert_eq!(
+        filter.feed(&[b'x', DETACH_BYTE, DETACH_BYTE, b'y'], t0),
+        FilterOutcome::Detach(vec![b'x'])
+    );
+}
+
+#[test]
+fn single_ctrl_backslash_followed_by_other_byte_forwards_both() {
+    let mut filter = DetachFilter::new();
+    let t0 = Instant::now();
+    assert_eq!(
+        filter.feed(&[DETACH_BYTE], t0),
+        FilterOutcome::Forward(Vec::new())
+    );
+    let t1 = t0 + Duration::from_millis(100);
+    assert_eq!(
+        filter.feed(b"a", t1),
+        FilterOutcome::Forward(vec![DETACH_BYTE, b'a'])
+    );
+    assert_eq!(filter.next_timeout(t1), None);
+}
+
+#[test]
+fn expired_ctrl_backslash_flushes_and_second_starts_new_window() {
+    let mut filter = DetachFilter::new();
+    let t0 = Instant::now();
+    assert_eq!(
+        filter.feed(&[DETACH_BYTE], t0),
+        FilterOutcome::Forward(Vec::new())
+    );
+    let t1 = t0 + DETACH_WINDOW;
+    assert_eq!(filter.flush_expired(t1), Some(DETACH_BYTE));
+    assert_eq!(filter.next_timeout(t1), None);
+
+    // Feed after window elapsed without explicit flush first.
+    let t2 = t1 + Duration::from_millis(10);
+    assert_eq!(
+        filter.feed(&[DETACH_BYTE], t2),
+        FilterOutcome::Forward(Vec::new())
+    );
+    let t3 = t2 + DETACH_WINDOW + Duration::from_millis(1);
+    assert_eq!(
+        filter.feed(&[DETACH_BYTE], t3),
+        FilterOutcome::Forward(vec![DETACH_BYTE])
+    );
+    assert!(filter.next_timeout(t3).is_some());
+}

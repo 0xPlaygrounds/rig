@@ -6,8 +6,8 @@
 //! it, and there are no subagents.
 //!
 //! - `task` spawns a child with its own model, reasoning setting, tools,
-//!   [`WorkDir`] (`cwd`) and [`Environment`]. It answers with the id or,
-//!   with `join: true`, waits for the final report. A `[subagent_fallback]`
+//!   [`WorkDir`] (`cwd`) and [`Environment`]. It answers with the id; the
+//!   final report arrives as a message. A `[subagent_fallback]`
 //!   route may explicitly authorize another bridge model on spent quota;
 //!   a call that names no model or tools gets the [`SubagentDefaults`] of
 //!   the `[subagents]` settings table, as `task`'s description says;
@@ -103,7 +103,6 @@ use crate::approval::ApprovalPlugin;
 #[cfg(feature = "tui")]
 mod agents;
 mod fallback;
-mod join;
 mod lifecycle;
 #[cfg(feature = "tui")]
 mod looks;
@@ -144,7 +143,6 @@ impl Plugin for SubagentsPlugin {
         spawn::add(app);
         tools::add(app);
         lifecycle::add(app);
-        join::add(app);
         fallback::add(app);
         #[cfg(feature = "tui")]
         looks::add(app);
@@ -266,7 +264,8 @@ pub struct Environment(pub String);
 #[component(immutable)]
 #[reflect(Component, Clone, Debug)]
 pub enum Lifecycle {
-    /// A turn of it runs, or its task is about to start one.
+    /// A turn runs, its task is about to start one, or a background
+    /// call still owes it a result.
     Working,
     /// One agent whose report can carry it on. [`Awaiting`] holds the
     /// full set of outstanding requests. It reports nothing meanwhile.
@@ -277,7 +276,7 @@ pub enum Lifecycle {
     Finished(String),
 }
 
-/// On an open `wait` or joined `task` call: the agent it waits for.
+/// On an open `wait` call: the agent it waits for.
 #[derive(Component, Reflect, Debug)]
 #[reflect(Component)]
 #[relationship(relationship_target = AwaitedBy)]

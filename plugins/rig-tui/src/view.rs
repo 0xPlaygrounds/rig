@@ -5,6 +5,7 @@
 //! where it is scrolled, and the recent notices ([`Notices`]), which a
 //! reload keeps in the session's [`PluginData`] for the build it starts.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use bevy_ecs::message::MessageCursor;
@@ -21,7 +22,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use super::complete::CompletionState;
 use super::editor::{Editor, MainEditor};
 use super::jsonl::{self, Kept};
-use super::keys::KeyPress;
+use super::keys::{KeyPress, KeyPressed};
 use super::pane::{PaneState, TranscriptPane, TranscriptSource};
 use super::selection::{ClickStreak, Selection, Surfaces};
 use super::transcript::ShownEntries;
@@ -39,6 +40,7 @@ const KEPT_NOTICES: usize = 200;
 /// for the build a reload starts, until it reads them.
 const NOTICES_FILE: &str = "tui/notices.jsonl";
 
+pub(crate) mod positions;
 /// The file of the session's [`PluginData`] that keeps what was typed and
 /// not sent for the build a reload starts.
 const DRAFT_FILE: &str = "tui/draft.txt";
@@ -65,6 +67,8 @@ pub(crate) struct TuiView {
     pub(crate) queue: Vec<Entity>,
     /// The keys pressed so far of a binding of several.
     pub(crate) pending: Vec<KeyPress>,
+    /// A release belongs to the binding that saw the press, even across focus changes.
+    pub(crate) held: HashMap<KeyPress, KeyPressed>,
     /// A refused command put back in the input: sent again unchanged, it
     /// goes to the model as a message. Forgotten once the input changes.
     pub(crate) refused: Option<String>,
@@ -79,7 +83,7 @@ pub(crate) struct TuiView {
 }
 
 /// An item of a transcript, as plugins name it.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum TranscriptItem {
     /// A message, by id.
     Message(MessageId),
@@ -107,7 +111,7 @@ pub enum TranscriptItem {
 /// call by its place, which a reply that repeats a provider's call id does
 /// not share; a call still streaming in, which has none yet, by its
 /// position among the streaming reply's calls.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum CallItem {
     /// A call of a reply of the shown conversation.
     Reply(CallRef),
@@ -735,26 +739,37 @@ pub(crate) fn load_draft(
     }
 }
 
-/// Shows the agent a [`ShowAgent`] names: the panes of the shown agent follow
-/// its newest output.
+/// Move the editor and transcript together, before another key or ScrollTo can arrive.
 pub(crate) fn on_focus(
     focus: On<ShowAgent>,
-    agents: Query<(), With<Agent>>,
+    agents: Query<&AgentId, With<Agent>>,
     mut shown: ResMut<ShownAgent>,
     mut view: ResMut<TuiView>,
-    mut panes: Query<(&TranscriptPane, &mut PaneState)>,
+    positions: Option<ResMut<positions::AgentPositions>>,
+    mut input: Query<&mut Editor, With<MainEditor>>,
+    mut panes: Query<(&TranscriptPane, &mut PaneState, Has<crate::MainPane>)>,
 ) {
-    if !agents.contains(focus.entity) || shown.0 == Some(focus.entity) {
+    let Ok(id) = agents.get(focus.entity) else {
+        return;
+    };
+    if shown.0 == Some(focus.entity) {
         return;
     }
     shown.0 = Some(focus.entity);
-    let following = panes
-        .iter_mut()
-        .filter(|(pane, _)| matches!(pane.source, TranscriptSource::Shown));
-    for (_, mut state) in following {
-        state.scroll.follow();
-    }
     view.completion.close();
+    let mut main = None;
+    for (pane, mut state, primary) in &mut panes {
+        if matches!(pane.source, TranscriptSource::Shown) {
+            if primary && positions.is_some() {
+                main = Some(state);
+            } else {
+                state.scroll.follow();
+            }
+        }
+    }
+    if let (Some(mut positions), Ok(mut input)) = (positions, input.single_mut()) {
+        positions.switch(id.clone(), &mut input, main.as_deref_mut(), &mut view);
+    }
 }
 
 /// Scrolls the pane a [`ScrollTo`] names to its item, which the next frame

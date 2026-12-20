@@ -130,9 +130,25 @@ pub enum Placement {
     /// Rows at the bottom of the screen, under the input box, such as a row
     /// of suggestions; several stack in the order spawned.
     BelowInput(Constraint),
+    /// The whole screen above the [`BelowInput`](Self::BelowInput) panels,
+    /// covering the transcript, input and side panels while leaving panels
+    /// below the input visible; drawn under [`Over`](Self::Over),
+    /// [`Corner`](Self::Corner), [`Within`](Self::Within) and the view's own
+    /// overlays.
+    Cover,
     /// A box centred over the whole screen, drawn over everything but the
     /// view's own overlays (the picker and the completion list).
     Over {
+        /// Its width.
+        width: Constraint,
+        /// Its height.
+        height: Constraint,
+    },
+    /// A box in the bottom right corner of what the other panels leave:
+    /// over the transcript and above the input, such as a list of commands
+    /// that grows upward. Drawn over the panels as an [`Over`](Self::Over)
+    /// box is, and no larger than what they leave.
+    Corner {
         /// Its width.
         width: Constraint,
         /// Its height.
@@ -152,6 +168,24 @@ pub enum Placement {
         /// How many columns.
         of: u16,
     },
+}
+
+impl Placement {
+    /// Whether a [`Cover`](Self::Cover) drawn last among covers hides this
+    /// placement. Panels below the input lie outside the covered area.
+    pub fn hidden_by_top_cover(self) -> bool {
+        !matches!(self, Self::BelowInput(_)) && self.layer(None) <= Self::Cover.layer(None)
+    }
+
+    pub(crate) fn layer(self, picker: Option<Entity>) -> u8 {
+        match self {
+            Self::Cover => 1,
+            Self::Over { .. } | Self::Corner { .. } => 2,
+            Self::Within { panel, .. } if Some(panel) == picker => 4,
+            Self::Within { .. } => 3,
+            _ => 0,
+        }
+    }
 }
 
 /// Where a [`TuiPanel`] is drawn this frame and what was drawn there. The
@@ -243,11 +277,13 @@ pub(super) fn below_rows(asked: impl IntoIterator<Item = u16>, mut room: u16) ->
 /// Lays the panels out on `screen`, in the order given, in these steps:
 /// 1. those below the input, stacked at the bottom while what they leave
 ///    keeps the rows the others fit their content in and [`MIN_TRANSCRIPT`];
-/// 2. each side panel takes its side of what is left (one that fits its
+/// 2. a `Cover` panel takes everything above those below the input;
+/// 3. each side panel takes its side of what is left (one that fits its
 ///    content as many rows as that takes);
-/// 3. an `Over` box goes over the screen;
-/// 4. those that take the `Rest` share what is left;
-/// 5. those `Within` another take their column of it, or of a box of
+/// 4. an `Over` box goes over the screen;
+/// 5. those that take the `Rest` share what is left, and a `Corner` box
+///    takes its bottom right corner;
+/// 6. those `Within` another take their column of it, or of a box of
 ///    `boxes` (the picker shown).
 pub(super) fn lay_out<'a>(
     panels: impl Iterator<Item = (Entity, &'a TuiPanel, Option<u16>, Mut<'a, PanelCanvas>)>,
@@ -271,8 +307,9 @@ pub(super) fn lay_out<'a>(
     let total: u16 = below_rows.iter().sum();
     let [mut main, mut below] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(total)]).areas(screen);
+    let above_below = main;
     let mut below_rows = below_rows.into_iter();
-    let (mut rest, mut within) = (Vec::new(), Vec::new());
+    let (mut rest, mut within, mut corners) = (Vec::new(), Vec::new(), Vec::new());
     let mut areas: Vec<(Entity, Rect)> = boxes.to_vec();
     for (entity, panel, fits, mut canvas) in panels {
         let fit = |size| fits.map_or(size, Constraint::Length);
@@ -285,6 +322,11 @@ pub(super) fn lay_out<'a>(
                 within.push((panel, (part, of), canvas));
                 continue;
             }
+            Placement::Corner { width, height } => {
+                corners.push((entity, (width, height), canvas));
+                continue;
+            }
+            Placement::Cover => above_below,
             Placement::Over { width, height } => screen.centered(width, height),
             Placement::BelowInput(_) => {
                 let rows = below_rows.next().unwrap_or(0);
@@ -311,6 +353,12 @@ pub(super) fn lay_out<'a>(
             }
         };
         // Drawing changes only the buffer: not a change to redraw for.
+        canvas.bypass_change_detection().reset(area);
+        areas.push((entity, area));
+    }
+    for (entity, (width, height), mut canvas) in corners {
+        let [_, column] = Layout::horizontal([Constraint::Min(0), width]).areas(main);
+        let [_, area] = Layout::vertical([Constraint::Min(0), height]).areas(column);
         canvas.bypass_change_detection().reset(area);
         areas.push((entity, area));
     }

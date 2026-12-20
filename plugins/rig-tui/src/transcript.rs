@@ -1351,17 +1351,20 @@ fn wrap_marked(
 
 /// Where the transcript is scrolled: following its bottom, or held at the
 /// row the user scrolled to, which then stays put as rows arrive below.
-#[derive(Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Scroll {
     /// The row held at the top of the screen; `None` follows the bottom.
     held: Option<Held>,
     /// Rows the keys moved the view since the last frame, up positive.
+    #[serde(skip)]
     moved: isize,
     /// An item to go to at the next frame, and which row of it.
+    #[serde(skip)]
     jump: Option<(TranscriptItem, ItemRow)>,
 }
 
 /// The top row of a view scrolled up.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Held {
     /// Its index in the whole transcript.
     top: usize,

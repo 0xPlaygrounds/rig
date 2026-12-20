@@ -85,7 +85,10 @@ pub use crossterm;
 pub use editor::{Editor, MainEditor};
 pub use hints::{AppKeyHintsExt, HintWhen, KeyHint};
 pub use history::{HistorySystems, PromptHistory, Sent};
-pub use input::{InputContext, InputSystems, KeyInput, PendingInput, TuiKeys};
+pub use input::{
+    CommandPrefix, ForwardInput, InputBatch, InputContext, InputSystems, KeyInput, PendingInput,
+    PrepareInput, TuiKeys, cancel_key_sequence, dispatch_input, refresh_input,
+};
 pub use keys::{
     AppKeyBindingsExt, InputAction, KeyBinding, KeyFocus, KeyPress, KeyPressed, KeyScope, Keys,
     run_command,
@@ -111,6 +114,7 @@ pub use terminal::{
 };
 pub use theme::Theme;
 pub use transcript::{PastEffects, Replaced};
+pub use view::positions::AgentPositions;
 pub use view::{
     CallItem, DrawnLine, DrawnRow, DrawnTranscript, Highlight, ItemRow, LineSpan, MarkIn, RowWrap,
     ScrollTo, ShowAgent, TextMark, TranscriptItem, TranscriptView,
@@ -189,6 +193,8 @@ impl Plugin for TuiViewPlugin {
             .init_resource::<PromptHistory>()
             .init_resource::<TerminalFocus>()
             .init_resource::<PendingInput>()
+            .init_resource::<input::FrameKeys>()
+            .add_systems(First, input::reset_budget)
             .init_resource::<selection::ClickClock>()
             .init_resource::<InputContext>()
             .add_message::<RequestRedraw>()
@@ -201,10 +207,19 @@ impl Plugin for TuiViewPlugin {
                 TuiKeys,
                 (
                     HistorySystems::Seed,
-                    InputSystems::Filter,
+                    PrepareInput,
+                    InputSystems::Filter.run_if(input::fresh_key),
+                    ForwardInput,
                     InputSystems::Dispatch,
                 )
                     .chain(),
+            )
+            .add_systems(
+                TuiKeys,
+                input::route_first
+                    .after(InputSystems::Filter)
+                    .before(ForwardInput)
+                    .run_if(not(resource_exists::<input::PasteGuard>)),
             )
             .add_systems(PreUpdate, input::run_keys)
             .add_systems(
@@ -277,9 +292,28 @@ pub fn add_view(app: &mut App) {
             Startup,
             (
                 view::load_notices,
-                view::load_draft,
+                view::load_draft.run_if(not(resource_exists::<AgentPositions>)),
                 keys::tell_refused.after(view::load_notices),
             ),
+        )
+        .add_systems(
+            PostStartup,
+            view::positions::load_draft.run_if(resource_exists::<AgentPositions>),
+        )
+        .add_systems(
+            PreUpdate,
+            view::positions::sync_position
+                .before(input::run_keys)
+                .run_if(resource_exists::<AgentPositions>),
+        )
+        .add_systems(
+            input::ReconcileInput,
+            (
+                pick::queue_choices,
+                pick::mark_highlighted,
+                input::note_input_context,
+            )
+                .chain(),
         )
         .add_systems(TuiKeys, history::seed_shown.in_set(HistorySystems::Seed))
         .add_systems(
@@ -299,7 +333,13 @@ pub fn add_view(app: &mut App) {
         .add_systems(
             TuiKeys,
             (
-                input::note_input_context.before(InputSystems::Filter),
+                input::note_input_context
+                    .after(PrepareInput)
+                    .before(InputSystems::Filter),
+                input::protect_paste
+                    .after(ForwardInput)
+                    .before(InputSystems::Dispatch)
+                    .run_if(resource_exists::<input::PasteGuard>),
                 input::read_input.in_set(InputSystems::Dispatch),
                 // The next key of the frame acts on the list for what this
                 // one typed.
@@ -313,9 +353,7 @@ pub fn add_view(app: &mut App) {
                 // its picker, its notices and a refusal come back in this
                 // frame, and so does a question asked there.
                 (
-                    (pick::queue_choices, pick::mark_highlighted)
-                        .chain()
-                        .in_set(ChoiceSystems),
+                    input::refresh_input.in_set(ChoiceSystems),
                     pick::follow_previews,
                     keys::arm_inline_keys,
                     view::collect_notices,
@@ -344,7 +382,9 @@ pub fn add_view(app: &mut App) {
                     .run_if(any_match_filter::<(With<RunInTerminal>, Without<TerminalExit>)>)
                     .before(TuiSystems::Layout),
                 transcript::note_effects.in_set(TuiSystems::Prepare),
-                input::note_input_context.in_set(TuiSystems::Prepare),
+                input::note_input_context
+                    .in_set(TuiSystems::Prepare)
+                    .after(PrepareInput),
                 input::show_copied
                     .run_if(resource_exists_and_changed::<view::TuiView>)
                     .in_set(StatusSystems::Show),
@@ -372,7 +412,10 @@ pub fn add_view(app: &mut App) {
         )
         .add_systems(
             Last,
-            view::keep_draft
+            (
+                view::keep_draft.run_if(not(resource_exists::<AgentPositions>)),
+                view::positions::keep_draft.run_if(resource_exists::<AgentPositions>),
+            )
                 .in_set(bevy_app::OnAppExitSystems)
                 .run_if(on_message::<AppExit>),
         )

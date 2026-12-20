@@ -164,6 +164,8 @@ exclude = [
     # Only the generated changelogs remain.
     "crates/rig-vad",
     "crates/rig-tungstenite",
+    # A prototype built as a user plugin, in a workspace of its own for now.
+    "plugins/rig-voice",
     # Data/infra dirs under examples/ that are not Cargo packages.
     "examples/documents",
     "examples/otel",
@@ -293,6 +295,7 @@ fastembed = { version = "4.5", default-features = false }
 fastrand = "2"
 futures = "0.3"
 futures-timer = "3"
+getrandom = "0.4"
 glob = "0.3"
 google-cloud-auth = "1"
 # 1.15: `streaming::ResponseStream`.
@@ -306,6 +309,7 @@ google-cloud-aiplatform-v1 = { version = "1.17", default-features = false, featu
     "default-rustls-provider",
     "prediction-service",
 ] }
+hex = "0.4"
 hmac = "0.13"
 http = "1"
 http-body = "1"
@@ -316,6 +320,7 @@ ignore = "0.4.25"
 # Decodes the JPEG frames of rig-candle's pose test and example.
 image = { version = "0.25.10", default-features = false }
 indexmap = "2"
+iroh = { version = "1.7", default-features = false, features = ["tls-ring"] }
 lancedb = { version = "0.30", default-features = false }
 libc = "0.2.186"
 log = "0.4"
@@ -354,6 +359,7 @@ url = "2"
 # Decoding the user and password of a session database URL.
 percent-encoding = "2"
 rusqlite = "0.32"
+rustix = "1.1.4"
 scylla = "1"
 schemars = "1"
 serde = "1.0.181"
@@ -373,10 +379,12 @@ serde_path_to_error = "0.1"
 sqlite-vec = "0.1"
 # Members name the features they use; the defaults add macros, migrations and `any`.
 sqlx = { version = "0.9", default-features = false }
+subtle = "2.6"
 # At least 3.2.5: earlier releases no longer build against the newest
 # `surrealdb-core` their requirement accepts.
 surrealdb = "3.3.5"
 syn = "3"
+tempfile = "3"
 term_size = "0.3"
 testcontainers = "0.28.0"
 textwrap = "0.16"
@@ -403,6 +411,8 @@ tracing-subscriber = "0.3"
 unicode-segmentation = "1.13"
 unicode-width = "0.2"
 uuid = "1"
+# The workspace pane ignores OSC titles. Keep the parser’s bounded scratch buffer.
+vt100 = { version = "0.18.1", default-features = false }
 wasm-bindgen-futures = "0.4"
 wasm-bindgen = "0.2"
 web-time = "1"

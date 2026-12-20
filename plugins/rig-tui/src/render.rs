@@ -29,9 +29,7 @@ use super::hints::KeyHint;
 use super::input::InputContext;
 use super::keys::KeyFocus;
 use super::pane::{PaneState, TranscriptPane};
-use super::panel::{
-    self, PanelCanvas, Placement, RedrawArea, RequestRedraw, TerminalSize, TuiPanel,
-};
+use super::panel::{self, PanelCanvas, RedrawArea, RequestRedraw, TerminalSize, TuiPanel};
 use super::pick::{
     ChoiceAction, Choices, InlineStrip, Item, Listing, PickerInput, Row, detail_column,
 };
@@ -909,14 +907,7 @@ pub(crate) fn render(
         .iter()
         .find(|(_, c, _)| !c.in_input())
         .map(|(e, ..)| e);
-    // The panels at the sides, then the boxes over the screen, then those
-    // within another, those within the picker over it.
-    let layer = |panel: &TuiPanel| match panel.placement {
-        Placement::Over { .. } => 1,
-        Placement::Within { panel, .. } if Some(panel) == picker => 3,
-        Placement::Within { .. } => 2,
-        _ => 0,
-    };
+    let layer = |panel: &TuiPanel| panel.placement.layer(picker);
     let keyed = state
         .editor()
         .and_then(|e| panels.get(e).ok())
@@ -924,7 +915,7 @@ pub(crate) fn render(
     let mut panels: Vec<_> = panels.iter().collect();
     let order = |entity| panel::spawn_order(ticks.this_run(), &spawns, entity);
     panels.sort_by_key(|(entity, panel, _)| (layer(panel), order(*entity)));
-    let split = panels.partition_point(|(_, panel, _)| layer(panel) < 3);
+    let split = panels.partition_point(|(_, panel, _)| layer(panel) < 4);
     let (under, over_picker) = panels.split_at(split);
     // The question the editor with the keys holds the answer to.
     let edit = state.answering().and_then(|ask| choices.shown(ask));
@@ -963,19 +954,19 @@ pub(crate) fn render(
         // own bookkeeping, not a change to redraw for.
         let shown = picker.and_then(|picker| {
             let (_, choosing, preview) = showing.get_mut(picker).ok()?;
-            Some((choices.shown(picker)?, choosing, preview))
+            Some((picker, choices.shown(picker)?, choosing, preview))
         });
         let mut over = body.into_iter().collect::<Vec<_>>();
-        surfaces
-            .0
-            .extend(body.map(|area| (SurfaceId::Overlay(0), area)));
+        if let Some((ask, area)) = state.answering().zip(body) {
+            surfaces.0.push((SurfaceId::Choice(ask), area));
+        }
         match (shown, view.completion.open(), keyed) {
-            (Some((shown, mut choosing, preview)), ..) => {
+            (Some((picker, shown, mut choosing, preview)), ..) => {
                 let preview = preview.zip(frame_layout.picker);
                 let choosing = choosing.bypass_change_detection();
                 let area = draw_choice(frame, &theme, choosing, &shown, preview);
                 over.push(area);
-                surfaces.0.push((SurfaceId::Overlay(1), area));
+                surfaces.0.push((SurfaceId::Choice(picker), area));
                 if side_by_side(&shown, preview) {
                     for panel in over_picker {
                         copy(frame, panel, &mut surfaces);
@@ -984,7 +975,7 @@ pub(crate) fn render(
             }
             (None, Some(completion), Some(at)) if focus.0.is_none() => {
                 if let Some(area) = draw_completion(frame, &theme, completion, at) {
-                    surfaces.0.push((SurfaceId::Overlay(2), area));
+                    surfaces.0.push((SurfaceId::Completion, area));
                     over.push(area);
                 }
             }
@@ -1000,7 +991,14 @@ pub(crate) fn render(
         let pane = |entity: Option<Entity>| panes.get(entity?).ok();
         let buffer = frame.buffer_mut();
         match &view.selection {
-            Some(Selection::Dragging(drag)) | Some(Selection::CopyPending(drag)) => {
+            // A disappearing cover must not turn a drag into a copy from
+            // whatever panel happens to be underneath on release.
+            Some(Selection::Dragging(drag) | Selection::CopyPending(drag))
+                if view.surfaces.surface_at(drag.from) != surfaces.surface_at(drag.from) =>
+            {
+                view.bypass_change_detection().selection = None;
+            }
+            Some(Selection::Dragging(drag) | Selection::CopyPending(drag)) => {
                 let hit = pane(surfaces.panel_at(drag.from));
                 let resolved = drag.resolve(buffer, &surfaces, hit);
                 if let Some(resolved) = &resolved {
@@ -1228,7 +1226,9 @@ fn draw_choice(
     );
     // Room for the body, the typed line and the rows, up to 3/4 of the
     // screen.
-    let wanted = body.len() + usize::from(!body.is_empty()) + 1 + rows.len() + 2;
+    // The list reserves one row even when filtering hides every item.
+    let list_rows = rows.len().max(1);
+    let wanted = body.len() + usize::from(!body.is_empty()) + 1 + list_rows + 2;
     let height = u16::try_from(wanted)
         .unwrap_or(u16::MAX)
         .min(area.height.saturating_mul(3) / 4)
@@ -1248,7 +1248,7 @@ fn draw_choice(
     let inner = theme.raised("").inner(popup);
     // The body takes what the typed line, a gap and the list's least
     // leave, and scrolls when that is not all of it.
-    let list_least = rows.len().clamp(1, LEAST_LIST);
+    let list_least = list_rows.min(LEAST_LIST);
     let room = usize::from(inner.height).saturating_sub(2 + list_least);
     let body_height = body.len().min(room);
     choosing.scroll = choosing.scroll.min(body.len() - body_height);
@@ -1264,7 +1264,8 @@ fn draw_choice(
     }
     let enter_ticks = (shown.keys.iter())
         .any(|(code, action)| *code == KeyCode::Enter && *action == ChoiceAction::Tick);
-    if shown.ticks && !enter_ticks {
+    let unmatched = rows.is_empty() && !choosing.filter.trim().is_empty();
+    if shown.ticks && !enter_ticks && !unmatched {
         keys.push("Tab ticks");
     }
     // A picker whose Enter ticks closes only to say what to do next.
@@ -1273,6 +1274,7 @@ fn draw_choice(
     } else {
         ("Enter picks", "Esc closes")
     };
+    let enter = if unmatched { "Backspace edits" } else { enter };
     let width = usize::from(inner.width);
     let tree = shown.tree();
     // A tree's rows start with a fold mark, `▸ ` or `▾ `, or room for one.
@@ -1286,9 +1288,9 @@ fn draw_choice(
     };
     if more.is_some() {
         keys.push("← hides more");
-    } else if tree {
+    } else if !unmatched && tree {
         keys.push("→ opens ← closes");
-    } else if shown.items.iter().any(says_more) {
+    } else if !unmatched && shown.items.iter().any(says_more) {
         keys.push("→ shows more");
     }
     let title = theme.raised(shown.title);
@@ -1318,6 +1320,10 @@ fn draw_choice(
     frame.render_widget(Paragraph::new(body).scroll((scroll, 0)), body_area);
     let typed_text = shown.typed(&choosing.filter);
     frame.render_widget(Line::from(format!("› {typed_text}▏")), typed);
+    if unmatched {
+        frame.render_widget(Line::from("No matches").dim(), list);
+        return boxed.map_or(popup, |(whole, ..)| whole);
+    }
     // A branch is drawn open while the row after it sits under it.
     let opens = |at: usize, index: usize| matches!(rows.get(at + 1), Some(Row::Item(next)) if shown.parent(*next) == Some(index));
     let items: Vec<Line<'static>> = (rows.iter().enumerate())

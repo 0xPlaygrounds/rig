@@ -33,6 +33,8 @@ fn start(
         .add_plugins((AgentPlugin, SessionLogPlugin, PickPlugin, SteerQueuePlugin))
         .add_open_tool("shell", "Run a command.", ToolOptions::default(), shell)
         .init_resource::<Shells>()
+        .init_resource::<Thinking>()
+        .add_systems(AgentPass, think.in_set(Stage::Gate))
         .init_resource::<Ended>()
         .add_observer(log_ended);
     collect::<Recalled>(&mut app);
@@ -103,75 +105,118 @@ fn typed(app: &mut App) -> String {
         .unwrap_or_default()
 }
 
+/// Whether the model is thinking: while it is, each of its calls is held
+/// before it starts, as a reply that takes as long as the test needs.
+#[derive(Resource, Default)]
+struct Thinking(bool);
+
+/// A hold [`think`] put on a model call.
+#[derive(Component)]
+struct Thought;
+
+fn think(
+    calls: Query<Entity, (ReadyToStart, With<TurnCall>, Without<Holds>)>,
+    thinking: Res<Thinking>,
+    mut commands: Commands,
+) {
+    for call in calls.iter().filter(|_| thinking.0) {
+        commands.spawn((HoldOf(call), Thought));
+    }
+}
+
+/// The model starts thinking (`true`), or answers what it was asked.
+fn thinking(app: &mut App, on: bool) {
+    let world = app.world_mut();
+    world.resource_mut::<Thinking>().0 = on;
+    if !on {
+        let mut holds = world.query_filtered::<Entity, With<Thought>>();
+        let holds: Vec<_> = holds.iter(world).collect();
+        for hold in holds {
+            world.despawn(hold);
+        }
+    }
+}
+
 /// Steering, queueing, editing, reordering, interrupting and restarting,
 /// as the spec's scripted test runs them.
 #[test]
 fn steer_queue_edit_interrupt_and_restart() {
     let model = Model::from_stream_turns([
         calls("c1", "shell", serde_json::json!({})),
+        reply("switching to v2"),
         reply("done 1"),
         calls("c2", "shell", serde_json::json!({})),
         reply("done 2"),
         reply("docs updated"),
         reply("version bumped"),
-        calls("c3", "shell", serde_json::json!({})),
+        reply("on it"),
         reply("done 5"),
-        calls("c4", "shell", serde_json::json!({})),
         reply("kept"),
-        calls("c5", "shell", serde_json::json!({})),
+        calls("c3", "shell", serde_json::json!({})),
     ]);
     let store = MemoryStore::default();
     let (mut app, wakes, agent) = start(&store, &model);
     let shells = |n: usize| move |world: &World| world.resource::<Shells>().0.len() >= n;
     let ended = |n: usize| move |world: &World| world.resource::<Ended>().0.len() >= n;
 
-    // Enter while the shell runs steers: the shell finishes, and the next
-    // request ends with its result, then the user's message.
+    // Enter while the shell runs steers at once: nothing waits for the
+    // shell. The next request ends with a receipt for the running call,
+    // not its result, then the user's message, and the shell is not
+    // stopped.
     type_and(&mut app, "start", "enter");
     run_until(&mut app, &wakes, shells(1));
     type_and(&mut app, "use the v2 API", "enter");
-    app.update();
-    assert_eq!(
-        pending(&mut app, agent),
-        [("use the v2 API".to_owned(), PendingKind::Steer)]
-    );
-    finish_shell(&mut app, 0);
     run_until(&mut app, &wakes, ended(1));
-    let said = request(&model, 1);
-    // The tool's own result ("ok", not stopped), then the user's message.
-    let ends = last(&said);
-    let result = ends.find("text: \"ok\"");
-    let steered = ends.find("use the v2 API");
-    assert!(result.zip(steered).is_some_and(|(r, s)| r < s), "{said:?}");
-    assert!(!ends.contains("interrupted"), "{said:?}");
     assert!(pending(&mut app, agent).is_empty());
+    let said = request(&model, 1);
+    let ends = said.join("\n");
+    let receipt = ends.find("Not finished yet");
+    let steered = ends.find("use the v2 API");
+    assert!(receipt.zip(steered).is_some_and(|(r, s)| r < s), "{said:?}");
+    assert!(!ends.contains("text: \"ok\""), "{said:?}");
+    assert!(!ends.contains("interrupted"), "{said:?}");
+    // The shell ends later: its result is a message of its own, which the
+    // agent takes a turn to read.
+    assert_eq!(model.request_count(), 2);
+    finish_shell(&mut app, 0);
+    run_until(&mut app, &wakes, ended(2));
+    let said = request(&model, 2);
+    assert!(
+        last(&said).contains("finished") && last(&said).contains("ok"),
+        "{said:?}"
+    );
 
     // Alt+Enter queues: each queued message is a later turn of its own,
-    // in order, after the turn's answer.
+    // in order, after the turn's answer. Queueing frees nothing: the turn
+    // waits for its shell.
     type_and(&mut app, "next task", "enter");
     run_until(&mut app, &wakes, shells(2));
     type_and(&mut app, "then update docs", "alt+enter");
     type_and(&mut app, "and bump version", "alt+enter");
     app.update();
     assert_eq!(pending(&mut app, agent).len(), 2);
+    assert_eq!(model.request_count(), 4);
     finish_shell(&mut app, 1);
-    run_until(&mut app, &wakes, ended(4));
-    assert_eq!(model.request_count(), 6);
+    run_until(&mut app, &wakes, ended(5));
+    assert_eq!(model.request_count(), 7);
+    let fourth = request(&model, 4);
     assert!(
-        last(&request(&model, 3)).contains("Tool"),
-        "the turn ends first"
+        last(&fourth).contains("text: \"ok\""),
+        "the turn ends first: {fourth:?}"
     );
-    let third = request(&model, 4);
-    assert!(last(&third).contains("then update docs"), "{third:?}");
-    assert!(third.iter().all(|m| !m.contains("and bump version")));
-    let fourth = request(&model, 5);
-    assert!(last(&fourth).contains("and bump version"), "{fourth:?}");
+    let fifth = request(&model, 5);
+    assert!(last(&fifth).contains("then update docs"), "{fifth:?}");
+    assert!(fifth.iter().all(|m| !m.contains("and bump version")));
+    let sixth = request(&model, 6);
+    assert!(last(&sixth).contains("and bump version"), "{sixth:?}");
     assert!(pending(&mut app, agent).is_empty());
 
-    // A queued message selected in the strip, edited to "X" and turned to
-    // steer reaches the running turn's next request.
+    // Only the model's own reply makes a steering message wait. While it
+    // thinks, a queued message selected in the strip, edited to "X" and
+    // turned to steer is pending for the turn's next request.
+    thinking(&mut app, true);
     type_and(&mut app, "long job", "enter");
-    run_until(&mut app, &wakes, shells(3));
+    app.update();
     type_and(&mut app, "draft", "alt+enter");
     press(&mut app, "up e");
     assert_eq!(typed(&mut app), "draft");
@@ -190,20 +235,30 @@ fn steer_queue_edit_interrupt_and_restart() {
     app.update();
     let steer = |text: &str| (text.to_owned(), PendingKind::Steer);
     assert_eq!(pending(&mut app, agent), [steer("Y"), steer("X")]);
-    finish_shell(&mut app, 2);
-    run_until(&mut app, &wakes, ended(5));
-    let said = request(&model, 7);
+    assert_eq!(model.request_count(), 7, "the model is still thinking");
+    thinking(&mut app, false);
+    run_until(&mut app, &wakes, ended(6));
+    // The reply it was thinking of answers "long job" alone; the turn
+    // carries on with the two, in the new order.
+    assert_eq!(model.request_count(), 9);
+    let asked = request(&model, 7);
+    assert!(last(&asked).contains("long job"), "{asked:?}");
+    assert!(asked.iter().all(|m| !m.contains("\"Y\"")), "{asked:?}");
+    let said = request(&model, 8);
     let (y, x) = (last(&said).find("\"Y\""), last(&said).find("\"X\""));
     assert!(y.zip(x).is_some_and(|(y, x)| y < x), "{said:?}");
+    assert!(pending(&mut app, agent).is_empty());
 
     // Esc with a steering message pending: it stays pending, not handed
     // back, and the next turn starts with it.
+    let before = model.request_count();
+    thinking(&mut app, true);
     type_and(&mut app, "again", "enter");
-    run_until(&mut app, &wakes, shells(4));
+    app.update();
     type_and(&mut app, "keep this", "enter");
     app.update();
     press(&mut app, "esc");
-    run_until(&mut app, &wakes, ended(6));
+    run_until(&mut app, &wakes, ended(7));
     app.update();
     assert_eq!(
         pending(&mut app, agent),
@@ -211,16 +266,22 @@ fn steer_queue_edit_interrupt_and_restart() {
     );
     assert!(app.world().resource::<Collected<Recalled>>().0.is_empty());
     assert!(typed(&mut app).is_empty());
+    thinking(&mut app, false);
     type_and(&mut app, "go on", "enter");
-    run_until(&mut app, &wakes, ended(7));
-    let said = request(&model, 9);
+    run_until(&mut app, &wakes, ended(8));
+    assert_eq!(
+        model.request_count(),
+        before + 1,
+        "the stopped turn asked nothing"
+    );
+    let said = request(&model, before);
     assert!(last(&said).contains("keep this\\n\\ngo on"), "{said:?}");
     assert!(pending(&mut app, agent).is_empty());
 
     // Queued during a turn, then the process dies: after the restart the
     // message is pending, and was never sent.
     type_and(&mut app, "final", "enter");
-    run_until(&mut app, &wakes, shells(5));
+    run_until(&mut app, &wakes, shells(3));
     type_and(&mut app, "later", "alt+enter");
     app.update();
     drop(app);
@@ -239,6 +300,38 @@ fn steer_queue_edit_interrupt_and_restart() {
         sent.iter()
             .all(|request| !format!("{request:?}").contains("later"))
     );
+}
+
+/// A queued message waits for the turn's answer; turned to steer while the
+/// tool still runs, it goes at once.
+#[test]
+fn a_queued_message_turned_to_steer_does_not_wait_for_the_tool() {
+    let model = Model::from_stream_turns([
+        calls("c1", "shell", serde_json::json!({})),
+        reply("changed course"),
+    ]);
+    let store = MemoryStore::default();
+    let (mut app, wakes, agent) = start(&store, &model);
+    type_and(&mut app, "start", "enter");
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Shells>().0.is_empty()
+    });
+    type_and(&mut app, "other way", "alt+enter");
+    app.update();
+    assert_eq!(
+        pending(&mut app, agent),
+        [("other way".to_owned(), PendingKind::Queued)]
+    );
+    assert_eq!(model.request_count(), 1);
+    press(&mut app, "up t esc");
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Ended>().0.is_empty()
+    });
+    assert!(pending(&mut app, agent).is_empty());
+    let said = request(&model, 1).join("\n");
+    let receipt = said.find("Not finished yet");
+    let steered = said.find("other way");
+    assert!(receipt.zip(steered).is_some_and(|(r, s)| r < s), "{said}");
 }
 
 rig_defaults_test_support::stages_ordered_test!(SteerQueuePlugin);

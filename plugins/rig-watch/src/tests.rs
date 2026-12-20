@@ -216,3 +216,88 @@ fn an_idle_agent_is_woken_by_the_file_it_watches_also_after_a_restart() {
     );
     fs::remove_dir_all(dir).ok();
 }
+
+/// The calls of `slow` still open, for the test to answer.
+#[derive(Resource, Default)]
+struct SlowCalls(Vec<Entity>);
+
+#[derive(Deserialize, JsonSchema)]
+struct Nothing {}
+
+/// Keeps a `slow` call open, as a long shell command stays open.
+fn slow(called: On<ToolCalled<Nothing>>, mut open: ResMut<SlowCalls>) {
+    open.0.push(called.call);
+}
+
+/// Arming touches no file, so it does not wait behind a command the agent
+/// left running, and the watch fires while that command still runs.
+#[test]
+fn a_watch_is_armed_beside_a_call_left_running_in_the_background() {
+    let dir = scratch_dir("rig-watch-beside");
+    let report = dir.join("report");
+    let report = report.to_string_lossy();
+    let arming = json!({ "add": [{ "label": "report", "kind": "exists", "path": &*report }] });
+    let model = Model::from_stream_turns([
+        calls("s1", "slow", json!({})),
+        calls("w1", NAME, arming),
+        reply("Armed."),
+        reply("Seen."),
+        reply("Built."),
+    ]);
+    let (mut app, wakes) = app_on(&MemoryStore::default());
+    app.add_plugins((AgentPlugin, SessionLogPlugin, WatchPlugin))
+        .add_plugins(NudgePlugin {
+            after: Duration::ZERO,
+        })
+        .init_resource::<SlowCalls>()
+        // As a shell command is: it may change anything.
+        .add_open_tool("slow", "Slow.", ToolOptions::default(), slow);
+    app.finish();
+    app.update();
+    let world = app.world_mut();
+    let agent = world.query_filtered::<Entity, With<Agent>>().single(world);
+    let agent = agent.unwrap_or(Entity::PLACEHOLDER);
+    if let Some(connection) = connect(&model) {
+        world.entity_mut(agent).insert(connection);
+    }
+    let ask = Deliver::new(
+        agent,
+        "Build, and wait for the report.",
+        DeliveryMode::Queue,
+    );
+    app.world_mut().trigger(ask);
+    settle(&mut app, &wakes, agent, &model, 3);
+
+    // The build still runs, and the watch was taken, not queued behind it.
+    let building = app.world().resource::<SlowCalls>().0.clone();
+    let open = |world: &World| {
+        building
+            .iter()
+            .all(|call| world.get::<Settled>(*call).is_none())
+    };
+    assert!(!building.is_empty() && open(app.world()));
+    let armed = app.world().get::<Watching>(agent).map(|w| w.active);
+    assert_eq!(armed, Some(true));
+    let read = format!("{:?}", model.requests().last());
+    assert!(read.contains("Watching 1 thing"), "{read}");
+
+    assert!(fs::write(&*report, "done").is_ok());
+    later(&mut app);
+    settle(&mut app, &wakes, agent, &model, 4);
+    let read = format!("{:?}", model.requests().last());
+    assert!(read.contains("report: exists"), "{read}");
+    assert!(open(app.world()), "the build is not disturbed");
+
+    for call in &building {
+        if let Some(mut decision) = app.world_mut().get_mut::<Decision>(*call) {
+            decision.decide(
+                Decider::plugin("test"),
+                ToolResult::success("BUILT".to_owned().into()),
+            );
+        }
+    }
+    settle(&mut app, &wakes, agent, &model, 5);
+    let read = format!("{:?}", model.requests().last());
+    assert_eq!(read.matches("BUILT").count(), 1, "{read}");
+    fs::remove_dir_all(dir).ok();
+}

@@ -17,7 +17,7 @@ impl Plugin for UpdatePlugin {
         app.add_command(
             "update",
             "Reinstall rig with cargo (from crates.io, or the checkout it was installed from), \
-             build the agent with it and restart once no turn runs; `/update cancel` cancels",
+             build the agent with it and restart when work finishes; `/update cancel` cancels",
             (|In(args): In<CommandArgs>| (args, Rebuild::Update)).pipe(super::queue),
         );
         app.ensure_plugin(super::RebuildPlugin);

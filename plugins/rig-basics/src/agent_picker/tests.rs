@@ -19,7 +19,7 @@ use rig_harness_test_support::{
 use rig_tui::{ShowAgent, TuiTestScreen};
 
 use super::*;
-use crate::test_support::{need, run_cmd};
+use crate::test_support::{need, need_ok, run_cmd};
 
 fn picker_app(with_pick: bool) -> App {
     let mut app = App::new();
@@ -353,4 +353,96 @@ fn withdrawing_a_link_invalidates_even_a_delayed_pick_on_a_live_endpoint() {
     world.despawn(fact);
     choose(world, "assigned");
     assert!(!picker_labels(world).iter().any(|l| l.contains("Open live")));
+}
+
+#[test]
+fn inactive_history_does_not_stand_between_orchestrators() {
+    use rig_ecs::spawn::{AgentSpec, Origin, spawn};
+    let model = Model::from_stream_turns([reply("unused")]);
+    let (mut app, _wakes) = on(&MemoryStore::default(), &model);
+    app.insert_resource(TuiTestScreen::new(100, 20));
+    tui_view(&mut app);
+    app.add_plugins((PickPlugin, AgentPickerPlugin));
+    let world = app.world_mut();
+    let first = spawn_root(world, (Name::new("first"), AgentId("aaa".into()))).id();
+    let second = spawn_root(world, (Name::new("second"), AgentId("bbb".into()))).id();
+    let mut worker = None;
+    for n in 0..50 {
+        let child = need_ok!(spawn(
+            world,
+            Origin::ChildOf(first),
+            AgentSpec {
+                name: format!("helper {n}"),
+                ..Default::default()
+            }
+        ));
+        worker = Some(child);
+        if n % 2 == 0 {
+            world
+                .entity_mut(child)
+                .insert(Lifecycle::Finished("done".into()));
+        }
+    }
+    app.finish();
+    app.cleanup();
+    app.update();
+    app.world_mut().trigger(ShowAgent { entity: first });
+    app.world_mut().trigger(RunCommand::new(first, "agents"));
+    app.update();
+    assert_eq!(picker_labels(app.world_mut()).len(), 2);
+    press(&mut app, "down enter");
+    assert_eq!(shown(&app), Some(second));
+    app.world_mut()
+        .trigger(RunCommand::new(second, "agents --all"));
+    app.update();
+    assert_eq!(picker_labels(app.world_mut()).len(), 52);
+    press(&mut app, "esc");
+
+    // The highlighted worker finishes while the picker is open. Enter
+    // must still open that worker, not the next orchestrator.
+    let worker = need!(worker);
+    let turn = app.world_mut().spawn(TurnOf(worker)).id();
+    app.world_mut().trigger(RunCommand::new(second, "agents"));
+    app.update();
+    press(&mut app, "up");
+    app.world_mut().despawn(turn);
+    app.update();
+    press(&mut app, "enter");
+    assert_eq!(shown(&app), Some(worker));
+}
+
+#[test]
+fn agents_keeps_the_path_to_live_and_shown_workers() {
+    use rig_ecs::spawn::{AgentSpec, Origin, spawn};
+    let mut app = picker_app(false);
+    let world = app.world_mut();
+    let root = spawn_root(world, Name::new("root")).id();
+    let child = need_ok!(spawn(world, Origin::ChildOf(root), AgentSpec::default()));
+    let leaf = need_ok!(spawn(world, Origin::ChildOf(child), AgentSpec::default()));
+    world.entity_mut(leaf).insert(Lifecycle::WaitingOn(root));
+    run_cmd(world, root, "agents");
+    assert_eq!(picker_labels(world).len(), 3);
+    world
+        .entity_mut(leaf)
+        .insert(Lifecycle::Finished("done".into()));
+    app.update();
+    assert_eq!(picker_labels(app.world_mut()).len(), 1);
+    let turn = app.world_mut().spawn(TurnOf(leaf)).id();
+    app.update();
+    assert_eq!(picker_labels(app.world_mut()).len(), 3);
+    app.world_mut().despawn(turn);
+    app.update();
+    let world = app.world_mut();
+    let id = need!(world.get::<AgentId>(leaf)).0.clone();
+    run_cmd(world, root, &format!("agents {id}"));
+    assert_eq!(world.resource::<ShownAgent>().0, Some(leaf));
+    run_cmd(world, leaf, "agents");
+    let picker = need!(
+        world
+            .query::<&Picker>()
+            .iter(world)
+            .find(|p| p.agent == Some(leaf))
+    );
+    assert_eq!(picker.items.len(), 3);
+    assert_eq!(picker.selected, 2);
 }

@@ -43,6 +43,7 @@ use rig_core::catalog::closest_name;
 use rig_ecs::StopTurnsOnExit;
 use rig_ecs::agent::{RunTools, TurnOf};
 use rig_ecs::inbox::Incoming;
+use rig_ecs::nudge::NudgePlugin;
 use rig_ecs::restore::{CarryOn, Restored};
 use rig_ecs::retry::RetryPolicy;
 use rig_ecs::stage::{AgentLoop, Effect, Outcome, Settled, Started};
@@ -188,12 +189,17 @@ impl Default for RetrySettings {
 struct ToolsSettings {
     /// Calls of one unavailable tool name in a turn that fail the turn.
     max_unavailable_calls: std::num::NonZeroU32,
+    /// Seconds a tool call may be unfinished before its agent is nudged:
+    /// its reply's unfinished calls then go on in the background
+    /// ([`NudgePlugin`]).
+    patience_secs: u64,
 }
 
 impl Default for ToolsSettings {
     fn default() -> Self {
         Self {
             max_unavailable_calls: UnavailableCalls::default().0,
+            patience_secs: 15,
         }
     }
 }
@@ -221,6 +227,9 @@ impl Plugin for RunPlugin {
             .world()
             .resource::<ToolsSettings>();
         app.insert_resource(UnavailableCalls(tools.max_unavailable_calls));
+        app.add_plugins(NudgePlugin {
+            after: std::time::Duration::from_secs(tools.patience_secs),
+        });
         start(app);
     }
 

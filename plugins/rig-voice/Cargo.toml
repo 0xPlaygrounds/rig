@@ -1,0 +1,43 @@
+[package]
+name = "rig-voice"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Its own workspace for now: not yet a member of the rig workspace, so the
+# workspace lints and lockfile do not cover it. See README.md.
+[workspace]
+
+[dependencies]
+rig-harness = "0.48.0-rc.2"
+rig-tui = "0.48.0-rc.2"
+# The WebSocket backend of the live sessions.
+rig-http = { version = "0.48.0-rc.2", features = ["tungstenite-rustls"] }
+bevy_ecs = { version = "0.20", default-features = false }
+bevy_reflect = { version = "0.20", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+# The default microphone and speaker.
+cpal = "0.17"
+tokio = { version = "1", features = ["rt", "time"] }
+futures = "0.3"
+
+[dev-dependencies]
+rig-workspaces = { path = "../rig-workspaces" }
+rig-harness-test-support = { path = "../../test-support/rig-harness-test-support", default-features = false }
+
+# Built on its own (the examples), this crate takes rig from this checkout.
+# The agent project patches these itself.
+[patch.crates-io]
+rig-core = { path = "../../crates/rig-core" }
+rig-derive = { path = "../../crates/rig-derive" }
+rig-ecs = { path = "../../crates/rig-ecs" }
+rig-harness = { path = "../../crates/rig-harness" }
+rig-harness-protocol = { path = "../../crates/rig-harness-protocol" }
+rig-http = { path = "../../crates/rig-http" }
+rig-markdown = { path = "../../crates/rig-markdown" }
+rig-memory = { path = "../../crates/rig-memory" }
+rig-reqwest = { path = "../../crates/rig-reqwest" }
+rig-tools = { path = "../../crates/rig-tools" }
+rig-tui = { path = "../../plugins/rig-tui" }

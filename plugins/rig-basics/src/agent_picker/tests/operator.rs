@@ -224,12 +224,9 @@ fn a_dense_overview_reserves_the_live_wait_path_before_unrelated_traffic() {
         let side = rig.agent(&format!("side{i}"));
         rig.await_call(side, other);
     }
-    let name = need_ok!(ToolName::new("task"));
-    let call = ToolCall::from_wire(
-        "review",
-        ToolFunction::new(name, serde_json::json!({"join":true})),
-    );
-    // This represents an open program call, not a new model action at the gate.
+    let name = need_ok!(ToolName::new("wait"));
+    let call = ToolCall::from_wire("review", ToolFunction::new(name, serde_json::json!({})));
+    // This represents an open call, not a new model action at the gate.
     rig.app.world_mut().spawn((
         ToolRequest { call },
         Effect::default(),
@@ -240,7 +237,7 @@ fn a_dense_overview_reserves_the_live_wait_path_before_unrelated_traffic() {
         },
     ));
     let wait = rig.await_call(reviewer, solver);
-    rig.enter("/ t e a m", "lead waits for review · final report");
+    rig.enter("/ t e a m", "lead waits for review · message");
     let before = rig.screen();
     assert!(
         before.contains("review waits for solver · message") && before.contains("more agents"),

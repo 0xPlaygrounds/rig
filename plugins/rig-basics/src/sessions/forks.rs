@@ -303,6 +303,15 @@ fn version(world: &World, agent: Entity) -> Option<(Lineage, u64)> {
     Some((c.lineage(), c.revision()))
 }
 
+fn background_pending(world: &mut World, agent: Entity, source: Entity) -> bool {
+    let owns = |agent| super::BackgroundWork::owned_by(world, agent);
+    if !owns(agent) && !owns(source) {
+        return false;
+    }
+    world.write_message(Notice::error(agent, super::BACKGROUND_PENDING));
+    true
+}
+
 fn allowed(world: &mut World, plan: &Plan) -> bool {
     let source = plan.action.source();
     if [plan.old, source]
@@ -310,6 +319,9 @@ fn allowed(world: &mut World, plan: &Plan) -> bool {
         .any(|agent| world.get::<ActiveTurn>(agent).is_some())
     {
         world.write_message(Notice::turn_running(plan.old));
+        return false;
+    }
+    if background_pending(world, plan.old, source) {
         return false;
     }
     if world.get_resource::<ShownAgent>().and_then(|shown| shown.0) != Some(plan.old)
@@ -492,6 +504,9 @@ fn fork(In(args): In<CommandArgs>, mut commands: Commands) {
         };
         if world.query::<&TurnOf>().iter(world).next().is_some() {
             world.write_message(Notice::turn_running(agent));
+            return;
+        }
+        if background_pending(world, agent, agent) {
             return;
         }
         let result = extract(world, agent, through);

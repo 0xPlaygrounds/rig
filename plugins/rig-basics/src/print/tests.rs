@@ -1761,16 +1761,12 @@ fn a_driver_sends_a_message_mid_turn_and_reads_the_answer() {
     let mut run = JsonTestRun::new(&model);
     run.send_text_id(1, "Fix the tests.");
     run.wait_for(waits);
-    // While the tool call runs: it reaches the turn's next model call.
+    // While the tool call runs: it reaches the turn's next model call at
+    // once, and the call is left running.
     run.send_text_id(2, "Also the docs.");
     run.wait_replies(2);
-    let world = run.app.world_mut();
-    let mut waiting = world.query_filtered::<&mut Decision, With<Waiting>>();
-    for mut decision in waiting.iter_mut(world) {
-        let waited = rig_core::tool::ToolResult::success("Waited.".into());
-        decision.decide(Decider::plugin("test"), Outcome::from(waited));
-    }
     run.wait_kind("turn_end");
+    assert!(waits(run.app.world()));
 
     let parsed = run.lines.parsed();
     assert!(
@@ -1779,14 +1775,7 @@ fn a_driver_sends_a_message_mid_turn_and_reads_the_answer() {
     );
     let kinds = run.kinds();
     let mut rest = kinds.iter().map(String::as_str);
-    for kind in [
-        "ready",
-        "turn_start",
-        "tool_call",
-        "tool_result",
-        "text",
-        "turn_end",
-    ] {
+    for kind in ["ready", "turn_start", "tool_call", "text", "turn_end"] {
         assert!(
             rest.any(|seen| seen == kind),
             "{kind} in order in {kinds:?}"
@@ -1809,6 +1798,28 @@ fn a_driver_sends_a_message_mid_turn_and_reads_the_answer() {
         second.is_some_and(|history| history.contains("Also the docs.")),
         "the next call reads it"
     );
+}
+
+#[test]
+fn state_marks_only_the_agent_with_a_detached_call_as_working() {
+    let model = Model::from_stream_turns([calls("c1", "wait", json!({})), reply("Waiting.")]);
+    let mut run = JsonTestRun::new(&model);
+    let after = std::time::Duration::ZERO;
+    NudgePlugin { after }.install(run.app.world_mut());
+    run.send_text("Wait.");
+    run.wait_kind("turn_end");
+    let world = run.app.world_mut();
+    let owner = need_ok!(world.query::<&Detached>().single(world)).agent();
+    assert!(world.get::<ActiveTurn>(owner).is_none());
+    rig_ecs::spawn::spawn_root(world, AgentId("idle".into()));
+
+    run.send(json!({ "v": VERSION, "type": "state", "id": "s" }));
+    let state = run.reply_to("s");
+    let agents = state.pointer("/state/agents").and_then(Value::as_array);
+    assert_eq!(agents.map(Vec::len), Some(2), "{state}");
+    for agent in agents.into_iter().flatten() {
+        assert_eq!(at(agent, "working"), &json!(at(agent, "agent") != "idle"));
+    }
 }
 
 #[test]

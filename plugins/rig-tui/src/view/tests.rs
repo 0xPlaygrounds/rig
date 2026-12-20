@@ -397,3 +397,65 @@ fn switching_agents_preserves_after_paste_and_dismissed_completion() {
     type_text(&mut app, "a");
     assert!(!completion_open(&app));
 }
+
+#[test]
+fn positions_restore_by_agent_id_not_spawn_order() {
+    use crate::tests::{edit, input};
+    let session = MemoryStore::default();
+    let (mut app, first) = view_on(&session);
+    let second = spawn_root(app.world_mut(), ()).id();
+    let ids = [first, second].map(|e| app.world().get::<AgentId>(e).cloned());
+    app.init_resource::<crate::AgentPositions>();
+    for (entity, text) in [(first, "one"), (second, "two")] {
+        app.world_mut().trigger(ShowAgent { entity });
+        app.update();
+        edit(&mut app, |editor| editor.set(text));
+    }
+    assert!(
+        app.world_mut()
+            .run_system_once(positions::keep_draft)
+            .is_ok()
+    );
+    drop(app);
+    let (mut app, second) = view_on(&session);
+    let first = spawn_root(app.world_mut(), ()).id();
+    for (entity, id) in [first, second].into_iter().zip(ids.into_iter().flatten()) {
+        app.world_mut().entity_mut(entity).insert(id);
+    }
+    app.init_resource::<crate::AgentPositions>();
+    assert!(
+        app.world_mut()
+            .run_system_once(positions::load_draft)
+            .is_ok()
+    );
+    assert_eq!(app.world().resource::<ShownAgent>().0, Some(second));
+    assert_eq!(input(&app).text(), "two");
+    app.world_mut().trigger(ShowAgent { entity: first });
+    app.update();
+    assert_eq!(input(&app).text(), "one");
+}
+
+#[test]
+fn one_batch_of_keys_can_edit_two_drafts_without_crossing() {
+    use crate::tests::{input, press};
+    use crate::{AgentPositions, AppKeyBindingsExt, KeyBinding, KeyPress, KeyPressed};
+    let (mut app, first) = view_app();
+    let other = spawn_root(app.world_mut(), ()).id();
+    app.init_resource::<AgentPositions>()
+        .insert_resource(ShownAgent(Some(first)))
+        .add_key_binding(
+            KeyBinding::new(KeyPress::ctrl('g'), "Switch"),
+            move |key: On<KeyPressed>, mut commands: Commands| {
+                let entity = if key.agent == Some(first) {
+                    other
+                } else {
+                    first
+                };
+                commands.trigger(ShowAgent { entity });
+            },
+        );
+    press(&mut app, "a ctrl+g b ctrl+g c");
+    assert_eq!(input(&app).text(), "ac");
+    press(&mut app, "ctrl+g");
+    assert_eq!(input(&app).text(), "b");
+}

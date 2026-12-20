@@ -1,0 +1,298 @@
+# rig-voice
+
+Voice control of the rig agent through a live model: OpenAI Realtime, Gemini
+Live or Grok Voice. An open microphone, toggled with a key, streams to the
+model; the model operates rig with a few general tools and speaks its answers.
+
+**Status: working prototype, in development.** It is not yet a member of the
+rig workspace: it builds as a user plugin, outside the workspace lints and
+lockfile.
+
+## Use
+
+Rig refuses a plugin listed by path from inside another rig checkout than the
+one the agent is built from, so install a copy in `RIG_HOME`. Copy without
+file times: cargo would take an older copy for unchanged.
+
+```sh
+rsync -rlc --delete --exclude target --exclude Cargo.lock plugins/rig-voice/ ~/.rig/plugins/rig-voice/
+rig plugin add rig_voice::VoicePlugin --path ~/.rig/plugins/rig-voice --crate rig-voice
+```
+
+`/reload`, then Ctrl+T opens and closes the microphone; the status line shows
+`● mic <provider>`. `/voice [on|off|openai|gemini|xai]` does the same and
+chooses the provider; `/voice log` shows the voice log's panel while the
+microphone is closed. The key is read from
+`RIG_HOME/auth/keys/<provider>.json` (`/login <provider>`), else
+`OPENAI_API_KEY`, `GEMINI_API_KEY` or `XAI_API_KEY`.
+
+`[voice]` in `settings.toml`: `provider`, `openai_model`, `gemini_model`,
+`xai_model`, `voice` (each provider speaks in a female voice unless one is
+named: marin, Kore, Ara), `key`, `barge_in` (keep listening while a reply plays:
+headphones), `echo_cancel` (the same on loudspeakers, below), `gate` (how loud the microphone must be to send, default 350),
+`instructions`, `mute`, `panel_width`, `debug`, `record`, and `clip` (a WAV
+file in the microphone's place, for tests).
+
+On loudspeakers the microphone hears the reply, so it is closed while one
+plays and you cannot speak over it. `echo_cancel = true` loads PipeWire's
+echo canceller (`module-echo-cancel`, WebRTC) for as long as voice is on,
+moves this rig's microphone and speaker streams to it and keeps the
+microphone open. Your default devices and other programs' sound are not
+touched, and the module is unloaded when voice closes; one left by a rig
+that crashed is unloaded by the next. It needs `pactl`.
+
+`/voice-config` lists `echo_cancel`, `barge_in`, `mute` and `gate` with their
+values; `/voice-config echo_cancel on` sets one for this session, over the
+settings file, and `/voice-config gate default` returns one to it. A running
+voice session reopens with the change.
+
+OpenAI uses semantic turn detection at default eagerness. To use silence
+instead, set `turn_detection = { type = "server_vad", silence_duration_ms = 700 }`
+under `[voice]`. This table replaces the default `audio.input.turn_detection`;
+Gemini and xAI ignore it.
+
+After interrupted replies or several utterances in a row, the operator gets
+one quiet-time note listing the requests and tools already called (`recovered`
+in the debug trace). An agent waiting on a question is blocked. The operator
+gets reminders at 30 seconds and two minutes if it remains unanswered.
+
+## Numbered agents
+
+One operator stays on the line while several coding agents work. The first
+is agent 1; there is no need to say a number when working with just one.
+Try “create an agent named api”, “switch to agent two”, “check the build”,
+“switch back to one”, and later “what is two doing?” Switching changes the
+terminal view without moving a task, interrupting work or reopening voice.
+Looking at a sub-agent selects the top-level agent it belongs to for voice tasks.
+
+- `/agent` or `list_agents` lists numbers, names, selection,
+  directories, models, activity, sub-agents and open questions. Numbers
+  survive `/reload` and resume. Closed numbers aren't reassigned.
+- `/agent new [dir] [name] [model]` or `new_agent` (optional `directory`,
+  `name`, `model`) creates without switching. Settings come from agent 1,
+  or the oldest surviving agent, **not** whichever is on screen.
+  The command takes whitespace-separated words; the tool accepts spaces
+  in paths and names. Models are catalog names like `vendor/model`.
+- A directory must exist. `~` and `~/…` start at home; other relative
+  paths start at the session directory.
+  An explicit `WorkDir` confines file tools and sets the shell's starting
+  directory; it is not a shell sandbox. It does **not** reload project
+  instructions: Rig's `AGENTS.md` section is shared across the session.
+- `/agent N` or `switch_agent` with `agent: N` selects and shows N.
+  The keyboard and voice use the same selection. A switch is never `/new`
+  or `/resume`.
+- `/agent rename NAME` renames the agent on screen, a top-level agent or
+  one of its sub-agents. `/agent rename 2 NAME` and “Rename agent two
+  to …” (`rename_agent` with `agent: 2`) rename a top-level agent by number
+  without switching. Numbers, ids, work and history stay. A name has a
+  letter in it and at most 40 characters.
+- **Ctrl+B x**, F9 or `/agent close` asks whether to close the
+  agent on screen: `y` closes, `n` or Esc cancels. `/agent close 2`
+  and “Close agent two” (`close_agent` with `agent: 2`) close by stable number
+  without first switching. This retires the idle tree, not its saved conversation history.
+  Resolve questions, finish or stop outstanding work and clear drafts first.
+  The last agent cannot be closed. If the current tree closes, the next live
+  number is selected, or the previous one at the end. See the [multiplexer
+  model](../../docs/agent/multiplexer.md).
+
+## The agent multiplexer
+
+`VoicePlugin` includes `rig_voice::MultiplexerPlugin`. For keyboard-only use,
+load the latter instead. Use `rig-harness` and `rig-tui` from this branch.
+
+The levels are a terminal multiplexer's. A **tab** is a top-level agent: one
+you talk to, with its own number, name and directory. A **pane** is a
+sub-agent of the agent on screen: it belongs to the agent that started it.
+A **workspace** is a whole rig, held on this machine or another and shown
+in this one by `rig-workspaces`; its keys are `w`, `W`, `{` and `}`.
+
+**Ctrl+B lists every command.** Press it and a list opens in the bottom
+right corner, above the input: each command with its key, grouped under
+Agents, Sub-agents and Session. Press the key, or move with the arrows and
+press Enter. What cannot be done now is dim and says why when chosen. Esc
+closes the list; Ctrl+B again closes it and types a Ctrl+B; any other key
+leaves it open. The input's hints say `Ctrl+B commands`, so this is the one
+key to know. One table in `src/menu.rs` is the list, the words `/agent`
+takes and its help.
+
+| After Ctrl+B | `/agent` | What it does |
+| --- | --- | --- |
+| `[` `]` | `prev`, `next` | Previous or next agent |
+| `T` | `choose` | Choose an agent from a list |
+| `t` | `new [dir] [name] [model]` | New agent; asks for a name, then a directory if another, and shows it |
+| `r` | `rename [N] NAME` | Rename the agent on screen; asks for the name |
+| `a` | `attention` | Next agent with an open question, else one that finished unseen |
+| Backspace | `last` | The agent shown before |
+| `s` | `send N TEXT` | Send work to an agent without switching |
+| `x` | `close [N]` | Close the agent on screen and its sub-agents; asks `y` or `n` first |
+| Tab, Shift+Tab | `sub-next`, `sub-prev` | Next or previous sub-agent of the agent on screen, itself among them |
+| `p` | `subs` | Choose one of its sub-agents |
+| `{` `}` | `ws-prev`, `ws-next` | Previous or next workspace: another rig shown in this one, when `rig-workspaces` is loaded |
+| `w` `W` | `ws-list`, `ws-local` | List the workspaces; back to this rig |
+| `A` `m` `R` | | `/agents --all`, `/model`, `/reload`, when this rig has them |
+
+`/agent` alone lists the agents, and `/agent 2` shows agent 2. The same
+corner asks for what a command needs: a name to type, an agent to choose, a
+yes before a close.
+
+**The bar is the last row, always, and shows only top-level agents.** Each
+is `number:name`, in number order, with `●` for work anywhere in its tree,
+`*` for a turn that finished while it was off screen and `?qN` for an open
+question of it or any of its sub-agents. The one on screen is highlighted,
+whichever of its sub-agents is shown. Sub-agents are never in the bar. The
+bar takes a second row only when one does not hold the agents, and never a
+third: past two rows it keeps those around the one on screen and marks the
+cut with `‹` and `›`. What the last command said shows at the right until
+the next key.
+
+A background question stays with its agent. Switch there to answer it, or
+answer by voice without switching. When an agent that is not on screen asks
+a question or finishes a turn, the terminal is asked for a desktop
+notification (OSC 9), once each.
+
+F6 and F7 (previous and next agent), F8 (attention), Shift+F8 (last),
+Shift+F6 and Shift+F7 (previous and next sub-agent) and F9 (close) still
+work. Rebind any of them, or the prefix, in `settings.toml` using Rig key
+sequences; `""` turns one off. For example:
+
+```toml
+[multiplexer]
+prefix = "ctrl+a"
+next = "f8 n"
+sub_next = "f8 tab"
+notify = false
+```
+
+Each agent keeps its own unsent text, cursor and main transcript position.
+On exit these are written to `tui/positions.json` in the session's plugin
+data, keyed by stable agent ID. Treat unsent drafts as session data. A
+question's answer is not a draft. Creating a second agent makes a logged
+session resumable even before sending the first prompt. Without the multiplexer the default
+terminal keeps its existing shared editor.
+
+## What the model can do
+
+- `send_prompt` requires `agent` and `text`. The operator supplies the number
+  intended when the person spoke, even if the view has since moved.
+  The roster remembers the last recipient separately from the selection.
+  `stop_turn` also requires `agent`: asking the operator to be quiet should
+  leave agents working. `agent_status` and `read_conversation` take optional `agent`,
+  defaulting to the selected agent. Status includes the last task,
+  open or recent tools with arguments and the end of the latest reply.
+- `run_command` for any slash command. `/quit`, `/new`, `/resume`, `/update`
+  and `/logout`, and Ctrl+D, go ahead only after the person answered a
+  question about them aloud: rig refuses the first call, or the model asked
+  in words that name the action.
+- `read_conversation` for what the user and the agent said, and `look` for
+  the screen. A list shows the first 1,500 characters of each message, or
+  the text around a search's match, and says how many there are; `message`
+  (the number in brackets) and `from` read one message in parts of up to
+  6,000 characters, so a long answer or code block is read whole. A turn-end
+  note that cut an answer says so. On connect the model is briefed on the roster and selection,
+  the selected agent's latest messages and the end of the voice log.
+- `read_instructions` for the person's own `RIG_HOME/AGENTS.md`, by heading or search. A short background
+  file, `RIG_HOME/voice/background.md` (or `[voice] background`), is told to the model whole at each connect:
+  who the person is, how they work, the names it will hear.
+- `answer_question` with `question` (an id like `q7`), `choice` and/or `text`.
+  Only a lone question can be answered without its id. `type_text` and
+  `press_keys` operate on the screen at execution, not on a numbered root.
+  A voice paste and its optional Enter go through the regular key filters
+  before the next voice action. If the destination changes, Enter is refused;
+  any text already entered stays put. Explicit key sequences can still move
+  focus. An interrupted batch is not retried. Use `send_prompt` for a task
+  meant for a particular agent, even if the view changes.
+- History and the briefing identify Rig, plugin and agent messages by
+  their recorded authors, even when the provider calls their role `user`.
+  `look` reads the current input, but the status line is from the last draw.
+- Rig names the agent when its turn ends or fails, when it or one
+  of its sub-agents asks a question, and when the selection changes.
+
+What was heard, said and done is kept in `voice/log.jsonl` of the session's
+directory, apart from the agent's conversation, and shown in a panel on the
+right. It survives `/reload` and resuming the session, and its end briefs the
+next live session, which otherwise remembers nothing.
+
+## Testing with a second voice
+
+On Unix, two live providers can talk without microphones or speakers. Both
+sessions incur provider charges. Use a **private** test home and a fresh,
+short, absolute directory (mode 0700) for the two sockets. Set `[voice]`
+`wire = "/absolute/dir"` in that home's settings, with no `script` configured.
+Start Rig, turn voice on, and wait for `● mic` before starting the caller.
+The caller reads only its provider's key environment variable. For example,
+from the plugin directory:
+
+```sh
+cargo run --example caller -- xai grok-voice-latest /absolute/dir \
+  /absolute/persona.txt /absolute/caller.jsonl --idle 20 --max-seconds 90
+```
+
+The persona file is plain text, for example:
+
+> You're a developer at a keyboard you cannot use. Ask which agent is
+> selected. Ask to switch to agent two. Ask what it is doing. Report whether
+> the operator named agent two and described its state.
+
+The caller starts speaking, waits for spoken replies, and ends with
+`done {verdict, notes}`. It defaults to 20 seconds idle and 90 seconds total.
+**Stop the operator separately** with `/voice off`; the caller limits do not
+limit Rig. The sockets `operator.sock` and `caller.sock` carry one 40 ms
+frame per datagram (24 kHz mono s16le). Missing peers sound like silence;
+a slow reader loses packets. Keep both traces private. Provider usage, when
+reported in a non-audio frame, is copied to `t: "usage"` under `usage`
+before the frame text is shortened. Don't count the same usage again from
+`wire_received` or aggregate cumulative updates as deltas.
+
+## Finding out what went wrong
+
+Beside the voice log, the session's `voice` directory holds:
+
+- `debug.jsonl`, unless `debug = false`: one JSON object a line with `at_ms`
+  and `t`. `session_open` has the settings and the instructions with their
+  briefing; `gate` each time the microphone's gate or the echo hold changed,
+  with the loudness; `levels` every five seconds (frames, how many were sent,
+  peak and mean loudness: what to choose `gate` from); `person_started`,
+  `person_stopped`, `reply_started`, `reply_sounded` and `reply_ended` for
+  latency; `heard` and `said`; `call`, `tool` (arguments, the result, how long
+  it took) and `result_sent`; `note_sent`; `usage` where the machine reports
+  it; `problem`; `session_over`; and `wire_startup`, `wire_sent` and
+  `wire_received`, the provider's frames without their audio, which hold its
+  own usage counts. It holds what was said and the session's briefing: treat
+  it as the session itself.
+- `mic-<time>.wav` with `record = true`: everything the microphone took in
+  while it was open, sent or not. Off by default: it records the room.
+
+The agent's side is in rig's effect log
+(`rig plugin enable rig_basics::telemetry::effect_log::EffectLogPlugin`):
+the prompts voice sent and what the agent did with them. Rig's traffic log
+does not record websockets, so it shows nothing of a live session.
+
+## How it is built
+
+- `engine.rs`: one live session on its own thread, generic over rig-core's
+  `Voice` machines. It gates the microphone by loudness, closes it while the
+  speaker sounds, plays replies, hands tool calls to its holder, and passes
+  notes to the model once it is silent.
+- `multiplexer.rs`: the numbered top-level agents: addressing, creation, selection, dispatch and the bar.
+- `menu.rs`: the table of commands, the Ctrl+B list and what it asks next.
+- `roster.rs`: saved numbers, open questions, status and the `/agent` command.
+- `tools.rs`: the model's tools and the guard on session-ending actions.
+- `log.rs`: the voice log, its file and its panel.
+- `plugin.rs`: settings, `/voice`, the key, the briefing and the events.
+- `trace.rs`: the debug trace.
+- `audio.rs`: the default microphone and speaker through `cpal`.
+- `examples/probe.rs` speaks a clip to one provider and prints what it heard,
+  said and called; `examples/devices.rs` checks the microphone and speaker.
+
+## Known gaps
+
+- Checked with spoken test clips in a private rig on all three providers, not
+  yet by a person at a microphone. The echo gate is untested beyond one
+  laptop's speakers.
+- A live session that the provider ends is replaced by a new one that knows
+  only the briefing.
+- The toggle key does nothing while a list or question is open.
+- GPT Live is not supported: it takes no tool list.
+
+Run `cargo test` in `plugins/rig-voice` in this checkout for headless
+switching and session-restore tests with an offline scripted model.

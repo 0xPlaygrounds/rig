@@ -390,3 +390,36 @@ fn a_pane_draws_what_changed_while_its_agent_could_not_be_read() {
     app.update();
     assert_pane_has(&app, pane, "after the change");
 }
+
+#[test]
+fn workspace_switch_keeps_the_editor_and_held_item_with_their_agent() {
+    use crate::tests::{edit, input};
+    use crate::{AgentPositions, ShowAgent};
+    let (mut app, first) = screen_app(60, 24);
+    app.init_resource::<AgentPositions>();
+    app.world_mut().insert_resource(ShownAgent(Some(first)));
+    let other = rig_harness::rig_ecs::spawn::spawn_root(app.world_mut(), ()).id();
+    push_questions(&mut app, first, 40);
+    let pane = main_pane(app.world());
+    let anchor = scroll_to_msg(&mut app, first, pane, 5).map(|item| (item, 0));
+    assert!(anchor.is_some());
+    edit(&mut app, |editor| {
+        editor.set("αβ");
+        editor.set_cursor("α".len());
+    });
+    app.world_mut().trigger(ShowAgent { entity: other });
+    app.update();
+    assert!(input(&app).is_empty());
+    assert!(main_view(&app).top().is_none());
+    edit(&mut app, |editor| editor.set("second"));
+    push_questions(&mut app, first, 10);
+    app.world_mut().trigger(ShowAgent { entity: first });
+    app.update();
+    assert_eq!(main_view(&app).top(), anchor.as_ref());
+    assert_eq!(input(&app).text(), "αβ");
+    assert_eq!(input(&app).cursor(), "α".len());
+    app.world_mut().despawn(first);
+    app.world_mut().insert_resource(ShownAgent(Some(other)));
+    app.update();
+    assert_eq!(input(&app).text(), "second");
+}

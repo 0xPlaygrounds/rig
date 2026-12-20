@@ -55,7 +55,9 @@ const DESCRIPTION: &str = "Wait for facts of files without the user: after your 
     on other processes: a worker's report file (`exists`), a pane's title or state file changing \
     (`has`/`lacks` TEXT in its first 4 KiB), a folder removed (`gone`). Each watch fires once. \
     Calling again adds watches; `done: true` ends all of it, and you MUST call that when the \
-    whole task is finished or needs the user. End your turn after arming; do not poll in a loop.";
+    whole task is finished or needs the user. End your turn after arming; do not poll in a loop. \
+    Not for your own tool calls: one that continues in the background reports by itself, and a \
+    watch on its output only wakes you twice.";
 
 /// The `watch` tool, `/watch`, and the wakes.
 #[derive(Default)]
@@ -63,8 +65,10 @@ pub struct WatchPlugin;
 
 impl Plugin for WatchPlugin {
     fn build(&self, app: &mut App) {
+        // Arming reads no file, and the looks come later, so the call waits
+        // for no other, such as a build left running in the background.
         let options = ToolOptions {
-            footprint: Some(Touches::Independent),
+            footprint: Some(Touches::Reads(Scope::Paths(Vec::new()))),
         };
         // The wall clock the looks are timed by, which the agent has already.
         app.ensure_plugin(ClockPlugin);

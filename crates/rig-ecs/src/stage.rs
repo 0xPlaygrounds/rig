@@ -69,7 +69,7 @@ use web_time::SystemTime;
 use super::agent::{AgentId, CallOf, Calls, Conversation, Notice, Turn, TurnOf, TurnOutcome};
 use super::effects::{Effects, Handler, HandlerOutput};
 use super::fork::{Forking, make_forks};
-use super::inbox::{Inboxes, Incoming, accept, carry_on_accepted, message_kind, settle_unsent};
+use super::inbox::{Incoming, accept, carry_on_accepted, message_kind, settle_unsent};
 use super::requests::RequestOf;
 use super::restore::{Interrupted, answer_interrupted, mark_calls, stop_restored};
 use super::session_log::{Drain, SessionLog, save_now};
@@ -81,8 +81,8 @@ use super::tools::{
 use super::turn::{
     Adapted, ModelRequest, NO_MODEL, ReplyCall, SentTo, StreamDelta, WaitingCall, back_off,
     build_requests, carry_on_called, commit_replies, commit_turn_calls, end_turns, feed,
-    judge_failures, keeps_settled, model_pool, reply_calls_if, reply_order, route_calls,
-    skip_steered, stop_calls, stream_partials, stream_reply, wait_in_order, write_unstreamed,
+    judge_failures, keeps_settled, model_pool, reply_calls_if, reply_order, report_detached,
+    route_calls, stop_calls, stream_partials, stream_reply, wait_in_order, write_unstreamed,
 };
 
 /// One pass over the stages. Plugins add their systems to it in a
@@ -915,6 +915,7 @@ pub(crate) fn build(app: &mut App) {
                     back_off.run_if(passed(Stage::Review)),
                     write_unstreamed.run_if(passed(Stage::Review)),
                     settle,
+                    report_detached,
                     commit_replies,
                     end_turns.run_if(passed(Stage::Review)),
                     commit_turn_calls,
@@ -941,7 +942,7 @@ pub(crate) fn build(app: &mut App) {
                     .before(Stage::Gate)
                     .run_if(moved_since_quiet),
                 stop_restored.after(Stage::Gate).before(GateSystems::After),
-                (answer_interrupted, skip_steered, settle_unsent)
+                (answer_interrupted, settle_unsent)
                     .chain()
                     .in_set(GateSystems::Fallback),
                 apply_decisions.in_set(Enter(Stage::Start)),
@@ -1326,10 +1327,9 @@ fn answer_unprepared(
 fn start(
     mut ready: Query<StartItem, ReadyToStart>,
     agents: Query<&AgentId>,
-    (turns, replies, inboxes): (
+    (turns, replies): (
         Query<(&TurnOf, &Turn, &Calls, Option<&TurnOutcome>)>,
         Query<ReplyCall, With<Decision>>,
-        Inboxes,
     ),
     (changed, mut removed, waiting): (
         Query<(), Changed<SupersededBy>>,
@@ -1395,8 +1395,8 @@ fn start(
     if recheck || ready.iter().any(|item| item.tool.is_some()) {
         order
             .blocked
-            .extend(reply_calls_if(&turns, &replies, |agent, ending| {
-                ending.is_some_and(TurnOutcome::is_stopping) || inboxes.user_steering(agent)
+            .extend(reply_calls_if(&turns, &replies, |_, ending| {
+                ending.is_some_and(TurnOutcome::is_stopping)
             }));
         ready.retain(|item| !order.blocked.contains(&item.entity));
     }

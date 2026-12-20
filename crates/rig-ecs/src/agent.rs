@@ -812,8 +812,8 @@ impl StopReached {
         &self.cause
     }
 
-    /// Whether the agent had no running turn for the stop to end. The
-    /// stopped turn is gone when this is sent, so [`ActiveTurn`] cannot say.
+    /// Whether the agent had no running turn, background calls or pending
+    /// results for the stop to silence. Its turn is gone when this is sent.
     pub fn idle(&self) -> bool {
         self.idle
     }
