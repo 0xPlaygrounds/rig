@@ -1001,6 +1001,40 @@ mod integration {
     }
 
     #[test]
+    fn local_picker_waits_for_fresh_peers_without_consuming_the_draft() {
+        let (_home, control, mut app, agent) = need_ok!(remote("pick-local"));
+        paste(&mut app, "draft".into());
+        run_command(&mut app, agent, "workspace pick");
+        assert!(context(&app).picking().is_some());
+        let refresh = need_ok!(cold_refresh(&mut app, &control));
+        paste(&mut app, "bet".into());
+        finish_discovery(&mut app, refresh);
+        assert!(screen_text(&app).contains("box2:beta"));
+        send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let _remote = need_ok!(pinned_open(&mut app, &control, "beta"));
+        run_command(&mut app, agent, "workspace local");
+        assert_main_editor(&mut app, "draft");
+
+        run_command(&mut app, agent, "workspace pick");
+        let refresh = need_ok!(cold_refresh(&mut app, &control));
+        assert!(!screen_text(&app).contains("box2:beta"));
+        send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        finish_discovery(&mut app, refresh);
+        assert!(context(&app).picking().is_none());
+        assert_main_editor(&mut app, "draft");
+    }
+
+    #[test]
+    fn empty_local_picker_explains_what_is_missing() {
+        let home = TempHome::new("pick-empty");
+        let (mut app, agent) = test_app(home.path(), "");
+        run_command(&mut app, agent, "workspace pick");
+        assert!(screen_text(&app).contains("No held terminals"));
+        send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(context(&app).picking().is_none());
+    }
+
+    #[test]
     fn cold_picker_keeps_its_filter_and_opens_the_matching_remote() {
         let home = TempHome::new("picker");
         let (mut app, _shell, control, refresh) = need_ok!(cold_picker(home.path()));

@@ -145,7 +145,7 @@ pub(crate) const ACTIONS: &[Action] = &[
     action("subs", "p", "choose sub-agent", Group::SubAgents, Does::ChooseSub),
     action("ws-prev", "{", "previous workspace", Group::Workspaces, Does::Command("workspace prev")),
     action("ws-next", "}", "next workspace", Group::Workspaces, Does::Command("workspace next")),
-    action("ws-list", "w", "list workspaces", Group::Workspaces, Does::Command("workspace")),
+    action("ws-list", "w", "list workspaces", Group::Workspaces, Does::Command("workspace pick")),
     action("ws-local", "W", "back to this rig", Group::Workspaces, Does::Command("workspace local")),
     action("agents", "A", "every agent", Group::Session, Does::Command("agents --all")),
     action("model", "m", "choose model", Group::Session, Does::Command("model")),

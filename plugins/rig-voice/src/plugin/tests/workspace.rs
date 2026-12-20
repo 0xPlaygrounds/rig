@@ -253,6 +253,30 @@ fn workspace_picker_owns_the_batch_even_while_discovery_waits() -> io::Result<()
             .ok();
         assert_eq!(editor.map(Editor::text), Some("z"));
         assert_eq!(stream.read(&mut [0])?, 0, "input leaked before disconnect");
+
+        // The same chord must also own search text from a local draft.
+        send(&mut app, [ctrl('b'), key('w'), Event::Paste("shel".into())]);
+        assert!(
+            app.world()
+                .resource::<rig_tui::InputContext>()
+                .picking()
+                .is_some()
+        );
+        send(&mut app, [Event::Key(KeyCode::Esc.into()), key('!')]);
+        // Select and detach before the next draw. The final key still belongs to the draft.
+        send(
+            &mut app,
+            search("shell")
+                .into_iter()
+                .chain([ctrl('b'), key('W'), key('?')]),
+        );
+        assert!(!app.world().resource::<ActiveWorkspace>().is_shown());
+        let world = app.world_mut();
+        let editor = world
+            .query_filtered::<&Editor, With<MainEditor>>()
+            .single(world)
+            .ok();
+        assert_eq!(editor.map(Editor::text), Some("z!?"));
     }
     Ok(())
 }

@@ -80,8 +80,9 @@ ssh -T box2 'export RIG_HOME="$HOME/.rig-ws"; "$RIG_HOME/tools/debug/rig-link" i
 "$bin/rig"
 ```
 
-In the laptop Rig, `/workspace` should list `box2:main`. Open it with
-`/workspace show box2:main`. `Ctrl+B W` detaches without stopping it.
+In the laptop Rig, press `Ctrl+B w` and type `box2:main`. When the terminal
+appears, press Enter to open it. You can also run `/workspace show box2:main`.
+`Ctrl+B W` detaches without stopping it.
 
 **Revoke** while the daemons are running: `"$bin/rig-link" revoke box2` on
 the laptop and `"$bin/rig-link" revoke laptop` on the box. Check
@@ -91,10 +92,13 @@ the laptop and `"$bin/rig-link" revoke laptop` on the box. Check
 
 ## Commands
 
-- `/workspace`: List held terminals and their connection status. While a pane
-  covers the transcript, `Ctrl+B w` opens a searchable picker instead. Search
-  immediately, even while remote peers connect. Enter switches, Esc cancels.
-  Closing the picker cancels selection, not the background refresh.
+- `/workspace`: List held terminals and their connection status in the local
+  transcript. If a held terminal covers it, open the picker instead.
+- `/workspace pick`: Search terminals from the local Rig or a held pane.
+  With the multiplexer, `Ctrl+B w` opens the picker from either view. Without
+  it, the shortcut works only inside a held pane. Type immediately, even while
+  remote peers connect. Enter switches, Esc cancels without changing your
+  draft. Closing the picker leaves the background refresh running.
 - `/workspace show [PEER:]NAME`: Show a local workspace (`NAME`) or a remote
   workspace (`PEER:NAME`).
 - `/workspace local`: Close the active workspace connection and return to the

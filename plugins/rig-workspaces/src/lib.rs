@@ -229,11 +229,11 @@ struct PendingCycle {
 /// The same picker is refilled when remote discovery finishes. Dismissing
 /// it destroys the recipient, so a late reply cannot reopen the menu.
 #[derive(Component)]
-struct WorkspaceList;
+struct WorkspaceList(Option<WorkspaceTarget>);
 
-fn dismiss_list(lists: &Query<Entity, With<WorkspaceList>>, commands: &mut Commands) {
+fn dismiss_list(lists: &Query<(Entity, &WorkspaceList)>, commands: &mut Commands) {
     if !lists.is_empty() {
-        for entity in lists {
+        for (entity, _) in lists {
             commands.entity(entity).try_despawn();
         }
         commands.queue(rig_tui::refresh_input);
@@ -292,7 +292,7 @@ impl Plugin for WorkspacesPlugin {
             .add_message::<RequestRedraw>()
             .add_command(
                 "workspace",
-                "List or view held terminal workspaces: /workspace [show [PEER:]NAME | local | next | prev]",
+                "List or view held terminal workspaces: /workspace [pick | show [PEER:]NAME | local | next | prev]",
                 workspace_command,
             )
             .add_observer(return_to_agent)
@@ -344,7 +344,7 @@ fn cancel_pending_cycle(input: Res<PendingInput>, mut active: ResMut<ActiveWorks
 
 fn return_to_agent(
     event: On<rig_tui::ShowAgent>,
-    lists: Query<Entity, With<WorkspaceList>>,
+    lists: Query<(Entity, &WorkspaceList)>,
     mut commands: Commands,
     agents: Query<(), With<Agent>>,
     panes: Query<(), With<WorkspacePane>>,
@@ -366,7 +366,7 @@ fn shortcut(key: KeyPress) -> Option<&'static str> {
         return None;
     }
     match key.code {
-        KeyCode::Char('w') => Some("workspace"),
+        KeyCode::Char('w') => Some("workspace pick"),
         KeyCode::Char('W') => Some("workspace local"),
         _ => None,
     }
@@ -414,10 +414,10 @@ fn rig_home_root(home: Option<&RigHome>) -> std::path::PathBuf {
     )
 }
 
-/// Handles `/workspace [show [PEER:]NAME | local | next | prev]`.
+/// Handles `/workspace [pick | show [PEER:]NAME | local | next | prev]`.
 fn workspace_command(
     In(args): In<CommandArgs>,
-    lists: Query<Entity, With<WorkspaceList>>,
+    lists: Query<(Entity, &WorkspaceList)>,
     mut commands: Commands,
     home: Option<Res<RigHome>>,
     wake: Option<Res<Wake>>,
@@ -428,22 +428,25 @@ fn workspace_command(
 ) {
     let rig_home = rig_home_root(home.as_deref());
     let trimmed = args.args.trim();
-    if trimmed.is_empty() {
+    if matches!(trimmed, "" | "pick") {
         if !lists.is_empty() {
             return;
         }
         let loading = discovery.ensure_in_flight(&rig_home, wake.as_deref());
-        if active.is_shown() {
+        if trimmed == "pick" || active.is_shown() {
             active.pending_cycle = None;
             let local = list_local_workspaces(&rig_home);
-            let mut picker = Picker::new("Workspaces")
-                .for_agent(args.agent)
-                .item("local Rig", "workspace local");
+            let mut picker = Picker::new("Workspaces").for_agent(args.agent);
+            let mut here = PickItem::new("local Rig", "workspace local");
+            if !active.is_shown() {
+                here = here.detail("shown");
+            }
+            picker.items.push(here);
             append_targets(&mut picker, &local, &[], active.target());
             if loading {
                 picker.body = "Looking for remote terminals…".into();
             }
-            commands.spawn((picker, WorkspaceList));
+            commands.spawn((picker, WorkspaceList(active.target().cloned())));
             // The rest of this input batch belongs to the picker, not the shell.
             commands.queue(rig_tui::refresh_input);
         } else if loading {
@@ -469,7 +472,7 @@ fn workspace_command(
         ("local" | "next" | "prev", None, _) => None,
         _ => {
             notices.write(Notice::error(args.agent, format!(
-                "invalid `/workspace {trimmed}`: use `/workspace [show [PEER:]NAME | local | next | prev]`"
+                "invalid `/workspace {trimmed}`: use `/workspace [pick | show [PEER:]NAME | local | next | prev]`"
             )));
             return;
         }
@@ -554,6 +557,9 @@ fn append_targets(
         }
         item
     }));
+    if picker.items.len() == 1 && picker.body.is_empty() {
+        picker.body = "No held terminals available.".into();
+    }
 }
 
 fn format_listing(
@@ -667,7 +673,6 @@ fn poll_discovery(
     for mut picker in &mut lists {
         // Keep the initial local rows, even if a terminal disappeared. Replacing
         // them by index could turn Enter into a selection of a different host.
-        append_targets(&mut picker, &[], &result.peers, active.target());
         picker.body = result
             .error
             .iter()
@@ -680,6 +685,7 @@ fn poll_discovery(
             }))
             .collect::<Vec<_>>()
             .join("\n");
+        append_targets(&mut picker, &[], &result.peers, active.target());
         commands.queue(rig_tui::refresh_input);
     }
     if !discovery.pending_list_notices.is_empty() {
@@ -886,7 +892,7 @@ fn poll_workspace(
 fn place_workspace_panel(
     mut active: ResMut<ActiveWorkspace>,
     questions: Query<&rig_tui::PickerInput>,
-    lists: Query<Entity, With<WorkspaceList>>,
+    lists: Query<(Entity, &WorkspaceList)>,
     panels: Query<(Entity, &WorkspacePane, &PanelCanvas, Option<&WakeAt>)>,
     mut focus: ResMut<KeyFocus>,
     mut commands: Commands,
@@ -913,8 +919,13 @@ fn place_workspace_panel(
             commands.entity(entity).despawn();
             None
         });
-    let Some(pane) = active.pane.as_ref() else {
+    if lists
+        .iter()
+        .any(|(_, list)| list.0.as_ref() != active.target())
+    {
         dismiss_list(&lists, &mut commands);
+    }
+    let Some(pane) = active.pane.as_ref() else {
         return;
     };
     let (entity, alarm) = existing.unwrap_or_else(|| {

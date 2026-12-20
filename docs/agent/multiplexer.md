@@ -11,7 +11,7 @@ The levels are a terminal multiplexer's. A **tab** is a top-level agent: one you
 - `[` and `]` move between agents and `T` chooses one from a list. `a` goes to the next agent that needs you and Backspace returns to the one shown before.
 - **Tab** and **Shift+Tab** move between the agent on screen and its sub-agents, and `p` chooses one of them.
 - `t` makes an agent: type its name, and a directory after it if it is not the first agent's. `s` sends work to an agent without moving the view.
-- With [workspaces](../../plugins/rig-workspaces/README.md) loaded, **Ctrl+B w** lists terminals. From a held terminal it opens a searchable list over the screen. Type to filter, Enter to switch, or Esc to stay. **Ctrl+B W** returns to the local Rig. Press the prefix twice to send it to the held terminal.
+- With [workspaces](../../plugins/rig-workspaces/README.md) loaded, **Ctrl+B w** opens a searchable list of terminals from the local Rig or a held terminal. Type to filter, Enter to switch, or Esc to keep your draft. Use `/workspace` locally for a transcript listing. **Ctrl+B W** returns to the local Rig. Press the prefix twice to send it to the held terminal.
 - A command that cannot be done now is dim in the list and says why in the bar. The F-keys of earlier builds still work.
 
 ## Rename an agent
