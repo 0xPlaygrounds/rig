@@ -760,6 +760,38 @@ fn stop_escalates_after_the_session_leader_exits() {
 }
 
 #[test]
+fn detached_delays_must_fit_the_launcher_wire_format() {
+    let home = TempRigHome::new("delays");
+    let layout = home.layout();
+    let mut config = HolderConfig::new("delays", "true", Vec::new());
+    for (stop, bounce) in [
+        (Duration::MAX, Duration::ZERO),
+        (Duration::ZERO, Duration::MAX),
+    ] {
+        config.stop_grace = stop;
+        config.bounce_delay = bounce;
+        let invalid =
+            |error| matches!(error, HoldError::Io(e) if e.kind() == io::ErrorKind::InvalidInput);
+        assert!(start_detached(&layout, &config, Path::new("missing-holder")).is_err_and(invalid));
+        assert!(!layout.link_dir().exists());
+    }
+}
+
+#[test]
+fn foreground_bounce_does_not_require_an_absolute_deadline() {
+    let home = TempRigHome::new("bounce");
+    let layout = home.layout();
+    let mut config = HolderConfig::new("bounce", "sh", vec!["-c".into(), "read -r _".into()]);
+    config.bounce_delay = Duration::MAX;
+    let handle = spawn_holder_thread(layout.clone(), config);
+    // The initial PTY is already 80x24, so this schedules a repaint bounce.
+    let mut client = connect_client(&layout, "bounce", 80, 24);
+    assert!(write_client_frame(&mut client, &ClientFrame::Input(vec![b'\n'])).is_ok());
+    assert_eq!(read_until_exit(&mut client).1, Some(0));
+    assert!(matches!(handle.join(), Ok(Ok(0))));
+}
+
+#[test]
 fn holder_exit_does_not_unlink_a_rebound_socket() -> io::Result<()> {
     let home = TempRigHome::new("rebind");
     let layout = home.layout();

@@ -83,111 +83,76 @@ pub fn parse_args(args: &[OsString]) -> Result<Command, String> {
     let Some(sub) = first.to_str() else {
         return Err("subcommand is not valid UTF-8".to_owned());
     };
-    match sub {
-        "help" | "-h" | "--help" => Ok(Command::Help),
-        "list" => {
-            if !rest.is_empty() {
-                return Err("`rig-hold list` takes no arguments".to_owned());
-            }
-            Ok(Command::List)
-        }
-        "attach" => {
-            let name = parse_single_name("attach", rest)?;
-            Ok(Command::Attach { name })
-        }
-        "stop" => {
-            let name = parse_single_name("stop", rest)?;
-            Ok(Command::Stop { name })
-        }
-        "start" => {
-            let (name, cwd, program, prog_args) = parse_launch_args("start", rest)?;
-            Ok(Command::Start {
-                name,
-                cwd,
-                program,
-                args: prog_args,
-            })
-        }
-        "run" => {
-            let (name, cwd, program, prog_args) = parse_launch_args("run", rest)?;
-            Ok(Command::Run {
-                name,
-                cwd,
-                program,
-                args: prog_args,
-            })
-        }
-        other => Err(format!("unknown subcommand `{other}`\n\n{USAGE}")),
+    match (sub, rest) {
+        ("help" | "-h" | "--help", _) => Ok(Command::Help),
+        ("list", []) => Ok(Command::List),
+        ("list", _) => Err("`rig-hold list` takes no arguments".into()),
+        ("attach", [name]) => Ok(Command::Attach {
+            name: session_name(name)?,
+        }),
+        ("stop", [name]) => Ok(Command::Stop {
+            name: session_name(name)?,
+        }),
+        ("attach" | "stop", _) => Err(format!("usage: rig-hold {sub} NAME")),
+        ("start" | "run", _) => parse_launch(sub, rest),
+        _ => Err(format!("unknown subcommand `{sub}`\n\n{USAGE}")),
     }
 }
 
-fn parse_single_name(sub: &str, rest: &[OsString]) -> Result<String, String> {
-    let [raw] = rest else {
-        return Err(format!("usage: rig-hold {sub} NAME"));
-    };
-    let name = raw
-        .to_str()
-        .ok_or_else(|| "session name must be UTF-8".to_owned())?;
+fn session_name(raw: &std::ffi::OsStr) -> Result<String, String> {
+    let name = raw.to_str().ok_or("session name must be UTF-8")?;
     validate_name(name).map_err(|e| e.to_string())?;
     Ok(name.to_owned())
 }
 
-fn parse_launch_args(
-    sub: &str,
-    rest: &[OsString],
-) -> Result<(String, Option<PathBuf>, OsString, Vec<OsString>), String> {
-    let Some((raw_name, mut tail)) = rest.split_first() else {
-        return Err(format!(
-            "usage: rig-hold {sub} NAME [--cwd DIR] -- PROGRAM [ARGS...]"
-        ));
-    };
-    let name = raw_name
-        .to_str()
-        .ok_or_else(|| "session name must be UTF-8".to_owned())?;
-    validate_name(name).map_err(|e| e.to_string())?;
-
-    let mut cwd: Option<PathBuf> = None;
+fn parse_launch(sub: &str, rest: &[OsString]) -> Result<Command, String> {
+    let usage = || format!("usage: rig-hold {sub} NAME [--cwd DIR] -- PROGRAM [ARGS...]");
+    let (raw, tail) = rest.split_first().ok_or_else(usage)?;
+    let name = session_name(raw)?;
+    let mut tail = tail.iter();
+    let mut cwd = None;
     loop {
-        let Some((flag, after)) = tail.split_first() else {
-            return Err(format!(
-                "missing `-- PROGRAM [ARGS...]`\nusage: rig-hold {sub} NAME [--cwd DIR] -- PROGRAM [ARGS...]"
-            ));
-        };
+        let flag = tail
+            .next()
+            .ok_or_else(|| format!("missing `-- PROGRAM [ARGS...]`\n{}", usage()))?;
         if flag == "--" {
-            tail = after;
             break;
         }
-        if flag == "--cwd" {
-            let Some((dir, after_dir)) = after.split_first() else {
-                return Err("`--cwd` requires a directory argument".to_owned());
-            };
-            cwd = Some(PathBuf::from(dir));
-            tail = after_dir;
-            continue;
-        }
-        if let Some(s) = flag.to_str()
-            && let Some(dir) = s.strip_prefix("--cwd=")
-        {
+        let path = if flag == "--cwd" {
+            PathBuf::from(tail.next().ok_or("`--cwd` requires a directory argument")?)
+        } else if let Some(dir) = flag.to_str().and_then(|s| s.strip_prefix("--cwd=")) {
             if dir.is_empty() {
-                return Err("`--cwd=` requires a directory argument".to_owned());
+                return Err("`--cwd=` requires a directory argument".into());
             }
-            cwd = Some(PathBuf::from(dir));
-            tail = after;
-            continue;
-        }
-        return Err(format!(
-            "unexpected option `{}` before `--`",
-            flag.to_string_lossy()
-        ));
+            PathBuf::from(dir)
+        } else {
+            return Err(format!(
+                "unexpected option `{}` before `--`",
+                flag.to_string_lossy()
+            ));
+        };
+        cwd = Some(path);
     }
-
-    let Some((program, prog_args)) = tail.split_first() else {
-        return Err(format!(
-            "missing PROGRAM after `--`\nusage: rig-hold {sub} NAME [--cwd DIR] -- PROGRAM [ARGS...]"
-        ));
-    };
-
-    Ok((name.to_owned(), cwd, program.clone(), prog_args.to_vec()))
+    let program = tail
+        .next()
+        .ok_or_else(|| format!("missing PROGRAM after `--`\n{}", usage()))?
+        .clone();
+    let args = tail.cloned().collect();
+    Ok(if sub == "start" {
+        Command::Start {
+            name,
+            cwd,
+            program,
+            args,
+        }
+    } else {
+        Command::Run {
+            name,
+            cwd,
+            program,
+            args,
+        }
+    })
 }
 
 /// Run the `rig-hold` binary using the current process's arguments and environment.
@@ -207,20 +172,7 @@ pub fn main() -> ExitCode {
         }
     };
 
-    if matches!(command, Command::Help) {
-        print!("{USAGE}");
-        return ExitCode::SUCCESS;
-    }
-
-    let layout = match HoldLayout::from_env() {
-        Ok(layout) => layout,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    match execute(&layout, command, launch) {
+    match execute(command, launch) {
         Ok(code) => code,
         Err(err) => {
             eprintln!("error: {err}");
@@ -229,11 +181,8 @@ pub fn main() -> ExitCode {
     }
 }
 
-fn execute(
-    layout: &HoldLayout,
-    command: Command,
-    launch: Option<[&OsString; 3]>,
-) -> Result<ExitCode, crate::HoldError> {
+fn execute(command: Command, launch: Option<[&OsString; 3]>) -> Result<ExitCode, crate::HoldError> {
+    let detached = matches!(command, Command::Start { .. });
     match command {
         Command::Help => {
             print!("{USAGE}");
@@ -244,23 +193,19 @@ fn execute(
             cwd,
             program,
             args,
-        } => {
-            let mut config = HolderConfig::new(name, program, args);
-            if let Some(dir) = cwd {
-                config = config.with_cwd(dir);
-            }
-            start_detached(layout, &config, &std::env::current_exe()?)?;
-            Ok(ExitCode::SUCCESS)
         }
-        Command::Run {
+        | Command::Run {
             name,
             cwd,
             program,
             args,
         } => {
+            let layout = &HoldLayout::from_env()?;
             let mut config = HolderConfig::new(name, program, args);
-            if let Some(dir) = cwd {
-                config = config.with_cwd(dir);
+            config.cwd = cwd;
+            if detached {
+                start_detached(layout, &config, &std::env::current_exe()?)?;
+                return Ok(ExitCode::SUCCESS);
             }
             let Some([limit, grace, bounce]) = launch else {
                 return run_holder(layout, &config, None).map(exit_code_from_i32);
@@ -287,19 +232,19 @@ fn execute(
                 })
         }
         Command::List => {
-            let sessions = list_sessions(layout)?;
+            let sessions = list_sessions(&HoldLayout::from_env()?)?;
             for s in sessions {
                 let state = if s.attached { "attached" } else { "detached" };
                 println!("{}\t{}\t{}", s.name, s.pid, state);
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Attach { name } => match attach(layout, &name)? {
+        Command::Attach { name } => match attach(&HoldLayout::from_env()?, &name)? {
             AttachOutcome::Detached => Ok(ExitCode::SUCCESS),
             AttachOutcome::Exited(code) => Ok(exit_code_from_i32(code)),
         },
         Command::Stop { name } => {
-            stop_session(layout, &name, DEFAULT_STOP_WAIT)?;
+            stop_session(&HoldLayout::from_env()?, &name, DEFAULT_STOP_WAIT)?;
             Ok(ExitCode::SUCCESS)
         }
     }

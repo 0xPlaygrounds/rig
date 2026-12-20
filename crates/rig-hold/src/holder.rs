@@ -232,6 +232,8 @@ mod unix {
         }
     }
 
+    // Store entry times, not absolute deadlines. Even Duration::MAX can
+    // be compared against elapsed time without overflowing Instant.
     #[derive(Clone, Copy)]
     enum Phase {
         Running,
@@ -243,7 +245,7 @@ mod unix {
 
     /// Pending same-size repaint bounce target.
     struct PendingBounce {
-        deadline: Instant,
+        started: Instant,
         cols: u16,
         rows: u16,
     }
@@ -255,19 +257,26 @@ mod unix {
     ///
     /// Returns an error if `name` is invalid, another live holder already owns
     /// `name`, the working directory or program is invalid, a delay exceeds
-    /// `u64::MAX` nanoseconds, or the holder exits
-    /// before reporting readiness.
+    /// `u64::MAX` nanoseconds, or the holder exits before reporting readiness.
     pub fn start_detached(
         layout: &HoldLayout,
         config: &HolderConfig,
         executable: &Path,
     ) -> Result<Child, HoldError> {
         validate_name(&config.name)?;
+        let nanos = |delay: Duration| {
+            u64::try_from(delay.as_nanos()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("holder delay {delay:?} exceeds u64 nanoseconds"),
+                )
+            })
+        };
         let mut cmd = Command::new(executable);
         cmd.arg(super::READY_FLAG)
             .arg(config.client_queue_limit.to_string())
-            .arg(config.stop_grace.as_nanos().to_string())
-            .arg(config.bounce_delay.as_nanos().to_string())
+            .arg(nanos(config.stop_grace)?.to_string())
+            .arg(nanos(config.bounce_delay)?.to_string())
             .arg("run")
             .arg(&config.name);
         if let Some(dir) = &config.cwd {
@@ -368,15 +377,15 @@ mod unix {
 
             // Apply scheduled same-size repaint bounce restoration.
             if let Some(bounce) = &pending_bounce
-                && now >= bounce.deadline
+                && now.duration_since(bounce.started) >= config.bounce_delay
             {
                 let (cols, rows) = (bounce.cols, bounce.rows);
                 pending_bounce = None;
                 let _ = pty.resize(cols, rows);
             }
 
-            if let Grace(deadline) = phase
-                && now >= deadline
+            if let Grace(started) = phase
+                && now.duration_since(started) >= config.stop_grace
             {
                 pty.kill_all();
                 phase = Killed;
@@ -389,10 +398,10 @@ mod unix {
                 Draining(..) | Flushing(..) => false,
             };
             if can_reap && let Some(code) = pty.try_wait_code()? {
-                phase = Draining(code, now + EXIT_DRAIN_TIMEOUT);
+                phase = Draining(code, now);
             }
-            if let Draining(code, deadline) = phase
-                && (pty_eof || now >= deadline)
+            if let Draining(code, started) = phase
+                && (pty_eof || now.duration_since(started) >= EXIT_DRAIN_TIMEOUT)
             {
                 let mut exit_wire = Vec::with_capacity(5);
                 encode_server_frame(&ServerFrame::Exit(code), &mut exit_wire);
@@ -403,11 +412,12 @@ mod unix {
                         client.state = ClientState::Closed;
                     }
                 }
-                phase = Flushing(code, now + EXIT_FLUSH_TIMEOUT);
+                phase = Flushing(code, now);
             }
             clients.retain(|c| c.state != ClientState::Closed);
-            if let Flushing(code, deadline) = phase
-                && (now >= deadline || clients.iter().all(|c| c.out_queue.is_empty()))
+            if let Flushing(code, started) = phase
+                && (now.duration_since(started) >= EXIT_FLUSH_TIMEOUT
+                    || clients.iter().all(|c| c.out_queue.is_empty()))
             {
                 return Ok(code);
             }
@@ -444,16 +454,20 @@ mod unix {
             control.poll(&admin, &mut fds);
 
             let timeout = [
-                pending_bounce.as_ref().map(|b| b.deadline),
+                pending_bounce
+                    .as_ref()
+                    .map(|b| (b.started, config.bounce_delay)),
                 match phase {
                     Running | Killed => None,
-                    Grace(d) | Draining(_, d) | Flushing(_, d) => Some(d),
+                    Grace(at) => Some((at, config.stop_grace)),
+                    Draining(_, at) => Some((at, EXIT_DRAIN_TIMEOUT)),
+                    Flushing(_, at) => Some((at, EXIT_FLUSH_TIMEOUT)),
                 },
             ]
             .into_iter()
             .flatten()
-            .min()
-            .map(|d| d.saturating_duration_since(now));
+            .map(|(at, delay)| delay.saturating_sub(now.duration_since(at)))
+            .min();
             if !wait(&mut fds, timeout)? {
                 continue;
             }
@@ -472,7 +486,7 @@ mod unix {
                 );
             if matches!(phase, Running) && (stop || signals.stop_requested.load(Ordering::SeqCst)) {
                 pty.hang_up();
-                phase = Grace(Instant::now() + config.stop_grace);
+                phase = Grace(Instant::now());
             }
 
             // Accept new clients.
@@ -534,13 +548,7 @@ mod unix {
                     && client.state != ClientState::Closed
                     && client.can_read(pty_in_buf.len())
                 {
-                    handle_client_read(
-                        client,
-                        &mut pty,
-                        &mut pty_in_buf,
-                        &mut pending_bounce,
-                        config.bounce_delay,
-                    );
+                    handle_client_read(client, &mut pty, &mut pty_in_buf, &mut pending_bounce);
                 }
                 // On Linux closing with unread output can report POLLERR as
                 // well as POLLHUP while the peer's input is still readable.
@@ -565,7 +573,6 @@ mod unix {
         pty: &mut PtyChild,
         pty_in_buf: &mut VecDeque<u8>,
         pending_bounce: &mut Option<PendingBounce>,
-        bounce_delay: Duration,
     ) {
         let mut buf = [0u8; 8192];
         // Keep the initial resize independent of PTY backpressure. Never let a
@@ -611,7 +618,7 @@ mod unix {
                     let rows = rows.max(1);
                     if client.state == ClientState::Handshake {
                         client.state = ClientState::Attached;
-                        apply_first_resize(pty, cols, rows, pending_bounce, bounce_delay);
+                        apply_first_resize(pty, cols, rows, pending_bounce);
                     } else {
                         *pending_bounce = None;
                         if pty.size() != (cols, rows) {
@@ -639,7 +646,6 @@ mod unix {
         cols: u16,
         rows: u16,
         pending_bounce: &mut Option<PendingBounce>,
-        bounce_delay: Duration,
     ) {
         if pending_bounce
             .as_ref()
@@ -659,7 +665,7 @@ mod unix {
         };
         let _ = pty.resize(cols, alt_rows);
         *pending_bounce = Some(PendingBounce {
-            deadline: Instant::now() + bounce_delay,
+            started: Instant::now(),
             cols,
             rows,
         });
