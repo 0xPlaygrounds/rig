@@ -318,13 +318,20 @@ fn an_answered_reply_is_never_nudged_and_an_unanswered_one_once() {
         ],
         text_turn("done"),
     ]);
-    let after = Duration::from_millis(40);
+    // On a clock the test moves, so a slow machine cannot make the call late.
+    let after = Duration::from_secs(3600);
+    let clock = |by| bevy_time::TimeUpdateStrategy::ManualDuration(by);
     let mut h = need!(with_patience(&model, Some(after)));
     h.app.init_resource::<Nudges>().add_observer(count_nudges);
-    h.app.add_tool(Quick);
+    h.app.add_tool(Quick).insert_resource(clock(Duration::ZERO));
     h.deliver("start", DeliveryMode::Steer);
     h.run_until_ended();
-    std::thread::sleep(after * 3);
+    let world = h.app.world_mut();
+    let mut time = world.resource_mut::<bevy_time::Time<bevy_time::Virtual>>();
+    time.set_max_delta(after * 2);
+    h.app.insert_resource(clock(after * 2));
+    h.app.update();
+    h.app.insert_resource(clock(Duration::ZERO));
     for _ in 0..8 {
         h.app.update();
     }

@@ -125,12 +125,9 @@ struct Work {
 }
 
 impl WorkItem<'_, '_> {
-    fn dependency(&self) -> Option<(Entity, Entity, bool)> {
+    fn dependency(&self) -> Option<(Entity, Entity)> {
         let wait = self.waits.filter(|_| !self.answered)?;
-        let joined = self
-            .tool
-            .is_some_and(|t| t.call.function.name.as_str() == TASK);
-        Some((self.agent?.0, wait.0, joined))
+        Some((self.agent?.0, wait.0))
     }
 }
 
@@ -303,13 +300,8 @@ impl Sources<'_, '_> {
             if let Some(of) = work.agent {
                 graph.link(me, of.0, "for", "ForAgent");
             }
-            if let Some((from, to, joined)) = work.dependency() {
-                let reason = if joined {
-                    "join · final report"
-                } else {
-                    "wait call"
-                };
-                graph.link(from, to, reason, format!("Awaits · {id}"));
+            if let Some((from, to)) = work.dependency() {
+                graph.link(from, to, "wait call", format!("Awaits · {id}"));
             }
             if let Some(parent) = work.effect.parent.and_then(|id| active.get(&id)) {
                 graph.link(*parent, me, "started", "Effect.parent · active cause");

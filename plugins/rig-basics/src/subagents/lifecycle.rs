@@ -50,8 +50,8 @@ pub(super) fn add(app: &mut App) {
          workers: Query<&Lifecycle, (With<Subtask>, Without<ActiveTurn>)>,
          background: BackgroundWork,
          mut commands: Commands| {
-            // A gate may hold a result indefinitely. The stop ends the join
-            // now, without overriding the gate or waiting for its release.
+            // A gate may hold a result indefinitely. The stop ends the wait
+            // for it now, without overriding the gate or waiting for its release.
             let agent = stop.event_target();
             if !stop.idle()
                 && matches!(workers.get(agent), Ok(Lifecycle::Working))
@@ -116,12 +116,7 @@ pub(super) struct Agents<'w, 's> {
         ),
         Without<Outcome>,
     >,
-    waits: Query<
-        'w,
-        's,
-        (&'static Awaits, &'static ForAgent, Has<super::join::Join>),
-        Without<Outcome>,
-    >,
+    waits: Query<'w, 's, (&'static Awaits, &'static ForAgent), Without<Outcome>>,
     awaited_by: Query<'w, 's, &'static AwaitedBy>,
     /// The open tool calls' answers.
     calls: Query<'w, 's, &'static mut Decision, ToolCalls>,
@@ -165,11 +160,7 @@ impl Agents<'_, '_> {
     pub(super) fn waits_for(&self, waiter: Entity, awaited: Entity) -> bool {
         self.awaited_by
             .relationship_sources::<AwaitedBy>(awaited)
-            .any(|call| {
-                self.waits
-                    .get(call)
-                    .is_ok_and(|(_, of, joined)| !joined && of.0 == waiter)
-            })
+            .any(|call| self.waits.get(call).is_ok_and(|(_, of)| of.0 == waiter))
     }
 
     /// The last obligation survives every earlier report. Only a report
@@ -212,10 +203,8 @@ impl Agents<'_, '_> {
                 }
             }
             let work = self.work.relationship_sources::<AgentWork>(agent);
-            for (wait, _, joined) in self.waits.iter_many(work).flatten() {
-                if joined {
-                    stack.push((wait.0, true));
-                } else if !(wakes_direct && agent == from && wait.0 == to) {
+            for (wait, _) in self.waits.iter_many(work).flatten() {
+                if !(wakes_direct && agent == from && wait.0 == to) {
                     stack.push((wait.0, needs_report(agent, wait.0)));
                 }
             }
@@ -274,10 +263,7 @@ impl Agents<'_, '_> {
         let work = self.work.relationship_sources::<AgentWork>(to);
         let open: Vec<(Entity, Entity)> = work
             .filter_map(|call| {
-                let (&Awaits(awaited), &ForAgent(waiter), false) = self.waits.get(call).ok()?
-                else {
-                    return None;
-                };
+                let (&Awaits(awaited), &ForAgent(waiter)) = self.waits.get(call).ok()?;
                 (waiter == to).then_some((call, awaited))
             })
             .collect();
@@ -303,7 +289,7 @@ impl Agents<'_, '_> {
         let short = agent.id.short();
         let mut released = false;
         for call in by.iter() {
-            let Ok((_, of, false)) = self.waits.get(call) else {
+            let Ok((_, of)) = self.waits.get(call) else {
                 continue;
             };
             let output = match end {
@@ -486,7 +472,6 @@ fn step_on_turn_end(
 fn report_when_finished(
     inserted: On<Insert<Lifecycle>>,
     early: Query<(), With<StoppedEarly>>,
-    pending: Query<&super::join::Tracked, (Without<Started>, Without<Outcome>)>,
     mut agents: Agents,
 ) {
     let agent = inserted.entity;
@@ -510,11 +495,6 @@ fn report_when_finished(
         let Some(last) = agents.last(asker.entity, sender.id) else {
             continue;
         };
-        // A plugin can hold a non-waking brief while an unrelated turn ends.
-        if mode != DeliveryMode::Inform && pending.iter().any(|m| m.brief_for(agent, asker.entity))
-        {
-            continue;
-        }
         let mut author = from.clone();
         author.request = Some(last.clone());
         agents.commands.spawn((
@@ -567,7 +547,6 @@ impl Agents<'_, '_> {
 /// accept a stop note, so propagate it as soon as it appears.
 fn settle_report(
     arrived: On<Add<(Report, Started, Outcome)>>,
-    tracked: Query<&super::join::Tracked>,
     restored: Query<(), With<Restored>>,
     done: Query<(&Incoming, &ForAgent, Has<Report>), (With<Outcome>, Without<Started>)>,
     mut agents: Agents,
@@ -584,18 +563,8 @@ fn settle_report(
             (m, of, report, Some(WaitEnd::Taken(of.0)))
         }
     };
-    // Use one silent settlement path even when the joining call has ended.
-    let lost = end.as_ref().and_then(|end| {
-        tracked
-            .get(event)
-            .ok()?
-            .lost(message, to, report, matches!(end, WaitEnd::Delivered(_)))
-    });
     let mode = message.mode;
-    let (author, to, report, end) = match &lost {
-        Some((parent, author)) => (author.clone(), *parent, true, Some(WaitEnd::Taken(*parent))),
-        None => (message.author.clone(), to, report, end),
-    };
+    let author = message.author.clone();
     let taken = matches!(end, Some(WaitEnd::Taken(_)));
     let delivered_steer = matches!(end, Some(WaitEnd::Delivered(_))) && mode == DeliveryMode::Steer;
     if delivered_steer && !agents.awaited_by.is_empty() {

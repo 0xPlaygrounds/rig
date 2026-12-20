@@ -214,8 +214,7 @@ another agent's, a watch firing, a late result, or the nudge Rig posts when a
 call has been unfinished for 15 seconds (`[tools] patience_secs`). The model
 then gets a receipt for each unfinished call and can continue. A call left behind goes
 on as it was: one that waits for another call of its reply still runs after
-it, and one held for approval stays held. `wait` or a joined task keeps the
-reply open. Steering lets the reply's unfinished calls continue in the
+it, and one held for approval stays held. A `wait` is not nudged. Steering lets the reply's unfinished calls continue in the
 background and skips none; a stop cancels them. A later reply's calls do not
 wait for calls left running.
 

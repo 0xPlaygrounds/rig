@@ -277,21 +277,17 @@ impl Snapshot {
     fn follow(&mut self, origin: Entity, sources: &Sources) {
         let mut edges: BTreeMap<Entity, Vec<_>> = BTreeMap::new();
         for work in &sources.work {
-            if let Some((from, to, joined)) = work.dependency() {
-                edges
-                    .entry(from)
-                    .or_default()
-                    .push((to, joined, work.entity));
+            if let Some((from, to)) = work.dependency() {
+                edges.entry(from).or_default().push((to, work.entity));
             }
         }
         for targets in edges.values_mut() {
-            targets.sort_unstable_by_key(|&(target, joined, call)| {
+            targets.sort_unstable_by_key(|&(target, call)| {
                 let member = self.members.get(&target);
                 (
                     !member.is_some_and(|m| m.attention),
                     !member.is_some_and(|m| m.active),
                     target,
-                    joined,
                     call,
                 )
             });
@@ -301,25 +297,25 @@ impl Snapshot {
             if !self.path.insert(from) {
                 continue;
             }
-            for (to, joined, call) in edges.remove(&from).unwrap_or_default() {
-                self.wait(from, to, joined, Some(call));
+            for (to, call) in edges.remove(&from).unwrap_or_default() {
+                self.wait(from, to, Some(call));
                 queue.push_back(to);
             }
         }
         for (from, targets) in edges {
-            for (to, joined, _) in targets {
-                self.wait(from, to, joined, None);
+            for (to, _) in targets {
+                self.wait(from, to, None);
             }
         }
     }
 
-    fn wait(&mut self, from: Entity, to: Entity, joined: bool, primary: Option<Entity>) {
+    fn wait(&mut self, from: Entity, to: Entity, primary: Option<Entity>) {
         let Some(member) = self.members.get_mut(&from) else {
             return;
         };
-        // A program can join one worker while other calls continue.
+        // A wait is one call: the agent's other calls continue.
         member.waiting = true;
-        let kind = if joined { "final report" } else { "message" };
+        let kind = "message";
         let detail = self
             .members
             .get(&to)

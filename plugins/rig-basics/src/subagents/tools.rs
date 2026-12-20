@@ -31,7 +31,7 @@ const TASK_DESCRIPTION: &str = "Start a subagent: a new agent with a conversatio
     phrase in a report. On a gap seek a different observation. Reuse completed work; check \
     uncertain effects before any retry. Report the result, what you verified and only the \
     decisions or permissions you still need.\n\n\
-    Unless `join` is true, the call returns at once with its id; its report, its final answer, arrives as a message \
+    The call returns at once with its id; its report, its final answer, arrives as a message \
     headed with that id and the task title as soon as it is done. It may `message` you a question \
     meanwhile. With `peers`, the subagents you start are told each other's ids and can message and \
     wait for each other. Continue a subagent with `message`, not another `task`. Write `prompt` as \
@@ -100,15 +100,10 @@ pub(super) fn add(app: &mut App) {
     describe_defaults(app.world_mut());
 }
 
-/// A wait or join must keep the reply open even while the call is queued.
+/// A wait is not nudged: a nudge is not the message it waits for.
 fn foreground(calls: Query<(Entity, &ToolRequest), Added<Admitted>>, mut commands: Commands) {
     for (entity, request) in &calls {
-        let function = &request.call.function;
-        let name = function.name.as_str();
-        if name == WAIT
-            || (name == TASK
-                && function.arguments.get("join").and_then(|v| v.as_bool()) == Some(true))
-        {
+        if request.call.function.name.as_str() == WAIT {
             commands.entity(entity).insert(Foreground);
         }
     }
@@ -162,10 +157,6 @@ struct TaskArgs {
     /// The task in full: the goal, what is known, where to look and what to
     /// return. The subagent sees nothing else.
     prompt: String,
-    /// Hold the call for the final report instead of returning an id.
-    /// Only for self-contained work: you cannot answer questions meanwhile.
-    #[serde(default)]
-    join: bool,
     /// A catalog model as vendor/model for the subagent. Yours when absent.
     model: Option<String>,
     /// The subagent's reasoning setting, such as low or high. Yours when
@@ -258,7 +249,6 @@ fn on_task(
         TaskCall {
             id: request_of(&called, &places),
             defaulted,
-            join: args.join.then_some(called.call),
         },
     ));
     if let Some(me) = me {
@@ -279,7 +269,7 @@ fn send_briefs(
     let named = |(id, title, _): (&AgentId, &AgentTitle, bool)| {
         format!("`{}` (\"{}\")", id.short(), title.0)
     };
-    for (child, Brief(brief, _), parent, dir) in &briefs {
+    for (child, Brief(brief), parent, dir) in &briefs {
         let mut brief = brief.clone();
         if let Some(dir) = dir {
             let cwd = format!(

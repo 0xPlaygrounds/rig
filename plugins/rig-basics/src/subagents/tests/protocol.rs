@@ -571,35 +571,3 @@ fn two_simultaneous_steers_release_wait_once() {
     let mut open_waits = session.app.world_mut().query::<&Awaits>();
     assert_eq!(open_waits.iter(session.app.world()).count(), 0);
 }
-
-#[test]
-fn unrelated_steer_does_not_release_joined_task() {
-    let mut session = Session::scripted();
-    session.start_parent_turn();
-    let parent = session.parent;
-    let world = session.app.world_mut();
-    let turn = world.get::<ActiveTurn>(parent).map(ActiveTurn::turn);
-    let joined = start_call(
-        world,
-        parent,
-        (TASK, "joined"),
-        json!({"description": "joined", "prompt": "Work.", "join": true}),
-    )
-    .unwrap_or(Entity::PLACEHOLDER);
-    world
-        .entity_mut(joined)
-        .insert(CallOf(turn.unwrap_or(Entity::PLACEHOLDER)));
-    session.passes(|world| world.get::<Awaits>(joined).is_some());
-    assert!(session.app.world().get::<Awaits>(joined).is_some());
-    let output = session.watch_outcome(joined);
-
-    // An unrelated user Steer must not abort a joined task call.
-    session
-        .app
-        .world_mut()
-        .trigger(Deliver::new(parent, "unrelated steer", DeliveryMode::Steer));
-    session.advance();
-
-    assert!(session.app.world().get::<Awaits>(joined).is_some());
-    assert!(outcome_of(&output).is_none());
-}

@@ -59,7 +59,7 @@ rig-harness's public API. Each plugin is its own name in `[plugins]` of
   assigned directories and live activity, including open tool names.
   `/team` shows a live, read-only team overview. Esc returns to chat.
   `/team inspect` follows dependencies, open calls and retained message metadata.
-  `join: true` waits for a final report. Each worker can use a different
+  Each worker can use a different
   model. See [quota fallback](../../docs/agent/tools.md#choosing-models-and-handling-exhausted-quota)
   for explicit opt-in routes.
 
