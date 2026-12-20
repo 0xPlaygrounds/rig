@@ -2,7 +2,7 @@
 
 `rig_voice::MultiplexerPlugin` provides the terminal controls. `VoicePlugin` includes it. The keyboard and the voice operator control the same agents in one ECS world.
 
-The levels are a terminal multiplexer's. A **tab** is a top-level agent: one you talk to, with its own number, name and directory. A **pane** is a sub-agent of the agent on screen. A **workspace** would be a whole rig, such as a remote one; there is none yet.
+The levels are a terminal multiplexer's. A **tab** is a top-level agent: one you talk to, with its own number, name and directory. A **pane** is a sub-agent of the agent on screen. A **workspace** is a whole rig, held on this machine or another and shown in this one (`rig-workspaces`, with `rig-link` and `rig-hold`); `{` and `}` move between them, `w` lists them and `W` returns to this rig.
 
 ## Find and use the commands
 

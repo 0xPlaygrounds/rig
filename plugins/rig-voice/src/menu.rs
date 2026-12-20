@@ -30,16 +30,25 @@ pub(crate) enum Group {
     Agents,
     /// The sub-agents of the agent on screen.
     SubAgents,
+    /// Other rigs, held on this machine or another, shown in this one
+    /// (`rig-workspaces`).
+    Workspaces,
     Session,
 }
 
 impl Group {
-    const ALL: [Group; 3] = [Group::Agents, Group::SubAgents, Group::Session];
+    const ALL: [Group; 4] = [
+        Group::Agents,
+        Group::SubAgents,
+        Group::Workspaces,
+        Group::Session,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Self::Agents => "Agents",
             Self::SubAgents => "Sub-agents",
+            Self::Workspaces => "Workspaces",
             Self::Session => "Session",
         }
     }
@@ -134,6 +143,10 @@ pub(crate) const ACTIONS: &[Action] = &[
     action("sub-next", "tab", "next sub-agent", Group::SubAgents, Does::Sub { forward: true }),
     action("sub-prev", "shift+tab", "previous sub-agent", Group::SubAgents, Does::Sub { forward: false }),
     action("subs", "p", "choose sub-agent", Group::SubAgents, Does::ChooseSub),
+    action("ws-prev", "{", "previous workspace", Group::Workspaces, Does::Command("workspace prev")),
+    action("ws-next", "}", "next workspace", Group::Workspaces, Does::Command("workspace next")),
+    action("ws-list", "w", "list workspaces", Group::Workspaces, Does::Command("workspace")),
+    action("ws-local", "W", "back to this rig", Group::Workspaces, Does::Command("workspace local")),
     action("agents", "A", "every agent", Group::Session, Does::Command("agents --all")),
     action("model", "m", "choose model", Group::Session, Does::Command("model")),
     action("reload", "R", "reload rig", Group::Session, Does::Command("reload")),

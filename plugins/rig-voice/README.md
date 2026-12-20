@@ -103,8 +103,8 @@ load the latter instead. Use `rig-harness` and `rig-tui` from this branch.
 The levels are a terminal multiplexer's. A **tab** is a top-level agent: one
 you talk to, with its own number, name and directory. A **pane** is a
 sub-agent of the agent on screen: it belongs to the agent that started it.
-A **workspace** would be a whole rig, such as a remote one; there is none
-yet, and its keys (`w`, `W`, `{`, `}`) are left free for it.
+A **workspace** is a whole rig, held on this machine or another and shown
+in this one by `rig-workspaces`; its keys are `w`, `W`, `{` and `}`.
 
 **Ctrl+B lists every command.** Press it and a list opens in the bottom
 right corner, above the input: each command with its key, grouped under
@@ -127,6 +127,8 @@ takes and its help.
 | `x` | `close [N]` | Close the agent on screen and its sub-agents; asks `y` or `n` first |
 | Tab, Shift+Tab | `sub-next`, `sub-prev` | Next or previous sub-agent of the agent on screen, itself among them |
 | `p` | `subs` | Choose one of its sub-agents |
+| `{` `}` | `ws-prev`, `ws-next` | Previous or next workspace: another rig shown in this one, when `rig-workspaces` is loaded |
+| `w` `W` | `ws-list`, `ws-local` | List the workspaces; back to this rig |
 | `A` `m` `R` | | `/agents --all`, `/model`, `/reload`, when this rig has them |
 
 `/agent` alone lists the agents, and `/agent 2` shows agent 2. The same
