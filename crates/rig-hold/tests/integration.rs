@@ -7,7 +7,7 @@
 
 use std::fs;
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -42,8 +42,7 @@ impl TempRigHome {
         let pid = std::process::id();
         let base = std::env::temp_dir();
         let dir = base.join(format!("rh-{tag}-{pid}-{id}"));
-        let _ = fs::remove_dir_all(&dir);
-        assert!(fs::create_dir_all(&dir).is_ok());
+        checked(fs::DirBuilder::new().mode(0o700).create(&dir));
         Self { dir }
     }
 
@@ -979,4 +978,114 @@ fn cli_attach_detaches_on_double_ctrl_backslash_leaving_program_running() {
 
     input(&mut c2, b"quit\n");
     assert_eq!(read_until_exit(&mut c2).1, 0);
+}
+
+fn reject_reply(tag: &str, script: &str) -> io::Result<()> {
+    use rustix::process::{Pid, WaitOptions, waitpid};
+    let home = TempRigHome::new(tag);
+    let executable = home.path().join("holder");
+    fs::write(
+        &executable,
+        format!("#!/bin/sh\necho $$ > \"$RIG_HOME/pid\"\n{script}\n"),
+    )?;
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+    let config = HolderConfig::new("p", "unused", Vec::new());
+    let started = start_detached(&home.layout(), &config, &executable);
+    if let Ok(mut child) = started {
+        child.wait()?;
+        return Err(io::Error::other("accepted malformed readiness reply"));
+    }
+    let pid = fs::read_to_string(home.path().join("pid"))?;
+    let pid = Pid::from_raw(pid.trim().parse().map_err(io::Error::other)?)
+        .ok_or_else(|| io::Error::other("missing fixture PID"))?;
+    // On regression this also reaps the fixture, which exits immediately.
+    match waitpid(Some(pid), WaitOptions::empty()) {
+        Err(rustix::io::Errno::CHILD) => Ok(()),
+        Err(e) => Err(e.into()),
+        Ok(_) => Err(io::Error::other("launcher left the holder unreaped")),
+    }
+}
+
+#[test]
+fn unterminated_ok_is_not_ready() -> io::Result<()> {
+    reject_reply("eof", "printf OK")
+}
+
+#[test]
+fn invalid_utf8_reply_still_reaps_the_holder() -> io::Result<()> {
+    reject_reply("utf", r"printf '\377\n'")
+}
+
+#[test]
+fn an_acknowledgement_is_not_a_launch_confirmation() -> io::Result<()> {
+    reject_reply(
+        "unconfirmed",
+        r"printf 'OK\n'; dd bs=1 count=1 >/dev/null 2>&1",
+    )
+}
+
+#[test]
+fn launcher_eof_after_ready_cancels_the_pty_and_releases_the_name() -> io::Result<()> {
+    use rustix::process::{Pid, test_kill_process};
+    let home = TempRigHome::new("ack");
+    let path = home.path();
+    let layout = home.layout();
+    // Closing the terminal alone must not suffice. The finite fallback also
+    // distinguishes cancellation from simply waiting for natural exit.
+    let script = "trap '' HUP TERM; echo $$ > pid; sleep 4; : > survived";
+    let mut holder = Process(
+        home.command()
+            .args(["--notify-ready-v2", "262144", "2000000000", "50000000"])
+            .args(["run", "p", "--", "sh", "-c", script])
+            .current_dir(path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?,
+    );
+    let mut stdout = holder
+        .0
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("missing readiness pipe"))?;
+    let mut reply = Vec::new();
+    until(IO_TIMEOUT, || {
+        let eof = drain(&mut stdout, &mut reply)?;
+        Ok((eof || reply.contains(&b'\n')).then_some(()))
+    })?;
+    if reply != b"OK\n" {
+        return Err(io::Error::other(format!("unexpected readiness: {reply:?}")));
+    }
+    let pid = until(IO_TIMEOUT, || match fs::read_to_string(path.join("pid")) {
+        Ok(text) if text.ends_with('\n') => Ok(Pid::from_raw(
+            text.trim().parse().map_err(io::Error::other)?,
+        )),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    })?;
+    test_kill_process(pid)?;
+    // No ACK: the launcher's write end disappears after OK was delivered.
+    drop(holder.0.stdin.take());
+    let status = holder.wait(IO_TIMEOUT)?;
+    if status.success() {
+        return Err(io::Error::other("holder committed without ACK"));
+    }
+    if path.join("survived").try_exists()? || test_kill_process(pid) != Err(rustix::io::Errno::SRCH)
+    {
+        return Err(io::Error::other("PTY child survived launcher cancellation"));
+    }
+    for entry in [
+        layout.socket_path("p"),
+        layout.control_path("p"),
+        layout.lock_path("p"),
+    ] {
+        let entry = entry.map_err(io::Error::other)?;
+        if entry.try_exists()? {
+            return Err(io::Error::other(format!(
+                "left behind: {}",
+                entry.display()
+            )));
+        }
+    }
+    Ok(())
 }

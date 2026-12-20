@@ -172,6 +172,11 @@ mod unix {
             self.signal(&[Signal::HUP, Signal::CONT]);
         }
 
+        pub(crate) fn abort(mut self) -> io::Result<()> {
+            self.kill_all();
+            self.child.wait().map(|_| ())
+        }
+
         pub(crate) fn kill_all(&self) {
             self.signal(&[Signal::KILL]);
         }

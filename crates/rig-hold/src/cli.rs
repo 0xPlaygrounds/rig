@@ -1,7 +1,7 @@
 //! Command-line interface for the `rig-hold` binary.
 
 use std::ffi::OsString;
-use std::io::{self, Write as _};
+use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -218,18 +218,10 @@ fn execute(command: Command, launch: Option<[&OsString; 3]>) -> Result<ExitCode,
             config.client_queue_limit = usize::try_from(parse(limit)?).map_err(io::Error::other)?;
             config.stop_grace = std::time::Duration::from_nanos(parse(grace)?);
             config.bounce_delay = std::time::Duration::from_nanos(parse(bounce)?);
-            let ready = Box::new(|| {
-                let _ = writeln!(io::stdout(), "OK");
-            });
-            run_holder(layout, &config, Some(ready))
-                .map(exit_code_from_i32)
-                .inspect_err(|err| {
-                    let detail = match err {
-                        crate::HoldError::AlreadyHeld(_) => "ALREADY_HELD".to_owned(),
-                        other => other.to_string(),
-                    };
-                    let _ = writeln!(io::stdout(), "ERR:{detail}");
-                })
+            #[cfg(not(unix))]
+            return Err(crate::HoldError::UnsupportedPlatform);
+            #[cfg(unix)]
+            crate::holder::run_launched(layout, &config).map(exit_code_from_i32)
         }
         Command::List => {
             let sessions = list_sessions(&HoldLayout::from_env()?)?;

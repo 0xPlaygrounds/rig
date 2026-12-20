@@ -10,7 +10,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
-pub(crate) const READY_FLAG: &str = "--notify-ready";
+pub(crate) const READY_FLAG: &str = "--notify-ready-v2";
 
 /// Default maximum queued outbound bytes per client before eviction (256 KiB).
 pub const DEFAULT_CLIENT_QUEUE_LIMIT: usize = 256 * 1024;
@@ -66,8 +66,8 @@ impl HolderConfig {
 #[cfg(unix)]
 mod unix {
     use std::collections::VecDeque;
-    use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
-    use std::os::fd::{AsRawFd as _, RawFd};
+    use std::io::{self, Read, Write as _};
+    use std::os::fd::{AsRawFd, RawFd};
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt as _;
     use std::path::Path;
@@ -76,6 +76,7 @@ mod unix {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
+    use rustix::process::{Pid, Signal, kill_process};
     use signal_hook::SigId;
     use signal_hook::consts::{SIGCHLD, SIGHUP, SIGINT, SIGTERM};
 
@@ -257,7 +258,7 @@ mod unix {
     ///
     /// Returns an error if `name` is invalid, another live holder already owns
     /// `name`, the working directory or program is invalid, a delay exceeds
-    /// `u64::MAX` nanoseconds, or the holder exits before reporting readiness.
+    /// `u64::MAX` nanoseconds, or the holder fails its ten-second readiness handshake.
     pub fn start_detached(
         layout: &HoldLayout,
         config: &HolderConfig,
@@ -284,7 +285,7 @@ mod unix {
         }
         cmd.arg("--").arg(&config.program).args(&config.args);
         cmd.env(crate::paths::RIG_HOME_ENV, layout.rig_home());
-        cmd.stdin(Stdio::null())
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
 
@@ -301,26 +302,121 @@ mod unix {
         }
 
         let mut child = cmd.spawn()?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| io::Error::other("missing readiness pipe"))?;
-        let mut msg = String::new();
-        BufReader::new(stdout).read_line(&mut msg)?;
-        let trimmed = msg.trim();
-        if trimmed == "OK" {
-            return Ok(child);
-        }
-        let _ = child.wait();
-        if let Some(detail) = trimmed.strip_prefix("ERR:") {
-            if detail == "ALREADY_HELD" {
-                return Err(HoldError::AlreadyHeld(config.name.clone()));
+        let result = handshake(&mut child, &config.name);
+        // Closing stdin without the ACK cancels the launch in the holder,
+        // which owns the PTY session and can still reap its leader.
+        drop(child.stdin.take());
+        drop(child.stdout.take());
+        if let Err(error) = result {
+            // Confirmation may have crossed the timeout. Ask the unreaped
+            // holder to stop its own jobs before resorting to a hard kill.
+            if child.try_wait()?.is_some() {
+                return Err(error);
             }
-            return Err(HoldError::StartupFailed(detail.to_owned()));
+            let _ = kill_process(Pid::from_child(&child), Signal::TERM);
+            let cleanup = config.stop_grace.min(Duration::from_secs(10)) + Duration::from_secs(2);
+            let start = Instant::now();
+            while start.elapsed() < cleanup {
+                if child.try_wait()?.is_some() {
+                    return Err(error);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // A wedged holder may have spawned a separate PTY session.
+            child.kill()?;
+            child.wait()?;
+            return Err(HoldError::StartupFailed(format!(
+                "{error}; holder did not terminate, check for a surviving program before retrying"
+            )));
         }
-        Err(HoldError::StartupFailed(
-            "holder exited before socket became ready".to_owned(),
-        ))
+        Ok(child)
+    }
+
+    // Use an absolute deadline across partial reads and signal interruptions.
+    fn launch_read(
+        input: &mut (impl Read + AsRawFd),
+        buf: &mut [u8],
+        start: Instant,
+    ) -> io::Result<usize> {
+        loop {
+            let remaining = Duration::from_secs(10).saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "holder readiness timed out",
+                ));
+            }
+            let mut fd = slot(Some(input.as_raw_fd()), true, false);
+            if wait(std::slice::from_mut(&mut fd), Some(remaining))? && fd.revents != 0 {
+                return input.read(buf);
+            }
+        }
+    }
+
+    fn handshake(child: &mut Child, name: &str) -> Result<(), HoldError> {
+        let (Some(input), Some(output)) = (&mut child.stdin, &mut child.stdout) else {
+            return Err(io::Error::other("missing readiness pipe").into());
+        };
+        let start = Instant::now();
+        let mut reply = Vec::new();
+        let mut buf = [0; 1024];
+        loop {
+            let n = launch_read(output, &mut buf, start)?;
+            if n == 0 {
+                break;
+            }
+            reply.extend_from_slice(buf.get(..n).unwrap_or_default());
+            if reply == b"OK\n" {
+                input.write_all(b"+")?;
+                // A late ACK can succeed just as the holder times out. Only the
+                // holder can confirm that it accepted the launch.
+                let mut confirm = [0];
+                if launch_read(output, &mut confirm, start)? == 1 && confirm == *b"+" {
+                    return Ok(());
+                }
+                return Err(HoldError::StartupFailed(
+                    "holder did not confirm launch".into(),
+                ));
+            }
+            if reply.len() > 64 * 1024 {
+                return Err(HoldError::StartupFailed("oversized readiness reply".into()));
+            }
+        }
+        // Only errors end at EOF. Preserve embedded newlines in diagnostics.
+        match std::str::from_utf8(&reply)
+            .ok()
+            .and_then(|s| s.strip_prefix("ERR:")?.strip_suffix('\n'))
+        {
+            Some("ALREADY_HELD") => Err(HoldError::AlreadyHeld(name.to_owned())),
+            Some(detail) => Err(HoldError::StartupFailed(detail.to_owned())),
+            None => Err(HoldError::StartupFailed(
+                "holder exited before socket became ready".into(),
+            )),
+        }
+    }
+
+    pub(crate) fn run_launched(
+        layout: &HoldLayout,
+        config: &HolderConfig,
+    ) -> Result<i32, HoldError> {
+        run_with_ready(layout, config, || {
+            let mut output = io::stdout().lock();
+            writeln!(output, "OK")?;
+            output.flush()?;
+            let mut ack = [0];
+            if launch_read(&mut io::stdin(), &mut ack, Instant::now())? != 1 || ack != *b"+" {
+                return Err(io::Error::other("missing launch acknowledgement"));
+            }
+            output.write_all(b"+")?;
+            output.flush()
+        })
+        .inspect_err(|err| {
+            let detail = match err {
+                HoldError::AlreadyHeld(_) => "ALREADY_HELD".to_owned(),
+                other => other.to_string(),
+            };
+            let _ = writeln!(io::stdout(), "ERR:{detail}");
+        })
     }
 
     /// Run a holder in the foreground (`rig-hold run`), returning the held
@@ -339,9 +435,22 @@ mod unix {
         config: &HolderConfig,
         on_ready: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<i32, HoldError> {
+        run_with_ready(layout, config, || {
+            if let Some(cb) = on_ready {
+                cb();
+            }
+            Ok(())
+        })
+    }
+
+    fn run_with_ready(
+        layout: &HoldLayout,
+        config: &HolderConfig,
+        ready: impl FnOnce() -> io::Result<()>,
+    ) -> Result<i32, HoldError> {
         validate_name(&config.name)?;
         let mut control = Control::default();
-        let code = run_holder_inner(layout, config, &mut control, on_ready)?;
+        let code = run_holder_inner(layout, config, &mut control, ready)?;
         // Acknowledgement is a barrier: both listeners and the name lock have dropped.
         control.finish();
         Ok(code)
@@ -351,7 +460,7 @@ mod unix {
         layout: &HoldLayout,
         config: &HolderConfig,
         control: &mut Control,
-        on_ready: Option<Box<dyn FnOnce() + Send>>,
+        ready: impl FnOnce() -> io::Result<()>,
     ) -> Result<i32, HoldError> {
         layout.ensure_dirs()?;
         let lock = Binding::acquire(layout, &config.name)?;
@@ -360,8 +469,9 @@ mod unix {
         let mut signals = SignalGuard::install()?;
         let mut pty = PtyChild::spawn(&config.program, &config.args, config.cwd.as_deref())?;
 
-        if let Some(cb) = on_ready {
-            cb();
+        if let Err(error) = ready() {
+            pty.abort()?;
+            return Err(error.into());
         }
 
         let mut clients: Vec<Client> = Vec::new();
@@ -699,6 +809,8 @@ mod unix {
     }
 }
 
+#[cfg(unix)]
+pub(crate) use unix::run_launched;
 #[cfg(unix)]
 pub use unix::{run_holder, start_detached};
 

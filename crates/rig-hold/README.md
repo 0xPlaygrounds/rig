@@ -65,9 +65,16 @@ leader’s process group rather than risk targeting a reused group ID.
 ## Library launcher
 
 Pass a trusted path to the matching `rig-hold` binary as the third argument to
-`start_detached(&layout, &config, executable)`. The launcher waits for readiness
-and returns a `std::process::Child`. A long-lived caller should reap it with
-`wait` or `try_wait` once the session exits. The CLI uses its own binary.
+`start_detached(&layout, &config, executable)`. The CLI uses its own binary.
+The launcher waits up to ten seconds for readiness after spawning the holder,
+including acknowledgment and confirmation. It returns a `std::process::Child`.
+A long-lived caller should reap it with `wait` or `try_wait` once the session
+exits.
+
+The holder commits the launch when it confirms the acknowledgment. If the
+launcher disconnects before then, the holder stops the PTY program. Startup
+can have side effects before this point. If the launcher has to kill an
+unresponsive holder, check for a surviving program before retrying.
 
 ## Protocol
 
