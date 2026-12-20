@@ -43,21 +43,21 @@ one quiet-time note listing the requests and tools already called (`recovered`
 in the debug trace). An agent waiting on a question is blocked. The operator
 gets reminders at 30 seconds and two minutes if it remains unanswered.
 
-## Numbered orchestrators
+## Numbered agents
 
 One operator stays on the line while several coding agents work. The first
 is agent 1; there is no need to say a number when working with just one.
 Try “create an agent named api”, “switch to agent two”, “check the build”,
 “switch back to one”, and later “what is two doing?” Switching changes the
 terminal view without moving a task, interrupting work or reopening voice.
-Looking at a sub-agent selects its top-level orchestrator for voice tasks.
+Looking at a sub-agent selects the top-level agent it belongs to for voice tasks.
 
-- `/orchestrators` or `list_agents` lists numbers, names, selection,
+- `/agent` or `list_agents` lists numbers, names, selection,
   directories, models, activity, sub-agents and open questions. Numbers
   survive `/reload` and resume. Closed numbers aren't reassigned.
-- `/orchestrator new [dir] [name] [model]` or `new_agent` (optional `directory`,
+- `/agent new [dir] [name] [model]` or `new_agent` (optional `directory`,
   `name`, `model`) creates without switching. Settings come from agent 1,
-  or the oldest surviving orchestrator, **not** whichever is on screen.
+  or the oldest surviving agent, **not** whichever is on screen.
   The command takes whitespace-separated words; the tool accepts spaces
   in paths and names. Models are catalog names like `vendor/model`.
 - A directory must exist. `~` and `~/…` start at home; other relative
@@ -65,86 +65,94 @@ Looking at a sub-agent selects its top-level orchestrator for voice tasks.
   An explicit `WorkDir` confines file tools and sets the shell's starting
   directory; it is not a shell sandbox. It does **not** reload project
   instructions: Rig's `AGENTS.md` section is shared across the session.
-- `/orchestrator N` or `switch_agent` with `agent: N` selects and shows N.
+- `/agent N` or `switch_agent` with `agent: N` selects and shows N.
   The keyboard and voice use the same selection. A switch is never `/new`
   or `/resume`.
-- `/orchestrator rename NAME` renames the agent on screen, a workspace or
-  one of its sub-agents. `/orchestrator rename 2 NAME` and “Rename agent two
-  to …” (`rename_agent` with `agent: 2`) rename a workspace by number
+- `/agent rename NAME` renames the agent on screen, a top-level agent or
+  one of its sub-agents. `/agent rename 2 NAME` and “Rename agent two
+  to …” (`rename_agent` with `agent: 2`) rename a top-level agent by number
   without switching. Numbers, ids, work and history stay. A name has a
   letter in it and at most 40 characters.
-- **Ctrl+B x**, F9 or `/orchestrator close` asks whether to close the
-  workspace on screen: `y` closes, `n` or Esc cancels. `/orchestrator close 2`
+- **Ctrl+B x**, F9 or `/agent close` asks whether to close the
+  agent on screen: `y` closes, `n` or Esc cancels. `/agent close 2`
   and “Close agent two” (`close_agent` with `agent: 2`) close by stable number
   without first switching. This retires the idle tree, not its saved conversation history.
   Resolve questions, finish or stop outstanding work and clear drafts first.
   The last agent cannot be closed. If the current tree closes, the next live
-  number is selected, or the previous one at the end. See the [workspace
-  model](../../docs/agent/workspaces.md).
+  number is selected, or the previous one at the end. See the [multiplexer
+  model](../../docs/agent/multiplexer.md).
 
-## Workspace controls
+## The agent multiplexer
 
-`VoicePlugin` includes `rig_voice::WorkspacesPlugin`. For keyboard-only use,
+`VoicePlugin` includes `rig_voice::MultiplexerPlugin`. For keyboard-only use,
 load the latter instead. Use `rig-harness` and `rig-tui` from this branch.
+
+The levels are a terminal multiplexer's. A **tab** is a top-level agent: one
+you talk to, with its own number, name and directory. A **pane** is a
+sub-agent of the agent on screen: it belongs to the agent that started it.
+A **workspace** would be a whole rig, such as a remote one; there is none
+yet, and its keys (`w`, `W`, `{`, `}`) are left free for it.
 
 **Ctrl+B lists every command.** Press it and a list opens in the bottom
 right corner, above the input: each command with its key, grouped under
-Agents, Workspaces and Session. Press the key, or move with the arrows and
+Agents, Sub-agents and Session. Press the key, or move with the arrows and
 press Enter. What cannot be done now is dim and says why when chosen. Esc
 closes the list; Ctrl+B again closes it and types a Ctrl+B; any other key
 leaves it open. The input's hints say `Ctrl+B commands`, so this is the one
-key to know. One table in `src/menu.rs` is the list, the words
-`/orchestrator` takes and its help.
+key to know. One table in `src/menu.rs` is the list, the words `/agent`
+takes and its help.
 
-| After Ctrl+B | `/orchestrator` | What it does |
+| After Ctrl+B | `/agent` | What it does |
 | --- | --- | --- |
-| `[` `]` | `tab-prev`, `tab-next` | Previous or next agent of the workspace on screen |
-| `T` | `tabs` | Choose one of its agents |
+| `[` `]` | `prev`, `next` | Previous or next agent |
+| `T` | `choose` | Choose an agent from a list |
+| `t` | `new [dir] [name] [model]` | New agent; asks for a name, then a directory if another, and shows it |
 | `r` | `rename [N] NAME` | Rename the agent on screen; asks for the name |
-| `w` | `new [dir] [name] [model]` | New workspace; asks for a name, then a directory if another, and shows it |
-| `{` `}` | `prev`, `next` | Previous or next workspace |
-| `W` | `choose` | Choose a workspace |
-| `a` | `attention` | Next workspace with an open question, else one that finished unseen |
-| Backspace | `last` | The workspace shown before |
-| `s` | `send N TEXT` | Send work to a workspace without switching |
-| `x` | `close [N]` | Close the workspace on screen; asks `y` or `n` first |
+| `a` | `attention` | Next agent with an open question, else one that finished unseen |
+| Backspace | `last` | The agent shown before |
+| `s` | `send N TEXT` | Send work to an agent without switching |
+| `x` | `close [N]` | Close the agent on screen and its sub-agents; asks `y` or `n` first |
+| Tab, Shift+Tab | `sub-next`, `sub-prev` | Next or previous sub-agent of the agent on screen, itself among them |
+| `p` | `subs` | Choose one of its sub-agents |
 | `A` `m` `R` | | `/agents --all`, `/model`, `/reload`, when this rig has them |
 
-The same corner asks for what a command needs: a name to type, a workspace
-or agent to choose, a yes before a close.
+`/agent` alone lists the agents, and `/agent 2` shows agent 2. The same
+corner asks for what a command needs: a name to type, an agent to choose, a
+yes before a close.
 
-**The bar is the last row, always, and shows only workspaces.** Each is
-`number:name`, in number order, with `●` for work anywhere in its tree, `*`
-for a turn that finished while it was off screen and `?qN` for an open
-question of any of its agents. The one on screen is highlighted, whichever
-of its agents is shown. Sub-agents are never in the bar: `[`, `]` and `T`
-after Ctrl+B reach them. The bar takes a second row only when one does not
-hold the workspaces, and never a third: past two rows it keeps those around
-the one on screen and marks the cut with `‹` and `›`. What the last command
-said shows at the right until the next key.
+**The bar is the last row, always, and shows only top-level agents.** Each
+is `number:name`, in number order, with `●` for work anywhere in its tree,
+`*` for a turn that finished while it was off screen and `?qN` for an open
+question of it or any of its sub-agents. The one on screen is highlighted,
+whichever of its sub-agents is shown. Sub-agents are never in the bar. The
+bar takes a second row only when one does not hold the agents, and never a
+third: past two rows it keeps those around the one on screen and marks the
+cut with `‹` and `›`. What the last command said shows at the right until
+the next key.
 
-A background question stays with its workspace. Switch there to answer it,
-or answer by voice without switching. When a workspace that is not on
-screen asks a question or finishes a turn, the terminal is asked for a
-desktop notification (OSC 9), once each.
+A background question stays with its agent. Switch there to answer it, or
+answer by voice without switching. When an agent that is not on screen asks
+a question or finishes a turn, the terminal is asked for a desktop
+notification (OSC 9), once each.
 
-F6 and F7 (previous and next workspace), F8 (attention), Shift+F8 (last),
-Shift+F6 and Shift+F7 (previous and next agent) and F9 (close) still work.
-Rebind any of them, or the prefix, in `settings.toml` using Rig key
+F6 and F7 (previous and next agent), F8 (attention), Shift+F8 (last),
+Shift+F6 and Shift+F7 (previous and next sub-agent) and F9 (close) still
+work. Rebind any of them, or the prefix, in `settings.toml` using Rig key
 sequences; `""` turns one off. For example:
 
 ```toml
-[workspaces]
+[multiplexer]
 prefix = "ctrl+a"
 next = "f8 n"
+sub_next = "f8 tab"
 notify = false
 ```
 
 Each agent keeps its own unsent text, cursor and main transcript position.
 On exit these are written to `tui/positions.json` in the session's plugin
 data, keyed by stable agent ID. Treat unsent drafts as session data. A
-question's answer is not a draft. Creating a second workspace makes a logged
-session resumable even before sending the first prompt. Without workspace controls the default
+question's answer is not a draft. Creating a second agent makes a logged
+session resumable even before sending the first prompt. Without the multiplexer the default
 terminal keeps its existing shared editor.
 
 ## What the model can do
@@ -154,7 +162,7 @@ terminal keeps its existing shared editor.
   The roster remembers the last recipient separately from the selection.
   `stop_turn` also requires `agent`: asking the operator to be quiet should
   leave agents working. `agent_status` and `read_conversation` take optional `agent`,
-  defaulting to the selected orchestrator. Status includes the last task,
+  defaulting to the selected agent. Status includes the last task,
   open or recent tools with arguments and the end of the latest reply.
 - `run_command` for any slash command. `/quit`, `/new`, `/resume`, `/update`
   and `/logout`, and Ctrl+D, go ahead only after the person answered a
@@ -181,7 +189,7 @@ terminal keeps its existing shared editor.
 - History and the briefing identify Rig, plugin and agent messages by
   their recorded authors, even when the provider calls their role `user`.
   `look` reads the current input, but the status line is from the last draw.
-- Rig names the orchestrator when its turn ends or fails, when it or one
+- Rig names the agent when its turn ends or fails, when it or one
   of its sub-agents asks a question, and when the selection changes.
 
 What was heard, said and done is kept in `voice/log.jsonl` of the session's
@@ -250,8 +258,9 @@ does not record websockets, so it shows nothing of a live session.
   `Voice` machines. It gates the microphone by loudness, closes it while the
   speaker sounds, plays replies, hands tool calls to its holder, and passes
   notes to the model once it is silent.
-- `workspaces.rs`: typed addressing, creation, selection, dispatch and workspace controls.
-- `roster.rs`: saved numbers, open questions, status and orchestrator commands.
+- `multiplexer.rs`: the numbered top-level agents: addressing, creation, selection, dispatch and the bar.
+- `menu.rs`: the table of commands, the Ctrl+B list and what it asks next.
+- `roster.rs`: saved numbers, open questions, status and the `/agent` command.
 - `tools.rs`: the model's tools and the guard on session-ending actions.
 - `log.rs`: the voice log, its file and its panel.
 - `plugin.rs`: settings, `/voice`, the key, the briefing and the events.

@@ -1,5 +1,5 @@
 use super::*;
-use crate::workspaces;
+use crate::multiplexer;
 use rig_harness::rig_ecs::commands::run_chosen;
 
 fn rename(world: &mut World, number: usize, name: &str) -> String {
@@ -26,15 +26,15 @@ fn a_rename_keeps_the_address_and_survives_a_restart() -> Result<(), String> {
     let api = create(world, "api", 2)?;
     let id = world.get::<AgentId>(api).cloned().ok_or("missing id")?;
 
-    // A background orchestrator is renamed without moving the view.
+    // A background agent is renamed without moving the view.
     let said = rename(world, 2, "  billing   api ");
     assert_eq!(said, "Renamed agent 2 to billing api.");
     assert_eq!(name(world, api), "billing api");
-    assert_eq!(workspaces::resolve(world, 2), Some(api));
+    assert_eq!(multiplexer::resolve(world, 2), Some(api));
     assert_eq!(world.get::<AgentId>(api), Some(&id));
     assert_eq!(roster::selected(world), Some(main));
     assert!(roster::roster(world).contains("Agent 2 (billing api)"));
-    assert!(workspaces::bar(world).contains("2:billing api"));
+    assert!(multiplexer::bar(world).contains("2:billing api"));
     app.update();
     drop(app);
 
@@ -55,19 +55,19 @@ fn the_command_renames_the_shown_agent_or_a_numbered_one() -> Result<(), String>
     let child =
         spawn(world, Origin::ChildOf(api), AgentSpec::default()).map_err(|e| e.to_string())?;
 
-    // With no number, the agent on screen: here an orchestrator.
-    run_chosen(main, "orchestrator rename front desk").apply(world);
+    // With no number, the agent on screen: here an agent.
+    run_chosen(main, "agent rename front desk").apply(world);
     assert_eq!(name(world, main), "front desk");
 
-    // A sub-agent on screen is renamed itself, not its orchestrator.
+    // A sub-agent on screen is renamed itself, not its agent.
     world.resource_mut::<ShownAgent>().0 = Some(child);
-    run_chosen(child, "orchestrator rename reviewer").apply(world);
+    run_chosen(child, "agent rename reviewer").apply(world);
     assert_eq!(name(world, child), "reviewer");
     assert_eq!(name(world, api), "api");
     assert!(roster::roster(world).contains("Sub-agent reviewer"));
 
-    // A number before the name addresses that orchestrator instead.
-    run_chosen(child, "orchestrator rename 1 lobby").apply(world);
+    // A number before the name addresses that agent instead.
+    run_chosen(child, "agent rename 1 lobby").apply(world);
     assert_eq!(name(world, main), "lobby");
     assert_eq!(name(world, child), "reviewer");
     assert_eq!(world.resource::<ShownAgent>().0, Some(child));
@@ -96,7 +96,7 @@ fn a_refused_rename_changes_nothing() -> Result<(), String> {
     assert!(said.contains("number is required"), "{said}");
 
     // A lone number is not a name for the shown agent either.
-    run_chosen(main, "orchestrator rename 2").apply(world);
+    run_chosen(main, "agent rename 2").apply(world);
     assert_eq!(
         (name(world, main), name(world, api)),
         ("main".into(), "api".into())

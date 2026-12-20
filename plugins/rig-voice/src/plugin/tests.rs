@@ -31,7 +31,7 @@ fn session(store: &MemoryStore, fresh: bool) -> (App, Receiver<()>) {
     .add_observer(tell_turn_end)
     .add_systems(Update, tell_changes.after(CurrentAgentSystems));
     roster::install(&mut app);
-    crate::workspaces::install(&mut app);
+    crate::multiplexer::install(&mut app);
     if fresh {
         spawn_root(
             app.world_mut(),
@@ -151,7 +151,7 @@ fn questions_belong_to_their_roots_and_answers_to_their_ids() -> Result<(), Stri
     };
     let (a, b) = (id(first)?, id(second)?);
     assert_ne!(a, b);
-    let bar = crate::workspaces::bar(world);
+    let bar = crate::multiplexer::bar(world);
     assert!(
         bar.contains(&format!("[1:main?{a}]")) && bar.contains(&format!("2:api?{b}")),
         "{bar}"
@@ -279,11 +279,11 @@ fn unused_roots_survive_resume_without_model_messages() -> Result<(), String> {
     let world = app.world_mut();
     let main = roster::resolve(world, None)?;
     let run = rig_harness::rig_ecs::commands::run_chosen;
-    run(main, "orchestrator new . api test/other").apply(world);
+    run(main, "agent new . api test/other").apply(world);
     let api = roster::resolve(world, Some(2))?;
     let id = world.get::<AgentId>(api).cloned();
     create(world, "docs", 3)?;
-    run(main, "orchestrator 2").apply(world);
+    run(main, "agent 2").apply(world);
     app.update();
     drop(app);
     let (mut app, _) = session(&store, false);
@@ -475,7 +475,7 @@ fn keyboard_switch_emits_one_selection_note() -> Result<(), String> {
     let world = app.world_mut();
     let main = roster::resolve(world, None)?;
     create(world, "api", 2)?;
-    rig_harness::rig_ecs::commands::run_chosen(main, "orchestrator 2").apply(world);
+    rig_harness::rig_ecs::commands::run_chosen(main, "agent 2").apply(world);
     app.update();
     app.update();
     assert_eq!(events(app.world()), ["Selected: agent 2 (api)."]);
@@ -598,10 +598,10 @@ fn keyboard_cycles_live_seats_without_reassigning_closed_numbers() -> Result<(),
         (other, "next", main),
         (main, "prev", other),
     ] {
-        run_chosen(from, format!("orchestrator {way}")).apply(world);
+        run_chosen(from, format!("agent {way}")).apply(world);
         assert_eq!(roster::selected(world), Some(to));
     }
-    assert!(crate::workspaces::resolve(world, 2).is_none());
-    assert!(crate::workspaces::resolve(world, 0).is_none());
+    assert!(crate::multiplexer::resolve(world, 2).is_none());
+    assert!(crate::multiplexer::resolve(world, 0).is_none());
     Ok(())
 }

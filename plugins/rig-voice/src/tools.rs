@@ -123,16 +123,16 @@ pub fn definitions() -> Vec<ToolDefinition> {
     };
     let text = |about: &str| json!({"type": "string", "description": about});
     let agent =
-        json!({"type": "integer", "description": "Orchestrator number, as in list_agents."});
+        json!({"type": "integer", "description": "Agent number, as in list_agents."});
     [
         tool("list_agents", "Show selected agent, last send_prompt recipient, work, sub-agents and questions.", json!({}), &[]),
-        tool("new_agent", "Create without switching. Copy settings from agent 1 (or the oldest surviving orchestrator), not the selection.", json!({
+        tool("new_agent", "Create without switching. Copy settings from agent 1 (or the oldest surviving agent), not the selection.", json!({
             "name": text("Name to show."), "directory": text("Existing working directory."), "model": text("Catalog vendor/model.")
         }), &[]),
-        tool("switch_agent", "Show and select this orchestrator, keeping all work and this voice session.", json!({"agent": agent}), &["agent"]),
-        tool("close_agent", "Close the explicitly requested idle orchestrator and its sub-agents, keeping saved history. Never stop work or quit Rig to close one.", json!({"agent": agent}), &["agent"]),
-        tool("rename_agent", "Give this orchestrator a new name. Its number, work and history stay.", json!({"agent": agent, "name": text("The new name.")}), &["agent", "name"]),
-        tool("agent_status", "What this orchestrator (default selected) is doing: task, tools, text, sub-agents and questions.", json!({"agent": agent}), &[]),
+        tool("switch_agent", "Show and select this agent, keeping all work and this voice session.", json!({"agent": agent}), &["agent"]),
+        tool("close_agent", "Close the explicitly requested idle agent and its sub-agents, keeping saved history. Never stop work or quit Rig to close one.", json!({"agent": agent}), &["agent"]),
+        tool("rename_agent", "Give this agent a new name. Its number, work and history stay.", json!({"agent": agent, "name": text("The new name.")}), &["agent", "name"]),
+        tool("agent_status", "What this agent (default selected) is doing: task, tools, text, sub-agents and questions.", json!({"agent": agent}), &[]),
         tool(
             "stop_turn",
             "Only for an explicit request to stop this agent's work. Never for silence or a pause in conversation.",
@@ -409,7 +409,7 @@ pub fn call(world: &mut World, name: &str, arguments: &Value) -> String {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .trim();
-                if let Err(why) = crate::workspaces::send(world, agent, prompt) {
+                if let Err(why) = crate::multiplexer::send(world, agent, prompt) {
                     format!("Not sent to {who}: {why}.")
                 } else {
                     world.insert_resource(roster::LastSent(who.clone()));
@@ -456,7 +456,7 @@ fn act(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> Strin
     };
     match name {
         "stop_turn" => {
-            if !crate::workspaces::busy_roots(world).contains(&agent) {
+            if !crate::multiplexer::busy_roots(world).contains(&agent) {
                 return "The agent was not working: there was nothing to stop.".to_owned();
             }
             world.trigger(StopTurn::new(agent));
@@ -715,7 +715,7 @@ pub fn agent_state(world: &World, agent: Entity) -> String {
         .map(|choice| choice.0.as_str());
     let state = if world.get::<ActiveTurn>(agent).is_some() {
         "working on a turn"
-    } else if crate::workspaces::background(world, agent) {
+    } else if crate::multiplexer::background(world, agent) {
         "working in the background"
     } else {
         "idle"

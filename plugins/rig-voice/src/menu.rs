@@ -1,9 +1,14 @@
-//! The command column: the prefix key lists every workspace command with
-//! its key in the bottom right corner, and the same corner holds what a
-//! command asks next: a name, a choice, a yes or no.
+//! The command column: the prefix key lists every command of the agent
+//! multiplexer with its key in the bottom right corner, and the same
+//! corner holds what a command asks next: a name, a choice, a yes or no.
+//!
+//! The levels are a terminal multiplexer's. A tab is a top-level agent,
+//! and the bar shows the tabs. A pane is a sub-agent of the agent on
+//! screen. A workspace would be a whole rig, such as a remote one: there
+//! is none yet, and its keys (`w`, `W`, `{`, `}`) are left free for it.
 //!
 //! [`ACTIONS`] is the one table of what can be done: the column, the
-//! `/orchestrator` command and its help read it.
+//! `/agent` command and its help read it.
 
 use rig_harness::prelude::*;
 use rig_harness::rig_ecs::commands::run_chosen;
@@ -16,23 +21,25 @@ use rig_tui::{
     TuiPanel,
 };
 
-use crate::{roster, workspaces};
+use crate::{multiplexer, roster};
 
 /// The heading an action is listed under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Group {
-    Tabs,
-    Workspaces,
+    /// The top-level agents: the bar's tabs.
+    Agents,
+    /// The sub-agents of the agent on screen.
+    SubAgents,
     Session,
 }
 
 impl Group {
-    const ALL: [Group; 3] = [Group::Tabs, Group::Workspaces, Group::Session];
+    const ALL: [Group; 3] = [Group::Agents, Group::SubAgents, Group::Session];
 
     fn label(self) -> &'static str {
         match self {
-            Self::Tabs => "Agents",
-            Self::Workspaces => "Workspaces",
+            Self::Agents => "Agents",
+            Self::SubAgents => "Sub-agents",
             Self::Session => "Session",
         }
     }
@@ -41,21 +48,21 @@ impl Group {
 /// What an action does once it is chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Does {
-    /// Moves between the agents of the workspace on screen.
-    Tab { forward: bool },
-    /// Moves between workspaces.
-    Workspace { forward: bool },
-    /// Goes to the workspace shown before.
+    /// Moves between the top-level agents.
+    Agent { forward: bool },
+    /// Moves between the agent on screen and its sub-agents.
+    Sub { forward: bool },
+    /// Goes to the top-level agent shown before.
     Last,
-    /// Goes to the next workspace that needs the person.
+    /// Goes to the next top-level agent that needs the person.
     Attention,
-    /// Asks which agent of the workspace to show.
-    ChooseTab,
-    /// Asks which workspace to show.
-    ChooseWorkspace,
+    /// Asks which top-level agent to show.
+    ChooseAgent,
+    /// Asks which sub-agent of the agent on screen to show.
+    ChooseSub,
     /// Asks for text, then does something with it.
     Ask(Asks),
-    /// Asks before it closes the workspace on screen.
+    /// Asks before it closes the top-level agent on screen.
     Close,
     /// Runs another slash command, if rig has it.
     Command(&'static str),
@@ -66,10 +73,10 @@ pub(crate) enum Does {
 pub(crate) enum Asks {
     /// A new name for the agent on screen.
     Rename,
-    /// A name, and a directory if not the first workspace's, for a new
-    /// workspace.
+    /// A name, and a directory if not the first agent's, for a new
+    /// top-level agent.
     New,
-    /// A workspace's number, then what to send it.
+    /// A top-level agent's number, then what to send it.
     Send,
 }
 
@@ -77,16 +84,16 @@ impl Asks {
     fn title(self) -> &'static str {
         match self {
             Self::Rename => "Rename this agent",
-            Self::New => "New workspace: name, then a directory if another",
-            Self::Send => "Send: workspace number, then the text",
+            Self::New => "New agent: name, then a directory if another",
+            Self::Send => "Send: agent number, then the text",
         }
     }
 }
 
-/// One thing the person can do with workspaces and their agents.
+/// One thing the person can do with the agents.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Action {
-    /// What `/orchestrator` calls it.
+    /// What `/agent` calls it.
     pub(crate) id: &'static str,
     /// The key after the prefix.
     pub(crate) key: &'static str,
@@ -113,114 +120,31 @@ const fn action(
 }
 
 /// Every action, in the order the column lists them.
+#[rustfmt::skip]
 pub(crate) const ACTIONS: &[Action] = &[
-    action(
-        "tab-prev",
-        "[",
-        "previous agent",
-        Group::Tabs,
-        Does::Tab { forward: false },
-    ),
-    action(
-        "tab-next",
-        "]",
-        "next agent",
-        Group::Tabs,
-        Does::Tab { forward: true },
-    ),
-    action("tabs", "T", "choose agent", Group::Tabs, Does::ChooseTab),
-    action(
-        "rename",
-        "r",
-        "rename",
-        Group::Tabs,
-        Does::Ask(Asks::Rename),
-    ),
-    action(
-        "new",
-        "w",
-        "new workspace",
-        Group::Workspaces,
-        Does::Ask(Asks::New),
-    ),
-    action(
-        "prev",
-        "{",
-        "previous workspace",
-        Group::Workspaces,
-        Does::Workspace { forward: false },
-    ),
-    action(
-        "next",
-        "}",
-        "next workspace",
-        Group::Workspaces,
-        Does::Workspace { forward: true },
-    ),
-    action(
-        "choose",
-        "W",
-        "choose workspace",
-        Group::Workspaces,
-        Does::ChooseWorkspace,
-    ),
-    action(
-        "attention",
-        "a",
-        "next that needs you",
-        Group::Workspaces,
-        Does::Attention,
-    ),
-    action(
-        "last",
-        "backspace",
-        "last shown",
-        Group::Workspaces,
-        Does::Last,
-    ),
-    action(
-        "send",
-        "s",
-        "send to a workspace",
-        Group::Workspaces,
-        Does::Ask(Asks::Send),
-    ),
-    action(
-        "close",
-        "x",
-        "close workspace",
-        Group::Workspaces,
-        Does::Close,
-    ),
-    action(
-        "agents",
-        "A",
-        "all agents",
-        Group::Session,
-        Does::Command("agents --all"),
-    ),
-    action(
-        "model",
-        "m",
-        "choose model",
-        Group::Session,
-        Does::Command("model"),
-    ),
-    action(
-        "reload",
-        "R",
-        "reload rig",
-        Group::Session,
-        Does::Command("reload"),
-    ),
+    action("prev", "[", "previous agent", Group::Agents, Does::Agent { forward: false }),
+    action("next", "]", "next agent", Group::Agents, Does::Agent { forward: true }),
+    action("choose", "T", "choose agent", Group::Agents, Does::ChooseAgent),
+    action("new", "t", "new agent", Group::Agents, Does::Ask(Asks::New)),
+    action("rename", "r", "rename", Group::Agents, Does::Ask(Asks::Rename)),
+    action("attention", "a", "next that needs you", Group::Agents, Does::Attention),
+    action("last", "backspace", "last shown", Group::Agents, Does::Last),
+    action("send", "s", "send to an agent", Group::Agents, Does::Ask(Asks::Send)),
+    action("close", "x", "close agent", Group::Agents, Does::Close),
+    action("sub-next", "tab", "next sub-agent", Group::SubAgents, Does::Sub { forward: true }),
+    action("sub-prev", "shift+tab", "previous sub-agent", Group::SubAgents, Does::Sub { forward: false }),
+    action("subs", "p", "choose sub-agent", Group::SubAgents, Does::ChooseSub),
+    action("agents", "A", "every agent", Group::Session, Does::Command("agents --all")),
+    action("model", "m", "choose model", Group::Session, Does::Command("model")),
+    action("reload", "R", "reload rig", Group::Session, Does::Command("reload")),
 ];
 
-/// The action `/orchestrator` calls `id`.
+/// The action `/agent` calls `id`.
 pub(crate) fn named(id: &str) -> Option<&'static Action> {
     ACTIONS.iter().find(|action| action.id == id)
 }
 
-/// The words `/orchestrator` takes, for its help.
+/// The words `/agent` takes, for its help.
 pub(crate) fn usage() -> String {
     let ids: Vec<&str> = ACTIONS.iter().map(|action| action.id).collect();
     format!(
@@ -232,24 +156,24 @@ pub(crate) fn usage() -> String {
 
 /// Why `action` cannot be done now, if it cannot.
 pub(crate) fn unavailable(world: &mut World, action: &Action) -> Option<String> {
-    let agents = |world: &World| {
-        let top = workspaces::selected(world);
-        top.map_or(0, |top| workspaces::tree(world, top).len())
+    let family = |world: &World| {
+        let top = multiplexer::selected(world);
+        top.map_or(0, |top| multiplexer::tree(world, top).len())
     };
     match action.does {
-        Does::Tab { .. } | Does::ChooseTab if agents(world) < 2 => {
-            Some("This workspace has no sub-agents.".into())
+        Does::Sub { .. } | Does::ChooseSub if family(world) < 2 => {
+            Some("This agent has no sub-agents.".into())
         }
-        Does::Workspace { .. } | Does::ChooseWorkspace | Does::Ask(Asks::Send)
-            if workspaces::roots(world).len() < 2 =>
+        Does::Agent { .. } | Does::ChooseAgent | Does::Ask(Asks::Send)
+            if multiplexer::roots(world).len() < 2 =>
         {
-            Some("There is only one workspace: w makes another.".into())
+            Some("There is only one agent: t makes another.".into())
         }
-        Does::Close if workspaces::roots(world).len() < 2 => {
-            Some("The last workspace stays open.".into())
+        Does::Close if multiplexer::roots(world).len() < 2 => {
+            Some("The last agent stays open.".into())
         }
-        Does::Last if !workspaces::has_earlier(world) => {
-            Some("No earlier workspace to return to.".into())
+        Does::Last if !multiplexer::has_earlier(world) => {
+            Some("No earlier agent to return to.".into())
         }
         Does::Command(line) if !has_command(world, line) => {
             let name = line.split_whitespace().next().unwrap_or_default();
@@ -271,7 +195,7 @@ fn has_command(world: &mut World, line: &str) -> bool {
 pub(crate) enum Mode {
     /// Every action with its key; `selected` counts actions.
     Column { selected: usize },
-    /// A choice among agents or workspaces.
+    /// A choice among agents, or among an agent's sub-agents.
     List {
         title: &'static str,
         rows: Vec<(String, Entity)>,
@@ -279,7 +203,7 @@ pub(crate) enum Mode {
     },
     /// A text being typed.
     Text { asks: Asks, typed: String },
-    /// Whether to close the workspace `number`.
+    /// Whether to close the top-level agent `number`.
     Confirm { number: usize, name: String },
 }
 
@@ -328,23 +252,23 @@ pub(crate) fn act(world: &mut World, action: &Action) -> Option<Mode> {
     }
     let moved = |moved: Result<Entity, String>| moved.map(|_| String::new());
     let result = match action.does {
-        Does::Tab { forward } => moved(workspaces::cycle_tab(world, forward)),
-        Does::Workspace { forward } => {
-            workspaces::cycle(world, forward);
+        Does::Sub { forward } => moved(multiplexer::cycle_sub(world, forward)),
+        Does::Agent { forward } => {
+            multiplexer::cycle(world, forward);
             Ok(String::new())
         }
-        Does::Last => moved(workspaces::last(world)),
-        Does::Attention => moved(workspaces::attention(world)),
-        Does::ChooseTab => {
-            let top = workspaces::selected(world)?;
+        Does::Last => moved(multiplexer::last(world)),
+        Does::Attention => moved(multiplexer::attention(world)),
+        Does::ChooseSub => {
+            let top = multiplexer::selected(world)?;
             let shown = world.resource::<ShownAgent>().0;
-            let agents = workspaces::tree(world, top);
+            let agents = multiplexer::tree(world, top);
             let selected = agents.iter().position(|agent| Some(*agent) == shown);
             let open = roster::questions(world);
             let rows = agents
                 .into_iter()
                 .map(|agent| {
-                    let name = workspaces::tab_name(world, agent);
+                    let name = multiplexer::tab_name(world, agent);
                     (
                         format!("{name} · {}", roster::state(world, agent, &open)),
                         agent,
@@ -352,26 +276,26 @@ pub(crate) fn act(world: &mut World, action: &Action) -> Option<Mode> {
                 })
                 .collect();
             return Some(Mode::List {
-                title: "Show an agent",
+                title: "Show a sub-agent",
                 rows,
                 selected: selected.unwrap_or(0),
             });
         }
-        Does::ChooseWorkspace => {
-            let current = workspaces::selected(world);
+        Does::ChooseAgent => {
+            let current = multiplexer::selected(world);
             let open = roster::questions(world);
-            let live = workspaces::roots(world);
+            let live = multiplexer::roots(world);
             let selected = live.iter().position(|(_, agent)| Some(*agent) == current);
             let rows = live
                 .into_iter()
                 .map(|(number, agent)| {
-                    let name = workspaces::tab_name(world, agent);
+                    let name = multiplexer::tab_name(world, agent);
                     let state = roster::state(world, agent, &open);
                     (format!("{number}:{name} · {state}"), agent)
                 })
                 .collect();
             return Some(Mode::List {
-                title: "Show a workspace",
+                title: "Show an agent",
                 rows,
                 selected: selected.unwrap_or(0),
             });
@@ -383,9 +307,9 @@ pub(crate) fn act(world: &mut World, action: &Action) -> Option<Mode> {
             });
         }
         Does::Close => {
-            let current = workspaces::selected(world)?;
-            let number = workspaces::number(world, current)?;
-            let name = workspaces::tab_name(world, current);
+            let current = multiplexer::selected(world)?;
+            let number = multiplexer::number(world, current)?;
+            let name = multiplexer::tab_name(world, current);
             return Some(Mode::Confirm { number, name });
         }
         Does::Command(line) => {
@@ -407,12 +331,12 @@ fn answer(world: &mut World, asks: Asks, typed: &str) {
         Asks::New => {
             let (name, directory) = typed.split_once(char::is_whitespace).unwrap_or((typed, ""));
             match name.is_empty() {
-                true => Err("Give the new workspace a name.".to_owned()),
+                true => Err("Give the new agent a name.".to_owned()),
                 false => roster::create(world, directory.trim(), name, "").and_then(|_| {
                     // The person asked for it at the keyboard: show it.
-                    let newest = workspaces::roots(world).last().map(|(number, _)| *number);
-                    let shown = newest.and_then(|number| workspaces::select(world, number));
-                    let gone = || "The new workspace is gone.".to_owned();
+                    let newest = multiplexer::roots(world).last().map(|(number, _)| *number);
+                    let shown = newest.and_then(|number| multiplexer::select(world, number));
+                    let gone = || "The new agent is gone.".to_owned();
                     shown.map(|_| String::new()).ok_or_else(gone)
                 }),
             }
@@ -421,7 +345,7 @@ fn answer(world: &mut World, asks: Asks, typed: &str) {
             let (number, text) = typed.split_once(char::is_whitespace).unwrap_or((typed, ""));
             match number.parse::<usize>() {
                 Ok(number) => roster::send(world, number, text.trim_start()),
-                Err(_) => Err("Start with the workspace's number, then the text.".to_owned()),
+                Err(_) => Err("Start with the agent's number, then the text.".to_owned()),
             }
         }
     };
@@ -449,6 +373,9 @@ fn is_key(action: &Action, code: KeyCode, modifiers: KeyModifiers) -> bool {
     }
     match code {
         KeyCode::Backspace => action.key == "backspace",
+        KeyCode::BackTab => action.key == "shift+tab",
+        KeyCode::Tab if modifiers.contains(KeyModifiers::SHIFT) => action.key == "shift+tab",
+        KeyCode::Tab => action.key == "tab",
         KeyCode::Char(typed) => {
             let mut key = action.key.chars();
             key.next() == Some(typed) && key.next().is_none()
@@ -527,7 +454,7 @@ pub(crate) fn keys(world: &mut World) {
             KeyCode::Esc | KeyCode::Char('q') => None,
             KeyCode::Enter => {
                 if let Some((_, agent)) = rows.get(selected) {
-                    workspaces::show(world, *agent);
+                    multiplexer::show(world, *agent);
                 }
                 None
             }
@@ -608,6 +535,8 @@ pub(crate) enum Look {
 fn key_name(key: &str) -> &str {
     match key {
         "backspace" => "⌫",
+        "tab" => "tab",
+        "shift+tab" => "⇧tab",
         key => key,
     }
 }
@@ -630,7 +559,7 @@ pub(crate) fn rows(world: &mut World, mode: &Mode) -> (Vec<(String, Look)>, Opti
                         at = Some(lines.len());
                     }
                     let dim = unavailable(world, action).is_some();
-                    let text = format!("{:>3}  {}", key_name(action.key), action.label);
+                    let text = format!("{:>4}  {}", key_name(action.key), action.label);
                     lines.push((text, Look::Row { selected, dim }));
                 }
             }
@@ -662,8 +591,8 @@ pub(crate) fn rows(world: &mut World, mode: &Mode) -> (Vec<(String, Look)>, Opti
             lines.push(("Enter accepts · Esc cancels".to_owned(), Look::Hint));
         }
         Mode::Confirm { number, name } => {
-            lines.push((format!("Close workspace {number} ({name})?"), Look::Heading));
-            let kept = "Its agents close with it. History is kept.";
+            lines.push((format!("Close agent {number} ({name})?"), Look::Heading));
+            let kept = "Its sub-agents close with it. History is kept.";
             lines.push((kept.to_owned(), Look::Plain));
             at = Some(lines.len());
             lines.push(("y closes · n or Esc cancels".to_owned(), Look::Hint));

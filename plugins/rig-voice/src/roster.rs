@@ -1,7 +1,7 @@
 //! Session numbers name roots, not entities. Only the view selects one.
 
-pub use crate::workspaces::selected;
-use crate::workspaces::{self, root, roots};
+pub use crate::multiplexer::selected;
+use crate::multiplexer::{self, root, roots};
 use rig_harness::host::session::{MarkSaved, ResumeWithoutMessages};
 use rig_harness::prelude::*;
 
@@ -56,21 +56,20 @@ pub fn install(app: &mut App) {
         .add_systems(PostStartup, startup)
         .add_systems(
             rig_harness::rig_ecs::Persist,
-            keep_workspace_session
+            keep_agents_session
                 .before(MarkSaved)
                 .run_if(resource_changed::<Seats>),
         )
-        .add_command("orchestrators", "List numbered orchestrators", list)
         .add_command(
-            "orchestrator",
-            "Workspaces and their agents: a number shows one, Ctrl+B lists what else",
+            "agent",
+            "The numbered agents: alone lists them, a number shows one, Ctrl+B lists what else",
             change,
         );
 }
 
 // A new session with only the initial agent still follows Rig's normal policy.
 // Seat assignments survive reload even when no model has been called yet.
-fn keep_workspace_session(seats: Res<Seats>, mut commands: Commands) {
+fn keep_agents_session(seats: Res<Seats>, mut commands: Commands) {
     if seats.0.len() > 1 {
         commands.insert_resource(ResumeWithoutMessages);
     }
@@ -125,16 +124,14 @@ pub fn label(world: &World, agent: Entity) -> Option<String> {
 pub fn selection(world: &World) -> String {
     match selected(world).and_then(|agent| label(world, agent)) {
         Some(who) => format!("Selected: {who}."),
-        None => "No orchestrator selected.".into(),
+        None => "No agent selected.".into(),
     }
 }
 
 pub fn resolve(world: &mut World, number: Option<usize>) -> Result<Entity, String> {
     match number {
-        Some(number) => workspaces::resolve(world, number).ok_or_else(|| unknown(world, number)),
-        None => {
-            selected(world).ok_or_else(|| format!("No orchestrator selected.\n{}", roster(world)))
-        }
+        Some(number) => multiplexer::resolve(world, number).ok_or_else(|| unknown(world, number)),
+        None => selected(world).ok_or_else(|| format!("No agent selected.\n{}", roster(world))),
     }
 }
 
@@ -148,39 +145,39 @@ pub fn create(
     name: &str,
     model: &str,
 ) -> Result<String, String> {
-    let agent = workspaces::create(world, directory, name, model)?;
-    let who = label(world, agent).ok_or("The new orchestrator is gone.")?;
+    let agent = multiplexer::create(world, directory, name, model)?;
+    let who = label(world, agent).ok_or("The new agent is gone.")?;
     Ok(format!("Created {who}. {}", selection(world)))
 }
 
 pub fn switch(world: &mut World, number: usize) -> Result<String, String> {
-    let entity = workspaces::select(world, number).ok_or_else(|| unknown(world, number))?;
-    let who = label(world, entity).ok_or("The orchestrator is gone.")?;
+    let entity = multiplexer::select(world, number).ok_or_else(|| unknown(world, number))?;
+    let who = label(world, entity).ok_or("The agent is gone.")?;
     let open = questions(world);
     let state = state(world, entity, &open);
     Ok(format!("Selected: {who} — {state}."))
 }
 
 pub fn close(world: &mut World, number: usize) -> Result<String, String> {
-    workspaces::close(world, number)?;
+    multiplexer::close(world, number)?;
     Ok(format!(
         "Closed agent {number}. History retained. {}",
         selection(world)
     ))
 }
 
-/// Send `text` to the orchestrator `number` without moving the view.
+/// Send `text` to the top-level agent `number` without moving the view.
 pub(crate) fn send(world: &mut World, number: usize, text: &str) -> Result<String, String> {
-    let agent = workspaces::resolve(world, number).ok_or_else(|| unknown(world, number))?;
-    workspaces::send(world, agent, text).map_err(|why| format!("Not sent: {why}."))?;
+    let agent = multiplexer::resolve(world, number).ok_or_else(|| unknown(world, number))?;
+    multiplexer::send(world, agent, text).map_err(|why| format!("Not sent: {why}."))?;
     let who = label(world, agent).unwrap_or_default();
     Ok(format!("Sent to {who}."))
 }
 
-/// Rename the orchestrator `number`, wherever the view is.
+/// Rename the top-level agent `number`, wherever the view is.
 pub fn rename(world: &mut World, number: usize, name: &str) -> Result<String, String> {
-    let agent = workspaces::resolve(world, number).ok_or_else(|| unknown(world, number))?;
-    let name = workspaces::rename(world, agent, name)?;
+    let agent = multiplexer::resolve(world, number).ok_or_else(|| unknown(world, number))?;
+    let name = multiplexer::rename(world, agent, name)?;
     Ok(format!("Renamed agent {number} to {name}."))
 }
 
@@ -195,7 +192,7 @@ pub(crate) fn rename_shown(world: &mut World, name: &str) -> Result<String, Stri
     {
         return rename(world, number, name);
     }
-    let name = workspaces::rename(world, agent, name)?;
+    let name = multiplexer::rename(world, agent, name)?;
     Ok(format!("Renamed this sub-agent to {name}."))
 }
 
@@ -263,7 +260,7 @@ pub(crate) fn state(world: &World, entity: Entity, open: &[Question]) -> &'stati
         .any(|q| q.agent == Some(entity) || q.root == Some(entity))
     {
         "waiting on a question"
-    } else if workspaces::background(world, entity) {
+    } else if multiplexer::background(world, entity) {
         "working in the background"
     } else if world.get::<ActiveTurn>(entity).is_some() {
         "working"
@@ -308,7 +305,7 @@ fn describe(world: &mut World, agent: Entity, open: &[Question]) -> String {
 
 pub fn roster(world: &mut World) -> String {
     let open = questions(world);
-    let mut lines = vec!["Orchestrators:".to_owned()];
+    let mut lines = vec!["Agents:".to_owned()];
     for (_, agent) in roots(world) {
         lines.push(describe(world, agent, &open));
     }
@@ -396,6 +393,10 @@ fn list(In(args): In<CommandArgs>, world: &mut World) {
 }
 
 fn change(In(args): In<CommandArgs>, world: &mut World) {
+    // Alone, the command lists the agents.
+    if args.args.trim().is_empty() {
+        return list(In(args), world);
+    }
     let words: Vec<_> = args.args.split_whitespace().collect();
     let result = match words.as_slice() {
         // An action with what it acts on.
@@ -439,14 +440,14 @@ fn change(In(args): In<CommandArgs>, world: &mut World) {
                     }
                     None if next.is_none() => return,
                     None => Err(format!(
-                        "Say what /orchestrator {word} acts on: {}.",
+                        "Say what /agent {word} acts on: {}.",
                         crate::menu::usage()
                     )),
                 }
             }
             (Err(_), None) => Err(unknown(world, word)),
         },
-        _ => Err(format!("Use /orchestrator {}.", crate::menu::usage())),
+        _ => Err(format!("Use /agent {}.", crate::menu::usage())),
     };
     match result {
         Ok(text) => world.write_message(Notice::info(world.resource::<ShownAgent>().0, text)),

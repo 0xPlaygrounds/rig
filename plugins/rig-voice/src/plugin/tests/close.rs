@@ -1,5 +1,5 @@
 use super::*;
-use crate::workspaces;
+use crate::multiplexer;
 use rig_harness::rig_ecs::commands::run_chosen;
 
 fn close(world: &mut World, number: usize) -> String {
@@ -37,13 +37,13 @@ fn close_preserves_history_and_never_reassigns_the_address() -> Result<(), Strin
     assert_eq!(archived.conversation.messages().len(), 2);
     let (mut app, _) = session(&store, false);
     let world = app.world_mut();
-    assert_eq!(workspaces::roots(world).len(), 1);
+    assert_eq!(multiplexer::roots(world).len(), 1);
     let replacement = create(world, "api", 3)?;
     for action in ["send_prompt", "stop_turn", "switch_agent", "close_agent"] {
         let reply = tools::call(world, action, &json!({"agent":2,"text":"never"}));
         assert!(reply.contains("Unknown or closed"), "{reply}");
     }
-    assert_eq!(workspaces::resolve(world, 3), Some(replacement));
+    assert_eq!(multiplexer::resolve(world, 3), Some(replacement));
     assert!(tools::conversation(world, replacement).is_empty());
     Ok(())
 }
@@ -70,7 +70,7 @@ fn close_selected_tree_moves_right_then_left_and_protects_last_root() -> Result<
     let ask = world.spawn((Ask::yes_no("allow?"), ForAgent(child))).id();
     assert!(close(world, 2).contains("question"));
     world.despawn(ask);
-    run_chosen(child, "orchestrator close 2").apply(world);
+    run_chosen(child, "agent close 2").apply(world);
     assert_eq!(roster::selected(world), Some(third));
     for gone in [child, second] {
         assert!(world.get_entity(gone).is_err());
@@ -95,14 +95,14 @@ fn close_rejects_missing_stale_and_in_flight_requests_without_switching() -> Res
     ] {
         let reply = tools::call(world, "close_agent", &args);
         assert!(!reply.starts_with("Closed"), "{reply}");
-        assert_eq!(workspaces::roots(world).len(), 2);
+        assert_eq!(multiplexer::roots(world).len(), 2);
     }
-    // A close asked for earlier and run late names its workspace by number.
-    let delayed = "orchestrator close 2";
+    // A close asked for earlier and run late names its agent by number.
+    let delayed = "agent close 2";
     let prompt = tools::call(world, "send_prompt", &json!({"agent":2,"text":"work"}));
     assert!(prompt.starts_with("Sent"));
     assert!(close(world, 2).contains("stop"));
-    assert_eq!(workspaces::resolve(world, 2), Some(other));
+    assert_eq!(multiplexer::resolve(world, 2), Some(other));
     let incoming = world
         .query::<(Entity, &Incoming)>()
         .single(world)
@@ -113,7 +113,7 @@ fn close_rejects_missing_stale_and_in_flight_requests_without_switching() -> Res
     assert!(close(world, 2).starts_with("Closed"));
     let replacement = create(world, "api", 3)?;
     run_chosen(first, delayed).apply(world);
-    assert_eq!(workspaces::resolve(world, 3), Some(replacement));
+    assert_eq!(multiplexer::resolve(world, 3), Some(replacement));
     assert!(world.get_entity(turn).is_ok());
     assert_eq!(roster::selected(world), Some(first));
     Ok(())
@@ -133,14 +133,14 @@ fn close_cannot_cancel_a_tool_that_outlived_its_turn() -> Result<(), String> {
             |_: On<ToolCalled<Value>>| {},
         );
     let world = app.world_mut();
-    let other = workspaces::create(world, "", "api", "test/slow")?;
-    workspaces::send(world, other, "work")?;
+    let other = multiplexer::create(world, "", "api", "test/slow")?;
+    multiplexer::send(world, other, "work")?;
     run_until(&mut app, &wakes, |world| {
-        workspaces::background(world, other) && world.get::<ActiveTurn>(other).is_none()
+        multiplexer::background(world, other) && world.get::<ActiveTurn>(other).is_none()
     });
     let world = app.world_mut();
     assert!(close(world, 2).contains("stop"));
-    assert!(workspaces::background(world, other));
+    assert!(multiplexer::background(world, other));
     tools::call(world, "stop_turn", &json!({"agent":2}));
     app.update();
     app.update();
@@ -154,10 +154,10 @@ fn even_reusing_a_log_id_cannot_reopen_a_closed_seat() -> Result<(), String> {
     let world = app.world_mut();
     let old = create(world, "api", 2)?;
     let id = world.get::<AgentId>(old).ok_or("no id")?.clone();
-    workspaces::close(world, 2)?;
+    multiplexer::close(world, 2)?;
     let replacement = spawn_root(world, id).id();
-    assert_eq!(workspaces::resolve(world, 2), None);
-    assert_eq!(workspaces::resolve(world, 3), Some(replacement));
+    assert_eq!(multiplexer::resolve(world, 2), None);
+    assert_eq!(multiplexer::resolve(world, 3), Some(replacement));
     assert!(close(world, 2).contains("Unknown or closed"));
     assert!(world.get_entity(replacement).is_ok());
     Ok(())

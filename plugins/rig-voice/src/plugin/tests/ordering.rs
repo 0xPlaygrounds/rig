@@ -83,7 +83,7 @@ fn a_voice_burst_targets_the_screen_at_each_call() -> Result<(), String> {
     assert!(tools::conversation(world, second).is_empty());
     let mut editors = world.query_filtered::<&Editor, With<MainEditor>>();
     assert_eq!(editors.single(world).map(Editor::text).ok(), Some("b"));
-    crate::workspaces::select(world, 1);
+    crate::multiplexer::select(world, 1);
     let reply = tools::call(world, "type_text", &json!({"text":"/quit", "submit":true}));
     assert!(reply.contains("spoken yes"), "{reply}");
     app.update();

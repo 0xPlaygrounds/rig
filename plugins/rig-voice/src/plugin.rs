@@ -130,8 +130,8 @@ impl Plugin for VoicePlugin {
         app.add_setting::<VoiceSettings>("voice")
             .register_type::<VoiceWanted>()
             .add_observer(tools::guard_typed);
-        if !app.is_plugin_added::<crate::WorkspacesPlugin>() {
-            app.add_plugins(crate::WorkspacesPlugin);
+        if !app.is_plugin_added::<crate::MultiplexerPlugin>() {
+            app.add_plugins(crate::MultiplexerPlugin);
         }
     }
 
@@ -666,7 +666,7 @@ fn instructions(more: Option<&str>, briefing: &str) -> String {
         - Never say an action is happening or done unless its tool call returned in this \
         same turn. Say “switching” only after switch_agent returns. If a tool result's \
         “Selected:” line differs from what you believed, trust the result and tell the person.\n\
-        - You stay with the person across numbered orchestrators. With one, use agent 1 \
+        - You stay with the person across numbered agents. With one, use agent 1 \
         without asking for a number. list_agents shows numbers and selection. Create with \
         new_agent (does not switch); “switch to agent N” means switch_agent with agent N, \
         never /resume, /new, closing anything or interrupting work. agent_status tells what \

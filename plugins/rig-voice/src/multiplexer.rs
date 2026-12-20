@@ -1,4 +1,7 @@
-//! Numbered orchestrators. No microphone or model connection is required.
+//! The agent multiplexer: numbered top-level agents, the bar that shows
+//! them and the keys that move between them. A sub-agent belongs to the
+//! agent that started it and is never in the bar. No microphone or model
+//! connection is required.
 use crate::roster::Seats;
 use rig_harness::prelude::*;
 use rig_harness::rig_ecs::session_log::SessionLog;
@@ -6,15 +9,15 @@ use rig_harness::rig_ecs::spawn::spawn;
 use rig_harness::rig_ecs::turn::BackgroundWork;
 use rig_tui::{AgentPositions, Editor, MainEditor, ShowAgent};
 
-/// Install the workspace controls independently of voice.
+/// Install the agent multiplexer independently of voice.
 #[derive(Default)]
-pub struct WorkspacesPlugin;
+pub struct MultiplexerPlugin;
 
-impl Plugin for WorkspacesPlugin {
+impl Plugin for MultiplexerPlugin {
     fn build(&self, app: &mut App) {
         crate::roster::install(app);
         install(app);
-        app.add_setting::<Keys>("workspaces");
+        app.add_setting::<Keys>("multiplexer");
     }
 
     fn finish(&self, app: &mut App) {
@@ -79,7 +82,7 @@ pub fn create(
     model: &str,
 ) -> Result<Entity, String> {
     let Some((_, main)) = roots(world).first().copied() else {
-        return Err("No orchestrator to copy.".into());
+        return Err("No agent to copy.".into());
     };
     let dir = if directory.is_empty() {
         world.get::<WorkDir>(main).cloned()
@@ -129,7 +132,7 @@ pub fn create(
 /// The longest name an agent can be given.
 const NAME_MAX: usize = 40;
 
-/// Rename a live agent, an orchestrator or a sub-agent, and return the new
+/// Rename a live agent, top-level or a sub-agent, and return the new
 /// name. Its number and id stay, so nothing addressed to it moves. The
 /// saved title is the name's one owner; `Name` follows it here too, for an
 /// app without the subagents plugin.
@@ -163,7 +166,7 @@ pub fn select(world: &mut World, number: usize) -> Option<Entity> {
     Some(entity)
 }
 
-/// Put `entity`, an orchestrator or a sub-agent, on screen.
+/// Put `entity`, a top-level agent or a sub-agent, on screen.
 pub(crate) fn show(world: &mut World, entity: Entity) {
     world.trigger(ShowAgent { entity });
     world
@@ -171,7 +174,7 @@ pub(crate) fn show(world: &mut World, entity: Entity) {
         .set_if_neq(ShownAgent(Some(entity)));
 }
 
-/// The workspace on screen and the one before it, by id, so a closed one
+/// The top-level agent on screen and the one before it, by id, so a closed one
 /// is never returned to.
 #[derive(Resource, Default)]
 struct Visited {
@@ -179,8 +182,8 @@ struct Visited {
     previous: Option<AgentId>,
 }
 
-/// On an orchestrator that finished a turn while another workspace was on
-/// screen. Looking at the workspace takes it off.
+/// On a top-level agent that finished a turn while another was on screen.
+/// Looking at it takes this off.
 #[derive(Component)]
 pub(crate) struct Unseen;
 
@@ -199,7 +202,7 @@ fn track_selection(world: &mut World) {
     }
 }
 
-/// A turn of a workspace that is not on screen ended.
+/// A turn of a top-level agent that is not on screen ended.
 fn mark_unseen(
     settled: On<Add<Settled>>,
     turns: Query<&ForAgent, With<TurnOutcome>>,
@@ -217,29 +220,30 @@ fn mark_unseen(
         }
         entity
     };
-    // A sub-agent's turn is its orchestrator's business, not yet the person's.
+    // A sub-agent's turn is the business of the agent that started it, not
+    // yet the person's.
     let looking = shown.and_then(|shown| shown.0).map(top);
     if !parents.contains(agent) && looking != Some(agent) && agents.contains(agent) {
         commands.entity(agent).try_insert(Unseen);
     }
 }
 
-/// Whether a workspace was shown before this one and is still open.
+/// Whether a top-level agent was shown before this one and is still open.
 pub(crate) fn has_earlier(world: &World) -> bool {
     let previous = world.resource::<Visited>().previous.as_ref();
     previous.is_some_and(|id| world.resource::<Seats>().number(id).is_some())
 }
 
-/// Return to the workspace shown before this one.
+/// Return to the top-level agent shown before this one.
 pub fn last(world: &mut World) -> Result<Entity, String> {
     let previous = world.resource::<Visited>().previous.clone();
     let number = previous.and_then(|id| world.resource::<Seats>().number(&id));
     number
         .and_then(|number| select(world, number))
-        .ok_or_else(|| "No earlier workspace to return to.".into())
+        .ok_or_else(|| "No earlier agent to return to.".into())
 }
 
-/// Go to the next workspace that needs the person: one with an open
+/// Go to the next top-level agent that needs the person: one with an open
 /// question first, then one that finished while it was not on screen.
 pub fn attention(world: &mut World) -> Result<Entity, String> {
     let live = roots(world);
@@ -281,9 +285,10 @@ pub(crate) fn tree(world: &World, root: Entity) -> Vec<Entity> {
     order
 }
 
-/// Show the next or previous agent of the workspace on screen, as a
+/// Show the next or previous sub-agent of the agent on screen, itself
+/// among them, as a
 /// multiplexer moves between the tabs of one session.
-pub fn cycle_tab(world: &mut World, forward: bool) -> Result<Entity, String> {
+pub fn cycle_sub(world: &mut World, forward: bool) -> Result<Entity, String> {
     let shown = world.resource::<ShownAgent>().0;
     let top = shown.and_then(|agent| root(world, agent));
     let (Some(shown), Some(top)) = (shown, top) else {
@@ -291,7 +296,7 @@ pub fn cycle_tab(world: &mut World, forward: bool) -> Result<Entity, String> {
     };
     let tabs = tree(world, top);
     if tabs.len() < 2 {
-        return Err("This workspace has no sub-agents.".into());
+        return Err("This agent has no sub-agents.".into());
     }
     let at = tabs.iter().position(|tab| *tab == shown).unwrap_or(0);
     let step = if forward { 1 } else { tabs.len() - 1 };
@@ -380,7 +385,7 @@ pub fn close(world: &mut World, number: usize) -> Result<(), String> {
 /// Send literal work without changing the view or interpreting slash commands.
 pub fn send(world: &mut World, agent: Entity, text: &str) -> Result<(), &'static str> {
     if root(world, agent) != Some(agent) {
-        return Err("not a live orchestrator");
+        return Err("not a top-level agent");
     }
     if text.trim().is_empty() {
         return Err("no text was given");
@@ -425,7 +430,7 @@ use rig_tui::{
     TuiSystems,
 };
 
-/// `[workspaces]` in `settings.toml`: a key sequence for each action, `""`
+/// `[multiplexer]` in `settings.toml`: a key sequence for each action, `""`
 /// for none, and whether the terminal is asked to notify.
 #[derive(Resource, Default, serde::Deserialize, Clone)]
 #[serde(default, deny_unknown_fields)]
@@ -435,11 +440,11 @@ pub(crate) struct Keys {
     close: Option<String>,
     attention: Option<String>,
     last: Option<String>,
-    tab_next: Option<String>,
-    tab_prev: Option<String>,
+    sub_next: Option<String>,
+    sub_prev: Option<String>,
     /// The key that opens the list of commands; `ctrl+b` unless set.
     prefix: Option<String>,
-    /// Ask the terminal for a desktop notification when a workspace that
+    /// Ask the terminal for a desktop notification when an agent that
     /// is not on screen asks a question or finishes. On unless `false`.
     notify: Option<bool>,
 }
@@ -451,8 +456,8 @@ pub(crate) fn install_bar(app: &mut App) {
         ("next", keys.next.as_deref().unwrap_or("f7")),
         ("attention", keys.attention.as_deref().unwrap_or("f8")),
         ("last", keys.last.as_deref().unwrap_or("shift+f8")),
-        ("tab-prev", keys.tab_prev.as_deref().unwrap_or("shift+f6")),
-        ("tab-next", keys.tab_next.as_deref().unwrap_or("shift+f7")),
+        ("sub-prev", keys.sub_prev.as_deref().unwrap_or("shift+f6")),
+        ("sub-next", keys.sub_next.as_deref().unwrap_or("shift+f7")),
         ("close", keys.close.as_deref().unwrap_or("f9")),
     ] {
         if key.is_empty() {
@@ -461,14 +466,14 @@ pub(crate) fn install_bar(app: &mut App) {
         match key.parse::<rig_tui::Keys>() {
             Ok(binding) => {
                 let bound = app.add_key_binding(
-                    KeyBinding::new(binding, format!("Workspace: {action}")),
-                    rig_tui::run_command(format!("orchestrator {action}")),
+                    KeyBinding::new(binding, format!("Agent: {action}")),
+                    rig_tui::run_command(format!("agent {action}")),
                 );
                 let _ = bound;
             }
             Err(why) => {
                 app.world_mut()
-                    .write_message(Notice::error(None, format!("workspaces.{action}: {why}")));
+                    .write_message(Notice::error(None, format!("multiplexer.{action}: {why}")));
             }
         }
     }
@@ -479,7 +484,7 @@ pub(crate) fn install_bar(app: &mut App) {
         false => match prefix.parse::<rig_tui::Keys>() {
             Ok(keys) => keys.presses().first().copied(),
             Err(why) => {
-                let said = format!("workspaces.prefix: {why}");
+                let said = format!("multiplexer.prefix: {why}");
                 app.world_mut().write_message(Notice::error(None, said));
                 None
             }
@@ -529,7 +534,7 @@ pub(crate) fn busy_roots(world: &mut World) -> std::collections::HashSet<Entity>
         .collect()
 }
 
-/// One entry of the bar: a workspace, by its orchestrator.
+/// One entry of the bar: a top-level agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Tab {
     pub(crate) label: String,
@@ -539,7 +544,7 @@ pub(crate) struct Tab {
 /// What the bar shows, kept so a frame is drawn only on a change.
 #[derive(Resource, Default, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Bar {
-    /// Every workspace, in number order. Never a sub-agent: those are
+    /// Every top-level agent, in number order. Never a sub-agent: those are
     /// reached through the list of commands.
     pub(crate) tabs: Vec<Tab>,
     /// The last action's word, at the right until the next key, and
@@ -550,7 +555,7 @@ pub(crate) struct Bar {
 }
 
 /// The bar's panel: the last row, always there, and a second row above it
-/// only while the workspaces do not fit one.
+/// only while the agents do not fit one.
 #[derive(Component)]
 struct BarPanel;
 
@@ -567,14 +572,14 @@ pub(crate) fn tab_name(world: &World, agent: Entity) -> String {
         .collect()
 }
 
-/// The number of the workspace `agent` is the orchestrator of.
+/// The number of the top-level agent `agent`.
 pub(crate) fn number(world: &World, agent: Entity) -> Option<usize> {
     world
         .resource::<Seats>()
         .number(world.get::<AgentId>(agent)?)
 }
 
-/// What the bar is to show now: each workspace with the marks of its whole
+/// What the bar is to show now: each top-level agent with the marks of its whole
 /// tree, the one on screen current whichever of its agents is shown.
 pub(crate) fn bar_now(world: &mut World) -> Bar {
     let current = selected(world);
@@ -617,7 +622,7 @@ pub(crate) fn bar_now(world: &mut World) -> Bar {
     }
 }
 
-/// The bar as plain text: the workspace on screen in brackets.
+/// The bar as plain text: the agent on screen in brackets.
 #[cfg(test)]
 pub(crate) fn bar(world: &mut World) -> String {
     let tabs: Vec<_> = bar_now(world)
@@ -680,7 +685,7 @@ fn word(bar: &Bar, width: usize) -> String {
     }
 }
 
-/// The bar's rows in `width` columns, top first: the workspaces in one
+/// The bar's rows in `width` columns, top first: the agents in one
 /// row, in two when one does not hold them, and when two do not either
 /// those around the one on screen, with whether some were left out before
 /// and after.
@@ -746,7 +751,7 @@ fn show_bar(world: &mut World) {
             world.entity_mut(panel).insert(placed);
         }
         None => {
-            world.spawn((Name::new("tui:workspaces"), BarPanel, placed));
+            world.spawn((Name::new("tui:agents"), BarPanel, placed));
         }
         Some(_) => {}
     }
@@ -756,7 +761,7 @@ fn show_bar(world: &mut World) {
     }
 }
 
-/// The workspaces on a surface of their own, the one on screen reversed,
+/// The agents on a surface of their own, the one on screen reversed,
 /// and at the right of the last row the last action's word.
 fn draw_bar(
     mut panels: Query<&mut PanelCanvas, With<BarPanel>>,
@@ -823,7 +828,7 @@ fn notification(text: &str) -> TerminalWrite {
 }
 
 /// Asks the terminal to notify once for each question and each finished
-/// turn of a workspace that is not on screen.
+/// turn of an agent that is not on screen.
 fn notify(world: &mut World) {
     let current = selected(world);
     let open = crate::roster::questions(world);
