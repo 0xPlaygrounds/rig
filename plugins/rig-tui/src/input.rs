@@ -103,7 +103,7 @@ pub struct PendingInput(pub Vec<KeyInput>);
 pub struct CommandPrefix(pub Option<KeyPress>);
 
 /// Set focus before the view captures [`InputContext`] for each key in
-/// [`TuiKeys`] and for the frame in [`PostUpdate`].
+/// [`TuiKeys`] and for the frame in [`bevy_app::PostUpdate`].
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PrepareInput;
 
