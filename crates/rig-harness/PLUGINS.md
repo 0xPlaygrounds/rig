@@ -345,6 +345,11 @@ would ask; a whole turn runs on rig-core's scripted `Model<MockScript, MockRunti
 that write the same data in no order, and `rig plugin check --build` runs the
 same check on the plugins that are on.
 
+In a sustained test, run full frames and let virtual time advance through
+fixed steps. Running only `First` skips persistence and Bevy's fixed-step
+signal for retiring buffered messages. Even `app.update()` with virtual time
+frozen can retain those messages. `World::clear_trackers()` is not a substitute.
+
 Examples: [src_only_writes] tests a gate with no model, in its
 [`tests.rs`][src_only_writes tests]; [word_count]'s test runs a scripted
 model's tool call to its end. Corpus tests use the repository's unpublished
