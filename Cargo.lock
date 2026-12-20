@@ -13964,7 +13964,6 @@ dependencies = [
  "rig-surrealdb",
  "rig-test-support",
  "rig-typesafeai",
- "rig-vad",
  "rig-vectorize",
  "rig-vertexai",
  "rig-webrtc",
@@ -14955,21 +14954,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
-]
-
-[[package]]
-name = "rig-vad"
-version = "0.48.0-rc.2"
-dependencies = [
- "futures",
- "ort",
- "ort-sys",
- "rig-core",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "tempfile",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -19096,8 +19080,15 @@ name = "vad_marks"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "futures",
+ "ort",
+ "ort-sys",
  "rig-core",
- "rig-vad",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
