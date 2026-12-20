@@ -24,6 +24,7 @@ use rig_harness::rig_core::session::{Clock, LinkSession};
 use rig_http::tungstenite::TungsteniteClient;
 
 use crate::audio::{self, Device, WavWriter};
+use crate::echo::EchoCancel;
 use crate::trace::Trace;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -114,6 +115,9 @@ pub struct Config {
     /// Keep the microphone open while a reply plays, so the person can speak
     /// over it. Off, the model never hears itself through loudspeakers.
     pub barge_in: bool,
+    /// Take the microphone through PipeWire's echo canceller, which also
+    /// keeps it open while a reply plays: speaking over it on loudspeakers.
+    pub echo_cancel: bool,
     /// The loudness (RMS of 16-bit samples) that opens the microphone's gate;
     /// 0 sends everything. A closed gate sends, and costs, nothing.
     pub gate: u32,
@@ -343,12 +347,17 @@ struct Io {
     clip: Option<(VecDeque<i16>, u32)>,
     speaker: Option<Device>,
     wire: Option<audio::Wire>,
+    /// The echo canceller the devices play and record through. Last, so it
+    /// is unloaded after their streams close.
+    echo: Option<EchoCancel>,
 }
 
 impl Io {
     fn open(config: &Config) -> Result<Self, String> {
         let (mut microphone, mut clip) = (None, None);
         let mut wire = None;
+        let cancelled = config.echo_cancel && matches!(config.source, Source::Microphone);
+        let echo = cancelled.then(EchoCancel::load).transpose()?;
         match &config.source {
             Source::Wire(input) => {
                 let output = config.wire_out.as_deref().ok_or("missing wire output path")?;
@@ -362,11 +371,15 @@ impl Io {
             Source::Script(_) => {}
         }
         let speaker = (config.speaker && wire.is_none()).then(audio::speaker).transpose()?;
+        if let Some(echo) = &echo {
+            echo.adopt(speaker.is_some())?;
+        }
         Ok(Self {
             microphone,
             clip,
             speaker,
             wire,
+            echo,
         })
     }
 
@@ -699,6 +712,7 @@ where
             // Wires never loop playback back into the input, so a peer can
             // answer immediately after the last packet, with no echo tail.
             let echo = !config.barge_in
+                && io.echo.is_none()
                 && match &io.wire {
                     Some(_) => playing,
                     None => played_at.is_some_and(|at| now < at + ECHO_TAIL),

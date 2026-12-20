@@ -46,6 +46,10 @@ pub struct VoiceSettings {
     /// Keep listening while a reply plays, for headphones. Off, the
     /// microphone is closed while the speaker sounds.
     pub barge_in: bool,
+    /// Speak over a reply on loudspeakers: load PipeWire's echo canceller
+    /// while voice is on and take the microphone through it. Needs `pactl`
+    /// and a PipeWire sound server; off, nothing changes.
+    pub echo_cancel: bool,
     /// How loud the microphone must be to send anything (RMS, 0 to 32767).
     pub gate: Option<u32>,
     /// More instructions for the live model.
@@ -83,6 +87,96 @@ pub struct VoiceWanted {
     pub provider: Option<String>,
     /// Show the voice log's panel while the microphone is closed too.
     pub panel: bool,
+}
+
+/// What `/voice-config` set, over `[voice]` in the settings. Kept with the
+/// session, so `/reload` keeps it; a new session starts from the settings.
+#[derive(Resource, Reflect, Clone, Debug, Default, PartialEq)]
+#[reflect(Resource, Saved)]
+pub struct VoiceTuning {
+    pub echo_cancel: Option<bool>,
+    pub barge_in: Option<bool>,
+    pub mute: Option<bool>,
+    pub gate: Option<u32>,
+}
+
+/// The loudness that opens the microphone's gate unless one is set.
+const DEFAULT_GATE: u32 = 350;
+
+impl VoiceTuning {
+    /// What `/voice-config` can set: each name and what it does.
+    const NAMES: [(&str, &str); 4] = [
+        ("echo_cancel", "on or off: cancel the speaker's echo, so you can speak over a reply on loudspeakers"),
+        ("barge_in", "on or off: keep listening while a reply plays, with nothing cancelled (headphones)"),
+        ("mute", "on or off: do not play the replies"),
+        ("gate", "0 to 32767: how loud the microphone must be to send anything"),
+    ];
+
+    /// `settings` with what was set here in place of its own.
+    fn over(&self, mut settings: VoiceSettings) -> VoiceSettings {
+        settings.echo_cancel = self.echo_cancel.unwrap_or(settings.echo_cancel);
+        settings.barge_in = self.barge_in.unwrap_or(settings.barge_in);
+        settings.mute = self.mute.unwrap_or(settings.mute);
+        settings.gate = self.gate.or(settings.gate);
+        settings
+    }
+
+    /// Every value as it stands and where it is from.
+    fn report(&self, settings: &VoiceSettings) -> String {
+        let now = self.over(settings.clone());
+        let switch = |on: bool| if on { "on" } else { "off" }.to_owned();
+        let rows = [
+            (switch(now.echo_cancel), self.echo_cancel.is_some()),
+            (switch(now.barge_in), self.barge_in.is_some()),
+            (switch(now.mute), self.mute.is_some()),
+            (now.gate.unwrap_or(DEFAULT_GATE).to_string(), self.gate.is_some()),
+        ];
+        let rows = Self::NAMES.iter().zip(rows).map(|((name, what), (value, set))| {
+            let from = if set { "set here" } else { "settings" };
+            format!("{name} = {value} ({from})  {what}")
+        });
+        let how = "/voice-config NAME VALUE sets one for this session; NAME default returns it to the settings.";
+        format!("Voice:\n{}\n{how}", rows.collect::<Vec<_>>().join("\n"))
+    }
+
+    /// Carry out `/voice-config`'s `args` and say what holds now.
+    ///
+    /// # Errors
+    /// Names the word that is not a name or not a value for its name.
+    fn set(&mut self, settings: &VoiceSettings, args: &str) -> Result<String, String> {
+        let mut words = args.split_whitespace();
+        let Some(name) = words.next() else {
+            return Ok(self.report(settings));
+        };
+        let value = words.next();
+        if let Some(extra) = words.next() {
+            return Err(format!("/voice-config takes a name and one value, not `{extra}` after them"));
+        }
+        let known = || Self::NAMES.map(|(name, _)| name).join(", ");
+        let switch = |value: Option<&str>| match value {
+            Some("on" | "true") => Ok(Some(true)),
+            Some("off" | "false") => Ok(Some(false)),
+            Some("default") => Ok(None),
+            other => Err(format!("{name} takes on, off or default, not `{}`", other.unwrap_or(""))),
+        };
+        match name {
+            "echo_cancel" => self.echo_cancel = switch(value)?,
+            "barge_in" => self.barge_in = switch(value)?,
+            "mute" => self.mute = switch(value)?,
+            "gate" => {
+                self.gate = match value {
+                    Some("default") => None,
+                    other => {
+                        let loud = other.and_then(|word| word.parse().ok()).filter(|loud| *loud <= 32_767);
+                        let bad = || format!("gate takes 0 to 32767 or default, not `{}`", other.unwrap_or(""));
+                        Some(loud.ok_or_else(bad)?)
+                    }
+                }
+            }
+            other => return Err(format!("/voice-config knows {}, not `{other}`", known())),
+        }
+        Ok(self.report(settings))
+    }
 }
 
 #[derive(Default, PartialEq, Clone, Copy)]
@@ -129,6 +223,7 @@ impl Plugin for VoicePlugin {
     fn build(&self, app: &mut App) {
         app.add_setting::<VoiceSettings>("voice")
             .register_type::<VoiceWanted>()
+            .register_type::<VoiceTuning>()
             .add_observer(tools::guard_typed);
         if !app.is_plugin_added::<crate::MultiplexerPlugin>() {
             app.add_plugins(crate::MultiplexerPlugin);
@@ -153,6 +248,7 @@ impl Plugin for VoicePlugin {
         }
         app.add_key_hint(KeyHint::new("Ctrl+T voice", 4));
         app.init_resource::<VoiceWanted>()
+            .init_resource::<VoiceTuning>()
             .init_resource::<Live>()
             .init_resource::<VoiceLog>()
             .init_resource::<PanelState>()
@@ -163,6 +259,11 @@ impl Plugin for VoicePlugin {
                 "voice",
                 "Voice control: on, off, a provider (openai, gemini, xai), or log for its panel",
                 voice,
+            )
+            .add_command(
+                "voice-config",
+                "Voice settings for this session: alone it lists them; NAME VALUE sets one (echo_cancel, barge_in, mute, gate)",
+                voice_config,
             )
             .add_systems(Startup, log::spawn_panel)
             .add_systems(
@@ -213,6 +314,26 @@ fn voice(
     }
 }
 
+/// `/voice-config [NAME VALUE]`; alone it lists what can be set. A change
+/// closes a running session, which reopens with it.
+fn voice_config(
+    In(args): In<CommandArgs>,
+    settings: Res<VoiceSettings>,
+    mut tuning: ResMut<VoiceTuning>,
+    mut live: ResMut<Live>,
+    mut notices: MessageWriter<Notice>,
+) {
+    let mut next = tuning.clone();
+    match next.set(&settings, &args.args) {
+        Ok(report) => notices.write(Notice::info(args.agent, report)),
+        Err(why) => notices.write(Notice::error(args.agent, why)),
+    };
+    if *tuning != next {
+        *tuning = next;
+        (live.session, live.phase) = (None, Phase::Off);
+    }
+}
+
 /// The provider's API key: the one `/login <provider>` saved, else the
 /// environment's.
 fn api_key(home: &std::path::Path, provider: Provider) -> Result<String, String> {
@@ -234,6 +355,7 @@ fn api_key(home: &std::path::Path, provider: Provider) -> Result<String, String>
 fn reconcile(world: &mut World) {
     let wanted = world.resource::<VoiceWanted>().clone();
     let settings = world.resource::<VoiceSettings>().clone();
+    let settings = world.resource::<VoiceTuning>().over(settings);
     let named = wanted.provider.as_deref().or(settings.provider.as_deref());
     let provider = named.and_then(Provider::named).unwrap_or(Provider::OpenAi);
     let running = world
@@ -281,7 +403,7 @@ fn reconcile(world: &mut World) {
         let background = std::fs::read_to_string(&background).unwrap_or_default();
         let briefing = format!("{}{}", background_section(&background), briefing(world));
         let instructions = instructions(settings.instructions.as_deref(), &briefing);
-        let gate = settings.gate.unwrap_or(350);
+        let gate = settings.gate.unwrap_or(DEFAULT_GATE);
         let voice = settings
             .voice
             .clone()
@@ -290,7 +412,8 @@ fn reconcile(world: &mut World) {
             "session_open",
             serde_json::json!({
                 "provider": provider.name(), "model": model, "voice": voice,
-                "gate": gate, "barge_in": settings.barge_in, "mute": settings.mute,
+                "gate": gate, "barge_in": settings.barge_in,
+                "echo_cancel": settings.echo_cancel, "mute": settings.mute,
                 "recording": record.as_ref().map(|file| file.display().to_string()),
                 "instructions": instructions,
             }),
@@ -311,6 +434,7 @@ fn reconcile(world: &mut World) {
             wire_out: settings.wire.as_ref().map(|dir| dir.join("caller.sock")),
             speaker: !settings.mute,
             barge_in: settings.barge_in,
+            echo_cancel: settings.echo_cancel,
             gate,
             turn_detection: settings.turn_detection.clone(),
             recover_bursts: true,

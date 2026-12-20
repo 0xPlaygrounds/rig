@@ -73,6 +73,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         wire_out: Some(operator),
         speaker: false,
         barge_in: false,
+        echo_cancel: false,
         gate: 300,
         turn_detection: None,
         recover_bursts: false,

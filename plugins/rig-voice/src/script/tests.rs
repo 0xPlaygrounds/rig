@@ -44,6 +44,7 @@ fn test_config(trace_path: &Path, instructions: &str) -> Config {
         wire_out: None,
         speaker: false,
         barge_in: false,
+        echo_cancel: false,
         gate: 0,
         idle_close: None,
         trace: Trace::open(trace_path),

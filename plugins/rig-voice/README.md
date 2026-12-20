@@ -29,9 +29,22 @@ microphone is closed. The key is read from
 `[voice]` in `settings.toml`: `provider`, `openai_model`, `gemini_model`,
 `xai_model`, `voice` (each provider speaks in a female voice unless one is
 named: marin, Kore, Ara), `key`, `barge_in` (keep listening while a reply plays:
-headphones), `gate` (how loud the microphone must be to send, default 350),
+headphones), `echo_cancel` (the same on loudspeakers, below), `gate` (how loud the microphone must be to send, default 350),
 `instructions`, `mute`, `panel_width`, `debug`, `record`, and `clip` (a WAV
 file in the microphone's place, for tests).
+
+On loudspeakers the microphone hears the reply, so it is closed while one
+plays and you cannot speak over it. `echo_cancel = true` loads PipeWire's
+echo canceller (`module-echo-cancel`, WebRTC) for as long as voice is on,
+moves this rig's microphone and speaker streams to it and keeps the
+microphone open. Your default devices and other programs' sound are not
+touched, and the module is unloaded when voice closes; one left by a rig
+that crashed is unloaded by the next. It needs `pactl`.
+
+`/voice-config` lists `echo_cancel`, `barge_in`, `mute` and `gate` with their
+values; `/voice-config echo_cancel on` sets one for this session, over the
+settings file, and `/voice-config gate default` returns one to it. A running
+voice session reopens with the change.
 
 OpenAI uses semantic turn detection at default eagerness. To use silence
 instead, set `turn_detection = { type = "server_vad", silence_duration_ms = 700 }`

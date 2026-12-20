@@ -1,4 +1,5 @@
 mod close;
+mod config;
 mod navigate;
 mod ordering;
 mod rename;

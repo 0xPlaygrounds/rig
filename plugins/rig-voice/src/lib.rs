@@ -3,6 +3,7 @@
 //! the model can do in rig, `log` what was said and its panel, and `plugin`
 //! joins them.
 pub mod audio;
+pub mod echo;
 pub mod engine;
 mod log;
 mod menu;

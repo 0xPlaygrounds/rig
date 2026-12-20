@@ -13,6 +13,7 @@ fn endpoint(input: &Path, output: &Path) -> Result<Io, String> {
         wire_out: Some(output.into()),
         speaker: false,
         barge_in: false,
+        echo_cancel: false,
         gate: 300,
         turn_detection: None,
         recover_bursts: false,
