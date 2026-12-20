@@ -134,9 +134,7 @@ async fn connection(stream: UnixStream, inbox: Inbox) -> io::Result<()> {
     }
 }
 
-type Reader = Lines<BufReader<OwnedReadHalf>>;
-
-async fn read(lines: &mut Reader) -> io::Result<Value> {
+async fn read(lines: &mut Lines<BufReader<OwnedReadHalf>>) -> io::Result<Value> {
     let line = lines
         .next_line()
         .await?
@@ -147,7 +145,11 @@ async fn read(lines: &mut Reader) -> io::Result<Value> {
 async fn control(
     path: &Path,
     request: Value,
-) -> io::Result<(Value, Reader, tokio::net::unix::OwnedWriteHalf)> {
+) -> io::Result<(
+    Value,
+    Lines<BufReader<OwnedReadHalf>>,
+    tokio::net::unix::OwnedWriteHalf,
+)> {
     timeout(Duration::from_secs(10), async {
         let (read_half, mut write) = UnixStream::connect(path).await?.into_split();
         write.write_all(format!("{request}\n").as_bytes()).await?;

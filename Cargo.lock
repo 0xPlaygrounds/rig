@@ -15835,7 +15835,6 @@ dependencies = [
 name = "rig-workspaces"
 version = "0.48.0-rc.2"
 dependencies = [
- "bevy_app",
  "bevy_ecs",
  "bevy_log",
  "crossbeam-channel",

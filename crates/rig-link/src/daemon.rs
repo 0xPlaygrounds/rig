@@ -32,8 +32,6 @@ const LINK: &[u8] = b"rig/link/1";
 const PAIR: &[u8] = b"rig/link-pair/1";
 const HANDSHAKE: Duration = Duration::from_secs(30);
 
-type Stream = (Connection, SendStream, BufReader<RecvStream>);
-
 struct Daemon {
     dir: PathBuf,
     name: String,
@@ -274,7 +272,13 @@ impl Daemon {
         Ok(conn)
     }
 
-    async fn request(self: &Arc<Self>, command: Control) -> Result<(Value, Option<Stream>)> {
+    async fn request(
+        self: &Arc<Self>,
+        command: Control,
+    ) -> Result<(
+        Value,
+        Option<(Connection, SendStream, BufReader<RecvStream>)>,
+    )> {
         let reply = match command {
             Control::Whoami {} => json!({"alias": self.name, "id": self.endpoint.id().to_string()}),
             Control::Invite {} => json!({"ticket":self.invite().await?}),
