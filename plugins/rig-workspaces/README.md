@@ -5,6 +5,14 @@ in a pseudo-terminal, either locally or on a linked remote peer, inside a
 full-area pane above the multiplexer bar, and forward keystrokes and pastes to
 it.
 
+Remote panes need a matching **local** [rig-link daemon](../../crates/rig-link/README.md#pair-two-homes).
+`show` uses the peer ID from the current selection or a previous listing.
+Only an unbound alias is pinned on the first successful open. Reconnecting
+or switching terminals on the same alias keeps that ID. After changing a
+pairing, return to the local Rig and wait for `/workspace` to list the peer
+successfully before reopening it. This identifies the peer, not the program:
+the same machine can restart a held terminal under the same name.
+
 ## What it does
 
 - Connects off-thread to local held terminals (`$RIG_HOME/link/services/term-<name>.sock`)
@@ -18,6 +26,68 @@ it.
 - Keeps the local Rig responsive if a connection stalls or drops, showing a plain
   status banner in the pane and retrying with exponential backoff.
 - Holds no open socket for a workspace that is not currently on screen (v1).
+
+## From a laptop to a box
+
+**Both Unix machines:** start at the root of the same Rig checkout on each
+machine. Keep these shells open. Use a fresh home so you don't expose your
+usual Rig services; stop if `mkdir` fails. The laptop needs the audio library
+headers for `rig-voice` (ALSA on Linux), even for keyboard-only use.
+
+```sh
+export RIG_HOME="$HOME/.rig-ws" RIG_SOURCE="$PWD"
+mkdir -m 700 "$RIG_HOME" &&
+cargo build --locked --target-dir "$RIG_HOME/tools" --no-default-features \
+  --features rig/cli -p rig -p rig-link -p rig-hold --bins &&
+bin="$RIG_HOME/tools/debug"
+```
+
+**Laptop only:** add the viewer and the keyboard menu. No microphone or model
+is needed. For messaging instead of screen sharing, see the separate
+[remote agents plugin](../rig-remote-agents/README.md) to enable on both ends.
+
+```sh
+"$bin/rig" plugin add rig_workspaces::WorkspacesPlugin --path plugins/rig-workspaces
+"$bin/rig" plugin add rig_voice::MultiplexerPlugin --path plugins/rig-voice
+"$bin/rig" plugin check
+"$bin/rig" build
+```
+
+**Box:** start a [held Rig](../../crates/rig-hold/README.md) and its link daemon.
+
+```sh
+"$bin/rig" build
+"$bin/rig-hold" start main --cwd "$HOME" -- "$bin/rig"
+"$bin/rig-hold" list
+"$bin/rig-link" serve --name box2 &
+link_pid=$!
+```
+
+**Laptop:** replace `box2` after `ssh -T` with your trusted SSH destination.
+Wait for each daemon to print its public key before pairing. Pairing grants
+access to **all services in both homes**. Never log or tee the invitation.
+
+```sh
+"$bin/rig-link" serve --name laptop &
+link_pid=$!
+```
+
+Once both daemons are ready, still on the laptop:
+
+```sh
+ssh -T box2 'export RIG_HOME="$HOME/.rig-ws"; "$RIG_HOME/tools/debug/rig-link" invite' | "$bin/rig-link" join -
+"$bin/rig-link" peers
+"$bin/rig"
+```
+
+In the laptop Rig, `/workspace` should list `box2:main`. Open it with
+`/workspace show box2:main`. `Ctrl+B W` detaches without stopping it.
+
+**Revoke** while the daemons are running: `"$bin/rig-link" revoke box2` on
+the laptop and `"$bin/rig-link" revoke laptop` on the box. Check
+`"$bin/rig-link" peers` on both. To end the held Rig too, run
+`"$bin/rig-hold" stop main` on the box. Stop each daemon with
+`kill "$link_pid"` in the shell that started it.
 
 ## Commands
 
