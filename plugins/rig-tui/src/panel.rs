@@ -138,6 +138,16 @@ pub enum Placement {
         /// Its height.
         height: Constraint,
     },
+    /// A box in the bottom right corner of what the other panels leave:
+    /// over the transcript and above the input, such as a list of commands
+    /// that grows upward. Drawn over the panels as an [`Over`](Self::Over)
+    /// box is, and no larger than what they leave.
+    Corner {
+        /// Its width.
+        width: Constraint,
+        /// Its height.
+        height: Constraint,
+    },
     /// What the other panels leave, such as the default screen's
     /// transcript; several such panels share it.
     Rest,
@@ -246,7 +256,8 @@ pub(super) fn below_rows(asked: impl IntoIterator<Item = u16>, mut room: u16) ->
 /// 2. each side panel takes its side of what is left (one that fits its
 ///    content as many rows as that takes);
 /// 3. an `Over` box goes over the screen;
-/// 4. those that take the `Rest` share what is left;
+/// 4. those that take the `Rest` share what is left, and a `Corner` box
+///    takes its bottom right corner;
 /// 5. those `Within` another take their column of it, or of a box of
 ///    `boxes` (the picker shown).
 pub(super) fn lay_out<'a>(
@@ -272,7 +283,7 @@ pub(super) fn lay_out<'a>(
     let [mut main, mut below] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(total)]).areas(screen);
     let mut below_rows = below_rows.into_iter();
-    let (mut rest, mut within) = (Vec::new(), Vec::new());
+    let (mut rest, mut within, mut corners) = (Vec::new(), Vec::new(), Vec::new());
     let mut areas: Vec<(Entity, Rect)> = boxes.to_vec();
     for (entity, panel, fits, mut canvas) in panels {
         let fit = |size| fits.map_or(size, Constraint::Length);
@@ -283,6 +294,10 @@ pub(super) fn lay_out<'a>(
             }
             Placement::Within { panel, part, of } => {
                 within.push((panel, (part, of), canvas));
+                continue;
+            }
+            Placement::Corner { width, height } => {
+                corners.push((entity, (width, height), canvas));
                 continue;
             }
             Placement::Over { width, height } => screen.centered(width, height),
@@ -311,6 +326,12 @@ pub(super) fn lay_out<'a>(
             }
         };
         // Drawing changes only the buffer: not a change to redraw for.
+        canvas.bypass_change_detection().reset(area);
+        areas.push((entity, area));
+    }
+    for (entity, (width, height), mut canvas) in corners {
+        let [_, column] = Layout::horizontal([Constraint::Min(0), width]).areas(main);
+        let [_, area] = Layout::vertical([Constraint::Min(0), height]).areas(column);
         canvas.bypass_change_detection().reset(area);
         areas.push((entity, area));
     }

@@ -912,7 +912,7 @@ pub(crate) fn render(
     // The panels at the sides, then the boxes over the screen, then those
     // within another, those within the picker over it.
     let layer = |panel: &TuiPanel| match panel.placement {
-        Placement::Over { .. } => 1,
+        Placement::Over { .. } | Placement::Corner { .. } => 1,
         Placement::Within { panel, .. } if Some(panel) == picker => 3,
         Placement::Within { .. } => 2,
         _ => 0,

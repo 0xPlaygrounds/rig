@@ -162,6 +162,37 @@ fn a_panel_below_the_input_takes_the_rows_under_the_input_box() {
 }
 
 #[test]
+fn a_corner_box_sits_at_the_bottom_right_of_the_transcript_above_the_input() {
+    let (mut app, _) = screen_app(80, 24);
+    let world = app.world_mut();
+    let corner = |width, height| {
+        TuiPanel::new(Placement::Corner {
+            width: Constraint::Length(width),
+            height: Constraint::Length(height),
+        })
+    };
+    let list = world.spawn(corner(30, 6)).id();
+    // Larger than what is left: it gets what is left, not the input's rows.
+    let huge = world.spawn(corner(200, 200)).id();
+    app.update();
+    let world = app.world_mut();
+    let input = world.query_filtered::<Entity, With<Editor>>().single(world);
+    let frame = world.resource::<TuiFrame>();
+    let input = input.ok().and_then(|input| frame.area(input));
+    let top = input.map_or(0, |input| input.y);
+    assert_eq!(
+        frame.area(list),
+        Some(Rect::new(50, top - 6, 30, 6)),
+        "{frame:?}"
+    );
+    assert_eq!(
+        frame.area(huge),
+        Some(Rect::new(0, 0, 80, top)),
+        "{frame:?}"
+    );
+}
+
+#[test]
 fn panels_are_laid_out_in_the_order_spawned_whatever_their_entity_index() {
     let (mut app, _) = screen_app(80, 24);
     let world = app.world_mut();
