@@ -5,7 +5,6 @@
 
 #![cfg(unix)]
 
-use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -22,6 +21,7 @@ use rig_hold::{
     read_server_frame, run_holder, start_detached, stop_session, write_client_frame,
 };
 
+const BIN: &str = env!("CARGO_BIN_EXE_rig-hold");
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const RAT_HELPER_ENV: &str = "RIG_HOLD_TEST_RATATUI_HELPER";
 
@@ -48,6 +48,12 @@ impl TempRigHome {
         HoldLayout::new(&self.dir)
     }
 
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(BIN);
+        cmd.env(RIG_HOME_ENV, self.path());
+        cmd
+    }
+
     fn path(&self) -> &Path {
         &self.dir
     }
@@ -60,26 +66,18 @@ impl Drop for TempRigHome {
 }
 
 fn connect_client(layout: &HoldLayout, name: &str, cols: u16, rows: u16) -> UnixStream {
-    let sock = layout.socket_path(name);
-    assert!(sock.is_ok(), "socket_path failed: {sock:?}");
-    let Ok(sock) = sock else {
-        std::process::abort();
-    };
-    let stream = UnixStream::connect(&sock);
-    assert!(
-        stream.is_ok(),
-        "connect to {} failed: {stream:?}",
-        sock.display()
-    );
-    let Ok(mut stream) = stream else {
-        std::process::abort();
-    };
-    assert!(stream.set_read_timeout(Some(IO_TIMEOUT)).is_ok());
-    assert!(stream.set_write_timeout(Some(IO_TIMEOUT)).is_ok());
-    assert!(write_client_frame(&mut stream, &ClientFrame::Resize { cols, rows }).is_ok());
+    let sock = checked(layout.socket_path(name));
+    let mut stream = checked(UnixStream::connect(sock));
+    checked(stream.set_read_timeout(Some(IO_TIMEOUT)));
+    checked(stream.set_write_timeout(Some(IO_TIMEOUT)));
+    checked(write_client_frame(
+        &mut stream,
+        &ClientFrame::Resize { cols, rows },
+    ));
     stream
 }
 
+#[track_caller]
 fn read_until_contains(stream: &mut UnixStream, needle: &str) -> String {
     let mut collected = String::new();
     let deadline = Instant::now() + IO_TIMEOUT;
@@ -91,24 +89,10 @@ fn read_until_contains(stream: &mut UnixStream, needle: &str) -> String {
                     return collected;
                 }
             }
-            Ok(Some(ServerFrame::Exit(code))) => {
+            other => {
                 assert!(
                     collected.contains(needle),
-                    "program exited with {code} before emitting {needle:?}; output so far: {collected:?}"
-                );
-                return collected;
-            }
-            Ok(None) => {
-                assert!(
-                    collected.contains(needle),
-                    "EOF before emitting {needle:?}; output so far: {collected:?}"
-                );
-                return collected;
-            }
-            Err(err) => {
-                assert!(
-                    collected.contains(needle),
-                    "read error waiting for {needle:?}: {err}; output so far: {collected:?}"
+                    "expected {needle:?}, got {other:?} after {collected:?}"
                 );
                 return collected;
             }
@@ -121,29 +105,28 @@ fn read_until_contains(stream: &mut UnixStream, needle: &str) -> String {
     collected
 }
 
-fn read_until_exit(stream: &mut UnixStream) -> (String, Option<i32>) {
+#[track_caller]
+fn read_until_exit(stream: &mut UnixStream) -> (String, i32) {
     let mut collected = String::new();
     let deadline = Instant::now() + IO_TIMEOUT;
-    while Instant::now() < deadline {
-        let frame = read_server_frame(stream);
-        assert!(frame.is_ok(), "read error waiting for exit: {frame:?}");
-        match frame {
-            Ok(Some(ServerFrame::Output(bytes))) => {
-                collected.push_str(&String::from_utf8_lossy(&bytes));
-            }
-            Ok(Some(ServerFrame::Exit(code))) => {
-                // Verify clean EOF after Exit frame.
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for Exit after {collected:?}"
+        );
+        let frame = checked(read_server_frame(stream));
+        match checked(frame.ok_or("EOF before Exit")) {
+            ServerFrame::Output(bytes) => collected.push_str(&String::from_utf8_lossy(&bytes)),
+            ServerFrame::Exit(code) => {
                 let next = read_server_frame(stream);
                 assert!(
                     matches!(next, Ok(None)),
                     "expected EOF after Exit({code}), got {next:?}"
                 );
-                return (collected, Some(code));
+                return (collected, code);
             }
-            Ok(None) | Err(_) => return (collected, None),
         }
     }
-    (collected, None)
 }
 
 fn spawn_holder_thread(
@@ -167,29 +150,46 @@ fn spawn_holder_thread(
     handle
 }
 
-fn rig_hold_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_rig-hold"))
+#[track_caller]
+fn checked<T>(result: Result<T, impl std::fmt::Debug>) -> T {
+    assert!(
+        result.is_ok(),
+        "unexpected error: {:?}",
+        result.as_ref().err()
+    );
+    let Ok(value) = result else {
+        std::process::abort()
+    };
+    value
+}
+
+fn shell(name: &str, script: &str) -> HolderConfig {
+    HolderConfig::new(name, "sh", vec!["-c".into(), script.into()])
+}
+
+#[track_caller]
+fn input(stream: &mut UnixStream, bytes: impl Into<Vec<u8>>) {
+    checked(write_client_frame(
+        stream,
+        &ClientFrame::Input(bytes.into()),
+    ));
 }
 
 #[test]
 fn output_and_input_reach_client_and_program() {
     let home = TempRigHome::new("io");
     let layout = home.layout();
-    let config = HolderConfig::new(
+    let config = shell(
         "io-test",
-        "sh",
-        vec![
-            OsString::from("-c"),
-            OsString::from("printf 'READY\\n'; IFS= read -r line; printf 'ECHO:%s\\n' \"$line\""),
-        ],
+        "printf 'READY\\n'; IFS= read -r line; printf 'ECHO:%s\\n' \"$line\"",
     );
     let handle = spawn_holder_thread(layout.clone(), config);
 
     let mut client = connect_client(&layout, "io-test", 80, 24);
-    assert!(write_client_frame(&mut client, &ClientFrame::Input(b"hello-pty\n".to_vec())).is_ok());
+    input(&mut client, b"hello-pty\n");
     let (out, exit) = read_until_exit(&mut client);
     assert!(out.contains("ECHO:hello-pty"), "output was: {out:?}");
-    assert_eq!(exit, Some(0));
+    assert_eq!(exit, 0);
 
     let joined = handle.join();
     assert!(matches!(joined, Ok(Ok(0))), "holder result: {joined:?}");
@@ -203,20 +203,13 @@ fn backpressured_input_reaches_raw_pty_in_order() {
     bytes.extend_from_slice(b"tail");
     let expected = home.path().join("expected");
     assert!(fs::write(&expected, &bytes).is_ok());
-    let config = HolderConfig::new(
-        "paste",
-        "sh",
-        vec![
-            "-c".into(),
-            "read -r _; stty raw -echo; printf READY; sleep 1; head -c $(wc -c <expected) | cmp - expected".into(),
-        ],
-    ).with_cwd(home.path());
+    let config = shell("paste", "read -r _; stty raw -echo; printf READY; sleep 1; head -c $(wc -c <expected) | cmp - expected").with_cwd(home.path());
     let handle = spawn_holder_thread(layout.clone(), config);
     let mut client = connect_client(&layout, "paste", 80, 24);
-    assert!(write_client_frame(&mut client, &ClientFrame::Input(vec![b'\n'])).is_ok());
+    input(&mut client, b"\n");
     read_until_contains(&mut client, "READY");
-    assert!(write_client_frame(&mut client, &ClientFrame::Input(bytes)).is_ok());
-    assert_eq!(read_until_exit(&mut client).1, Some(0));
+    input(&mut client, bytes);
+    assert_eq!(read_until_exit(&mut client).1, 0);
     assert!(matches!(handle.join(), Ok(Ok(0))));
 }
 
@@ -229,26 +222,20 @@ while IFS= read -r cmd; do
   if [ \"$cmd\" = quit ]; then exit 0; fi
   printf 'SIZE:%s\\n' \"$(stty size)\"
 done";
-    let config = HolderConfig::new(
-        "resize-test",
-        "sh",
-        vec![OsString::from("-c"), OsString::from(script)],
-    );
+    let config = shell("resize-test", script);
     let handle = spawn_holder_thread(layout.clone(), config);
 
     let mut client = connect_client(&layout, "resize-test", 103, 37);
-    assert!(write_client_frame(&mut client, &ClientFrame::Input(b"check\n".to_vec())).is_ok());
-    let out1 = read_until_contains(&mut client, "SIZE:37 103");
-    assert!(out1.contains("SIZE:37 103"));
+    input(&mut client, b"check\n");
+    read_until_contains(&mut client, "SIZE:37 103");
 
     assert!(write_client_frame(&mut client, &ClientFrame::Resize { cols: 71, rows: 19 }).is_ok());
-    assert!(write_client_frame(&mut client, &ClientFrame::Input(b"check\n".to_vec())).is_ok());
-    let out2 = read_until_contains(&mut client, "SIZE:19 71");
-    assert!(out2.contains("SIZE:19 71"));
+    input(&mut client, b"check\n");
+    read_until_contains(&mut client, "SIZE:19 71");
 
-    assert!(write_client_frame(&mut client, &ClientFrame::Input(b"quit\n".to_vec())).is_ok());
+    input(&mut client, b"quit\n");
     let (_, exit) = read_until_exit(&mut client);
-    assert_eq!(exit, Some(0));
+    assert_eq!(exit, 0);
     assert!(matches!(handle.join(), Ok(Ok(0))));
 }
 
@@ -266,19 +253,14 @@ while true; do
   sleep 30 &
   wait $!
 done";
-    let config = HolderConfig::new(
-        "reattach",
-        "sh",
-        vec![OsString::from("-c"), OsString::from(script)],
-    );
+    let config = shell("reattach", script);
     let handle = spawn_holder_thread(layout.clone(), config);
 
     // First client attaches at 90x30 and waits until `sh` has installed its WINCH trap.
     let mut c1 = connect_client(&layout, "reattach", 90, 30);
     // A detached holder discards output. Release the script only after attaching.
-    assert!(write_client_frame(&mut c1, &ClientFrame::Input(vec![b'\n'])).is_ok());
-    let boot = read_until_contains(&mut c1, "BOOT");
-    assert!(boot.contains("BOOT"));
+    input(&mut c1, b"\n");
+    read_until_contains(&mut c1, "BOOT");
     drop(c1);
 
     // Second client attaches with the EXACT SAME size (90x30).
@@ -291,9 +273,8 @@ done";
     );
 
     // Send Ctrl+C (0x03) to end the program cleanly.
-    assert!(write_client_frame(&mut c2, &ClientFrame::Input(vec![0x03])).is_ok());
-    let (_, exit) = read_until_exit(&mut c2);
-    assert!(exit.is_some());
+    input(&mut c2, [0x03]);
+    read_until_exit(&mut c2);
     assert!(handle.join().is_ok());
 }
 
@@ -306,14 +287,10 @@ fn ratatui_crossterm_full_screen_program_repaints_on_same_size_reattach() {
 
     let home = TempRigHome::new("ratatui");
     let layout = home.layout();
-    let exe = std::env::current_exe();
-    assert!(exe.is_ok());
-    let Ok(exe) = exe else {
-        return;
-    };
+    let exe = checked(std::env::current_exe());
 
     // Spawn ourselves as the held program running the real ratatui+crossterm loop.
-    let mut cmd = Command::new(rig_hold_bin());
+    let mut cmd = home.command();
     cmd.args(["start", "tui", "--"])
         .arg(&exe)
         .args([
@@ -321,7 +298,6 @@ fn ratatui_crossterm_full_screen_program_repaints_on_same_size_reattach() {
             "ratatui_crossterm_full_screen_program_repaints_on_same_size_reattach",
             "--nocapture",
         ])
-        .env(RIG_HOME_ENV, home.path())
         .env(RAT_HELPER_ENV, "1");
     let status = cmd.status();
     assert!(
@@ -331,23 +307,18 @@ fn ratatui_crossterm_full_screen_program_repaints_on_same_size_reattach() {
 
     // Client 1 attaches at 80x24 and waits for the initial ratatui frame.
     let mut c1 = connect_client(&layout, "tui", 80, 24);
-    let first_frame = read_until_contains(&mut c1, "RATATUI_OK:80x24");
-    assert!(first_frame.contains("RATATUI_OK:80x24"));
+    read_until_contains(&mut c1, "RATATUI_OK:80x24");
     drop(c1);
 
     // Client 2 attaches at the EXACT SAME size (80x24).
     // Ratatui's buffer diffing only emits the whole screen if autoresize observes
     // an intermediate size (80x23) and then returns to 80x24.
     let mut c2 = connect_client(&layout, "tui", 80, 24);
-    let repaint = read_until_contains(&mut c2, "RATATUI_OK:80x24");
-    assert!(
-        repaint.contains("RATATUI_OK:80x24"),
-        "ratatui did not repaint on same-size reattach: {repaint:?}"
-    );
+    read_until_contains(&mut c2, "RATATUI_OK:80x24");
 
-    assert!(write_client_frame(&mut c2, &ClientFrame::Input(b"q".to_vec())).is_ok());
+    input(&mut c2, b"q");
     let (_, exit) = read_until_exit(&mut c2);
-    assert_eq!(exit, Some(0));
+    assert_eq!(exit, 0);
 }
 
 fn run_ratatui_helper() {
@@ -403,25 +374,19 @@ while IFS= read -r line; do
   if [ \"$line\" = end ]; then exit 0; fi
   printf 'MSG:%s:%s\\n' \"$line\" \"$(stty size)\"
 done";
-    let config = HolderConfig::new(
-        "two",
-        "sh",
-        vec![OsString::from("-c"), OsString::from(script)],
-    );
+    let config = shell("two", script);
     let handle = spawn_holder_thread(layout.clone(), config);
 
     let mut c1 = connect_client(&layout, "two", 80, 24);
     let mut c2 = connect_client(&layout, "two", 111, 33);
 
-    assert!(write_client_frame(&mut c1, &ClientFrame::Input(b"ping\n".to_vec())).is_ok());
-    let out1 = read_until_contains(&mut c1, "MSG:ping:33 111");
-    let out2 = read_until_contains(&mut c2, "MSG:ping:33 111");
-    assert!(out1.contains("MSG:ping:33 111"));
-    assert!(out2.contains("MSG:ping:33 111"));
+    input(&mut c1, b"ping\n");
+    read_until_contains(&mut c1, "MSG:ping:33 111");
+    read_until_contains(&mut c2, "MSG:ping:33 111");
 
-    assert!(write_client_frame(&mut c2, &ClientFrame::Input(b"end\n".to_vec())).is_ok());
-    assert_eq!(read_until_exit(&mut c1).1, Some(0));
-    assert_eq!(read_until_exit(&mut c2).1, Some(0));
+    input(&mut c2, b"end\n");
+    assert_eq!(read_until_exit(&mut c1).1, 0);
+    assert_eq!(read_until_exit(&mut c2).1, 0);
     assert!(matches!(handle.join(), Ok(Ok(0))));
 }
 
@@ -439,22 +404,18 @@ while read -r cmd && [ "$cmd" = go ]; do
     printf '%8192s:END' ''
 done
 printf DONE_BURST"#;
-    let mut config = HolderConfig::new(
-        "slow",
-        "sh",
-        vec![OsString::from("-c"), OsString::from(script)],
-    );
+    let mut config = shell("slow", script);
     config.client_queue_limit = 16 * 1024;
     let handle = spawn_holder_thread(layout.clone(), config);
 
     let mut slow = connect_client(&layout, "slow", 80, 24);
-    assert!(write_client_frame(&mut slow, &ClientFrame::Input(b"ready\n".to_vec())).is_ok());
+    input(&mut slow, b"ready\n");
     read_until_contains(&mut slow, "READY");
     // The slow client is now attached and stops reading for the entire burst.
     let mut fast = connect_client(&layout, "slow", 80, 24);
     let burst = format!("{}:END", " ".repeat(8192));
     for _ in 0..128 {
-        assert!(write_client_frame(&mut fast, &ClientFrame::Input(b"go\n".to_vec())).is_ok());
+        input(&mut fast, b"go\n");
         assert_eq!(read_until_contains(&mut fast, ":END"), burst);
     }
 
@@ -467,13 +428,13 @@ printf DONE_BURST"#;
             other => break other,
         }
     };
-    assert!(write_client_frame(&mut fast, &ClientFrame::Input(b"end\n".to_vec())).is_ok());
+    input(&mut fast, b"end\n");
     let (fast_out, fast_exit) = read_until_exit(&mut fast);
     assert!(
         fast_out.contains("DONE_BURST"),
         "fast client missed burst marker"
     );
-    assert_eq!(fast_exit, Some(0));
+    assert_eq!(fast_exit, 0);
     assert!(matches!(handle.join(), Ok(Ok(0))));
 
     // Eviction may interrupt a frame, but must close the slow client without Exit.
@@ -489,28 +450,17 @@ printf DONE_BURST"#;
 fn exit_code_is_delivered_and_socket_is_removed() {
     let home = TempRigHome::new("exitcode");
     let layout = home.layout();
-    let config = HolderConfig::new(
-        "exiter",
-        "sh",
-        vec![
-            OsString::from("-c"),
-            OsString::from("IFS= read -r _; printf 'FINAL\\n'; exit 42"),
-        ],
-    );
+    let config = shell("exiter", "IFS= read -r _; printf 'FINAL\\n'; exit 42");
     let handle = spawn_holder_thread(layout.clone(), config);
 
-    let sock = layout.socket_path("exiter");
-    assert!(sock.is_ok());
-    let Ok(sock) = sock else {
-        return;
-    };
+    let sock = checked(layout.socket_path("exiter"));
     assert!(sock.exists());
 
     let mut client = connect_client(&layout, "exiter", 80, 24);
-    assert!(write_client_frame(&mut client, &ClientFrame::Input(b"go\n".to_vec())).is_ok());
+    input(&mut client, b"go\n");
     let (out, exit) = read_until_exit(&mut client);
     assert!(out.contains("FINAL"), "output was: {out:?}");
-    assert_eq!(exit, Some(42));
+    assert_eq!(exit, 42);
 
     let joined = handle.join();
     assert!(matches!(joined, Ok(Ok(42))), "holder result: {joined:?}");
@@ -522,11 +472,7 @@ fn stale_socket_is_reclaimed_and_live_socket_is_refused() {
     let home = TempRigHome::new("stale");
     let layout = home.layout();
     assert!(layout.ensure_dirs().is_ok());
-    let sock = layout.socket_path("reclaim");
-    assert!(sock.is_ok());
-    let Ok(sock) = sock else {
-        return;
-    };
+    let sock = checked(layout.socket_path("reclaim"));
 
     // Create a stale socket by binding and immediately dropping the listener.
     let stale_listener = UnixListener::bind(&sock);
@@ -534,14 +480,7 @@ fn stale_socket_is_reclaimed_and_live_socket_is_refused() {
     drop(stale_listener);
     assert!(sock.exists());
 
-    let config = HolderConfig::new(
-        "reclaim",
-        "sh",
-        vec![
-            OsString::from("-c"),
-            OsString::from("IFS= read -r _; exit 0"),
-        ],
-    );
+    let config = shell("reclaim", "IFS= read -r _; exit 0");
     let handle = spawn_holder_thread(layout.clone(), config.clone());
 
     // A second holder for the same live name must be refused.
@@ -553,8 +492,8 @@ fn stale_socket_is_reclaimed_and_live_socket_is_refused() {
 
     // Original holder is still live and responsive.
     let mut client = connect_client(&layout, "reclaim", 80, 24);
-    assert!(write_client_frame(&mut client, &ClientFrame::Input(b"done\n".to_vec())).is_ok());
-    assert_eq!(read_until_exit(&mut client).1, Some(0));
+    input(&mut client, b"done\n");
+    assert_eq!(read_until_exit(&mut client).1, 0);
     assert!(matches!(handle.join(), Ok(Ok(0))));
 }
 
@@ -562,46 +501,29 @@ fn stale_socket_is_reclaimed_and_live_socket_is_refused() {
 fn first_frame_must_be_resize() {
     let home = TempRigHome::new("firstframe");
     let layout = home.layout();
-    let config = HolderConfig::new(
-        "strict",
-        "sh",
-        vec![
-            OsString::from("-c"),
-            OsString::from("IFS= read -r line; printf 'GOT:%s\\n' \"$line\""),
-        ],
-    );
+    let config = shell("strict", "IFS= read -r line; printf 'GOT:%s\\n' \"$line\"");
     let handle = spawn_holder_thread(layout.clone(), config);
 
-    let sock = layout.socket_path("strict");
-    assert!(sock.is_ok());
-    let Ok(sock) = sock else {
-        return;
-    };
-    let bad = UnixStream::connect(&sock);
-    assert!(bad.is_ok());
-    let Ok(mut bad) = bad else {
-        return;
-    };
+    let sock = checked(layout.socket_path("strict"));
+    let mut bad = checked(UnixStream::connect(&sock));
     assert!(bad.set_read_timeout(Some(IO_TIMEOUT)).is_ok());
-    assert!(write_client_frame(&mut bad, &ClientFrame::Input(b"bad\n".to_vec())).is_ok());
+    input(&mut bad, b"bad\n");
     // Holder must close the misbehaving client without sending frames.
     assert!(matches!(read_server_frame(&mut bad), Ok(None)));
 
     // Local control commands must not work over forwarded terminal sockets.
-    let Ok(mut forwarded) = UnixStream::connect(&sock) else {
-        std::process::abort();
-    };
+    let mut forwarded = checked(UnixStream::connect(&sock));
     assert!(forwarded.set_read_timeout(Some(IO_TIMEOUT)).is_ok());
     assert!(forwarded.write_all(b"!").is_ok());
     assert!(matches!(read_server_frame(&mut forwarded), Ok(None)));
 
     // Good client still gets clean input/output.
     let mut good = connect_client(&layout, "strict", 80, 24);
-    assert!(write_client_frame(&mut good, &ClientFrame::Input(b"good\n".to_vec())).is_ok());
+    input(&mut good, b"good\n");
     let (out, exit) = read_until_exit(&mut good);
     assert!(out.contains("GOT:good"), "output was: {out:?}");
     assert!(!out.contains("GOT:bad"), "bad input should not reach PTY");
-    assert_eq!(exit, Some(0));
+    assert_eq!(exit, 0);
     assert!(matches!(handle.join(), Ok(Ok(0))));
 }
 
@@ -612,7 +534,8 @@ fn permissions_and_term_and_cwd_match_contract() {
     assert!(fs::create_dir_all(&workdir).is_ok());
     let layout = home.layout();
 
-    let status = Command::new(rig_hold_bin())
+    let status = home
+        .command()
         .args(["start", "envcheck", "--cwd"])
         .arg(&workdir)
         .args([
@@ -621,34 +544,19 @@ fn permissions_and_term_and_cwd_match_contract() {
             "-c",
             "IFS= read -r _; printf 'TERM=%s PWD=%s\\n' \"$TERM\" \"$PWD\"",
         ])
-        .env(RIG_HOME_ENV, home.path())
         .env_remove("TERM")
         .status();
     assert!(status.is_ok_and(|s| s.success()));
 
-    let link_mode = fs::metadata(layout.link_dir())
-        .map(|m| m.permissions().mode() & 0o777)
-        .ok();
-    let services_mode = fs::metadata(layout.services_dir())
-        .map(|m| m.permissions().mode() & 0o777)
-        .ok();
-    let sock_path = layout.socket_path("envcheck");
-    assert!(sock_path.is_ok());
-    let Ok(sock_path) = sock_path else {
-        return;
-    };
-    let sock_mode = fs::metadata(&sock_path)
-        .map(|m| m.permissions().mode() & 0o777)
-        .ok();
-
-    assert_eq!(link_mode, Some(0o700));
-    assert_eq!(services_mode, Some(0o700));
-    assert_eq!(sock_mode, Some(0o600));
+    let mode = |path: &Path| checked(fs::metadata(path)).permissions().mode() & 0o777;
+    assert_eq!(mode(&layout.link_dir()), 0o700);
+    assert_eq!(mode(&layout.services_dir()), 0o700);
+    assert_eq!(mode(&checked(layout.socket_path("envcheck"))), 0o600);
 
     let mut client = connect_client(&layout, "envcheck", 80, 24);
-    assert!(write_client_frame(&mut client, &ClientFrame::Input(b"go\n".to_vec())).is_ok());
+    input(&mut client, b"go\n");
     let (out, exit) = read_until_exit(&mut client);
-    assert_eq!(exit, Some(0));
+    assert_eq!(exit, 0);
     assert!(
         out.contains("TERM=xterm-256color"),
         "expected default TERM=xterm-256color, got: {out:?}"
@@ -661,7 +569,8 @@ fn permissions_and_term_and_cwd_match_contract() {
     );
 
     // When TERM is set in the holder's environment, the held program inherits it.
-    let status2 = Command::new(rig_hold_bin())
+    let status2 = home
+        .command()
         .args([
             "start",
             "termcheck",
@@ -670,14 +579,13 @@ fn permissions_and_term_and_cwd_match_contract() {
             "-c",
             "IFS= read -r _; printf 'TERM=%s\\n' \"$TERM\"",
         ])
-        .env(RIG_HOME_ENV, home.path())
         .env("TERM", "screen-256color")
         .status();
     assert!(status2.is_ok_and(|s| s.success()));
     let mut client2 = connect_client(&layout, "termcheck", 80, 24);
-    assert!(write_client_frame(&mut client2, &ClientFrame::Input(b"go\n".to_vec())).is_ok());
+    input(&mut client2, b"go\n");
     let (out2, exit2) = read_until_exit(&mut client2);
-    assert_eq!(exit2, Some(0));
+    assert_eq!(exit2, 0);
     assert!(
         out2.contains("TERM=screen-256color"),
         "expected inherited TERM=screen-256color, got: {out2:?}"
@@ -688,25 +596,15 @@ fn permissions_and_term_and_cwd_match_contract() {
 fn a_full_input_queue_does_not_hide_a_detach() {
     let home = TempRigHome::new("pressure");
     let layout = home.layout();
-    let config = HolderConfig::new(
+    let config = shell(
         "full",
-        "sh",
-        vec![
-            "-c".into(),
-            "read -r _; stty raw -echo; printf READY; exec sleep 10".into(),
-        ],
+        "read -r _; stty raw -echo; printf READY; exec sleep 10",
     );
     let handle = spawn_holder_thread(layout.clone(), config);
     let mut client = connect_client(&layout, "full", 80, 24);
-    assert!(write_client_frame(&mut client, &ClientFrame::Input(vec![b'\n'])).is_ok());
+    input(&mut client, b"\n");
     read_until_contains(&mut client, "READY");
-    assert!(
-        write_client_frame(
-            &mut client,
-            &ClientFrame::Input(vec![b'p'; rig_hold::MAX_FRAME_LEN])
-        )
-        .is_ok()
-    );
+    input(&mut client, vec![b'p'; rig_hold::MAX_FRAME_LEN]);
     assert!(list_sessions(&layout).is_ok_and(|s| matches!(s.as_slice(), [info] if info.attached)));
     drop(client);
     let deadline = Instant::now() + Duration::from_secs(1);
@@ -733,14 +631,11 @@ fn stop_escalates_after_the_session_leader_exits() {
     let home = TempRigHome::new("jobs");
     let layout = home.layout();
     let script = r#"read -r _; set -m; sh -c 'trap "" HUP; echo READY; sleep 1; touch escaped'; :"#;
-    let mut config =
-        HolderConfig::new("jobs", "sh", vec!["-c".into(), script.into()]).with_cwd(home.path());
+    let mut config = shell("jobs", script).with_cwd(home.path());
     config.stop_grace = Duration::from_millis(150);
-    let Ok(mut holder) = start_detached(&layout, &config, &rig_hold_bin()) else {
-        std::process::abort();
-    };
+    let mut holder = checked(start_detached(&layout, &config, Path::new(BIN)));
     let mut client = connect_client(&layout, "jobs", 80, 24);
-    assert!(write_client_frame(&mut client, &ClientFrame::Input(vec![b'\n'])).is_ok());
+    input(&mut client, b"\n");
     read_until_contains(&mut client, "READY");
     let result = stop_session(&layout, "jobs", Duration::from_millis(900));
     assert!(
@@ -781,13 +676,13 @@ fn detached_delays_must_fit_the_launcher_wire_format() {
 fn foreground_bounce_does_not_require_an_absolute_deadline() {
     let home = TempRigHome::new("bounce");
     let layout = home.layout();
-    let mut config = HolderConfig::new("bounce", "sh", vec!["-c".into(), "read -r _".into()]);
+    let mut config = shell("bounce", "read -r _");
     config.bounce_delay = Duration::MAX;
     let handle = spawn_holder_thread(layout.clone(), config);
     // The initial PTY is already 80x24, so this schedules a repaint bounce.
     let mut client = connect_client(&layout, "bounce", 80, 24);
-    assert!(write_client_frame(&mut client, &ClientFrame::Input(vec![b'\n'])).is_ok());
-    assert_eq!(read_until_exit(&mut client).1, Some(0));
+    input(&mut client, b"\n");
+    assert_eq!(read_until_exit(&mut client).1, 0);
     assert!(matches!(handle.join(), Ok(Ok(0))));
 }
 
@@ -795,7 +690,7 @@ fn foreground_bounce_does_not_require_an_absolute_deadline() {
 fn holder_exit_does_not_unlink_a_rebound_socket() -> io::Result<()> {
     let home = TempRigHome::new("rebind");
     let layout = home.layout();
-    let config = HolderConfig::new("rebind", "sh", vec!["-c".into(), "read -r _".into()]);
+    let config = shell("rebind", "read -r _");
     let handle = spawn_holder_thread(layout.clone(), config);
     let mut client = connect_client(&layout, "rebind", 80, 24);
     let path = layout.socket_path("rebind").map_err(io::Error::other)?;
@@ -873,38 +768,26 @@ fn stop_timeout_leaves_the_owner_in_charge_of_cleanup() -> io::Result<()> {
 fn stop_cannot_remove_a_replacement_while_the_old_holder_is_unreaped() {
     let home = TempRigHome::new("reuse");
     let layout = home.layout();
-    let Ok(lock) = layout.lock_path("reuse") else {
-        std::process::abort();
-    };
-    let Ok(sock) = layout.socket_path("reuse") else {
-        std::process::abort();
-    };
-    let config = HolderConfig::new(
-        "reuse",
-        "sh",
-        vec!["-c".into(), "read -r _; echo READY; read -r _".into()],
-    );
-    let first = start_detached(&layout, &config, &rig_hold_bin());
-    assert!(first.is_ok(), "library launch failed: {first:?}");
-    let Ok(mut first) = first else {
-        return;
-    };
+    let lock = checked(layout.lock_path("reuse"));
+    let sock = checked(layout.socket_path("reuse"));
+    let config = shell("reuse", "read -r _; echo READY; read -r _");
+    let mut first = checked(start_detached(&layout, &config, Path::new(BIN)));
     let deadline = Instant::now() + IO_TIMEOUT;
     let mut client = connect_client(&layout, "reuse", 80, 24);
-    assert!(write_client_frame(&mut client, &ClientFrame::Input(vec![b'\n'])).is_ok());
+    input(&mut client, b"\n");
     read_until_contains(&mut client, "READY");
     let old_layout = layout.clone();
     let stop = thread::spawn(move || stop_session(&old_layout, "reuse", Duration::from_secs(2)));
     while lock.exists() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(5));
     }
-    let config = HolderConfig::new("reuse", "sh", vec!["-c".into(), "read -r _".into()]);
+    let config = shell("reuse", "read -r _");
     let second = spawn_holder_thread(layout.clone(), config);
     let mut replacement = connect_client(&layout, "reuse", 80, 24);
     let result = stop.join();
     let still_serving = sock.exists();
     assert!(first.wait().is_ok());
-    assert!(write_client_frame(&mut replacement, &ClientFrame::Input(vec![b'\n'])).is_ok());
+    input(&mut replacement, b"\n");
     assert!(matches!(second.join(), Ok(Ok(0))));
     assert!(matches!(result, Ok(Ok(()))), "stop: {result:?}");
     assert!(still_serving, "stop unlinked the replacement's socket");
@@ -916,7 +799,8 @@ fn cli_start_survives_sighup_list_reports_state_and_stop_cleans_up() {
     let layout = home.layout();
 
     // Start a program that ignores SIGHUP so `stop` must escalate to SIGKILL after grace.
-    let start = Command::new(rig_hold_bin())
+    let start = home
+        .command()
         .args([
             "start",
             "demo",
@@ -925,7 +809,6 @@ fn cli_start_survives_sighup_list_reports_state_and_stop_cleans_up() {
             "-c",
             "trap '' HUP; while IFS= read -r line; do printf 'OK:%s\\n' \"$line\"; done",
         ])
-        .env(RIG_HOME_ENV, home.path())
         .output();
     assert!(
         start.as_ref().is_ok_and(|o| o.status.success()),
@@ -933,18 +816,11 @@ fn cli_start_survives_sighup_list_reports_state_and_stop_cleans_up() {
     );
 
     // Duplicate `start` on a live session must fail.
-    let dup = Command::new(rig_hold_bin())
-        .args(["start", "demo", "--", "sh"])
-        .env(RIG_HOME_ENV, home.path())
-        .output();
+    let dup = home.command().args(["start", "demo", "--", "sh"]).output();
     assert!(dup.as_ref().is_ok_and(|o| !o.status.success()));
 
     // `list` reports name, holder pid, and detached.
-    let list_detached = list_sessions(&layout);
-    assert!(list_detached.is_ok());
-    let Ok(sessions) = list_detached else {
-        return;
-    };
+    let sessions = checked(list_sessions(&layout));
     assert_eq!(sessions.len(), 1);
     let Some(info) = sessions.first() else {
         return;
@@ -963,18 +839,13 @@ fn cli_start_survives_sighup_list_reports_state_and_stop_cleans_up() {
 
     // Attach a client and prove the holder & program survived SIGHUP.
     let mut client = connect_client(&layout, "demo", 80, 24);
-    assert!(write_client_frame(&mut client, &ClientFrame::Input(b"hi\n".to_vec())).is_ok());
-    let _ = read_until_contains(&mut client, "OK:hi");
+    input(&mut client, b"hi\n");
+    read_until_contains(&mut client, "OK:hi");
 
     // `rig-hold list` CLI must now show `attached`.
-    let list_cli = Command::new(rig_hold_bin())
-        .args(["list"])
-        .env(RIG_HOME_ENV, home.path())
-        .output();
-    assert!(list_cli.as_ref().is_ok_and(|o| o.status.success()));
-    let stdout = list_cli
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
+    let list_cli = checked(home.command().arg("list").output());
+    assert!(list_cli.status.success());
+    let stdout = String::from_utf8_lossy(&list_cli.stdout);
     assert!(
         stdout.contains(&format!("demo\t{}\tattached", info.pid)),
         "unexpected list output: {stdout:?}"
@@ -986,7 +857,7 @@ fn cli_start_survives_sighup_list_reports_state_and_stop_cleans_up() {
     assert!(stop_res.is_ok(), "stop failed: {stop_res:?}");
 
     let (_, exit_code) = read_until_exit(&mut client);
-    assert_eq!(exit_code, Some(128 + libc::SIGKILL));
+    assert_eq!(exit_code, 128 + libc::SIGKILL);
 
     let sock = layout.socket_path("demo");
     assert!(sock.is_ok_and(|p| !p.exists()));
@@ -998,26 +869,16 @@ fn cli_attach_flushes_a_backpressured_paste_before_detaching() {
     let home = TempRigHome::new("prefix");
     let layout = home.layout();
     assert!(layout.ensure_dirs().is_ok());
-    let Ok(path) = layout.socket_path("prefix") else {
-        std::process::abort();
-    };
-    let Ok(listener) = UnixListener::bind(path) else {
-        std::process::abort();
-    };
-    let Ok(mut attach) = Command::new(rig_hold_bin())
-        .args(["attach", "prefix"])
-        .env(RIG_HOME_ENV, home.path())
-        .stdin(Stdio::piped())
-        .spawn()
-    else {
-        std::process::abort();
-    };
-    let Some(mut stdin) = attach.stdin.take() else {
-        std::process::abort();
-    };
-    let Ok((mut stream, _)) = listener.accept() else {
-        std::process::abort();
-    };
+    let path = checked(layout.socket_path("prefix"));
+    let listener = checked(UnixListener::bind(path));
+    let mut attach = checked(
+        home.command()
+            .args(["attach", "prefix"])
+            .stdin(Stdio::piped())
+            .spawn(),
+    );
+    let mut stdin = checked(attach.stdin.take().ok_or("missing stdin pipe"));
+    let (mut stream, _) = checked(listener.accept());
     assert!(stream.set_read_timeout(Some(IO_TIMEOUT)).is_ok());
     let paste_len = 4 * rig_hold::MAX_FRAME_LEN;
     let writer = thread::spawn(move || {
@@ -1049,7 +910,7 @@ fn cli_attach_detaches_on_double_ctrl_backslash_leaving_program_running() {
     let home = TempRigHome::new("attach");
     let layout = home.layout();
 
-    let start = Command::new(rig_hold_bin())
+    let start = home.command()
         .args([
             "start",
             "att",
@@ -1058,32 +919,19 @@ fn cli_attach_detaches_on_double_ctrl_backslash_leaving_program_running() {
             "-c",
             "while IFS= read -r line; do if [ \"$line\" = quit ]; then exit 0; fi; printf 'R:%s\\n' \"$line\"; done",
         ])
-        .env(RIG_HOME_ENV, home.path())
         .status();
     assert!(start.is_ok_and(|s| s.success()));
 
-    let spawned = Command::new(rig_hold_bin())
-        .args(["attach", "att"])
-        .env(RIG_HOME_ENV, home.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
-    assert!(spawned.is_ok(), "spawn attach failed: {spawned:?}");
-    let Ok(mut child) = spawned else {
-        return;
-    };
-
-    let stdin_opt = child.stdin.take();
-    assert!(stdin_opt.is_some(), "missing stdin pipe");
-    let Some(mut stdin) = stdin_opt else {
-        return;
-    };
-    let stdout_opt = child.stdout.take();
-    assert!(stdout_opt.is_some(), "missing stdout pipe");
-    let Some(mut stdout) = stdout_opt else {
-        return;
-    };
+    let mut child = checked(
+        home.command()
+            .args(["attach", "att"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn(),
+    );
+    let mut stdin = checked(child.stdin.take().ok_or("missing stdin pipe"));
+    let mut stdout = checked(child.stdout.take().ok_or("missing stdout pipe"));
 
     // Send input, wait for echoed reply, then send double Ctrl+\ (0x1c, 0x1c).
     assert!(stdin.write_all(b"ping\n").is_ok());
@@ -1113,10 +961,9 @@ fn cli_attach_detaches_on_double_ctrl_backslash_leaving_program_running() {
 
     // Held program must still be running after detach!
     let mut c2 = connect_client(&layout, "att", 80, 24);
-    assert!(write_client_frame(&mut c2, &ClientFrame::Input(b"still-here\n".to_vec())).is_ok());
-    let out = read_until_contains(&mut c2, "R:still-here");
-    assert!(out.contains("R:still-here"));
+    input(&mut c2, b"still-here\n");
+    read_until_contains(&mut c2, "R:still-here");
 
-    assert!(write_client_frame(&mut c2, &ClientFrame::Input(b"quit\n".to_vec())).is_ok());
-    assert_eq!(read_until_exit(&mut c2).1, Some(0));
+    input(&mut c2, b"quit\n");
+    assert_eq!(read_until_exit(&mut c2).1, 0);
 }
