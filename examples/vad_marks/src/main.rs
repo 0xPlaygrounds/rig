@@ -1,4 +1,4 @@
-//! Stream a 16 kHz mono 16-bit PCM WAV file through `rig_vad::Silero` in
+//! Stream a 16 kHz mono 16-bit PCM WAV file through `vad_marks::Silero` in
 //! 20 ms frames and print every emitted `rig_core::live::Activity` mark.
 //!
 //! Usage:
@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use rig_core::live::{SpeechDetector, TrackAt};
-use rig_vad::{SILERO_V5_SHA256, Silero, SileroConfig};
+use vad_marks::{SILERO_V5_SHA256, Silero, SileroConfig};
 
 fn read_u16_le(slice: &[u8], offset: usize) -> Option<u16> {
     let bytes = slice.get(offset..offset.checked_add(2)?)?;

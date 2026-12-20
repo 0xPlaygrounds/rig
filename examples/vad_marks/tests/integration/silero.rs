@@ -8,11 +8,11 @@ use rig_core::live::{
 };
 use rig_core::providers::openai::gpt_live::GptLive;
 use rig_core::session::{Clock, LinkSession};
-use rig_vad::{
+use serde::Deserialize;
+use vad_marks::{
     LagPolicy, ProbScorer, SILERO_V5_SHA256, SampleRate, Silero, SileroConfig, VadDetector,
     VadError, VadTier,
 };
-use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
 struct Sidecar {
@@ -281,7 +281,7 @@ fn detector_marks_drive_live_utterances_and_emit_person_said() {
 /// at both 16 kHz (two threshold settings) and 8 kHz (decimated), plus lag/recovery
 /// and clean close.
 ///
-/// Run with `RIG_VAD_MODEL_PATH=/path/to/silero_vad.onnx cargo nextest run -p rig-vad -- --ignored`.
+/// Run with `RIG_VAD_MODEL_PATH=/path/to/silero_vad.onnx cargo nextest run -p vad_marks -- --ignored`.
 #[test]
 #[ignore = "requires local Silero v5 ONNX weights (set RIG_VAD_MODEL_PATH)"]
 fn silero_detects_three_phrases_within_edges_and_reports_lag() {

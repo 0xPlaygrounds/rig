@@ -10,4 +10,21 @@ workspace = true
 [dependencies]
 anyhow = { workspace = true }
 rig-core = { path = "../../crates/rig-core", default-features = false }
-rig-vad = { path = "../../crates/rig-vad" }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+ort = { version = "=2.0.0-rc.9", default-features = false }
+# ort rc.9 allows incompatible later ort-sys prereleases outside the workspace lockfile.
+ort-sys = { version = "=2.0.0-rc.9", default-features = false }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+futures = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tempfile = "3"
+
+[features]
+default = ["download-binaries"]
+# Download prebuilt ONNX Runtime binaries at build time.
+download-binaries = ["ort/download-binaries", "ort/copy-dylibs"]

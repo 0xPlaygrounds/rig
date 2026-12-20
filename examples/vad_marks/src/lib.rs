@@ -1,4 +1,3 @@
-#![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(test, allow(clippy::panic))]
 //! Local Silero ONNX voice activity detection implementing
 //! [`rig_core::live::SpeechDetector`].
@@ -12,9 +11,9 @@
 //! ```no_run
 //! use std::time::Duration;
 //! use rig_core::live::{SpeechDetector, TrackAt};
-//! use rig_vad::{Silero, SileroConfig};
+//! use vad_marks::{Silero, SileroConfig};
 //!
-//! # fn run(model: &std::path::Path, frame: &[i16]) -> Result<(), rig_vad::VadError> {
+//! # fn run(model: &std::path::Path, frame: &[i16]) -> Result<(), vad_marks::VadError> {
 //! let mut detector = Silero::from_file(model, SileroConfig::default())?;
 //! for activity in detector.push(frame, TrackAt(Duration::ZERO)) {
 //!     println!("{activity:?}");
@@ -24,7 +23,7 @@
 //! ```
 
 #[cfg(target_family = "wasm")]
-compile_error!("rig-vad uses the native ONNX runtime");
+compile_error!("vad_marks uses the native ONNX runtime");
 
 #[cfg(not(target_family = "wasm"))]
 mod config;

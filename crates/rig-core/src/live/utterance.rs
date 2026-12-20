@@ -79,8 +79,7 @@ impl IntoIterator for ActivityBatch {
     }
 }
 
-/// Local speech activity detector contract implemented by `rig-vad` (Silero
-/// ONNX) and custom detectors.
+/// Local speech activity detector. See `examples/vad_marks` for a Silero ONNX implementation.
 ///
 /// Implementations must not spawn background threads; callers choose where to
 /// run inference and feed resulting [`Activity`] marks into
