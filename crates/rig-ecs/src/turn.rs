@@ -43,7 +43,7 @@ use rig_core::conversation::pairing::close_pending_with;
 use rig_core::conversation::{
     Author, AuthorKind, CallRef, Entry, Halt, MessageId, StopCause, TurnEnd, is_attachment_text,
 };
-use rig_core::effect::{self, Decider, EffectId, EffectKind, Family};
+use rig_core::effect::{self, EffectId, EffectKind, Family};
 use rig_core::error::{ErrorKind, ErrorReport};
 use rig_core::message::{AssistantContent, AssistantMessage, CallId, StopReason, UserContent};
 use rig_core::now_ms;
@@ -71,9 +71,9 @@ use super::session_log::{SessionLog, save_conversation};
 #[cfg(doc)]
 use super::stage::Stage;
 use super::stage::{
-    Admitted, CallCancel, Decision, Effect, ForAgent, HoldOf, Holds, IfStopped, Outcome,
-    PendingDecision, Published, ReadyToSettle, ReplyWait, Settled, Started, SupersededBy,
-    Supersedes, Waiting, apply_decision, cancel, release, stop_running,
+    Admitted, CallCancel, Decision, Effect, ForAgent, HoldOf, Holds, IfStopped, Outcome, Published,
+    ReadyToSettle, ReplyWait, Settled, Started, SupersededBy, Supersedes, Waiting, apply_decision,
+    cancel, release, stop_running,
 };
 use super::tasks::{Draining, Leaving, Running, Wake, arrived};
 use super::tools::{Footprint, OriginalCall, ResultFilter, ToolDef, ToolRequest, offered};
@@ -2037,8 +2037,6 @@ pub(crate) struct ReplyCall {
     settled: Has<Settled>,
     started: Has<Started>,
     waiting: Has<Waiting>,
-    queued: Has<ReplyWait>,
-    held: Has<Holds>,
     agent: Option<&'static ForAgent>,
     foreground: Has<Foreground>,
     detached: Option<&'static Detached>,
@@ -2363,7 +2361,7 @@ fn receipt(effect: EffectId, started: bool) -> Outcome {
     let status = if started {
         format!("This call continues in the background as `{effect}`.")
     } else {
-        format!("This call is queued as `{effect}`. It has not started and may need approval.")
+        format!("This call is `{effect}`. It has not started.")
     };
     Outcome::from(ToolResult::success(
         format!(
@@ -2449,34 +2447,6 @@ pub(crate) fn report_detached(
     }
 }
 
-/// Why an unstarted tool call is skipped when a user steering message arrives.
-const STEERED_SKIP: &str = "Skipped because a steering message arrived before this call started.";
-
-/// An idle agent consumes a steer as soon as it accepts it. Skip queued
-/// background work at that boundary, before Start can dispatch it.
-pub(crate) fn skip_steered_detached(
-    accepted: Query<(&ForAgent, &Incoming), Added<Started>>,
-    replies: Query<ReplyCall, With<Decision>>,
-    mut open: Query<&mut Decision, (PendingDecision, Without<Incoming>, Without<Interrupted>)>,
-) {
-    for (&ForAgent(agent), message) in &accepted {
-        if message.mode != DeliveryMode::Steer || message.author.kind != AuthorKind::User {
-            continue;
-        }
-        for call in &replies {
-            if let Some(detached) = call.detached.filter(|d| d.agent == agent)
-                && let Some(winner) = detached.winner(call.entity, &replies)
-                && let Ok(mut decision) = open.get_mut(winner.entity)
-            {
-                decision.decide(
-                    Decider::plugin("rig-ecs"),
-                    ToolResult::skipped(STEERED_SKIP),
-                );
-            }
-        }
-    }
-}
-
 /// Includes previous winners no longer answering any reply. A `Waiting`
 /// inserted by a plugin alone is not a kernel wait.
 #[derive(QueryFilter)]
@@ -2522,40 +2492,6 @@ pub(crate) fn reply_calls_if(
         })
 }
 
-/// Skips each unstarted, undecided, unheld tool call of a turn's running
-/// reply when its agent has an accepted user steering message waiting in
-/// its inbox, in [`GateSystems::Fallback`](super::stage::GateSystems::Fallback).
-/// Calls [`Waiting`] on an earlier conflicting call are included so they
-/// never start once the running call finishes; already-started calls keep
-/// running.
-pub(crate) fn skip_steered(
-    turns: Query<(&TurnOf, &Turn, &Calls, Option<&TurnOutcome>)>,
-    replies: Query<ReplyCall, With<Decision>>,
-    mut open: Query<
-        &mut Decision,
-        (
-            PendingDecision,
-            With<ToolRequest>,
-            Without<Incoming>,
-            Without<Interrupted>,
-        ),
-    >,
-    inboxes: Inboxes,
-) {
-    for entity in reply_calls_if(&turns, &replies, |agent, ending| {
-        !ending.is_some_and(TurnOutcome::is_stopping) && inboxes.user_steering(agent)
-    }) {
-        if let Ok(mut decision) = open.get_mut(entity)
-            && !decision.is_decided()
-        {
-            decision.decide(
-                Decider::plugin("rig-ecs"),
-                ToolResult::skipped(STEERED_SKIP),
-            );
-        }
-    }
-}
-
 /// Once every call of a turn's running reply settled, appends their
 /// results in call order and spawns the turn's next [`TurnCall`], unless
 /// the turn is failed or stopped, in [`Stage::Commit`], after the kernel
@@ -2571,7 +2507,6 @@ pub(crate) fn commit_replies(
         Option<&Overdue>,
     )>,
     replies: Query<ReplyCall, With<Decision>>,
-    decisions: Query<&Decision>,
     mut agents: Query<&mut Conversation>,
     inboxes: Inboxes,
     mut commands: Commands,
@@ -2581,22 +2516,15 @@ pub(crate) fn commit_replies(
             continue;
         };
         let calls: Vec<_> = reply_slots(reply, calls, &replies).collect();
-        // A turn going on leaves its unfinished calls behind once the reply is
-        // overdue, or the user steers and the calls not started were skipped.
-        // A call not started leaves only when it waits its turn behind
-        // another, not when someone holds it, such as for an approval.
+        // A turn going on leaves its unfinished calls behind, started or not,
+        // held or not, once the reply is overdue or the user steers. What a
+        // call does is not changed by it: nothing is skipped or released. A
+        // call with its answer in hand is waited for: a result is never
+        // traded for a receipt.
         let overdue = overdue.is_some_and(|overdue| overdue.0 == reply);
-        // A steer accepted at Start still owes unstarted calls a Gate pass.
         let steering = inboxes.user_steering(agent);
         let leaves = |call: &ReplyCallItem| {
-            // An approval may decide and release between passes. Only Start
-            // applies its decision, after this Commit.
-            call.outcome.is_none()
-                && !decisions.get(call.entity).is_ok_and(Decision::is_decided)
-                && !call.held
-                && !call.foreground
-                && call.agent.is_some_and(|of| of.0 == agent)
-                && (call.started || (overdue && !steering && call.waiting && call.queued))
+            call.outcome.is_none() && !call.foreground && call.agent.is_some_and(|of| of.0 == agent)
         };
         if ending.is_none()
             && (overdue || steering)

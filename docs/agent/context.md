@@ -211,10 +211,12 @@ turn. `[tools] max_unavailable_calls` changes that.
 
 A reply normally waits up to 15 seconds for its tool calls. Change the wait
 with `[tools] patience_secs`. If the remaining calls can run in the background,
-the model gets a receipt for each and can continue. Queued work is not yet
-running or necessarily approved. A call held for approval, `wait` or a
-joined task keeps the reply open. Steering can let a running call continue
-in the background and skip calls that have not started.
+the model gets a receipt for each and can continue. A call left behind goes
+on as it was: one that waits for another call of its reply still runs after
+it, and one held for approval stays held. `wait` or a joined task keeps the
+reply open. Steering lets the reply's unfinished calls continue in the
+background and skips none; a stop cancels them. A later reply's calls do not
+wait for calls left running.
 
 A result goes back to the original agent and can start a new turn. A worker
 that ends a turn while it still owes a result has not finished its task.

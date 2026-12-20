@@ -1803,21 +1803,43 @@ fn keep_unsent(unsent: Query<Entity, Added<Unsent>>, mut commands: Commands) {
     }
 }
 
+/// Whether [`hold_the_reading`] holds a model call.
+#[derive(Resource, Default)]
+struct Reading(bool);
+
+/// Holds the model call that reads a tool's result, as a model that takes
+/// its time: the one thing a steering message waits for.
+fn hold_the_reading(
+    calls: Query<Entity, (ReadyToStart, With<TurnCall>, Without<Holds>)>,
+    gated: Res<Gated>,
+    mut reading: ResMut<Reading>,
+    mut commands: Commands,
+) {
+    for call in calls.iter().filter(|_| !gated.0.is_empty()) {
+        commands.spawn(HoldOf(call));
+        reading.0 = true;
+    }
+}
+
 /// A session that exited with "also the docs" in its agent's inbox: while
-/// a gate held the agent's `touch` call, so the exit stopped that turn, or,
-/// `stopped`, after the user stopped it and a plugin kept the message.
+/// the model call after the agent's `touch` was held, so the exit stopped
+/// that turn, or, `stopped`, after the user stopped it and a plugin kept
+/// the message.
 fn pending_at_exit(stopped: bool) -> MemoryStore {
     let store = MemoryStore::default();
     let model = Model::from_stream_turns([tool_turn(&[("t1", "touch")])]);
     let mut app = tools_app(&store, &model, |app| {
-        app.add_systems(AgentPass, (hold_touches, keep_unsent).in_set(Stage::Gate));
+        app.init_resource::<Reading>().add_systems(
+            AgentPass,
+            (hold_the_reading, keep_unsent).in_set(Stage::Gate),
+        );
     });
     let Some(agent) = first_agent(&mut app) else {
         return store;
     };
     let world = app.world_mut();
     world.trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
-    let held = |world: &World| !world.resource::<Gated>().0.is_empty();
+    let held = |world: &World| world.resource::<Reading>().0;
     assert!(run_until(&mut app, held));
     let steer = Incoming::new("also the docs", DeliveryMode::Steer);
     let message = app.world_mut().spawn((steer, ForAgent(agent))).id();

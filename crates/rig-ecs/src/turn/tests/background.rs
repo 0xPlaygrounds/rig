@@ -1,11 +1,17 @@
 use super::*;
 use crate::agent::{Agent, StopReached};
-use crate::stage::Waiting;
 use crate::turn::BackgroundResult;
 
+/// A held call is left behind like any other: the turn goes on with a
+/// receipt for it, and whoever holds it still decides it.
 #[test]
-fn queued_approval_holds_the_reply_even_past_patience() {
-    let model = Model::from_stream_turns([step_turn(&["a", "b"]), text_turn("done")]);
+fn a_held_call_is_left_behind_like_any_other() {
+    let model = Model::from_stream_turns([
+        step_turn(&["a", "b"]),
+        text_turn("carrying on"),
+        text_turn("heard"),
+        text_turn("heard"),
+    ]);
     let mut h = need!(with_patience(&model, Some(Duration::ZERO)));
     h.app.add_systems(
         AgentPass,
@@ -19,69 +25,42 @@ fn queued_approval_holds_the_reply_even_past_patience() {
         .in_set(Stage::Prepare),
     );
     h.start_first("start");
-    h.app.update();
-    let queued = need!(h.unsettled_call("b"));
-    assert!(h.app.world().get::<Waiting>(queued).is_some());
-    assert!(h.app.world().get::<Detached>(queued).is_none());
-    assert!(h.results().is_empty());
-    assert_eq!(model.request_count(), 1);
+    h.run_until_ended();
+    let held = need!(h.unsettled_call("b"));
+    assert!(h.app.world().get::<Detached>(held).is_some());
+    assert!(need!(h.saved_text("b")).contains("has not started"));
+    assert_eq!(model.request_count(), 2);
 
     h.decide_unsettled("b", "approval", ToolResult::skipped("declined"));
     h.app
         .world_mut()
-        .entity_mut(queued)
+        .entity_mut(held)
         .despawn_related::<crate::stage::Holds>();
-    h.run_until_ended();
+    let agent = h.agent;
+    h.run_until(|world| conversation_mentions(world, agent, "declined"));
     assert_eq!(h.started_ids(), ["a"]);
-    assert_eq!(h.saved_text("b").as_deref(), Some("declined"));
 }
 
+/// A steer to an idle agent changes nothing about the calls its last reply
+/// left behind: the one that waited still runs when its turn comes.
 #[test]
-fn a_steer_accepted_as_patience_expires_still_skips_queued_calls() {
-    let model = Model::from_stream_turns([step_turn(&["a", "b"]), text_turn("heard")]);
-    let mut h = need!(with_patience(&model, None));
-    h.start_first("start");
-    let call = need!(h.unsettled_call("b"));
-    let reply = need!(need!(h.app.world().get::<Effect>(call)).parent);
-    let turn = need!(h.app.world().get::<CallOf>(call)).0;
-    h.app.add_observer(
-        move |accepted: On<Add<Started>>,
-              messages: Query<(), With<Incoming>>,
-              mut commands: Commands| {
-            if messages.contains(accepted.entity) {
-                commands
-                    .entity(turn)
-                    .try_insert(crate::turn::Overdue(reply));
-            }
-        },
-    );
-    h.deliver("skip the rest", DeliveryMode::Steer);
-    h.run_until_ended();
-    assert_eq!(h.started_ids(), ["a"]);
-    assert_eq!(h.saved_text("b").as_deref(), Some(STEERED_SKIP));
-}
-
-#[test]
-fn steer_to_idle_agent_skips_queued_background_work_before_dispatch() {
+fn a_steer_to_an_idle_agent_leaves_its_waiting_call_to_run() {
     let model = Model::from_stream_turns([
         step_turn(&["a", "b"]),
         text_turn("waiting"),
         text_turn("heard"),
-        text_turn("done"),
+        text_turn("heard"),
+        text_turn("heard"),
     ]);
     let mut h = need!(with_patience(&model, Some(Duration::ZERO)));
-    h.app
-        .init_resource::<SettledByCall>()
-        .add_observer(record_settled_by_call);
     h.start_first("start");
     h.run_until_ended();
-    assert!(need!(h.saved_text("b")).contains("queued"));
+    assert!(need!(h.saved_text("b")).contains("has not started"));
     assert!(h.app.world().get::<ActiveTurn>(h.agent).is_none());
     h.finish_started(0, "finished a");
-    h.deliver("skip the rest", DeliveryMode::Steer);
-    h.app.update();
-    assert_eq!(h.started_ids(), ["a"]);
-    assert_eq!(h.settled_text("b"), Some(STEERED_SKIP));
+    h.deliver("and then the docs", DeliveryMode::Steer);
+    h.run_until_started(2);
+    assert_eq!(h.started_ids(), ["a", "b"]);
 }
 
 #[derive(Resource, Default)]

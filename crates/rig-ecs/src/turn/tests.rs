@@ -19,7 +19,7 @@ use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_core::tool::ToolResult;
 
 use super::{
-    Detached, Fed, Foreground, ModelRequest, Patience, STEERED_SKIP, StreamDelta, TurnCall, feed,
+    Detached, Fed, Foreground, ModelRequest, Patience, StreamDelta, TurnCall, feed,
     stream_partials, write_unstreamed,
 };
 use crate::AgentPlugin;
@@ -955,29 +955,6 @@ fn stop_of_a_detached_call_with_its_own_stop_answer_does_not_wake_the_agent() {
 }
 
 #[test]
-fn overdue_reply_waits_for_a_call_someone_holds() {
-    let model = Model::from_stream_turns([step_turn(&["c1"]), text_turn("done")]);
-    let mut h = need!(with_patience(&model, Some(Duration::ZERO)));
-    h.app.add_systems(
-        AgentPass,
-        (|calls: Query<Entity, (With<ToolRequest>, Added<Admitted>)>, mut commands: Commands| {
-            for call in &calls {
-                commands.spawn(HoldOf(call));
-            }
-        })
-        .in_set(Stage::Gate),
-    );
-    h.deliver("start work", DeliveryMode::Steer);
-    for _ in 0..8 {
-        h.app.update();
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert!(h.started_ids().is_empty());
-    assert_eq!(model.request_count(), 1);
-    assert!(h.results().is_empty());
-}
-
-#[test]
 fn settled_and_detached_calls_of_one_reply_answer_in_call_order() {
     let model = Model::from_stream_turns([
         vec![
@@ -1030,8 +1007,10 @@ fn foreground_call_is_waited_for_past_patience() {
     assert_tool_results(need!(requests.get(1)), &[("c1", false, "payload")]);
 }
 
+/// A steer is a message and nothing more: the reply's calls are answered
+/// with receipts, none is skipped, and they go on in the reply's order.
 #[test]
-fn user_steer_skips_unstarted_calls_in_conflicting_batch() {
+fn a_steer_skips_no_call() {
     let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("c1", "step", serde_json::json!({ "file": "a.rs" })),
@@ -1040,44 +1019,35 @@ fn user_steer_skips_unstarted_calls_in_conflicting_batch() {
             MockStreamEvent::final_response_with_default_usage(),
         ],
         text_turn("understood"),
+        text_turn("heard of c1"),
+        text_turn("heard of c2"),
+        text_turn("heard of c3"),
     ]);
-    let mut h = need!(TurnHarness::new(&model), "built-in catalog has test model");
+    let mut h = need!(with_patience(&model, None));
 
     h.start_first("run three steps");
     assert_eq!(h.started_ids(), ["c1"]);
 
-    // User steers while c1 is still running.
-    h.deliver("stop—don't touch b.rs", DeliveryMode::Steer);
-    h.app.update();
-    assert_eq!(h.started_ids(), ["c1"], "unstarted calls never start");
-
-    // c1 is left running; c2 and c3 are already skipped.
+    // The user steers while c1 runs and c2 and c3 wait behind it.
+    h.deliver("also look at c.rs", DeliveryMode::Steer);
     h.run_until_ended();
 
     assert_eq!(h.started_ids(), ["c1"]);
-    assert!(h.unsettled_call("c1").is_some());
     assert_eq!(model.request_count(), 2);
     let requests = model.requests();
     let second = need!(requests.get(1), "expected second model request");
     let results = tool_results_in(second);
+    let said: Vec<_> = results
+        .iter()
+        .map(|(id, failed, text)| (id.as_str(), *failed, text.contains("has not started")))
+        .collect();
     assert_eq!(
-        results
-            .first()
-            .map(|(id, failed, _)| (id.as_str(), *failed)),
-        Some(("c1", false))
-    );
-    let skipped: Vec<_> = results.iter().skip(1).cloned().collect();
-    assert_eq!(
-        skipped,
+        said,
         [
-            ("c2".to_owned(), true, STEERED_SKIP.to_owned()),
-            ("c3".to_owned(), true, STEERED_SKIP.to_owned()),
+            ("c1", false, false),
+            ("c2", false, true),
+            ("c3", false, true)
         ]
-    );
-    let texts = user_texts_in(second);
-    assert_eq!(
-        texts.last().map(String::as_str),
-        Some("stop—don't touch b.rs")
     );
     // Steering message comes after the paired tool results.
     let items: Vec<&UserContent> = second
@@ -1094,8 +1064,16 @@ fn user_steer_skips_unstarted_calls_in_conflicting_batch() {
         .rposition(|item| matches!(item, UserContent::ToolResult(_)));
     let steer_pos = items
         .iter()
-        .position(|item| matches!(item, UserContent::Text(t) if t.text == "stop—don't touch b.rs"));
+        .position(|item| matches!(item, UserContent::Text(t) if t.text == "also look at c.rs"));
     assert!(last_result.zip(steer_pos).is_some_and(|(r, s)| r < s));
+
+    // Left behind, they still run one after another.
+    h.finish_started(0, "c1 ok");
+    h.run_until_started(2);
+    assert_eq!(h.started_ids(), ["c1", "c2"]);
+    h.finish_started(1, "c2 ok");
+    h.run_until_started(3);
+    assert_eq!(h.started_ids(), ["c1", "c2", "c3"]);
 }
 
 #[test]
@@ -1174,37 +1152,43 @@ fn queued_message_does_not_skip_unstarted_calls() {
 }
 
 #[test]
-fn user_steer_on_same_frame_as_call_completion_skips_next_call() {
-    let model = Model::from_stream_turns([step_turn(&["c1", "c2"]), text_turn("stopped in time")]);
-    let mut h = need!(TurnHarness::new(&model));
+fn a_steer_on_the_frame_a_call_completes_skips_nothing() {
+    let model = Model::from_stream_turns([
+        step_turn(&["c1", "c2"]),
+        text_turn("carrying on"),
+        text_turn("heard of c2"),
+    ]);
+    let mut h = need!(with_patience(&model, None));
 
     h.start_first("run two steps");
     assert_eq!(h.started_ids(), ["c1"]);
 
     // Answer c1 with Outcome directly (as an async task finishing in Arrive
-    // would) and deliver a user steer on the exact same pass: c1 settles in
-    // Commit and wait_in_order clears Waiting on c2 before accept runs in
-    // Start, so start's steered guard must prevent c2 from launching.
+    // would) and deliver a user steer on the exact same pass.
     let c1 = need!(h.started_entity(0), "c1 should be started");
     h.app.world_mut().entity_mut(c1).insert(ok_outcome("c1 ok"));
-    h.deliver("stop now", DeliveryMode::Steer);
+    h.deliver("and the docs", DeliveryMode::Steer);
     h.run_until_ended();
 
-    assert_eq!(h.started_ids(), ["c1"]);
     let requests = model.requests();
     let second = need!(requests.get(1), "expected second model request");
-    assert_tool_results(
-        second,
-        &[("c1", false, "c1 ok"), ("c2", true, STEERED_SKIP)],
+    let results = tool_results_in(second);
+    assert_eq!(
+        results.first(),
+        Some(&("c1".to_owned(), false, "c1 ok".to_owned()))
     );
+    let c2 = need!(results.get(1));
+    assert!(!c2.1 && c2.2.contains("Not finished yet"), "{c2:?}");
     assert_eq!(
         user_texts_in(second).last().map(String::as_str),
-        Some("stop now")
+        Some("and the docs")
     );
+    h.run_until_started(2);
+    assert_eq!(h.started_ids(), ["c1", "c2"]);
 }
 
 #[test]
-fn user_steer_does_not_dismiss_plugin_held_call() {
+fn a_steer_leaves_a_held_call_held() {
     #[derive(Resource, Default)]
     struct Held(Option<(Entity, Entity)>);
 
@@ -1221,8 +1205,14 @@ fn user_steer_does_not_dismiss_plugin_held_call() {
         }
     }
 
-    let model = Model::from_stream_turns([step_turn(&["c1", "c2", "c3"]), text_turn("done")]);
-    let mut h = need!(TurnHarness::new(&model));
+    let model = Model::from_stream_turns([
+        step_turn(&["c1", "c2", "c3"]),
+        text_turn("noted"),
+        text_turn("heard"),
+        text_turn("heard"),
+        text_turn("heard"),
+    ]);
+    let mut h = need!(with_patience(&model, None));
     h.app
         .init_resource::<Held>()
         .add_systems(AgentPass, hold_c2.in_set(Stage::Prepare));
@@ -1248,25 +1238,23 @@ fn user_steer_does_not_dismiss_plugin_held_call() {
         "held call stays undecided while held"
     );
 
-    // Plugin resolves its hold (e.g. user denies the prompt) and c1 finishes.
+    // The turn went on with receipts for all three, and the hold is as it was.
+    h.run_until_ended();
+    assert_eq!(model.request_count(), 2);
+    assert!(need!(h.saved_text("c2")).contains("has not started"));
+    assert!(h.app.world().get::<Outcome>(c2).is_none());
+
+    // Plugin resolves its hold (e.g. user denies the prompt) and c1 finishes:
+    // the denial reaches the agent as a message, and c3 runs after both.
     if let Some(mut decision) = h.app.world_mut().get_mut::<Decision>(c2) {
         decision.decide(Decider::plugin("approval"), Outcome::refused("denied"));
     }
     h.app.world_mut().despawn(hold);
     h.finish_started(0, "c1 ok");
-    h.run_until_ended();
-
-    assert_eq!(h.started_ids(), ["c1"]);
-    let requests = model.requests();
-    let second = need!(requests.get(1), "expected second model request");
-    assert_tool_results(
-        second,
-        &[
-            ("c1", false, "c1 ok"),
-            ("c2", true, "denied"),
-            ("c3", true, STEERED_SKIP),
-        ],
-    );
+    h.run_until_started(2);
+    assert_eq!(h.started_ids(), ["c1", "c3"]);
+    let agent = h.agent;
+    h.run_until(|world| conversation_mentions(world, agent, "denied"));
 }
 
 /// A stop answers a running call through the `ResultFilter` on the call as
