@@ -71,3 +71,56 @@ fn hidden_cursor_is_not_highlighted_and_modes_track_escape_sequences() {
             .unwrap_or(true)
     );
 }
+
+#[test]
+fn clipped_wide_text_stays_inside_the_pane() {
+    let mut emu = TerminalEmulator::new(5, 2);
+    emu.process("e\u{301}界".as_bytes());
+    for (width, pane) in [(6, 2), (3, 5)] {
+        let mut buf = Buffer::empty(Rect::new(0, 0, width, 2));
+        emu.render(Rect::new(1, 0, pane, 2), &mut buf);
+        assert_eq!(buf.cell((1, 0)).map(|c| c.symbol()), Some("e\u{301}"));
+        assert_eq!(buf.cell((2, 0)).map(|c| c.symbol()), Some(" "));
+    }
+}
+
+#[test]
+fn wrap_pending_cursor_highlights_the_last_glyph() {
+    let mut emu = TerminalEmulator::new(3, 2);
+    let area = Rect::new(0, 0, 3, 2);
+    let mut buf = Buffer::empty(area);
+    emu.process(b"abc");
+    emu.render(area, &mut buf);
+    assert!(
+        buf.cell((2, 0))
+            .is_some_and(|c| c.modifier.contains(Modifier::REVERSED))
+    );
+    emu.process("\rA界".as_bytes());
+    emu.render(area, &mut buf);
+    assert!(
+        buf.cell((1, 0))
+            .is_some_and(|c| c.modifier.contains(Modifier::REVERSED))
+    );
+}
+
+#[test]
+fn alternate_screen_restores_combining_text_and_cursor_after_resize() {
+    let mut emu = TerminalEmulator::new(5, 2);
+    for byte in "e\u{301}界\x1b[?1049h\x1b[H\x1b[31mALT".as_bytes() {
+        emu.process(std::slice::from_ref(byte));
+    }
+    let area = Rect::new(0, 0, 6, 2);
+    let mut buf = Buffer::empty(area);
+    emu.render(area, &mut buf);
+    assert_eq!(buf.cell((0, 0)).map(|c| c.symbol()), Some("A"));
+    assert!(emu.resize(6, 2));
+    emu.process(b"\x1b[?1049l");
+    emu.render(area, &mut buf);
+    assert_eq!(buf.cell((0, 0)).map(|c| c.symbol()), Some("e\u{301}"));
+    assert_eq!(buf.cell((1, 0)).map(|c| c.symbol()), Some("界"));
+    assert_eq!(buf.cell((2, 0)).map(|c| c.symbol()), Some(" "));
+    assert!(
+        buf.cell((3, 0))
+            .is_some_and(|c| c.modifier.contains(Modifier::REVERSED))
+    );
+}

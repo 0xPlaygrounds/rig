@@ -69,28 +69,43 @@ impl TerminalEmulator {
         let screen = self.parser.screen();
         let (cols, rows) = self.size();
 
+        let width = area
+            .width
+            .min(cols)
+            .min(buf.area.right().saturating_sub(area.x));
         for row in 0..area.height.min(rows) {
-            for col in 0..area.width.min(cols) {
+            for col in 0..width {
                 let Some(cell) = screen.cell(row, col) else {
                     continue;
                 };
-                if cell.is_wide_continuation() {
-                    continue;
-                }
                 let x = area.x.saturating_add(col);
                 let y = area.y.saturating_add(row);
                 let Some(slot) = buf.cell_mut((x, y)) else {
                     continue;
                 };
-                let contents = cell.contents();
-                slot.set_symbol(if contents.is_empty() { " " } else { contents });
+                slot.reset();
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+                if cell.has_contents() && !(cell.is_wide() && col + 1 == width) {
+                    slot.set_symbol(cell.contents());
+                }
                 slot.set_style(cell_style(cell));
             }
         }
 
         if !screen.hide_cursor() {
             let (cur_row, cur_col) = screen.cursor_position();
-            if cur_row < area.height && cur_col < area.width {
+            // Pending autowrap puts the logical cursor one past the margin.
+            // Ratatui paints both columns of a wide glyph from its leading cell.
+            let mut cur_col = cur_col.min(cols - 1);
+            if screen
+                .cell(cur_row, cur_col)
+                .is_some_and(vt100::Cell::is_wide_continuation)
+            {
+                cur_col = cur_col.saturating_sub(1);
+            }
+            if cur_row < area.height && cur_col < width {
                 let x = area.x.saturating_add(cur_col);
                 let y = area.y.saturating_add(cur_row);
                 if let Some(slot) = buf.cell_mut((x, y)) {
