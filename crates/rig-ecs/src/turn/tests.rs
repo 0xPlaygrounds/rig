@@ -19,12 +19,12 @@ use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_core::tool::ToolResult;
 
 use super::{
-    Detached, Fed, Foreground, ModelRequest, StreamDelta, TurnCall, feed, stream_partials,
-    write_unstreamed,
+    Detached, Fed, ModelRequest, StreamDelta, TurnCall, feed, stream_partials, write_unstreamed,
 };
 use crate::AgentPlugin;
 use crate::agent::{ActiveTurn, CallOf, Conversation, StopTurn, TurnFailure, TurnOutcome};
 use crate::inbox::{Deliver, DeliveryMode, Incoming};
+use crate::nudge::Foreground;
 use crate::spawn::spawn_root;
 use crate::stage::{
     Admitted, AgentPass, Decision, Effect, EffectRecorded, ForAgent, HoldOf, IfStopped, Outcome,
@@ -986,8 +986,10 @@ fn settled_and_detached_calls_of_one_reply_answer_in_call_order() {
     assert!(h.unsettled_call("q1").is_none());
 }
 
+/// A call that waits for something a nudge would only interrupt is not
+/// nudged, however long it takes.
 #[test]
-fn foreground_call_is_waited_for_past_patience() {
+fn a_foreground_call_is_not_nudged() {
     let model = Model::from_stream_turns([step_turn(&["c1"]), text_turn("done")]);
     let mut h = need!(with_patience(&model, Some(Duration::ZERO)));
     h.app.add_observer(
@@ -1936,9 +1938,12 @@ fn two_unbuilt_turn_calls_in_one_admit_pass_deliver_steer_message_once() {
 
     h.deliver("run a step", DeliveryMode::Steer);
     h.run_until_started(1);
-    // The reply waits for its call, steered or not.
+    // The reply waits for a call whose answer is in hand and held, steered
+    // or not.
     let call = need!(h.started_entity(0));
-    h.app.world_mut().entity_mut(call).insert(Foreground);
+    let world = h.app.world_mut();
+    world.entity_mut(call).insert(ok_outcome("held"));
+    world.spawn(HoldOf(call));
 
     // Accept a Steer message while the turn is busy so it waits in the inbox.
     h.deliver("steer once", DeliveryMode::Steer);

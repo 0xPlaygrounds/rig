@@ -2027,7 +2027,6 @@ pub(crate) struct ReplyCall {
     started: Has<Started>,
     waiting: Has<Waiting>,
     agent: Option<&'static ForAgent>,
-    foreground: Has<Foreground>,
     detached: Option<&'static Detached>,
     entity: Entity,
 }
@@ -2172,12 +2171,6 @@ pub(crate) fn reply_order<'a>(
     }
     order
 }
-
-/// On a tool call its agent asked to wait for, such as a wait for another
-/// agent: its reply waits for it however long it takes. Mark calls in
-/// Prepare if they must also wait when queued behind conflicting work.
-#[derive(Component, Clone, Copy, Debug, Default)]
-pub struct Foreground;
 
 /// On a tool call that outlived its reply. The model was answered with a
 /// receipt naming the original effect id. The call is no longer [`CallOf`]
@@ -2471,6 +2464,7 @@ pub(crate) fn reply_calls_if(
 pub(crate) fn commit_replies(
     mut turns: Query<(Entity, &TurnOf, &mut Turn, &Calls, Option<&TurnOutcome>)>,
     replies: Query<ReplyCall, With<Decision>>,
+    decisions: Query<&Decision>,
     mut agents: Query<&mut Conversation>,
     inboxes: Inboxes,
     mut commands: Commands,
@@ -2484,11 +2478,14 @@ pub(crate) fn commit_replies(
         // held or not, once a steering message waits, from the user, another
         // agent, a watch, a late result or the nudge. What a
         // call does is not changed by it: nothing is skipped or released. A
-        // call with its answer in hand is waited for: a result is never
-        // traded for a receipt.
+        // call with its answer in hand, or decided and answered when the
+        // pass starts its effects, is waited for: a result is never traded
+        // for a receipt.
         let steering = inboxes.steering(agent);
         let leaves = |call: &ReplyCallItem| {
-            call.outcome.is_none() && !call.foreground && call.agent.is_some_and(|of| of.0 == agent)
+            call.outcome.is_none()
+                && !decisions.get(call.entity).is_ok_and(Decision::is_decided)
+                && call.agent.is_some_and(|of| of.0 == agent)
         };
         if ending.is_none()
             && steering

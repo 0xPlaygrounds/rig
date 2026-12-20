@@ -4,8 +4,8 @@
 //! posts a message to an agent whose reply still has an unfinished call
 //! `after` that call was admitted. The message frees the turn as any
 //! steering message does: the unfinished calls are answered with receipts
-//! and go on. A reply with a [`Foreground`] call, which asked to be waited
-//! for, is left alone.
+//! and go on. A reply with a [`Foreground`] call, such as a wait for
+//! another agent's message, is not nudged: a nudge is not what it waits for.
 
 use std::time::Duration;
 
@@ -18,7 +18,6 @@ use crate::agent::{CallOf, Turn, TurnOf};
 use crate::inbox::{DeliveryMode, Incoming};
 use crate::stage::{Admitted, Effect, ForAgent, Settled};
 use crate::tools::ToolRequest;
-use crate::turn::Foreground;
 
 /// What the nudge says. Each unfinished call's receipt says the rest.
 const TEXT: &str = "Calls of your last reply are still running; each was answered with a receipt.";
@@ -32,6 +31,12 @@ pub struct NudgePlugin {
 
 #[derive(Resource, Clone, Copy)]
 struct After(Duration);
+
+/// On a tool call that waits for something a nudge would only interrupt,
+/// such as another agent's message: its reply is not nudged. The kernel
+/// does not know it: any other steering message frees its turn.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct Foreground;
 
 /// On the message a nudge posted.
 #[derive(Component, Clone, Copy, Debug, Default)]
