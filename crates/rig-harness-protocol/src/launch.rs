@@ -232,6 +232,15 @@ pub enum Purpose<'a> {
     Stty,
 }
 
+/// The graphical display inherited by the agent, in winit's preference order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Display {
+    /// A Wayland socket, relative to the runtime directory when not absolute.
+    Wayland(PathBuf),
+    /// An X11 display name, possibly forwarded over SSH.
+    X11(String),
+}
+
 /// What a launcher process was told when it started, and what it hands
 /// on. Build it with [`Self::from_process`]; every process the launcher
 /// starts is built from it.
@@ -245,6 +254,8 @@ pub struct Launch {
     pub launcher: AbsPath,
     /// Whether its stdin is a terminal.
     pub terminal: bool,
+    /// The display named by its environment, without contacting it.
+    pub display: Option<Display>,
     /// A rig checkout to build the agent from ([`env::SOURCE`]).
     pub source: Option<AbsPath>,
     /// Its command line, after the program.
@@ -318,6 +329,19 @@ impl Launch {
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
             .collect();
         let source = path(env::SOURCE)?;
+        let variable = |name: &str| {
+            vars.get(OsStr::new(name))
+                .copied()
+                .filter(|v| !v.is_empty())
+        };
+        let display = if let Some(name) = variable("WAYLAND_DISPLAY") {
+            let runtime = variable("XDG_RUNTIME_DIR").unwrap_or_default();
+            Some(Display::Wayland(Path::new(runtime).join(name)))
+        } else {
+            variable("DISPLAY")
+                .and_then(OsStr::to_str)
+                .map(|name| Display::X11(name.to_owned()))
+        };
         let launcher = AbsPath::within(here.as_ref(), launcher)
             .map_err(|why| LaunchError::new("its file", why))?;
         Ok(Self {
@@ -325,6 +349,7 @@ impl Launch {
             launcher,
             here,
             terminal,
+            display,
             source,
             args: args.into_iter().map(OsStr::to_owned).collect(),
             secrets,

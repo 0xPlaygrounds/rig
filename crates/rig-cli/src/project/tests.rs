@@ -460,3 +460,40 @@ fn the_generated_program_leaves_out_a_branch_turned_off() {
     let main = main_rs(&home, &off, &source);
     assert!(!main.contains("rig_basics::"), "{main}");
 }
+
+/// Only a build with the window view on, and the terminal view it shows,
+/// asks rig-tui for its `window` feature, so no other build compiles the
+/// window and renderer crates.
+#[cfg(target_os = "linux")]
+#[test]
+fn only_the_window_view_builds_rig_tuis_window_feature() {
+    let source = RigSource::Local(checkout());
+    let home = Home::at("/home/rig");
+    let feature = "features = [\"window\"]";
+    let manifest_of = |text: &str| {
+        let plugins = home_with(text);
+        assert!(plugins.is_ok(), "{plugins:?}");
+        let plugins = plugins.unwrap_or_default();
+        let (manifest, _) = manifest(&home, &plugins, &source).unwrap_or_default();
+        (manifest, main_rs(&home, &plugins, &source))
+    };
+    let (plain, main) = manifest_of("[tui]\n");
+    assert!(
+        plain.contains("\nrig-tui = ") && !plain.contains(feature),
+        "{plain}"
+    );
+    assert!(!main.contains(WINDOW), "{main}");
+    let (windowed, main) = manifest_of(&format!("[plugins]\nenable = [\"{WINDOW}\"]\n"));
+    let tui = windowed.lines().find(|line| line.starts_with("rig-tui = "));
+    assert!(tui.is_some_and(|line| line.contains(feature)), "{windowed}");
+    assert!(main.contains(&added(WINDOW)), "{main}");
+    // Without the terminal view there is no view to put in a window.
+    let (headless, main) = manifest_of(&format!(
+        "[plugins]\nenable = [\"{WINDOW}\"]\ndisable = [\"{TUI}\"]\n"
+    ));
+    assert!(
+        !headless.contains("rig-tui") && !headless.contains(feature),
+        "{headless}"
+    );
+    assert!(!main.contains("rig_tui::"), "{main}");
+}

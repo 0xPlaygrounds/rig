@@ -23,6 +23,14 @@ of the plugin tree in `off`, such as `rig-basics/sessions`, and
 the next start: only the generated crate compiles again, and a plugin's own
 crate the first time it is on.
 
+On Linux, `rig plugin enable rig_tui::WindowPlugin` adds the graphical
+backend to the generated agent. `rig --window` opens it even without a
+terminal. With this plugin enabled, bare `rig` on a terminal also opens a
+window when `WAYLAND_DISPLAY` or `DISPLAY` is set. If the local display
+socket is unavailable, it stays on the terminal. Use `rig --terminal` to
+stay in that terminal, for example over SSH with display forwarding.
+Piped input alone does not open a window.
+
 `rig help` lists the commands, `rig plugin --help` the plugin commands, and
 `rig help-agents` how a script drives rig headless. The
 [agent guide](https://github.com/0xPlaygrounds/rig/blob/main/docs/agent.md)

@@ -85,6 +85,12 @@ stdin; `rig help-agents` says how.
                          over its stdin and stdout (-p, --json).
   rig --version          The launcher's version, with the commit when it was
                          built in a rig checkout.
+  rig --window           With the window view on (rig_tui::WindowPlugin, off by
+                         default, Linux): the same view in a window, with or
+                         without a terminal. A bare `rig` on a terminal of a
+                         graphical desktop opens it too.
+  rig --terminal         Keep the view in the terminal, whatever is built;
+                         it goes wherever an option goes.
   rig --safe [options…]  Start with rig's default plugins alone, ignoring
                          [plugins] in settings.toml, from a build kept apart
                          (its log: RIG_HOME/safe-build.log). /reload or

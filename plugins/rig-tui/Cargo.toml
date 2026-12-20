@@ -11,7 +11,33 @@ repository = "https://github.com/0xPlaygrounds/rig"
 [lints]
 workspace = true
 
+[features]
+window = ["dep:bevy_terminal_ratatui", "dep:bevy", "dep:winit", "dep:fontique"]
+
 [dependencies]
+bevy = { workspace = true, optional = true, features = [
+    "std",
+    "multi_threaded",
+    "x11",
+    "wayland",
+    "keyboard",
+    "mouse",
+    "bevy_window",
+    "bevy_winit",
+    "bevy_render",
+    "bevy_core_pipeline",
+    "bevy_asset",
+    "bevy_image",
+    "bevy_text",
+    "default_font",
+    "bevy_ui",
+    "bevy_ui_render",
+    "bevy_clipboard",
+    "system_clipboard",
+    "system_font_discovery",
+] }
+bevy_terminal_ratatui = { version = "=0.12.2", optional = true, default-features = false, features = ["system_fonts"] }
+winit = { version = "0.30", optional = true, default-features = false }
 bevy_app = { workspace = true }
 bevy_ecs = { workspace = true }
 bevy_log = { workspace = true }
@@ -48,3 +74,9 @@ two-face = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 # The terminal view sends stray stdout and stderr to the session log.
 libc = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fontique = { version = "0.11", optional = true, default-features = false, features = ["fontconfig-dlopen"] }
+
+[dev-dependencies]
+bevy_picking = { version = "=0.20.1", default-features = false }

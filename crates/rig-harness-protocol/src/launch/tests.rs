@@ -272,3 +272,22 @@ fn a_value_that_does_not_read_names_its_variable() {
         );
     }
 }
+
+#[test]
+fn wayland_uses_the_runtime_directory_and_precedes_x11() {
+    for name in ["wayland-1", "/run/user/42/wayland-1"] {
+        let display = launch(&[
+            ("WAYLAND_DISPLAY", name),
+            ("XDG_RUNTIME_DIR", "/run/user/42"),
+            ("DISPLAY", ":1"),
+        ])
+        .ok()
+        .and_then(|launch| launch.display);
+        assert_eq!(
+            display,
+            Some(super::Display::Wayland(PathBuf::from(
+                "/run/user/42/wayland-1"
+            )))
+        );
+    }
+}

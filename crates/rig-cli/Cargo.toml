@@ -19,6 +19,10 @@ rig-harness-protocol = { path = "../rig-harness-protocol", version = "0.48.0-rc.
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Nonblocking local display checks, including Linux abstract X11 sockets.
+socket2 = { workspace = true }
+
 [target.'cfg(not(unix))'.dependencies]
 ctrlc = { workspace = true }
 

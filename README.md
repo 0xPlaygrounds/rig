@@ -43,6 +43,9 @@ rig
 It runs on Linux and macOS with Rust 1.97.1 or newer.
 
 - `/plugins` lists the plugins and turns each one on or off.
+- On Linux, `rig plugin enable rig_tui::WindowPlugin` lets you open the
+  same view with `rig --window`. With it enabled, bare `rig` in a desktop
+  terminal opens a window too. Use `rig --terminal` to stay in the terminal.
 - `/help` lists every command.
 - In the terminal, drag to copy text. Double-click a word, path or URL,
   triple-click a logical line, or click four times to copy a transcript block.
