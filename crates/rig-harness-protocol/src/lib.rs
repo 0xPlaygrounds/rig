@@ -1529,6 +1529,25 @@ pub fn text_words(words: &[OsString]) -> Result<Vec<&str>, &OsStr> {
         .collect()
 }
 
+/// The option of the window view's plugin (`rig_tui::WindowPlugin`), without
+/// its dashes: with it the view shows in a window instead of the terminal.
+/// Only a build with that plugin reports it ([`AgentDescription::flags`]).
+pub const WINDOW_FLAG: &str = "window";
+
+/// The launcher's own option that keeps the view in the terminal, in a
+/// build with the window view too. The agent never gets it: without
+/// `--window` its view is the terminal's.
+pub const TERMINAL_OPTION: &str = "--terminal";
+
+/// What a command line holds for the launcher alone.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Own {
+    /// The session `-r` names.
+    resume: Option<String>,
+    /// Whether [`TERMINAL_OPTION`] is given.
+    terminal: bool,
+}
+
 impl Invocation {
     /// Reads the agent's arguments in their canonical form, without the
     /// program name: a plugin option's value comes after `=`. Without
@@ -1536,9 +1555,24 @@ impl Invocation {
     /// it is the command's.
     pub fn parse<S: AsRef<str>>(args: &[S]) -> Result<Self, String> {
         match read_args(args, Options::Canonical)? {
-            (invocation, None) => Ok(invocation),
-            (_, Some(_)) => Err("`--resume` is the launcher's".to_owned()),
+            (
+                _,
+                Own {
+                    resume: Some(_), ..
+                },
+            ) => Err("`--resume` is the launcher's".to_owned()),
+            (_, Own { terminal: true, .. }) => {
+                Err(format!("`{TERMINAL_OPTION}` is the launcher's"))
+            }
+            (invocation, _) => Ok(invocation),
         }
+    }
+
+    /// Whether `--name` is given as a switch, without a value.
+    pub fn has_flag(&self, name: &str) -> bool {
+        self.flags
+            .iter()
+            .any(|(flag, value)| flag == name && value.is_none())
     }
 
     /// The agent's own arguments, from the process's.
@@ -1588,12 +1622,9 @@ enum Options<'a> {
     Resume(&'a AgentDescription),
 }
 
-fn read_args<S: AsRef<str>>(
-    args: &[S],
-    options: Options<'_>,
-) -> Result<(Invocation, Option<String>), String> {
+fn read_args<S: AsRef<str>>(args: &[S], options: Options<'_>) -> Result<(Invocation, Own), String> {
     let mut invocation = Invocation::default();
-    let mut resume = None;
+    let mut own = Own::default();
     let mut prompt = Vec::new();
     let mut args = args.iter().map(AsRef::as_ref);
     while let Some(arg) = args.next() {
@@ -1612,8 +1643,9 @@ fn read_args<S: AsRef<str>>(
                 let session = value
                     .or_else(|| args.next())
                     .ok_or("--resume needs a session id or name")?;
-                resume = Some(session.to_owned());
+                own.resume = Some(session.to_owned());
             }
+            (TERMINAL_OPTION, None) => own.terminal = true,
             ("--", None) => break,
             _ if key.starts_with("--") => {
                 let name = key.strip_prefix("--").unwrap_or(key);
@@ -1662,7 +1694,7 @@ fn read_args<S: AsRef<str>>(
         }
     }
     if matches!(options, Options::Resume(_)) {
-        return Ok((invocation, resume));
+        return Ok((invocation, own));
     }
     if let Some(text) = &mut invocation.print {
         prompt.extend(args);
@@ -1673,7 +1705,7 @@ fn read_args<S: AsRef<str>>(
         }
         invocation.arguments = args.map(str::to_owned).collect();
     }
-    Ok((invocation, resume))
+    Ok((invocation, own))
 }
 
 /// Opens the lock file at `path` for writing, creating it when `create`.
@@ -1967,7 +1999,21 @@ impl AgentDescription {
     /// option it does not know takes none. `None` without `-r`, or when
     /// the command line cannot be read.
     pub fn resume<S: AsRef<str>>(&self, args: &[S]) -> Option<String> {
-        read_args(args, Options::Resume(self)).ok()?.1
+        read_args(args, Options::Resume(self)).ok()?.1.resume
+    }
+
+    /// Whether the command line `args` holds [`TERMINAL_OPTION`], read as
+    /// [`Self::resume`] reads `-r`: wherever an option goes, so not after
+    /// `--` or among a command's words.
+    pub fn keeps_terminal<S: AsRef<str>>(&self, args: &[S]) -> bool {
+        read_args(args, Options::Resume(self)).is_ok_and(|(_, own)| own.terminal)
+    }
+
+    /// Whether this build has the window view ([`WINDOW_FLAG`]).
+    pub fn offers_window(&self) -> bool {
+        self.flags
+            .iter()
+            .any(|flag| flag.name == WINDOW_FLAG && flag.value.is_none())
     }
 
     /// What `rig help` lists of the build: the plugins' commands, their
@@ -2015,7 +2061,14 @@ impl AgentDescription {
             .map(str::to_owned)
             .chain(self.flags.iter().map(DescribedFlag::option))
             .collect();
-        format!("unknown option {flag}; options: {}", options.join(", "))
+        let unknown = format!("unknown option {flag}; options: {}", options.join(", "));
+        if flag.strip_prefix("--") == Some(WINDOW_FLAG) {
+            return format!(
+                "{unknown}\n--{WINDOW_FLAG} needs the window view, which this build is \
+                 without: `rig plugin enable rig_tui::WindowPlugin` turns it on (Linux only)"
+            );
+        }
+        unknown
     }
 }
 

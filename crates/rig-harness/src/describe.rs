@@ -49,6 +49,11 @@ pub(crate) fn described_settings() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Installs a window runner after every plugin has declared its front and
+/// before [`run`] hands the app to Bevy. Skipped during plugin inspection.
+#[derive(Resource)]
+pub struct WindowRunner(pub fn(&mut App));
+
 /// Runs the app, or, when the launcher asks ([`env::DESCRIBE`]), builds it,
 /// writes its [`report`] to the file the launcher named and exits without
 /// running a frame: with code 2 and the reason on stderr when the report
@@ -58,6 +63,9 @@ pub(crate) fn described_settings() -> Option<PathBuf> {
 /// or in systems.
 pub fn run(mut app: App) -> AppExit {
     let Some(path) = describing() else {
+        if let Some(WindowRunner(install)) = app.world_mut().remove_resource::<WindowRunner>() {
+            install(&mut app);
+        }
         return app.run();
     };
     app.insert_resource(Describing);
