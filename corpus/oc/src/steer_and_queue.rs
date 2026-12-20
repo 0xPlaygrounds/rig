@@ -1,16 +1,20 @@
-//! Steer or queue messages while the agent works. What the user sends a busy agent waits as a
-//! pending message of one of two kinds. A steering message (`DeliveryMode::Steer`, Enter in the
-//! terminal view) waits in the agent's saved inbox for the running turn's next model call, after
-//! the reply's running tool calls settle, without stopping them; a turn that would end with it
-//! waiting carries on with it. A queued message (`DeliveryMode::Queue`, Alt+Enter) is kept in the
-//! agent's saved [`Kept`] and starts a new turn of its own once a turn ends answered, one per turn,
-//! in order. A stopped or failed turn leaves them queued.
+//! Steer or queue messages while the agent works. What the user sends a busy agent is one of two
+//! kinds. A steering message (`DeliveryMode::Steer`, Enter in the terminal view) goes with the
+//! running turn's next model call, and no tool call holds that back: the reply's running calls are
+//! answered with a receipt and carry on, each result arriving later as a message of its own, and
+//! its calls not yet started are skipped. Only the model's own reply makes it wait, in the agent's
+//! saved inbox; a turn that would end with it waiting carries on with it. A queued message
+//! (`DeliveryMode::Queue`, Alt+Enter) is kept in the agent's saved [`Kept`] and starts a new turn
+//! of its own once a turn ends answered, one per turn, in order. A stopped or failed turn leaves
+//! them queued.
 //!
 //! When the user stops a turn, and when a restart brings the inbox back to an idle agent, the
 //! user's unsent steering messages ([`Unsent`]) move into [`Kept`] too and join the start of the
 //! user's next message, in order. [`PendingMessages`] lists an agent's pending messages and
 //! [`EditPending`] edits, deletes, toggles or moves one, from any front. A changed steering message
-//! the kernel holds is taken back with those after it and sent again as it is now.
+//! the kernel holds is taken back with those after it and sent again as it is now. So a steering
+//! message can be edited while the model replies, and a queued one at any time; a queued message
+//! turned to steer while a tool runs goes at once.
 //!
 //! In the terminal view, Alt+Enter queues while the shown agent is busy and sends while it is idle.
 //! A strip above the status line lists the pending messages with their kind. Up on an empty input
