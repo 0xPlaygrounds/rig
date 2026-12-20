@@ -25,13 +25,16 @@ impl Plugin for RemoteAgentsPlugin {
             .add_systems(First, receive)
             .add_open_tool(
                 "remote_list",
-                "List a linked peer's numbered agents and their status.",
+                "List a linked peer's numbered agents and their status. Use addressed=true for \
+                 JSON with peer and agents. Pass that peer unchanged to remote_send.",
                 ToolOptions::default(),
                 list,
             )
             .add_open_tool(
                 "remote_send",
-                "Send text to a linked peer's numbered agent. Returns a request ID at acceptance. \
+                "Send text to a linked peer's numbered agent. Use the full peer from an addressed \
+                 remote_list. A bare alias can reach a replacement session. If the address expires, \
+                 list again. Returns a request ID at acceptance. \
                  Its turn report arrives later as a message and wakes you. A lost report leaves only a note.",
                 ToolOptions::default(),
                 send,
@@ -47,6 +50,9 @@ impl Plugin for RemoteAgentsPlugin {
 #[derive(Deserialize, JsonSchema)]
 struct ListArgs {
     peer: String,
+    /// Include the live stream address so a send cannot silently switch sessions.
+    #[serde(default)]
+    addressed: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -59,7 +65,13 @@ struct SendArgs {
 #[derive(Clone, Copy)]
 struct Caller {
     agent: Entity,
-    call: Option<Entity>,
+    call: Option<ToolReply>,
+}
+
+#[derive(Clone, Copy)]
+struct ToolReply {
+    call: Entity,
+    addressed: bool,
 }
 
 struct Job {
@@ -115,7 +127,7 @@ fn start(
 }
 
 fn tool(
-    call: Entity,
+    reply: ToolReply,
     agent: Entity,
     peer: &str,
     send: Option<(u64, String)>,
@@ -124,7 +136,7 @@ fn tool(
 ) {
     let caller = Caller {
         agent,
-        call: Some(call),
+        call: Some(reply),
     };
     let job = Job {
         caller,
@@ -134,7 +146,7 @@ fn tool(
     if link.work.send(Work::Ask(job)).is_err() {
         answer(
             &mut decisions,
-            call,
+            reply.call,
             Err(io::Error::other("Remote agents offline")),
         );
     }
@@ -142,7 +154,10 @@ fn tool(
 
 fn list(event: On<ToolCalled<ListArgs>>, link: Res<Link>, decisions: Query<&mut Decision>) {
     tool(
-        event.call,
+        ToolReply {
+            call: event.call,
+            addressed: event.args.addressed,
+        },
         event.agent,
         &event.args.peer,
         None,
@@ -153,7 +168,10 @@ fn list(event: On<ToolCalled<ListArgs>>, link: Res<Link>, decisions: Query<&mut 
 
 fn send(event: On<ToolCalled<SendArgs>>, link: Res<Link>, decisions: Query<&mut Decision>) {
     tool(
-        event.call,
+        ToolReply {
+            call: event.call,
+            addressed: false,
+        },
         event.agent,
         &event.args.peer,
         Some((event.args.agent, event.args.text.clone())),
@@ -219,7 +237,7 @@ fn receive(
             Event::Message(message) => commands.trigger(message),
             Event::Request(request) => commands.trigger(request),
             Event::Answer(caller, result) => match caller.call {
-                Some(call) => answer(&mut decisions, call, result),
+                Some(reply) => answer(&mut decisions, reply.call, result),
                 None => {
                     notices.write(match result {
                         Ok(text) => Notice::info(caller.agent, text),

@@ -11,7 +11,7 @@ use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::services::ServicesPlugin;
 use rig_harness_test_support::{
     Collected, Ended, MemoryStore, ToolOutputs, app_on, calls, collect, connect, first_agent,
-    hold_turn_calls, log_ended, log_tool_outputs, reply, scratch_dir,
+    hold_turn_calls, log_ended, log_tool_outputs, reply, scratch_dir, start_call,
 };
 use serde_json::{Value, json};
 
@@ -464,6 +464,90 @@ fn a_report_wakes_the_asker_once_and_a_silent_peer_never_holds_a_frame() {
                     && msg.text() == "findings")
         );
         assert_eq!(model.request_count(), 4);
+        Ok(())
+    });
+}
+
+#[test]
+fn an_addressed_tool_roster_cannot_send_to_a_replacement_session() {
+    check(|| {
+        let model = Model::from_stream_turns([reply("unused")]);
+        let mut rig = Rig::new(scratch_dir("ra-address"), &model);
+        rig.app
+            .init_resource::<ToolOutputs>()
+            .add_observer(log_tool_outputs);
+        let daemon = rig.daemon()?;
+        let list = |rig: &mut Rig, id, addressed| {
+            start_call(
+                rig.app.world_mut(),
+                rig.agent,
+                ("remote_list", id),
+                json!({"peer":"box2","addressed":addressed}),
+            );
+        };
+        let send = |rig: &mut Rig, id, peer: &str| {
+            start_call(
+                rig.app.world_mut(),
+                rig.agent,
+                ("remote_send", id),
+                json!({"peer":peer,"agent":1,"text":id}),
+            );
+        };
+        let output = |rig: &mut Rig, id: &str| {
+            rig.until(|world| world.resource::<ToolOutputs>().0.get(id).cloned())
+        };
+
+        list(&mut rig, "list", true);
+        rig.app.update();
+        if let Some(refusal) = rig.app.world().resource::<ToolOutputs>().0.get("list") {
+            return Err(io::Error::other(format!(
+                "remote_list before dispatch: {refusal}"
+            )));
+        }
+        let mut wire = rig.open(&daemon)?;
+        let request = wire.read(&mut rig)?;
+        // Output format belongs to the request, not the shared stream.
+        list(&mut rig, "plain", false);
+        let plain = wire.read(&mut rig)?;
+        wire.write(json!({"id":plain.get("id"),"agents":[]}))?;
+        assert_eq!(output(&mut rig, "plain")?, "box2: []");
+        let agents = json!([{"number":1,"name":"Alice","status":"idle","extra":"kept"}]);
+        wire.write(json!({"id":request.get("id"),"agents":agents}))?;
+        let listing: Value = serde_json::from_str(&output(&mut rig, "list")?)?;
+        assert_eq!(listing.get("agents"), Some(&agents));
+        let address = listing
+            .get("peer")
+            .and_then(Value::as_str)
+            .ok_or_else(|| io::Error::other("missing roster address"))?;
+        assert!(address.starts_with("box2/"), "{listing}");
+        send(&mut rig, "live", address);
+        let live = wire.read(&mut rig)?;
+        assert_eq!(live.pointer("/send/text"), Some(&json!("live")));
+        wire.write(json!({"id":live.get("id"),"sent":true,"request":"r-live"}))?;
+        assert!(output(&mut rig, "live")?.contains("r-live"));
+        drop(wire);
+        rig.until(|world| {
+            world
+                .resource::<MessagesSeen>()
+                .0
+                .iter()
+                .any(|(_, msg)| msg.mode == DeliveryMode::Inform && msg.text().contains("r-live"))
+                .then_some(())
+        })?;
+
+        list(&mut rig, "fresh", false);
+        let mut replacement = rig.open(&daemon)?;
+        let request = replacement.read(&mut rig)?;
+        let agents = json!([{"number":1,"name":"Bob","status":"idle"}]);
+        replacement.write(json!({"id":request.get("id"),"agents":agents}))?;
+        assert_eq!(output(&mut rig, "fresh")?, format!("box2: {agents}"));
+        send(&mut rig, "stale", address);
+        assert!(output(&mut rig, "stale")?.contains("address expired"));
+        send(&mut rig, "barrier", "box2");
+        assert_eq!(
+            replacement.read(&mut rig)?.pointer("/send/text"),
+            Some(&json!("barrier"))
+        );
         Ok(())
     });
 }

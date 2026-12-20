@@ -393,6 +393,9 @@ impl Outstanding {
             Err(io::Error::other(format!("{peer}: {error}")))
         } else if let Some(agents) = line.get("agents") {
             match caller.call {
+                Some(reply) if reply.addressed => {
+                    Ok(json!({"peer": self.address, "agents": agents}).to_string())
+                }
                 Some(_) => Ok(format!("{peer}: {agents}")),
                 None => super::service::listing(&self.address, agents),
             }
