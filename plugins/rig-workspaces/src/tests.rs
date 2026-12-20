@@ -649,6 +649,8 @@ mod integration {
         let later_listener = need_ok!(UnixListener::bind(later_sock));
         let mut stream = need_ok!(accept(|| app.update(), &later_listener));
         expect_resize(&mut stream, 80, 23);
+        pump_until(&mut app, connected);
+        assert!(screen_text(&app).contains("Attached to later"));
         need_ok!(write_output_frame(&mut stream, b"BACK-ONLINE"));
         wait_for_row(&mut app, "BACK-ONLINE");
     }
@@ -824,9 +826,27 @@ mod integration {
         pump_until(&mut app, |app| !connected(app));
         let mut second = need_ok!(accept(|| app.update(), &listener));
         pump_until(&mut app, connected);
+        let screen = screen_text(&app);
+        assert!(
+            screen.contains("Reconnected") && screen.contains("output may be missing"),
+            "{screen}"
+        );
+        need_ok!(write_output_frame(&mut second, b"RESUMED"));
+        wait_for_row(&mut app, "RESUMED");
+        assert!(!screen_text(&app).contains("Reconnected"));
         send_key(&mut app, KeyCode::Char('c'), KeyModifiers::NONE);
         expect_resize(&mut second, 80, 23);
         expect_input(&mut second, b"c");
+        drop(second);
+        pump_until(&mut app, |app| !connected(app));
+        let notices = &app.world().resource::<RecordedNotices>().0;
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|(_, text)| text.contains("output may be missing"))
+                .count(),
+            1
+        );
     }
 
     #[test]

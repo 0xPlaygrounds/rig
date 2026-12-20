@@ -105,6 +105,7 @@ struct Workspace {
     link: Link,
     delay: Duration,
     prefix_hint: Option<&'static str>,
+    interrupted: bool,
     // Input integrity belongs to the selected workspace, not a single connection.
     refused: bool,
 }
@@ -211,6 +212,7 @@ impl ActiveWorkspace {
             terminal: TerminalEmulator::new(1, 1),
             delay: INITIAL_BACKOFF,
             prefix_hint: None,
+            interrupted: false,
             refused: false,
         });
     }
@@ -921,6 +923,15 @@ fn poll_workspace(
                 break;
             }
             SessionEvent::Disconnected(reason) => {
+                // Output is not replayed. Keep one warning even if a repaint
+                // immediately replaces the reconnect banner.
+                if connecting.is_none() && !pane.interrupted {
+                    pane.interrupted = true;
+                    notices.write(Notice::warn(
+                        agent,
+                        format!("Lost connection to {target}; output may be missing."),
+                    ));
+                }
                 let unfinished = session.unfinished_input();
                 let delay = pane.delay;
                 pane.delay = (delay * 2).min(MAX_BACKOFF);
@@ -1067,13 +1078,21 @@ fn draw_workspace_panel(
     let status = match pane.status() {
         Some(status) => format!(" {status}"),
         None if pane.terminal.has_output() => return,
-        None => match menu.and_then(|menu| menu.0).or(prefix.0) {
-            Some(key) if shortcut(key).is_none() => {
-                format!(" {key} W to detach · Attached to {}", pane.target)
+        None => {
+            let hint = match menu.and_then(|menu| menu.0).or(prefix.0) {
+                Some(key) if shortcut(key).is_none() => format!("{key} W to detach"),
+                Some(key) => format!("{key} opens the menu"),
+                None => "Local prefix disabled".to_owned(),
+            };
+            if pane.interrupted {
+                format!(
+                    " Reconnected · output may be missing · {hint} · {}",
+                    pane.target
+                )
+            } else {
+                format!(" {hint} · Attached to {}", pane.target)
             }
-            Some(key) => format!(" {key} opens the menu · Attached to {}", pane.target),
-            None => format!(" Attached to {} · Local prefix disabled", pane.target),
-        },
+        }
     };
     let banner_area = Rect::new(area.x, area.y, area.width, 1);
     let style = theme

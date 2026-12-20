@@ -50,7 +50,10 @@ what is running. `rig-hold stop main` ends the held program.
 - Sends a resize frame as the first frame on every connection and whenever the
   pane size changes.
 - Keeps the local Rig responsive if a connection stalls or drops, showing a plain
-  status banner in the pane and retrying with exponential backoff.
+  status banner in the pane and retrying with exponential backoff. A burst of
+  output can disconnect a slow viewer. The holder does not replay missed
+  output. Rig warns once per selection in the local transcript, even when
+  the program repaints immediately after reconnecting.
 - Holds no open socket for a workspace that is not currently on screen (v1).
 
 ## From a laptop to a box
@@ -182,7 +185,8 @@ on screen with `rig_workspaces::is_workspace_shown(world)` or by reading the
 pass-through runs in `TuiKeys` under `rig_workspaces::WorkspaceInput` inside
 `rig_tui::ForwardInput`, after `InputSystems::Filter`. Local menus consume keys
 and pastes in the filter; drawing a panel alone does not claim input.
-Opening a workspace takes focus from a side editor it covers. Focusing that
+Use `rig_tui::PrepareInput` to set focus before the view captures `InputContext`
+for a key or frame. Opening a workspace takes focus from a side editor it covers. Focusing that
 editor again reveals the local Rig. An editor above the cover can keep focus.
 
 The input queue holds at most 8 MiB, including writes in flight. A paste
