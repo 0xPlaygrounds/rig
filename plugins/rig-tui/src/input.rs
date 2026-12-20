@@ -475,6 +475,9 @@ fn run_queue(
     let immediate = !matches!(dispatch, Dispatch::Queued);
     let mut main = world.query_filtered::<&Editor, With<MainEditor>>();
     let mut panes = world.query_filtered::<&mut TranscriptView, With<MainPane>>();
+    // A burst routed to a panel can leave a large draft untouched. Keep one
+    // snapshot until an event actually changes it, never across batches.
+    let mut text = None;
     while let Some(item) = queue.pop_front() {
         let done = world.resource::<FrameKeys>().used;
         let view = world.get_resource::<TuiView>();
@@ -505,9 +508,12 @@ fn run_queue(
         let waiting = queue.len();
         while let Some(event) = next {
             world.resource_mut::<PendingInput>().0.push(event);
-            let text = main.single(world).ok().map(|input| input.text().to_owned());
+            if text.is_none() {
+                text = main.single(world).ok().map(|input| input.text().to_owned());
+            }
             world.run_schedule(TuiKeys);
             if main.single(world).ok().map(Editor::text) != text.as_deref() {
+                text = None;
                 for mut transcript in panes.iter_mut(world) {
                     if transcript.selected.is_some() {
                         transcript.selected = None;
