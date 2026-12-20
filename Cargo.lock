@@ -14723,6 +14723,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rig-remote-agents"
+version = "0.48.0-rc.2"
+dependencies = [
+ "bevy_ecs",
+ "rig-core",
+ "rig-harness",
+ "rig-harness-test-support",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "rig-reqwest"
 version = "0.48.0-rc.2"
 dependencies = [
