@@ -781,6 +781,34 @@ fn the_transcript_has_the_keys_while_an_item_is_selected_until_typing() {
 }
 
 #[test]
+fn a_same_length_edit_ends_reading_but_the_next_key_can_select_again() {
+    use crate::{CallItem, MainEditor, MainPane, TranscriptItem, TranscriptView};
+
+    let (mut app, _) = view_app();
+    type_text(&mut app, "a");
+    let item = TranscriptItem::Call(CallItem::Streaming(0));
+    crate::tests::steer(&mut app, |view| view.selected = Some(item.clone()));
+    let edit = move |mut keys: ResMut<PendingInput>,
+                     mut editor: Single<&mut Editor, With<MainEditor>>,
+                     mut view: Single<&mut TranscriptView, With<MainPane>>| {
+        if let Some(KeyInput::Event(Event::Key(key))) = keys.0.pop() {
+            if key.code == KeyCode::F(5) {
+                assert!(view.selected.is_some());
+                editor.set("b");
+            } else {
+                assert!(view.selected.is_none());
+                view.selected = Some(item.clone());
+            }
+        }
+    };
+    app.add_systems(TuiKeys, edit.in_set(InputSystems::Filter));
+    let keys = [5, 6].map(|n| KeyPress::key(KeyCode::F(n)));
+    assert!(dispatch_input(app.world_mut(), InputBatch::Keys(keys.into())).is_ok());
+    assert_eq!(typed(&app), "b");
+    assert!(main_view(&app).selected.is_some());
+}
+
+#[test]
 fn keys_type_into_the_editor_of_the_panel_that_has_them() {
     let (mut app, _) = view_app();
     let search = search_panel(&mut app);
