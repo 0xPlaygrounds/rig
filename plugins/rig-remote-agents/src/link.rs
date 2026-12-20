@@ -69,14 +69,14 @@ pub(super) async fn run(
         };
         // A numbered roster belongs to the live service stream, not just the
         // enrolled machine. Never dial a replacement for a listed address.
-        let peer = job.peer.clone();
-        let job = match peers.get(&peer) {
+        let job = match peers.get(&job.peer) {
             Some(sender) => match sender.send(job) {
                 Ok(()) => continue,
                 Err(error) => error.0,
             },
             None => job,
         };
+        let peer = job.peer.clone();
         if peer.contains('/') {
             let error = io::Error::other(format!(
                 "{peer}: address expired; list agents again before sending"

@@ -30,9 +30,6 @@ mod tests;
 /// Bounded capacity for incoming server events.
 pub(super) const CHANNEL_CAPACITY: usize = 256;
 
-/// Maximum incoming events drained in one frame so a chatty server cannot starve UI updates.
-const MAX_DRAIN_PER_FRAME: usize = 256;
-
 /// Bound input bytes across the pending buffer and any in-flight write.
 pub(super) const INPUT_BYTES: usize = 8 * 1024 * 1024;
 
@@ -202,14 +199,10 @@ impl WorkspaceSession {
 
     /// Drains currently queued events from the background task without blocking.
     pub fn drain_events(&self) -> Vec<SessionEvent> {
-        let mut events = Vec::new();
-        for _ in 0..MAX_DRAIN_PER_FRAME {
-            match self.in_rx.try_recv() {
-                Ok(event) => events.push(event),
-                Err(_) => break,
-            }
-        }
-        events
+        // Drain one full queue even when wakes coalesce, not an unbounded refill.
+        std::iter::from_fn(|| self.in_rx.try_recv().ok())
+            .take(CHANNEL_CAPACITY)
+            .collect()
     }
 }
 

@@ -62,18 +62,18 @@ pub enum ProtocolError {
     UnexpectedEof,
 }
 
+/// Encodes one client -> holder resize frame (`0x01 u16le(cols) u16le(rows)`).
+pub fn encode_resize(cols: u16, rows: u16) -> [u8; 5] {
+    let [c0, c1] = cols.to_le_bytes();
+    let [r0, r1] = rows.to_le_bytes();
+    [TAG_RESIZE, c0, c1, r0, r1]
+}
+
 /// Append the wire encoding of `frame` to `out`.
 pub fn encode_client_frame(frame: &ClientFrame, out: &mut Vec<u8>) {
     match frame {
-        ClientFrame::Input(bytes) => {
-            encode_data_frame(bytes, out);
-        }
-        ClientFrame::Resize { cols, rows } => {
-            out.reserve(5);
-            out.push(TAG_RESIZE);
-            out.extend_from_slice(&cols.to_le_bytes());
-            out.extend_from_slice(&rows.to_le_bytes());
-        }
+        ClientFrame::Input(bytes) => encode_data_frame(bytes, out),
+        ClientFrame::Resize { cols, rows } => out.extend_from_slice(&encode_resize(*cols, *rows)),
     }
 }
 

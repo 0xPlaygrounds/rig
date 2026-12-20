@@ -16,7 +16,7 @@ pub use rig_hold::paths::{
 };
 pub use rig_hold::protocol::{
     FrameDecoder, MAX_FRAME_LEN, ProtocolError as DecodeError, ServerFrame, TAG_DATA, TAG_EXIT,
-    TAG_RESIZE,
+    TAG_RESIZE, encode_resize,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -179,13 +179,6 @@ pub fn encode_input(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len().saturating_add(5));
     rig_hold::protocol::encode_data_frame(data, &mut out);
     out
-}
-
-/// Encodes one client -> holder resize frame (`0x01 u16le(cols) u16le(rows)`).
-pub fn encode_resize(cols: u16, rows: u16) -> [u8; 5] {
-    let [c0, c1] = cols.to_le_bytes();
-    let [r0, r1] = rows.to_le_bytes();
-    [TAG_RESIZE, c0, c1, r0, r1]
 }
 
 /// Encodes the `open` JSON line for `control.sock`.
