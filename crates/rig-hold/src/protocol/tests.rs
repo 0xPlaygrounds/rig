@@ -1,4 +1,4 @@
-use std::io::Cursor;
+use std::io::ErrorKind;
 
 use super::{
     ClientFrame, FrameDecoder, MAX_FRAME_LEN, ProtocolError, ServerFrame, TAG_DATA, TAG_EXIT,
@@ -46,34 +46,37 @@ fn server_frames_round_trip_streaming_and_blocking() {
         assert!(write_server_frame(&mut wire, frame).is_ok());
     }
 
-    let mut cursor = Cursor::new(&wire);
-    let mut blocking_decoded = Vec::new();
-    while let Ok(Some(frame)) = read_server_frame(&mut cursor) {
-        blocking_decoded.push(frame);
+    let mut reader = wire.as_slice();
+    for frame in &frames {
+        assert_eq!(
+            read_server_frame(&mut reader).ok().flatten().as_ref(),
+            Some(frame)
+        );
     }
-    assert_eq!(blocking_decoded, frames);
-
-    let mut decoder = FrameDecoder::new();
-    let mut stream_decoded = Vec::new();
-    for chunk in wire.chunks(3) {
-        decoder.push(chunk);
-        while let Ok(Some(frame)) = decoder.next_server_frame() {
-            stream_decoded.push(frame);
+    assert!(matches!(read_server_frame(&mut reader), Ok(None)));
+    for split in 0..=wire.len() {
+        let mut decoder = FrameDecoder::new();
+        let mut decoded = Vec::new();
+        let (first, second) = wire.split_at(split);
+        for chunk in [first, second] {
+            decoder.push(chunk);
+            while let Ok(Some(frame)) = decoder.next_server_frame() {
+                decoded.push(frame);
+            }
         }
+        assert_eq!(decoded, frames, "split {split}");
+        assert!(!decoder.has_buffered_bytes());
     }
-    assert_eq!(stream_decoded, frames);
 }
 
 #[test]
 fn wire_layout_matches_contract_bytes() {
     let mut buf = Vec::new();
-    encode_client_frame(
-        &ClientFrame::Resize {
-            cols: 0x0102,
-            rows: 0x0304,
-        },
-        &mut buf,
-    );
+    let resize = ClientFrame::Resize {
+        cols: 0x0102,
+        rows: 0x0304,
+    };
+    encode_client_frame(&resize, &mut buf);
     assert_eq!(buf, vec![TAG_RESIZE, 0x02, 0x01, 0x04, 0x03]);
 
     buf.clear();
@@ -86,20 +89,57 @@ fn wire_layout_matches_contract_bytes() {
 }
 
 #[test]
-fn rejects_unknown_tags_and_oversized_frames() {
+fn rejects_bad_headers_before_reading_a_payload() {
+    use ProtocolError::{FrameTooLarge, UnknownTag};
     let mut decoder = FrameDecoder::new();
-    decoder.push(&[0x99]);
-    assert_eq!(
-        decoder.next_client_frame(),
-        Err(ProtocolError::UnknownTag(0x99))
-    );
+    decoder.push(&[TAG_EXIT]);
+    assert_eq!(decoder.next_client_frame(), Err(UnknownTag(TAG_EXIT)));
+    decoder.push(&[255; 4]);
+    assert_eq!(decoder.next_server_frame(), Ok(Some(ServerFrame::Exit(-1))));
 
-    let mut big = FrameDecoder::new();
-    let over = u32::try_from(MAX_FRAME_LEN + 1).unwrap_or(u32::MAX);
-    big.push(&[TAG_DATA]);
-    big.push(&over.to_le_bytes());
-    assert_eq!(
-        big.next_client_frame(),
-        Err(ProtocolError::FrameTooLarge(MAX_FRAME_LEN + 1))
-    );
+    for (wire, expected) in [
+        (&[0x99][..], UnknownTag(0x99)),
+        (&[TAG_RESIZE], UnknownTag(TAG_RESIZE)),
+        (&[TAG_DATA, 1, 0, 16, 0], FrameTooLarge(MAX_FRAME_LEN + 1)),
+    ] {
+        let mut decoder = FrameDecoder::new();
+        decoder.push(wire);
+        assert_eq!(decoder.next_server_frame().err().as_ref(), Some(&expected));
+        if wire != [TAG_RESIZE] {
+            assert_eq!(decoder.next_client_frame(), Err(expected));
+        }
+        assert!(read_server_frame(&mut &*wire).is_err_and(|e| e.kind() == ErrorKind::InvalidData));
+    }
+}
+
+#[test]
+fn incomplete_frames_wait_on_streams_but_fail_at_eof() {
+    let wire = [TAG_DATA, 2, 0, 0, 0, 7, 8];
+    for end in 1..wire.len() {
+        let (mut prefix, _) = wire.split_at(end);
+        let mut decoder = FrameDecoder::new();
+        decoder.push(prefix);
+        assert_eq!(decoder.next_server_frame(), Ok(None));
+        assert_eq!(decoder.buf, prefix);
+        assert!(
+            read_server_frame(&mut prefix).is_err_and(|e| e.kind() == ErrorKind::UnexpectedEof)
+        );
+    }
+}
+
+#[test]
+fn compaction_preserves_a_partial_header_after_a_maximum_payload() {
+    let mut decoder = FrameDecoder::new();
+    let frame = ServerFrame::Output(vec![42; MAX_FRAME_LEN]);
+    let mut wire = Vec::new();
+    encode_server_frame(&frame, &mut wire);
+    decoder.push(&wire);
+    decoder.push(&[TAG_EXIT, 1]);
+    assert_eq!(decoder.next_server_frame(), Ok(Some(frame)));
+    assert_eq!(decoder.buf, [TAG_EXIT, 1]);
+    assert_eq!(decoder.next_server_frame(), Ok(None));
+    decoder.push(&[0; 3]);
+    assert_eq!(decoder.next_server_frame(), Ok(Some(ServerFrame::Exit(1))));
+    assert!(decoder.buf.is_empty());
+    assert!(!decoder.has_buffered_bytes());
 }

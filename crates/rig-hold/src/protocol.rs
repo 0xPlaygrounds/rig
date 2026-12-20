@@ -133,6 +133,27 @@ pub fn write_server_frame<W: Write>(writer: &mut W, frame: &ServerFrame) -> io::
     writer.flush()
 }
 
+// Reject a wrong-direction tag even if the peer never sends the header body.
+fn is_data(tag: u8, control: u8) -> Result<bool, ProtocolError> {
+    match tag {
+        TAG_DATA => Ok(true),
+        _ if tag == control => Ok(false),
+        _ => Err(ProtocolError::UnknownTag(tag)),
+    }
+}
+
+fn data_len(word: [u8; 4]) -> Result<usize, ProtocolError> {
+    let len = usize::try_from(u32::from_le_bytes(word)).unwrap_or(usize::MAX);
+    if len > MAX_FRAME_LEN {
+        return Err(ProtocolError::FrameTooLarge(len));
+    }
+    Ok(len)
+}
+
+fn exit(word: [u8; 4]) -> ServerFrame {
+    ServerFrame::Exit(i32::from_le_bytes(word))
+}
+
 /// Read the next [`ServerFrame`] from a blocking reader.
 ///
 /// Returns `Ok(None)` on clean EOF at a frame boundary.
@@ -142,42 +163,23 @@ pub fn write_server_frame<W: Write>(writer: &mut W, frame: &ServerFrame) -> io::
 /// Returns an I/O error if reading fails or the stream contains an invalid
 /// or truncated frame.
 pub fn read_server_frame<R: Read>(reader: &mut R) -> io::Result<Option<ServerFrame>> {
-    let mut tag = [0u8; 1];
+    let invalid = |e| io::Error::new(io::ErrorKind::InvalidData, e);
+    let mut tag = [0];
     match reader.read(&mut tag)? {
         0 => return Ok(None),
         1 => {}
-        _ => unreachable_len()?,
+        _ => return Err(io::Error::other("read returned more bytes than buffer")),
     }
-    match tag {
-        [TAG_DATA] => {
-            let mut len_bytes = [0u8; 4];
-            reader.read_exact(&mut len_bytes)?;
-            let len = usize::try_from(u32::from_le_bytes(len_bytes))
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "frame length overflow"))?;
-            if len > MAX_FRAME_LEN {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    ProtocolError::FrameTooLarge(len),
-                ));
-            }
-            let mut payload = vec![0u8; len];
-            reader.read_exact(&mut payload)?;
-            Ok(Some(ServerFrame::Output(payload)))
-        }
-        [TAG_EXIT] => {
-            let mut code_bytes = [0u8; 4];
-            reader.read_exact(&mut code_bytes)?;
-            Ok(Some(ServerFrame::Exit(i32::from_le_bytes(code_bytes))))
-        }
-        [other] => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            ProtocolError::UnknownTag(other),
-        )),
+    let [tag] = tag;
+    let data = is_data(tag, TAG_EXIT).map_err(invalid)?;
+    let mut word = [0; 4];
+    reader.read_exact(&mut word)?;
+    if !data {
+        return Ok(Some(exit(word)));
     }
-}
-
-fn unreachable_len() -> io::Result<()> {
-    Err(io::Error::other("read returned more bytes than buffer"))
+    let mut payload = vec![0; data_len(word).map_err(invalid)?];
+    reader.read_exact(&mut payload)?;
+    Ok(Some(ServerFrame::Output(payload)))
 }
 
 /// Incremental decoder for streaming reads on non-blocking sockets.
@@ -195,10 +197,6 @@ impl FrameDecoder {
 
     /// Append newly read bytes to the internal buffer.
     pub fn push(&mut self, bytes: &[u8]) {
-        if self.pos > 0 && self.pos == self.buf.len() {
-            self.buf.clear();
-            self.pos = 0;
-        }
         self.buf.extend_from_slice(bytes);
     }
 
@@ -207,19 +205,40 @@ impl FrameDecoder {
         self.pos < self.buf.len()
     }
 
-    fn remaining(&self) -> &[u8] {
-        self.buf.get(self.pos..).unwrap_or_default()
-    }
+    fn next_frame<T>(
+        &mut self,
+        control: u8,
+        data: impl FnOnce(Vec<u8>) -> T,
+        command: impl FnOnce([u8; 4]) -> T,
+    ) -> Result<Option<T>, ProtocolError> {
+        let Some((&tag, rest)) = self.buf.get(self.pos..).and_then(|s| s.split_first()) else {
+            return Ok(None);
+        };
+        let payload = is_data(tag, control)?;
+        let Some((&word, tail)) = rest.split_first_chunk::<4>() else {
+            return Ok(None);
+        };
+        let (frame, len) = if payload {
+            let len = data_len(word)?;
+            let Some(bytes) = tail.get(..len) else {
+                return Ok(None);
+            };
+            (data(bytes.to_vec()), len)
+        } else {
+            (command(word), 0)
+        };
 
-    fn consume(&mut self, count: usize) {
-        self.pos = self.pos.saturating_add(count).min(self.buf.len());
+        // Commit only complete frames. Compact only when discarded bytes pay
+        // for moving the remaining suffix.
+        self.pos += 5 + len;
         if self.pos == self.buf.len() {
             self.buf.clear();
             self.pos = 0;
-        } else if self.pos >= 4096 && self.pos * 2 >= self.buf.len() {
+        } else if self.pos >= 4096 && self.pos >= self.buf.len() - self.pos {
             self.buf.drain(..self.pos);
             self.pos = 0;
         }
+        Ok(Some(frame))
     }
 
     /// Decode the next complete [`ClientFrame`], if buffered.
@@ -228,48 +247,12 @@ impl FrameDecoder {
     ///
     /// Returns [`ProtocolError`] if the buffered header is invalid.
     pub fn next_client_frame(&mut self) -> Result<Option<ClientFrame>, ProtocolError> {
-        let rem = self.remaining();
-        let Some(&tag) = rem.first() else {
-            return Ok(None);
-        };
-        match tag {
-            TAG_DATA => {
-                let Some(len_slice) = rem.get(1..5) else {
-                    return Ok(None);
-                };
-                let len_arr: [u8; 4] = len_slice.try_into().unwrap_or([0; 4]);
-                let len = usize::try_from(u32::from_le_bytes(len_arr))
-                    .map_err(|_| ProtocolError::FrameTooLarge(usize::MAX))?;
-                if len > MAX_FRAME_LEN {
-                    return Err(ProtocolError::FrameTooLarge(len));
-                }
-                let total = 5usize.saturating_add(len);
-                let Some(payload) = rem.get(5..total) else {
-                    return Ok(None);
-                };
-                let data = payload.to_vec();
-                self.consume(total);
-                Ok(Some(ClientFrame::Input(data)))
+        self.next_frame(TAG_RESIZE, ClientFrame::Input, |[a, b, c, d]| {
+            ClientFrame::Resize {
+                cols: u16::from_le_bytes([a, b]),
+                rows: u16::from_le_bytes([c, d]),
             }
-            TAG_RESIZE => {
-                let Some(body) = rem.get(1..5) else {
-                    return Ok(None);
-                };
-                let cols_arr: [u8; 2] = body
-                    .get(0..2)
-                    .and_then(|s| s.try_into().ok())
-                    .unwrap_or([0; 2]);
-                let rows_arr: [u8; 2] = body
-                    .get(2..4)
-                    .and_then(|s| s.try_into().ok())
-                    .unwrap_or([0; 2]);
-                let cols = u16::from_le_bytes(cols_arr);
-                let rows = u16::from_le_bytes(rows_arr);
-                self.consume(5);
-                Ok(Some(ClientFrame::Resize { cols, rows }))
-            }
-            other => Err(ProtocolError::UnknownTag(other)),
-        }
+        })
     }
 
     /// Decode the next complete [`ServerFrame`], if buffered.
@@ -278,40 +261,7 @@ impl FrameDecoder {
     ///
     /// Returns [`ProtocolError`] if the buffered header is invalid.
     pub fn next_server_frame(&mut self) -> Result<Option<ServerFrame>, ProtocolError> {
-        let rem = self.remaining();
-        let Some(&tag) = rem.first() else {
-            return Ok(None);
-        };
-        match tag {
-            TAG_DATA => {
-                let Some(len_slice) = rem.get(1..5) else {
-                    return Ok(None);
-                };
-                let len_arr: [u8; 4] = len_slice.try_into().unwrap_or([0; 4]);
-                let len = usize::try_from(u32::from_le_bytes(len_arr))
-                    .map_err(|_| ProtocolError::FrameTooLarge(usize::MAX))?;
-                if len > MAX_FRAME_LEN {
-                    return Err(ProtocolError::FrameTooLarge(len));
-                }
-                let total = 5usize.saturating_add(len);
-                let Some(payload) = rem.get(5..total) else {
-                    return Ok(None);
-                };
-                let data = payload.to_vec();
-                self.consume(total);
-                Ok(Some(ServerFrame::Output(data)))
-            }
-            TAG_EXIT => {
-                let Some(code_slice) = rem.get(1..5) else {
-                    return Ok(None);
-                };
-                let code_arr: [u8; 4] = code_slice.try_into().unwrap_or([0; 4]);
-                let code = i32::from_le_bytes(code_arr);
-                self.consume(5);
-                Ok(Some(ServerFrame::Exit(code)))
-            }
-            other => Err(ProtocolError::UnknownTag(other)),
-        }
+        self.next_frame(TAG_EXIT, ServerFrame::Output, exit)
     }
 }
 
