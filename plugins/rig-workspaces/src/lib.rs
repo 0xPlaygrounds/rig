@@ -251,12 +251,11 @@ fn dismiss_list(lists: &Query<(Entity, &WorkspaceList)>, commands: &mut Commands
 struct DiscoveryState {
     remote: Vec<RemotePeerWorkspaces>,
     in_flight: Option<Scan>,
-    /// Agents waiting for a `/workspace` listing notice once discovery completes.
-    pending_list_notices: Vec<Entity>,
 }
 
 // A picker can show arrivals immediately. Only completed, sorted passes drive cycling.
 struct Scan {
+    notices: Vec<Entity>,
     updates: Receiver<DiscoveryUpdate>,
     arrivals: Vec<RemotePeerWorkspaces>,
 }
@@ -269,9 +268,8 @@ impl Scan {
             && let Some(alias) = pane.target.peer()
             && let Some(entry) = self
                 .arrivals
-                .split_at_mut(from)
-                .1
                 .iter_mut()
+                .skip(from)
                 .find(|entry| entry.peer.alias == alias)
         {
             let bound = pane.binding.get_or_init(|| entry.peer.id.clone());
@@ -317,21 +315,20 @@ impl DiscoveryState {
         self.in_flight.as_ref().map_or(&[], |scan| &scan.arrivals)
     }
 
-    /// Starts background remote discovery when `control.sock` exists and none
-    /// is currently running. Returns `true` when discovery is in flight.
-    fn ensure_in_flight(&mut self, rig_home: &Path, wake: Option<&Wake>) -> bool {
+    fn scan(&mut self, rig_home: &Path, wake: Option<&Wake>) -> Option<&mut Scan> {
         if !protocol::control_socket_path(rig_home).exists() {
             self.offline();
-            return false;
+            return None;
         }
-        if self.in_flight.is_none() {
-            let wake = wake.cloned().unwrap_or_default();
-            self.in_flight = Some(Scan {
-                updates: transport::discover(rig_home.to_path_buf(), wake, Some),
-                arrivals: Vec::new(),
-            });
-        }
-        true
+        Some(self.in_flight.get_or_insert_with(|| Scan {
+            updates: transport::discover(
+                rig_home.to_path_buf(),
+                wake.cloned().unwrap_or_default(),
+                Some,
+            ),
+            arrivals: Vec::new(),
+            notices: Vec::new(),
+        }))
     }
 }
 
@@ -490,7 +487,7 @@ fn workspace_command(
         if !lists.is_empty() {
             return;
         }
-        let loading = discovery.ensure_in_flight(&rig_home, wake.as_deref());
+        let scan = discovery.scan(&rig_home, wake.as_deref());
         // A headless front can select a target without ever drawing a cover.
         let covered = active.is_shown() && covers.iter().any(|canvas| !canvas.area().is_empty());
         if trimmed == "pick" || covered {
@@ -502,18 +499,18 @@ fn workspace_command(
                 here = here.detail("shown");
             }
             picker.items.push(here);
+            if scan.is_some() {
+                picker.body = "Looking for remote terminals…".into();
+            }
             if let Some(scan) = &mut discovery.in_flight {
                 scan.check_binding(&active, 0);
             }
             append_targets(&mut picker, &local, discovery.arrivals(), active.target());
-            if loading {
-                picker.body = "Looking for remote terminals…".into();
-            }
             commands.spawn((picker, WorkspaceList(active.target().cloned())));
             // The rest of this input batch belongs to the picker, not the shell.
             commands.queue(rig_tui::refresh_input);
-        } else if loading {
-            discovery.pending_list_notices.push(args.agent);
+        } else if let Some(scan) = scan {
+            scan.notices.push(args.agent);
         } else {
             let local = list_local_workspaces(&rig_home);
             let text = format_listing(&local, &[], None, active.target());
@@ -549,7 +546,7 @@ fn workspace_command(
     } else {
         let forward = sub == "next";
         let local = list_local_workspaces(&rig_home);
-        let loading = discovery.ensure_in_flight(&rig_home, wake.as_deref());
+        let loading = discovery.scan(&rig_home, wake.as_deref()).is_some();
         if loading && !discovery.has_neighbors(&active, &local) {
             active.pending_cycle = Some(PendingCycle {
                 agent: args.agent,
@@ -631,9 +628,8 @@ fn format_listing(
     control_error: Option<&str>,
     current: Option<&WorkspaceTarget>,
 ) -> String {
-    let mut lines = Vec::new();
-    let local_marker = if current.is_none() { " (shown)" } else { "" };
-    lines.push(format!("local Rig{local_marker}"));
+    let shown = |target: Option<&WorkspaceTarget>| if target == current { " (shown)" } else { "" };
+    let mut lines = vec![format!("local Rig{}", shown(None))];
 
     if local.is_empty() {
         lines.push("Local workspaces: none".to_owned());
@@ -641,12 +637,7 @@ fn format_listing(
         lines.push("Local workspaces:".to_owned());
         for name in local {
             let target = WorkspaceTarget::local(name);
-            let shown = if current == Some(&target) {
-                " (shown)"
-            } else {
-                ""
-            };
-            lines.push(format!("  {name}{shown}"));
+            lines.push(format!("  {name}{}", shown(Some(&target))));
         }
     }
 
@@ -657,15 +648,10 @@ fn format_listing(
     } else {
         lines.push("Remote peers:".to_owned());
         for entry in remote {
-            let status = if entry.peer.connected {
-                let path = if entry.peer.direct {
-                    "direct"
-                } else {
-                    "relayed"
-                };
-                format!("connected, {path}")
-            } else {
-                "disconnected".to_owned()
+            let status = match (entry.peer.connected, entry.peer.direct) {
+                (false, _) => "disconnected",
+                (true, true) => "connected, direct",
+                (true, false) => "connected, relayed",
             };
             if let Some(err) = &entry.error {
                 lines.push(format!("  {} [{status}]: error ({err})", entry.peer.alias));
@@ -674,12 +660,7 @@ fn format_listing(
             } else {
                 for name in &entry.names {
                     let target = WorkspaceTarget::remote(&entry.peer.alias, name);
-                    let shown = if current == Some(&target) {
-                        " (shown)"
-                    } else {
-                        ""
-                    };
-                    lines.push(format!("  {}:{name} [{status}]{shown}", entry.peer.alias));
+                    lines.push(format!("  {target} [{status}]{}", shown(Some(&target))));
                 }
             }
         }
@@ -707,7 +688,6 @@ fn poll_discovery(
         match scan.updates.try_recv() {
             Ok(DiscoveryUpdate::Peer(peer)) => scan.arrivals.push(peer),
             Ok(DiscoveryUpdate::Done(error)) => break Some(error),
-            Err(async_channel::TryRecvError::Empty) if scan.arrivals.len() == before => return,
             Err(async_channel::TryRecvError::Empty) => break None,
             Err(async_channel::TryRecvError::Closed) => {
                 break Some(Some("Remote discovery stopped".into()));
@@ -740,30 +720,29 @@ fn poll_discovery(
     }
     let Some(error) = done else { return };
     let mut peers = std::mem::take(&mut scan.arrivals);
+    let waiting = std::mem::take(&mut scan.notices);
     discovery.in_flight = None;
-    peers.sort_by(|a, b| a.peer.alias.cmp(&b.peer.alias));
-    let needs_local = !discovery.pending_list_notices.is_empty() || active.pending_cycle.is_some();
-    let local = if needs_local {
-        list_local_workspaces(&rig_home_root(home.as_deref()))
-    } else {
-        Vec::new()
-    };
-    if !discovery.pending_list_notices.is_empty() {
-        let text = format_listing(&local, &peers, error.as_deref(), active.target());
-        for agent in discovery.pending_list_notices.drain(..) {
-            notices.write(Notice::info(agent, text.clone()));
-        }
-    }
     if error.is_some() {
-        // Even an interrupted scan may have published selectable rows. Keep
-        // their pins ahead of older aliases, but don't cycle through stale names.
+        // Retain early picker pins ahead of older aliases, but no stale names.
         peers.append(&mut discovery.remote);
-        peers.sort_by(|a, b| a.peer.alias.cmp(&b.peer.alias));
-        peers.dedup_by(|a, b| a.peer.alias == b.peer.alias);
     }
+    peers.sort_by(|a, b| a.peer.alias.cmp(&b.peer.alias));
     discovery.remote = peers;
     if error.is_some() {
+        discovery
+            .remote
+            .dedup_by(|a, b| a.peer.alias == b.peer.alias);
         discovery.offline();
+    }
+    if waiting.is_empty() && active.pending_cycle.is_none() {
+        return;
+    }
+    let local = list_local_workspaces(&rig_home_root(home.as_deref()));
+    if !waiting.is_empty() {
+        let text = format_listing(&local, &discovery.remote, error.as_deref(), active.target());
+        for agent in waiting {
+            notices.write(Notice::info(agent, text.clone()));
+        }
     }
     if let Some(pending) = active.pending_cycle.take() {
         if step_cycle(&local, &discovery.remote, &mut active, pending.forward) {
