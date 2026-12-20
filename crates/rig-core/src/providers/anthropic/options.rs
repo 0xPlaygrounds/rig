@@ -14,6 +14,7 @@ use crate::completion::options::{Mapping, OptionFields, OptionMap, OptionPolicy}
 use crate::completion::{CacheRetention, CompletionRequest, Effort, Reasoning, ServiceTier};
 use crate::message::ToolChoice;
 use crate::providers::minimax::{Family as MiniMaxFamily, family as minimax_family};
+use crate::providers::opencode::UNMAPPED;
 
 use super::wire::Messages;
 
@@ -193,20 +194,26 @@ pub(super) static GATEWAY: OptionPolicy<Messages> = OptionPolicy(|_, _, fields| 
 
 /// OpenCode Zen's and Go's Messages routes: Anthropic's reasoning shapes by the
 /// gateway's own catalog row, and the gateway's answer for every other option.
-pub(super) static OPENCODE: OptionPolicy<Messages> = OptionPolicy(|wire, request, fields| {
-    let reasoning = Mapping::of(fields.reasoning, |reasoning| {
-        let vendor = wire.provider.dialect.name;
-        claude_reasoning(
-            wire.facts.for_model(vendor, &wire.model),
-            reasoning,
-            wire.max_tokens(request, &wire.model),
-        )
+pub(super) static OPENCODE: OptionPolicy<Messages> =
+    OptionPolicy(|wire, request, fields| OptionMap {
+        reasoning: Mapping::of(fields.reasoning, |reasoning| {
+            let vendor = wire.provider.dialect.name;
+            claude_reasoning(
+                wire.facts.for_model(vendor, &wire.model),
+                reasoning,
+                wire.max_tokens(request, &wire.model),
+            )
+        }),
+        cache: Mapping::refuse(fields.cache, UNMAPPED),
+        cache_mode: Mapping::refuse(fields.cache_mode, UNMAPPED),
+        service_tier: Mapping::refuse(fields.service_tier, UNMAPPED),
+        verbosity: Mapping::refuse(fields.verbosity, UNMAPPED),
+        parallel_tool_calls: Mapping::refuse(fields.parallel_tool_calls, UNMAPPED),
+        top_p: Mapping::refuse(fields.top_p, UNMAPPED),
+        seed: Mapping::refuse(fields.seed, UNMAPPED),
+        stop: Mapping::of_stop(fields.stop, |_| Mapping::unsupported(UNMAPPED)),
+        cache_key: Mapping::unrouted(fields.cache_key),
     });
-    OptionMap {
-        reasoning,
-        ..crate::providers::internal::refuse_all(fields, crate::providers::opencode::UNMAPPED)
-    }
-});
 
 /// Anthropic's own API (section 2.1 of `TYPED_OPTIONS.md`).
 fn anthropic(wire: &Messages, request: &CompletionRequest, fields: OptionFields<'_>) -> OptionMap {

@@ -18,6 +18,7 @@ use crate::completion::{
 use crate::error::EncodeError;
 use crate::providers::internal::refuse_all;
 use crate::providers::minimax::{Family as MiniMaxFamily, family as minimax_family};
+use crate::providers::opencode::UNMAPPED;
 
 use self::Compatible::*;
 use super::wire::{Chat, Route, Route::Responses};
@@ -551,17 +552,20 @@ fn opencode(
     fields: OptionFields<'_>,
     endpoint: Route,
 ) -> OptionMap {
-    let reasoning = Mapping::of(fields.reasoning, |reasoning| {
-        listed_reasoning(
-            facts.for_model(vendor, model),
-            "OpenCode",
-            reasoning,
-            endpoint,
-        )
-    });
     OptionMap {
-        reasoning,
-        ..refuse_all(fields, crate::providers::opencode::UNMAPPED)
+        reasoning: Mapping::of(fields.reasoning, |reasoning| {
+            let spec = facts.for_model(vendor, model);
+            listed_reasoning(spec, "OpenCode", reasoning, endpoint)
+        }),
+        cache: Mapping::refuse(fields.cache, UNMAPPED),
+        cache_mode: Mapping::refuse(fields.cache_mode, UNMAPPED),
+        service_tier: Mapping::refuse(fields.service_tier, UNMAPPED),
+        verbosity: Mapping::refuse(fields.verbosity, UNMAPPED),
+        parallel_tool_calls: Mapping::refuse(fields.parallel_tool_calls, UNMAPPED),
+        top_p: Mapping::refuse(fields.top_p, UNMAPPED),
+        seed: Mapping::refuse(fields.seed, UNMAPPED),
+        stop: Mapping::of_stop(fields.stop, |_| Mapping::unsupported(UNMAPPED)),
+        cache_key: Mapping::unrouted(fields.cache_key),
     }
 }
 
