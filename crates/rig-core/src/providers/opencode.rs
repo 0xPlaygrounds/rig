@@ -20,7 +20,9 @@
 //! carries the request's
 //! [`cache_key`](crate::completion::GenerationOptions::cache_key), or a fresh
 //! id without one. Set one key per conversation, so Go routes its turns
-//! together and reuses their prompt cache. Neither gateway maps any other
+//! together and reuses their prompt cache. Every dialect here also maps
+//! [`reasoning`](crate::completion::GenerationOptions::reasoning), within what
+//! the model's catalog row lists. Neither gateway maps any other
 //! [`GenerationOptions`](crate::completion::GenerationOptions) field: as for
 //! a gateway Rig does not ship, every dialect here refuses each one set.
 //! Send such fields through `additional_params`.
@@ -46,6 +48,10 @@ pub(crate) const GO: &str = "opencode-go";
 
 /// The header Go routes a conversation's requests together by.
 pub(crate) const SESSION_HEADER: &str = "x-opencode-session";
+
+/// Why every dialect refuses an option other than `reasoning`.
+pub(crate) const UNMAPPED: &str =
+    "OpenCode's mapping is known for `reasoning` only; send it through `additional_params`";
 
 crate::client::macros::openai_vendor!(crate::providers::openai::wire::OPENCODE, "OpenCode Zen");
 crate::client::macros::openai_vendor!(

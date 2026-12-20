@@ -63,7 +63,7 @@ pub(super) fn ollama_refused_fields(fields: &Map<String, Value>) -> Vec<(&'stati
     }
 }
 
-/// The `thinking` and `output_config` Anthropic's Messages API takes for
+/// The `thinking` and `output_config` the Messages API takes for
 /// `reasoning` on the model `spec` describes (`None`: a model the catalog
 /// does not list, which gets the newest models' shapes), with `max_tokens`
 /// the request's output cap.
@@ -189,6 +189,23 @@ pub(super) static GATEWAY: OptionPolicy<Messages> = OptionPolicy(|_, _, fields| 
         fields,
         "no option mapping is known for this Messages-format provider",
     )
+});
+
+/// OpenCode Zen's and Go's Messages routes: Anthropic's reasoning shapes by the
+/// gateway's own catalog row, and the gateway's answer for every other option.
+pub(super) static OPENCODE: OptionPolicy<Messages> = OptionPolicy(|wire, request, fields| {
+    let reasoning = Mapping::of(fields.reasoning, |reasoning| {
+        let vendor = wire.provider.dialect.name;
+        claude_reasoning(
+            wire.facts.for_model(vendor, &wire.model),
+            reasoning,
+            wire.max_tokens(request, &wire.model),
+        )
+    });
+    OptionMap {
+        reasoning,
+        ..crate::providers::internal::refuse_all(fields, crate::providers::opencode::UNMAPPED)
+    }
 });
 
 /// Anthropic's own API (section 2.1 of `TYPED_OPTIONS.md`).

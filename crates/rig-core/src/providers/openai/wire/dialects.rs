@@ -534,7 +534,7 @@ pub const OLLAMA: Dialect = Dialect {
 pub const OPENCODE: Dialect = Dialect {
     base_url_env: Some("OPENCODE_BASE_URL"),
     quirks: Quirks {
-        option_policy: &options::GATEWAY,
+        option_policy: &options::OPENCODE,
         routes_by_catalog: true,
         // Each API sits under its own prefix; the model listing sits at the
         // root.

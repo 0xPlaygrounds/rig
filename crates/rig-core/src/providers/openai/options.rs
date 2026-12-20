@@ -398,6 +398,26 @@ fn effort_refusal(spec: Option<&ModelSpec>, effort: &Effort) -> Option<Mapping> 
     })
 }
 
+/// `reasoning` as an effort on `name`'s model, `Off` as `none`, refused where
+/// the catalog row `spec` does not list it. A model with no row, or whose row
+/// lists no option, takes every level.
+fn listed_reasoning(
+    spec: Option<&ModelSpec>,
+    name: &str,
+    reasoning: &Reasoning,
+    endpoint: Route,
+) -> Mapping {
+    let level = match reasoning {
+        Reasoning::Budget { .. } => {
+            return Mapping::unsupported(format!("{name} takes an effort level, not a budget"));
+        }
+        Reasoning::Off => "none",
+        Reasoning::Effort(level) => level.as_str(),
+    };
+    spec.and_then(|spec| spec.reasoning.refusal(reasoning))
+        .map_or_else(|| endpoint.effort(level), Mapping::unsupported)
+}
+
 /// `cache_key` as `prompt_cache_key`, the key the provider routes cached
 /// prompts by.
 fn prompt_cache_key(cache_key: Option<&str>) -> Mapping {
@@ -511,6 +531,39 @@ pub(crate) static GATEWAY: OptionPolicy<Chat> = OptionPolicy(|_, _, fields| {
         "no option mapping is known for this gateway; send it through `additional_params`",
     )
 });
+
+pub(crate) static OPENCODE: OptionPolicy<Chat> = OptionPolicy(|chat, _, fields| {
+    opencode(
+        &chat.facts,
+        chat.provider.dialect.name,
+        &chat.model,
+        fields,
+        Route::Chat,
+    )
+});
+
+/// OpenCode Zen's and Go's Chat Completions and Responses routes: the efforts
+/// the catalog row lists, and the gateway's answer for every other option.
+fn opencode(
+    facts: &ModelFacts,
+    vendor: &str,
+    model: &str,
+    fields: OptionFields<'_>,
+    endpoint: Route,
+) -> OptionMap {
+    let reasoning = Mapping::of(fields.reasoning, |reasoning| {
+        listed_reasoning(
+            facts.for_model(vendor, model),
+            "OpenCode",
+            reasoning,
+            endpoint,
+        )
+    });
+    OptionMap {
+        reasoning,
+        ..refuse_all(fields, crate::providers::opencode::UNMAPPED)
+    }
+}
 
 /// OpenAI's Chat Completions, Azure Chat Completions, and Responses routes.
 fn openai(
@@ -707,7 +760,9 @@ pub(crate) fn responses_options(
     fields: OptionFields<'_>,
 ) -> OptionMap {
     use super::responses_api::wire::ResponsesContract;
-    use super::wire::{DOUBLEWORD, GROQ, MINIMAX, MOONSHOT, OPENAI, OPENROUTER};
+    use super::wire::{
+        DOUBLEWORD, GROQ, MINIMAX, MOONSHOT, OPENAI, OPENCODE, OPENCODE_GO, OPENROUTER,
+    };
 
     let model = &responses.model;
     let facts = &responses.facts;
@@ -719,6 +774,9 @@ pub(crate) fn responses_options(
         ResponsesContract::Xai => Xai(Responses, xai_spec(facts, model)),
         ResponsesContract::OpenAi if is(&OPENAI) => {
             return openai(facts, model, fields, OpenAiRoute::Native(Responses));
+        }
+        ResponsesContract::OpenAi if is(&OPENCODE) || is(&OPENCODE_GO) => {
+            return opencode(facts, dialect.name, model, fields, Responses);
         }
         ResponsesContract::OpenAi if is(&OPENROUTER) => OpenRouter(Responses),
         ResponsesContract::OpenAi if is(&GROQ) => Groq(Responses),
@@ -1093,15 +1151,6 @@ impl Compatible<'_> {
 
     fn reasoning(self, facts: &ModelFacts, model: &str, reasoning: &Reasoning) -> Mapping {
         let catalog = |dialect: &str, name: &str, endpoint: Route| {
-            let level = match reasoning {
-                Reasoning::Budget { .. } => {
-                    return Mapping::unsupported(format!(
-                        "{name} takes an effort level, not a budget"
-                    ));
-                }
-                Reasoning::Off => "none",
-                Reasoning::Effort(level) => level.as_str(),
-            };
             let spec = facts.for_model(dialect, model);
             if spec.is_none()
                 && matches!(self, Groq(_))
@@ -1110,8 +1159,7 @@ impl Compatible<'_> {
             {
                 return Mapping::unsupported("GPT-OSS cannot turn reasoning off");
             }
-            spec.and_then(|spec| spec.reasoning.refusal(reasoning))
-                .map_or_else(|| endpoint.effort(level), Mapping::unsupported)
+            listed_reasoning(spec, name, reasoning, endpoint)
         };
         match self {
             OpenRouter(_) => openrouter_reasoning(facts, model, reasoning),

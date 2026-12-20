@@ -3965,6 +3965,12 @@
   },
   "opencode": {
     "models": {
+      "claude-haiku-5-5": {
+        "rig": {
+          "adaptive_thinking": true
+        },
+        "source": "https://platform.claude.com/docs/en/build-with-claude/thinking"
+      },
       "claude-sonnet-4-5": {
         "rig": {
           "cache": [
@@ -3995,11 +4001,23 @@
           ]
         },
         "source": "unverified: kept rig's catalog value from models.dev's 2026-11-23 data; models.dev's 2026-12-11 data drops it"
+      },
+      "qwen3.8-flash": {
+        "rig": {
+          "adaptive_thinking": true
+        },
+        "source": "https://github.com/anomalyco/opencode/blob/fa43a3d82dde496944027776f6ee25e51b37a03c/packages/core/src/variant.ts (OpenCode's own client sends adaptive thinking with an effort to every Messages model but Claude 4.5 and earlier)"
       }
     }
   },
   "opencode-go": {
     "models": {
+      "claude-haiku-5-5": {
+        "rig": {
+          "adaptive_thinking": true
+        },
+        "source": "https://platform.claude.com/docs/en/build-with-claude/thinking"
+      },
       "grok-4.7": {
         "modalities": {
           "input": [
@@ -4009,6 +4027,24 @@
           ]
         },
         "source": "unverified: kept rig's catalog value from models.dev's 2026-11-23 data; models.dev's 2026-12-11 data drops it"
+      },
+      "qwen3.8-flash": {
+        "rig": {
+          "adaptive_thinking": true
+        },
+        "source": "https://github.com/anomalyco/opencode/blob/fa43a3d82dde496944027776f6ee25e51b37a03c/packages/core/src/variant.ts (OpenCode's own client sends adaptive thinking with an effort to every Messages model but Claude 4.5 and earlier)"
+      },
+      "qwen3.8-max": {
+        "rig": {
+          "adaptive_thinking": true
+        },
+        "source": "https://github.com/anomalyco/opencode/blob/fa43a3d82dde496944027776f6ee25e51b37a03c/packages/core/src/variant.ts (OpenCode's own client sends adaptive thinking with an effort to every Messages model but Claude 4.5 and earlier)"
+      },
+      "qwen4-max": {
+        "rig": {
+          "adaptive_thinking": true
+        },
+        "source": "https://github.com/anomalyco/opencode/blob/fa43a3d82dde496944027776f6ee25e51b37a03c/packages/core/src/variant.ts (OpenCode's own client sends adaptive thinking with an effort to every Messages model but Claude 4.5 and earlier)"
       }
     }
   },

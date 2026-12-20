@@ -1296,7 +1296,7 @@ fn the_reading_is_rig_cores() {
         for spec in catalog.iter() {
             let (vendor, id) = (spec.provider.vendor(), &spec.id);
             let row = rows.row(vendor, id);
-            let guard = row.map(guard::reading);
+            let guard = row.map(|row| guard::reading(vendor, row));
             let rig_core = rig_core_reading(spec);
             if guard.is_none() || guard != rig_core {
                 differ.push(format!(

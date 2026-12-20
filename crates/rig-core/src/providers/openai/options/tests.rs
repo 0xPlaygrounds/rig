@@ -784,7 +784,7 @@ fn every_shipped_dialect_states_its_option_policy() {
         &chat::MINIMAX_CHINA,
         &chat::MOONSHOT_CHINA,
     ];
-    let gateways = ["chatgpt", "opencode", "opencode-go"];
+    let gateways = ["chatgpt"];
     for dialect in chat::all().chain(regional) {
         let refuses = dialect.quirks.option_policy == chat::Quirks::openai().option_policy;
         assert_eq!(

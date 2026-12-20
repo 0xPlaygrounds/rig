@@ -1,9 +1,12 @@
-use crate::completion::{CompletionRequest, GenerationOptions};
+use serde_json::{Value, json};
+
+use crate::completion::{CompletionRequest, Effort, GenerationOptions, Reasoning};
 use crate::error::ProviderError;
 use crate::operation::Completion;
 use crate::providers::anthropic::{self, AnthropicConfig};
 use crate::providers::openai::{self, OpenAIConfig};
-use crate::wire::{Body, Mode, Operation, Wire};
+use crate::test_utils::provider_extensions::encoded_body;
+use crate::wire::{Body, Encoded, Mode, Operation, Wire};
 
 /// The `x-opencode-session` header of `request`, if any.
 fn session(request: &http::Request<Body>) -> Option<&str> {
@@ -85,10 +88,10 @@ fn go_names_the_session_on_every_wire() {
     assert!(session(&encoded.request).is_some_and(|id| !id.is_empty()));
 }
 
-/// Neither gateway maps a typed option: every wire refuses one, as for a
-/// gateway Rig does not ship.
+/// Neither gateway maps an option but `reasoning`: every wire refuses one,
+/// as for a gateway Rig does not ship.
 #[test]
-fn every_wire_refuses_a_typed_option() {
+fn every_wire_refuses_an_option_but_reasoning() {
     let seeded = || CompletionRequest::new("hi").options(GenerationOptions::default().seed(7));
     for (openai, messages) in [
         (&openai::wire::OPENCODE, &anthropic::wire::OPENCODE),
@@ -107,5 +110,153 @@ fn every_wire_refuses_a_typed_option() {
                 "{prepared:?}"
             );
         }
+    }
+}
+
+/// What `wire` does with `reasoning`: the `keys` of the body it sends, or the
+/// option it refuses.
+#[derive(Debug, PartialEq)]
+enum Answer {
+    Sent([Option<Value>; 2]),
+    Refused(String),
+}
+
+fn reasoned<W>(wire: &W, reasoning: Reasoning, keys: [&str; 2]) -> Answer
+where
+    W: Wire<Op = Completion, Payload = Encoded>,
+{
+    let request = CompletionRequest::new("hi")
+        .max_tokens(8192)
+        .options(GenerationOptions::default().reasoning(reasoning));
+    match encoded_body(wire, request, Mode::Streaming) {
+        Ok(body) => Answer::Sent(keys.map(|key| body.get(key).cloned())),
+        Err(ProviderError::UnsupportedOption(refused)) => {
+            Answer::Refused(refused.option.into_owned())
+        }
+        Err(other) => panic!("expected a body or a refused option, got {other:?}"),
+    }
+}
+
+/// Chat Completions takes the levels the catalog row lists as
+/// `reasoning_effort`. `none` is its only off switch, so a row that lists a
+/// `toggle` alone refuses `Off`.
+#[test]
+fn chat_sends_the_effort_the_row_lists() {
+    let refused = || Answer::Refused("reasoning".to_owned());
+    let effort = |effort: &str| Answer::Sent([Some(json!(effort)), None]);
+    let zen = &openai::wire::OPENCODE;
+    let go = &openai::wire::OPENCODE_GO;
+    for (dialect, model, reasoning, expected) in [
+        (zen, "kimi-k3", Effort::High.into(), effort("high")),
+        (zen, "kimi-k3", Effort::Medium.into(), refused()),
+        (zen, "kimi-k3", Reasoning::Off, refused()),
+        (zen, "minimax-m3", Reasoning::Off, refused()),
+        (zen, "qwen3.8-omni-flash", Reasoning::Off, effort("none")),
+        (
+            zen,
+            "qwen3.8-omni-flash",
+            Reasoning::Budget { tokens: 2048 },
+            refused(),
+        ),
+        (go, "glm-5.3", Effort::Max.into(), effort("max")),
+        (go, "glm-5.3", Reasoning::Off, refused()),
+        (go, "kimi-k3", Effort::High.into(), refused()),
+        (go, "hy4", Reasoning::Off, effort("none")),
+        (go, "unlisted", Effort::XHigh.into(), effort("xhigh")),
+        (go, "unlisted", Reasoning::Off, effort("none")),
+    ] {
+        let wire = OpenAIConfig::with_key(dialect, "sk-test").chat(model);
+        assert_eq!(
+            reasoned(&wire, reasoning, ["reasoning_effort", "reasoning"]),
+            expected,
+            "{} {model} {reasoning:?}",
+            dialect.name
+        );
+    }
+}
+
+/// Responses takes the levels the catalog row lists as `reasoning.effort`.
+#[test]
+fn responses_sends_the_effort_the_row_lists() {
+    let refused = || Answer::Refused("reasoning".to_owned());
+    let effort = |effort: &str| Answer::Sent([Some(json!({"effort": effort})), None]);
+    for dialect in [&openai::wire::OPENCODE, &openai::wire::OPENCODE_GO] {
+        for (model, reasoning, expected) in [
+            ("gpt-6-luna", Effort::High.into(), effort("high")),
+            ("gpt-6-luna", Effort::Minimal.into(), refused()),
+            ("gpt-6-luna", Reasoning::Off, effort("none")),
+            ("gpt-6-luna", Reasoning::Budget { tokens: 2048 }, refused()),
+            ("grok-4.7", Effort::XHigh.into(), effort("xhigh")),
+            ("grok-4.7", Effort::Max.into(), refused()),
+            ("grok-4.7", Reasoning::Off, refused()),
+        ] {
+            let wire = OpenAIConfig::with_key(dialect, "sk-test").responses(model);
+            assert_eq!(
+                reasoned(&wire, reasoning, ["reasoning", "reasoning_effort"]),
+                expected,
+                "{} {model} {reasoning:?}",
+                dialect.name
+            );
+        }
+    }
+}
+
+/// Messages takes an effort beside adaptive thinking, except on Claude Opus
+/// 4.5, which rejects adaptive thinking, and a budget or `disabled` where
+/// the catalog row lists them.
+#[test]
+fn messages_sends_thinking_and_the_effort_the_row_lists() {
+    let refused = || Answer::Refused("reasoning".to_owned());
+    let adaptive = |effort: &str| {
+        Answer::Sent([
+            Some(json!({"type": "adaptive"})),
+            Some(json!({"effort": effort})),
+        ])
+    };
+    let disabled = || Answer::Sent([Some(json!({"type": "disabled"})), None]);
+    let zen = &anthropic::wire::OPENCODE;
+    let go = &anthropic::wire::OPENCODE_GO;
+    for (dialect, model, reasoning, expected) in [
+        (zen, "claude-opus-5-5", Effort::Max.into(), adaptive("max")),
+        (zen, "claude-opus-5-5", Reasoning::Off, refused()),
+        (
+            zen,
+            "claude-opus-4-5",
+            Effort::High.into(),
+            Answer::Sent([None, Some(json!({"effort": "high"}))]),
+        ),
+        (
+            zen,
+            "claude-haiku-4-5",
+            Reasoning::Budget { tokens: 2048 },
+            Answer::Sent([
+                Some(json!({"type": "enabled", "budget_tokens": 2048})),
+                None,
+            ]),
+        ),
+        (zen, "claude-haiku-5-5", Effort::Low.into(), adaptive("low")),
+        (
+            zen,
+            "qwen3.8-flash",
+            Effort::XHigh.into(),
+            adaptive("xhigh"),
+        ),
+        (go, "claude-haiku-5-5", Effort::Low.into(), adaptive("low")),
+        (go, "claude-haiku-5-5", Reasoning::Off, disabled()),
+        (go, "qwen3.8-flash", Effort::Low.into(), adaptive("low")),
+        (go, "qwen3.8-max", Effort::Medium.into(), adaptive("medium")),
+        (go, "qwen4-max", Effort::High.into(), adaptive("high")),
+        (go, "qwen4-max", Effort::Medium.into(), refused()),
+        (go, "minimax-m3", Reasoning::Off, disabled()),
+        (go, "minimax-m3", Effort::High.into(), refused()),
+        (go, "unlisted", Effort::High.into(), adaptive("high")),
+    ] {
+        let wire = AnthropicConfig::with_key(dialect, "sk-test").completion(model);
+        assert_eq!(
+            reasoned(&wire, reasoning, ["thinking", "output_config"]),
+            expected,
+            "{} {model} {reasoning:?}",
+            dialect.name
+        );
     }
 }

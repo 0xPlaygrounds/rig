@@ -271,6 +271,11 @@ Model classes (rig constants at `crates/rig-core/src/providers/anthropic/complet
 | `top_p` | `"top_p":p`, range 0.01 to 1.0 |
 | `stop` | `"stop_sequences":[..]` |
 
+**OpenCode Zen and Go** (`"opencode"`, `"opencode-go"`, the models their
+catalog rows serve on Messages): reasoning as Anthropic's, by the OpenCode row:
+its levels, budget, off switch and `adaptive_thinking`. Every other cell has
+the gateway policy of section 2.2.
+
 No dialect cell above is backed by a recording: only `anthropic/` has
 cassettes. MiMo documents unsigned thinking blocks that must be kept, while
 its dialect uses `Quirks::gateway()` with `unsigned_thinking: false`
@@ -303,7 +308,7 @@ Cross-cutting rules:
 - Mira rejects every pass-through parameter (`chat.rs`): every option is unsupported.
 - A cache key (`prompt_cache_key`, `session_id`) is not in `GenerationOptions`; it is a provider option (section 3).
 - Where a cell says "catalog row" for a gateway dialect (OpenRouter `Off`,
-  Mistral, Groq and Venice reasoning), one rule reads it
+  Mistral, Groq, Venice and OpenCode reasoning), one rule reads it
   (`openai::options::listed_reasoning`): a row that lists its reasoning
   options (effort levels, a budget, or a way to turn reasoning off), or that
   marks a model that does not reason, decides with the check
@@ -489,9 +494,14 @@ each is answered `Unsupported` until a recording confirms it.
 lists their parameters. `top_p`, `seed`, `stop` as OpenAI [unverified];
 every other cell unsupported [unverified].
 **Mira** (`"mira"`): every cell unsupported.
-**OpenCode Zen and Go** (`"opencode"`, `"opencode-go"`, on Chat and
-Messages): the gateway policy below. OpenCode Go still sends `cache_key` as
-the `x-opencode-session` header.
+**OpenCode Zen and Go** (`"opencode"`, `"opencode-go"`; OpenCode's own client,
+https://github.com/anomalyco/opencode/blob/fa43a3d82dde496944027776f6ee25e51b37a03c/packages/core/src/variant.ts):
+`Off` `"reasoning_effort":"none"` and `Effort(e)` `"reasoning_effort":"<e>"`
+where the catalog row allows them, every value on an unlisted id or a row that
+lists no reasoning option; a row's `toggle` allows no `Off`, as the route takes
+no off switch but `none` (section 4); `Budget` unsupported.
+Every other cell has the gateway policy below. OpenCode Go still sends
+`cache_key` as the `x-opencode-session` header.
 **A gateway rig does not ship** (`Dialect::gateway(..)`, and a Messages-format
 `compatible(..)` dialect) gets the default gateway policy: every cell but
 `cache_key` unsupported, with the reason that no mapping is known for it, and
@@ -613,6 +623,10 @@ levels; `Budget` unsupported; `top_p` `"top_p":p`; `parallel_tool_calls`
 unsupported (`false` is rejected); `seed`, `stop`, `verbosity`, `cache`
 and `cache_key` unsupported (accepted and ignored, live 2026-10-23). [DWA],
 [DWE].
+
+**OpenCode Responses** (`"opencode"`, `"opencode-go"`, Responses route):
+reasoning as OpenCode Chat, spelled `"reasoning":{"effort":..}`; every other
+cell has the gateway policy of section 2.2.
 
 **ChatGPT / Codex backend** (`"chatgpt"`): no public doc; evidence is
 `references/codex/codex-rs/codex-api/src/common.rs`,
@@ -1000,7 +1014,7 @@ replacing them, so a refresh keeps the reviewed facts.
 | `limit.output` | `max_output_tokens` | |
 | `modalities.input` | `input` | `text`, `image`, `audio`, `video`, `pdf` |
 | `reasoning_options[type=effort].values` | `reasoning.levels` | every value but `none`; Groq's `default` is dropped |
-| `reasoning_options[type=effort].values` contains `none`, or `type=toggle` present | `reasoning.can_disable` | |
+| `reasoning_options[type=effort].values` contains `none`, or `type=toggle` present | `reasoning.can_disable` | a `toggle` is not read on OpenCode's Chat and Responses rows |
 | `reasoning_options[type=budget_tokens].{min,max}` | `reasoning.budget` | `max` absent: up to `max_output_tokens` |
 | (none) | `reasoning.default` | hand-entered from vendor docs |
 | (none) | `caching.retention` | hand-entered per provider and model generation |

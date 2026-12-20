@@ -14,6 +14,7 @@ use super::spec::{
 };
 use crate::completion::{CacheRetention, Effort};
 use crate::json_utils::struct_fields;
+use crate::providers::opencode;
 use crate::providers::registry::{Format, ProviderId};
 
 /// A models.dev model row, every field models.dev publishes but its `id`,
@@ -270,18 +271,20 @@ impl Row {
                 kind: kind.to_owned(),
                 ..ReasoningOption::default()
             };
-            let levels = reasoning.levels().unwrap_or_default();
-            if !levels.is_empty() {
+            // `none` turns reasoning off in every vendor's row; a `toggle`
+            // does not.
+            let off = (reasoning.can_disable() == Some(true)).then_some("none");
+            let levels = reasoning.levels().unwrap_or_default().iter();
+            let values: Vec<String> = off
+                .into_iter()
+                .chain(levels.map(|level| level.as_str()))
+                .map(str::to_owned)
+                .collect();
+            if !values.is_empty() {
                 options.push(ReasoningOption {
-                    values: levels
-                        .iter()
-                        .map(|level| level.as_str().to_owned())
-                        .collect(),
+                    values,
                     ..option("effort")
                 });
-            }
-            if reasoning.can_disable() == Some(true) {
-                options.push(option("toggle"));
             }
             if let Some(budget) = reasoning.budget() {
                 options.push(ReasoningOption {
@@ -537,6 +540,10 @@ impl Row {
             .and_then(|format| ProviderId::new(vendor, format))
             .or_else(|| ProviderId::declared_primary(vendor))
             .unwrap_or(provider);
+        // OpenCode's OpenAI-format routes turn reasoning off only by the
+        // effort `none`.
+        let toggles = provider.format() != Some(Format::OpenAi)
+            || ![opencode::ZEN, opencode::GO].contains(&vendor);
         let max_output_tokens = positive(self.limit.output);
         let details = self.details();
         ModelSpec {
@@ -547,7 +554,7 @@ impl Row {
             max_input_tokens: positive(self.limit.input),
             max_output_tokens,
             input: modalities(self.modalities.iter().flat_map(|m| &m.input)),
-            reasoning: self.reasoning(max_output_tokens),
+            reasoning: self.reasoning(max_output_tokens, toggles),
             caching: CacheSupport {
                 retention: self.rig.cache.clone().unwrap_or_default(),
             },
@@ -605,8 +612,9 @@ impl Row {
     /// `default`), a `none` value or a `toggle` entry for turning it off,
     /// and `budget_tokens`, whose absent `max` is the output limit. A
     /// reasoning row whose options list no control rig reads is unknown,
-    /// unless its `rig` facts say `"reasoning_control": "none"`.
-    fn reasoning(&self, max_output_tokens: Option<u32>) -> ReasoningSupport {
+    /// unless its `rig` facts say `"reasoning_control": "none"`. Without
+    /// `toggles`, the provider takes no `toggle`, so one turns nothing off.
+    fn reasoning(&self, max_output_tokens: Option<u32>, toggles: bool) -> ReasoningSupport {
         if !self.reasoning.unwrap_or(false) {
             return ReasoningSupport::None;
         }
@@ -614,6 +622,7 @@ impl Row {
         let options = self.reasoning_options.as_deref().unwrap_or_default();
         let mut levels = Vec::new();
         let mut can_disable = false;
+        let mut toggle = false;
         let mut budget = None;
         for option in options {
             match option.kind.as_str() {
@@ -626,7 +635,7 @@ impl Row {
                         }
                     }
                 }
-                "toggle" => can_disable = true,
+                "toggle" => toggle = true,
                 "budget_tokens" => {
                     let min = option.min.unwrap_or(0);
                     let max = option.max.or(max_output_tokens).unwrap_or(u32::MAX);
@@ -635,14 +644,14 @@ impl Row {
                 _ => {}
             }
         }
-        let lists_nothing = levels.is_empty() && budget.is_none() && !can_disable;
+        let lists_nothing = levels.is_empty() && budget.is_none() && !can_disable && !toggle;
         if lists_nothing && self.rig.reasoning_control != Some(ReasoningControl::None) {
             return ReasoningSupport::Unknown { default };
         }
         ReasoningSupport::Listed {
             levels,
             budget,
-            can_disable,
+            can_disable: can_disable || (toggle && toggles),
             default,
         }
     }

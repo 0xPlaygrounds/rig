@@ -75,8 +75,8 @@ pub(super) enum Reasoning {
     },
 }
 
-/// What rig-core reads from `row`.
-pub(super) fn reading(row: &Map<String, Value>) -> Reading {
+/// What rig-core reads from `vendor`'s `row`.
+pub(super) fn reading(vendor: &str, row: &Map<String, Value>) -> Reading {
     let flag = |key: &str| row.get(key).and_then(Value::as_bool).unwrap_or(false);
     let listed = |value: Option<&Value>| -> Vec<String> {
         value
@@ -95,7 +95,11 @@ pub(super) fn reading(row: &Map<String, Value>) -> Reading {
             .and_then(Value::as_str)
     };
     Reading {
-        reasoning: reasoning(row, fact("reasoning_control") == Some("none")),
+        reasoning: reasoning(
+            row,
+            fact("reasoning_control") == Some("none"),
+            takes_toggle(vendor, row),
+        ),
         input: INPUTS
             .into_iter()
             .filter(|word| input.iter().any(|listed| listed == word))
@@ -108,11 +112,19 @@ pub(super) fn reading(row: &Map<String, Value>) -> Reading {
     }
 }
 
+/// Whether `vendor` turns reasoning off by a `toggle`: OpenCode does so only on
+/// its Messages rows.
+fn takes_toggle(vendor: &str, row: &Map<String, Value>) -> bool {
+    let npm = row.get("provider").and_then(|provider| provider.get("npm"));
+    !["opencode", "opencode-go"].contains(&vendor)
+        || npm.and_then(Value::as_str) == Some("@ai-sdk/anthropic")
+}
+
 /// `Row::reasoning`: effort words but `none`, which turns reasoning off, as
-/// a `toggle` does; a `budget_tokens` range whose absent `max` is the output
+/// a `toggle` does where the vendor `toggles`; a `budget_tokens` range whose absent `max` is the output
 /// limit; unknown when a reasoning row lists none of these and its facts do
 /// not say it takes no control.
-fn reasoning(row: &Map<String, Value>, no_control: bool) -> Reasoning {
+fn reasoning(row: &Map<String, Value>, no_control: bool, toggles: bool) -> Reasoning {
     if row.get("reasoning").and_then(Value::as_bool) != Some(true) {
         return Reasoning::None;
     }
@@ -124,6 +136,7 @@ fn reasoning(row: &Map<String, Value>, no_control: bool) -> Reasoning {
     let output = number(row.get("limit").and_then(|limit| limit.get("output"))).filter(|n| *n > 0);
     let mut words = Vec::new();
     let mut off = false;
+    let mut toggle = false;
     let mut budget = None;
     let options = row.get("reasoning_options").and_then(Value::as_array);
     for option in options.into_iter().flatten() {
@@ -136,7 +149,7 @@ fn reasoning(row: &Map<String, Value>, no_control: bool) -> Reasoning {
                     .flatten()
                     .filter_map(Value::as_str),
             ),
-            Some("toggle") => off = true,
+            Some("toggle") => toggle = true,
             Some("budget_tokens") => {
                 let min = number(option.get("min")).unwrap_or(0);
                 let max = number(option.get("max")).or(output).unwrap_or(u32::MAX);
@@ -145,12 +158,12 @@ fn reasoning(row: &Map<String, Value>, no_control: bool) -> Reasoning {
             _ => {}
         }
     }
-    off |= words.contains(&"none");
+    off |= words.contains(&"none") || (toggle && toggles);
     let levels: Vec<&'static str> = EFFORTS
         .into_iter()
         .filter(|level| words.contains(level))
         .collect();
-    if levels.is_empty() && budget.is_none() && !off && !no_control {
+    if levels.is_empty() && budget.is_none() && !off && !toggle && !no_control {
         return Reasoning::Unknown;
     }
     Reasoning::Listed {
@@ -438,7 +451,7 @@ pub(super) fn compare(old: &Rows, new: &Rows, review: &Rows, models_dev: &Rows) 
             }
             (None, None) => continue,
         };
-        let (old_reading, new_reading) = (reading(was), reading(now));
+        let (old_reading, new_reading) = (reading(vendor, was), reading(vendor, now));
         let sampling_fact = now
             .get("rig")
             .and_then(|facts| facts.get("sampling"))
