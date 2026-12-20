@@ -470,3 +470,120 @@ fn a_queued_messages_tab_is_spacing() {
         "{rows:#?}"
     );
 }
+
+#[derive(Component)]
+struct FillText(&'static str);
+
+fn draw_fill_text(mut panels: Query<(&FillText, &mut crate::PanelCanvas)>) {
+    for (fill, mut canvas) in &mut panels {
+        let area = canvas.area();
+        let row = fill.0.repeat(usize::from(area.width));
+        let buf = canvas.buffer_mut();
+        for y in area.top()..area.bottom() {
+            buf.set_line(area.x, y, &Line::from(row.as_str()), area.width);
+        }
+    }
+}
+
+#[test]
+fn a_cover_panel_takes_every_row_except_below_input_rows() {
+    use bevy_app::PostUpdate;
+
+    for below_height in [1u16, 2u16] {
+        let (mut app, _) = screen_app(80, 24);
+        app.add_systems(PostUpdate, draw_fill_text.in_set(crate::TuiSystems::Draw));
+        let world = app.world_mut();
+        let bar = world
+            .spawn((
+                FillText("B"),
+                TuiPanel::new(Placement::BelowInput(Constraint::Length(below_height))),
+            ))
+            .id();
+        let cover = world
+            .spawn((FillText("C"), TuiPanel::new(Placement::Cover)))
+            .id();
+        app.update();
+
+        let frame = app.world().resource::<TuiFrame>();
+        assert_eq!(
+            frame.area(cover),
+            Some(Rect::new(0, 0, 80, 24 - below_height)),
+            "cover area with {below_height} below rows: {frame:?}"
+        );
+        assert_eq!(
+            frame.area(bar),
+            Some(Rect::new(0, 24 - below_height, 80, below_height)),
+            "bar area with {below_height} below rows: {frame:?}"
+        );
+
+        let rows = screen_rows(&app);
+        for y in 0..usize::from(24 - below_height) {
+            assert_eq!(
+                rows.get(y).map(String::as_str),
+                Some("C".repeat(80).as_str()),
+                "row {y} should be covered"
+            );
+        }
+        for y in usize::from(24 - below_height)..24 {
+            assert_eq!(
+                rows.get(y).map(String::as_str),
+                Some("B".repeat(80).as_str()),
+                "below-input row {y} must remain visible"
+            );
+        }
+    }
+}
+
+#[test]
+fn corner_and_over_panels_draw_above_a_cover_panel_whatever_the_spawn_order() {
+    use bevy_app::PostUpdate;
+
+    for cover_first in [true, false] {
+        let (mut app, _) = screen_app(80, 24);
+        app.add_systems(PostUpdate, draw_fill_text.in_set(crate::TuiSystems::Draw));
+        let world = app.world_mut();
+        let corner_panel = TuiPanel::new(Placement::Corner {
+            width: Constraint::Length(12),
+            height: Constraint::Length(4),
+        });
+        let over_panel = TuiPanel::new(Placement::Over {
+            width: Constraint::Length(10),
+            height: Constraint::Length(3),
+        });
+        let (corner, over);
+        if cover_first {
+            world.spawn((FillText("C"), TuiPanel::new(Placement::Cover)));
+            corner = world.spawn((FillText("K"), corner_panel)).id();
+            over = world.spawn((FillText("O"), over_panel)).id();
+        } else {
+            corner = world.spawn((FillText("K"), corner_panel)).id();
+            over = world.spawn((FillText("O"), over_panel)).id();
+            world.spawn((FillText("C"), TuiPanel::new(Placement::Cover)));
+        }
+        app.update();
+
+        let frame = app.world().resource::<TuiFrame>();
+        let corner_area = frame.area(corner).unwrap_or_default();
+        let over_area = frame.area(over).unwrap_or_default();
+        assert!(!corner_area.is_empty());
+        assert!(!over_area.is_empty());
+
+        let buffer = app.world().resource::<TuiTestScreen>().buffer();
+        let corner_cell = buffer
+            .cell(Position::new(corner_area.x, corner_area.y))
+            .map(ratatui::buffer::Cell::symbol);
+        let over_cell = buffer
+            .cell(Position::new(over_area.x, over_area.y))
+            .map(ratatui::buffer::Cell::symbol);
+        assert_eq!(
+            corner_cell,
+            Some("K"),
+            "corner must draw above cover (cover_first={cover_first})"
+        );
+        assert_eq!(
+            over_cell,
+            Some("O"),
+            "over must draw above cover (cover_first={cover_first})"
+        );
+    }
+}
