@@ -124,8 +124,15 @@ pub async fn serve(dir: PathBuf, name: Option<String>, relay: Relay) -> Result<(
     }
 }
 
+// A connection just made may have selected no path yet: it is then direct
+// when every path it has is an address and none a relay.
 fn direct(conn: &Connection) -> bool {
-    conn.paths().iter().any(|p| p.is_selected() && p.is_ip())
+    let paths = conn.paths();
+    if paths.iter().any(|p| p.is_selected()) {
+        paths.iter().any(|p| p.is_selected() && p.is_ip())
+    } else {
+        !paths.is_empty() && paths.iter().all(|p| p.is_ip())
+    }
 }
 
 fn observed(conn: &Connection) -> EndpointAddr {
