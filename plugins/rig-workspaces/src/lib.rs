@@ -789,11 +789,8 @@ fn workspace_keys(
     if input_context.picking().is_some()
         || input_context.answering().is_some()
         || focus.0.is_some_and(|panel| !panes.contains(panel))
+        || events.0.is_empty()
     {
-        active.prefix_pending = false;
-        return;
-    }
-    if events.0.is_empty() {
         active.prefix_pending = false;
         return;
     }
@@ -959,15 +956,7 @@ fn place_workspace_panel(
         active.show_local();
     } else if active.is_shown()
         && let Some(panel) = focus.0.and_then(|entity| others.get(entity).ok())
-        && matches!(
-            panel.placement,
-            Placement::Top(_)
-                | Placement::Bottom(_)
-                | Placement::Left(_)
-                | Placement::Right(_)
-                | Placement::Cover
-                | Placement::Rest
-        )
+        && panel.placement.hidden_by_top_cover()
     {
         // Opening takes focus from an editor the cover will hide. A later
         // request to focus that editor must instead reveal it.

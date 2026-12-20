@@ -207,7 +207,7 @@ impl Plugin for TuiViewPlugin {
                 TuiKeys,
                 (
                     HistorySystems::Seed,
-                    InputSystems::Filter.run_if(not(resource_exists::<input::Expansion>)),
+                    InputSystems::Filter.run_if(input::fresh_key),
                     ForwardInput,
                     InputSystems::Dispatch,
                 )
@@ -215,10 +215,9 @@ impl Plugin for TuiViewPlugin {
             )
             .add_systems(
                 TuiKeys,
-                input::split_expansion
+                input::route_first
                     .after(InputSystems::Filter)
                     .before(ForwardInput)
-                    .run_if(not(resource_exists::<input::Expansion>))
                     .run_if(not(resource_exists::<input::PasteGuard>)),
             )
             .add_systems(PreUpdate, input::run_keys)

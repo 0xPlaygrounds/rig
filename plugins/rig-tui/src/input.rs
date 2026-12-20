@@ -107,17 +107,6 @@ pub struct CommandPrefix(pub Option<KeyPress>);
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ForwardInput;
 
-// A filter replacement may change focus midway. Route its items one at a
-// time, without applying the same filters recursively to their own output.
-#[derive(Resource)]
-pub(crate) struct Expansion(std::vec::IntoIter<KeyInput>);
-
-pub(crate) fn split_expansion(mut input: ResMut<PendingInput>, mut commands: Commands) {
-    if input.0.len() > 1 {
-        commands.insert_resource(Expansion(input.0.split_off(1).into_iter()));
-    }
-}
-
 /// Ends any partial local binding when another input handler takes the chord.
 pub fn cancel_key_sequence(world: &mut World) {
     if let Some(mut view) = world.get_resource_mut::<TuiView>()
@@ -300,11 +289,28 @@ pub(crate) fn clear_events(mut events: ResMut<PendingInput>) {
     }
 }
 
+// One budget unit owns all events produced by its filter. Even the final
+// event (Some(empty)) must bypass filters; None starts a new unit.
 #[derive(Resource, Default)]
-pub(crate) struct FrameKeys(usize);
+pub(crate) struct FrameKeys {
+    used: usize,
+    replacement: Option<std::vec::IntoIter<KeyInput>>,
+}
+
+pub(crate) fn fresh_key(frame: Res<FrameKeys>) -> bool {
+    frame.replacement.is_none()
+}
+
+pub(crate) fn route_first(mut input: ResMut<PendingInput>, mut frame: ResMut<FrameKeys>) {
+    if input.0.len() > 1 && frame.replacement.is_none() {
+        let mut events = std::mem::take(&mut input.0).into_iter();
+        input.0.extend(events.next());
+        frame.replacement = Some(events);
+    }
+}
 
 pub(crate) fn reset_budget(mut keys: ResMut<FrameKeys>) {
-    keys.0 = 0;
+    keys.used = 0;
 }
 
 /// One schedule owns the change ticks of the picker queue. A frontend may
@@ -408,7 +414,7 @@ pub fn dispatch_input(world: &mut World, batch: InputBatch) -> Result<(), &'stat
         InputBatch::Keys(keys) => keys.len(),
         InputBatch::Paste { submit, .. } => 1 + usize::from(*submit),
     };
-    if count > KEYS_PER_FRAME - world.resource::<FrameKeys>().0 {
+    if count > KEYS_PER_FRAME - world.resource::<FrameKeys>().used {
         return Err("Not enough input budget left this frame.");
     }
     refresh_input(world);
@@ -465,7 +471,7 @@ fn run_queue(
     let mut main = world.query_filtered::<&Editor, With<MainEditor>>();
     let mut panes = world.query_filtered::<&mut TranscriptView, With<MainPane>>();
     while let Some(item) = queue.pop_front() {
-        let done = world.resource::<FrameKeys>().0;
+        let done = world.resource::<FrameKeys>().used;
         let view = world.get_resource::<TuiView>();
         let copying = matches!(
             view.and_then(|view| view.selection.as_ref()),
@@ -489,11 +495,11 @@ fn run_queue(
             }
             world.insert_resource(PasteGuard { route, enter });
         }
-        world.resource_mut::<FrameKeys>().0 += 1;
-        let mut next = item;
-        let mut left = Vec::new();
-        loop {
-            world.resource_mut::<PendingInput>().0.push(next);
+        world.resource_mut::<FrameKeys>().used += 1;
+        let mut next = Some(item);
+        let waiting = queue.len();
+        while let Some(event) = next {
+            world.resource_mut::<PendingInput>().0.push(event);
             let text = main.single(world).ok().map(|input| input.text().to_owned());
             world.run_schedule(TuiKeys);
             if main.single(world).ok().map(Editor::text) != text.as_deref() {
@@ -503,25 +509,21 @@ fn run_queue(
                     }
                 }
             }
-            // Synthetic input runs after the entire replacement, through filters.
-            left.append(&mut world.resource_mut::<PendingInput>().0);
-            let Some(mut expansion) = world.get_resource_mut::<Expansion>() else {
-                break;
-            };
-            let Some(item) = expansion.0.next() else {
-                world.remove_resource::<Expansion>();
-                break;
-            };
-            next = item;
+            queue.extend(world.resource_mut::<PendingInput>().0.drain(..));
+            next = world
+                .resource_mut::<FrameKeys>()
+                .replacement
+                .as_mut()
+                .and_then(Iterator::next);
         }
+        world.resource_mut::<FrameKeys>().replacement = None;
         if matches!(dispatch, Dispatch::Paste(_))
-            && (world.remove_resource::<PasteGuard>().is_none() || !left.is_empty())
+            && (world.remove_resource::<PasteGuard>().is_none() || queue.len() != waiting)
         {
             return Err("Paste or submission interrupted by an input filter.");
         }
-        for item in left.into_iter().rev() {
-            queue.push_front(item);
-        }
+        // Run synthetic input after the whole replacement, before the old queue.
+        queue.rotate_left(waiting);
     }
     Ok(())
 }
@@ -672,8 +674,7 @@ pub(crate) fn read_input(
     // Keys typed with no editor to take them go nowhere.
     let mut none = Editor::default();
     for (done, item) in events.0.drain(..).enumerate() {
-        // Of the items a filter made of one key, each acts on the list for
-        // what those before it typed.
+        // Forwarders can still add items after filter replacements were split.
         let main_editor = editors.iter().find(|(.., main)| *main);
         forget_changed_refusal(&mut view, main_editor.map(|(_, editor, _)| editor));
         if done > 0

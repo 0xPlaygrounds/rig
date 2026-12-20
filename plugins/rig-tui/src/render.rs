@@ -29,9 +29,7 @@ use super::hints::KeyHint;
 use super::input::InputContext;
 use super::keys::KeyFocus;
 use super::pane::{PaneState, TranscriptPane};
-use super::panel::{
-    self, PanelCanvas, Placement, RedrawArea, RequestRedraw, TerminalSize, TuiPanel,
-};
+use super::panel::{self, PanelCanvas, RedrawArea, RequestRedraw, TerminalSize, TuiPanel};
 use super::pick::{
     ChoiceAction, Choices, InlineStrip, Item, Listing, PickerInput, Row, detail_column,
 };
@@ -909,16 +907,7 @@ pub(crate) fn render(
         .iter()
         .find(|(_, c, _)| !c.in_input())
         .map(|(e, ..)| e);
-    // The panels at the sides, then a full cover above `BelowInput`, then
-    // the boxes over the screen, then those within another, those within
-    // the picker over it.
-    let layer = |panel: &TuiPanel| match panel.placement {
-        Placement::Cover => 1,
-        Placement::Over { .. } | Placement::Corner { .. } => 2,
-        Placement::Within { panel, .. } if Some(panel) == picker => 4,
-        Placement::Within { .. } => 3,
-        _ => 0,
-    };
+    let layer = |panel: &TuiPanel| panel.placement.layer(picker);
     let keyed = state
         .editor()
         .and_then(|e| panels.get(e).ok())

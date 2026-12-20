@@ -463,7 +463,7 @@ fn immediate_input_never_jumps_the_queue_or_spills_into_another_frame() {
     assert!(dispatch_input(app.world_mut(), too_many).is_err());
     push(&mut app, KeyInput::Action(InputAction::Left));
     assert!(dispatch_input(app.world_mut(), submit("later")).is_err());
-    app.world_mut().resource_mut::<super::FrameKeys>().0 = super::KEYS_PER_FRAME - 2;
+    app.world_mut().resource_mut::<super::FrameKeys>().used = super::KEYS_PER_FRAME - 2;
     super::run_keys(app.world_mut());
     assert!(dispatch_input(app.world_mut(), submit("too late")).is_err());
     assert_eq!(
@@ -1113,9 +1113,14 @@ fn a_binding_leaves_fresh_input_after_the_whole_filter_replacement() {
     let key = |code: KeyCode| KeyInput::Event(Event::Key(code.into()));
     let expand = move |mut events: ResMut<PendingInput>| {
         if events.0.first() == Some(&key(KeyCode::F(5))) {
-            events.0 = [KeyCode::F(6), KeyCode::Char('b'), KeyCode::Char('c')]
-                .map(key)
-                .into();
+            events.0 = [
+                KeyCode::F(6),
+                KeyCode::Char('b'),
+                KeyCode::F(7),
+                KeyCode::Char('c'),
+            ]
+            .map(key)
+            .into();
         } else if let Some(KeyInput::Event(Event::Key(event))) = events.0.first_mut()
             && let KeyCode::Char(c) = event.code
         {
@@ -1123,24 +1128,25 @@ fn a_binding_leaves_fresh_input_after_the_whole_filter_replacement() {
         }
     };
     app.add_systems(TuiKeys, expand.in_set(InputSystems::Filter));
-    app.add_key_binding(
-        KeyBinding::new(KeyPress::key(KeyCode::F(6)), "Queue x"),
-        move |_: On<KeyPressed>, mut events: ResMut<PendingInput>| {
-            events.0.push(key(KeyCode::Char('x')));
-        },
-    );
+    for (code, queued) in [(6, 'x'), (7, 'y')] {
+        app.add_key_binding(
+            KeyBinding::new(KeyPress::key(KeyCode::F(code)), "Queue a key"),
+            move |_: On<KeyPressed>, mut events: ResMut<PendingInput>| {
+                events.0.push(key(KeyCode::Char(queued)));
+            },
+        );
+    }
     push(&mut app, key(KeyCode::F(5)));
     push(&mut app, key(KeyCode::Char('z')));
     app.update();
     // Only the fresh input and the following physical key go through the filter.
-    assert_eq!(typed(&app), "bcXZ");
+    assert_eq!(typed(&app), "bcXYZ");
 }
 
 /// The keys a filter puts in place of one act as if typed one by one: each
 /// on the list for what those before it typed.
 #[test]
 fn the_keys_a_filter_makes_of_one_complete_what_they_typed() {
-    let (mut app, _) = view_app();
     let expand = |mut events: ResMut<PendingInput>| {
         let expands = |item: &KeyInput| matches!(item, KeyInput::Event(Event::Key(key)) if key.code == KeyCode::F(5));
         if events.0.first().is_some_and(expands) {
@@ -1149,11 +1155,20 @@ fn the_keys_a_filter_makes_of_one_complete_what_they_typed() {
             events.0 = keys.collect();
         }
     };
-    app.add_command("help", "Shows help", |_: In<CommandArgs>| {})
-        .add_systems(TuiKeys, expand.in_set(InputSystems::Filter));
-    push(&mut app, KeyInput::Event(Event::Key(KeyCode::F(5).into())));
-    app.update();
-    assert_eq!(typed(&app), "/help ");
+    // Filter replacements are split before forwarding. Forwarders may
+    // themselves insert multiple items for one dispatch.
+    for late in [false, true] {
+        let (mut app, _) = view_app();
+        app.add_command("help", "Shows help", |_: In<CommandArgs>| {});
+        if late {
+            app.add_systems(TuiKeys, expand.in_set(crate::ForwardInput));
+        } else {
+            app.add_systems(TuiKeys, expand.in_set(InputSystems::Filter));
+        }
+        push(&mut app, KeyInput::Event(Event::Key(KeyCode::F(5).into())));
+        app.update();
+        assert_eq!(typed(&app), "/help ");
+    }
 }
 
 /// The completion list is the main input's: a panel's editor that has the

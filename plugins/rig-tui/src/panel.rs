@@ -170,6 +170,24 @@ pub enum Placement {
     },
 }
 
+impl Placement {
+    /// Whether a [`Cover`](Self::Cover) drawn last among covers hides this
+    /// placement. Panels below the input lie outside the covered area.
+    pub fn hidden_by_top_cover(self) -> bool {
+        !matches!(self, Self::BelowInput(_)) && self.layer(None) <= Self::Cover.layer(None)
+    }
+
+    pub(crate) fn layer(self, picker: Option<Entity>) -> u8 {
+        match self {
+            Self::Cover => 1,
+            Self::Over { .. } | Self::Corner { .. } => 2,
+            Self::Within { panel, .. } if Some(panel) == picker => 4,
+            Self::Within { .. } => 3,
+            _ => 0,
+        }
+    }
+}
+
 /// Where a [`TuiPanel`] is drawn this frame and what was drawn there. The
 /// view sets the area and clears the buffer before [`TuiSystems::Draw`].
 #[derive(Component, Clone, Debug, Default)]
