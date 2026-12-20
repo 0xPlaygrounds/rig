@@ -3,7 +3,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_channel::{Receiver, Sender, bounded};
@@ -128,6 +128,17 @@ impl WorkspaceSession {
         rows: u16,
         wake: Wake,
     ) -> Self {
+        Self::connect_bound(rig_home, target, cols, rows, wake, Arc::default())
+    }
+
+    pub(super) fn connect_bound(
+        rig_home: PathBuf,
+        target: WorkspaceTarget,
+        cols: u16,
+        rows: u16,
+        wake: Wake,
+        binding: Arc<OnceLock<String>>,
+    ) -> Self {
         let input = Arc::new(Input::default());
         let keys = input.clone();
         let (in_tx, in_rx) = bounded(CHANNEL_CAPACITY);
@@ -139,7 +150,8 @@ impl WorkspaceSession {
                 Some(handle.spawn(async move {
                     let events = Events(in_tx, wake);
                     let result =
-                        run_session(&rig_home, &target, initial, keys, sizes, &events).await;
+                        run_session(&rig_home, &target, initial, keys, sizes, &events, &binding)
+                            .await;
                     let end = result.unwrap_or_else(|e| SessionEvent::Disconnected(e.to_string()));
                     // The socket halves have been dropped. Even the final notification
                     // waits for space: losing it would prevent automatic reconnect.
@@ -304,6 +316,7 @@ async fn run_session(
     keys: Arc<Input>,
     mut sizes: watch::Receiver<(u16, u16)>,
     events: &Events,
+    binding: &OnceLock<String>,
 ) -> io::Result<SessionEvent> {
     if let Err(error) = target.validate() {
         return Ok(SessionEvent::OpenError(error.to_string()));
@@ -319,12 +332,27 @@ async fn run_session(
             (BufReader::new(socket), true)
         }
         WorkspaceTarget::Remote { peer, .. } => {
-            let request = encode_open_request(peer, &target.service_name())?;
+            let request = match binding.get() {
+                Some(id) => encode_open_request(
+                    serde_json::json!({"alias":peer,"id":id}),
+                    &target.service_name(),
+                ),
+                None => encode_open_request(peer.as_str(), &target.service_name()),
+            }?;
             let (line, stream) =
                 control(&control_socket_path(home), &request, CONTROL_TIMEOUT).await?;
-            match parse_open_reply(&line).map_err(io::Error::other)? {
-                OpenReply::Ok { direct } => (stream, direct),
-                OpenReply::Error(message) => return Ok(SessionEvent::OpenError(message)),
+            match parse_open_reply(&line) {
+                Ok(OpenReply::Ok { direct, id }) => {
+                    if binding.get_or_init(|| id.clone()) != &id {
+                        return Ok(SessionEvent::OpenError(
+                            "peer identity changed; list workspaces again".into(),
+                        ));
+                    }
+                    (stream, direct)
+                }
+                Ok(OpenReply::Error(message)) | Err(message) => {
+                    return Ok(SessionEvent::OpenError(message));
+                }
             }
         }
     };
@@ -409,6 +437,7 @@ async fn run_session(
     _: Arc<Input>,
     _: watch::Receiver<(u16, u16)>,
     _: &Events,
+    _: &OnceLock<String>,
 ) -> io::Result<SessionEvent> {
     Err(io::Error::other(
         "Unix domain sockets are not supported on this platform",
@@ -452,7 +481,7 @@ async fn discover_remote(rig_home: &Path) -> RemoteDiscovery {
     if !control.exists() {
         return RemoteDiscovery::default();
     }
-    let mut peers = match control_roundtrip(&control, encode_peers_request())
+    let peers = match control_roundtrip(&control, encode_peers_request())
         .await
         .and_then(|line| parse_peers_reply(&line))
     {
@@ -464,43 +493,25 @@ async fn discover_remote(rig_home: &Path) -> RemoteDiscovery {
             };
         }
     };
-    peers.sort_by(|a, b| a.alias.cmp(&b.alias));
 
     // Services dials enrolled peers on demand. A disconnected peer is not
     // necessarily offline. Query in parallel, preserving the sorted order.
     use futures::{StreamExt, stream};
-    let mut out: Vec<_> = stream::iter(peers)
+    let peers = stream::iter(peers)
         .map(|peer| discover_peer(&control, peer))
         .buffered(8)
         .collect()
         .await;
-    if out
-        .iter()
-        .any(|entry| !entry.peer.connected && entry.error.is_none())
-        && let Ok(line) = control_roundtrip(&control, encode_peers_request()).await
-        && let Ok(refreshed) = parse_peers_reply(&line)
-    {
-        for peer in refreshed {
-            if let Ok(index) = out.binary_search_by(|entry| entry.peer.alias.cmp(&peer.alias))
-                && let Some(entry) = out.get_mut(index)
-                && entry.peer.id == peer.id
-            {
-                entry.peer = peer;
-            }
-        }
-    }
-    RemoteDiscovery {
-        peers: out,
-        error: None,
-    }
+    RemoteDiscovery { peers, error: None }
 }
 
 #[cfg(unix)]
-async fn discover_peer(control: &Path, peer: PeerInfo) -> RemotePeerWorkspaces {
+async fn discover_peer(control: &Path, mut peer: PeerInfo) -> RemotePeerWorkspaces {
     let services = async {
-        let req = encode_services_request(&peer.alias).map_err(|e| e.to_string())?;
+        let req = encode_services_request(serde_json::json!({"alias":peer.alias,"id":peer.id}))
+            .map_err(|e| e.to_string())?;
         let line = control_roundtrip(control, &req).await?;
-        parse_services_reply(&line)
+        parse_services_reply(&line, &mut peer)
     }
     .await;
     let mut names = Vec::new();

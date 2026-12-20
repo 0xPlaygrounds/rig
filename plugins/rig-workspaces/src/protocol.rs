@@ -45,6 +45,13 @@ pub enum WorkspaceTarget {
     },
 }
 
+fn valid_alias(alias: &str) -> bool {
+    (1..=128).contains(&alias.len())
+        && alias
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
 impl WorkspaceTarget {
     /// Constructs a local workspace target.
     pub fn local(name: impl Into<String>) -> Self {
@@ -94,10 +101,7 @@ impl WorkspaceTarget {
         };
         // Link aliases permit mixed case, dots and underscores; terminal names do not.
         if let Some(peer) = self.peer()
-            && (!(1..=128).contains(&peer.len())
-                || !peer
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+            && !valid_alias(peer)
         {
             return Err(invalid(
                 "expected a peer alias matching [A-Za-z0-9._-]{1,128}",
@@ -185,8 +189,12 @@ pub fn encode_resize(cols: u16, rows: u16) -> [u8; 5] {
 }
 
 /// Encodes the `open` JSON line for `control.sock`.
-pub fn encode_open_request(peer: &str, service: &str) -> Result<String, serde_json::Error> {
-    let mut line = serde_json::to_string(&json!({ "open": { "peer": peer, "service": service } }))?;
+pub fn encode_open_request(
+    peer: impl Into<serde_json::Value>,
+    service: &str,
+) -> Result<String, serde_json::Error> {
+    let mut line =
+        serde_json::to_string(&json!({ "open": { "peer": peer.into(), "service": service } }))?;
     line.push('\n');
     Ok(line)
 }
@@ -197,8 +205,10 @@ pub fn encode_peers_request() -> &'static str {
 }
 
 /// Encodes the `services` JSON line for `control.sock`.
-pub fn encode_services_request(peer: &str) -> Result<String, serde_json::Error> {
-    let mut line = serde_json::to_string(&json!({ "services": { "peer": peer } }))?;
+pub fn encode_services_request(
+    peer: impl Into<serde_json::Value>,
+) -> Result<String, serde_json::Error> {
+    let mut line = serde_json::to_string(&json!({ "services": { "peer": peer.into() } }))?;
     line.push('\n');
     Ok(line)
 }
@@ -208,6 +218,8 @@ pub fn encode_services_request(peer: &str) -> Result<String, serde_json::Error> 
 pub enum OpenReply {
     /// Connection succeeded and stream now speaks the held-terminal frame protocol.
     Ok {
+        /// Authenticated endpoint, confirmed by the local daemon.
+        id: String,
         /// Whether the link to the peer is direct rather than relayed.
         direct: bool,
     },
@@ -217,6 +229,7 @@ pub enum OpenReply {
 
 #[derive(Deserialize)]
 struct RawOpenReply {
+    id: Option<String>,
     ok: Option<bool>,
     #[serde(default)]
     direct: bool,
@@ -231,7 +244,14 @@ pub fn parse_open_reply(line: &str) -> Result<OpenReply, String> {
         return Ok(OpenReply::Error(error));
     }
     if raw.ok == Some(true) {
-        return Ok(OpenReply::Ok { direct: raw.direct });
+        let id = raw
+            .id
+            .filter(|id| !id.is_empty())
+            .ok_or("missing peer ID; update rig-link")?;
+        return Ok(OpenReply::Ok {
+            id,
+            direct: raw.direct,
+        });
     }
     Err(format!("unexpected open reply `{line}`"))
 }
@@ -242,7 +262,6 @@ pub struct PeerInfo {
     /// Human-readable alias used in `PEER:NAME`.
     pub alias: String,
     /// Stable peer identifier.
-    #[serde(default)]
     pub id: String,
     /// Whether the peer is currently connected.
     #[serde(default)]
@@ -265,23 +284,50 @@ pub fn parse_peers_reply(line: &str) -> Result<Vec<PeerInfo>, String> {
     if let Some(error) = raw.error {
         return Err(error);
     }
-    raw.peers
-        .ok_or_else(|| format!("missing peers list in `{line}`"))
+    let mut peers = raw.peers.ok_or("missing peers list")?;
+    peers.sort_by(|a, b| a.alias.cmp(&b.alias));
+    let mut ids = std::collections::HashSet::new();
+    for peer in &peers {
+        if peer.id.is_empty() || !ids.insert(&peer.id) || !valid_alias(&peer.alias) {
+            return Err("invalid or duplicate peer identity".into());
+        }
+    }
+    if peers
+        .windows(2)
+        .any(|pair| matches!(pair, [a,b] if a.alias == b.alias))
+    {
+        return Err("duplicate peer alias".into());
+    }
+    Ok(peers)
 }
 
 #[derive(Deserialize)]
-struct RawServicesReply {
-    services: Option<Vec<String>>,
-    error: Option<String>,
+#[serde(untagged)]
+enum ServicesReply {
+    Error {
+        error: String,
+    },
+    Listed {
+        id: String,
+        direct: bool,
+        services: Vec<String>,
+    },
 }
 
-/// Parses one JSON reply line for `services`.
-pub fn parse_services_reply(line: &str) -> Result<Vec<String>, String> {
-    let raw: RawServicesReply = serde_json::from_str(line)
-        .map_err(|err| format!("invalid services reply `{line}`: {err}"))?;
-    if let Some(error) = raw.error {
-        return Err(error);
+/// Validate the services against the peer selected before the dial. The
+/// resulting connection metadata supersedes the initial discovery snapshot.
+pub fn parse_services_reply(line: &str, peer: &mut PeerInfo) -> Result<Vec<String>, String> {
+    match serde_json::from_str(line).map_err(|e| format!("invalid services reply: {e}"))? {
+        ServicesReply::Error { error } => Err(error),
+        ServicesReply::Listed {
+            id,
+            direct,
+            services,
+        } if id == peer.id => {
+            peer.connected = true;
+            peer.direct = direct;
+            Ok(services)
+        }
+        _ => Err("peer identity changed; list workspaces again".into()),
     }
-    raw.services
-        .ok_or_else(|| format!("missing services list in `{line}`"))
 }

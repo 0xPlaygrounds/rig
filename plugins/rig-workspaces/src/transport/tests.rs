@@ -73,10 +73,10 @@ mod unix_tests {
         let reply = |expected, bytes: &[u8]| {
             request(thread::yield_now, &listener, expected)?.write_all(bytes)
         };
-        need_ok!(reply(json!({"peers":{}}), b"{\"peers\":[{\"alias\":\"box2\",\"id\":\"p1\",\"connected\":true,\"direct\":true}]}\n"));
+        need_ok!(reply(json!({"peers":{}}), b"{\"peers\":[{\"alias\":\"box2\",\"id\":\"p1\",\"connected\":false,\"direct\":false}]}\n"));
         need_ok!(reply(
-            json!({"services":{"peer":"box2"}}),
-            b"{\"services\":[\"term-main\",\"agents\"]}\n"
+            json!({"services":{"peer":{"alias":"box2","id":"p1"}}}),
+            b"{\"services\":[\"term-main\",\"agents\",\"term-alpha\",\"term-main\"],\"id\":\"p1\",\"direct\":true}\n"
         ));
         wait_until(|| !rx.is_empty() || rx.is_closed());
         let discovery = need_ok!(rx.try_recv());
@@ -84,8 +84,10 @@ mod unix_tests {
         assert_eq!(discovery.peers.len(), 1);
         for peer in discovery.peers {
             assert_eq!(peer.peer.alias, "box2");
+            assert_eq!(peer.peer.id, "p1");
             assert!(peer.peer.connected && peer.peer.direct);
-            assert_eq!(peer.names, ["main"]);
+            assert_eq!(peer.error, None);
+            assert_eq!(peer.names, ["alpha", "main"]);
         }
 
         let session = WorkspaceSession::connect(
@@ -169,10 +171,22 @@ mod unix_tests {
     }
 
     #[test]
+    fn successful_open_without_identity_sends_neither_resize_nor_queued_input() {
+        let (session, mut stream) = need_ok!(pair(true));
+        assert!(session.send_input(b"pending\n".to_vec()));
+        need_ok!(stream.write_all(b"{\"ok\":true,\"direct\":true}\n"));
+        assert!(matches!(
+            collect(&session, 1).as_slice(),
+            [SessionEvent::OpenError(message)] if message.contains("missing peer ID")
+        ));
+        assert_eq!(need_ok!(stream.read(&mut [0])), 0);
+    }
+
+    #[test]
     fn open_reply_limit_counts_newline_but_not_the_binary_stream() {
         for len in [MAX_JSON_LINE - 1, MAX_JSON_LINE, MAX_JSON_LINE + 1] {
             let (session, mut stream) = need_ok!(pair(true));
-            let mut line = b"{\"ok\":true,\"direct\":true}".to_vec();
+            let mut line = b"{\"ok\":true,\"direct\":true,\"id\":\"p1\"}".to_vec();
             line.resize(len.min(MAX_JSON_LINE), b' ');
             if len > MAX_JSON_LINE {
                 line.push(b'\n');
@@ -257,7 +271,7 @@ mod unix_tests {
         for (index, &byte) in expected.iter().enumerate() {
             assert!(session.send_input(vec![byte]), "rejected key {index}");
         }
-        assert!(stream.write_all(b"{\"ok\":true}\n").is_ok());
+        assert!(stream.write_all(b"{\"ok\":true,\"id\":\"p1\"}\n").is_ok());
         let mut resize = [0; 5];
         assert!(stream.read_exact(&mut resize).is_ok());
         assert_eq!(resize, [TAG_RESIZE, 80, 0, 24, 0]);
@@ -316,7 +330,7 @@ mod unix_tests {
         assert!(!session.send_input(vec![b'\n']));
         assert!(
             stream
-                .write_all(b"{\"ok\":true}\n\x00\x01\x00\x00\x00\xff")
+                .write_all(b"{\"ok\":true,\"id\":\"p1\"}\n\x00\x01\x00\x00\x00\xff")
                 .is_ok()
         );
         assert_eq!(
@@ -380,7 +394,7 @@ mod unix_tests {
         assert!(!session.send_input(vec![7; INPUT_BYTES]));
         session.send_resize(90, 25);
         session.send_resize(110, 35);
-        assert!(stream.write_all(b"{\"ok\":true}\n").is_ok());
+        assert!(stream.write_all(b"{\"ok\":true,\"id\":\"p1\"}\n").is_ok());
         let mut wire = vec![0; bytes.len() + 20];
         assert!(stream.read_exact(&mut wire).is_ok());
         let mut decoder = rig_hold::FrameDecoder::new();

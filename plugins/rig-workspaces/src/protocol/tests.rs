@@ -119,10 +119,63 @@ fn terminal_names_use_holder_grammar_not_peer_alias_grammar() {
 }
 
 #[test]
+fn peers_sort_by_alias_and_require_unique_aliases_and_ids() {
+    use serde_json::json;
+
+    let line = r#"{"peers":[{"alias":"z","id":"p1"},{"alias":"a","id":"p2"}]}"#;
+    assert!(matches!(
+        parse_peers_reply(line).as_deref(),
+        Ok([a, z]) if a.alias == "a" && a.id == "p2" && z.alias == "z" && z.id == "p1"
+    ));
+    for other in [
+        json!({"alias":"a","id":"p2"}),
+        json!({"alias":"b","id":"p1"}),
+        json!({"alias":"b","id":""}),
+        json!({"alias":"b"}),
+    ] {
+        let line = json!({"peers":[{"alias":"a","id":"p1"},other]}).to_string();
+        assert!(parse_peers_reply(&line).is_err(), "{line}");
+    }
+}
+
+#[test]
+fn only_matching_services_can_replace_stale_path_metadata() {
+    let mut peer = PeerInfo {
+        alias: "box2".into(),
+        id: "p1".into(),
+        connected: true,
+        direct: true,
+    };
+    let original = peer.clone();
+    for line in [
+        r#"{"services":["term-main"],"direct":false}"#,
+        r#"{"services":["term-main"],"direct":false,"id":"p2"}"#,
+    ] {
+        assert!(parse_services_reply(line, &mut peer).is_err(), "{line}");
+        assert_eq!(peer, original);
+    }
+    let line = r#"{"services":["term-main"],"direct":false,"id":"p1"}"#;
+    assert_eq!(
+        parse_services_reply(line, &mut peer),
+        Ok(vec!["term-main".into()])
+    );
+    assert_eq!(
+        peer,
+        PeerInfo {
+            direct: false,
+            ..original
+        }
+    );
+}
+
+#[test]
 fn open_reply_distinguishes_success_and_refusal() {
     assert_eq!(
-        parse_open_reply("{\"ok\":true,\"direct\":true}"),
-        Ok(OpenReply::Ok { direct: true })
+        parse_open_reply("{\"ok\":true,\"direct\":true,\"id\":\"p1\"}"),
+        Ok(OpenReply::Ok {
+            direct: true,
+            id: "p1".into()
+        })
     );
     assert_eq!(
         parse_open_reply("{\"error\":\"no such peer\"}"),

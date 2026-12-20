@@ -22,6 +22,7 @@ pub mod screen;
 pub mod transport;
 
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use async_channel::Receiver;
@@ -93,6 +94,8 @@ impl Default for WorkspacePrefix {
 pub struct ActiveWorkspace(Option<Workspace>);
 
 struct Workspace {
+    // One peer selection survives all transports opened for this pane.
+    binding: Arc<OnceLock<String>>,
     target: WorkspaceTarget,
     terminal: TerminalEmulator,
     link: Link,
@@ -166,7 +169,24 @@ impl ActiveWorkspace {
 
     /// Switches the active view to `target`, closing any prior connection.
     pub fn show(&mut self, target: WorkspaceTarget) {
+        self.select(target, &[]);
+    }
+
+    fn select(&mut self, target: WorkspaceTarget, peers: &[RemotePeerWorkspaces]) {
+        let binding = self
+            .0
+            .as_ref()
+            .filter(|shown| target.peer().is_some() && shown.target.peer() == target.peer())
+            .map(|shown| shown.binding.clone())
+            .unwrap_or_default();
+        if let Some(peer) = peers
+            .iter()
+            .find(|entry| Some(entry.peer.alias.as_str()) == target.peer())
+        {
+            let _ = binding.set(peer.peer.id.clone());
+        }
         self.0 = Some(Workspace {
+            binding,
             link: Link::Opening(format!("Connecting to {target}...")),
             target,
             terminal: TerminalEmulator::new(1, 1),
@@ -202,22 +222,41 @@ struct PendingCycle {
 #[derive(Component)]
 struct WorkspaceList;
 
+fn dismiss_list(lists: &Query<Entity, With<WorkspaceList>>, commands: &mut Commands) {
+    if !lists.is_empty() {
+        for entity in lists {
+            commands.entity(entity).try_despawn();
+        }
+        commands.queue(rig_tui::refresh_input);
+    }
+}
+
 /// Cached remote peers and in-flight discovery requests from `control.sock`.
 #[derive(Resource, Default)]
 struct DiscoveryState {
     remote: Vec<RemotePeerWorkspaces>,
     in_flight: Option<Receiver<RemoteDiscovery>>,
     /// Agents waiting for a `/workspace` listing notice once discovery completes.
-    pending_list_notices: Vec<Option<Entity>>,
+    pending_list_notices: Vec<Entity>,
     /// Deferred `/workspace next` or `/workspace prev` waiting for cold discovery.
     pending_cycle: Option<PendingCycle>,
 }
 
 impl DiscoveryState {
+    // A failed refresh invalidates availability, not the identities we've seen.
+    fn offline(&mut self) {
+        for entry in &mut self.remote {
+            entry.names.clear();
+            entry.peer.connected = false;
+            entry.peer.direct = false;
+        }
+    }
+
     /// Starts background remote discovery when `control.sock` exists and none
     /// is currently running. Returns `true` when discovery is in flight.
     fn ensure_in_flight(&mut self, rig_home: &Path, wake: Option<&Wake>) -> bool {
         if !protocol::control_socket_path(rig_home).exists() {
+            self.offline();
             return false;
         }
         if self.in_flight.is_none() {
@@ -294,9 +333,7 @@ fn return_to_agent(
     mut active: ResMut<ActiveWorkspace>,
 ) {
     if agents.contains(event.entity) {
-        for entity in &lists {
-            commands.entity(entity).try_despawn();
-        }
+        dismiss_list(&lists, &mut commands);
         discovery.pending_cycle = None;
         active.show_local();
         // A paste can arrive before the panel is removed in PostUpdate.
@@ -357,21 +394,25 @@ fn workspace_command(
     let rig_home = rig_home_root(home.as_deref());
     let trimmed = args.args.trim();
     if trimmed.is_empty() {
+        if !lists.is_empty() {
+            return;
+        }
         let loading = discovery.ensure_in_flight(&rig_home, wake.as_deref());
         if active.is_shown() {
-            if lists.is_empty() {
-                let local = list_local_workspaces(&rig_home);
-                let mut picker = Picker::new("Workspaces").for_agent(args.agent);
-                fill_list(&mut picker, &local, &[], active.target());
-                if loading {
-                    picker.body = "Looking for remote terminals…".into();
-                }
-                commands.spawn((picker, WorkspaceList));
-                // The rest of this input batch belongs to the picker, not the shell.
-                commands.queue(rig_tui::refresh_input);
+            discovery.pending_cycle = None;
+            let local = list_local_workspaces(&rig_home);
+            let mut picker = Picker::new("Workspaces")
+                .for_agent(args.agent)
+                .item("local Rig", "workspace local");
+            append_targets(&mut picker, &local, &[], active.target());
+            if loading {
+                picker.body = "Looking for remote terminals…".into();
             }
+            commands.spawn((picker, WorkspaceList));
+            // The rest of this input batch belongs to the picker, not the shell.
+            commands.queue(rig_tui::refresh_input);
         } else if loading {
-            discovery.pending_list_notices.push(Some(args.agent));
+            discovery.pending_list_notices.push(args.agent);
         } else {
             let local = list_local_workspaces(&rig_home);
             let text = format_listing(&local, &[], None, active.target());
@@ -382,81 +423,61 @@ fn workspace_command(
 
     let mut parts = trimmed.split_whitespace();
     let sub = parts.next().unwrap_or_default();
-    let rest: Vec<&str> = parts.collect();
-
-    match sub {
-        "show" => {
-            if rest.len() != 1 {
-                notices.write(Notice::error(
-                    args.agent,
-                    format!(
-                        "invalid `/workspace show` arguments `{trimmed}`: expected `/workspace show [PEER:]NAME`"
-                    ),
-                ));
+    let target = match (sub, parts.next(), parts.next()) {
+        ("show", Some(spec), None) => match spec.parse::<WorkspaceTarget>() {
+            Ok(target) => Some(target),
+            Err(err) => {
+                notices.write(Notice::error(args.agent, err.to_string()));
                 return;
             }
-            let spec = rest.first().copied().unwrap_or_default();
-            match spec.parse::<WorkspaceTarget>() {
-                Ok(target) => {
-                    discovery.pending_cycle = None;
-                    active.show(target);
-                    redraw.write(RequestRedraw);
-                }
-                Err(err) => {
-                    notices.write(Notice::error(args.agent, err.to_string()));
-                }
-            }
+        },
+        ("local" | "next" | "prev", None, _) => None,
+        _ => {
+            notices.write(Notice::error(args.agent, format!(
+                "invalid `/workspace {trimmed}`: use `/workspace [show [PEER:]NAME | local | next | prev]`"
+            )));
+            return;
         }
-        "local" => {
-            if !rest.is_empty() {
-                notices.write(Notice::error(
-                    args.agent,
-                    format!("unexpected arguments to `/workspace local`: `{trimmed}`"),
-                ));
-                return;
-            }
-            discovery.pending_cycle = None;
-            active.show_local();
-            redraw.write(RequestRedraw);
+    };
+    dismiss_list(&lists, &mut commands);
+    discovery.pending_cycle = None;
+    if let Some(target) = target {
+        active.select(target, &discovery.remote);
+    } else if sub == "local" {
+        active.show_local();
+    } else {
+        let forward = sub == "next";
+        let local = list_local_workspaces(&rig_home);
+        let loading = discovery.ensure_in_flight(&rig_home, wake.as_deref());
+        if loading && local.is_empty() && discovery.remote.iter().all(|p| p.names.is_empty()) {
+            discovery.pending_cycle = Some(PendingCycle {
+                agent: args.agent,
+                forward,
+            });
+            return;
         }
-        "next" | "prev" => {
-            if !rest.is_empty() {
-                notices.write(Notice::error(
-                    args.agent,
-                    format!("unexpected arguments to `/workspace {sub}`: `{trimmed}`"),
-                ));
-                return;
-            }
-            let forward = sub == "next";
-            let local = list_local_workspaces(&rig_home);
-            if local.is_empty() && discovery.remote.iter().all(|p| p.names.is_empty()) {
-                if discovery.ensure_in_flight(&rig_home, wake.as_deref()) {
-                    discovery.pending_cycle = Some(PendingCycle {
-                        agent: args.agent,
-                        forward,
-                    });
-                } else if step_cycle(&local, &discovery.remote, &mut active, forward) {
-                    redraw.write(RequestRedraw);
-                } else {
-                    notices.write(Notice::info(args.agent, "No workspaces available."));
-                }
-                return;
-            }
-            discovery.pending_cycle = None;
-            if step_cycle(&local, &discovery.remote, &mut active, forward) {
-                redraw.write(RequestRedraw);
-            }
-            discovery.ensure_in_flight(&rig_home, wake.as_deref());
-        }
-        other => {
-            notices.write(Notice::error(
-                args.agent,
-                format!(
-                    "unknown `/workspace` subcommand `{other}`: use `/workspace`, `/workspace show [PEER:]NAME`, `/workspace local`, `/workspace next`, or `/workspace prev`"
-                ),
-            ));
+        if !step_cycle(&local, &discovery.remote, &mut active, forward) {
+            notices.write(Notice::info(args.agent, "No workspaces available."));
+            return;
         }
     }
+    redraw.write(RequestRedraw);
+}
+
+// The local Rig is the boundary on both ends of this ordered list.
+fn targets<'a>(
+    local: &'a [String],
+    remote: &'a [RemotePeerWorkspaces],
+) -> impl DoubleEndedIterator<Item = WorkspaceTarget> + 'a {
+    local
+        .iter()
+        .map(WorkspaceTarget::local)
+        .chain(remote.iter().flat_map(|entry| {
+            entry
+                .names
+                .iter()
+                .map(|name| WorkspaceTarget::remote(&entry.peer.alias, name))
+        }))
 }
 
 fn step_cycle(
@@ -465,63 +486,39 @@ fn step_cycle(
     active: &mut ActiveWorkspace,
     forward: bool,
 ) -> bool {
-    let cycle = build_cycle(local, remote);
-    if cycle.len() <= 1 {
-        if active.is_shown() {
-            active.show_local();
-            return true;
+    let mut choices = targets(local, remote);
+    let next = if forward {
+        if let Some(current) = active.target() {
+            choices.find(|target| target == current);
         }
-        return false;
-    }
-    let current_idx = cycle
-        .iter()
-        .position(|slot| slot.as_ref() == active.target())
-        .unwrap_or(0);
-    let next_idx = if forward {
-        (current_idx + 1) % cycle.len()
+        choices.next()
     } else {
-        (current_idx + cycle.len() - 1) % cycle.len()
+        if let Some(current) = active.target() {
+            choices.rfind(|target| target == current);
+        }
+        choices.next_back()
     };
-    match cycle.get(next_idx).and_then(Clone::clone) {
-        Some(target) => active.show(target),
-        None => active.show_local(),
+    match next {
+        Some(target) => active.select(target, remote),
+        None if active.is_shown() => active.show_local(),
+        None => return false,
     }
     true
 }
 
-fn build_cycle(local: &[String], remote: &[RemotePeerWorkspaces]) -> Vec<Option<WorkspaceTarget>> {
-    let mut cycle = Vec::with_capacity(1 + local.len());
-    cycle.push(None);
-    for name in local {
-        cycle.push(Some(WorkspaceTarget::local(name)));
-    }
-    for peer in remote {
-        for name in &peer.names {
-            cycle.push(Some(WorkspaceTarget::remote(&peer.peer.alias, name)));
-        }
-    }
-    cycle
-}
-
-fn fill_list(
+fn append_targets(
     picker: &mut Picker,
     local: &[String],
     remote: &[RemotePeerWorkspaces],
     current: Option<&WorkspaceTarget>,
 ) {
-    picker.items = build_cycle(local, remote)
-        .into_iter()
-        .map(|target| {
-            let Some(target) = target else {
-                return PickItem::new("local Rig", "workspace local");
-            };
-            let mut item = PickItem::new(target.to_string(), format!("workspace show {target}"));
-            if Some(&target) == current {
-                item = item.detail("shown");
-            }
-            item
-        })
-        .collect();
+    picker.items.extend(targets(local, remote).map(|target| {
+        let mut item = PickItem::new(target.to_string(), format!("workspace show {target}"));
+        if Some(&target) == current {
+            item = item.detail("shown");
+        }
+        item
+    }));
 }
 
 fn format_listing(
@@ -598,7 +595,7 @@ fn poll_discovery(
     let Some(rx) = discovery.in_flight.as_ref() else {
         return;
     };
-    let result = match rx.try_recv() {
+    let mut result = match rx.try_recv() {
         Ok(res) => res,
         Err(async_channel::TryRecvError::Empty) => return,
         Err(async_channel::TryRecvError::Closed) => RemoteDiscovery {
@@ -607,20 +604,48 @@ fn poll_discovery(
         },
     };
     discovery.in_flight = None;
-    if result.error.is_none() {
-        discovery.remote = result.peers.clone();
+    // Never present a different endpoint under the alias of the visible
+    // terminal. A fresh local selection may resolve the alias again.
+    if let Some(pane) = &active.0
+        && let Some(alias) = pane.target.peer()
+        && let Some(entry) = result
+            .peers
+            .iter_mut()
+            .find(|entry| entry.peer.alias == alias)
+    {
+        let bound = pane.binding.get_or_init(|| entry.peer.id.clone());
+        if bound != &entry.peer.id {
+            // Remember the rejected address as unavailable, not as a new pin.
+            entry.peer.id.clone_from(bound);
+            entry.peer.connected = false;
+            entry.peer.direct = false;
+            entry.names.clear();
+            entry.error = Some("peer identity changed; return to local Rig and list again".into());
+        }
     }
-    let needs_local = !discovery.pending_list_notices.is_empty()
-        || discovery.pending_cycle.is_some()
-        || !lists.is_empty();
+    let needs_local =
+        !discovery.pending_list_notices.is_empty() || discovery.pending_cycle.is_some();
     let local = if needs_local {
         list_local_workspaces(&rig_home_root(home.as_deref()))
     } else {
         Vec::new()
     };
     for mut picker in &mut lists {
-        fill_list(&mut picker, &local, &result.peers, active.target());
-        picker.body = result.error.clone().unwrap_or_default();
+        // Keep the initial local rows, even if a terminal disappeared. Replacing
+        // them by index could turn Enter into a selection of a different host.
+        append_targets(&mut picker, &[], &result.peers, active.target());
+        picker.body = result
+            .error
+            .iter()
+            .cloned()
+            .chain(result.peers.iter().filter_map(|entry| {
+                entry
+                    .error
+                    .as_ref()
+                    .map(|error| format!("{}: {error}", entry.peer.alias))
+            }))
+            .collect::<Vec<_>>()
+            .join("\n");
         commands.queue(rig_tui::refresh_input);
     }
     if !discovery.pending_list_notices.is_empty() {
@@ -633,6 +658,11 @@ fn poll_discovery(
         for agent in discovery.pending_list_notices.drain(..) {
             notices.write(Notice::info(agent, text.clone()));
         }
+    }
+    if result.error.is_some() {
+        discovery.offline();
+    } else {
+        discovery.remote = result.peers;
     }
     if let Some(pending) = discovery.pending_cycle.take() {
         if step_cycle(&local, &discovery.remote, &mut active, pending.forward) {
@@ -821,9 +851,7 @@ fn place_workspace_panel(
     }
     let existing = panels.iter().next();
     let Some(pane) = active.0.as_ref() else {
-        for entity in &lists {
-            commands.entity(entity).try_despawn();
-        }
+        dismiss_list(&lists, &mut commands);
         if let Some((entity, ..)) = existing {
             if focus.0 == Some(entity) {
                 focus.0 = None;
@@ -888,12 +916,13 @@ fn draw_workspace_panel(
 
     if let Link::Opening(status) = &mut pane.link {
         pane.terminal = TerminalEmulator::new(area.width, area.height);
-        let session = WorkspaceSession::connect(
+        let session = WorkspaceSession::connect_bound(
             rig_home_root(home.as_deref()),
             pane.target.clone(),
             area.width,
             area.height,
             wake.map(|w| w.clone()).unwrap_or_default(),
+            pane.binding.clone(),
         );
         pane.link = Link::Stream(session, Some(std::mem::take(status)));
     } else if pane.terminal.resize(area.width, area.height)
