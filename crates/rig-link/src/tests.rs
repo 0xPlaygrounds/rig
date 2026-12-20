@@ -74,6 +74,36 @@ fn invite_checks_every_byte_and_expires_at_ten_minutes() -> Result<()> {
 }
 
 #[test]
+fn piped_invitation_is_one_bounded_line() -> Result<()> {
+    for input in ["a-_0", "a-_0\r\n", "a-_0\nignored"] {
+        ensure!(crate::read_invitation(input.as_bytes())? == "a-_0");
+    }
+    for bad in [b"".as_slice(), b"\n", b"a b", b"\xff", b"ab\r"] {
+        ensure!(crate::read_invitation(bad).is_err());
+    }
+    let oversized = vec![b'a'; crate::wire::MAX_LINE as usize + 1];
+    let mut input = oversized.as_slice();
+    ensure!(crate::read_invitation(&mut input).is_err() && input.len() == 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn join_limit_includes_json_and_newline() -> Result<()> {
+    use crate::wire::{self, Control};
+    let join = |n| Control::Join {
+        ticket: "a".repeat(n),
+        name: Some("a".repeat(128)),
+    };
+    let space = wire::MAX_LINE as usize - serde_json::to_vec(&join(0))?.len() - 1;
+    let mut bytes = Vec::new();
+    wire::write(&mut bytes, &join(space)).await?;
+    ensure!(bytes.len() as u64 == wire::MAX_LINE);
+    bytes.clear();
+    ensure!(wire::write(&mut bytes, &join(space + 1)).await.is_err() && bytes.is_empty());
+    Ok(())
+}
+
+#[test]
 fn service_names_are_bounded_ascii_segments() {
     for good in ["a", "-", "agents", "term-main-32", &"a".repeat(64)] {
         assert!(valid_service(good));

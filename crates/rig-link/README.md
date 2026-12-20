@@ -8,9 +8,16 @@ links iroh. Services and clients speak their own protocols, not iroh or Rust.
 
 Run `rig-link serve --name box2 --relay none` on the host and
 `rig-link serve --name laptop --relay none` on the laptop. Leave them running.
-In a second terminal on the host run `rig-link invite`. Transfer the printed
-string privately, then run `rig-link join TICKET` on the laptop. `rig-link peers`
-shows the enrolled keys and aliases. If a service on box2 listens on
+From the laptop, pipe the invitation over a trusted SSH connection. Make sure
+both commands use the same `RIG_HOME` as their respective daemons:
+
+```sh
+ssh -T box2 'rig-link invite' | rig-link join -
+```
+
+This keeps the ticket out of shell history and process arguments. Don't log
+or tee the pipe. `rig-link peers` shows the enrolled keys and aliases on each
+machine. If a service on box2 listens on
 `$RIG_HOME/link/services/term-main.sock`, run `rig-link connect box2 term-main`
 on the laptop to pipe its raw bytes to stdin and stdout.
 
@@ -30,7 +37,11 @@ reply can leave only the host enrolled. Check both peer lists before retrying.
 - `rig-link id` prints the local public key, creating it if needed. It does not
   require a running daemon. The following commands do.
 - `rig-link invite` prints a single-use ticket.
-- `rig-link join TICKET [--name ALIAS]` pairs with the issuer. `--name` overrides
+- `rig-link join - [--name ALIAS]` reads one invitation from a pipe or file,
+  not an interactive terminal. LF, CRLF and EOF end the line. The complete
+  JSON request including its newline must fit in 65,536 bytes.
+  `rig-link join TICKET [--name ALIAS]` still accepts a positional ticket but
+  exposes it in process arguments. `--name` overrides
   the name sent to the host for this pairing, not the local daemon's name.
   Aliases are 1 to 128 ASCII letters, digits, dots, underscores or hyphens.
   A new key cannot replace an existing alias. Revoke the old one first.

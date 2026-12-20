@@ -12,7 +12,11 @@ mod wire;
 
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
-use std::{env, path::PathBuf};
+use std::{
+    env,
+    io::{BufRead, IsTerminal},
+    path::PathBuf,
+};
 use tokio::{
     io::{self, BufReader},
     net::UnixStream,
@@ -27,7 +31,7 @@ enum Relay {
 
 const USAGE: &str = "Usage: rig-link serve [--name ALIAS] [--relay default|none]
        rig-link id | invite | peers | revoke ALIAS
-       rig-link join TICKET [--name ALIAS]
+       rig-link join TICKET|- [--name ALIAS]  (- reads one line from a pipe or file)
        rig-link connect PEER SERVICE";
 
 /// Runs `rig-link` with the process arguments and `RIG_HOME`.
@@ -49,11 +53,28 @@ pub fn run() -> Result<()> {
     result
 }
 
+fn read_invitation(input: impl BufRead) -> Result<String> {
+    let line = input
+        .take(wire::MAX_LINE)
+        .lines()
+        .next()
+        .context("missing invitation")??;
+    ensure!((line.len() as u64) < wire::MAX_LINE, "oversized invitation");
+    ensure!(
+        !line.is_empty()
+            && line
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+        "invalid invitation"
+    );
+    Ok(line)
+}
+
 async fn execute(dir: PathBuf, args: &[String]) -> Result<()> {
     let mut args = args.iter().map(String::as_str);
     let command = args.next().context(USAGE)?;
     let mut value = || args.next().context(USAGE).map(str::to_owned);
-    let request = match command {
+    let mut request = match command {
         "--help" | "-h" => {
             println!("{USAGE}");
             return Ok(());
@@ -95,6 +116,16 @@ async fn execute(dir: PathBuf, args: &[String]) -> Result<()> {
         _ => anyhow::bail!(USAGE),
     };
     ensure!(args.next().is_none(), USAGE);
+    if let Control::Join { ticket, .. } = &mut request
+        && ticket == "-"
+    {
+        let stdin = std::io::stdin();
+        ensure!(
+            !stdin.is_terminal(),
+            "pipe an invitation to rig-link join -"
+        );
+        *ticket = read_invitation(stdin.lock())?;
+    }
     let socket = UnixStream::connect(dir.join("control.sock"))
         .await
         .context("cannot reach rig-link; start rig-link serve")?;

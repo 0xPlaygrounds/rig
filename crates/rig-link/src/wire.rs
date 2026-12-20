@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+pub const MAX_LINE: u64 = 65_536;
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Control {
@@ -49,7 +51,7 @@ pub struct Pair {
 
 pub async fn read<T: DeserializeOwned>(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<T> {
     let mut line = Vec::new();
-    reader.take(65536).read_until(b'\n', &mut line).await?;
+    reader.take(MAX_LINE).read_until(b'\n', &mut line).await?;
     ensure!(line.pop() == Some(b'\n'), "truncated or oversized header");
     Ok(serde_json::from_slice(&line)?)
 }
@@ -65,6 +67,7 @@ pub async fn reply(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Value> {
 pub async fn write(writer: &mut (impl AsyncWrite + Unpin), value: &impl Serialize) -> Result<()> {
     let mut bytes = serde_json::to_vec(value)?;
     bytes.push(b'\n');
+    ensure!(bytes.len() as u64 <= MAX_LINE, "oversized header");
     writer.write_all(&bytes).await?;
     writer.flush().await?;
     Ok(())

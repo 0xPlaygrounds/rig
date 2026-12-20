@@ -188,7 +188,12 @@ impl Daemon {
 
     async fn join(&self, ticket: &str, alias: String) -> Result<Value> {
         access::check_alias(&alias)?;
-        let Ticket { addr, secret } = serde_json::from_slice(&BASE64.decode(ticket)?)?;
+        // A deserialization error can quote private invitation contents.
+        let Ticket { addr, secret } = BASE64
+            .decode(ticket)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .context("invalid invitation")?;
         let conn = self.endpoint.connect(addr.clone(), PAIR).await?;
         let (mut send, recv) = conn.open_bi().await?;
         wire::write(&mut send, &Pair { alias, secret }).await?;

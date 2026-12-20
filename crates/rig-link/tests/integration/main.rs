@@ -3,7 +3,7 @@ use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD as BASE64};
 use iroh::{Endpoint, EndpointAddr, RelayMode, endpoint::presets};
 use serde_json::{Value, json};
 use std::{
-    io::{BufRead, BufReader as StdReader},
+    io::{BufRead, BufReader as StdReader, Read, Write},
     os::unix::fs::PermissionsExt,
     path::Path,
     process::{Child, Command, Stdio},
@@ -63,12 +63,54 @@ fn cli(home: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
+async fn join(home: &Path, ticket: &str, options: &[&str]) -> Result<bool> {
+    let (mut reader, writer) = std::io::pipe()?;
+    let mut child = Server(
+        Command::new(BIN)
+            .env("RIG_HOME", home)
+            .args(["join", "-"])
+            .args(options)
+            .stdin(Stdio::piped())
+            .stdout(writer.try_clone()?)
+            .stderr(writer)
+            .spawn()?,
+    );
+    // Keep the pipe open: the CLI must act on the first line, not wait for EOF.
+    writeln!(child.0.stdin.as_mut().context("missing stdin")?, "{ticket}")?;
+    loop {
+        if let Some(status) = child.0.try_wait()? {
+            let mut output = String::new();
+            reader.read_to_string(&mut output)?;
+            ensure!(!output.contains(ticket), "join exposed the invitation");
+            return Ok(status.success());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 async fn control(home: &Path, request: Value) -> Result<(Value, BufReader<UnixStream>)> {
     let mut stream = BufReader::new(UnixStream::connect(home.join("link/control.sock")).await?);
     stream.write_all(format!("{request}\n").as_bytes()).await?;
     let mut reply = String::new();
     stream.read_line(&mut reply).await?;
     Ok((serde_json::from_str(&reply)?, stream))
+}
+
+#[test]
+fn malformed_positional_ticket_is_not_echoed() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (_server, _) = start(tmp.path(), "host")?;
+    // A synthetic JSON string, never an invitation. Serde diagnostics can quote it.
+    let invalid = BASE64.encode(br#""private-marker""#);
+    let output = Command::new(BIN)
+        .env("RIG_HOME", tmp.path())
+        .args(["join", &invalid])
+        .output()?;
+    ensure!(!output.status.success() && output.stdout.is_empty());
+    let error = String::from_utf8(output.stderr)?;
+    ensure!(error.contains("invalid invitation"));
+    ensure!(!error.contains(&invalid) && !error.contains("private-marker"));
+    Ok(())
 }
 
 #[tokio::test]
@@ -99,8 +141,11 @@ async fn exercise() -> Result<()> {
     ensure!(!addr.is_empty());
     *address = serde_json::to_value(&addr)?;
     let ticket = BASE64.encode(serde_json::to_vec(&ticket)?);
-    cli(client, &["join", &ticket, "--name", "client"])?;
-    ensure!(cli(client, &["join", &ticket]).is_err());
+    ensure!(
+        join(client, &ticket, &["--name", "client"]).await?,
+        "piped join failed"
+    );
+    ensure!(!join(client, &ticket, &[]).await?, "ticket replay accepted");
     drop((first, second));
     let (_host, id) = start(host, "host")?;
     let (_client, other) = start(client, "client")?;
