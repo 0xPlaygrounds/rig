@@ -2,7 +2,7 @@
 //! them and the keys that move between them. A sub-agent belongs to the
 //! agent that started it and is never in the bar. No microphone or model
 //! connection is required.
-use crate::roster::Seats;
+use crate::roster::{RootAgent, Seats};
 use rig_harness::prelude::*;
 use rig_harness::rig_ecs::session_log::SessionLog;
 use rig_harness::rig_ecs::spawn::spawn;
@@ -46,8 +46,7 @@ pub fn selected(world: &World) -> Option<Entity> {
 }
 
 pub fn roots(world: &mut World) -> Vec<(usize, Entity)> {
-    let mut agents =
-        world.query_filtered::<(&AgentId, Entity), (With<Agent>, Without<SpawnedBy>)>();
+    let mut agents = world.query_filtered::<(&AgentId, Entity), RootAgent>();
     world
         .resource::<Seats>()
         .numbered(agents.iter(world))
@@ -56,8 +55,7 @@ pub fn roots(world: &mut World) -> Vec<(usize, Entity)> {
 
 /// Resolve a human address without consulting focus. A retired seat never redirects.
 pub fn resolve(world: &mut World, number: usize) -> Option<Entity> {
-    let mut agents =
-        world.query_filtered::<(Entity, &AgentId), (With<Agent>, Without<SpawnedBy>)>();
+    let mut agents = world.query_filtered::<(Entity, &AgentId), RootAgent>();
     let id = world.resource::<Seats>().id(number)?;
     agents
         .iter(world)

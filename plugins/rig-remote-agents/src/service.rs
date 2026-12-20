@@ -1,7 +1,7 @@
 //! Resolve numbers at receipt and move each return address from the message to its turn.
 
 use rig_harness::prelude::*;
-use rig_harness::roster::{RosterPlugin, Seats};
+use rig_harness::roster::{RootAgent, RosterPlugin, Seats};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -85,7 +85,7 @@ fn request(
     seats: Res<Seats>,
     mut next_request: Local<u64>,
     mut reports: ResMut<Reports>,
-    roots: Query<(Entity, &AgentId, &Name, Has<ActiveTurn>), (With<Agent>, Without<SpawnedBy>)>,
+    roots: Query<(Entity, &AgentId, &Name, Has<ActiveTurn>), RootAgent>,
     questions: Query<(&ForAgent, &Decision), (With<Ask>, Without<Outcome>, Without<SupersededBy>)>,
     mut commands: Commands,
 ) {

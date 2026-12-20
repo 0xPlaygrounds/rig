@@ -13,6 +13,9 @@ use crate::host::session::{MarkSaved, ResumeWithoutMessages};
 use crate::prelude::*;
 use std::collections::HashMap;
 
+/// Query filter for top-level agents, including roots not yet assigned a seat.
+pub type RootAgent = (With<Agent>, Without<SpawnedBy>);
+
 /// Install before creating roots to preserve arrival order. At [`PostStartup`],
 /// live roots keep their saved numbers. Unnumbered roots present at installation
 /// get numbers in query order, then observed arrivals in arrival order.
@@ -119,7 +122,7 @@ fn startup(world: &mut World) {
     let Some(Arrivals(pending)) = world.remove_resource::<Arrivals>() else {
         return;
     };
-    let mut roots = world.query_filtered::<&AgentId, (With<Agent>, Without<SpawnedBy>)>();
+    let mut roots = world.query_filtered::<&AgentId, RootAgent>();
     world.resource_scope(|world, mut seats: Mut<Seats>| {
         for entity in pending {
             if let Ok(id) = roots.get(world, entity) {

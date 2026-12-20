@@ -39,7 +39,7 @@ pub struct CurrentAgent(pub String);
 #[derive(SystemParam)]
 pub struct MainAgentQuery<'w, 's> {
     current: Option<Res<'w, CurrentAgent>>,
-    agents: Query<'w, 's, (Entity, &'static AgentId), (With<Agent>, Without<SpawnedBy>)>,
+    agents: Query<'w, 's, (Entity, &'static AgentId), crate::roster::RootAgent>,
 }
 
 /// The agent the user talks to when none is named: the live agent

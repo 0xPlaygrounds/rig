@@ -590,7 +590,7 @@ fn tell_turn_end(
     settled: On<Add<Settled>>,
     turns: Query<(&TurnOutcome, &ForAgent)>,
     (background, parents): (rig_harness::rig_ecs::turn::BackgroundWork, Query<&SpawnedBy>),
-    roots: Query<(&AgentId, &Name), (With<Agent>, Without<SpawnedBy>)>,
+    roots: Query<(&AgentId, &Name), roster::RootAgent>,
     live: Res<Live>,
     seats: Res<Seats>,
     mut log: ResMut<VoiceLog>,
@@ -690,7 +690,7 @@ fn tell_changes_at(world: &mut World, now: SystemTime) {
         // Don't announce the gap between despawn and that fallback.
         let settling = current.is_none()
             && world
-                .query_filtered::<Entity, (With<Agent>, Without<SpawnedBy>)>()
+                .query_filtered::<Entity, roster::RootAgent>()
                 .iter(world)
                 .next()
                 .is_some();

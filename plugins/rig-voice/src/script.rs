@@ -201,10 +201,7 @@ impl<F: Fn(Up)> Runner<'_, F> {
 
     fn run_sleep(&mut self, line: usize, ms: u64) -> Flow {
         let deadline = Instant::now() + Duration::from_millis(ms);
-        loop {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
             if remaining.is_zero() {
                 break;
             }

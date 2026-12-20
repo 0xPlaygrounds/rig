@@ -4,7 +4,7 @@ pub use crate::multiplexer::selected;
 use crate::multiplexer::{self, root, roots};
 use rig_harness::prelude::*;
 use rig_harness::roster::RosterPlugin;
-pub(crate) use rig_harness::roster::Seats;
+pub(crate) use rig_harness::roster::{RootAgent, Seats};
 
 use crate::tools::{head, question, tail};
 
@@ -32,8 +32,7 @@ pub fn install(app: &mut App) {
 fn restore_titles(world: &mut World) {
     // Name itself is not saved. Restore root titles even when the optional
     // subagents plugin (which normally does this) is absent.
-    let mut titles =
-        world.query_filtered::<(&AgentTitle, &mut Name), (With<Agent>, Without<SpawnedBy>)>();
+    let mut titles = world.query_filtered::<(&AgentTitle, &mut Name), RootAgent>();
     for (title, mut name) in titles.iter_mut(world) {
         if name.as_str() == "agent" {
             *name = Name::new(title.0.clone());
