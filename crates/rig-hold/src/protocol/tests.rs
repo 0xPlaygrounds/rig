@@ -143,3 +143,39 @@ fn compaction_preserves_a_partial_header_after_a_maximum_payload() {
     assert!(decoder.buf.is_empty());
     assert!(!decoder.has_buffered_bytes());
 }
+
+#[test]
+fn data_frames_preserve_empty_input_and_exact_chunk_boundaries() {
+    for len in [
+        0,
+        1,
+        MAX_FRAME_LEN - 1,
+        MAX_FRAME_LEN,
+        MAX_FRAME_LEN + 1,
+        2 * MAX_FRAME_LEN,
+        2 * MAX_FRAME_LEN + 1,
+    ] {
+        let input: Vec<_> = (0..=250u8).cycle().take(len).collect();
+        let mut wire = Vec::new();
+        encode_client_frame(&ClientFrame::Resize { cols: 1, rows: 2 }, &mut wire);
+        super::encode_data_frame(&input, &mut wire);
+        let mut decoder = FrameDecoder::new();
+        decoder.push(&wire);
+        assert_eq!(
+            decoder.next_client_frame(),
+            Ok(Some(ClientFrame::Resize { cols: 1, rows: 2 }))
+        );
+        let mut rest = input.as_slice();
+        loop {
+            let (chunk, tail) = rest.split_at(rest.len().min(MAX_FRAME_LEN));
+            assert!(
+                matches!(decoder.next_client_frame(), Ok(Some(ClientFrame::Input(bytes))) if bytes == chunk)
+            );
+            if tail.is_empty() {
+                break;
+            }
+            rest = tail;
+        }
+        assert!(!decoder.has_buffered_bytes());
+    }
+}

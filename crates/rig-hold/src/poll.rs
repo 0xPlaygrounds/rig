@@ -1,6 +1,7 @@
 //! Fixed poll slots: disabling a descriptor never shifts a later slot.
 
-use std::io;
+use std::collections::VecDeque;
+use std::io::{self, BufRead};
 use std::os::fd::RawFd;
 use std::time::Duration;
 
@@ -45,3 +46,22 @@ pub(crate) fn wait(fds: &mut [libc::pollfd], timeout: Option<Duration>) -> io::R
     }
     Ok(true)
 }
+
+pub(crate) fn flush(
+    queue: &mut VecDeque<u8>,
+    mut write: impl FnMut(&[u8]) -> io::Result<usize>,
+) -> io::Result<()> {
+    while !queue.is_empty() {
+        match write(queue.fill_buf()?) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => queue.consume(n),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

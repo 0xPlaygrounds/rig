@@ -82,10 +82,8 @@ mod unix {
 
     use crate::HoldError;
     use crate::paths::{HoldLayout, validate_name};
-    use crate::poll::{slot, wait};
-    use crate::protocol::{
-        ClientFrame, FrameDecoder, ServerFrame, encode_data_frame, encode_server_frame,
-    };
+    use crate::poll::{flush, slot, wait};
+    use crate::protocol::{ClientFrame, FrameDecoder, data_header, encode_exit};
     use crate::pty::PtyChild;
     use crate::state::{Binding, Control};
 
@@ -513,8 +511,7 @@ mod unix {
             if let Draining(code, started) = phase
                 && (pty_eof || now.duration_since(started) >= EXIT_DRAIN_TIMEOUT)
             {
-                let mut exit_wire = Vec::with_capacity(5);
-                encode_server_frame(&ServerFrame::Exit(code), &mut exit_wire);
+                let exit_wire = encode_exit(code);
                 for client in &mut clients {
                     if client.state == ClientState::Attached {
                         client.enqueue_encoded(&exit_wire, config.client_queue_limit);
@@ -610,14 +607,12 @@ mod unix {
             // Read PTY output and fan out to attached clients (or discard if detached).
             if (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
                 let mut read_total = 0usize;
-                let mut buf = [0u8; 8192];
-                let max_chunk = buf
-                    .len()
-                    .min(config.client_queue_limit.saturating_sub(5).max(1));
+                // Leave space for the header so fan-out needs no staging copy.
+                let mut wire = [0u8; 5 + 8192];
+                let max_chunk = config.client_queue_limit.saturating_sub(5).max(1);
                 while read_total < PTY_READ_BUDGET {
-                    let Some(slice) = buf.get_mut(..max_chunk) else {
-                        break;
-                    };
+                    let (header, buf) = wire.split_at_mut(5);
+                    let (slice, _) = buf.split_at_mut(max_chunk.min(buf.len()));
                     match pty.read_nonblocking(slice) {
                         Ok(0) => {
                             pty_eof = true;
@@ -625,14 +620,11 @@ mod unix {
                         }
                         Ok(n) => {
                             read_total = read_total.saturating_add(n);
-                            let chunk = buf.get(..n).unwrap_or_default();
-                            if clients.iter().any(|c| c.state == ClientState::Attached) {
-                                let mut wire = Vec::with_capacity(5 + chunk.len());
-                                encode_data_frame(chunk, &mut wire);
-                                for client in &mut clients {
-                                    if client.state == ClientState::Attached {
-                                        client.enqueue_encoded(&wire, config.client_queue_limit);
-                                    }
+                            header.copy_from_slice(&data_header(n));
+                            let (frame, _) = wire.split_at(5 + n);
+                            for client in &mut clients {
+                                if client.state == ClientState::Attached {
+                                    client.enqueue_encoded(frame, config.client_queue_limit);
                                 }
                             }
                         }
@@ -787,25 +779,6 @@ mod unix {
         {
             queue.clear();
         }
-    }
-
-    fn flush(
-        queue: &mut VecDeque<u8>,
-        mut write: impl FnMut(&[u8]) -> io::Result<usize>,
-    ) -> io::Result<()> {
-        while !queue.is_empty() {
-            let (front, back) = queue.as_slices();
-            match write(if front.is_empty() { back } else { front }) {
-                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                Ok(n) => {
-                    queue.drain(..n);
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(())
     }
 }
 

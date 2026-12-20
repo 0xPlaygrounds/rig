@@ -17,6 +17,7 @@ pub enum AttachOutcome {
 
 #[cfg(unix)]
 mod unix {
+    use std::collections::VecDeque;
     use std::io::{self, Read as _, Write as _};
     use std::os::fd::{AsRawFd as _, RawFd};
     use std::os::unix::net::UnixStream;
@@ -30,10 +31,8 @@ mod unix {
     use crate::HoldError;
     use crate::detach::{DetachFilter, FilterOutcome};
     use crate::paths::{HoldLayout, validate_name};
-    use crate::poll::{slot, wait};
-    use crate::protocol::{
-        ClientFrame, FrameDecoder, ServerFrame, encode_client_frame, encode_data_frame,
-    };
+    use crate::poll::{flush, slot, wait};
+    use crate::protocol::{FrameDecoder, ServerFrame, data_header, encode_resize};
 
     use super::AttachOutcome;
 
@@ -197,9 +196,8 @@ mod unix {
         let mut raw_guard = RawModeGuard::enter(stdin_fd)?;
         let mut signals = AttachSignals::install()?;
 
-        let mut out_queue = Vec::new();
         let (cols, rows) = query_terminal_size(stdout_fd, stdin_fd);
-        encode_client_frame(&ClientFrame::Resize { cols, rows }, &mut out_queue);
+        let mut out_queue = VecDeque::from(encode_resize(cols, rows));
 
         let mut decoder = FrameDecoder::new();
         let mut filter = DetachFilter::new();
@@ -226,11 +224,12 @@ mod unix {
             if input == Input::Open
                 && let Some(byte) = filter.flush_expired(now)
             {
-                encode_data_frame(&[byte], &mut out_queue);
+                out_queue.extend(data_header(1));
+                out_queue.push_back(byte);
             }
             if !out_queue.is_empty() {
                 let pending = out_queue.len();
-                if flush_socket(&mut stream, &mut out_queue).is_err() {
+                if flush(&mut out_queue, |bytes| stream.write(bytes)).is_err() {
                     // A broken write side does not invalidate queued output or
                     // Exit. Drain one read per poll turn, with a fixed deadline.
                     input = Input::Broken;
@@ -249,7 +248,7 @@ mod unix {
                 }
                 if input == Input::Open && signals.winch.swap(false, Ordering::SeqCst) {
                     let (cols, rows) = query_terminal_size(stdout_fd, stdin_fd);
-                    encode_client_frame(&ClientFrame::Resize { cols, rows }, &mut out_queue);
+                    out_queue.extend(encode_resize(cols, rows));
                     deadline = Some(now + WRITE_TIMEOUT);
                 }
             }
@@ -336,26 +335,13 @@ mod unix {
                         }
                     };
                     if !bytes.is_empty() {
-                        encode_data_frame(&bytes, &mut out_queue);
+                        out_queue.reserve(5 + bytes.len());
+                        out_queue.extend(data_header(bytes.len()));
+                        out_queue.extend(bytes);
                     }
                 }
             }
         }
-    }
-
-    fn flush_socket(stream: &mut UnixStream, out_queue: &mut Vec<u8>) -> Result<(), HoldError> {
-        while !out_queue.is_empty() {
-            match stream.write(out_queue) {
-                Ok(0) => return Err(HoldError::Disconnected),
-                Ok(n) => {
-                    out_queue.drain(..n);
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => return Err(HoldError::Disconnected),
-            }
-        }
-        Ok(())
     }
 
     fn query_terminal_size(stdout_fd: RawFd, stdin_fd: RawFd) -> (u16, u16) {

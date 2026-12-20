@@ -69,6 +69,17 @@ pub fn encode_resize(cols: u16, rows: u16) -> [u8; 5] {
     [TAG_RESIZE, c0, c1, r0, r1]
 }
 
+pub(crate) fn data_header(len: usize) -> [u8; 5] {
+    debug_assert!(len <= MAX_FRAME_LEN);
+    let [a, b, c, d] = (len as u32).to_le_bytes();
+    [TAG_DATA, a, b, c, d]
+}
+
+pub(crate) fn encode_exit(code: i32) -> [u8; 5] {
+    let [a, b, c, d] = code.to_le_bytes();
+    [TAG_EXIT, a, b, c, d]
+}
+
 /// Append the wire encoding of `frame` to `out`.
 pub fn encode_client_frame(frame: &ClientFrame, out: &mut Vec<u8>) {
     match frame {
@@ -80,31 +91,20 @@ pub fn encode_client_frame(frame: &ClientFrame, out: &mut Vec<u8>) {
 /// Append the wire encoding of `frame` to `out`.
 pub fn encode_server_frame(frame: &ServerFrame, out: &mut Vec<u8>) {
     match frame {
-        ServerFrame::Output(bytes) => {
-            encode_data_frame(bytes, out);
-        }
-        ServerFrame::Exit(code) => {
-            out.reserve(5);
-            out.push(TAG_EXIT);
-            out.extend_from_slice(&code.to_le_bytes());
-        }
+        ServerFrame::Output(bytes) => encode_data_frame(bytes, out),
+        ServerFrame::Exit(code) => out.extend_from_slice(&encode_exit(*code)),
     }
 }
 
 /// Append a `0x00 u32le(len) bytes` frame to `out`, splitting chunks if larger
 /// than [`MAX_FRAME_LEN`].
 pub fn encode_data_frame(bytes: &[u8], out: &mut Vec<u8>) {
-    if bytes.is_empty() {
-        out.reserve(5);
-        out.push(TAG_DATA);
-        out.extend_from_slice(&0u32.to_le_bytes());
-        return;
-    }
-    for chunk in bytes.chunks(MAX_FRAME_LEN) {
-        let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
-        out.reserve(5 + chunk.len());
-        out.push(TAG_DATA);
-        out.extend_from_slice(&len.to_le_bytes());
+    // Even an empty input has one frame.
+    let mut chunks = bytes.chunks(MAX_FRAME_LEN);
+    let first = chunks.next().unwrap_or_default();
+    out.reserve(bytes.len() + 5 * (1 + chunks.len()));
+    for chunk in std::iter::once(first).chain(chunks) {
+        out.extend_from_slice(&data_header(chunk.len()));
         out.extend_from_slice(chunk);
     }
 }
