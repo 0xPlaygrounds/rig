@@ -104,6 +104,26 @@ async fn join_limit_includes_json_and_newline() -> Result<()> {
 }
 
 #[test]
+fn peer_pin_requires_exactly_alias_and_id() {
+    use crate::wire::Control;
+    use serde_json::json;
+
+    for peer in [
+        json!({"alias":"host"}),
+        json!({"id":"key"}),
+        json!({"alias":"host","id":null}),
+        json!({"alias":"host","id":"key","extra":true}),
+        json!(["host", "key"]),
+    ] {
+        let request = json!({"services":{"peer":peer}});
+        assert!(
+            serde_json::from_value::<Control>(request).is_err(),
+            "{peer}"
+        );
+    }
+}
+
+#[test]
 fn service_names_are_bounded_ascii_segments() {
     for good in ["a", "-", "agents", "term-main-32", &"a".repeat(64)] {
         assert!(valid_service(good));

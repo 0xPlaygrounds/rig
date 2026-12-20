@@ -98,6 +98,94 @@ async fn control(home: &Path, request: Value) -> Result<(Value, BufReader<UnixSt
     Ok((serde_json::from_str(&reply)?, stream))
 }
 
+fn loopback_invite(host: &Path) -> Result<(String, EndpointAddr)> {
+    let ticket = cli(host, &["invite"])?;
+    // Restrict the real ticket to IPv4 loopback even on a multi-homed build host.
+    let mut ticket: Value = serde_json::from_slice(&BASE64.decode(ticket)?)?;
+    let address = ticket.get_mut("addr").context("missing endpoint address")?;
+    let mut addr: EndpointAddr = serde_json::from_value(address.clone())?;
+    ensure!(addr.relay_urls().next().is_none());
+    addr = EndpointAddr::from_parts(
+        addr.id,
+        addr.ip_addrs()
+            .filter(|ip| ip.is_ipv4() && ip.ip().is_loopback())
+            .copied()
+            .map(iroh::TransportAddr::Ip),
+    );
+    ensure!(!addr.is_empty());
+    *address = serde_json::to_value(&addr)?;
+    Ok((BASE64.encode(serde_json::to_vec(&ticket)?), addr))
+}
+
+#[tokio::test]
+async fn pinned_services_and_open_report_the_authenticated_peer() -> Result<()> {
+    let host = tempfile::tempdir()?;
+    let client = tempfile::tempdir()?;
+    let (_host, id) = start(host.path(), "host")?;
+    let (_client, _) = start(client.path(), "client")?;
+    let (ticket, _) = loopback_invite(host.path())?;
+    ensure!(join(client.path(), &ticket, &[]).await?);
+    let listener = UnixListener::bind(host.path().join("link/services/echo.sock"))?;
+    let peer = json!({"alias":"host","id":id});
+    let (list, _) = control(client.path(), json!({"services":{"peer":peer}})).await?;
+    ensure!(
+        list == json!({"services":["echo"],"id":id,"direct":true}),
+        "{list}"
+    );
+    pinned_echo(client.path(), &id, listener).await
+}
+
+async fn pinned_echo(client: &Path, id: &str, listener: UnixListener) -> Result<()> {
+    let peer = json!({"alias":"host","id":id});
+    let (reply, mut stream) =
+        control(client, json!({"open":{"peer":peer,"service":"echo"}})).await?;
+    ensure!(reply == json!({"ok":true,"id":id,"direct":true}), "{reply}");
+    stream.write_all(b"hello").await?;
+    let (mut service, _) = timeout(Duration::from_secs(3), listener.accept()).await??;
+    let mut bytes = [0; 5];
+    timeout(Duration::from_secs(3), service.read_exact(&mut bytes)).await??;
+    ensure!(&bytes == b"hello");
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_pin_cannot_follow_a_reassigned_alias_on_dial_or_reuse() -> Result<()> {
+    let old = tempfile::tempdir()?;
+    let new = tempfile::tempdir()?;
+    let client = tempfile::tempdir()?;
+    let client = client.path();
+    let (_old, id) = start(old.path(), "host")?;
+    let (_new, replacement) = start(new.path(), "host")?;
+    let (_client, _) = start(client, "client")?;
+    let (ticket, _) = loopback_invite(old.path())?;
+    ensure!(join(client, &ticket, &[]).await?);
+    let peer = json!({"alias":"host","id":id});
+    let list = json!({"services":{"peer":peer}});
+    let (before, _) = control(client, list.clone()).await?;
+    ensure!(before.get("id") == Some(&json!(id)));
+    cli(client, &["revoke", "host"])?;
+    let (revoked, _) = control(client, list.clone()).await?;
+    ensure!(revoked.get("error").is_some());
+    let (ticket, _) = loopback_invite(new.path())?;
+    ensure!(join(client, &ticket, &[]).await?);
+    let listener = UnixListener::bind(new.path().join("link/services/echo.sock"))?;
+    for connected in [false, true] {
+        for request in [list.clone(), json!({"open":{"peer":peer,"service":"echo"}})] {
+            let (reply, _) = control(client, request).await?;
+            ensure!(reply.get("error").is_some(), "stale pin accepted: {reply}");
+        }
+        let (peers, _) = control(client, json!({"peers":{}})).await?;
+        ensure!(
+            peers.pointer("/peers/0/connected") == Some(&json!(connected)),
+            "{peers}"
+        );
+        let (reply, _) = control(client, json!({"services":{"peer":"host"}})).await?;
+        ensure!(reply.get("id") == Some(&json!(replacement)), "{reply}");
+    }
+    // The replacement's first accepted stream must be the one with the new pin.
+    pinned_echo(client, &replacement, listener).await
+}
+
 #[test]
 fn malformed_positional_ticket_is_not_echoed() -> Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -127,22 +215,7 @@ async fn exercise() -> Result<()> {
     let (first, host_id) = start(host, "host")?;
     let (second, client_id) = start(client, "client")?;
     ensure!(control(host, json!({"whoami":{}})).await?.0 == json!({"alias":"host","id":host_id}));
-    let ticket = cli(host, &["invite"])?;
-    // Restrict the real ticket to IPv4 loopback even on a multi-homed build host.
-    let mut ticket: Value = serde_json::from_slice(&BASE64.decode(ticket)?)?;
-    let address = ticket.get_mut("addr").context("missing endpoint address")?;
-    let mut addr: EndpointAddr = serde_json::from_value(address.clone())?;
-    ensure!(addr.relay_urls().next().is_none());
-    addr = EndpointAddr::from_parts(
-        addr.id,
-        addr.ip_addrs()
-            .filter(|ip| ip.is_ipv4() && ip.ip().is_loopback())
-            .copied()
-            .map(iroh::TransportAddr::Ip),
-    );
-    ensure!(!addr.is_empty());
-    *address = serde_json::to_value(&addr)?;
-    let ticket = BASE64.encode(serde_json::to_vec(&ticket)?);
+    let (ticket, addr) = loopback_invite(host)?;
     ensure!(
         join(client, &ticket, &["--name", "client"]).await?,
         "piped join failed"
@@ -162,17 +235,20 @@ async fn exercise() -> Result<()> {
         control(host, json!({"services":{"peer":"client"}}))
             .await?
             .0
-            == json!({"services":[]})
+            == json!({"services":[],"id":client_id,"direct":true})
     );
     ensure!(
         control(client, json!({"services":{"peer":"host"}}))
             .await?
             .0
-            == json!({"services":["echo"]})
+            == json!({"services":["echo"],"id":host_id,"direct":true})
     );
     let (reply, mut socket) =
         control(client, json!({"open":{"peer":"host","service":"echo"}})).await?;
-    ensure!(reply == json!({"ok":true,"direct":true}), "{reply}");
+    ensure!(
+        reply == json!({"ok":true,"direct":true,"id":host_id}),
+        "{reply}"
+    );
     let payload = b"opaque\x00\xff\n";
     socket.write_all(payload).await?;
     let mut response = vec![0; payload.len()];

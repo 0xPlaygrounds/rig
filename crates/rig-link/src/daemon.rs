@@ -3,7 +3,7 @@
 use crate::{
     Relay,
     access::{self, Registry},
-    wire::{self, Control, Pair, Request, Ticket},
+    wire::{self, Control, Pair, Request, Target, Ticket},
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD as BASE64};
@@ -27,6 +27,9 @@ use tokio::{
     sync::Mutex,
     time::timeout,
 };
+
+#[cfg(test)]
+mod tests;
 
 const LINK: &[u8] = b"rig/link/1";
 const PAIR: &[u8] = b"rig/link-pair/1";
@@ -111,7 +114,7 @@ pub async fn serve(dir: PathBuf, name: Option<String>, relay: Relay) -> Result<(
                 tokio::spawn(async move {
                     if let Ok(conn) = incoming.await {
                         if conn.alpn() == LINK {
-                            let _ = daemon.admit(conn).await;
+                            let _ = daemon.admit(conn, None).await;
                         } else if conn.alpn() == PAIR {
                             let _ = timeout(HANDSHAKE, daemon.pair(conn)).await;
                         }
@@ -234,10 +237,16 @@ impl Daemon {
         Ok(())
     }
 
-    // Admission and revoke share one lock, including for a dial racing a revoke.
-    async fn admit(self: &Arc<Self>, conn: Connection) -> Result<()> {
+    // A dial releases the lock. Recheck the alias at admission: this key may
+    // have been revoked and enrolled under a different name in the meantime.
+    async fn admit(self: &Arc<Self>, conn: Connection, dialed: Option<&str>) -> Result<()> {
         let mut registry = self.registry.lock().await;
-        let Some(peer) = registry.by_id(conn.remote_id()) else {
+        let id = conn.remote_id();
+        let peer = match dialed {
+            Some(alias) => registry.peers.get_mut(alias).filter(|p| p.addr.id == id),
+            None => registry.by_id(id),
+        };
+        let Some(peer) = peer else {
             conn.close(1u32.into(), b"unauthorized");
             anyhow::bail!("unauthorized");
         };
@@ -263,17 +272,27 @@ impl Daemon {
         Ok(())
     }
 
-    async fn connection(self: &Arc<Self>, alias: &str) -> Result<Connection> {
+    async fn connection(self: &Arc<Self>, target: Target) -> Result<Connection> {
+        let (alias, pin) = match target {
+            Target::Alias(alias) => (alias, None),
+            Target::Pinned { alias, id } => (alias, Some(id)),
+        };
         let addr = {
             let registry = self.registry.lock().await;
-            let peer = registry.peers.get(alias).context("unknown peer")?;
+            let peer = registry.peers.get(&alias).context("unknown peer")?;
+            if let Some(id) = pin {
+                ensure!(id == peer.addr.id.to_string(), "peer identity mismatch");
+            }
             if let Some(conn) = peer.connection() {
+                ensure!(conn.remote_id() == peer.addr.id, "peer identity mismatch");
                 return Ok(conn.clone());
             }
             peer.addr.clone()
         };
+        let id = addr.id;
         let conn = self.endpoint.connect(addr, LINK).await?;
-        self.admit(conn.clone()).await?;
+        ensure!(conn.remote_id() == id, "peer identity mismatch");
+        self.admit(conn.clone(), Some(&alias)).await?;
         Ok(conn)
     }
 
@@ -305,7 +324,7 @@ impl Daemon {
             }
             Control::Open { peer, service } => {
                 ensure!(valid_service(&service), "invalid service name");
-                let conn = self.connection(&peer).await?;
+                let conn = self.connection(peer).await?;
                 let (mut send, recv) = conn.open_bi().await?;
                 wire::write(&mut send, &Request::Service(service)).await?;
                 let mut recv = BufReader::new(recv);
@@ -315,16 +334,21 @@ impl Daemon {
                     "service refused"
                 );
                 return Ok((
-                    json!({"ok":true,"direct":direct(&conn)}),
+                    json!({"ok":true,"direct":direct(&conn),"id":conn.remote_id()}),
                     Some((conn, send, recv)),
                 ));
             }
             Control::Services { peer } => {
-                let conn = self.connection(&peer).await?;
+                let conn = self.connection(peer).await?;
                 let (mut send, recv) = conn.open_bi().await?;
                 wire::write(&mut send, &Request::List {}).await?;
                 send.finish()?;
-                wire::reply(&mut BufReader::new(recv)).await?
+                let response = wire::reply(&mut BufReader::new(recv)).await?;
+                let services = response
+                    .get("services")
+                    .and_then(Value::as_array)
+                    .context("invalid service list")?;
+                json!({"services":services,"direct":direct(&conn),"id":conn.remote_id()})
             }
         };
         Ok((reply, None))

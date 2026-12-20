@@ -78,9 +78,15 @@ line, either `{"error":"..."}` or a success like these:
 | `{"invite":{}}` | `{"ticket":"..."}` |
 | `{"join":{"ticket":"...","name":"laptop"}}` (name optional) | `{"ok":true,"alias":"box2"}` |
 | `{"peers":{}}` | `{"peers":[{"alias":"box2","id":"<key>","connected":true,"direct":true}]}` |
-| `{"services":{"peer":"box2"}}` | `{"services":["term-main"]}` |
-| `{"open":{"peer":"box2","service":"term-main"}}` | `{"ok":true,"direct":true}` |
+| `{"services":{"peer":"box2"}}` | `{"services":["term-main"],"id":"<key>","direct":true}` |
+| `{"open":{"peer":"box2","service":"term-main"}}` | `{"ok":true,"id":"<key>","direct":true}` |
 | `{"revoke":{"alias":"box2"}}` | `{"ok":true}` |
+
+For `services` and `open`, use `"peer":{"alias":"box2","id":"<key>"}` to
+pin the alias to the exact `id` returned by `peers`. If the alias changes
+hands, the request fails instead of following it. Older daemons reject this
+form. Do not retry with just the alias if identity matters. Both replies
+report the authenticated remote `id` and the connection's `direct` status.
 
 Only successful `open` switches to a raw duplex stream immediately after the
 newline. Keep any buffered bytes. `direct` describes the currently selected

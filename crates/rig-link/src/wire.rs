@@ -8,17 +8,25 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWr
 
 pub const MAX_LINE: u64 = 65_536;
 
+// Pin inside `peer` so daemons expecting a string reject the whole request.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum Target {
+    Alias(String),
+    Pinned { alias: String, id: String },
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Control {
     Open {
-        peer: String,
+        peer: Target,
         service: String,
     },
     Peers {},
     Whoami {},
     Services {
-        peer: String,
+        peer: Target,
     },
     Invite {},
     Join {

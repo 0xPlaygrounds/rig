@@ -112,7 +112,7 @@ async fn execute(dir: PathBuf, args: &[String]) -> Result<()> {
         "peers" => Control::Peers {},
         "revoke" => Control::Revoke { alias: value()? },
         "connect" => Control::Open {
-            peer: value()?,
+            peer: wire::Target::Alias(value()?),
             service: value()?,
         },
         _ => anyhow::bail!(USAGE),
