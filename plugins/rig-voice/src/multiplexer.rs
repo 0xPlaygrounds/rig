@@ -47,28 +47,18 @@ pub fn selected(world: &World) -> Option<Entity> {
 
 pub fn roots(world: &mut World) -> Vec<(usize, Entity)> {
     let mut agents =
-        world.query_filtered::<(Entity, &AgentId), (With<Agent>, Without<SpawnedBy>)>();
-    let seats = world.resource::<Seats>();
-    let mut roots = agents
-        .iter(world)
-        .filter_map(|(entity, id)| {
-            let number = seats.number(id)?;
-            Some((number, entity))
-        })
-        .collect::<Vec<_>>();
-    roots.sort_unstable();
-    roots
+        world.query_filtered::<(&AgentId, Entity), (With<Agent>, Without<SpawnedBy>)>();
+    world
+        .resource::<Seats>()
+        .numbered(agents.iter(world))
+        .collect()
 }
 
 /// Resolve a human address without consulting focus. A retired seat never redirects.
 pub fn resolve(world: &mut World, number: usize) -> Option<Entity> {
     let mut agents =
         world.query_filtered::<(Entity, &AgentId), (With<Agent>, Without<SpawnedBy>)>();
-    let id = world
-        .resource::<Seats>()
-        .0
-        .get(number.checked_sub(1)?)?
-        .as_ref()?;
+    let id = world.resource::<Seats>().id(number)?;
     agents
         .iter(world)
         .find_map(|(entity, got)| (got == id).then_some(entity))
@@ -367,10 +357,6 @@ pub fn close(world: &mut World, number: usize) -> Result<(), String> {
     }
     if selected(world) == Some(agent) {
         select(world, next).ok_or("The replacement agent is gone.")?;
-    }
-    // Even a later root with the same AgentId cannot inherit this address.
-    if let Some(slot) = world.resource_mut::<Seats>().0.get_mut(number - 1) {
-        *slot = None;
     }
     world.trigger(Retire { entity: agent });
     world.flush();

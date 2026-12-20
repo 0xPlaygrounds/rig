@@ -49,6 +49,42 @@ fn close_preserves_history_and_never_reassigns_the_address() -> Result<(), Strin
 }
 
 #[test]
+fn replay_without_voice_keeps_closed_numbers_and_skips_children() -> Result<(), String> {
+    let store = MemoryStore::default();
+    let (mut app, _) = session(&store, true);
+    let world = app.world_mut();
+    create(world, "old", 2)?;
+    let api = create(world, "api", 3)?;
+    let id = world.get::<AgentId>(api).ok_or("missing id")?.clone();
+    let child = spawn(world, Origin::ChildOf(api), AgentSpec::default()).map_err(|e| e.to_string())?;
+    world
+        .get_mut::<Conversation>(child)
+        .ok_or("missing child conversation")?
+        .push(message::Message::user("review"));
+    multiplexer::close(world, 2)?;
+    app.update();
+    drop(app);
+
+    let (mut app, _) = app_on(&store);
+    app.add_plugins((
+        AgentPlugin,
+        SessionLogPlugin,
+        rig_harness::roster::RosterPlugin,
+    ));
+    app.finish();
+    app.update();
+    let world = app.world_mut();
+    assert_eq!(world.query::<&SpawnedBy>().iter(world).count(), 1);
+    let next = AgentId("next".into());
+    spawn_root(world, next.clone());
+    let seats = world.resource::<Seats>();
+    assert_eq!(seats.id(2), None);
+    assert_eq!(seats.id(3), Some(&id));
+    assert_eq!(seats.id(4), Some(&next));
+    Ok(())
+}
+
+#[test]
 fn close_selected_tree_moves_right_then_left_and_protects_last_root() -> Result<(), String> {
     let (mut app, _) = session(&MemoryStore::default(), true);
     let world = app.world_mut();

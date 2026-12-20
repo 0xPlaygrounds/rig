@@ -1,34 +1,21 @@
 //! Resolve numbers at receipt and move each return address from the message to its turn.
 
 use rig_harness::prelude::*;
+use rig_harness::roster::{RosterPlugin, Seats};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use tokio::sync::mpsc::UnboundedSender;
 
 pub(super) fn install(app: &mut App) {
-    let mut agents = app.world_mut().query_filtered::<Entity, With<Agent>>();
-    let arrivals = agents.iter(app.world()).collect();
-    app.insert_resource(Roster {
-        arrivals,
-        ..Default::default()
-    })
-    .init_resource::<Reports>()
-    .add_observer(arrived)
-    .add_observer(request)
-    .add_observer(delivered)
-    .add_observer(settled);
-}
-
-#[derive(Resource, Default)]
-struct Roster {
-    arrivals: Vec<Entity>,
-    numbered: Vec<Entity>,
-    next_request: u64,
-}
-
-fn arrived(event: On<Add<Agent>>, mut roster: ResMut<Roster>) {
-    roster.arrivals.push(event.entity);
+    if !app.is_plugin_added::<RosterPlugin>() {
+        app.add_plugins(RosterPlugin);
+    }
+    app.init_resource::<Reports>()
+        .add_observer(request)
+        .add_observer(delivered)
+        .add_observer(settled)
+        .add_observer(disappeared);
 }
 
 #[derive(Event)]
@@ -43,27 +30,22 @@ struct SendRequest {
 
 fn request(
     event: On<Request>,
-    mut roster: ResMut<Roster>,
+    seats: Res<Seats>,
+    mut next_request: Local<u64>,
     mut reports: ResMut<Reports>,
-    roots: Query<(&Name, Has<ActiveTurn>), (With<Agent>, Without<SpawnedBy>)>,
+    roots: Query<(Entity, &AgentId, &Name, Has<ActiveTurn>), (With<Agent>, Without<SpawnedBy>)>,
     questions: Query<(&ForAgent, &Decision), (With<Ask>, Without<Outcome>, Without<SupersededBy>)>,
     mut commands: Commands,
 ) {
-    // Restoring a session adds SpawnedBy after spawning the agents.
-    for agent in std::mem::take(&mut roster.arrivals) {
-        if roots.contains(agent) {
-            roster.numbered.push(agent);
-        }
-    }
     let Request(line, stream) = &*event;
     let id = line.get("id");
     if line.get("list").is_some_and(Value::is_object) {
-        let agents: Vec<_> = roster
-            .numbered
+        let live = roots
             .iter()
-            .enumerate()
-            .filter_map(|(index, &agent)| {
-                let (name, busy) = roots.get(agent).ok()?;
+            .map(|(agent, key, name, busy)| (key, (agent, name, busy)));
+        let agents: Vec<_> = seats
+            .numbered(live)
+            .map(|(number, (agent, name, busy))| {
                 let asking = questions
                     .iter()
                     .any(|(owner, decision)| owner.0 == agent && !decision.is_decided());
@@ -74,7 +56,7 @@ fn request(
                 } else {
                     "idle"
                 };
-                Some(json!({"number":index+1,"name":name.as_str(),"status":status}))
+                json!({"number":number,"name":name.as_str(),"status":status})
             })
             .collect();
         let _ = stream.send(json!({"id":id,"agents":agents}));
@@ -87,11 +69,10 @@ fn request(
         let _ = stream.send(json!({"id":id,"error":"Expected list or send"}));
         return;
     };
-    let target = to
-        .checked_sub(1)
-        .and_then(|index| roster.numbered.get(index))
-        .and_then(|&agent| Some((agent, roots.get(agent).ok()?.0)));
-    let Some((agent, name)) = target else {
+    let target = seats
+        .id(to)
+        .and_then(|wanted| roots.iter().find(|(_, key, ..)| *key == wanted));
+    let Some((agent, _, name, _)) = target else {
         let _ = stream.send(json!({"id":id,"error":format!("Unknown agent {to}")}));
         return;
     };
@@ -99,8 +80,8 @@ fn request(
         let _ = stream.send(json!({"id":id,"error":"Empty message"}));
         return;
     }
-    roster.next_request += 1;
-    let request = format!("r-{}", roster.next_request);
+    *next_request += 1;
+    let request = format!("r-{}", *next_request);
     let author = Author::agent(format!("peer:{from}"), Some(RequestId(request.clone())))
         .titled(format!("peer {from}"));
     let incoming = Incoming::new(text, DeliveryMode::Steer)
@@ -164,6 +145,17 @@ fn settled(
     let text = outcome
         .map(final_text)
         .unwrap_or_else(|| "Turn failed: message not delivered".into());
+    report(tickets, &text);
+}
+
+// Closing an agent despawns its messages and turns without necessarily settling them.
+fn disappeared(event: On<Despawn<ForAgent>>, mut reports: ResMut<Reports>) {
+    if let Some(tickets) = reports.0.remove(&event.entity) {
+        report(tickets, "Turn failed: target disappeared");
+    }
+}
+
+fn report(tickets: Vec<Ticket>, text: &str) {
     for ticket in tickets {
         let _ = ticket.stream.send(json!({"report": {
             "request": ticket.request,
@@ -173,3 +165,6 @@ fn settled(
         }}));
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -2,8 +2,9 @@
 
 pub use crate::multiplexer::selected;
 use crate::multiplexer::{self, root, roots};
-use rig_harness::host::session::{MarkSaved, ResumeWithoutMessages};
 use rig_harness::prelude::*;
+use rig_harness::roster::RosterPlugin;
+pub(crate) use rig_harness::roster::Seats;
 
 use crate::tools::{head, question, tail};
 
@@ -13,53 +14,16 @@ use crate::tools::{head, question, tail};
 #[reflect(Resource, Saved)]
 pub struct LastSent(pub String);
 
-/// One-based, append only: a retired agent leaves its number occupied.
-#[derive(Resource, Reflect, Default)]
-#[reflect(Resource, Saved)]
-pub struct Seats(pub(crate) Vec<Option<AgentId>>);
-
-impl Seats {
-    pub(crate) fn number(&self, id: &AgentId) -> Option<usize> {
-        self.0
-            .iter()
-            .position(|known| known.as_ref() == Some(id))
-            .map(|index| index + 1)
-    }
-
-    fn assign(&mut self, id: &AgentId) {
-        if self.number(id).is_none() {
-            self.0.push(Some(id.clone()));
-        }
-    }
-
-    pub fn label(&self, id: &AgentId, name: &Name) -> Option<String> {
-        let number = self.number(id)?;
-        Some(format!("agent {number} ({name})"))
-    }
-}
-
-/// Restore spawns agents first and links children afterwards. Preserve arrival
-/// order, but wait for those links before assigning startup seats.
-#[derive(Resource, Default)]
-struct Arrivals(Vec<Entity>);
-
 pub fn install(app: &mut App) {
-    app.register_type::<Seats>()
-        .init_resource::<Seats>()
-        .register_type::<LastSent>()
+    if !app.is_plugin_added::<RosterPlugin>() {
+        app.add_plugins(RosterPlugin);
+    }
+    app.register_type::<LastSent>()
         .register_type::<LastQuestion>()
         .init_resource::<LastQuestion>()
         .add_observer(number_question)
-        .init_resource::<Arrivals>()
         .init_resource::<ProjectRoot>()
-        .add_observer(arrived)
-        .add_systems(PostStartup, startup)
-        .add_systems(
-            rig_harness::rig_ecs::Persist,
-            keep_agents_session
-                .before(MarkSaved)
-                .run_if(resource_changed::<Seats>),
-        )
+        .add_systems(PostStartup, restore_titles)
         .add_command(
             "agent",
             "The numbered agents: alone lists them, a number shows one, Ctrl+B lists what else",
@@ -67,28 +31,7 @@ pub fn install(app: &mut App) {
         );
 }
 
-// A new session with only the initial agent still follows Rig's normal policy.
-// Seat assignments survive reload even when no model has been called yet.
-fn keep_agents_session(seats: Res<Seats>, mut commands: Commands) {
-    if seats.0.len() > 1 {
-        commands.insert_resource(ResumeWithoutMessages);
-    }
-}
-
-fn arrived(
-    added: On<Add<Agent>>,
-    roots: Query<&AgentId, Without<SpawnedBy>>,
-    pending: Option<ResMut<Arrivals>>,
-    mut seats: ResMut<Seats>,
-) {
-    if let Some(mut pending) = pending {
-        pending.0.push(added.entity);
-    } else if let Ok(id) = roots.get(added.entity) {
-        seats.assign(id);
-    }
-}
-
-fn startup(world: &mut World) {
+fn restore_titles(world: &mut World) {
     // Name itself is not saved. Restore root titles even when the optional
     // subagents plugin (which normally does this) is absent.
     let mut titles =
@@ -98,27 +41,12 @@ fn startup(world: &mut World) {
             *name = Name::new(title.0.clone());
         }
     }
-    let pending = world.remove_resource::<Arrivals>().unwrap_or_default();
-    let mut roots = world.query_filtered::<(Entity, &AgentId), (With<Agent>, Without<SpawnedBy>)>();
-    world.resource_scope(|world, mut seats: Mut<Seats>| {
-        // Include agents already present when the plugin was installed.
-        for (entity, id) in roots.iter(world) {
-            if !pending.0.contains(&entity) {
-                seats.assign(id);
-            }
-        }
-        for entity in pending.0 {
-            if let Ok((_, id)) = roots.get(world, entity) {
-                seats.assign(id);
-            }
-        }
-    });
 }
 
 pub fn label(world: &World, agent: Entity) -> Option<String> {
-    world
-        .resource::<Seats>()
-        .label(world.get::<AgentId>(agent)?, world.get::<Name>(agent)?)
+    let number = multiplexer::number(world, agent)?;
+    let name = world.get::<Name>(agent)?;
+    Some(format!("agent {number} ({name})"))
 }
 
 pub fn selection(world: &World) -> String {

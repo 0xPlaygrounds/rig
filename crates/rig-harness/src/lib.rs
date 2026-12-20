@@ -49,6 +49,7 @@ pub mod per_call;
 pub mod pick;
 pub mod plugin_data;
 pub mod progress;
+pub mod roster;
 pub mod run;
 pub mod secrets;
 pub mod services;

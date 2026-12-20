@@ -601,23 +601,23 @@ fn tell_turn_end(
     let Ok((id, name)) = roots.get(agent) else {
         return;
     };
-    let Some(label) = seats.label(id, name) else {
+    let Some(number) = seats.number(id) else {
         return;
     };
-    let who = label.replacen("agent", "Agent", 1);
+    let who = format!("Agent {number} ({name})");
     let (shown, told) = match outcome {
         TurnOutcome::Answered(message) => {
             let answer = message.final_answer().unwrap_or_default();
             let (start, total) = tools::part(&answer, 0, 1200);
             // A cut answer says so, and where the rest is read.
-            let rest = match (start.chars().count() < total, seats.number(id)) {
-                (true, Some(number)) => format!(
+            let rest = if start.chars().count() < total {
+                format!(
                     "…\n(The first 1200 of {total} characters. It is the agent's latest \
                      message: read_conversation with agent: {number}, last: 1 gives its \
                      number, and message and from read the rest.)"
-                ),
-                (true, None) => "…".to_owned(),
-                (false, _) => String::new(),
+                )
+            } else {
+                String::new()
             };
             let told = format!(
                 "{FROM_RIG} {who} finished its turn. Tell the person in one short \

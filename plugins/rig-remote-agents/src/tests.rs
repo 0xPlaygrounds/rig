@@ -159,6 +159,26 @@ fn check(test: impl FnOnce() -> io::Result<()>) {
 }
 
 #[test]
+fn closing_before_first_list_never_redirects_a_stale_number() {
+    check(|| {
+        let model = Model::from_stream_turns([reply("unused")]);
+        let mut rig = Rig::new(scratch_dir("ra-retired"), &model);
+        let world = rig.app.world_mut();
+        let closed = spawn_root(world, Name::new("closing")).id();
+        spawn_root(world, Name::new("survivor"));
+        world.trigger(Retire { entity: closed });
+        world.flush();
+        let mut wire = rig.service()?;
+        let list = wire.list(&mut rig)?;
+        assert_eq!(list.pointer("/agents/1/name"), Some(&json!("survivor")));
+        assert_eq!(list.pointer("/agents/1/number"), Some(&json!(3)));
+        assert!(wire.send(&mut rig, 1, 2, "stale")?.get("error").is_some());
+        assert!(rig.app.world().resource::<MessagesSeen>().0.is_empty());
+        Ok(())
+    });
+}
+
+#[test]
 fn roots_only_and_one_final_answer_per_request_even_when_busy() {
     check(|| {
         let model = Model::from_stream_turns([reply("provisional"), reply("final")]);
