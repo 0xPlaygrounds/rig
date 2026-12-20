@@ -321,6 +321,25 @@ pub(super) fn all() -> Vec<Check> {
                  | test(/^tests::a_group_whose_leader_left/)",
             ])],
         ),
+        // Exercise Darwin PTYs and socket shutdown without pulling the whole
+        // launcher suite into a holder-only change.
+        check(
+            "holder-process-tests",
+            vec![cargo(&[
+                "nextest",
+                "run",
+                "--locked",
+                "-p",
+                "rig-hold",
+                "--test",
+                "integration",
+                "--test",
+                "pressure",
+                "--no-fail-fast",
+                "--no-tests",
+                "fail",
+            ])],
+        ),
         // The effect-corpus cells, in the two dependency graphs they must hold
         // in. Each cell replays its cassette and compares the agent's log
         // with its committed golden. The predicate is `package(rig-cassette)`,
@@ -791,7 +810,7 @@ pub(crate) fn job(id: &str) -> &'static str {
         "default-check" => "check-default",
         "kernel-only" => "kernel-only",
         "dependency-floors" => "floors",
-        "process-tests" => "macos",
+        "process-tests" | "holder-process-tests" => "macos",
         id if id.starts_with("guard-") => "compile-guards",
         _ => "wasm",
     }
