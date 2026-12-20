@@ -130,6 +130,12 @@ pub enum Placement {
     /// Rows at the bottom of the screen, under the input box, such as a row
     /// of suggestions; several stack in the order spawned.
     BelowInput(Constraint),
+    /// The whole screen above the [`BelowInput`](Self::BelowInput) panels,
+    /// covering the transcript, input and side panels while leaving panels
+    /// below the input visible; drawn under [`Over`](Self::Over),
+    /// [`Corner`](Self::Corner), [`Within`](Self::Within) and the view's own
+    /// overlays.
+    Cover,
     /// A box centred over the whole screen, drawn over everything but the
     /// view's own overlays (the picker and the completion list).
     Over {
@@ -253,12 +259,13 @@ pub(super) fn below_rows(asked: impl IntoIterator<Item = u16>, mut room: u16) ->
 /// Lays the panels out on `screen`, in the order given, in these steps:
 /// 1. those below the input, stacked at the bottom while what they leave
 ///    keeps the rows the others fit their content in and [`MIN_TRANSCRIPT`];
-/// 2. each side panel takes its side of what is left (one that fits its
+/// 2. a `Cover` panel takes everything above those below the input;
+/// 3. each side panel takes its side of what is left (one that fits its
 ///    content as many rows as that takes);
-/// 3. an `Over` box goes over the screen;
-/// 4. those that take the `Rest` share what is left, and a `Corner` box
+/// 4. an `Over` box goes over the screen;
+/// 5. those that take the `Rest` share what is left, and a `Corner` box
 ///    takes its bottom right corner;
-/// 5. those `Within` another take their column of it, or of a box of
+/// 6. those `Within` another take their column of it, or of a box of
 ///    `boxes` (the picker shown).
 pub(super) fn lay_out<'a>(
     panels: impl Iterator<Item = (Entity, &'a TuiPanel, Option<u16>, Mut<'a, PanelCanvas>)>,
@@ -282,6 +289,7 @@ pub(super) fn lay_out<'a>(
     let total: u16 = below_rows.iter().sum();
     let [mut main, mut below] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(total)]).areas(screen);
+    let above_below = main;
     let mut below_rows = below_rows.into_iter();
     let (mut rest, mut within, mut corners) = (Vec::new(), Vec::new(), Vec::new());
     let mut areas: Vec<(Entity, Rect)> = boxes.to_vec();
@@ -300,6 +308,7 @@ pub(super) fn lay_out<'a>(
                 corners.push((entity, (width, height), canvas));
                 continue;
             }
+            Placement::Cover => above_below,
             Placement::Over { width, height } => screen.centered(width, height),
             Placement::BelowInput(_) => {
                 let rows = below_rows.next().unwrap_or(0);

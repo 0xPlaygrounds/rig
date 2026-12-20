@@ -909,12 +909,14 @@ pub(crate) fn render(
         .iter()
         .find(|(_, c, _)| !c.in_input())
         .map(|(e, ..)| e);
-    // The panels at the sides, then the boxes over the screen, then those
-    // within another, those within the picker over it.
+    // The panels at the sides, then a full cover above `BelowInput`, then
+    // the boxes over the screen, then those within another, those within
+    // the picker over it.
     let layer = |panel: &TuiPanel| match panel.placement {
-        Placement::Over { .. } | Placement::Corner { .. } => 1,
-        Placement::Within { panel, .. } if Some(panel) == picker => 3,
-        Placement::Within { .. } => 2,
+        Placement::Cover => 1,
+        Placement::Over { .. } | Placement::Corner { .. } => 2,
+        Placement::Within { panel, .. } if Some(panel) == picker => 4,
+        Placement::Within { .. } => 3,
         _ => 0,
     };
     let keyed = state
@@ -924,7 +926,7 @@ pub(crate) fn render(
     let mut panels: Vec<_> = panels.iter().collect();
     let order = |entity| panel::spawn_order(ticks.this_run(), &spawns, entity);
     panels.sort_by_key(|(entity, panel, _)| (layer(panel), order(*entity)));
-    let split = panels.partition_point(|(_, panel, _)| layer(panel) < 3);
+    let split = panels.partition_point(|(_, panel, _)| layer(panel) < 4);
     let (under, over_picker) = panels.split_at(split);
     // The question the editor with the keys holds the answer to.
     let edit = state.answering().and_then(|ask| choices.shown(ask));
