@@ -33,6 +33,7 @@ use rig_tui::crossterm::event::{Event, KeyEventKind};
 use rig_tui::ratatui::layout::Rect;
 use rig_tui::ratatui::style::{Modifier, Style};
 use rig_tui::ratatui::text::Line;
+use rig_tui::ratatui::widgets::{Clear, Widget};
 use rig_tui::{
     ForwardInput, InputContext, InputSystems, KeyFocus, KeyInput, KeyPress, PanelCanvas,
     PendingInput, Placement, RequestRedraw, Theme, TuiKeys, TuiPanel, TuiSystems,
@@ -91,7 +92,10 @@ impl Default for WorkspacePrefix {
 ///
 /// A workspace that is not on screen holds no open socket connection.
 #[derive(Resource, Default)]
-pub struct ActiveWorkspace(Option<Workspace>);
+pub struct ActiveWorkspace {
+    pane: Option<Workspace>,
+    pending_cycle: Option<PendingCycle>,
+}
 
 struct Workspace {
     // One peer selection survives all transports opened for this pane.
@@ -146,25 +150,25 @@ impl Workspace {
 impl ActiveWorkspace {
     /// The workspace currently shown, or `None` when viewing the local Rig.
     pub fn target(&self) -> Option<&WorkspaceTarget> {
-        self.0.as_ref().map(|pane| &pane.target)
+        self.pane.as_ref().map(|pane| &pane.target)
     }
 
     /// Whether a remote or held workspace is currently shown on screen.
     pub fn is_shown(&self) -> bool {
-        self.0.is_some()
+        self.pane.is_some()
     }
 
     /// Whether the active workspace connection is currently open.
     pub fn is_connected(&self) -> bool {
         matches!(
-            self.0.as_ref().map(|p| &p.link),
+            self.pane.as_ref().map(|p| &p.link),
             Some(Link::Stream(_, None))
         )
     }
 
     /// Connection status or a latched input refusal, if any.
     pub fn status(&self) -> Option<&str> {
-        self.0.as_ref()?.status()
+        self.pane.as_ref()?.status()
     }
 
     /// Switches the active view to `target`, closing any prior connection.
@@ -174,7 +178,7 @@ impl ActiveWorkspace {
 
     fn select(&mut self, target: WorkspaceTarget, peers: &[RemotePeerWorkspaces]) {
         let binding = self
-            .0
+            .pane
             .as_ref()
             .filter(|shown| target.peer().is_some() && shown.target.peer() == target.peer())
             .map(|shown| shown.binding.clone())
@@ -185,7 +189,8 @@ impl ActiveWorkspace {
         {
             let _ = binding.set(peer.peer.id.clone());
         }
-        self.0 = Some(Workspace {
+        self.pending_cycle = None;
+        self.pane = Some(Workspace {
             binding,
             link: Link::Opening(format!("Connecting to {target}...")),
             target,
@@ -196,9 +201,9 @@ impl ActiveWorkspace {
         });
     }
 
-    /// Returns to the local Rig, closing any open connection immediately.
+    /// Returns to the local Rig, cancelling any connection or pending navigation.
     pub fn show_local(&mut self) {
-        self.0 = None;
+        *self = Self::default();
     }
 }
 
@@ -238,8 +243,6 @@ struct DiscoveryState {
     in_flight: Option<Receiver<RemoteDiscovery>>,
     /// Agents waiting for a `/workspace` listing notice once discovery completes.
     pending_list_notices: Vec<Entity>,
-    /// Deferred `/workspace next` or `/workspace prev` waiting for cold discovery.
-    pending_cycle: Option<PendingCycle>,
 }
 
 impl DiscoveryState {
@@ -290,7 +293,20 @@ impl Plugin for WorkspacesPlugin {
             )
             .add_observer(return_to_agent)
             .add_systems(Startup, load_prefix_setting)
-            .add_systems(TuiKeys, cancel_pending_cycle.before(InputSystems::Filter))
+            // A public show or menu switch may precede the next key in a
+            // batch. Assign the cover its focus before dispatch, not on draw.
+            .add_systems(
+                TuiKeys,
+                (
+                    cancel_pending_cycle,
+                    place_workspace_panel.run_if(
+                        |active: Res<ActiveWorkspace>, focus: Res<KeyFocus>| {
+                            active.is_shown() && focus.0.is_none()
+                        },
+                    ),
+                )
+                    .before(InputSystems::Filter),
+            )
             .add_systems(
                 TuiKeys,
                 workspace_keys
@@ -310,15 +326,15 @@ impl Plugin for WorkspacesPlugin {
 }
 
 // A delayed discovery result must never redirect an editor mid-draft.
-fn cancel_pending_cycle(input: Res<PendingInput>, mut discovery: ResMut<DiscoveryState>) {
-    if discovery.pending_cycle.is_some()
+fn cancel_pending_cycle(input: Res<PendingInput>, mut active: ResMut<ActiveWorkspace>) {
+    if active.pending_cycle.is_some()
         && input.0.iter().any(|event| match event {
             KeyInput::Event(Event::Key(key)) => key.kind != KeyEventKind::Release,
             KeyInput::Event(Event::Paste(_)) | KeyInput::Action(_) => true,
             _ => false,
         })
     {
-        discovery.pending_cycle = None;
+        active.pending_cycle = None;
     }
 }
 
@@ -329,12 +345,10 @@ fn return_to_agent(
     agents: Query<(), With<Agent>>,
     panes: Query<(), With<WorkspacePane>>,
     mut focus: ResMut<KeyFocus>,
-    mut discovery: ResMut<DiscoveryState>,
     mut active: ResMut<ActiveWorkspace>,
 ) {
     if agents.contains(event.entity) {
         dismiss_list(&lists, &mut commands);
-        discovery.pending_cycle = None;
         active.show_local();
         // A paste can arrive before the panel is removed in PostUpdate.
         if focus.0.is_some_and(|entity| panes.contains(entity)) {
@@ -399,7 +413,7 @@ fn workspace_command(
         }
         let loading = discovery.ensure_in_flight(&rig_home, wake.as_deref());
         if active.is_shown() {
-            discovery.pending_cycle = None;
+            active.pending_cycle = None;
             let local = list_local_workspaces(&rig_home);
             let mut picker = Picker::new("Workspaces")
                 .for_agent(args.agent)
@@ -440,7 +454,7 @@ fn workspace_command(
         }
     };
     dismiss_list(&lists, &mut commands);
-    discovery.pending_cycle = None;
+    active.pending_cycle = None;
     if let Some(target) = target {
         active.select(target, &discovery.remote);
     } else if sub == "local" {
@@ -450,7 +464,7 @@ fn workspace_command(
         let local = list_local_workspaces(&rig_home);
         let loading = discovery.ensure_in_flight(&rig_home, wake.as_deref());
         if loading && local.is_empty() && discovery.remote.iter().all(|p| p.names.is_empty()) {
-            discovery.pending_cycle = Some(PendingCycle {
+            active.pending_cycle = Some(PendingCycle {
                 agent: args.agent,
                 forward,
             });
@@ -606,7 +620,7 @@ fn poll_discovery(
     discovery.in_flight = None;
     // Never present a different endpoint under the alias of the visible
     // terminal. A fresh local selection may resolve the alias again.
-    if let Some(pane) = &active.0
+    if let Some(pane) = &active.pane
         && let Some(alias) = pane.target.peer()
         && let Some(entry) = result
             .peers
@@ -623,8 +637,7 @@ fn poll_discovery(
             entry.error = Some("peer identity changed; return to local Rig and list again".into());
         }
     }
-    let needs_local =
-        !discovery.pending_list_notices.is_empty() || discovery.pending_cycle.is_some();
+    let needs_local = !discovery.pending_list_notices.is_empty() || active.pending_cycle.is_some();
     let local = if needs_local {
         list_local_workspaces(&rig_home_root(home.as_deref()))
     } else {
@@ -664,7 +677,7 @@ fn poll_discovery(
     } else {
         discovery.remote = result.peers;
     }
-    if let Some(pending) = discovery.pending_cycle.take() {
+    if let Some(pending) = active.pending_cycle.take() {
         if step_cycle(&local, &discovery.remote, &mut active, pending.forward) {
             redraw.write(RequestRedraw);
         } else if let Some(err) = result.error.as_deref() {
@@ -696,7 +709,7 @@ fn workspace_keys(
     panes: Query<(), With<WorkspacePane>>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    let Some(active) = active.0.as_mut() else {
+    let Some(active) = active.pane.as_mut() else {
         // Local input can follow the switch in the same batch, before the
         // cover is removed at draw time. Only give up our own focus.
         if focus.0.is_some_and(|panel| panes.contains(panel)) {
@@ -773,7 +786,7 @@ fn poll_workspace(
     mut notices: MessageWriter<Notice>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    let Some(pane) = active.0.as_mut() else {
+    let Some(pane) = active.pane.as_mut() else {
         return;
     };
     let agent = shown.and_then(|s| s.0);
@@ -837,7 +850,6 @@ fn poll_workspace(
 /// Spawns or despawns the [`Placement::Cover`] panel and coordinates [`KeyFocus`].
 fn place_workspace_panel(
     mut active: ResMut<ActiveWorkspace>,
-    mut discovery: ResMut<DiscoveryState>,
     questions: Query<&rig_tui::PickerInput>,
     lists: Query<Entity, With<WorkspaceList>>,
     panels: Query<(Entity, &WorkspacePane, Option<&WakeAt>)>,
@@ -846,11 +858,10 @@ fn place_workspace_panel(
 ) {
     // Inline questions own the main editor, which a Cover would hide.
     if questions.iter().any(rig_tui::PickerInput::in_input) {
-        discovery.pending_cycle = None;
         active.show_local();
     }
     let existing = panels.iter().next();
-    let Some(pane) = active.0.as_ref() else {
+    let Some(pane) = active.pane.as_ref() else {
         dismiss_list(&lists, &mut commands);
         if let Some((entity, ..)) = existing {
             if focus.0 == Some(entity) {
@@ -903,7 +914,7 @@ fn draw_workspace_panel(
     mut active: ResMut<ActiveWorkspace>,
     mut panels: Query<&mut PanelCanvas, With<WorkspacePane>>,
 ) {
-    let Some(pane) = active.0.as_mut() else {
+    let Some(pane) = active.pane.as_mut() else {
         return;
     };
     let Some(mut canvas) = panels.iter_mut().next() else {
@@ -942,6 +953,7 @@ fn draw_workspace_panel(
                     .bg(t.panel_surface)
                     .add_modifier(Modifier::BOLD)
             });
+        Clear.render(banner_area, buf);
         buf.set_style(banner_area, style);
         buf.set_line(
             area.x,
