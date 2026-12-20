@@ -158,10 +158,6 @@ mod unix {
                 }
             }
         }
-
-        fn stop_requested(&self) -> bool {
-            self.stop_requested.load(Ordering::SeqCst)
-        }
     }
 
     impl Drop for SignalGuard {
@@ -213,27 +209,8 @@ mod unix {
 
         /// Attempt to write buffered outbound bytes without blocking.
         fn flush_nonblocking(&mut self) {
-            while !self.out_queue.is_empty() {
-                let (front, _) = self.out_queue.as_slices();
-                if front.is_empty() {
-                    self.out_queue.make_contiguous();
-                    continue;
-                }
-                match self.stream.write(front) {
-                    Ok(0) => {
-                        self.hang_up();
-                        break;
-                    }
-                    Ok(written) => {
-                        self.out_queue.drain(..written);
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(_) => {
-                        self.hang_up();
-                        break;
-                    }
-                }
+            if flush(&mut self.out_queue, |bytes| self.stream.write(bytes)).is_err() {
+                self.hang_up();
             }
         }
 
@@ -253,6 +230,15 @@ mod unix {
             self.out_queue.extend(frame);
             self.flush_nonblocking();
         }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Phase {
+        Running,
+        Grace(Instant),
+        Killed,
+        Draining(i32, Instant),
+        Flushing(i32, Instant),
     }
 
     /// Pending same-size repaint bounce target.
@@ -372,14 +358,9 @@ mod unix {
         let mut clients: Vec<Client> = Vec::new();
         let mut pty_in_buf: VecDeque<u8> = VecDeque::new();
         let mut pending_bounce: Option<PendingBounce> = None;
-        let mut stop_kill_deadline: Option<Instant> = None;
-        let mut stop_killed = false;
-        let mut child_exit: Option<i32> = None;
+        use Phase::{Draining, Flushing, Grace, Killed, Running};
+        let mut phase = Running;
         let mut pty_eof = false;
-        let mut exit_drain_deadline: Option<Instant> = None;
-        let mut exit_broadcast_sent = false;
-        let mut flush_deadline: Option<Instant> = None;
-
         let mut fds = Vec::new();
 
         loop {
@@ -394,32 +375,24 @@ mod unix {
                 let _ = pty.resize(cols, rows);
             }
 
-            // Escalate graceful stop from SIGHUP to SIGKILL after grace.
-            if let Some(deadline) = stop_kill_deadline
-                && !stop_killed
-                && child_exit.is_none()
+            if let Grace(deadline) = phase
                 && now >= deadline
             {
                 pty.kill_all();
-                stop_killed = true;
+                phase = Killed;
             }
-
             // During grace the unreaped leader pins the session ID even if it
             // exits before a job that ignored SIGHUP.
-            let in_grace = stop_kill_deadline.is_some() && !stop_killed;
-            if child_exit.is_none()
-                && (!in_grace || (pty_eof && !pty.has_jobs()))
-                && let Some(code) = pty.try_wait_code()?
-            {
-                child_exit = Some(code);
-                exit_drain_deadline = Some(now + EXIT_DRAIN_TIMEOUT);
+            let can_reap = match phase {
+                Running | Killed => true,
+                Grace(_) => pty_eof && !pty.has_jobs(),
+                Draining(..) | Flushing(..) => false,
+            };
+            if can_reap && let Some(code) = pty.try_wait_code()? {
+                phase = Draining(code, now + EXIT_DRAIN_TIMEOUT);
             }
-
-            // Once child has exited and PTY is drained (EOF or drain deadline),
-            // broadcast the exit frame to attached clients and flush.
-            if let Some(code) = child_exit
-                && !exit_broadcast_sent
-                && (pty_eof || exit_drain_deadline.is_some_and(|d| now >= d))
+            if let Draining(code, deadline) = phase
+                && (pty_eof || now >= deadline)
             {
                 let mut exit_wire = Vec::with_capacity(5);
                 encode_server_frame(&ServerFrame::Exit(code), &mut exit_wire);
@@ -430,19 +403,16 @@ mod unix {
                         client.state = ClientState::Closed;
                     }
                 }
-                exit_broadcast_sent = true;
-                flush_deadline = Some(now + EXIT_FLUSH_TIMEOUT);
+                phase = Flushing(code, now + EXIT_FLUSH_TIMEOUT);
             }
-
             clients.retain(|c| c.state != ClientState::Closed);
-
-            // Finish once exit frame has been broadcast and flushed (or timed out).
-            if exit_broadcast_sent {
-                let any_pending = clients.iter().any(|c| !c.out_queue.is_empty());
-                if !any_pending || flush_deadline.is_some_and(|d| now >= d) {
-                    return Ok(child_exit.unwrap_or(0));
-                }
+            if let Flushing(code, deadline) = phase
+                && (now >= deadline || clients.iter().all(|c| c.out_queue.is_empty()))
+            {
+                return Ok(code);
             }
+            let accepting = !matches!(phase, Flushing(..));
+            let live = matches!(phase, Running | Grace(_) | Killed);
 
             // A closed sender with unread input must stay until the PTY drains.
             // Backpressure new connections too while such senders are waiting.
@@ -452,8 +422,8 @@ mod unix {
                     .filter(|c| c.state == ClientState::Draining)
                     .count()
                     >= 16;
-            let listen = !exit_broadcast_sent && !draining;
-            let poll_pty = !pty_eof && !exit_broadcast_sent;
+            let listen = accepting && !draining;
+            let poll_pty = !pty_eof && accepting;
             fds.clear();
             fds.extend([
                 slot(Some(signals.fd()), true, false),
@@ -461,11 +431,11 @@ mod unix {
                 slot(
                     poll_pty.then_some(pty.master_fd()),
                     true,
-                    !pty_in_buf.is_empty() && child_exit.is_none(),
+                    !pty_in_buf.is_empty() && live,
                 ),
             ]);
             fds.extend(clients.iter().map(|client| {
-                let read = !exit_broadcast_sent && client.can_read(pty_in_buf.len());
+                let read = accepting && client.can_read(pty_in_buf.len());
                 let write = !client.out_queue.is_empty();
                 // Observe a hangup even while paused, but only once.
                 let watch = read || write || client.state != ClientState::Draining;
@@ -475,9 +445,10 @@ mod unix {
 
             let timeout = [
                 pending_bounce.as_ref().map(|b| b.deadline),
-                stop_kill_deadline.filter(|_| !stop_killed && child_exit.is_none()),
-                exit_drain_deadline.filter(|_| !exit_broadcast_sent),
-                flush_deadline,
+                match phase {
+                    Running | Killed => None,
+                    Grace(d) | Draining(_, d) | Flushing(_, d) => Some(d),
+                },
             ]
             .into_iter()
             .flatten()
@@ -494,17 +465,14 @@ mod unix {
             if signal.revents & libc::POLLIN != 0 {
                 signals.drain_pipe();
             }
-            if control_fds.iter().any(|p| p.revents != 0)
+            let stop = control_fds.iter().any(|p| p.revents != 0)
                 && control.serve(
                     &admin,
                     clients.iter().any(|c| c.state == ClientState::Attached),
-                )
-            {
-                signals.stop_requested.store(true, Ordering::SeqCst);
-            }
-            if signals.stop_requested() && stop_kill_deadline.is_none() && child_exit.is_none() {
+                );
+            if matches!(phase, Running) && (stop || signals.stop_requested.load(Ordering::SeqCst)) {
                 pty.hang_up();
-                stop_kill_deadline = Some(Instant::now() + config.stop_grace);
+                phase = Grace(Instant::now() + config.stop_grace);
             }
 
             // Accept new clients.
@@ -586,7 +554,7 @@ mod unix {
                 }
             }
 
-            if !pty_in_buf.is_empty() && child_exit.is_none() {
+            if !pty_in_buf.is_empty() && live {
                 flush_pty_input(&mut pty, &mut pty_in_buf);
             }
         }
@@ -697,26 +665,31 @@ mod unix {
         });
     }
 
-    fn flush_pty_input(pty: &mut PtyChild, pty_in_buf: &mut VecDeque<u8>) {
-        while !pty_in_buf.is_empty() {
-            let (front, _) = pty_in_buf.as_slices();
-            if front.is_empty() {
-                pty_in_buf.make_contiguous();
-                continue;
-            }
-            match pty.write_nonblocking(front) {
-                Ok(0) => break,
+    fn flush_pty_input(pty: &mut PtyChild, queue: &mut VecDeque<u8>) {
+        if let Err(err) = flush(queue, |bytes| pty.write_nonblocking(bytes))
+            && err.kind() != io::ErrorKind::WriteZero
+        {
+            queue.clear();
+        }
+    }
+
+    fn flush(
+        queue: &mut VecDeque<u8>,
+        mut write: impl FnMut(&[u8]) -> io::Result<usize>,
+    ) -> io::Result<()> {
+        while !queue.is_empty() {
+            let (front, back) = queue.as_slices();
+            match write(if front.is_empty() { back } else { front }) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(n) => {
-                    pty_in_buf.drain(..n);
+                    queue.drain(..n);
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => {
-                    pty_in_buf.clear();
-                    break;
-                }
+                Err(err) => return Err(err),
             }
         }
+        Ok(())
     }
 }
 
