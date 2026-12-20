@@ -128,7 +128,7 @@ fn incomplete_frames_wait_on_streams_but_fail_at_eof() {
 }
 
 #[test]
-fn compaction_preserves_a_partial_header_after_a_maximum_payload() {
+fn a_maximum_payload_leaves_the_next_partial_header_intact() {
     let mut decoder = FrameDecoder::new();
     let frame = ServerFrame::Output(vec![42; MAX_FRAME_LEN]);
     let mut wire = Vec::new();
@@ -142,6 +142,28 @@ fn compaction_preserves_a_partial_header_after_a_maximum_payload() {
     assert_eq!(decoder.next_server_frame(), Ok(Some(ServerFrame::Exit(1))));
     assert!(decoder.buf.is_empty());
     assert!(!decoder.has_buffered_bytes());
+}
+
+#[test]
+fn a_wrapped_frame_commits_only_when_complete() {
+    let wire = [TAG_DATA, 3, 0, 0, 0, 7, 8, 9];
+    for split in 1..wire.len() {
+        let mut decoder = FrameDecoder::new();
+        decoder.buf.reserve(wire.len());
+        let pad = decoder.buf.capacity() - split;
+        decoder.buf.resize(pad, 0);
+        let (first, rest) = wire.split_at(split);
+        decoder.push(first);
+        decoder.buf.drain(..pad);
+        assert_eq!(decoder.next_server_frame(), Ok(None));
+        decoder.push(rest);
+        assert!(!decoder.buf.as_slices().1.is_empty());
+        assert_eq!(
+            decoder.next_server_frame(),
+            Ok(Some(ServerFrame::Output(vec![7, 8, 9])))
+        );
+        assert!(!decoder.has_buffered_bytes());
+    }
 }
 
 #[test]

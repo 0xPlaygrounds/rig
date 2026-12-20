@@ -9,6 +9,7 @@
 //!   - `0x00 u32le(len) bytes`: output bytes from the program.
 //!   - `0x02 i32le(code)`: program exit code, followed by socket close.
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 
 use thiserror::Error;
@@ -185,8 +186,7 @@ pub fn read_server_frame<R: Read>(reader: &mut R) -> io::Result<Option<ServerFra
 /// Incremental decoder for streaming reads on non-blocking sockets.
 #[derive(Debug, Default)]
 pub struct FrameDecoder {
-    buf: Vec<u8>,
-    pos: usize,
+    buf: VecDeque<u8>,
 }
 
 impl FrameDecoder {
@@ -197,12 +197,12 @@ impl FrameDecoder {
 
     /// Append newly read bytes to the internal buffer.
     pub fn push(&mut self, bytes: &[u8]) {
-        self.buf.extend_from_slice(bytes);
+        self.buf.extend(bytes);
     }
 
     /// Whether unparsed bytes remain in the buffer.
     pub fn has_buffered_bytes(&self) -> bool {
-        self.pos < self.buf.len()
+        !self.buf.is_empty()
     }
 
     fn next_frame<T>(
@@ -211,34 +211,33 @@ impl FrameDecoder {
         data: impl FnOnce(Vec<u8>) -> T,
         command: impl FnOnce([u8; 4]) -> T,
     ) -> Result<Option<T>, ProtocolError> {
-        let Some((&tag, rest)) = self.buf.get(self.pos..).and_then(|s| s.split_first()) else {
+        // Peek across the ring boundary. Making the buffer contiguous for
+        // each frame would rotate the entire backlog on a full queue.
+        let mut bytes = self.buf.iter().copied();
+        let Some(tag) = bytes.next() else {
             return Ok(None);
         };
         let payload = is_data(tag, control)?;
-        let Some((&word, tail)) = rest.split_first_chunk::<4>() else {
+        let [Some(a), Some(b), Some(c), Some(d)] = std::array::from_fn(|_| bytes.next()) else {
             return Ok(None);
         };
-        let (frame, len) = if payload {
-            let len = data_len(word)?;
-            let Some(bytes) = tail.get(..len) else {
-                return Ok(None);
-            };
-            (data(bytes.to_vec()), len)
-        } else {
-            (command(word), 0)
-        };
-
-        // Commit only complete frames. Compact only when discarded bytes pay
-        // for moving the remaining suffix.
-        self.pos += 5 + len;
-        if self.pos == self.buf.len() {
-            self.buf.clear();
-            self.pos = 0;
-        } else if self.pos >= 4096 && self.pos >= self.buf.len() - self.pos {
-            self.buf.drain(..self.pos);
-            self.pos = 0;
+        let word = [a, b, c, d];
+        if !payload {
+            self.buf.drain(..5);
+            return Ok(Some(command(word)));
         }
-        Ok(Some(frame))
+        let len = data_len(word)?;
+        if bytes.len() < len {
+            return Ok(None);
+        }
+        self.buf.drain(..5);
+        let (front, back) = self.buf.as_slices();
+        let first = len.min(front.len());
+        let mut out = Vec::with_capacity(len);
+        out.extend_from_slice(front.split_at(first).0);
+        out.extend_from_slice(back.split_at(len - first).0);
+        self.buf.drain(..len);
+        Ok(Some(data(out)))
     }
 
     /// Decode the next complete [`ClientFrame`], if buffered.
