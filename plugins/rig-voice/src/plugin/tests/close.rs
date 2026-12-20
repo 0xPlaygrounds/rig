@@ -97,17 +97,8 @@ fn close_rejects_missing_stale_and_in_flight_requests_without_switching() -> Res
         assert!(!reply.starts_with("Closed"), "{reply}");
         assert_eq!(workspaces::roots(world).len(), 2);
     }
-    run_chosen(first, "orchestrator close").apply(world);
-    let delayed = world
-        .query::<&rig_harness::pick::Picker>()
-        .single(world)
-        .map_err(|why| why.to_string())?
-        .items
-        .iter()
-        .find(|row| row.label.contains("api"))
-        .ok_or("missing picker item")?
-        .command
-        .clone();
+    // A close asked for earlier and run late names its workspace by number.
+    let delayed = "orchestrator close 2";
     let prompt = tools::call(world, "send_prompt", &json!({"agent":2,"text":"work"}));
     assert!(prompt.starts_with("Sent"));
     assert!(close(world, 2).contains("stop"));

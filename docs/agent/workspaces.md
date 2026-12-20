@@ -2,13 +2,13 @@
 
 `rig_voice::WorkspacesPlugin` provides the terminal controls. `VoicePlugin` includes it. The keyboard and the voice operator control the same agents in one ECS world.
 
-## Move between agents
+## Find and use the commands
 
-- The workspace bar sits in its own row under the input. It lists every live workspace by number and name, with `●` for work in its tree, `*` for a turn that finished while it was off screen and `?qN` for an open question. A second row lists the agents of the current workspace that are shown, working or asking.
-- **F6** and **F7** move to the previous and next workspace. **Shift+F6** and **Shift+F7** move between the agents inside the current workspace, in spawn order, the orchestrator first.
-- **F8** (`/orchestrator attention`) goes to the next workspace that needs you: one with an open question first, then one that finished unseen. **Shift+F8** (`/orchestrator last`) returns to the workspace shown before. A closed workspace is never returned to.
-- `/orchestrator send 2 TEXT` sends work to workspace 2 without moving the view, as the voice operator's `send_prompt` does.
-- A question or a finished turn in a workspace that is not on screen asks the terminal for a desktop notification once. Set `notify = false` under `[workspaces]` to turn that off.
+- Press **Ctrl+B**. A list opens in the bottom right corner with every workspace command and its key. Press the key, or move with the arrows and press Enter. Esc closes it. Nothing else needs to be remembered; the hints over an empty input say `Ctrl+B commands`.
+- The bar on the last row is always there. It shows the workspace on screen and its sub-agents that are shown, working or asking, the one on screen highlighted, and after a `│` the other workspaces with `●` for work, `*` for a turn that finished off screen and `?qN` for an open question.
+- `[` and `]` move between the agents of a workspace, `{` and `}` between workspaces, `T` and `W` choose one from a list, `a` goes to the next workspace that needs you and Backspace returns to the one shown before.
+- `w` makes a workspace: type its name, and a directory after it if it is not the first workspace's. `s` sends work to a workspace without moving the view.
+- A command that cannot be done now is dim in the list and says why in the bar. The F-keys of earlier builds still work.
 
 ## Rename an agent
 
@@ -19,7 +19,7 @@
 
 ## Close an agent
 
-- Press **F9** or run `/orchestrator close` to choose a numbered agent. The selection starts on the current workspace. Enter closes it; Esc cancels. Use `/orchestrator close 2` to address a workspace directly, even in the background.
+- Press **Ctrl+B x** or **F9**, or run `/orchestrator close`, to close the workspace on screen. It asks first: `y` closes it, `n` or Esc cancels. Use `/orchestrator close 2` to address a workspace directly, even in the background.
 - Say **“Close agent two.”** The operator calls `close_agent` with the explicit number. This is not `stop_turn`, `/quit` or deletion of the session.
 - A number identifies a top-level orchestrator. Closing it retires the whole idle tree, including finished workers. If you are viewing a worker, the picker highlights its **orchestrator**, not just that worker. `/agents --all` lists retained agents, not retired ones.
 - A refusal leaves the tree and focus intact. Resolve outstanding questions, send or clear drafts, and wait for pending work or explicitly stop it before retrying. Closing never implies permission to stop work. The last workspace stays open.

@@ -63,8 +63,7 @@ pub fn install(app: &mut App) {
         .add_command("orchestrators", "List numbered orchestrators", list)
         .add_command(
             "orchestrator",
-            "Show N, next, prev, last, attention, tab-next, tab-prev, send N TEXT, close [N], \
-             rename [N] NAME or new [dir] [name] [model]",
+            "Workspaces and their agents: a number shows one, Ctrl+B lists what else",
             change,
         );
 }
@@ -171,7 +170,7 @@ pub fn close(world: &mut World, number: usize) -> Result<String, String> {
 }
 
 /// Send `text` to the orchestrator `number` without moving the view.
-fn send(world: &mut World, number: usize, text: &str) -> Result<String, String> {
+pub(crate) fn send(world: &mut World, number: usize, text: &str) -> Result<String, String> {
     let agent = workspaces::resolve(world, number).ok_or_else(|| unknown(world, number))?;
     workspaces::send(world, agent, text).map_err(|why| format!("Not sent: {why}."))?;
     let who = label(world, agent).unwrap_or_default();
@@ -186,7 +185,7 @@ pub fn rename(world: &mut World, number: usize, name: &str) -> Result<String, St
 }
 
 /// Rename the agent on screen, which may be a sub-agent.
-fn rename_shown(world: &mut World, name: &str) -> Result<String, String> {
+pub(crate) fn rename_shown(world: &mut World, name: &str) -> Result<String, String> {
     let shown = world.resource::<ShownAgent>().0;
     let agent = shown.ok_or("No agent is shown.")?;
     if root(world, agent) == Some(agent)
@@ -198,25 +197,6 @@ fn rename_shown(world: &mut World, name: &str) -> Result<String, String> {
     }
     let name = workspaces::rename(world, agent, name)?;
     Ok(format!("Renamed this sub-agent to {name}."))
-}
-
-/// Rows carry stable addresses, not positions: recheck liveness and work on Enter.
-fn close_picker(world: &mut World) {
-    let mut picker = rig_harness::pick::Picker::new("Close an agent · Esc cancels")
-        .body("Closes the agent and its idle sub-agents. Saved conversations stay in history.");
-    let current = selected(world);
-    let open = questions(world);
-    for (number, agent) in roots(world) {
-        if current == Some(agent) {
-            picker.selected = picker.items.len();
-        }
-        let who = label(world, agent).unwrap_or_default();
-        picker = picker.item(
-            format!("{who} · {}", state(world, agent, &open)),
-            format!("orchestrator close {number}"),
-        );
-    }
-    world.spawn(picker);
 }
 
 /// Dispatcher effect IDs start over on reload. Numbers in the voice log must not.
@@ -277,7 +257,7 @@ pub fn questions(world: &mut World) -> Vec<Question> {
         .collect()
 }
 
-fn state(world: &World, entity: Entity, open: &[Question]) -> &'static str {
+pub(crate) fn state(world: &World, entity: Entity, open: &[Question]) -> &'static str {
     if open
         .iter()
         .any(|q| q.agent == Some(entity) || q.root == Some(entity))
@@ -418,11 +398,11 @@ fn list(In(args): In<CommandArgs>, world: &mut World) {
 fn change(In(args): In<CommandArgs>, world: &mut World) {
     let words: Vec<_> = args.args.split_whitespace().collect();
     let result = match words.as_slice() {
+        // An action with what it acts on.
         ["new", rest @ ..] if rest.len() <= 3 => {
             let arg = |n: usize| rest.get(n).copied().unwrap_or_default();
             create(world, arg(0), arg(1), arg(2))
         }
-        ["close"] => return close_picker(world),
         ["close", number] => number
             .parse()
             .map_err(|_| unknown(world, number))
@@ -435,25 +415,7 @@ fn change(In(args): In<CommandArgs>, world: &mut World) {
                 .map_err(|_| unknown(world, number))
                 .and_then(|n| rename(world, n, &name))
         }
-        ["rename", name @ ..] => rename_shown(world, &name.join(" ")),
-        [way @ ("next" | "prev")] => {
-            workspaces::cycle(world, *way == "next");
-            return;
-        }
-        // Moving the view says where it went by showing it.
-        ["last"] => match workspaces::last(world) {
-            Ok(_) => return,
-            Err(why) => Err(why),
-        },
-        ["attention"] => match workspaces::attention(world) {
-            Ok(_) => return,
-            Err(why) => Err(why),
-        },
-        [way @ ("tab-next" | "tab-prev")] => match workspaces::cycle_tab(world, *way == "tab-next")
-        {
-            Ok(_) => return,
-            Err(why) => Err(why),
-        },
+        ["rename", name @ ..] if !name.is_empty() => rename_shown(world, &name.join(" ")),
         ["send", number, _, ..] => {
             // The text as typed, not its words joined again.
             let rest = args.args.trim_start();
@@ -464,15 +426,27 @@ fn change(In(args): In<CommandArgs>, world: &mut World) {
                 .map_err(|_| unknown(world, number))
                 .and_then(|n| send(world, n, text))
         }
-        [number] => number
-            .parse()
-            .map_err(|_| unknown(world, number))
-            .and_then(|n| switch(world, n)),
-        _ => Err(
-            "Use /orchestrator N|next|prev|last|attention|tab-next|tab-prev|send N TEXT|close \
-             [N]|rename [N] NAME or /orchestrator new [dir] [name] [model]."
-                .into(),
-        ),
+        [word] => match (word.parse::<usize>(), crate::menu::named(word)) {
+            (Ok(number), _) => switch(world, number),
+            // An action alone, as its key does it: what it asks next shows
+            // in the corner, and what it says in the bar.
+            (Err(_), Some(action)) => {
+                let next = crate::menu::act(world, action);
+                match world.get_resource_mut::<crate::menu::Menu>() {
+                    Some(mut menu) => {
+                        menu.0 = next;
+                        return;
+                    }
+                    None if next.is_none() => return,
+                    None => Err(format!(
+                        "Say what /orchestrator {word} acts on: {}.",
+                        crate::menu::usage()
+                    )),
+                }
+            }
+            (Err(_), None) => Err(unknown(world, word)),
+        },
+        _ => Err(format!("Use /orchestrator {}.", crate::menu::usage())),
     };
     match result {
         Ok(text) => world.write_message(Notice::info(world.resource::<ShownAgent>().0, text)),

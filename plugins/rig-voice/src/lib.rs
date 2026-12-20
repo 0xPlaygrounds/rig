@@ -5,6 +5,7 @@
 pub mod audio;
 pub mod engine;
 mod log;
+mod menu;
 mod plugin;
 mod roster;
 pub mod script;

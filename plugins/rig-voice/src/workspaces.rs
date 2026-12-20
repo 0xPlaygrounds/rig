@@ -164,7 +164,7 @@ pub fn select(world: &mut World, number: usize) -> Option<Entity> {
 }
 
 /// Put `entity`, an orchestrator or a sub-agent, on screen.
-fn show(world: &mut World, entity: Entity) {
+pub(crate) fn show(world: &mut World, entity: Entity) {
     world.trigger(ShowAgent { entity });
     world
         .resource_mut::<ShownAgent>()
@@ -222,6 +222,12 @@ fn mark_unseen(
     if !parents.contains(agent) && looking != Some(agent) && agents.contains(agent) {
         commands.entity(agent).try_insert(Unseen);
     }
+}
+
+/// Whether a workspace was shown before this one and is still open.
+pub(crate) fn has_earlier(world: &World) -> bool {
+    let previous = world.resource::<Visited>().previous.as_ref();
+    previous.is_some_and(|id| world.resource::<Seats>().number(id).is_some())
 }
 
 /// Return to the workspace shown before this one.
@@ -412,7 +418,7 @@ pub fn cycle(world: &mut World, forward: bool) {
 }
 
 use rig_tui::ratatui::layout::Constraint;
-use rig_tui::ratatui::style::{Modifier, Style};
+use rig_tui::ratatui::style::{Color, Modifier, Style};
 use rig_tui::ratatui::text::{Line, Span};
 use rig_tui::{
     AppKeyBindingsExt, KeyBinding, PanelCanvas, Placement, RequestRedraw, TerminalWrite, TuiPanel,
@@ -431,6 +437,8 @@ pub(crate) struct Keys {
     last: Option<String>,
     tab_next: Option<String>,
     tab_prev: Option<String>,
+    /// The key that opens the list of commands; `ctrl+b` unless set.
+    prefix: Option<String>,
     /// Ask the terminal for a desktop notification when a workspace that
     /// is not on screen asks a question or finishes. On unless `false`.
     notify: Option<bool>,
@@ -456,10 +464,7 @@ pub(crate) fn install_bar(app: &mut App) {
                     KeyBinding::new(binding, format!("Workspace: {action}")),
                     rig_tui::run_command(format!("orchestrator {action}")),
                 );
-                if bound.is_some() && action == "close" && key == "f9" {
-                    use rig_tui::{AppKeyHintsExt, KeyHint};
-                    app.add_key_hint(KeyHint::new("F9 close agent", 5));
-                }
+                let _ = bound;
             }
             Err(why) => {
                 app.world_mut()
@@ -467,13 +472,37 @@ pub(crate) fn install_bar(app: &mut App) {
             }
         }
     }
+    // The one key to know: it lists the rest.
+    let prefix = keys.prefix.as_deref().unwrap_or("ctrl+b");
+    let parsed = match prefix.is_empty() {
+        true => None,
+        false => match prefix.parse::<rig_tui::Keys>() {
+            Ok(keys) => keys.presses().first().copied(),
+            Err(why) => {
+                let said = format!("workspaces.prefix: {why}");
+                app.world_mut().write_message(Notice::error(None, said));
+                None
+            }
+        },
+    };
+    if parsed.is_some() && prefix == "ctrl+b" {
+        use rig_tui::{AppKeyHintsExt, KeyHint};
+        app.add_key_hint(KeyHint::new("Ctrl+B commands", 9));
+    }
     app.init_resource::<rig_tui::AgentPositions>()
         .init_resource::<Bar>()
+        .init_resource::<crate::menu::Menu>()
+        .init_resource::<crate::menu::Said>()
+        .insert_resource(crate::menu::Prefix(parsed))
+        .add_systems(
+            rig_tui::TuiKeys,
+            crate::menu::keys.in_set(rig_tui::InputSystems::Filter),
+        )
         .add_systems(
             PostUpdate,
             (
-                show_bar.in_set(TuiSystems::Prepare),
-                draw_bar.in_set(TuiSystems::Draw),
+                (show_bar, crate::menu::place).in_set(TuiSystems::Prepare),
+                (draw_bar, crate::menu::draw).in_set(TuiSystems::Draw),
             ),
         );
     if keys.notify != Some(false) {
@@ -500,26 +529,35 @@ pub(crate) fn busy_roots(world: &mut World) -> std::collections::HashSet<Entity>
         .collect()
 }
 
-/// One entry of a bar row: a workspace, or an agent of the one on screen.
+/// One entry of the bar's left side: the workspace on screen, or one of
+/// its sub-agents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Tab {
     pub(crate) label: String,
     pub(crate) current: bool,
 }
 
-/// The rows under the input, as last shown: the workspaces, then the
-/// agents of the one on screen. Kept so a frame is drawn only on a change.
-#[derive(Resource, Default, PartialEq, Eq)]
-struct Bar(Vec<Vec<Tab>>);
+/// What the bar shows, kept so a frame is drawn only on a change.
+#[derive(Resource, Default, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Bar {
+    /// The workspace on screen, then its sub-agents that are shown, working
+    /// or asking, then a count of the idle rest.
+    pub(crate) tabs: Vec<Tab>,
+    /// The other workspaces, with their names and with numbers alone.
+    pub(crate) others: (String, String),
+    /// The last action's word, shown in place of the other workspaces,
+    /// and whether it was a refusal.
+    pub(crate) said: Option<(String, bool)>,
+}
 
-/// The bar's panel, there while there is a row to show.
+/// The bar's panel: the last row, always there.
 #[derive(Component)]
 struct BarPanel;
 
 /// The longest name a bar entry shows.
 const TAB_NAME: usize = 20;
 
-fn tab_name(world: &World, agent: Entity) -> String {
+pub(crate) fn tab_name(world: &World, agent: Entity) -> String {
     let name = world.get::<Name>(agent).map_or("agent", Name::as_str);
     name.chars()
         .filter(|c| !c.is_control())
@@ -527,98 +565,107 @@ fn tab_name(world: &World, agent: Entity) -> String {
         .collect()
 }
 
-/// The workspaces, in number order; none while there is only one.
-pub(crate) fn workspace_tabs(world: &mut World) -> Vec<Tab> {
-    let live = roots(world);
-    if live.len() < 2 {
-        return Vec::new();
-    }
+/// The number of the workspace `agent` is the orchestrator of.
+pub(crate) fn number(world: &World, agent: Entity) -> Option<usize> {
+    world
+        .resource::<Seats>()
+        .number(world.get::<AgentId>(agent)?)
+}
+
+/// What the bar is to show now.
+pub(crate) fn bar_now(world: &mut World) -> Bar {
     let shown = world.resource::<ShownAgent>().0;
     let current = selected(world);
     let open = crate::roster::questions(world);
-    let busy = busy_roots(world);
+    // An agent's own state: working, and each question it asks.
+    let marks = |world: &World, agent: Entity| {
+        let mut marks = String::new();
+        if world.get::<ActiveTurn>(agent).is_some() || background(world, agent) {
+            marks.push('●');
+        }
+        for q in open.iter().filter(|q| q.agent == Some(agent)) {
+            marks.push('?');
+            marks.push_str(&q.id);
+        }
+        marks
+    };
     let mut tabs = Vec::new();
-    for (number, entity) in live {
-        let mut label = format!("{number}:{}", tab_name(world, entity));
-        if Some(entity) == current && shown != current {
-            label.push_str("/child");
-        }
-        if busy.contains(&entity) {
-            label.push('●');
-        }
-        if world.get::<Unseen>(entity).is_some() {
-            label.push('*');
-        }
-        for q in open.iter().filter(|q| q.root == Some(entity)) {
-            label.push('?');
-            label.push_str(&q.id);
-        }
+    if let Some(top) = current {
+        let name = tab_name(world, top);
+        let label = match number(world, top) {
+            Some(number) => format!("{number}:{name}{}", marks(world, top)),
+            None => format!("{name}{}", marks(world, top)),
+        };
         tabs.push(Tab {
             label,
-            current: Some(entity) == current,
+            current: shown == Some(top),
         });
+        let mut idle = 0;
+        for agent in tree(world, top).into_iter().skip(1) {
+            let state = marks(world, agent);
+            let on = shown == Some(agent);
+            if !on && state.is_empty() {
+                idle += 1;
+                continue;
+            }
+            tabs.push(Tab {
+                label: format!("{}{state}", tab_name(world, agent)),
+                current: on,
+            });
+        }
+        if idle > 0 {
+            tabs.push(Tab {
+                label: format!("+{idle} idle"),
+                current: false,
+            });
+        }
     }
-    tabs
-}
-
-/// The agents of the workspace on screen that are shown, working or
-/// asking, the orchestrator first, then a count of the idle rest. None
-/// while the workspace has no sub-agent worth a row.
-pub(crate) fn agent_tabs(world: &mut World) -> Vec<Tab> {
-    let shown = world.resource::<ShownAgent>().0;
-    let Some(top) = selected(world) else {
-        return Vec::new();
-    };
-    let open = crate::roster::questions(world);
-    let mut tabs = Vec::new();
-    let mut idle = 0;
-    for agent in tree(world, top) {
-        let working = world.get::<ActiveTurn>(agent).is_some() || background(world, agent);
-        let asking: Vec<_> = open.iter().filter(|q| q.agent == Some(agent)).collect();
-        let current = shown == Some(agent);
-        if agent != top && !current && !working && asking.is_empty() {
-            idle += 1;
+    // A workspace off screen is marked for its whole tree.
+    let busy = busy_roots(world);
+    let (mut named, mut short) = (Vec::new(), Vec::new());
+    for (number, entity) in roots(world) {
+        if Some(entity) == current {
             continue;
         }
-        let mut label = tab_name(world, agent);
-        if working {
-            label.push('●');
+        let mut marks = String::new();
+        if busy.contains(&entity) {
+            marks.push('●');
         }
-        for q in asking {
-            label.push('?');
-            label.push_str(&q.id);
+        if world.get::<Unseen>(entity).is_some() {
+            marks.push('*');
         }
-        tabs.push(Tab { label, current });
+        for q in open.iter().filter(|q| q.root == Some(entity)) {
+            marks.push('?');
+            marks.push_str(&q.id);
+        }
+        named.push(format!("{number}:{}{marks}", tab_name(world, entity)));
+        short.push(format!("{number}{marks}"));
     }
-    if tabs.len() < 2 {
-        return Vec::new();
+    let said = world.get_resource::<crate::menu::Said>();
+    Bar {
+        tabs,
+        others: (named.join("  "), short.join(" ")),
+        said: said.and_then(|said| said.0.clone()),
     }
-    if idle > 0 {
-        tabs.push(Tab {
-            label: format!("+{idle} idle"),
-            current: false,
-        });
-    }
-    tabs
 }
 
-/// A row as plain text, the current entry in brackets.
+/// The bar as plain text: the entry on screen in brackets, then the other
+/// workspaces.
 #[cfg(test)]
-fn plain(tabs: &[Tab]) -> String {
-    let labels: Vec<_> = tabs
+pub(crate) fn bar(world: &mut World) -> String {
+    let bar = bar_now(world);
+    let tabs: Vec<_> = bar
+        .tabs
         .iter()
         .map(|tab| match tab.current {
             true => format!("[{}]", tab.label),
             false => tab.label.clone(),
         })
         .collect();
-    labels.join(" ")
-}
-
-/// The workspace row as plain text.
-#[cfg(test)]
-pub(crate) fn bar(world: &mut World) -> String {
-    plain(&workspace_tabs(world))
+    match bar.others.0.is_empty() {
+        true => tabs.join(" "),
+        false => format!("{} │ {}", tabs.join(" "), bar.others.0),
+    }
 }
 
 /// The entries of `tabs` that fit `width` columns, kept around the current
@@ -649,70 +696,97 @@ fn window(tabs: &[Tab], width: usize) -> (std::ops::Range<usize>, bool, bool) {
     (from..to, from > 0, to < tabs.len())
 }
 
-/// A row drawn in `width` columns: the current entry reversed, the others
-/// dim, `lead` before them.
-fn row(tabs: &[Tab], lead: &'static str, width: usize) -> Line<'static> {
-    let width = width.saturating_sub(lead.chars().count());
-    let (shown, before, after) = window(tabs, width);
-    let dim = Style::new().add_modifier(Modifier::DIM);
-    let here = Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD);
-    let mut spans = vec![Span::styled(lead, dim)];
-    if before {
-        spans.push(Span::styled("‹ ", dim));
+/// `text` in at most `room` columns, its end cut with a mark.
+fn cut(text: &str, room: usize) -> String {
+    match text.chars().count() <= room {
+        true => text.to_owned(),
+        false => {
+            let kept: String = text.chars().take(room.saturating_sub(1)).collect();
+            format!("{kept}…")
+        }
     }
-    for tab in tabs.get(shown).unwrap_or_default() {
-        let style = if tab.current { here } else { Style::new() };
-        spans.push(Span::styled(format!(" {} ", tab.label), style));
-        spans.push(Span::raw(" "));
-    }
-    if after {
-        spans.push(Span::styled("›", dim));
-    }
-    Line::from(spans)
 }
 
-/// Keeps the bar's rows and its panel under the input as tall as they are.
+/// Keeps what the bar shows, and its panel on the last row.
 fn show_bar(world: &mut World) {
-    let rows: Vec<_> = [workspace_tabs(world), agent_tabs(world)]
-        .into_iter()
-        .filter(|row| !row.is_empty())
-        .collect();
-    if world.resource::<Bar>().0 == rows {
-        return;
+    let mut panels = world.query_filtered::<(), With<BarPanel>>();
+    if panels.iter(world).next().is_none() {
+        let placed = TuiPanel::new(Placement::BelowInput(Constraint::Length(1)));
+        world.spawn((Name::new("tui:workspaces"), BarPanel, placed));
     }
-    let height = u16::try_from(rows.len()).unwrap_or(u16::MAX);
-    let placed = TuiPanel::new(Placement::BelowInput(Constraint::Length(height)));
-    let mut panels = world.query_filtered::<(Entity, &TuiPanel), With<BarPanel>>();
-    let panel = panels.iter(world).next().map(|(e, at)| (e, at.clone()));
-    match panel {
-        Some((panel, _)) if rows.is_empty() => {
-            world.despawn(panel);
-        }
-        Some((panel, at)) if at != placed => {
-            world.entity_mut(panel).insert(placed);
-        }
-        None if !rows.is_empty() => {
-            world.spawn((Name::new("tui:workspaces"), BarPanel, placed));
-        }
-        _ => {}
+    let now = bar_now(world);
+    if *world.resource::<Bar>() != now {
+        *world.resource_mut::<Bar>() = now;
+        world.write_message(RequestRedraw);
     }
-    world.resource_mut::<Bar>().0 = rows;
-    world.write_message(RequestRedraw);
 }
 
-fn draw_bar(mut panels: Query<&mut PanelCanvas, With<BarPanel>>, bar: Res<Bar>) {
+/// One row on a surface of its own: the workspace and its agents on the
+/// left, the one on screen reversed, and after a rule the other
+/// workspaces, or the last action's word.
+fn draw_bar(
+    mut panels: Query<&mut PanelCanvas, With<BarPanel>>,
+    bar: Res<Bar>,
+    theme: Option<Res<rig_tui::Theme>>,
+) {
+    let surface = theme.map(|theme| theme.panel_surface);
+    let base = surface.map_or(Style::new(), |surface| Style::new().bg(surface));
+    let dim = base.add_modifier(Modifier::DIM);
+    let here = base.add_modifier(Modifier::REVERSED | Modifier::BOLD);
     for mut canvas in &mut panels {
         let area = canvas.area();
         let width = usize::from(area.width);
-        // The agents' row has a lead only under a workspace row.
-        let both = bar.0.len() > 1;
-        for (line, tabs) in (area.y..area.bottom()).zip(&bar.0) {
-            let lead = if both && line > area.y { " ↳" } else { "" };
-            let text = row(tabs, lead, width);
-            canvas
-                .buffer_mut()
-                .set_line(area.x, line, &text, area.width);
+        if width == 0 || area.height == 0 {
+            continue;
         }
+        canvas.buffer_mut().set_style(area, base);
+        // The right side has half the row at most, and none on a narrow one.
+        let wanted = match &bar.said {
+            Some((said, _)) => said.as_str(),
+            None => bar.others.0.as_str(),
+        };
+        let room = (width / 2).saturating_sub(3);
+        let right = match (wanted.is_empty() || width < 12, &bar.said) {
+            (true, _) => String::new(),
+            (false, Some(_)) => cut(wanted, room),
+            (false, None) if wanted.chars().count() <= room => wanted.to_owned(),
+            (false, None) => cut(&bar.others.1, room),
+        };
+        let allowance = match right.is_empty() {
+            true => width,
+            false => width - right.chars().count() - 3,
+        };
+        let (shown, before, after) = window(&bar.tabs, allowance);
+        let mut spans = Vec::new();
+        if before {
+            spans.push(Span::styled("‹ ", dim));
+        }
+        for tab in bar.tabs.get(shown).unwrap_or_default() {
+            let style = if tab.current { here } else { base };
+            spans.push(Span::styled(format!(" {} ", tab.label), style));
+            spans.push(Span::styled(" ", base));
+        }
+        if after {
+            spans.push(Span::styled("›", dim));
+        }
+        let left = u16::try_from(allowance).unwrap_or(area.width);
+        canvas
+            .buffer_mut()
+            .set_line(area.x, area.y, &Line::from(spans), left);
+        if right.is_empty() {
+            continue;
+        }
+        let style = match &bar.said {
+            Some((_, true)) => base.fg(Color::Red),
+            Some((_, false)) => base.fg(Color::Yellow),
+            None => base,
+        };
+        let text = vec![Span::styled("│ ", dim), Span::styled(right.clone(), style)];
+        let taken = u16::try_from(right.chars().count() + 3).unwrap_or(area.width);
+        let x = area.right().saturating_sub(taken);
+        canvas
+            .buffer_mut()
+            .set_line(x, area.y, &Line::from(text), taken);
     }
 }
 

@@ -73,10 +73,10 @@ Looking at a sub-agent selects its top-level orchestrator for voice tasks.
   to …” (`rename_agent` with `agent: 2`) rename a workspace by number
   without switching. Numbers, ids, work and history stay. A name has a
   letter in it and at most 40 characters.
-- **F9** or `/orchestrator close` opens a close picker. Select a workspace
-  and press Enter, or Esc to cancel. `/orchestrator close 2` and “Close agent
-  two” (`close_agent` with `agent: 2`) close by stable number without first
-  switching. This retires the idle tree, not its saved conversation history.
+- **Ctrl+B x**, F9 or `/orchestrator close` asks whether to close the
+  workspace on screen: `y` closes, `n` or Esc cancels. `/orchestrator close 2`
+  and “Close agent two” (`close_agent` with `agent: 2`) close by stable number
+  without first switching. This retires the idle tree, not its saved conversation history.
   Resolve questions, finish or stop outstanding work and clear drafts first.
   The last agent cannot be closed. If the current tree closes, the next live
   number is selected, or the previous one at the end. See the [workspace
@@ -87,41 +87,54 @@ Looking at a sub-agent selects its top-level orchestrator for voice tasks.
 `VoicePlugin` includes `rig_voice::WorkspacesPlugin`. For keyboard-only use,
 load the latter instead. Use `rig-harness` and `rig-tui` from this branch.
 
-The workspace bar is a row of its own under the input, as in a terminal
-multiplexer, so it no longer shares the status line. It shows every live
-workspace as `number:name` once there is more than one. The current one is
-highlighted, `/child` means the keyboard is on a sub-agent, `●` indicates
-work in the tree, `*` a turn that finished while you were elsewhere, and
-`?qN` names an open question. A second row lists the agents of the current
-workspace that are on screen, working or asking, and counts the idle rest.
-When the row is wider than the terminal it keeps the entries around the
-current one and marks the cut with `‹` and `›`.
+**Ctrl+B lists every command.** Press it and a list opens in the bottom
+right corner, above the input: each command with its key, grouped under
+Agents, Workspaces and Session. Press the key, or move with the arrows and
+press Enter. What cannot be done now is dim and says why when chosen. Esc
+closes the list; Ctrl+B again closes it and types a Ctrl+B; any other key
+leaves it open. The input's hints say `Ctrl+B commands`, so this is the one
+key to know. One table in `src/menu.rs` is the list, the words
+`/orchestrator` takes and its help.
 
-| Key | Command | What it does |
+| After Ctrl+B | `/orchestrator` | What it does |
 | --- | --- | --- |
-| F6, F7 | `/orchestrator prev`, `next` | Previous or next workspace; wraps and skips closed numbers |
-| F8 | `/orchestrator attention` | Next workspace with an open question, else one that finished unseen |
-| Shift+F8 | `/orchestrator last` | The workspace shown before this one |
-| Shift+F6, Shift+F7 | `/orchestrator tab-prev`, `tab-next` | Previous or next agent inside the current workspace |
-| F9 | `/orchestrator close` | The close picker |
-| | `/orchestrator send 2 TEXT` | Send TEXT to workspace 2 without switching |
+| `[` `]` | `tab-prev`, `tab-next` | Previous or next agent of the workspace on screen |
+| `T` | `tabs` | Choose one of its agents |
+| `r` | `rename [N] NAME` | Rename the agent on screen; asks for the name |
+| `w` | `new [dir] [name] [model]` | New workspace; asks for a name, then a directory if another, and shows it |
+| `{` `}` | `prev`, `next` | Previous or next workspace |
+| `W` | `choose` | Choose a workspace |
+| `a` | `attention` | Next workspace with an open question, else one that finished unseen |
+| Backspace | `last` | The workspace shown before |
+| `s` | `send N TEXT` | Send work to a workspace without switching |
+| `x` | `close [N]` | Close the workspace on screen; asks `y` or `n` first |
+| `A` `m` `R` | | `/agents --all`, `/model`, `/reload`, when this rig has them |
+
+The same corner asks for what a command needs: a name to type, a workspace
+or agent to choose, a yes before a close.
+
+**The bar is the last row, always.** On the left, the workspace on screen
+as `number:name`, then its sub-agents that are on screen, working (`●`) or
+asking (`?qN`), then a count of the idle rest; the one on screen is
+highlighted. After a `│`, the other workspaces, with `●` for work in their
+tree, `*` for a turn that finished while off screen and `?qN` for an open
+question, by number alone where their names do not fit. What the last
+command said replaces them until the next key.
 
 A background question stays with its workspace. Switch there to answer it,
 or answer by voice without switching. When a workspace that is not on
 screen asks a question or finishes a turn, the terminal is asked for a
-desktop notification (OSC 9), once each; terminals without it ignore the
-request. Rebind in `settings.toml` using Rig key sequences; `""` disables a
-binding. For example:
+desktop notification (OSC 9), once each.
+
+F6 and F7 (previous and next workspace), F8 (attention), Shift+F8 (last),
+Shift+F6 and Shift+F7 (previous and next agent) and F9 (close) still work.
+Rebind any of them, or the prefix, in `settings.toml` using Rig key
+sequences; `""` turns one off. For example:
 
 ```toml
 [workspaces]
-prev = "f8 p"
+prefix = "ctrl+a"
 next = "f8 n"
-close = "f8 x"
-attention = "f8 a"
-last = "f8 l"
-tab_prev = "f8 ["
-tab_next = "f8 ]"
 notify = false
 ```
 
