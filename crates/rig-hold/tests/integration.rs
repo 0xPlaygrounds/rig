@@ -255,12 +255,12 @@ fn program_survives_disconnect_and_second_client_triggers_same_size_repaint() {
     let script = "\
 read -r ready
 trap 'printf \"WINCH:%s\\n\" \"$(stty size)\"' WINCH
-trap 'exit 0' TERM
+stty isig intr '^C'
+sleep 30 &
+sleeper=$!
+trap 'kill $sleeper; wait $sleeper; exit 0' INT TERM
 printf 'BOOT\\n'
-while true; do
-  sleep 30 &
-  wait $!
-done";
+until wait $sleeper; do :; done";
     let config = shell("reattach", script);
     let handle = spawn_holder_thread(layout.clone(), config);
 
@@ -282,8 +282,8 @@ done";
 
     // Send Ctrl+C (0x03) to end the program cleanly.
     input(&mut c2, [0x03]);
-    read_until_exit(&mut c2);
-    assert!(handle.join().is_ok());
+    assert_eq!(read_until_exit(&mut c2).1, 0);
+    assert!(matches!(handle.join(), Ok(Ok(0))));
 }
 
 #[test]
@@ -740,11 +740,14 @@ fn stop_timeout_leaves_the_owner_in_charge_of_cleanup() -> io::Result<()> {
         UnixStream::connect(&terminal)?,
         UnixStream::connect(&control)?,
     ];
+    // Darwin rejects setsockopt after the listener closes its queued peers.
+    for probe in &probes {
+        probe.set_read_timeout(Some(IO_TIMEOUT))?;
+    }
     drop((service, admin));
     // A parallel fork can keep a listener alive until exec. Its queued connection
     // closes only when the last listener copy is gone, leaving a stale socket.
     for mut probe in probes {
-        probe.set_read_timeout(Some(IO_TIMEOUT))?;
         match probe.read(&mut [0]) {
             Ok(0) => {}
             Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {}
@@ -894,13 +897,27 @@ fn cli_attach_flushes_a_backpressured_paste_before_detaching() {
     });
     thread::sleep(Duration::from_millis(250));
     let mut wire = Vec::new();
-    checked(until(IO_TIMEOUT, || {
-        let eof = drain(&mut stream, &mut wire)?;
-        if wire.len() > 6 * paste_len + 5 {
-            return Err(io::Error::other("more than one frame per input byte"));
+    // Don't sleep after a successful read: a small Darwin socket buffer can
+    // require thousands of reads to drain this paste.
+    let deadline = Instant::now() + IO_TIMEOUT;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "paste stalled at {} wire bytes",
+            wire.len()
+        );
+        let before = wire.len();
+        if checked(drain(&mut stream, &mut wire)) {
+            break;
         }
-        Ok(eof.then_some(()))
-    }));
+        if wire.len() == before {
+            thread::sleep(Duration::from_micros(100));
+        }
+        assert!(
+            wire.len() <= 6 * paste_len + 5,
+            "more than one frame per input byte"
+        );
+    }
     assert!(attach.wait(IO_TIMEOUT).is_ok_and(|status| status.success()));
     assert!(matches!(writer.join(), Ok(Ok(()))));
     let mut decoder = rig_hold::FrameDecoder::new();

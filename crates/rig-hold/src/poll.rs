@@ -13,6 +13,12 @@ pub(crate) fn slot(fd: Option<RawFd>, read: bool, write: bool) -> libc::pollfd {
     if write {
         events |= libc::POLLOUT;
     }
+    // Darwin registers no kqueue filter for events=0. POLLPRI watches
+    // paused Unix sockets for hangup without requesting ordinary data.
+    #[cfg(target_vendor = "apple")]
+    if fd.is_some() && events == 0 {
+        events = libc::POLLPRI;
+    }
     libc::pollfd {
         fd: fd.unwrap_or(-1),
         events,
