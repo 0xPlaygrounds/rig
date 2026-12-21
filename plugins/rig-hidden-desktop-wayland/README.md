@@ -33,8 +33,9 @@ enable = ["rig_hidden_desktop_wayland::HiddenDesktopWaylandPlugin"]
     utilities that drop initial keystrokes.
   - Refuses batched `screen` calls in one model reply so each action is checked
     before the next.
-  - Keeps only the newest `keep_screenshots` desktop PNGs in model request
-    history.
+  - For stateless models, keeps only the newest `keep_screenshots` desktop
+    PNGs in request history. Handlers that require stable history, such as
+    `rig-bridge`, choose which images to replay themselves.
 - **`/desktop` command:** prints desktop status; `/desktop close` tears it down.
 
 ## Settings

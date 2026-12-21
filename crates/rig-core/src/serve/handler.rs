@@ -110,6 +110,12 @@ pub trait Serve: WasmCompatSend + WasmCompatSync {
         dispatch: Dispatch,
     ) -> impl Future<Output = Reply> + WasmCompatSend + use<'_, Self>;
 
+    /// Whether the handler matches continuations against the full history and
+    /// projects its own replay. Leave older attachments in place when true.
+    fn requires_stable_history(&self) -> bool {
+        false
+    }
+
     /// Projects the completion without starting a request or consuming a warm session.
     fn request_fit(&self, _request: &CompletionRequest, _projection: Projection) -> RequestFit {
         RequestFit::Fits
@@ -201,6 +207,7 @@ impl<T: Serve> Handler for T {
 struct Registered<T: ?Sized> {
     key: HandlerKey,
     checks_requests: bool,
+    requires_stable_history: bool,
     custom: CustomKind,
     handler: T,
 }
@@ -210,39 +217,59 @@ enum CustomKind {
     Wrapped(ErasedHandler),
 }
 
+// A wrapper can change dispatch and its descriptor, never the underlying
+// request policy. Use trait calls so inherent methods cannot shadow them.
+macro_rules! forward_policy {
+    ($this:ident => $inner:expr) => {
+        fn key(&$this) -> HandlerKey {
+            Serve::key($inner)
+        }
+        fn footprint(&$this, kind: &EffectKind) -> Option<Touches> {
+            Serve::footprint($inner, kind)
+        }
+        fn request_fit(&$this, request: &CompletionRequest, projection: Projection) -> RequestFit {
+            Serve::request_fit($inner, request, projection)
+        }
+        fn restore_window(&$this, limit: u32) -> Option<u32> {
+            Serve::restore_window($inner, limit)
+        }
+        fn check(&$this, kind: &EffectKind) -> Vec<UnsupportedOption> {
+            Serve::check($inner, kind)
+        }
+        fn requires_stable_history(&$this) -> bool {
+            Serve::requires_stable_history($inner)
+        }
+        fn checks_requests(&$this) -> bool {
+            Serve::checks_requests($inner)
+        }
+    };
+}
+
 /// A shared handler is a handler: `Arc<H>` forwards, so one handler can be
 /// registered under several keys.
 impl<H: Serve + ?Sized> Serve for Arc<H> {
+    forward_policy!(self => &**self);
+
     fn descriptor(&self) -> HandlerDescriptor {
         (**self).descriptor()
-    }
-
-    fn key(&self) -> HandlerKey {
-        (**self).key()
     }
 
     async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
         (**self).serve(kind, dispatch).await
     }
+}
 
-    fn footprint(&self, kind: &EffectKind) -> Option<Touches> {
-        (**self).footprint(kind)
+impl<P: super::layer::Around> Serve for super::layer::Layer<P> {
+    forward_policy!(self => &self.inner);
+
+    fn descriptor(&self) -> HandlerDescriptor {
+        let mut descriptor = self.inner.descriptor();
+        descriptor.layers.insert(0, self.policy.layer_name());
+        descriptor
     }
 
-    fn request_fit(&self, request: &CompletionRequest, projection: Projection) -> RequestFit {
-        (**self).request_fit(request, projection)
-    }
-
-    fn restore_window(&self, limit: u32) -> Option<u32> {
-        (**self).restore_window(limit)
-    }
-
-    fn check(&self, kind: &EffectKind) -> Vec<UnsupportedOption> {
-        (**self).check(kind)
-    }
-
-    fn checks_requests(&self) -> bool {
-        (**self).checks_requests()
+    async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
+        self.policy.around(&self.inner, kind, dispatch).await
     }
 }
 
@@ -254,9 +281,8 @@ pub struct ErasedHandler {
 }
 
 impl ErasedHandler {
-    /// Erase `handler`. Reads only [`Serve::key`] and [`Serve::checks_requests`],
-    /// never building a descriptor at erasure; [`Self::serves_custom`] reads
-    /// the descriptor once, lazily, if needed.
+    /// Erase `handler`. Caches its key, request checking and history policy.
+    /// [`Self::serves_custom`] reads its descriptor lazily, once if needed.
     pub fn new<H: Serve + 'static>(handler: H) -> Self {
         let any: &dyn std::any::Any = &handler;
         let erased = (any.downcast_ref::<Self>())
@@ -268,6 +294,7 @@ impl ErasedHandler {
             inner: Arc::new(Registered {
                 key: handler.key(),
                 checks_requests: handler.checks_requests(),
+                requires_stable_history: handler.requires_stable_history(),
                 custom: CustomKind::Leaf(OnceLock::new()),
                 handler,
             }),
@@ -280,6 +307,7 @@ impl ErasedHandler {
             inner: Arc::new(Registered {
                 key: self.inner.key.clone(),
                 checks_requests: self.inner.checks_requests,
+                requires_stable_history: self.inner.requires_stable_history,
                 custom: CustomKind::Wrapped(self.clone()),
                 handler: super::layer::Layer {
                     inner: self,
@@ -461,6 +489,10 @@ impl Serve for ErasedHandler {
 
     fn check(&self, kind: &EffectKind) -> Vec<UnsupportedOption> {
         self.inner.handler.unsupported(kind)
+    }
+
+    fn requires_stable_history(&self) -> bool {
+        self.inner.requires_stable_history
     }
 
     fn checks_requests(&self) -> bool {

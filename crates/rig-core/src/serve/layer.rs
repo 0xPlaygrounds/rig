@@ -20,8 +20,10 @@ use crate::{
     wasm_compat::{WasmCompatSend, WasmCompatSync},
 };
 
+#[cfg(test)]
+use super::Serve;
 use super::handler::terminal_outcome;
-use super::{Dispatch, ErasedHandler, Reply, Serve};
+use super::{Dispatch, ErasedHandler, Reply};
 use crate::streaming::Relayed;
 
 /// What a layer decides about a dispatch before the handler sees it.
@@ -128,42 +130,6 @@ pub(super) trait Around: WasmCompatSend + WasmCompatSync + 'static {
 fn internal(intercept: &impl Intercept, message: String) -> ErrorReport {
     let message = format!("layer `{}`: {message}", intercept.name());
     ErrorReport::new(ErrorKind::Internal, message).with_retryable(false)
-}
-
-impl<P: Around> Serve for Layer<P> {
-    fn descriptor(&self) -> HandlerDescriptor {
-        let mut descriptor = self.inner.descriptor();
-        descriptor.layers.insert(0, self.policy.layer_name());
-        descriptor
-    }
-
-    fn key(&self) -> crate::effect::HandlerKey {
-        self.inner.key().clone()
-    }
-
-    fn footprint(&self, kind: &EffectKind) -> Option<crate::tool::Touches> {
-        self.inner.footprint(kind)
-    }
-
-    fn request_fit(
-        &self,
-        request: &crate::completion::CompletionRequest,
-        projection: super::Projection,
-    ) -> super::RequestFit {
-        self.inner.request_fit(request, projection)
-    }
-
-    fn restore_window(&self, limit: u32) -> Option<u32> {
-        self.inner.restore_window(limit)
-    }
-
-    fn check(&self, kind: &EffectKind) -> Vec<crate::completion::UnsupportedOption> {
-        self.inner.check(kind)
-    }
-
-    async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
-        self.policy.around(&self.inner, kind, dispatch).await
-    }
 }
 
 impl<I: Intercept> Around for Arc<I> {

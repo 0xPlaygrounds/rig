@@ -12,6 +12,7 @@ use rig_harness::prelude::*;
 use rig_harness::rig_core::completion::Message;
 use rig_harness::rig_core::conversation::Conversation;
 use rig_harness::rig_core::message::{ImageMediaType, ToolResultContent};
+use rig_harness::rig_core::serve::Serve;
 use rig_harness::rig_core::tool::{CancelScope, ToolOutput};
 use serde::Deserialize;
 
@@ -60,7 +61,7 @@ pub struct DesktopSettings {
     pub width: u32,
     /// Default output height in pixels (`240..=1600`, default `800`).
     pub height: u32,
-    /// Number of newest desktop/screen PNGs kept in model request history (default `3`).
+    /// Newest desktop/screen PNGs kept for stateless models (default `3`).
     pub keep_screenshots: usize,
     /// Maximum concurrent desktops across all agents (default `4`).
     pub max_desktops: usize,
@@ -81,7 +82,9 @@ impl Default for DesktopSettings {
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DesktopGuardSystems;
 
-/// Public system set eliding older desktop screenshots from `ModelRequest.history`.
+/// Elides older screenshots using the routed handler's history policy.
+/// Runs in [`PrepareSystems::AdaptOutermost`]. Order other adapters in that
+/// phase that replace [`Adapted`] before this set.
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DesktopElideSystems;
 
@@ -236,7 +239,7 @@ pub(crate) fn build(app: &mut App) {
             AgentPass,
             (
                 DesktopGuardSystems.in_set(PrepareSystems::Compose),
-                DesktopElideSystems.in_set(PrepareSystems::Edit),
+                DesktopElideSystems.in_set(PrepareSystems::AdaptOutermost),
                 DesktopGateSystems.in_set(Stage::Gate),
             ),
         )
@@ -252,11 +255,7 @@ pub(crate) fn build(app: &mut App) {
             AgentPass,
             (
                 refuse_batched_screen_calls.in_set(DesktopGuardSystems),
-                // Only elides older `desktop`/`screen` screenshot blocks in
-                // `ModelRequest.history`, commuting with other `PrepareSystems::Edit` edits.
-                elide_old_screenshots
-                    .in_set(DesktopElideSystems)
-                    .ambiguous_with(PrepareSystems::Edit),
+                elide_old_screenshots.in_set(DesktopElideSystems),
                 gate_privileged_desktop_calls.in_set(DesktopGateSystems),
             ),
         )
@@ -343,14 +342,14 @@ fn gate_privileged_desktop_calls(
 
 fn elide_old_screenshots(
     settings: Res<DesktopSettings>,
-    mut requests: Query<&mut ModelRequest, Added<Admitted>>,
+    mut requests: Query<(&mut ModelRequest, &Adapted), Added<Admitted>>,
 ) {
-    let keep = settings.keep_screenshots.max(1);
-    for mut req in &mut requests {
-        let Some(history) = req.history.as_mut() else {
-            continue;
-        };
-        elide_conversation_screenshots(history, keep);
+    for (mut req, model) in &mut requests {
+        if !model.0.handler.0.requires_stable_history()
+            && let Some(history) = req.history.as_mut()
+        {
+            elide_conversation_screenshots(history, settings.keep_screenshots.max(1));
+        }
     }
 }
 
