@@ -201,20 +201,12 @@ fn usage_keeps_reported_zeroes_and_rejects_malformed_counts_without_echoing_them
 }
 
 #[test]
-fn modern_rows_are_checked_without_sorting_the_provider_evidence() {
+fn rows_are_checked_without_sorting_the_provider_evidence() {
     let rows = json!([{"value":"true","probability":0.2},{"value":true,"probability":0.8}]);
     let reply =
         json!({"answers":[{"name":"q","type":"choice","choice":true,"probabilities":rows}]});
     let bytes = serde_json::to_vec(&reply).expect("json");
-    let legacy = super::decode_response(&bytes).expect("legacy");
-    assert!(matches!(
-        legacy.answers.first(),
-        Some(Answer::Choice {
-            distribution: None,
-            ..
-        })
-    ));
-    let modern = super::decode_batch(&bytes, true).expect("modern");
+    let modern = super::decode_response(&bytes).expect("modern");
     assert!(
         matches!(modern.answers.first(),Some(Answer::Choice{distribution:Some(d),..}) if d.len()==2)
     );
@@ -232,7 +224,7 @@ fn modern_rows_are_checked_without_sorting_the_provider_evidence() {
         r#""probabilities":[{"value":true,"value":false,"probability":0.2}]"#,
     ] {
         let body = format!(r#"{{"answers":[{{"type":"choice","choice":true,{fields}}}]}}"#);
-        assert!(super::decode_batch(body.as_bytes(), true).is_err());
+        assert!(super::decode_response(body.as_bytes()).is_err());
     }
 }
 
@@ -313,22 +305,17 @@ fn a_refusal_ignores_rows_in_either_spelling() {
         r#"[{"probability":1}]"#,
         r#"[{"value":"a","choice":"b","probability":1}]"#,
     ] {
-        for (kind, ordered) in [
-            ("distribution", false),
-            ("distribution", true),
-            ("probabilities", false),
-            ("probabilities", true),
-        ] {
+        for kind in ["distribution", "probabilities"] {
             let body = format!(
                 r#"{{"answers":[{{"name":"q","type":"refusal","reason":"no","{kind}":{rows}}}]}}"#
             );
-            let reply = super::decode_batch(body.as_bytes(), ordered);
+            let reply = super::decode_response(body.as_bytes());
             assert!(
                 matches!(
                     reply.as_ref().map(|r| r.answers.as_slice()),
                     Ok([Answer::Refusal { .. }])
                 ),
-                "{ordered} {body}: {:?}",
+                "{body}: {:?}",
                 reply.err()
             );
         }
@@ -386,7 +373,7 @@ fn no_alias_of_any_kind_may_contradict_an_ordered_row() {
     ] {
         let body =
             format!(r#"{{"answers":[{{{answer},"probabilities":[{{{row},"probability":1}}]}}]}}"#);
-        let reply = super::decode_batch(body.as_bytes(), true);
+        let reply = super::decode_response(body.as_bytes());
         assert_eq!(reply.is_ok(), accepted, "{body}");
     }
 }
@@ -394,12 +381,12 @@ fn no_alias_of_any_kind_may_contradict_an_ordered_row() {
 #[test]
 fn a_predicate_distribution_has_only_two_alternatives() {
     let questions = [Question::predicate(Some("q".into()), "ok?")];
-    for (field, ordered) in [("distribution", false), ("probabilities", true)] {
+    for field in ["distribution", "probabilities"] {
         for (key, accepted) in [("true", true), (r#""false""#, true), (r#""purple""#, false)] {
             let body = format!(
                 r#"{{"answers":[{{"name":"q","type":"predicate","probability":0.5,"{field}":[{{"value":{key},"probability":0.5}}]}}]}}"#
             );
-            let reply = super::decode_batch(body.as_bytes(), ordered).expect("readable");
+            let reply = super::decode_response(body.as_bytes()).expect("readable");
             let checked = reply.checked(Some(&questions), None);
             assert_eq!(checked.is_ok(), accepted, "{body}");
         }

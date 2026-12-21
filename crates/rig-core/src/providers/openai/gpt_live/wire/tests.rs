@@ -120,12 +120,11 @@ fn decision_wins_over_response_and_other_inner_kinds_are_ignored() {
         // An `event` that is no object leaves the outer frame as the payload.
         (json!({"event": "x", "model": "o", "answers": []}), "o"),
     ] {
-        let model =
-            match decode_decision_frame("decision.event", &frame.to_string(), 0, false, |_| None) {
-                DecodedDecision::Completed { decision, .. } => decision.model,
-                DecodedDecision::Failed { error, .. } => Some(format!("failed: {}", error.message)),
-                DecodedDecision::Ignore => Some("ignored".into()),
-            };
+        let model = match decode_decision_frame("decision.event", &frame.to_string(), 0, |_| None) {
+            DecodedDecision::Completed { decision, .. } => decision.model,
+            DecodedDecision::Failed { error, .. } => Some(format!("failed: {}", error.message)),
+            DecodedDecision::Ignore => Some("ignored".into()),
+        };
         assert_eq!(model.as_deref(), Some(expected), "{frame}");
     }
 }
@@ -134,19 +133,19 @@ fn decision_wins_over_response_and_other_inner_kinds_are_ignored() {
 fn duplicate_checks_follow_the_selected_decision_route() {
     let created = r#"{"event":{"type":"decision.created","answers":[],"answers":[]}}"#;
     assert!(matches!(
-        decode_decision_frame("decision.event", created, 0, false, |_| None),
+        decode_decision_frame("decision.event", created, 0, |_| None),
         DecodedDecision::Ignore
     ));
     let failed = r#"{"delegation_id":"a","error":{"code":"blocked","message":"denied"},
         "event":{"type":"unknown","type":"decision.completed","answers":[],"answers":[]}}"#;
     assert!(
-        matches!(decode_decision_frame("decision.failed", failed, 0, false, |_| None),
+        matches!(decode_decision_frame("decision.failed", failed, 0, |_| None),
         DecodedDecision::Failed { id, error }
         if id.delegation.as_deref() == Some("a") && error.code.as_deref() == Some("blocked") && error.message == "denied")
     );
     let done = r#"{"source":{"type":"input","type":"output"},"answers":[]}"#;
     assert!(matches!(
-        decode_decision_frame("decision.completed", done, 0, false, |_| None),
+        decode_decision_frame("decision.completed", done, 0, |_| None),
         DecodedDecision::Completed { source: None, .. }
     ));
 }
@@ -165,7 +164,7 @@ fn flat_decisions_keep_metadata_but_neither_shadowed_wrapper() {
         ),
     ] {
         let DecodedDecision::Completed { decision, .. } =
-            decode_decision_frame(kind, &frame.to_string(), 0, false, |_| None)
+            decode_decision_frame(kind, &frame.to_string(), 0, |_| None)
         else {
             panic!("expected a flat completion");
         };
@@ -388,7 +387,7 @@ fn decision_retention_counts_only_selected_tokens_and_never_keeps_the_envelope()
     let exact = token.len() * 2;
     for limit in [0, exact - 1, exact] {
         let DecodedDecision::Completed { decision, .. } =
-            decode_decision_frame("decision.completed", &frame, limit, false, |_| None)
+            decode_decision_frame("decision.completed", &frame, limit, |_| None)
         else {
             panic!("expected completion");
         };

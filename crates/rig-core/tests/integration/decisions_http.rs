@@ -679,15 +679,16 @@ async fn decisions_monster_barring_regressions() -> anyhow::Result<()> {
 }
 
 #[test]
-fn source_capture_preserves_labels_without_changing_the_wire_dialect() -> Result<()> {
+fn source_capture_preserves_labels_in_either_spelling() -> Result<()> {
     use rig_core::wire::{Mode, WireFrame, decode_reply};
 
     let wire = OpenAIConfig::new("offline").decisions("gpt-6-luna");
     let score = Question::score(None, "rate", vec![ScoreLevel::new(1), ScoreLevel::new(2)]);
-    for field in ["distribution", "probabilities"] {
+    // OpenAI sends `probabilities` rows keyed by `value`.
+    for (field, key) in [("distribution", "level"), ("probabilities", "value")] {
         let row = json!({"type":"score", "score":1, (field):[
-            {"level":1, "label":"low", "probability":0.9},
-            {"level":2, "label":"high", "probability":0.1}
+            {(key):1, "label":"low", "probability":0.9},
+            {(key):2, "label":"high", "probability":0.1}
         ]});
         let body = json!({"answers":[row], "usage":{"future_counter":42}});
         let mut request = DecisionRequest::new("state", vec![score.clone()]);
@@ -710,8 +711,8 @@ fn source_capture_preserves_labels_without_changing_the_wire_dialect() -> Result
         );
         ensure!(sources.document() == Some(frame.as_bytes()));
         ensure!(
-            matches!(captured.answers.first(), Some(Answer::Score { distribution, .. })
-            if distribution.is_some() == (field == "distribution"))
+            matches!(captured.answers.first(), Some(Answer::Score { distribution: Some(d), .. })
+            if d.len() == 2)
         );
     }
     Ok(())

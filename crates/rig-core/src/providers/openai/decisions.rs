@@ -69,7 +69,7 @@ pub struct QuestionOutcome {
 }
 
 impl Decisions {
-    /// Decode a named batch with ordered probability rows.
+    /// Decode a named batch, keeping what each answer says on its own.
     /// Unlike the ordinary strict call, a bad answer does not discard valid siblings.
     ///
     /// # Errors
@@ -96,7 +96,7 @@ impl Decisions {
             let outcome = |question: &Question| {
                 let row = question.name().and_then(|id| named.remove_entry(id));
                 let (name, (wire_index, row)) = row.ok_or_else(framing)?;
-                let result = row.decode(wire_index, true).and_then(|mut answer| {
+                let result = row.decode(wire_index).and_then(|mut answer| {
                     answer.check_against(question)?;
                     Ok(answer)
                 });
@@ -123,7 +123,9 @@ impl Decisions {
 ///
 /// Distribution keys must be unique after conversion to the answer's key type.
 /// Rows prefer `level`, then `score`, then `value` for scores, and `choice`
-/// before `value` otherwise. Recognized answer and distribution members must
+/// before `value` otherwise. `probabilities` rows, the form OpenAI sends, go by
+/// `value`, which no other alias may contradict, and stay in [`Answer::extra`]
+/// in the provider's order. Recognized answer and distribution members must
 /// be unique. Refusals ignore distribution errors. Weights need not sum to
 /// one or favor the selected alternative.
 ///
@@ -358,17 +360,9 @@ struct Reply<'a> {
 pub(crate) fn decode_response(
     payload: &[u8],
 ) -> Result<DecisionResponse<Vec<Answer>>, ProviderError> {
-    decode_batch(payload, false)
-}
-
-pub(super) fn decode_batch(
-    payload: &[u8],
-    ordered: bool,
-) -> Result<DecisionResponse<Vec<Answer>>, ProviderError> {
     decode_reply(payload, |rows| {
         let rows = rows.into_iter().enumerate();
-        rows.map(|(index, answer)| answer.decode(index, ordered))
-            .collect()
+        rows.map(|(index, answer)| answer.decode(index)).collect()
     })
 }
 
@@ -441,7 +435,7 @@ fn answer_extra(mut fields: Map<String, Value>, known: &[&str]) -> AnswerExtra {
 }
 
 impl Members<&RawValue> {
-    fn decode(self, index: usize, ordered: bool) -> Result<Answer, ProviderError> {
+    fn decode(self, index: usize) -> Result<Answer, ProviderError> {
         let error = |field: &str, category| {
             decode_error(format_args!("answers[{index}].{field}"), category)
         };
@@ -450,7 +444,7 @@ impl Members<&RawValue> {
         let mut repeated = false;
         for (key, raw) in self.0 {
             // Defer even the shape check until we know this isn't a refusal.
-            let rows = ordered && key == "probabilities";
+            let rows = key == "probabilities";
             if rows || key == "distribution" {
                 repeated |= distribution.replace((rows, raw)).is_some();
                 // Rows also stay in the extension, in provider order.

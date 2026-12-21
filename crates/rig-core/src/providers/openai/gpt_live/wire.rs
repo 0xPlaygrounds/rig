@@ -21,7 +21,7 @@ use crate::live::{
 };
 use crate::message::{ToolChoice, ToolName};
 use crate::providers::internal::{object, set_fields};
-use crate::providers::openai::decisions::{Members, decode_batch, encode_questions};
+use crate::providers::openai::decisions::{Members, decode_response, encode_questions};
 use crate::providers::openai::encode_audio_format;
 use crate::providers::openai::realtime::{ParsedProviderError, ResponseItem, parse_provider_error};
 use crate::providers::openai::responses_api::ResponsesToolDefinition;
@@ -32,7 +32,6 @@ use crate::providers::openai::wire::Route;
 pub(super) struct GptConfig {
     pub(super) delegation: Arc<Delegation>,
     pub(super) decision_source_limit: usize,
-    pub(super) ordered_probabilities: bool,
     pub(super) terminal_close_refusal: bool,
     pub(super) legacy: bool,
     pub(super) client: Option<ClientPermissions>,
@@ -1127,7 +1126,7 @@ impl DecodedDecision {
 }
 
 /// Decode a `decision.event`, `decision.completed`, or `decision.failed` frame
-/// into a [`DecodedDecision`], reusing OpenAI's HTTP [`decode_batch`] parser.
+/// into a [`DecodedDecision`], reusing OpenAI's HTTP [`decode_response`] parser.
 ///
 /// Total: a malformed terminal decision payload yields [`DecodedDecision::Failed`]
 /// instead of returning an error that would terminate the live session, and
@@ -1136,7 +1135,6 @@ pub(super) fn decode_decision_frame<'a>(
     kind: &str,
     frame: &str,
     limit: usize,
-    ordered: bool,
     questions: impl FnOnce(&str) -> Option<&'a [Question]>,
 ) -> DecodedDecision {
     let invalid = || DecodedDecision::decode_error(DecisionId::default(), "invalid decision event");
@@ -1201,7 +1199,7 @@ pub(super) fn decode_decision_frame<'a>(
         return DecodedDecision::Ignore;
     }
     let selected = payload.unwrap_or(raw).as_bytes();
-    match decode_batch(selected, ordered).and_then(|reply| {
+    match decode_response(selected).and_then(|reply| {
         reply.checked(
             id.delegation.as_deref().and_then(questions),
             DecisionSources::live(selected, limit),

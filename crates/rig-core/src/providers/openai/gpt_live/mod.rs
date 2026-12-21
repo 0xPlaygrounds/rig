@@ -534,16 +534,6 @@ impl<W: LiveWire> GptLive<W> {
         self
     }
 
-    /// Check ordered `probabilities` rows as distributions while retaining the
-    /// provider order and extension fields in `Answer::extra`. Conflicting
-    /// distribution spellings fail the decision, not the session. A refusal
-    /// ignores errors in either spelling.
-    #[must_use]
-    pub fn with_ordered_probabilities(mut self) -> Self {
-        self.config.ordered_probabilities = true;
-        self
-    }
-
     fn on_wire(config: GptConfig, ids: CommandIds, options: LiveOptions) -> Self {
         Self {
             setup: None,
@@ -1220,7 +1210,6 @@ impl<W: LiveWire> GptLive<W> {
                     event.kind.as_str(),
                     &frame,
                     self.config.decision_source_limit,
-                    self.config.ordered_probabilities,
                     |id| self.pending_decisions.get(id)?.questions(),
                 );
                 match decoded {
