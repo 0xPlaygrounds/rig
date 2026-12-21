@@ -119,3 +119,97 @@ fn prompt_error_provider_response_helpers_return_none_for_unrelated_variant() {
         None
     );
 }
+
+#[test]
+fn prompt_and_structured_errors_project_without_content_while_preserving_display() {
+    use rig_core::error::{ErrorKind, ErrorReport, FailureClass, OperationalError};
+    use rig_core::tool::ToolErrorKind;
+    use rig_core::tool::validate::Problem;
+
+    const MARK: &str = "SYNTH_AGENT_SECRET";
+    let assert_clean = |summary: OperationalError, forbidden: &[&str]| {
+        let out = format!(
+            "{summary} {summary:?} {}",
+            serde_json::to_string(&summary).expect("serialize summary")
+        );
+        for needle in forbidden {
+            assert!(!out.contains(needle), "leaked {needle}: {out}");
+        }
+    };
+
+    let schema_left = PromptError::OutputSchemaMismatch {
+        output: format!("answer {MARK}"),
+        output_tool: Some(format!("tool_{MARK}")),
+        problems: vec![Problem {
+            at: format!("/{MARK}"),
+            what: format!("bad {MARK}"),
+        }],
+        chat_history: vec![Message::user(MARK)],
+    };
+    let schema_right = PromptError::OutputSchemaMismatch {
+        output: "OTHER".into(),
+        output_tool: None,
+        problems: vec![],
+        chat_history: vec![],
+    };
+    assert!(schema_left.to_string().contains(MARK));
+    assert_eq!(
+        OperationalError::from(&schema_left),
+        OperationalError::from(&schema_right)
+    );
+    assert_eq!(
+        OperationalError::from(&schema_left),
+        OperationalError {
+            kind: ErrorKind::Response,
+            class: FailureClass::Final,
+            http_status: None,
+        }
+    );
+    assert_clean(OperationalError::from(&schema_left), &[MARK]);
+
+    let unknown_tool = PromptError::UnknownToolCall {
+        tool_name: MARK.into(),
+        available_tools: vec![MARK.into()],
+        allowed_tools: vec![MARK.into()],
+        chat_history: vec![],
+    };
+    assert_eq!(
+        OperationalError::from(&unknown_tool).kind,
+        ErrorKind::Tool(ToolErrorKind::NotFound)
+    );
+    assert_clean(OperationalError::from(&unknown_tool), &[MARK]);
+
+    let cancelled = PromptError::cancelled(vec![], MARK);
+    assert_eq!(
+        OperationalError::from(&cancelled).class,
+        FailureClass::Cancelled
+    );
+    assert_clean(OperationalError::from(&cancelled), &[MARK]);
+
+    let mut report = ErrorReport::new(ErrorKind::ProviderResponse, MARK)
+        .with_http_status(429)
+        .with_code("insufficient_quota")
+        .with_request_id(MARK);
+    report.source_chain.push(MARK.into());
+    let relayed = PromptError::from(ProviderError::Relayed(Box::new(report)));
+    assert!(relayed.to_string().contains(MARK));
+    assert_clean(
+        OperationalError::from(&relayed),
+        &[MARK, "insufficient_quota"],
+    );
+    assert_eq!(
+        OperationalError::from(&relayed),
+        OperationalError {
+            kind: ErrorKind::ProviderResponse,
+            class: FailureClass::Final,
+            http_status: Some(429),
+        }
+    );
+
+    let deser = StructuredOutputError::Deserialization {
+        output: MARK.into(),
+        error: serde_json::from_str::<serde_json::Value>(MARK).unwrap_err(),
+    };
+    assert_eq!(OperationalError::from(&deser).kind, ErrorKind::Json);
+    assert_clean(OperationalError::from(&deser), &[MARK]);
+}

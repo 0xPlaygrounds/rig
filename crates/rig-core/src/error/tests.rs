@@ -1080,3 +1080,106 @@ fn model_unavailable_classification_agrees_across_providers_and_reports() {
         assert!(!report.retryable, "{error}");
     }
 }
+
+#[test]
+fn operational_error_projects_provider_http_and_legacy_relays_without_content() {
+    use std::error::Error as _;
+
+    fn assert_clean(summary: OperationalError, forbidden: &[&str]) {
+        let display = summary.to_string();
+        let debug = format!("{summary:?}");
+        let json = serde_json::to_string(&summary).expect("serialize operational summary");
+        assert!(summary.source().is_none());
+        for needle in forbidden {
+            assert!(
+                !display.contains(needle),
+                "display leaked {needle}: {display}"
+            );
+            assert!(!debug.contains(needle), "debug leaked {needle}: {debug}");
+            assert!(!json.contains(needle), "json leaked {needle}: {json}");
+        }
+    }
+
+    let make_provider = |marker: &str, code: &str| {
+        let body = serde_json::json!({"error": {"code": code, "message": marker}}).to_string();
+        let mut response = ProviderResponseError::new(StatusCode::TOO_MANY_REQUESTS, body)
+            .with_provider_request_id(Some(marker.to_owned()));
+        response.route = Some(format!("openai /v1/{marker}").into_boxed_str());
+        ProviderError::ProviderResponse(response)
+    };
+
+    let quota_left = make_provider("SYNTH_LEFT", "insufficient_quota");
+    let quota_right = make_provider("SYNTH_RIGHT", "insufficient_quota");
+    let rate_limit = make_provider("SYNTH_LEFT", "rate_limit_exceeded");
+    assert!(quota_left.to_string().contains("SYNTH_LEFT"));
+    assert_eq!(quota_left.provider_request_id(), Some("SYNTH_LEFT"));
+    assert!(
+        quota_left
+            .provider_response_body()
+            .is_some_and(|body| body.contains("SYNTH_LEFT"))
+    );
+
+    let op_left = OperationalError::from(&quota_left);
+    let op_right = OperationalError::from(&quota_right);
+    let op_rate = OperationalError::from(&rate_limit);
+    assert_clean(op_left, &["SYNTH_LEFT", "insufficient_quota"]);
+    assert_clean(op_right, &["SYNTH_RIGHT", "insufficient_quota"]);
+    assert_clean(op_rate, &["SYNTH_LEFT", "rate_limit_exceeded"]);
+    assert_eq!(op_left, op_right);
+    assert_ne!(op_left, op_rate);
+    assert_eq!(
+        op_left,
+        OperationalError {
+            kind: ErrorKind::ProviderResponse,
+            class: FailureClass::Final,
+            http_status: Some(429),
+        }
+    );
+    assert_eq!(op_rate.class, FailureClass::RateLimited);
+    assert_eq!(op_left, OperationalError::from(&quota_left.report()));
+
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        "x-secret-trace",
+        http::HeaderValue::from_static("SYNTH_HDR"),
+    );
+    let http_quota = H::InvalidStatusCodeWithDetails {
+        status: StatusCode::TOO_MANY_REQUESTS,
+        body: serde_json::json!({"error": {"code": "insufficient_quota", "message": "SYNTH_HTTP"}})
+            .to_string(),
+        headers,
+    };
+    assert!(http_quota.to_string().contains("SYNTH_HTTP"));
+    let op_http = OperationalError::from(&http_quota);
+    assert_clean(op_http, &["SYNTH_HTTP", "SYNTH_HDR", "insufficient_quota"]);
+    assert_eq!(op_http, op_left);
+    assert_eq!(
+        OperationalError::from(&H::transient("SYNTH_CONN")),
+        OperationalError {
+            kind: ErrorKind::Http,
+            class: FailureClass::Transport,
+            http_status: None,
+        }
+    );
+
+    let mut legacy = make_provider("SYNTH_LEGACY", "SYNTH_ARBITRARY_CODE").report();
+    legacy.message = "SYNTH_LEGACY message".to_owned();
+    legacy.source_chain.push("SYNTH_LEGACY source".to_owned());
+    let relayed = ProviderError::Relayed(Box::new(legacy.clone()));
+    assert!(relayed.to_string().contains("SYNTH_LEGACY"));
+    let op_relayed = OperationalError::from(&relayed);
+    assert_clean(op_relayed, &["SYNTH_LEGACY", "SYNTH_ARBITRARY_CODE"]);
+    assert_eq!(op_relayed, OperationalError::from(&legacy));
+    assert_eq!(op_relayed.class.is_transient(), legacy.is_retryable());
+
+    let legacy_status_only = ErrorReport::new(ErrorKind::ProviderResponse, "SYNTH_OLD_MSG")
+        .with_http_status(429)
+        .with_code("insufficient_quota")
+        .with_request_id("SYNTH_OLD_ID");
+    let op_old = OperationalError::from(&ProviderError::Relayed(Box::new(legacy_status_only)));
+    assert_clean(
+        op_old,
+        &["SYNTH_OLD_MSG", "SYNTH_OLD_ID", "insufficient_quota"],
+    );
+    assert_eq!(op_old, op_left);
+}

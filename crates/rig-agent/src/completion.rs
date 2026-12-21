@@ -37,5 +37,22 @@ pub enum StructuredOutputError {
     EmptyResponse,
 }
 
+impl From<&StructuredOutputError> for rig_core::error::OperationalError {
+    fn from(error: &StructuredOutputError) -> Self {
+        use rig_core::error::{ErrorKind, FailureClass};
+
+        let kind = match error {
+            StructuredOutputError::Prompt(prompt) => return Self::from(prompt),
+            StructuredOutputError::Deserialization { .. } => ErrorKind::Json,
+            StructuredOutputError::EmptyResponse => ErrorKind::Response,
+        };
+        Self {
+            kind,
+            class: FailureClass::Final,
+            http_status: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod provider_response_tests;

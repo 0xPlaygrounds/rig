@@ -1058,3 +1058,34 @@ fn http_content_declines_classify_as_refusal_and_are_never_retried() {
     );
     assert!(!structured_overflow.report().refusal);
 }
+
+#[test]
+fn classify_provider_code_reuses_canonical_tables_case_insensitively() {
+    use super::classify_provider_code;
+
+    let known = [
+        ("insufficient_quota", FailureClass::Final),
+        ("INSUFFICIENT_QUOTA", FailureClass::Final),
+        ("rate_limit_exceeded", FailureClass::RateLimited),
+        ("RATE_LIMIT_EXCEEDED", FailureClass::RateLimited),
+        ("throttlingexception", FailureClass::RateLimited),
+        ("overloaded_error", FailureClass::Overloaded),
+        ("deadline_exceeded", FailureClass::Timeout),
+        ("aborted", FailureClass::Transport),
+        ("context_length_exceeded", FailureClass::ContextOverflow),
+        ("authentication_error", FailureClass::Auth),
+        ("model_not_found", FailureClass::ModelUnavailable),
+        ("cached_content_expired", FailureClass::Final),
+        ("content_filter", FailureClass::Refusal),
+        ("CONTENT_POLICY_VIOLATION", FailureClass::Refusal),
+        ("refusal", FailureClass::Refusal),
+    ];
+    for (code, expected) in known {
+        assert_eq!(classify_provider_code(code), Some(expected), "{code}");
+        let reply = ProviderResponseError::without_status("").with_code(Some(code.to_owned()));
+        assert_eq!(reply.failure_class(), expected, "{code}");
+    }
+    for unknown in ["", "unknown_vendor_code", "SENSITIVE_CUSTOM_CODE"] {
+        assert_eq!(classify_provider_code(unknown), None, "{unknown}");
+    }
+}
