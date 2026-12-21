@@ -2801,3 +2801,53 @@ fn a_result_for_different_arguments_cannot_close_the_same_position() {
         .answer(correct.answer(success("ok")))
         .expect("correct call after rejection");
 }
+
+#[test]
+fn reissuing_a_model_step_does_not_retarget_an_old_tool_answer() {
+    let mut run = AgentRun::new("add").max_turns(2);
+    let issued = expect_call_model(&mut run);
+    let checkpoint = round_trip(&run);
+    let issue = |run: &mut AgentRun, x| {
+        let call = ToolCall::from_wire(
+            "reused",
+            ToolFunction::new("add".try_into().expect("name"), json!({"x": x})),
+        );
+        respond(
+            run,
+            turn_with(vec![AssistantContent::ToolCall(call)], policy(&["add"])),
+        );
+        exec_call(expect_call_tools(run).remove(0))
+    };
+    let stale = round_trip(&issue(&mut run, 1));
+    let mut retry = checkpoint;
+    assert_eq!(expect_call_model(&mut retry), issued);
+    let current = issue(&mut retry, 2);
+    assert_eq!(stale.id(), current.id());
+    assert_ne!(stale.arguments(), current.arguments());
+
+    let mut restored = persist_and_resume(retry);
+    let before = restored.full_history();
+    assert!(restored.answer(stale.answer(success("old"))).is_err());
+    assert_eq!(restored.full_history(), before);
+    assert!(!restored.effect_committed());
+    assert_eq!(
+        calls_a_driver_executes(&expect_call_tools(&mut restored)),
+        [("add".into(), json!({"x":2}))]
+    );
+    restored
+        .answer(current.clone().answer(success("new")))
+        .expect("still open");
+    assert!(
+        restored
+            .answer(current.answer(success("duplicate")))
+            .is_err()
+    );
+    let (prompt, _, turn) = expect_call_model(&mut restored);
+    assert_eq!(turn, 2);
+    assert_eq!(
+        *prompt,
+        Message::User {
+            content: vec![tool_result("reused", "new")]
+        }
+    );
+}
