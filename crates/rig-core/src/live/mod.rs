@@ -887,7 +887,7 @@ pub trait LiveMachine:
     /// allocators increase monotonically and saturate at `u64::MAX`.
     fn next_command_id(&self) -> CommandId;
 
-    /// Wire `client_event_id` prefix used by this machine to prevent collisions
+    /// Wire command id prefix used by this machine to prevent collisions
     /// across connections attached to one session.
     fn command_id_prefix(&self) -> &'static str;
 
@@ -950,7 +950,7 @@ impl<M: LiveMachine> LinkSession<M> {
     /// if the session remains open. Not every command receives a provider
     /// acknowledgment. Built-in machines refuse further receipted
     /// commands once a receipted command with id `u64::MAX` has been queued.
-    /// GPT Live counts unconfirmed Responses items toward that limit too.
+    /// GPT Live counts error-only Responses items toward that limit too.
     /// The ID correlates events, not acceptance: even a local refusal can
     /// return `Continue(id)` with a queued [`LiveEvent::Refused`].
     pub fn control(

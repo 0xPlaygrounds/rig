@@ -57,7 +57,7 @@ async fn decision_items_and_context_channels_round_trip() -> Result<()> {
         // P-L3: add two decision items, delete the first.
         .expect(json!({
             "type": "decision.item.create",
-            "client_event_id": "c-1",
+            "event_id": "c-1",
             "item": {
                 "type": "message",
                 "role": "user",
@@ -72,7 +72,7 @@ async fn decision_items_and_context_channels_round_trip() -> Result<()> {
         })])
         .expect(json!({
             "type": "decision.item.create",
-            "client_event_id": "c-2"
+            "event_id": "c-2"
         }))
         .send([json!({
             "type": "decision.item.created",
@@ -81,7 +81,7 @@ async fn decision_items_and_context_channels_round_trip() -> Result<()> {
         })])
         .expect(json!({
             "type": "decision.item.delete",
-            "client_event_id": "c-3",
+            "event_id": "c-3",
             "item_id": "di_1"
         }))
         .send([json!({
@@ -92,7 +92,8 @@ async fn decision_items_and_context_channels_round_trip() -> Result<()> {
         // P-L4: instructions, thinking, commentary (null delegation_id), commentary (bound delegation_id).
         .expect(json!({
             "type": "session.instructions.append",
-            "client_event_id": "c-4",
+            "event_id": "c-4",
+            "delegation_id": null,
             "content": "Speak only English."
         }))
         .send([json!({
@@ -104,7 +105,8 @@ async fn decision_items_and_context_channels_round_trip() -> Result<()> {
         })])
         .expect(json!({
             "type": "session.thinking.append",
-            "client_event_id": "c-5",
+            "event_id": "c-5",
+            "delegation_id": null,
             "content": "The form now shows Phone."
         }))
         .send([json!({
@@ -116,7 +118,7 @@ async fn decision_items_and_context_channels_round_trip() -> Result<()> {
         })])
         .expect(json!({
             "type": "session.commentary.append",
-            "client_event_id": "c-6",
+            "event_id": "c-6",
             "delegation_id": null,
             "content": "Ask for the phone number."
         }))
@@ -132,7 +134,7 @@ async fn decision_items_and_context_channels_round_trip() -> Result<()> {
         ])
         .expect(json!({
             "type": "session.commentary.append",
-            "client_event_id": "c-7",
+            "event_id": "c-7",
             "delegation_id": "dlg_bound",
             "content": "Saved."
         }))
@@ -292,7 +294,7 @@ async fn decision_items_and_context_channels_round_trip() -> Result<()> {
     // (key present, value null), not omitted.
     let found_null_key = transcript.iter().any(|frame| {
         frame.value.get("type").and_then(Value::as_str) == Some("session.commentary.append")
-            && frame.value.get("client_event_id").and_then(Value::as_str) == Some("c-6")
+            && frame.value.get("event_id").and_then(Value::as_str) == Some("c-6")
             && frame
                 .value
                 .as_object()
@@ -322,7 +324,7 @@ async fn append_too_long_refuses_without_auto_resend_and_accepts_split_parts() -
         ])
         .expect(json!({
             "type": "session.thinking.append",
-            "client_event_id": "c-1",
+            "event_id": "c-1",
             "content": long_text
         }))
         .send([json!({
@@ -340,7 +342,7 @@ async fn append_too_long_refuses_without_auto_resend_and_accepts_split_parts() -
         script = script
             .expect(json!({
                 "type": "session.thinking.append",
-                "client_event_id": cid,
+                "event_id": cid,
                 "content": part
             }))
             .send([json!({
@@ -484,11 +486,11 @@ async fn usage_mute_patch_tristate_and_describe_snapshot() -> Result<()> {
             }),
         ])
         // P-L10: Mute(true), Mute(false), Update(SessionPatch), Describe.
-        .expect(json!({"type": "session.input_audio.mute", "client_event_id": "c-1"}))
-        .send([json!({"type": "session.muted", "client_event_id": "c-1"})])
-        .expect(json!({"type": "session.input_audio.unmute", "client_event_id": "c-2"}))
-        .send([json!({"type": "session.unmuted", "client_event_id": "c-2"})])
-        .expect(json!({"type": "session.update", "client_event_id": "c-3"}))
+        .expect(json!({"type": "session.input_audio.mute", "event_id": "c-1"}))
+        .send([json!({"type": "session.input_audio.muted", "client_event_id": "c-1"})])
+        .expect(json!({"type": "session.input_audio.unmute", "event_id": "c-2"}))
+        .send([json!({"type": "session.input_audio.unmuted", "client_event_id": "c-2"})])
+        .expect(json!({"type": "session.update", "event_id": "c-3"}))
         .send([json!({
             "type": "session.updated",
             "client_event_id": "c-3",
@@ -500,7 +502,7 @@ async fn usage_mute_patch_tristate_and_describe_snapshot() -> Result<()> {
                 "custom_flag": 42
             }
         })])
-        .expect(json!({"type": "session.update", "client_event_id": "c-4", "session": {}}))
+        .expect(json!({"type": "session.update", "event_id": "c-4", "session": {}}))
         .send([json!({
             "type": "session.updated",
             "client_event_id": "c-4",
@@ -631,11 +633,11 @@ async fn usage_mute_patch_tristate_and_describe_snapshot() -> Result<()> {
         .map(|f| &f.value)
         .find(|v| {
             v.get("type").and_then(Value::as_str) == Some("session.update")
-                && v.get("client_event_id").and_then(Value::as_str) == Some("c-3")
+                && v.get("event_id").and_then(Value::as_str) == Some("c-3")
         })
         .ok_or_else(|| anyhow::anyhow!("missing session.update frame c-3"))?;
     let del = update_frame
-        .pointer("/session/delegation")
+        .pointer("/session/delegation/responses")
         .and_then(Value::as_object)
         .ok_or_else(|| anyhow::anyhow!("missing session.delegation object in {update_frame}"))?;
     // Clear -> explicit null; Keep -> omitted; Set -> encoded value.

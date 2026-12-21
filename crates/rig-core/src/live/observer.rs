@@ -60,7 +60,7 @@ pub enum LinkObservation<'a> {
         lane: LiveLane,
         /// Serialized JSON frame.
         frame: &'a str,
-        /// Correlated command id when the frame carried `client_event_id`.
+        /// Correlated command id from the outgoing `event_id` or `client_event_id`.
         command: Option<CommandId>,
     },
     /// Received wire frame (audio frames excluded unless
@@ -164,6 +164,7 @@ impl LiveTap {
         let startup = !audio && (self.is_startup_frame)(&map);
         let command = map
             .get("client_event_id")
+            .or_else(|| map.get("event_id"))
             .and_then(Value::as_str)
             .and_then(|wire| parse_prefixed_wire_id(self.prefix, wire));
         Some((startup, command))

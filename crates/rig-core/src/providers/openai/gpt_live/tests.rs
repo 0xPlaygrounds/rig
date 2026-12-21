@@ -418,7 +418,7 @@ fn a_delegation_is_a_tool_call_answered_once_as_commentary() {
     let sent_cmd = bench.control(result("d1"));
     let dup_cmd = bench.control(result("d1"));
     let frames = bench.sent();
-    // One frame went: the commentary, with its client_event_id, delegation, and result.
+    // One frame went: the commentary, with its event_id, delegation, and result.
     let answer = match frames.get(sent..) {
         Some([one]) => one.as_object().expect("an object"),
         other => panic!("{other:?}"),
@@ -840,8 +840,8 @@ fn startup_payload_and_delegation_modes_agree_across_wires() {
     assert_eq!(
         decisions_wire.get("delegation"),
         Some(&json!({
-            "type": "decisions", "model": "gpt-6-luna",
-            "questions": [{"type": "choice", "name": "helper", "instructions": "Route the request.", "choices": ["LIGHT", "HEAVY"]}],
+            "type": "decisions", "decisions": {"model": "gpt-6-luna",
+            "questions": [{"type": "choice", "name": "helper", "instructions": "Route the request.", "choices": ["LIGHT", "HEAVY"]}]},
         }))
     );
 
@@ -888,6 +888,104 @@ fn startup_payload_and_delegation_modes_agree_across_wires() {
     );
 }
 
+/// The voice cassettes exercise client delegation, not a Responses backend.
+#[test]
+fn responses_patch_is_sparse_and_protects_typed_fields() {
+    let mut bench = ready_with(
+        GptLive::new(setup(false))
+            .with_delegation(Delegation::responses(ResponsesBackend::new("gpt-5"))),
+    );
+    let patch = SessionPatch {
+        instructions: Patch::Clear,
+        parallel_tool_calls: Patch::Set(false),
+        extra: Some(json!({"delegation":{"responses":{"model":"gpt-5.4-mini"}}})),
+        ..SessionPatch::default()
+    };
+    let id = bench.native(GptLiveControl::Update(patch.clone()));
+    assert_eq!(
+        bench.sent().last(),
+        Some(&json!({
+            "type":"session.update", "event_id":format!("c-{id}"),
+            "session":{"delegation":{"type":"responses", "responses":{
+                "instructions":null,"parallel_tool_calls":false,"model":"gpt-5.4-mini"
+            }}}
+        }))
+    );
+    let sent = bench.sent().len();
+    for extra in [
+        json!({"delegation":{"responses":null}}),
+        json!({"delegation":{"responses":{"instructions":"override"}}}),
+        json!({"delegation":{"type":"client"}}),
+        json!({"instructions":"immutable"}),
+    ] {
+        let command = bench.native(GptLiveControl::Update(SessionPatch {
+            extra: Some(extra),
+            ..patch.clone()
+        }));
+        assert!(
+            matches!(bench.told().as_slice(), [LiveEvent::Refused {command:id,..}] if *id==command)
+        );
+    }
+    for unsupported in [
+        SessionPatch {
+            session_instructions: Some("immutable".into()),
+            ..patch.clone()
+        },
+        SessionPatch {
+            voice: Some(VoiceId::named("cedar")),
+            ..patch.clone()
+        },
+        SessionPatch {
+            tools: Patch::Clear,
+            ..patch.clone()
+        },
+        SessionPatch {
+            tool_choice: Patch::Clear,
+            ..patch
+        },
+    ] {
+        let command = bench.native(GptLiveControl::Update(unsupported));
+        assert!(
+            matches!(bench.told().as_slice(), [LiveEvent::Refused {command:id,error:LiveError::Unsupported(_)}] if *id==command)
+        );
+    }
+    assert_eq!(bench.sent().len(), sent);
+    bench.read([
+        json!({"type":"session.updated", "client_event_id":format!("c-{id}")}),
+        json!({"type":"error","error":{"code":"responses_validation_failed","client_event_id":format!("c-{id}")}}),
+    ]);
+    assert!(
+        matches!(bench.told().as_slice(), [LiveEvent::Accepted {command,..},LiveEvent::Native(GptLiveEvent::Described {..}),LiveEvent::Error(LiveError::Provider {class: ErrorClass::Survivable,..})] if *command==id)
+    );
+}
+
+/// Simulate conflicting and missing correlation keys without a provider call.
+#[test]
+fn item_refusals_need_the_echo_not_a_server_id() {
+    let mut bench = ready();
+    let id = bench.control(LiveControl::Text("hello".into()));
+    let wire = format!("c-{id}");
+    assert_eq!(
+        bench.sent().last().and_then(|v| v.get("event_id")),
+        Some(&json!(wire))
+    );
+    raw_frame(
+        &mut bench,
+        format!(
+            r#"{{"type":"error","error":{{"code":"content_filter","client_event_id":"sb-1","client_event_id":"{wire}"}}}}"#
+        ),
+    );
+    assert!(matches!(bench.told().as_slice(), [LiveEvent::Error(_)]));
+    bench.read([
+        json!({"type":"error","event_id":wire,"error":{"code":"content_filter","event_id":wire}}),
+        json!({"type":"error","client_event_id":wire,"error":{"code":"content_filter","client_event_id":"sb-1"}}),
+        json!({"type":"error","event_id":"server","error":{"code":"content_filter","client_event_id":wire}}),
+    ]);
+    assert!(
+        matches!(bench.told().as_slice(), [LiveEvent::Error(_),LiveEvent::Error(_),LiveEvent::Refused {command,..}] if *command==id)
+    );
+}
+
 /// Inject a delayed history acknowledgment and an uncorrelated refusal
 /// between controls. The order is not controllable on a provider session.
 #[test]
@@ -906,28 +1004,20 @@ fn seeded_history_at_start_and_backend_items() {
         GptLive::new(seeded.clone())
             .with_delegation(Delegation::responses(ResponsesBackend::new("gpt-6.2-sol")))
     };
-    for tagged in [false, true] {
-        let flat = make().with_flat_responses_startup();
-        let mut bench = ready_with(if tagged {
-            flat.with_item_receipts(ItemReceipts::Tagged)
-        } else {
-            flat
-        });
-        bench.control(LiveControl::Text("hi".into()));
-        let frames = bench.sent();
-        let [start, history, item] = frames.as_slice() else {
-            panic!("expected startup, history and text")
-        };
-        assert_eq!(
-            start.pointer("/session/delegation"),
-            Some(&json!({"type":"responses", "model":"gpt-6.2-sol"}))
-        );
-        assert_eq!(text(history, "/item/call_id"), "call_prev");
-        assert!(history.get("client_event_id").is_none());
-        assert_eq!(item.get("client_event_id").is_some(), tagged);
-    }
+    let mut legacy = ready_with(make().with_legacy_wire());
+    legacy.control(LiveControl::Text("hi".into()));
+    let frames = legacy.sent();
+    let [start, history, item] = frames.as_slice() else {
+        panic!("expected startup, history and text")
+    };
+    assert_eq!(
+        start.pointer("/session/delegation"),
+        Some(&json!({"type":"responses", "model":"gpt-6.2-sol"}))
+    );
+    assert_eq!(text(history, "/item/call_id"), "call_prev");
+    assert!(history.get("client_event_id").is_none());
+    assert!(item.get("client_event_id").is_some() && item.get("event_id").is_none());
     let machine = make();
-    assert_eq!(machine.item_receipts(), Some(ItemReceipts::Unconfirmed));
     assert!(machine.capabilities().text_input);
     assert!(machine.startup().expect("startup").get("input").is_none());
 
@@ -958,17 +1048,19 @@ fn seeded_history_at_start_and_backend_items() {
     let text = bench.control(LiveControl::Text("hi".into()));
     bench.read([json!({"type":"response.item.created", "event_id":"history"})]);
     let raw = json!({"type":"message", "metadata":{"ref":1}});
-    bench.native(GptLiveControl::BackendItem(raw.clone()));
+    let other = bench.native(GptLiveControl::BackendItem(raw.clone()));
     let frames = bench.sent();
     assert_eq!(
         frames.get(2),
-        Some(&json!({"type":"response.item.create", "item":{
-            "type":"message", "role":"user", "content":[{"type":"input_text", "text":"hi"}]
-        }}))
+        Some(
+            &json!({"type":"response.item.create", "event_id":format!("c-{text}"), "item":{
+                "type":"message", "role":"user", "content":[{"type":"input_text", "text":"hi"}]
+            }})
+        )
     );
     assert_eq!(
         frames.get(3),
-        Some(&json!({"type":"response.item.create","item":raw}))
+        Some(&json!({"type":"response.item.create","event_id":format!("c-{other}"),"item":raw}))
     );
     bench.read([
         json!({"type":"error","error":{"code":"content_filter"}}),
@@ -985,27 +1077,25 @@ fn seeded_history_at_start_and_backend_items() {
     assert!(bench.session.machine().receipts.pending().next().is_none());
 }
 
-/// Local refusals must not produce any traffic to record.
+/// Exercise the local error window beyond its bound, including a late error.
 #[test]
-fn requiring_receipts_refuses_unconfirmed_items_before_queueing() {
-    let mut bench =
-        ready_with(GptLive::new(setup(false)).with_receipt_deadline(Some(Duration::from_secs(1))));
-    assert!(!bench.session.machine().capabilities().text_input);
-    bench.read([backend_owner("A", "a"), backend_call()]);
-    let _ = bench.told();
-    let before = bench.sent().len();
-    for control in [
-        LiveControl::Text("hi".into()),
-        LiveControl::Native(GptLiveControl::BackendItem(json!({"type":"message"}))),
-        tool_result(1, "x", "ok"),
-    ] {
-        let id = bench.control(control);
-        assert!(
-            matches!(bench.told().as_slice(), [LiveEvent::Refused {command,error:LiveError::Unsupported(_)}] if *command == id)
-        );
+fn item_errors_roll_without_blocking_or_timing_out() {
+    let wait = Duration::from_secs(1);
+    let mut bench = ready_with(GptLive::new(setup(false)).with_receipt_deadline(Some(wait)));
+    assert!(bench.session.machine().capabilities().text_input);
+    let first = bench.control(LiveControl::Text("one".into()));
+    let mut last = first;
+    for _ in 0..crate::live::MAX_PENDING_RECEIPTS {
+        last = bench.control(LiveControl::Text("more".into()));
     }
-    assert_eq!(bench.sent().len(), before);
-    assert!(bench.session.machine().replies.awaits_backend("x"));
+    bench.clock.advance(wait);
+    let _ = bench.turn();
+    assert!(bench.told().is_empty());
+    let error = |id| json!({"type":"error", "error":{"client_event_id":format!("c-{id}"),"code":"content_filter"}});
+    bench.read([error(first), error(last), error(last)]);
+    assert!(
+        matches!(bench.told().as_slice(), [LiveEvent::Error(_),LiveEvent::Refused{command,..},LiveEvent::Error(_)] if *command==last)
+    );
 }
 
 #[test]
@@ -1320,7 +1410,7 @@ fn live_controls_monster_barring_regressions() {
     bench.read((0..=MAX_PENDING_DECISIONS).map(|i| json!({"type": "session.delegation.created", "delegation": {"id": format!("d_{i}"), "target": "decisions"}})));
     assert!(bench.told().iter().any(|ev| matches!(ev, LiveEvent::Native(GptLiveEvent::DecisionFailed { delegation: Some(id), error: LiveError::TooManyPendingCommands { limit } }) if id == "d_0" && *limit == MAX_PENDING_DECISIONS)));
 
-    let mut bench = ready_with(GptLive::new(setup(true)).with_item_receipts(ItemReceipts::Tagged));
+    let mut bench = ready_with(GptLive::new(setup(true)).with_legacy_wire());
     let text_cmd = bench.control(LiveControl::Text("hello".into()));
     let upd_cmd = bench.native(GptLiveControl::Update(SessionPatch::default()));
     bench.read([
@@ -1341,7 +1431,7 @@ fn live_controls_monster_barring_regressions() {
 
     let mut bench = ready_with(
         GptLive::new(setup(false))
-            .with_item_receipts(ItemReceipts::Tagged)
+            .with_legacy_wire()
             .with_raw_events(true),
     );
     for i in 0..260_u32 {
@@ -1364,19 +1454,22 @@ fn live_controls_monster_barring_regressions() {
         2
     );
 
-    let encoded = wire::encode_session_patch(&SessionPatch {
-        reasoning: Patch::Clear,
-        reasoning_summary: Patch::Keep,
-        verbosity: Patch::Clear,
-        ..SessionPatch::default()
-    })
+    let encoded = wire::encode_session_patch(
+        &GptConfig::default(),
+        &SessionPatch {
+            reasoning: Patch::Clear,
+            reasoning_summary: Patch::Keep,
+            verbosity: Patch::Clear,
+            ..SessionPatch::default()
+        },
+    )
     .expect("valid patch");
     assert_eq!(
-        encoded.pointer("/delegation/reasoning"),
+        encoded.pointer("/delegation/responses/reasoning"),
         Some(&json!({"effort": null}))
     );
     assert_eq!(
-        encoded.pointer("/delegation/text"),
+        encoded.pointer("/delegation/responses/text"),
         Some(&json!({"verbosity": null}))
     );
     for bad_extra in [
@@ -1384,10 +1477,13 @@ fn live_controls_monster_barring_regressions() {
         json!({"delegation": {"tools": []}}),
     ] {
         assert!(matches!(
-            wire::encode_session_patch(&SessionPatch {
-                extra: Some(bad_extra),
-                ..SessionPatch::default()
-            }),
+            wire::encode_session_patch(
+                &GptConfig::default(),
+                &SessionPatch {
+                    extra: Some(bad_extra),
+                    ..SessionPatch::default()
+                }
+            ),
             Err(LiveError::Invalid(_))
         ));
     }
@@ -1403,13 +1499,13 @@ fn live_controls_monster_barring_regressions() {
         (Patch::Clear, "specific"),
     ] {
         assert!(
-            matches!(wire::encode_session_patch(&specific(tools)), Err(LiveError::Invalid(err)) if err.field == "session_update.tool_choice" && err.value == value)
+            matches!(wire::encode_session_patch(&GptConfig::default(), &specific(tools)), Err(LiveError::Invalid(err)) if err.field == "session_update.tool_choice" && err.value == value)
         );
     }
     assert_eq!(
-        wire::encode_session_patch(&specific(Patch::Keep))
+        wire::encode_session_patch(&GptConfig::default(), &specific(Patch::Keep))
             .ok()
-            .and_then(|v| v.pointer("/delegation/tool_choice").cloned()),
+            .and_then(|v| v.pointer("/delegation/responses/tool_choice").cloned()),
         Some(json!({"type": "function", "name": "missing"}))
     );
 
@@ -1526,7 +1622,7 @@ fn into_call_preserves_command_prefix_and_counter_and_inbound_audio_is_filtered(
     assert_ne!(second, first, "into_call must not reissue an allocated id");
     let sent = bench.sent();
     assert_eq!(
-        sent.last().and_then(|v| v.pointer("/client_event_id")),
+        sent.last().and_then(|v| v.pointer("/event_id")),
         Some(&json!("primary-2")),
         "expected preserved prefix and counter after into_call: {sent:?}"
     );
@@ -1576,7 +1672,7 @@ fn only_equivalent_append_receipts_can_consume_a_command() {
             about: None,
         })
     };
-    let mut bench = ready_with(GptLive::new(setup(true)).with_item_receipts(ItemReceipts::Tagged));
+    let mut bench = ready_with(GptLive::new(setup(true)).with_legacy_wire());
     for (control, right) in [
         (Text("hi".into()), item),
         (Text("hi".into()), thought),
@@ -1632,7 +1728,7 @@ fn late_item_ack_cannot_settle_a_later_command() {
     let wait = Duration::from_secs(1);
     let mut bench = ready_with(
         GptLive::new(setup(false))
-            .with_item_receipts(ItemReceipts::Tagged)
+            .with_legacy_wire()
             .with_receipt_deadline(Some(wait)),
     );
     assert!(bench.session.machine().capabilities().text_input);
@@ -1662,11 +1758,7 @@ fn receipt_capacity_rolls_only_untimed_commands_and_expires_ties_in_order() {
 
     let wait = Duration::from_secs(1);
     for deadline in [None, Some(wait)] {
-        let mut bench = Bench::open(
-            GptLive::new(setup(true))
-                .with_item_receipts(ItemReceipts::Unconfirmed)
-                .with_receipt_deadline(deadline),
-        );
+        let mut bench = Bench::open(GptLive::new(setup(true)).with_receipt_deadline(deadline));
         bench.read([json!({"type":"session.started"})]);
         let _ = bench.told();
         let mut ids: Vec<_> = (0..MAX_PENDING_RECEIPTS)
@@ -2019,7 +2111,7 @@ fn a_diagnostic_cannot_reserve_an_event_id_for_a_settled_decision() {
 
 #[test]
 fn a_survivable_decision_replay_can_still_refuse_a_command() {
-    let mut bench = ready_with(GptLive::new(setup(true)).with_item_receipts(ItemReceipts::Tagged));
+    let mut bench = ready_with(GptLive::new(setup(true)).with_legacy_wire());
     bench.read([decision_done("a")]);
     let _ = bench.told();
     let command = bench.control(LiveControl::Text("hello".into()));
@@ -2042,7 +2134,7 @@ fn strict_replays_reconcile_partial_ids_without_claiming_other_work() {
     for first in [by_name.clone(), by_event.clone(), wrapped] {
         let mut bench = Bench::open(
             GptLive::new(setup(true))
-                .with_item_receipts(ItemReceipts::Tagged)
+                .with_legacy_wire()
                 .with_error_policy(ErrorPolicy::strict()),
         );
         bench.read([
@@ -2126,7 +2218,11 @@ fn raw_extras_cannot_replace_configured_decision_questions() {
         Some(&replacement)
     );
     let sent = bench.sent().len();
-    for extra in [replacement, json!({"delegation": {"questions": null}})] {
+    for extra in [
+        replacement,
+        json!({"delegation": {"questions": null}}),
+        json!({"delegation":{"decisions":{"questions":[]}}}),
+    ] {
         let command = bench.native(update(extra));
         assert!(matches!(bench.told().as_slice(), [LiveEvent::Refused {
             command: id, error: LiveError::Invalid(_),
@@ -2346,7 +2442,7 @@ fn refusals_preserve_pending_receipts_and_answerable_calls() {
     ] {
         let mut bench = Bench::open(
             GptLive::new(setup(true))
-                .with_item_receipts(ItemReceipts::Tagged)
+                .with_legacy_wire()
                 .with_receipt_deadline(deadline),
         );
         // The client delegation is itself a call. The backend delegation owns a distinct call.
@@ -3399,6 +3495,7 @@ fn a_backend_call_outlives_a_cut_and_takes_one_result() {
     };
     assert_eq!(text(frame, "/type"), "response.item.create");
     assert!(frame.get("client_event_id").is_none());
+    assert_eq!(text(frame, "/event_id"), format!("c-{command}"));
     assert_eq!(text(frame, "/item/type"), "function_call_output");
     assert_eq!(text(frame, "/item/call_id"), "x");
     assert_eq!(text(frame, "/item/output"), "ok");
@@ -3408,13 +3505,9 @@ fn a_backend_call_outlives_a_cut_and_takes_one_result() {
         json!({"type":"error","client_event_id":format!("c-{command}"),
         "error":{"code":"invalid_value","message":"too long"}}),
     ]);
-    assert!(matches!(
-        bench.told().as_slice(),
-        [LiveEvent::Error(LiveError::Provider {
-            class: ErrorClass::Survivable,
-            ..
-        })]
-    ));
+    assert!(matches!(bench.told().as_slice(), [LiveEvent::Refused {
+        command: id, error: LiveError::Provider { class: ErrorClass::Survivable, .. }
+    }] if *id == command));
     bench.read([backend_completion("a")]);
     assert!(bench.session.machine().held_for_backend);
     bench.read([backend_completion("resumed")]);
@@ -3806,8 +3899,8 @@ fn a_settled_id_still_kept_admits_no_call_of_the_other_kind_and_takes_no_late_re
 }
 
 #[test]
-fn an_update_sets_the_voice_and_its_instructions_and_each_report_names_its_command() {
-    let mut bench = ready();
+fn legacy_update_sets_the_voice_and_its_instructions_and_each_report_names_its_command() {
+    let mut bench = ready_with(GptLive::new(setup(true)).with_legacy_wire());
     let wire = |command: CommandId| format!("c-{}", command.get());
     let last = |bench: &Bench<GptLive>| bench.sent().last().cloned().unwrap_or_default();
     let update = bench.native(GptLiveControl::Update(SessionPatch {
@@ -3932,7 +4025,7 @@ fn restoring_a_prefix_never_recycles_a_wire_id() {
     );
     assert!(new > old);
     let sent = resumed.sent();
-    let wire = sent.last().and_then(|frame| frame.get("client_event_id"));
+    let wire = sent.last().and_then(|frame| frame.get("event_id"));
     resumed.read([json!({"type":"session.updated","client_event_id":wire})]);
     assert!(
         matches!(resumed.told().first(), Some(LiveEvent::Accepted { command, .. }) if *command == new)

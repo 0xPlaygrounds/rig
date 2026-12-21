@@ -77,8 +77,8 @@ mod types;
 pub use types::{
     BackendEvent, ClientPermissions, ContextChannel, DecisionItem, DecisionItemPart,
     DecisionItemRole, DecisionSource, Delegation, DelegationTarget, GptLiveControl, GptLiveEvent,
-    ItemReceipts, OutputTokens, Patch, Permissions, ResponsesBackend, SessionPatch,
-    SessionSnapshot, TransportEvent,
+    OutputTokens, Patch, Permissions, ResponsesBackend, SessionPatch, SessionSnapshot,
+    TransportEvent,
 };
 
 /// Default audio format of a GPT Live WebSocket session: PCM at 24 kHz.
@@ -245,10 +245,11 @@ enum BackendTarget {
 /// The GPT Live machine.
 ///
 /// A receipt needs the command's canonical wire id and a matching acknowledgment.
-/// By default, Responses items are unconfirmed unless a deadline is set, in
-/// which case they are refused locally. See [`Self::with_item_receipts`].
-/// Tagged text accepts `response.item.created` or `session.thinking.appended`.
-/// Other tagged items accept only the former. Context requires its own channel.
+/// [Responses items](https://developers.openai.com/api/docs/guides/live-delegation/#run-a-custom-function-and-return-its-result)
+/// have no success acknowledgment. Text, backend items and backend tool results
+/// therefore never time out or emit [`LiveEvent::Accepted`]. The last 256
+/// items without a reported error can receive a correlated refusal. Errors
+/// outside that window remain session events. Context requires its own channel.
 /// Describe and Update both send `session.update`. Decision items accept `decision.item`
 /// and `session.decision_item` prefixes. A mismatch leaves the receipt pending.
 /// `session.closed` retires outstanding receipts without refusals. Their
@@ -293,6 +294,7 @@ pub struct GptLive<W = LiveSocket> {
     output_filter: TranscriptFilter,
     ids: CommandIds,
     receipts: Receipts<PendingKind>,
+    item_errors: Receipts<PendingKind>,
     pending_decisions: IndexMap<String, Arc<Delegation>>,
     settled_decisions: VecDeque<DecisionId>,
     pending_backend_delegations: VecDeque<BackendDelegation>,
@@ -398,15 +400,6 @@ impl GptLive {
         self
     }
 
-    /// Send Responses settings directly under `delegation` on custom routes
-    /// that require a flat startup payload. Does not change history, updates
-    /// or [item receipts](Self::with_item_receipts).
-    #[must_use]
-    pub fn with_flat_responses_startup(mut self) -> Self {
-        self.config.flat_responses_startup = true;
-        self
-    }
-
     /// Configure WebRTC client data-channel event allowlists (for use with
     /// [`GptLive::into_call`]).
     #[must_use]
@@ -463,7 +456,7 @@ impl GptLive {
         Ok((machine, session))
     }
 
-    /// The default policy survives audio rate limits, decision failures,
+    /// The default policy survives audio rate limits, decision and Responses validation failures,
     /// moderation, size errors and selected `invalid_value` messages. A
     /// survivable error need not mean a context append was too long.
     #[must_use]
@@ -471,6 +464,7 @@ impl GptLive {
         let codes = [
             "input_audio_rate_limit_exceeded",
             "decision_failed",
+            "responses_validation_failed",
             "content_filter",
         ];
         let codes = codes
@@ -541,6 +535,7 @@ impl<W: LiveWire> GptLive<W> {
             output_filter: TranscriptFilter::None,
             ids,
             receipts: Receipts::default(),
+            item_errors: Receipts::default(),
             pending_decisions: IndexMap::new(),
             settled_decisions: VecDeque::new(),
             pending_backend_delegations: VecDeque::new(),
@@ -673,36 +668,21 @@ impl<W: LiveWire> GptLive<W> {
         self
     }
 
-    /// Choose how to send [`LiveControl::Text`], [`GptLiveControl::BackendItem`]
-    /// and backend [`LiveControl::ToolResult`] commands. History is never tagged.
-    ///
-    /// Without an explicit choice, these commands queue unconfirmed when no
-    /// deadline is set. With a deadline, the machine emits [`LiveEvent::Refused`]
-    /// with [`LiveError::Unsupported`] instead of sending an unconfirmable item.
-    /// Unconfirmed items never emit [`LiveEvent::Accepted`] or time out. Their
-    /// provider errors are session events, not correlated command refusals.
+    /// Select a custom route that requires flat delegation settings and
+    /// outgoing `client_event_id` instead of `event_id`. Such routes can
+    /// patch frontend settings and acknowledge backend items through
+    /// `response.item.created` (also `session.thinking.appended` for text).
+    /// Configure before opening the session. Do not use for OpenAI Live.
     #[must_use]
-    pub fn with_item_receipts(mut self, policy: ItemReceipts) -> Self {
-        self.config.item_receipts = Some(policy);
+    pub fn with_legacy_wire(mut self) -> Self {
+        self.config.legacy = true;
         self
     }
 
-    /// Effective receipt policy for interactive Responses items. `None` means
-    /// the machine refuses them locally because a receipt deadline is set
-    /// without an explicit [item policy](Self::with_item_receipts).
-    #[must_use]
-    pub fn item_receipts(&self) -> Option<ItemReceipts> {
-        self.config.item_receipts.or(self
-            .options
-            .receipt_deadline
-            .is_none()
-            .then_some(ItemReceipts::Unconfirmed))
-    }
-
-    /// Set the deadline for command receipts before emitting
+    /// Set the deadline for acknowledged commands. An expired command emits
     /// [`LiveError::ReceiptTimedOut`]. `None` uses the best-effort rolling
-    /// window described by [`LiveOptions::receipt_deadline`]. With a deadline,
-    /// choose an explicit policy for [Responses items](Self::with_item_receipts).
+    /// window described by [`LiveOptions::receipt_deadline`]. Responses items
+    /// have no deadline except on the [legacy wire](Self::with_legacy_wire).
     #[must_use]
     pub fn with_receipt_deadline(mut self, deadline: Option<Duration>) -> Self {
         self.options.receipt_deadline = deadline;
@@ -724,10 +704,10 @@ impl<W: LiveWire> GptLive<W> {
         self
     }
 
-    /// Override the `client_event_id` prefix for this machine so primary and
-    /// sideband connections on one session never collide. This does not reset
-    /// command numbering. Change it only when no receipts are outstanding:
-    /// receipts with a different prefix do not match.
+    /// Use a fresh prefix or disjoint command id range for each attachment
+    /// to the same session, including reconnects. Changing the prefix does
+    /// not reset numbering. Outstanding receipts and item errors with the
+    /// previous prefix will not match.
     #[must_use]
     pub fn with_command_prefix(mut self, prefix: &'static str) -> Self {
         self.ids.set_prefix(prefix);
@@ -768,7 +748,7 @@ impl<W: LiveWire> LiveMachine for GptLive<W> {
     fn capabilities(&self) -> LiveCapabilities {
         LiveCapabilities {
             history_at_start: true,
-            text_input: self.item_receipts().is_some(),
+            text_input: true,
             limits: LiveLimits {
                 max_instruction_tokens: Some(MAX_INSTRUCTION_TOKENS),
                 max_append_tokens: Some(MAX_APPEND_TOKENS),
@@ -975,7 +955,6 @@ impl<W: LiveWire> GptLive<W> {
                     send(
                         out,
                         ItemCreate {
-                            client_event_id: None,
                             item: ResponseItem::Backend(&item),
                         },
                     )?;
@@ -1277,8 +1256,11 @@ impl<W: LiveWire> GptLive<W> {
                     out.emit(LiveEvent::Usage { usage, context })?;
                 }
             }
-            "session.muted" | "session.unmuted" => {
-                let muted = event.kind.as_str() == "session.muted";
+            "session.input_audio.muted"
+            | "session.input_audio.unmuted"
+            | "session.muted"
+            | "session.unmuted" => {
+                let muted = event.kind.as_str().ends_with(".muted");
                 self.accept(&event, out, |k| *k == PendingKind::Mute(muted))?;
                 out.emit(LiveEvent::Native(GptLiveEvent::Muted(muted)))?;
             }
@@ -1347,6 +1329,7 @@ impl<W: LiveWire> GptLive<W> {
                 };
                 self.shutdown(&close_err, None, out)?;
                 self.receipts = Receipts::default();
+                self.item_errors = Receipts::default();
                 if let Some(snapshot) = event.session.and_then(decode_session_snapshot) {
                     out.emit(LiveEvent::Native(GptLiveEvent::Described {
                         command: None,
@@ -2094,13 +2077,18 @@ impl<W: LiveWire> GptLive<W> {
             // A generic refusal may independently acknowledge a command.
             decision = None;
         }
-        let (command, kind) = event
-            .client_event_id
-            .as_option()
-            .or(client_event_id.as_deref())
-            .or(event_id.as_deref())
-            .filter(|_| generic)
-            .and_then(|wire| self.receipts.take_wire(&self.ids, wire, |_| true))
+        let echo = event
+            .error_echo(
+                client_event_id.as_deref(),
+                self.config.legacy.then_some(event_id.as_deref()).flatten(),
+            )
+            .filter(|_| generic);
+        let (command, kind) = echo
+            .and_then(|wire| {
+                self.receipts
+                    .take_wire(&self.ids, wire, |_| true)
+                    .or_else(|| self.item_errors.take_wire(&self.ids, wire, |_| true))
+            })
             .unzip();
         if class == ErrorClass::EndsSession {
             self.shutdown(&error, decision.filter(|_| !generic), out)?;
@@ -2160,45 +2148,6 @@ impl<W: LiveWire> GptLive<W> {
         Ok(())
     }
 
-    fn create_item(
-        &mut self,
-        command: CommandId,
-        now: Duration,
-        item: ResponseItem<'_>,
-        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
-    ) -> Result<(), Stop> {
-        let deadline = self.options.receipt_deadline;
-        let create = |wire| ItemCreate {
-            client_event_id: wire,
-            item,
-        };
-        match self.item_receipts() {
-            Some(ItemReceipts::Tagged) => {
-                let (wire, register) =
-                    self.receipts
-                        .prepare(&mut self.ids, command, now, deadline)?;
-                let frame = create(Some(&wire));
-                let kind = match frame.item {
-                    ResponseItem::Message { .. } => PendingKind::Text,
-                    _ => PendingKind::BackendItem,
-                };
-                send(out, frame)?;
-                register(kind);
-            }
-            None => {
-                return Err(LiveError::Unsupported(
-                    "GPT Live cannot confirm response.item.create; set an explicit item receipt policy",
-                ).into());
-            }
-            Some(ItemReceipts::Unconfirmed) => {
-                let commit = self.receipts.reserve_id(&mut self.ids, command)?;
-                send(out, create(None))?;
-                commit();
-            }
-        }
-        Ok(())
-    }
-
     /// Apply an admitted control, distinguishing refusal from session failure.
     fn apply_control(
         &mut self,
@@ -2210,11 +2159,6 @@ impl<W: LiveWire> GptLive<W> {
         use GptLiveControl::*;
         use LiveControl::{Close, Cut, Native, Text, ToolResult};
 
-        // Determine the route without changing admission error precedence for unknown calls.
-        let backend = match &control {
-            ToolResult { reply, call, .. } => self.replies.backend_result(*reply, call),
-            _ => Ok(false),
-        };
         match &control {
             Cut { reply, played } => return self.replies.local_cut(*reply, *played, out),
             Close => {
@@ -2246,10 +2190,10 @@ impl<W: LiveWire> GptLive<W> {
             }
             Native(Update(patch))
                 if self.config.delegation.questions().is_some()
-                    && patch
-                        .extra
-                        .as_ref()
-                        .is_some_and(|extra| extra.pointer("/delegation/questions").is_some()) =>
+                    && patch.extra.as_ref().is_some_and(|extra| {
+                        extra.pointer("/delegation/questions").is_some()
+                            || extra.pointer("/delegation/decisions/questions").is_some()
+                    }) =>
             {
                 return Err(LiveError::Invalid(SetupError::new(
                     "session_update.extra.delegation",
@@ -2271,49 +2215,60 @@ impl<W: LiveWire> GptLive<W> {
                 ))
                 .into());
             }
-            Text(said) => return self.create_item(command, now, ResponseItem::user(said), out),
-            Native(BackendItem(item)) => {
-                return self.create_item(command, now, ResponseItem::Backend(item), out);
-            }
-            ToolResult { call, output, .. } if matches!(backend, Ok(true)) => {
-                let item = ResponseItem::FunctionCallOutput {
-                    call_id: call,
-                    output,
-                };
-                self.create_item(command, now, item, out)?;
-                self.take_pending_backend_call(call);
-                self.replies.queued(call, out)?;
-                self.maybe_release_held_reply(out)?;
-                return Ok(());
-            }
             _ => {}
         }
-        let (wire, register) =
-            self.receipts
-                .prepare(&mut self.ids, command, now, self.options.receipt_deadline)?;
-        let client_event_id = &wire;
+        let config = &self.config;
+        // Defer an unknown-call refusal until after the usual id and capacity checks.
+        let backend = match &control {
+            ToolResult { reply, call, .. } => self.replies.backend_result(*reply, call),
+            _ => Ok(false),
+        };
+        let item =
+            matches!(control, Text(_) | Native(BackendItem(_))) || matches!(backend, Ok(true));
+        // Error-only ids must never evict commands waiting for an acknowledgment.
+        let (table, deadline) = if item && !config.legacy {
+            (&mut self.item_errors, None)
+        } else {
+            (&mut self.receipts, self.options.receipt_deadline)
+        };
+        let (wire, register) = table.prepare(&mut self.ids, command, now, deadline)?;
+        let create = |out: &mut _, item: ResponseItem<'_>| {
+            send(out, config.command(&wire, ItemCreate { item }))
+        };
         let append = |out: &mut _, channel, content: &str, about: Option<&str>| {
             let event = ContextAppend {
                 kind: context_channel_event(channel),
-                client_event_id,
-                delegation_id: (channel == ContextChannel::Commentary || about.is_some())
-                    .then_some(about),
+                delegation_id: (!config.legacy
+                    || channel == ContextChannel::Commentary
+                    || about.is_some())
+                .then_some(about),
                 content,
             };
-            send(out, event).map(|()| PendingKind::Context(channel))
+            send(out, config.command(&wire, event)).map(|()| PendingKind::Context(channel))
         };
         let simple = |out: &mut _, kind| {
-            let event = SimpleCommand {
-                kind,
-                client_event_id,
-            };
-            send(out, event)
+            let event = SimpleCommand { kind };
+            send(out, config.command(&wire, event))
         };
         let mut queued = None;
         let pending = match control {
+            Text(said) => {
+                create(out, ResponseItem::user(&said))?;
+                PendingKind::Text
+            }
             ToolResult { call, output, .. } => {
-                backend?;
-                let kind = append(out, ContextChannel::Commentary, &output, Some(&call))?;
+                let kind = if backend? {
+                    create(
+                        out,
+                        ResponseItem::FunctionCallOutput {
+                            call_id: &call,
+                            output: &output,
+                        },
+                    )?;
+                    PendingKind::BackendItem
+                } else {
+                    append(out, ContextChannel::Commentary, &output, Some(&call))?
+                };
                 queued = Some(call);
                 kind
             }
@@ -2329,15 +2284,12 @@ impl<W: LiveWire> GptLive<W> {
                 kind
             }
             Native(AddDecisionItem(item)) => {
-                send(out, encode_decision_item(client_event_id, item)?)?;
+                send(out, config.command(&wire, encode_decision_item(item)?))?;
                 PendingKind::AddDecisionItem
             }
             Native(RemoveDecisionItem(item_id)) => {
-                let delete = DecisionItemDelete {
-                    client_event_id,
-                    item_id: &item_id,
-                };
-                send(out, delete)?;
+                let delete = DecisionItemDelete { item_id: &item_id };
+                send(out, config.command(&wire, delete))?;
                 PendingKind::RemoveDecisionItem(item_id)
             }
             Native(Mute(muted)) => {
@@ -2351,17 +2303,20 @@ impl<W: LiveWire> GptLive<W> {
             }
             Native(update @ (Update(_) | Describe)) => {
                 let session = if let Update(patch) = update {
-                    encode_session_patch(&patch)?
+                    encode_session_patch(config, &patch)?
                 } else {
                     json!({})
                 };
                 let update = object! {
                     "type": "session.update",
-                    "client_event_id": client_event_id.as_str(),
                     "session": session,
                 };
-                send(out, update)?;
+                send(out, config.command(&wire, update))?;
                 PendingKind::Update
+            }
+            Native(BackendItem(item)) => {
+                create(out, ResponseItem::Backend(&item))?;
+                PendingKind::BackendItem
             }
             Native(RunBackend) => {
                 simple(out, "response.create")?;
@@ -2373,10 +2328,13 @@ impl<W: LiveWire> GptLive<W> {
                 });
                 PendingKind::RunBackend(resume.map(|d| d.id.clone()))
             }
-            Cut { .. } | Close | Text(_) | Native(BackendItem(_)) => return Ok(()),
+            Cut { .. } | Close => return Ok(()),
         };
         register(pending);
         if let Some(call) = queued {
+            if item {
+                self.take_pending_backend_call(&call);
+            }
             self.replies.queued(&call, out)?;
             self.maybe_release_held_reply(out)?;
         }

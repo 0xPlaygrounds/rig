@@ -31,7 +31,7 @@ impl CommandId {
     /// increase in send-queue order, even after receipt settlement or eviction.
     /// Queuing a raw id advances automatic allocation past it. Queuing the
     /// maximum id exhausts the session's receipted commands. GPT Live
-    /// includes unconfirmed Responses items in the same sequence.
+    /// includes error-only Responses items in this same sequence.
     #[must_use]
     pub const fn new(raw: NonZeroU64) -> Self {
         Self(raw)
@@ -56,7 +56,7 @@ impl fmt::Display for CommandId {
 pub(crate) struct CommandIds {
     prefix: &'static str,
     next: AtomicU64,
-    last_queued: Option<CommandId>,
+    last_receipted: Option<CommandId>,
 }
 
 impl CommandIds {
@@ -64,7 +64,7 @@ impl CommandIds {
         Self {
             prefix,
             next: AtomicU64::new(1),
-            last_queued: None,
+            last_receipted: None,
         }
     }
 
@@ -127,28 +127,6 @@ impl<M> Default for Receipts<M> {
 }
 
 impl<M> Receipts<M> {
-    /// Reserve only the sequence number. An unconfirmed send still consumes its
-    /// command id, but must not occupy a slot or evict a pending receipt.
-    pub(crate) fn reserve_id<'a>(
-        &self,
-        ids: &'a mut CommandIds,
-        command: CommandId,
-    ) -> Result<impl FnOnce() + use<'a, M>, LiveError> {
-        if Some(command) <= ids.last_queued {
-            let why = if self.0.iter().any(|entry| entry.command == command) {
-                "duplicate pending command id"
-            } else {
-                "receipted command ids must increase"
-            };
-            return Err(SetupError::new("client_event_id", command.to_string(), why).into());
-        }
-        Ok(move || {
-            ids.last_queued = Some(command);
-            let next = ids.next.get_mut();
-            *next = (*next).max(command.get().saturating_add(1));
-        })
-    }
-
     /// Reserve admission without evicting anything until the caller commits.
     /// Dropping the reservation leaves every pending receipt intact. Use the
     /// same allocator for the lifetime of the table, even across prefix changes.
@@ -159,8 +137,14 @@ impl<M> Receipts<M> {
         now: Duration,
         deadline: Option<Duration>,
     ) -> Result<(String, impl FnOnce(M) + 'a), LiveError> {
-        let prefix = ids.prefix;
-        let commit = self.reserve_id(ids, command)?;
+        if Some(command) <= ids.last_receipted {
+            let why = if self.0.iter().any(|entry| entry.command == command) {
+                "duplicate pending command id"
+            } else {
+                "receipted command ids must increase"
+            };
+            return Err(SetupError::new("client_event_id", command.to_string(), why).into());
+        }
         let evict = if self.0.len() == MAX_PENDING_RECEIPTS {
             let full = LiveError::TooManyPendingCommands {
                 limit: MAX_PENDING_RECEIPTS,
@@ -178,9 +162,11 @@ impl<M> Receipts<M> {
             None
         };
         let due = deadline.map(|timeout| now.saturating_add(timeout));
-        let wire = format!("{prefix}-{command}");
+        let wire = format!("{}-{command}", ids.prefix);
         let register = move |meta| {
-            commit();
+            ids.last_receipted = Some(command);
+            let next = ids.next.get_mut();
+            *next = (*next).max(command.get().saturating_add(1));
             if let Some(pos) = evict {
                 self.0.remove(pos);
             }
@@ -615,9 +601,8 @@ pub struct LiveOptions {
     /// receipt is forgotten without notification. Timed entries never roll off.
     /// Deadlines apply only while the session is running. A fatal provider
     /// error refuses outstanding commands. On orderly close or link failure,
-    /// stop waiting for receipts when the session ends. With a deadline, GPT
-    /// Live refuses Responses item commands unless an explicit
-    /// [item policy](crate::providers::openai::gpt_live::GptLive::with_item_receipts) is set.
+    /// stop waiting for receipts when the session ends. A timeout does not
+    /// establish whether the provider processed the command.
     pub receipt_deadline: Option<Duration>,
     /// Policy deciding which provider errors the session survives.
     pub error_policy: ErrorPolicy,

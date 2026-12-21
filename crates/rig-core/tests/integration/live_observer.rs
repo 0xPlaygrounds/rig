@@ -17,7 +17,7 @@ use rig_core::live::{
     LiveSetup, ObserverOptions, StartupOutcome, StartupPhase,
 };
 use rig_core::providers::openai::OpenAIConfig;
-use rig_core::providers::openai::gpt_live::{GptLive, ItemReceipts};
+use rig_core::providers::openai::gpt_live::GptLive;
 use rig_core::session::{Clock as SessionClock, LinkSession};
 use rig_http::tungstenite::TungsteniteClient;
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
@@ -120,7 +120,7 @@ async fn observer_sees_frames_privately_and_respects_raw_and_audio_flags() -> Re
                 json!({"type": "session.output_audio.delta", "delta": audio_b64}),
                 json!({"type": "error", "error": {"code": "input_audio_rate_limit_exceeded", "message": "rate"}}),
             ])
-            .expect(json!({"type": "response.item.create", "client_event_id": "c-1"}))
+            .expect(json!({"type": "response.item.create", "event_id": "c-1"}))
             .expect(json!({"type": "session.input_audio.append"}))
             .expect(json!({"type": "session.close"}))
             .send([json!({"type": "session.closed", "reason": "done"})])
@@ -132,9 +132,7 @@ async fn observer_sees_frames_privately_and_respects_raw_and_audio_flags() -> Re
         let config = OpenAIConfig::new(canary_key).with_base_url(format!("{}/v1", fake.http_url()));
         let observer = Arc::new(MemoryObserver::default());
         let mut session = LinkSession::open(
-            GptLive::new(setup())
-                .with_item_receipts(ItemReceipts::Tagged)
-                .with_raw_events(raw_events),
+            GptLive::new(setup()).with_raw_events(raw_events),
             &Sockets::new(TungsteniteClient::new()),
             config.live_socket()?,
         )

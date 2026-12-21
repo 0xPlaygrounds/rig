@@ -204,11 +204,13 @@ async fn run_capstone() -> Result<()> {
                 "store": false,
                 "delegation": {
                     "type": "decisions",
-                    "model": "gpt-6-luna",
-                    "questions": [{
-                        "type": "choice",
-                        "name": "helper"
-                    }]
+                    "decisions": {
+                        "model": "gpt-6-luna",
+                        "questions": [{
+                            "type": "choice",
+                            "name": "helper"
+                        }]
+                    }
                 },
                 "input": [
                     {
@@ -229,13 +231,13 @@ async fn run_capstone() -> Result<()> {
             "session": {"id": "live_cap_1", "model": "gpt-live-1.1"}
         })])
         // Step 2: decision item + thinking append receipts BEFORE audio clip.
-        .expect(json!({"type": "decision.item.create", "client_event_id": "c-1"}))
+        .expect(json!({"type": "decision.item.create", "event_id": "c-1"}))
         .send([json!({
             "type": "decision.item.created",
             "client_event_id": "c-1",
             "item": {"id": "di_cap_1"}
         })])
-        .expect(json!({"type": "session.thinking.append", "client_event_id": "c-2"}))
+        .expect(json!({"type": "session.thinking.append", "event_id": "c-2"}))
         .send([json!({
             "type": "session.thinking.appended",
             "client_event_id": "c-2"
@@ -272,7 +274,7 @@ async fn run_capstone() -> Result<()> {
         // Step 5: commentary about the delegation -> accepted -> assistant asks for address + usage.
         .expect(json!({
             "type": "session.commentary.append",
-            "client_event_id": "c-3",
+            "event_id": "c-3",
             "delegation_id": "del_cap_1",
             "content": "The name Sam Rivera was saved. Ask for the address."
         }))
@@ -291,10 +293,10 @@ async fn run_capstone() -> Result<()> {
             }),
         ])
         // Step 6: Mute(true), Mute(false), and Close.
-        .expect(json!({"type": "session.input_audio.mute", "client_event_id": "c-4"}))
-        .send([json!({"type": "session.muted", "client_event_id": "c-4"})])
-        .expect(json!({"type": "session.input_audio.unmute", "client_event_id": "c-5"}))
-        .send([json!({"type": "session.unmuted", "client_event_id": "c-5"})])
+        .expect(json!({"type": "session.input_audio.mute", "event_id": "c-4"}))
+        .send([json!({"type": "session.input_audio.muted", "client_event_id": "c-4"})])
+        .expect(json!({"type": "session.input_audio.unmute", "event_id": "c-5"}))
+        .send([json!({"type": "session.input_audio.unmuted", "client_event_id": "c-5"})])
         .expect(json!({"type": "session.close"}))
         .send([json!({"type": "session.closed", "reason": "complete"})])
         .close(1000, "");

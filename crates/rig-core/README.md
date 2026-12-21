@@ -453,20 +453,26 @@ Responses backend, names no tool in its call, and reports no start of
 speech; Gemini Live reports the person only when it interrupts a reply. The
 examples in `examples/live_voice` speak a WAV file and write the answer to one.
 
-GPT Live starts a Responses backend with settings under `delegation.responses`.
-For custom routes that expect flat settings, call `with_flat_responses_startup()`.
-This does not change item receipts or the flat backend patches in `session.update`.
-Verify your route's patch schema before using those patches.
+[GPT Live](https://developers.openai.com/api/reference/resources/live/primary-websocket)
+uses `event_id` on commands and `client_event_id` on acknowledgments and errors.
+Use distinct command prefixes or disjoint id ranges for every attachment to the
+same session, including reconnects. Responses and Decisions settings nest under
+`delegation.responses` and `delegation.decisions`. Backend updates are sparse.
+Live rejects null `tools` and `tool_choice`. Use `Patch::Set(vec![])` to remove
+tools or `Patch::Set(ToolChoice::Auto)` to allow automatic selection.
+The voice and frontend instructions are immutable after startup. Use
+`ContextChannel::Instructions` to append instructions instead.
 
-GPT Live sends `Text`, `GptLiveControl::BackendItem` and backend tool results
-as `response.item.create`. By default these queue without `client_event_id`.
-Do not wait for `Accepted` or infer delivery from an item event. With a receipt
-deadline, the machine refuses these commands locally (`LiveError::Unsupported`)
-unless you choose a policy. Use `with_item_receipts(ItemReceipts::Unconfirmed)`
-to queue unconfirmed items while keeping deadlines on other commands. Use
-`ItemReceipts::Tagged` only on routes that accept and echo `client_event_id`
-on item creation. Check `item_receipts()` for the effective policy (`None` means
-local refusal). Client delegation tool results still use tagged commentary.
+`Text`, `GptLiveControl::BackendItem` and backend tool results use
+[`response.item.create`](https://developers.openai.com/api/docs/guides/live-delegation/#run-a-custom-function-and-return-its-result).
+There is no success acknowledgment. Do not wait for `Accepted` or a timeout,
+or infer acceptance from silence. A matching error can still emit `Refused`.
+The machine tracks up to 256 unrefused item ids separately from commands
+waiting for acknowledgments. Older errors remain visible as session events.
+Client delegation tool results still use acknowledged commentary.
+
+Use `GptLive::with_legacy_wire()` only for custom routes that require flat
+settings, mutable frontend patches, outgoing `client_event_id` and item receipts.
 
 ### Over WebRTC
 

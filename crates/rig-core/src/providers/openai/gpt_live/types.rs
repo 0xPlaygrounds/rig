@@ -287,16 +287,17 @@ pub enum Patch<T> {
 
 /// Mid-session patch sent via [`GptLiveControl::Update`].
 ///
-/// Updates the voice's own instructions, voice, and optional extra fields.
-/// Backend patches use flat `session.delegation` fields. Check your route's
-/// update schema before using them. Startup defaults to `delegation.responses`.
+/// Updates `session.delegation.responses` on a Responses session. The Live
+/// API keeps the voice and frontend instructions immutable. Only custom routes
+/// using [`GptLive::with_legacy_wire`](super::GptLive::with_legacy_wire) can
+/// patch those fields and send flat backend settings.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SessionPatch {
     /// Backend instructions patch.
     pub instructions: Patch<String>,
-    /// Backend tool list patch.
+    /// Backend tool list patch. Use `Set(vec![])` to remove tools. Live refuses `Clear`.
     pub tools: Patch<Vec<ToolDefinition>>,
-    /// Backend tool choice policy patch.
+    /// Backend tool choice policy patch. Live requires an explicit choice instead of `Clear`.
     pub tool_choice: Patch<ToolChoice>,
     /// Backend parallel tool calls patch.
     pub parallel_tool_calls: Patch<bool>,
@@ -317,7 +318,8 @@ pub struct SessionPatch {
     pub voice: Option<VoiceId>,
     /// Additional JSON object merged into the `session` update payload. It
     /// may not set or replace a field the typed fields above set. With
-    /// [`Delegation::Decisions`], `delegation.questions` is also reserved:
+    /// [`Delegation::Decisions`], `delegation.decisions.questions` and its
+    /// legacy spelling `delegation.questions` are reserved:
     /// replies matched to tracked delegations are checked against the
     /// questions configured when each delegation started.
     pub extra: Option<Value>,
@@ -418,16 +420,6 @@ pub struct SessionSnapshot {
     pub extra: BTreeMap<String, Value>,
 }
 
-/// Receipt policy for interactive `response.item.create` commands.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ItemReceipts {
-    /// Queue without a wire id, receipt or timeout, even with a deadline.
-    Unconfirmed,
-    /// Send `client_event_id` and require an exact echo for acceptance.
-    /// Use only on routes that support this field, not OpenAI GPT Live.
-    Tagged,
-}
-
 /// GPT Live–specific control commands sent via
 /// [`LinkSession::native`](crate::session::LinkSession::native) or
 /// [`LiveControl::Native`](crate::live::LiveControl::Native).
@@ -456,8 +448,8 @@ pub enum GptLiveControl {
     /// Request a resolved [`SessionSnapshot`] via [`GptLiveEvent::Described`].
     Describe,
     /// Append an input item directly to the Responses backend
-    /// (`response.item.create`, without `delegation_id`). See
-    /// [`GptLive::with_item_receipts`](super::GptLive::with_item_receipts).
+    /// (`response.item.create`, without `delegation_id`). The provider can
+    /// report a correlated error without promising a positive acknowledgment.
     BackendItem(Value),
     /// Trigger a Responses backend turn (`response.create`) without holding the
     /// voice's speech.
