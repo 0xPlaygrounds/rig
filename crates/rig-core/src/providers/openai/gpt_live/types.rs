@@ -425,6 +425,11 @@ pub struct SessionSnapshot {
 /// [`LiveControl::Native`](crate::live::LiveControl::Native).
 #[derive(Clone, Debug, PartialEq)]
 pub enum GptLiveControl {
+    /// Send `session.close` with a command id. Only a matching `session.closed`
+    /// acknowledges it. An uncorrelated close still ends the session.
+    /// Unlike [`LiveControl::Close`](crate::live::LiveControl::Close), this requires
+    /// a ready session and space in the pending receipt table.
+    CloseWithReceipt,
     /// Append text to one of the voice's context channels (standing
     /// instructions, private thinking facts, or delegation commentary).
     Context {

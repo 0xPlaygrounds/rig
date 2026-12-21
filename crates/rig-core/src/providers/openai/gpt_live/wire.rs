@@ -186,7 +186,7 @@ pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<()
     let responses = matches!(config.delegation.as_ref(), Delegation::Responses(_));
     for item in &setup.history {
         match item {
-            HistoryItem::Person(_) | HistoryItem::Assistant(_) => {}
+            HistoryItem::Developer(_) | HistoryItem::Person(_) | HistoryItem::Assistant(_) => {}
             HistoryItem::ToolCall { .. } | HistoryItem::ToolResult { .. } => {
                 let invalid = |why| SetupError::new("history", "tool_history", why);
                 if !responses {
@@ -506,6 +506,9 @@ pub(super) fn start_with_history<W: LiveWire>(
     let mut backend = Vec::new();
     for item in setup.history {
         match item {
+            HistoryItem::Developer(text) => frontend.push(object! {
+                "type": "message", "role": "developer", "content": vec![Route::Responses.text_part(text)]
+            }),
             HistoryItem::Person(text) => frontend.push(message(DecisionItemRole::User, text)),
             HistoryItem::Assistant(text) => {
                 frontend.push(message(DecisionItemRole::Assistant, text))
@@ -1056,6 +1059,10 @@ pub(super) fn decode_usage_event(
                 .or_else(|| flat("input_cached_tokens")),
             output_text_tokens: count(output, "text_tokens", "output_text_tokens"),
             output_audio_tokens: count(output, "audio_tokens", "output_audio_tokens"),
+            session_time: obj
+                .get("seconds")
+                .and_then(Value::as_f64)
+                .and_then(|seconds| std::time::Duration::try_from_secs_f64(seconds).ok()),
         })
     });
 

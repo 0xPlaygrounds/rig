@@ -597,11 +597,11 @@ pub enum LiveEvent<E = Infallible> {
     },
     /// Audio of a reply. None is emitted for a reply after it was cut or ended.
     Audio(AudioChunk),
-    /// What a reply says, as text. A cut does not stop it: a piece that
-    /// comes for a cut reply before its end is told. A piece that is not
-    /// `done` adds to the text of its reply, item and part. A `done` one is
-    /// the whole text of those, and replaces what the pieces said; it may
-    /// come after the reply ended.
+    /// What a reply says, as text. A piece that is not `done` adds to
+    /// the text of its reply, item and part. A `done` piece replaces it.
+    /// Audio transcripts can continue after a cut and a final transcript
+    /// may follow the reply's end. OpenAI Realtime text-only output stops
+    /// at a cut or end. This event alone is not a cue to synthesize audio.
     Said {
         /// The reply.
         reply: u64,

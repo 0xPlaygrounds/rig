@@ -105,6 +105,7 @@ enum DecisionMatch {
 /// table so eviction, timeout, refusal, and ack-kind matching stay unified.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum PendingKind {
+    Close,
     Text,
     Context(ContextChannel),
     AddDecisionItem,
@@ -283,6 +284,7 @@ enum BackendTarget {
 /// to select a delegation.
 pub struct GptLive<W = LiveSocket> {
     setup: Option<LiveSetup>,
+    started_id: Option<String>,
     config: GptConfig,
     configured_model: String,
     backend_history: Vec<Value>,
@@ -359,6 +361,27 @@ impl GptLive {
             CommandIds::new("c"),
             Self::default_options(),
         )
+    }
+
+    /// Take over a primary WebSocket immediately after the caller has read
+    /// `session.started`, for example after negotiating a fork. Pass the same
+    /// socket to [`LinkSession::from_opened`](crate::session::LinkSession::from_opened).
+    /// The first turn emits `Ready` without sending setup again. Configure the
+    /// negotiated input track and delegation before that turn. Do not use this
+    /// for a sideband or a connection with outstanding commands.
+    #[must_use]
+    pub fn from_started_socket(session: String, model: String) -> Self {
+        let mut machine = Self::on_wire(
+            None,
+            GptConfig::default(),
+            model,
+            Vec::new(),
+            DEFAULT_FORMAT,
+            CommandIds::new("c"),
+            Self::default_options(),
+        );
+        machine.started_id = Some(session);
+        machine
     }
 
     /// Validate `setup` and construct a WebSocket [`GptLive`] machine.
@@ -524,6 +547,7 @@ impl<W: LiveWire> GptLive<W> {
     ) -> Self {
         Self {
             setup,
+            started_id: None,
             config,
             configured_model,
             backend_history,
@@ -607,6 +631,20 @@ impl<W: LiveWire> GptLive<W> {
     #[must_use]
     pub fn input_track_position(&self) -> TrackAt {
         self.input_track.position()
+    }
+
+    /// Duration still held by the input pacer. Excludes media already queued on the link.
+    #[must_use]
+    pub fn input_backlog(&self) -> Duration {
+        self.input_track.queued_duration()
+    }
+
+    /// Cumulative microphone bytes discarded by the current pacing queue at capacity.
+    /// This does not count link losses or provider refusals. Replacing the input track
+    /// resets the counter.
+    #[must_use]
+    pub fn input_dropped_bytes(&self) -> u64 {
+        self.input_track.dropped_bytes()
     }
 
     /// Configure [`ReplyBoundary`] rules (silence duration, silence floor,
@@ -882,13 +920,14 @@ impl<W: LiveWire> GptLive<W> {
         let frame = match input {
             Input::Frame(_, frame) => frame,
             Input::Opened(_) => {
-                // A sideband attaches to an already-running session: it sends no
-                // `session.start` and becomes ready immediately so the caller
-                // can request a receipt/snapshot via `Describe` or send controls.
-                if W::AUDIO == AudioRoute::Elsewhere {
+                // Both an attached sideband and an already started primary skip setup.
+                if W::AUDIO == AudioRoute::Elsewhere || self.started_id.is_some() {
                     if !std::mem::replace(&mut self.ready, true) {
+                        if self.started_id.is_some() {
+                            self.input_track.on_ready(now);
+                        }
                         out.emit(LiveEvent::Ready {
-                            session: None,
+                            session: self.started_id.take(),
                             model: self.configured_model.clone(),
                             input: None,
                             output: None,
@@ -1013,6 +1052,7 @@ impl<W: LiveWire> GptLive<W> {
                         self.heard = true;
                     } else if self.boundary.cut_on_caption {
                         self.replies.interrupt(open, out)?;
+                        out.emit(LiveEvent::NotTruncated { reply: open })?;
                     }
                 }
                 out.emit(LiveEvent::Heard {
@@ -1324,6 +1364,7 @@ impl<W: LiveWire> GptLive<W> {
                 raw = accepted.is_none() && event.kind.as_str() == "response.item.created";
             }
             "session.closed" => {
+                self.accept(&event, out, |kind| *kind == PendingKind::Close)?;
                 let reason = event.reason.into_owned();
                 let close_err = LiveError::Closed {
                     code: 1000,
@@ -1331,6 +1372,11 @@ impl<W: LiveWire> GptLive<W> {
                 };
                 self.shutdown(&close_err, None, out)?;
                 self.receipts = Receipts::default();
+                if let Some((usage, context)) = decode_usage_event(event.usage, None)
+                    && usage != crate::live::LiveUsage::default()
+                {
+                    out.emit(LiveEvent::Usage { usage, context })?;
+                }
                 if let Some(snapshot) = event.session.and_then(decode_session_snapshot) {
                     out.emit(LiveEvent::Native(GptLiveEvent::Described {
                         command: None,
@@ -2172,6 +2218,9 @@ impl<W: LiveWire> GptLive<W> {
                 }
                 return Ok(());
             }
+            Native(CloseWithReceipt) if self.closing.is_some() => {
+                return Err(LiveError::Unsupported("session close already requested").into());
+            }
             Native(Context {
                 about: Some(id), ..
             }) if id.trim().is_empty() => {
@@ -2293,6 +2342,11 @@ impl<W: LiveWire> GptLive<W> {
                 let delete = DecisionItemDelete { item_id: &item_id };
                 send(out, config.command(&wire, delete))?;
                 PendingKind::RemoveDecisionItem(item_id)
+            }
+            Native(CloseWithReceipt) => {
+                simple(out, "session.close")?;
+                self.closing = Some(now.saturating_add(self.options.close_wait));
+                PendingKind::Close
             }
             Native(Mute(muted)) => {
                 let kind = if muted {

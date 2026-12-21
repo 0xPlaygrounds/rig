@@ -232,7 +232,12 @@ pub(super) fn encode_question(question: Question) -> Result<Value, EncodeError> 
         } => {
             let choices = choices
                 .into_iter()
-                .map(|c| alternative(c.value.into_json_value(), c.description))
+                .map(|c| {
+                    Value::Object(set_fields([
+                        ("value", Some(c.value.into_json_value())),
+                        ("description", c.description),
+                    ]))
+                })
                 .collect();
             ("choice", name, instructions, Some(("choices", choices)))
         }

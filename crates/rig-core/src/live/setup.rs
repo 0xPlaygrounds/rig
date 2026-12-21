@@ -108,6 +108,9 @@ fn scrub_setup_value(raw: &str) -> String {
 /// One retained conversation turn supplied at session start.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HistoryItem {
+    /// Application-authored context in dialogue order. GPT Live accepts this
+    /// role; providers without a developer role reject it before connecting.
+    Developer(String),
     /// Spoken or typed person message.
     Person(String),
     /// Prior assistant reply.

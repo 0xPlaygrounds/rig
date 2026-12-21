@@ -1,7 +1,10 @@
 //! Gemini Live as a live voice machine. [`GeminiLive`] speaks the
 //! bidirectional `BidiGenerateContent` messages on one WebSocket. The
-//! provider detects the person's turns and interrupts its own reply, which
-//! is the one time it reports the person. It takes no cut from the client,
+//! provider detects turns by default. If `LiveSetup::extra` sets
+//! `realtimeInputConfig.automaticActivityDetection.disabled` to `true`, send
+//! [`Activity::Started`] and [`Activity::Ended`] around each stretch of audio
+//! after [`LiveEvent::Ready`] instead of sending [`LiveMedia::EndOfSpeech`].
+//! The provider takes no cut from the client,
 //! so a cut holds the rest of its audio back on this side. A model turn is
 //! one reply, with its tool calls: a call takes no result once its turn
 //! was interrupted, completed or cut, or the provider took it back.
@@ -35,10 +38,10 @@ use super::GeminiConfig;
 use crate::error::{EncodeError, ProviderError};
 use crate::http_client::{NoBody, Request};
 use crate::live::{
-    AudioFormat, CallClosed, CommandId, CommandIds, CutSupport, ErrorClass, HistoryItem,
+    Activity, AudioFormat, CallClosed, CommandId, CommandIds, CutSupport, ErrorClass, HistoryItem,
     InlineList, LiveCapabilities, LiveControl, LiveError, LiveEvent, LiveInput, LiveLane,
     LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSocket, OptBool, OptObj,
-    OptStr, RawFrame, Replies, ReplyStatus, SetupError, Stop, Voice, VoiceId, decode,
+    OptStr, OptU64, RawFrame, Replies, ReplyStatus, SetupError, Stop, Voice, VoiceId, decode,
     encode_audio_frame, merged, parse_object, send, send_mic_frame, text, validate_extra_object,
     validate_tool_object_schema,
 };
@@ -58,6 +61,20 @@ pub enum GeminiLiveEvent {
     Resumable {
         /// Opaque resumption handle.
         handle: String,
+    },
+    /// The provider's `usageMetadata` for this response. Unlike [`LiveEvent::Usage`],
+    /// these are not cumulative: the prompt can shrink after context compression.
+    Usage {
+        /// Prompt tokens, including any cached content.
+        prompt_tokens: Option<u64>,
+        /// Prompt tokens read from the cache.
+        cached_tokens: Option<u64>,
+        /// Tokens in the response.
+        response_tokens: Option<u64>,
+        /// Tokens spent reasoning.
+        thought_tokens: Option<u64>,
+        /// Total as reported, never inferred from the other fields.
+        total_tokens: Option<u64>,
     },
     /// The provider warned that the live connection will soon close (`goAway`).
     GoAway {
@@ -312,6 +329,17 @@ impl GeminiLive {
         }
     }
 
+    fn manual_activity(&self) -> bool {
+        self.setup
+            .extra
+            .as_ref()
+            .and_then(|extra| {
+                extra.pointer("/realtimeInputConfig/automaticActivityDetection/disabled")
+            })
+            .and_then(Value::as_bool)
+            == Some(true)
+    }
+
     fn ready(&self) -> bool {
         matches!(self.phase, SetupPhase::Accepted)
     }
@@ -421,6 +449,8 @@ fn encode_initial_history_turns<'a>(history: &'a [HistoryItem]) -> Vec<ClientTur
     };
     for item in history {
         match item {
+            // Rejected by preflight; never attribute application context to a person.
+            HistoryItem::Developer(_) => {}
             HistoryItem::Person(text) => push("user", ClientPart::Text(text)),
             HistoryItem::Assistant(text) => push("model", ClientPart::Text(text)),
             HistoryItem::ToolCall {
@@ -514,9 +544,20 @@ struct GeminiFrame<'a> {
     tool_call: OptObj<GeminiToolCall<'a>>,
     tool_call_cancellation: OptObj<GeminiToolCancel<'a>>,
     server_content: OptObj<GeminiServerContent<'a>>,
+    usage_metadata: OptObj<GeminiUsage>,
     session_resumption_update: OptObj<GeminiResumptionUpdate<'a>>,
     go_away: OptObj<GeminiGoAway<'a>>,
     error: OptObj<GeminiError<'a>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct GeminiUsage {
+    prompt_token_count: OptU64,
+    cached_content_token_count: OptU64,
+    response_token_count: OptU64,
+    thoughts_token_count: OptU64,
+    total_token_count: OptU64,
 }
 
 #[derive(Default, Deserialize)]
@@ -755,6 +796,13 @@ fn validate_gemini_live_setup(setup: &LiveSetup) -> Result<(), SetupError> {
         validate_tool_object_schema(tool, "tools", true)?;
     }
     for item in &setup.history {
+        if matches!(item, HistoryItem::Developer(_)) {
+            return Err(SetupError::new(
+                "history",
+                "developer",
+                "Gemini Live has no developer history role",
+            ));
+        }
         item.validate_tool()?;
         if let HistoryItem::Backend(value) = item
             && !history_parts(value)
@@ -1012,6 +1060,17 @@ impl GeminiLive {
             }
         }
 
+        if let Some(usage) = event.usage_metadata.0 {
+            recognized = true;
+            out.emit(LiveEvent::Native(GeminiLiveEvent::Usage {
+                prompt_tokens: usage.prompt_token_count.0,
+                cached_tokens: usage.cached_content_token_count.0,
+                response_tokens: usage.response_token_count.0,
+                thought_tokens: usage.thoughts_token_count.0,
+                total_tokens: usage.total_token_count.0,
+            }))?;
+        }
+
         if let Some(go_away) = event.go_away.0 {
             recognized = true;
             let time_left = go_away.time_left.as_option().and_then(parse_proto_duration);
@@ -1151,9 +1210,22 @@ impl GeminiLive {
             LiveInput::Media(LiveMedia::Audio(samples)) => {
                 send_mic_frame(out, now, mic_frame(&samples))?;
             }
-            // A socket has no track: the frame was refused; activity marks are unused here.
+            // Speech boundaries must not overtake audio queued on a blocked socket.
+            LiveInput::Media(LiveMedia::Activity(mark)) if self.manual_activity() => {
+                let frame = match mark {
+                    Activity::Started => r#"{"realtimeInput":{"activityStart":{}}}"#,
+                    Activity::Ended | Activity::EndedAt(_) => {
+                        r#"{"realtimeInput":{"activityEnd":{}}}"#
+                    }
+                    Activity::Lagging { .. } | Activity::Stopped => return Ok(()),
+                };
+                if !self.ready() {
+                    return Err(LiveError::NotReady.into());
+                }
+                out.send(LiveLane::Audio, frame.to_owned())?;
+            }
             LiveInput::Media(LiveMedia::Track(_) | LiveMedia::Activity(_)) => {}
-            // After the audio before it, on its lane.
+            LiveInput::Media(LiveMedia::EndOfSpeech) if self.manual_activity() => {}
             LiveInput::Media(LiveMedia::EndOfSpeech) => {
                 out.send(
                     LiveLane::Audio,

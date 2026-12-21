@@ -104,6 +104,126 @@ fn open_ready<W: LiveWire>(machine: Realtime<W>) -> Bench<Realtime<W>> {
     assert!(matches!(bench.told().as_slice(), [LiveEvent::Ready { .. }]));
     bench
 }
+
+#[test]
+fn text_only_replies_keep_output_distinct_from_audio_transcripts() {
+    let mut config = setup();
+    config.extra = None;
+    let mut bench = open_ready(Realtime::new(config).text_output());
+    assert!(
+        bench
+            .sent()
+            .first()
+            .is_some_and(|msg| msg.pointer("/session/audio/output").is_none())
+    );
+    assert_eq!(
+        bench
+            .sent()
+            .first()
+            .and_then(|msg| msg.pointer("/session/output_modalities")),
+        Some(&json!(["text"]))
+    );
+    bench.feed("created:r");
+    bench.read([
+        json!({"type":"response.output_text.delta","response_id":"r","item_id":"first","content_index":0,"delta":"One"}),
+        json!({"type":"response.output_text.done","response_id":"r","item_id":"first","content_index":0,"text":"One."}),
+    ]);
+    bench.feed("said:r:unspoken delta:r:128 ok:r created:s");
+    bench.read([
+        json!({"type":"response.text.delta","response_id":"r","delta":"stale"}),
+        json!({"type":"response.text.done","response_id":"s","text":"Two"}),
+    ]);
+    let events = bench.told();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, LiveEvent::Audio(_)))
+    );
+    let spoken: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            LiveEvent::Said {
+                reply, text, done, ..
+            } => Some((*reply, text.as_str(), *done)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        spoken,
+        [(1, "One", false), (1, "One.", true), (2, "Two", true)]
+    );
+    let mut audio = ready(false);
+    audio.feed("created:r");
+    audio.read([json!({"type":"response.output_text.done","response_id":"r","text":"not spoken"})]);
+    assert!(
+        !audio
+            .told()
+            .iter()
+            .any(|e| matches!(e, LiveEvent::Said { .. }))
+    );
+    bench.feed("cancel:s created:t");
+    bench.read([json!({"type":"response.output_text.done","response_id":"s","text":"stale"})]);
+    assert!(
+        !bench
+            .told()
+            .iter()
+            .any(|e| matches!(e, LiveEvent::Said { .. }))
+    );
+}
+
+#[test]
+fn restoring_context_never_requests_a_reply_or_invokes_a_tool() {
+    let mut bench = ready(true);
+    let before = bench.sent().len();
+    for item in [
+        ConversationItem::Message {
+            role: MessageRole::User,
+            content: vec![MessageContent::InputText {
+                text: "previous turn".into(),
+            }],
+        },
+        ConversationItem::Message {
+            role: MessageRole::Assistant,
+            content: vec![MessageContent::OutputText {
+                text: "previous answer".into(),
+            }],
+        },
+        ConversationItem::FunctionCall {
+            call_id: "a".into(),
+            name: "lookup".into(),
+            arguments: "{}".into(),
+        },
+        ConversationItem::FunctionCallOutput {
+            call_id: "a".into(),
+            output: "synthetic result".into(),
+        },
+    ] {
+        let command = RealtimeControl::Append(item);
+        assert!(!format!("{command:?}").contains("synthetic result"));
+        bench.native(command);
+    }
+    bench.drain();
+    let sent = bench.sent();
+    let items = sent.get(before..).expect("history frames");
+    assert!(
+        items
+            .iter()
+            .all(|f| text(f, "/type") == "conversation.item.create")
+    );
+    let [person, assistant, call, result] = items else {
+        panic!("four items and no generation")
+    };
+    assert_eq!(text(person, "/item/content/0/type"), "input_text");
+    assert_eq!(text(assistant, "/item/role"), "assistant");
+    assert_eq!(text(assistant, "/item/content/0/type"), "output_text");
+    assert_eq!(text(call, "/item/type"), "function_call");
+    assert_eq!(text(call, "/item/arguments"), "{}");
+    assert_eq!(text(result, "/item/type"), "function_call_output");
+    assert_eq!(text(result, "/item/call_id"), "a");
+    assert_eq!(text(result, "/item/output"), "synthetic result");
+    assert!(bench.told().is_empty());
+}
+
 fn ready(manual: bool) -> Bench<Realtime> {
     let m = Realtime::new(setup());
     let mut bench = Bench::open(if manual { m.manual_turns() } else { m });
@@ -763,7 +883,11 @@ fn a_full_queue_distinguishes_the_result_from_the_follow_up_request() {
     for room in [0, 1] {
         let mut m = Realtime::new(setup());
         let mut out = Tx::<LiveSocket, LiveEvent>::default();
-        let reply = m.replies.named("a").expect("room").expect("new reply");
+        let reply = m
+            .replies
+            .named("a", false)
+            .expect("room")
+            .expect("new reply");
         let call = m
             .replies
             .call(reply, ("c", "lookup"), "{}".into())
@@ -1338,4 +1462,139 @@ fn a_repeated_speech_start_touches_no_newer_reply() {
     bench.feed(&fill);
     bench.feed("speech:A");
     assert_eq!(starts(&mut bench).last(), Some(&Some("A".to_owned())));
+}
+#[test]
+fn done_only_after_text_negotiation_reaches_one_sink() {
+    let mut peer = open_ready(Realtime::new(setup_extra(
+        json!({"output_modalities":["text"]}),
+    )));
+    let frames = peer.sent();
+    assert_eq!(
+        frames
+            .first()
+            .and_then(|f| f.pointer("/session/output_modalities")),
+        Some(&json!(["text"]))
+    );
+    peer.feed("created:a");
+    peer.read([json!({"type":"response.output_text.done","response_id":"a","text":"one"})]);
+    peer.feed("ok:a created:b");
+    peer.read([
+        json!({"type":"response.output_text.done","response_id":"a","text":"stale"}),
+        json!({"type":"response.output_text.delta","response_id":"b","delta":"tw"}),
+        json!({"type":"response.output_text.done","response_id":"b","text":"two"}),
+    ]);
+    let events = peer.told();
+    let spoken: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            LiveEvent::Said {
+                reply,
+                text,
+                done: true,
+                ..
+            } => Some((*reply, text.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(spoken, [(1, "one"), (2, "two")]);
+}
+#[test]
+fn reply_modality_survives_session_changes_and_overrides() {
+    let mut peer = ready(false);
+    peer.feed("created:a");
+    peer.read([
+        json!({"type":"session.updated","session":{"output_modalities":["text"]}}),
+        json!({"type":"response.created","response":{"id":"b"}}),
+        json!({"type":"response.created","response":{"id":"c","output_modalities":["audio"]}}),
+        json!({"type":"response.output_text.done","response_id":"a","text":"preview"}),
+        json!({"type":"response.output_audio_transcript.done","response_id":"a","transcript":"spoken"}),
+        json!({"type":"response.output_text.done","response_id":"c","text":"preview"}),
+        json!({"type":"response.output_audio_transcript.done","response_id":"c","transcript":"override"}),
+        json!({"type":"session.updated","session":{"output_modalities":["audio"]}}),
+        json!({"type":"response.output_text.done","response_id":"b","text":"read"}),
+    ]);
+    let events = peer.told();
+    let finals: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            LiveEvent::Said {
+                reply,
+                text,
+                done: true,
+                ..
+            } => Some((*reply, text.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(finals, [(1, "spoken"), (3, "override"), (2, "read")]);
+}
+
+#[test]
+fn ordinary_raw_opt_in_does_not_expose_terminal_output() {
+    let mut peer = open_ready(Realtime::new(setup()).with_raw_events(true));
+    peer.feed("created:a");
+    peer.read([json!({"type":"response.done","response":{"id":"a","status":"completed","output":[{"text":"synthetic-canary"}],"usage":{"total_tokens":9}}})]);
+    assert!(
+        !peer
+            .told()
+            .iter()
+            .any(|event| matches!(event,LiveEvent::Raw(frame) if frame.kind == "response.done"))
+    );
+}
+
+#[test]
+fn appending_history_cannot_answer_a_live_call() {
+    let history = || {
+        RealtimeControl::Append(ConversationItem::FunctionCallOutput {
+            call_id: "c".into(),
+            output: "old".into(),
+        })
+    };
+    let mut peer = Bench::open(Realtime::new(setup()));
+    let early = peer.native(history());
+    assert_eq!(peer.told(), [refused(early, LiveError::NotReady)]);
+    peer.feed("session:created session:updated created:r call:r:c");
+    let before = peer.sent().len();
+    let collision = peer.native(history());
+    peer.drain();
+    assert_eq!(peer.sent().len(), before);
+    assert!(
+        peer.told()
+            .iter()
+            .any(|e| matches!(e, LiveEvent::Refused { command, .. } if *command == collision))
+    );
+    peer.answer(1, "c");
+    peer.feed("ok:r");
+    peer.assert_kinds(before, &["conversation.item.create", "response.create"]);
+    assert_eq!(peer.ptr(before, "/item/output"), Some(json!("sunny")));
+}
+
+#[test]
+fn text_output_requires_the_openai_dialect() {
+    let machine = crate::providers::xai::live::new(LiveSetup::default()).text_output();
+    assert_setup_err(machine.validate_setup(), "output_modalities", "xAI");
+}
+
+#[test]
+fn text_replies_exclude_track_playback_and_raw_audio() {
+    let created =
+        json!({"type":"response.created","response":{"id":"t","output_modalities":["text"]}});
+    let mut peer = open_ready(Realtime::new(setup()).with_raw_events(true));
+    peer.read([created.clone()]);
+    peer.feed("delta:t:24");
+    assert!(
+        !peer
+            .told()
+            .iter()
+            .any(|e| matches!(e, LiveEvent::Audio(_) | LiveEvent::Raw(_)))
+    );
+    let mut track = call();
+    track.read([created]);
+    track.feed("started:t");
+    track.media(frame());
+    track.feed("ok:t");
+    assert_eq!(
+        track.told(),
+        [LiveEvent::ReplyStarted { reply: 1 }, reply_end(1, false)]
+    );
 }

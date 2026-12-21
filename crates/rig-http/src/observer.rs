@@ -52,7 +52,7 @@ impl CallId {
     #[must_use]
     pub fn next() -> Self {
         let raw = NEXT_CALL_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                 cur.checked_add(1)
             })
             .unwrap_or(u64::MAX);

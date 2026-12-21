@@ -34,6 +34,91 @@ fn ready() -> Bench<GeminiLive> {
     bench
 }
 
+#[test]
+fn manual_activity_brackets_audio_on_the_same_lane() {
+    use crate::live::Activity;
+
+    for manual in [false, true] {
+        let mut config = setup();
+        config.extra = Some(json!({"realtimeInputConfig": {
+            "automaticActivityDetection": {"disabled": manual}
+        }}));
+        let mut bench = Bench::open(GeminiLive::new(config));
+        bench.media(LiveMedia::Activity(Activity::Started));
+        assert_eq!(bench.sent().len(), 1);
+        if manual {
+            assert_eq!(bench.told(), [LiveEvent::Error(LiveError::NotReady)]);
+        } else {
+            assert!(bench.told().is_empty());
+        }
+        bench.read([json!({"setupComplete": {}})]);
+        let before = bench.sent().len();
+        // The socket folds the audio lane onto the control lane.
+        bench.link.script().blocked.push(LiveLane::Control);
+        bench.media(LiveMedia::Activity(Activity::Started));
+        bench.media(LiveMedia::Audio(vec![2; 320].into()));
+        bench.media(LiveMedia::Activity(Activity::Ended));
+        bench.media(LiveMedia::Activity(Activity::Stopped));
+        bench.media(LiveMedia::EndOfSpeech);
+        assert_eq!(bench.sent().len(), before);
+        bench.link.script().blocked.clear();
+        bench.drain();
+        let sent = bench.sent();
+        let inputs: Vec<_> = sent
+            .iter()
+            .skip(before)
+            .filter_map(|frame| frame.get("realtimeInput"))
+            .collect();
+        if manual {
+            assert_eq!(inputs.len(), 3);
+            assert_eq!(inputs.first().copied(), Some(&json!({"activityStart": {}})));
+            assert!(
+                inputs
+                    .get(1)
+                    .is_some_and(|input| input.get("audio").is_some())
+            );
+            assert_eq!(inputs.last().copied(), Some(&json!({"activityEnd": {}})));
+        } else {
+            assert_eq!(inputs.len(), 2);
+            assert!(
+                inputs
+                    .first()
+                    .is_some_and(|input| input.get("audio").is_some())
+            );
+            assert_eq!(
+                inputs.last().copied(),
+                Some(&json!({"audioStreamEnd": true}))
+            );
+        }
+    }
+}
+
+#[test]
+fn usage_survives_both_standalone_and_content_frames() {
+    let mut bench = ready();
+    bench.read([
+        json!({"usageMetadata": {"promptTokenCount": 72, "totalTokenCount": 94,
+            "thoughtsTokenCount": 12, "responseTokenCount": 10, "cachedContentTokenCount": 8}}),
+        json!({"usageMetadata": {"promptTokenCount": 19, "thoughtsTokenCount": 0},
+            "serverContent": {"inputTranscription": {"text": "hello"}}}),
+    ]);
+    let events = bench.told();
+    assert!(
+        matches!(events.as_slice(), [
+        LiveEvent::Native(GeminiLiveEvent::Usage {
+            prompt_tokens: Some(72), cached_tokens: Some(8), response_tokens: Some(10),
+            thought_tokens: Some(12), total_tokens: Some(94),
+        }),
+        LiveEvent::Native(GeminiLiveEvent::Usage {
+            prompt_tokens: Some(19), cached_tokens: None, response_tokens: None,
+            thought_tokens: Some(0), total_tokens: None,
+        }),
+        LiveEvent::Heard { text, .. }
+    ] if text == "hello"),
+        "{events:?}"
+    );
+}
+
 fn content(content: Value) -> Value {
     json!({"serverContent": content})
 }
@@ -500,4 +585,160 @@ fn a_silent_timeout_ends_an_outstanding_call_with_the_session_verdict() {
         [LiveEvent::ToolCallEnded { call, end: CallEnd::Closed { why: CallClosed::Session(LiveError::Closed { code: 1006, reason }), unsent: false }, .. }]
             if call == "a" && reason == "silent timeout"
     ));
+}
+
+#[test]
+fn ready_manual_activity_brackets_audio_on_the_same_lane() {
+    use crate::live::Activity;
+
+    for manual in [false, true] {
+        let mut config = setup();
+        config.extra = Some(json!({"realtimeInputConfig": {
+            "automaticActivityDetection": {"disabled": manual}
+        }}));
+        let mut bench = Bench::open(GeminiLive::new(config));
+        bench.read([json!({"setupComplete": {}})]);
+        let before = bench.sent().len();
+        // The socket folds the audio lane onto the control lane.
+        bench.link.script().blocked.push(LiveLane::Control);
+        bench.media(LiveMedia::Activity(Activity::Started));
+        bench.media(LiveMedia::Audio(vec![2; 320].into()));
+        bench.media(LiveMedia::Activity(Activity::Ended));
+        bench.media(LiveMedia::Activity(Activity::Stopped));
+        bench.media(LiveMedia::EndOfSpeech);
+        assert_eq!(bench.sent().len(), before);
+        bench.link.script().blocked.clear();
+        bench.drain();
+        let sent = bench.sent();
+        let inputs: Vec<_> = sent
+            .iter()
+            .skip(before)
+            .filter_map(|frame| frame.get("realtimeInput"))
+            .collect();
+        if manual {
+            assert_eq!(inputs.len(), 3);
+            assert_eq!(inputs.first().copied(), Some(&json!({"activityStart": {}})));
+            assert!(
+                inputs
+                    .get(1)
+                    .is_some_and(|input| input.get("audio").is_some())
+            );
+            assert_eq!(inputs.last().copied(), Some(&json!({"activityEnd": {}})));
+        } else {
+            assert_eq!(inputs.len(), 2);
+            assert!(
+                inputs
+                    .first()
+                    .is_some_and(|input| input.get("audio").is_some())
+            );
+            assert_eq!(
+                inputs.last().copied(),
+                Some(&json!({"audioStreamEnd": true}))
+            );
+        }
+    }
+}
+
+#[test]
+fn closure_developer_context_is_not_person_speech() {
+    let mut config = setup();
+    assert!(GeminiLive::validate(&config).is_ok());
+    config
+        .history
+        .push(HistoryItem::Developer("synthetic".into()));
+    assert!(GeminiLive::validate(&config).is_err());
+}
+
+#[test]
+fn developer_history_rejected_on_open_and_in_setup_recovery_fallback() {
+    let mut dev = setup();
+    dev.history
+        .push(HistoryItem::Developer("system note".into()));
+    assert!(GeminiLive::new(dev.clone()).validate_setup().is_err());
+    assert!(
+        GeminiLive::new(setup())
+            .with_setup_recovery(dev)
+            .validate_setup()
+            .is_err()
+    );
+}
+
+#[test]
+fn manual_activity_pre_ready_ended_and_setup_recovery_mode_switch() {
+    use crate::live::{Activity, TrackAt};
+
+    let manual_cfg = || {
+        let mut config = setup();
+        config.extra = Some(json!({"realtimeInputConfig": {
+            "automaticActivityDetection": {"disabled": true}
+        }}));
+        config
+    };
+
+    // Pre-ready: Ended and EndedAt return NotReady; Lagging and Stopped stay silent.
+    let mut pre = Bench::open(GeminiLive::new(manual_cfg()));
+    pre.media(LiveMedia::Activity(Activity::Lagging {
+        behind: Duration::from_millis(50),
+    }));
+    pre.media(LiveMedia::Activity(Activity::Stopped));
+    assert!(pre.told().is_empty());
+    pre.media(LiveMedia::Activity(Activity::Ended));
+    pre.media(LiveMedia::Activity(Activity::EndedAt(TrackAt(
+        Duration::from_millis(100),
+    ))));
+    assert_eq!(
+        pre.told(),
+        [
+            LiveEvent::Error(LiveError::NotReady),
+            LiveEvent::Error(LiveError::NotReady)
+        ]
+    );
+    assert_eq!(pre.sent().len(), 1);
+
+    // Setup recovery from manual to automatic switches active activity mode.
+    let mut recovered = Bench::open(GeminiLive::new(manual_cfg()).with_setup_recovery(setup()));
+    recovered.read([
+        json!({"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "unsupported"}}),
+        json!({"setupComplete": {}}),
+    ]);
+    let before = recovered.sent().len();
+    recovered.media(LiveMedia::Activity(Activity::Started));
+    recovered.media(LiveMedia::Audio(vec![3; 320].into()));
+    recovered.media(LiveMedia::EndOfSpeech);
+    let inputs: Vec<_> = recovered
+        .sent()
+        .into_iter()
+        .skip(before)
+        .filter_map(|frame| frame.get("realtimeInput").cloned())
+        .collect();
+    assert_eq!(inputs.len(), 2);
+    assert!(inputs.first().is_some_and(|i| i.get("audio").is_some()));
+    assert_eq!(inputs.get(1), Some(&json!({"audioStreamEnd": true})));
+}
+
+#[test]
+fn usage_ignores_non_u64_fields_null_metadata_and_unknown_siblings_without_fabricating() {
+    let mut bench = ready();
+    bench.read([
+        json!({
+            "usageMetadata": {
+                "promptTokenCount": 40,
+                "cachedContentTokenCount": 1.5,
+                "thoughtsTokenCount": -1,
+                "totalTokenCount": "94",
+                "promptTokensDetails": [{"modality": "AUDIO", "tokenCount": 40}]
+            }
+        }),
+        json!({"usageMetadata": null}),
+    ]);
+    assert_eq!(
+        bench.told(),
+        [LiveEvent::Native(GeminiLiveEvent::Usage {
+            prompt_tokens: Some(40),
+            cached_tokens: None,
+            response_tokens: None,
+            thought_tokens: None,
+            total_tokens: None,
+        })]
+    );
 }

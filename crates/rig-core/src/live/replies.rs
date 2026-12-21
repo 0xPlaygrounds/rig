@@ -137,6 +137,7 @@ struct Reply {
     number: u64,
     /// The provider's name for it, where it gave one.
     key: Option<String>,
+    text_only: bool,
     ended: bool,
     /// Playback may be cut before or after generation ends.
     heard: Option<Duration>,
@@ -259,13 +260,18 @@ impl Replies {
 
     /// Begin the reply the provider knows as `key`. `None` for one already
     /// kept, and for no name.
-    pub(crate) fn named(&mut self, key: &str) -> Result<Option<u64>, ProviderError> {
+    pub(crate) fn named(
+        &mut self,
+        key: &str,
+        text_only: bool,
+    ) -> Result<Option<u64>, ProviderError> {
         if key.is_empty() || self.of(key).is_some() {
             return Ok(None);
         }
         let number = self.start()?;
         if let Some(reply) = self.kept.back_mut() {
             reply.key = Some(key.to_owned());
+            reply.text_only = text_only;
         }
         Ok(Some(number))
     }
@@ -273,6 +279,11 @@ impl Replies {
     fn keyed(&self, key: &str) -> Option<&Reply> {
         let mut kept = self.kept.iter();
         kept.find(|reply| reply.key.as_deref() == Some(key))
+    }
+
+    /// Output ownership stays with the reply even after session defaults change.
+    pub(crate) fn text_only(&self, key: &str) -> Option<bool> {
+        self.keyed(key).map(|reply| reply.text_only)
     }
 
     /// The reply the provider knows as `key`, ended or not.

@@ -79,7 +79,7 @@ impl CommandIds {
     pub(crate) fn next(&self) -> CommandId {
         let raw = self
             .next
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                 cur.checked_add(1)
             })
             .unwrap_or(u64::MAX);
@@ -112,6 +112,7 @@ pub struct Receipt {
 #[derive(Debug)]
 struct PendingReceipt<M> {
     command: CommandId,
+    prefix: &'static str,
     due: Option<Duration>,
     meta: M,
 }
@@ -170,7 +171,12 @@ impl<M> Receipts<M> {
             if let Some(pos) = evict {
                 self.0.remove(pos);
             }
-            self.0.push(PendingReceipt { command, due, meta });
+            self.0.push(PendingReceipt {
+                command,
+                prefix: ids.prefix,
+                due,
+                meta,
+            });
         };
         Ok((wire, register))
     }
@@ -190,7 +196,14 @@ impl<M> Receipts<M> {
         &mut self,
         mut matches: impl FnMut(CommandId, &M) -> bool,
     ) -> Option<(CommandId, M)> {
-        let pos = self.0.iter().position(|e| matches(e.command, &e.meta))?;
+        self.take_matching(|e| matches(e.command, &e.meta))
+    }
+
+    fn take_matching(
+        &mut self,
+        matches: impl FnMut(&PendingReceipt<M>) -> bool,
+    ) -> Option<(CommandId, M)> {
+        let pos = self.0.iter().position(matches)?;
         let entry = self.0.remove(pos);
         Some((entry.command, entry.meta))
     }
@@ -203,7 +216,8 @@ impl<M> Receipts<M> {
         matches: impl Fn(&M) -> bool,
     ) -> Option<(CommandId, M)> {
         let id = parse_prefixed_wire_id(ids.prefix, wire)?;
-        self.take(|cmd, meta| cmd == id && matches(meta))
+        // Changing the active prefix must not relabel an outstanding command.
+        self.take_matching(|e| e.command == id && e.prefix == ids.prefix && matches(&e.meta))
     }
 
     pub(crate) fn next_deadline(&self) -> Option<Duration> {
@@ -401,11 +415,12 @@ pub struct RawFrame {
     pub body: String,
 }
 
-/// Cumulative token usage reported by a live session.
+/// Cumulative usage reported by a live session.
 ///
 /// Every counter is optional so an omitted field remains `None` and is never
 /// conflated with a reported `Some(0)`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct LiveUsage {
     /// Total input tokens consumed so far, when reported.
     pub input_tokens: Option<u64>,
@@ -421,6 +436,8 @@ pub struct LiveUsage {
     pub output_text_tokens: Option<u64>,
     /// Output audio tokens produced so far, when reported.
     pub output_audio_tokens: Option<u64>,
+    /// Session time the provider reports so far, when it reports one.
+    pub session_time: Option<Duration>,
 }
 
 /// Context-window fill ratio reported alongside [`LiveUsage`].

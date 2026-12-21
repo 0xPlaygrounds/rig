@@ -39,6 +39,29 @@ fn stream(frames: usize, sound: bool) -> Vec<Value> {
 }
 
 #[test]
+fn a_prestarted_socket_takes_audio_without_sending_another_start() {
+    let mut bench = Bench::open(GptLive::from_started_socket(
+        "forked".into(),
+        "gpt-live-1".into(),
+    ));
+    assert!(
+        bench.sent().is_empty(),
+        "the peer has already accepted setup"
+    );
+    assert!(
+        matches!(bench.told().as_slice(), [LiveEvent::Ready { session: Some(id), .. }] if id == "forked")
+    );
+    bench.media(LiveMedia::Audio(vec![1; 4800].into()));
+    bench.drain();
+    let sent = bench.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent.first().and_then(|f| f.get("type")),
+        Some(&json!("session.input_audio.append"))
+    );
+}
+
+#[test]
 fn the_setup_is_the_first_frame_with_each_field_where_the_provider_reads_it() {
     for tools in [true, false] {
         let bench = Bench::open(GptLive::new(setup(tools)));
@@ -841,7 +864,7 @@ fn startup_payload_and_delegation_modes_agree_across_wires() {
         decisions_wire.get("delegation"),
         Some(&json!({
             "type": "decisions", "decisions": {"model": "gpt-6-luna",
-            "questions": [{"type": "choice", "name": "helper", "instructions": "Route the request.", "choices": ["LIGHT", "HEAVY"]}]},
+            "questions": [{"type": "choice", "name": "helper", "instructions": "Route the request.", "choices": [{"value": "LIGHT"}, {"value": "HEAVY"}]}]},
         }))
     );
 
@@ -4081,6 +4104,36 @@ fn legacy_update_sets_the_voice_and_its_instructions_and_each_report_names_its_c
 }
 
 #[test]
+fn changing_prefix_cannot_relabel_pending_receipts_or_item_errors() {
+    let mut first = ready_with(GptLive::new(setup(false)).with_command_prefix("a"));
+    let old = first.native(GptLiveControl::Mute(true));
+    let item = first.control(LiveControl::Text("hello".into()));
+    let mut next = Bench::open(first.session.into_machine().with_command_prefix("b"));
+    let fresh = next.native(GptLiveControl::Mute(true));
+    let ack =
+        |prefix, id| json!({"type":"session.muted","client_event_id":format!("{prefix}-{id}")});
+    let error = |prefix| json!({"type":"error","error":{"code":"content_filter","client_event_id":format!("{prefix}-{item}")}});
+    next.read([
+        ack("a", old),
+        ack("b", old),
+        error("b"),
+        ack("b", fresh),
+        ack("b", fresh),
+    ]);
+    use GptLiveEvent::Muted;
+    use LiveEvent::{Accepted, Error, Native, Refused};
+    assert!(
+        matches!(next.told().as_slice(), [Native(Muted(true)), Native(Muted(true)), Error(_), Accepted { command, .. }, Native(Muted(true)), Native(Muted(true))] if *command == fresh)
+    );
+
+    let mut restored = Bench::open(next.session.into_machine().with_command_prefix("a"));
+    restored.read([ack("a", old), error("a")]);
+    assert!(
+        matches!(restored.told().as_slice(), [Accepted { command, .. }, Native(Muted(true)), Refused { command: rejected, .. }] if *command == old && *rejected == item)
+    );
+}
+
+#[test]
 fn restoring_a_prefix_never_recycles_a_wire_id() {
     let mut first = ready();
     let old = first.native(GptLiveControl::Describe);
@@ -4210,4 +4263,220 @@ fn decision_contract_survives_converting_to_a_call() {
         source.read::<Value>(0).ok().as_ref(),
         event.pointer("/answers/0")
     );
+}
+
+#[test]
+fn closure_a_caption_cut_is_told_when_it_happens() {
+    let machine = GptLive::new(setup(false)).with_reply_boundary(ReplyBoundary {
+        cut_on_caption: true,
+        ..ReplyBoundary::default()
+    });
+    let mut bench = ready_with(machine);
+    bench.read(stream(3, true));
+    let _ = bench.told();
+    bench.read([json!({"type": "session.input_transcript.delta", "delta": "wait"})]);
+    let told = bench.told();
+    let cut = told
+        .iter()
+        .position(|event| matches!(event, LiveEvent::NotTruncated { reply: 1 }));
+    let heard = told
+        .iter()
+        .position(|event| matches!(event, LiveEvent::Heard { .. }));
+    assert!(cut.is_some() && cut < heard, "{told:?}");
+}
+
+#[test]
+fn closure_backend_pressure_does_not_settle_mute() {
+    let machine = GptLive::new(live_setup("Be brief."))
+        .with_delegation(Delegation::responses(ResponsesBackend::new("gpt-5")));
+    let mut bench = ready_with(machine);
+    let mute = bench.native(GptLiveControl::Mute(true));
+    let before = bench.sent().len();
+    for _ in 0..300 {
+        bench.native(GptLiveControl::BackendItem(
+            json!({"type":"message","role":"user","content":"synthetic"}),
+        ));
+    }
+    bench.drain();
+    assert_eq!(bench.sent().len(), before + 300);
+    let wire = format!("c-{}", mute.get());
+    bench.read([
+        json!({"type":"session.muted","client_event_id":"c-2"}),
+        json!({"type":"response.created","response":{"id":"r"}}),
+    ]);
+    let events = bench.told();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, LiveEvent::Accepted { .. } | LiveEvent::Refused { .. })),
+        "{events:?}"
+    );
+    bench.read([json!({"type":"session.muted","client_event_id":wire})]);
+    let ids: Vec<_> = bench
+        .told()
+        .into_iter()
+        .filter_map(|e| match e {
+            LiveEvent::Accepted { command, .. } => Some(command),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, [mute]);
+}
+
+#[test]
+fn session_seconds_reach_the_usage_event() {
+    let mut bench = ready();
+    bench.read([
+        json!({"type":"session.usage.updated","usage":{"seconds":4.2},
+        "context_window":{"usage_ratio":0.12}}),
+    ]);
+    let told = bench.told();
+    let Some(LiveEvent::Usage { usage, context }) = told.first() else {
+        panic!("expected usage: {told:?}");
+    };
+    assert_eq!(usage.session_time, Some(Duration::from_secs_f64(4.2)));
+    assert_eq!(context.map(|fill| fill.ratio), Some(0.12));
+    bench.read([json!({"type":"session.closed","reason":"close_requested",
+        "usage":{"active_seconds":17,"paused_seconds":0,"seconds":17}})]);
+    let told = bench.told();
+    assert!(
+        told.iter().any(|event| matches!(
+            event,
+            LiveEvent::Usage { usage, .. } if usage.session_time == Some(Duration::from_secs(17))
+        )),
+        "the close receipt's seconds are told before the end: {told:?}"
+    );
+    assert!(matches!(told.last(), Some(LiveEvent::Ended(_))));
+}
+
+#[test]
+fn only_a_correlated_close_acknowledges_the_request_before_end() {
+    for matched in [true, false] {
+        let mut bench = ready();
+        let command = bench.native(GptLiveControl::CloseWithReceipt);
+        let wire = format!("c-{command}");
+        assert_eq!(
+            bench.sent().last(),
+            Some(&json!({"type":"session.close", "event_id":wire}))
+        );
+        bench.read([json!({"type":"session.closed", "reason":"asked",
+            "client_event_id": if matched { wire.as_str() } else { "c-999" }})]);
+        let events = bench.told();
+        if matched {
+            assert!(
+                matches!(events.as_slice(), [LiveEvent::Accepted { command: id, .. }, LiveEvent::Ended(_)] if *id == command)
+            );
+        } else {
+            assert!(matches!(events.as_slice(), [LiveEvent::Ended(_)]));
+        }
+    }
+}
+
+#[test]
+fn startup_preserves_developer_history_between_spoken_turns() {
+    use crate::live::HistoryItem;
+    let mut setup = setup(false);
+    setup.history = vec![
+        HistoryItem::Person("Book it".into()),
+        HistoryItem::Developer("Booking confirmed".into()),
+        HistoryItem::Assistant("Done".into()),
+    ];
+    let (startup, backend) =
+        start_with_history::<LiveSocket>(setup, &GptConfig::default(), DEFAULT_FORMAT)
+            .expect("frontend history");
+    assert_eq!(startup.pointer("/input/1/role"), Some(&json!("developer")));
+    assert_eq!(
+        startup.pointer("/input/1/content/0"),
+        Some(&json!({"type":"input_text","text":"Booking confirmed"}))
+    );
+    assert_eq!(startup.pointer("/input/2/role"), Some(&json!("assistant")));
+    assert!(backend.is_empty());
+}
+#[test]
+fn closure_caption_does_not_leak_trailing_audio_or_end_the_next_turn() {
+    let machine = GptLive::new(setup(false)).with_reply_boundary(ReplyBoundary {
+        cut_on_caption: true,
+        ..ReplyBoundary::default()
+    });
+    let mut peer = ready_with(machine);
+    peer.read(stream(3, true));
+    let _ = peer.told();
+    peer.read([json!({"type":"session.input_transcript.delta","delta":"stop"})]);
+    let events = peer.told();
+    assert!(matches!(
+        events.as_slice(),
+        [
+            LiveEvent::NotTruncated { reply: 1 },
+            LiveEvent::Heard { .. }
+        ]
+    ));
+    peer.read([stream(15, true), stream(1, false), stream(2, true)].concat());
+    let events = peer.told();
+    assert_eq!(audio(&events), [(2, 0, 4800), (2, 100, 4800)]);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, LiveEvent::NotTruncated { .. }))
+    );
+}
+
+#[test]
+fn closure_seconds_are_snapshots_not_deltas() {
+    let mut peer = ready();
+    for (usage, expected) in [
+        (json!({"seconds":0}), Some(0)),
+        (json!({"input_tokens":1}), None),
+        (json!({"seconds":2.5}), Some(2500)),
+        (json!({"seconds":2.5}), Some(2500)),
+    ] {
+        peer.read([json!({"type":"session.usage.updated","usage":usage})]);
+        let events = peer.told();
+        assert!(
+            matches!(events.as_slice(),[LiveEvent::Usage{usage,..}] if usage.session_time==expected.map(Duration::from_millis)),
+            "{events:?}"
+        );
+    }
+}
+
+#[test]
+fn started_primary_arms_the_pacer_before_the_first_push_and_reports_only_queue_loss() {
+    let tick = Duration::from_millis(100);
+    let input =
+        InputTrack::wall_time(AudioFormat::PCM_16K, tick, tick, true).with_capacity_bytes(3200);
+    let machine = GptLive::from_started_socket("fork".into(), "gpt-live-1".into())
+        .with_input_track(input)
+        .expect("supported codec");
+    let mut peer = Bench::open(machine);
+    assert_eq!(peer.session.machine().deadline(), Some(tick));
+    peer.clock.advance(tick);
+    let _ = peer.turn();
+    peer.drain();
+    assert_eq!(peer.sent().len(), 1);
+    peer.media(LiveMedia::Audio(vec![1; 4800].into()));
+    assert_eq!(peer.session.machine().input_backlog(), tick);
+    assert_eq!(peer.session.machine().input_dropped_bytes(), 1600);
+    peer.clock.advance(tick);
+    let _ = peer.turn();
+    peer.drain();
+    assert_eq!(peer.sent().len(), 2);
+    assert_eq!(peer.session.machine().input_backlog(), Duration::ZERO);
+    assert_eq!(peer.session.machine().input_dropped_bytes(), 1600);
+}
+
+#[test]
+fn closure_started_primary_uses_negotiated_clock() {
+    for (format, n) in [(AudioFormat::PCM_16K, 3200), (AudioFormat::G711Mu, 800)] {
+        let machine = GptLive::from_started_socket("fork".into(), "gpt-live-1".into())
+            .with_input_track(InputTrack::as_received(format))
+            .expect("supported codec");
+        let mut peer = Bench::open(machine);
+        assert!(peer.sent().is_empty());
+        peer.media(LiveMedia::Audio(vec![1; n].into()));
+        peer.drain();
+        assert_eq!(peer.sent().len(), 1);
+        assert_eq!(
+            peer.session.machine().input_track_position().as_duration(),
+            Duration::from_millis(100)
+        );
+    }
 }

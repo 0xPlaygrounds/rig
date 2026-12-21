@@ -87,6 +87,85 @@ pub enum RealtimeControl {
     /// timeout can match a newer request for the same language. Stepping
     /// with a bare [`Tx`] queues frames without handing them to a link.
     SetLanguage(LanguageTag),
+    /// Append context after `Ready`, without asking for a response or
+    /// executing historical tool calls. Queue admission is not a receipt.
+    /// Use unique historical ids. An id tracked by a live reply is refused.
+    /// Use [`LiveControl::ToolResult`] for an outstanding live call instead.
+    Append(ConversationItem),
+}
+
+/// One item to add to the current OpenAI Realtime conversation.
+#[derive(Clone, Eq, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ConversationItem {
+    /// A message, preserving the order of its content parts.
+    Message {
+        /// Author of the retained message.
+        role: MessageRole,
+        /// The message parts.
+        content: Vec<MessageContent>,
+    },
+    /// A previous tool invocation, not a new request to execute it.
+    FunctionCall {
+        /// Identifier referenced by its output.
+        call_id: String,
+        /// Tool name.
+        name: String,
+        /// Arguments encoded as JSON text.
+        arguments: String,
+    },
+    /// The result of a previous invocation.
+    FunctionCallOutput {
+        /// Identifier of the invocation.
+        call_id: String,
+        /// Result text.
+        output: String,
+    },
+}
+
+impl std::fmt::Debug for ConversationItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConversationItem([redacted])")
+    }
+}
+
+/// Role of a Realtime conversation message.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageRole {
+    /// The person.
+    User,
+    /// The assistant.
+    Assistant,
+    /// Standing instructions.
+    System,
+}
+
+/// Content of one Realtime message.
+#[derive(Clone, Eq, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MessageContent {
+    /// Text supplied to the model.
+    InputText {
+        /// The input.
+        text: String,
+    },
+    /// Audio supplied to the model.
+    InputAudio {
+        /// Base64 audio in the negotiated input format.
+        audio: String,
+    },
+    /// Previously generated text.
+    OutputText {
+        /// The output.
+        text: String,
+    },
+}
+
+impl std::fmt::Debug for MessageContent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MessageContent([redacted])")
+    }
 }
 
 /// Wire dialect spoken by [`Realtime`].
@@ -251,6 +330,7 @@ pub struct Realtime<W = LiveSocket> {
     options: LiveOptions,
     ids: CommandIds,
     manual: bool,
+    text_only: bool,
     ready: bool,
     /// Input transcription model when input transcription is enabled (`None`
     /// disables in-place `SetLanguage`).
@@ -288,6 +368,18 @@ impl Realtime {
     #[must_use]
     pub fn manual_turns(mut self) -> Self {
         self.manual = true;
+        self
+    }
+
+    /// Ask OpenAI Realtime for text instead of generated audio. For text-only
+    /// replies [`LiveEvent::Said`] carries deltas and replacement finals only
+    /// while the reply is open and uncut. For audio replies it carries audio
+    /// transcripts, not previews. The event alone does not distinguish them.
+    /// A response can override the session default. Do not infer playback
+    /// permission from this setting.
+    #[must_use]
+    pub fn text_output(mut self) -> Self {
+        self.text_only = true;
         self
     }
 
@@ -344,6 +436,7 @@ impl<W: LiveWire> Realtime<W> {
             options: LiveOptions::default(),
             ids: CommandIds::new(prefix),
             manual: false,
+            text_only: false,
             ready: false,
             transcription_model: if W::AUDIO == AudioRoute::Elsewhere {
                 None
@@ -393,6 +486,13 @@ impl<W: LiveWire> Realtime<W> {
     }
 
     fn validate_wire(&self, setup: &LiveSetup) -> Result<(), SetupError> {
+        if self.text_only && self.dialect != RealtimeDialect::OpenAi {
+            return Err(SetupError::new(
+                "output_modalities",
+                "text",
+                "text output requires OpenAI Realtime",
+            ));
+        }
         if W::AUDIO == AudioRoute::Track && setup.model.trim().is_empty() {
             return Err(SetupError::new(
                 "model",
@@ -465,7 +565,9 @@ impl<W: LiveWire> Realtime<W> {
                 ("tools", nonempty(tools)),
                 ("audio", audio),
             ]);
-            return Ok(merged(Value::Object(fields), setup.extra));
+            let session = merged(Value::Object(fields), setup.extra);
+            self.text_only = self.text_mode(session.get("output_modalities"));
+            return Ok(session);
         }
         let detection = if self.manual {
             Value::Null
@@ -502,16 +604,27 @@ impl<W: LiveWire> Realtime<W> {
                     ("transcription", Some(transcription)),
                     ("format", format(self.input_format)),
                 ]);
-                let output = set_fields([
-                    ("format", format(self.replies.format)),
-                    ("voice", voice.map(Value::from)),
-                ]);
+                let output = (!self.text_only).then(|| {
+                    Value::Object(set_fields([
+                        ("format", format(self.replies.format)),
+                        ("voice", voice.map(Value::from)),
+                    ]))
+                });
                 let model = (W::AUDIO == AudioRoute::Track).then_some(setup.model.into());
                 set_fields([
                     ("type", Some("realtime".into())),
-                    ("output_modalities", Some(json!(["audio"]))),
+                    (
+                        "output_modalities",
+                        Some(json!([if self.text_only { "text" } else { "audio" }])),
+                    ),
                     ("instructions", Some(instructions.into())),
-                    ("audio", Some(object! {"input": input, "output": output})),
+                    (
+                        "audio",
+                        Some(Value::Object(set_fields([
+                            ("input", Some(input.into())),
+                            ("output", output),
+                        ]))),
+                    ),
                     ("tools", Some(Value::Array(tools))),
                     ("model", model),
                 ])
@@ -533,9 +646,19 @@ impl<W: LiveWire> Realtime<W> {
         send(out, object! {"type": "session.update", "session": session})
     }
 
-    /// Later descriptions may change turn ownership and transcription independently.
+    fn text_mode(&self, modalities: Option<&Value>) -> bool {
+        match (self.dialect, modalities.and_then(Value::as_array)) {
+            (RealtimeDialect::OpenAi, Some(modes)) => {
+                matches!(modes.as_slice(), [only] if only == "text")
+            }
+            _ => self.text_only,
+        }
+    }
+
+    /// Later descriptions may change output, turn ownership and transcription independently.
     /// Return the reported language, if any, for receipt matching.
     fn sync_session_flags<'a>(&mut self, session: &'a Value) -> Option<&'a str> {
+        self.text_only = self.text_mode(session.get("output_modalities"));
         let input = session.get("audio").and_then(|audio| audio.get("input"));
         let source = match self.dialect {
             RealtimeDialect::OpenAi => input,
@@ -694,8 +817,8 @@ impl<'a> ResponseItem<'a> {
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename = "conversation.item.create")]
-struct ConversationCreate<'a> {
-    item: ResponseItem<'a>,
+struct ConversationCreate<T> {
+    item: T,
 }
 
 /// The provider's `error` object as an event, parsed lazily from its raw slice.
@@ -737,6 +860,7 @@ struct RealtimeFrame<'a> {
     item_id: OptStr<'a>,
     content_index: OptU64,
     delta: OptStr<'a>,
+    text: OptStr<'a>,
     transcript: OptStr<'a>,
     call_id: OptStr<'a>,
     name: OptStr<'a>,
@@ -755,6 +879,7 @@ struct RealtimeResponse<'a> {
     #[serde(borrow)]
     id: OptStr<'a>,
     status: OptStr<'a>,
+    output_modalities: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -925,6 +1050,10 @@ impl<W: LiveWire> Realtime<W> {
             return Ok(ControlFlow::Continue(()));
         };
         let response_id = event.response_id.as_str();
+        let text_only = self
+            .replies
+            .text_only(response_id)
+            .unwrap_or(self.text_only);
         let reply = |replies: &Replies| replies.of(response_id);
         // The item an event names, where it names one.
         let item = event.item_id.as_option().filter(|item| !item.is_empty());
@@ -971,8 +1100,11 @@ impl<W: LiveWire> Realtime<W> {
                 mirror = !done;
             }
             "response.created" => {
-                let id = event.response.0.as_ref().map_or("", |r| r.id.as_str());
-                if let Some(reply) = self.replies.named(id)? {
+                let Some(response) = event.response.0 else {
+                    return Ok(ControlFlow::Continue(()));
+                };
+                let text_only = self.text_mode(response.output_modalities.as_ref());
+                if let Some(reply) = self.replies.named(response.id.as_str(), text_only)? {
                     self.interrupting = false;
                     out.emit(LiveEvent::ReplyStarted { reply })?;
                 }
@@ -982,7 +1114,7 @@ impl<W: LiveWire> Realtime<W> {
                 if W::AUDIO == AudioRoute::Events =>
             {
                 // Its format may change at Ready: audio before it is not taken.
-                if !self.ready {
+                if !self.ready || text_only {
                     return Ok(ControlFlow::Continue(()));
                 }
                 let data = decode(event.delta.as_str())?;
@@ -993,17 +1125,35 @@ impl<W: LiveWire> Realtime<W> {
                     out.emit(LiveEvent::Audio(chunk))?;
                 }
             }
-            kind @ ("response.output_audio_transcript.delta"
-            | "response.audio_transcript.delta"
-            | "response.output_audio_transcript.done"
-            | "response.audio_transcript.done") => {
+            kind if matches!(
+                (text_only, kind),
+                (
+                    true,
+                    "response.output_text.delta"
+                        | "response.text.delta"
+                        | "response.output_text.done"
+                        | "response.text.done"
+                ) | (
+                    false,
+                    "response.output_audio_transcript.delta"
+                        | "response.audio_transcript.delta"
+                        | "response.output_audio_transcript.done"
+                        | "response.audio_transcript.done"
+                )
+            ) =>
+            {
                 let done = kind.ends_with(".done");
-                // A piece is of a reply in progress; the whole text may correct one that ended.
-                let (reply, text) = match done {
-                    false => (self.replies.saying(response_id), &event.delta),
-                    true => (self.replies.of(response_id), &event.transcript),
+                // Only a completed audio transcript may correct a reply that ended.
+                // Text for playback must still belong to a live, uncut reply.
+                let (reply, body) = match (text_only, done) {
+                    (_, false) => (self.replies.saying(response_id), &event.delta),
+                    (true, true) => (self.replies.saying(response_id), &event.text),
+                    (false, true) => (self.replies.of(response_id), &event.transcript),
                 };
-                if let (Some(reply), Some(text)) = (reply, text.as_option()) {
+                if let Some(reply) = reply
+                    && (!text_only || !self.replies.is_cut(reply))
+                    && let Some(text) = body.as_option()
+                {
                     out.emit(LiveEvent::Said {
                         reply,
                         item: item.map(str::to_owned),
@@ -1012,7 +1162,7 @@ impl<W: LiveWire> Realtime<W> {
                         done,
                     })?;
                 }
-                mirror = done;
+                mirror = text_only || done;
             }
             "response.function_call_arguments.done" => {
                 let call = (event.call_id.as_str(), event.name.as_str());
@@ -1052,13 +1202,13 @@ impl<W: LiveWire> Realtime<W> {
                         .as_ref()
                         .is_some_and(|p| p.kind.as_str() == "audio") =>
             {
-                if let Some(reply) = reply(&self.replies) {
+                if !text_only && let Some(reply) = reply(&self.replies) {
                     self.replies.part(reply, part.0, part.1);
                 }
             }
             "output_audio_buffer.started" if W::AUDIO == AudioRoute::Track => {
                 // A start that names no reply in progress and uncut is late: the one playing goes on.
-                let named = self.replies.saying(response_id);
+                let named = self.replies.saying(response_id).filter(|_| !text_only);
                 let Some(reply) = named.filter(|reply| !self.replies.is_cut(*reply)) else {
                     return Ok(ControlFlow::Continue(()));
                 };
@@ -1075,6 +1225,7 @@ impl<W: LiveWire> Realtime<W> {
                 // A reply the provider cleared before its end is cut, whoever asked and
                 // whether or not it plays. It has not ended, so it is kept and the cut is taken.
                 if kind == "output_audio_buffer.cleared"
+                    && !text_only
                     && let Some(reply) = self.replies.saying(response_id)
                 {
                     self.replies.interrupt(reply, out)?;
@@ -1237,6 +1388,22 @@ impl<W: LiveWire> Realtime<W> {
             ) => {
                 self.replies.answer(reply, &call, output)?;
                 self.answer(out)?;
+            }
+            LiveInput::Control(_, LiveControl::Native(RealtimeControl::Append(item))) => {
+                if self.dialect != RealtimeDialect::OpenAi {
+                    return Err(LiveError::Unsupported(
+                        "conversation history requires OpenAI Realtime",
+                    )
+                    .into());
+                }
+                // An echoed historical output must not withdraw an outstanding call.
+                if let ConversationItem::FunctionCall { call_id, .. }
+                | ConversationItem::FunctionCallOutput { call_id, .. } = &item
+                    && self.replies.made(call_id)
+                {
+                    return Err(LiveError::Unsupported("history reuses a live call id").into());
+                }
+                send(out, ConversationCreate { item })?;
             }
             LiveInput::Control(command, LiveControl::Native(RealtimeControl::SetLanguage(tag))) => {
                 let model = self.transcription_model.as_deref().ok_or(LiveError::Unsupported(

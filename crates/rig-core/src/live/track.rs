@@ -158,6 +158,7 @@ pub(crate) struct InputTrackState {
     config: InputTrack,
     queue: VecDeque<u8>,
     handed_bytes: u64,
+    dropped_bytes: u64,
     next_due: Option<Duration>,
     next_backlog_threshold: Option<Duration>,
 }
@@ -169,6 +170,7 @@ impl InputTrackState {
             config,
             queue: VecDeque::new(),
             handed_bytes: 0,
+            dropped_bytes: 0,
             next_due: None,
             next_backlog_threshold: config.backlog_report,
         }
@@ -181,6 +183,11 @@ impl InputTrackState {
     /// Track position of the newest audio handed over (including bytes still queued).
     pub(crate) fn position(&self) -> TrackAt {
         TrackAt(self.config.format.duration(self.handed_bytes))
+    }
+
+    /// Input bytes evicted by the pacing queue, before any socket handoff.
+    pub(crate) const fn dropped_bytes(&self) -> u64 {
+        self.dropped_bytes
     }
 
     /// Duration of audio currently waiting in the pacing queue.
@@ -229,9 +236,13 @@ impl InputTrackState {
             return Ok(Some(self.frame(now, data)));
         };
         self.arm(now, tick);
+        let offered = self.queue.len().saturating_add(data.len());
         self.config
             .format
             .enqueue_bounded(&mut self.queue, &data, self.config.capacity_bytes);
+        // Count the actual loss, including sample alignment and an oversized first push.
+        let evicted = offered.saturating_sub(self.queue.len());
+        self.dropped_bytes = self.dropped_bytes.saturating_add(evicted as u64);
         let queued = self.queued_duration();
         while let Some(threshold) = self.next_backlog_threshold.filter(|&at| at <= queued) {
             out.emit(LiveEvent::InputBacklog { queued: threshold })?;

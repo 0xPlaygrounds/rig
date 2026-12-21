@@ -521,7 +521,7 @@ fn openai_decisions_wire_encodes_mixed_questions_and_original_image_detail() -> 
     ensure!(body.pointer("/model") == Some(&json!("gpt-6-luna")));
     ensure!(body.pointer("/safety_identifier") == Some(&json!("session-1")));
     ensure!(body.pointer("/input/0/content/1/detail") == Some(&json!("original")));
-    ensure!(body.pointer("/questions/1/choices/2") == Some(&json!(true)));
+    ensure!(body.pointer("/questions/1/choices/2") == Some(&json!({"value": true})));
     ensure!(body.pointer("/questions/2/levels") == Some(&json!([1, 2, 3, 4, 5])));
     Ok(())
 }

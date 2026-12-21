@@ -259,12 +259,16 @@ fn utterance_deadline_wins_a_tie_before_the_next_caption() {
 #[test]
 fn audio_is_placed_in_its_own_reply_and_a_cut_reply_is_held_back() {
     let mut replies = Replies::new(AudioFormat::PCM_24K);
-    let first = replies.named("a").expect("room");
-    let second = replies.named("b").expect("room");
+    let first = replies.named("a", false).expect("room");
+    let second = replies.named("b", false).expect("room");
     assert_eq!((first, second), (Some(1), Some(2)));
-    assert_eq!(replies.named("a").ok(), Some(None), "a reply begins once");
     assert_eq!(
-        (replies.named("").ok(), replies.of("")),
+        replies.named("a", false).ok(),
+        Some(None),
+        "a reply begins once"
+    );
+    assert_eq!(
+        (replies.named("", false).ok(), replies.of("")),
         (Some(None), None),
         "no name is no reply's"
     );
@@ -517,6 +521,43 @@ fn sound_tag_filter_strips_valid_tags_without_buffering_or_merging_words() {
 }
 
 #[test]
+fn a_paced_track_accounts_for_loss_and_keeps_the_newest_samples() {
+    let ms = Duration::from_millis;
+    let track = InputTrack::wall_time(AudioFormat::PCM_24K, ms(100), ms(110), false)
+        .with_backlog_report(Some(ms(1000)));
+    let mut state = InputTrackState::new(track);
+    let mut out = Tx::<LiveSocket, LiveEvent>::default();
+    let mut sent = 0;
+    let mut last = None;
+    for tick in 0..100 {
+        let audio = Bytes::from(vec![u8::try_from(tick).expect("small index"); 48_000]);
+        assert!(matches!(
+            state.push(ms(tick * 100), audio, &mut out),
+            Ok(None)
+        ));
+        let (chunk, _) = state.on_tick(ms((tick + 1) * 100)).expect("one packet");
+        sent += chunk.len();
+    }
+    assert!(matches!(out.take(), Some(LiveEvent::InputBacklog { .. })));
+    for tick in 101..=1100 {
+        let Some((chunk, _)) = state.on_tick(ms(tick * 100)) else {
+            break;
+        };
+        last = chunk.last().copied();
+        sent += chunk.len();
+    }
+    assert_eq!(last, Some(99));
+    assert_eq!(state.queued_duration(), Duration::ZERO);
+    let offered = 100 * track.format.bytes_for(ms(1000));
+    let before_last_push = 99 * track.format.bytes_for(ms(110));
+    assert_eq!(
+        state.dropped_bytes(),
+        (offered - before_last_push - track.capacity_bytes) as u64
+    );
+    assert_eq!(sent as u64 + state.dropped_bytes(), offered as u64);
+}
+
+#[test]
 fn paced_backlog_reports_every_crossing_and_skips_missed_ticks_in_phase() {
     let ms = Duration::from_millis;
     let track = InputTrack::wall_time(AudioFormat::PCM_16K, ms(10), ms(40), true)
@@ -575,6 +616,7 @@ fn alaw_event_silence_floor_and_pcm16_track_alignment_invariants() {
         .on_tick(Duration::from_millis(40))
         .map(|(chunk, _)| chunk.to_vec());
     assert_eq!(sent, Some(vec![0x33, 0x44]));
+    assert_eq!(state.dropped_bytes(), 2);
     // 1 trailing byte [0x55] remains -> still must NOT emit 1 byte.
     assert_eq!(state.on_tick(Duration::from_millis(60)), None);
 }

@@ -864,6 +864,7 @@ where
                         "input_text_tokens": usage.input_text_tokens,
                         "output_text_tokens": usage.output_text_tokens,
                         "input_cached_tokens": usage.input_cached_tokens,
+                        "session_seconds": usage.session_time.map(|time| time.as_secs_f64()),
                     }));
                     tell(Up::Usage(format!("{usage:?}")));
                 }

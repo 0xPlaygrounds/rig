@@ -376,7 +376,7 @@ impl Manual {
     pub fn advance(&self, by: Duration) {
         let (by, order) = (micros(by), Ordering::Relaxed);
         let on = |at: u64| Some(at.saturating_add(by));
-        let _ = self.0.micros.fetch_update(order, order, on);
+        let _ = self.0.micros.try_update(order, order, on);
     }
 
     /// The times of the timers asked of this clock that were not dropped
