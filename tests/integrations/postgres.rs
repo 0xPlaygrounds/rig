@@ -87,6 +87,162 @@ async fn session_store_keeps_the_contract() {
     assert!(first.session("a/b").is_err());
 }
 
+#[tokio::test]
+async fn session_store_shares_the_checkpoint_transaction() {
+    use rig::message::{Message, UserContent};
+    use rig_memory::{AsyncStore, SessionError, load_async};
+
+    let container = start_container().await;
+    let host = container.get_host().await.unwrap().to_string();
+    let port = container.get_host_port_ipv4(POSTGRES_PORT).await.unwrap();
+    let pool = connect_to_postgres(host.clone(), port).await;
+    let observer = connect_to_postgres(host, port).await;
+    let db = PostgresSessionStore::open(observer.clone()).await.unwrap();
+    let store = db.session("worker").unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE runs (revision int, checkpoint text); INSERT INTO runs VALUES (0, 'pending')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let advance = |revision: i32| {
+        sqlx::query(
+            "UPDATE runs SET revision = revision + 1, checkpoint = 'done' WHERE revision = $1",
+        )
+        .bind(revision)
+    };
+    let visible = || async {
+        let checkpoint: (i32, String) = sqlx::query_as("SELECT revision, checkpoint FROM runs")
+            .fetch_one(&observer)
+            .await
+            .unwrap();
+        let log = load_async(&store, "main").await.unwrap();
+        (checkpoint, log, store.files_async().await.unwrap())
+    };
+    let before = visible().await;
+    let mut pending = before.1.clone();
+    pending.push(Message::User {
+        content: vec![UserContent::image_base64("aW1hZ2U=", None, None)],
+    });
+    pending.push(Message::assistant("reply"));
+
+    // The worker disappears between the two writes.
+    let mut tx = pool.begin().await.unwrap();
+    store.save_in_tx(&mut tx, "main", &pending).await.unwrap();
+    drop(tx);
+    assert_eq!(visible().await, before);
+
+    // A failed chunk must leave neither its head nor its blob, even inside tx.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("ALTER TABLE rig_memory_log_chunks ADD CHECK (false)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let failed = store.save_in_tx(&mut tx, "main", &pending).await;
+    assert!(matches!(failed, Err(SessionError::Io(_))));
+    let partial: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM rig_memory_logs) OR EXISTS (SELECT FROM rig_memory_files)",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert!(!partial);
+    tx.rollback().await.unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(
+        advance(0).execute(&mut *tx).await.unwrap().rows_affected(),
+        1
+    );
+    let staged = store.save_in_tx(&mut tx, "main", &pending).await.unwrap();
+    assert!(staged.unsaved().is_empty());
+    assert_eq!(visible().await, before);
+    tx.rollback().await.unwrap();
+    assert_eq!(visible().await, before);
+    assert!(!pending.unsaved().is_empty());
+
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(
+        advance(0).execute(&mut *tx).await.unwrap().rows_affected(),
+        1
+    );
+    let saved = store.save_in_tx(&mut tx, "main", &pending).await.unwrap();
+    tx.commit().await.unwrap();
+    let after = visible().await;
+    assert_eq!(after.0, (1, "done".to_owned()));
+    assert_eq!(after.1, saved);
+    assert_eq!(after.1.messages(), pending.messages());
+    assert_eq!(after.2.len(), 1);
+    assert!(db.logs_async().await.unwrap().is_empty());
+    assert!(db.files_async().await.unwrap().is_empty());
+
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(
+        advance(0).execute(&mut *tx).await.unwrap().rows_affected(),
+        0
+    );
+    assert_eq!(
+        advance(1).execute(&mut *tx).await.unwrap().rows_affected(),
+        1
+    );
+    let mut next = saved.clone();
+    next.push(Message::user("next"));
+    store.save_in_tx(&mut tx, "main", &next).await.unwrap();
+    // The second save must read even the caller's uncommitted append.
+    let stale = store.save_in_tx(&mut tx, "main", &next).await;
+    assert!(matches!(stale, Err(SessionError::Changed { .. })));
+    assert_eq!(
+        advance(2).execute(&mut *tx).await.unwrap().rows_affected(),
+        1
+    );
+    tx.rollback().await.unwrap();
+    assert_eq!(visible().await, after);
+
+    // Both workers read the same revision. Release the winner only once
+    // PostgreSQL confirms that the loser's conditional append is waiting.
+    let mut winner = pool.begin().await.unwrap();
+    let won = store.save_in_tx(&mut winner, "main", &next).await.unwrap();
+    let mut loser = pool.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *loser)
+        .await
+        .unwrap();
+    assert_eq!(
+        advance(1)
+            .execute(&mut *loser)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    let mut rival = saved.clone();
+    rival.push(Message::User {
+        content: vec![UserContent::image_base64("bG9zZXI=", None, None)],
+    });
+    let release = async {
+        while !sqlx::query_scalar::<_, bool>("SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))")
+            .bind(pid)
+            .fetch_one(&mut *winner)
+            .await
+            .unwrap()
+        {}
+        winner.commit().await.unwrap();
+    };
+    let lost = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(release, store.save_in_tx(&mut loser, "main", &rival)).1
+    })
+    .await
+    .unwrap();
+    assert!(matches!(lost, Err(SessionError::Changed { .. })));
+    let files: i64 = sqlx::query_scalar("SELECT count(*) FROM rig_memory_files")
+        .fetch_one(&mut *loser)
+        .await
+        .unwrap();
+    assert_eq!(files, 1);
+    loser.rollback().await.unwrap();
+    assert_eq!(visible().await, (after.0, won, after.2));
+}
+
 /// Destroying one session removes its logs and files only (not one its
 /// `_` or `%` would match as a pattern), again succeeds, leaves no chunk a
 /// recreated log would read, and an unscoped store refuses.

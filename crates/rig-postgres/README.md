@@ -54,10 +54,30 @@ made, for example by opening the store once as the owner. To keep apart the
 sessions of several applications in one database, give each its own schema
 first on the connection's `search_path`. A log is a head row holding its
 length plus one chunk per append, so a save writes only the turn it adds. Each
-write is one transaction whose first statement moves the length only if it is
+pool-backed append is a transaction that moves the length only if it is
 still what the writer read: of two workers that save a session at once, one
 saves and the other gets `SessionError::Changed` and loads again. A crash
-leaves the whole write or none of it.
+leaves the whole append or none of it.
+
+To persist a completed run alongside its conversation, finish model and tool
+calls before starting a `READ COMMITTED` transaction in the same database
+and schema. Disable automatic saving. Update the host checkpoint conditionally
+on the expected revision, then stage the session (including blobs) with
+`save_in_tx`. Rig uses a savepoint and never commits the host transaction.
+
+```rust
+let mut tx = pool.begin().await?;
+// Host SQL must update exactly one runnable row or return an error.
+finish_if_current(&mut tx, run_id, revision, &run).await?;
+let saved = store.save_in_tx(&mut tx, "chat", &conversation).await?;
+tx.commit().await?;
+conversation = saved;
+```
+
+On error or cancellation, roll back the transaction and discard any staged
+conversation. The original retains its pending changes. If commit was
+interrupted, check the persisted revision before retrying. Stronger isolation
+can produce a serialization failure rather than `SessionError::Changed`.
 
 ```sh
 export DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres
