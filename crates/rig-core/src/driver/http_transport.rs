@@ -11,7 +11,7 @@ use std::task::{Poll, ready};
 use futures::StreamExt;
 
 use super::{Exchange, Frames, Opened, Opening, Transport};
-use crate::error::ProviderError;
+use crate::error::{FailureClass, ProviderError};
 use crate::http_client::framing::{Framer, Framing};
 use crate::http_client::{self, BodyEnd, HttpClientExt, ResponseBody};
 use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
@@ -71,6 +71,16 @@ where
             };
             Ok(opened.with_route(path))
         })
+    }
+}
+
+/// A transport failure that keeps its class and none of its text.
+pub(crate) fn scrubbed(class: FailureClass) -> http_client::Error {
+    let detail = format!("HTTP transport error ({class})");
+    if class.is_transient() {
+        http_client::Error::transient(detail)
+    } else {
+        http_client::Error::permanent(detail)
     }
 }
 
@@ -157,16 +167,7 @@ impl HttpExchange {
             ProviderError::ProviderResponse(response) => {
                 ProviderError::ProviderResponse(response.scrubbed())
             }
-            other => {
-                let class = other.failure_class();
-                let detail = format!("HTTP transport error ({class})");
-                let scrubbed = if class.is_transient() {
-                    http_client::Error::transient(detail)
-                } else {
-                    http_client::Error::permanent(detail)
-                };
-                ProviderError::Http(scrubbed.into())
-            }
+            other => ProviderError::Http(scrubbed(other.failure_class()).into()),
         }
     }
 

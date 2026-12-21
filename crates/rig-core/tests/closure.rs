@@ -369,30 +369,78 @@ async fn decisions_loopback_observes_each_post_once() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn observed_decisions_post_is_single_attempt_and_header_free() -> anyhow::Result<()> {
-    use rig_core::providers::openai::decisions::ExchangeEvent;
+async fn a_raw_decisions_post_is_sent_once_and_returns_its_reply() -> anyhow::Result<()> {
     let peer = Peer::default();
     let client = OpenAIConfig::new("synthetic")
         .with_base_url("https://unit.invalid/v1")
         .connect(peer.clone());
     let payload =
         br#"{"model":"m","input":"short","questions":[{"type":"predicate","instructions":"ok?"}]}"#;
-    let mut trace = Vec::new();
-    let mut reply = Vec::new();
-    client
-        .post_decisions_once(payload.to_vec(), |event| match event {
-            ExchangeEvent::Request(body) => trace.push(if body == payload { 1 } else { 0 }),
-            ExchangeEvent::Status(status) => trace.push(status.as_u16()),
-            ExchangeEvent::Chunk(chunk) => {
-                reply.extend_from_slice(chunk);
-                trace.push(2);
+    let reply = client.post_decisions_once(payload.to_vec()).await?;
+    anyhow::ensure!(reply.status() == 200);
+    let body: Value = serde_json::from_slice(&reply.into_body().read_all().await?)?;
+    anyhow::ensure!(body.pointer("/answers/0/choice") == Some(&json!(true)));
+    let seen = peer.0.lock().map_err(|_| anyhow::anyhow!("peer"))?;
+    anyhow::ensure!(*seen == [serde_json::from_slice::<Value>(payload)?]);
+    Ok(())
+}
+
+/// A peer that answers 503, or fails before or during its reply.
+#[derive(Clone, Copy)]
+struct Broken(&'static str);
+impl HttpClientExt for Broken {
+    fn send(
+        &self,
+        _: http::Request<RequestBody>,
+    ) -> impl Future<Output = Result<http::Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
+        let secret = "https://user:canary@host";
+        let reply = match self.0 {
+            "reset" => Err(Error::transient(secret)),
+            "refused" => Err(Error::permanent(secret)),
+            how => {
+                let cut = (how == "cut").then(|| Err(Error::transient(secret)));
+                let chunks = [Ok("busy".into())].into_iter().chain(cut);
+                let mut reply =
+                    http::Response::new(ResponseBody::stream(futures::stream::iter(chunks)));
+                *reply.status_mut() = http::StatusCode::SERVICE_UNAVAILABLE;
+                Ok(reply)
             }
-        })
-        .await?;
-    anyhow::ensure!(trace == [1, 200, 2]);
-    anyhow::ensure!(peer.0.lock().map_err(|_| anyhow::anyhow!("peer"))?.len() == 1);
-    anyhow::ensure!(
-        serde_json::from_slice::<Value>(&reply)?.pointer("/answers/0/choice") == Some(&json!(true))
-    );
+        };
+        std::future::ready(reply)
+    }
+}
+
+#[tokio::test]
+async fn a_raw_decisions_post_tells_unsent_from_unknown_without_leaking() -> anyhow::Result<()> {
+    use futures::StreamExt as _;
+    use rig_core::ProviderError;
+    let connect = |url: &str, how| {
+        let config = OpenAIConfig::new("synthetic").with_base_url(url);
+        config.connect(Broken(how))
+    };
+    let unsent = connect("ftp://unit.invalid", "ok")
+        .post_decisions_once("{}")
+        .await;
+    anyhow::ensure!(matches!(unsent, Err(ProviderError::Request(_))));
+    for (how, transient) in [("reset", true), ("refused", false)] {
+        let failed = connect("https://unit.invalid", how)
+            .post_decisions_once("{}")
+            .await;
+        let error = failed.err().context("no reply came")?;
+        anyhow::ensure!(!matches!(error, ProviderError::Request(_)));
+        anyhow::ensure!(error.failure_class().is_transient() == transient);
+        anyhow::ensure!(!format!("{error} {error:?}").contains("canary"));
+    }
+    for (how, chunks) in [("busy", 1), ("cut", 2)] {
+        let reply = connect("https://unit.invalid", how)
+            .post_decisions_once("{}")
+            .await?;
+        anyhow::ensure!(reply.status() == 503);
+        let body: Vec<_> = reply.into_body().collect().await;
+        anyhow::ensure!(body.len() == chunks);
+        anyhow::ensure!(matches!(body.first(), Some(Ok(chunk)) if &**chunk == b"busy"));
+        anyhow::ensure!(!format!("{body:?}").contains("canary"));
+    }
     Ok(())
 }

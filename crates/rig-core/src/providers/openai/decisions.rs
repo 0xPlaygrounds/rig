@@ -199,43 +199,15 @@ impl Wire for Decisions {
     }
 }
 
-/// Header-free evidence from one Decisions POST. Bodies are sensitive.
-pub enum ExchangeEvent<'a> {
-    /// Exact serialized request, before transport admission.
-    Request(&'a [u8]),
-    /// Status before any body reads.
-    Status(http::StatusCode),
-    /// One response chunk, including error bodies.
-    Chunk(&'a [u8]),
-}
-
-/// A single-attempt exchange did not complete. Status codes are observations, not errors.
-#[derive(Debug, thiserror::Error)]
-pub enum ExchangeError {
-    /// The endpoint or authenticated request could not be constructed.
-    #[error("invalid Decisions request")]
-    Request,
-    /// The transport reported a transient failure before any status arrived.
-    #[error("Decisions transport unavailable")]
-    Unavailable,
-    /// No response head arrived.
-    #[error("Decisions transport failed")]
-    Transport,
-    /// The response was interrupted after its status was reported.
-    #[error("Decisions body interrupted")]
-    Interrupted,
-}
-
 pub(crate) fn post_request(
     provider: &OpenAIConfig,
     body: bytes::Bytes,
-) -> Result<http::Request<RequestBody>, ExchangeError> {
-    let uri = decisions_uri(&provider.base_url).map_err(|_| ExchangeError::Request)?;
+) -> Result<http::Request<RequestBody>, EncodeError> {
+    let uri = decisions_uri(&provider.base_url)?;
     let builder = http::Request::post(uri).header("Content-Type", "application/json");
     let body = Body::Bytes(body.into());
-    let encoded = encoded(provider, builder.extension(NoRedirects), body);
-    let request = encoded.map_err(|_| ExchangeError::Request)?.request;
-    Ok(request.map(Body::into_request))
+    let encoded = encoded(provider, builder.extension(NoRedirects), body)?;
+    Ok(encoded.request.map(Body::into_request))
 }
 
 /// Validate that `base_url` is an absolute HTTP(S) URL and append `/decisions`.

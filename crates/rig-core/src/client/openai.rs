@@ -1,11 +1,14 @@
 //! The OpenAI client: an [`OpenAIConfig`] on a transport, and the models it
 //! builds.
 
+use futures::TryStreamExt;
+
 use crate::client::macros::http_client;
-use crate::driver::Model;
+use crate::driver::{Model, http_transport::scrubbed};
 use crate::error::ProviderError;
+use crate::http_client::{HttpClientExt, ResponseBody};
 use crate::model::ModelList;
-use crate::providers::openai::decisions::{Decisions, ExchangeError, ExchangeEvent, post_request};
+use crate::providers::openai::decisions::{Decisions, post_request};
 use crate::providers::openai::responses_api::wire::Responses;
 use crate::providers::openai::wire::{
     Chat, Embeddings, Images, OpenAIConfig, OpenAiWire, Rerank, Speech, Transcriptions,
@@ -93,38 +96,23 @@ impl OpenAI {
         self.model(self.config.decisions(model))
     }
 
-    /// Send a caller-encoded Decisions document once without following redirects.
-    /// This low-level exchange does not validate answers or retry. The caller
-    /// owns deadlines and completion. Never log the observed bodies.
+    /// Send a caller-encoded Decisions document once, without following
+    /// redirects, and return the reply before reading its body. Every status is
+    /// a reply. Nothing is validated or retried, and the caller owns deadlines.
+    /// Never log either body.
     ///
     /// # Errors
-    /// Returns a scrubbed error on request construction, transport or body failure.
+    /// [`ProviderError::Request`] when nothing was sent. Any other error, also
+    /// one from the body, is a scrubbed transport failure and does not prove
+    /// that the provider did nothing.
     pub async fn post_decisions_once(
         &self,
         body: impl Into<bytes::Bytes>,
-        mut observe: impl FnMut(ExchangeEvent<'_>),
-    ) -> Result<(), ExchangeError> {
-        use crate::http_client::{HttpClientExt, RequestBody};
-        use futures::StreamExt;
+    ) -> Result<http::Response<ResponseBody>, ProviderError> {
+        let scrub = |error| scrubbed(ProviderError::from_transport_error(error).failure_class());
         let request = post_request(&self.config, body.into())?;
-        if let RequestBody::Bytes(body) = request.body() {
-            observe(ExchangeEvent::Request(body));
-        }
-        let response = self.http.send(request).await.map_err(|e| {
-            if e.is_transient() {
-                ExchangeError::Unavailable
-            } else {
-                ExchangeError::Transport
-            }
-        })?;
-        observe(ExchangeEvent::Status(response.status()));
-        let mut body = response.into_body();
-        while let Some(chunk) = body.next().await {
-            observe(ExchangeEvent::Chunk(
-                &chunk.map_err(|_| ExchangeError::Interrupted)?,
-            ));
-        }
-        Ok(())
+        let reply = self.http.send(request).await.map_err(scrub)?;
+        Ok(reply.map(|body| ResponseBody::stream(body.map_err(scrub))))
     }
 
     /// The models this provider serves, every page followed.
