@@ -153,7 +153,7 @@ pub enum ResponsesWebSocketEvent {
         /// The response object, as the provider sent it.
         response: Value,
     },
-    /// A streaming item or delta event such as `response.output_text.delta`,
+    /// A streaming item, delta or control frame such as `response.metadata`,
     /// as the provider sent it.
     Item(Value),
     /// A protocol-level websocket error event.
