@@ -1923,7 +1923,7 @@ pub(crate) fn commit_turn_calls(
         // has none, so its report does.
         let verdict = verdict.map(|verdict| &verdict.0);
         let why = match verdict {
-            None => report.message.clone(),
+            None => report.to_string(),
             Some(Verdict::GaveUp(why)) => {
                 format!("The model call failed: {report}. Not retrying: {why}")
             }

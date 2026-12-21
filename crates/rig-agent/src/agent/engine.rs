@@ -1116,7 +1116,7 @@ async fn run_single_tool(
         Ok(scope) => (scope, None),
         Err((_, report)) if report.kind == ErrorKind::Cancelled => return Err(report),
         Err((scope, report)) => {
-            tracing::info!(tool_name = tool_name, reason = %report.message, "Tool call rejected");
+            tracing::info!(tool_name = tool_name, reason = %report, "Tool call rejected");
             (scope, Some(report))
         }
     };
@@ -1128,7 +1128,7 @@ async fn run_single_tool(
             result: ToolResult::failed(report.refused().into()),
         }),
         Some(report) => Ok(Answered::ToolResult {
-            result: ToolResult::skipped(report.message),
+            result: ToolResult::skipped(report.to_string()),
         }),
         // The call runs on the registration the catalog pinned for this turn.
         None => match tool_entry {
@@ -1192,7 +1192,7 @@ async fn run_single_tool(
         // A layer on the tool's key denied the call: a refusal, as for a
         // hook's denial and in the kernel.
         Err(report) if report.kind == ErrorKind::Denied => {
-            tracing::info!(tool_name = tool_name, reason = %report.message, "Tool call denied");
+            tracing::info!(tool_name = tool_name, reason = %report, "Tool call denied");
             ToolResult::failed(report.refused().into())
         }
         Err(report) => ToolResult::failed(report.into()),

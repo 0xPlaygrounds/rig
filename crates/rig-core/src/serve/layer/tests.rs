@@ -8,8 +8,9 @@ use serde_json::json;
 
 use super::*;
 use crate::{
-    effect::{FamilyDescriptor, HandlerKey},
+    effect::{FamilyDescriptor, HandlerDescriptor, HandlerKey},
     operation::Finish,
+    serve::Serve,
     streaming::{Item, StreamEvent},
 };
 

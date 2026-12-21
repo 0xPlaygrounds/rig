@@ -15,13 +15,11 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    effect::{Answered, EffectId, EffectKind, HandlerDescriptor},
+    effect::{Answered, EffectId, EffectKind},
     error::{ErrorKind, ErrorReport},
     wasm_compat::{WasmCompatSend, WasmCompatSync},
 };
 
-#[cfg(test)]
-use super::Serve;
 use super::handler::terminal_outcome;
 use super::{Dispatch, ErasedHandler, Reply};
 use crate::streaming::Relayed;

@@ -376,7 +376,7 @@ fn answer_task(
         )),
         (Err(report), _) => refused(format!(
             "{}.{} No subagent was started; fix the call and send it again.",
-            report.message.trim_end_matches('.'),
+            report.to_string().trim_end_matches('.'),
             match task.defaulted {
                 true =>
                     " It had the default model or tools of [subagents] in settings.toml; \
