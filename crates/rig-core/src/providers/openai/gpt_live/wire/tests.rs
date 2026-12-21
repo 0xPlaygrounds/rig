@@ -426,7 +426,7 @@ fn startup_and_updates_encode_the_same_reserved_responses_fields() {
     };
     let mut startup = encode_responses_backend(&backend).expect("valid startup");
     let fields = startup.as_object_mut().expect("backend settings");
-    fields.remove("model");
+    fields.retain(|key, _| key != "model");
     assert_eq!(fields.len(), RESPONSES_FIELDS.len());
     assert!(RESPONSES_FIELDS.iter().all(|key| fields.contains_key(*key)));
 
