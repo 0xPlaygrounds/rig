@@ -1749,3 +1749,68 @@ fn a_repeated_report_adds_no_call_while_the_track_still_plays_the_reply() {
     });
     assert_eq!(calls.collect::<Vec<_>>(), ["first"]);
 }
+
+/// Without a playback position the provider keeps what the reply said.
+#[test]
+fn a_cancel_stops_a_reply_and_erases_none_of_it() {
+    let mut bench = Bench::open(Realtime::new(LiveSetup {
+        model: "m".into(),
+        ..LiveSetup::default()
+    }));
+    bench.feed("session:created session:updated created:r1 delta:r1:4800 call:r1:c1");
+    let _started = bench.told();
+    let before = bench.sent().len();
+    bench.native(RealtimeControl::Cancel { reply: 1 });
+    bench.native(RealtimeControl::Cancel { reply: 1 });
+    bench.assert_kinds(before, &["response.cancel"]);
+    let told = bench.told();
+    assert!(
+        matches!(told.as_slice(), [
+            LiveEvent::ToolCallEnded { call, .. },
+            LiveEvent::NotTruncated { reply: 1 }
+        ] if call == "c1"),
+        "{told:?}"
+    );
+    // The rest of the reply is held back, and it ends as cut.
+    bench.feed("delta:r1:4800 cancel:r1 created:r2 ok:r2");
+    let told = bench.told();
+    assert!(
+        !told.iter().any(|e| matches!(e, LiveEvent::Audio(_))),
+        "{told:?}"
+    );
+    let cut = |e: &LiveEvent| {
+        matches!(
+            e,
+            LiveEvent::ReplyEnded {
+                reply: 1,
+                status: ReplyStatus::Cut,
+                ..
+            }
+        )
+    };
+    assert_eq!(told.iter().filter(|e| cut(e)).count(), 1);
+    // One that finished generating needs no cancel.
+    let before = bench.sent().len();
+    bench.native(RealtimeControl::Cancel { reply: 2 });
+    bench.native(RealtimeControl::Cancel { reply: 9 });
+    assert_eq!(bench.sent().len(), before);
+    assert!(matches!(
+        bench.told().last(),
+        Some(LiveEvent::Refused {
+            error: LiveError::UnknownReply(9),
+            ..
+        })
+    ));
+
+    let mut side = Bench::open(Realtime::sideband(LiveSetup::default()));
+    side.feed("session:updated");
+    let _ready = side.told();
+    side.native(RealtimeControl::Cancel { reply: 1 });
+    assert!(matches!(
+        side.told().as_slice(),
+        [LiveEvent::Refused {
+            error: LiveError::Unsupported(_),
+            ..
+        }]
+    ));
+}

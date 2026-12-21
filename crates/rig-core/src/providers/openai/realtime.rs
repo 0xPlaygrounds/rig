@@ -109,6 +109,16 @@ pub enum RealtimeControl {
     /// Use unique historical ids. An id tracked by a live reply is refused.
     /// Use [`LiveControl::ToolResult`] for an outstanding live call instead.
     Append(ConversationItem),
+    /// Cut a reply without saying how much of it was heard. The provider stops
+    /// generating it and keeps all it made, transcript included, where
+    /// [`LiveControl::Cut`] has it forget what lies past the position. For an
+    /// app that does not know its playback position: a made-up one would
+    /// erase words that were heard. Answered with
+    /// [`LiveEvent::NotTruncated`].
+    Cancel {
+        /// The reply.
+        reply: u64,
+    },
 }
 
 /// One item to add to the current OpenAI Realtime conversation.
@@ -1378,6 +1388,53 @@ impl<W: LiveWire> Realtime<W> {
         Ok(ControlFlow::Continue(()))
     }
 
+    /// Cut `reply` where playback stopped, or without a position where the app
+    /// gives none.
+    fn cut(
+        &mut self,
+        reply: u64,
+        played: Option<Duration>,
+        out: &mut Tx<W, LiveEvent>,
+    ) -> Result<(), Stop> {
+        let playing = self.playing.as_ref().filter(|playing| playing.0 == reply);
+        // The provider generates a reply until its `response.done`.
+        let generating =
+            self.replies.open() == Some(reply) && playing.is_none_or(|playing| playing.1.is_none());
+        let (playing, in_events) = (playing.is_some(), W::AUDIO == AudioRoute::Events);
+        // The provider says where a track's cut is: this side's guess rules out no part.
+        let known = played.filter(|_| in_events);
+        let Some(unheard) = self
+            .replies
+            .cut(reply, known.unwrap_or(Duration::MAX), out)?
+        else {
+            return Ok(());
+        };
+        // A reply the provider is cancelling itself takes no cancel.
+        if generating && !self.interrupting {
+            send(out, signal("response.cancel"))?;
+        }
+        // The provider paces a track itself: it drops what it has
+        // not sent of the reply it plays, and no other reply's.
+        if playing {
+            send(out, signal("output_audio_buffer.clear"))?;
+        } else if known.is_none() || unheard.is_empty() {
+            out.emit(LiveEvent::NotTruncated { reply })?;
+        }
+        for (item, index, heard) in unheard.into_iter().filter(|_| known.is_some()) {
+            let end = u64::try_from(heard.as_millis()).unwrap_or(u64::MAX);
+            send(
+                out,
+                json!({
+                    "type": "conversation.item.truncate",
+                    "item_id": item,
+                    "content_index": index,
+                    "audio_end_ms": end,
+                }),
+            )?;
+        }
+        Ok(())
+    }
+
     fn ask(
         &mut self,
         now: Duration,
@@ -1421,41 +1478,15 @@ impl<W: LiveWire> Realtime<W> {
                 send(out, ConversationCreate { item })?;
                 send(out, signal("response.create"))?;
             }
-            Control(_, Cut { reply, played }) => {
-                let playing = self.playing.as_ref().filter(|playing| playing.0 == reply);
-                // The provider generates a reply until its `response.done`.
-                let generating = self.replies.open() == Some(reply)
-                    && playing.is_none_or(|playing| playing.1.is_none());
-                let (playing, in_events) = (playing.is_some(), W::AUDIO == AudioRoute::Events);
-                // The provider says where a track's cut is: this side's guess rules out no part.
-                let played = if in_events { played } else { Duration::MAX };
-                let Some(unheard) = self.replies.cut(reply, played, out)? else {
-                    return Ok(());
-                };
-                // A reply the provider is cancelling itself takes no cancel.
-                if generating && !self.interrupting {
-                    send(out, signal("response.cancel"))?;
-                }
-                // The provider paces a track itself: it drops what it has
-                // not sent of the reply it plays, and no other reply's.
-                if playing {
-                    send(out, signal("output_audio_buffer.clear"))?;
-                } else if !in_events || unheard.is_empty() {
-                    out.emit(LiveEvent::NotTruncated { reply })?;
-                }
-                for (item, index, heard) in unheard.into_iter().filter(|_| in_events) {
-                    let end = u64::try_from(heard.as_millis()).unwrap_or(u64::MAX);
-                    send(
-                        out,
-                        json!({
-                            "type": "conversation.item.truncate",
-                            "item_id": item,
-                            "content_index": index,
-                            "audio_end_ms": end,
-                        }),
-                    )?;
-                }
+            Control(_, Cut { reply, played }) => self.cut(reply, Some(played), out)?,
+            Control(_, Native(RealtimeControl::Cancel { .. }))
+                if W::AUDIO == AudioRoute::Elsewhere =>
+            {
+                return Err(
+                    LiveError::Unsupported("a sideband cuts nothing: cuts are the call's").into(),
+                );
             }
+            Control(_, Native(RealtimeControl::Cancel { reply })) => self.cut(reply, None, out)?,
             Control(
                 _,
                 ToolResult {
