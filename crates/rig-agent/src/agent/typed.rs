@@ -21,7 +21,7 @@ use tracing_futures::Instrument;
 
 use super::{Agent, AgentBuilder, Running, engine::Accept};
 use crate::{
-    completion::{Message, StructuredOutputError, Usage},
+    completion::{Message, PromptError, StructuredOutputError, Usage},
     run::OutputMode,
     run::response::{CompletionCall, PromptResponse},
 };
@@ -185,7 +185,16 @@ where
             }
             let error = match (reader.output, result) {
                 (Some(Err(error)), _) => error,
-                (Some(Ok(_)), Err((err, _))) => return Err(err.into()),
+                (Some(Ok(_)), Err((mut err, _))) => {
+                    if let PromptError::Memory {
+                        response: Some(response),
+                        ..
+                    } = &mut err
+                    {
+                        response.usage = usage;
+                    }
+                    return Err(err.into());
+                }
                 (None, Err((err, _))) => err.into(),
                 (None, Ok(_)) => StructuredOutputError::EmptyResponse,
                 (Some(Ok(output)), Ok(mut response)) => {

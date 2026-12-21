@@ -522,3 +522,39 @@ async fn a_typed_retry_does_not_repeat_after_acceptance() {
         })) if response.output() == FIRST_SEQUENCE
     ));
 }
+
+#[tokio::test]
+async fn a_post_acceptance_save_error_preserves_accumulated_usage() {
+    #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+    struct Address {
+        #[expect(dead_code)]
+        value: std::net::IpAddr,
+    }
+
+    const ACCEPTED: &str = r#"{"value":"127.0.0.1"}"#;
+    let store = Remote::default();
+    store.lose_ack.store(true, Ordering::SeqCst);
+    let model = Model::from_turns([
+        MockTurn::text(r#"{"value":"invalid"}"#).with_usage(Usage::new().total_tokens(3)),
+        MockTurn::text(ACCEPTED).with_usage(Usage::new().total_tokens(5)),
+        MockTurn::text(r#"{"value":"127.0.0.2"}"#).with_usage(Usage::new().total_tokens(7)),
+    ]);
+    let result = AgentBuilder::new(model.clone())
+        .memory(store.clone())
+        .build()
+        .prompt_typed::<Address>("where?")
+        .retries(2)
+        .await;
+    assert_eq!(model.request_count(), 2);
+    assert_eq!(kept(&store.store, "agent"), ["where?", ACCEPTED]);
+    let Err(StructuredOutputError::Prompt(PromptError::Memory {
+        response: Some(response),
+        error: SessionError::Io(_),
+    })) = result
+    else {
+        panic!("expected save error: {result:?}");
+    };
+    assert_eq!(response.output(), ACCEPTED);
+    assert_eq!(response.usage.total_tokens, Some(8));
+    assert_eq!(response.requests(), 1);
+}
