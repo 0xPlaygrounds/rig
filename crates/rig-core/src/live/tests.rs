@@ -902,3 +902,72 @@ fn admit_handles_new_controls_across_all_routes_and_readiness() {
         }
     }
 }
+
+/// One corrupt frame, and one corrupt piece of audio, on every live machine.
+#[test]
+fn an_unreadable_frame_ends_a_session_unless_it_may_be_skipped() {
+    use crate::providers::gemini::live::GeminiLive;
+    use crate::providers::openai::gpt_live::GptLive;
+    use crate::providers::openai::realtime::Realtime;
+    use serde_json::json;
+
+    fn check<M: LiveMachine>(machine: impl Fn(LiveOptions) -> M, up: &[Value], audio: &Value)
+    where
+        M::Link: LiveWire,
+        M::NativeEvent: std::fmt::Debug,
+    {
+        for frame in ["{\"type\":".to_owned(), audio.to_string()] {
+            for skip in [false, true] {
+                let options = LiveOptions {
+                    skip_unreadable: skip,
+                    ..LiveOptions::default()
+                };
+                let mut bench = Bench::open(machine(options));
+                bench.read(up.iter().cloned());
+                let _ready = bench.told();
+                let bytes = frame.len();
+                let corrupt = Recv::Frame(LiveLane::Control, frame.clone());
+                bench.link.script().inbound.push_back(corrupt);
+                let turn = bench.turn();
+                if !skip {
+                    assert!(matches!(turn, Poll::Ready(Err(_))), "{frame}: {turn:?}");
+                    continue;
+                }
+                assert!(
+                    matches!(turn, Poll::Ready(Ok(ControlFlow::Continue(())))),
+                    "{frame}: {turn:?}"
+                );
+                let told = bench.told();
+                let skipped = LiveError::Unreadable { bytes };
+                assert!(
+                    matches!(told.as_slice(), [LiveEvent::Error(error)] if *error == skipped),
+                    "{told:?}"
+                );
+            }
+        }
+    }
+
+    let setup = |model: &str| LiveSetup {
+        model: model.into(),
+        ..LiveSetup::default()
+    };
+    let session = json!({"id": "s", "model": "m"});
+    check(
+        |options| Realtime::new(setup("m")).with_options(options),
+        &[
+            json!({"type": "session.created", "session": session}),
+            json!({"type": "session.updated", "session": session}),
+        ],
+        &json!({"type": "response.output_audio.delta", "response_id": "r", "delta": "%"}),
+    );
+    check(
+        |options| GeminiLive::new(setup("m")).with_options(options),
+        &[json!({"setupComplete": {}})],
+        &json!({"serverContent": {"modelTurn": {"parts": [{"inlineData": {"data": "%"}}]}}}),
+    );
+    check(
+        |options| GptLive::new(setup("gpt-live-1")).with_options(options),
+        &[json!({"type": "session.started", "session": session})],
+        &json!({"type": "session.output_audio.delta", "delta": "%"}),
+    );
+}

@@ -68,7 +68,7 @@ use crate::live::{
     LiveEvent, LiveInput, LiveLane, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband,
     LiveSocket, LiveWire, Offer, OptObj, OptStr, OptU64, RawFrame, Receipt, Receipts, Replies,
     ReplyStatus, SetupError, Stop, Voice, VoiceId, decode, encode_audio_frame, extra_overrides,
-    merged, parse_object, repeated_bounded, send, send_mic_frame, validate_extra_object,
+    merged, parse_object, readable, repeated_bounded, send, send_mic_frame, validate_extra_object,
     validate_tools,
 };
 #[cfg(test)]
@@ -1099,7 +1099,8 @@ impl<W: LiveWire> Realtime<W> {
                 return Ok(ControlFlow::Continue(()));
             }
         };
-        let Some(event) = parse_object::<RealtimeFrame<'_>>(&frame)? else {
+        let event = parse_object::<RealtimeFrame<'_>>(&frame);
+        let Some(Some(event)) = readable(&self.options, frame.len(), event, out)? else {
             return Ok(ControlFlow::Continue(()));
         };
         let response_id = event.response_id.as_str();
@@ -1166,7 +1167,10 @@ impl<W: LiveWire> Realtime<W> {
                 if !self.ready || text_only {
                     return Ok(ControlFlow::Continue(()));
                 }
-                let data = decode(event.delta.as_str())?;
+                let data = decode(event.delta.as_str());
+                let Some(data) = readable(&self.options, frame.len(), data, out)? else {
+                    return Ok(ControlFlow::Continue(()));
+                };
                 // Audio names its own reply: a late chunk is not the next
                 // reply's, and audio that names none is held back.
                 if let Some(chunk) = self.replies.audio(reply, Some(part), data) {

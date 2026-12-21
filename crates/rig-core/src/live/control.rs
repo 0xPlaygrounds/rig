@@ -608,6 +608,10 @@ pub struct LiveOptions {
     /// Timeout waiting for the provider's close confirmation after sending
     /// [`super::LiveControl::Close`] (default 10 s).
     pub close_wait: Duration,
+    /// Skip a frame that is not JSON, and audio that is not base64, and tell
+    /// it as [`LiveError::Unreadable`]. By default either ends the session.
+    /// What the skipped frame said is lost, such as the end of a reply.
+    pub skip_unreadable: bool,
 }
 
 impl Default for LiveOptions {
@@ -617,6 +621,7 @@ impl Default for LiveOptions {
             receipt_deadline: None,
             error_policy: ErrorPolicy::survive_all(),
             close_wait: DEFAULT_CLOSE_WAIT,
+            skip_unreadable: false,
         }
     }
 }

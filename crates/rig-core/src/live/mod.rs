@@ -841,6 +841,13 @@ pub enum LiveError {
         /// Maximum number of pending receipted commands allowed at once.
         limit: usize,
     },
+    /// The provider sent a frame, or audio in one, that could not be read. It
+    /// was skipped, as [`LiveOptions::skip_unreadable`] asks.
+    #[error("a frame of {bytes} bytes could not be read and was skipped")]
+    Unreadable {
+        /// The size of the frame.
+        bytes: usize,
+    },
     /// A context append exceeded the provider's size or token limit.
     #[error("command exceeded provider size limit")]
     TooLong {
@@ -1057,6 +1064,23 @@ pub(crate) fn decode(field: &str) -> Result<Bytes, ProviderError> {
     let decoded =
         decoded.map_err(|_| ProviderError::Response("live audio that is not base64".into()))?;
     Ok(decoded.into())
+}
+
+/// What was `read` of a frame of `bytes`, or `None` once it was told as
+/// skipped.
+pub(crate) fn readable<T, W: LiveWire, E>(
+    options: &LiveOptions,
+    bytes: usize,
+    read: Result<T, ProviderError>,
+    out: &mut Tx<W, LiveEvent<E>>,
+) -> Result<Option<T>, ProviderError> {
+    match read {
+        Err(_) if options.skip_unreadable => {
+            out.emit(LiveEvent::Error(LiveError::Unreadable { bytes }))?;
+            Ok(None)
+        }
+        read => read.map(Some),
+    }
 }
 
 /// Audio as a base64 field.

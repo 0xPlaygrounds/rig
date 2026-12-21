@@ -67,7 +67,7 @@ use crate::live::{
     LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket, LiveWire,
     Offer, RawFrame, Receipt, Receipts, Replies, ReplyBoundary, ReplyEndReason, ReplyStatus,
     SetupError, SilenceLevel, Stop, TrackAt, TranscriptFilter, UtteranceTracker, Utterances, Voice,
-    closed, contains_token, decode, encode_audio_frame, filter_fragment, parse_object,
+    closed, contains_token, decode, encode_audio_frame, filter_fragment, parse_object, readable,
     remember_bounded, send, send_mic_frame_until, text,
 };
 use crate::providers::internal::object;
@@ -956,9 +956,9 @@ impl<W: LiveWire> GptLive<W> {
                 return Ok(ControlFlow::Continue(()));
             }
         };
-        let Some(event) = parse_object::<GptLiveFrame<'_>>(&frame)
-            .or_else(|err| wire::decision_route(&frame).map(Some).ok_or(err))?
-        else {
+        let event = parse_object::<GptLiveFrame<'_>>(&frame)
+            .or_else(|err| wire::decision_route(&frame).map(Some).ok_or(err));
+        let Some(Some(event)) = readable(&self.options, frame.len(), event, out)? else {
             return Ok(ControlFlow::Continue(()));
         };
         let mut raw = false;
@@ -984,7 +984,10 @@ impl<W: LiveWire> GptLive<W> {
                 out.emit(LiveEvent::ready(session, model))?;
             }
             "session.output_audio.delta" if W::AUDIO == AudioRoute::Events => {
-                self.hear(decode(event.delta.as_str())?, out)?;
+                let data = decode(event.delta.as_str());
+                if let Some(data) = readable(&self.options, frame.len(), data, out)? {
+                    self.hear(data, out)?;
+                }
             }
             // Reflected input audio (e.g. on a sideband or SIP session) is never
             // assistant output audio.

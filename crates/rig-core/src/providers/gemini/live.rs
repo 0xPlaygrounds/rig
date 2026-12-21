@@ -40,7 +40,7 @@ use crate::live::{
     HistoryItem, InlineList, LiveCapabilities, LiveControl, LiveError, LiveEvent, LiveInput,
     LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSocket, OptBool,
     OptObj, OptStr, OptU64, RawFrame, Replies, ReplyStatus, SetupError, Stop, Voice, VoiceId,
-    decode, encode_audio_frame, merged, parse_object, send, send_mic_frame, text,
+    decode, encode_audio_frame, merged, parse_object, readable, send, send_mic_frame, text,
     validate_extra_object, validate_tools,
 };
 #[cfg(test)]
@@ -1147,7 +1147,8 @@ impl GeminiLive {
                 return Ok(ControlFlow::Continue(()));
             }
         };
-        let Some(event) = parse_object::<GeminiFrame<'_>>(&frame)? else {
+        let event = parse_object::<GeminiFrame<'_>>(&frame);
+        let Some(Some(event)) = readable(&self.options, frame.len(), event, out)? else {
             return Ok(ControlFlow::Continue(()));
         };
         let mut recognized = false;
@@ -1338,8 +1339,10 @@ impl GeminiLive {
         }
         if let Some(turn) = content.model_turn.0 {
             for part in turn.parts.as_slice().iter().filter_map(|p| p.0.as_ref()) {
-                if let Some(data) = part.inline_data.0.as_ref().and_then(|d| d.data.as_option()) {
-                    let (data, reply) = (decode(data)?, self.replies.current(out)?);
+                if let Some(data) = part.inline_data.0.as_ref().and_then(|d| d.data.as_option())
+                    && let Some(data) = readable(&self.options, frame.len(), decode(data), out)?
+                {
+                    let reply = self.replies.current(out)?;
                     if let Some(chunk) = self.replies.audio(Some(reply), None, data) {
                         out.emit(LiveEvent::Audio(chunk))?;
                     }
