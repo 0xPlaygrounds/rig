@@ -641,7 +641,9 @@ fn a_blocked_prompt_is_a_refusal_on_grpc() {
     };
     let error = complete(blocked).expect_err("a blocked prompt is no answer");
     assert!(error.report().refusal, "{error:?}");
-    let message = error.to_string();
+    let message = error.provider_response_body().expect("block details");
+    let summary = error.to_string();
+    assert!(!summary.contains("SAFETY") && !summary.contains("HARM_CATEGORY"));
     assert!(
         message.contains("block_reason=SAFETY")
             && message.contains("HARM_CATEGORY_HATE_SPEECH=HIGH"),
