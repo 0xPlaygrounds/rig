@@ -18,13 +18,15 @@ use crate::test_utils::harness::FnHook;
 
 /// A store reached asynchronously over a [`MemoryStore`], as one behind a
 /// network is: every call waits one poll. Appends wait for good while
-/// `held`, and fail while `failing`; reads fail while `unreadable`, and
+/// `held`, fail while `failing`, and drop one acknowledgement after
+/// committing when `lose_ack` is set; reads fail while `unreadable`, and
 /// wait for each other in pairs on `paired`.
 #[derive(Clone, Default)]
 struct Remote {
     store: MemoryStore,
     held: Arc<AtomicBool>,
     failing: Arc<AtomicBool>,
+    lose_ack: Arc<AtomicBool>,
     unreadable: Arc<AtomicBool>,
     paired: Option<Arc<tokio::sync::Barrier>>,
 }
@@ -83,7 +85,12 @@ impl AsyncStore for Remote {
         if self.failing.load(Ordering::SeqCst) {
             return Err(io::Error::other("the database is full").into());
         }
-        self.call(|store| store.append_log(name, len, bytes)).await
+        self.call(|store| store.append_log(name, len, bytes))
+            .await?;
+        if self.lose_ack.swap(false, Ordering::SeqCst) {
+            return Err(io::Error::other("append acknowledgement lost").into());
+        }
+        Ok(())
     }
 
     async fn replace_log_async(
@@ -443,4 +450,75 @@ async fn a_name_that_is_no_log_name_fails_the_run_before_the_model_call() {
         "{failed:?}"
     );
     assert_eq!(model.request_count(), 0);
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct Sequence {
+    #[expect(dead_code)]
+    ordinal: u32,
+}
+
+const FIRST_SEQUENCE: &str = r#"{"ordinal":1}"#;
+const SECOND_SEQUENCE: &str = r#"{"ordinal":2}"#;
+
+#[tokio::test]
+async fn a_typed_retry_does_not_repeat_after_acceptance() {
+    for use_extractor in [false, true] {
+        let store = Remote::default();
+        store.lose_ack.store(true, Ordering::SeqCst);
+        let turns = if use_extractor {
+            [1u32, 2].map(|ordinal| {
+                MockTurn::tool_call("id", "submit", serde_json::json!({ "ordinal": ordinal }))
+            })
+        } else {
+            [FIRST_SEQUENCE, SECOND_SEQUENCE].map(MockTurn::text)
+        };
+        let model = Model::from_turns(turns);
+        let builder = AgentBuilder::new(model.clone()).memory(store.clone());
+        let result = if use_extractor {
+            builder
+                .extractor::<Sequence>()
+                .retries(1)
+                .extract("count")
+                .await
+        } else {
+            builder
+                .build()
+                .prompt_typed::<Sequence>("count")
+                .retries(1)
+                .await
+        };
+        assert_eq!(model.request_count(), 1, "use_extractor={use_extractor}");
+        assert_eq!(kept(&store.store, "agent"), ["count", FIRST_SEQUENCE]);
+        assert!(matches!(
+            result,
+            Err(StructuredOutputError::Prompt(PromptError::Memory {
+                response: Some(response),
+                error: SessionError::Io(error),
+            })) if response.output() == FIRST_SEQUENCE
+                && error.to_string().contains("append acknowledgement lost")
+        ));
+    }
+
+    let store = MemoryStore::default();
+    let model = Model::from_turns([FIRST_SEQUENCE, SECOND_SEQUENCE].map(MockTurn::text));
+    let refused = AgentBuilder::new(model.clone())
+        .memory(store.clone())
+        .add_hook(Overtaken(agent(store.clone(), &["first to finish"])))
+        .build()
+        .prompt_typed::<Sequence>("count")
+        .retries(1)
+        .await;
+    assert_eq!(model.request_count(), 1);
+    assert_eq!(
+        kept(&store, "agent"),
+        ["I was second to start.", "first to finish"]
+    );
+    assert!(matches!(
+        refused,
+        Err(StructuredOutputError::Prompt(PromptError::Memory {
+            response: Some(response),
+            error: SessionError::Changed { .. },
+        })) if response.output() == FIRST_SEQUENCE
+    ));
 }
