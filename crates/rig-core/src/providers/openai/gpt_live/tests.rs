@@ -898,7 +898,9 @@ fn responses_patch_is_sparse_and_protects_typed_fields() {
     let patch = SessionPatch {
         instructions: Patch::Clear,
         parallel_tool_calls: Patch::Set(false),
-        extra: Some(json!({"delegation":{"responses":{"model":"gpt-5.4-mini"}}})),
+        extra: Some(
+            json!({"delegation":{"type":"responses", "responses":{"model":"gpt-5.4-mini"}}}),
+        ),
         ..SessionPatch::default()
     };
     let id = bench.native(GptLiveControl::Update(patch.clone()));
@@ -959,6 +961,79 @@ fn responses_patch_is_sparse_and_protects_typed_fields() {
     );
 }
 
+/// Local refusals must not send a partial update or register a receipt.
+#[test]
+fn updates_cannot_switch_known_delegation_modes() {
+    let decisions = Delegation::Decisions {
+        model: "gpt-6-luna".into(),
+        questions: vec![crate::decision::Question::predicate(
+            Some("q".into()),
+            "ready?",
+        )],
+    };
+    let backend = SessionPatch {
+        instructions: Patch::Set("backend".into()),
+        ..SessionPatch::default()
+    };
+    let raw = |settings| SessionPatch {
+        extra: Some(json!({"delegation":settings})),
+        ..SessionPatch::default()
+    };
+    for (mode, patch) in [
+        (Delegation::Client, backend.clone()),
+        (decisions.clone(), backend),
+        (decisions, raw(json!({"responses":{"model":"gpt-5"}}))),
+        (
+            Delegation::responses(ResponsesBackend::new("gpt-5")),
+            raw(json!({"type":"client"})),
+        ),
+        (
+            Delegation::Auto,
+            raw(json!({"type":"client", "decisions":{}})),
+        ),
+    ] {
+        let mut bench = ready_with(GptLive::new(setup(false)).with_delegation(mode.clone()));
+        let before = bench.sent().len();
+        let id = bench.native(GptLiveControl::Update(patch));
+        assert!(
+            matches!(bench.told().as_slice(),[LiveEvent::Refused {command,..}] if *command==id),
+            "{mode:?}"
+        );
+        assert_eq!(bench.sent().len(), before);
+        assert!(bench.session.machine().receipts.pending().next().is_none());
+    }
+}
+
+/// A sideband or automatically configured machine need not know the server mode.
+#[test]
+fn immutable_update_refuses_one_command_but_the_session_survives() {
+    let mut bench = Bench::open(GptLive::sideband(GptLive::default_options()));
+    let _ = bench.told();
+    let id = bench.native(GptLiveControl::Update(SessionPatch {
+        instructions: Patch::Clear,
+        ..SessionPatch::default()
+    }));
+    bench.read([json!({"type":"error", "error":{
+        "code":"immutable_field_update", "client_event_id":format!("sb-{id}")
+    }})]);
+    assert!(matches!(bench.told().as_slice(), [LiveEvent::Refused {
+        command, error:LiveError::Provider {class:ErrorClass::Survivable,..}
+    }] if *command==id));
+}
+
+/// An unsolicited frame cannot settle the item. Session shutdown retires it.
+#[test]
+fn unsolicited_item_creation_is_visible_only_as_raw() {
+    let mut bench = ready_with(GptLive::new(setup(false)).with_raw_events(true));
+    let id = bench.control(LiveControl::Text("hi".into()));
+    bench.read([json!({"type":"response.item.created","client_event_id":format!("c-{id}")})]);
+    assert!(matches!(bench.told().as_slice(), [LiveEvent::Raw(_)]));
+    let pending = |bench: &Bench<GptLive>| bench.session.machine().item_errors.pending().count();
+    assert_eq!(pending(&bench), 1);
+    bench.read([json!({"type":"error","error":{"code":"fatal"}})]);
+    assert_eq!(pending(&bench), 0);
+}
+
 /// Simulate conflicting and missing correlation keys without a provider call.
 #[test]
 fn item_refusals_need_the_echo_not_a_server_id() {
@@ -976,6 +1051,10 @@ fn item_refusals_need_the_echo_not_a_server_id() {
         ),
     );
     assert!(matches!(bench.told().as_slice(), [LiveEvent::Error(_)]));
+    for (outer, inner) in [(json!(wire), json!(3)), (json!(false), json!(wire))] {
+        bench.read([json!({"type":"error","client_event_id":outer,"error":{"client_event_id":inner, "code":"content_filter"}})]);
+        assert!(matches!(bench.told().as_slice(), [LiveEvent::Error(_)]));
+    }
     bench.read([
         json!({"type":"error","event_id":wire,"error":{"code":"content_filter","event_id":wire}}),
         json!({"type":"error","client_event_id":wire,"error":{"code":"content_filter","client_event_id":"sb-1"}}),

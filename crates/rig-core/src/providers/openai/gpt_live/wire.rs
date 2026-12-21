@@ -576,12 +576,19 @@ fn message(role: DecisionItemRole, text: String) -> Value {
     object! {"type": "message", "role": role.as_str(), "content": vec![text_part(role, text)]}
 }
 
+// An invalid outer echo must not look absent and allow a nested id to win.
+fn present_echo<'de, D: serde::Deserializer<'de>>(d: D) -> Result<OptStr<'de>, D::Error> {
+    let id = OptStr::deserialize(d)?;
+    Ok(OptStr(Some(id.0.unwrap_or_default())))
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub(super) struct GptLiveFrame<'a> {
     #[serde(rename = "type", borrow)]
     pub(super) kind: OptStr<'a>,
     pub(super) event_id: OptStr<'a>,
+    #[serde(deserialize_with = "present_echo")]
     pub(super) client_event_id: OptStr<'a>,
     pub(super) delta: OptStr<'a>,
     pub(super) reason: OptStr<'a>,
@@ -614,14 +621,17 @@ impl GptLiveFrame<'_> {
     ) -> Option<&'a str> {
         if let Some(raw) = self.error {
             let error = serde_json::from_str::<Members<&RawValue>>(raw.get()).ok()?;
-            if repeated(&error, &["client_event_id", "event_id"]) {
+            if repeated(&error, &["client_event_id", "event_id"])
+                || (nested.is_none() && field(&error, "client_event_id").is_some())
+            {
                 return None;
             }
         }
-        match (self.client_event_id.as_option(), nested) {
-            (Some(a), Some(b)) if a != b => None,
-            (outer, inner) => outer.or(inner).or(legacy_id),
-        }
+        let mut ids = [self.client_event_id.as_option(), nested, legacy_id]
+            .into_iter()
+            .flatten();
+        let first = ids.next()?;
+        ids.all(|id| id == first).then_some(first)
     }
 }
 
@@ -815,6 +825,42 @@ impl<T> Patch<T> {
     }
 }
 
+// Explicit settings, the type tag and both possible payloads must agree.
+// An attachment need not know the delegation chosen by another connection.
+fn validate_update_mode(
+    config: &GptConfig,
+    patch: &SessionPatch,
+    typed: bool,
+) -> Result<(), LiveError> {
+    let known = match config.delegation.as_ref() {
+        Delegation::Client => Some("client"),
+        Delegation::Responses(_) => Some("responses"),
+        Delegation::Decisions { .. } => Some("decisions"),
+        Delegation::Auto | Delegation::None => None,
+    };
+    let extra = patch.extra.as_ref().and_then(|v| v.get("delegation"));
+    let get = |key: &str| extra.and_then(|d| d.get(key));
+    let mut modes = [
+        known,
+        get("type").map(|v| v.as_str().unwrap_or_default()),
+        (typed || get("responses").is_some()).then_some("responses"),
+        get("decisions").map(|_| "decisions"),
+    ]
+    .into_iter()
+    .flatten();
+    if let Some(first) = modes.next()
+        && (first.trim().is_empty() || modes.any(|mode| mode != first))
+    {
+        return Err(SetupError::new(
+            "session_update.delegation",
+            "type",
+            "an update cannot change or mix delegation modes",
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Encode a [`SessionPatch`] into the `session` object of a `session.update`
 /// frame, preserving the tri-state distinction between `Patch::Keep` (omitted),
 /// `Patch::Clear` (`null`), and `Patch::Set` (encoded value).
@@ -942,21 +988,14 @@ pub(super) fn encode_session_patch(
         })?,
         patch.verbosity.encode(|v| Ok(v.as_str().into()))?,
     ]);
+    if !config.legacy {
+        validate_update_mode(config, patch, !obj.is_empty())?;
+    }
     let delegation = if obj.is_empty() {
         None
     } else if config.legacy {
         Some(Value::Object(obj))
     } else {
-        if let Some(extra) = patch.extra.as_ref().and_then(|v| v.get("delegation"))
-            && (extra.get("type").is_some() || extra.get("decisions").is_some())
-        {
-            return Err(SetupError::new(
-                "session_update.extra.delegation",
-                "type",
-                "cannot override Responses delegation",
-            )
-            .into());
-        }
         Some(config.responses(Value::Object(obj)))
     };
     let session = set_fields([

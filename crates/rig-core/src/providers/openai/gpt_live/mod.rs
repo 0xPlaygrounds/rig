@@ -390,10 +390,9 @@ impl GptLive {
         Self::new(setup).into_call(heard)
     }
 
-    /// Configure where GPT Live delegates work it does not answer directly
-    /// (client, Decisions model, or Responses backend). On a machine recovered
-    /// after startup this changes only the local contract for future delegations.
-    /// It sends no update and does not replace questions for pending work.
+    /// Configure delegation before opening the session. On a recovered machine
+    /// this changes only local checks for updates and future delegations. It
+    /// cannot switch the server's mode or replace questions for pending work.
     #[must_use]
     pub fn with_delegation(mut self, delegation: Delegation) -> Self {
         self.config.delegation = Arc::new(delegation);
@@ -456,15 +455,16 @@ impl GptLive {
         Ok((machine, session))
     }
 
-    /// The default policy survives audio rate limits, decision and Responses validation failures,
-    /// moderation, size errors and selected `invalid_value` messages. A
-    /// survivable error need not mean a context append was too long.
+    /// By default, audio rate limits, decision and Responses validation failures,
+    /// immutable field errors, moderation, size errors and selected `invalid_value`
+    /// messages are survivable. A survivable error need not be a size error.
     #[must_use]
     pub fn default_error_policy() -> ErrorPolicy {
         let codes = [
             "input_audio_rate_limit_exceeded",
             "decision_failed",
             "responses_validation_failed",
+            "immutable_field_update",
             "content_filter",
         ];
         let codes = codes
@@ -697,7 +697,8 @@ impl<W: LiveWire> GptLive<W> {
         self
     }
 
-    /// Enable or disable emitting unrecognized JSON frames as [`LiveEvent::Raw`].
+    /// Enable or disable emitting unrecognized JSON frames as [`LiveEvent::Raw`],
+    /// including `response.item.created` without a matching legacy receipt.
     #[must_use]
     pub fn with_raw_events(mut self, enabled: bool) -> Self {
         self.options.raw_events = enabled;
@@ -1311,7 +1312,7 @@ impl<W: LiveWire> GptLive<W> {
             | "response.item.created" => {
                 use ContextChannel::{Commentary, Instructions, Thinking};
                 use PendingKind::{BackendItem, Context, Text};
-                self.accept(&event, out, |kind| {
+                let accepted = self.accept(&event, out, |kind| {
                     matches!(
                         (event.kind.as_str(), kind),
                         ("session.commentary.appended", Context(Commentary))
@@ -1320,6 +1321,7 @@ impl<W: LiveWire> GptLive<W> {
                             | ("response.item.created", BackendItem | Text)
                     )
                 })?;
+                raw = accepted.is_none() && event.kind.as_str() == "response.item.created";
             }
             "session.closed" => {
                 let reason = event.reason.into_owned();
@@ -1329,7 +1331,6 @@ impl<W: LiveWire> GptLive<W> {
                 };
                 self.shutdown(&close_err, None, out)?;
                 self.receipts = Receipts::default();
-                self.item_errors = Receipts::default();
                 if let Some(snapshot) = event.session.and_then(decode_session_snapshot) {
                     out.emit(LiveEvent::Native(GptLiveEvent::Described {
                         command: None,
@@ -1762,6 +1763,7 @@ impl<W: LiveWire> GptLive<W> {
         out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<(), ProviderError> {
         self.closing = None;
+        self.item_errors = Receipts::default();
         if let Some(tracker) = self.utterances.as_mut()
             && let Some((text, why)) = tracker.on_session_close()
         {
