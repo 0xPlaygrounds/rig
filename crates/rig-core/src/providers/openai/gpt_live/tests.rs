@@ -4480,3 +4480,92 @@ fn closure_started_primary_uses_negotiated_clock() {
         );
     }
 }
+
+#[test]
+fn positional_rubrics_are_explicit_and_never_renumber_legacy_scores() {
+    use crate::decision::{Question, ScoreLevel};
+    let machine = |levels| {
+        GptLive::new(setup(false)).with_delegation(Delegation::Decisions {
+            model: "m".into(),
+            questions: vec![Question::score(Some("s".into()), "Rate", levels)],
+        })
+    };
+    let levels = |start| {
+        vec![
+            ScoreLevel::with_description(start, json!({"label":"low","description":"first"})),
+            ScoreLevel::with_description(start + 1, json!({"label":"high"})),
+        ]
+    };
+    let path = "/delegation/decisions/questions/0/levels";
+    let numeric = machine(vec![ScoreLevel::new(1), ScoreLevel::new(2)])
+        .startup()
+        .expect("legacy");
+    assert_eq!(numeric.pointer(path), Some(&json!([1, 2])));
+    let modern = machine(levels(0))
+        .with_positional_scores()
+        .startup()
+        .expect("positional");
+    assert_eq!(
+        modern.pointer(path),
+        Some(&json!([{"label":"low","description":"first"},{"label":"high"}]))
+    );
+    assert!(
+        machine(levels(1))
+            .with_positional_scores()
+            .startup()
+            .is_err()
+    );
+    assert!(
+        machine(vec![ScoreLevel::new(0), ScoreLevel::new(1)])
+            .with_positional_scores()
+            .startup()
+            .is_err()
+    );
+}
+
+#[test]
+fn a_rejected_close_cannot_strand_the_session_or_restart_capture() {
+    let mut policy = GptLive::default_error_policy();
+    policy
+        .survivable
+        .push(crate::live::ErrorMatch::code("invalid_request"));
+    let machine = GptLive::new(setup(false))
+        .with_error_policy(policy)
+        .end_on_close_refusal();
+    let mut peer = ready_with(machine);
+    let mute = peer.native(GptLiveControl::Mute(true));
+    let close = peer.native(GptLiveControl::CloseWithReceipt);
+    let error = |id| json!({"type":"error","client_event_id":format!("c-{id}"),"error":{"code":"invalid_request"}});
+    peer.read([error(mute)]);
+    assert!(
+        matches!(peer.told().as_slice(),[LiveEvent::Refused{command,error:LiveError::Provider{class:ErrorClass::Survivable,..}}] if *command==mute)
+    );
+    peer.read([error(close)]);
+    assert!(
+        matches!(peer.told().as_slice(),[LiveEvent::Refused{command,error:LiveError::Provider{class:ErrorClass::EndsSession,..}}] if *command==close)
+    );
+    assert!(peer.session.machine().closing.is_none());
+}
+
+#[test]
+fn a_refused_close_keeps_the_microphone_shut() {
+    let mut policy = GptLive::default_error_policy();
+    let refusal = crate::live::ErrorMatch::code("invalid_request");
+    policy.survivable.push(refusal);
+    let machine = GptLive::new(setup(false)).with_error_policy(policy);
+    let mut peer = ready_with(machine.end_on_close_refusal());
+    let mics = |peer: &mut Bench<GptLive>| {
+        peer.media(LiveMedia::Audio(vec![0; 960].into()));
+        let sent = peer.sent();
+        let mic = |f: &&Value| text(f, "/type") == "session.input_audio.append";
+        sent.iter().filter(mic).count()
+    };
+    assert_eq!(mics(&mut peer), 1, "control: an open session sends it");
+    let close = peer.native(GptLiveControl::CloseWithReceipt);
+    assert_eq!(mics(&mut peer), 1, "a pending close holds it");
+    peer.read([
+        json!({"type":"error","client_event_id":format!("c-{close}"),
+        "error":{"code":"invalid_request"}}),
+    ]);
+    assert_eq!(mics(&mut peer), 1, "a refused close must not reopen it");
+}

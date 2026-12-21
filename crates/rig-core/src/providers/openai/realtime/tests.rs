@@ -1598,3 +1598,154 @@ fn text_replies_exclude_track_playback_and_raw_audio() {
         [LiveEvent::ReplyStarted { reply: 1 }, reply_end(1, false)]
     );
 }
+
+#[test]
+fn terminal_calls_join_deltas_without_a_second_tool_round() {
+    let mut peer = open_ready(Realtime::new(setup()).manual_turns().with_terminal_calls());
+    peer.feed("created:a call:a:c1");
+    let done = json!({"type":"response.done","response":{"id":"a","status":"completed","output":[
+        {"type":"function_call","call_id":"c1","name":"get_weather","arguments":"{}"},
+        {"type":"function_call","call_id":"c2","name":"get_weather","arguments":"{}"}
+    ]}});
+    peer.read([done.clone(), done]);
+    let events = peer.told();
+    let calls: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            LiveEvent::ToolCall { reply: 1, call, .. } => Some(call.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls, ["c1", "c2"]);
+    peer.answer(1, "c1");
+    assert_eq!(peer.count_sent("response.create"), 0);
+    peer.answer(1, "c2");
+    assert_eq!(peer.count_sent("response.create"), 1);
+    assert_eq!(peer.count_sent("conversation.item.create"), 2);
+}
+
+#[test]
+fn identical_words_need_different_playback_and_usage_belongs_to_one_reply() {
+    let mut peer = ready(true);
+    peer.feed("created:a");
+    peer.read([
+        json!({"type":"response.created","response":{"id":"b","output_modalities":["text"]}}),
+        json!({"type":"response.output_text.done","response_id":"b","text":"same"}),
+        json!({"type":"response.output_audio_transcript.done","response_id":"a","transcript":"same"}),
+        json!({"type":"response.done","response":{"id":"b","status":"completed","usage":{"total_tokens":9,"input_tokens":6,"output_tokens":0}}}),
+        json!({"type":"response.done","response":{"id":"b","status":"completed","usage":{"total_tokens":11}}}),
+    ]);
+    let mut synthesized = Vec::new();
+    let mut billed = Vec::new();
+    for event in peer.told() {
+        let machine = peer.session.machine();
+        match event {
+            LiveEvent::Said {
+                reply,
+                done: true,
+                text,
+                ..
+            } if machine.reply_output(reply) == Some(ReplyOutput::Text) => {
+                synthesized.push((reply, text))
+            }
+            LiveEvent::ReplyEnded { reply, .. } => billed.push((reply, machine.reply_usage(reply))),
+            _ => (),
+        }
+    }
+    assert_eq!(synthesized, [(2, "same".to_owned())]);
+    assert_eq!(
+        billed,
+        [(
+            2,
+            Some(ReplyUsage {
+                total_tokens: Some(9),
+                input_tokens: Some(6),
+                output_tokens: Some(0)
+            })
+        )]
+    );
+    let machine = peer.session.machine();
+    assert_eq!(machine.reply_output(1), Some(ReplyOutput::Audio));
+    assert_eq!(machine.reply_output(99), None);
+    assert_eq!(machine.reply_usage(1), None);
+}
+
+#[test]
+fn a_repeated_member_nobody_asked_for_cannot_end_the_session() {
+    for frame in [
+        r#"{"type":"response.done","response":{"id":"a","status":"completed","usage":{"total_tokens":1,"total_tokens":2}}}"#,
+        r#"{"type":"response.done","response":{"id":"a","status":"completed","usage":{},"usage":{}}}"#,
+        r#"{"type":"response.done","response":{"id":"a","status":"completed","output":[],"output":[]}}"#,
+        r#"{"type":"conversation.item.added","item":{"type":"message","status":"a","status":"b"}}"#,
+        r#"{"type":"conversation.item.done","item":{"type":"function_call","name":"a","name":"b","arguments":"","arguments":""}}"#,
+    ] {
+        let mut peer = ready(true);
+        peer.feed("created:a");
+        let inbound = crate::link::Recv::Frame(crate::live::LiveLane::Control, frame.to_owned());
+        peer.link.script().inbound.push_back(inbound);
+        let turn = peer.turn();
+        assert!(
+            matches!(
+                turn,
+                std::task::Poll::Ready(Ok(std::ops::ControlFlow::Continue(())))
+            ),
+            "{frame}: {turn:?}"
+        );
+    }
+}
+
+#[test]
+fn a_malformed_call_neither_hides_usage_nor_ends_a_reply_that_takes_no_calls() {
+    let bad = |status: &str| {
+        format!(
+            r#"{{"type":"response.done","response":{{"id":"a","status":"{status}","usage":{{"total_tokens":3}},"output":[{{"type":"function_call","name":"f","name":"g"}}]}}}}"#
+        )
+    };
+    for (terminal, status, survives) in [
+        (false, "completed", true),
+        (true, "cancelled", true),
+        (true, "completed", false),
+    ] {
+        let machine = Realtime::new(setup()).manual_turns();
+        let mut peer = open_ready(if terminal {
+            machine.with_terminal_calls()
+        } else {
+            machine
+        });
+        peer.feed("created:a");
+        let inbound = crate::link::Recv::Frame(crate::live::LiveLane::Control, bad(status));
+        peer.link.script().inbound.push_back(inbound);
+        let turn = peer.turn();
+        let went_on = matches!(&turn, std::task::Poll::Ready(Ok(_)));
+        assert_eq!(went_on, survives, "{terminal} {status}: {turn:?}");
+        let usage = peer.session.machine().reply_usage(1);
+        assert_eq!(usage.and_then(|u| u.total_tokens), Some(3));
+    }
+}
+
+#[test]
+fn a_session_that_wants_reported_calls_fails_on_a_report_it_cannot_read() {
+    let mut peer = open_ready(Realtime::new(setup()).manual_turns().with_terminal_calls());
+    peer.feed("created:a");
+    let frame = r#"{"type":"response.done","response":{"id":"a","status":"completed","output":[],"output":[]}}"#;
+    let inbound = crate::link::Recv::Frame(crate::live::LiveLane::Control, frame.to_owned());
+    peer.link.script().inbound.push_back(inbound);
+    assert!(matches!(peer.turn(), std::task::Poll::Ready(Err(_))));
+}
+
+#[test]
+fn a_repeated_report_adds_no_call_while_the_track_still_plays_the_reply() {
+    let mut peer = open_ready(for_call_8k(setup()).0.with_terminal_calls());
+    peer.feed("created:a started:a");
+    let done = |id: &str| {
+        json!({"type":"response.done","response":{"id":"a","status":"completed","output":[
+            {"type":"function_call","call_id":id,"name":"get_weather","arguments":"{}"}
+        ]}})
+    };
+    peer.read([done("first"), done("late")]);
+    let calls = peer.told().into_iter().filter_map(|event| match event {
+        LiveEvent::ToolCall { call, .. } => Some(call),
+        _ => None,
+    });
+    assert_eq!(calls.collect::<Vec<_>>(), ["first"]);
+}

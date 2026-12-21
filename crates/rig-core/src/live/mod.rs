@@ -1019,7 +1019,7 @@ pub use control::{
     LiveOptions, LiveUsage, MAX_PENDING_RECEIPTS, RawFrame, Receipt, split_at_lines,
 };
 pub use observer::{LinkObservation, LinkObserver, ObserverOptions, StartupOutcome, StartupPhase};
-pub use replies::{CallClosed, CallEnd, ReplyBoundary, ReplyEndReason};
+pub use replies::{CallClosed, CallEnd, ReplyBoundary, ReplyEndReason, ReplyUsage};
 pub use setup::{CutSupport, HistoryItem, LiveCapabilities, LiveLimits, SetupError, VoiceId};
 pub use track::{DEFAULT_INPUT_TRACK_CAPACITY_BYTES, InputTrack, MIC_STALE, Pacing, TrackAt};
 pub use transcript::TranscriptFilter;

@@ -5,7 +5,7 @@ use crate::client::macros::http_client;
 use crate::driver::Model;
 use crate::error::ProviderError;
 use crate::model::ModelList;
-use crate::providers::openai::decisions::Decisions;
+use crate::providers::openai::decisions::{Decisions, ExchangeError, ExchangeEvent, post_request};
 use crate::providers::openai::responses_api::wire::Responses;
 use crate::providers::openai::wire::{
     Chat, Embeddings, Images, OpenAIConfig, OpenAiWire, Rerank, Speech, Transcriptions,
@@ -91,6 +91,40 @@ impl OpenAI {
     /// The Decisions model for `model`: `POST .../decisions`.
     pub fn decisions(&self, model: impl Into<String>) -> Model<Decisions> {
         self.model(self.config.decisions(model))
+    }
+
+    /// Send a caller-encoded Decisions document once without following redirects.
+    /// This low-level exchange does not validate answers or retry. The caller
+    /// owns deadlines and completion. Never log the observed bodies.
+    ///
+    /// # Errors
+    /// Returns a scrubbed error on request construction, transport or body failure.
+    pub async fn post_decisions_once(
+        &self,
+        body: impl Into<bytes::Bytes>,
+        mut observe: impl FnMut(ExchangeEvent<'_>),
+    ) -> Result<(), ExchangeError> {
+        use crate::http_client::{HttpClientExt, RequestBody};
+        use futures::StreamExt;
+        let request = post_request(&self.config, body.into())?;
+        if let RequestBody::Bytes(body) = request.body() {
+            observe(ExchangeEvent::Request(body));
+        }
+        let response = self.http.send(request).await.map_err(|e| {
+            if e.is_transient() {
+                ExchangeError::Unavailable
+            } else {
+                ExchangeError::Transport
+            }
+        })?;
+        observe(ExchangeEvent::Status(response.status()));
+        let mut body = response.into_body();
+        while let Some(chunk) = body.next().await {
+            observe(ExchangeEvent::Chunk(
+                &chunk.map_err(|_| ExchangeError::Interrupted)?,
+            ));
+        }
+        Ok(())
     }
 
     /// The models this provider serves, every page followed.

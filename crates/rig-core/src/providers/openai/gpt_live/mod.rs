@@ -419,6 +419,14 @@ impl GptLive {
         self
     }
 
+    /// Encode score rubrics as labelled levels numbered from zero by position.
+    /// Use [`crate::decision::ScoreLevel::positional`] for every level.
+    #[must_use]
+    pub fn with_positional_scores(mut self) -> Self {
+        self.config.positional_scores = true;
+        self
+    }
+
     /// Configure WebRTC client data-channel event allowlists (for use with
     /// [`GptLive::into_call`]).
     #[must_use]
@@ -522,6 +530,24 @@ impl GptLive {
 }
 
 impl<W: LiveWire> GptLive<W> {
+    /// Treat a correlated rejection of `CloseWithReceipt` as terminal even
+    /// when the same provider error is survivable for other commands.
+    #[must_use]
+    pub fn end_on_close_refusal(mut self) -> Self {
+        self.config.terminal_close_refusal = true;
+        self
+    }
+
+    /// Check ordered `probabilities` rows as distributions while retaining the
+    /// provider order and extension fields in `Answer::extra`. Conflicting
+    /// distribution spellings fail the decision, not the session. A refusal
+    /// ignores errors in either spelling.
+    #[must_use]
+    pub fn with_ordered_probabilities(mut self) -> Self {
+        self.config.ordered_probabilities = true;
+        self
+    }
+
     fn on_wire(config: GptConfig, ids: CommandIds, options: LiveOptions) -> Self {
         Self {
             setup: None,
@@ -1199,6 +1225,7 @@ impl<W: LiveWire> GptLive<W> {
                     event.kind.as_str(),
                     &frame,
                     self.config.decision_source_limit,
+                    self.config.ordered_probabilities,
                     |id| self.pending_decisions.get(id)?.questions(),
                 );
                 match decoded {
@@ -2022,16 +2049,6 @@ impl<W: LiveWire> GptLive<W> {
             id.delegation = Some(name);
             id.event = None;
         }
-        let error = LiveError::Provider {
-            code: if local {
-                Some("decode_error".into())
-            } else {
-                code
-            },
-            message,
-            param,
-            class,
-        };
         if let Some(id) = &decision
             && matches!(self.decision_match(id, false, out)?, DecisionMatch::Replay)
         {
@@ -2054,6 +2071,22 @@ impl<W: LiveWire> GptLive<W> {
                     .or_else(|| self.item_errors.take_wire(&self.ids, wire, |_| true))
             })
             .unzip();
+        let class =
+            if self.config.terminal_close_refusal && matches!(kind, Some(PendingKind::Close)) {
+                ErrorClass::EndsSession
+            } else {
+                class
+            };
+        let error = LiveError::Provider {
+            code: if local {
+                Some("decode_error".into())
+            } else {
+                code
+            },
+            message,
+            param,
+            class,
+        };
         if class == ErrorClass::EndsSession {
             self.shutdown(&error, decision.filter(|_| !generic), out)?;
         } else if matches!(kind, Some(PendingKind::Context(_)))

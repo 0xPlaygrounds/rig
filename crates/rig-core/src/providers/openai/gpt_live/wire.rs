@@ -22,7 +22,7 @@ use crate::live::{
 use crate::message::{ToolChoice, ToolName};
 use crate::providers::internal::{object, set_fields};
 use crate::providers::openai::decisions::{
-    Members, decode_response, encode_question, validate_questions,
+    Members, decode_batch, encode_question, validate_questions,
 };
 use crate::providers::openai::encode_audio_format;
 use crate::providers::openai::realtime::{ParsedProviderError, ResponseItem, parse_provider_error};
@@ -34,6 +34,9 @@ use crate::providers::openai::wire::Route;
 pub(super) struct GptConfig {
     pub(super) delegation: Arc<Delegation>,
     pub(super) decision_source_limit: usize,
+    pub(super) positional_scores: bool,
+    pub(super) ordered_probabilities: bool,
+    pub(super) terminal_close_refusal: bool,
     pub(super) legacy: bool,
     pub(super) client: Option<ClientPermissions>,
     pub(super) store: Option<bool>,
@@ -184,7 +187,7 @@ pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<()
         Delegation::Decisions { model, questions } => {
             let why = "Decisions delegation model must not be empty";
             validate_model("delegation.model", model, why)?;
-            validate_questions(questions).map_err(|(label, err)| {
+            validate_questions(questions, config.positional_scores).map_err(|(label, err)| {
                 SetupError::new("delegation.questions", label, err.to_string())
             })?;
         }
@@ -390,7 +393,7 @@ fn encode_delegation(setup: &LiveSetup, config: &GptConfig) -> Result<Option<Val
             let encoded = questions
                 .iter()
                 .cloned()
-                .map(encode_question)
+                .map(|q| encode_question(q, config.positional_scores))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|err| {
                     SetupError::new("delegation.questions", "invalid", err.to_string())
@@ -1150,7 +1153,7 @@ impl DecodedDecision {
 }
 
 /// Decode a `decision.event`, `decision.completed`, or `decision.failed` frame
-/// into a [`DecodedDecision`], reusing OpenAI's HTTP [`decode_response`] parser.
+/// into a [`DecodedDecision`], reusing OpenAI's HTTP [`decode_batch`] parser.
 ///
 /// Total: a malformed terminal decision payload yields [`DecodedDecision::Failed`]
 /// instead of returning an error that would terminate the live session, and
@@ -1159,6 +1162,7 @@ pub(super) fn decode_decision_frame<'a>(
     kind: &str,
     frame: &str,
     limit: usize,
+    ordered: bool,
     questions: impl FnOnce(&str) -> Option<&'a [Question]>,
 ) -> DecodedDecision {
     let invalid = || DecodedDecision::decode_error(DecisionId::default(), "invalid decision event");
@@ -1223,7 +1227,7 @@ pub(super) fn decode_decision_frame<'a>(
         return DecodedDecision::Ignore;
     }
     let selected = payload.unwrap_or(raw).as_bytes();
-    match decode_response(selected).and_then(|reply| {
+    match decode_batch(selected, ordered).and_then(|reply| {
         reply.checked(
             id.delegation.as_deref().and_then(questions),
             DecisionSources::live(selected, limit),

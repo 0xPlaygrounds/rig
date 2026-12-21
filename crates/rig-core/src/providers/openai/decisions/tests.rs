@@ -199,3 +199,194 @@ fn usage_keeps_reported_zeroes_and_rejects_malformed_counts_without_echoing_them
         }
     }
 }
+
+#[test]
+fn modern_rows_are_checked_without_sorting_the_provider_evidence() {
+    let rows = json!([{"value":"true","probability":0.2},{"value":true,"probability":0.8}]);
+    let reply =
+        json!({"answers":[{"name":"q","type":"choice","choice":true,"probabilities":rows}]});
+    let bytes = serde_json::to_vec(&reply).expect("json");
+    let legacy = super::decode_response(&bytes).expect("legacy");
+    assert!(matches!(
+        legacy.answers.first(),
+        Some(Answer::Choice {
+            distribution: None,
+            ..
+        })
+    ));
+    let modern = super::decode_batch(&bytes, true).expect("modern");
+    assert!(
+        matches!(modern.answers.first(),Some(Answer::Choice{distribution:Some(d),..}) if d.len()==2)
+    );
+    assert_eq!(
+        modern
+            .answers
+            .first()
+            .and_then(|a| a.extra().get("probabilities")),
+        Some(&rows)
+    );
+    for fields in [
+        r#""distribution":null,"probabilities":[]"#,
+        r#""probabilities":[],"probabilities":[]"#,
+        r#""probabilities":[{"value":true,"probability":0.2},{"value":true,"probability":0.8}]"#,
+        r#""probabilities":[{"value":true,"value":false,"probability":0.2}]"#,
+    ] {
+        let body = format!(r#"{{"answers":[{{"type":"choice","choice":true,{fields}}}]}}"#);
+        assert!(super::decode_batch(body.as_bytes(), true).is_err());
+    }
+}
+
+#[test]
+fn partial_batches_preserve_siblings_but_reject_ambiguous_identity() {
+    use crate::decision::ChoiceOption;
+    let questions = ["a", "b", "c"].map(|name| {
+        Question::choice(
+            Some(name.into()),
+            "select",
+            vec![ChoiceOption::new(true), ChoiceOption::new("true")],
+        )
+    });
+    let payload = br#"{"answers":[{"name":"c","type":"choice","choice":true},{"name":"b","type":"choice","choice":"alien"},{"name":"a","type":"choice","choice":"true"}]}"#;
+    assert!(
+        super::decode_response(payload)
+            .expect("frame")
+            .checked(Some(&questions), None)
+            .is_err()
+    );
+    let batch = Decisions::decode_partial(&questions, payload).expect("identifiable rows");
+    let [a, b, c] = batch.answers.as_slice() else {
+        panic!("three rows")
+    };
+    assert_eq!([a.wire_index, b.wire_index, c.wire_index], [2, 1, 0]);
+    assert!(matches!(&a.result,Ok(Answer::Choice{choice:ChoiceValue::String(s),..}) if s=="true"));
+    assert!(b.result.is_err());
+    assert!(matches!(&c.result,Ok(Answer::Choice{choice,..}) if choice.as_bool()==Some(true)));
+    for bad in [
+        r#""name":"a""#,
+        r#""name":"unknown""#,
+        r#""name":"b","name":"b""#,
+        r#""name":null"#,
+    ] {
+        let body = std::str::from_utf8(payload)
+            .expect("json")
+            .replace(r#""name":"b""#, bad);
+        assert!(Decisions::decode_partial(&questions, body.as_bytes()).is_err());
+    }
+    let malformed = std::str::from_utf8(payload)
+        .expect("json")
+        .replace(r#""alien""#, "42");
+    let batch =
+        Decisions::decode_partial(&questions, malformed.as_bytes()).expect("known identities");
+    assert_eq!(
+        batch
+            .answers
+            .iter()
+            .map(|row| row.result.is_ok())
+            .collect::<Vec<_>>(),
+        [true, false, true]
+    );
+}
+
+#[test]
+fn ordered_rows_cannot_assign_a_weight_to_two_different_alternatives() {
+    use crate::decision::ChoiceOption;
+    let questions = [Question::choice(
+        Some("q".into()),
+        "choose",
+        vec![ChoiceOption::new("A"), ChoiceOption::new("B")],
+    )];
+    let raw = br#"{"answers":[{"type":"choice","name":"q","choice":"A","probabilities":[{"choice":"A","value":"B","probability":1}]}]}"#;
+    let response = Decisions::decode_partial(&questions, raw).expect("intact framing");
+    assert!(
+        response
+            .answers
+            .first()
+            .is_some_and(|row| row.result.is_err())
+    );
+}
+
+#[test]
+fn a_refusal_ignores_rows_in_either_spelling() {
+    for rows in [
+        r#"{"a":1}"#,
+        "7",
+        r#"[{"probability":1}]"#,
+        r#"[{"value":"a","choice":"b","probability":1}]"#,
+    ] {
+        for (kind, ordered) in [
+            ("distribution", false),
+            ("distribution", true),
+            ("probabilities", false),
+            ("probabilities", true),
+        ] {
+            let body = format!(
+                r#"{{"answers":[{{"name":"q","type":"refusal","reason":"no","{kind}":{rows}}}]}}"#
+            );
+            let reply = super::decode_batch(body.as_bytes(), ordered);
+            assert!(
+                matches!(
+                    reply.as_ref().map(|r| r.answers.as_slice()),
+                    Ok([Answer::Refusal { .. }])
+                ),
+                "{ordered} {body}: {:?}",
+                reply.err()
+            );
+        }
+    }
+}
+
+#[test]
+fn the_raw_post_carries_the_dialects_own_headers() {
+    use crate::wire::Mode;
+    let provider = OpenAIConfig::with_key(&crate::providers::copilot::DIALECT, "synthetic")
+        .with_base_url("https://unit.invalid/v1");
+    let names = |h: &http::HeaderMap| {
+        h.keys()
+            .map(|k| k.as_str().to_owned())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let wire = Decisions::new(provider.clone(), "m")
+        .encode(
+            crate::decision::DecisionRequest::new("x", vec![Question::predicate(None, "ok?")]),
+            Mode::Unary,
+        )
+        .expect("encoded");
+    let raw = super::post_request(&provider, bytes::Bytes::from_static(b"{}")).expect("request");
+    assert_eq!(names(raw.headers()), names(wire.request.headers()));
+}
+
+#[test]
+fn no_alias_of_any_kind_may_contradict_an_ordered_row() {
+    for (answer, row, accepted) in [
+        (
+            r#""type":"choice","choice":"a""#,
+            r#""value":"a","score":99"#,
+            false,
+        ),
+        (
+            r#""type":"choice","choice":"a""#,
+            r#""score":"b","score":"a","value":"a""#,
+            false,
+        ),
+        (
+            r#""type":"score","score":1"#,
+            r#""value":1,"choice":"other""#,
+            false,
+        ),
+        (
+            r#""type":"score","score":1"#,
+            r#""value":1,"level":1,"score":1"#,
+            true,
+        ),
+        (
+            r#""type":"choice","choice":"a""#,
+            r#""value":"a","rank":7"#,
+            true,
+        ),
+    ] {
+        let body =
+            format!(r#"{{"answers":[{{{answer},"probabilities":[{{{row},"probability":1}}]}}]}}"#);
+        let reply = super::decode_batch(body.as_bytes(), true);
+        assert_eq!(reply.is_ok(), accepted, "{body}");
+    }
+}

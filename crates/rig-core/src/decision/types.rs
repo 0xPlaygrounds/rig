@@ -325,6 +325,17 @@ pub struct ScoreLevel {
 }
 
 impl ScoreLevel {
+    /// A labelled level for OpenAI positional scoring. The description carries
+    /// the complete rubric object. Enable positional scoring on the wire.
+    pub fn positional(value: i64, label: String, description: Option<String>) -> Self {
+        let mut fields = serde_json::Map::new();
+        fields.insert("label".into(), label.into());
+        if let Some(text) = description {
+            fields.insert("description".into(), text.into());
+        }
+        Self::with_description(value, Value::Object(fields))
+    }
+
     /// Create a numeric score level with no description.
     pub const fn new(value: i64) -> Self {
         Self {
@@ -760,16 +771,20 @@ impl CheckedAnswers {
             if !ordered && (all_named || id.is_some()) && id != question.name() {
                 return invalid_answer("response question IDs differ from request");
             }
-            if let Question::Choice { choices, .. } = question {
-                answer.normalize_booleans(choices)?;
-            }
-            validate_answer(question, answer)?;
+            answer.check_against(question)?;
         }
         Ok(())
     }
 }
 
 impl Answer {
+    pub(crate) fn check_against(&mut self, question: &Question) -> Result<(), ProviderError> {
+        if let Question::Choice { choices, .. } = question {
+            self.normalize_booleans(choices)?;
+        }
+        validate_answer(question, self)
+    }
+
     fn normalize_booleans(&mut self, choices: &[ChoiceOption]) -> Result<(), ProviderError> {
         let Self::Choice {
             choice,
@@ -856,7 +871,7 @@ fn valid_content(value: &Value) -> bool {
 /// from the error so only Live's scrubbed setup diagnostics can include it.
 pub(crate) fn validate_questions(
     questions: &[Question],
-    check: fn(&Question) -> Result<(), ProviderError>,
+    check: impl Fn(&Question) -> Result<(), ProviderError>,
 ) -> Result<(), (&str, ProviderError)> {
     if questions.is_empty() {
         return Err((

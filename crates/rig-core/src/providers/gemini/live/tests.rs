@@ -742,3 +742,70 @@ fn usage_ignores_non_u64_fields_null_metadata_and_unknown_siblings_without_fabri
         })]
     );
 }
+
+#[test]
+fn non_resumable_progress_blocks_both_old_handles_until_a_fresh_checkpoint() {
+    let mut peer = Bench::open(
+        GeminiLive::new(setup())
+            .with_resume("initial")
+            .invalidate_on_gap(),
+    );
+    peer.read([
+        json!({"setupComplete":{}}),
+        json!({"sessionResumptionUpdate":{"newHandle":"first","resumable":true}}),
+    ]);
+    assert_eq!(
+        peer.session.machine().for_reconnect().configured_resume(),
+        Some("first")
+    );
+    peer.read([json!({"sessionResumptionUpdate":{"newHandle":"stale","resumable":false}})]);
+    let machine = peer.session.machine();
+    assert_eq!(machine.resumption_handle(), None);
+    assert_eq!(machine.for_reconnect().configured_resume(), None);
+    peer.read([json!({"sessionResumptionUpdate":{"resumable":true}})]);
+    assert_eq!(
+        peer.session.machine().for_reconnect().configured_resume(),
+        None
+    );
+    peer.read([json!({"sessionResumptionUpdate":{"newHandle":"next","resumable":true}})]);
+    assert_eq!(
+        peer.session.machine().for_reconnect().configured_resume(),
+        Some("next")
+    );
+}
+
+#[test]
+fn scheduling_and_absent_identity_survive_one_ordered_response_batch() {
+    let responses = [
+        None,
+        Some(FunctionResponseScheduling::Silent),
+        Some(FunctionResponseScheduling::WhenIdle),
+        Some(FunctionResponseScheduling::Interrupt),
+    ]
+    .map(|scheduling| FunctionResponse {
+        name: "search",
+        id: scheduling.map(|_| "issued"),
+        response: json!({"output":true}),
+        scheduling,
+    });
+    let body = serde_json::to_value(ToolResponse {
+        function_responses: responses,
+    })
+    .expect("batch");
+    let rows = body
+        .get("functionResponses")
+        .and_then(Value::as_array)
+        .expect("responses");
+    let [default, silent, idle, interrupt] = rows.as_slice() else {
+        panic!("four results")
+    };
+    assert!(default.get("id").is_none() && default.get("scheduling").is_none());
+    for (row, mode) in [
+        (silent, "SILENT"),
+        (idle, "WHEN_IDLE"),
+        (interrupt, "INTERRUPT"),
+    ] {
+        assert_eq!(row.get("scheduling"), Some(&json!(mode)));
+        assert_eq!(row.get("id"), Some(&json!("issued")));
+    }
+}

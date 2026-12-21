@@ -132,12 +132,24 @@ struct Call {
     answer: Owed,
 }
 
+/// Token counts for one reply, not a cumulative session counter.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ReplyUsage {
+    /// Reported input tokens.
+    pub input_tokens: Option<u64>,
+    /// Reported output tokens.
+    pub output_tokens: Option<u64>,
+    /// Reported total, never inferred from the parts.
+    pub total_tokens: Option<u64>,
+}
+
 #[derive(Default)]
 struct Reply {
     number: u64,
     /// The provider's name for it, where it gave one.
     key: Option<String>,
     text_only: bool,
+    usage: Option<ReplyUsage>,
     ended: bool,
     /// Playback may be cut before or after generation ends.
     heard: Option<Duration>,
@@ -302,6 +314,19 @@ impl Replies {
     fn keyed(&self, key: &str) -> Option<&Reply> {
         let mut kept = self.kept.iter();
         kept.find(|reply| reply.key.as_deref() == Some(key))
+    }
+
+    pub(crate) fn facts(&self, number: u64) -> Option<(bool, Option<ReplyUsage>)> {
+        self.kept
+            .iter()
+            .find(|r| r.number == number)
+            .map(|r| (r.text_only, r.usage))
+    }
+
+    pub(crate) fn record_usage(&mut self, number: u64, usage: ReplyUsage) {
+        if let Some(reply) = self.reply(number).filter(|r| !r.ended) {
+            reply.usage.get_or_insert(usage);
+        }
     }
 
     /// Output ownership stays with the reply even after session defaults change.

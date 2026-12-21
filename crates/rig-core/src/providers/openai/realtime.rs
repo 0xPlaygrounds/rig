@@ -64,16 +64,27 @@ use crate::error::{EncodeError, ProviderError};
 use crate::http_client::{MultipartForm, NoBody, Request};
 use crate::live::{
     Answer, AudioFormat, AudioRoute, CallClosed, CommandId, CommandIds, CutSupport, ErrorClass,
-    LanguageTag, LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent, LiveInput,
-    LiveLane, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket, LiveWire,
-    Offer, OptObj, OptStr, OptU64, RawFrame, Receipt, Receipts, Replies, ReplyStatus, SetupError,
-    Stop, Voice, VoiceId, decode, encode_audio_frame, extra_overrides, merged, parse_object,
-    repeated_bounded, send, send_mic_frame, validate_extra_object, validate_tools,
+    InlineList, LanguageTag, LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent,
+    LiveInput, LiveLane, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket,
+    LiveWire, Offer, OptObj, OptStr, OptU64, RawFrame, Receipt, Receipts, Replies, ReplyStatus,
+    SetupError, Stop, Voice, VoiceId, decode, encode_audio_frame, extra_overrides, merged,
+    parse_object, repeated_bounded, send, send_mic_frame, validate_extra_object, validate_tools,
 };
 #[cfg(test)]
 use crate::live::{ReplyEndReason, encode, text};
 use crate::providers::internal::{chat::nonempty, object, set_fields};
 use crate::session::{Input, Machine, MainHandoff, Tx};
+
+pub use crate::live::ReplyUsage;
+
+/// Source of a Realtime reply's `Said` events, fixed when the reply starts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReplyOutput {
+    /// Generated text, not a transcript of native audio.
+    Text,
+    /// Native audio. Its transcript must not be synthesized again.
+    Audio,
+}
 
 /// OpenAI Realtime–specific control commands sent via
 /// [`LinkSession::native`](crate::session::LinkSession::native) or
@@ -331,6 +342,7 @@ pub struct Realtime<W = LiveSocket> {
     ids: CommandIds,
     manual: bool,
     text_only: bool,
+    terminal_calls: bool,
     ready: bool,
     /// Input transcription model when input transcription is enabled (`None`
     /// disables in-place `SetLanguage`).
@@ -437,6 +449,7 @@ impl<W: LiveWire> Realtime<W> {
             ids: CommandIds::new(prefix),
             manual: false,
             text_only: false,
+            terminal_calls: false,
             ready: false,
             transcription_model: (W::AUDIO != AudioRoute::Elsewhere)
                 .then(|| TRANSCRIPTION_MODEL.to_owned()),
@@ -458,6 +471,33 @@ impl<W: LiveWire> Realtime<W> {
             self.transcription_model = Some(String::new());
         }
         self
+    }
+
+    /// Also announce complete function calls reported only in `response.done`.
+    /// Calls already announced from argument events are not repeated. Disabled by default.
+    #[must_use]
+    pub fn with_terminal_calls(mut self) -> Self {
+        self.terminal_calls = true;
+        self
+    }
+
+    /// Look up a retained reply's output, including per-response overrides.
+    /// Unknown or evicted replies grant no playback authority.
+    #[must_use]
+    pub fn reply_output(&self, reply: u64) -> Option<ReplyOutput> {
+        self.replies.facts(reply).map(|(text, _)| {
+            if text {
+                ReplyOutput::Text
+            } else {
+                ReplyOutput::Audio
+            }
+        })
+    }
+
+    /// Usage available when draining `ReplyEnded`, while the reply is retained.
+    #[must_use]
+    pub fn reply_usage(&self, reply: u64) -> Option<ReplyUsage> {
+        self.replies.facts(reply)?.1
     }
 
     /// Replace per-session [`LiveOptions`].
@@ -866,6 +906,43 @@ struct RealtimeResponse<'a> {
     output_modalities: Option<Value>,
 }
 
+/// What only `response.done` reports, read apart from the shared frame. A
+/// repeated member here must not end a session that never asked for it, nor a
+/// bad call hide the usage.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ResponseDone<'a> {
+    #[serde(borrow)]
+    response: ResponseReport<'a>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ResponseReport<'a> {
+    usage: OptObj<ResponseCounts>,
+    #[serde(borrow)]
+    output: Option<&'a RawValue>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ReportedCall<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: OptStr<'a>,
+    call_id: OptStr<'a>,
+    name: OptStr<'a>,
+    arguments: OptStr<'a>,
+    status: OptStr<'a>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ResponseCounts {
+    input_tokens: OptU64,
+    output_tokens: OptU64,
+    total_tokens: OptU64,
+}
+
 #[derive(Deserialize)]
 struct RealtimePart<'a> {
     #[serde(rename = "type", default, borrow)]
@@ -1146,6 +1223,45 @@ impl<W: LiveWire> Realtime<W> {
                     "cancelled" => ReplyStatus::Cut,
                     other => ReplyStatus::Other(other.to_owned()),
                 };
+                let report = match serde_json::from_str::<ResponseDone<'_>>(&frame) {
+                    Err(_) if self.terminal_calls => {
+                        return Err(ProviderError::Response("invalid response report".into()));
+                    }
+                    done => done.unwrap_or_default().response,
+                };
+                if let Some(counts) = report.usage.0 {
+                    let usage = ReplyUsage {
+                        input_tokens: counts.input_tokens.0,
+                        output_tokens: counts.output_tokens.0,
+                        total_tokens: counts.total_tokens.0,
+                    };
+                    self.replies.record_usage(reply, usage);
+                }
+                // A track may still play a reply whose first report already counted.
+                let reported = matches!(&self.playing, Some((id, Some(_))) if *id == reply);
+                if self.terminal_calls
+                    && status == ReplyStatus::Completed
+                    && !reported
+                    && let Some(output) = report.output
+                {
+                    let items: InlineList<OptObj<ReportedCall<'_>>> =
+                        serde_json::from_str(output.get()).map_err(|_| {
+                            ProviderError::Response("invalid response output".into())
+                        })?;
+                    for item in items.as_slice().iter().filter_map(|item| item.0.as_ref()) {
+                        let call = (item.call_id.as_str(), item.name.as_str());
+                        if item.kind.as_str() == "function_call"
+                            && matches!(item.status.as_str(), "" | "completed")
+                            && !call.0.is_empty()
+                            && !call.1.is_empty()
+                            && let Some(arguments) = item.arguments.as_option()
+                            && let Some(called) =
+                                self.replies.call(reply, call, arguments.to_owned())?
+                        {
+                            out.emit(called)?;
+                        }
+                    }
+                }
                 // What the provider still plays of it is the reply's: it ends when that stops.
                 match &mut self.playing {
                     Some((playing, done)) if *playing == reply && status != ReplyStatus::Cut => {

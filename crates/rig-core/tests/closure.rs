@@ -367,3 +367,32 @@ async fn decisions_loopback_observes_each_post_once() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn observed_decisions_post_is_single_attempt_and_header_free() -> anyhow::Result<()> {
+    use rig_core::providers::openai::decisions::ExchangeEvent;
+    let peer = Peer::default();
+    let client = OpenAIConfig::new("synthetic")
+        .with_base_url("https://unit.invalid/v1")
+        .connect(peer.clone());
+    let payload =
+        br#"{"model":"m","input":"short","questions":[{"type":"predicate","instructions":"ok?"}]}"#;
+    let mut trace = Vec::new();
+    let mut reply = Vec::new();
+    client
+        .post_decisions_once(payload.to_vec(), |event| match event {
+            ExchangeEvent::Request(body) => trace.push(if body == payload { 1 } else { 0 }),
+            ExchangeEvent::Status(status) => trace.push(status.as_u16()),
+            ExchangeEvent::Chunk(chunk) => {
+                reply.extend_from_slice(chunk);
+                trace.push(2);
+            }
+        })
+        .await?;
+    anyhow::ensure!(trace == [1, 200, 2]);
+    anyhow::ensure!(peer.0.lock().map_err(|_| anyhow::anyhow!("peer"))?.len() == 1);
+    anyhow::ensure!(
+        serde_json::from_slice::<Value>(&reply)?.pointer("/answers/0/choice") == Some(&json!(true))
+    );
+    Ok(())
+}

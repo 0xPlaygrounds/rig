@@ -13,7 +13,7 @@ use futures::StreamExt;
 use super::{Exchange, Frames, Opened, Opening, Transport};
 use crate::error::ProviderError;
 use crate::http_client::framing::{Framer, Framing};
-use crate::http_client::{self, BodyEnd, HttpClientExt, RequestBody, ResponseBody};
+use crate::http_client::{self, BodyEnd, HttpClientExt, ResponseBody};
 use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
 use crate::wire::{Body, Encoded, Mode, Wire, WireFrame};
 
@@ -54,10 +54,7 @@ where
             .map(|limit| limit.0);
         default_headers(&mut request, framing);
         let path = request.uri().path().to_owned();
-        let request = request.map(|body| match body {
-            Body::Bytes(bytes) => RequestBody::Bytes(bytes.into()),
-            Body::Multipart(form) => RequestBody::Multipart(form),
-        });
+        let request = request.map(Body::into_request);
         let provisional = exchange.provisional;
         let exchange = HttpExchange {
             framing,

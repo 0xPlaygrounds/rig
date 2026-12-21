@@ -156,6 +156,7 @@ pub struct GeminiLive {
     options: LiveOptions,
     ids: CommandIds,
     resumption: bool,
+    invalidate_on_gap: bool,
     resume: Option<String>,
     last_resumption_handle: Option<String>,
     context_compression: Option<ContextWindowCompression>,
@@ -178,6 +179,7 @@ impl GeminiLive {
             options: LiveOptions::default(),
             ids: CommandIds::new("gm"),
             resumption: false,
+            invalidate_on_gap: false,
             resume: None,
             last_resumption_handle: None,
             context_compression: None,
@@ -253,6 +255,15 @@ impl GeminiLive {
         self
     }
 
+    /// Discard both configured and observed handles on an explicit non-resumable
+    /// update after setup. Until a new checkpoint arrives, `for_reconnect` would
+    /// start fresh. Check `resumption_handle` first if replay is not safe.
+    #[must_use]
+    pub fn invalidate_on_gap(mut self) -> Self {
+        self.invalidate_on_gap = true;
+        self
+    }
+
     /// Resume a prior Gemini Live session from a handle previously emitted by
     /// [`GeminiLiveEvent::Resumable`].
     #[must_use]
@@ -318,6 +329,7 @@ impl GeminiLive {
             phase: SetupPhase::Initial(self.phase.pending_recovery().cloned()),
             options: self.options.clone(),
             resumption: self.resumption,
+            invalidate_on_gap: self.invalidate_on_gap,
             resume: self
                 .resumption_handle()
                 .or(self.configured_resume())
@@ -478,7 +490,12 @@ fn encode_initial_history_turns<'a>(history: &'a [HistoryItem]) -> Vec<ClientTur
                 };
                 push(
                     "user",
-                    ClientPart::FunctionResponse(FunctionResponse { id, name, response }),
+                    ClientPart::FunctionResponse(FunctionResponse {
+                        id: Some(id.as_str()),
+                        name,
+                        response,
+                        scheduling: None,
+                    }),
                 );
             }
             HistoryItem::Backend(value) => {
@@ -636,9 +653,7 @@ enum ClientFrame<'a> {
         turns: &'a [ClientTurn<'a>],
         turn_complete: bool,
     },
-    ToolResponse {
-        function_responses: [FunctionResponse<'a>; 1],
-    },
+    ToolResponse(ToolResponse<[FunctionResponse<ToolOutput<'a>, &'a str>; 1]>),
 }
 
 #[derive(Serialize)]
@@ -656,16 +671,44 @@ enum ClientPart<'a> {
         name: &'a str,
         args: Cow<'a, Value>,
     },
-    FunctionResponse(FunctionResponse<'a>),
+    FunctionResponse(FunctionResponse<ToolOutput<'a>, &'a str>),
     #[serde(untagged)]
     Backend(&'a Value),
 }
 
-#[derive(Clone, Serialize)]
-struct FunctionResponse<'a> {
-    id: &'a str,
-    name: &'a str,
-    response: ToolOutput<'a>,
+/// When the provider should use a function result. Absence uses the provider default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FunctionResponseScheduling {
+    /// Update context without generating a reply.
+    Silent,
+    /// Respond after current generation finishes.
+    WhenIdle,
+    /// Interrupt current generation to respond.
+    Interrupt,
+}
+
+/// One result on the Gemini wire. Keep local correlation keys off the wire.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FunctionResponse<T, S = String> {
+    /// The original provider id, absent when the provider issued none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<S>,
+    /// Function name from the call.
+    pub name: S,
+    /// A JSON object carrying the result.
+    pub response: T,
+    /// Optional provider scheduling directive.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheduling: Option<FunctionResponseScheduling>,
+}
+
+/// An ordered batch of Gemini function responses, borrowed or owned.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolResponse<R> {
+    /// The function responses in application order.
+    pub function_responses: R,
 }
 
 #[derive(Clone, Serialize)]
@@ -1019,7 +1062,10 @@ impl GeminiLive {
             recognized = true;
             // Ignore resumption updates before setup acceptance so a refused
             // initial setup can never poison a recovered session's handle.
-            if self.ready()
+            if self.ready() && self.invalidate_on_gap && update.resumable == Some(false) {
+                self.last_resumption_handle = None;
+                self.resume = None;
+            } else if self.ready()
                 && update.resumable != Some(false)
                 && let Some(handle) = update.new_handle.0.filter(|h| !h.is_empty())
             {
@@ -1225,13 +1271,14 @@ impl GeminiLive {
                 };
                 send(
                     out,
-                    ClientFrame::ToolResponse {
+                    ClientFrame::ToolResponse(ToolResponse {
                         function_responses: [FunctionResponse {
-                            id: &call,
+                            id: Some(call.as_str()),
                             name,
                             response,
+                            scheduling: None,
                         }],
-                    },
+                    }),
                 )?;
                 self.replies.queued(&call, out)?;
             }
