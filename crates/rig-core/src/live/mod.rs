@@ -623,7 +623,10 @@ pub enum LiveEvent<E = Infallible> {
         call: String,
         /// The tool, empty where the provider names none.
         name: String,
-        /// Its arguments as JSON text, empty where the provider gives none.
+        /// Its arguments as the model wrote them, empty where the provider
+        /// gives none. They may not be valid JSON: parse them before running
+        /// the tool, and answer a bad call with the error, since the provider
+        /// waits for a result either way.
         arguments: String,
     },
     /// The machine finished tracking an announced call. Match both ids to
