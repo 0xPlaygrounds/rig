@@ -373,3 +373,29 @@ impl PromptError {
         }
     }
 }
+
+impl From<&PromptError> for rig_core::error::OperationalError {
+    fn from(error: &PromptError) -> Self {
+        use rig_core::error::{ErrorKind, FailureClass};
+        use rig_core::tool::ToolErrorKind;
+
+        let (kind, class) = match error {
+            PromptError::Provider(provider) => return Self::from(provider),
+            PromptError::Report(report) => return Self::from(report),
+            PromptError::Memory { .. } | PromptError::MaxTurns { .. } => {
+                (ErrorKind::Other, FailureClass::Final)
+            }
+            PromptError::Cancelled { .. } => (ErrorKind::Cancelled, FailureClass::Cancelled),
+            PromptError::OutputSchemaMismatch { .. } => (ErrorKind::Response, FailureClass::Final),
+            PromptError::UnknownToolCall { .. } => (
+                ErrorKind::Tool(ToolErrorKind::NotFound),
+                FailureClass::Final,
+            ),
+        };
+        Self {
+            kind,
+            class,
+            http_status: None,
+        }
+    }
+}
