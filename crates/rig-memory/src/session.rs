@@ -517,8 +517,8 @@ impl Session {
     /// store gets a header), its changed and removed saved values, and its
     /// retirement, and the session's changed values. Each agent's
     /// conversation is left with nothing unsaved once its log is written; a
-    /// save that fails leaves the others with their unsaved changes, so it
-    /// can be tried again, and writes no change twice. A torn last line of
+    /// save that fails leaves the others with their unsaved changes. If the
+    /// store may have written a prefix, reread before retrying. A torn last line of
     /// a log written to is first set aside, as
     /// [`Writer::open`](crate::Writer::open) does.
     ///
@@ -748,7 +748,8 @@ pub async fn load_async<S: crate::AsyncStore + ?Sized>(
 /// As [`save`]. Of two saves that read the log at the same length, even
 /// at once, the store takes one and the other fails with
 /// [`SessionError::Changed`]. A save that fails leaves `conversation`
-/// with its unsaved changes, so it can be tried again.
+/// with its unsaved changes. If the store may have written a prefix,
+/// reread before retrying.
 pub async fn save_async<S: crate::AsyncStore + ?Sized>(
     store: &S,
     log: &str,
@@ -774,7 +775,7 @@ pub async fn save_async<S: crate::AsyncStore + ?Sized>(
             .write_file_async(&format!("{BLOBS}{name}"), &bytes)
             .await?;
     }
-    book.flush_async(store).await?;
+    book.flush_async(store, |_| false).await?;
     if let Some((lineage, held)) = committed {
         conversation.take_unsaved();
         conversation.continue_log(lineage, held);

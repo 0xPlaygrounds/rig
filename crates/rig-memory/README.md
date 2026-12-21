@@ -11,6 +11,15 @@ that read one log the second is refused. Database stores ship in `rig-sqlite` (`
 and `rig-postgres` (`PostgresSessionStore`) behind their `memory` feature. Feature `test-utils`
 adds `conformance::check_store`, the contract suite every store's tests run against it.
 
+`Writer::save` drains changes for notifications. Check `flush` for persistence.
+A full disk pauses a `DirStore` writer only when it can prove the append wrote
+no bytes. The next flush rechecks the expected length and writes pending
+records child-first. Until catch-up, `failure()` is set but `is_live()` stays
+true. The queue accepts up to 8 MiB of additional encoded records. Exiting
+before catch-up loses unwritten changes. Overflow, conflicts, partial writes
+and unknown outcomes stop logging for that writer. Inspect the logs before
+resuming: even a complete last line can be part of a failed batch.
+
 For multi-agent sessions, `Session::read_async` and `Session::save_async` use a
 `Replica`. The replica is a synchronous `Store`, even when the async backend
 cannot be shared across threads. Hydrate before starting a writer and await a

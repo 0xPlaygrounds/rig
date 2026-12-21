@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rig_core::completion::Message;
-use rig_core::conversation::Conversation;
+use rig_core::conversation::{Change, Conversation};
 
 use super::{DirFiles, DirStore};
 use crate::{
@@ -17,6 +18,162 @@ fn scratch(name: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("a directory");
     dir
+}
+
+enum Cut {
+    Before,
+    Byte,
+    Record,
+    All,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Fault(Arc<Mutex<Option<(&'static str, Cut)>>>);
+
+impl Fault {
+    fn arm(&self, name: &'static str, cut: Cut) {
+        *self.0.lock().expect("fault") = Some((name, cut));
+    }
+
+    pub(super) fn write(&self, name: &str, file: &mut fs::File, bytes: &[u8]) -> io::Result<()> {
+        let mut next = self.0.lock().expect("fault");
+        let Some((_, cut)) = next.take_if(|(target, _)| *target == name) else {
+            return file.write_all(bytes);
+        };
+        let count = match cut {
+            Cut::Before => 0,
+            Cut::Byte => 1,
+            Cut::Record => bytes.iter().position(|&b| b == b'\n').expect("record") + 1,
+            Cut::All => bytes.len(),
+        };
+        file.write_all(&bytes[..count])?;
+        Err(io::ErrorKind::StorageFull.into())
+    }
+}
+
+fn running(dir: &Path) -> (Arc<DirStore>, Fault, Writer) {
+    let mut store = DirStore::open(dir).expect("store");
+    let fault = Fault::default();
+    store.fault = Some(fault.clone());
+    let store = Arc::new(store);
+    let (writer, _) = Writer::open(store.clone()).expect("writer");
+    writer.start();
+    (store, fault, writer)
+}
+
+#[test]
+fn a_full_disk_pauses_appends_and_catches_up_child_first() {
+    let dir = scratch("catch-up");
+    let (store, fault, writer) = running(&dir);
+    let mut main = Conversation::from_messages([Message::user("before")]);
+    writer.save("main", &mut main);
+    writer.flush().expect("first write");
+    let before = store.read_log("main").expect("original");
+
+    writer.open_log("child", Some("main"));
+    let mut child = Conversation::from_messages([Message::user("task")]);
+    writer.save("child", &mut child);
+    main.push(Message::assistant("sent"));
+    writer.save("main", &mut main);
+    fault.arm("main", Cut::Before);
+    assert!(writer.flush().is_err());
+    assert!(writer.is_live() && writer.failure().is_some());
+    assert_eq!(load(&*store, "child").expect("child written"), child);
+
+    main.push(Message::user("while paused"));
+    assert_eq!(writer.save("main", &mut main).len(), 1);
+    child.push(Message::assistant("done"));
+    writer.save("child", &mut child);
+    writer.save_value("main", "state", Some(true.into()), true);
+    fault.arm("child", Cut::Before);
+    assert!(writer.flush().is_err());
+    assert_eq!(store.read_log("main").expect("parent waits"), before);
+    assert!(writer.is_live() && writer.failure().is_some());
+    writer.flush().expect("caught up");
+    assert!(writer.is_live() && writer.failure().is_none());
+    let session = Session::read(&*store).expect("read back");
+    assert_eq!(session.agent("child").expect("child").conversation, child);
+    let saved = session.agent("main").expect("parent");
+    assert_eq!(saved.conversation, main);
+    assert_eq!(saved.saved["state"], true);
+    assert_eq!(history(&*store, "main").expect("history").len(), 4);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn repeated_failures_do_not_reset_the_backlog_limit() {
+    let dir = scratch("backlog");
+    let (_store, fault, writer) = running(&dir);
+    writer.save(
+        "main",
+        &mut Conversation::from_messages([Message::user("before")]),
+    );
+    fault.arm("main", Cut::Before);
+    assert!(writer.flush().is_err() && writer.is_live());
+    let half = "x".repeat(4 * 1024 * 1024);
+    writer.save_value("main", "first", Some(half.clone().into()), true);
+    fault.arm("main", Cut::Before);
+    assert!(writer.flush().is_err() && writer.is_live());
+    let mut replacement = Conversation::from_messages([Message::user(half)]);
+    let changes = writer.save("main", &mut replacement);
+    assert!(
+        matches!(changes.as_slice(), [only] if matches!(&only.change, Change::Reset { state } if state.messages() == replacement.messages()))
+    );
+    assert!(!writer.is_live());
+    assert!(
+        writer
+            .flush()
+            .expect_err("stopped")
+            .to_string()
+            .contains("backlog")
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn even_a_complete_record_or_batch_before_an_error_stops_the_writer() {
+    for cut in [Cut::Byte, Cut::Record, Cut::All] {
+        let dir = scratch("short");
+        let (store, fault, writer) = running(&dir);
+        let mut main = Conversation::from_messages([Message::user("a"), Message::assistant("b")]);
+        writer.save("main", &mut main);
+        fault.arm("main", cut);
+        let error = writer.flush().expect_err("ambiguous append");
+        let held = store.read_log("main").expect("prefix");
+        assert!(!held.is_empty());
+        assert!(!writer.is_live());
+        assert_eq!(
+            writer.flush().expect_err("stopped").to_string(),
+            error.to_string()
+        );
+        assert_eq!(store.read_log("main").expect("unchanged"), held);
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn a_competing_append_while_paused_stays_a_conflict() {
+    let dir = scratch("race");
+    let (store, fault, writer) = running(&dir);
+    writer.save(
+        "main",
+        &mut Conversation::from_messages([Message::user("mine")]),
+    );
+    fault.arm("main", Cut::Before);
+    assert!(writer.flush().is_err() && writer.is_live());
+    assert!(store.read_log("main").expect("created log").is_empty());
+    let (other, session) = Writer::open(store.clone()).expect("restart");
+    assert!(session.agents.is_empty() && session.repairs.is_empty());
+    other.start();
+    let mut winner = Conversation::from_messages([Message::user("other")]);
+    other.save("main", &mut winner);
+    other.flush().expect("winner");
+    for _ in 0..2 {
+        assert!(matches!(writer.flush(), Err(SessionError::Changed { log }) if log == "main"));
+        assert!(!writer.is_live());
+    }
+    assert_eq!(load(&*store, "main").expect("read back"), winner);
+    let _ = fs::remove_dir_all(dir);
 }
 
 /// Every file under `dir` with its bytes.
