@@ -401,3 +401,47 @@ fn decision_retention_counts_only_selected_tokens_and_never_keeps_the_envelope()
         }
     }
 }
+
+#[test]
+fn startup_and_updates_encode_the_same_reserved_responses_fields() {
+    use super::super::OutputTokens;
+    use crate::completion::{Effort, ServiceTier, Verbosity};
+
+    let backend = ResponsesBackend {
+        model: "gpt-5".into(),
+        instructions: Some("Be brief".into()),
+        tools: vec![ToolDefinition::new(
+            "lookup".try_into().expect("valid tool name"),
+            "Look up a record",
+            json!({"type":"object"}),
+        )],
+        tool_choice: Some(ToolChoice::Auto),
+        parallel_tool_calls: Some(false),
+        max_output_tokens: Some(OutputTokens::new(512).expect("valid limit")),
+        service_tier: Some(ServiceTier::Priority),
+        reasoning: Some(Reasoning::Effort(Effort::Low)),
+        reasoning_summary: Some("auto".into()),
+        verbosity: Some(Verbosity::Low),
+        extra: None,
+    };
+    let mut startup = encode_responses_backend(&backend).expect("valid startup");
+    let fields = startup.as_object_mut().expect("backend settings");
+    fields.remove("model");
+    assert_eq!(fields.len(), RESPONSES_FIELDS.len());
+    assert!(RESPONSES_FIELDS.iter().all(|key| fields.contains_key(*key)));
+
+    let patch = SessionPatch {
+        instructions: Patch::Set(backend.instructions.unwrap()),
+        tools: Patch::Set(backend.tools),
+        tool_choice: Patch::Set(backend.tool_choice.unwrap()),
+        parallel_tool_calls: Patch::Set(backend.parallel_tool_calls.unwrap()),
+        max_output_tokens: Patch::Set(backend.max_output_tokens.unwrap()),
+        service_tier: Patch::Set(backend.service_tier.unwrap()),
+        reasoning: Patch::Set(backend.reasoning.unwrap()),
+        reasoning_summary: Patch::Set(backend.reasoning_summary.unwrap()),
+        verbosity: Patch::Set(backend.verbosity.unwrap()),
+        ..Default::default()
+    };
+    let update = encode_session_patch(&GptConfig::default(), &patch).expect("valid update");
+    assert_eq!(update.pointer("/delegation/responses"), Some(&startup));
+}
