@@ -179,15 +179,7 @@ pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<()
         }
     }
 
-    match delegation {
-        Delegation::Auto | Delegation::None | Delegation::Client => {}
-        Delegation::Decisions { model, questions } => {
-            let why = "Decisions delegation model must not be empty";
-            validate_model("delegation.model", model, why)?;
-            encode_delegated(questions)?;
-        }
-        Delegation::Responses(backend) => validate_responses_backend(backend)?,
-    }
+    encode_delegation(setup, config)?;
 
     if let Some(ClientPermissions { send, receive }) = &config.client {
         validate_permissions("client.send", send)?;
@@ -256,50 +248,11 @@ fn validate_model(field: &'static str, model: &str, why: &str) -> Result<(), Set
     Ok(())
 }
 
-fn validate_responses_backend(backend: &ResponsesBackend) -> Result<(), SetupError> {
-    let why = "Responses delegation model must not be empty";
-    validate_model("delegation.model", &backend.model, why)?;
-    validate_tools(&backend.tools, "delegation.tools", false)?;
-    if let Some(choice @ ToolChoice::Specific { function_names }) = &backend.tool_choice {
-        // Only the empty list can fail encoding. Don't build valid choices during preflight.
-        if function_names.is_empty() {
-            encode_backend_choice(choice)?;
-        }
-        if let Some(name) = missing_tool(function_names, &backend.tools) {
-            let why = "specific tool_choice names a tool not present in delegation.tools";
-            return Err(SetupError::new("delegation.tool_choice", name, why));
-        }
-    }
-    if let Some(reasoning) = &backend.reasoning {
-        backend_effort(reasoning)?;
-    }
-    if let Some(summary) = &backend.reasoning_summary {
-        validate_summary(summary, "delegation.reasoning_summary")?;
-    }
-    if let Some(extra) = validate_extra_object(&backend.extra, "delegation.extra")?
-        && let Some(&key) = ["type", "model"]
-            .iter()
-            .chain(RESPONSES_FIELDS)
-            .find(|&&k| extra.contains_key(k))
-    {
-        let why =
-            format!("`{key}` must be set through the typed ResponsesBackend field, not `extra`");
-        return Err(SetupError::new("delegation.extra", key, why));
-    }
-    Ok(())
-}
-
 fn missing_tool<'a>(names: &'a [ToolName], tools: &[ToolDefinition]) -> Option<&'a str> {
     names
         .iter()
         .find(|name| !tools.iter().any(|tool| tool.name == **name))
         .map(ToolName::as_str)
-}
-
-fn encode_backend_choice(choice: &ToolChoice) -> Result<Value, SetupError> {
-    Route::Responses
-        .tool_choice(choice)
-        .map_err(|err| SetupError::new("delegation.tool_choice", "invalid", err.to_string()))
 }
 
 fn validate_summary(summary: &str, field: &'static str) -> Result<(), SetupError> {
@@ -349,16 +302,44 @@ fn reasoning(effort: Option<Value>, summary: Option<Value>) -> Option<Value> {
     }
 }
 
+/// The wire form of a valid `backend`.
 fn encode_responses_backend(backend: &ResponsesBackend) -> Result<Value, SetupError> {
+    let why = "Responses delegation model must not be empty";
+    validate_model("delegation.model", &backend.model, why)?;
+    validate_tools(&backend.tools, "delegation.tools", false)?;
     let tools = (!backend.tools.is_empty())
         .then(|| encode_backend_tools(&backend.tools, "delegation.tools"))
         .transpose()?;
+    let encode_choice = |choice| {
+        Route::Responses
+            .tool_choice(choice)
+            .map_err(|err| SetupError::new("delegation.tool_choice", "invalid", err.to_string()))
+    };
     let choice = backend
         .tool_choice
         .as_ref()
-        .map(encode_backend_choice)
+        .map(encode_choice)
         .transpose()?;
+    if let Some(ToolChoice::Specific { function_names }) = &backend.tool_choice
+        && let Some(name) = missing_tool(function_names, &backend.tools)
+    {
+        let why = "specific tool_choice names a tool not present in delegation.tools";
+        return Err(SetupError::new("delegation.tool_choice", name, why));
+    }
     let effort = backend.reasoning.as_ref().map(backend_effort).transpose()?;
+    if let Some(summary) = &backend.reasoning_summary {
+        validate_summary(summary, "delegation.reasoning_summary")?;
+    }
+    if let Some(extra) = validate_extra_object(&backend.extra, "delegation.extra")?
+        && let Some(&key) = ["type", "model"]
+            .iter()
+            .chain(RESPONSES_FIELDS)
+            .find(|&&k| extra.contains_key(k))
+    {
+        let why =
+            format!("`{key}` must be set through the typed ResponsesBackend field, not `extra`");
+        return Err(SetupError::new("delegation.extra", key, why));
+    }
     let summary = backend.reasoning_summary.clone().map(Value::String);
     let parallel = backend.parallel_tool_calls.map(Value::Bool);
     let tokens = backend.max_output_tokens.map(|n| n.get().into());
@@ -379,18 +360,18 @@ fn encode_responses_backend(backend: &ResponsesBackend) -> Result<Value, SetupEr
     Ok(merged(Value::Object(fields), backend.extra.clone()))
 }
 
-fn encode_delegated(questions: &[Question]) -> Result<Vec<Value>, SetupError> {
-    encode_questions(questions)
-        .map_err(|(label, err)| SetupError::new("delegation.questions", label, err.to_string()))
-}
-
+/// The wire form of a valid delegation, if the setup names one.
 fn encode_delegation(setup: &LiveSetup, config: &GptConfig) -> Result<Option<Value>, SetupError> {
     match config.delegation.as_ref() {
         Delegation::Auto if setup.tools.is_empty() => Ok(None),
         Delegation::None => Ok(None),
         Delegation::Auto | Delegation::Client => Ok(Some(json!({"type": "client"}))),
         Delegation::Decisions { model, questions } => {
-            let questions = encode_delegated(questions)?;
+            let why = "Decisions delegation model must not be empty";
+            validate_model("delegation.model", model, why)?;
+            let questions = encode_questions(questions).map_err(|(label, err)| {
+                SetupError::new("delegation.questions", label, err.to_string())
+            })?;
             let settings = object! {"model": model.as_str(), "questions": questions};
             Ok(Some(config.tagged("decisions", settings)))
         }
