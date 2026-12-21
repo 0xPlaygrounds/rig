@@ -235,6 +235,22 @@ fn cut(
     })
 }
 
+/// Send the next result, or fail to: its call and whether it was the last.
+fn due(
+    replies: &mut Replies,
+    out: &mut Tx<LiveSocket, LiveEvent>,
+    works: bool,
+) -> Result<Option<(String, bool)>, String> {
+    let mut sent = String::new();
+    let last = replies.send_due(out, |_, call, _| {
+        sent.push_str(call);
+        works.then_some(()).ok_or(ProviderError::Truncated)
+    });
+    Ok(last
+        .map_err(|error| error.to_string())?
+        .map(|last| (sent, last)))
+}
+
 /// Whether the call `id` of `reply` is announced, as that reply's, or `None` for too many.
 fn call(replies: &mut Replies, reply: u64, id: &str, name: &str) -> Option<bool> {
     let announced: Option<LiveEvent> = replies.call(reply, (id, name), "{}".into()).ok()?;
@@ -364,13 +380,13 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
     );
     // Its result waits for its own reply's end, not another's.
     assert_eq!(end(&mut replies, second), Some(ReplyStatus::Completed));
-    assert!(replies.due().is_none());
+    assert_eq!(due(&mut replies, &mut out, true), Ok(None));
     assert_eq!(end(&mut replies, first), Some(ReplyStatus::Completed));
-    let due = replies.due().expect("the result");
-    assert_eq!((due.call.as_str(), due.last), ("x", true));
-    assert!(replies.due().is_some(), "not queued yet");
-    replies.queued("x", &mut out).expect("queue");
-    assert!(replies.due().is_none(), "sent once");
+    // A send that fails leaves the result due.
+    assert!(due(&mut replies, &mut out, false).is_err());
+    let sent = due(&mut replies, &mut out, true);
+    assert_eq!(sent, Ok(Some(("x".to_owned(), true))));
+    assert_eq!(due(&mut replies, &mut out, true), Ok(None), "sent once");
     assert_eq!(
         call(&mut replies, first, "late", ""),
         Some(false),
@@ -420,7 +436,8 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
     );
     assert_eq!(replies.start().ok(), Some(10), "the second made room");
     assert_eq!(end(&mut replies, third), Some(ReplyStatus::Cut));
-    assert!(replies.due().is_none(), "a cut reply's result is not sent");
+    let kept_back = due(&mut replies, &mut out, true);
+    assert_eq!(kept_back, Ok(None), "a cut reply's result is not sent");
     assert_eq!(replies.start().ok(), Some(11), "the third did");
     assert!(replies.start().is_err(), "the rest are open or wait");
     assert_eq!(

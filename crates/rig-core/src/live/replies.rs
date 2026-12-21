@@ -204,14 +204,6 @@ impl Reply {
     }
 }
 
-/// A tool result that may be sent.
-pub(crate) struct Due<'a> {
-    pub(crate) call: String,
-    pub(crate) output: &'a str,
-    /// No other call of its reply waits.
-    pub(crate) last: bool,
-}
-
 fn too_many(what: &str) -> ProviderError {
     ProviderError::Response(format!("a live session with too many {what}"))
 }
@@ -665,21 +657,27 @@ impl Replies {
         Ok(())
     }
 
-    /// Borrow the next result until the send succeeds. A failed send must
-    /// leave it visible to the session's terminal drain.
-    pub(crate) fn due(&self) -> Option<Due<'_>> {
-        for reply in self.kept.iter().filter(|reply| reply.ended) {
-            for call in reply.pending() {
-                if let Owed::Given(output) = &call.answer {
-                    return Some(Due {
-                        call: call.id.clone(),
-                        output,
-                        last: reply.pending().nth(1).is_none(),
-                    });
-                }
-            }
-        }
-        None
+    /// Hand the next result that may go to `send`, and settle its call only
+    /// once that succeeded: a failed send leaves it to the session's terminal
+    /// drain. Returns whether it was the last its reply waited for.
+    pub(crate) fn send_due<W: LiveWire, E>(
+        &mut self,
+        out: &mut Tx<W, LiveEvent<E>>,
+        send: impl FnOnce(&mut Tx<W, LiveEvent<E>>, &str, &str) -> Result<(), ProviderError>,
+    ) -> Result<Option<bool>, ProviderError> {
+        let mut ended = self.kept.iter().filter(|reply| reply.ended);
+        let Some((call, output, last)) = ended.find_map(|reply| {
+            reply.pending().find_map(|call| match &call.answer {
+                Owed::Given(output) => Some((call, output, reply.pending().nth(1).is_none())),
+                _ => None,
+            })
+        }) else {
+            return Ok(None);
+        };
+        send(out, &call.id, output)?;
+        let id = call.id.clone();
+        self.queued(&id, out)?;
+        Ok(Some(last))
     }
 
     /// Only the transition out of an outstanding state emits a terminal event.

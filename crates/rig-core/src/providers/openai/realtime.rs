@@ -790,14 +790,10 @@ impl<W: LiveWire> Realtime<W> {
     /// Send the results that may go: those of calls whose reply ended. The
     /// reply is asked to go on once none of that reply's calls is left.
     fn answer(&mut self, out: &mut Tx<W, LiveEvent>) -> Result<(), ProviderError> {
-        while let Some(due) = self.replies.due() {
-            let item = ResponseItem::FunctionCallOutput {
-                call_id: &due.call,
-                output: due.output,
-            };
-            send(out, ConversationCreate { item })?;
-            let last = due.last;
-            self.replies.queued(&due.call, out)?;
+        while let Some(last) = self.replies.send_due(out, |out, call_id, output| {
+            let item = ResponseItem::FunctionCallOutput { call_id, output };
+            send(out, ConversationCreate { item })
+        })? {
             if last {
                 send(out, signal("response.create"))?;
             }
