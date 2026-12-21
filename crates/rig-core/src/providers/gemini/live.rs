@@ -38,12 +38,12 @@ use super::GeminiConfig;
 use crate::error::{EncodeError, ProviderError};
 use crate::http_client::{NoBody, Request};
 use crate::live::{
-    Activity, AudioFormat, CallClosed, CommandId, CommandIds, CutSupport, ErrorClass, HistoryItem,
-    InlineList, LiveCapabilities, LiveControl, LiveError, LiveEvent, LiveInput, LiveLane,
-    LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSocket, OptBool, OptObj,
-    OptStr, OptU64, RawFrame, Replies, ReplyStatus, SetupError, Stop, Voice, VoiceId, decode,
-    encode_audio_frame, merged, parse_object, send, send_mic_frame, text, validate_extra_object,
-    validate_tools,
+    Activity, AudioFormat, CallClosed, Caller, CommandId, CommandIds, CutSupport, ErrorClass,
+    HistoryItem, InlineList, LiveCapabilities, LiveControl, LiveError, LiveEvent, LiveInput,
+    LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSocket, OptBool,
+    OptObj, OptStr, OptU64, RawFrame, Replies, ReplyStatus, SetupError, Stop, Voice, VoiceId,
+    decode, encode_audio_frame, merged, parse_object, send, send_mic_frame, text,
+    validate_extra_object, validate_tools,
 };
 #[cfg(test)]
 use crate::live::{ReplyEndReason, encode};
@@ -1120,7 +1120,12 @@ impl GeminiLive {
                 let mut admitted: Vec<LiveEvent<GeminiLiveEvent>> =
                     Vec::with_capacity(candidates.len());
                 for (id, name, arguments) in candidates {
-                    if let Some(ev) = self.replies.call(reply, (id, name), arguments.to_owned())? {
+                    if let Some(ev) = self.replies.announce(
+                        reply,
+                        id,
+                        Caller::Client(name),
+                        arguments.to_owned(),
+                    )? {
                         admitted.push(ev);
                     }
                 }

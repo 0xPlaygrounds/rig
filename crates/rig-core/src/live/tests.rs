@@ -253,7 +253,9 @@ fn due(
 
 /// Whether the call `id` of `reply` is announced, as that reply's, or `None` for too many.
 fn call(replies: &mut Replies, reply: u64, id: &str, name: &str) -> Option<bool> {
-    let announced: Option<LiveEvent> = replies.call(reply, (id, name), "{}".into()).ok()?;
+    let announced: Option<LiveEvent> = replies
+        .announce(reply, id, Caller::Client(name), "{}".into())
+        .ok()?;
     let call = LiveEvent::ToolCall {
         reply,
         call: id.into(),

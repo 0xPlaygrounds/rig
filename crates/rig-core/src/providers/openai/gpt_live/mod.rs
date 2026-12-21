@@ -61,14 +61,14 @@ use crate::http_client::{NoBody, Request};
 #[cfg(test)]
 use crate::live::encode;
 use crate::live::{
-    Answer, AudioFormat, AudioRoute, CallClosed, CommandId, CommandIds, CutSupport, ErrorClass,
-    ErrorMatch, ErrorPolicy, FilteredFragment, InputTrack, InputTrackState, LiveCapabilities,
-    LiveChannel, LiveControl, LiveError, LiveEvent, LiveInput, LiveLane, LiveLimits, LiveMachine,
-    LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket, LiveWire, Offer, RawFrame,
-    Receipt, Receipts, Replies, ReplyBoundary, ReplyEndReason, ReplyStatus, SetupError,
-    SilenceLevel, Stop, TrackAt, TranscriptFilter, UtteranceTracker, Utterances, Voice, closed,
-    contains_token, decode, encode_audio_frame, filter_fragment, parse_object, remember_bounded,
-    send, send_mic_frame_until, text,
+    Answer, AudioFormat, AudioRoute, CallClosed, Caller, CommandId, CommandIds, CutSupport,
+    ErrorClass, ErrorMatch, ErrorPolicy, FilteredFragment, InputTrack, InputTrackState,
+    LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent, LiveInput, LiveLane,
+    LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket, LiveWire,
+    Offer, RawFrame, Receipt, Receipts, Replies, ReplyBoundary, ReplyEndReason, ReplyStatus,
+    SetupError, SilenceLevel, Stop, TrackAt, TranscriptFilter, UtteranceTracker, Utterances, Voice,
+    closed, contains_token, decode, encode_audio_frame, filter_fragment, parse_object,
+    remember_bounded, send, send_mic_frame_until, text,
 };
 use crate::providers::internal::object;
 use crate::session::{Input, Machine, Tx};
@@ -1131,7 +1131,9 @@ impl<W: LiveWire> GptLive<W> {
                     response,
                 }))?;
                 if let Some(reply) = client_reply
-                    && let Some(called) = self.replies.call(reply, (call, ""), String::new())?
+                    && let Some(called) =
+                        self.replies
+                            .announce(reply, call, Caller::Client(""), String::new())?
                 {
                     out.emit(called)?;
                 }
@@ -1183,7 +1185,8 @@ impl<W: LiveWire> GptLive<W> {
                     {
                         let reply = self.speaking(true, out)?;
                         if let Some(called) =
-                            self.replies.backend_call(reply, (&call, name), arguments)?
+                            self.replies
+                                .announce(reply, &call, Caller::Backend(name), arguments)?
                         {
                             self.record_backend_call(target, response_id, call, out)?;
                             out.emit(called)?;

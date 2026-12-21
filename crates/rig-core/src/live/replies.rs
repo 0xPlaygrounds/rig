@@ -124,7 +124,8 @@ enum Owed {
     Done,
 }
 
-enum Caller<'a> {
+/// Who runs a tool: this side, or the provider's backend.
+pub(crate) enum Caller<'a> {
     Client(&'a str),
     Backend(String),
 }
@@ -525,33 +526,14 @@ impl Replies {
 
     /// Note the call `id` of `reply`. Its announcement, if it is to be
     /// announced: an open reply made it, and no kept reply made a call of
-    /// that id before.
-    pub(crate) fn call<E>(
-        &mut self,
-        reply: u64,
-        (id, name): (&str, &str),
-        arguments: String,
-    ) -> Result<Option<LiveEvent<E>>, ProviderError> {
-        self.announce(reply, id, Caller::Client(name), arguments)
-    }
-
-    /// Note the backend call `id` of `reply`, which outlives a cut and the
-    /// keeping of its reply. Announced as [`Self::call`] is.
+    /// that id before. A backend call outlives a cut and the keeping of its
+    /// reply.
     ///
     /// # Errors
     ///
-    /// As [`Self::call`], a call whose id an outstanding call of the other
-    /// kind holds fails the session.
-    pub(crate) fn backend_call<E>(
-        &mut self,
-        reply: u64,
-        (id, name): (&str, String),
-        arguments: String,
-    ) -> Result<Option<LiveEvent<E>>, ProviderError> {
-        self.announce(reply, id, Caller::Backend(name), arguments)
-    }
-
-    fn announce<E>(
+    /// A call whose id an outstanding call of the other kind holds fails the
+    /// session.
+    pub(crate) fn announce<E>(
         &mut self,
         reply: u64,
         id: &str,

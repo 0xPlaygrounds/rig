@@ -63,12 +63,13 @@ use super::{OpenAIConfig, encode_audio_format};
 use crate::error::{EncodeError, ProviderError};
 use crate::http_client::{MultipartForm, NoBody, Request};
 use crate::live::{
-    Answer, AudioFormat, AudioRoute, CallClosed, CommandId, CommandIds, CutSupport, ErrorClass,
-    InlineList, LanguageTag, LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent,
-    LiveInput, LiveLane, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket,
-    LiveWire, Offer, OptObj, OptStr, OptU64, RawFrame, Receipt, Receipts, Replies, ReplyStatus,
-    SetupError, Stop, Voice, VoiceId, decode, encode_audio_frame, extra_overrides, merged,
-    parse_object, repeated_bounded, send, send_mic_frame, validate_extra_object, validate_tools,
+    Answer, AudioFormat, AudioRoute, CallClosed, Caller, CommandId, CommandIds, CutSupport,
+    ErrorClass, InlineList, LanguageTag, LiveCapabilities, LiveChannel, LiveControl, LiveError,
+    LiveEvent, LiveInput, LiveLane, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband,
+    LiveSocket, LiveWire, Offer, OptObj, OptStr, OptU64, RawFrame, Receipt, Receipts, Replies,
+    ReplyStatus, SetupError, Stop, Voice, VoiceId, decode, encode_audio_frame, extra_overrides,
+    merged, parse_object, repeated_bounded, send, send_mic_frame, validate_extra_object,
+    validate_tools,
 };
 #[cfg(test)]
 use crate::live::{ReplyEndReason, encode, text};
@@ -1199,10 +1200,10 @@ impl<W: LiveWire> Realtime<W> {
                 mirror = text_only || done;
             }
             "response.function_call_arguments.done" => {
-                let call = (event.call_id.as_str(), event.name.as_str());
+                let (call, name) = (event.call_id.as_str(), Caller::Client(event.name.as_str()));
                 let arguments = event.arguments.into_owned();
                 if let Some(reply) = reply
-                    && let Some(called) = self.replies.call(reply, call, arguments)?
+                    && let Some(called) = self.replies.announce(reply, call, name, arguments)?
                 {
                     out.emit(called)?;
                 }
@@ -1245,14 +1246,18 @@ impl<W: LiveWire> Realtime<W> {
                             ProviderError::Response("invalid response output".into())
                         })?;
                     for item in items.as_slice().iter().filter_map(|item| item.0.as_ref()) {
-                        let call = (item.call_id.as_str(), item.name.as_str());
+                        let (call, name) = (item.call_id.as_str(), item.name.as_str());
                         if item.kind.as_str() == "function_call"
                             && matches!(item.status.as_str(), "" | "completed")
-                            && !call.0.is_empty()
-                            && !call.1.is_empty()
+                            && !call.is_empty()
+                            && !name.is_empty()
                             && let Some(arguments) = item.arguments.as_option()
-                            && let Some(called) =
-                                self.replies.call(reply, call, arguments.to_owned())?
+                            && let Some(called) = self.replies.announce(
+                                reply,
+                                call,
+                                Caller::Client(name),
+                                arguments.to_owned(),
+                            )?
                         {
                             out.emit(called)?;
                         }

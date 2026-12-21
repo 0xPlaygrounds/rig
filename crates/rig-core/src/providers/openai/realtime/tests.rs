@@ -890,7 +890,7 @@ fn a_full_queue_distinguishes_the_result_from_the_follow_up_request() {
             .expect("new reply");
         let call = m
             .replies
-            .call(reply, ("c", "lookup"), "{}".into())
+            .announce(reply, "c", Caller::Client("lookup"), "{}".into())
             .expect("room");
         out.emit(call.expect("announcement")).expect("emit");
         m.replies.answer(reply, "c", "ok".into()).expect("pending");
