@@ -763,7 +763,7 @@ pub(crate) fn deliver<'a>(
         let mut header = message.author.header();
         let mut content = Vec::with_capacity(message.parts.len());
         for part in &message.parts {
-            let attachment = match part {
+            match part {
                 MessagePart::Text(text) => {
                     let text = text.trim();
                     let text = match header.take() {
@@ -774,30 +774,22 @@ pub(crate) fn deliver<'a>(
                     if !text.is_empty() {
                         content.push(UserContent::text(text));
                     }
-                    continue;
                 }
-                MessagePart::Attachment(attachment) => attachment,
-            };
-            let Attachment {
-                label,
-                content: item,
-            } = attachment;
-            let why = match (item, spec) {
-                (UserContent::Image(_), Some(spec)) if !spec.input.image => Some(format!(
-                    "{} does not read images, so {label} is sent as its name only.",
-                    spec.display_name
-                )),
-                (UserContent::Image(_), None) => Some(format!(
-                    "No model is connected, so {label} is sent as its name only."
-                )),
-                _ => None,
-            };
-            match why {
-                Some(note) => {
-                    notices.write(Notice::info(agent, note));
+                MessagePart::Attachment(Attachment {
+                    label,
+                    content: UserContent::Image(_),
+                }) if !spec.is_some_and(|model| model.input.image) => {
+                    let why = match spec {
+                        Some(model) => format!("{} does not read images", model.display_name),
+                        None => "No model is connected".to_owned(),
+                    };
+                    notices.write(Notice::info(
+                        agent,
+                        format!("{why}, so {label} is sent as its name only."),
+                    ));
                     content.push(UserContent::text(label));
                 }
-                None => content.push(item.clone()),
+                MessagePart::Attachment(attachment) => content.push(attachment.content.clone()),
             }
         }
         if let Some(header) = header {

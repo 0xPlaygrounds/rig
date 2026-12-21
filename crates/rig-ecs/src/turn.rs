@@ -837,36 +837,8 @@ impl Stopper<'_, '_> {
             for &call in &stopping {
                 answer_stopped(world, call, &why);
             }
-            // 2. Freeze each unsettled tool call's live Outcome once through
-            //    ResultFilter after all stop-time observers have run.
-            if let Some(filter) = world.get_resource::<ResultFilter>() {
-                let to_apply: Vec<(Entity, Outcome)> = stopping
-                    .iter()
-                    .copied()
-                    .filter_map(|call| {
-                        let entity = world.get_entity(call).ok()?;
-                        if !entity.contains::<Effect>()
-                            || !entity.contains::<ToolRequest>()
-                            || entity.contains::<Settled>()
-                            || entity.contains::<SupersededBy>()
-                        {
-                            return None;
-                        }
-                        let filtered = (filter.0)(entity.get::<Outcome>()?)?;
-                        Some((call, filtered))
-                    })
-                    .collect();
-                if !to_apply.is_empty() {
-                    // Advance the change tick so overwriting Outcome after
-                    // inserting raw preserves raw provenance in EffectRecord.
-                    world.increment_change_tick();
-                    for (call, reviewed) in to_apply {
-                        if let Some(mut outcome) = world.get_mut::<Outcome>(call) {
-                            *outcome = reviewed;
-                        }
-                    }
-                }
-            }
+            // 2. Freeze outcomes after all stop-time observers have run.
+            review_stopped(world, &stopping);
             // 3. Project that single frozen Outcome into the conversation,
             //    save it, and notify views before calls settle.
             let results =
@@ -946,6 +918,34 @@ impl Stopper<'_, '_> {
     }
 }
 
+/// Review stopped tools before either the reply or a background message
+/// can publish them. A later tick preserves the raw answers in the record.
+fn review_stopped(world: &mut World, calls: &[Entity]) {
+    let Some(filter) = world.get_resource::<ResultFilter>() else {
+        return;
+    };
+    let mut changes = Vec::new();
+    for &call in calls {
+        if let Ok(entity) = world.get_entity(call)
+            && entity.contains::<Effect>()
+            && entity.contains::<ToolRequest>()
+            && !entity.contains::<Settled>()
+            && !entity.contains::<SupersededBy>()
+            && let Some(reviewed) = entity.get::<Outcome>().and_then(|raw| (filter.0)(raw))
+        {
+            changes.push((call, reviewed));
+        }
+    }
+    if !changes.is_empty() {
+        world.increment_change_tick();
+        for (call, reviewed) in changes {
+            if let Some(mut outcome) = world.get_mut::<Outcome>(call) {
+                *outcome = reviewed;
+            }
+        }
+    }
+}
+
 /// Answers an unsettled call with its stop override, gate decision, restored
 /// result, or cancellation, in that order. A superseded call gets no answer.
 fn answer_stopped(world: &mut World, call: Entity, why: &str) {
@@ -999,6 +999,14 @@ pub(crate) fn not_finished(why: &str, started: bool, footprint: Option<&Footprin
     ToolResult::failed(ToolExecutionError::new(ToolErrorKind::Cancelled, text))
 }
 
+/// Borrow the result so projecting a large attachment only copies its data once.
+fn tool_result(outcome: &Outcome) -> Cow<'_, ToolResult> {
+    match &outcome.0 {
+        Ok(effect::Answered::ToolResult { result }) => Cow::Borrowed(result),
+        _ => Cow::Owned(outcome.tool_result()),
+    }
+}
+
 /// Builds the tool-results conversation entry for `slots` with what each call
 /// published. `None` when that leaves no result.
 fn tool_results_entry<'a, 'o>(
@@ -1018,11 +1026,7 @@ fn tool_results_entry<'a, 'o>(
             facts.push((original.id.clone(), published.with_at(original.at)));
         }
         if let Some(outcome) = result {
-            // Only the model-visible output needs a copy, not the whole execution result.
-            let mut answer = match &outcome.0 {
-                Ok(effect::Answered::ToolResult { result }) => asked.call.answer(result),
-                _ => asked.call.answer(&outcome.tool_result()),
-            };
+            let mut answer = asked.call.answer(&tool_result(&outcome));
             if answer.call != original.id {
                 answer.call.clone_from(&original.id);
             }
@@ -2298,17 +2302,7 @@ fn stop_detached(world: &mut World, calls: Vec<Entity>, cause: &StopCause) {
             continue;
         }
         answer_stopped(world, call, &why);
-        let reviewed = world
-            .get_resource::<ResultFilter>()
-            .zip(world.get::<Outcome>(call))
-            .and_then(|(filter, outcome)| (filter.0)(outcome));
-        if let Some(reviewed) = reviewed {
-            // A later tick than the raw answer's keeps both in the record.
-            world.increment_change_tick();
-            if let Some(mut outcome) = world.get_mut::<Outcome>(call) {
-                *outcome = reviewed;
-            }
-        }
+        review_stopped(world, &[call]);
         if let Some(mut detached) = world.get_mut::<Detached>(call) {
             detached.stopped = true;
         }
@@ -2371,7 +2365,7 @@ pub(crate) fn report_detached(
         let outcome = world
             .get::<Outcome>(call)
             .filter(|_| world.get::<SupersededBy>(call).is_none());
-        let result = outcome.map(Outcome::tool_result);
+        let result = outcome.map(tool_result);
         let cancelled = detached.stopped
             || matches!(outcome, Some(Outcome(Err(report))) if report.kind == ErrorKind::Cancelled);
         let how = match &result {

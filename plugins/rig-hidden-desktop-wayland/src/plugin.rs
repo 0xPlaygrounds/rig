@@ -356,48 +356,43 @@ fn elide_old_screenshots(
 /// Replaces older `desktop` and `screen` image blocks beyond `keep` with a one-line text
 /// marker while preserving entry IDs, order, and all non-desktop images.
 pub fn elide_conversation_screenshots(history: &mut Conversation, keep: usize) {
-    let mut edits: Option<Vec<Entry>> = None;
-    let mut remaining = keep;
-    for (index, message) in history.messages().iter().enumerate().rev() {
-        let Message::User { content } = message.as_ref() else {
-            continue;
+    let desktop = |name: &str| matches!(name, DESKTOP_TOOL | SCREEN_TOOL);
+    let count = |message: &Message| {
+        message
+            .results()
+            .filter(|result| desktop(result.name.as_str()))
+            .flat_map(|result| &result.content)
+            .filter(|part| matches!(part, ToolResultContent::Image(_)))
+            .count()
+    };
+    let total: usize = history.entries().map(|entry| count(entry.message)).sum();
+    let mut omit = total.saturating_sub(keep);
+    if omit == 0 {
+        return;
+    }
+    history.edit_each(Author::plugin(PLUGIN_NAME), |entry| {
+        if omit == 0 || count(entry.message) == 0 {
+            return None;
+        }
+        let Message::User { mut content } = entry.message.clone() else {
+            return None;
         };
-        for (block, item) in content.iter().enumerate().rev() {
-            let UserContent::ToolResult(result) = item else {
-                continue;
-            };
-            if !matches!(result.name.as_str(), DESKTOP_TOOL | SCREEN_TOOL) {
-                continue;
-            }
-            for (at, part) in result.content.iter().enumerate().rev() {
-                if !matches!(part, ToolResultContent::Image(_)) {
-                    continue;
-                }
-                if remaining > 0 {
-                    remaining -= 1;
-                    continue;
-                }
-                // Copy only on the first omission, never for a retained image.
-                let entries = edits.get_or_insert_with(|| {
-                    (0..history.messages().len())
-                        .filter_map(|i| history.entry(i))
-                        .collect()
-                });
-                if let Some(entry) = entries.get_mut(index)
-                    && let Message::User { content } = Arc::make_mut(&mut entry.message)
-                    && let Some(UserContent::ToolResult(result)) = content.get_mut(block)
-                    && let Some(image) = result.content.get_mut(at)
-                {
-                    *image = ToolResultContent::text(
-                        "[earlier hidden-desktop screenshot omitted to save context]",
-                    );
+        for item in &mut content {
+            if let UserContent::ToolResult(result) = item
+                && desktop(result.name.as_str())
+            {
+                for part in &mut result.content {
+                    if omit > 0 && matches!(part, ToolResultContent::Image(_)) {
+                        *part = ToolResultContent::text(
+                            "[earlier hidden-desktop screenshot omitted to save context]",
+                        );
+                        omit -= 1;
+                    }
                 }
             }
         }
-    }
-    if let Some(entries) = edits {
-        history.set_entries(entries, Author::plugin(PLUGIN_NAME));
-    }
+        Some(Message::User { content })
+    });
 }
 
 fn close_all_on_exit(desktops: Query<&LiveDesktop>) {
