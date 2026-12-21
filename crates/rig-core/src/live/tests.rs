@@ -971,3 +971,77 @@ fn an_unreadable_frame_ends_a_session_unless_it_may_be_skipped() {
         &json!({"type": "session.output_audio.delta", "delta": "%"}),
     );
 }
+
+/// Each end of speech is settled once and in order, whether or not words came.
+#[test]
+fn an_end_without_words_is_settled_where_an_app_asks_for_it() {
+    use UtteranceClose::{NextSpeech, Quiet, Session};
+    let ms = Duration::from_millis;
+    let at = |ms: u64| TrackAt(Duration::from_millis(ms));
+    for unheard in [false, true] {
+        let mut tracker = UtteranceTracker::new(Utterances {
+            unheard,
+            ..Utterances::default()
+        });
+        let mark = |tracker: &mut UtteranceTracker, now: u64, activity| {
+            let closed = tracker.on_activity(ms(now), at(now), activity);
+            closed.into_iter().next()
+        };
+        let silent = |why| unheard.then(|| (String::new(), why));
+        mark(&mut tracker, 0, Activity::Started);
+        mark(&mut tracker, 100, Activity::Ended);
+        assert_eq!(tracker.on_tick(ms(899)), None);
+        assert_eq!(tracker.on_tick(ms(900)), silent(Quiet));
+        assert_eq!(tracker.on_tick(ms(9_000)), None, "once");
+        // Speech that starts again settles an end that is still open.
+        mark(&mut tracker, 10_000, Activity::Started);
+        mark(&mut tracker, 10_100, Activity::Ended);
+        assert_eq!(
+            mark(&mut tracker, 10_200, Activity::Started),
+            silent(NextSpeech)
+        );
+        let _heard = tracker.on_caption(ms(10_300), at(10_300), "yes");
+        mark(&mut tracker, 10_400, Activity::Ended);
+        assert_eq!(tracker.on_tick(ms(11_200)), Some(("yes".into(), Quiet)));
+        mark(&mut tracker, 12_000, Activity::Started);
+        mark(&mut tracker, 12_100, Activity::Ended);
+        assert_eq!(tracker.on_session_close(), silent(Session));
+        assert_eq!(tracker.on_session_close(), None);
+    }
+}
+
+/// With both sides talking, only a reply that began after the person did, and
+/// after they stopped, ends their turn.
+#[test]
+fn a_reply_that_answers_nobody_can_leave_the_utterance_open() {
+    let ms = Duration::from_millis;
+    let at = TrackAt(Duration::ZERO);
+    for only_answers_close in [false, true] {
+        let tracker = || {
+            UtteranceTracker::new(Utterances {
+                only_answers_close,
+                ..Utterances::default()
+            })
+        };
+        let closes = |tracker: &mut UtteranceTracker| tracker.on_substantive_reply().is_some();
+        // The reply was playing before the person spoke.
+        let mut early = tracker();
+        early.on_reply_started();
+        let _heard = early.on_caption(ms(1), at, "wait");
+        assert_eq!(closes(&mut early), !only_answers_close);
+        // The person is still speaking.
+        let mut over = tracker();
+        let _start = over.on_activity(ms(0), at, Activity::Started);
+        let _heard = over.on_caption(ms(1), at, "my name");
+        over.on_reply_started();
+        assert_eq!(closes(&mut over), !only_answers_close);
+        // The person stopped, and is answered.
+        let mut answered = tracker();
+        let _start = answered.on_activity(ms(0), at, Activity::Started);
+        let _heard = answered.on_caption(ms(1), at, "my name");
+        let _end = answered.on_activity(ms(2), at, Activity::Ended);
+        answered.on_reply_started();
+        assert!(closes(&mut answered));
+        assert!(!closes(&mut answered), "nothing is open");
+    }
+}

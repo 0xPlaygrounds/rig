@@ -143,6 +143,17 @@ pub struct Utterances {
     /// Close an open utterance with [`UtteranceClose::Reply`] when a
     /// substantive assistant reply begins (default `true`).
     pub close_on_substantive_reply: bool,
+    /// Let only an answer close an utterance with [`UtteranceClose::Reply`]
+    /// (default `false`): a reply that began after the person's words did,
+    /// and not while a detector still hears the person. Where both sides can
+    /// speak at once, a reply that was already playing answers nothing the
+    /// person says over it.
+    pub only_answers_close: bool,
+    /// Also tell an end of speech that no caption accounts for, as a
+    /// [`LiveEvent::PersonSaid`](super::LiveEvent::PersonSaid) with no text
+    /// (default `false`). Every [`Activity::Ended`] is then settled once, in
+    /// order, so an app can match them to its own.
+    pub unheard: bool,
 }
 
 impl Default for Utterances {
@@ -153,6 +164,8 @@ impl Default for Utterances {
             deadline_after_end: Duration::from_millis(2_500),
             close_on_next_speech: true,
             close_on_substantive_reply: true,
+            only_answers_close: false,
+            unheard: false,
         }
     }
 }
@@ -183,6 +196,10 @@ pub(crate) struct UtteranceTracker {
     ended_at_session: Option<Duration>,
     /// Session time of the most recently admitted fragment for the open utterance.
     last_fragment_session: Option<Duration>,
+    /// A detector ended the speech, and no close settled that end yet.
+    owes_end: bool,
+    /// The reply that sounds now began over the open utterance's words.
+    answering: bool,
     text: String,
 }
 
@@ -193,6 +210,8 @@ impl UtteranceTracker {
             detector: Detector::Unmarked,
             ended_at_session: None,
             last_fragment_session: None,
+            owes_end: false,
+            answering: false,
             text: String::new(),
         }
     }
@@ -240,8 +259,13 @@ impl UtteranceTracker {
                 } else {
                     track_at
                 };
+                // A second end with no start between settles the first.
+                if self.owes_end && closed.is_none() {
+                    closed = self.finish(UtteranceClose::NextSpeech);
+                }
                 self.detector = Detector::Ended(end);
                 self.ended_at_session = Some(now);
+                self.owes_end = self.config.unheard;
             }
             Activity::Stopped => {
                 if !matches!(self.detector, Detector::Unmarked) {
@@ -303,12 +327,18 @@ impl UtteranceTracker {
         self.finish(why)
     }
 
+    /// A reply first sounded. It answers the person only if they spoke before.
+    pub(crate) fn on_reply_started(&mut self) {
+        self.answering = !self.text.is_empty();
+    }
+
     /// Close any open utterance when a substantive assistant reply starts.
     pub(crate) fn on_substantive_reply(&mut self) -> Option<(String, UtteranceClose)> {
-        if self.config.close_on_substantive_reply {
-            return self.finish(UtteranceClose::Reply);
-        }
-        None
+        let answers = self.answering && !matches!(self.detector, Detector::Speaking);
+        let closes = self.config.close_on_substantive_reply
+            && (answers || !self.config.only_answers_close)
+            && !self.text.is_empty();
+        closes.then(|| self.finish(UtteranceClose::Reply)).flatten()
     }
 
     /// Close any open utterance when the session ends.
@@ -319,6 +349,8 @@ impl UtteranceTracker {
     fn finish(&mut self, why: UtteranceClose) -> Option<(String, UtteranceClose)> {
         self.ended_at_session = None;
         self.last_fragment_session = None;
-        (!self.text.is_empty()).then(|| (std::mem::take(&mut self.text), why))
+        self.answering = false;
+        let owed = std::mem::take(&mut self.owes_end);
+        (owed || !self.text.is_empty()).then(|| (std::mem::take(&mut self.text), why))
     }
 }

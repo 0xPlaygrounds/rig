@@ -1958,8 +1958,11 @@ impl<W: LiveWire> GptLive<W> {
                 0
             }
         };
-        if !silent {
-            self.speech.sounded.get_or_insert(0);
+        if !silent && self.speech.sounded.is_none() {
+            self.speech.sounded = Some(0);
+            if let Some(tracker) = self.utterances.as_mut() {
+                tracker.on_reply_started();
+            }
         }
         // Silence before a reply first sounds is counted, and is not the reply's audio.
         if let Some(told) = &mut self.speech.sounded
