@@ -978,7 +978,13 @@ pub fn validate_question(question: &Question) -> Result<(), ProviderError> {
 pub fn validate_answer(question: &Question, answer: &Answer) -> Result<(), ProviderError> {
     answer.validate_bounds()?;
     match (question, answer) {
-        (_, Answer::Refusal { .. }) | (Question::Predicate { .. }, Answer::Predicate { .. }) => {}
+        (_, Answer::Refusal { .. }) => {}
+        (Question::Predicate { .. }, Answer::Predicate { distribution, .. }) => {
+            let mut keys = distribution.iter().flat_map(BTreeMap::keys);
+            if keys.any(|key| key.as_bool().is_none()) {
+                return invalid_answer("predicate distribution contains a non-boolean alternative");
+            }
+        }
         (
             Question::Choice { choices, .. },
             Answer::Choice {

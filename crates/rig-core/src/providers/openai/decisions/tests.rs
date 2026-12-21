@@ -390,3 +390,18 @@ fn no_alias_of_any_kind_may_contradict_an_ordered_row() {
         assert_eq!(reply.is_ok(), accepted, "{body}");
     }
 }
+
+#[test]
+fn a_predicate_distribution_has_only_two_alternatives() {
+    let questions = [Question::predicate(Some("q".into()), "ok?")];
+    for (field, ordered) in [("distribution", false), ("probabilities", true)] {
+        for (key, accepted) in [("true", true), (r#""false""#, true), (r#""purple""#, false)] {
+            let body = format!(
+                r#"{{"answers":[{{"name":"q","type":"predicate","probability":0.5,"{field}":[{{"value":{key},"probability":0.5}}]}}]}}"#
+            );
+            let reply = super::decode_batch(body.as_bytes(), ordered).expect("readable");
+            let checked = reply.checked(Some(&questions), None);
+            assert_eq!(checked.is_ok(), accepted, "{body}");
+        }
+    }
+}
