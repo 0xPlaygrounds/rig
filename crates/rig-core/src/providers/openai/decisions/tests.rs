@@ -392,3 +392,30 @@ fn a_predicate_distribution_has_only_two_alternatives() {
         }
     }
 }
+
+#[test]
+fn a_typed_rubric_reaches_openai_and_null_content_stays_out() {
+    use crate::decision::{ChoiceOption, Query, Score};
+    let mut questions = vec![Question::choice(
+        None,
+        "pick",
+        vec![
+            ChoiceOption::with_description("a", Value::Null),
+            ChoiceOption::with_description("b", json!(["x"])),
+        ],
+    )];
+    let score = Score::new("Risk?", [("low", "fine"), ("high", "stop")]).expect("rubric");
+    score.collect(None, &mut questions).expect("question");
+    let encoded = super::encode_questions(&questions).expect("valid");
+    let [choice, score] = encoded.as_slice() else {
+        panic!("two questions")
+    };
+    assert_eq!(
+        choice.get("choices"),
+        Some(&json!([{"value":"a"},{"value":"b","description":r#"["x"]"#}]))
+    );
+    assert_eq!(
+        score.get("levels"),
+        Some(&json!([{"label":"0","description":"fine"},{"label":"1","description":"stop"}]))
+    );
+}

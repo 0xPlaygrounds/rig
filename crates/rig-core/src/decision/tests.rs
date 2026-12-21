@@ -498,7 +498,10 @@ fn openai_decisions_wire_encodes_mixed_questions_and_original_image_detail() -> 
             Question::score(
                 Some("certainty".into()),
                 "How certain?",
-                (1..=5).map(ScoreLevel::new).collect(),
+                vec![
+                    ScoreLevel::new(0),
+                    ScoreLevel::with_description(1, json!({"when": "sure"})),
+                ],
             ),
         ],
     )
@@ -522,7 +525,13 @@ fn openai_decisions_wire_encodes_mixed_questions_and_original_image_detail() -> 
     ensure!(body.pointer("/safety_identifier") == Some(&json!("session-1")));
     ensure!(body.pointer("/input/0/content/1/detail") == Some(&json!("original")));
     ensure!(body.pointer("/questions/1/choices/2") == Some(&json!({"value": true})));
-    ensure!(body.pointer("/questions/2/levels") == Some(&json!([1, 2, 3, 4, 5])));
+    ensure!(
+        body.pointer("/questions/2/levels")
+            == Some(&json!([
+                {"label": "0"},
+                {"label": "1", "description": r#"{"when":"sure"}"#},
+            ]))
+    );
     Ok(())
 }
 

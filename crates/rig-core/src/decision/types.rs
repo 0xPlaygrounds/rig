@@ -318,11 +318,11 @@ impl ChoiceOption {
 /// One ordered rubric level in [`Question::Score`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScoreLevel {
-    /// Numeric score value for this level (e.g. `1..=5` on OpenAI Decisions, or `0..N` on Jev).
+    /// Numeric score value for this level. OpenAI and Jev number levels from
+    /// zero in order, and refuse any other scale before sending.
     pub value: i64,
-    /// Optional name of this level. Label every level of a rubric or none, and
-    /// number labelled levels from zero in order: a wire may send only their
-    /// position.
+    /// Optional name of this level. Label every level of a rubric or none.
+    /// OpenAI needs a name, so an unlabelled level goes by its number there.
     pub label: Option<String>,
     /// Optional rubric description for this level.
     pub description: Option<Value>,
@@ -954,17 +954,10 @@ pub fn validate_question(question: &Question) -> Result<(), ProviderError> {
         }
         Question::Score { levels, .. } => {
             validate_level_count(levels.len())?;
-            if levels.iter().any(|level| level.label.is_some()) {
-                let named =
-                    |level: &ScoreLevel| level.label.as_ref().is_some_and(|l| !l.trim().is_empty());
-                if !(0_i64..)
-                    .zip(levels)
-                    .all(|(at, level)| level.value == at && named(level))
-                {
-                    return Err(ProviderError::request(
-                        "labelled score levels must all be named and numbered from zero in order",
-                    ));
-                }
+            let named =
+                |level: &ScoreLevel| level.label.as_ref().is_some_and(|l| !l.trim().is_empty());
+            if levels.iter().any(|level| level.label.is_some()) && !levels.iter().all(named) {
+                return Err(ProviderError::request("name every score level or none"));
             }
             // At most ten levels. Check the prefix to keep the first diagnostic in order.
             for (i, level) in levels.iter().enumerate() {

@@ -4479,7 +4479,7 @@ fn closure_started_primary_uses_negotiated_clock() {
 }
 
 #[test]
-fn labelled_rubrics_go_by_position_and_never_renumber_numeric_scores() {
+fn rubrics_go_by_position_and_name_every_level() {
     use crate::decision::{Question, ScoreLevel};
     let levels = |levels| {
         let questions = vec![Question::score(Some("s".into()), "Rate", levels)];
@@ -4496,23 +4496,20 @@ fn labelled_rubrics_go_by_position_and_never_renumber_numeric_scores() {
     let low = |at| ScoreLevel::with_description(at, json!("first")).with_label("low");
     let high = |at| ScoreLevel::new(at).with_label("high");
     assert_eq!(
-        levels(vec![ScoreLevel::new(1), ScoreLevel::new(2)]).expect("numeric"),
-        Some(json!([1, 2]))
+        levels(vec![ScoreLevel::new(0), ScoreLevel::new(1)]).expect("unnamed"),
+        Some(json!([{"label":"0"},{"label":"1"}]))
     );
     assert_eq!(
         levels(vec![low(0), high(1)]).expect("labelled"),
         Some(json!([{"label":"low","description":"first"},{"label":"high"}]))
     );
     for refused in [
+        vec![ScoreLevel::new(1), ScoreLevel::new(2)],
         vec![low(1), high(2)],
         vec![low(0), high(2)],
         vec![high(1), low(0)],
         vec![low(0), ScoreLevel::new(1)],
         vec![low(0), ScoreLevel::new(1).with_label(" ")],
-        vec![
-            low(0),
-            ScoreLevel::with_description(1, json!({"k":1})).with_label("high"),
-        ],
     ] {
         assert!(levels(refused).is_err());
     }

@@ -264,6 +264,19 @@ pub(super) fn encode_questions(
     })
 }
 
+/// OpenAI takes only text here. Structured content goes as its JSON.
+fn prose(content: Value) -> Value {
+    match content {
+        Value::String(_) => content,
+        other => other.to_string().into(),
+    }
+}
+
+/// An absent description is left out: OpenAI refuses null.
+fn description(content: Option<Value>) -> Option<Value> {
+    content.filter(|content| !content.is_null()).map(prose)
+}
+
 fn encode_question(question: Question) -> Result<Value, ProviderError> {
     let (kind, name, instructions, options) = match question {
         Question::Predicate {
@@ -286,7 +299,7 @@ fn encode_question(question: Question) -> Result<Value, ProviderError> {
                 .map(|c| {
                     Value::Object(set_fields([
                         ("value", Some(c.value.into_json_value())),
-                        ("description", c.description),
+                        ("description", description(c.description)),
                     ]))
                 })
                 .collect();
@@ -297,32 +310,26 @@ fn encode_question(question: Question) -> Result<Value, ProviderError> {
             instructions,
             levels,
         } => {
-            let level = |l: ScoreLevel| match (l.label, l.description) {
-                (Some(_), Some(description)) if !description.is_string() => Err(
-                    ProviderError::request("OpenAI describes labelled score levels with text"),
-                ),
-                // A labelled level is numbered by its position.
-                (Some(label), description) => Ok(Value::Object(set_fields([
-                    ("label", Some(label.into())),
-                    ("description", description),
-                ]))),
-                (None, None) => Ok(l.value.into()),
-                (None, Some(description)) => {
-                    Ok(object! {"value": l.value, "description": description})
+            let level = |(at, l): (i64, ScoreLevel)| {
+                if l.value != at {
+                    return Err(ProviderError::request(
+                        "OpenAI numbers score levels from zero in order",
+                    ));
                 }
+                let label = l.label.unwrap_or_else(|| at.to_string());
+                Ok(Value::Object(set_fields([
+                    ("label", Some(label.into())),
+                    ("description", description(l.description)),
+                ])))
             };
-            let levels = levels.into_iter().map(level).collect::<Result<_, _>>()?;
+            let levels = (0..).zip(levels).map(level).collect::<Result<_, _>>()?;
             ("score", name, instructions, Some(("levels", levels)))
         }
-    };
-    let instructions = match instructions {
-        Value::String(text) => text,
-        other => serde_json::to_string(&other)?,
     };
     let mut obj = set_fields([
         ("type", Some(kind.into())),
         ("name", name.map(Value::String)),
-        ("instructions", Some(Value::String(instructions))),
+        ("instructions", Some(prose(instructions))),
     ]);
     if let Some((key, options)) = options {
         obj.insert(key.into(), Value::Array(options));

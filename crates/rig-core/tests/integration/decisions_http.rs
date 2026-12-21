@@ -78,7 +78,7 @@ async fn openai_decisions_batch_handles_booleans_refusals_images_and_extra_field
                 "name": "certainty",
                 "score": 4.0,
                 "confidence": 0.82,
-                "distribution": {"1": 0.02, "2": 0.03, "3": 0.1, "4": 0.65, "5": 0.2}
+                "distribution": {"0": 0.02, "1": 0.03, "2": 0.1, "3": 0.65, "4": 0.2}
             },
             {"type": "refusal", "name": "blocked", "reason": "policy"}
         ],
@@ -124,7 +124,7 @@ async fn openai_decisions_batch_handles_booleans_refusals_images_and_extra_field
             Question::score(
                 Some("certainty".into()),
                 "How certain?",
-                (1..=5).map(ScoreLevel::new).collect(),
+                (0..5).map(ScoreLevel::new).collect(),
             ),
             Question::predicate(Some("blocked".into()), "Refused question"),
         ],
