@@ -972,8 +972,7 @@ impl GeminiLive {
             Input::Failed(error) => return self.replies.link_end(Err(error), out),
             Input::Tick => {
                 if let Some(limit) = self.silent_timeout
-                    && let Some(last) = self.last_activity
-                    && now.saturating_sub(last) >= limit
+                    && Machine::deadline(self).is_some_and(|at| now >= at)
                 {
                     let timeout_err = LiveError::abnormal("silent timeout");
                     self.replies
