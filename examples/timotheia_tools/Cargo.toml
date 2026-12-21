@@ -1,13 +1,15 @@
 [package]
 name = "timotheia_tools"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish = false
 
 [dependencies]
-rig-core = { path = "../../crates/rig-core" }
-reqwest = { version = "0.13", features = ["json", "rustls"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+anyhow = { workspace = true }
+reqwest = { workspace = true, features = ["json"] }
+rig = { path = "../../crates/rig" }
+schemars = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
