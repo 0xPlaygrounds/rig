@@ -77,6 +77,7 @@ Most examples expect provider API keys in the environment (e.g. `OPENAI_API_KEY`
 | `rmcp_example` | Connects agents to MCP servers: a local server's tools and resources, and with `--bin remote -- <url>` any hosted streamable HTTP server. |
 | `sentiment_classifier` | Demonstrates the smallest typed extractor for classification. |
 | `transcription` | See source. |
+| `timotheia_tasks` | Read-only Rig tools for Timotheia: list open Drachme paid tasks, fetch one task, look up a counterparty wallet's settlement reputation. |
 | `tool_result_outcomes` | Demonstrates structured disk (`Other`/`EIO`) and network (`Network`/`ENETUNREACH`) tool failures, a run-scoped scratchpad ledger, and ordered recorder/policy hooks that terminate fatal failures while returning recoverable feedback to the model. Run `cargo run -p tool_result_outcomes -- --help` for credential-free usage. |
 | `typesafeai_chat` | Runs interactive Jev support decisions with conversation history; `-- --agent` adds replies from an OpenAI agent. |
 | `typesafeai_triage` | Evaluates a support ticket's route, urgency and duplicate-charge evidence with typed Jev queries. |
