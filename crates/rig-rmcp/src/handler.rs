@@ -89,6 +89,12 @@ where
         }
     }
 
+    /// The timeout for each registered tool call, or `None` for no deadline.
+    /// This is independent of [`Self::with_refresh_timeout`].
+    pub const fn timeout(&self) -> Option<Duration> {
+        self.timeout
+    }
+
     /// Set (or clear) the per-call timeout applied to every MCP tool this handler
     /// registers. Pass a [`Duration`] to bound calls, or `None` to disable.
     ///
