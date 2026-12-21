@@ -51,11 +51,14 @@ async fn one_request_over_mistrals_batch_cap_is_rejected() -> Result<()> {
 }
 
 fn assert_batch_cap_rejection(error: &rig::error::ProviderError) {
-    let rendered = error.to_string();
+    let body = error
+        .provider_response_body()
+        .expect("Mistral's rejection body");
     assert!(
-        rendered.contains("Too many inputs"),
-        "the rejection must be Mistral's batch-cap error, not some other failure: {rendered}"
+        body.contains("Too many inputs"),
+        "the rejection must be Mistral's batch-cap error, not some other failure: {error}"
     );
+    assert!(!error.to_string().contains("Too many inputs"));
 }
 
 /// `n > 1` streams as interleaved chunks distinguished only by

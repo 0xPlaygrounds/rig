@@ -1397,10 +1397,14 @@ async fn a_rejected_dials_body_is_withheld_as_an_http_replys_is_and_then_refused
         let cell = Cell::replaying(&[rejected]).await;
         let links = cell.links.clone();
         let refused = cell.links.drive(async move { dial(&links).await.err() });
-        let refused = refused.await.expect("no socket").to_string();
+        let refused = refused.await.expect("no socket");
+        assert!(!refused.to_string().contains("data: denied"));
         let finished = cell.cassette.try_finish().await;
         let missed = matches!(&finished, Err(CassetteError::ReplayMismatch { .. }));
-        let seen = (refused.ends_with("message: data: denied\n\n"), missed);
+        let seen = (
+            refused.non_success_body() == Some("data: denied\n\n"),
+            missed,
+        );
         assert_eq!(seen, (!withheld, withheld), "{refused} {finished:?}");
     }
 }

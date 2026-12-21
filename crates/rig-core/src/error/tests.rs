@@ -442,8 +442,8 @@ fn a_transport_error_keeps_its_cause_chain() {
 /// replaced, one row per former variant whose report is unchanged. The
 /// completion, embedding, rerank, transcription, image, audio and cached
 /// content enums produced identical reports for identical inputs, so each
-/// shared case is one row. Every field, the serialized reply included, must
-/// match.
+/// shared case is one row. Legacy reports round-trip unchanged. Only the
+/// human-readable provider reply message differs on newly generated reports.
 #[test]
 fn reports_match_the_replaced_error_enums() {
     let cases: Vec<(&str, ProviderError, &str)> = vec![
@@ -523,7 +523,19 @@ fn reports_match_the_replaced_error_enums() {
         ),
     ];
     for (case, error, expected) in cases {
-        let expected: serde_json::Value = serde_json::from_str(expected).expect("expected report");
+        let mut expected: serde_json::Value =
+            serde_json::from_str(expected).expect("expected report");
+        let legacy: ErrorReport = serde_json::from_value(expected.clone()).expect("legacy report");
+        assert_eq!(
+            serde_json::to_value(&legacy).expect("encode legacy"),
+            expected,
+            "{case}"
+        );
+        if legacy.kind == ErrorKind::ProviderResponse {
+            let summary = OperationalError::from(&legacy).to_string();
+            assert_eq!(legacy.to_string(), summary);
+            expected["message"] = summary.into();
+        }
         assert_eq!(
             serde_json::to_value(error.report()).expect("report serializes"),
             expected,
@@ -566,18 +578,12 @@ fn verdicts_on_a_handle_or_credential_keep_the_reply() {
         response: ProviderResponseError::new(StatusCode::NOT_FOUND, "not found body")
             .with_provider_request_id(Some("req_c".into())),
     };
-    assert_eq!(
-        expired.to_string(),
-        "cached content `cachedContents/abc` is expired or was deleted: not found body"
-    );
+    assert_eq!(expired.to_string(), "provider_response (final) [HTTP 404]");
     let rejected = ProviderError::InvalidAuthentication(ProviderResponseError::new(
         StatusCode::UNAUTHORIZED,
         "bad key",
     ));
-    assert_eq!(
-        rejected.to_string(),
-        "invalid authentication: status 401 Unauthorized: bad key"
-    );
+    assert_eq!(rejected.to_string(), "provider_response (auth) [HTTP 401]");
     for (error, status) in [(&expired, 404), (&rejected, 401)] {
         let report = error.report();
         assert_eq!(report.kind, ErrorKind::ProviderResponse);
@@ -1111,7 +1117,7 @@ fn operational_error_projects_provider_http_and_legacy_relays_without_content() 
     let quota_left = make_provider("SYNTH_LEFT", "insufficient_quota");
     let quota_right = make_provider("SYNTH_RIGHT", "insufficient_quota");
     let rate_limit = make_provider("SYNTH_LEFT", "rate_limit_exceeded");
-    assert!(quota_left.to_string().contains("SYNTH_LEFT"));
+    assert!(!quota_left.to_string().contains("SYNTH_LEFT"));
     assert_eq!(quota_left.provider_request_id(), Some("SYNTH_LEFT"));
     assert!(
         quota_left
@@ -1149,7 +1155,7 @@ fn operational_error_projects_provider_http_and_legacy_relays_without_content() 
             .to_string(),
         headers,
     };
-    assert!(http_quota.to_string().contains("SYNTH_HTTP"));
+    assert!(!http_quota.to_string().contains("SYNTH_HTTP"));
     let op_http = OperationalError::from(&http_quota);
     assert_clean(op_http, &["SYNTH_HTTP", "SYNTH_HDR", "insufficient_quota"]);
     assert_eq!(op_http, op_left);
@@ -1166,7 +1172,7 @@ fn operational_error_projects_provider_http_and_legacy_relays_without_content() 
     legacy.message = "SYNTH_LEGACY message".to_owned();
     legacy.source_chain.push("SYNTH_LEGACY source".to_owned());
     let relayed = ProviderError::Relayed(Box::new(legacy.clone()));
-    assert!(relayed.to_string().contains("SYNTH_LEGACY"));
+    assert!(!relayed.to_string().contains("SYNTH_LEGACY"));
     let op_relayed = OperationalError::from(&relayed);
     assert_clean(op_relayed, &["SYNTH_LEGACY", "SYNTH_ARBITRARY_CODE"]);
     assert_eq!(op_relayed, OperationalError::from(&legacy));
@@ -1182,4 +1188,22 @@ fn operational_error_projects_provider_http_and_legacy_relays_without_content() 
         &["SYNTH_OLD_MSG", "SYNTH_OLD_ID", "insufficient_quota"],
     );
     assert_eq!(op_old, op_left);
+}
+
+#[test]
+fn envelope_facts_tool_feedback_does_not_replay_legacy_report_prose() {
+    for refused in [false, true] {
+        let mut report = ErrorReport::new(ErrorKind::ProviderResponse, "SYNTH_LEGACY_BODY")
+            .with_http_status(429)
+            .with_code("insufficient_quota");
+        report.refusal = refused;
+        let tool = ToolExecutionError::from(report.clone());
+        #[cfg(not(target_family = "wasm"))]
+        assert_eq!(tool.downcast_ref::<ErrorReport>(), Some(&report));
+        assert_eq!(tool.is_refusal(), refused);
+        assert_eq!(tool.code(), report.code.as_deref());
+        assert_eq!(tool.message(), report.to_string());
+        assert_eq!(tool.model_feedback(), Some(tool.message()));
+        assert!(!tool.to_string().contains("SYNTH_LEGACY_BODY"));
+    }
 }

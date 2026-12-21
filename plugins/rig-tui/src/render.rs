@@ -1431,7 +1431,7 @@ fn inbox_message(message: &Incoming, theme: &Theme, lines: &mut Vec<LookLine>) {
         DeliveryMode::Queue => "after this turn",
         DeliveryMode::Inform => "noted",
     };
-    let text = message.text();
+    let text = message.joined_text();
     let mut rows = text.lines();
     let first = Line::from(vec![
         Span::from(format!("  ⏵ {when}: ")).dim(),

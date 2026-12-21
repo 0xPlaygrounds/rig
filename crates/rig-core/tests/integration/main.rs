@@ -51,6 +51,7 @@ mod observer_scope;
 mod openai_responses_websocket;
 mod out_of_tree_decoder;
 mod provider_config_base_url_env;
+mod provider_diagnostics;
 mod pull_protocol;
 mod response_limit;
 mod speech_and_auth;

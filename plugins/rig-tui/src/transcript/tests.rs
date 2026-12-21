@@ -2078,3 +2078,14 @@ fn a_note_for_the_model_on_a_path_not_attached_is_not_drawn() {
     assert!(line_of(&lines, "no such file").is_none(), "{lines:?}");
     assert!(line_of(&lines, "compare @gone/x.rs").is_some(), "{lines:?}");
 }
+
+#[test]
+fn a_relayed_provider_failure_never_prints_its_legacy_body() {
+    use rig_core::error::{ErrorKind, ErrorReport};
+    let report = ErrorReport::new(ErrorKind::ProviderResponse, "SYNTHETIC_BODY");
+    for tool in [false, true] {
+        let (failed, text) = super::answer(Some(&Err(report.clone())), tool);
+        assert!(failed);
+        assert!(text.is_some_and(|text| !text.contains("SYNTHETIC_BODY")));
+    }
+}

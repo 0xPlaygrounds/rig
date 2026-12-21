@@ -156,7 +156,10 @@ async fn blocked_prompts_report_verdict_ratings_and_retryability() {
         );
         assert_eq!(report.code.as_deref(), Some(reason), "{reason}");
         assert!(
-            report.message.contains(&format!("block_reason={reason}")),
+            !report.message.contains(reason)
+                && report
+                    .provider_response_body()
+                    .is_some_and(|body| body.contains(&format!("block_reason={reason}"))),
             "{reason}: {}",
             report.message
         );
@@ -171,7 +174,7 @@ async fn blocked_prompts_report_verdict_ratings_and_retryability() {
         );
     }
 
-    // Safety ratings reach the error message.
+    // Safety ratings reach the diagnostic, not Display.
     let rated = fold_unary(
         FLASH_25,
         json!({
@@ -184,8 +187,9 @@ async fn blocked_prompts_report_verdict_ratings_and_retryability() {
         .to_string(),
     )
     .await
-    .expect_err("blocked")
-    .to_string();
+    .expect_err("blocked");
+    assert!(!rated.to_string().contains("PROHIBITED_CONTENT"));
+    let rated = rated.provider_response_body().expect("diagnostic");
     assert!(
         rated.contains("PROHIBITED_CONTENT")
             && rated.contains("HARM_CATEGORY_DANGEROUS_CONTENT")

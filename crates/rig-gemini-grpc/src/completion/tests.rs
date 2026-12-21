@@ -86,7 +86,11 @@ fn rpc_errors_carry_the_code_and_its_verdict() {
         rig_core::error::ErrorReport::from(&bad).code.as_deref(),
         Some("INVALID_ARGUMENT")
     );
-    assert!(bad.to_string().contains("dims"), "{bad}");
+    assert!(
+        bad.provider_response_body()
+            .is_some_and(|body| body.contains("dims"))
+    );
+    assert!(!bad.to_string().contains("dims"), "{bad}");
     assert_eq!(bad.provider_response_status(), None);
 }
 
@@ -637,7 +641,9 @@ fn a_blocked_prompt_is_a_refusal_on_grpc() {
     };
     let error = complete(blocked).expect_err("a blocked prompt is no answer");
     assert!(error.report().refusal, "{error:?}");
-    let message = error.to_string();
+    let message = error.provider_response_body().expect("block details");
+    let summary = error.to_string();
+    assert!(!summary.contains("SAFETY") && !summary.contains("HARM_CATEGORY"));
     assert!(
         message.contains("block_reason=SAFETY")
             && message.contains("HARM_CATEGORY_HATE_SPEECH=HIGH"),

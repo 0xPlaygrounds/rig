@@ -476,8 +476,9 @@ fn a_plain_theme_draws_no_color_at_all() {
 /// A queued message's tab is spacing, as the transcript draws it.
 #[test]
 fn a_queued_messages_tab_is_spacing() {
-    use rig_ecs::inbox::{DeliveryMode, Incoming};
-    let message = Incoming::new("a\tb\n\tc", DeliveryMode::Queue);
+    use rig_ecs::inbox::{DeliveryMode, Incoming, MessagePart};
+    let mut message = Incoming::new("a\tb\n\tc", DeliveryMode::Queue);
+    message.parts.push(MessagePart::Text("late result".into()));
     let mut lines = Vec::new();
     super::inbox_message(&message, &Theme::default(), &mut lines);
     let rows: Vec<String> = lines
@@ -488,7 +489,8 @@ fn a_queued_messages_tab_is_spacing() {
     assert!(
         rows.iter()
             .any(|row| row.contains("after this turn: a    b"))
-            && rows.iter().any(|row| row.contains("        c")),
+            && rows.iter().any(|row| row.contains("        c"))
+            && rows.iter().any(|row| row.contains("late result")),
         "{rows:#?}"
     );
 }

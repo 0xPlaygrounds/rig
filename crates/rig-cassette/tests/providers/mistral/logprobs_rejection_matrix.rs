@@ -11,7 +11,6 @@
 //! `crates/rig-cassette/fixtures/cassettes/mistral/logprobs_rejection_matrix/<test-name>.yaml`.
 
 use rig_test_support::cassette_models::OpenAiModels;
-use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 use futures::StreamExt as _;
@@ -19,6 +18,7 @@ use serde_json::{Value, json};
 
 use super::support::with_mistral_cassette_result;
 use rig::completion::CompletionRequest;
+use rig::error::ProviderError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Transport {
@@ -46,26 +46,24 @@ fn model_name(model: Model) -> &'static str {
 async fn run_cell(
     client: OpenAiModels,
     cell: Cell,
-    observed: Arc<Mutex<Option<String>>>,
+    observed: &mut Option<ProviderError>,
 ) -> Result<()> {
     let model = client.completion(model_name(cell.model));
     let request = CompletionRequest::new("Reply with exactly: cobalt")
         .additional_params(json!({ "logprobs": true, "top_logprobs": 2 }))
         .max_tokens(8);
 
-    // The blocking path fails with the provider's `ProviderError`; a stream
-    // fails in-band with the `ErrorReport` it was mapped to. Both display the
-    // preserved Mistral body, which is what the matrix asserts on.
+    // A stream can fail at the handshake or on the first error item.
     let error = match cell.transport {
         Transport::Blocking => match model.call(request).await {
             Ok(_) => bail!("Mistral unexpectedly accepted blocking logprobs"),
-            Err(error) => error.to_string(),
+            Err(error) => error,
         },
         Transport::Streaming => match model.stream(request) {
-            Err(error) => error.to_string(),
+            Err(error) => error,
             Ok(mut stream) => loop {
                 match stream.next().await {
-                    Some(Err(error)) => break error.to_string(),
+                    Some(Err(error)) => break error,
                     Some(Ok(_)) => continue,
                     None => bail!("Mistral stream ended without rejecting logprobs"),
                 }
@@ -73,7 +71,7 @@ async fn run_cell(
         },
     };
 
-    *observed.lock().expect("error observation mutex poisoned") = Some(error);
+    *observed = Some(error);
     Ok(())
 }
 
@@ -85,7 +83,7 @@ fn recorded_response(scenario: &str) -> Value {
     crate::cassettes::recorded_json_response("mistral", scenario)
 }
 
-fn assert_cell(scenario: &str, cell: Cell, observed: Arc<Mutex<Option<String>>>) {
+fn assert_cell(scenario: &str, cell: Cell, observed: Option<ProviderError>) {
     let request = recorded_request(scenario);
     assert_eq!(request["model"], model_name(cell.model), "{scenario}");
     assert_eq!(request["logprobs"], true, "{scenario}: request premise");
@@ -112,20 +110,17 @@ fn assert_cell(scenario: &str, cell: Cell, observed: Arc<Mutex<Option<String>>>)
         "{scenario}: rejection message: {message}"
     );
 
-    let observed = observed
-        .lock()
-        .expect("error observation mutex poisoned")
-        .take()
-        .expect("test body should capture the provider error");
-    assert!(observed.contains("3051"), "{scenario}: {observed}");
-    assert!(
-        observed.contains("Logprobs are not enabled"),
-        "{scenario}: {observed}"
+    let error = observed.expect("test body should capture the provider error");
+    assert_eq!(
+        error.provider_response_json().expect("error envelope"),
+        Some(response),
+        "{scenario}"
     );
-}
-
-async fn execute(scenario: &'static str, cell: Cell, observed: Arc<Mutex<Option<String>>>) {
-    assert_cell(scenario, cell, observed);
+    let display = error.to_string();
+    assert!(
+        !display.contains("3051") && !display.contains("Logprobs are not enabled"),
+        "{scenario}: {display}"
+    );
 }
 
 #[tokio::test]
@@ -135,14 +130,13 @@ async fn blocking_ministral_3b() -> Result<()> {
         transport: Transport::Blocking,
         model: Model::Ministral3b,
     };
-    let observed = Arc::new(Mutex::new(None));
-    let capture = Arc::clone(&observed);
+    let mut observed = None;
     with_mistral_cassette_result(
         "logprobs_rejection_matrix/blocking_ministral_3b",
-        |client| async move { run_cell(client, cell, capture).await },
+        |client| run_cell(client, cell, &mut observed),
     )
     .await?;
-    execute(S, cell, observed).await;
+    assert_cell(S, cell, observed);
     Ok(())
 }
 
@@ -153,13 +147,12 @@ async fn streaming_ministral_3b() -> Result<()> {
         transport: Transport::Streaming,
         model: Model::Ministral3b,
     };
-    let observed = Arc::new(Mutex::new(None));
-    let capture = Arc::clone(&observed);
+    let mut observed = None;
     with_mistral_cassette_result(
         "logprobs_rejection_matrix/streaming_ministral_3b",
-        |client| async move { run_cell(client, cell, capture).await },
+        |client| run_cell(client, cell, &mut observed),
     )
     .await?;
-    execute(S, cell, observed).await;
+    assert_cell(S, cell, observed);
     Ok(())
 }

@@ -8,8 +8,9 @@ use serde_json::json;
 
 use super::*;
 use crate::{
-    effect::{FamilyDescriptor, HandlerKey},
+    effect::{FamilyDescriptor, HandlerDescriptor, HandlerKey},
     operation::Finish,
+    serve::Serve,
     streaming::{Item, StreamEvent},
 };
 
@@ -467,6 +468,10 @@ async fn tool_argument_patches_keep_the_bound_target_and_reach_inner_policy() {
 struct Independent;
 
 impl Serve for Independent {
+    fn requires_stable_history(&self) -> bool {
+        true
+    }
+
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: HandlerKey::from("independent"),
@@ -501,6 +506,7 @@ fn a_footprint_passes_through_every_wrapper() {
     };
     let kind = custom(json!(1));
     let independent = wrapped(ErasedHandler::new(Arc::new(Independent)));
+    assert!(independent.requires_stable_history());
     assert_eq!(
         independent.footprint(&kind),
         Some(crate::tool::Touches::Independent)

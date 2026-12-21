@@ -229,7 +229,11 @@ sessions = 8           # how many idle processes are kept; the oldest ends first
   saved sessions are kept, session token totals, and cache hit rates. The
   latest diagnostic note can include the reason for a cold start with history
   and how many messages it replayed. A tool that rewrites earlier results
-  changes history and can cause a cold start on every call.
+  changes history and can cause a cold start on every call. Rig passes
+  desktop screenshots unchanged for history matching. A cold start replays
+  images from the current user turn and unanswered tool batch only.
+  Antigravity's single-prompt cap counts the serialized ACP `prompt` array,
+  including inline images, JSON framing and escaping.
 - `/bridge usage`: queries plan/subscription quotas in parallel in the
   background across all 6 harnesses (Claude Code `get_usage`, Codex
   `account/rateLimits/read`, Muse `muse usage --json`, Grok billing endpoint

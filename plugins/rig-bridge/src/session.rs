@@ -281,12 +281,9 @@ impl Bridge {
                     return None;
                 }
                 let (seen, after) = history.split_at_checked(stands.seen)?;
-                let (Next::Prompt(parts), previous) =
-                    continuation(after, 0, &stands.said, |key, reply| *key == reply.digest())?
-                else {
-                    return None;
-                };
-                Some((seen, parts, previous))
+                let (next, previous) =
+                    continuation(after, 0, &stands.said, |key, reply| *key == reply.digest())?;
+                Some((seen, next.said, previous))
             })?;
         let resumed = Resumed {
             name,
@@ -370,31 +367,27 @@ impl Bridge {
         history: &[Arc<Message>],
     ) -> Result<(Session, Next), &'static str> {
         let mut reason = "no matching warm session";
-        let (found, dead) = {
-            let mut waiting = lock(&self.waiting);
-            let (alive, dead): (VecDeque<_>, VecDeque<_>) = waiting
-                .drain(..)
-                .partition(|session| !session.running.prompts.is_closed());
-            *waiting = alive;
-            let found = waiting
-                .iter()
-                .enumerate()
-                .rev()
-                .find_map(|(index, session)| {
-                    if !session
-                        .setup
-                        .fits(setup, session.changes_effort && session.open.is_empty())
-                    {
-                        return None;
-                    }
-                    reason = "history or pending results did not match";
-                    session.next(history).map(|next| (index, next))
-                })
-                .and_then(|(index, next)| waiting.remove(index).map(|session| (session, next)));
-            (found, dead)
-        };
+        // Drop dead harnesses only after releasing the lock.
+        let mut waiting = lock(&self.waiting);
+        let (alive, dead): (_, VecDeque<_>) = waiting
+            .drain(..)
+            .partition(|s| !s.running.prompts.is_closed());
+        *waiting = alive;
+        let found = waiting
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, session)| {
+                if !session.accepts(setup) {
+                    return None;
+                }
+                reason = "history or pending results did not match";
+                session.next(history).map(|next| (index, next))
+            });
+        let resumed = found.and_then(|(index, next)| waiting.remove(index).map(|s| (s, next)));
+        drop(waiting);
         drop(dead);
-        found.ok_or(reason)
+        resumed.ok_or(reason)
     }
 
     /// Keeps `session` for its next request, ending those past the limit.
@@ -467,6 +460,10 @@ pub(crate) struct Model {
 }
 
 impl Serve for Model {
+    fn requires_stable_history(&self) -> bool {
+        true
+    }
+
     fn restore_window(&self, limit: u32) -> Option<u32> {
         Some(
             *lock(&self.bridge.windows)
@@ -480,15 +477,10 @@ impl Serve for Model {
         if projection == Projection::Current {
             for session in lock(&self.bridge.waiting).iter().rev() {
                 if !session.running.prompts.is_closed()
-                    && session
-                        .setup
-                        .fits(&setup, session.changes_effort && session.open.is_empty())
+                    && session.accepts(&setup)
                     && let Some(next) = session.next(&history)
                 {
-                    return match next {
-                        Next::Prompt(parts) => self.prompt_fit(session.queued.iter().chain(&parts)),
-                        Next::Results { .. } => RequestFit::Fits,
-                    };
+                    return self.prompt_fit(session.queued.iter().chain(&next.said));
                 }
             }
             if let Some((_, _, parts)) =
@@ -733,10 +725,8 @@ impl Model {
         let mut reason = match self.bridge.resume(&setup, history) {
             Err(reason) => reason,
             Ok((mut session, next)) => {
-                let is_prompt = matches!(next, Next::Prompt(_));
-                if let Next::Prompt(parts) = &next
-                    && let Err(why) = admit(self.prompt_fit(session.queued.iter().chain(parts)))
-                {
+                let is_prompt = next.outcomes.is_empty();
+                if let Err(why) = admit(self.prompt_fit(session.queued.iter().chain(&next.said))) {
                     self.bridge.keep(session);
                     return Err(why);
                 }
@@ -778,46 +768,34 @@ impl Model {
     }
 
     fn prompt_fit<'a>(&self, parts: impl Iterator<Item = &'a Part>) -> RequestFit {
-        let (limit, unit, measure): (_, _, fn(&str) -> usize) =
-            match self.harness.opening_prompt_bytes() {
-                Some(bytes) => (bytes, "bytes", str::len),
-                None if self.vendor == Vendor::Codex => {
-                    (1_048_576, "characters", |text| text.chars().count())
-                }
-                None => return RequestFit::Fits,
-            };
-        let size = parts
-            .map(|part| match part {
-                Part::Text { text } => measure(text),
-                Part::Image { .. } => 0,
-            })
-            .fold(0usize, usize::saturating_add);
-        if size > limit {
-            RequestFit::Over {
-                actual: size as u64,
-                limit: limit as u64,
-                unit,
+        let (size, limit, unit) = match self.harness.opening_prompt_bytes() {
+            Some(limit) => {
+                // The ACP `prompt` array, not its JSON-RPC envelope or MCP results.
+                let size = rig_harness::rig_core::json_utils::json_len(&parts.collect::<Vec<_>>());
+                (size, limit, "bytes")
             }
-        } else {
-            RequestFit::Fits
-        }
+            None if self.vendor == Vendor::Codex => {
+                let size = parts
+                    .map(|part| match part {
+                        Part::Text { text } => text.chars().count(),
+                        Part::Image { .. } => 0,
+                    })
+                    .fold(0usize, usize::saturating_add);
+                (size, 1_048_576, "characters")
+            }
+            None => return RequestFit::Fits,
+        };
+        fit(size as u64, limit as u64, unit)
     }
 
     fn cold_fit(&self, setup: &Setup, prompt: &[Part]) -> RequestFit {
-        let fit = self.prompt_fit(prompt.iter());
-        if fit != RequestFit::Fits {
-            return fit;
-        }
-        let actual = opening_tokens((&self.system(setup), &setup.tools), prompt);
-        let limit = replay_budget(self.input_limit());
-        if actual > limit {
-            RequestFit::Over {
-                actual,
-                limit,
-                unit: "estimated tokens",
-            }
-        } else {
-            RequestFit::Fits
+        match self.prompt_fit(prompt.iter()) {
+            RequestFit::Fits => fit(
+                opening_tokens((&self.system(setup), &setup.tools), prompt),
+                replay_budget(self.input_limit()),
+                "estimated tokens",
+            ),
+            over => over,
         }
     }
 
@@ -874,7 +852,12 @@ impl Model {
             saved,
             dir,
         };
-        session.send(Next::Prompt(prompt)).await?;
+        session
+            .send(Next {
+                said: prompt,
+                ..Next::default()
+            })
+            .await?;
         Ok(session)
     }
 
@@ -1054,17 +1037,12 @@ fn history_matches(prefix: &[Arc<Message>], full: &[Arc<Message>]) -> bool {
         .all(|(then, now)| Arc::ptr_eq(then, now) || then == now)
 }
 
-/// What a waiting session is sent to go on.
-#[derive(Debug, PartialEq)]
-enum Next {
-    /// The next prompt.
-    Prompt(Vec<Part>),
-    /// The results of its open calls, in the calls' order, and what the
-    /// user said beside them.
-    Results {
-        outcomes: Vec<Outcome>,
-        said: Vec<Part>,
-    },
+/// A continuation has one outcome per open call, in order. User input
+/// goes beside those results or starts a new prompt when no calls are open.
+#[derive(Default)]
+struct Next {
+    outcomes: Vec<Outcome>,
+    said: Vec<Part>,
 }
 
 /// The text and tool calls of a reply.
@@ -1089,7 +1067,7 @@ struct Session {
     changes_effort: bool,
     /// How many steps this process has completed.
     turns: u32,
-    /// How many user prompts (`Next::Prompt`) have been sent to this process.
+    /// How many user prompts have been sent to this process.
     prompts: u32,
     /// How many prompts the harness was sent, the session's own among
     /// them: the number of the one it answers, by which its turn is stopped.
@@ -1121,6 +1099,11 @@ struct Session {
 }
 
 impl Session {
+    fn accepts(&self, setup: &Setup) -> bool {
+        self.setup
+            .fits(setup, self.changes_effort && self.open.is_empty())
+    }
+
     /// What to send this session for `history`, if `history` is the one it
     /// answered, its reply, and then only what answers that reply: the
     /// results of its open calls, or else the next user messages.
@@ -1242,38 +1225,36 @@ impl Session {
         if !self.record(false) {
             return Err("where the session stands could not be recorded".to_owned());
         }
-        match next {
-            Next::Prompt(parts) => {
-                // What the user said that the harness has not read is first.
-                let mut asked = std::mem::take(&mut self.queued);
-                self.unread.clone_from(&asked);
-                asked.extend(parts);
-                self.sent += 1;
-                self.prompts = self.prompts.saturating_add(1);
-                // A call that comes before the prompt is of a turn that is
-                // over: nothing waits for its answer.
-                self.running.tools.drain_buffered();
-                self.running
-                    .prompts
-                    .send(Prompt {
-                        parts: asked,
-                        effort: self.setup.effort,
-                    })
-                    .map_err(|_| "the harness is gone".to_owned())
+        let Next { outcomes, said } = next;
+        if outcomes.is_empty() {
+            // What the user said that the harness has not read is first.
+            let mut asked = std::mem::take(&mut self.queued);
+            self.unread.clone_from(&asked);
+            asked.extend(said);
+            self.sent += 1;
+            self.prompts = self.prompts.saturating_add(1);
+            // A call that comes before the prompt is of a turn that is
+            // over: nothing waits for its answer.
+            self.running.tools.drain_buffered();
+            self.running
+                .prompts
+                .send(Prompt {
+                    parts: asked,
+                    effort: self.setup.effort,
+                })
+                .map_err(|_| "the harness is gone".to_owned())
+        } else {
+            if !said.is_empty() && !self.steer(&said).await {
+                self.queued.extend(said);
             }
-            Next::Results { outcomes, said } => {
-                if !said.is_empty() && !self.steer(&said).await {
-                    self.queued.extend(said);
-                }
-                let mut given_up = false;
-                for (answer, outcome) in self.open.drain(..).zip(outcomes) {
-                    given_up |= answer.send(outcome).is_err();
-                }
-                if given_up {
-                    return Err("the harness gave up a tool call".to_owned());
-                }
-                Ok(())
+            let mut given_up = false;
+            for (answer, outcome) in self.open.drain(..).zip(outcomes) {
+                given_up |= answer.send(outcome).is_err();
             }
+            if given_up {
+                return Err("the harness gave up a tool call".to_owned());
+            }
+            Ok(())
         }
     }
 
@@ -1342,7 +1323,7 @@ impl Session {
                         return Err(Failed::ended("the harness ended its turn before its tools answered"));
                     }
                     Some(Event::Done(Ok(_))) if !self.queued.is_empty() => {
-                        self.send(Next::Prompt(Vec::new())).await.map_err(|why| Failed::ended(&why))?;
+                        self.send(Next::default()).await.map_err(|why| Failed::ended(&why))?;
                         apart = said.as_ref().is_some_and(|said| !said.text.is_empty());
                         // An inference of the turn that ended is not one
                         // of the next.
@@ -1528,18 +1509,11 @@ fn continuation<T>(
             }
         }
     }
-    let next = if open == 0 {
-        if said.is_empty() {
-            return None;
-        }
-        Next::Prompt(said)
-    } else {
-        Next::Results {
-            outcomes: outcomes.into_iter().collect::<Option<_>>()?,
-            said,
-        }
-    };
-    Some((next, last))
+    if open == 0 && said.is_empty() {
+        return None;
+    }
+    let outcomes = outcomes.into_iter().collect::<Option<_>>()?;
+    Some((Next { outcomes, said }, last))
 }
 
 /// A message as text for the digest of a history: all of it, each part in
@@ -1652,7 +1626,7 @@ fn render_message(
                             out,
                             "[called `{}` with {}]",
                             call.function.name.as_str(),
-                            Value::Object(call.function.arguments.clone())
+                            call.function.arguments_json()
                         );
                     }
                     _ => {}
@@ -1668,12 +1642,11 @@ fn render_message(
 /// inline, but do not reattach every historical screenshot.
 pub(crate) fn opening(history: &[Arc<Message>]) -> Vec<Part> {
     let is_plain_user = |m: &Arc<Message>| matches!(&**m, Message::User { content } if !content.iter().any(|c| matches!(c, UserContent::ToolResult(_))));
-    let latest_count = history
+    let latest = history
         .iter()
-        .rev()
-        .take_while(|m| is_plain_user(m))
-        .count();
-    let (before, latest) = history.split_at(history.len().saturating_sub(latest_count));
+        .rposition(|m| !is_plain_user(m))
+        .map_or(0, |i| i + 1);
+    let (before, latest) = history.split_at(latest);
     let mut prompt = Vec::new();
     if !before.is_empty() {
         let mut text = String::from(
@@ -1733,6 +1706,18 @@ pub(crate) fn replay_budget(context_limit: Option<u32>) -> u64 {
     context_limit
         .filter(|&limit| limit > 0)
         .map_or(FALLBACK_CONTEXT_TOKENS, u64::from)
+}
+
+fn fit(actual: u64, limit: u64, unit: &'static str) -> RequestFit {
+    if actual > limit {
+        RequestFit::Over {
+            actual,
+            limit,
+            unit,
+        }
+    } else {
+        RequestFit::Fits
+    }
 }
 
 fn admit(fit: RequestFit) -> Result<(), ErrorReport> {

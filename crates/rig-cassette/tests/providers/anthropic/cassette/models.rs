@@ -27,12 +27,7 @@ async fn list_models_rejected_key_reports_api_error_with_context() {
                 .list_models()
                 .await
                 .expect_err("a bogus key must not list models");
-            assert_list_models_rejected_error(
-                &error,
-                401,
-                &["provider=anthropic", "path=/v1/models", "status 401"],
-            )
-            .unwrap();
+            assert_list_models_rejected_error(&error, 401, "anthropic", "/v1/models").unwrap();
         },
     )
     .await;

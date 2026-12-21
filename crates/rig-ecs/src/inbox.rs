@@ -72,7 +72,7 @@ pub enum DeliveryMode {
 
 /// Content read by a message's sender, such as an image file the user
 /// named. An image goes only to a model that reads images; another model
-/// gets the rest of the message, and the user is told.
+/// gets its label in place of the image, and the user is told.
 #[derive(Reflect, Clone, Debug, Serialize, Deserialize)]
 #[reflect(opaque, Clone, Debug)]
 pub struct Attachment {
@@ -519,6 +519,7 @@ pub(crate) fn carry_on_accepted(
 #[derive(SystemParam)]
 pub(crate) struct Inboxes<'w, 's> {
     work: Query<'w, 's, &'static AgentWork>,
+    reports: Query<'w, 's, (), With<BackgroundResult>>,
     accepted: Query<
         'w,
         's,
@@ -575,11 +576,12 @@ impl Inboxes<'_, '_> {
             })
     }
 
-    /// Whether `agent` accepted a steering message, whoever sent it, not
-    /// yet given to its model.
-    pub(crate) fn steering(&self, agent: Entity) -> bool {
-        self.pending(agent)
-            .any(|(_, _, message)| message.mode == DeliveryMode::Steer)
+    /// A report wakes its agent but must not produce another receipt by
+    /// interrupting the next reply's calls.
+    pub(crate) fn interrupts(&self, agent: Entity) -> bool {
+        self.pending(agent).any(|(entity, _, message)| {
+            message.mode == DeliveryMode::Steer && !self.reports.contains(entity)
+        })
     }
 
     /// A steer carries the turn on before anything queued. Inform messages
@@ -745,7 +747,7 @@ pub(crate) fn message_kind(message: &Incoming) -> (HandlerKey, EffectKind) {
 /// and answers it as delivered, [`DeliveredIn`] the turn `into` names, if
 /// any. Each goes in as a user message of its own by its author: its parts
 /// in order, each attachment the model of `connection` takes and each text
-/// trimmed, the first text headed by its author's line when it is not the
+/// trimmed except literal host output. The first text is headed by its author when not the
 /// user's own. The author is kept, and logged, unless it is the plain
 /// user, so a user's message with a title keeps it.
 pub(crate) fn deliver<'a>(
@@ -760,11 +762,13 @@ pub(crate) fn deliver<'a>(
     for (entity, message) in messages {
         let mut header = message.author.header();
         let mut content = Vec::with_capacity(message.parts.len());
-        let mut refused = Vec::new();
         for part in &message.parts {
-            let attachment = match part {
+            match part {
                 MessagePart::Text(text) => {
-                    let text = text.trim();
+                    let text = match message.author.kind {
+                        AuthorKind::Rig if message.literal => text.as_str(),
+                        _ => text.trim(),
+                    };
                     let text = match header.take() {
                         Some(header) if text.is_empty() => header,
                         Some(header) => format!("{header}\n{text}"),
@@ -773,36 +777,23 @@ pub(crate) fn deliver<'a>(
                     if !text.is_empty() {
                         content.push(UserContent::text(text));
                     }
-                    continue;
                 }
-                MessagePart::Attachment(attachment) => attachment,
-            };
-            let Attachment {
-                label,
-                content: item,
-            } = attachment;
-            let why = match (item, spec) {
-                (UserContent::Image(_), Some(spec)) if !spec.input.image => Some(format!(
-                    "{} does not read images, so {label} is sent as its name only.",
-                    spec.display_name
-                )),
-                (UserContent::Image(_), None) => Some(format!(
-                    "No model is connected, so {label} is sent as its name only."
-                )),
-                _ => None,
-            };
-            match why {
-                Some(note) => {
-                    notices.write(Notice::info(agent, note));
-                    refused.push(label.as_str());
+                MessagePart::Attachment(Attachment {
+                    label,
+                    content: UserContent::Image(_),
+                }) if !spec.is_some_and(|model| model.input.image) => {
+                    let why = match spec {
+                        Some(model) => format!("{} does not read images", model.display_name),
+                        None => "No model is connected".to_owned(),
+                    };
+                    notices.write(Notice::info(
+                        agent,
+                        format!("{why}, so {label} is sent as its name only."),
+                    ));
+                    content.push(UserContent::text(label));
                 }
-                None => content.push(item.clone()),
+                MessagePart::Attachment(attachment) => content.push(attachment.content.clone()),
             }
-        }
-        // A message of attachments alone keeps its header first, and the
-        // names of those the model cannot read when nothing else is left.
-        if content.is_empty() {
-            content.extend(refused.into_iter().map(UserContent::text));
         }
         if let Some(header) = header {
             content.insert(0, UserContent::text(header));

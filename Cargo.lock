@@ -14846,6 +14846,7 @@ dependencies = [
  "rig-core",
  "rig-harness",
  "rig-harness-test-support",
+ "rig-hidden-desktop-wayland",
  "serde",
  "serde_json",
  "tokio",

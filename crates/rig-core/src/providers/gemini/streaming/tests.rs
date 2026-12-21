@@ -262,7 +262,10 @@ async fn blocked_prompt_stream_cases_report_verdict_and_end_stream() {
         );
         for fragment in fragments {
             assert!(
-                report.message.contains(fragment),
+                !report.message.contains(fragment)
+                    && report
+                        .provider_response_body()
+                        .is_some_and(|body| body.contains(fragment)),
                 "{label}: {}",
                 report.message
             );

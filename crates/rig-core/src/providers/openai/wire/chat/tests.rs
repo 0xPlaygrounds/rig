@@ -279,7 +279,12 @@ async fn in_band_error_envelopes_fail_log_on_take_and_classify_status_codes() {
         "data: {\"error\":{\"message\":\"rate limited\"},\"choices\":[]}\n\ndata: [DONE]\n\n";
     let (errors, finish) = drain_stream(wire(), Bytes::from_static(RATE_LIMITED.as_bytes())).await;
     assert_eq!(errors.len(), 1);
-    assert!(errors[0].to_string().contains("rate limited"));
+    assert!(
+        !errors[0].to_string().contains("rate limited")
+            && errors[0]
+                .provider_response_body()
+                .is_some_and(|body| body.contains("rate limited"))
+    );
     assert!(finish.is_err());
 
     let capture = crate::test_utils::TraceCapture::default();
@@ -297,7 +302,11 @@ async fn in_band_error_envelopes_fail_log_on_take_and_classify_status_codes() {
     .await;
     let warnings = capture.warnings();
     assert_eq!((errors.len(), warnings.len()), (1, 1), "{warnings:?}");
-    assert!(warnings.iter().all(|w| w.contains("rate limited")));
+    assert!(
+        warnings
+            .iter()
+            .all(|w| w.contains("provider_response (final)") && !w.contains("rate limited"))
+    );
 
     for code in [429_u16, 502] {
         let body = format!(

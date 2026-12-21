@@ -7,7 +7,7 @@
           "error": {
             "kind": "provider_response",
             "retryable": false,
-            "message": "ProviderResponseError: status 401 Unauthorized: {\"error\":{\"message\":\"API key is invalid.\",\"type\":\"authentication_error\"},\"request_id\":null,\"type\":\"error\"}",
+            "message": "provider_response (auth) [HTTP 401]",
             "code": "authentication_error",
             "http_status": 401,
             "refusal": false,
@@ -79,7 +79,7 @@
         "Err": {
           "kind": "provider_response",
           "retryable": false,
-          "message": "ProviderResponseError: status 401 Unauthorized: {\"error\":{\"message\":\"API key is invalid.\",\"type\":\"authentication_error\"},\"request_id\":null,\"type\":\"error\"}",
+          "message": "provider_response (auth) [HTTP 401]",
           "code": "authentication_error",
           "http_status": 401,
           "refusal": false,

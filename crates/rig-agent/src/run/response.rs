@@ -232,9 +232,9 @@ pub enum PromptError {
 
     /// The final answer missed the run's output schema, as
     /// [`rig_core::tool::validate::validate`] checks it, once the
-    /// output-retry budget was spent. The message names the problems and the
-    /// answer's first 200 characters; the fields keep all of them.
-    #[error("{}", schema_mismatch_message(.output, .output_tool.as_deref(), .problems))]
+    /// output-retry budget was spent. `Display` counts problems; inspect the
+    /// fields for the answer, tool and potentially sensitive diagnostics.
+    #[error("the answer does not satisfy the output schema (problems: {})", .problems.len())]
     OutputSchemaMismatch {
         /// The whole answer: the text, or the output tool call's arguments,
         /// re-serialized from their parsed JSON (key order and spacing may
@@ -277,23 +277,6 @@ pub(crate) fn join_problems(problems: &[Problem]) -> String {
         .join("; ")
 }
 
-fn schema_mismatch_message(
-    output: &str,
-    output_tool: Option<&str>,
-    problems: &[Problem],
-) -> String {
-    let problems = join_problems(problems);
-    let excerpt = match output.char_indices().nth(200) {
-        Some((end, _)) => format!("{}…", output.get(..end).unwrap_or_default()),
-        None => output.to_owned(),
-    };
-    let answer = match output_tool {
-        Some(name) => format!("the output tool `{name}` call"),
-        None => "the answer".to_owned(),
-    };
-    format!("{answer} does not satisfy the output schema ({problems}): {excerpt}")
-}
-
 /// A relayed failure is the report the origin sent.
 impl From<ProviderError> for PromptError {
     fn from(error: ProviderError) -> Self {
@@ -303,64 +286,6 @@ impl From<ProviderError> for PromptError {
         }
     }
 }
-
-/// Forward provider response accessors through wrapped errors and optional reports.
-macro_rules! forward_provider_response_helpers {
-    ($err:ident, $variant:ident, $inner:literal $(, report = $report:ident)?) => {
-        impl $err {
-            #[doc = concat!("Returns the provider response body exposed by a wrapped ", $inner, ".")]
-            pub fn provider_response_body(&self) -> Option<&str> {
-                match self {
-                    Self::$variant(error) => error.provider_response_body(),
-                    $(Self::$report(report) => report.provider_response_body(),)?
-                    _ => None,
-                }
-            }
-
-            #[doc = concat!("Parses the provider response body of a wrapped ", $inner, " as JSON when present.")]
-            pub fn provider_response_json(
-                &self,
-            ) -> Result<Option<serde_json::Value>, serde_json::Error> {
-                match self {
-                    Self::$variant(error) => error.provider_response_json(),
-                    $(Self::$report(report) => report.provider_response_json(),)?
-                    _ => Ok(None),
-                }
-            }
-
-            #[doc = concat!("Returns the provider transport request id exposed by a wrapped ", $inner, ", or carried by a wire report.")]
-            pub fn provider_request_id(&self) -> Option<&str> {
-                match self {
-                    Self::$variant(error) => error.provider_request_id(),
-                    $(Self::$report(report) => report.provider_request_id(),)?
-                    _ => None,
-                }
-            }
-
-            #[doc = concat!("Returns the HTTP status exposed by a wrapped ", $inner, ", or carried by a wire report.")]
-            pub fn provider_response_status(&self) -> Option<http::StatusCode> {
-                match self {
-                    Self::$variant(error) => error.provider_response_status(),
-                    $(Self::$report(report) => report.provider_response_status(),)?
-                    _ => None,
-                }
-            }
-
-            #[doc = concat!("Returns the response headers exposed by a wrapped ", $inner, " or report.")]
-            pub fn provider_response_headers(&self) -> Option<&http::HeaderMap> {
-                match self {
-                    Self::$variant(error) => error.provider_response_headers(),
-                    $(Self::$report(report) => report.provider_response_headers(),)?
-                    _ => None,
-                }
-            }
-        }
-    };
-}
-
-pub(crate) use forward_provider_response_helpers;
-
-forward_provider_response_helpers!(PromptError, Provider, "completion error", report = Report);
 
 impl PromptError {
     /// Build a [`PromptError::Cancelled`]. A driver gets the history from

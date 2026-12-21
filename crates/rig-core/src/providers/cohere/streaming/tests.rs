@@ -458,7 +458,13 @@ fn a_whole_reply_skips_parts_that_are_not_objects() {
 fn an_error_body_with_a_success_status_fails_with_its_text() {
     let error =
         folded(&[json!({"id": "x", "message": "internal error"})]).expect_err("error body fails");
-    assert!(error.to_string().contains("internal error"), "{error}");
+    assert!(
+        !error.to_string().contains("internal error")
+            && error
+                .provider_response_body()
+                .is_some_and(|body| body.contains("internal error")),
+        "{error}"
+    );
 }
 
 #[test]

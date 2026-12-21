@@ -129,6 +129,29 @@ async fn tools_keep_their_connection_open_until_they_are_dropped() {
 }
 
 #[tokio::test]
+async fn overlapping_closes_wake_every_waiter_even_with_a_retained_tool() {
+    let (first, server) = connect(LabelledServer::new("shared")).await;
+    let second = first.clone();
+    let tool = first.tools().await.expect("tools").remove(0);
+    let mut waiter = std::pin::pin!(first.closed());
+    let mut a = std::pin::pin!(first.close());
+    let mut b = std::pin::pin!(second.close());
+
+    // Poll all three before yielding to the service on this single-thread runtime.
+    assert!(futures::poll!(&mut waiter).is_pending());
+    assert!(futures::poll!(&mut a).is_pending());
+    assert!(futures::poll!(&mut b).is_pending());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let ((), (), (), exit) = tokio::join!(waiter, a, b, server);
+        exit.expect("server task");
+    })
+    .await
+    .expect("all waiters and the server finish before the tool is dropped");
+    assert!(first.is_closed() && second.is_closed());
+    drop(tool);
+}
+
+#[tokio::test]
 async fn model_names_differ_from_the_mcp_names_sent_to_each_server() {
     let (first, first_task) = connect(LabelledServer::new("first")).await;
     let (second, second_task) = connect(LabelledServer::new("second")).await;

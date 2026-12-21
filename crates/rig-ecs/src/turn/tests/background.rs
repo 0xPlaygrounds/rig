@@ -2,6 +2,181 @@ use super::*;
 use crate::agent::{Agent, StopReached};
 use crate::turn::BackgroundResult;
 
+#[test]
+fn receipt_does_not_detach_the_next_two_reads() {
+    use bevy_time::TimeUpdateStrategy::ManualDuration;
+
+    let call = |id: &str, name: &str| {
+        vec![
+            MockStreamEvent::tool_call(id, name, serde_json::json!({})),
+            MockStreamEvent::final_response_with_default_usage(),
+        ]
+    };
+    let model = Model::from_stream_turns([
+        call("s", "shell"),
+        call("a", "read"),
+        call("b", "read"),
+        text_turn("done"),
+    ]);
+    let mut h = need!(with_patience(&model, Some(Duration::from_secs(15))));
+    h.app.insert_resource(ManualDuration(Duration::ZERO));
+    for name in ["shell", "read"] {
+        h.app
+            .add_open_tool(name, name, ToolOptions::default(), step_tool);
+    }
+    h.start_first("run shell");
+    h.deliver("also read both files", DeliveryMode::Steer);
+    h.run_until_started(2);
+    let shell = need!(h.started_entity(0));
+    assert!(h.app.world().get::<Detached>(shell).is_some());
+
+    // Let the shell report at 0 ms. If read A got a receipt, let its result
+    // arrive during B too, so a regression exhibits both links of the chain.
+    h.finish_started(0, "shell result");
+    h.app.update();
+    let a = need!(h.started_entity(1));
+    let first = h.app.world().get::<Detached>(a).is_some();
+    if first {
+        h.run_until_started(3);
+    }
+    h.finish_started(1, "file A");
+    h.run_until_started(3);
+    h.app
+        .insert_resource(ManualDuration(Duration::from_millis(1)));
+    h.app.update();
+    let b = need!(h.started_entity(2));
+    let second = h.app.world().get::<Detached>(b).is_some();
+    assert_eq!([first, second], [false, false]);
+    h.finish_started(2, "file B");
+    h.run_until_ended();
+    assert_eq!(h.saved_text("a").as_deref(), Some("file A"));
+    assert_eq!(h.saved_text("b").as_deref(), Some("file B"));
+    assert_eq!(h.count_user_text("shell result"), 1);
+    assert_eq!(model.request_count(), 4);
+}
+
+#[test]
+fn detached_images_reach_vision_as_images() {
+    check_images(true);
+}
+
+#[test]
+fn detached_images_reach_text_only_as_labels() {
+    check_images(false);
+}
+
+fn check_images(vision: bool) {
+    use crate::inbox::MessageRecord;
+    use crate::model::Connection;
+    use crate::session_log::ConversationChanged;
+    use rig_core::conversation::Change;
+    use rig_core::message::ImageMediaType;
+    use rig_core::tool::ToolOutput;
+
+    let data = "QUJD".repeat(4096);
+    for mixed in [true, false] {
+        let model = Model::from_stream_turns([
+            step_turn(&["picture"]),
+            step_turn(&["other"]),
+            text_turn("done"),
+        ]);
+        let mut h = need!(TurnHarness::new(&model));
+        h.app
+            .init_resource::<RecordedEffects>()
+            .add_systems(Last, capture_recorded);
+        let mut connection = need!(h.app.world_mut().get_mut::<Connection>(h.agent));
+        Arc::make_mut(&mut connection.spec).input.image = vision;
+        h.start_first("get picture");
+        h.deliver("keep going", DeliveryMode::Steer);
+        h.run_until_started(2);
+        let image = ToolResultContent::image_base64(data.clone(), Some(ImageMediaType::PNG), None);
+        let mut parts = vec![image];
+        if mixed {
+            parts.insert(0, ToolResultContent::text("    before  "));
+            parts.push(ToolResultContent::json(serde_json::json!({"after":1})));
+        }
+        let output = need!(ToolOutput::content(parts).ok());
+        h.decide_unsettled("picture", "step", ToolResult::success(output));
+        h.app.update();
+        let changes = h.app.world().resource::<Messages<ConversationChanged>>();
+        let author = Author::rig().titled("step");
+        let report = need!(changes.get_cursor().read(changes).find_map(|event| {
+            let Change::Aside {
+                aside: Some(aside), ..
+            } = &event.change.change
+            else {
+                return None;
+            };
+            aside
+                .read::<Incoming>("rig.inbox")
+                .filter(|msg| msg.author == author)
+        }));
+        assert!(report.literal && report.text().contains("Background call"));
+        assert!(
+            !report.joined_text().contains(&data),
+            "payload in saved inbox text"
+        );
+        h.finish_started(1, "other done");
+        h.app.update();
+        let changes = h.app.world().resource::<Messages<ConversationChanged>>();
+        let mut reports = changes.get_cursor();
+        let mut reports = reports.read(changes).filter_map(|event| {
+            let Change::Push { entries } = &event.change.change else {
+                return None;
+            };
+            let entry = entries
+                .iter()
+                .find(|e| e.author.as_ref() == Some(&author))?;
+            let Message::User { content } = entry.message.as_ref() else {
+                return None;
+            };
+            Some(content.clone())
+        });
+        let saved = need!(reports.next());
+        assert!(reports.next().is_none());
+        let notices = h.app.world().resource::<Messages<crate::Notice>>();
+        assert_eq!(
+            notices
+                .get_cursor()
+                .read(notices)
+                .any(|n| n.text.contains("does not read images")),
+            !vision
+        );
+        h.run_until_ended();
+        let messages = &h.app.world().resource::<RecordedEffects>().0;
+        let record = need!(
+            messages
+                .iter()
+                .filter_map(|r| MessageRecord::read(&r.kind))
+                .find(|r| r.author == author)
+        );
+        assert!(!record.text.contains(&data));
+        let requests = model.requests();
+        let request = need!(requests.get(2));
+        assert!(user_texts_in(request).iter().all(|s| !s.contains(&data)));
+        // A wire may join adjacent user entries, including the tool results.
+        assert!(matches!(request.chat_history.last().map(AsRef::as_ref),
+            Some(Message::User { content }) if content.ends_with(&saved)));
+        let body = need!(saved.get(1..));
+        let expected = if vision {
+            UserContent::image_base64(data.clone(), Some(ImageMediaType::PNG), None)
+        } else {
+            UserContent::text("[image]")
+        };
+        if mixed {
+            assert!(
+                body == [
+                    UserContent::text("    before  "),
+                    expected,
+                    UserContent::text(r#"{"after":1}"#)
+                ]
+            );
+        } else {
+            assert!(body == [expected]);
+        }
+    }
+}
+
 /// A held call is left behind like any other: the turn goes on with a
 /// receipt for it, and whoever holds it still decides it.
 #[test]

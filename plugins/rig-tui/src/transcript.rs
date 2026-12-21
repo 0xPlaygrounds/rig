@@ -346,7 +346,7 @@ fn answer(
             let failed = result.is_error() || result.is_refused();
             (failed, Some(result.output().render()))
         }
-        (Some(Err(report)), false) => (true, Some(report.message.clone())),
+        (Some(Err(report)), false) => (true, Some(report.to_string())),
         (Some(Ok(effect::Answered::Completion(reply))), false) => (false, Some(reply.text())),
         (Some(Ok(_)), false) => (false, None),
     }

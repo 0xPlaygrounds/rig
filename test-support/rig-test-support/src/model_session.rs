@@ -114,8 +114,27 @@ impl Session {
         self.record(phase, wire, "recorded", detail);
     }
 
-    fn refused(&mut self, phase: &str, wire: &'static str, detail: Value) {
-        self.record(phase, wire, "refused", detail);
+    // Check the documented refusal on the reply, but record only the safe summary.
+    fn refused(&mut self, phase: &str, wire: &'static str, needle: &str, error: ScenarioError) {
+        let body = match &error {
+            ScenarioError::Completion(error) => error.provider_response_body(),
+            ScenarioError::Prompt(error) => error.provider_response_body(),
+            ScenarioError::Extraction(error) => error.provider_response_body(),
+            ScenarioError::Report(report) => report.provider_response_body(),
+            ScenarioError::Json(_) | ScenarioError::Contract { .. } => None,
+        };
+        let message = error.to_string();
+        assert!(
+            body.is_some_and(|body| body.contains(needle)),
+            "{}: {phase} failed differently from the documented refusal: {message}",
+            self.run
+        );
+        assert!(
+            !message.contains(needle),
+            "{}: {phase} displayed provider text",
+            self.run
+        );
+        self.record(phase, wire, "refused", json!({ "error": message }));
     }
 
     /// Run a shared model-contract scenario as a recorded phase.
@@ -152,15 +171,7 @@ impl Session {
                 "{}: {name} succeeded, but the model is documented to refuse it",
                 self.run
             ),
-            Err(error) => {
-                let message = error.to_string();
-                assert!(
-                    message.contains(needle),
-                    "{}: {name} failed differently from the documented refusal: {message}",
-                    self.run
-                );
-                self.refused(name, wire, json!({ "error": message }));
-            }
+            Err(error) => self.refused(name, wire, needle, error),
         }
     }
 }
@@ -1571,16 +1582,11 @@ async fn chat_conversation(
             .prompt("What is the status of order A-3?")
             .await
             .expect_err("tools at the default effort are refused on Chat Completions");
-        let message = error.to_string();
-        assert!(
-            message.contains("/v1/responses"),
-            "{}: {message}",
-            session.run
-        );
         session.refused(
             "chat_tools_default_effort",
             wire,
-            json!({ "error": message }),
+            "/v1/responses",
+            error.into(),
         );
         if profile.chat == ChatSupport::TextOnly {
             session

@@ -104,7 +104,13 @@ async fn image_requests_validation_and_decoding() {
         .await
         .expect_err("fails");
     assert_eq!(err.kind(), ErrorKind::ProviderResponse);
-    assert!(err.to_string().contains("1026"), "{err}");
+    assert!(
+        !err.to_string().contains("1026")
+            && err
+                .provider_response_body()
+                .is_some_and(|body| body.contains("1026")),
+        "{err}"
+    );
 }
 
 #[tokio::test]

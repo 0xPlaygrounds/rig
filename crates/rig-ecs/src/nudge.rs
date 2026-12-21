@@ -1,9 +1,7 @@
 //! The nudge. The kernel calls an agent's model when its reply's tool
-//! calls have all answered, or when a steering message waits; it keeps no
-//! clock. This plugin, which the kernel does not need, is the clock: it
-//! posts a message to an agent whose reply still has an unfinished call
-//! `after` that call was admitted. The message frees the turn as any
-//! steering message does: the unfinished calls are answered with receipts
+//! calls have all answered or a steer interrupts them. This plugin posts
+//! a steer to an agent whose reply still has an unfinished call `after`
+//! that call was admitted. The unfinished calls are answered with receipts
 //! and go on. A reply with a [`Foreground`] call, such as a wait for
 //! another agent's message, is not nudged: a nudge is not what it waits for.
 
@@ -33,8 +31,8 @@ pub struct NudgePlugin {
 struct After(Duration);
 
 /// On a tool call that waits for something a nudge would only interrupt,
-/// such as another agent's message: its reply is not nudged. The kernel
-/// does not know it: any other steering message frees its turn.
+/// such as another agent's message: its reply is not nudged. This does not
+/// prevent other interruptions, such as a steer from the user.
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct Foreground;
 

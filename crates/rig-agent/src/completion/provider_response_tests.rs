@@ -121,7 +121,7 @@ fn prompt_error_provider_response_helpers_return_none_for_unrelated_variant() {
 }
 
 #[test]
-fn prompt_and_structured_errors_project_without_content_while_preserving_display() {
+fn diagnostics_schema_and_relay() {
     use rig_core::error::{ErrorKind, ErrorReport, FailureClass, OperationalError};
     use rig_core::tool::ToolErrorKind;
     use rig_core::tool::validate::Problem;
@@ -152,7 +152,10 @@ fn prompt_and_structured_errors_project_without_content_while_preserving_display
         problems: vec![],
         chat_history: vec![],
     };
-    assert!(schema_left.to_string().contains(MARK));
+    assert!(!schema_left.to_string().contains(MARK));
+    assert!(
+        matches!(&schema_left, PromptError::OutputSchemaMismatch { output, output_tool: Some(tool), problems, .. } if output.contains(MARK) && tool.contains(MARK) && problems[0].what.contains(MARK))
+    );
     assert_eq!(
         OperationalError::from(&schema_left),
         OperationalError::from(&schema_right)
@@ -192,7 +195,8 @@ fn prompt_and_structured_errors_project_without_content_while_preserving_display
         .with_request_id(MARK);
     report.source_chain.push(MARK.into());
     let relayed = PromptError::from(ProviderError::Relayed(Box::new(report)));
-    assert!(relayed.to_string().contains(MARK));
+    assert!(!relayed.to_string().contains(MARK));
+    assert!(matches!(&relayed, PromptError::Report(report) if report.message == MARK));
     assert_clean(
         OperationalError::from(&relayed),
         &[MARK, "insufficient_quota"],

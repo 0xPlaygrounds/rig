@@ -469,9 +469,12 @@ async fn sdk_prediction_service_streams_chunks_incrementally_and_propagates_erro
         "I/O failure must classify as retryable: {surfaced:?}"
     );
     assert!(
-        surfaced.to_string().contains("mid-stream boom"),
-        "injected error text must survive: {surfaced}"
+        surfaced
+            .provider_response_body()
+            .is_some_and(|body| body.contains("mid-stream boom")),
+        "the explicit diagnostic must retain the injected error: {surfaced}"
     );
+    assert!(!surfaced.to_string().contains("mid-stream boom"));
     assert!(
         err_stream.next().await.is_none(),
         "stream must terminate after error"

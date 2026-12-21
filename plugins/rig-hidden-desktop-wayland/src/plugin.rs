@@ -12,6 +12,7 @@ use rig_harness::prelude::*;
 use rig_harness::rig_core::completion::Message;
 use rig_harness::rig_core::conversation::Conversation;
 use rig_harness::rig_core::message::{ImageMediaType, ToolResultContent};
+use rig_harness::rig_core::serve::Serve;
 use rig_harness::rig_core::tool::{CancelScope, ToolOutput};
 use serde::Deserialize;
 
@@ -60,7 +61,7 @@ pub struct DesktopSettings {
     pub width: u32,
     /// Default output height in pixels (`240..=1600`, default `800`).
     pub height: u32,
-    /// Number of newest desktop/screen PNGs kept in model request history (default `3`).
+    /// Newest desktop/screen PNGs kept for stateless models (default `3`).
     pub keep_screenshots: usize,
     /// Maximum concurrent desktops across all agents (default `4`).
     pub max_desktops: usize,
@@ -81,7 +82,9 @@ impl Default for DesktopSettings {
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DesktopGuardSystems;
 
-/// Public system set eliding older desktop screenshots from `ModelRequest.history`.
+/// Elides older screenshots using the routed handler's history policy.
+/// Runs in [`PrepareSystems::AdaptOutermost`]. Order other adapters in that
+/// phase that replace [`Adapted`] before this set.
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DesktopElideSystems;
 
@@ -236,7 +239,7 @@ pub(crate) fn build(app: &mut App) {
             AgentPass,
             (
                 DesktopGuardSystems.in_set(PrepareSystems::Compose),
-                DesktopElideSystems.in_set(PrepareSystems::Edit),
+                DesktopElideSystems.in_set(PrepareSystems::AdaptOutermost),
                 DesktopGateSystems.in_set(Stage::Gate),
             ),
         )
@@ -252,11 +255,7 @@ pub(crate) fn build(app: &mut App) {
             AgentPass,
             (
                 refuse_batched_screen_calls.in_set(DesktopGuardSystems),
-                // Only elides older `desktop`/`screen` screenshot blocks in
-                // `ModelRequest.history`, commuting with other `PrepareSystems::Edit` edits.
-                elide_old_screenshots
-                    .in_set(DesktopElideSystems)
-                    .ambiguous_with(PrepareSystems::Edit),
+                elide_old_screenshots.in_set(DesktopElideSystems),
                 gate_privileged_desktop_calls.in_set(DesktopGateSystems),
             ),
         )
@@ -343,62 +342,68 @@ fn gate_privileged_desktop_calls(
 
 fn elide_old_screenshots(
     settings: Res<DesktopSettings>,
-    mut requests: Query<&mut ModelRequest, Added<Admitted>>,
+    mut requests: Query<(&mut ModelRequest, &Adapted), Added<Admitted>>,
 ) {
-    let keep = settings.keep_screenshots.max(1);
-    for mut req in &mut requests {
-        let Some(history) = req.history.as_mut() else {
-            continue;
-        };
-        elide_conversation_screenshots(history, keep);
+    for (mut req, model) in &mut requests {
+        if !model.0.handler.0.requires_stable_history()
+            && let Some(history) = req.history.as_mut()
+        {
+            elide_conversation_screenshots(history, settings.keep_screenshots.max(1));
+        }
     }
 }
 
 /// Replaces older `desktop` and `screen` image blocks beyond `keep` with a one-line text
 /// marker while preserving entry IDs, order, and all non-desktop images.
 pub fn elide_conversation_screenshots(history: &mut Conversation, keep: usize) {
-    let mut edits: Option<Vec<Entry>> = None;
-    let mut remaining = keep;
-    for (index, message) in history.messages().iter().enumerate().rev() {
-        let Message::User { content } = message.as_ref() else {
+    const OMITTED: &str = "[earlier hidden-desktop screenshot omitted to save context]";
+    let tools = [DESKTOP_TOOL, SCREEN_TOOL];
+    let reports = tools.map(|name| Author::rig().titled(name));
+    // Keep positions, not the images. A detached screenshot is a direct
+    // attachment; a foreground one has an offset within its tool result.
+    let mut shots = Vec::new();
+    for entry in history.entries() {
+        let Message::User { content } = entry.message else {
             continue;
         };
-        for (block, item) in content.iter().enumerate().rev() {
-            let UserContent::ToolResult(result) = item else {
-                continue;
-            };
-            if !matches!(result.name.as_str(), DESKTOP_TOOL | SCREEN_TOOL) {
-                continue;
-            }
-            for (at, part) in result.content.iter().enumerate().rev() {
-                if !matches!(part, ToolResultContent::Image(_)) {
-                    continue;
+        let detached = entry.author.is_some_and(|a| reports.contains(a));
+        for (block, item) in content.iter().enumerate() {
+            match item {
+                UserContent::Image(_) if detached => shots.push((entry.index, block, None)),
+                UserContent::ToolResult(r) if tools.contains(&r.name.as_str()) => {
+                    for (at, part) in r.content.iter().enumerate() {
+                        if matches!(part, ToolResultContent::Image(_)) {
+                            shots.push((entry.index, block, Some(at)));
+                        }
+                    }
                 }
-                if remaining > 0 {
-                    remaining -= 1;
-                    continue;
-                }
-                // Copy only on the first omission, never for a retained image.
-                let entries = edits.get_or_insert_with(|| {
-                    (0..history.messages().len())
-                        .filter_map(|i| history.entry(i))
-                        .collect()
-                });
-                if let Some(entry) = entries.get_mut(index)
-                    && let Message::User { content } = Arc::make_mut(&mut entry.message)
-                    && let Some(UserContent::ToolResult(result)) = content.get_mut(block)
-                    && let Some(image) = result.content.get_mut(at)
-                {
-                    *image = ToolResultContent::text(
-                        "[earlier hidden-desktop screenshot omitted to save context]",
-                    );
-                }
+                _ => {}
             }
         }
     }
-    if let Some(entries) = edits {
-        history.set_entries(entries, Author::plugin(PLUGIN_NAME));
+    if shots.len() <= keep {
+        return;
     }
+    shots.truncate(shots.len() - keep);
+    let mut edits = shots.into_iter().peekable();
+    history.edit_each(Author::plugin(PLUGIN_NAME), |entry| {
+        if edits.peek()?.0 != entry.index {
+            return None;
+        }
+        let Message::User { mut content } = entry.message.clone() else {
+            return None;
+        };
+        while let Some((_, block, at)) = edits.next_if(|edit| edit.0 == entry.index) {
+            match (content.get_mut(block)?, at) {
+                (item, None) => *item = UserContent::text(OMITTED),
+                (UserContent::ToolResult(r), Some(i)) => {
+                    *r.content.get_mut(i)? = ToolResultContent::text(OMITTED)
+                }
+                _ => return None,
+            }
+        }
+        Some(Message::User { content })
+    });
 }
 
 fn close_all_on_exit(desktops: Query<&LiveDesktop>) {
