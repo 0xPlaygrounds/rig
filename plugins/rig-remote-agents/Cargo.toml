@@ -13,7 +13,7 @@ workspace = true
 
 [dependencies]
 bevy_ecs = { workspace = true }
-rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.2" }
+rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.3" }
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
