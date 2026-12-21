@@ -371,11 +371,12 @@ fn format_gemini_model_name(model: &str) -> String {
     }
 }
 
-type Output = Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>;
-
 impl GeminiLive {
     /// Only a setup refusal sends a second setup, using the still-pending fallback.
-    fn send_setup(&mut self, out: &mut Output) -> Result<(), ProviderError> {
+    fn send_setup(
+        &mut self,
+        out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
+    ) -> Result<(), ProviderError> {
         let setup = match &self.phase {
             SetupPhase::Awaiting(Some(fallback)) => fallback,
             _ => &self.setup,
@@ -754,6 +755,7 @@ impl LiveMachine for GeminiLive {
 }
 
 fn validate_gemini_live_setup(setup: &LiveSetup) -> Result<(), SetupError> {
+    let invalid = |field, value: &str, reason| Err(SetupError::new(field, value, reason));
     let trimmed = setup.model.trim();
     let model_ok = if let Some(rest) = trimmed.strip_prefix("projects/") {
         rest.rsplit_once("/models/")
@@ -763,39 +765,35 @@ fn validate_gemini_live_setup(setup: &LiveSetup) -> Result<(), SetupError> {
         !bare.is_empty()
     };
     if !model_ok {
-        return Err(SetupError::new(
-            "model",
-            &setup.model,
-            "model must not be empty",
-        ));
+        return invalid("model", &setup.model, "model must not be empty");
     }
     if let Some(language) = &setup.input_language {
-        return Err(SetupError::new(
+        return invalid(
             "input_language",
             language.as_str(),
             "Gemini Live sets no input transcription language at startup",
-        ));
+        );
     }
     setup.validate_named_voice("Gemini Live")?;
     validate_tools(&setup.tools, "tools", true)?;
     for item in &setup.history {
         if matches!(item, HistoryItem::Developer(_)) {
-            return Err(SetupError::new(
+            return invalid(
                 "history",
                 "developer",
                 "Gemini Live has no developer history role",
-            ));
+            );
         }
         item.validate_tool()?;
         if let HistoryItem::Backend(value) = item
             && !history_parts(value)
                 .is_some_and(|(role, parts)| matches!(role, "user" | "model") && !parts.is_empty())
         {
-            return Err(SetupError::new(
+            return invalid(
                 "history",
                 "backend",
                 "Gemini Live backend history item must be an object with `role` (`user`/`model`) and non-empty `parts`",
-            ));
+            );
         }
     }
     if let Some(extra) = validate_extra_object(&setup.extra, "extra")? {
@@ -805,11 +803,11 @@ fn validate_gemini_live_setup(setup: &LiveSetup) -> Result<(), SetupError> {
             "contextWindowCompression",
         ] {
             if extra.contains_key(reserved) {
-                return Err(SetupError::new(
+                return invalid(
                     "extra",
                     reserved,
                     "use the typed GeminiLive / LiveSetup option instead of setting this field in `extra`",
-                ));
+                );
             }
         }
     }
@@ -839,13 +837,13 @@ impl Machine for GeminiLive {
         &mut self,
         now: Duration,
         input: Input<LiveInput, LiveSocket>,
-        out: &mut Output,
+        out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
     ) -> Result<ControlFlow<()>, ProviderError> {
         let turn = self.advance(now, input, out);
         self.replies.finish_turn(turn, out)
     }
 
-    fn transport_failed(&mut self, out: &mut Output) {
+    fn transport_failed(&mut self, out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>) {
         let _ = self.replies.close_calls(CallClosed::MachineFailed, out);
     }
 
@@ -858,7 +856,10 @@ impl Machine for GeminiLive {
 impl GeminiLive {
     // In-band refusals retry immediately. On a refusal close, promote the same
     // one-shot fallback for reconnect without writing to the closed link.
-    fn recover(&mut self, out: Option<&mut Output>) -> Result<bool, ProviderError> {
+    fn recover(
+        &mut self,
+        out: Option<&mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>>,
+    ) -> Result<bool, ProviderError> {
         if !matches!(self.phase, SetupPhase::Awaiting(Some(_))) {
             return Ok(false);
         }
@@ -878,7 +879,7 @@ impl GeminiLive {
         &mut self,
         now: Duration,
         input: Input<LiveInput, LiveSocket>,
-        out: &mut Output,
+        out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
     ) -> Result<ControlFlow<()>, ProviderError> {
         let frame = match input {
             Input::Frame(_, frame) => {
@@ -1157,7 +1158,12 @@ impl GeminiLive {
         Ok(ControlFlow::Continue(()))
     }
 
-    fn ask(&mut self, now: Duration, input: LiveInput, out: &mut Output) -> Result<(), Stop> {
+    fn ask(
+        &mut self,
+        now: Duration,
+        input: LiveInput,
+        out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
+    ) -> Result<(), Stop> {
         match input {
             LiveInput::Media(LiveMedia::Audio(samples)) => {
                 send_mic_frame(out, now, mic_frame(&samples))?;

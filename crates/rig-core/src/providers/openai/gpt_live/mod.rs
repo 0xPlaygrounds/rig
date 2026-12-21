@@ -831,8 +831,6 @@ impl Voice for GptLive {
     }
 }
 
-type Output<W> = Tx<W, LiveEvent<GptLiveEvent>>;
-
 impl<W: LiveWire> Machine for GptLive<W> {
     type Link = W;
     type Command = LiveInput<GptLiveControl>;
@@ -842,13 +840,13 @@ impl<W: LiveWire> Machine for GptLive<W> {
         &mut self,
         now: Duration,
         input: Input<LiveInput<GptLiveControl>, W>,
-        out: &mut Output<W>,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<ControlFlow<()>, ProviderError> {
         let turn = self.advance(now, input, out);
         self.replies.finish_turn(turn, out)
     }
 
-    fn transport_failed(&mut self, out: &mut Output<W>) {
+    fn transport_failed(&mut self, out: &mut Tx<W, LiveEvent<GptLiveEvent>>) {
         let _ = self.replies.close_calls(CallClosed::MachineFailed, out);
     }
 
@@ -874,7 +872,7 @@ impl<W: LiveWire> GptLive<W> {
 
     fn append_audio(
         (chunk, stale_until): (bytes::Bytes, Option<Duration>),
-        out: &mut Output<W>,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<(), ProviderError> {
         let append = encode_audio_frame(
             r#"{"audio":""#,
@@ -888,7 +886,7 @@ impl<W: LiveWire> GptLive<W> {
         &mut self,
         now: Duration,
         input: Input<LiveInput<GptLiveControl>, W>,
-        out: &mut Output<W>,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<ControlFlow<()>, ProviderError> {
         let frame = match input {
             Input::Frame(_, frame) => frame,
@@ -962,12 +960,8 @@ impl<W: LiveWire> GptLive<W> {
             "session.started" if !std::mem::replace(&mut self.ready, true) => {
                 self.input_track.on_ready(now);
                 for item in std::mem::take(&mut self.backend_history) {
-                    send(
-                        out,
-                        ItemCreate {
-                            item: ResponseItem::Backend(&item),
-                        },
-                    )?;
+                    let item = ResponseItem::Backend(&item);
+                    send(out, ItemCreate { item })?;
                 }
                 let info = event
                     .session
@@ -1356,7 +1350,7 @@ impl<W: LiveWire> GptLive<W> {
         filter: TranscriptFilter,
         channel: &str,
         delta: crate::live::OptStr<'_>,
-        out: &mut Output<W>,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Option<FilteredFragment> {
         let filtered = filter_fragment(filter, delta.0.unwrap_or_default());
         if let TranscriptFilter::SoundTags { report: true, .. } = filter
@@ -1377,7 +1371,7 @@ impl<W: LiveWire> GptLive<W> {
     fn accept(
         &mut self,
         event: &GptLiveFrame<'_>,
-        out: &mut Output<W>,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
         matches: impl Fn(&PendingKind) -> bool,
     ) -> Result<Option<(CommandId, PendingKind)>, ProviderError> {
         let wire = event.client_event_id.as_str();
@@ -1402,7 +1396,7 @@ impl<W: LiveWire> GptLive<W> {
     fn accept_run(
         &mut self,
         event: &GptLiveFrame<'_>,
-        out: &mut Output<W>,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<Option<(CommandId, BackendTarget)>, ProviderError> {
         let run = |kind: &PendingKind| matches!(kind, PendingKind::RunBackend(_));
         let Some((cmd, PendingKind::RunBackend(resume))) = self.accept(event, out, run)? else {
@@ -1518,7 +1512,7 @@ impl<W: LiveWire> GptLive<W> {
         response: Option<&str>,
         event: BackendRound,
         run: Option<(CommandId, BackendTarget)>,
-        out: &mut Output<W>,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<BackendTarget, ProviderError> {
         use BackendTarget::{Delegation, Ignore, Provisional, Standalone};
         let mut terminal = event.terminal;
@@ -1643,7 +1637,7 @@ impl<W: LiveWire> GptLive<W> {
         &mut self,
         idx: usize,
         why: CallClosed,
-        out: &mut Output<W>,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<Option<String>, ProviderError> {
         let Some(entry) = self.pending_backend_delegations.remove(idx) else {
             return Ok(None);
@@ -1701,7 +1695,7 @@ impl<W: LiveWire> GptLive<W> {
         target: BackendTarget,
         response: Option<String>,
         id: String,
-        out: &mut Output<W>,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<(), ProviderError> {
         if let BackendTarget::Delegation(idx) = target
             && let Some(entry) = self.pending_backend_delegations.get_mut(idx)
@@ -1736,7 +1730,7 @@ impl<W: LiveWire> GptLive<W> {
         &mut self,
         error: &LiveError,
         native: Option<DecisionId>,
-        out: &mut Output<W>,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<(), ProviderError> {
         self.closing = None;
         self.item_errors = Receipts::default();
@@ -1780,7 +1774,7 @@ impl<W: LiveWire> GptLive<W> {
         &mut self,
         id: &DecisionId,
         checked_completion: bool,
-        out: &mut Output<W>,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<DecisionMatch, ProviderError> {
         let mut matches = self.settled_decisions.iter_mut().filter(|seen| {
             (id.delegation.is_some() && seen.delegation == id.delegation)
@@ -1818,7 +1812,7 @@ impl<W: LiveWire> GptLive<W> {
     fn finish_decision(
         &mut self,
         id: DecisionId,
-        out: &mut Output<W>,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<(), ProviderError> {
         self.finish_delegation(id.delegation.as_deref(), out)?;
         if id.delegation.is_some() || id.event.is_some() {
@@ -1830,7 +1824,7 @@ impl<W: LiveWire> GptLive<W> {
     fn finish_delegation(
         &mut self,
         name: Option<&str>,
-        out: &mut Output<W>,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<(), ProviderError> {
         if let Some(name) = name {
             self.pending_decisions.shift_remove(name);
@@ -1869,7 +1863,11 @@ impl<W: LiveWire> GptLive<W> {
 
     /// The reply the provider speaks in now. With `next`, a reply that was
     /// cut is not it: that one ends here.
-    fn speaking(&mut self, next: bool, out: &mut Output<W>) -> Result<u64, ProviderError> {
+    fn speaking(
+        &mut self,
+        next: bool,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
+    ) -> Result<u64, ProviderError> {
         let cut = |reply: &u64| next && self.replies.is_cut(*reply);
         if let Some(cut) = self.replies.open().filter(cut) {
             self.end(cut, ReplyEndReason::Cut, out)?;
@@ -1881,7 +1879,7 @@ impl<W: LiveWire> GptLive<W> {
         &mut self,
         reply: u64,
         why: ReplyEndReason,
-        out: &mut Output<W>,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<(), ProviderError> {
         self.quiet = 0;
         self.sounded = false;
@@ -1901,7 +1899,10 @@ impl<W: LiveWire> GptLive<W> {
             || !self.standalone_backend_calls.is_empty()
     }
 
-    fn maybe_release_held_reply(&mut self, out: &mut Output<W>) -> Result<(), ProviderError> {
+    fn maybe_release_held_reply(
+        &mut self,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
+    ) -> Result<(), ProviderError> {
         if self.held_for_backend
             && let Some(reply) = self.replies.open()
             && !self.waiting_for_backend(reply)
@@ -1914,7 +1915,11 @@ impl<W: LiveWire> GptLive<W> {
     /// One frame of the continuous output: sound begins a reply, configurable
     /// silence ends it (unless held for a pending backend delegation), and the
     /// first silence ends one that was cut.
-    fn hear(&mut self, data: bytes::Bytes, out: &mut Output<W>) -> Result<(), ProviderError> {
+    fn hear(
+        &mut self,
+        data: bytes::Bytes,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
+    ) -> Result<(), ProviderError> {
         // A frame of no bytes is neither sound nor silence.
         if data.is_empty() {
             return Ok(());
@@ -1984,7 +1989,7 @@ impl<W: LiveWire> GptLive<W> {
         event: &GptLiveFrame<'_>,
         native: Option<DecisionId>,
         parsed: ParsedProviderError,
-        out: &mut Output<W>,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<(), ProviderError> {
         let ParsedProviderError {
             code,
@@ -2076,7 +2081,7 @@ impl<W: LiveWire> GptLive<W> {
         &mut self,
         now: Duration,
         input: LiveInput<GptLiveControl>,
-        out: &mut Output<W>,
+        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<(), Stop> {
         use LiveInput::{Control, Media};
         let (command, control) = match input {
