@@ -40,12 +40,7 @@ async fn list_models_rejected_key_reports_api_error_with_context() {
                 .list_models()
                 .await
                 .expect_err("a bogus key must not list models");
-            assert_list_models_rejected_error(
-                &error,
-                400,
-                &["provider=gcp.gemini", "path=/v1beta/models", "status 400"],
-            )
-            .unwrap();
+            assert_list_models_rejected_error(&error, 400, "gcp.gemini", "/v1beta/models").unwrap();
         },
     )
     .await;

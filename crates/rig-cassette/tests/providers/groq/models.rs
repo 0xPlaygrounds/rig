@@ -31,17 +31,15 @@ async fn list_models_rejected_key_reports_api_error_with_context() -> Result<()>
                 .list_models()
                 .await
                 .expect_err("a bogus key must not list models");
-            let provider = format!("provider={}", GROQ.name);
-            assert_list_models_rejected_error(
-                &error,
-                401,
-                &[
-                    provider.as_str(),
-                    GROQ.quirks.models_path,
-                    "status 401",
-                    "Invalid API Key",
-                ],
-            )
+            let path = format!("/openai/v1{}", GROQ.quirks.models_path);
+            assert_list_models_rejected_error(&error, 401, GROQ.name, &path)?;
+            anyhow::ensure!(
+                error
+                    .provider_response_body()
+                    .is_some_and(|body| body.contains("Invalid API Key"))
+            );
+            anyhow::ensure!(!error.to_string().contains("Invalid API Key"));
+            Ok(())
         },
     )
     .await

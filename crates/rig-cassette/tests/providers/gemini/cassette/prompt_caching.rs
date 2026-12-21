@@ -252,12 +252,10 @@ async fn a_deleted_handle_reports_expired_rather_than_a_status_code() {
                  message has to survive: {message}"
             );
 
-            // The message has to name the handle — a run juggling several caches
-            // needs to know which one lapsed.
-            assert!(
-                error.to_string().contains(&cache.name),
-                "the error should name the handle: {error}"
-            );
+            // The handle identifies the expired cache without logging it or the reply.
+            let display = error.to_string();
+            assert!(!display.contains(name));
+            assert!(!display.contains("not found") && !display.contains("permission"));
         },
     )
     .await;

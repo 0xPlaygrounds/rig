@@ -29,11 +29,7 @@ async fn list_models_rejected_key_reports_api_error_with_context() -> Result<()>
                 .list_models()
                 .await
                 .expect_err("a bogus key must not list models");
-            assert_list_models_rejected_error(
-                &error,
-                401,
-                &["provider=mistral", "path=/v1/models", "status 401"],
-            )
+            assert_list_models_rejected_error(&error, 401, "mistral", "/v1/models")
         },
     )
     .await

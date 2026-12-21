@@ -20,6 +20,7 @@
 mod unit {
     use futures::StreamExt;
     use rig::completion::FinishReason;
+    use rig::error::ProviderError;
     use rig::message::AssistantContent;
 
     use rig::providers::gemini::{self, GeminiConfig};
@@ -49,9 +50,7 @@ mod unit {
         reasoning: usize,
         tool_calls: usize,
         unknowns: usize,
-        errors: usize,
-        /// The error items' messages, in order.
-        error_messages: Vec<String>,
+        errors: Vec<ProviderError>,
         response: Option<rig::completion::CompletionResponse>,
     }
 
@@ -77,8 +76,7 @@ mod unit {
             reasoning: 0,
             tool_calls: 0,
             unknowns: 0,
-            errors: 0,
-            error_messages: Vec::new(),
+            errors: Vec::new(),
             response: None,
         };
         while let Some(item) = stream.next().await {
@@ -98,10 +96,7 @@ mod unit {
                     rig::streaming::Item::Unknown(_) => run.unknowns += 1,
                     _ => {}
                 },
-                Err(error) => {
-                    run.errors += 1;
-                    run.error_messages.push(error.to_string());
-                }
+                Err(error) => run.errors.push(error),
             }
         }
         run.response = stream.finish().await.ok();
@@ -175,6 +170,32 @@ mod unit {
     const ERROR_FRAME: &str =
         r#"{"error":{"code":500,"message":"An internal error has occurred.","status":"INTERNAL"}}"#;
 
+    fn assert_provider_abort(run: &Run) {
+        let [error] = run.errors.as_slice() else {
+            panic!(
+                "expected one provider error, got {} errors",
+                run.errors.len()
+            );
+        };
+        assert_eq!(
+            error.provider_response_status(),
+            Some(http::StatusCode::INTERNAL_SERVER_ERROR)
+        );
+        assert_eq!(error.report().code.as_deref(), Some("INTERNAL"));
+        assert_eq!(
+            error.provider_response_json().expect("Gemini error"),
+            Some(serde_json::from_str(ERROR_FRAME).expect("error frame"))
+        );
+        let display = error.to_string();
+        assert!(
+            !display.contains("INTERNAL") && !display.contains("An internal error has occurred.")
+        );
+        assert!(
+            !display.contains("ended before the provider ended it"),
+            "not reported as a cut stream: {display}"
+        );
+    }
+
     #[tokio::test]
     async fn an_error_frame_after_text_is_the_providers_verdict_not_a_truncation() {
         let run = run(&[ANSWER, ERROR_FRAME]).await;
@@ -183,36 +204,22 @@ mod unit {
             run.unknowns, 0,
             "the envelope is a modeled frame, never skipped"
         );
-        assert_eq!(run.errors, 1, "one error item: the provider's");
+        assert_provider_abort(&run);
         assert!(run.response.is_none(), "no terminal record after an abort");
-        let message = &run.error_messages[0];
-        assert!(
-            message.contains("INTERNAL"),
-            "the envelope's status survives: {message}"
-        );
-        assert!(
-            message.contains("An internal error has occurred."),
-            "the envelope's message survives: {message}"
-        );
-        assert!(
-            !message.contains("ended before the provider ended it"),
-            "not reported as a cut stream: {message}"
-        );
     }
 
     #[tokio::test]
     async fn an_error_frame_alone_is_the_providers_verdict() {
         let run = run(&[ERROR_FRAME]).await;
         assert!(run.text.is_empty());
-        assert_eq!(run.errors, 1);
+        assert_provider_abort(&run);
         assert!(run.response.is_none());
-        assert!(run.error_messages[0].contains("INTERNAL"));
     }
 
     #[tokio::test]
     async fn frames_after_an_error_frame_are_not_read() {
         let run = run(&[ERROR_FRAME, ANSWER]).await;
-        assert_eq!(run.errors, 1);
+        assert_eq!(run.errors.len(), 1);
         assert!(run.text.is_empty(), "the abort is the wire's terminal");
     }
 
@@ -228,7 +235,8 @@ mod unit {
         .await;
 
         assert_eq!(
-            run.errors, 1,
+            run.errors.len(),
+            1,
             "the transport failure must reach the consumer"
         );
         // On this wire a finishReason is not proof the turn finished, so a
@@ -255,7 +263,11 @@ mod unit {
         ]))
         .await;
 
-        assert_eq!(run.errors, 1, "the transport failure reaches the consumer");
+        assert_eq!(
+            run.errors.len(),
+            1,
+            "the transport failure reaches the consumer"
+        );
         assert_eq!(run.text, "The answer is 42. Done.", "content still arrives");
         assert!(
             run.response.is_none(),
@@ -270,7 +282,8 @@ mod unit {
         let run = run(&[ANSWER, FAILURE, ANSWER, REAL_TERMINAL]).await;
 
         assert_eq!(
-            run.errors, 0,
+            run.errors.len(),
+            0,
             "a failure finish is a failed turn, not a stream error"
         );
         assert_eq!(

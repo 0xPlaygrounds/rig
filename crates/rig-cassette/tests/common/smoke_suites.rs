@@ -808,25 +808,21 @@ pub(crate) async fn run_embedding_error_preserves_body(model: impl Into<DynModel
 pub(crate) fn assert_list_models_rejected_error(
     error: &ProviderError,
     expected_status: u16,
-    expected_substrings: &[&str],
+    provider: &str,
+    path: &str,
 ) -> Result<()> {
     let ProviderError::ProviderResponse(response) = error else {
-        anyhow::bail!(
-            "a rejected listing must keep the provider's reply\nDisplay: {error}\nDebug: {error:#?}"
-        );
+        anyhow::bail!("a rejected listing must keep the provider's reply: {error}");
     };
-    let status_code = response.status.map(|status| status.as_u16());
+    anyhow::ensure!(response.status.map(|s| s.as_u16()) == Some(expected_status));
+    let route = format!("provider={provider} path={path}");
+    anyhow::ensure!(response.route.as_deref() == Some(route.as_str()));
+    anyhow::ensure!(!response.body.is_empty());
     let message = error.to_string();
+    anyhow::ensure!(message.contains(&format!("HTTP {expected_status}")));
     anyhow::ensure!(
-        status_code == Some(expected_status),
-        "unexpected status: {error:#?}"
+        !message.contains(provider) && !message.contains(path) && !message.contains(&response.body)
     );
-    for expected in expected_substrings {
-        anyhow::ensure!(
-            message.contains(expected),
-            "the error must carry {expected}; got {message}"
-        );
-    }
     Ok(())
 }
 

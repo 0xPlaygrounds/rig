@@ -129,11 +129,10 @@ async fn chat_completion_rejects_a_bogus_key_with_the_provider_body() {
                         .max_tokens(8))
                 .await
                 .expect_err("a rejected key is an error");
-            let rendered = error.to_string().to_lowercase();
-            assert!(
-                rendered.contains("authentication fails"),
-                "the provider's own 401 body survives: {rendered}"
-            );
+            assert_eq!(error.provider_response_status(), Some(http::StatusCode::UNAUTHORIZED));
+            let body = error.provider_response_body().expect("DeepSeek's 401 body");
+            assert!(body.to_lowercase().contains("authentication fails"));
+            assert!(!error.to_string().to_lowercase().contains("authentication fails"));
             Ok::<(), anyhow::Error>(())
         },
     )
