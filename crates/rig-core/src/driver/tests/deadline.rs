@@ -333,9 +333,13 @@ async fn launch_requires_remaining_budget() {
 
 #[tokio::test]
 async fn encode_error_ends_a_retry_but_leaves_a_primary_live_until_drop() {
-    for window in [BadHedge, BadRetry] {
+    let _isolation = crate::test_utils::scoped_tracing_subscriber_guard().await;
+    // The retry goes first and asserts nothing of the trace. Another test can
+    // have cached that nobody listens to the spans both of them open.
+    for window in [BadRetry, BadHedge] {
         let capture = TraceCapture::default();
         let _guard = tracing::subscriber::set_default(capture.subscriber());
+        tracing::callsite::rebuild_interest_cache();
         let pool = PermitPool::new(1);
         let case = Case::new(window, MS(99));
         let mut stream = case.stream(&pool);
