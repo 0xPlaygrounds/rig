@@ -4773,3 +4773,28 @@ fn a_cut_reply_can_pause_without_becoming_the_next_one() {
         );
     }
 }
+
+/// Work that is held for the backend must end however its response does.
+#[test]
+fn each_way_a_backend_response_ends_is_an_end() {
+    for end in ["completed", "failed", "incomplete", "cancelled"] {
+        let mut bench = holding_backend();
+        let _ = bench.told();
+        let kind = format!("response.{end}");
+        let event = json!({"type": kind, "response": {"id": "r", "output": []}});
+        bench.read([
+            json!({"type": "session.delegation.created",
+                "delegation": {"id": "work", "target": "responses", "response_id": "r"}}),
+            json!({"type": "response.event", "event": event}),
+        ]);
+        let told = bench.told();
+        let ended = |event: &LiveEvent<GptLiveEvent>| {
+            matches!(event, LiveEvent::Native(GptLiveEvent::Backend {
+                response: Some(id), event: BackendEvent::Lifecycle { kind: told, .. }, ..
+            }) if id == "r" && *told == kind)
+        };
+        assert!(told.iter().any(ended), "{told:?}");
+        let machine = bench.session.machine();
+        assert!(machine.pending_backend_delegations.is_empty(), "{end}");
+    }
+}
