@@ -3270,11 +3270,8 @@ fn replayed_ownership_cannot_readmit_a_completed_or_evicted_response() {
             [LiveEvent::Native(GptLiveEvent::Backend { .. })]
         ));
         let pending = &bench.session.machine().pending_backend_delegations;
-        assert!(!pending.iter().any(|d| d.id == "A"));
-        assert_eq!(
-            pending.front().map(|d| d.id.as_str()),
-            evict.then_some("d0")
-        );
+        assert!(!pending.iter().any(|d| &*d.id == "A"));
+        assert_eq!(pending.front().map(|d| &*d.id), evict.then_some("d0"));
     }
 }
 
@@ -3324,7 +3321,7 @@ fn conflicting_names_cannot_rebind_a_response_or_settle_either_owner() {
     assert!(pending.iter().all(|d| d.response_ids.len() == 1));
     bench.read([backend_failure("r")]);
     let pending = &bench.session.machine().pending_backend_delegations;
-    assert_eq!(pending.front().map(|d| d.id.as_str()), Some("B"));
+    assert_eq!(pending.front().map(|d| &*d.id), Some("B"));
 }
 
 #[test]

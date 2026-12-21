@@ -48,7 +48,7 @@
 use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::ops::ControlFlow;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use indexmap::IndexMap;
@@ -103,7 +103,6 @@ enum DecisionMatch {
 
 /// Kind of in-flight receipted command, stored inside the bounded [`Receipts`]
 /// table so eviction, timeout, refusal, and ack-kind matching stay unified.
-#[derive(Clone, Debug, Eq, PartialEq)]
 enum PendingKind {
     Close,
     Text,
@@ -113,8 +112,9 @@ enum PendingKind {
     Mute(bool),
     Update,
     BackendItem,
-    /// Only a delegation ready to resume at admission can own the run.
-    RunBackend(Option<String>),
+    /// Only a delegation ready to resume at admission can own the run. This is
+    /// that very delegation, never a later one of its name.
+    RunBackend(Option<Weak<str>>),
 }
 
 /// Validate a single GPT Live URL resource identifier (`session_id`, `call`).
@@ -198,7 +198,7 @@ impl OpenAIConfig {
 /// delegations, tool rounds, failures, and resumed turns settle independently.
 #[derive(Clone, Debug, Default)]
 struct BackendDelegation {
-    id: String,
+    id: Arc<str>,
     /// Rounds in binding order for retirement.
     response_ids: IndexMap<String, BackendRound>,
     waiting_calls: Vec<String>,
@@ -1106,7 +1106,7 @@ impl<W: LiveWire> GptLive<W> {
                             let pending = &mut self.pending_backend_delegations;
                             let idx = pending.len();
                             pending.push_back(BackendDelegation {
-                                id: call.to_owned(),
+                                id: call.into(),
                                 ..BackendDelegation::default()
                             });
                             idx
@@ -1264,12 +1264,16 @@ impl<W: LiveWire> GptLive<W> {
             | "session.muted"
             | "session.unmuted" => {
                 let muted = kind.ends_with(".muted");
-                self.accept(&event, out, |k| *k == PendingKind::Mute(muted))?;
+                self.accept(
+                    &event,
+                    out,
+                    |k| matches!(k, PendingKind::Mute(m) if *m == muted),
+                )?;
                 out.emit(LiveEvent::Native(GptLiveEvent::Muted(muted)))?;
             }
             "session.updated" => {
                 let command = self
-                    .accept(&event, out, |k| *k == PendingKind::Update)?
+                    .accept(&event, out, |k| matches!(k, PendingKind::Update))?
                     .map(|(command, _)| command);
                 let snapshot = event.session.and_then(decode_session_snapshot);
                 if command.is_some() || snapshot.is_some() {
@@ -1326,7 +1330,7 @@ impl<W: LiveWire> GptLive<W> {
                 raw = accepted.is_none() && kind == "response.item.created";
             }
             "session.closed" => {
-                self.accept(&event, out, |kind| *kind == PendingKind::Close)?;
+                self.accept(&event, out, |kind| matches!(kind, PendingKind::Close))?;
                 let reason = event.reason.into_owned();
                 let close_err = LiveError::Closed {
                     code: 1000,
@@ -1412,7 +1416,7 @@ impl<W: LiveWire> GptLive<W> {
     fn delegation_index(&self, name: &str) -> Option<usize> {
         self.pending_backend_delegations
             .iter()
-            .position(|d| d.id == name)
+            .position(|d| *d.id == *name)
     }
 
     fn accept_run(
@@ -1424,7 +1428,10 @@ impl<W: LiveWire> GptLive<W> {
         let Some((cmd, PendingKind::RunBackend(resume))) = self.accept(event, out, run)? else {
             return Ok(None);
         };
-        let owner = resume.and_then(|id| self.delegation_index(&id));
+        let owner = resume.and_then(|run| run.upgrade()).and_then(|id| {
+            let mut pending = self.pending_backend_delegations.iter();
+            pending.position(|d| Arc::ptr_eq(&d.id, &id))
+        });
         let target = owner.map_or(BackendTarget::Standalone, BackendTarget::Delegation);
         Ok(Some((cmd, target)))
     }
@@ -1467,7 +1474,7 @@ impl<W: LiveWire> GptLive<W> {
             .enumerate()
             .find_map(|(idx, owner)| {
                 let round = owner.response_ids.get(id)?;
-                let conflict = delegation.is_some_and(|name| owner.id != name)
+                let conflict = delegation.is_some_and(|name| *owner.id != *name)
                     || (!failed && round.terminal == BackendTerminal::Completed);
                 Some(if conflict { Ignore } else { Delegation(idx) })
             })
@@ -1517,11 +1524,11 @@ impl<W: LiveWire> GptLive<W> {
         Ok(round)
     }
 
-    fn pending_runs(&self) -> impl DoubleEndedIterator<Item = (CommandId, Option<&str>)> {
+    fn pending_runs(&self) -> impl DoubleEndedIterator<Item = (CommandId, Option<Arc<str>>)> {
         self.receipts
             .pending()
             .filter_map(|(cmd, kind)| match kind {
-                PendingKind::RunBackend(name) => Some((cmd, name.as_deref())),
+                PendingKind::RunBackend(run) => Some((cmd, run.as_ref().and_then(Weak::upgrade))),
                 _ => None,
             })
     }
@@ -1545,7 +1552,7 @@ impl<W: LiveWire> GptLive<W> {
                 || self.settled_backend_calls.iter().any(owns)
         };
         if let (Some(name), Some((_, target))) = (delegation, run)
-            && !matches!(target, Delegation(i) if pending.get(i).is_some_and(|d| d.id == name))
+            && !matches!(target, Delegation(i) if pending.get(i).is_some_and(|d| *d.id == *name))
         {
             return Ok(Ignore);
         }
@@ -1564,7 +1571,7 @@ impl<W: LiveWire> GptLive<W> {
             && pending.len() == 1
             && pending.front().is_some_and(|d| {
                 self.pending_runs()
-                    .all(|(_, name)| name == Some(d.id.as_str()))
+                    .all(|(_, owner)| owner.is_some_and(|id| Arc::ptr_eq(&id, &d.id)))
             })
             && !tools()
         {
@@ -1664,14 +1671,6 @@ impl<W: LiveWire> GptLive<W> {
         let Some(entry) = self.pending_backend_delegations.remove(idx) else {
             return Ok(None);
         };
-        // Keep the command receiptable, but never resume a later owner of this name.
-        for kind in self.receipts.metadata_mut() {
-            if let PendingKind::RunBackend(resume) = kind
-                && resume.as_ref() == Some(&entry.id)
-            {
-                *resume = None;
-            }
-        }
         for call in &entry.waiting_calls {
             self.replies.cancel(call, why.clone(), out)?;
         }
@@ -1682,7 +1681,7 @@ impl<W: LiveWire> GptLive<W> {
         for id in entry.response_ids.into_keys() {
             self.end_response(id, ResponseEnd::Retired);
         }
-        Ok(Some(entry.id))
+        Ok(Some(entry.id.to_string()))
     }
 
     /// Replacement never refreshes FIFO order. At most one additional entry
@@ -1763,9 +1762,12 @@ impl<W: LiveWire> GptLive<W> {
         }
         // Each queue has unique names. Keep only the first occurrence across queues.
         self.pending_backend_delegations
-            .retain(|d| !self.pending_decisions.contains_key(&d.id));
+            .retain(|d| !self.pending_decisions.contains_key(&*d.id));
         let decisions = self.pending_decisions.drain(..).map(|(id, _)| id);
-        let backend = self.pending_backend_delegations.drain(..).map(|d| d.id);
+        let backend = self
+            .pending_backend_delegations
+            .drain(..)
+            .map(|d| d.id.to_string());
         let first = native.map(|id| id.delegation);
         let rest = decisions
             .chain(backend)
@@ -2294,7 +2296,7 @@ impl<W: LiveWire> GptLive<W> {
                         && owner.waiting_calls.is_empty()
                         && !owner.settled_calls.is_empty()
                 });
-                PendingKind::RunBackend(resume.map(|d| d.id.clone()))
+                PendingKind::RunBackend(resume.map(|d| Arc::downgrade(&d.id)))
             }
             Cut { .. } | Close => return Ok(()),
         };
