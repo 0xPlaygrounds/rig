@@ -356,39 +356,50 @@ fn elide_old_screenshots(
 /// Replaces older `desktop` and `screen` image blocks beyond `keep` with a one-line text
 /// marker while preserving entry IDs, order, and all non-desktop images.
 pub fn elide_conversation_screenshots(history: &mut Conversation, keep: usize) {
-    let desktop = |name: &str| matches!(name, DESKTOP_TOOL | SCREEN_TOOL);
-    let count = |message: &Message| {
-        message
-            .results()
-            .filter(|result| desktop(result.name.as_str()))
-            .flat_map(|result| &result.content)
-            .filter(|part| matches!(part, ToolResultContent::Image(_)))
-            .count()
-    };
-    let total: usize = history.entries().map(|entry| count(entry.message)).sum();
-    let mut omit = total.saturating_sub(keep);
-    if omit == 0 {
+    const OMITTED: &str = "[earlier hidden-desktop screenshot omitted to save context]";
+    let tools = [DESKTOP_TOOL, SCREEN_TOOL];
+    let reports = tools.map(|name| Author::rig().titled(name));
+    // Keep positions, not the images. A detached screenshot is a direct
+    // attachment; a foreground one has an offset within its tool result.
+    let mut shots = Vec::new();
+    for entry in history.entries() {
+        let Message::User { content } = entry.message else {
+            continue;
+        };
+        let detached = entry.author.is_some_and(|a| reports.contains(a));
+        for (block, item) in content.iter().enumerate() {
+            match item {
+                UserContent::Image(_) if detached => shots.push((entry.index, block, None)),
+                UserContent::ToolResult(r) if tools.contains(&r.name.as_str()) => {
+                    for (at, part) in r.content.iter().enumerate() {
+                        if matches!(part, ToolResultContent::Image(_)) {
+                            shots.push((entry.index, block, Some(at)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if shots.len() <= keep {
         return;
     }
+    shots.truncate(shots.len() - keep);
+    let mut edits = shots.into_iter().peekable();
     history.edit_each(Author::plugin(PLUGIN_NAME), |entry| {
-        if omit == 0 || count(entry.message) == 0 {
+        if edits.peek()?.0 != entry.index {
             return None;
         }
         let Message::User { mut content } = entry.message.clone() else {
             return None;
         };
-        for item in &mut content {
-            if let UserContent::ToolResult(result) = item
-                && desktop(result.name.as_str())
-            {
-                for part in &mut result.content {
-                    if omit > 0 && matches!(part, ToolResultContent::Image(_)) {
-                        *part = ToolResultContent::text(
-                            "[earlier hidden-desktop screenshot omitted to save context]",
-                        );
-                        omit -= 1;
-                    }
+        while let Some((_, block, at)) = edits.next_if(|edit| edit.0 == entry.index) {
+            match (content.get_mut(block)?, at) {
+                (item, None) => *item = UserContent::text(OMITTED),
+                (UserContent::ToolResult(r), Some(i)) => {
+                    *r.content.get_mut(i)? = ToolResultContent::text(OMITTED)
                 }
+                _ => return None,
             }
         }
         Some(Message::User { content })

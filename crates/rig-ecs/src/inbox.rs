@@ -747,7 +747,7 @@ pub(crate) fn message_kind(message: &Incoming) -> (HandlerKey, EffectKind) {
 /// and answers it as delivered, [`DeliveredIn`] the turn `into` names, if
 /// any. Each goes in as a user message of its own by its author: its parts
 /// in order, each attachment the model of `connection` takes and each text
-/// trimmed, the first text headed by its author's line when it is not the
+/// trimmed except literal host output. The first text is headed by its author when not the
 /// user's own. The author is kept, and logged, unless it is the plain
 /// user, so a user's message with a title keeps it.
 pub(crate) fn deliver<'a>(
@@ -765,7 +765,10 @@ pub(crate) fn deliver<'a>(
         for part in &message.parts {
             match part {
                 MessagePart::Text(text) => {
-                    let text = text.trim();
+                    let text = match message.author.kind {
+                        AuthorKind::Rig if message.literal => text.as_str(),
+                        _ => text.trim(),
+                    };
                     let text = match header.take() {
                         Some(header) if text.is_empty() => header,
                         Some(header) => format!("{header}\n{text}"),

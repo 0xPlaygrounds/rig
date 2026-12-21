@@ -92,7 +92,7 @@ fn check_images(vision: bool) {
         let image = ToolResultContent::image_base64(data.clone(), Some(ImageMediaType::PNG), None);
         let mut parts = vec![image];
         if mixed {
-            parts.insert(0, ToolResultContent::text("before"));
+            parts.insert(0, ToolResultContent::text("    before  "));
             parts.push(ToolResultContent::json(serde_json::json!({"after":1})));
         }
         let output = need!(ToolOutput::content(parts).ok());
@@ -166,7 +166,7 @@ fn check_images(vision: bool) {
         if mixed {
             assert!(
                 body == [
-                    UserContent::text("before"),
+                    UserContent::text("    before  "),
                     expected,
                     UserContent::text(r#"{"after":1}"#)
                 ]

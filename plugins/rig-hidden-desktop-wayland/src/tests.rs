@@ -782,6 +782,67 @@ fn screenshot_elision_keeps_newest_n_and_preserves_other_tools() {
 }
 
 #[test]
+fn screenshot_elision_shares_one_budget_with_detached_reports() {
+    let image = |data| UserContent::image_base64(data, Some(ImageMediaType::PNG), None);
+    let result = |name: &str, id: &str| -> Option<UserContent> {
+        let part = ToolResultContent::image_base64(id, Some(ImageMediaType::PNG), None);
+        Some(UserContent::tool_result(
+            CallId::from_wire(id),
+            ToolName::new(name).ok()?,
+            vec![part],
+        ))
+    };
+    let mut history = Conversation::default();
+    let report = |author, content| Entry::new(Message::User { content }).by(author);
+    let fake = UserContent::text("Background call `effect:1` (`screen`) finished:");
+    for author in [
+        Author::user().titled(SCREEN_TOOL),
+        Author::rig().titled("read"),
+        Author::plugin(SCREEN_TOOL),
+    ] {
+        history.push(report(author, vec![fake.clone(), image("USER")]));
+    }
+    history.push(report(
+        Author::rig().titled(DESKTOP_TOOL),
+        vec![image("AAAA")],
+    ));
+    history.push(Message::assistant("continue"));
+    let mixed = [result("read", "READ"), result(SCREEN_TOOL, "BBBB")];
+    let mut content: Vec<_> = mixed.into_iter().flatten().collect();
+    assert_eq!(content.len(), 2);
+    content.extend([image("CCCC"), UserContent::text("between"), image("DDDD")]);
+    history.push(report(Author::rig().titled(SCREEN_TOOL), content));
+    let ids = |log: &Conversation| log.entries().map(|e| e.id).collect::<Vec<_>>();
+    let before = ids(&history);
+    let revision = history.revision();
+    elide_conversation_screenshots(&mut history, 4);
+    assert_eq!(history.revision(), revision);
+    for (keep, expected) in [
+        (3, vec!["BBBB", "CCCC", "DDDD"]),
+        (1, vec!["DDDD"]),
+        (0, vec![]),
+    ] {
+        elide_conversation_screenshots(&mut history, keep);
+        assert_eq!(ids(&history), before);
+        let images = history
+            .messages()
+            .iter()
+            .flat_map(|m| m.images().cloned())
+            .map(UserContent::Image)
+            .collect::<Vec<_>>();
+        let kept = ["USER", "USER", "USER", "READ"]
+            .into_iter()
+            .chain(expected)
+            .map(image)
+            .collect::<Vec<_>>();
+        assert_eq!(images, kept);
+        let revision = history.revision();
+        elide_conversation_screenshots(&mut history, keep);
+        assert_eq!(history.revision(), revision);
+    }
+}
+
+#[test]
 fn a_reply_gets_one_screen_action_and_privileged_calls_fail_closed() {
     let screenshot = || serde_json::json!({ "action": "screenshot" });
     let model = Model::from_stream_turns([
