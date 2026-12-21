@@ -11,7 +11,7 @@ use rig_core::live::{
     CommandId, LiveControl, LiveError, LiveEvent, LiveSetup, MAX_PENDING_RECEIPTS, Receipt,
 };
 use rig_core::providers::openai::OpenAIConfig;
-use rig_core::providers::openai::gpt_live::GptLive;
+use rig_core::providers::openai::gpt_live::{GptLive, ItemReceipts};
 use rig_core::session::{Clock as SessionClock, LinkSession};
 use rig_http::tungstenite::TungsteniteClient;
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
@@ -93,7 +93,9 @@ async fn receipts_correlate_out_of_order_by_id_and_timeout_on_deadline() -> Resu
         let session_clock = FakeClock(clock.clone());
         let config = OpenAIConfig::new("sk-test").with_base_url(format!("{}/v1", fake.http_url()));
         let mut session = LinkSession::open(
-            GptLive::new(setup()).with_receipt_deadline(deadline),
+            GptLive::new(setup())
+                .with_item_receipts(ItemReceipts::Tagged)
+                .with_receipt_deadline(deadline),
             &Sockets::new(TungsteniteClient::new()),
             config.live_socket()?,
         );
@@ -274,7 +276,9 @@ async fn pending_receipts_are_bounded_and_custom_prefix_isolates_wire_ids() -> R
     let session_clock = FakeClock(clock);
     let config = OpenAIConfig::new("sk-test").with_base_url(format!("{}/v1", fake.http_url()));
     let mut session = LinkSession::open(
-        GptLive::new(setup()).with_command_prefix("sb"),
+        GptLive::new(setup())
+            .with_item_receipts(ItemReceipts::Tagged)
+            .with_command_prefix("sb"),
         &Sockets::new(TungsteniteClient::new()),
         config.live_socket()?,
     );
@@ -321,7 +325,9 @@ async fn pending_receipts_are_bounded_and_custom_prefix_isolates_wire_ids() -> R
 
     // Pure machine check: filling MAX_PENDING_RECEIPTS with a finite deadline
     // refuses the next command with a typed error.
-    let mut machine = GptLive::new(setup()).with_receipt_deadline(Some(Duration::from_secs(5)));
+    let mut machine = GptLive::new(setup())
+        .with_item_receipts(ItemReceipts::Tagged)
+        .with_receipt_deadline(Some(Duration::from_secs(5)));
     let mut tx = rig_core::session::Tx::<
         rig_core::live::LiveSocket,
         LiveEvent<rig_core::providers::openai::gpt_live::GptLiveEvent>,
@@ -393,7 +399,7 @@ async fn pending_receipts_are_bounded_and_custom_prefix_isolates_wire_ids() -> R
 
     // With receipt_deadline: None, sending past MAX_PENDING_RECEIPTS evicts the
     // oldest untimed entry instead of wedging the session permanently.
-    let mut untimed = GptLive::new(setup());
+    let mut untimed = GptLive::new(setup()).with_item_receipts(ItemReceipts::Tagged);
     let mut untimed_tx = rig_core::session::Tx::<
         rig_core::live::LiveSocket,
         LiveEvent<rig_core::providers::openai::gpt_live::GptLiveEvent>,
@@ -457,7 +463,9 @@ async fn staggered_receipt_deadlines_rearm_and_noncanonical_ids_never_correlate(
     let session_clock = FakeClock(clock.clone());
     let config = OpenAIConfig::new("sk-test").with_base_url(format!("{}/v1", fake.http_url()));
     let mut session = LinkSession::open(
-        GptLive::new(setup()).with_receipt_deadline(Some(Duration::from_millis(500))),
+        GptLive::new(setup())
+            .with_item_receipts(ItemReceipts::Tagged)
+            .with_receipt_deadline(Some(Duration::from_millis(500))),
         &Sockets::new(TungsteniteClient::new()),
         config.live_socket()?,
     );

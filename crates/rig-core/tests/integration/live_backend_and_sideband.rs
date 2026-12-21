@@ -117,7 +117,6 @@ async fn responses_backend_tool_round_routes_via_response_item_create_without_de
         // ToolResult MUST be sent as `response.item.create` (NOT commentary!)
         .expect(json!({
             "type": "response.item.create",
-            "client_event_id": "c-1",
             "item": {
                 "type": "function_call_output",
                 "call_id": "fc_save_1",
@@ -125,8 +124,7 @@ async fn responses_backend_tool_round_routes_via_response_item_create_without_de
             }
         }))
         .send([json!({
-            "type": "response.item.created",
-            "client_event_id": "c-1"
+            "type": "response.item.created"
         })])
         // RunBackend MUST send `response.create`
         .expect(json!({
@@ -283,7 +281,7 @@ async fn responses_backend_tool_round_routes_via_response_item_create_without_de
         }
     }
 
-    ensure!(saw_tool_ack, "expected receipt for response.item.create");
+    ensure!(!saw_tool_ack, "an untagged item must not settle a command");
     ensure!(saw_run_ack, "expected receipt for response.create");
     ensure!(saw_text_delta, "expected BackendEvent::TextDelta");
     ensure!(events.iter().any(|ev| matches!(
@@ -306,6 +304,7 @@ async fn responses_backend_tool_round_routes_via_response_item_create_without_de
         .iter()
         .find(|f| f.value.get("type").and_then(Value::as_str) == Some("response.item.create"))
         .ok_or_else(|| anyhow::anyhow!("missing recorded response.item.create"))?;
+    ensure!(item_create.value.get("client_event_id").is_none());
     ensure!(
         item_create.value.get("delegation_id").is_none(),
         "response.item.create must NOT carry delegation_id: {}",

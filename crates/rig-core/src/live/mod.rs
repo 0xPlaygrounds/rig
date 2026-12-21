@@ -1,6 +1,6 @@
 //! The vocabulary of a live voice session: what an app asks ([`LiveInput`],
-//! split into high-frequency [`LiveMedia`] and receipt-correlated
-//! [`LiveControl`]) and is told ([`LiveEvent`]), audio as chunks placed in the
+//! split into high-frequency [`LiveMedia`] and [`LiveControl`] with a
+//! [`CommandId`]) and is told ([`LiveEvent`]), audio as chunks placed in the
 //! reply they belong to, and the setup every provider's machine reads. A
 //! provider's machine on a wire that carries audio in its events is a [`Voice`]:
 //! an app written against these types runs on any of them. This module names no
@@ -947,7 +947,8 @@ impl<M: LiveMachine> LinkSession<M> {
     }
 
     /// Step the live machine with a control command and return its [`CommandId`]
-    /// if the session remains open. Built-in machines refuse further receipted
+    /// if the session remains open. Not every command receives a provider
+    /// acknowledgment. Built-in machines refuse further receipted
     /// commands once a receipted command with id `u64::MAX` has been queued.
     /// The ID correlates events, not acceptance: even a local refusal can
     /// return `Continue(id)` with a queued [`LiveEvent::Refused`].

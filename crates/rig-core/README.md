@@ -374,7 +374,7 @@ refusal, use `call`: a typed leaf rejects it rather than inventing an answer.
 
 `rig_core::live` is the vocabulary of a live voice session: an app sends
 `LiveInput` (`LiveMedia` for microphone/track audio and `LiveControl` for
-receipt-correlated text, cuts, tool results, and close via
+text, cuts, tool results, and close via
 `LinkSession::media` / `LinkSession::control`) and reads `LiveEvent` (what was
 heard and said, a reply's audio as `AudioChunk`s placed in their reply, tool
 calls, command receipts, how each reply ended, the provider's errors). Each
@@ -452,6 +452,21 @@ The same names differ in reach by provider: GPT Live takes text only with a
 Responses backend, names no tool in its call, and reports no start of
 speech; Gemini Live reports the person only when it interrupts a reply. The
 examples in `examples/live_voice` speak a WAV file and write the answer to one.
+
+GPT Live starts a Responses backend with settings under `delegation.responses`.
+For custom routes that expect flat settings, call `with_flat_responses_startup()`.
+This does not change item receipts or the flat backend patches in `session.update`.
+Verify your route's patch schema before using those patches.
+
+GPT Live sends `Text`, `GptLiveControl::BackendItem` and backend tool results
+as `response.item.create`. By default these queue without `client_event_id`.
+Do not wait for `Accepted` or infer delivery from an item event. With a receipt
+deadline, the machine refuses these commands locally (`LiveError::Unsupported`)
+unless you choose a policy. Use `with_item_receipts(ItemReceipts::Unconfirmed)`
+to queue unconfirmed items while keeping deadlines on other commands. Use
+`ItemReceipts::Tagged` only on routes that accept and echo `client_event_id`
+on item creation. Check `item_receipts()` for the effective policy (`None` means
+local refusal). Client delegation tool results still use tagged commentary.
 
 ### Over WebRTC
 

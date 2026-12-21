@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json, value::RawValue};
 
 use super::types::{
     ClientPermissions, ContextChannel, DecisionItem, DecisionItemPart, DecisionItemRole,
-    DecisionSource, Delegation, Patch, Permissions, ResponsesBackend, SessionPatch,
+    DecisionSource, Delegation, ItemReceipts, Patch, Permissions, ResponsesBackend, SessionPatch,
     SessionSnapshot, TransportEvent,
 };
 use crate::completion::{Reasoning, ToolDefinition};
@@ -34,6 +34,8 @@ use crate::providers::openai::wire::Route;
 pub(super) struct GptConfig {
     pub(super) delegation: Arc<Delegation>,
     pub(super) decision_source_limit: usize,
+    pub(super) item_receipts: Option<ItemReceipts>,
+    pub(super) flat_responses_startup: bool,
     pub(super) client: Option<ClientPermissions>,
     pub(super) store: Option<bool>,
 }
@@ -405,10 +407,7 @@ fn delegation_fields(
 }
 
 fn encode_responses_backend(backend: &ResponsesBackend) -> Result<Value, SetupError> {
-    let mut fields = set_fields([
-        ("type", Some("responses".into())),
-        ("model", Some(backend.model.clone().into())),
-    ]);
+    let mut fields = set_fields([("model", Some(backend.model.clone().into()))]);
     fields.extend(delegation_fields([
         backend.instructions.clone().map(Value::String),
         (!backend.tools.is_empty())
@@ -454,7 +453,15 @@ fn encode_delegation(setup: &LiveSetup, config: &GptConfig) -> Result<Option<Val
                 "questions": Value::Array(encoded),
             }))
         }
-        Delegation::Responses(backend) => encode_responses_backend(backend).map(Some),
+        Delegation::Responses(backend) => {
+            let responses = encode_responses_backend(backend)?;
+            let delegation = if config.flat_responses_startup {
+                merged(object! {"type": "responses"}, Some(responses))
+            } else {
+                object! {"type": "responses", "responses": responses}
+            };
+            Ok(Some(delegation))
+        }
     }
 }
 

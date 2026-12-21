@@ -13,7 +13,7 @@ use rig_core::live::{
     LiveSetup,
 };
 use rig_core::providers::openai::OpenAIConfig;
-use rig_core::providers::openai::gpt_live::{GptLive, GptLiveEvent};
+use rig_core::providers::openai::gpt_live::{GptLive, GptLiveEvent, ItemReceipts};
 use rig_core::session::{Clock as SessionClock, LinkSession};
 use rig_http::tungstenite::TungsteniteClient;
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
@@ -81,7 +81,7 @@ async fn default_gpt_live_policy_survives_four_classes_and_ends_on_unknown() -> 
     let session_clock = FakeClock(clock);
     let config = OpenAIConfig::new("sk-test").with_base_url(format!("{}/v1", fake.http_url()));
     let mut session = LinkSession::open(
-        GptLive::new(setup()),
+        GptLive::new(setup()).with_item_receipts(ItemReceipts::Tagged),
         &Sockets::new(TungsteniteClient::new()),
         config.live_socket()?,
     );
@@ -195,7 +195,7 @@ async fn default_gpt_live_policy_survives_four_classes_and_ends_on_unknown() -> 
     let session_clock = FakeClock(clock);
     let config = OpenAIConfig::new("sk-test").with_base_url(format!("{}/v1", fake.http_url()));
     let mut session = LinkSession::open(
-        GptLive::new(setup()),
+        GptLive::new(setup()).with_item_receipts(ItemReceipts::Tagged),
         &Sockets::new(TungsteniteClient::new()),
         config.live_socket()?,
     );

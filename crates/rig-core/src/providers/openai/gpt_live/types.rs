@@ -65,7 +65,7 @@ pub struct ResponsesBackend {
     pub reasoning_summary: Option<String>,
     /// Output verbosity level for backend replies.
     pub verbosity: Option<Verbosity>,
-    /// Extra JSON object merged over the encoded backend delegation payload.
+    /// Extra JSON merged into the startup backend settings (`delegation.responses` by default).
     pub extra: Option<Value>,
 }
 
@@ -287,8 +287,9 @@ pub enum Patch<T> {
 
 /// Mid-session patch sent via [`GptLiveControl::Update`].
 ///
-/// Updates the backend Responses delegation settings, the voice's own
-/// instructions and voice, and optional extra fields.
+/// Updates the voice's own instructions, voice, and optional extra fields.
+/// Backend patches use flat `session.delegation` fields. Check your route's
+/// update schema before using them. Startup defaults to `delegation.responses`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SessionPatch {
     /// Backend instructions patch.
@@ -417,6 +418,16 @@ pub struct SessionSnapshot {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// Receipt policy for interactive `response.item.create` commands.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ItemReceipts {
+    /// Queue without a wire id, receipt or timeout, even with a deadline.
+    Unconfirmed,
+    /// Send `client_event_id` and require an exact echo for acceptance.
+    /// Use only on routes that support this field, not OpenAI GPT Live.
+    Tagged,
+}
+
 /// GPT Live–specific control commands sent via
 /// [`LinkSession::native`](crate::session::LinkSession::native) or
 /// [`LiveControl::Native`](crate::live::LiveControl::Native).
@@ -445,7 +456,8 @@ pub enum GptLiveControl {
     /// Request a resolved [`SessionSnapshot`] via [`GptLiveEvent::Described`].
     Describe,
     /// Append an input item directly to the Responses backend
-    /// (`response.item.create`, without `delegation_id`).
+    /// (`response.item.create`, without `delegation_id`). See
+    /// [`GptLive::with_item_receipts`](super::GptLive::with_item_receipts).
     BackendItem(Value),
     /// Trigger a Responses backend turn (`response.create`) without holding the
     /// voice's speech.
