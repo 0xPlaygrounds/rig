@@ -392,15 +392,15 @@ async fn jev_restores_distribution_score_and_mixed_boolean_invariants() -> anyho
         .with_endpoint(server.url("/bad_score"))
         .connect(rig_reqwest::ReqwestClient::default())
         .evaluation();
-    let raw_req = DecisionRequest::new(
-        "s",
-        vec![Question::score(
-            Some("s".into()),
-            "rate",
-            vec![ScoreLevel::new(10), ScoreLevel::new(20)],
-        )],
-    );
-    ensure!(model.call(raw_req).await.is_err());
+    let labelled = |at| ScoreLevel::new(at).with_label("name");
+    for levels in [
+        vec![ScoreLevel::new(10), ScoreLevel::new(20)],
+        vec![labelled(0), labelled(1)],
+    ] {
+        let rate = Question::score(Some("s".into()), "rate", levels);
+        let reply = model.call(DecisionRequest::new("s", vec![rate])).await;
+        ensure!(matches!(reply, Err(ProviderError::Request(_))));
+    }
 
     // Mixed [true, "ASK"] choice resolves "true" back to Boolean(true) on Jev.
     let mixed = server

@@ -69,7 +69,7 @@ pub struct QuestionOutcome {
 }
 
 impl Decisions {
-    /// Decode a named batch with positional score rubrics and ordered probability rows.
+    /// Decode a named batch with ordered probability rows.
     /// Unlike the ordinary strict call, a bad answer does not discard valid siblings.
     ///
     /// # Errors
@@ -78,7 +78,7 @@ impl Decisions {
         questions: &[Question],
         payload: &[u8],
     ) -> Result<DecisionResponse<Vec<QuestionOutcome>>, ProviderError> {
-        validate_questions(questions, true).map_err(|(_, err)| err)?;
+        validate_questions(questions).map_err(|(_, err)| err)?;
         decode_reply(payload, |rows| {
             let framing = || decode_error("answers", "expected_unique_named_batch");
             if rows.len() != questions.len() {
@@ -159,14 +159,13 @@ impl Wire for Decisions {
         if self.model.trim().is_empty() {
             return Err(EncodeError::request("decisions model must be nonempty"));
         }
-        validate_questions(&request.questions, false)
-            .map_err(|(_, err)| EncodeError::request(err))?;
+        validate_questions(&request.questions).map_err(|(_, err)| EncodeError::request(err))?;
         let uri = decisions_uri(&self.provider.base_url)?;
         let input = encode_input(request.input)?;
         let questions = request
             .questions
             .into_iter()
-            .map(|q| encode_question(q, false))
+            .map(encode_question)
             .collect::<Result<_, _>>()?;
         let mut body = set_fields([
             ("model", Some(self.model.clone().into())),
@@ -285,33 +284,17 @@ fn encode_message(message: DecisionMessage) -> Value {
     object! {"role": "user", "content": content}
 }
 
-pub(super) fn validate_questions(
-    questions: &[Question],
-    positional: bool,
-) -> Result<(), (&str, ProviderError)> {
+pub(super) fn validate_questions(questions: &[Question]) -> Result<(), (&str, ProviderError)> {
     crate::decision::validate_questions(questions, |question| {
         validate_question(question)?;
-        if positional && let Question::Score { levels, .. } = question {
-            for (at, level) in (0_i64..).zip(levels) {
-                let valid = level
-                    .description
-                    .as_ref()
-                    .and_then(Value::as_object)
-                    .is_some_and(|row| {
-                        row.get("label")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| !s.trim().is_empty())
-                            && row.get("description").is_none_or(Value::is_string)
-                            && row
-                                .keys()
-                                .all(|key| matches!(key.as_str(), "label" | "description"))
-                    });
-                if level.value != at || !valid {
-                    return Err(ProviderError::request(
-                        "expected labelled score levels in position order from zero",
-                    ));
-                }
-            }
+        if let Question::Score { levels, .. } = question
+            && levels.iter().any(|level| {
+                level.label.is_some() && level.description.as_ref().is_some_and(|d| !d.is_string())
+            })
+        {
+            return Err(ProviderError::request(
+                "OpenAI describes labelled score levels with text",
+            ));
         }
         if matches!(
             question,
@@ -329,7 +312,7 @@ pub(super) fn validate_questions(
 }
 
 /// Encode a member of a batch accepted by `validate_questions`.
-pub(super) fn encode_question(question: Question, positional: bool) -> Result<Value, EncodeError> {
+pub(super) fn encode_question(question: Question) -> Result<Value, EncodeError> {
     let (kind, name, instructions, options) = match question {
         Question::Predicate {
             name, instructions, ..
@@ -357,10 +340,16 @@ pub(super) fn encode_question(question: Question, positional: bool) -> Result<Va
         } => {
             let levels = levels
                 .into_iter()
-                .map(|l| match l.description {
-                    Some(row) if positional => row,
-                    None => l.value.into(),
-                    Some(description) => object! {"value": l.value, "description": description},
+                .map(|l| match (l.label, l.description) {
+                    // A labelled level is numbered by its position.
+                    (Some(label), description) => Value::Object(set_fields([
+                        ("label", Some(label.into())),
+                        ("description", description),
+                    ])),
+                    (None, None) => l.value.into(),
+                    (None, Some(description)) => {
+                        object! {"value": l.value, "description": description}
+                    }
                 })
                 .collect();
             ("score", name, instructions, Some(("levels", levels)))

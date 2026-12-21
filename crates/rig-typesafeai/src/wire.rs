@@ -292,6 +292,11 @@ fn convert_question(question: Question) -> Result<types::Question, EncodeError> 
                         "Jev score levels must be zero-based consecutive indices",
                     ));
                 }
+                if level.label.is_some() {
+                    return Err(EncodeError::request(
+                        "Jev score levels take no label: use the description",
+                    ));
+                }
                 criteria.push(level.description.unwrap_or_else(|| Value::from(index)));
             }
             types::Question::Score {

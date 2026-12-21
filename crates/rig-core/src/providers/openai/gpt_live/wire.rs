@@ -34,7 +34,6 @@ use crate::providers::openai::wire::Route;
 pub(super) struct GptConfig {
     pub(super) delegation: Arc<Delegation>,
     pub(super) decision_source_limit: usize,
-    pub(super) positional_scores: bool,
     pub(super) ordered_probabilities: bool,
     pub(super) terminal_close_refusal: bool,
     pub(super) legacy: bool,
@@ -187,7 +186,7 @@ pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<()
         Delegation::Decisions { model, questions } => {
             let why = "Decisions delegation model must not be empty";
             validate_model("delegation.model", model, why)?;
-            validate_questions(questions, config.positional_scores).map_err(|(label, err)| {
+            validate_questions(questions).map_err(|(label, err)| {
                 SetupError::new("delegation.questions", label, err.to_string())
             })?;
         }
@@ -393,7 +392,7 @@ fn encode_delegation(setup: &LiveSetup, config: &GptConfig) -> Result<Option<Val
             let encoded = questions
                 .iter()
                 .cloned()
-                .map(|q| encode_question(q, config.positional_scores))
+                .map(encode_question)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|err| {
                     SetupError::new("delegation.questions", "invalid", err.to_string())

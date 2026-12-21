@@ -4482,45 +4482,43 @@ fn closure_started_primary_uses_negotiated_clock() {
 }
 
 #[test]
-fn positional_rubrics_are_explicit_and_never_renumber_legacy_scores() {
+fn labelled_rubrics_go_by_position_and_never_renumber_numeric_scores() {
     use crate::decision::{Question, ScoreLevel};
-    let machine = |levels| {
-        GptLive::new(setup(false)).with_delegation(Delegation::Decisions {
-            model: "m".into(),
-            questions: vec![Question::score(Some("s".into()), "Rate", levels)],
+    let levels = |levels| {
+        let questions = vec![Question::score(Some("s".into()), "Rate", levels)];
+        let model = "m".into();
+        let machine = GptLive::new(setup(false));
+        let started = machine
+            .with_delegation(Delegation::Decisions { model, questions })
+            .startup();
+        started.map(|s| {
+            s.pointer("/delegation/decisions/questions/0/levels")
+                .cloned()
         })
     };
-    let levels = |start| {
-        vec![
-            ScoreLevel::with_description(start, json!({"label":"low","description":"first"})),
-            ScoreLevel::with_description(start + 1, json!({"label":"high"})),
-        ]
-    };
-    let path = "/delegation/decisions/questions/0/levels";
-    let numeric = machine(vec![ScoreLevel::new(1), ScoreLevel::new(2)])
-        .startup()
-        .expect("legacy");
-    assert_eq!(numeric.pointer(path), Some(&json!([1, 2])));
-    let modern = machine(levels(0))
-        .with_positional_scores()
-        .startup()
-        .expect("positional");
+    let low = |at| ScoreLevel::with_description(at, json!("first")).with_label("low");
+    let high = |at| ScoreLevel::new(at).with_label("high");
     assert_eq!(
-        modern.pointer(path),
-        Some(&json!([{"label":"low","description":"first"},{"label":"high"}]))
+        levels(vec![ScoreLevel::new(1), ScoreLevel::new(2)]).expect("numeric"),
+        Some(json!([1, 2]))
     );
-    assert!(
-        machine(levels(1))
-            .with_positional_scores()
-            .startup()
-            .is_err()
+    assert_eq!(
+        levels(vec![low(0), high(1)]).expect("labelled"),
+        Some(json!([{"label":"low","description":"first"},{"label":"high"}]))
     );
-    assert!(
-        machine(vec![ScoreLevel::new(0), ScoreLevel::new(1)])
-            .with_positional_scores()
-            .startup()
-            .is_err()
-    );
+    for refused in [
+        vec![low(1), high(2)],
+        vec![low(0), high(2)],
+        vec![high(1), low(0)],
+        vec![low(0), ScoreLevel::new(1)],
+        vec![low(0), ScoreLevel::new(1).with_label(" ")],
+        vec![
+            low(0),
+            ScoreLevel::with_description(1, json!({"k":1})).with_label("high"),
+        ],
+    ] {
+        assert!(levels(refused).is_err());
+    }
 }
 
 #[test]

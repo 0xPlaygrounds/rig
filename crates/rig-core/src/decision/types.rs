@@ -320,34 +320,36 @@ impl ChoiceOption {
 pub struct ScoreLevel {
     /// Numeric score value for this level (e.g. `1..=5` on OpenAI Decisions, or `0..N` on Jev).
     pub value: i64,
+    /// Optional name of this level. Label every level of a rubric or none, and
+    /// number labelled levels from zero in order: a wire may send only their
+    /// position.
+    pub label: Option<String>,
     /// Optional rubric description for this level.
     pub description: Option<Value>,
 }
 
 impl ScoreLevel {
-    /// A labelled level for OpenAI positional scoring. The description carries
-    /// the complete rubric object. Enable positional scoring on the wire.
-    pub fn positional(value: i64, label: String, description: Option<String>) -> Self {
-        let mut fields = serde_json::Map::new();
-        fields.insert("label".into(), label.into());
-        if let Some(text) = description {
-            fields.insert("description".into(), text.into());
-        }
-        Self::with_description(value, Value::Object(fields))
-    }
-
     /// Create a numeric score level with no description.
     pub const fn new(value: i64) -> Self {
         Self {
             value,
+            label: None,
             description: None,
         }
+    }
+
+    /// This level named `label`.
+    #[must_use]
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
     }
 
     /// Create a numeric score level with a description.
     pub fn with_description(value: i64, description: Value) -> Self {
         Self {
             value,
+            label: None,
             description: Some(description),
         }
     }
@@ -871,7 +873,7 @@ fn valid_content(value: &Value) -> bool {
 /// from the error so only Live's scrubbed setup diagnostics can include it.
 pub(crate) fn validate_questions(
     questions: &[Question],
-    check: impl Fn(&Question) -> Result<(), ProviderError>,
+    check: fn(&Question) -> Result<(), ProviderError>,
 ) -> Result<(), (&str, ProviderError)> {
     if questions.is_empty() {
         return Err((
@@ -947,6 +949,18 @@ pub fn validate_question(question: &Question) -> Result<(), ProviderError> {
         }
         Question::Score { levels, .. } => {
             validate_level_count(levels.len())?;
+            if levels.iter().any(|level| level.label.is_some()) {
+                let named =
+                    |level: &ScoreLevel| level.label.as_ref().is_some_and(|l| !l.trim().is_empty());
+                if !(0_i64..)
+                    .zip(levels)
+                    .all(|(at, level)| level.value == at && named(level))
+                {
+                    return Err(ProviderError::request(
+                        "labelled score levels must all be named and numbered from zero in order",
+                    ));
+                }
+            }
             // At most ten levels. Check the prefix to keep the first diagnostic in order.
             for (i, level) in levels.iter().enumerate() {
                 if levels.iter().take(i).any(|old| old.value == level.value) {

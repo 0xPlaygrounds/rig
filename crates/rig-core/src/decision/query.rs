@@ -572,6 +572,7 @@ impl DynamicScore {
         for (value, desc) in (0_i64..).zip(descriptions).take(MAX_LEVELS + 1) {
             levels.push(ScoreLevel {
                 value,
+                label: None,
                 description: description(content(desc?)?),
             });
         }

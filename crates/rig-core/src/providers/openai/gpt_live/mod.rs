@@ -419,14 +419,6 @@ impl GptLive {
         self
     }
 
-    /// Encode score rubrics as labelled levels numbered from zero by position.
-    /// Use [`crate::decision::ScoreLevel::positional`] for every level.
-    #[must_use]
-    pub fn with_positional_scores(mut self) -> Self {
-        self.config.positional_scores = true;
-        self
-    }
-
     /// Configure WebRTC client data-channel event allowlists (for use with
     /// [`GptLive::into_call`]).
     #[must_use]
