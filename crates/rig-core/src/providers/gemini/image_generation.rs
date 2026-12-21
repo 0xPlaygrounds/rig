@@ -278,11 +278,7 @@ pub struct Images {
 }
 
 impl Wire for Images {
-    type Op = ImageGeneration;
-    type Payload = crate::wire::Encoded;
-    type Frame = crate::wire::WireFrame;
-    type Decoder = DocumentDecoder<ImageGeneration, Value>;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::unreassembled!(ImageGeneration, document: Value);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(super::PROVIDER_NAME).model(super::bare_model(&self.model))

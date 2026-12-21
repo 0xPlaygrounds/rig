@@ -14,29 +14,13 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::completion::{
-    MapOptionKey, OptionKey, OptionSchema, ProviderExtension, SHARED, Schema, Supports,
-};
+use crate::completion::{MapOptionKey, OptionKey, ProviderExtension, SHARED, Schema};
 
-/// llama.cpp's extension marker.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LlamaCppExt;
-
-impl ProviderExtension for LlamaCppExt {
-    const PROVIDER: &'static str = super::PROVIDER_NAME;
-}
-
-/// The keys `llama-server` takes, on every route.
-#[derive(Clone, Copy, Debug)]
-pub struct LlamaCppShared(());
-const KEYS: Schema<LlamaCppShared> = Schema::new(LlamaCppShared(()));
-
-impl Supports<LlamaCppShared> for LlamaCppExt {
-    const SECTION: &'static str = SHARED;
-}
-
-impl OptionSchema for LlamaCppShared {
-    type Provider = LlamaCppExt;
+crate::completion::provider_options::provider_extension! {
+    /// llama.cpp's extension marker.
+    LlamaCppExt = super::PROVIDER_NAME;
+    /// The keys `llama-server` takes, on every route.
+    KEYS: LlamaCppShared = SHARED;
 }
 
 /// `chat_template_kwargs`: arguments to the model's chat template, such as

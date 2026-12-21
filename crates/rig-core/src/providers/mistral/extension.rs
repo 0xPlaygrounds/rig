@@ -13,28 +13,14 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::completion::{OptionKey, OptionSchema, ProviderExtension, SHARED, Schema, Supports};
+use crate::completion::{OptionKey, ProviderExtension, SHARED, Schema};
 use crate::providers::openai::extension::Prediction;
 
-/// Mistral's extension marker.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MistralExt;
-
-impl ProviderExtension for MistralExt {
-    const PROVIDER: &'static str = super::PROVIDER_NAME;
-}
-
-/// The keys Mistral takes, on every route.
-#[derive(Clone, Copy, Debug)]
-pub struct MistralShared(());
-const KEYS: Schema<MistralShared> = Schema::new(MistralShared(()));
-
-impl Supports<MistralShared> for MistralExt {
-    const SECTION: &'static str = SHARED;
-}
-
-impl OptionSchema for MistralShared {
-    type Provider = MistralExt;
+crate::completion::provider_options::provider_extension! {
+    /// Mistral's extension marker.
+    MistralExt = super::PROVIDER_NAME;
+    /// The keys Mistral takes, on every route.
+    KEYS: MistralShared = SHARED;
 }
 
 /// `prompt_mode`: the system prompt Mistral adds for a reasoning model.

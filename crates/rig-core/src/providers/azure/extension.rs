@@ -15,36 +15,20 @@
 
 use serde_json::Value;
 
-use crate::completion::{
-    MapOptionKey, On, OptionKey, OptionSchema, ProviderExtension, SHARED, Schema, Supports,
-};
+use crate::completion::{MapOptionKey, On, OptionKey, ProviderExtension, SHARED, Schema, Supports};
 use crate::providers::openai::extension::{
     self as openai, AudioOutput, Modality, OpenAiChat, OpenAiReply, Prediction, WebSearchOptions,
 };
 
-/// Azure OpenAI's extension marker.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AzureExt;
-
-impl ProviderExtension for AzureExt {
-    const PROVIDER: &'static str = super::PROVIDER_NAME;
+crate::completion::provider_options::provider_extension! {
+    /// Azure OpenAI's extension marker.
+    AzureExt = super::PROVIDER_NAME;
+    /// The Chat Completions keys only Azure takes.
+    CHAT: AzureChat = openai::CHAT_API;
 }
 
 impl Supports<OpenAiChat> for AzureExt {
     const SECTION: &'static str = openai::CHAT_API;
-}
-
-/// The Chat Completions keys only Azure takes.
-#[derive(Clone, Copy, Debug)]
-pub struct AzureChat(());
-const CHAT: Schema<AzureChat> = Schema::new(AzureChat(()));
-
-impl Supports<AzureChat> for AzureExt {
-    const SECTION: &'static str = openai::CHAT_API;
-}
-
-impl OptionSchema for AzureChat {
-    type Provider = AzureExt;
 }
 
 /// OpenAI's [`LOGIT_BIAS`](openai::LOGIT_BIAS) on Azure.

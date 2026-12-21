@@ -19,27 +19,13 @@
 
 use serde::Deserialize;
 
-use crate::completion::{OptionSchema, ProviderExtension, SHARED, Schema, Supports};
+use crate::completion::{ProviderExtension, SHARED};
 
-/// Perplexity's extension marker.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PerplexityExt;
-
-impl ProviderExtension for PerplexityExt {
-    const PROVIDER: &'static str = super::PROVIDER_NAME;
-}
-
-/// The reply fields Perplexity returns.
-#[derive(Clone, Copy, Debug)]
-pub struct PerplexityReply(());
-const KEYS: Schema<PerplexityReply> = Schema::new(PerplexityReply(()));
-
-impl Supports<PerplexityReply> for PerplexityExt {
-    const SECTION: &'static str = SHARED;
-}
-
-impl OptionSchema for PerplexityReply {
-    type Provider = PerplexityExt;
+crate::completion::provider_options::provider_extension! {
+    /// Perplexity's extension marker.
+    PerplexityExt = super::PROVIDER_NAME;
+    /// The reply fields Perplexity returns.
+    KEYS: PerplexityReply = SHARED;
 }
 
 /// Perplexity's reply keys.

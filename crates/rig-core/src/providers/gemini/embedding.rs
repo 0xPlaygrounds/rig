@@ -66,11 +66,10 @@ impl Embeddings {
 }
 
 impl Wire for Embeddings {
-    type Op = crate::operation::Embedding;
-    type Payload = crate::wire::Encoded;
-    type Frame = crate::wire::WireFrame;
-    type Decoder = DocumentDecoder<Self::Op, gemini_api_types::EmbeddingResponse>;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::unreassembled!(
+        crate::operation::Embedding,
+        DocumentDecoder<Self::Op, gemini_api_types::EmbeddingResponse>,
+    );
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(super::PROVIDER_NAME)

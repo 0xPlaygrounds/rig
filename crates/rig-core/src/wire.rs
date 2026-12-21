@@ -946,6 +946,21 @@ pub trait Wire: Clone + WasmCompatSend + WasmCompatSync + 'static {
     }
 }
 
+// HTTP wires whose decoders record `raw` themselves. `Serves` rules out completion wires.
+macro_rules! unreassembled {
+    ($op:ty, document: $event:ty $(,)?) => {
+        $crate::wire::unreassembled!($op, $crate::wire::DocumentDecoder<$op, $event>);
+    };
+    ($op:ty, $decoder:ty $(,)?) => {
+        type Op = $op;
+        type Payload = $crate::wire::Encoded;
+        type Frame = $crate::wire::WireFrame;
+        type Decoder = $decoder;
+        type Reassembler = $crate::wire::document::Unreassembled;
+    };
+}
+pub(crate) use unreassembled;
+
 /// One reply of `wire` to `request`, decoded from frames already in hand as
 /// a live call in `mode` would decode them: through the wire's decoder,
 /// reassembler and fold, with no transport. A reply that arrives some other

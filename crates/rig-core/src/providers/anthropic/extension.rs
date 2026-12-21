@@ -21,9 +21,7 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
-use crate::completion::{
-    IntoOpt, OptionKey, OptionSchema, ProviderExtension, SHARED, Schema, Supports,
-};
+use crate::completion::{IntoOpt, OptionKey, ProviderExtension, SHARED, Schema};
 
 /// The `anthropic-beta` flag fast mode needs.
 pub const FAST_MODE_BETA: &str = "fast-mode-2026-02-01";
@@ -40,26 +38,15 @@ pub const MCP_CLIENT_BETA: &str = "mcp-client-2025-11-20";
 /// The `anthropic-beta` flag cache diagnostics need.
 pub const CACHE_DIAGNOSIS_BETA: &str = "cache-diagnosis-2026-04-07";
 
-/// Anthropic's typed options and reply keys.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AnthropicExt;
-
-impl ProviderExtension for AnthropicExt {
-    const PROVIDER: &'static str = super::PROVIDER_NAME;
-}
-
-/// Anthropic's request keys. The Messages API is its one route, so every
-/// key sits in the shared section.
-#[derive(Clone, Copy, Debug)]
-pub struct AnthropicMessages(());
-const KEYS: Schema<AnthropicMessages> = Schema::new(AnthropicMessages(()));
-
-impl Supports<AnthropicMessages> for AnthropicExt {
-    const SECTION: &'static str = SHARED;
-}
-
-impl OptionSchema for AnthropicMessages {
-    type Provider = AnthropicExt;
+crate::completion::provider_options::provider_extension! {
+    /// Anthropic's typed options and reply keys.
+    AnthropicExt = super::PROVIDER_NAME;
+    /// Anthropic's request keys. The Messages API is its one route, so every
+    /// key sits in the shared section.
+    KEYS: AnthropicMessages = SHARED;
+    /// The reply fields of the Messages API. A dialect speaking the Messages
+    /// format, such as Z.AI, reads them on that route with `.on::<P>()`.
+    REPLY: AnthropicReply = super::wire::MESSAGES_API;
 }
 
 /// `top_k`: sample from the `k` most likely tokens. Refused on models that
@@ -302,20 +289,6 @@ impl McpServer {
         self.authorization_token = Some(token.into());
         self
     }
-}
-
-/// The reply fields of the Messages API. A dialect speaking the Messages
-/// format, such as Z.AI, reads them on that route with `.on::<P>()`.
-#[derive(Clone, Copy, Debug)]
-pub struct AnthropicReply(());
-const REPLY: Schema<AnthropicReply> = Schema::new(AnthropicReply(()));
-
-impl Supports<AnthropicReply> for AnthropicExt {
-    const SECTION: &'static str = super::wire::MESSAGES_API;
-}
-
-impl OptionSchema for AnthropicReply {
-    type Provider = AnthropicExt;
 }
 
 /// The fields of an Anthropic Messages reply rig does not normalize, read

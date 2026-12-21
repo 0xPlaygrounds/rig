@@ -16,27 +16,14 @@
 //! # let _ = annotations;
 //! ```
 
-use crate::completion::{OptionSchema, ProviderExtension, Supports};
+use crate::completion::{ProviderExtension, Supports};
 use crate::providers::anthropic::extension::AnthropicReply;
 
-/// Xiaomi MiMo's extension marker.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct XiaomiMimoExt;
-
-impl ProviderExtension for XiaomiMimoExt {
-    const PROVIDER: &'static str = super::PROVIDER_NAME;
-}
-
-/// The reply fields of MiMo's OpenAI-format API.
-#[derive(Clone, Copy, Debug)]
-pub struct XiaomiMimoChat(());
-
-impl Supports<XiaomiMimoChat> for XiaomiMimoExt {
-    const SECTION: &'static str = crate::providers::openai::extension::CHAT_API;
-}
-
-impl OptionSchema for XiaomiMimoChat {
-    type Provider = XiaomiMimoExt;
+crate::completion::provider_options::provider_extension! {
+    /// Xiaomi MiMo's extension marker.
+    XiaomiMimoExt = super::PROVIDER_NAME;
+    /// The reply fields of MiMo's OpenAI-format API.
+    CHAT: XiaomiMimoChat = crate::providers::openai::extension::CHAT_API;
 }
 
 impl Supports<AnthropicReply> for XiaomiMimoExt {
@@ -55,7 +42,7 @@ pub mod reply {
     /// The first choice's `message.annotations`, such as web-search
     /// citations.
     pub const ANNOTATIONS: ExtraKey<Schema<XiaomiMimoChat>, Vec<Value>> =
-        Schema::new(XiaomiMimoChat(())).extra(&["choices", "0", "message", "annotations"]);
+        super::CHAT.extra(&["choices", "0", "message", "annotations"]);
     /// Anthropic's [`STOP_REASON`](anthropic::STOP_REASON) on Xiaomi MiMo.
     pub const STOP_REASON: ExtraKey<On<XiaomiMimoExt>, String> = anthropic::STOP_REASON.on();
     /// Anthropic's [`STOP_SEQUENCE`](anthropic::STOP_SEQUENCE) on Xiaomi

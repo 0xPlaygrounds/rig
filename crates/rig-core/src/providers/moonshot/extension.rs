@@ -12,29 +12,15 @@
 
 use serde::Serialize;
 
-use crate::completion::{OptionKey, OptionSchema, ProviderExtension, Schema, Supports};
+use crate::completion::{OptionKey, ProviderExtension, Schema, Supports};
 use crate::providers::anthropic::extension::AnthropicReply;
 
-/// Moonshot's extension marker.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MoonshotExt;
-
-impl ProviderExtension for MoonshotExt {
-    const PROVIDER: &'static str = super::PROVIDER_NAME;
-}
-
-/// The keys Moonshot's OpenAI-format API takes; the Messages API takes
-/// none of them.
-#[derive(Clone, Copy, Debug)]
-pub struct MoonshotChat(());
-const CHAT: Schema<MoonshotChat> = Schema::new(MoonshotChat(()));
-
-impl Supports<MoonshotChat> for MoonshotExt {
-    const SECTION: &'static str = crate::providers::openai::extension::CHAT_API;
-}
-
-impl OptionSchema for MoonshotChat {
-    type Provider = MoonshotExt;
+crate::completion::provider_options::provider_extension! {
+    /// Moonshot's extension marker.
+    MoonshotExt = super::PROVIDER_NAME;
+    /// The keys Moonshot's OpenAI-format API takes; the Messages API takes
+    /// none of them.
+    CHAT: MoonshotChat = crate::providers::openai::extension::CHAT_API;
 }
 
 /// `thinking.keep`: which earlier turns' thinking the model keeps in

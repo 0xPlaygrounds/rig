@@ -11,27 +11,13 @@
 
 use serde::Serialize;
 
-use crate::completion::{OptionKey, OptionSchema, ProviderExtension, SHARED, Schema, Supports};
+use crate::completion::{OptionKey, ProviderExtension, SHARED, Schema};
 
-/// Groq's extension marker.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct GroqExt;
-
-impl ProviderExtension for GroqExt {
-    const PROVIDER: &'static str = super::PROVIDER_NAME;
-}
-
-/// The keys Groq takes, on every route.
-#[derive(Clone, Copy, Debug)]
-pub struct GroqShared(());
-const KEYS: Schema<GroqShared> = Schema::new(GroqShared(()));
-
-impl Supports<GroqShared> for GroqExt {
-    const SECTION: &'static str = SHARED;
-}
-
-impl OptionSchema for GroqShared {
-    type Provider = GroqExt;
+crate::completion::provider_options::provider_extension! {
+    /// Groq's extension marker.
+    GroqExt = super::PROVIDER_NAME;
+    /// The keys Groq takes, on every route.
+    KEYS: GroqShared = SHARED;
 }
 
 /// `reasoning_format`: how the reply carries the reasoning. Groq refuses

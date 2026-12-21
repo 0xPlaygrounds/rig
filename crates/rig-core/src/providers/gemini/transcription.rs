@@ -73,11 +73,7 @@ pub struct Transcriptions {
 }
 
 impl Wire for Transcriptions {
-    type Op = Transcription;
-    type Payload = crate::wire::Encoded;
-    type Frame = crate::wire::WireFrame;
-    type Decoder = DocumentDecoder<Transcription, Value>;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::unreassembled!(Transcription, document: Value);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(super::PROVIDER_NAME).model(super::bare_model(&self.model))

@@ -79,6 +79,41 @@ pub trait OptionSchema: Sized {
     type Provider: Supports<Self>;
 }
 
+/// Declare a provider and its own schemas. Each factory stays private to
+/// the extension. Support for other providers' schemas is a separate impl.
+macro_rules! provider_extension {
+    (
+        $(#[$provider_doc:meta])* $provider:ident = $name:expr;
+        $($(#[$doc:meta])* $factory:ident: $schema:ident = $section:expr;)+
+    ) => {
+        $(#[$provider_doc])*
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct $provider;
+
+        impl ProviderExtension for $provider {
+            const PROVIDER: &'static str = $name;
+        }
+
+        $(
+            $(#[$doc])*
+            #[derive(Clone, Copy, Debug)]
+            pub struct $schema(());
+            const $factory: $crate::completion::Schema<$schema> =
+                $crate::completion::Schema::new($schema(()));
+
+            impl $crate::completion::Supports<$schema> for $provider {
+                const SECTION: &'static str = $section;
+            }
+
+            impl $crate::completion::OptionSchema for $schema {
+                type Provider = $provider;
+            }
+        )+
+    };
+}
+
+pub(crate) use provider_extension;
+
 /// A value a key of value type `V` takes. Only the identity converts a
 /// number, so an unsuffixed literal infers as the key's own type.
 pub trait IntoOpt<V> {

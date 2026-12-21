@@ -13,27 +13,13 @@
 
 use serde::Deserialize;
 
-use crate::completion::{OptionSchema, ProviderExtension, SHARED, Schema, Supports};
+use crate::completion::{ProviderExtension, SHARED};
 
-/// Copilot's extension marker.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CopilotExt;
-
-impl ProviderExtension for CopilotExt {
-    const PROVIDER: &'static str = super::PROVIDER_NAME;
-}
-
-/// The reply fields Copilot returns.
-#[derive(Clone, Copy, Debug)]
-pub struct CopilotReply(());
-const KEYS: Schema<CopilotReply> = Schema::new(CopilotReply(()));
-
-impl Supports<CopilotReply> for CopilotExt {
-    const SECTION: &'static str = SHARED;
-}
-
-impl OptionSchema for CopilotReply {
-    type Provider = CopilotExt;
+crate::completion::provider_options::provider_extension! {
+    /// Copilot's extension marker.
+    CopilotExt = super::PROVIDER_NAME;
+    /// The reply fields Copilot returns.
+    KEYS: CopilotReply = SHARED;
 }
 
 /// Copilot's reply keys.

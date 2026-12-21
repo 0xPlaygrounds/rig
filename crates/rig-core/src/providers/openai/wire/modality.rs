@@ -577,11 +577,7 @@ impl Decoder<Embedding> for EmbeddingsDecoder {
 }
 
 impl Wire for Embeddings {
-    type Op = Embedding;
-    type Payload = Encoded;
-    type Frame = WireFrame;
-    type Decoder = EmbeddingsDecoder;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::unreassembled!(Embedding, EmbeddingsDecoder);
 
     /// Only an explicit nonzero declaration permits reply-width mismatch checks.
     fn describe(&self) -> Descriptor<'_> {
@@ -774,11 +770,7 @@ fn audio_format(content_type: Option<&str>, filename: &str) -> &'static str {
 }
 
 impl Wire for Transcriptions {
-    type Op = Transcription;
-    type Payload = Encoded;
-    type Frame = WireFrame;
-    type Decoder = DocumentDecoder<Transcription, TranscriptionResponse>;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::unreassembled!(Transcription, document: TranscriptionResponse);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(self.provider.dialect.name).model(self.model.as_str())
@@ -948,11 +940,7 @@ impl Decoder<ImageGeneration> for ImagesDecoder {
 }
 
 impl Wire for Images {
-    type Op = ImageGeneration;
-    type Payload = Encoded;
-    type Frame = WireFrame;
-    type Decoder = ImagesDecoder;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::unreassembled!(ImageGeneration, ImagesDecoder);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(self.provider.dialect.name).model(self.model.as_str())
@@ -1107,11 +1095,7 @@ impl Decoder<AudioGeneration> for SpeechDecoder {
 }
 
 impl Wire for Speech {
-    type Op = AudioGeneration;
-    type Payload = Encoded;
-    type Frame = WireFrame;
-    type Decoder = SpeechDecoder;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::unreassembled!(AudioGeneration, SpeechDecoder);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(self.provider.dialect.name).model(self.model.as_str())
@@ -1337,11 +1321,7 @@ impl Decoder<ModelListing> for ModelsDecoder {
 }
 
 impl Wire for Models {
-    type Op = ModelListing;
-    type Payload = Encoded;
-    type Frame = WireFrame;
-    type Decoder = ModelsDecoder;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::unreassembled!(ModelListing, ModelsDecoder);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(self.provider.dialect.name)
@@ -1432,11 +1412,7 @@ pub struct RerankReply {
 }
 
 impl Wire for Rerank {
-    type Op = RerankOp;
-    type Payload = Encoded;
-    type Frame = WireFrame;
-    type Decoder = DocumentDecoder<RerankOp, RerankReply>;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::unreassembled!(RerankOp, document: RerankReply);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(self.provider.dialect.name)
@@ -1520,11 +1496,7 @@ impl Verify {
 pub use crate::operation::VerifyDecoder;
 
 impl Wire for Verify {
-    type Op = VerifyOp;
-    type Payload = Encoded;
-    type Frame = WireFrame;
-    type Decoder = VerifyDecoder;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::unreassembled!(VerifyOp, VerifyDecoder);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(self.provider.dialect.name)
