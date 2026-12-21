@@ -6,6 +6,7 @@ use rig_core::conversation::{Aside, Author};
 use rig_core::effect::EffectRecord;
 use rig_core::message::{AssistantContent, AssistantMessage, Message};
 use rig_core::streaming::{Item, Part, StreamEvent, StreamRecord};
+use rig_core::tool::{decode_args, validate::validate};
 use rig_memory::{MemoryStore, Session, Strings, load, rewrite, save};
 
 /// `u64::MAX + 1`.
@@ -134,6 +135,47 @@ fn tool_arguments_decode_into_a_tagged_type_holding_a_big_integer() -> anyhow::R
     let args = serde_json::from_str(&format!(r#"{{"state":"settled","value":{{"n":{BIG}}}}}"#))?;
     let Mark::Settled { value } = rig_core::tool::decode_args::<Mark>(&args)?;
     anyhow::ensure!(value.to_string().contains(BIG), "{value}");
+    Ok(())
+}
+
+#[test]
+fn integer_arguments_keep_the_exact_decimal_value() -> anyhow::Result<()> {
+    let schema = serde_json::json!({"type": "integer"});
+    let pad = "0".repeat(40);
+    for (token, expected) in [
+        ("9007199254740993.0", 9_007_199_254_740_993),
+        ("18446744073709551615.0", u64::MAX),
+        (&format!("300e-{pad}1"), 30),
+        ("0e500", 0),
+    ] {
+        let value = serde_json::from_str(token)?;
+        anyhow::ensure!(validate(&schema, &value).is_ok(), "{token}");
+        let actual = decode_args::<u64>(&value)?;
+        anyhow::ensure!(actual == expected, "{token} became {actual}");
+    }
+    Ok(())
+}
+
+#[test]
+fn integer_arguments_refuse_fractions_and_overflow() -> anyhow::Result<()> {
+    let schema = serde_json::json!({"type": "integer"});
+    let far = "9".repeat(40);
+    for (token, reason) in [
+        ("1.0000000000000001", "fraction"),
+        ("1e-500", "fraction"),
+        (&format!("1e-{far}"), "fraction"),
+        (&format!("1e{far}"), "range"),
+        ("-9223372036854775809.0", "range"),
+        ("-9223372036854775809", "range"),
+    ] {
+        let value = serde_json::from_str(token)?;
+        let result = validate(&schema, &value);
+        anyhow::ensure!(
+            matches!(&result, Err(errors) if errors.iter().any(|e| e.what.contains(reason))),
+            "{token}: {result:?}"
+        );
+        anyhow::ensure!(decode_args::<i64>(&value).is_err(), "decoded {token}");
+    }
     Ok(())
 }
 

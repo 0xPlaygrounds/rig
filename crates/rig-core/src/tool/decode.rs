@@ -22,13 +22,15 @@
 //! # Ok::<(), serde_json::Error>(())
 //! ```
 
+use crate::json_utils::whole;
 use serde::de::DeserializeOwned;
 use serde_json::{Number, Value};
 
 /// `args` as the arguments type `A`. Arguments are decoded as sent first,
 /// and those that decode so reach `A` exactly as sent. Others are decoded
 /// once more with each integral float in them as its integer, one bound
-/// for a `serde_json::Value` or `f64` field too.
+/// for a `serde_json::Value` or `f64` field too. This uses the exact decimal
+/// when `serde_json` preserves it, not digits already lost during parsing.
 ///
 /// # Errors
 ///
@@ -58,53 +60,19 @@ fn as_integers<A: DeserializeOwned>(mut args: Value) -> Option<Result<A, serde_j
     integers(&mut args).then(|| crate::json_utils::from_value(&args))
 }
 
-/// Makes each float in `value` that is a [`Whole`] number that integer;
-/// whether it made any.
+/// Replaces integral floats with integers and reports whether any changed.
 fn integers(value: &mut Value) -> bool {
     match value {
-        Value::Number(number) if number.is_f64() => match whole(number) {
-            Some(Whole::Unsigned(unsigned)) => {
-                *number = unsigned.into();
-                true
-            }
-            Some(Whole::Signed(signed)) => {
-                *number = signed.into();
-                true
-            }
-            None => false,
-        },
+        Value::Number(number) if number.as_i128().is_none() => {
+            let Some(integer) = whole(number).ok().and_then(Number::from_i128) else {
+                return false;
+            };
+            *number = integer;
+            true
+        }
         Value::Array(items) => items.iter_mut().fold(false, |any, it| integers(it) | any),
         Value::Object(fields) => (fields.values_mut()).fold(false, |any, it| integers(it) | any),
         _ => false,
-    }
-}
-
-/// The whole number a JSON number is: an integer, or a float with no
-/// fraction that a 64-bit integer holds exactly, such as `30.0`. What
-/// counts as an integer, for the schema check and for decoding alike.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Whole {
-    Signed(i64),
-    Unsigned(u64),
-}
-
-/// The [`Whole`] number `number` is, if it is one.
-pub(crate) fn whole(number: &Number) -> Option<Whole> {
-    if let Some(unsigned) = number.as_u64() {
-        return Some(Whole::Unsigned(unsigned));
-    }
-    if let Some(signed) = number.as_i64() {
-        return Some(Whole::Signed(signed));
-    }
-    let float = number.as_f64().filter(|float| float.fract() == 0.0)?;
-    // Both bounds are powers of two, exact in an `f64`, so each cast below
-    // is of a whole number inside the integer's range, and exact.
-    if (0.0..18_446_744_073_709_551_616.0).contains(&float) {
-        Some(Whole::Unsigned(float as u64))
-    } else if (-9_223_372_036_854_775_808.0..0.0).contains(&float) {
-        Some(Whole::Signed(float as i64))
-    } else {
-        None
     }
 }
 

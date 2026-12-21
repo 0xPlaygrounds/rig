@@ -91,6 +91,19 @@ mod partial_arguments {
     }
 
     #[test]
+    fn impossible_unicode_escapes_are_literal_only_for_display() {
+        for suffix in [r"\users\me", r"\u03", r"\u03bπ"] {
+            let text = format!(r#"{{"path":"C:{suffix}","ok":true}}"#);
+            assert!(super::parse_tool_arguments(&text).is_err());
+            assert_eq!(
+                parsed(&text),
+                json!({"path":format!("C:{suffix}"),"ok":true})
+            );
+        }
+        assert_eq!(parsed(r#"{"x":"\users\u03"#), json!({"x":r"\users"}));
+    }
+
+    #[test]
     fn numbers_and_literals_cut_short_are_dropped_until_valid() {
         for (text, expected) in [
             (r#"{"n": 1"#, json!({"n": 1})),
