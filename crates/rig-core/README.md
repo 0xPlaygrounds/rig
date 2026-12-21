@@ -374,7 +374,7 @@ refusal, use `call`: a typed leaf rejects it rather than inventing an answer.
 
 `rig_core::live` is the vocabulary of a live voice session: an app sends
 `LiveInput` (`LiveMedia` for microphone/track audio and `LiveControl` for
-receipt-correlated text, cuts, tool results, and close via
+text, cuts, tool results, and close via
 `LinkSession::media` / `LinkSession::control`) and reads `LiveEvent` (what was
 heard and said, a reply's audio as `AudioChunk`s placed in their reply, tool
 calls, command receipts, how each reply ended, the provider's errors). Each
@@ -452,6 +452,27 @@ The same names differ in reach by provider: GPT Live takes text only with a
 Responses backend, names no tool in its call, and reports no start of
 speech; Gemini Live reports the person only when it interrupts a reply. The
 examples in `examples/live_voice` speak a WAV file and write the answer to one.
+
+[GPT Live](https://developers.openai.com/api/reference/resources/live/primary-websocket)
+uses `event_id` on commands and `client_event_id` on acknowledgments and errors.
+Use distinct command prefixes or disjoint id ranges for every attachment to the
+same session, including reconnects. Responses and Decisions settings nest under
+`delegation.responses` and `delegation.decisions`. Backend updates are sparse.
+Live rejects null `tools` and `tool_choice`. Use `Patch::Set(vec![])` to remove
+tools or `Patch::Set(ToolChoice::Auto)` to allow automatic selection.
+The voice and frontend instructions are immutable after startup. Use
+`ContextChannel::Instructions` to append instructions instead.
+
+`Text`, `GptLiveControl::BackendItem` and backend tool results use
+[`response.item.create`](https://developers.openai.com/api/docs/guides/live-delegation/#run-a-custom-function-and-return-its-result).
+There is no success acknowledgment. Do not wait for `Accepted` or a timeout,
+or infer acceptance from silence. A matching error can still emit `Refused`.
+The machine tracks up to 256 unrefused item ids separately from commands
+waiting for acknowledgments. Older errors remain visible as session events.
+Client delegation tool results still use acknowledged commentary.
+
+Use `GptLive::with_legacy_wire()` only for custom routes that require flat
+settings, mutable frontend patches, outgoing `client_event_id` and item receipts.
 
 ### Over WebRTC
 

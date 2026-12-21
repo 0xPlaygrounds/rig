@@ -29,10 +29,10 @@ use crate::providers::openai::{stated, wire::chat::reported};
 use crate::wire::{Decoder, Flow, Out, WireCitation, WireEvent, WireFrame};
 
 /// Whether `kind` is a Responses event type this decoder reads. A frame of
-/// any other type passes through as unknown. `keepalive` is ChatGPT's idle
-/// heartbeat, read and skipped.
+/// any other type passes through as unknown. The `keepalive` and
+/// `response.metadata` control frames contribute no output.
 fn is_known_responses_event_type(kind: &str) -> bool {
-    if matches!(kind, "error" | "keepalive") || is_lifecycle_event(kind) {
+    if matches!(kind, "error" | "keepalive" | "response.metadata") || is_lifecycle_event(kind) {
         return true;
     }
     let Some(event) = kind.strip_prefix("response.") else {

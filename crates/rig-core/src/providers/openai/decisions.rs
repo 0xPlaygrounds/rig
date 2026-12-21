@@ -96,11 +96,7 @@ impl Decoder<Decide> for DecisionsDecoder {
 }
 
 impl Wire for Decisions {
-    type Op = Decide;
-    type Payload = Encoded;
-    type Frame = WireFrame;
-    type Decoder = DecisionsDecoder;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::unreassembled!(Decide, DecisionsDecoder);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(self.provider.dialect.name).model(self.model.as_str())

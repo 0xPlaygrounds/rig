@@ -25,9 +25,7 @@
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
-use crate::completion::{
-    IntoOpt, MapOptionKey, OptionKey, OptionSchema, ProviderExtension, SHARED, Schema, Supports,
-};
+use crate::completion::{IntoOpt, MapOptionKey, OptionKey, ProviderExtension, SHARED, Schema};
 
 use crate::providers::internal::object;
 
@@ -39,68 +37,24 @@ const GENERATE_CONTENT: &str = "gemini.generate_content";
 /// The API name of the Interactions route.
 const INTERACTIONS: &str = "gemini.interactions";
 
-/// The Gemini API's extension.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct GeminiExt;
-
-impl ProviderExtension for GeminiExt {
-    const PROVIDER: &'static str = super::PROVIDER_NAME;
-}
-
-/// The keys both Gemini routes read, at the top level of the body.
-#[derive(Clone, Copy, Debug)]
-pub struct GeminiShared(());
-const KEYS: Schema<GeminiShared> = Schema::new(GeminiShared(()));
-
-impl Supports<GeminiShared> for GeminiExt {
-    const SECTION: &'static str = SHARED;
-}
-
-impl OptionSchema for GeminiShared {
-    type Provider = GeminiExt;
-}
-
-/// The `generationConfig` entries the Gemini API, Vertex AI and the gRPC
-/// API all take, merged key by key with the ones the request and its
-/// generation options write. None of them is one those write:
-/// `temperature`, `maxOutputTokens`, `topP`, `seed`, `stopSequences` and
-/// the thinking level or budget are set there.
-#[derive(Clone, Copy, Debug)]
-pub struct GenerationConfig(());
-const CONFIG: Schema<GenerationConfig> = Schema::new(GenerationConfig(()));
-
-impl Supports<GenerationConfig> for GeminiExt {
-    const SECTION: &'static str = GENERATE_CONTENT;
-}
-
-impl OptionSchema for GenerationConfig {
-    type Provider = GeminiExt;
-}
-
-/// The GenerateContent keys of the Gemini API and the gRPC API.
-#[derive(Clone, Copy, Debug)]
-pub struct GeminiGenerateContent(());
-const CONTENT: Schema<GeminiGenerateContent> = Schema::new(GeminiGenerateContent(()));
-
-impl Supports<GeminiGenerateContent> for GeminiExt {
-    const SECTION: &'static str = GENERATE_CONTENT;
-}
-
-impl OptionSchema for GeminiGenerateContent {
-    type Provider = GeminiExt;
-}
-
-/// The Interactions-only keys.
-#[derive(Clone, Copy, Debug)]
-pub struct GeminiInteractions(());
-const INTERACTION: Schema<GeminiInteractions> = Schema::new(GeminiInteractions(()));
-
-impl Supports<GeminiInteractions> for GeminiExt {
-    const SECTION: &'static str = INTERACTIONS;
-}
-
-impl OptionSchema for GeminiInteractions {
-    type Provider = GeminiExt;
+crate::completion::provider_options::provider_extension! {
+    /// The Gemini API's extension.
+    GeminiExt = super::PROVIDER_NAME;
+    /// The keys both Gemini routes read, at the top level of the body.
+    KEYS: GeminiShared = SHARED;
+    /// The `generationConfig` entries the Gemini API, Vertex AI and the gRPC
+    /// API all take, merged key by key with the ones the request and its
+    /// generation options write. None of them is one those write:
+    /// `temperature`, `maxOutputTokens`, `topP`, `seed`, `stopSequences` and
+    /// the thinking level or budget are set there.
+    CONFIG: GenerationConfig = GENERATE_CONTENT;
+    /// The GenerateContent keys of the Gemini API and the gRPC API.
+    CONTENT: GeminiGenerateContent = GENERATE_CONTENT;
+    /// The Interactions-only keys.
+    INTERACTION: GeminiInteractions = INTERACTIONS;
+    /// The reply fields of a GenerateContent document, which the Gemini API,
+    /// Vertex AI and the gRPC API all return.
+    REPLY: GenerateContentReply = GENERATE_CONTENT;
 }
 
 /// `store`: whether the API stores the request and its reply.
@@ -539,20 +493,6 @@ pub enum Visualization {
     Auto,
     /// `off`.
     Off,
-}
-
-/// The reply fields of a GenerateContent document, which the Gemini API,
-/// Vertex AI and the gRPC API all return.
-#[derive(Clone, Copy, Debug)]
-pub struct GenerateContentReply(());
-const REPLY: Schema<GenerateContentReply> = Schema::new(GenerateContentReply(()));
-
-impl Supports<GenerateContentReply> for GeminiExt {
-    const SECTION: &'static str = GENERATE_CONTENT;
-}
-
-impl OptionSchema for GenerateContentReply {
-    type Provider = GeminiExt;
 }
 
 /// The Gemini API's reply fields rig does not normalize, read with

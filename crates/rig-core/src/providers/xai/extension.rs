@@ -9,27 +9,13 @@
 //! # let _ = request;
 //! ```
 
-use crate::completion::{OptionKey, OptionSchema, ProviderExtension, SHARED, Schema, Supports};
+use crate::completion::{OptionKey, ProviderExtension, SHARED, Schema};
 
-/// xAI's extension marker.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct XaiExt;
-
-impl ProviderExtension for XaiExt {
-    const PROVIDER: &'static str = super::PROVIDER_NAME;
-}
-
-/// The keys xAI takes, on both routes.
-#[derive(Clone, Copy, Debug)]
-pub struct XaiShared(());
-const KEYS: Schema<XaiShared> = Schema::new(XaiShared(()));
-
-impl Supports<XaiShared> for XaiExt {
-    const SECTION: &'static str = SHARED;
-}
-
-impl OptionSchema for XaiShared {
-    type Provider = XaiExt;
+crate::completion::provider_options::provider_extension! {
+    /// xAI's extension marker.
+    XaiExt = super::PROVIDER_NAME;
+    /// The keys xAI takes, on both routes.
+    KEYS: XaiShared = SHARED;
 }
 
 /// `prompt_cache_key`: routes requests that share a prefix to the same

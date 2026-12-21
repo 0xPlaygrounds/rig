@@ -79,6 +79,41 @@ pub trait OptionSchema: Sized {
     type Provider: Supports<Self>;
 }
 
+/// Declare a provider and its own schemas. Each factory stays private to
+/// the extension. Support for other providers' schemas is a separate impl.
+macro_rules! provider_extension {
+    (
+        $(#[$provider_doc:meta])* $provider:ident = $name:expr;
+        $($(#[$doc:meta])* $factory:ident: $schema:ident = $section:expr;)+
+    ) => {
+        $(#[$provider_doc])*
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct $provider;
+
+        impl ProviderExtension for $provider {
+            const PROVIDER: &'static str = $name;
+        }
+
+        $(
+            $(#[$doc])*
+            #[derive(Clone, Copy, Debug)]
+            pub struct $schema(());
+            const $factory: $crate::completion::Schema<$schema> =
+                $crate::completion::Schema::new($schema(()));
+
+            impl $crate::completion::Supports<$schema> for $provider {
+                const SECTION: &'static str = $section;
+            }
+
+            impl $crate::completion::OptionSchema for $schema {
+                type Provider = $provider;
+            }
+        )+
+    };
+}
+
+pub(crate) use provider_extension;
+
 /// A value a key of value type `V` takes. Only the identity converts a
 /// number, so an unsuffixed literal infers as the key's own type.
 pub trait IntoOpt<V> {
@@ -326,6 +361,13 @@ macro_rules! key_impls {
 ///
 /// const FORGED: OptionKey<Schema<OpenAiShared>, bool> =
 ///     Schema::new(OpenAiShared(())).option(&["forged"]);
+/// ```
+///
+/// Nor can it use the built-in schema's private factory:
+///
+/// ```compile_fail,E0603
+/// use rig_core::providers::openai::extension::KEYS;
+/// let _ = KEYS.option::<bool>(&["forged"]);
 /// ```
 ///
 /// An arbitrary target cannot be used to construct a key:

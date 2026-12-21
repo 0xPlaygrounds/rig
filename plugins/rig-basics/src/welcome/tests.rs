@@ -1,4 +1,5 @@
 use rig_harness::prelude::*;
+use rig_harness::rig_core::conversation::AsideId;
 use rig_harness_test_support::{MemoryStore, app_on, first_agent};
 
 use rig_tui::ratatui::style::Color;
@@ -126,6 +127,7 @@ fn on_screen(width: u16, animated: bool) -> (App, Option<Entity>) {
     app.add_plugins((
         AgentPlugin,
         SessionLogPlugin,
+        CurrentAgentPlugin,
         WelcomePlugin,
         crate::activity::ActivityPlugin,
     ));
@@ -140,6 +142,30 @@ fn on_screen(width: u16, animated: bool) -> (App, Option<Entity>) {
         .resource_mut::<rig_harness::main_agent::ShownAgent>()
         .0 = agent;
     (app, agent)
+}
+
+#[cfg(feature = "tui")]
+#[test]
+fn switching_main_agents_keeps_one_header_per_conversation() {
+    let (mut app, first) = on_screen(100, false);
+    let first = need!(first);
+    let original = welcomes(&app, Some(first));
+    // Occupy the first aside id so the two welcomes have different ids.
+    let mut conversation = Conversation::default();
+    conversation.add_aside(Aside::new("other", Author::plugin("other"), ().into()).unsaved());
+    let second = rig_ecs::spawn::spawn_root(app.world_mut(), conversation).id();
+
+    for agent in [second, first, second] {
+        app.world_mut().resource_mut::<ShownAgent>().0 = Some(agent);
+        // Let the view draw the welcome placed in PostUpdate.
+        app.update();
+        app.update();
+        let rows = app.world().resource::<rig_tui::TuiTestScreen>().rows();
+        let headers = rows.iter().filter(|row| row.contains("rig v")).count();
+        assert_eq!(headers, 1, "{rows:?}");
+        assert_eq!(welcomes(&app, Some(agent)).len(), 1);
+    }
+    assert_eq!(welcomes(&app, Some(first)), original);
 }
 
 /// Steps Bevy's real clock by `after`, runs a frame, and returns the

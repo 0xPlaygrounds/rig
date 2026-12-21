@@ -121,6 +121,11 @@ fn upgrade_rejections_warmup_and_event_parsing() {
     let scheme_err = ProviderError::from(scheme_err);
     assert!(matches!(scheme_err, ProviderError::Request(_)) && !scheme_err.is_retryable());
 
+    let metadata = json!({"type": "response.metadata", "metadata": {"trace": 1}});
+    let (event, _) = parse_server_event(&metadata.to_string()).expect("metadata event");
+    assert!(!event.is_terminal());
+    assert!(matches!(event, ResponsesWebSocketEvent::Item(frame) if frame == metadata));
+
     let done_payload =
         json!({"type": "response.done", "response": {"id": "resp_done_1", "status": "completed"}});
     let (event, frame) = parse_server_event(&done_payload.to_string()).expect("done event");

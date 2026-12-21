@@ -61,8 +61,9 @@ fn tool_history_diagnostics_keep_their_order_and_tiers_their_names() {
             service_tier: Patch::Set(tier),
             ..SessionPatch::default()
         };
-        let patched = encode_session_patch(&patch).ok();
-        let patched = patched.and_then(|v| v.pointer("/delegation/service_tier").cloned());
+        let patched = encode_session_patch(&GptConfig::default(), &patch).ok();
+        let patched =
+            patched.and_then(|v| v.pointer("/delegation/responses/service_tier").cloned());
         assert_eq!(patched, Some(json!(name)));
     }
 }
@@ -91,9 +92,9 @@ fn only_clearing_both_reasoning_fields_clears_the_whole_object() {
             reasoning_summary,
             ..Default::default()
         };
-        let encoded = encode_session_patch(&patch);
+        let encoded = encode_session_patch(&GptConfig::default(), &patch);
         assert!(
-            matches!(encoded, Ok(ref body) if body.pointer("/delegation/reasoning") == expected.as_ref()),
+            matches!(encoded, Ok(ref body) if body.pointer("/delegation/responses/reasoning") == expected.as_ref()),
             "{patch:?}: {encoded:?}"
         );
     }
@@ -256,8 +257,8 @@ fn extra_cannot_replace_an_ancestor_of_a_typed_field() {
         extra: Some(json!({"delegation": delegation})),
         ..SessionPatch::default()
     };
-    assert!(encode_session_patch(&patch(json!({"untyped": 1}))).is_ok());
-    assert!(encode_session_patch(&patch(Value::Null)).is_err());
+    assert!(encode_session_patch(&GptConfig::default(), &patch(json!({"untyped": 1}))).is_ok());
+    assert!(encode_session_patch(&GptConfig::default(), &patch(Value::Null)).is_err());
 }
 
 #[test]
@@ -399,4 +400,48 @@ fn decision_retention_counts_only_selected_tokens_and_never_keeps_the_envelope()
             assert_eq!(source.answer(1), Some(token.as_bytes()));
         }
     }
+}
+
+#[test]
+fn startup_and_updates_encode_the_same_reserved_responses_fields() {
+    use super::super::OutputTokens;
+    use crate::completion::{Effort, ServiceTier, Verbosity};
+
+    let backend = ResponsesBackend {
+        model: "gpt-5".into(),
+        instructions: Some("Be brief".into()),
+        tools: vec![ToolDefinition::new(
+            "lookup".try_into().expect("valid tool name"),
+            "Look up a record",
+            json!({"type":"object"}),
+        )],
+        tool_choice: Some(ToolChoice::Auto),
+        parallel_tool_calls: Some(false),
+        max_output_tokens: Some(OutputTokens::new(512).expect("valid limit")),
+        service_tier: Some(ServiceTier::Priority),
+        reasoning: Some(Reasoning::Effort(Effort::Low)),
+        reasoning_summary: Some("auto".into()),
+        verbosity: Some(Verbosity::Low),
+        extra: None,
+    };
+    let mut startup = encode_responses_backend(&backend).expect("valid startup");
+    let fields = startup.as_object_mut().expect("backend settings");
+    fields.retain(|key, _| key != "model");
+    assert_eq!(fields.len(), RESPONSES_FIELDS.len());
+    assert!(RESPONSES_FIELDS.iter().all(|key| fields.contains_key(*key)));
+
+    let patch = SessionPatch {
+        instructions: Patch::Set(backend.instructions.unwrap()),
+        tools: Patch::Set(backend.tools),
+        tool_choice: Patch::Set(backend.tool_choice.unwrap()),
+        parallel_tool_calls: Patch::Set(backend.parallel_tool_calls.unwrap()),
+        max_output_tokens: Patch::Set(backend.max_output_tokens.unwrap()),
+        service_tier: Patch::Set(backend.service_tier.unwrap()),
+        reasoning: Patch::Set(backend.reasoning.unwrap()),
+        reasoning_summary: Patch::Set(backend.reasoning_summary.unwrap()),
+        verbosity: Patch::Set(backend.verbosity.unwrap()),
+        ..Default::default()
+    };
+    let update = encode_session_patch(&GptConfig::default(), &patch).expect("valid update");
+    assert_eq!(update.pointer("/delegation/responses"), Some(&startup));
 }

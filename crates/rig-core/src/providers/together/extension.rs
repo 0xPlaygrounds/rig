@@ -13,29 +13,13 @@
 
 use serde_json::Value;
 
-use crate::completion::{
-    MapOptionKey, OptionKey, OptionSchema, ProviderExtension, SHARED, Schema, Supports,
-};
+use crate::completion::{MapOptionKey, OptionKey, ProviderExtension, SHARED, Schema};
 
-/// Together AI's extension marker.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct TogetherExt;
-
-impl ProviderExtension for TogetherExt {
-    const PROVIDER: &'static str = super::PROVIDER_NAME;
-}
-
-/// The keys Together AI takes, on every route.
-#[derive(Clone, Copy, Debug)]
-pub struct TogetherShared(());
-const KEYS: Schema<TogetherShared> = Schema::new(TogetherShared(()));
-
-impl Supports<TogetherShared> for TogetherExt {
-    const SECTION: &'static str = SHARED;
-}
-
-impl OptionSchema for TogetherShared {
-    type Provider = TogetherExt;
+crate::completion::provider_options::provider_extension! {
+    /// Together AI's extension marker.
+    TogetherExt = super::PROVIDER_NAME;
+    /// The keys Together AI takes, on every route.
+    KEYS: TogetherShared = SHARED;
 }
 
 /// `chat_template_kwargs`: arguments to the model's chat template, such as

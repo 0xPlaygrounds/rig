@@ -15,41 +15,16 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::completion::{OptionKey, OptionSchema, ProviderExtension, SHARED, Schema, Supports};
+use crate::completion::{OptionKey, ProviderExtension, SHARED, Schema};
 
-/// The `cohere` provider: its key, which its options and [`reply`] keys
-/// name.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CohereExt;
-
-impl ProviderExtension for CohereExt {
-    const PROVIDER: &'static str = super::PROVIDER_NAME;
-}
-
-/// The keys both Cohere APIs take.
-#[derive(Clone, Copy, Debug)]
-pub struct CohereShared(());
-const KEYS: Schema<CohereShared> = Schema::new(CohereShared(()));
-
-impl Supports<CohereShared> for CohereExt {
-    const SECTION: &'static str = SHARED;
-}
-
-impl OptionSchema for CohereShared {
-    type Provider = CohereExt;
-}
-
-/// The keys only the native chat API takes.
-#[derive(Clone, Copy, Debug)]
-pub struct CohereChat(());
-const CHAT: Schema<CohereChat> = Schema::new(CohereChat(()));
-
-impl Supports<CohereChat> for CohereExt {
-    const SECTION: &'static str = "cohere.chat";
-}
-
-impl OptionSchema for CohereChat {
-    type Provider = CohereExt;
+crate::completion::provider_options::provider_extension! {
+    /// The `cohere` provider: its key, which its options and [`reply`] keys
+    /// name.
+    CohereExt = super::PROVIDER_NAME;
+    /// The keys both Cohere APIs take.
+    KEYS: CohereShared = SHARED;
+    /// The keys only the native chat API takes.
+    CHAT: CohereChat = "cohere.chat";
 }
 
 /// `frequency_penalty`: penalizes tokens by how often they appeared, 0.0

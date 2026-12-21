@@ -46,6 +46,7 @@ use rig_core::streaming::{Part, StreamEvent};
 use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_core::tool::{ExitStatus, Scope, ToolErrorKind, ToolExecutionError, Touches};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 fn say(app: &mut App, agent: Entity, message: Message) {
     push_message(app.world_mut(), agent, message);
@@ -382,9 +383,12 @@ fn a_message_after_a_stopped_request_says_it_was_stopped() {
     assert_eq!(session(&store, |_, _| {}), live);
 }
 
-/// A store on a full disk: it reads, but every log write fails.
-#[derive(Clone, Copy)]
-struct Full;
+/// A store on a full disk, with or without a certified no-write.
+#[derive(Clone)]
+enum Full {
+    Unknown,
+    Until(Arc<AtomicBool>, MemoryStore),
+}
 
 impl Files for Full {
     fn write_file(&self, _: &str, _: &[u8]) -> io::Result<()> {
@@ -411,8 +415,16 @@ impl Store for Full {
     fn read_log(&self, _: &str) -> io::Result<Vec<u8>> {
         Err(io::ErrorKind::NotFound.into())
     }
-    fn append_log(&self, _: &str, _: u64, _: &[u8]) -> Result<(), LogWriteError> {
-        Err(io::Error::other("disk full").into())
+    fn append_log(&self, log: &str, len: u64, bytes: &[u8]) -> Result<(), LogWriteError> {
+        if let Self::Until(ready, store) = self
+            && ready.load(Ordering::SeqCst)
+        {
+            return store.append_log(log, len, bytes);
+        }
+        Err(io::Error::from(io::ErrorKind::StorageFull).into())
+    }
+    fn retryable_append(&self, _: &io::Error) -> bool {
+        matches!(self, Self::Until(..))
     }
     fn replace_log(&self, _: &str, _: u64, _: &[u8]) -> Result<(), LogWriteError> {
         Err(io::Error::other("disk full").into())
@@ -422,12 +434,75 @@ impl Store for Full {
     }
 }
 
+#[test]
+fn a_paused_log_gates_changes_until_the_backlog_is_written() {
+    use bevy_time::TimeUpdateStrategy::ManualDuration;
+    use std::time::Duration;
+
+    let ready = Arc::new(AtomicBool::new(false));
+    let store = MemoryStore::default();
+    let mut app = session_app_with(&Full::Until(ready.clone(), store.clone()), |app| {
+        app.insert_resource(ManualDuration(Duration::ZERO));
+    });
+    let agent = need!(first_agent(&mut app));
+    let change = |app: &mut App| {
+        let request = EffectRequest {
+            kind: EffectKind::Custom {
+                kind: Arc::from("apply"),
+                payload: Value::Null,
+            },
+            handler: None,
+        };
+        app.world_mut()
+            .spawn((request, Footprint::default(), ForAgent(agent)))
+            .id()
+    };
+    let mut cursor = app.world().resource::<Messages<Notice>>().get_cursor();
+    let mut notice = |app: &App, start: &str| {
+        cursor
+            .read(app.world().resource::<Messages<Notice>>())
+            .any(|notice| notice.text.starts_with(start))
+    };
+    say(&mut app, agent, Message::user("before"));
+    let refused = change(&mut app);
+    app.update();
+    assert!(app.world().get::<Started>(refused).is_none());
+    assert!(app.world().get::<Outcome>(refused).is_some());
+    assert!(notice(&app, "Session logging paused"));
+
+    ready.store(true, Ordering::SeqCst);
+    say(&mut app, agent, Message::assistant("during"));
+    app.update();
+    assert!(app.world().resource::<SessionLog>().failure().is_some());
+    assert!(!notice(&app, "Session logging paused"));
+    let allowed = change(&mut app);
+    app.update();
+    assert!(app.world().get::<Started>(allowed).is_some());
+    assert!(app.world().resource::<SessionLog>().failure().is_none());
+    assert!(notice(&app, "Session logging resumed"));
+    let session = need_ok!(rig_memory::Session::read(&store));
+    let saved = need!(session.agents.first());
+    assert_eq!(
+        saved.conversation.messages(),
+        [Message::user("before"), Message::assistant("during")].map(Arc::new)
+    );
+
+    ready.store(false, Ordering::SeqCst);
+    say(&mut app, agent, Message::user("again"));
+    app.update();
+    assert!(notice(&app, "Session logging paused"));
+    ready.store(true, Ordering::SeqCst);
+    app.insert_resource(ManualDuration(Duration::from_secs(1)));
+    app.update();
+    assert!(notice(&app, "Session logging resumed"));
+}
+
 /// A failed log write stops the logging, with a notice, but the session
 /// stays restored: what waits for that, such as remembering a model the
 /// user picks, still runs.
 #[test]
 fn a_failed_log_write_leaves_the_session_restored() {
-    let mut app = session_app_with(&Full, |_| {});
+    let mut app = session_app_with(&Full::Unknown, |_| {});
     let agent = need!(first_agent(&mut app));
     say(&mut app, agent, Message::user("hello"));
     app.update();
@@ -674,7 +749,7 @@ fn an_exit_mid_reply_keeps_what_streamed_and_the_restart_writes_no_new_reply() {
 fn no_changing_call_starts_once_the_session_cannot_be_saved() {
     let model =
         Model::from_stream_turns([tool_turn(&[("t1", "touch"), ("l1", "look")]), done_turn()]);
-    let mut app = tools_app(&Full, &model, |app| {
+    let mut app = tools_app(&Full::Unknown, &model, |app| {
         // The log reports its failure at the end of the frame.
         app.init_resource::<Errors>()
             .add_systems(crate::Persist, note_errors.after(crate::WriteLogs));
@@ -2099,7 +2174,7 @@ fn a_removed_saved_resource_stays_removed_after_a_restart() {
 /// starts.
 #[test]
 fn no_changing_plugin_effect_starts_once_the_session_cannot_be_saved() {
-    let mut app = app(&Full);
+    let mut app = app(&Full::Unknown);
     let agent = need!(first_agent(&mut app));
     say(&mut app, agent, Message::user("hello"));
     app.update();

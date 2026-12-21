@@ -47,11 +47,7 @@ pub struct Models {
 }
 
 impl Wire for Models {
-    type Op = ModelListing;
-    type Payload = crate::wire::Encoded;
-    type Frame = crate::wire::WireFrame;
-    type Decoder = DocumentDecoder<ModelListing, ModelsPage>;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::unreassembled!(ModelListing, document: ModelsPage);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(self.provider.dialect.name)
@@ -112,11 +108,7 @@ pub struct Verify {
 }
 
 impl Wire for Verify {
-    type Op = VerifyOp;
-    type Payload = crate::wire::Encoded;
-    type Frame = crate::wire::WireFrame;
-    type Decoder = VerifyDecoder;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::unreassembled!(VerifyOp, VerifyDecoder);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(self.provider.dialect.name)

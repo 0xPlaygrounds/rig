@@ -11,29 +11,15 @@
 //! # let _ = request;
 //! ```
 
-use crate::completion::{OptionKey, OptionSchema, ProviderExtension, Schema, Supports};
+use crate::completion::{OptionKey, ProviderExtension, Schema, Supports};
 use crate::providers::anthropic::extension::AnthropicReply;
 
-/// Z.AI's extension marker.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ZaiExt;
-
-impl ProviderExtension for ZaiExt {
-    const PROVIDER: &'static str = super::PROVIDER_NAME;
-}
-
-/// The keys Z.AI's OpenAI-format API takes; the Messages API takes none of
-/// them.
-#[derive(Clone, Copy, Debug)]
-pub struct ZaiChat(());
-const CHAT: Schema<ZaiChat> = Schema::new(ZaiChat(()));
-
-impl Supports<ZaiChat> for ZaiExt {
-    const SECTION: &'static str = crate::providers::openai::extension::CHAT_API;
-}
-
-impl OptionSchema for ZaiChat {
-    type Provider = ZaiExt;
+crate::completion::provider_options::provider_extension! {
+    /// Z.AI's extension marker.
+    ZaiExt = super::PROVIDER_NAME;
+    /// The keys Z.AI's OpenAI-format API takes; the Messages API takes none of
+    /// them.
+    CHAT: ZaiChat = crate::providers::openai::extension::CHAT_API;
 }
 
 /// `do_sample`: whether to sample; `false` decodes greedily.

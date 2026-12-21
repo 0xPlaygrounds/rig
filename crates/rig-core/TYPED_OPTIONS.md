@@ -127,6 +127,7 @@ listed with what covers it.
   constant of another type (an `Option<&str>`, an array, a struct) is not
   read, and a `pub use` of an external crate's item is read as no constant.
   The item-level macros it allows (`openai_vendor!`, `anthropic_vendor!`,
+  `provider_extension!`, `unreassembled!`, `interactions_replay_common!`,
   `rest_messages!`, `tonic::include_proto!`) were read by hand; a change to
   one that makes it emit a model constant is not seen.
 - **Guarantee 5.** The type ensures every known event reaches a reassembler
@@ -920,14 +921,16 @@ fn effort_and_tier(response: &CompletionResponse) -> [Option<String>; 2] {
 No two keys a provider takes write overlapping pointers into one body: one
 pointer is never equal to or a prefix of another in the same section or in
 `"*"` beside a route section. The facade guard `core::option_keys` reads
-every key and `Supports` impl from the provider sources and checks this
-pairwise. Reply keys read rather than write, so they may overlap; the guard
-checks that each has a literal path of non-empty segments and a schema some
-provider supports, and that every provider reads some reply key. It checks
-that every schema is a `Copy` tuple struct of one `()` field that is not
-`pub`, and it resolves a `SECTION` from a literal, `SHARED`, a string
-constant of the same file, or one declared with one value in all the
-sources.
+every key, `provider_extension!` declaration and explicit `Supports` impl
+from the provider sources and checks this pairwise. Reply keys read rather
+than write, so they may overlap. The guard checks that each has a literal
+path of non-empty segments and a schema some provider supports, and that
+every provider reads some reply key. It resolves a `SECTION` from a literal,
+`SHARED`, a string constant of the same file, or one declared with one
+value in all the sources. It checks hand-written schemas for a `Copy`
+tuple struct of one private `()` field. The macro emits this shape for
+every declared schema. Compile-fail examples check that its constructor
+and factory stay private across crates.
 
 The stored entries are plain data. A field a wire cannot send is the wire's
 answer, `ReplayTarget::refused_fields`, read from the `"*"` and route

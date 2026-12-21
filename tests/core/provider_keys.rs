@@ -191,40 +191,6 @@ const MODELS_DEV_RENAMES: [(&str, &str); 9] = [
     ("github-copilot", "copilot"),
 ];
 
-/// The number of `impl ProviderExtension for` items in the non-test
-/// sources under `dir`.
-fn markers_in(dir: &Path) -> usize {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .map(|path| {
-            let name = path.file_name().and_then(|name| name.to_str());
-            if path.is_dir() {
-                return match name {
-                    Some("tests") => 0,
-                    _ => markers_in(&path),
-                };
-            }
-            if name == Some("tests.rs")
-                || path.extension().and_then(|ext| ext.to_str()) != Some("rs")
-            {
-                return 0;
-            }
-            std::fs::read_to_string(&path)
-                .map(|text| {
-                    text.lines()
-                        .filter(|line| !line.trim_start().starts_with("//"))
-                        .map(|line| line.matches("impl ProviderExtension for ").count())
-                        .sum()
-                })
-                .unwrap_or(0)
-        })
-        .sum()
-}
-
 #[test]
 fn every_provider_extension_key_is_pinned() {
     let keys = extension_keys();
@@ -236,7 +202,7 @@ fn every_provider_extension_key_is_pinned() {
     for dir in crates {
         let pinned = keys.iter().filter(|(owner, _, _)| *owner == dir).count();
         assert_eq!(
-            markers_in(&root.join(dir)),
+            super::option_keys::markers_in(&root.join(dir)),
             pinned,
             "every ProviderExtension in {dir} has its key pinned here"
         );

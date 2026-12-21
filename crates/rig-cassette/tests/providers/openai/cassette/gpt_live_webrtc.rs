@@ -46,13 +46,24 @@ fn exchange(
     })
 }
 
-async fn session(config: OpenAIConfig, links: Links, backend: impl WebSocketClientExt) -> Told {
+async fn session(
+    config: OpenAIConfig,
+    links: Links,
+    backend: impl WebSocketClientExt,
+    mode: CassetteMode,
+) -> Told {
     let offer = config.live_sessions().expect("the offer's request");
     let call = crate::peer::dial(&backend, offer).await;
     let call = call.unwrap_or_else(|_| panic!("the call was not dialled"));
     let (machine, _) = GptLive::for_call(delegating(), HEARD).expect("valid setup");
     let alone = |_: Option<&str>| None::<rig::session::LinkSession<GptLive>>;
     let held = |machine: &GptLive<rig::live::LiveChannel>| machine.held();
+    // The frozen commentary command carries client_event_id. Record new sessions
+    // on the current wire and remove this choice when replacing the tape.
+    let machine = match mode {
+        CassetteMode::Replay => machine.with_legacy_wire(),
+        CassetteMode::Record => machine,
+    };
     two_turns_a_cut_and_a_tool_on_a_call(machine, call, &links, alone, true, held).await
 }
 
@@ -66,7 +77,13 @@ async fn two_voice_turns_a_cut_and_a_tool_call() {
         GPT_LIVE_CALL_RULES,
         exchange,
         |config, links| async move {
-            let told = session(config, links.clone(), links.clone()).await;
+            let told = session(
+                config,
+                links.clone(),
+                links.clone(),
+                CassetteMode::current(),
+            )
+            .await;
             assert_two_turns_a_cut_and_a_tool(&told);
             assert!(
                 told.session
@@ -92,7 +109,7 @@ async fn a_session_that_is_wrong_on_the_channel_fails_the_replay() {
         let (spec, mode) = (CassetteSpec::new(CELL), CassetteMode::Replay);
         let (cassette, config, links) =
             openai_call(spec, GPT_LIVE_CALL_RULES, mode, exchange).await;
-        let session = |backend| session(config, links.clone(), backend);
+        let session = |backend| session(config, links.clone(), backend, mode);
         let failed = wrong((cassette, links.clone()), fault, session).await;
         // The tracks are not made wrong: it is the channel's own tape that refuses it.
         assert!(refused_on(0, fault, &failed), "{fault:?}: {failed:?}");
@@ -110,7 +127,7 @@ async fn a_session_that_skips_a_cause_or_is_early_for_a_need_fails_the_replay() 
             let (spec, mode) = (CassetteSpec::new(CELL), CassetteMode::Replay);
             let (cassette, config, links) =
                 openai_call(spec, GPT_LIVE_CALL_RULES, mode, exchange).await;
-            let session = |backend| session(config, links.clone(), backend);
+            let session = |backend| session(config, links.clone(), backend, mode);
             wrong((cassette, links.clone()), fault, session).await
         },
     )

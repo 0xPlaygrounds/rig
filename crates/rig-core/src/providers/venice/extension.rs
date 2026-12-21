@@ -14,29 +14,15 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::completion::{OptionKey, OptionSchema, ProviderExtension, SHARED, Schema, Supports};
+use crate::completion::{OptionKey, ProviderExtension, SHARED, Schema};
 
-/// Venice's extension marker.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct VeniceExt;
-
-impl ProviderExtension for VeniceExt {
-    const PROVIDER: &'static str = super::PROVIDER_NAME;
-}
-
-/// The keys Venice takes, on every route. Each `venice_parameters` entry
-/// is its own key; an unset one keeps Venice's default
-/// (`include_venice_system_prompt` defaults to `true`).
-#[derive(Clone, Copy, Debug)]
-pub struct VeniceShared(());
-const KEYS: Schema<VeniceShared> = Schema::new(VeniceShared(()));
-
-impl Supports<VeniceShared> for VeniceExt {
-    const SECTION: &'static str = SHARED;
-}
-
-impl OptionSchema for VeniceShared {
-    type Provider = VeniceExt;
+crate::completion::provider_options::provider_extension! {
+    /// Venice's extension marker.
+    VeniceExt = super::PROVIDER_NAME;
+    /// The keys Venice takes, on every route. Each `venice_parameters` entry
+    /// is its own key; an unset one keeps Venice's default
+    /// (`include_venice_system_prompt` defaults to `true`).
+    KEYS: VeniceShared = SHARED;
 }
 
 /// `prompt_cache_key`: the prompt-cache routing key.

@@ -170,6 +170,18 @@ fn handler(
 }
 
 #[tokio::test]
+async fn per_call_timeout_is_independent_of_list_refresh() {
+    let handler = handler(&ToolServer::new().run());
+    assert_eq!(handler.timeout(), Some(DEFAULT_MCP_TOOL_TIMEOUT));
+    let call = Duration::from_secs(7);
+    let handler = handler
+        .with_timeout(call)
+        .with_refresh_timeout(Duration::from_secs(2));
+    assert_eq!(handler.timeout(), Some(call));
+    assert_eq!(handler.with_timeout(None).timeout(), None);
+}
+
+#[tokio::test]
 async fn client_handler_registers_initial_tools() {
     let server = DynamicToolServer::new(vec![
         make_tool("tool_a", "First"),

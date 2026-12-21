@@ -115,11 +115,7 @@ impl Embeddings {
 }
 
 impl Wire for Embeddings {
-    type Op = Embedding;
-    type Payload = crate::wire::Encoded;
-    type Frame = crate::wire::WireFrame;
-    type Decoder = DocumentDecoder<Embedding, Result<EmbeddingResponse, String>>;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::unreassembled!(Embedding, document: Result<EmbeddingResponse, String>);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME)
@@ -164,11 +160,7 @@ pub struct ImageEmbeddings {
 }
 
 impl Wire for ImageEmbeddings {
-    type Op = ImageEmbedding;
-    type Payload = crate::wire::Encoded;
-    type Frame = crate::wire::WireFrame;
-    type Decoder = DocumentDecoder<ImageEmbedding, Result<ImageEmbeddingResponse, String>>;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::unreassembled!(ImageEmbedding, document: Result<ImageEmbeddingResponse, String>);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME)

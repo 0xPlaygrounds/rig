@@ -36,6 +36,8 @@ const LOCK: &str = ".rig-memory.lock";
 pub struct DirStore {
     dir: PathBuf,
     files: DirFiles,
+    #[cfg(test)]
+    fault: Option<tests::Fault>,
 }
 
 /// [`Files`] kept as plain files under a directory, each name its path
@@ -100,6 +102,8 @@ impl DirStore {
         Ok(Self {
             files: DirFiles::new(dir.join(FILES)),
             dir,
+            #[cfg(test)]
+            fault: None,
         })
     }
 
@@ -292,6 +296,19 @@ impl Files for DirStore {
     }
 }
 
+/// A full disk before any log bytes were written.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+struct NotAppended(io::Error);
+
+fn before_append(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::StorageFull {
+        io::Error::new(error.kind(), NotAppended(error))
+    } else {
+        error
+    }
+}
+
 impl Store for DirStore {
     fn logs(&self) -> io::Result<Vec<String>> {
         let names = names(&self.dir.join(LOGS))?.into_iter();
@@ -305,13 +322,38 @@ impl Store for DirStore {
 
     fn append_log(&self, name: &str, len: u64, bytes: &[u8]) -> Result<(), LogWriteError> {
         let path = self.log(name)?;
-        let _lock = self.lock()?;
+        let _lock = self.lock().map_err(before_append)?;
         check_len(&path, len)?;
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent).map_err(before_append)?;
         }
-        let mut log = OpenOptions::new().create(true).append(true).open(path)?;
-        Ok(log.write_all(bytes)?)
+        let mut log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(before_append)?;
+        let mut write = || {
+            #[cfg(test)]
+            if let Some(fault) = &self.fault {
+                return fault.write(name, &mut log, bytes);
+            }
+            log.write_all(bytes)
+        };
+        // A short write may end at a record boundary. Check the open file
+        // before releasing the lock, never the parsed log on a later flush.
+        Ok(write().map_err(|error| {
+            if error.kind() == io::ErrorKind::StorageFull
+                && log.metadata().is_ok_and(|held| held.len() == len)
+            {
+                before_append(error)
+            } else {
+                error
+            }
+        })?)
+    }
+
+    fn retryable_append(&self, error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|e| e.is::<NotAppended>())
     }
 
     /// The new log is written beside, synced and renamed over the old one:

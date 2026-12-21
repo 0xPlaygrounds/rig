@@ -11,40 +11,16 @@
 //! # let _ = request;
 //! ```
 
-use crate::completion::{OptionKey, OptionSchema, ProviderExtension, Schema, Supports};
+use crate::completion::{OptionKey, ProviderExtension, Schema, Supports};
 use crate::providers::anthropic::extension::AnthropicReply;
 
-/// MiniMax's extension marker.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MiniMaxExt;
-
-impl ProviderExtension for MiniMaxExt {
-    const PROVIDER: &'static str = super::PROVIDER_NAME;
-}
-
-/// The keys MiniMax's OpenAI-format API takes.
-#[derive(Clone, Copy, Debug)]
-pub struct MiniMaxChat(());
-const CHAT: Schema<MiniMaxChat> = Schema::new(MiniMaxChat(()));
-
-impl Supports<MiniMaxChat> for MiniMaxExt {
-    const SECTION: &'static str = crate::providers::openai::extension::CHAT_API;
-}
-
-impl OptionSchema for MiniMaxChat {
-    type Provider = MiniMaxExt;
-}
-
-/// The keys MiniMax's Messages API takes.
-#[derive(Clone, Copy, Debug)]
-pub struct MiniMaxMessages(());
-
-impl Supports<MiniMaxMessages> for MiniMaxExt {
-    const SECTION: &'static str = crate::providers::anthropic::wire::MESSAGES_API;
-}
-
-impl OptionSchema for MiniMaxMessages {
-    type Provider = MiniMaxExt;
+crate::completion::provider_options::provider_extension! {
+    /// MiniMax's extension marker.
+    MiniMaxExt = super::PROVIDER_NAME;
+    /// The keys MiniMax's OpenAI-format API takes.
+    CHAT: MiniMaxChat = crate::providers::openai::extension::CHAT_API;
+    /// The keys MiniMax's Messages API takes.
+    MESSAGES: MiniMaxMessages = crate::providers::anthropic::wire::MESSAGES_API;
 }
 
 /// `reasoning_split`: whether the reasoning comes back in
@@ -52,7 +28,7 @@ impl OptionSchema for MiniMaxMessages {
 pub const REASONING_SPLIT: OptionKey<Schema<MiniMaxChat>, bool> = CHAT.option(&["reasoning_split"]);
 /// `metadata.user_id`: an opaque id of the end user.
 pub const METADATA_USER_ID: OptionKey<Schema<MiniMaxMessages>, String> =
-    Schema::new(MiniMaxMessages(())).option(&["metadata", "user_id"]);
+    MESSAGES.option(&["metadata", "user_id"]);
 
 impl Supports<AnthropicReply> for MiniMaxExt {
     const SECTION: &'static str = crate::providers::anthropic::wire::MESSAGES_API;

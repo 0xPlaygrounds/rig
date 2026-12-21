@@ -125,6 +125,40 @@ fn a_writer_saves_a_replaced_conversation_as_one_reset() {
     assert_eq!(session.agent("main").expect("agent").conversation, replaced);
 }
 
+#[test]
+fn a_failed_blob_write_still_announces_every_change() {
+    let store = Arc::new(Gate::default());
+    let (writer, _) = Writer::open(store.clone()).expect("opened");
+    writer.start();
+    let mut conversation = Conversation::from_messages([Message::user("before")]);
+    writer.save("main", &mut conversation);
+    writer.flush().expect("initial append");
+    conversation.push(Message::user("first"));
+    conversation.push(Message::User {
+        content: vec![UserContent::image_base64(
+            "cG5n",
+            Some(ImageMediaType::PNG),
+            None,
+        )],
+    });
+    conversation.push(Message::assistant("last"));
+    let revision = conversation.revision();
+    store
+        .unwritable
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let changes = writer.save("main", &mut conversation);
+    assert_eq!(changes.len(), 3);
+    assert!(changes.iter().all(|change| change.at.is_some()));
+    assert!(conversation.unsaved().is_empty());
+    assert_eq!(conversation.revision(), revision);
+    assert!(!writer.is_live());
+    assert!(writer.flush().is_err());
+    assert_eq!(
+        load(&*store, "main").expect("unchanged").messages().len(),
+        1
+    );
+}
+
 /// A reset whose last entry names a blob reads with the image put back
 /// and keeps its halt.
 #[test]

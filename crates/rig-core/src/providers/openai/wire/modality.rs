@@ -8,7 +8,7 @@
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, value::RawValue};
 
 use crate::audio_generation::{AudioGenerationRequest, AudioGenerationResponse};
 use crate::embeddings;
@@ -19,7 +19,7 @@ use crate::operation::{
     AudioGeneration, Embedding, ImageGeneration, ModelListing, Rerank as RerankOp, Transcription,
     Verify as VerifyOp,
 };
-use crate::providers::internal::wire::{classify_untyped_line, decode_known};
+use crate::providers::internal::wire::{classify_untyped_line, decode_known, raw_fields};
 use crate::providers::internal::{object, set_fields};
 use crate::providers::minimax;
 use crate::providers::openai::embedding::{
@@ -577,11 +577,7 @@ impl Decoder<Embedding> for EmbeddingsDecoder {
 }
 
 impl Wire for Embeddings {
-    type Op = Embedding;
-    type Payload = Encoded;
-    type Frame = WireFrame;
-    type Decoder = EmbeddingsDecoder;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::unreassembled!(Embedding, EmbeddingsDecoder);
 
     /// Only an explicit nonzero declaration permits reply-width mismatch checks.
     fn describe(&self) -> Descriptor<'_> {
@@ -774,11 +770,7 @@ fn audio_format(content_type: Option<&str>, filename: &str) -> &'static str {
 }
 
 impl Wire for Transcriptions {
-    type Op = Transcription;
-    type Payload = Encoded;
-    type Frame = WireFrame;
-    type Decoder = DocumentDecoder<Transcription, TranscriptionResponse>;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::unreassembled!(Transcription, document: TranscriptionResponse);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(self.provider.dialect.name).model(self.model.as_str())
@@ -948,11 +940,7 @@ impl Decoder<ImageGeneration> for ImagesDecoder {
 }
 
 impl Wire for Images {
-    type Op = ImageGeneration;
-    type Payload = Encoded;
-    type Frame = WireFrame;
-    type Decoder = ImagesDecoder;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::unreassembled!(ImageGeneration, ImagesDecoder);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(self.provider.dialect.name).model(self.model.as_str())
@@ -1107,11 +1095,7 @@ impl Decoder<AudioGeneration> for SpeechDecoder {
 }
 
 impl Wire for Speech {
-    type Op = AudioGeneration;
-    type Payload = Encoded;
-    type Frame = WireFrame;
-    type Decoder = SpeechDecoder;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::unreassembled!(AudioGeneration, SpeechDecoder);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(self.provider.dialect.name).model(self.model.as_str())
@@ -1278,8 +1262,39 @@ pub struct ModelsReply {
     pub data: Vec<ModelEntry>,
 }
 
+// Read only the runtime limits. Other gateway fields can hold arbitrary
+// JSON, including numbers outside the range of a serde_json::Value.
+fn runtime_window(entry: &RawValue) -> Option<u32> {
+    let [max_model_len, meta] = raw_fields(entry, ["max_model_len", "meta"])?;
+    let limit = |n: &RawValue| n.get().parse().ok();
+    max_model_len.and_then(limit).or_else(|| {
+        let [n_ctx] = raw_fields(meta?, ["n_ctx"])?;
+        n_ctx.and_then(limit)
+    })
+}
+
+fn model_listing(body: &[u8]) -> serde_json::Result<ModelList> {
+    #[derive(Deserialize)]
+    struct Listing<'a> {
+        #[serde(default, borrow)]
+        data: Vec<&'a RawValue>,
+    }
+
+    let reply: Listing<'_> = decode_known(body)?;
+    let mut models = Vec::with_capacity(reply.data.len());
+    for raw in reply.data {
+        let entry: ModelEntry = decode_known(raw.get().as_bytes())?;
+        let mut model = ModelInfo::from(entry);
+        model.context_length = model.context_length.or_else(|| runtime_window(raw));
+        models.push(model);
+    }
+    Ok(ModelList::new(models))
+}
+
 /// Reads a listing reply with the dialect's `model_listing` hook, or as
-/// the `{ "data": [...] }` envelope when the dialect has none.
+/// the `{ "data": [...] }` envelope when the dialect has none. In that
+/// envelope `max_model_len` and then `meta.n_ctx` supply the runtime
+/// window when [`ModelEntry`] reports none.
 pub struct ModelsDecoder(Option<fn(Value) -> crate::model::ModelList>);
 
 impl Decoder<ModelListing> for ModelsDecoder {
@@ -1289,9 +1304,10 @@ impl Decoder<ModelListing> for ModelsDecoder {
         let body = frame.as_str();
         match self.0 {
             Some(read) => classify_untyped_line(body.as_bytes()).map(read),
-            None => classify_untyped_line::<ModelsReply>(body.as_bytes())
-                .map(|reply| reply.data.into_iter().map(ModelInfo::from).collect())
-                .map(ModelList::new),
+            None => match model_listing(body.as_bytes()) {
+                Ok(models) => WireEvent::Known(models),
+                Err(error) => WireEvent::Corrupt(error),
+            },
         }
     }
 
@@ -1305,11 +1321,7 @@ impl Decoder<ModelListing> for ModelsDecoder {
 }
 
 impl Wire for Models {
-    type Op = ModelListing;
-    type Payload = Encoded;
-    type Frame = WireFrame;
-    type Decoder = ModelsDecoder;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::unreassembled!(ModelListing, ModelsDecoder);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(self.provider.dialect.name)
@@ -1400,11 +1412,7 @@ pub struct RerankReply {
 }
 
 impl Wire for Rerank {
-    type Op = RerankOp;
-    type Payload = Encoded;
-    type Frame = WireFrame;
-    type Decoder = DocumentDecoder<RerankOp, RerankReply>;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::unreassembled!(RerankOp, document: RerankReply);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(self.provider.dialect.name)
@@ -1488,11 +1496,7 @@ impl Verify {
 pub use crate::operation::VerifyDecoder;
 
 impl Wire for Verify {
-    type Op = VerifyOp;
-    type Payload = Encoded;
-    type Frame = WireFrame;
-    type Decoder = VerifyDecoder;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::unreassembled!(VerifyOp, VerifyDecoder);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(self.provider.dialect.name)

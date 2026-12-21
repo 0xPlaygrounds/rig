@@ -46,11 +46,7 @@ pub struct Models {
 }
 
 impl Wire for Models {
-    type Op = ModelListing;
-    type Payload = crate::wire::Encoded;
-    type Frame = crate::wire::WireFrame;
-    type Decoder = DocumentDecoder<ModelListing, ListModelsResponse>;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::unreassembled!(ModelListing, document: ListModelsResponse);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME)

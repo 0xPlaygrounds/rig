@@ -195,7 +195,7 @@ pub struct Persist;
 /// The systems in [`Persist`] that write the frame's log records to the
 /// [`session_log::SessionStore`], and those a plugin adds to write its own
 /// logs, such as the effect log: such a system goes in [`Persist`] and
-/// says `.in_set(WriteLogs)`. A failed write stops the logging and sends a
+/// says `.in_set(WriteLogs)`. A failed session write pauses or stops logging and sends a
 /// [`Notice`] here, at the end of the frame, which a system in an earlier
 /// schedule reads the next frame and, on the exit frame, never: on exit,
 /// read [`SessionLog::failure`] in [`Persist`], `.after(WriteLogs)`.

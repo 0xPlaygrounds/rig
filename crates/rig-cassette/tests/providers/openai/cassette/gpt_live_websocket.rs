@@ -19,7 +19,12 @@ use crate::voice::{
 const MODEL: &str = "gpt-live-1";
 const CELL: &str = "gpt_live_websocket/two_voice_turns_a_cut_and_a_tool_call";
 
-async fn session(config: OpenAIConfig, links: Links, backend: impl WebSocketClientExt) -> Told {
+async fn session(
+    config: OpenAIConfig,
+    links: Links,
+    backend: impl WebSocketClientExt,
+    mode: CassetteMode,
+) -> Told {
     let dial = config.live_socket().expect("a handshake request");
     let mut setup = setup(MODEL);
     // This provider is given no tool list: it is told to delegate.
@@ -27,6 +32,12 @@ async fn session(config: OpenAIConfig, links: Links, backend: impl WebSocketClie
         short sentence. For any question about the weather, delegate to the client, and say what it answers."
         .to_owned();
     let machine = GptLive::new(setup);
+    // The frozen commentary command carries client_event_id. Record new sessions
+    // on the current wire and remove this choice when replacing the tape.
+    let machine = match mode {
+        CassetteMode::Replay => machine.with_legacy_wire(),
+        CassetteMode::Record => machine,
+    };
     two_turns_a_cut_and_a_tool(machine, dial, (&links, backend), true, GptLive::held).await
 }
 
@@ -39,7 +50,13 @@ async fn two_voice_turns_a_cut_and_a_tool_call() {
         "gpt_live_websocket/two_voice_turns_a_cut_and_a_tool_call",
         GPT_LIVE_SOCKET_RULES,
         |config, links| async move {
-            let told = session(config, links.clone(), links.clone()).await;
+            let told = session(
+                config,
+                links.clone(),
+                links.clone(),
+                CassetteMode::current(),
+            )
+            .await;
             assert_two_turns_a_cut_and_a_tool(&told);
             assert!(
                 told.session
@@ -66,7 +83,7 @@ async fn a_session_that_skips_a_cause_or_is_early_for_a_need_fails_the_replay() 
         |fault| async move {
             let (spec, mode) = (CassetteSpec::new(CELL), CassetteMode::Replay);
             let (cassette, config, links) = openai_voice(spec, GPT_LIVE_SOCKET_RULES, mode).await;
-            let session = |backend| session(config, links.clone(), backend);
+            let session = |backend| session(config, links.clone(), backend, mode);
             wrong((cassette, links.clone()), fault, session).await
         },
     )

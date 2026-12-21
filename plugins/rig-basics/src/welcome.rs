@@ -18,7 +18,7 @@ use bevy_ecs::prelude::*;
 use rig_ecs::agent::Conversation;
 use rig_ecs::model::{Connection, ModelChoice, ReasoningSetting};
 use rig_harness::main_agent::{MainAgentQuery, main_agent};
-use rig_harness::rig_core::conversation::{Aside, AsideId, Author};
+use rig_harness::rig_core::conversation::{Aside, Author};
 use rig_harness::services::ProjectRoot;
 use serde::{Deserialize, Serialize};
 
@@ -70,7 +70,6 @@ fn welcome(
         Option<&Connection>,
     )>,
     root: Option<Res<ProjectRoot>>,
-    mut placed: Local<Option<AsideId>>,
 ) {
     let Some(agent) = main_agent(&agents) else {
         return;
@@ -89,21 +88,19 @@ fn welcome(
     };
     let value = serde_json::to_value(&says).unwrap_or_default();
     // Read first: a conversation only borrowed mutably is not changed.
-    let current = placed.and_then(|id| {
-        conversation
-            .aside(id)
-            .filter(|aside| aside.kind == WELCOME)
-            .map(|aside| (id, aside.value == value))
-    });
+    // Aside ids belong to one conversation, but the main agent can change.
+    let current = conversation
+        .asides()
+        .find(|(_, aside)| aside.kind == WELCOME)
+        .map(|(id, aside)| (id, aside.value == value));
     if current.is_some_and(|(_, same)| same) {
         return;
     }
     let aside = Aside::new(WELCOME, Author::plugin(PLUGIN), value).unsaved();
-    match current {
-        Some((id, _)) => {
-            conversation.replace_aside(id, aside);
-        }
-        None => *placed = Some(conversation.add_aside(aside)),
+    if let Some((id, _)) = current {
+        conversation.replace_aside(id, aside);
+    } else {
+        conversation.add_aside(aside);
     }
 }
 

@@ -265,6 +265,22 @@ fn ndjson_tool_calls_stream_through_the_writer() {
 }
 
 #[test]
+fn a_call_does_not_override_an_explicit_finish_reason() {
+    let message = json!({"role": "assistant", "tool_calls": [{"function": {"name": "lookup"}}]});
+    for (reason, expected) in [
+        ("tool_calls", FinishReason::ToolCalls),
+        ("length", FinishReason::Length),
+        ("TOOL_CALLS", FinishReason::Other("TOOL_CALLS".into())),
+    ] {
+        let records = [record(MODEL, message.clone()), done(MODEL, reason)];
+        let reply = decode_ok(MODEL, Mode::Streaming, &records);
+        assert_eq!(reply.finish_reason(), Some(expected));
+        assert_eq!(reply.tool_calls().count(), 1);
+        assert_eq!(reply.usage.total_tokens, Some(19));
+    }
+}
+
+#[test]
 fn call_arguments_as_text_or_absent() {
     let reply = whole(
         MODEL,
@@ -296,15 +312,14 @@ fn call_arguments_as_text_or_absent() {
 fn done_reason_is_the_finish_reason() {
     for (reason, expected) in [
         ("stop", FinishReason::Stop),
+        ("tool_calls", FinishReason::ToolCalls),
         ("length", FinishReason::Length),
         ("unload", FinishReason::Other("unload".to_owned())),
     ] {
         let reply = whole(MODEL, asst("partial"), reason);
-        let finish = match decode(MODEL, Mode::Unary, &[reply]) {
-            Ok(response) => response.finish_reason(),
-            Err(_) => Some(FinishReason::Other(reason.to_owned())),
-        };
-        assert_eq!(finish, Some(expected), "{reason}");
+        let response = decode_ok(MODEL, Mode::Unary, &[reply]);
+        assert_eq!(response.finish_reason(), Some(expected), "{reason}");
+        assert_eq!(response.tool_calls().count(), 0);
     }
 }
 

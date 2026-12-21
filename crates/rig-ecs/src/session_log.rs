@@ -13,6 +13,7 @@
 //! reads the logs back at startup.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use bevy_app::prelude::*;
 use bevy_ecs::lifecycle::HookContext;
@@ -22,9 +23,10 @@ use bevy_ecs::resource::IsResource;
 use bevy_ecs::schedule::ScheduleLabel;
 use bevy_ecs::system::SystemParam;
 use bevy_ecs::world::DeferredWorld;
-use bevy_log::error;
+use bevy_log::{error, warn};
 use bevy_reflect::serde::TypedReflectSerializer;
 use bevy_reflect::{CreateTypeData, Reflect, TypePath};
+use bevy_time::{Real, Time};
 use rig_core::conversation::ChangeRecord;
 use rig_memory::{Repair, SESSION, Session, SessionError, Store, Writer};
 
@@ -182,8 +184,7 @@ impl SessionStore {
 pub struct SessionLog(pub(crate) Writer);
 
 impl SessionLog {
-    /// Writes every queued record ([`Writer::flush`]); an error once the
-    /// logging stopped.
+    /// Writes every queued record ([`Writer::flush`]), retrying a paused log.
     pub(crate) fn flush(&self) -> Result<(), SessionError> {
         self.0.flush()
     }
@@ -205,7 +206,7 @@ impl SessionLog {
         self.0.has_written()
     }
 
-    /// Why the logging stopped, if a write failed ([`Writer::failure`]):
+    /// The outstanding failure, if any ([`Writer::failure`]):
     /// for a front end that tells the user at exit, where the [`Notice`]
     /// sent in [`WriteLogs`] comes too late to be read.
     pub fn failure(&self) -> Option<String> {
@@ -218,7 +219,7 @@ impl SessionLog {
 /// remember (`run_if(resource_exists::<SessionRestored>)`). It holds what
 /// reading the session repaired, such as a last line a crash cut short
 /// and set aside, each also shown as a notice. It stays when a log write
-/// fails later, which stops only the logging. An app without a store, or
+/// fails later. An app without a store, or
 /// whose session was refused, never gets one.
 #[derive(Resource, Clone, Debug, Default)]
 pub struct SessionRestored {
@@ -425,17 +426,46 @@ fn open_child_log(
     }
 }
 
-/// Writes the frame's records. A failure is shown once.
-fn write_logs(log: Res<SessionLog>, mut reported: Local<bool>, mut notices: MessageWriter<Notice>) {
-    if let Err(failure) = log.flush()
-        && !*reported
+/// Rate-limit background retries, never a pre-effect flush or the exit frame.
+fn write_logs(
+    log: Res<SessionLog>,
+    time: Res<Time<Real>>,
+    mut exits: MessageReader<AppExit>,
+    mut paused: Local<Option<Duration>>,
+    mut stopped: Local<bool>,
+    mut notices: MessageWriter<Notice>,
+) {
+    let now = time.elapsed();
+    if paused.is_some_and(|last| now.saturating_sub(last) < Duration::from_secs(1))
+        && log.0.is_live()
+        && log.failure().is_some()
+        && exits.read().next().is_none()
     {
-        *reported = true;
-        error!("the session log stopped: {failure}");
-        notices.write(Notice::error(
-            None,
-            format!("The session is no longer saved: {failure}"),
-        ));
+        return;
+    }
+    match log.flush() {
+        Err(failure) if log.0.is_live() => {
+            if paused.replace(now).is_none() {
+                warn!("session logging paused, retrying automatically: {failure}");
+                notices.write(Notice::warn(None, format!(
+                    "Session logging paused: {failure}. Retrying automatically. Unwritten changes will be lost on exit."
+                )));
+            }
+        }
+        Err(failure) if !*stopped => {
+            *stopped = true;
+            error!("the session log stopped: {failure}");
+            notices.write(Notice::error(None, format!(
+                "The session is no longer saved. Logging stopped after an earlier failure: {failure}. No automatic retry."
+            )));
+        }
+        Ok(()) if paused.take().is_some() => {
+            notices.write(Notice::info(
+                None,
+                "Session logging resumed. Queued changes were written.",
+            ));
+        }
+        _ => {}
     }
 }
 

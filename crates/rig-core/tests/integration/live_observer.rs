@@ -120,7 +120,7 @@ async fn observer_sees_frames_privately_and_respects_raw_and_audio_flags() -> Re
                 json!({"type": "session.output_audio.delta", "delta": audio_b64}),
                 json!({"type": "error", "error": {"code": "input_audio_rate_limit_exceeded", "message": "rate"}}),
             ])
-            .expect(json!({"type": "response.item.create", "client_event_id": "c-1"}))
+            .expect(json!({"type": "response.item.create", "event_id": "c-1"}))
             .expect(json!({"type": "session.input_audio.append"}))
             .expect(json!({"type": "session.close"}))
             .send([json!({"type": "session.closed", "reason": "done"})])

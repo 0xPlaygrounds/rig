@@ -13,33 +13,17 @@
 //! # let _ = request;
 //! ```
 
-use crate::completion::{
-    MapOptionKey, OptionKey, OptionSchema, ProviderExtension, Schema, Supports,
-};
+use crate::completion::{MapOptionKey, OptionKey, ProviderExtension, Schema, Supports};
 use crate::providers::openai::extension::{
     AccessPrograms, OpenAiReply, OpenAiResponsesReply, RESPONSES_API,
 };
 
-/// ChatGPT's provider extension.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ChatGptExt;
-
-impl ProviderExtension for ChatGptExt {
-    const PROVIDER: &'static str = crate::providers::chatgpt::PROVIDER_NAME;
-}
-
-/// The keys the ChatGPT backend takes at the top level of a Responses
-/// body.
-#[derive(Clone, Copy, Debug)]
-pub struct ChatGptResponses(());
-const KEYS: Schema<ChatGptResponses> = Schema::new(ChatGptResponses(()));
-
-impl Supports<ChatGptResponses> for ChatGptExt {
-    const SECTION: &'static str = RESPONSES_API;
-}
-
-impl OptionSchema for ChatGptResponses {
-    type Provider = ChatGptExt;
+crate::completion::provider_options::provider_extension! {
+    /// ChatGPT's provider extension.
+    ChatGptExt = crate::providers::chatgpt::PROVIDER_NAME;
+    /// The keys the ChatGPT backend takes at the top level of a Responses
+    /// body.
+    KEYS: ChatGptResponses = RESPONSES_API;
 }
 
 /// `prompt_cache_key`: the key the backend routes cached prompts by. A

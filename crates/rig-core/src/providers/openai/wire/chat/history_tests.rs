@@ -248,7 +248,15 @@ fn perplexity_reads_a_tool_exchange_as_text() {
             )],
         },
     ];
-    let body = sent(&wire(&PERPLEXITY, "sonar-pro"), history);
+    let body = sent(
+        &wire(&PERPLEXITY, crate::providers::perplexity::SONAR_PRO),
+        history,
+    );
+    assert_eq!(body["model"], "sonar-pro");
+    assert_eq!(
+        sent(&wire(&PERPLEXITY, "sonar_pro"), vec![])["model"],
+        "sonar_pro"
+    );
     assert_eq!(
         body["messages"],
         json!([

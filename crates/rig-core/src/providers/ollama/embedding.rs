@@ -76,11 +76,7 @@ pub struct Embeddings {
 }
 
 impl Wire for Embeddings {
-    type Op = Embedding;
-    type Payload = crate::wire::Encoded;
-    type Frame = crate::wire::WireFrame;
-    type Decoder = DocumentDecoder<Embedding, EmbeddingResponse>;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::unreassembled!(Embedding, document: EmbeddingResponse);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME)

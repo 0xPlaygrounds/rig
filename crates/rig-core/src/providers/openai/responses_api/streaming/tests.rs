@@ -452,6 +452,36 @@ fn classify_keepalive_is_known() {
 }
 
 #[tokio::test]
+async fn only_unrecognized_metadata_events_surface_as_unknown() {
+    let _isolation = crate::test_utils::scoped_tracing_subscriber_guard().await;
+    let capture = TraceCapture::default();
+    let _guard = tracing::subscriber::set_default(capture.subscriber());
+    let future = json!({"type":"response.metadata.delta", "delta":"not output"});
+    let mut events = restated(&[message("m", "abcd")]);
+    events.insert(3, json!({"type":"response.metadata", "metadata":[42]}));
+    events.insert(4, future.clone());
+    let mut stream = responses_stream_of(&events).await;
+    let mut unknown = Vec::new();
+    while let Some(item) = stream.next().await {
+        if let Item::Unknown(payload) = item.expect("valid event") {
+            unknown.push(payload.value().clone());
+        }
+    }
+    assert_eq!(
+        stream.finish().await.expect("complete reply").text(),
+        "abcd"
+    );
+    assert_eq!(unknown, [future]);
+    let warnings: Vec<_> = capture
+        .events()
+        .into_iter()
+        .filter(|e| e.level == tracing::Level::WARN)
+        .filter_map(|e| e.fields.get("kind").cloned())
+        .collect();
+    assert_eq!(warnings, [json!("response.metadata.delta")]);
+}
+
+#[tokio::test]
 async fn response_failed_chunk_surfaces_provider_error_without_empty_code_prefix() {
     let err = first_error_from_event(failed_event("", "maximum context length exceeded", 1)).await;
     assert_eq!(

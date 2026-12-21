@@ -461,6 +461,18 @@ pub(crate) fn classify_code(code: &str) -> Option<FailureClass> {
         .map(|&(_, class)| class)
 }
 
+/// Classifies a provider machine code using Rig's built-in code tables,
+/// independent of HTTP status or response body wording.
+///
+/// Matching is ASCII case-insensitive. Returns `None` for unknown codes;
+/// `None` does not imply retryability.
+pub fn classify_provider_code(code: &str) -> Option<FailureClass> {
+    if is_refusal_code(code) {
+        return Some(FailureClass::Refusal);
+    }
+    classify_code(code)
+}
+
 /// The class of a non-success HTTP status, `None` outside 400..=599. The
 /// transient ones are those [`crate::error::retryable_status`] retries.
 pub(crate) const fn classify_status(status: u16) -> Option<FailureClass> {

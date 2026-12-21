@@ -34,8 +34,41 @@ use crate::providers::openai::wire::Route;
 pub(super) struct GptConfig {
     pub(super) delegation: Arc<Delegation>,
     pub(super) decision_source_limit: usize,
+    pub(super) legacy: bool,
     pub(super) client: Option<ClientPermissions>,
     pub(super) store: Option<bool>,
+}
+
+impl GptConfig {
+    /// Keep the outgoing id spelling separate from the server's `client_event_id` echo.
+    pub(super) fn command<'a, T: Serialize>(
+        &self,
+        id: &'a str,
+        body: T,
+    ) -> impl Serialize + use<'a, T> {
+        #[derive(Serialize)]
+        struct Command<'a, T> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            event_id: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            client_event_id: Option<&'a str>,
+            #[serde(flatten)]
+            body: T,
+        }
+        Command {
+            event_id: (!self.legacy).then_some(id),
+            client_event_id: self.legacy.then_some(id),
+            body,
+        }
+    }
+
+    fn tagged(&self, kind: &'static str, settings: Value) -> Value {
+        if self.legacy {
+            merged(object! {"type": kind}, Some(settings))
+        } else {
+            Value::from_iter([("type", Value::from(kind)), (kind, settings)])
+        }
+    }
 }
 
 /// Maximum startup history items allowed in one GPT Live setup.
@@ -294,14 +327,7 @@ fn validate_responses_backend(backend: &ResponsesBackend) -> Result<(), SetupErr
         validate_summary(summary, "delegation.reasoning_summary")?;
     }
     if let Some(extra) = validate_extra_object(&backend.extra, "delegation.extra")? {
-        for protected in [
-            "type",
-            "model",
-            "tools",
-            "tool_choice",
-            "max_output_tokens",
-            "reasoning",
-        ] {
+        for &protected in ["type", "model"].iter().chain(RESPONSES_FIELDS) {
             if extra.contains_key(protected) {
                 return Err(SetupError::new(
                     "delegation.extra",
@@ -379,59 +405,33 @@ fn reasoning(effort: Option<Value>, summary: Option<Value>) -> Option<Value> {
     }
 }
 
-fn delegation_fields(
-    [
-        instructions,
-        tools,
-        tool_choice,
-        parallel_tool_calls,
-        max_output_tokens,
-        service_tier,
-        effort,
-        summary,
-        verbosity,
-    ]: [Option<Value>; 9],
-) -> Map<String, Value> {
-    set_fields([
-        ("instructions", instructions),
-        ("tools", tools),
-        ("tool_choice", tool_choice),
-        ("parallel_tool_calls", parallel_tool_calls),
-        ("max_output_tokens", max_output_tokens),
-        ("service_tier", service_tier),
-        ("reasoning", reasoning(effort, summary)),
-        ("text", verbosity.map(|v| object! {"verbosity": v})),
-    ])
-}
-
 fn encode_responses_backend(backend: &ResponsesBackend) -> Result<Value, SetupError> {
-    let mut fields = set_fields([
-        ("type", Some("responses".into())),
+    let tools = (!backend.tools.is_empty())
+        .then(|| encode_backend_tools(&backend.tools, "delegation.tools"))
+        .transpose()?;
+    let choice = backend
+        .tool_choice
+        .as_ref()
+        .map(encode_backend_choice)
+        .transpose()?;
+    let effort = backend.reasoning.as_ref().map(backend_effort).transpose()?;
+    let summary = backend.reasoning_summary.clone().map(Value::String);
+    let parallel = backend.parallel_tool_calls.map(Value::Bool);
+    let tokens = backend.max_output_tokens.map(|n| n.get().into());
+    let tier = backend.service_tier.map(|tier| tier.as_str().into());
+    let instructions = backend.instructions.clone().map(Value::String);
+    let verbosity = backend.verbosity.map(|v| v.as_str());
+    let fields = set_fields([
         ("model", Some(backend.model.clone().into())),
+        ("instructions", instructions),
+        ("tools", tools.map(Value::Array)),
+        ("tool_choice", choice),
+        ("parallel_tool_calls", parallel),
+        ("max_output_tokens", tokens),
+        ("service_tier", tier),
+        ("reasoning", reasoning(effort.map(Value::from), summary)),
+        ("text", verbosity.map(|v| object! {"verbosity": v})),
     ]);
-    fields.extend(delegation_fields([
-        backend.instructions.clone().map(Value::String),
-        (!backend.tools.is_empty())
-            .then(|| encode_backend_tools(&backend.tools, "delegation.tools"))
-            .transpose()?
-            .map(Value::Array),
-        backend
-            .tool_choice
-            .as_ref()
-            .map(encode_backend_choice)
-            .transpose()?,
-        backend.parallel_tool_calls.map(Value::Bool),
-        backend.max_output_tokens.map(|n| n.get().into()),
-        backend.service_tier.map(|tier| tier.as_str().into()),
-        backend
-            .reasoning
-            .as_ref()
-            .map(backend_effort)
-            .transpose()?
-            .map(Value::from),
-        backend.reasoning_summary.clone().map(Value::String),
-        backend.verbosity.map(|v| v.as_str().into()),
-    ]));
     Ok(merged(Value::Object(fields), backend.extra.clone()))
 }
 
@@ -441,20 +441,20 @@ fn encode_delegation(setup: &LiveSetup, config: &GptConfig) -> Result<Option<Val
         Delegation::None => Ok(None),
         Delegation::Client => Ok(Some(json!({"type": "client"}))),
         Delegation::Decisions { model, questions } => {
-            let mut encoded = Vec::with_capacity(questions.len());
-            for question in questions {
-                let q = encode_question(question.clone()).map_err(|err| {
+            let encoded = questions
+                .iter()
+                .cloned()
+                .map(encode_question)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|err| {
                     SetupError::new("delegation.questions", "invalid", err.to_string())
                 })?;
-                encoded.push(q);
-            }
-            Ok(Some(object! {
-                "type": "decisions",
-                "model": model.as_str(),
-                "questions": Value::Array(encoded),
-            }))
+            let settings = object! {"model": model.as_str(), "questions": encoded};
+            Ok(Some(config.tagged("decisions", settings)))
         }
-        Delegation::Responses(backend) => encode_responses_backend(backend).map(Some),
+        Delegation::Responses(backend) => Ok(Some(
+            config.tagged("responses", encode_responses_backend(backend)?),
+        )),
     }
 }
 
@@ -550,12 +550,19 @@ fn message(role: DecisionItemRole, text: String) -> Value {
     object! {"type": "message", "role": role.as_str(), "content": vec![text_part(role, text)]}
 }
 
+// An invalid outer echo must not look absent and allow a nested id to win.
+fn present_echo<'de, D: serde::Deserializer<'de>>(d: D) -> Result<OptStr<'de>, D::Error> {
+    let id = OptStr::deserialize(d)?;
+    Ok(OptStr(Some(id.0.unwrap_or_default())))
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub(super) struct GptLiveFrame<'a> {
     #[serde(rename = "type", borrow)]
     pub(super) kind: OptStr<'a>,
     pub(super) event_id: OptStr<'a>,
+    #[serde(deserialize_with = "present_echo")]
     pub(super) client_event_id: OptStr<'a>,
     pub(super) delta: OptStr<'a>,
     pub(super) reason: OptStr<'a>,
@@ -578,6 +585,28 @@ pub(super) struct GptLiveFrame<'a> {
     pub(super) usage: Option<&'a RawValue>,
     pub(super) context_window: Option<&'a RawValue>,
     pub(super) error: Option<&'a RawValue>,
+}
+
+impl GptLiveFrame<'_> {
+    pub(super) fn error_echo<'a>(
+        &'a self,
+        nested: Option<&'a str>,
+        legacy_id: Option<&'a str>,
+    ) -> Option<&'a str> {
+        if let Some(raw) = self.error {
+            let error = serde_json::from_str::<Members<&RawValue>>(raw.get()).ok()?;
+            if repeated(&error, &["client_event_id", "event_id"])
+                || (nested.is_none() && field(&error, "client_event_id").is_some())
+            {
+                return None;
+            }
+        }
+        let mut ids = [self.client_event_id.as_option(), nested, legacy_id]
+            .into_iter()
+            .flatten();
+        let first = ids.next()?;
+        ids.all(|id| id == first).then_some(first)
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -606,8 +635,6 @@ pub(super) struct GptLiveId<'a> {
 #[derive(Serialize)]
 #[serde(tag = "type", rename = "response.item.create")]
 pub(super) struct ItemCreate<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) client_event_id: Option<&'a str>,
     pub(super) item: ResponseItem<'a>,
 }
 
@@ -615,9 +642,8 @@ pub(super) struct ItemCreate<'a> {
 pub(super) struct ContextAppend<'a> {
     #[serde(rename = "type")]
     pub(super) kind: &'static str,
-    pub(super) client_event_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    // An unaddressed commentary sends null. Other channels omit the field.
+    // Legacy routes omit this field for unaddressed non-commentary appends.
     pub(super) delegation_id: Option<Option<&'a str>>,
     pub(super) content: &'a str,
 }
@@ -625,7 +651,6 @@ pub(super) struct ContextAppend<'a> {
 #[derive(Serialize)]
 #[serde(tag = "type", rename = "decision.item.delete")]
 pub(super) struct DecisionItemDelete<'a> {
-    pub(super) client_event_id: &'a str,
     pub(super) item_id: &'a str,
 }
 
@@ -668,10 +693,9 @@ pub(super) fn decode_transport_event(event: &GptLiveFrame<'_>) -> Option<Transpo
 }
 
 #[derive(Serialize)]
-pub(super) struct SimpleCommand<'a> {
+pub(super) struct SimpleCommand {
     #[serde(rename = "type")]
     pub(super) kind: &'static str,
-    pub(super) client_event_id: &'a str,
 }
 
 /// Wire event type name for a [`ContextChannel`] append on GPT Live.
@@ -684,7 +708,7 @@ pub(super) const fn context_channel_event(channel: ContextChannel) -> &'static s
 }
 
 /// Encode a [`DecisionItem`] as a `decision.item.create` wire payload.
-pub(super) fn encode_decision_item(wire_id: &str, item: DecisionItem) -> Result<Value, LiveError> {
+pub(super) fn encode_decision_item(item: DecisionItem) -> Result<Value, LiveError> {
     let invalid =
         |value, why| LiveError::Invalid(SetupError::new("decision_item.content", value, why));
     if item.content.is_empty() {
@@ -722,7 +746,6 @@ pub(super) fn encode_decision_item(wire_id: &str, item: DecisionItem) -> Result<
     }
     Ok(object! {
         "type": "decision.item.create",
-        "client_event_id": wire_id,
         "item": object! {
             "type": "message",
             "role": item.role.as_str(),
@@ -731,7 +754,7 @@ pub(super) fn encode_decision_item(wire_id: &str, item: DecisionItem) -> Result<
     })
 }
 
-const TYPED_PATCH_DELEGATION_KEYS: &[&str] = &[
+const RESPONSES_FIELDS: &[&str] = &[
     "instructions",
     "tools",
     "tool_choice",
@@ -776,13 +799,53 @@ impl<T> Patch<T> {
     }
 }
 
+// Explicit settings, the type tag and both possible payloads must agree.
+// An attachment need not know the delegation chosen by another connection.
+fn validate_update_mode(
+    config: &GptConfig,
+    patch: &SessionPatch,
+    typed: bool,
+) -> Result<(), LiveError> {
+    let known = match config.delegation.as_ref() {
+        Delegation::Client => Some("client"),
+        Delegation::Responses(_) => Some("responses"),
+        Delegation::Decisions { .. } => Some("decisions"),
+        Delegation::Auto | Delegation::None => None,
+    };
+    let extra = patch.extra.as_ref().and_then(|v| v.get("delegation"));
+    let get = |key: &str| extra.and_then(|d| d.get(key));
+    let mut modes = [
+        known,
+        get("type").map(|v| v.as_str().unwrap_or_default()),
+        (typed || get("responses").is_some()).then_some("responses"),
+        get("decisions").map(|_| "decisions"),
+    ]
+    .into_iter()
+    .flatten();
+    if let Some(first) = modes.next()
+        && (first.trim().is_empty() || modes.any(|mode| mode != first))
+    {
+        return Err(SetupError::new(
+            "session_update.delegation",
+            "type",
+            "an update cannot change or mix delegation modes",
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Encode a [`SessionPatch`] into the `session` object of a `session.update`
 /// frame, preserving the tri-state distinction between `Patch::Keep` (omitted),
 /// `Patch::Clear` (`null`), and `Patch::Set` (encoded value).
-pub(super) fn encode_session_patch(patch: &SessionPatch) -> Result<Value, LiveError> {
+pub(super) fn encode_session_patch(
+    config: &GptConfig,
+    patch: &SessionPatch,
+) -> Result<Value, LiveError> {
     if let Some(voice) = &patch.voice {
         validate_voice(voice)?;
     }
+    let immutable = LiveError::Unsupported("GPT Live frontend settings are immutable");
     if let Some(extra) = &patch.extra {
         let field = "session_update.extra";
         let extra = patch_object(extra, field, "session update extra must be a JSON object")?;
@@ -794,17 +857,50 @@ pub(super) fn encode_session_patch(patch: &SessionPatch) -> Result<Value, LiveEr
             let why = "session update extra cannot set or replace a typed session patch field";
             return Err(SetupError::new(field, path, why).into());
         }
+        if !config.legacy
+            && [
+                "model",
+                "instructions",
+                "input",
+                "audio",
+                "store",
+                "speech_eagerness",
+                "client",
+            ]
+            .iter()
+            .any(|key| extra.contains_key(*key))
+        {
+            return Err(immutable);
+        }
         if let Some(delegation) = extra.get("delegation") {
             let field = "session_update.extra.delegation";
             let why = "session update extra.delegation must be a JSON object";
             let obj = patch_object(delegation, field, why)?;
-            for &key in TYPED_PATCH_DELEGATION_KEYS {
-                if obj.contains_key(key) {
+            let settings = |key: &str, field, why| {
+                obj.get(key)
+                    .map(|v| patch_object(v, field, why))
+                    .transpose()
+            };
+            settings(
+                "decisions",
+                "session_update.extra.delegation.decisions",
+                "Decisions settings must be a JSON object",
+            )?;
+            let responses = settings(
+                "responses",
+                "session_update.extra.delegation.responses",
+                "Responses settings must be a JSON object",
+            )?;
+            for &key in RESPONSES_FIELDS {
+                if obj.contains_key(key) || responses.is_some_and(|r| r.contains_key(key)) {
                     let why = "session update extra cannot override typed delegation patch fields";
                     return Err(SetupError::new(field, key, why).into());
                 }
             }
         }
+    }
+    if !config.legacy && (patch.voice.is_some() || patch.session_instructions.is_some()) {
+        return Err(immutable);
     }
 
     let tools = patch.tools.encode(|tools| {
@@ -817,48 +913,64 @@ pub(super) fn encode_session_patch(patch: &SessionPatch) -> Result<Value, LiveEr
     let choice = patch.tool_choice.encode(|choice| {
         let field = "session_update.tool_choice";
         if let ToolChoice::Specific { function_names } = choice {
-            match &patch.tools {
-                Patch::Keep => {}
-                Patch::Clear => {
-                    let why = "specific tool_choice cannot be set when tools are cleared";
-                    return Err(SetupError::new(field, "specific", why).into());
-                }
-                Patch::Set(tools) => {
-                    if let Some(name) = missing_tool(function_names, tools) {
-                        let why =
-                            "specific tool_choice names a tool absent from session update tools";
-                        return Err(SetupError::new(field, name, why).into());
-                    }
-                }
+            if matches!(patch.tools, Patch::Clear) {
+                let why = "specific tool_choice cannot be set when tools are cleared";
+                return Err(SetupError::new(field, "specific", why).into());
+            }
+            if let Patch::Set(tools) = &patch.tools
+                && let Some(name) = missing_tool(function_names, tools)
+            {
+                let why = "specific tool_choice names a tool absent from session update tools";
+                return Err(SetupError::new(field, name, why).into());
             }
         }
         Route::Responses
             .tool_choice(choice)
             .map_err(|err| SetupError::new(field, format!("{choice:?}"), err.to_string()).into())
     })?;
-    let obj = delegation_fields([
-        patch.instructions.encode(|s| Ok(s.clone().into()))?,
-        tools,
-        choice,
-        patch.parallel_tool_calls.encode(|&p| Ok(p.into()))?,
-        patch.max_output_tokens.encode(|n| Ok(n.get().into()))?,
-        patch.service_tier.encode(|t| Ok(t.as_str().into()))?,
-        patch.reasoning.encode(|r| {
-            encode_reasoning_effort(r)
-                .map(Value::from)
-                .map_err(LiveError::Unsupported)
-        })?,
-        patch.reasoning_summary.encode(|s| {
-            validate_summary(s, "session_update.reasoning_summary")?;
-            Ok(s.clone().into())
-        })?,
-        patch.verbosity.encode(|v| Ok(v.as_str().into()))?,
+    if !config.legacy
+        && (matches!(patch.tools, Patch::Clear) || matches!(patch.tool_choice, Patch::Clear))
+    {
+        return Err(LiveError::Unsupported(
+            "GPT Live tools and tool_choice cannot be null; set an explicit list or choice",
+        ));
+    }
+    let effort = patch.reasoning.encode(|r| {
+        encode_reasoning_effort(r)
+            .map(Value::from)
+            .map_err(LiveError::Unsupported)
+    })?;
+    let summary = patch.reasoning_summary.encode(|s| {
+        validate_summary(s, "session_update.reasoning_summary")?;
+        Ok(s.clone().into())
+    })?;
+    let verbosity = patch.verbosity.encode(|v| Ok(v.as_str().into()))?;
+    let parallel = patch.parallel_tool_calls.encode(|&p| Ok(p.into()))?;
+    let tokens = patch.max_output_tokens.encode(|n| Ok(n.get().into()))?;
+    let tier = patch.service_tier.encode(|t| Ok(t.as_str().into()))?;
+    let instructions = patch.instructions.encode(|s| Ok(s.clone().into()))?;
+    let obj = set_fields([
+        ("instructions", instructions),
+        ("tools", tools),
+        ("tool_choice", choice),
+        ("parallel_tool_calls", parallel),
+        ("max_output_tokens", tokens),
+        ("service_tier", tier),
+        ("reasoning", reasoning(effort, summary)),
+        ("text", verbosity.map(|v| object! {"verbosity": v})),
     ]);
+    if !config.legacy {
+        validate_update_mode(config, patch, !obj.is_empty())?;
+    }
+    let delegation = if obj.is_empty() {
+        None
+    } else if config.legacy {
+        Some(Value::Object(obj))
+    } else {
+        Some(config.tagged("responses", Value::Object(obj)))
+    };
     let session = set_fields([
-        (
-            "delegation",
-            (!obj.is_empty()).then_some(Value::Object(obj)),
-        ),
+        ("delegation", delegation),
         (
             "instructions",
             patch.session_instructions.clone().map(Value::String),

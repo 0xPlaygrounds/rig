@@ -171,6 +171,102 @@ impl ErrorKind {
     }
 }
 
+/// Content-free operational summary of a failure for metrics, alerts, and
+/// structured logs.
+///
+/// Carries only closed classifications and the numeric HTTP status, omitting
+/// response bodies, messages, request IDs, provider codes, routes, schema
+/// paths, tool names, and source chains.
+///
+/// ```
+/// use rig_core::error::{FailureClass, OperationalError, ProviderError};
+/// use rig_core::http_client::StatusCode;
+///
+/// let err = ProviderError::from_http_response(
+///     StatusCode::TOO_MANY_REQUESTS,
+///     r#"{"error":{"code":"insufficient_quota","message":"secret"}}"#,
+/// );
+/// let summary = OperationalError::from(&err);
+/// assert_eq!(summary.class, FailureClass::Final);
+/// assert!(!summary.to_string().contains("secret"));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub struct OperationalError {
+    /// Structural layer that failed.
+    pub kind: ErrorKind,
+    /// Canonical retry and recovery classification.
+    pub class: FailureClass,
+    /// Numeric HTTP status when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+}
+
+impl fmt::Display for OperationalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({})", self.kind.code(), self.class)?;
+        if let Some(status) = self.http_status {
+            write!(f, " [HTTP {status}]")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for OperationalError {}
+
+impl From<&ErrorReport> for OperationalError {
+    fn from(report: &ErrorReport) -> Self {
+        Self {
+            kind: report.kind,
+            class: report.failure_class(),
+            http_status: report.http_status,
+        }
+    }
+}
+
+impl From<&ProviderError> for OperationalError {
+    fn from(error: &ProviderError) -> Self {
+        if let ProviderError::Relayed(report) = error {
+            return Self::from(report.as_ref());
+        }
+        Self {
+            kind: error.kind(),
+            class: error.failure_class(),
+            http_status: error
+                .provider_response_status()
+                .map(|status| status.as_u16()),
+        }
+    }
+}
+
+impl From<&ProviderResponseError> for OperationalError {
+    fn from(response: &ProviderResponseError) -> Self {
+        Self {
+            kind: ErrorKind::ProviderResponse,
+            class: response.failure_class(),
+            http_status: response.status.map(|status| status.as_u16()),
+        }
+    }
+}
+
+impl From<&http_client::Error> for OperationalError {
+    fn from(error: &http_client::Error) -> Self {
+        match error {
+            http_client::Error::InvalidStatusCodeWithDetails { status, body, .. } => {
+                Self::from(&ProviderResponseError::new(*status, body))
+            }
+            other => Self {
+                kind: ErrorKind::Http,
+                class: if other.is_transient() {
+                    FailureClass::Transport
+                } else {
+                    FailureClass::Final
+                },
+                http_status: None,
+            },
+        }
+    }
+}
+
 /// A serde-able error crossing a wire boundary.
 ///
 /// Field semantics:
@@ -366,6 +462,7 @@ impl fmt::Display for ErrorReport {
 impl std::error::Error for ErrorReport {}
 
 pub use crate::http_client::retryable_status;
+pub use crate::provider_response::classify_provider_code;
 
 /// Collect the `Display` of each `source()` link below `error`, outermost
 /// first.
@@ -1196,9 +1293,11 @@ impl From<VectorStoreError> for ErrorReport {
 // and serialize on every target, browser wasm included.
 const _: fn() = || {
     fn assert_wire<T: Send + Sync + 'static + Serialize + serde::de::DeserializeOwned>() {}
+    fn assert_log<T: Send + Sync + 'static + Copy + Serialize>() {}
     assert_wire::<ErrorReport>();
     assert_wire::<ErrorKind>();
     assert_wire::<FailureClass>();
+    assert_log::<OperationalError>();
 };
 
 #[cfg(test)]

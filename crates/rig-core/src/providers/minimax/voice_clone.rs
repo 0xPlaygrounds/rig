@@ -254,11 +254,7 @@ impl VoiceClones {
 }
 
 impl Wire for VoiceClones {
-    type Op = VoiceCloning;
-    type Payload = Encoded;
-    type Frame = WireFrame;
-    type Decoder = VoiceClonesDecoder;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::unreassembled!(VoiceCloning, VoiceClonesDecoder);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(self.provider.dialect.name)

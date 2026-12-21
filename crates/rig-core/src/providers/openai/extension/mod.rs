@@ -41,26 +41,18 @@ pub use responses::{
     ReasoningContext, ReasoningMode, ReasoningSummary, TRUNCATION, Truncation,
 };
 
-/// OpenAI's provider extension, keyed by
-/// [`PROVIDER_NAME`](crate::providers::openai::PROVIDER_NAME).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct OpenAiExt;
-
-impl ProviderExtension for OpenAiExt {
-    const PROVIDER: &'static str = crate::providers::openai::PROVIDER_NAME;
-}
-
-/// The keys both OpenAI routes take at the top level of the body.
-#[derive(Clone, Copy, Debug)]
-pub struct OpenAiShared(());
-const KEYS: Schema<OpenAiShared> = Schema::new(OpenAiShared(()));
-
-impl Supports<OpenAiShared> for OpenAiExt {
-    const SECTION: &'static str = SHARED;
-}
-
-impl OptionSchema for OpenAiShared {
-    type Provider = OpenAiExt;
+crate::completion::provider_options::provider_extension! {
+    /// OpenAI's provider extension, keyed by
+    /// [`PROVIDER_NAME`](crate::providers::openai::PROVIDER_NAME).
+    OpenAiExt = crate::providers::openai::PROVIDER_NAME;
+    /// The keys both OpenAI routes take at the top level of the body.
+    KEYS: OpenAiShared = SHARED;
+    /// The reply fields both OpenAI routes return. Azure reads them on both
+    /// as well.
+    REPLY: OpenAiReply = SHARED;
+    /// The reply fields only a Responses reply carries. ChatGPT reads them
+    /// without taking OpenAI's Responses request keys.
+    RESPONSES: OpenAiResponsesReply = RESPONSES_API;
 }
 
 pub(crate) const CHAT_API: &str = "openai.chat";
@@ -96,33 +88,6 @@ pub const PROMPT_CACHE_KEY: OptionKey<Schema<OpenAiShared>, String> =
 pub const SAFETY_IDENTIFIER: OptionKey<Schema<OpenAiShared>, String> =
     KEYS.option(&["safety_identifier"]);
 
-/// The reply fields both OpenAI routes return. Azure reads them on both
-/// as well.
-#[derive(Clone, Copy, Debug)]
-pub struct OpenAiReply(());
-
-impl Supports<OpenAiReply> for OpenAiExt {
-    const SECTION: &'static str = SHARED;
-}
-
-impl OptionSchema for OpenAiReply {
-    type Provider = OpenAiExt;
-}
-
-/// The reply fields only a Responses reply carries. ChatGPT reads them
-/// without taking OpenAI's Responses request keys.
-#[derive(Clone, Copy, Debug)]
-pub struct OpenAiResponsesReply(());
-const RESPONSES: Schema<OpenAiResponsesReply> = Schema::new(OpenAiResponsesReply(()));
-
-impl Supports<OpenAiResponsesReply> for OpenAiExt {
-    const SECTION: &'static str = RESPONSES_API;
-}
-
-impl OptionSchema for OpenAiResponsesReply {
-    type Provider = OpenAiExt;
-}
-
 /// OpenAI's reply keys, read with
 /// [`CompletionResponse::extra`](crate::completion::CompletionResponse::extra).
 /// A key of one route reads `None` on a reply of the other.
@@ -138,7 +103,7 @@ pub mod reply {
 
     /// `service_tier`: the tier that served the request.
     pub const SERVICE_TIER: ExtraKey<Schema<OpenAiReply>, String> =
-        Schema::new(OpenAiReply(())).extra(&["service_tier"]);
+        super::REPLY.extra(&["service_tier"]);
     /// `system_fingerprint` on Chat: the backend configuration's
     /// fingerprint.
     pub const SYSTEM_FINGERPRINT: ExtraKey<Schema<OpenAiChat>, String> =

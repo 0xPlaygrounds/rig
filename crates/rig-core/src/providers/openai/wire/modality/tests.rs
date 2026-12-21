@@ -388,8 +388,8 @@ async fn a_usage_less_reply_fails_a_dialect_that_requires_usage() {
     assert_eq!(response.embeddings.len(), 1);
 }
 
-/// The catalogue decodes, and Groq's context/output limits land on the
-/// normalized model rather than being dropped.
+/// The catalogue decodes and the server's runtime window wins over the
+/// length the model was trained with.
 #[tokio::test]
 async fn a_recorded_model_listing_decodes() {
     let reply = recorded("then", "models/list_models_smoke.yaml");
@@ -404,6 +404,46 @@ async fn a_recorded_model_listing_decodes() {
     assert!(
         models.iter().all(|model| !model.id.is_empty()),
         "every entry names a model"
+    );
+
+    let reply = crate::test_utils::provider_extensions::recorded_reply(
+        "llamacpp",
+        "models/list_models_smoke",
+        0,
+    );
+    let models = crate::driver::Model::new(
+        OpenAIConfig::with_key(&LLAMACPP, "k").models(),
+        RecordingHttpClient::new(reply),
+    )
+    .list()
+    .await
+    .expect("the recorded llama.cpp listing decodes");
+    assert_eq!(
+        models.iter().next().and_then(|m| m.context_length),
+        Some(4096)
+    );
+}
+
+#[tokio::test]
+async fn runtime_windows_are_optional_fallbacks_in_mixed_listings() {
+    let body = r#"{"data":[
+        {"id":"standard","max_context_length":1024,"max_model_len":2048},
+        {"id":"vllm","max_model_len":2048,"meta":{"n_ctx":4096}},
+        {"id":"local","max_model_len":4294967296,"meta":{"n_ctx":4096,"ignored":1e999}},
+        {"id":"training","meta":{"n_ctx_train":8192}},
+        {"id":"opaque","meta":[8192]},
+        {"id":"invalid","max_model_len":"auto","meta":{"n_ctx":-1}}
+    ]}"#;
+    let models = crate::driver::Model::new(
+        OpenAIConfig::new("k").models(),
+        RecordingHttpClient::new(body),
+    )
+    .list()
+    .await
+    .expect("opaque metadata does not invalidate a list");
+    assert_eq!(
+        models.iter().map(|m| m.context_length).collect::<Vec<_>>(),
+        [Some(1024), Some(2048), Some(4096), None, None, None]
     );
 }
 

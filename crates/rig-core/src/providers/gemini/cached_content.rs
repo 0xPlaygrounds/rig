@@ -419,11 +419,7 @@ pub fn with_cached_content(
 }
 
 impl Wire for CachedContents {
-    type Op = ContextCache;
-    type Payload = crate::wire::Encoded;
-    type Frame = crate::wire::WireFrame;
-    type Decoder = CachedContentsDecoder;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::unreassembled!(ContextCache, CachedContentsDecoder);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(super::PROVIDER_NAME)

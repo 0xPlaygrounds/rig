@@ -23,29 +23,17 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::completion::{
-    MapOptionKey, OptionKey, OptionSchema, ProviderExtension, SHARED, Schema, Supports,
-};
+use crate::completion::{MapOptionKey, OptionKey, ProviderExtension, SHARED, Schema};
 
-/// OpenRouter's extension marker.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct OpenRouterExt;
-
-impl ProviderExtension for OpenRouterExt {
-    const PROVIDER: &'static str = super::PROVIDER_NAME;
-}
-
-/// The keys OpenRouter takes, on every route.
-#[derive(Clone, Copy, Debug)]
-pub struct OpenRouterShared(());
-const KEYS: Schema<OpenRouterShared> = Schema::new(OpenRouterShared(()));
-
-impl Supports<OpenRouterShared> for OpenRouterExt {
-    const SECTION: &'static str = SHARED;
-}
-
-impl OptionSchema for OpenRouterShared {
-    type Provider = OpenRouterExt;
+crate::completion::provider_options::provider_extension! {
+    /// OpenRouter's extension marker.
+    OpenRouterExt = super::PROVIDER_NAME;
+    /// The keys OpenRouter takes, on every route.
+    KEYS: OpenRouterShared = SHARED;
+    /// The reply keys OpenRouter returns on Chat Completions only.
+    CHAT: OpenRouterChat = crate::providers::openai::extension::CHAT_API;
+    /// The reply keys OpenRouter returns on Responses only.
+    RESPONSES: OpenRouterResponses = crate::providers::openai::extension::RESPONSES_API;
 }
 
 /// `provider`: which upstream providers may serve the request, and in what
@@ -518,31 +506,6 @@ impl ProviderPreferences {
     }
 }
 
-/// The reply keys OpenRouter returns on Chat Completions only.
-#[derive(Clone, Copy, Debug)]
-pub struct OpenRouterChat(());
-const CHAT: Schema<OpenRouterChat> = Schema::new(OpenRouterChat(()));
-
-impl Supports<OpenRouterChat> for OpenRouterExt {
-    const SECTION: &'static str = crate::providers::openai::extension::CHAT_API;
-}
-
-impl OptionSchema for OpenRouterChat {
-    type Provider = OpenRouterExt;
-}
-
-/// The reply keys OpenRouter returns on Responses only.
-#[derive(Clone, Copy, Debug)]
-pub struct OpenRouterResponses(());
-
-impl Supports<OpenRouterResponses> for OpenRouterExt {
-    const SECTION: &'static str = crate::providers::openai::extension::RESPONSES_API;
-}
-
-impl OptionSchema for OpenRouterResponses {
-    type Provider = OpenRouterExt;
-}
-
 /// OpenRouter's reply keys. Each reads `None` when the reply lacks its
 /// field, and on a route other than the one its doc names.
 pub mod reply {
@@ -577,7 +540,7 @@ pub mod reply {
         CHAT.extra(&["usage", "prompt_tokens_details"]);
     /// `usage.input_tokens_details` on Responses.
     pub const INPUT_TOKENS_DETAILS: ExtraKey<Schema<OpenRouterResponses>, Value> =
-        Schema::new(OpenRouterResponses(())).extra(&["usage", "input_tokens_details"]);
+        super::RESPONSES.extra(&["usage", "input_tokens_details"]);
     /// `usage.server_tool_use_details` on Chat: server tool usage, such as
     /// web searches.
     pub const SERVER_TOOL_USE_DETAILS: ExtraKey<Schema<OpenRouterChat>, Value> =

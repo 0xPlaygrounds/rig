@@ -194,10 +194,10 @@ pub enum PromptError {
     /// ([`AgentBuilder::memory`](crate::AgentBuilder::memory)). The run did
     /// not succeed. A failed save may already have set aside a torn last
     /// line the log ended in (to `recovered/` in the store) and stored the
-    /// blobs of the run's images; its own append stored nothing or, cut
-    /// short, a cut last line, which the next save sets aside. A remote
-    /// store that applied the append before failing to answer may hold all
-    /// of it.
+    /// blobs of the run's images. Its own append is ambiguously applied:
+    /// a short write can leave complete records before any torn tail (only
+    /// a torn tail is set aside on the next save), and a remote store that
+    /// applied the append before failing to answer may hold all of it.
     #[error("the conversation memory failed: {error}")]
     Memory {
         /// Why the store refused or failed, such as
@@ -370,6 +370,32 @@ impl PromptError {
         Self::Cancelled {
             chat_history,
             reason: reason.into(),
+        }
+    }
+}
+
+impl From<&PromptError> for rig_core::error::OperationalError {
+    fn from(error: &PromptError) -> Self {
+        use rig_core::error::{ErrorKind, FailureClass};
+        use rig_core::tool::ToolErrorKind;
+
+        let (kind, class) = match error {
+            PromptError::Provider(provider) => return Self::from(provider),
+            PromptError::Report(report) => return Self::from(report),
+            PromptError::Memory { .. } | PromptError::MaxTurns { .. } => {
+                (ErrorKind::Other, FailureClass::Final)
+            }
+            PromptError::Cancelled { .. } => (ErrorKind::Cancelled, FailureClass::Cancelled),
+            PromptError::OutputSchemaMismatch { .. } => (ErrorKind::Response, FailureClass::Final),
+            PromptError::UnknownToolCall { .. } => (
+                ErrorKind::Tool(ToolErrorKind::NotFound),
+                FailureClass::Final,
+            ),
+        };
+        Self {
+            kind,
+            class,
+            http_status: None,
         }
     }
 }

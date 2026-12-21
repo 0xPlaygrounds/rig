@@ -16,43 +16,18 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::completion::{OptionKey, OptionSchema, ProviderExtension, SHARED, Schema, Supports};
+use crate::completion::{OptionKey, ProviderExtension, SHARED, Schema};
 
-/// The `ollama` provider: its key, which its options and [`reply`] keys
-/// name.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct OllamaExt;
-
-impl ProviderExtension for OllamaExt {
-    const PROVIDER: &'static str = super::PROVIDER_NAME;
-}
-
-/// The keys the OpenAI-compatible and native routes take.
-#[derive(Clone, Copy, Debug)]
-pub struct OllamaShared(());
-const KEYS: Schema<OllamaShared> = Schema::new(OllamaShared(()));
-
-impl Supports<OllamaShared> for OllamaExt {
-    const SECTION: &'static str = SHARED;
-}
-
-impl OptionSchema for OllamaShared {
-    type Provider = OllamaExt;
-}
-
-/// The keys only `/api/chat` takes. The `options` ones are model
-/// parameters beside the ones the request and its generation options set
-/// (`temperature`, `num_predict`, `top_p`, `seed` and `stop`).
-#[derive(Clone, Copy, Debug)]
-pub struct OllamaChat(());
-const CHAT: Schema<OllamaChat> = Schema::new(OllamaChat(()));
-
-impl Supports<OllamaChat> for OllamaExt {
-    const SECTION: &'static str = "ollama.chat";
-}
-
-impl OptionSchema for OllamaChat {
-    type Provider = OllamaExt;
+crate::completion::provider_options::provider_extension! {
+    /// The `ollama` provider: its key, which its options and [`reply`] keys
+    /// name.
+    OllamaExt = super::PROVIDER_NAME;
+    /// The keys the OpenAI-compatible and native routes take.
+    KEYS: OllamaShared = SHARED;
+    /// The keys only `/api/chat` takes. The `options` ones are model
+    /// parameters beside the ones the request and its generation options set
+    /// (`temperature`, `num_predict`, `top_p`, `seed` and `stop`).
+    CHAT: OllamaChat = "ollama.chat";
 }
 
 /// `keep_alive`: how long the daemon keeps the model loaded after the

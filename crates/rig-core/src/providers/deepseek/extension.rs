@@ -11,27 +11,13 @@
 //! # let _ = cache_hits;
 //! ```
 
-use crate::completion::{OptionSchema, ProviderExtension, SHARED, Schema, Supports};
+use crate::completion::{ProviderExtension, SHARED};
 
-/// DeepSeek's extension marker.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DeepSeekExt;
-
-impl ProviderExtension for DeepSeekExt {
-    const PROVIDER: &'static str = super::PROVIDER_NAME;
-}
-
-/// The reply fields DeepSeek returns.
-#[derive(Clone, Copy, Debug)]
-pub struct DeepSeekReply(());
-const KEYS: Schema<DeepSeekReply> = Schema::new(DeepSeekReply(()));
-
-impl Supports<DeepSeekReply> for DeepSeekExt {
-    const SECTION: &'static str = SHARED;
-}
-
-impl OptionSchema for DeepSeekReply {
-    type Provider = DeepSeekExt;
+crate::completion::provider_options::provider_extension! {
+    /// DeepSeek's extension marker.
+    DeepSeekExt = super::PROVIDER_NAME;
+    /// The reply fields DeepSeek returns.
+    KEYS: DeepSeekReply = SHARED;
 }
 
 /// DeepSeek's reply keys.
