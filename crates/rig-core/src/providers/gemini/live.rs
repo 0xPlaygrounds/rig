@@ -26,11 +26,9 @@
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::convert::Infallible;
 use std::ops::ControlFlow;
 use std::time::Duration;
 
-use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 
@@ -76,11 +74,79 @@ pub enum GeminiLiveEvent {
         /// Total as reported, never inferred from the other fields.
         total_tokens: Option<u64>,
     },
+    /// Text of the model's turn, in its order with the turn's audio. Reported
+    /// with [`GeminiLive::with_turn_events`].
+    Text {
+        /// The text.
+        text: String,
+        /// Whether the provider marked it as reasoning, not as the answer.
+        thought: bool,
+    },
+    /// The provider finished one transcript of the person's speech. Reported
+    /// with [`GeminiLive::with_turn_events`].
+    HeardFinished,
+    /// The provider finished one transcript of its own speech. Reported with
+    /// [`GeminiLive::with_turn_events`].
+    SaidFinished,
+    /// The model generated the last of this turn. More of it may still play.
+    /// Reported with [`GeminiLive::with_turn_events`].
+    GenerationComplete,
+    /// The model ended its turn, also one in which it said nothing and so
+    /// began no reply. Reported with [`GeminiLive::with_turn_events`], before
+    /// the reply ends.
+    TurnComplete {
+        /// Why, in the provider's word, where it said.
+        reason: Option<String>,
+        /// The model ended the turn on purpose, for the person to speak.
+        waiting_for_input: bool,
+        /// Whether the model will go on unasked, in the provider's word.
+        interaction_status: Option<String>,
+    },
     /// The provider warned that the live connection will soon close (`goAway`).
     GoAway {
         /// Remaining time reported before disconnect, when provided.
         time_left: Option<Duration>,
     },
+}
+
+/// Gemini Live–specific commands sent via
+/// [`LinkSession::native`](crate::session::LinkSession::native) or
+/// [`LiveControl::Native`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum GeminiLiveControl {
+    /// Answer several calls in one message, so the model goes on once for all
+    /// of them. Either every result is sent or, when one names no waiting
+    /// call or names it twice, none is.
+    ToolResults(Vec<GeminiToolResult>),
+    /// Add turns to the conversation without asking for a reply. Needs
+    /// [`GeminiLive::with_client_history`].
+    Append(Vec<HistoryItem>),
+}
+
+/// The call a [`GeminiToolResult`] answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GeminiCall {
+    /// One this connection announced and still waits for.
+    Waiting {
+        /// The reply that made it.
+        reply: u64,
+        /// The call, as [`LiveEvent::ToolCall`] named it.
+        call: String,
+    },
+    /// One made on a connection this session resumed, by the tool's name. It
+    /// goes without an id, because this connection issued none.
+    Resumed(String),
+}
+
+/// One result of a [`GeminiLiveControl::ToolResults`] batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GeminiToolResult {
+    /// The call it answers.
+    pub call: GeminiCall,
+    /// Its output: a JSON object as it is, anything else as text.
+    pub output: String,
+    /// When the model should use it. Not every model takes one.
+    pub scheduling: Option<FunctionResponseScheduling>,
 }
 
 /// The path of the live endpoint, under the base URL.
@@ -157,6 +223,13 @@ pub struct GeminiLive {
     ids: CommandIds,
     resumption: bool,
     invalidate_on_gap: bool,
+    client_history: bool,
+    keep_calls: bool,
+    unnamed_calls: bool,
+    turn_events: bool,
+    /// Keys this side gave to waiting calls that came without an id.
+    unnamed: Vec<String>,
+    unnamed_count: u64,
     resume: Option<String>,
     last_resumption_handle: Option<String>,
     context_compression: Option<ContextWindowCompression>,
@@ -180,6 +253,12 @@ impl GeminiLive {
             ids: CommandIds::new("gm"),
             resumption: false,
             invalidate_on_gap: false,
+            client_history: false,
+            keep_calls: false,
+            unnamed_calls: false,
+            turn_events: false,
+            unnamed: Vec::new(),
+            unnamed_count: 0,
             resume: None,
             last_resumption_handle: None,
             context_compression: None,
@@ -264,6 +343,48 @@ impl GeminiLive {
         self
     }
 
+    /// Declare that history can come from this side after setup, which
+    /// [`GeminiLiveControl::Append`] needs. A setup that starts with history
+    /// declares it by itself.
+    #[must_use]
+    pub fn with_client_history(mut self) -> Self {
+        self.client_history = true;
+        self
+    }
+
+    /// Take results for a call after its turn completed or was interrupted.
+    ///
+    /// Gemini often completes the turn right after a call and answers in the
+    /// next one, once it has the result. By default the call ends with its
+    /// turn and such a result is refused. With this, it waits until it is
+    /// answered, the provider withdraws it or the session ends: answer every
+    /// call, because replies with waiting calls are kept and their number is
+    /// bounded.
+    #[must_use]
+    pub fn keep_calls_after_turn(mut self) -> Self {
+        self.keep_calls = true;
+        self
+    }
+
+    /// Announce a call that came without an id, under a key of this side, and
+    /// send its answer without one. By default such a call is skipped as
+    /// malformed, and a model that made it waits for an answer that never
+    /// comes. Two of them cannot be told from one that was repeated.
+    #[must_use]
+    pub fn with_unnamed_calls(mut self) -> Self {
+        self.unnamed_calls = true;
+        self
+    }
+
+    /// Report model text and how each turn ended, as [`GeminiLiveEvent`]s, and
+    /// a normal close as [`LiveEvent::Ended`]. Without this, a normal close
+    /// and a link that ended with no close frame look the same.
+    #[must_use]
+    pub fn with_turn_events(mut self) -> Self {
+        self.turn_events = true;
+        self
+    }
+
     /// Resume a prior Gemini Live session from a handle previously emitted by
     /// [`GeminiLiveEvent::Resumable`].
     #[must_use]
@@ -330,6 +451,10 @@ impl GeminiLive {
             options: self.options.clone(),
             resumption: self.resumption,
             invalidate_on_gap: self.invalidate_on_gap,
+            client_history: self.client_history,
+            keep_calls: self.keep_calls,
+            unnamed_calls: self.unnamed_calls,
+            turn_events: self.turn_events,
             resume: self
                 .resumption_handle()
                 .or(self.configured_resume())
@@ -421,7 +546,7 @@ impl GeminiLive {
             None if self.resumption => Some(json!({})),
             None => None,
         };
-        let history = (self.resume.is_none() && !setup.history.is_empty())
+        let history = (self.client_history || self.resume.is_none() && !setup.history.is_empty())
             .then(|| json!({"initialHistoryInClientContent": true}));
         let compression = self.context_compression.map(|c| {
             object! {
@@ -542,7 +667,7 @@ fn parse_proto_duration(raw: &str) -> Option<Duration> {
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct GeminiFrame<'a> {
-    setup_complete: Option<IgnoredAny>,
+    setup_complete: OptObj<GeminiSetupComplete<'a>>,
     #[serde(borrow)]
     tool_call: OptObj<GeminiToolCall<'a>>,
     tool_call_cancellation: OptObj<GeminiToolCancel<'a>>,
@@ -551,6 +676,13 @@ struct GeminiFrame<'a> {
     session_resumption_update: OptObj<GeminiResumptionUpdate<'a>>,
     go_away: OptObj<GeminiGoAway<'a>>,
     error: OptObj<GeminiError<'a>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct GeminiSetupComplete<'a> {
+    #[serde(borrow)]
+    session_id: OptStr<'a>,
 }
 
 #[derive(Default, Deserialize)]
@@ -619,12 +751,17 @@ struct GeminiServerContent<'a> {
     interrupted: OptBool,
     generation_complete: OptBool,
     turn_complete: OptBool,
+    turn_complete_reason: OptStr<'a>,
+    waiting_for_input: OptBool,
+    interaction_status: OptStr<'a>,
 }
 
 #[derive(Deserialize)]
 struct GeminiTranscription<'a> {
     #[serde(default, borrow)]
     text: OptStr<'a>,
+    #[serde(default)]
+    finished: OptBool,
 }
 
 #[derive(Deserialize)]
@@ -638,6 +775,10 @@ struct GeminiModelTurn<'a> {
 struct GeminiPart<'a> {
     #[serde(default, borrow)]
     inline_data: OptObj<GeminiInlineData<'a>>,
+    #[serde(default)]
+    text: OptStr<'a>,
+    #[serde(default)]
+    thought: OptBool,
 }
 
 #[derive(Deserialize)]
@@ -653,7 +794,7 @@ enum ClientFrame<'a> {
         turns: &'a [ClientTurn<'a>],
         turn_complete: bool,
     },
-    ToolResponse(ToolResponse<[FunctionResponse<ToolOutput<'a>, &'a str>; 1]>),
+    ToolResponse(ToolResponse<Vec<FunctionResponse<ToolOutput<'a>, &'a str>>>),
 }
 
 #[derive(Serialize)]
@@ -720,8 +861,22 @@ enum ToolOutput<'a> {
     Text { output: &'a str },
 }
 
+impl<'a> ToolOutput<'a> {
+    /// Preserve JSON objects verbatim. Wrap any other output as a string.
+    fn of(output: &'a str) -> Self {
+        let trimmed = output.trim();
+        if trimmed.starts_with('{')
+            && let Ok(raw) = serde_json::from_str::<&RawValue>(trimmed)
+        {
+            Self::Object(raw)
+        } else {
+            Self::Text { output }
+        }
+    }
+}
+
 impl LiveMachine for GeminiLive {
-    type NativeControl = Infallible;
+    type NativeControl = GeminiLiveControl;
     type NativeEvent = GeminiLiveEvent;
 
     fn next_command_id(&self) -> CommandId {
@@ -873,13 +1028,13 @@ impl Voice for GeminiLive {
 
 impl Machine for GeminiLive {
     type Link = LiveSocket;
-    type Command = LiveInput;
+    type Command = LiveInput<GeminiLiveControl>;
     type Event = LiveEvent<GeminiLiveEvent>;
 
     fn step(
         &mut self,
         now: Duration,
-        input: Input<LiveInput, LiveSocket>,
+        input: Input<LiveInput<GeminiLiveControl>, LiveSocket>,
         out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
     ) -> Result<ControlFlow<()>, ProviderError> {
         let turn = self.advance(now, input, out);
@@ -921,7 +1076,7 @@ impl GeminiLive {
     fn advance(
         &mut self,
         now: Duration,
-        input: Input<LiveInput, LiveSocket>,
+        input: Input<LiveInput<GeminiLiveControl>, LiveSocket>,
         out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
     ) -> Result<ControlFlow<()>, ProviderError> {
         let frame = match input {
@@ -966,6 +1121,13 @@ impl GeminiLive {
             Input::Closed(close) => {
                 if matches!(close.as_ref().map(|c| c.code), Some(1003 | 1007 | 1008)) {
                     self.recover(None)?;
+                }
+                if self.turn_events
+                    && let Some(close) = close.as_ref().filter(|close| close.code == 1000)
+                {
+                    let why = LiveError::from_close(Some(close));
+                    self.replies.close_calls(CallClosed::Session(why), out)?;
+                    out.emit(LiveEvent::Ended(close.reason.clone()))?;
                 }
                 return self.replies.link_end(Ok(close), out);
             }
@@ -1030,7 +1192,7 @@ impl GeminiLive {
             return Ok(ControlFlow::Continue(()));
         }
 
-        if event.setup_complete.is_some() {
+        if let Some(complete) = event.setup_complete.0 {
             recognized = true;
             if !self.ready() {
                 self.phase = SetupPhase::Accepted;
@@ -1053,7 +1215,9 @@ impl GeminiLive {
                     self.pre_roll_buf.clear();
                     send_mic_frame(out, now, frame)?;
                 }
-                out.emit(LiveEvent::ready(None, std::mem::take(&mut self.model)))?;
+                let session = complete.session_id.0.filter(|id| !id.is_empty());
+                let model = std::mem::take(&mut self.model);
+                out.emit(LiveEvent::ready(session.map(Cow::into_owned), model))?;
             }
         }
 
@@ -1093,17 +1257,17 @@ impl GeminiLive {
 
         if let Some(tool_call) = event.tool_call.0 {
             recognized = true;
-            // Filter out malformed entries (missing id or name) and deduplicate
-            // against both previously known calls and earlier entries in this
-            // batch before opening a reply or mutating `Replies`.
+            // Skip repeats and calls that name no tool before opening a reply
+            // or mutating `Replies`: neither can be answered.
             let capacity = self.replies.remaining_call_capacity();
-            let mut candidates = Vec::new();
+            self.unnamed.retain(|key| self.replies.made(key));
+            let mut candidates: Vec<(Cow<'_, str>, _, _)> = Vec::new();
             for call in tool_call.function_calls.as_slice() {
                 let (id, name) = (call.id.as_str(), call.name.as_str());
-                if id.is_empty()
-                    || name.is_empty()
+                if name.is_empty()
+                    || id.is_empty() && !self.unnamed_calls
                     || self.replies.made(id)
-                    || candidates.iter().any(|(seen, _, _)| *seen == id)
+                    || !id.is_empty() && candidates.iter().any(|(seen, _, _)| *seen == id)
                 {
                     continue;
                 }
@@ -1112,6 +1276,10 @@ impl GeminiLive {
                         "too many tool calls in one reply".to_owned(),
                     ));
                 }
+                let id = match id {
+                    "" => Cow::Owned(self.name_call()),
+                    id => Cow::Borrowed(id),
+                };
                 candidates.push((id, name, call.args.map_or("", RawValue::get)));
             }
             if !candidates.is_empty() {
@@ -1121,7 +1289,7 @@ impl GeminiLive {
                 for (id, name, arguments) in candidates {
                     if let Some(ev) = self.replies.announce(
                         reply,
-                        id,
+                        &id,
                         Caller::Client(name),
                         arguments.to_owned(),
                     )? {
@@ -1160,25 +1328,36 @@ impl GeminiLive {
             }
             return Ok(ControlFlow::Continue(()));
         };
-        if let Some(heard) = content.input_transcription.0.and_then(|t| t.text.0) {
-            out.emit(LiveEvent::heard_delta(heard.into_owned()))?;
+        if let Some(heard) = content.input_transcription.0 {
+            if let Some(text) = heard.text.0 {
+                out.emit(LiveEvent::heard_delta(text.into_owned()))?;
+            }
+            if heard.finished.0 {
+                self.turn_event(GeminiLiveEvent::HeardFinished, out)?;
+            }
         }
         if let Some(turn) = content.model_turn.0 {
-            let audio = turn
-                .parts
-                .as_slice()
-                .iter()
-                .filter_map(|part| part.0.as_ref()?.inline_data.0.as_ref()?.data.as_option());
-            for data in audio {
-                let (data, reply) = (decode(data)?, self.replies.current(out)?);
-                if let Some(chunk) = self.replies.audio(Some(reply), None, data) {
-                    out.emit(LiveEvent::Audio(chunk))?;
+            for part in turn.parts.as_slice().iter().filter_map(|p| p.0.as_ref()) {
+                if let Some(data) = part.inline_data.0.as_ref().and_then(|d| d.data.as_option()) {
+                    let (data, reply) = (decode(data)?, self.replies.current(out)?);
+                    if let Some(chunk) = self.replies.audio(Some(reply), None, data) {
+                        out.emit(LiveEvent::Audio(chunk))?;
+                    }
+                }
+                if let Some(text) = part.text.as_option().filter(|text| !text.is_empty()) {
+                    let (text, thought) = (text.to_owned(), part.thought.0);
+                    self.turn_event(GeminiLiveEvent::Text { text, thought }, out)?;
                 }
             }
         }
-        if let Some(said) = content.output_transcription.0.and_then(|t| t.text.0) {
-            let reply = self.replies.current(out)?;
-            out.emit(LiveEvent::said_delta(reply, said.into_owned()))?;
+        if let Some(said) = content.output_transcription.0 {
+            if let Some(text) = said.text.0 {
+                let reply = self.replies.current(out)?;
+                out.emit(LiveEvent::said_delta(reply, text.into_owned()))?;
+            }
+            if said.finished.0 {
+                self.turn_event(GeminiLiveEvent::SaidFinished, out)?;
+            }
         }
         if content.generation_complete.0 || content.turn_complete.0 || content.interrupted.0 {
             tracing::info!(
@@ -1195,6 +1374,18 @@ impl GeminiLive {
         if content.interrupted.0 {
             out.emit(LiveEvent::PersonStarted { item: None })?;
         }
+        if content.generation_complete.0 {
+            self.turn_event(GeminiLiveEvent::GenerationComplete, out)?;
+        }
+        if content.turn_complete.0 {
+            let word = |word: OptStr<'_>| word.0.filter(|w| !w.is_empty()).map(Cow::into_owned);
+            let complete = GeminiLiveEvent::TurnComplete {
+                reason: word(content.turn_complete_reason),
+                waiting_for_input: content.waiting_for_input.0,
+                interaction_status: word(content.interaction_status),
+            };
+            self.turn_event(complete, out)?;
+        }
         if (content.interrupted.0 || content.turn_complete.0)
             && let Some(reply) = self.replies.open()
         {
@@ -1203,15 +1394,81 @@ impl GeminiLive {
             } else {
                 ReplyStatus::Completed
             };
-            self.replies.provider_end(reply, status, true, out)?;
+            self.replies
+                .provider_end(reply, status, !self.keep_calls, out)?;
         }
         Ok(ControlFlow::Continue(()))
+    }
+
+    fn turn_event(
+        &self,
+        event: GeminiLiveEvent,
+        out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
+    ) -> Result<(), ProviderError> {
+        match self.turn_events {
+            true => out.emit(LiveEvent::Native(event)),
+            false => Ok(()),
+        }
+    }
+
+    /// A key for a call the provider sent without an id. No tracked call has it.
+    fn name_call(&mut self) -> String {
+        loop {
+            self.unnamed_count = self.unnamed_count.wrapping_add(1);
+            let key = format!("unnamed-{}", self.unnamed_count);
+            if !self.replies.made(&key) {
+                self.unnamed.push(key.clone());
+                return key;
+            }
+        }
+    }
+
+    /// Send `results` in one message, or refuse them all.
+    fn answer(
+        &mut self,
+        results: &[GeminiToolResult],
+        out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
+    ) -> Result<(), Stop> {
+        if results.is_empty() {
+            return Err(LiveError::Unsupported("a batch of tool results needs one").into());
+        }
+        let mut calls = Vec::with_capacity(results.len());
+        for (at, result) in results.iter().enumerate() {
+            calls.push(match &result.call {
+                GeminiCall::Resumed(name) => (None, name.clone()),
+                GeminiCall::Waiting { reply, call } => {
+                    let name = self.replies.name(*reply, call)?.to_owned();
+                    if results.iter().take(at).any(|r| r.call == result.call) {
+                        return Err(LiveError::UnknownCall(call.clone()).into());
+                    }
+                    (Some(call.as_str()), name)
+                }
+            });
+        }
+        let responses = results.iter().zip(&calls).map(|(result, (call, name))| {
+            let id = call.filter(|call| !self.unnamed.iter().any(|key| key == call));
+            FunctionResponse {
+                id,
+                name: name.as_str(),
+                response: ToolOutput::of(&result.output),
+                scheduling: result.scheduling,
+            }
+        });
+        let function_responses = responses.collect();
+        send(
+            out,
+            ClientFrame::ToolResponse(ToolResponse { function_responses }),
+        )?;
+        for call in calls.iter().filter_map(|(call, _)| *call) {
+            self.replies.queued(call, out)?;
+        }
+        Ok(())
     }
 
     fn ask(
         &mut self,
         now: Duration,
-        input: LiveInput,
+        input: LiveInput<GeminiLiveControl>,
         out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
     ) -> Result<(), Stop> {
         match input {
@@ -1263,30 +1520,36 @@ impl GeminiLive {
                     output,
                 },
             ) => {
-                let name = self.replies.name(reply, &call)?;
-                // Preserve JSON objects verbatim. Wrap any other output as a string.
-                let trimmed = output.trim();
-                let response = if trimmed.starts_with('{')
-                    && let Ok(raw) = serde_json::from_str::<&RawValue>(trimmed)
-                {
-                    ToolOutput::Object(raw)
-                } else {
-                    ToolOutput::Text { output: &output }
+                let result = GeminiToolResult {
+                    call: GeminiCall::Waiting { reply, call },
+                    output,
+                    scheduling: None,
                 };
+                self.answer(&[result], out)?;
+            }
+            LiveInput::Control(_, LiveControl::Native(GeminiLiveControl::ToolResults(results))) => {
+                self.answer(&results, out)?;
+            }
+            LiveInput::Control(_, LiveControl::Native(GeminiLiveControl::Append(history))) => {
+                let history = LiveSetup {
+                    model: self.setup.model.clone(),
+                    history,
+                    ..LiveSetup::default()
+                };
+                validate_gemini_live_setup(&history).map_err(LiveError::Invalid)?;
+                let turns = encode_initial_history_turns(&history.history);
+                if turns.is_empty() {
+                    return Err(LiveError::Unsupported("history to append needs a turn").into());
+                }
+                let turn_complete = false;
                 send(
                     out,
-                    ClientFrame::ToolResponse(ToolResponse {
-                        function_responses: [FunctionResponse {
-                            id: Some(call.as_str()),
-                            name,
-                            response,
-                            scheduling: None,
-                        }],
-                    }),
+                    ClientFrame::ClientContent {
+                        turns: &turns,
+                        turn_complete,
+                    },
                 )?;
-                self.replies.queued(&call, out)?;
             }
-            LiveInput::Control(_, LiveControl::Native(never)) => match never {},
             LiveInput::Control(_, LiveControl::Close) => self.replies.local_close(out)?,
         }
         Ok(())
