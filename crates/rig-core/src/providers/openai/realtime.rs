@@ -1419,10 +1419,9 @@ impl<W: LiveWire> Realtime<W> {
                 let (playing, in_events) = (playing.is_some(), W::AUDIO == AudioRoute::Events);
                 // The provider says where a track's cut is: this side's guess rules out no part.
                 let played = if in_events { played } else { Duration::MAX };
-                let Some(unheard) = self.replies.cut(reply, played)? else {
+                let Some(unheard) = self.replies.cut(reply, played, out)? else {
                     return Ok(());
                 };
-                self.replies.cut_calls(reply, out)?;
                 // A reply the provider is cancelling itself takes no cancel.
                 if generating && !self.interrupting {
                     send(out, signal("response.cancel"))?;

@@ -222,6 +222,19 @@ fn end(replies: &mut Replies, reply: u64) -> Option<ReplyStatus> {
     }
 }
 
+/// Cut `reply` at `played`, telling a failed queue from a refusal.
+fn cut(
+    replies: &mut Replies,
+    reply: u64,
+    played: Duration,
+    out: &mut Tx<LiveSocket, LiveEvent>,
+) -> Result<Option<Vec<(String, u64, Duration)>>, LiveError> {
+    replies.cut(reply, played, out).map_err(|stop| match stop {
+        Stop::Refused(error) => error,
+        Stop::Failed(_) => LiveError::abnormal("queue failed"),
+    })
+}
+
 /// Whether the call `id` of `reply` is announced, as that reply's, or `None` for too many.
 fn call(replies: &mut Replies, reply: u64, id: &str, name: &str) -> Option<bool> {
     let announced: Option<LiveEvent> = replies.call(reply, (id, name), "{}".into()).ok()?;
@@ -258,6 +271,7 @@ fn utterance_deadline_wins_a_tie_before_the_next_caption() {
 
 #[test]
 fn audio_is_placed_in_its_own_reply_and_a_cut_reply_is_held_back() {
+    let mut out = Tx::<LiveSocket, LiveEvent>::default();
     let mut replies = Replies::new(AudioFormat::PCM_24K);
     let first = replies.named("a", false).expect("room");
     let second = replies.named("b", false).expect("room");
@@ -288,10 +302,17 @@ fn audio_is_placed_in_its_own_reply_and_a_cut_reply_is_held_back() {
     // Cut 150 ms in: the first part was heard whole, the second for 50 ms.
     let heard = Duration::from_millis(150);
     let unheard = vec![("j".to_owned(), 0, Duration::from_millis(50))];
-    assert_eq!(replies.cut(1, heard), Ok(Some(unheard)));
-    assert_eq!(replies.cut(1, heard), Ok(None), "a reply is cut once");
+    assert_eq!(cut(&mut replies, 1, heard, &mut out), Ok(Some(unheard)));
+    assert_eq!(
+        cut(&mut replies, 1, heard, &mut out),
+        Ok(None),
+        "a reply is cut once"
+    );
     assert_eq!(replies.saying("a"), Some(1), "cut, it is still said");
-    assert_eq!(replies.cut(9, heard), Err(LiveError::UnknownReply(9)));
+    assert_eq!(
+        cut(&mut replies, 9, heard, &mut out),
+        Err(LiveError::UnknownReply(9))
+    );
     let confirmed = |replies: &Replies, item| replies.truncated(item, 0, Duration::from_millis(50));
     assert_eq!(confirmed(&replies, "j"), Some((1, heard)));
     assert_eq!(confirmed(&replies, "k"), None, "that reply was not cut");
@@ -308,7 +329,8 @@ fn audio_is_placed_in_its_own_reply_and_a_cut_reply_is_held_back() {
         (Some(ReplyStatus::Cut), 2)
     );
     // A reply that ended can still be cut, where the person had not heard all of it.
-    assert_eq!(replies.cut(2, Duration::from_secs(9)), Ok(Some(Vec::new())));
+    let whole = cut(&mut replies, 2, Duration::from_secs(9), &mut out);
+    assert_eq!(whole, Ok(Some(Vec::new())));
 
     let long = AudioFormat::pcm16(std::num::NonZeroU32::MIN).duration(u64::MAX);
     assert_eq!(long.as_secs(), u64::MAX / 2, "no length plateaus");
@@ -364,9 +386,12 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
         .cancel("c3", CallClosed::Withdrawn, &mut out)
         .expect("withdraw");
     assert_eq!(answer(&mut replies, third, "c1"), Ok(()));
-    assert_eq!(replies.cut(third, Duration::ZERO), Ok(Some(Vec::new())));
-    replies.cut_calls(third, &mut out).expect("cut");
-    replies.cut_calls(third, &mut out).expect("duplicate cut");
+    let now = Duration::ZERO;
+    assert_eq!(
+        cut(&mut replies, third, now, &mut out),
+        Ok(Some(Vec::new()))
+    );
+    assert_eq!(cut(&mut replies, third, now, &mut out), Ok(None));
     let events: Vec<_> = std::iter::from_fn(|| out.take()).collect();
     assert!(matches!(events.as_slice(), [
         LiveEvent::ToolCallEnded { reply: 1, call: a, end: CallEnd::Queued },
@@ -389,7 +414,10 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
     assert_eq!(call(&mut replies, waiting, "w", ""), Some(true));
     assert_eq!(end(&mut replies, waiting), Some(ReplyStatus::Completed));
     // A cut after a reply's end leaves its call waiting.
-    assert_eq!(replies.cut(waiting, Duration::ZERO), Ok(Some(Vec::new())));
+    assert_eq!(
+        cut(&mut replies, waiting, now, &mut out),
+        Ok(Some(Vec::new()))
+    );
     assert_eq!(replies.start().ok(), Some(10), "the second made room");
     assert_eq!(end(&mut replies, third), Some(ReplyStatus::Cut));
     assert!(replies.due().is_none(), "a cut reply's result is not sent");

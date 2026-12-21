@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use super::{AudioChunk, AudioFormat, LiveError, LiveEvent, LiveWire, ReplyStatus, SilenceLevel};
+use super::{
+    AudioChunk, AudioFormat, LiveError, LiveEvent, LiveWire, ReplyStatus, SilenceLevel, Stop,
+};
 use crate::link::Close;
 use crate::session::Tx;
 
@@ -398,12 +400,16 @@ impl Replies {
         }
     }
 
-    /// Record playback once. Local interruptions need no wire truncation list.
-    fn record_cut(
+    /// Cut `reply` once, where playback stopped. While it is still open its
+    /// client calls end with it. Returns each unheard part with where in it
+    /// playback stopped, including the last part while generation continues,
+    /// since more of it may come.
+    pub(crate) fn cut<W: LiveWire, E>(
         &mut self,
         reply: u64,
         played: Duration,
-    ) -> Result<Option<(&Reply, Duration)>, LiveError> {
+        out: &mut Tx<W, LiveEvent<E>>,
+    ) -> Result<Option<Vec<(String, u64, Duration)>>, Stop> {
         let format = self.format;
         let cut = self.reply(reply).ok_or(LiveError::UnknownReply(reply))?;
         if cut.heard.is_some() {
@@ -411,38 +417,28 @@ impl Replies {
         }
         let heard = played.min(format.duration(cut.bytes()));
         cut.heard = Some(heard);
-        Ok(Some((cut, heard)))
-    }
-
-    /// Each unheard part with where in it playback stopped. Include the last
-    /// part while generation continues, since more of it may come.
-    pub(crate) fn cut(
-        &mut self,
-        reply: u64,
-        played: Duration,
-    ) -> Result<Option<Vec<(String, u64, Duration)>>, LiveError> {
-        let format = self.format;
-        let Some((cut, heard)) = self.record_cut(reply, played)? else {
-            return Ok(None);
-        };
-        let growing = (!cut.ended).then(|| cut.parts.len().saturating_sub(1));
+        let open = !cut.ended;
+        let growing = open.then(|| cut.parts.len().saturating_sub(1));
         let unheard = cut.placed().enumerate().filter_map(|(at, (start, part))| {
             let within = heard.saturating_sub(format.duration(start));
             (format.duration(part.end) > heard || growing == Some(at))
                 .then(|| (part.item.clone(), part.index, within))
         });
-        Ok(Some(unheard.collect()))
+        let unheard = unheard.collect();
+        if open {
+            self.retire(reply, CallClosed::Cut, out)?;
+        }
+        Ok(Some(unheard))
     }
 
-    /// A local-only cut retires calls once, without requesting wire truncation.
+    /// Cut `reply` on this side only, without requesting wire truncation.
     pub(crate) fn local_cut<W: LiveWire, E>(
         &mut self,
         reply: u64,
         played: Duration,
         out: &mut Tx<W, LiveEvent<E>>,
-    ) -> Result<(), super::Stop> {
-        if self.record_cut(reply, played)?.is_some() {
-            self.cut_calls(reply, out)?;
+    ) -> Result<(), Stop> {
+        if self.cut(reply, played, out)?.is_some() {
             out.emit(LiveEvent::NotTruncated { reply })?;
         }
         Ok(())
@@ -500,8 +496,10 @@ impl Replies {
         reply: u64,
         out: &mut Tx<W, LiveEvent<E>>,
     ) -> Result<(), ProviderError> {
-        let _ = self.record_cut(reply, Duration::MAX);
-        self.cut_calls(reply, out)
+        match self.cut(reply, Duration::MAX, out) {
+            Err(Stop::Failed(error)) => Err(error),
+            Ok(_) | Err(Stop::Refused(_)) => Ok(()),
+        }
     }
 
     /// Retire calls before reporting the first provider end, unless their
@@ -742,17 +740,6 @@ impl Replies {
             Some(&why),
             out,
         )
-    }
-
-    pub(crate) fn cut_calls<W: LiveWire, E>(
-        &mut self,
-        reply: u64,
-        out: &mut Tx<W, LiveEvent<E>>,
-    ) -> Result<(), ProviderError> {
-        if self.is_cut(reply) {
-            self.retire(reply, CallClosed::Cut, out)?;
-        }
-        Ok(())
     }
 
     /// Settle outstanding calls on a failed step before returning its error.
