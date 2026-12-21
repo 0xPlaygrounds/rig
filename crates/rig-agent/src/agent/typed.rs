@@ -1,4 +1,4 @@
-//! Typed run outputs with optional retries for execution or deserialization failures.
+//! Typed run outputs with optional retries for failures before acceptance.
 //! Only attempts that decode successfully can be saved to conversation memory.
 //!
 //! ```no_run
@@ -21,7 +21,7 @@ use tracing_futures::Instrument;
 
 use super::{Agent, AgentBuilder, Running, engine::Accept};
 use crate::{
-    completion::{Message, StructuredOutputError, Usage},
+    completion::{Message, PromptError, StructuredOutputError, Usage},
     run::OutputMode,
     run::response::{CompletionCall, PromptResponse},
 };
@@ -112,8 +112,8 @@ pub struct TypedOutput<T> {
 ///
 /// Configure it with the same setters as `AgentBuilder<Running>`, then `.await` it for
 /// a [`TypedPromptResponse<T>`]. With a [`retries`](AgentBuilder::retries) budget, a
-/// failed attempt (run error, empty output, unparseable output) is retried
-/// from scratch; usage accumulates across attempts.
+/// failure before acceptance is retried from scratch. Usage accumulates across
+/// attempts.
 impl<T> AgentBuilder<Running<TypedOutput<T>>>
 where
     T: JsonSchema + DeserializeOwned + WasmCompatSend,
@@ -142,11 +142,12 @@ where
         runner.replace_output(output).0
     }
 
-    /// Retry a failed attempt up to `retries` more times. An attempt fails when
-    /// the run errors, produces no output, or produces output that does not
-    /// parse as `T`. Usage accumulates across attempts. A decoding failure
-    /// settles as an error without saving to memory. Retrying does not undo
-    /// earlier tool effects.
+    /// Retry up to `retries` times on failures before acceptance: run errors,
+    /// empty output, or output that does not parse as `T`. Accepted replies
+    /// are terminal and never retried, including when saving to memory fails,
+    /// because an uncertain save may have committed. A decoding failure
+    /// settles as an error without saving to memory. Usage accumulates across
+    /// attempts. Retrying does not undo earlier tool effects.
     pub fn retries(mut self, retries: usize) -> Self {
         self.stage.output.retries = retries;
         self
@@ -184,7 +185,17 @@ where
             }
             let error = match (reader.output, result) {
                 (Some(Err(error)), _) => error,
-                (_, Err((err, _))) => err.into(),
+                (Some(Ok(_)), Err((mut err, _))) => {
+                    if let PromptError::Memory {
+                        response: Some(response),
+                        ..
+                    } = &mut err
+                    {
+                        response.usage = usage;
+                    }
+                    return Err(err.into());
+                }
+                (None, Err((err, _))) => err.into(),
                 (None, Ok(_)) => StructuredOutputError::EmptyResponse,
                 (Some(Ok(output)), Ok(mut response)) => {
                     response.usage = usage;

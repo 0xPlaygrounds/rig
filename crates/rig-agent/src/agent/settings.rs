@@ -193,9 +193,11 @@ impl<S> AgentBuilder<S> {
     /// also holds every user's conversation, a log each
     /// ([`conversation`](Self::conversation)).
     ///
-    /// A run that fails or is cancelled saves nothing; a failed load or
-    /// save fails the run with
-    /// [`PromptError::Memory`](crate::completion::PromptError::Memory). Of
+    /// A run that fails or is cancelled before saving stores nothing. A failed
+    /// load or save fails the run with
+    /// [`PromptError::Memory`](crate::completion::PromptError::Memory); a
+    /// failed save leaves persistence uncertain, since a remote store may have
+    /// applied the append before failing to answer. Of
     /// two runs that loaded the same log, even at once, the second to save
     /// fails with [`SessionError::Changed`](rig_memory::SessionError::Changed)
     /// and adds nothing to it. A run with an explicit

@@ -1,9 +1,11 @@
 //! A conversation kept across runs. An agent given a store
 //! ([`AgentBuilder::memory`](super::AgentBuilder::memory)) loads the
 //! conversation before a run's first model call and saves the run's
-//! messages to it, with one append, once the run finished; a run that fails
-//! or is cancelled saves nothing, and a failed load or save fails the run
-//! ([`PromptError::Memory`](crate::completion::PromptError::Memory)).
+//! messages to it, with one append, once the run finished. A run that fails
+//! or is cancelled before saving stores nothing; a failed load or save fails
+//! the run ([`PromptError::Memory`](crate::completion::PromptError::Memory)),
+//! and a failed save leaves persistence uncertain because a remote store may
+//! have applied the append before failing to answer.
 //!
 //! The store is any rig-memory [`AsyncStore`]: a local `MemoryStore` or
 //! `DirStore`, whose calls are done when made, a host's `Arc<dyn Store>`,

@@ -62,8 +62,10 @@ let answer = chat.stream_text("Explain the next step", |s| eprint!("{s}")).await
 `AsyncStore`: a local `MemoryStore` or `DirStore`, or a store behind a network
 or a JavaScript promise. A run loads the conversation (`conversation(log)`
 names it) before its first model call and saves its messages with one append
-once it finished. A failed load or save fails the run with
-`PromptError::Memory`; a run that fails or is cancelled saves nothing. A save
+once it finished. A run that fails or is cancelled before saving stores
+nothing. A failed load or save fails the run with `PromptError::Memory`; a
+failed save leaves persistence uncertain, since a short or unacknowledged
+append may have written some or all of the exchange. A save
 appends only if the log is as the save read it, the store checking and
 appending in one step: of two runs that loaded the same log, the second to
 save fails with `SessionError::Changed` and adds nothing to the log, even when
