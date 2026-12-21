@@ -311,6 +311,19 @@ fn text(value: Option<&RawValue>) -> Option<Cow<'_, str>> {
     Some(text)
 }
 
+/// Borrow fields in key order without materializing the rest of the object.
+/// Non-objects and repeated requested keys yield no projection.
+pub(crate) fn raw_fields<'a, const N: usize>(
+    object: &'a RawValue,
+    keys: [&str; N],
+) -> Option<[Option<&'a RawValue>; N]> {
+    let mut json = serde_json::Deserializer::from_str(object.get());
+    let (fields, None) = serde::Deserializer::deserialize_map(&mut json, Scan(&keys)).ok()? else {
+        return None;
+    };
+    fields.try_into().ok()
+}
+
 /// Reads an object's `keys`, and the first of them that occurs twice.
 struct Scan<'k>(&'k [&'k str]);
 
