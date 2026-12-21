@@ -1,0 +1,19 @@
+[package]
+name = "timotheia_recipes"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+rig.workspace = true
+anyhow = { workspace = true }
+# The TLS backend for https://api.timotheia.com comes from the rig facade's
+# default rustls feature, as in agent_with_echochambers.
+reqwest = { workspace = true, features = ["json"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+schemars = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
