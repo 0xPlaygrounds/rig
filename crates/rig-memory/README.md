@@ -14,11 +14,14 @@ adds `conformance::check_store`, the contract suite every store's tests run agai
 `Writer::save` drains changes for notifications. Check `flush` for persistence.
 A full disk pauses a `DirStore` writer only when it can prove the append wrote
 no bytes. The next flush rechecks the expected length and writes pending
-records child-first. Until catch-up, `failure()` is set but `is_live()` stays
-true. The queue accepts up to 8 MiB of additional encoded records. Exiting
-before catch-up loses unwritten changes. Overflow, conflicts, partial writes
-and unknown outcomes stop logging for that writer. Inspect the logs before
-resuming: even a complete last line can be part of a failed batch.
+records child-first. While paused, `failure()` is set but `is_live()` stays
+true. The 8 MiB limit counts all pending encoded records, including the
+first refused batch. Writing a child frees space even if its parent still
+cannot be written. Exiting before catch-up loses unwritten changes.
+Exceeding the limit, even on the first refusal, stops logging permanently
+for that writer, as do conflicts, partial writes and unknown outcomes.
+Inspect the logs before resuming: even a complete last line can be part of
+a failed batch.
 
 For multi-agent sessions, `Session::read_async` and `Session::save_async` use a
 `Replica`. The replica is a synchronous `Store`, even when the async backend

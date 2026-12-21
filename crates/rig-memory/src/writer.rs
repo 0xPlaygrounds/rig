@@ -54,7 +54,7 @@ impl Log {
     }
 }
 
-/// Additional encoded records allowed between a refused append and catch-up.
+/// Maximum outstanding encoded bytes while logging is paused.
 const BACKLOG: usize = 8 * 1024 * 1024;
 
 enum Failure {
@@ -64,6 +64,23 @@ enum Failure {
 }
 
 impl Failure {
+    fn pause(why: String, logs: &HashMap<String, Log>) -> Self {
+        // Earlier writes in this flush may have cleared a child's queue.
+        let remaining = logs
+            .values()
+            .try_fold(BACKLOG, |left, log| left.checked_sub(log.pending.len()));
+        match remaining {
+            Some(remaining) => Self::Paused { why, remaining },
+            None => Self::overflow(&why),
+        }
+    }
+
+    fn overflow(why: &str) -> Self {
+        Self::Stopped(format!(
+            "{why}; session log backlog exceeded {BACKLOG} bytes"
+        ))
+    }
+
     fn error(&self) -> SessionError {
         match self {
             Self::Paused { why, .. } | Self::Stopped(why) => io::Error::other(why.clone()).into(),
@@ -194,13 +211,11 @@ impl Book {
             self.failure = Some(Failure::Stopped(error.to_string()));
             return false;
         }
-        if let Some(Failure::Paused { remaining, .. }) = &mut self.failure {
+        if let Some(Failure::Paused { remaining, why }) = &mut self.failure {
             let Some(left) = remaining.checked_sub(log.pending.len() - before) else {
                 log.pending.truncate(before);
                 log.pending.shrink_to_fit();
-                self.failure = Some(Failure::Stopped(format!(
-                    "session log backlog exceeded {BACKLOG} bytes while paused"
-                )));
+                self.failure = Some(Failure::overflow(why));
                 return false;
             };
             *remaining = left;
@@ -415,11 +430,11 @@ impl Book {
         store: &S,
         retryable: impl Fn(&io::Error) -> bool,
     ) -> Result<(), SessionError> {
-        let remaining = match &self.failure {
-            None => BACKLOG,
-            Some(Failure::Paused { remaining, .. }) => *remaining,
-            Some(failure) => return Err(failure.error()),
-        };
+        if let Some(failure) = &self.failure
+            && !self.is_live()
+        {
+            return Err(failure.error());
+        }
         let any = self.logs.values().any(|log| log.started);
         let mut due: Vec<_> = self
             .logs
@@ -445,7 +460,7 @@ impl Book {
                     LogWriteError::Io(error) => {
                         let why = format!("writing the log {name} failed: {error}");
                         if retryable(&error) {
-                            Failure::Paused { why, remaining }
+                            Failure::pause(why, &self.logs)
                         } else {
                             Failure::Stopped(why)
                         }
@@ -653,8 +668,10 @@ impl Writer {
     /// log once any is started. No fsync: written is not yet proof against
     /// a power cut. If the store certifies a [retryable append](Store::retryable_append),
     /// the next flush retries at the original length, including new records
-    /// queued since. Until catch-up, 8 MiB of additional records can queue.
-    /// Exceeding that limit or any other failure stops logging permanently.
+    /// queued since. The 8 MiB limit while paused counts pending encoded bytes
+    /// across all logs, including the first refused batch. A successful append
+    /// frees that log's space. Exceeding the limit, even on the first refusal,
+    /// or any other failure stops logging permanently.
     ///
     /// # Errors
     ///

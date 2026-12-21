@@ -95,6 +95,8 @@ pub trait Store: Files {
     /// is safe. [`crate::Writer`] may then queue more records and retry at
     /// the same length. The default stops logging. An error kind alone is
     /// not proof, nor is a later read outside the write's critical section.
+    /// A wrapper writing to multiple stores must not forward one store's
+    /// guarantee if another wrote any bytes or its outcome is unknown.
     fn retryable_append(&self, _error: &io::Error) -> bool {
         false
     }

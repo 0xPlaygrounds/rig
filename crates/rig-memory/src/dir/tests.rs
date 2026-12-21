@@ -101,6 +101,52 @@ fn a_full_disk_pauses_appends_and_catches_up_child_first() {
 }
 
 #[test]
+fn a_written_child_frees_backlog_space_while_the_parent_is_paused() {
+    let dir = scratch("child-backlog");
+    let (store, fault, writer) = running(&dir);
+    writer.save_value("main", "ready", Some(true.into()), true);
+    fault.arm("main", Cut::Before);
+    assert!(writer.flush().is_err());
+    for (child, mib) in [("first", 5), ("second", 4)] {
+        writer.open_log(child, Some("main"));
+        let size = mib * 1024 * 1024;
+        let value = "x".repeat(size);
+        writer.save_value(child, "data", Some(value.into()), true);
+        assert!(writer.is_live() && writer.failure().is_some());
+        fault.arm("main", Cut::Before);
+        assert!(writer.flush().is_err());
+        assert!(writer.is_live() && writer.failure().is_some());
+        assert!(store.read_log(child).expect("child written").len() > size);
+        assert!(store.read_log("main").expect("parent paused").is_empty());
+    }
+    writer.flush().expect("caught up");
+    assert!(writer.failure().is_none());
+    let session = Session::read(&*store).expect("session");
+    assert_eq!(session.agents.len(), 3);
+    assert_eq!(session.agent("main").expect("parent").saved["ready"], true);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_backlog_limit_counts_the_first_refused_batch() {
+    let dir = scratch("first-backlog");
+    let (_store, fault, writer) = running(&dir);
+    writer.save_value(
+        "main",
+        "large",
+        Some("x".repeat(8 * 1024 * 1024).into()),
+        true,
+    );
+    assert!(writer.is_live());
+    fault.arm("main", Cut::Before);
+    let failure = writer.flush().expect_err("too large to pause");
+    assert!(failure.to_string().contains("backlog"));
+    assert!(!writer.is_live());
+    assert!(writer.flush().is_err());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn repeated_failures_do_not_reset_the_backlog_limit() {
     let dir = scratch("backlog");
     let (_store, fault, writer) = running(&dir);
