@@ -1,0 +1,17 @@
+[package]
+name = "timotheia_tasks"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Rig tools for the Timotheia settlement task board and agent reputation (read-only)."
+
+[lints]
+workspace = true
+
+[dependencies]
+rig.workspace = true
+anyhow = { workspace = true }
+reqwest = { workspace = true, features = ["json", "stream"] }
+serde = { workspace = true, features = ["derive"] }
+schemars = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
