@@ -156,6 +156,29 @@ impl Reply {
             .filter(|call| !matches!(call.answer, Owed::Done))
     }
 
+    /// An unnamed chunk continues the latest part. Only an explicit part
+    /// announcement (no data) can name audio that arrived anonymously.
+    fn place(&mut self, part: Option<(&str, u64)>, data: Option<&Bytes>) -> u64 {
+        let start = self.bytes();
+        let end = start.saturating_add(data.map_or(0, Bytes::len) as u64);
+        let (item, index) = part.unwrap_or_default();
+        match self.parts.last_mut() {
+            Some(last) if part.is_none() || (last.item == item && last.index == index) => {
+                last.end = end;
+            }
+            Some(last) if data.is_none() && last.item.is_empty() => {
+                last.item = item.to_owned();
+                last.index = index;
+            }
+            _ => self.parts.push(Part {
+                item: item.to_owned(),
+                index,
+                end,
+            }),
+        }
+        start
+    }
+
     /// Each part with the bytes of this reply's audio before it.
     fn placed(&self) -> impl Iterator<Item = (u64, &Part)> {
         let starts = std::iter::once(0).chain(self.parts.iter().map(|part| part.end));
@@ -282,8 +305,8 @@ impl Replies {
     }
 
     /// Output ownership stays with the reply even after session defaults change.
-    pub(crate) fn text_only(&self, key: &str) -> Option<bool> {
-        self.keyed(key).map(|reply| reply.text_only)
+    pub(crate) fn output(&self, key: &str) -> Option<(u64, bool)> {
+        self.keyed(key).map(|reply| (reply.number, reply.text_only))
     }
 
     /// The reply the provider knows as `key`, ended or not.
@@ -333,22 +356,9 @@ impl Replies {
             self.held = self.held.saturating_add(1);
             return None;
         };
-        let start = placed.bytes();
-        let end = start.saturating_add(data.len() as u64);
-        let same =
-            |newest: &&mut Part| part.is_none_or(|named| (&*newest.item, newest.index) == named);
-        match placed.parts.last_mut().filter(same) {
-            Some(newest) => newest.end = end,
-            None => {
-                let (item, index) = part.unwrap_or_default();
-                let item = item.to_owned();
-                placed.parts.push(Part { item, index, end });
-            }
-        }
-        let reply = placed.number;
         Some(AudioChunk {
-            reply,
-            at: format.duration(start),
+            reply: placed.number,
+            at: format.duration(placed.place(part, Some(&data))),
             format,
             data,
         })
@@ -358,20 +368,8 @@ impl Replies {
     /// it came, unless it is the newest part already. Audio placed before
     /// any part was named is this part's.
     pub(crate) fn part(&mut self, reply: u64, item: &str, index: u64) {
-        let Some(reply) = self.reply(reply) else {
-            return;
-        };
-        match reply.parts.last_mut() {
-            Some(part) if part.item == item && part.index == index => {}
-            Some(unnamed) if unnamed.item.is_empty() => {
-                unnamed.item = item.to_owned();
-                unnamed.index = index;
-            }
-            _ => reply.parts.push(Part {
-                item: item.to_owned(),
-                index,
-                end: reply.bytes(),
-            }),
+        if let Some(reply) = self.reply(reply) {
+            reply.place(Some((item, index)), None);
         }
     }
 
@@ -468,8 +466,7 @@ impl Replies {
     pub(crate) fn has_waiting_calls(&self, reply: u64) -> bool {
         self.kept
             .iter()
-            .find(|kept| kept.number == reply)
-            .is_some_and(|reply| reply.pending().next().is_some())
+            .any(|kept| kept.number == reply && kept.pending().next().is_some())
     }
 
     /// A provider interruption applies to the whole reply as received so far.
@@ -648,20 +645,18 @@ impl Replies {
     /// Borrow the next result until the send succeeds. A failed send must
     /// leave it visible to the session's terminal drain.
     pub(crate) fn due(&self) -> Option<Due<'_>> {
-        self.kept
-            .iter()
-            .filter(|reply| reply.ended)
-            .find_map(|reply| {
-                let (id, output) = reply.pending().find_map(|call| match &call.answer {
-                    Owed::Given(output) => Some((&call.id, output)),
-                    _ => None,
-                })?;
-                Some(Due {
-                    call: id.clone(),
-                    output,
-                    last: reply.pending().nth(1).is_none(),
-                })
-            })
+        for reply in self.kept.iter().filter(|reply| reply.ended) {
+            for call in reply.pending() {
+                if let Owed::Given(output) = &call.answer {
+                    return Some(Due {
+                        call: call.id.clone(),
+                        output,
+                        last: reply.pending().nth(1).is_none(),
+                    });
+                }
+            }
+        }
+        None
     }
 
     /// Only the transition out of an outstanding state emits a terminal event.
@@ -793,30 +788,22 @@ impl Replies {
     }
 }
 
-fn is_id_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
-}
-
 pub(crate) fn contains_token(haystack: &str, needle: &str) -> bool {
+    let is_id = |&byte: &u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-';
     let bytes = haystack.as_bytes();
-    let nlen = needle.len();
     let mut start = 0;
     while let Some(rel) = haystack.get(start..).and_then(|s| s.find(needle)) {
-        let pos = start.saturating_add(rel);
-        let before_ok = pos == 0
-            || bytes
-                .get(pos.saturating_sub(1))
-                .is_none_or(|&b| !is_id_byte(b));
-        let end = pos.saturating_add(nlen);
-        let after_ok = end >= bytes.len() || bytes.get(end).is_none_or(|&b| !is_id_byte(b));
-        if before_ok && after_ok {
+        let pos = start + rel;
+        let before = bytes.get(..pos).and_then(|prefix| prefix.last());
+        let after = bytes.get(pos + needle.len());
+        if !before.is_some_and(is_id) && !after.is_some_and(is_id) {
             return true;
         }
-        let step = haystack
-            .get(pos..)
-            .and_then(|s| s.chars().next())
-            .map_or(1, char::len_utf8);
-        start = pos.saturating_add(step);
+        // A later match may overlap this one.
+        let Some(first) = haystack.get(pos..).and_then(|s| s.chars().next()) else {
+            break;
+        };
+        start = pos + first.len_utf8();
     }
     false
 }

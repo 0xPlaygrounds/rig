@@ -148,17 +148,15 @@ impl Wire for Decisions {
 
 /// Validate that `base_url` is an absolute HTTP(S) URL and append `/decisions`.
 fn decisions_uri(base_url: &str) -> Result<String, EncodeError> {
-    let mut parsed = url::Url::parse(base_url)
-        .map_err(|_| EncodeError::request("decisions base URL must be an absolute HTTP(S) URL"))?;
+    let invalid = || EncodeError::request("decisions base URL must be an absolute HTTP(S) URL");
+    let mut parsed = url::Url::parse(base_url).map_err(|_| invalid())?;
     if !matches!(parsed.scheme(), "http" | "https")
         || parsed.host_str().is_none()
         || parsed.fragment().is_some()
         || !parsed.username().is_empty()
         || parsed.password().is_some()
     {
-        return Err(EncodeError::request(
-            "decisions base URL must be an absolute HTTP(S) URL",
-        ));
+        return Err(invalid());
     }
     parsed
         .path_segments_mut()
@@ -192,13 +190,6 @@ fn encode_message(message: DecisionMessage) -> Value {
         })
         .collect::<Vec<_>>();
     object! {"role": "user", "content": content}
-}
-
-fn alternative(value: Value, description: Option<Value>) -> Value {
-    match description {
-        None => value,
-        Some(description) => object! {"value": value, "description": description},
-    }
 }
 
 pub(super) fn validate_questions(questions: &[Question]) -> Result<(), (&str, ProviderError)> {
@@ -248,7 +239,10 @@ pub(super) fn encode_question(question: Question) -> Result<Value, EncodeError> 
         } => {
             let levels = levels
                 .into_iter()
-                .map(|l| alternative(l.value.into(), l.description))
+                .map(|l| match l.description {
+                    None => l.value.into(),
+                    Some(description) => object! {"value": l.value, "description": description},
+                })
                 .collect();
             ("score", name, instructions, Some(("levels", levels)))
         }
@@ -275,14 +269,13 @@ fn scrubbed_json_error(error: serde_json::Error) -> ProviderError {
         serde_json::error::Category::Data => "data",
         serde_json::error::Category::Eof => "eof",
     };
-    ProviderError::Response(format!(
-        "decisions decode error ({category} at line {}, column {})",
-        error.line(),
-        error.column()
-    ))
+    decode_error(
+        format_args!("line {}, column {}", error.line(), error.column()),
+        category,
+    )
 }
 
-fn decode_error(position: &str, category: &str) -> ProviderError {
+fn decode_error(position: impl std::fmt::Display, category: &str) -> ProviderError {
     ProviderError::Response(format!("decisions decode error ({category} at {position})"))
 }
 
@@ -370,8 +363,9 @@ fn answer_extra(mut fields: Map<String, Value>, known: &[&str]) -> AnswerExtra {
 
 impl Members<&RawValue> {
     fn decode(self, index: usize) -> Result<Answer, ProviderError> {
-        let error =
-            |field: &str, category| decode_error(&format!("answers[{index}].{field}"), category);
+        let error = |field: &str, category| {
+            decode_error(format_args!("answers[{index}].{field}"), category)
+        };
         let mut fields = Map::new();
         let mut distribution = None;
         let mut repeated = false;

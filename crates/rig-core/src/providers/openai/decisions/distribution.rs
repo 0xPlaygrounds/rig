@@ -54,7 +54,7 @@ pub(super) fn decode_distribution<K: Ord, const N: usize>(
     label: impl Fn(String) -> Option<K>,
     value: impl Fn(Value) -> Option<K>,
 ) -> Result<Option<BTreeMap<K, f64>>, ProviderError> {
-    let error = |category| decode_error(&format!("answers[{index}].distribution"), category);
+    let error = |category| decode_error(format_args!("answers[{index}].distribution"), category);
     let mut out = BTreeMap::new();
     let mut insert = |key: Option<K>, probability: Value| {
         let key = key.ok_or_else(|| error("invalid_key"))?;

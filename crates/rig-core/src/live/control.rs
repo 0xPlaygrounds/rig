@@ -146,6 +146,7 @@ impl<M> Receipts<M> {
             };
             return Err(SetupError::new("client_event_id", command.to_string(), why).into());
         }
+        // A full table can roll only an untimed entry for another untimed entry.
         let evict = if self.0.len() == MAX_PENDING_RECEIPTS {
             let full = LiveError::TooManyPendingCommands {
                 limit: MAX_PENDING_RECEIPTS,
@@ -153,12 +154,7 @@ impl<M> Receipts<M> {
             if deadline.is_some() {
                 return Err(full);
             }
-            Some(
-                self.0
-                    .iter()
-                    .position(|entry| entry.due.is_none())
-                    .ok_or(full)?,
-            )
+            Some(self.0.iter().position(|e| e.due.is_none()).ok_or(full)?)
         } else {
             None
         };
@@ -194,16 +190,12 @@ impl<M> Receipts<M> {
     /// Take the first eligible receipt, leaving mismatches in place.
     pub(crate) fn take(
         &mut self,
-        mut matches: impl FnMut(CommandId, &M) -> bool,
+        mut matches: impl FnMut((&str, CommandId), &M) -> bool,
     ) -> Option<(CommandId, M)> {
-        self.take_matching(|e| matches(e.command, &e.meta))
-    }
-
-    fn take_matching(
-        &mut self,
-        matches: impl FnMut(&PendingReceipt<M>) -> bool,
-    ) -> Option<(CommandId, M)> {
-        let pos = self.0.iter().position(matches)?;
+        let pos = self
+            .0
+            .iter()
+            .position(|e| matches((e.prefix, e.command), &e.meta))?;
         let entry = self.0.remove(pos);
         Some((entry.command, entry.meta))
     }
@@ -217,7 +209,7 @@ impl<M> Receipts<M> {
     ) -> Option<(CommandId, M)> {
         let id = parse_prefixed_wire_id(ids.prefix, wire)?;
         // Changing the active prefix must not relabel an outstanding command.
-        self.take_matching(|e| e.command == id && e.prefix == ids.prefix && matches(&e.meta))
+        self.take(|key, meta| key == (ids.prefix, id) && matches(meta))
     }
 
     pub(crate) fn next_deadline(&self) -> Option<Duration> {
@@ -326,20 +318,15 @@ impl ErrorMatch {
     }
 
     fn matches(&self, code: Option<&str>, param: Option<&str>, message: &str) -> bool {
-        let Some(actual_code) = code else {
-            return false;
-        };
+        let Some(actual) = code else { return false };
         match self {
-            Self::Code(expected) => actual_code == expected,
+            Self::Code(code) => actual == code,
             Self::CodeAndParam {
-                code: expected_code,
-                param: expected_param,
-            } => actual_code == expected_code && param == Some(expected_param.as_str()),
-            Self::CodeAndMessage {
-                code: expected_code,
-                contains,
-            } => {
-                actual_code == expected_code
+                code,
+                param: expected,
+            } => actual == code && param == Some(expected),
+            Self::CodeAndMessage { code, contains } => {
+                actual == code
                     && message
                         .to_ascii_lowercase()
                         .contains(&contains.to_ascii_lowercase())

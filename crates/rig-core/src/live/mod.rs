@@ -959,10 +959,9 @@ impl<M: LiveMachine> LinkSession<M> {
         control: LiveControl<M::NativeControl>,
     ) -> Result<ControlFlow<(), CommandId>, ProviderError> {
         let id = self.machine.next_command_id();
-        match self.command(now, LiveInput::Control(id, control))? {
-            ControlFlow::Continue(()) => Ok(ControlFlow::Continue(id)),
-            ControlFlow::Break(()) => Ok(ControlFlow::Break(())),
-        }
+        Ok(self
+            .command(now, LiveInput::Control(id, control))?
+            .map_continue(|()| id))
     }
 
     /// Send a provider-specific command with the same id allocation and
@@ -998,14 +997,8 @@ impl<M: LiveMachine> LinkSession<M> {
         observer: Arc<dyn LinkObserver>,
         options: ObserverOptions,
     ) -> Self {
-        let prefix = self.machine.command_id_prefix();
-        self.with_tap(Box::new(LiveTap::new(
-            observer,
-            options,
-            prefix,
-            M::is_audio_wire_frame,
-            M::is_startup_wire_frame,
-        )))
+        let tap = LiveTap::new(&self.machine, observer, options);
+        self.with_tap(Box::new(tap))
     }
 }
 
@@ -1041,7 +1034,7 @@ use observer::LiveTap;
 use replies::{CALLS, KEPT};
 pub(crate) use replies::{Replies, contains_token};
 pub(crate) use setup::{
-    extra_overrides, validate_extra_object, validate_named_voice, validate_tool_object_schema,
+    extra_overrides, valid_voice_id, validate_extra_object, validate_named_voice, validate_tools,
 };
 pub(crate) use track::InputTrackState;
 pub(crate) use transcript::{FilteredFragment, filter_fragment};
@@ -1141,6 +1134,35 @@ impl<C> LiveInput<C> {
 }
 
 impl<E> LiveEvent<E> {
+    /// Setup accepted without a format echo. Keep the negotiated codecs.
+    pub(crate) fn ready(session: Option<String>, model: String) -> Self {
+        Self::Ready {
+            session,
+            model,
+            input: None,
+            output: None,
+        }
+    }
+
+    pub(crate) fn heard_delta(text: String) -> Self {
+        Self::Heard {
+            item: None,
+            content_index: None,
+            text,
+            done: false,
+        }
+    }
+
+    pub(crate) fn said_delta(reply: u64, text: String) -> Self {
+        Self::Said {
+            reply,
+            item: None,
+            content_index: None,
+            text,
+            done: false,
+        }
+    }
+
     fn refusal(id: Option<CommandId>, error: LiveError) -> Self {
         match id {
             Some(command) => Self::Refused { command, error },

@@ -43,7 +43,7 @@ use crate::live::{
     LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSocket, OptBool, OptObj,
     OptStr, OptU64, RawFrame, Replies, ReplyStatus, SetupError, Stop, Voice, VoiceId, decode,
     encode_audio_frame, merged, parse_object, send, send_mic_frame, text, validate_extra_object,
-    validate_tool_object_schema,
+    validate_tools,
 };
 #[cfg(test)]
 use crate::live::{ReplyEndReason, encode};
@@ -371,63 +371,72 @@ fn format_gemini_model_name(model: &str) -> String {
     }
 }
 
-/// Queue a validated setup and retain the model named on the wire.
-fn send_setup(
-    setup: &LiveSetup,
-    resumption: bool,
-    resume: Option<&str>,
-    context_compression: Option<ContextWindowCompression>,
-    model: &mut String,
-    out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
-) -> Result<(), ProviderError> {
-    let speech = setup
-        .voice
-        .as_ref()
-        .and_then(VoiceId::as_named)
-        .map(|voice| json!({"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}));
-    let generation = set_fields([
-        ("responseModalities", Some(json!(["AUDIO"]))),
-        ("speechConfig", speech),
-    ]);
-    let tools = (!setup.tools.is_empty()).then(|| {
-        let declared: Vec<_> = setup.tools.iter().map(|tool| {
-            json!({"name": &*tool.name, "description": tool.description, "parameters": tool.parameters})
-        }).collect();
-        Value::Array(vec![object! { "functionDeclarations": declared }])
-    });
-    let session = match resume {
-        Some(handle) => Some(object! { "handle": handle }),
-        None if resumption => Some(json!({})),
-        None => None,
-    };
-    let history = (resume.is_none() && !setup.history.is_empty())
-        .then(|| json!({"initialHistoryInClientContent": true}));
-    let compression = context_compression.map(|c| {
-        object! {
-            "triggerTokens": c.trigger_tokens.to_string(),
-            "slidingWindow": object! { "targetTokens": c.target_tokens.to_string() },
-        }
-    });
-    let message = Value::Object(set_fields([
-        (
-            "model",
-            Some(Value::String(format_gemini_model_name(&setup.model))),
-        ),
-        ("generationConfig", Some(Value::Object(generation))),
-        (
-            "systemInstruction",
-            Some(json!({"parts": [{"text": setup.instructions}]})),
-        ),
-        ("inputAudioTranscription", Some(json!({}))),
-        ("outputAudioTranscription", Some(json!({}))),
-        ("tools", tools),
-        ("sessionResumption", session),
-        ("historyConfig", history),
-        ("contextWindowCompression", compression),
-    ]));
-    let frame = object! {"setup": merged(message, setup.extra.clone())};
-    text(&frame, "/setup/model").clone_into(model);
-    send(out, frame)
+type Output = Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>;
+
+impl GeminiLive {
+    /// Only a setup refusal sends a second setup, using the still-pending fallback.
+    fn send_setup(&mut self, out: &mut Output) -> Result<(), ProviderError> {
+        let setup = match &self.phase {
+            SetupPhase::Awaiting(Some(fallback)) => fallback,
+            _ => &self.setup,
+        };
+        let speech = setup
+            .voice
+            .as_ref()
+            .and_then(VoiceId::as_named)
+            .map(|voice| json!({"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}));
+        let generation = set_fields([
+            ("responseModalities", Some(json!(["AUDIO"]))),
+            ("speechConfig", speech),
+        ]);
+        let tools = (!setup.tools.is_empty()).then(|| {
+            let declared: Vec<_> = setup
+                .tools
+                .iter()
+                .map(|tool| {
+                    json!({
+                        "name": &*tool.name,
+                        "description": tool.description,
+                        "parameters": tool.parameters,
+                    })
+                })
+                .collect();
+            Value::Array(vec![object! { "functionDeclarations": declared }])
+        });
+        let session = match self.resume.as_deref() {
+            Some(handle) => Some(object! { "handle": handle }),
+            None if self.resumption => Some(json!({})),
+            None => None,
+        };
+        let history = (self.resume.is_none() && !setup.history.is_empty())
+            .then(|| json!({"initialHistoryInClientContent": true}));
+        let compression = self.context_compression.map(|c| {
+            object! {
+                "triggerTokens": c.trigger_tokens.to_string(),
+                "slidingWindow": object! { "targetTokens": c.target_tokens.to_string() },
+            }
+        });
+        let message = Value::Object(set_fields([
+            (
+                "model",
+                Some(Value::String(format_gemini_model_name(&setup.model))),
+            ),
+            ("generationConfig", Some(Value::Object(generation))),
+            (
+                "systemInstruction",
+                Some(json!({"parts": [{"text": setup.instructions}]})),
+            ),
+            ("inputAudioTranscription", Some(json!({}))),
+            ("outputAudioTranscription", Some(json!({}))),
+            ("tools", tools),
+            ("sessionResumption", session),
+            ("historyConfig", history),
+            ("contextWindowCompression", compression),
+        ]));
+        let frame = object! {"setup": merged(message, setup.extra.clone())};
+        text(&frame, "/setup/model").clone_into(&mut self.model);
+        send(out, frame)
+    }
 }
 
 /// Group startup `HistoryItem`s into Gemini `clientContent.turns`, merging
@@ -435,17 +444,12 @@ fn send_setup(
 /// (`functionCall`) and tool results (`functionResponse`).
 fn encode_initial_history_turns<'a>(history: &'a [HistoryItem]) -> Vec<ClientTurn<'a>> {
     let mut turns: Vec<ClientTurn<'a>> = Vec::new();
-    let mut push = |role: &'a str, part: ClientPart<'a>| {
-        if let Some(last) = turns.last_mut()
-            && last.role == role
-        {
-            last.parts.to_mut().push(part);
-        } else {
-            turns.push(ClientTurn {
-                role,
-                parts: Cow::Owned(vec![part]),
-            });
-        }
+    let mut push = |role: &'a str, part: ClientPart<'a>| match turns.last_mut() {
+        Some(last) if last.role == role => last.parts.to_mut().push(part),
+        _ => turns.push(ClientTurn {
+            role,
+            parts: Cow::Owned(vec![part]),
+        }),
     };
     for item in history {
         match item {
@@ -515,25 +519,6 @@ fn parse_proto_duration(raw: &str) -> Option<Duration> {
         digits => digits.parse::<u32>().ok()? * 10u32.pow(9 - digits.len() as u32),
     };
     Some(Duration::new(secs, nanos))
-}
-
-/// Whether an in-band pre-ready error represents a setup refusal (triggering
-/// one-shot [`SetupRecovery`]) rather than an auth, quota, or transient
-/// service failure.
-fn is_setup_refusal_error(err: &GeminiError<'_>) -> bool {
-    if let Some(status) = err.status.as_option().filter(|s| !s.is_empty()) {
-        return matches!(
-            status,
-            "INVALID_ARGUMENT" | "FAILED_PRECONDITION" | "UNIMPLEMENTED"
-        );
-    }
-    matches!(err.code, Some(3 | 9 | 12 | 400 | 422))
-}
-
-/// Whether a WebSocket close code before `setupComplete` indicates a refused
-/// setup rather than a normal close or network drop.
-fn is_setup_refusal_close(close: Option<&crate::link::Close>) -> bool {
-    matches!(close.map(|c| c.code), Some(1003 | 1007 | 1008))
 }
 
 #[derive(Default, Deserialize)]
@@ -792,9 +777,7 @@ fn validate_gemini_live_setup(setup: &LiveSetup) -> Result<(), SetupError> {
         ));
     }
     setup.validate_named_voice("Gemini Live")?;
-    for tool in &setup.tools {
-        validate_tool_object_schema(tool, "tools", true)?;
-    }
+    validate_tools(&setup.tools, "tools", true)?;
     for item in &setup.history {
         if matches!(item, HistoryItem::Developer(_)) {
             return Err(SetupError::new(
@@ -856,13 +839,13 @@ impl Machine for GeminiLive {
         &mut self,
         now: Duration,
         input: Input<LiveInput, LiveSocket>,
-        out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
+        out: &mut Output,
     ) -> Result<ControlFlow<()>, ProviderError> {
         let turn = self.advance(now, input, out);
         self.replies.finish_turn(turn, out)
     }
 
-    fn transport_failed(&mut self, out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>) {
+    fn transport_failed(&mut self, out: &mut Output) {
         let _ = self.replies.close_calls(CallClosed::MachineFailed, out);
     }
 
@@ -875,27 +858,19 @@ impl Machine for GeminiLive {
 impl GeminiLive {
     // In-band refusals retry immediately. On a refusal close, promote the same
     // one-shot fallback for reconnect without writing to the closed link.
-    fn recover(
-        &mut self,
-        out: Option<&mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>>,
-    ) -> Result<bool, ProviderError> {
-        let SetupPhase::Awaiting(Some(fallback)) = &mut self.phase else {
+    fn recover(&mut self, out: Option<&mut Output>) -> Result<bool, ProviderError> {
+        if !matches!(self.phase, SetupPhase::Awaiting(Some(_))) {
             return Ok(false);
-        };
+        }
         self.resume = None;
         self.last_resumption_handle = None;
         if let Some(out) = out {
-            send_setup(
-                fallback,
-                self.resumption,
-                None,
-                self.context_compression,
-                &mut self.model,
-                out,
-            )?;
+            self.send_setup(out)?;
         }
-        self.setup = std::mem::take(fallback);
-        self.phase = SetupPhase::Awaiting(None);
+        if let SetupPhase::Awaiting(Some(fallback)) = &mut self.phase {
+            self.setup = std::mem::take(fallback);
+            self.phase = SetupPhase::Awaiting(None);
+        }
         Ok(true)
     }
 
@@ -903,7 +878,7 @@ impl GeminiLive {
         &mut self,
         now: Duration,
         input: Input<LiveInput, LiveSocket>,
-        out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
+        out: &mut Output,
     ) -> Result<ControlFlow<()>, ProviderError> {
         let frame = match input {
             Input::Frame(_, frame) => {
@@ -915,14 +890,7 @@ impl GeminiLive {
                 if matches!(self.phase, SetupPhase::Initial(_)) {
                     self.validate_setup()
                         .map_err(|err| ProviderError::request(err.to_string()))?;
-                    send_setup(
-                        &self.setup,
-                        self.resumption,
-                        self.resume.as_deref(),
-                        self.context_compression,
-                        &mut self.model,
-                        out,
-                    )?;
+                    self.send_setup(out)?;
                     if let SetupPhase::Initial(recovery) = &mut self.phase {
                         self.phase = SetupPhase::Awaiting(recovery.take());
                     }
@@ -952,7 +920,7 @@ impl GeminiLive {
                 return command.apply(self.ready(), out, |input, out| self.ask(now, input, out));
             }
             Input::Closed(close) => {
-                if is_setup_refusal_close(close.as_ref()) {
+                if matches!(close.as_ref().map(|c| c.code), Some(1003 | 1007 | 1008)) {
                     self.recover(None)?;
                 }
                 return self.replies.link_end(Ok(close), out);
@@ -980,13 +948,18 @@ impl GeminiLive {
         let mut recognized = false;
 
         if let Some(err) = event.error.0 {
-            if is_setup_refusal_error(&err) && self.recover(Some(out))? {
+            let status = err.status.as_option().filter(|s| !s.is_empty());
+            let refusal = match status {
+                Some(s) => matches!(
+                    s,
+                    "INVALID_ARGUMENT" | "FAILED_PRECONDITION" | "UNIMPLEMENTED"
+                ),
+                None => matches!(err.code, Some(3 | 9 | 12 | 400 | 422)),
+            };
+            if refusal && self.recover(Some(out))? {
                 return Ok(ControlFlow::Continue(()));
             }
-            let code = err
-                .status
-                .as_option()
-                .filter(|s| !s.is_empty())
+            let code = status
                 .map(str::to_owned)
                 .or_else(|| err.code.map(|c| c.to_string()));
             let message = err.message.into_owned();
@@ -1037,12 +1010,7 @@ impl GeminiLive {
                     self.pre_roll_buf.clear();
                     send_mic_frame(out, now, frame)?;
                 }
-                out.emit(LiveEvent::Ready {
-                    session: None,
-                    model: std::mem::take(&mut self.model),
-                    input: None,
-                    output: None,
-                })?;
+                out.emit(LiveEvent::ready(None, std::mem::take(&mut self.model)))?;
             }
         }
 
@@ -1142,12 +1110,7 @@ impl GeminiLive {
             return Ok(ControlFlow::Continue(()));
         };
         if let Some(heard) = content.input_transcription.0.and_then(|t| t.text.0) {
-            out.emit(LiveEvent::Heard {
-                item: None,
-                content_index: None,
-                text: heard.into_owned(),
-                done: false,
-            })?;
+            out.emit(LiveEvent::heard_delta(heard.into_owned()))?;
         }
         if let Some(turn) = content.model_turn.0 {
             let audio = turn
@@ -1164,13 +1127,7 @@ impl GeminiLive {
         }
         if let Some(said) = content.output_transcription.0.and_then(|t| t.text.0) {
             let reply = self.replies.current(out)?;
-            out.emit(LiveEvent::Said {
-                reply,
-                item: None,
-                content_index: None,
-                text: said.into_owned(),
-                done: false,
-            })?;
+            out.emit(LiveEvent::said_delta(reply, said.into_owned()))?;
         }
         if content.generation_complete.0 || content.turn_complete.0 || content.interrupted.0 {
             tracing::info!(
@@ -1200,12 +1157,7 @@ impl GeminiLive {
         Ok(ControlFlow::Continue(()))
     }
 
-    fn ask(
-        &mut self,
-        now: Duration,
-        input: LiveInput,
-        out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
-    ) -> Result<(), Stop> {
+    fn ask(&mut self, now: Duration, input: LiveInput, out: &mut Output) -> Result<(), Stop> {
         match input {
             LiveInput::Media(LiveMedia::Audio(samples)) => {
                 send_mic_frame(out, now, mic_frame(&samples))?;

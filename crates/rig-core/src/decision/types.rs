@@ -231,10 +231,7 @@ impl ChoiceValue {
 
     /// String label for string-keyed wire maps (such as Jev's JSON object keys).
     pub fn wire_key(&self) -> String {
-        match self {
-            Self::Boolean(value) => value.to_string(),
-            Self::String(value) => value.clone(),
-        }
+        self.to_string()
     }
 }
 
@@ -722,12 +719,15 @@ impl DecisionResponse<Vec<Answer>> {
     }
 }
 
+// Only static diagnostics may leave the answer checker. Never include provider values.
+fn invalid_answer(why: &'static str) -> Result<(), ProviderError> {
+    Err(ProviderError::Response(why.into()))
+}
+
 impl CheckedAnswers {
     fn align(&mut self, questions: &[Question]) -> Result<(), ProviderError> {
         if self.values.len() != questions.len() {
-            return Err(ProviderError::Response(
-                "response answer count differs from requested questions".into(),
-            ));
+            return invalid_answer("response answer count differs from requested questions");
         }
         let mut positions = BTreeMap::new();
         let mut ordered = true;
@@ -737,9 +737,7 @@ impl CheckedAnswers {
             if let Some(name) = name
                 && (name.is_empty() || positions.insert(name, index).is_some())
             {
-                return Err(ProviderError::Response(
-                    "requested question IDs must be nonempty and unique".into(),
-                ));
+                return invalid_answer("requested question IDs must be nonempty and unique");
             }
         }
         let all_named = positions.len() == questions.len();
@@ -760,9 +758,7 @@ impl CheckedAnswers {
             // Mixed batches are positional. Providers may omit an ID, but never substitute one.
             let id = answer.name();
             if !ordered && (all_named || id.is_some()) && id != question.name() {
-                return Err(ProviderError::Response(
-                    "response question IDs differ from request".into(),
-                ));
+                return invalid_answer("response question IDs differ from request");
             }
             if let Question::Choice { choices, .. } = question {
                 answer.normalize_booleans(choices)?;
@@ -797,9 +793,7 @@ impl Answer {
                 && let Some(p) = dist.remove(&ChoiceValue::from(label))
                 && dist.insert(flag.into(), p).is_some()
             {
-                return Err(ProviderError::Response(
-                    "choice distribution contains duplicate alternatives".into(),
-                ));
+                return invalid_answer("choice distribution contains duplicate alternatives");
             }
         }
         Ok(())
@@ -814,9 +808,7 @@ impl Answer {
                 .iter()
                 .chain(distribution.into_iter().flat_map(BTreeMap::values));
             if !values.all(|p| (0.0..=1.0).contains(p)) {
-                return Err(ProviderError::Response(
-                    "probability must be finite and within 0..=1".into(),
-                ));
+                return invalid_answer("probability must be finite and within 0..=1");
             }
             Ok(())
         }
@@ -832,7 +824,7 @@ impl Answer {
                 ..
             } => probabilities(*confidence, distribution.as_ref()),
             Self::Score { score, .. } if !score.is_finite() => {
-                Err(ProviderError::Response("score must be finite".into()))
+                invalid_answer("score must be finite")
             }
             Self::Score {
                 confidence,
@@ -928,7 +920,7 @@ pub fn validate_question(question: &Question) -> Result<(), ProviderError> {
             }
             let mut seen = BTreeSet::new();
             for option in choices {
-                if matches!(&option.value, ChoiceValue::String(s) if s.is_empty()) {
+                if option.value.as_str() == Some("") {
                     return Err(ProviderError::request("choice label cannot be empty"));
                 }
                 if !seen.insert(&option.value) {
@@ -968,14 +960,10 @@ pub fn validate_answer(question: &Question, answer: &Answer) -> Result<(), Provi
         ) => {
             let known = |key: &ChoiceValue| choices.iter().any(|opt| &opt.value == key);
             if !known(choice) {
-                return Err(ProviderError::Response(
-                    "choice answer is not among the requested alternatives".into(),
-                ));
+                return invalid_answer("choice answer is not among the requested alternatives");
             }
             if !distribution.iter().flat_map(BTreeMap::keys).all(known) {
-                return Err(ProviderError::Response(
-                    "choice distribution contains an unknown alternative".into(),
-                ));
+                return invalid_answer("choice distribution contains an unknown alternative");
             }
         }
         (
@@ -991,38 +979,26 @@ pub fn validate_answer(question: &Question, answer: &Answer) -> Result<(), Provi
             let min = values.clone().min().unwrap_or(0) as f64;
             let max = values.max().unwrap_or(0) as f64;
             if !(min..=max).contains(score) {
-                return Err(ProviderError::Response(
-                    "score is outside the requested rubric".into(),
-                ));
+                return invalid_answer("score is outside the requested rubric");
             }
             let known = |k: &i64| levels.iter().any(|level| level.value == *k);
             if !distribution.iter().flat_map(BTreeMap::keys).all(known) {
-                return Err(ProviderError::Response(
-                    "score distribution contains an unknown level".into(),
-                ));
+                return invalid_answer("score distribution contains an unknown level");
             }
             if let Some(legend) = legend {
                 if distribution.iter().any(|dist| dist.len() != levels.len()) {
-                    return Err(ProviderError::Response(
-                        "score levels differ from the requested rubric".into(),
-                    ));
+                    return invalid_answer("score levels differ from the requested rubric");
                 }
                 let matches = |(idx, level): (usize, &ScoreLevel)| match &level.description {
                     Some(desc) => legend.get(&idx) == Some(desc),
                     None => legend.get(&idx) == Some(&Value::from(level.value)),
                 };
                 if legend.len() != levels.len() || !levels.iter().enumerate().all(matches) {
-                    return Err(ProviderError::Response(
-                        "score legend differs from the requested rubric".into(),
-                    ));
+                    return invalid_answer("score legend differs from the requested rubric");
                 }
             }
         }
-        _ => {
-            return Err(ProviderError::Response(
-                "answer kind differs from question kind".into(),
-            ));
-        }
+        _ => return invalid_answer("answer kind differs from question kind"),
     }
     Ok(())
 }

@@ -133,19 +133,17 @@ pub(crate) struct LiveTap {
 }
 
 impl LiveTap {
-    pub(crate) fn new(
+    pub(crate) fn new<M: super::LiveMachine>(
+        machine: &M,
         observer: Arc<dyn LinkObserver>,
         options: ObserverOptions,
-        prefix: &'static str,
-        is_audio_frame: fn(&serde_json::Map<String, Value>) -> bool,
-        is_startup_frame: fn(&serde_json::Map<String, Value>) -> bool,
     ) -> Self {
         Self {
             observer,
             options,
-            prefix,
-            is_audio_frame,
-            is_startup_frame,
+            prefix: machine.command_id_prefix(),
+            is_audio_frame: M::is_audio_wire_frame,
+            is_startup_frame: M::is_startup_wire_frame,
             startup: Some(StartupPhase::Dialing),
             saw_startup_frame: false,
             pending_send: None,

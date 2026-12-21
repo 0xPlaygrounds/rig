@@ -127,28 +127,26 @@ impl InputTrack {
     /// Validate that wall-time pacing parameters are representable and cover
     /// at least one whole sample per tick.
     pub(crate) fn validate(&self) -> Result<(), LiveError> {
-        if let Pacing::WallTime {
+        let Pacing::WallTime {
             tick,
             max_per_tick,
             fill_silence,
         } = self.pacing
-        {
-            if self.format.bytes_for(tick.min(max_per_tick)) == 0 {
-                return Err(LiveError::Invalid(SetupError::new(
-                    "input_track.pacing",
-                    format!("tick={tick:?}, max_per_tick={max_per_tick:?}"),
-                    "wall-time pacing tick and max_per_tick must cover at least one sample",
-                )));
-            }
-            if fill_silence && tick > max_per_tick {
-                return Err(LiveError::Invalid(SetupError::new(
-                    "input_track.pacing",
-                    format!("tick={tick:?}, max_per_tick={max_per_tick:?}"),
-                    "wall-time silence fill tick cannot exceed max_per_tick",
-                )));
-            }
-        }
-        Ok(())
+        else {
+            return Ok(());
+        };
+        let reason = if self.format.bytes_for(tick.min(max_per_tick)) == 0 {
+            "wall-time pacing tick and max_per_tick must cover at least one sample"
+        } else if fill_silence && tick > max_per_tick {
+            "wall-time silence fill tick cannot exceed max_per_tick"
+        } else {
+            return Ok(());
+        };
+        Err(LiveError::Invalid(SetupError::new(
+            "input_track.pacing",
+            format!("tick={tick:?}, max_per_tick={max_per_tick:?}"),
+            reason,
+        )))
     }
 }
 
@@ -266,28 +264,25 @@ impl InputTrackState {
         let due = self.next_due.filter(|&due| now >= due)?;
         let format = self.format();
         let bps = format.bytes_per_sample();
-        let chunk = if self.queue.len() >= bps {
-            let take = format
-                .bytes_for(max_per_tick)
-                .max(bps)
-                .min(self.queue.len());
-            let chunk: Vec<_> = self.queue.drain(..take - take % bps).collect();
-            if let Some(base) = self.config.backlog_report
+        let queued = self.queue.len();
+        let chunk = if fill_silence && queued == 0 {
+            // Never inject silence into a partial sample.
+            format.silence_bytes(tick)
+        } else {
+            let whole = queued - queued % bps;
+            let take = whole.min(format.bytes_for(max_per_tick).max(bps));
+            let chunk = self.queue.drain(..take).collect::<Bytes>();
+            if take > 0
+                && let Some(base) = self.config.backlog_report
                 && self.queued_duration() < base
             {
                 self.next_backlog_threshold = Some(base);
             }
-            Some(Bytes::from(chunk))
-        } else if fill_silence && self.queue.is_empty() {
-            // Never inject silence into a partial sample.
-            let silence = format.silence_bytes(tick);
-            (!silence.is_empty()).then_some(silence)
-        } else {
-            None
+            chunk
         };
         self.next_due =
             (fill_silence || self.queue.len() >= bps).then(|| next_period(due, now, tick));
-        Some(self.frame(now, chunk?))
+        (!chunk.is_empty()).then(|| self.frame(now, chunk))
     }
 }
 

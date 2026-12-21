@@ -241,31 +241,29 @@ pub struct DecisionItem {
 }
 
 impl DecisionItem {
+    fn text(role: DecisionItemRole, text: impl Into<String>) -> Self {
+        Self {
+            role,
+            content: vec![DecisionItemPart::Text(text.into())],
+        }
+    }
+
     /// Construct a single-text user decision context item.
     #[must_use]
     pub fn user(text: impl Into<String>) -> Self {
-        Self {
-            role: DecisionItemRole::User,
-            content: vec![DecisionItemPart::Text(text.into())],
-        }
+        Self::text(DecisionItemRole::User, text)
     }
 
     /// Construct a single-text system decision context item.
     #[must_use]
     pub fn system(text: impl Into<String>) -> Self {
-        Self {
-            role: DecisionItemRole::System,
-            content: vec![DecisionItemPart::Text(text.into())],
-        }
+        Self::text(DecisionItemRole::System, text)
     }
 
     /// Construct a single-text assistant decision context item.
     #[must_use]
     pub fn assistant(text: impl Into<String>) -> Self {
-        Self {
-            role: DecisionItemRole::Assistant,
-            content: vec![DecisionItemPart::Text(text.into())],
-        }
+        Self::text(DecisionItemRole::Assistant, text)
     }
 }
 

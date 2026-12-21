@@ -17,7 +17,7 @@ use crate::decision::{DecisionResponse, DecisionSources, Question};
 use crate::live::{
     AudioFormat, AudioRoute, ContextFill, HistoryItem, LiveError, LiveSetup, LiveUsage, LiveWire,
     OptObj, OptStr, OptU64, SetupError, VoiceId, contains_token, extra_overrides, merged,
-    validate_extra_object, validate_named_voice, validate_tool_object_schema,
+    validate_extra_object, validate_named_voice, validate_tools,
 };
 use crate::message::{ToolChoice, ToolName};
 use crate::providers::internal::{object, set_fields};
@@ -81,10 +81,19 @@ pub(super) const MAX_INSTRUCTION_TOKENS: u32 = 16_384;
 pub(super) const MAX_APPEND_TOKENS: u32 = 500;
 
 fn validate_voice(voice: &VoiceId) -> Result<(), SetupError> {
-    match voice {
-        VoiceId::Named(name) => validate_named_voice(name),
-        VoiceId::Custom { id } => validate_custom_voice(id),
+    let id = match voice {
+        VoiceId::Named(name) => return validate_named_voice(name),
+        VoiceId::Custom { id } => id,
+    };
+    // A custom id's suffix follows the built-in voice identifier grammar.
+    if !id
+        .strip_prefix("voice_")
+        .is_some_and(crate::live::valid_voice_id)
+    {
+        let why = "custom voice id must start with `voice_` followed by identifier characters";
+        return Err(SetupError::new("voice", id, why));
     }
+    Ok(())
 }
 
 fn session_audio(voice: Option<&VoiceId>, format: Option<AudioFormat>) -> Option<Value> {
@@ -110,119 +119,71 @@ fn permissions_json(permissions: &Permissions) -> Value {
 }
 
 fn validate_permissions(field: &'static str, permissions: &Permissions) -> Result<(), SetupError> {
-    if let Permissions::Only(events) = permissions {
-        for event in events {
-            if event.trim().is_empty() || event.bytes().any(|b| b.is_ascii_whitespace()) {
-                return Err(SetupError::new(
-                    field,
-                    event,
-                    "event permission name must be a non-empty identifier without whitespace",
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_custom_voice(id: &str) -> Result<(), SetupError> {
-    let valid_suffix = id.strip_prefix("voice_").is_some_and(|suffix| {
-        !suffix.is_empty()
-            && suffix
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    });
-    if !valid_suffix {
-        return Err(SetupError::new(
-            "voice",
-            id,
-            "custom voice id must start with `voice_` followed by identifier characters",
-        ));
+    if let Permissions::Only(events) = permissions
+        && let Some(event) = events
+            .iter()
+            .find(|event| event.trim().is_empty() || event.bytes().any(|b| b.is_ascii_whitespace()))
+    {
+        let why = "event permission name must be a non-empty identifier without whitespace";
+        return Err(SetupError::new(field, event, why));
     }
     Ok(())
 }
 
 /// Validate `setup` and GPT Live config against OpenAI GPT Live's pre-connect rules.
 pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<(), SetupError> {
-    if setup.model.trim().is_empty() {
-        return Err(SetupError::new(
-            "model",
-            &setup.model,
-            "model must not be empty",
-        ));
-    }
+    let delegation = config.delegation.as_ref();
+    validate_model("model", &setup.model, "model must not be empty")?;
     if let Some(voice) = &setup.voice {
         validate_voice(voice)?;
     }
     if let Some(language) = &setup.input_language {
-        return Err(SetupError::new(
-            "input_language",
-            language.as_str(),
-            "GPT Live sets no input transcription language at startup",
-        ));
+        let why = "GPT Live sets no input transcription language at startup";
+        return Err(SetupError::new("input_language", language.as_str(), why));
     }
-    if !setup.tools.is_empty()
-        && !matches!(
-            config.delegation.as_ref(),
-            Delegation::Auto | Delegation::Client
-        )
-    {
-        return Err(SetupError::new(
-            "tools",
-            setup.tools.len().to_string(),
-            "top-level tools require Delegation::Auto or Delegation::Client; place backend tools on ResponsesBackend",
-        ));
+    if !setup.tools.is_empty() && !matches!(delegation, Delegation::Auto | Delegation::Client) {
+        let why = "top-level tools require Delegation::Auto or Delegation::Client; place backend tools on ResponsesBackend";
+        return Err(SetupError::new("tools", setup.tools.len().to_string(), why));
     }
-    for tool in &setup.tools {
-        validate_tool_object_schema(tool, "tools", false)?;
-    }
+    validate_tools(&setup.tools, "tools", false)?;
 
-    if setup.history.len() > MAX_HISTORY_ITEMS {
-        return Err(SetupError::new(
-            "history",
-            setup.history.len().to_string(),
-            format!("at most {MAX_HISTORY_ITEMS} startup history items are supported"),
-        ));
+    let history_len = setup.history.len();
+    if history_len > MAX_HISTORY_ITEMS {
+        let why = format!("at most {MAX_HISTORY_ITEMS} startup history items are supported");
+        return Err(SetupError::new("history", history_len.to_string(), why));
     }
-    let responses = matches!(config.delegation.as_ref(), Delegation::Responses(_));
+    let responses = matches!(delegation, Delegation::Responses(_));
     for item in &setup.history {
+        let invalid = |kind, why| SetupError::new("history", kind, why);
         match item {
-            HistoryItem::Developer(_) | HistoryItem::Person(_) | HistoryItem::Assistant(_) => {}
-            HistoryItem::ToolCall { .. } | HistoryItem::ToolResult { .. } => {
-                let invalid = |why| SetupError::new("history", "tool_history", why);
+            HistoryItem::Backend(value) => {
                 if !responses {
-                    return Err(invalid(
-                        "tool call/result history items on GPT Live require Delegation::Responses",
-                    ));
+                    let why = "backend history items require Delegation::Responses";
+                    return Err(invalid("backend", why));
+                }
+                if crate::live::text(value, "/type").trim().is_empty() {
+                    let why =
+                        "backend history item must be a JSON object with a non-empty string `type`";
+                    return Err(invalid("backend", why));
+                }
+            }
+            HistoryItem::ToolCall { .. } | HistoryItem::ToolResult { .. } => {
+                if !responses {
+                    let why =
+                        "tool call/result history items on GPT Live require Delegation::Responses";
+                    return Err(invalid("tool_history", why));
                 }
                 item.validate_tool()?;
             }
-            HistoryItem::Backend(value) => {
-                let invalid = |why| SetupError::new("history", "backend", why);
-                if !responses {
-                    return Err(invalid(
-                        "backend history items require Delegation::Responses",
-                    ));
-                }
-                let kind = value.get("type").and_then(Value::as_str);
-                if kind.is_none_or(|kind| kind.trim().is_empty()) {
-                    return Err(invalid(
-                        "backend history item must be a JSON object with a non-empty string `type`",
-                    ));
-                }
-            }
+            HistoryItem::Developer(_) | HistoryItem::Person(_) | HistoryItem::Assistant(_) => {}
         }
     }
 
-    match config.delegation.as_ref() {
+    match delegation {
         Delegation::Auto | Delegation::None | Delegation::Client => {}
         Delegation::Decisions { model, questions } => {
-            if model.trim().is_empty() {
-                return Err(SetupError::new(
-                    "delegation.model",
-                    model,
-                    "Decisions delegation model must not be empty",
-                ));
-            }
+            let why = "Decisions delegation model must not be empty";
+            validate_model("delegation.model", model, why)?;
             validate_questions(questions).map_err(|(label, err)| {
                 SetupError::new("delegation.questions", label, err.to_string())
             })?;
@@ -238,7 +199,7 @@ pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<()
         return Ok(());
     };
     let why = "must be set through the typed GptLive / LiveSetup field, not `extra`";
-    let explicit = !matches!(config.delegation.as_ref(), Delegation::Auto);
+    let explicit = !matches!(delegation, Delegation::Auto);
     let rules: &[(&[&str], bool)] = &[
         (&["store"], true),
         (&["input"], true),
@@ -277,47 +238,38 @@ pub(super) fn validate_setup_for_wire<W: LiveWire>(
         ));
     }
     if config.client.is_some() && W::AUDIO != AudioRoute::Track {
-        return Err(SetupError::new(
-            "client",
-            "data_channel",
-            "client data-channel permissions require a WebRTC session",
-        ));
+        let why = "client data-channel permissions require a WebRTC session";
+        return Err(SetupError::new("client", "data_channel", why));
     }
     if W::AUDIO == AudioRoute::Events
         && let Some(Value::Object(extra)) = &setup.extra
         && extra_overrides(extra, &["audio", "format"])
     {
-        return Err(SetupError::new(
-            "extra",
-            "audio.format",
-            "`audio.format` must be configured through InputTrack, not `extra`",
-        ));
+        let why = "`audio.format` must be configured through InputTrack, not `extra`";
+        return Err(SetupError::new("extra", "audio.format", why));
+    }
+    Ok(())
+}
+
+fn validate_model(field: &'static str, model: &str, why: &str) -> Result<(), SetupError> {
+    if model.trim().is_empty() {
+        return Err(SetupError::new(field, model, why));
     }
     Ok(())
 }
 
 fn validate_responses_backend(backend: &ResponsesBackend) -> Result<(), SetupError> {
-    if backend.model.trim().is_empty() {
-        return Err(SetupError::new(
-            "delegation.model",
-            &backend.model,
-            "Responses delegation model must not be empty",
-        ));
-    }
-    for tool in &backend.tools {
-        validate_tool_object_schema(tool, "delegation.tools", false)?;
-    }
+    let why = "Responses delegation model must not be empty";
+    validate_model("delegation.model", &backend.model, why)?;
+    validate_tools(&backend.tools, "delegation.tools", false)?;
     if let Some(choice @ ToolChoice::Specific { function_names }) = &backend.tool_choice {
         // Only the empty list can fail encoding. Don't build valid choices during preflight.
         if function_names.is_empty() {
             encode_backend_choice(choice)?;
         }
         if let Some(name) = missing_tool(function_names, &backend.tools) {
-            return Err(SetupError::new(
-                "delegation.tool_choice",
-                name,
-                "specific tool_choice names a tool not present in delegation.tools",
-            ));
+            let why = "specific tool_choice names a tool not present in delegation.tools";
+            return Err(SetupError::new("delegation.tool_choice", name, why));
         }
     }
     if let Some(reasoning) = &backend.reasoning {
@@ -326,18 +278,15 @@ fn validate_responses_backend(backend: &ResponsesBackend) -> Result<(), SetupErr
     if let Some(summary) = &backend.reasoning_summary {
         validate_summary(summary, "delegation.reasoning_summary")?;
     }
-    if let Some(extra) = validate_extra_object(&backend.extra, "delegation.extra")? {
-        for &protected in ["type", "model"].iter().chain(RESPONSES_FIELDS) {
-            if extra.contains_key(protected) {
-                return Err(SetupError::new(
-                    "delegation.extra",
-                    protected,
-                    format!(
-                        "`{protected}` must be set through the typed ResponsesBackend field, not `extra`"
-                    ),
-                ));
-            }
-        }
+    if let Some(extra) = validate_extra_object(&backend.extra, "delegation.extra")?
+        && let Some(&key) = ["type", "model"]
+            .iter()
+            .chain(RESPONSES_FIELDS)
+            .find(|&&k| extra.contains_key(k))
+    {
+        let why =
+            format!("`{key}` must be set through the typed ResponsesBackend field, not `extra`");
+        return Err(SetupError::new("delegation.extra", key, why));
     }
     Ok(())
 }
@@ -356,14 +305,11 @@ fn encode_backend_choice(choice: &ToolChoice) -> Result<Value, SetupError> {
 }
 
 fn validate_summary(summary: &str, field: &'static str) -> Result<(), SetupError> {
-    match summary {
-        "auto" | "concise" | "detailed" => Ok(()),
-        _ => Err(SetupError::new(
-            field,
-            summary,
-            "reasoning summary must be `auto`, `concise`, or `detailed`",
-        )),
+    if !matches!(summary, "auto" | "concise" | "detailed") {
+        let why = "reasoning summary must be `auto`, `concise`, or `detailed`";
+        return Err(SetupError::new(field, summary, why));
     }
+    Ok(())
 }
 
 fn backend_effort(reasoning: &Reasoning) -> Result<&'static str, SetupError> {
@@ -437,9 +383,9 @@ fn encode_responses_backend(backend: &ResponsesBackend) -> Result<Value, SetupEr
 
 fn encode_delegation(setup: &LiveSetup, config: &GptConfig) -> Result<Option<Value>, SetupError> {
     match config.delegation.as_ref() {
-        Delegation::Auto => Ok((!setup.tools.is_empty()).then(|| json!({"type": "client"}))),
+        Delegation::Auto if setup.tools.is_empty() => Ok(None),
         Delegation::None => Ok(None),
-        Delegation::Client => Ok(Some(json!({"type": "client"}))),
+        Delegation::Auto | Delegation::Client => Ok(Some(json!({"type": "client"}))),
         Delegation::Decisions { model, questions } => {
             let encoded = questions
                 .iter()
@@ -471,23 +417,21 @@ pub(super) fn startup_session<W: LiveWire>(
     validate_setup_for_wire::<W>(setup, config, input_format)?;
     // A track's codec is its offer's: the format is named only where audio is in the events.
     let format = (W::AUDIO == AudioRoute::Events).then_some(input_format);
+    let client = config.client.as_ref().map(|perms| {
+        object! {
+            "data_channel": object! {
+                "allowed_client_events": permissions_json(&perms.send),
+                "allowed_server_events": permissions_json(&perms.receive),
+            }
+        }
+    });
     let session = set_fields([
         ("model", Some(setup.model.clone().into())),
         ("instructions", Some(setup.instructions.clone().into())),
         ("store", Some(config.store.unwrap_or(false).into())),
         ("audio", session_audio(setup.voice.as_ref(), format)),
         ("delegation", encode_delegation(setup, config)?),
-        (
-            "client",
-            config.client.as_ref().map(|perms| {
-                object! {
-                    "data_channel": object! {
-                        "allowed_client_events": permissions_json(&perms.send),
-                        "allowed_server_events": permissions_json(&perms.receive),
-                    }
-                }
-            }),
-        ),
+        ("client", client),
     ]);
     Ok(merged(Value::Object(session), setup.extra.clone()))
 }
@@ -597,7 +541,7 @@ impl GptLiveFrame<'_> {
         legacy_id: Option<&'a str>,
     ) -> Option<&'a str> {
         if let Some(raw) = self.error {
-            let error = serde_json::from_str::<Members<&RawValue>>(raw.get()).ok()?;
+            let error = members(raw)?;
             if repeated(&error, &["client_event_id", "event_id"])
                 || (nested.is_none() && field(&error, "client_event_id").is_some())
             {
@@ -695,12 +639,6 @@ pub(super) fn decode_transport_event(event: &GptLiveFrame<'_>) -> Option<Transpo
     }
 }
 
-#[derive(Serialize)]
-pub(super) struct SimpleCommand {
-    #[serde(rename = "type")]
-    pub(super) kind: &'static str,
-}
-
 /// Wire event type name for a [`ContextChannel`] append on GPT Live.
 pub(super) const fn context_channel_event(channel: ContextChannel) -> &'static str {
     match channel {
@@ -712,13 +650,10 @@ pub(super) const fn context_channel_event(channel: ContextChannel) -> &'static s
 
 /// Encode a [`DecisionItem`] as a `decision.item.create` wire payload.
 pub(super) fn encode_decision_item(item: DecisionItem) -> Result<Value, LiveError> {
-    let invalid =
-        |value, why| LiveError::Invalid(SetupError::new("decision_item.content", value, why));
+    let invalid = |value, why| SetupError::new("decision_item.content", value, why);
     if item.content.is_empty() {
-        return Err(invalid(
-            "[]",
-            "decision item must contain at least one content part",
-        ));
+        let why = "decision item must contain at least one content part";
+        return Err(invalid("[]", why).into());
     }
     let mut parts = Vec::with_capacity(item.content.len());
     for part in item.content {
@@ -726,18 +661,12 @@ pub(super) fn encode_decision_item(item: DecisionItem) -> Result<Value, LiveErro
             DecisionItemPart::Text(text) => text_part(item.role, text),
             DecisionItemPart::Image { url, detail } => {
                 if item.role == DecisionItemRole::Assistant {
-                    return Err(invalid(
-                        "assistant+image",
-                        "assistant decision items support text parts only",
-                    ));
+                    let why = "assistant decision items support text parts only";
+                    return Err(invalid("assistant+image", why).into());
                 }
                 if url.trim().is_empty() {
-                    return Err(SetupError::new(
-                        "decision_item.image_url",
-                        "<empty>",
-                        "decision item image url must not be empty",
-                    )
-                    .into());
+                    let why = "decision item image url must not be empty";
+                    return Err(SetupError::new("decision_item.image_url", "<empty>", why).into());
                 }
                 Value::Object(set_fields([
                     ("type", Some("input_image".into())),
@@ -782,11 +711,12 @@ pub(super) fn json_value_kind(value: &Value) -> &'static str {
 fn patch_object<'a>(
     value: &'a Value,
     field: &'static str,
-    why: &str,
+    name: &str,
 ) -> Result<&'a Map<String, Value>, SetupError> {
-    value
-        .as_object()
-        .ok_or_else(|| SetupError::new(field, json_value_kind(value), why))
+    value.as_object().ok_or_else(|| {
+        let why = format!("{name} must be a JSON object");
+        SetupError::new(field, json_value_kind(value), why)
+    })
 }
 
 impl<T> Patch<T> {
@@ -828,12 +758,8 @@ fn validate_update_mode(
     if let Some(first) = modes.next()
         && (first.trim().is_empty() || modes.any(|mode| mode != first))
     {
-        return Err(SetupError::new(
-            "session_update.delegation",
-            "type",
-            "an update cannot change or mix delegation modes",
-        )
-        .into());
+        let why = "an update cannot change or mix delegation modes";
+        return Err(SetupError::new("session_update.delegation", "type", why).into());
     }
     Ok(())
 }
@@ -851,7 +777,7 @@ pub(super) fn encode_session_patch(
     let immutable = LiveError::Unsupported("GPT Live frontend settings are immutable");
     if let Some(extra) = &patch.extra {
         let field = "session_update.extra";
-        let extra = patch_object(extra, field, "session update extra must be a JSON object")?;
+        let extra = patch_object(extra, field, "session update extra")?;
         let rules: &[(&[&str], bool)] = &[
             (&["instructions"], patch.session_instructions.is_some()),
             (&["audio", "output", "voice"], patch.voice.is_some()),
@@ -860,40 +786,30 @@ pub(super) fn encode_session_patch(
             let why = "session update extra cannot set or replace a typed session patch field";
             return Err(SetupError::new(field, path, why).into());
         }
-        if !config.legacy
-            && [
-                "model",
-                "instructions",
-                "input",
-                "audio",
-                "store",
-                "speech_eagerness",
-                "client",
-            ]
-            .iter()
-            .any(|key| extra.contains_key(*key))
-        {
+        let frontend = [
+            "model",
+            "instructions",
+            "input",
+            "audio",
+            "store",
+            "speech_eagerness",
+            "client",
+        ];
+        if !config.legacy && frontend.iter().any(|&key| extra.contains_key(key)) {
             return Err(immutable);
         }
         if let Some(delegation) = extra.get("delegation") {
             let field = "session_update.extra.delegation";
-            let why = "session update extra.delegation must be a JSON object";
-            let obj = patch_object(delegation, field, why)?;
-            let settings = |key: &str, field, why| {
+            let obj = patch_object(delegation, field, "session update extra.delegation")?;
+            let settings = |key: &str, field, name| {
                 obj.get(key)
-                    .map(|v| patch_object(v, field, why))
+                    .map(|v| patch_object(v, field, name))
                     .transpose()
             };
-            settings(
-                "decisions",
-                "session_update.extra.delegation.decisions",
-                "Decisions settings must be a JSON object",
-            )?;
-            let responses = settings(
-                "responses",
-                "session_update.extra.delegation.responses",
-                "Responses settings must be a JSON object",
-            )?;
+            let decisions_field = "session_update.extra.delegation.decisions";
+            let responses_field = "session_update.extra.delegation.responses";
+            settings("decisions", decisions_field, "Decisions settings")?;
+            let responses = settings("responses", responses_field, "Responses settings")?;
             for &key in RESPONSES_FIELDS {
                 if obj.contains_key(key) || responses.is_some_and(|r| r.contains_key(key)) {
                     let why = "session update extra cannot override typed delegation patch fields";
@@ -907,9 +823,7 @@ pub(super) fn encode_session_patch(
     }
 
     let tools = patch.tools.encode(|tools| {
-        for tool in tools {
-            validate_tool_object_schema(tool, "tools", false)?;
-        }
+        validate_tools(tools, "tools", false)?;
         let tools = encode_backend_tools(tools, "session_update.tools")?;
         Ok(Value::Array(tools))
     })?;
@@ -972,12 +886,10 @@ pub(super) fn encode_session_patch(
     } else {
         Some(config.tagged("responses", Value::Object(obj)))
     };
+    let instructions = patch.session_instructions.clone().map(Value::String);
     let session = set_fields([
         ("delegation", delegation),
-        (
-            "instructions",
-            patch.session_instructions.clone().map(Value::String),
-        ),
+        ("instructions", instructions),
         ("audio", session_audio(patch.voice.as_ref(), None)),
     ]);
     Ok(merged(Value::Object(session), patch.extra.clone()))
@@ -1039,26 +951,25 @@ pub(super) fn decode_usage_event(
     let usage = raw_usage.and_then(|raw| {
         let obj = raw_object(raw)?;
         let flat = |key: &str| obj.get(key).and_then(Value::as_u64);
-        let count = |details: Option<&Map<String, Value>>, key: &str, fallback: &str| {
-            let detail = details.and_then(|d| d.get(key)).and_then(Value::as_u64);
-            detail.or_else(|| flat(fallback))
-        };
         let details = |key: &str, alias: &str| {
-            obj.get(key)
-                .or_else(|| obj.get(alias))
-                .and_then(Value::as_object)
+            let detail = obj.get(key).or_else(|| obj.get(alias));
+            move |name: &str, fallback: &str| {
+                detail
+                    .and_then(|v| v.get(name)?.as_u64())
+                    .or_else(|| flat(fallback))
+            }
         };
         let input = details("input_token_details", "input_tokens_details");
         let output = details("output_token_details", "output_tokens_details");
         Some(LiveUsage {
             input_tokens: flat("input_tokens"),
             output_tokens: flat("output_tokens"),
-            input_text_tokens: count(input, "text_tokens", "input_text_tokens"),
-            input_audio_tokens: count(input, "audio_tokens", "input_audio_tokens"),
-            input_cached_tokens: count(input, "cached_tokens", "cached_input_tokens")
+            input_text_tokens: input("text_tokens", "input_text_tokens"),
+            input_audio_tokens: input("audio_tokens", "input_audio_tokens"),
+            input_cached_tokens: input("cached_tokens", "cached_input_tokens")
                 .or_else(|| flat("input_cached_tokens")),
-            output_text_tokens: count(output, "text_tokens", "output_text_tokens"),
-            output_audio_tokens: count(output, "audio_tokens", "output_audio_tokens"),
+            output_text_tokens: output("text_tokens", "output_text_tokens"),
+            output_audio_tokens: output("audio_tokens", "output_audio_tokens"),
             session_time: obj
                 .get("seconds")
                 .and_then(Value::as_f64)
@@ -1122,18 +1033,21 @@ pub(super) fn decision_route(frame: &str) -> Option<GptLiveFrame<'_>> {
 
 // Keep all members until the event kind determines which keys matter. Raw
 // payloads preserve repeated distribution members for the Decisions decoder.
+fn members(raw: &RawValue) -> Option<Members<&RawValue>> {
+    serde_json::from_str(raw.get()).ok()
+}
+
 fn repeated(obj: &Members<&RawValue>, keys: &[&str]) -> bool {
-    keys.iter().any(|&key| {
-        let mut matches = obj.0.iter().filter(|(name, _)| name == key);
-        matches.nth(1).is_some()
-    })
+    keys.iter()
+        .any(|&key| obj.0.iter().filter(|(k, _)| k == key).nth(1).is_some())
 }
 
 fn field<'a>(obj: &Members<&'a RawValue>, key: &str) -> Option<&'a RawValue> {
-    obj.0
-        .iter()
-        .rev()
-        .find_map(|(k, v)| (k == key).then_some(*v))
+    obj.0.iter().rfind(|(k, _)| k == key).map(|(_, v)| *v)
+}
+
+fn object_text(raw: &RawValue) -> Option<&str> {
+    raw.get().starts_with('{').then_some(raw.get())
 }
 
 fn raw_string(value: &RawValue) -> Option<String> {
@@ -1144,6 +1058,9 @@ fn non_empty_str(obj: &Members<&RawValue>, key: &str) -> Option<String> {
     raw_string(field(obj, key)?).filter(|s| !s.is_empty())
 }
 
+const ROUTING_FIELDS: &[&str] = &["event", "type", "delegation_id", "event_id"];
+const WRAPPERS: &[&str] = &["decision", "response"];
+const TRIGGERS: &[&str] = &["trigger_id", "trigger"];
 const SOURCE_FIELDS: &[&str] = &[
     "source",
     "source_type",
@@ -1160,9 +1077,7 @@ fn decode_decision_source(
         return None;
     }
     let lookup = |key: &str| field(outer, key).or_else(|| field(inner?, key));
-    let source = lookup("source");
-    if let Some(src) = source.and_then(|s| serde_json::from_str::<Members<&RawValue>>(s.get()).ok())
-    {
+    if let Some(src) = lookup("source").and_then(members) {
         if repeated(&src, &["type", "event", "event_id"]) {
             return None;
         }
@@ -1170,15 +1085,9 @@ fn decode_decision_source(
         let event = non_empty_str(&src, "event").or_else(|| non_empty_str(&src, "event_id"));
         return classify_decision_source(kind, event);
     }
-    let kind = lookup("source_event_type")
-        .or_else(|| lookup("source_type"))
-        .or(source)
-        .and_then(raw_string)?;
-    let event = lookup("source_event_id")
-        .or_else(|| lookup("source_event"))
-        .or_else(|| lookup("event_id"))
-        .and_then(raw_string)
-        .filter(|s| !s.is_empty());
+    let first = |names: &[&str]| names.iter().copied().find_map(lookup).and_then(raw_string);
+    let kind = first(&["source_event_type", "source_type", "source"])?;
+    let event = first(&["source_event_id", "source_event", "event_id"]).filter(|s| !s.is_empty());
     classify_decision_source(kind, event)
 }
 
@@ -1202,8 +1111,7 @@ fn decode_decision_failure(id: DecisionId, obj: &Members<&RawValue>) -> DecodedD
     if repeated(obj, &["error"]) {
         return invalid(id);
     }
-    let error =
-        field(obj, "error").and_then(|e| serde_json::from_str::<Members<&RawValue>>(e.get()).ok());
+    let error = field(obj, "error").and_then(members);
     let diagnostic = |key| {
         for level in error.iter().chain(std::iter::once(obj)) {
             if repeated(level, &[key]) {
@@ -1257,16 +1165,11 @@ pub(super) fn decode_decision_frame<'a>(
     let Ok(outer) = serde_json::from_str::<Members<&RawValue>>(frame) else {
         return invalid();
     };
-    if repeated(&outer, &["event", "type", "delegation_id", "event_id"]) {
+    if repeated(&outer, ROUTING_FIELDS) {
         return invalid();
     }
-    let event = field(&outer, "event")
-        .map(RawValue::get)
-        .filter(|s| s.starts_with('{'));
-    let Ok(inner) = event
-        .map(serde_json::from_str::<Members<&RawValue>>)
-        .transpose()
-    else {
+    let event = field(&outer, "event").and_then(object_text);
+    let Ok(inner) = event.map(serde_json::from_str).transpose() else {
         return invalid();
     };
     let inner = inner.as_ref();
@@ -1309,17 +1212,13 @@ pub(super) fn decode_decision_frame<'a>(
     } else {
         (&outer, frame, kind == "decision.completed")
     };
-    let wrapper = if field(body, "decision").is_some() {
-        "decision"
-    } else {
-        "response"
-    };
-    if repeated(body, &[wrapper]) {
+    let wrapper = WRAPPERS
+        .iter()
+        .find_map(|&key| Some((key, field(body, key)?)));
+    if wrapper.is_some_and(|(key, _)| repeated(body, &[key])) {
         return DecodedDecision::decode_error(id, "ambiguous decision payload");
     }
-    let payload = field(body, wrapper)
-        .map(RawValue::get)
-        .filter(|s| s.starts_with('{'));
+    let payload = wrapper.and_then(|(_, raw)| object_text(raw));
     if payload.is_none() && field(body, "answers").is_none() && !completed {
         return DecodedDecision::Ignore;
     }
@@ -1334,12 +1233,10 @@ pub(super) fn decode_decision_frame<'a>(
             if payload.is_none() {
                 strip_decision_envelope(&mut decision.extra);
             }
+            let trigger = |level| TRIGGERS.iter().find_map(|key| non_empty_str(level, key));
             DecodedDecision::Completed {
                 id,
-                trigger: non_empty_str(&outer, "trigger_id")
-                    .or_else(|| non_empty_str(&outer, "trigger"))
-                    .or_else(|| nested("trigger_id"))
-                    .or_else(|| nested("trigger")),
+                trigger: trigger(&outer).or_else(|| inner.and_then(trigger)),
                 source: decode_decision_source(&outer, inner),
                 decision,
             }
@@ -1349,21 +1246,11 @@ pub(super) fn decode_decision_frame<'a>(
 }
 
 fn strip_decision_envelope(obj: &mut BTreeMap<String, Value>) {
-    for key in [
-        "decision",
-        "response",
-        "type",
-        "event",
-        "event_id",
-        "client_event_id",
-        "delegation_id",
-        "trigger_id",
-        "trigger",
-    ]
-    .into_iter()
-    .chain(SOURCE_FIELDS.iter().copied())
-    {
-        obj.remove(key);
+    obj.remove("client_event_id");
+    for fields in [ROUTING_FIELDS, WRAPPERS, TRIGGERS, SOURCE_FIELDS] {
+        for &key in fields {
+            obj.remove(key);
+        }
     }
 }
 
