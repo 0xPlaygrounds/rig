@@ -16,13 +16,13 @@ bevy_ecs = { workspace = true }
 bevy_log = { workspace = true }
 async-channel = { workspace = true }
 futures = { workspace = true }
-rig-hold = { path = "../../crates/rig-hold", version = "0.48.0-rc.2" }
-rig-http = { path = "../../crates/rig-http", version = "0.48.0-rc.2", features = ["tokio"] }
+rig-hold = { path = "../../crates/rig-hold", version = "0.48.0-rc.3" }
+rig-http = { path = "../../crates/rig-http", version = "0.48.0-rc.3", features = ["tokio"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 # The plugin API of the agent it is loaded into.
-rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.2" }
+rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.3" }
 # The terminal view's panels, key filter and test screen.
-rig-tui = { path = "../rig-tui", version = "0.48.0-rc.2" }
+rig-tui = { path = "../rig-tui", version = "0.48.0-rc.3" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 vt100 = { workspace = true }

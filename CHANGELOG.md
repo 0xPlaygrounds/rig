@@ -56,7 +56,53 @@ your PR description.## [0.47.1](https://github.com/0xPlaygrounds/rig/compare/v0.
 ### Contributors
 
 * [mateobelanger](https://github.com/mateobelanger)
+* [gold-silver-copper](https://github.com/gold-silver-copper)## [0.48.0-rc.3](https://github.com/0xPlaygrounds/rig/compare/v0.48.0-rc.2...v0.48.0-rc.3) - 2026-12-21
+
+### Added
+
+- integrate agent multiplexing, background tools and remote workspaces ([#3778](https://github.com/0xPlaygrounds/rig/pull/3778)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3778
+- *(rig-linear)* move the issue to a pull request state when a run o… ([#3741](https://github.com/0xPlaygrounds/rig/pull/3741)) (by [marieaurore123](https://github.com/marieaurore123))
+- *(rust-codemode)* add gated file services for Cargo programs ([#3749](https://github.com/0xPlaygrounds/rig/pull/3749)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(tui)* highlight structured command output across Cargo and shell ([#3748](https://github.com/0xPlaygrounds/rig/pull/3748)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rust-codemode)* [**breaking**] replace run_rust with persistent Cargo utilities ([#3747](https://github.com/0xPlaygrounds/rig/pull/3747)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(compaction)* unify request fit projection and serializable compaction runs ([#3745](https://github.com/0xPlaygrounds/rig/pull/3745)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(agent)* [**breaking**] run Cargo projects and compile inline Rust verbatim ([#3736](https://github.com/0xPlaygrounds/rig/pull/3736)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(agent)* write, verify and reuse native Rust subagent workflows ([#3734](https://github.com/0xPlaygrounds/rig/pull/3734)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(agent)* show passive team activity and add native review workflows ([#3732](https://github.com/0xPlaygrounds/rig/pull/3732)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(subagents)* coordinate native workers from Rust, inspect teams and handle quota exhaustion ([#3726](https://github.com/0xPlaygrounds/rig/pull/3726)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(subagents)* [**breaking**] scope worker directories and coordinate reports across turns ([#3725](https://github.com/0xPlaygrounds/rig/pull/3725)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Fixed
+
+- *(rig-vad)* pin ort-sys to the matching ort prerelease ([#3763](https://github.com/0xPlaygrounds/rig/pull/3763)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- preserve streamed answers and tool obligations across handoffs ([#3744](https://github.com/0xPlaygrounds/rig/pull/3744)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3744
+- *(subagents)* release open waits on any accepted steering message ([#3746](https://github.com/0xPlaygrounds/rig/pull/3746)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Other
+
+- [**breaking**] move rig-vad into the unpublished vad_marks example ([#3772](https://github.com/0xPlaygrounds/rig/pull/3772)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3772
+- pin ort-sys for the rig-vad RC2 semver baseline ([#3765](https://github.com/0xPlaygrounds/rig/pull/3765)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3765
+- [**breaking**] remove orphaned AgentCaller, program-tool markers, and UnknownSpend (-1.1k lines) ([#3758](https://github.com/0xPlaygrounds/rig/pull/3758)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3758
+- [**breaking**] remove workflows, code-mode plugins, and legacy helpers (-15.5k lines) ([#3757](https://github.com/0xPlaygrounds/rig/pull/3757)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3757
+- deduplicate test harnesses across rig-ecs, rig-basics, rig-tui, rig-core providers, rig-cli, rig-linear, and rig-bridge (-8.8k lines) ([#3756](https://github.com/0xPlaygrounds/rig/pull/3756)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3756
+- unify model identity, erase single attempts, and unify DynModel policy/fallback ([#3752](https://github.com/0xPlaygrounds/rig/pull/3752)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3752
+- shard broad test runs 3-way, parallelize cassette safety, and align clippy caches ([#3755](https://github.com/0xPlaygrounds/rig/pull/3755)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3755
+- deduplicate cassette provider suites, openai/gemini internals, and rig-agent test harnesses (-16.7k lines) ([#3754](https://github.com/0xPlaygrounds/rig/pull/3754)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3754
+- *(compaction)* [**breaking**] single-call bounded compaction ([#3753](https://github.com/0xPlaygrounds/rig/pull/3753)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- simplify execution and durable tool handoff across Rig ([#3739](https://github.com/0xPlaygrounds/rig/pull/3739)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3739
+- simplify Rig from application workflows to execution primitives ([#3737](https://github.com/0xPlaygrounds/rig/pull/3737)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3737
+- [**breaking**] simplify Rig across application and execution boundaries ([#3735](https://github.com/0xPlaygrounds/rig/pull/3735)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3735
+- [**breaking**] simplify production inference, execution and replay across Rig ([#3731](https://github.com/0xPlaygrounds/rig/pull/3731)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3731
+- [**breaking**] simplify Rig’s public type boundaries ([#3728](https://github.com/0xPlaygrounds/rig/pull/3728)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3728
+- *(gemini)* borrow encoded cache inputs and write projections directly ([#3729](https://github.com/0xPlaygrounds/rig/pull/3729)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] remove standalone Rust type aliases across Rig ([#3727](https://github.com/0xPlaygrounds/rig/pull/3727)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3727
+- [**breaking**] simplify Rig’s public API and execution model ([#3721](https://github.com/0xPlaygrounds/rig/pull/3721)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3721
+
+### Contributors
+
 * [gold-silver-copper](https://github.com/gold-silver-copper)
+* [marieaurore123](https://github.com/marieaurore123)
+
 ## [0.48.0-rc.2](https://github.com/0xPlaygrounds/rig/compare/v0.48.0-rc.1...v0.48.0-rc.2) - 2026-12-13
 
 ### Fixed
