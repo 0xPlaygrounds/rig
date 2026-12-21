@@ -77,6 +77,11 @@ use crate::providers::internal::{chat::nonempty, object, set_fields};
 use crate::session::{Input, Machine, MainHandoff, Tx};
 
 pub use crate::live::ReplyUsage;
+pub use transcription::{
+    RealtimeTranscription, TranscriptionCommand, TranscriptionEvent, TranscriptionUsage,
+};
+
+pub mod transcription;
 
 /// Source of a Realtime reply's `Said` events, fixed when the reply starts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
