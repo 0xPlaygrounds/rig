@@ -950,6 +950,7 @@ impl<M: LiveMachine> LinkSession<M> {
     /// if the session remains open. Not every command receives a provider
     /// acknowledgment. Built-in machines refuse further receipted
     /// commands once a receipted command with id `u64::MAX` has been queued.
+    /// GPT Live counts unconfirmed Responses items toward that limit too.
     /// The ID correlates events, not acceptance: even a local refusal can
     /// return `Continue(id)` with a queued [`LiveEvent::Refused`].
     pub fn control(

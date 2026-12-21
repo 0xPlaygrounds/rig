@@ -19,8 +19,8 @@ pub const DEFAULT_CLOSE_WAIT: Duration = Duration::from_secs(10);
 /// Maximum number of unacknowledged receipted commands kept in flight at once.
 pub const MAX_PENDING_RECEIPTS: usize = 256;
 
-/// Monotonic identifier assigned to a live control command and correlated with
-/// provider acknowledgments (`client_event_id`) and refusals.
+/// Monotonic identifier for a live control command. A provider acknowledgment
+/// can identify the command only when the provider echoes its wire id.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct CommandId(NonZeroU64);
 
@@ -30,7 +30,8 @@ impl CommandId {
     /// Built-in machines refuse receipted controls unless their ids strictly
     /// increase in send-queue order, even after receipt settlement or eviction.
     /// Queuing a raw id advances automatic allocation past it. Queuing the
-    /// maximum id exhausts the session's receipted commands.
+    /// maximum id exhausts the session's receipted commands. GPT Live
+    /// includes unconfirmed Responses items in the same sequence.
     #[must_use]
     pub const fn new(raw: NonZeroU64) -> Self {
         Self(raw)
