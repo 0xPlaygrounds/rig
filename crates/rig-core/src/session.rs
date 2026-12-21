@@ -1315,6 +1315,25 @@ impl<P: Protocol, M: Machine<Link = P>> LinkSession<M> {
         std::future::poll_fn(move |cx| self.poll_turn(cx, clock))
     }
 
+    /// [`Self::turn`], or `None` as soon as the session is `enough`.
+    ///
+    /// A turn ends when the machine takes an input, and handing queued frames
+    /// to the link is none. An owner that holds input back until earlier
+    /// frames went, by [`Self::pending`] or [`Self::stats`], would so wait for
+    /// the peer to speak. `enough` is asked after each poll that ended no
+    /// turn, and at least once. Dropping the future loses nothing.
+    pub fn turn_until(
+        &mut self,
+        clock: &impl Clock,
+        mut enough: impl FnMut(&Self) -> bool,
+    ) -> impl Future<Output = Option<Result<ControlFlow<()>, ProviderError>>> {
+        std::future::poll_fn(move |cx| match self.poll_turn(cx, clock) {
+            Poll::Ready(turn) => Poll::Ready(Some(turn)),
+            Poll::Pending if enough(self) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        })
+    }
+
     /// Step the machine with `command` now. It never waits on a send: what
     /// the step queued is offered to the edge at the next turn, as its
     /// readiness and the poll's budget allow. A command stepped before

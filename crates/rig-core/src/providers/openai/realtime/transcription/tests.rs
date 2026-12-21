@@ -15,8 +15,6 @@ struct Bench {
     clock: Manual,
 }
 
-type Turn = Poll<Result<ControlFlow<()>, ProviderError>>;
-
 impl Bench {
     fn unopened(machine: RealtimeTranscription<&'static str>) -> Self {
         let link = Memory::default();
@@ -33,7 +31,7 @@ impl Bench {
         assert!(bench.turn().is_ready());
         bench
     }
-    fn turn(&mut self) -> Turn {
+    fn turn(&mut self) -> Poll<Result<ControlFlow<()>, ProviderError>> {
         let mut cx = Context::from_waker(Waker::noop());
         self.session.poll_turn(&mut cx, &self.clock)
     }
@@ -315,4 +313,43 @@ fn a_setup_the_provider_would_refuse_is_not_sent() {
     let dial = config.transcription_socket().expect("dial");
     let uri = dial.uri().to_string();
     assert_eq!(uri, "wss://unit.invalid/v1/realtime?intent=transcription");
+}
+
+/// The provider has nothing to say while speech goes out, so no turn ends.
+#[test]
+fn an_owner_learns_that_the_link_caught_up_without_a_word_from_the_peer() {
+    use std::future::Future as _;
+    let mut bench = Bench::open();
+    bench.link.script().blocked.push(LiveLane::Control);
+    for _ in 0..3 {
+        bench.ask(Audio(Bytes::from_static(&[0; 480])));
+    }
+    let mut cx = Context::from_waker(Waker::noop());
+    let Bench {
+        session,
+        link,
+        clock,
+    } = &mut bench;
+    let caught_up = |s: &LinkSession<_>| s.pending(LiveLane::Audio) < 2;
+    let mut waiting = Box::pin(session.turn_until(&*clock, caught_up));
+    assert!(waiting.as_mut().poll(&mut cx).is_pending());
+    link.script().blocked.clear();
+    let polled = std::iter::repeat_with(|| waiting.as_mut().poll(&mut cx));
+    let mut polled = polled.take(8).filter(Poll::is_ready);
+    assert!(matches!(polled.next(), Some(Poll::Ready(None))));
+    drop(polled);
+    drop(waiting);
+    // What the peer says still ends a turn first.
+    bench
+        .link
+        .script()
+        .inbound
+        .push_back(Recv::Frame(LiveLane::Control, committed("i").to_string()));
+    let turn = bench.session.turn_until(&bench.clock, |_| true);
+    let turn = std::pin::pin!(turn).poll(&mut cx);
+    assert!(matches!(
+        turn,
+        Poll::Ready(Some(Ok(ControlFlow::Continue(()))))
+    ));
+    assert_eq!(bench.told(), [taken("i", None)]);
 }
