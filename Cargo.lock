@@ -18931,6 +18931,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "timotheia_tool"
+version = "0.48.0-rc.3"
+dependencies = [
+ "anyhow",
+ "reqwest 0.13.5",
+ "rig",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "tiny-keccak"
 version = "2.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
