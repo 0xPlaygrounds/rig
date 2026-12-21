@@ -7,7 +7,7 @@
 //!
 //! Request keys are `pub const` items of type `OptionKey` or `MapOptionKey`,
 //! so no type lists them. This guard walks the provider sources, reads each
-//! key's schema and path and each `impl Supports<S> for P` section, and
+//! key's schema and path and each explicit or macro-declared section, and
 //! checks every provider's keys pairwise. A section is a literal, `SHARED`,
 //! or a string constant declared once with one value anywhere in the
 //! sources. A section it cannot resolve, or a schema a provider supports
@@ -52,7 +52,7 @@ struct Declared {
     supports: Vec<(String, String, syn::Expr)>,
     /// The `const NAME: &str = "..."` items.
     strings: Vec<(String, String)>,
-    /// The providers with an `impl ProviderExtension`.
+    /// The providers with an explicit or generated `ProviderExtension` impl.
     providers: Vec<String>,
     /// Each tuple struct, and whether it is a witness: it derives `Copy`
     /// and holds one `()` field that is not `pub`.
@@ -60,6 +60,43 @@ struct Declared {
 }
 
 impl<'ast> Visit<'ast> for Declared {
+    fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
+        use syn::{Attribute, Expr, Ident, Token};
+
+        let mac = &item.mac;
+        if !mac
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "provider_extension")
+        {
+            return;
+        }
+        mac.parse_body_with(|input: syn::parse::ParseStream<'_>| {
+            input.call(Attribute::parse_outer)?;
+            let provider = input.parse::<Ident>()?.to_string();
+            input.parse::<Token![=]>()?;
+            input.parse::<Expr>()?;
+            input.parse::<Token![;]>()?;
+            self.providers.push(provider.clone());
+            while !input.is_empty() {
+                input.call(Attribute::parse_outer)?;
+                input.parse::<Ident>()?;
+                input.parse::<Token![:]>()?;
+                let schema = input.parse::<Ident>()?.to_string();
+                input.parse::<Token![=]>()?;
+                let section = input.parse::<Expr>()?;
+                input.parse::<Token![;]>()?;
+                // The sole expansion constructs a private Copy witness and factory.
+                // OptionKey's compile-fail tests check their privacy across crates.
+                self.witnesses.insert(schema.clone(), true);
+                self.supports.push((provider.clone(), schema, section));
+            }
+            Ok(())
+        })
+        .expect("unrecognized provider_extension! declaration");
+    }
+
     fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
         let name = item.ident.to_string();
         if let syn::Expr::Lit(syn::ExprLit {
@@ -274,6 +311,24 @@ fn rust_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
+fn declarations(file: &Path) -> Declared {
+    let text =
+        std::fs::read_to_string(file).unwrap_or_else(|error| panic!("{}: {error}", file.display()));
+    let parsed =
+        syn::parse_file(&text).unwrap_or_else(|error| panic!("{}: {error}", file.display()));
+    let mut declared = Declared::default();
+    declared.visit_file(&parsed);
+    declared
+}
+
+/// Count both hand-written impls and declarations of the private provider macro.
+pub(super) fn markers_in(dir: &Path) -> usize {
+    rust_files(dir)
+        .iter()
+        .map(|file| declarations(file).providers.len())
+        .sum()
+}
+
 /// Whether one path equals the other or is a prefix of it.
 fn overlap(a: &[String], b: &[String]) -> bool {
     a.iter().zip(b).all(|(x, y)| x == y)
@@ -291,12 +346,7 @@ fn every_providers_keys_are_prefix_free() {
     let mut witnesses: BTreeMap<String, bool> = BTreeMap::new();
     for dir in SOURCES {
         for file in rust_files(&root.join(dir)) {
-            let text = std::fs::read_to_string(&file)
-                .unwrap_or_else(|error| panic!("{}: {error}", file.display()));
-            let parsed = syn::parse_file(&text)
-                .unwrap_or_else(|error| panic!("{}: {error}", file.display()));
-            let mut declared = Declared::default();
-            declared.visit_file(&parsed);
+            let declared = declarations(&file);
             for key in declared.keys {
                 keys.entry(key.schema.clone()).or_default().push(key);
             }

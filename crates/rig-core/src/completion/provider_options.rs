@@ -363,6 +363,13 @@ macro_rules! key_impls {
 ///     Schema::new(OpenAiShared(())).option(&["forged"]);
 /// ```
 ///
+/// Nor can it use the built-in schema's private factory:
+///
+/// ```compile_fail,E0603
+/// use rig_core::providers::openai::extension::KEYS;
+/// let _ = KEYS.option::<bool>(&["forged"]);
+/// ```
+///
 /// An arbitrary target cannot be used to construct a key:
 ///
 /// ```compile_fail,E0451
