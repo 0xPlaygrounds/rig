@@ -243,6 +243,21 @@ enum BackendTarget {
     Ignore,
 }
 
+/// How the reply in progress sounds so far. Its end replaces all of it.
+#[derive(Default)]
+struct Speech {
+    /// Bytes of silence since it last sounded, or since it began.
+    quiet: u64,
+    /// Bytes of its sound told to the app, once it sounded at all. Sound after
+    /// a cut is held back, so this can stay zero.
+    sounded: Option<u64>,
+    /// Silence already ended it but for a pending delegation
+    /// (`boundary.hold_for_backend`).
+    held_for_backend: bool,
+    /// The provider transcribed the person since it was cut.
+    heard: bool,
+}
+
 /// The GPT Live machine.
 ///
 /// A receipt needs the command's canonical wire id and a matching acknowledgment.
@@ -308,20 +323,9 @@ pub struct GptLive<W = LiveSocket> {
     settled_backend_calls: VecDeque<BackendCall>,
     ready: bool,
     replies: Replies,
-    /// Bytes of silence since the reply in progress last sounded, or since
-    /// it began, and whether it has sounded.
-    quiet: u64,
-    sounded: bool,
-    /// Non-silent output bytes emitted in the active reply (drives
-    /// `boundary.substantive_after` without counting trailing silence).
-    sounded_bytes: u64,
+    speech: Speech,
     /// Whether the last sounded reply crossed `boundary.substantive_after`.
     substantive_fired: bool,
-    /// Whether silence already reached `silence_ends_after` while holding for a
-    /// pending delegation (`boundary.hold_for_backend`).
-    held_for_backend: bool,
-    /// The provider transcribed the person since the reply in progress was cut.
-    heard: bool,
     /// When the provider's last event is due, once a close was sent.
     closing: Option<Duration>,
     wire: PhantomData<fn() -> W>,
@@ -566,12 +570,8 @@ impl<W: LiveWire> GptLive<W> {
             settled_backend_calls: VecDeque::new(),
             ready: false,
             replies: Replies::new(DEFAULT_FORMAT),
-            quiet: 0,
-            sounded: false,
-            sounded_bytes: 0,
+            speech: Speech::default(),
             substantive_fired: false,
-            held_for_backend: false,
-            heard: false,
             closing: None,
             wire: PhantomData,
         }
@@ -1026,7 +1026,7 @@ impl<W: LiveWire> GptLive<W> {
                 {
                     // Only a later caption can start a reply after this cut.
                     if self.replies.is_cut(open) {
-                        self.heard = true;
+                        self.speech.heard = true;
                     } else if self.boundary.cut_on_caption {
                         self.replies.interrupt(open, out)?;
                         out.emit(LiveEvent::NotTruncated { reply: open })?;
@@ -1039,7 +1039,7 @@ impl<W: LiveWire> GptLive<W> {
                 else {
                     return Ok(ControlFlow::Continue(()));
                 };
-                let reply = self.speaking(self.heard, out)?;
+                let reply = self.speaking(self.speech.heard, out)?;
                 out.emit(LiveEvent::said_delta(reply, caption.text))?;
             }
             "session.delegation.created" => {
@@ -1905,11 +1905,7 @@ impl<W: LiveWire> GptLive<W> {
         why: ReplyEndReason,
         out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<(), ProviderError> {
-        self.quiet = 0;
-        self.sounded = false;
-        self.sounded_bytes = 0;
-        self.heard = false;
-        self.held_for_backend = false;
+        self.speech = Speech::default();
         // A delegation outlives the sound of its reply: its answer is said later.
         if let Some(ended) = self.replies.end(reply, ReplyStatus::Completed, why) {
             out.emit(ended)?;
@@ -1927,7 +1923,7 @@ impl<W: LiveWire> GptLive<W> {
         &mut self,
         out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<(), ProviderError> {
-        if self.held_for_backend
+        if self.speech.held_for_backend
             && let Some(reply) = self.replies.open()
             && !self.waiting_for_backend(reply)
         {
@@ -1960,34 +1956,36 @@ impl<W: LiveWire> GptLive<W> {
             (None, true) => return Ok(()),
             (Some(reply), true) => reply,
             // What sounds after the provider heard the person is not the reply that was cut.
-            (_, false) => self.speaking(self.heard, out)?,
+            (_, false) => self.speaking(self.speech.heard, out)?,
         };
         let cut = self.replies.is_cut(reply);
-        self.quiet = match silent {
-            true => self.quiet.saturating_add(data.len() as u64),
+        self.speech.quiet = match silent {
+            true => self.speech.quiet.saturating_add(data.len() as u64),
             false => {
-                self.held_for_backend = false;
+                self.speech.held_for_backend = false;
                 0
             }
         };
-        self.sounded |= !silent;
+        if !silent {
+            self.speech.sounded.get_or_insert(0);
+        }
         // Silence before a reply first sounds is counted, and is not the reply's audio.
-        if self.sounded
+        if let Some(told) = &mut self.speech.sounded
             && let Some(chunk) = self.replies.audio(Some(reply), None, data)
         {
             let bytes = chunk.data.len() as u64;
             out.emit(LiveEvent::Audio(chunk))?;
             if !silent {
-                if self.sounded_bytes == 0 {
+                if *told == 0 {
                     self.substantive_fired = false;
                 }
-                self.sounded_bytes = self.sounded_bytes.saturating_add(bytes);
+                *told = told.saturating_add(bytes);
             }
         }
         if !self.substantive_fired
-            && self.sounded_bytes != 0
+            && let Some(told @ 1..) = self.speech.sounded
             && let Some(min_dur) = self.boundary.substantive_after
-            && self.replies.format.duration(self.sounded_bytes) >= min_dur
+            && self.replies.format.duration(told) >= min_dur
         {
             self.substantive_fired = true;
             if let Some(tracker) = self.utterances.as_mut()
@@ -1998,9 +1996,11 @@ impl<W: LiveWire> GptLive<W> {
         }
         if cut && silent {
             self.end(reply, ReplyEndReason::Cut, out)?;
-        } else if self.replies.format.duration(self.quiet) >= self.boundary.silence_ends_after {
+        } else if self.replies.format.duration(self.speech.quiet)
+            >= self.boundary.silence_ends_after
+        {
             if self.boundary.hold_for_backend && self.waiting_for_backend(reply) {
-                self.held_for_backend = true;
+                self.speech.held_for_backend = true;
             } else {
                 self.end(reply, ReplyEndReason::Silence, out)?;
             }

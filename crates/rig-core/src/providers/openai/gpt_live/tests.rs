@@ -2911,7 +2911,7 @@ fn only_a_run_pending_at_the_terminal_can_resolve_its_owner() {
             let run = bench.native(GptLiveControl::RunBackend);
             let later = bench.native(GptLiveControl::RunBackend);
             bench.read([end("s"), run_receipt(later, "old", nested)]);
-            assert!(bench.session.machine().held_for_backend);
+            assert!(bench.session.machine().speech.held_for_backend);
             assert_eq!(pending_delegations(&bench), 1);
             let _ = bench.told();
             let receipt = run_receipt(run, "s", nested);
@@ -2941,7 +2941,7 @@ fn a_completed_provisional_tool_round_can_still_acquire_its_owner() {
             backend_owner("A", "r"),
         ]);
         bench.read(stream(10, false));
-        assert!(bench.session.machine().held_for_backend);
+        assert!(bench.session.machine().speech.held_for_backend);
         let _ = bench.told();
         bench.read([
             standalone_call("late", "r"),
@@ -2955,7 +2955,7 @@ fn a_completed_provisional_tool_round_can_still_acquire_its_owner() {
                 .iter()
                 .any(|ev| matches!(ev, LiveEvent::ToolCall { .. }))
         );
-        assert!(!bench.session.machine().held_for_backend);
+        assert!(!bench.session.machine().speech.held_for_backend);
         assert_eq!(pending_delegations(&bench), 0);
     }
 }
@@ -3043,7 +3043,7 @@ fn a_late_run_receipt_cannot_reopen_a_completed_response_or_spend_a_delegation()
             }
             let machine = bench.session.machine();
             assert!(machine.standalone_responses.is_empty());
-            assert_eq!(machine.held_for_backend, delegated);
+            assert_eq!(machine.speech.held_for_backend, delegated);
             assert_eq!(
                 machine.pending_backend_delegations.len(),
                 usize::from(delegated)
@@ -3209,7 +3209,7 @@ fn failure_withdraws_tools_in_either_order_of_ownership_and_call() {
         let call = standalone_call("x", "r");
         bench.read(if early { [call, owner] } else { [owner, call] });
         bench.read(stream(10, false));
-        assert!(bench.session.machine().held_for_backend);
+        assert!(bench.session.machine().speech.held_for_backend);
         let _ = bench.told();
         bench.read([
             backend_failure("unknown"),
@@ -3291,7 +3291,7 @@ fn an_existing_delegation_can_claim_a_provisional_tool_round() {
                 bench.control(tool_result(1, "x", "ok"));
             }
             bench.read([binding.clone(), backend_completion("r")]);
-            assert!(bench.session.machine().held_for_backend);
+            assert!(bench.session.machine().speech.held_for_backend);
             let _ = bench.told();
             bench.read([backend_failure("r"), backend_failure("r")]);
             let ends = call_ends(&bench.told());
@@ -3301,7 +3301,7 @@ fn an_existing_delegation_can_claim_a_provisional_tool_round() {
                 assert_eq!(ends, [withdrawn("x")]);
             }
             let machine = bench.session.machine();
-            assert!(!machine.held_for_backend);
+            assert!(!machine.speech.held_for_backend);
             assert!(machine.pending_backend_delegations.is_empty());
         }
     }
@@ -3401,10 +3401,10 @@ fn a_receipted_run_resumes_the_sole_delegation_whose_tools_are_answered() {
         let run = bench.native(GptLiveControl::RunBackend);
         bench.read([run_receipt(run, "resumed", nested)]);
         assert!(bench.session.machine().standalone_responses.is_empty());
-        assert!(bench.session.machine().held_for_backend);
+        assert!(bench.session.machine().speech.held_for_backend);
         let _ = bench.told();
         bench.read([backend_failure("unrelated")]);
-        assert!(bench.session.machine().held_for_backend);
+        assert!(bench.session.machine().speech.held_for_backend);
         assert_eq!(pending_delegations(&bench), 1);
         bench.read([if failed {
             backend_failure("resumed")
@@ -3416,7 +3416,7 @@ fn a_receipted_run_resumes_the_sole_delegation_whose_tools_are_answered() {
             "nested: {nested}, failed: {failed}"
         );
         assert_eq!(pending_delegations(&bench), 0);
-        assert!(!bench.session.machine().held_for_backend);
+        assert!(!bench.session.machine().speech.held_for_backend);
     }
 }
 
@@ -3449,7 +3449,7 @@ fn a_replayed_completion_cannot_release_another_delegations_reply() {
                     .any(|ev| matches!(ev, LiveEvent::ReplyEnded { .. })),
                 "replay of b released A's reply"
             );
-            assert!(bench.session.machine().held_for_backend);
+            assert!(bench.session.machine().speech.held_for_backend);
         };
         held(&mut bench);
         bench.read([backend_completion("b")]);
@@ -3582,7 +3582,7 @@ fn a_backend_call_outlives_a_cut_and_takes_one_result() {
     bench.read(stream(1, true));
     bench.read(stream(10, false));
     assert!(bench.told().contains(&LiveEvent::ReplyStarted { reply: 2 }));
-    assert!(bench.session.machine().held_for_backend);
+    assert!(bench.session.machine().speech.held_for_backend);
     let before = bench.sent().len();
     let command = bench.control(tool_result(1, "x", "ok"));
     assert!(
@@ -3608,7 +3608,7 @@ fn a_backend_call_outlives_a_cut_and_takes_one_result() {
         command: id, error: LiveError::Provider { class: ErrorClass::Survivable, .. }
     }] if *id == command));
     bench.read([backend_completion("a")]);
-    assert!(bench.session.machine().held_for_backend);
+    assert!(bench.session.machine().speech.held_for_backend);
     bench.read([backend_completion("resumed")]);
     assert!(matches!(
         bench.told().as_slice(),
@@ -3906,7 +3906,7 @@ fn standalone_failure_withdraws_only_its_calls_and_cannot_replay() {
             bench.read([backend_owner("A", "b"), backend_completion("a")]);
         }
         bench.read(stream(10, false));
-        assert!(bench.session.machine().held_for_backend);
+        assert!(bench.session.machine().speech.held_for_backend);
         let _ = bench.told();
         bench.read([backend_failure("a")]);
         let events = bench.told();
@@ -3920,7 +3920,7 @@ fn standalone_failure_withdraws_only_its_calls_and_cannot_replay() {
         bench.control(tool_result(1, "z", "ok"));
         let queued = (1, "z".to_owned(), CallEnd::Queued);
         assert_eq!(call_ends(&bench.told()), [queued]);
-        assert_eq!(bench.session.machine().held_for_backend, concurrent);
+        assert_eq!(bench.session.machine().speech.held_for_backend, concurrent);
         if !concurrent {
             bench.read([backend_owner("A", "b")]);
             let _ = bench.told();
@@ -3938,7 +3938,7 @@ fn standalone_failure_withdraws_only_its_calls_and_cannot_replay() {
         assert_eq!(pending_delegations(&bench), 1);
         refused_result(&mut bench);
         bench.read([backend_completion("b")]);
-        assert!(!bench.session.machine().held_for_backend);
+        assert!(!bench.session.machine().speech.held_for_backend);
     }
 }
 
