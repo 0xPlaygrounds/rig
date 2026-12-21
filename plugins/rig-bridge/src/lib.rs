@@ -168,7 +168,7 @@ mod plugin {
                     (&settings.codex, &["debug", "models"]),
                     (&settings.muse, &["exec", "--list-models"]),
                 ];
-                let ([grok_out, agy_out, codex_out, muse_out], copilot_models) =
+                let ([grok_out, agy_out, codex_out, muse_out], copilot_models, claude_models) =
                     std::thread::scope(|scope| {
                         let handles = cli_probes.map(|(program, args)| {
                             scope.spawn(|| listing(processes, program, args, scratch_root))
@@ -185,9 +185,22 @@ mod plugin {
                                 })
                                 .unwrap_or_default()
                         });
+                        let claude_h = scope.spawn(|| {
+                            installed(&settings.claude)
+                                .map(|program| {
+                                    crate::claude::discover_models(
+                                        processes,
+                                        &program,
+                                        scratch_root,
+                                        LISTING,
+                                    )
+                                })
+                                .unwrap_or_default()
+                        });
                         (
                             handles.map(|handle| handle.join().unwrap_or_default()),
                             copilot_h.join().unwrap_or_default(),
+                            claude_h.join().unwrap_or_default(),
                         )
                     });
 
@@ -251,18 +264,7 @@ mod plugin {
                 let claude = ProviderId::declare(Vendor::ClaudeCode.as_str())
                     .ok()
                     .map(|pid| {
-                        let specs = catalog
-                            .iter()
-                            .filter(|spec| spec.provider.vendor() == anthropic::PROVIDER_NAME)
-                            .cloned()
-                            .map(|mut spec| {
-                                spec.provider = pid;
-                                spec.pricing = None;
-                                spec.reasoning =
-                                    enrich_reasoning(Vendor::ClaudeCode, &spec.id, spec.reasoning);
-                                spec
-                            })
-                            .collect::<Vec<_>>();
+                        let specs = claude_specs(catalog, pid, claude_models);
                         (
                             pid,
                             Arc::new(crate::claude::Claude) as Arc<dyn Harness>,
@@ -304,6 +306,36 @@ mod plugin {
             };
             crate::commands::register(app, handle, signal_rx);
         }
+    }
+
+    // Keep the built-in IDs and their full metadata even when the CLI only
+    // lists its latest aliases or doesn't support the initialization probe.
+    pub(super) fn claude_specs(
+        catalog: &Catalog,
+        pid: ProviderId,
+        discovered: Vec<Listed>,
+    ) -> Vec<ModelSpec> {
+        let mut specs = catalog
+            .iter()
+            .filter(|spec| spec.provider.vendor() == anthropic::PROVIDER_NAME)
+            .cloned()
+            .map(|mut spec| {
+                spec.provider = pid;
+                spec.pricing = None;
+                spec.reasoning = enrich_reasoning(Vendor::ClaudeCode, &spec.id, spec.reasoning);
+                spec
+            })
+            .collect::<Vec<_>>();
+        for item in discovered {
+            if !specs.iter().any(|known| known.id.as_str() == item.id) {
+                specs.push(
+                    ModelSpec::new(pid, item.id)
+                        .with_tools(true)
+                        .with_reasoning(item.reasoning),
+                );
+            }
+        }
+        specs
     }
 
     /// The spec of `item`, a model `vendor`'s program lists, filed under

@@ -432,3 +432,29 @@ fn an_error_result_in_claude_codes_words_is_classified_by_what_it_says() {
         }
     }
 }
+
+#[test]
+fn initialization_uses_distinct_resolved_ids_not_picker_aliases() {
+    use rig_harness::rig_core::completion::Effort;
+    let response = json!({"subtype":"success", "response":{"models":[
+        {"value":"default", "resolvedModel":"claude-opus-99-1"},
+        {"value":"opus", "resolvedModel":"claude-opus-99-1", "supportedEffortLevels":["high", "high", "future", "max"]},
+        {"value":"sonnet"},
+        {"value":"claude-test", "resolvedModel":null, "supportsEffort":false, "supportedEffortLevels":["high"]},
+        {"resolvedModel":"claude-bad/id"}, {"resolvedModel":"--help"}, {}, null
+    ]}});
+    let models = super::models_from_init(&response);
+    assert_eq!(models.len(), 2);
+    let opus = crate::test_support::need!(models.iter().find(|m| m.id == "claude-opus-99-1"));
+    let other = crate::test_support::need!(models.iter().find(|m| m.id == "claude-test"));
+    assert_eq!(
+        opus.reasoning.levels(),
+        Some(&[Effort::High, Effort::Max][..])
+    );
+    assert_eq!(other.reasoning.levels(), Some(&[][..]));
+    assert!(
+        super::models_from_init(&json!({"subtype":"error", "response":response.get("response")}))
+            .is_empty()
+    );
+    assert!(super::models_from_init(&json!({"subtype":"success"})).is_empty());
+}

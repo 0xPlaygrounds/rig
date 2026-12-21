@@ -14,7 +14,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
 
+use rig_harness::prelude::Processes;
 use rig_harness::rig_core::ProviderResponseError;
 use rig_harness::rig_core::completion::{FinishReason, Usage};
 use rig_harness::rig_core::error::{ErrorKind, ErrorReport};
@@ -25,8 +28,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::oneshot;
 
 use crate::harness::{
-    Event, Harness, Launch, LossyLines, Part, Running, ToolChannel, blocks, effort_wire, failure,
-    normalized, note, provider_failure, spawn_driver, stop_reason,
+    Event, Harness, Launch, Listed, LossyLines, Part, Running, ToolChannel, blocks, effort_wire,
+    failure, listed_reasoning, normalized, note, parse_effort, provider_failure, spawn_driver,
+    stop_reason,
 };
 
 #[cfg(test)]
@@ -58,6 +62,112 @@ pub(crate) const INHERITED: &[&str] = &[
     "CLAUDE_ENV_FILE",
 ];
 
+/// Use the same sign-in and isolation for discovery and inference.
+fn configure(command: &mut Command, dir: &Path) {
+    let settings = json!({
+        "disableAllHooks": true,
+        "autoMemoryEnabled": false,
+        "includeGitInstructions": false,
+        "claudeMdExcludes": ["**/CLAUDE.md", "**/AGENTS.md", "**/.claude/rules/**"],
+    });
+    command
+        .current_dir(dir)
+        .args(["--print", "--verbose"])
+        .args(["--input-format", "stream-json"])
+        .args(["--output-format", "stream-json"])
+        .args(["--setting-sources", ""])
+        .args(["--settings", &settings.to_string()])
+        .arg("--disable-slash-commands")
+        .env("ENABLE_CLAUDEAI_MCP_SERVERS", "0")
+        .env("DISABLE_AUTO_COMPACT", "1")
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        .env("CLAUDE_CODE_AUTO_CONNECT_IDE", "0");
+    for name in INHERITED {
+        command.env_remove(name);
+    }
+}
+
+/// Ask for the model picker without sending a user turn or saving a session.
+pub(crate) fn discover_models(
+    processes: &Processes,
+    program: &Path,
+    scratch_root: &Path,
+    timeout: Duration,
+) -> Vec<Listed> {
+    let Ok(dir) = crate::session::Dir::create(scratch_root) else {
+        return Vec::new();
+    };
+    let mut command = processes.launcher().command(program);
+    configure(&mut command, dir.path());
+    command.args([
+        "--tools",
+        "",
+        "--strict-mcp-config",
+        "--no-session-persistence",
+    ]);
+    let request = json!({
+        "type": "control_request",
+        "request_id": "models",
+        "request": { "subtype": "initialize" },
+    });
+    crate::rpc::probe(command, vec![request], timeout, |msg| {
+        msg.get("type").and_then(Value::as_str) == Some("control_response")
+            && msg.pointer("/response/request_id").and_then(Value::as_str) == Some("models")
+    })
+    .ok()
+    .and_then(|msg| msg.get("response").map(models_from_init))
+    .unwrap_or_default()
+}
+
+fn models_from_init(response: &Value) -> Vec<Listed> {
+    let Some(models) = response
+        .pointer("/response/models")
+        .and_then(Value::as_array)
+        .filter(|_| response.get("subtype").and_then(Value::as_str) == Some("success"))
+    else {
+        return Vec::new();
+    };
+    // Aliases like `default` and `opus` can resolve to the same model.
+    // Collect the effort levels even when only one entry reports them.
+    let mut by_id = std::collections::BTreeMap::new();
+    for model in models {
+        let Some(id) = model
+            .get("resolvedModel")
+            .and_then(Value::as_str)
+            .or_else(|| model.get("value").and_then(Value::as_str))
+        else {
+            continue;
+        };
+        let Some(suffix) = id.strip_prefix("claude-") else {
+            continue;
+        };
+        if suffix.is_empty()
+            || !suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        {
+            continue;
+        }
+        let levels = by_id.entry(id).or_insert_with(Vec::new);
+        if model.get("supportsEffort").and_then(Value::as_bool) != Some(false)
+            && let Some(values) = model.get("supportedEffortLevels").and_then(Value::as_array)
+        {
+            for level in values.iter().filter_map(|v| parse_effort(v.as_str()?)) {
+                if !levels.contains(&level) {
+                    levels.push(level);
+                }
+            }
+        }
+    }
+    by_id
+        .into_iter()
+        .map(|(id, levels)| Listed {
+            reasoning: listed_reasoning(levels, None),
+            ..Listed::id(id.to_owned())
+        })
+        .collect()
+}
+
 /// Claude Code.
 pub(crate) struct Claude;
 
@@ -80,17 +190,8 @@ impl Harness for Claude {
         std::fs::write(&system_file, launch.system)
             .and_then(|()| std::fs::write(&mcp_file, servers.to_string()))
             .map_err(|why| format!("could not write the session's files: {why}"))?;
-        let settings = json!({
-            "disableAllHooks": true,
-            "autoMemoryEnabled": false,
-            "includeGitInstructions": false,
-            "claudeMdExcludes": ["**/CLAUDE.md", "**/AGENTS.md", "**/.claude/rules/**"],
-        });
+        configure(&mut command, dir);
         command
-            .current_dir(dir)
-            .args(["--print", "--verbose"])
-            .args(["--input-format", "stream-json"])
-            .args(["--output-format", "stream-json"])
             .arg("--include-partial-messages")
             .args(["--model", launch.model])
             .arg("--system-prompt-file")
@@ -99,17 +200,10 @@ impl Harness for Claude {
             .arg("--mcp-config")
             .arg(&mcp_file)
             .arg("--strict-mcp-config")
-            .args(["--setting-sources", ""])
-            .args(["--settings", &settings.to_string()])
-            .arg("--disable-slash-commands")
             // Without it newer models send their reasoning as empty text.
             .args(["--thinking-display", "summarized"])
             // Nothing is left to ask about but Rig's tools, which Rig gates.
             .args(["--permission-mode", "bypassPermissions"])
-            .env("ENABLE_CLAUDEAI_MCP_SERVERS", "0")
-            .env("DISABLE_AUTO_COMPACT", "1")
-            .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-            .env("CLAUDE_CODE_AUTO_CONNECT_IDE", "0")
             .env("MCP_TOOL_TIMEOUT", TOOL_TIMEOUT_MS)
             .env("MAX_MCP_OUTPUT_TOKENS", "1000000");
         if let Some(effort) = launch.effort {
@@ -119,9 +213,6 @@ impl Harness for Claude {
             Some(session) => command.args(["--resume", session]),
             None => command.args(["--session-id", &uuid::Uuid::new_v4().to_string()]),
         };
-        for name in INHERITED {
-            command.env_remove(name);
-        }
         let tools = ToolChannel::mcp(entry, calls, true);
         spawn_driver(None, command, tools, |ends| async move {
             let mut stdin = ends.stdin;
