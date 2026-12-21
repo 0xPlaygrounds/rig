@@ -57,14 +57,6 @@ impl SipCredentials {
             password: Secret::from(password.into()),
         }
     }
-
-    pub(crate) fn username(&self) -> &str {
-        self.username.expose()
-    }
-
-    pub(crate) fn password(&self) -> &str {
-        self.password.expose()
-    }
 }
 
 /// Transport description for [`OpenAIConfig::live_media_session`].
@@ -334,8 +326,8 @@ impl OpenAIConfig {
                         "credentials",
                         credentials.as_ref().map(|creds| {
                             json!({
-                                "username": creds.username(),
-                                "password": creds.password(),
+                                "username": creds.username.expose(),
+                                "password": creds.password.expose(),
                             })
                         }),
                     ),
