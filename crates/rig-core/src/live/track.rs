@@ -178,9 +178,18 @@ impl InputTrackState {
         self.config.format
     }
 
-    /// Track position of the newest audio handed over (including bytes still queued).
+    /// Track position of the newest audio handed over (including bytes still queued)
+    /// and of the silence that filled the gaps between it.
     pub(crate) fn position(&self) -> TrackAt {
         TrackAt(self.config.format.duration(self.handed_bytes))
+    }
+
+    /// Track position the pacer has sent up to. Half a sample waits for its other
+    /// half and holds nothing back.
+    pub(crate) fn sent(&self) -> TrackAt {
+        let queued = self.queue.len() - self.queue.len() % self.format().bytes_per_sample();
+        let sent = self.handed_bytes.saturating_sub(queued as u64);
+        TrackAt(self.config.format.duration(sent))
     }
 
     /// Input bytes evicted by the pacing queue, before any socket handoff.
@@ -267,7 +276,9 @@ impl InputTrackState {
         let queued = self.queue.len();
         let chunk = if fill_silence && queued == 0 {
             // Never inject silence into a partial sample.
-            format.silence_bytes(tick)
+            let silence = format.silence_bytes(tick);
+            self.handed_bytes = self.handed_bytes.saturating_add(silence.len() as u64);
+            silence
         } else {
             let whole = queued - queued % bps;
             let take = whole.min(format.bytes_for(max_per_tick).max(bps));

@@ -1,7 +1,9 @@
 //! Opt-in non-speech sound-tag stripping for live transcript fragments (`L16`).
 //!
-//! Operates strictly within a single fragment and never buffers text across
-//! fragments.
+//! [`TranscriptFilter`] operates strictly within a single fragment and never
+//! buffers text across fragments. [`FilterTranscript`] takes any other rule.
+
+use crate::wasm_compat::WasmCompatSend;
 
 /// Filter applied to inbound (`Heard`) or outbound (`Said`) transcript
 /// fragments on a live voice machine.
@@ -23,31 +25,49 @@ pub enum TranscriptFilter {
     },
 }
 
-/// Filtered text and privacy-safe counts of complete bracket spans.
-#[derive(Default)]
-pub(crate) struct FilteredFragment {
-    pub(crate) text: String,
-    pub(crate) removed_sounds: usize,
-    pub(crate) other_tags: usize,
+/// One transcript fragment as an app is to see it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FilteredFragment {
+    /// The text to show. Nothing is shown when it is empty.
+    pub text: String,
+    /// Whether somebody spoke words in it. Without them a caption interrupts no
+    /// reply and begins no utterance, but it still counts as the person's sound:
+    /// an utterance waits for what may follow it.
+    pub spoken: bool,
+    /// How many sound tags were removed, for observers.
+    pub removed_sounds: usize,
+    /// How many other bracket tags were seen, for observers.
+    pub other_tags: usize,
 }
 
-impl FilteredFragment {
-    /// Punctuation and stripped sounds cannot interrupt a reply.
-    pub(crate) fn has_spoken_words(&self) -> bool {
-        self.text.chars().any(char::is_alphanumeric)
+/// Decides what one direction's transcript shows, a fragment at a time.
+///
+/// It is given each fragment the machine admits, in order, so it can keep what
+/// it needs from one to the next. [`TranscriptFilter`] is the built-in one.
+pub trait FilterTranscript: WasmCompatSend {
+    /// The fragment as the app is to see it.
+    fn filter(&mut self, fragment: &str) -> FilteredFragment;
+}
+
+impl FilterTranscript for TranscriptFilter {
+    fn filter(&mut self, fragment: &str) -> FilteredFragment {
+        let mut filtered = filter_fragment(*self, fragment);
+        if !matches!(self, Self::SoundTags { report: true, .. }) {
+            (filtered.removed_sounds, filtered.other_tags) = (0, 0);
+        }
+        filtered
     }
 }
 
-/// Apply `filter` within one fragment, reusing decoded text on pass-through.
+/// Apply `filter` within one fragment.
 #[must_use]
-pub(crate) fn filter_fragment<'a>(
-    filter: TranscriptFilter,
-    fragment: impl Into<std::borrow::Cow<'a, str>>,
-) -> FilteredFragment {
-    let fragment = fragment.into();
+pub(crate) fn filter_fragment(filter: TranscriptFilter, fragment: &str) -> FilteredFragment {
+    // Punctuation and stripped sounds are not words.
+    let words = |text: &str| text.chars().any(char::is_alphanumeric);
     let TranscriptFilter::SoundTags { max_len, .. } = filter else {
         return FilteredFragment {
-            text: fragment.into_owned(),
+            text: fragment.to_owned(),
+            spoken: words(fragment),
             ..Default::default()
         };
     };
@@ -74,6 +94,7 @@ pub(crate) fn filter_fragment<'a>(
     if out.removed_sounds > 0 && out.text.trim().is_empty() {
         out.text.clear();
     }
+    out.spoken = words(&out.text);
     out
 }
 

@@ -266,6 +266,19 @@ fn call(replies: &mut Replies, reply: u64, id: &str, name: &str) -> Option<bool>
     Some(announced.is_some())
 }
 
+fn caption(
+    tracker: &mut UtteranceTracker,
+    now: Duration,
+    at: TrackAt,
+    words: &str,
+) -> crate::live::utterance::AdmissionOutcome {
+    let outcome = tracker.admit(now, at);
+    if outcome.admitted {
+        tracker.on_caption(now, words, true);
+    }
+    outcome
+}
+
 #[test]
 fn utterance_deadline_wins_a_tie_before_the_next_caption() {
     let due = Duration::from_secs(1);
@@ -277,9 +290,9 @@ fn utterance_deadline_wins_a_tie_before_the_next_caption() {
     });
     let start = TrackAt(Duration::ZERO);
     tracker.on_activity(Duration::ZERO, start, Activity::Ended);
-    tracker.on_caption(Duration::ZERO, start, "first");
+    caption(&mut tracker, Duration::ZERO, start, "first");
     assert_eq!(tracker.next_deadline(), Some(due));
-    let next = tracker.on_caption(due, TrackAt(due), "second");
+    let next = caption(&mut tracker, due, TrackAt(due), "second");
     assert_eq!(
         next.closed_before,
         Some(("first".into(), UtteranceClose::Deadline))
@@ -497,7 +510,7 @@ fn sound_tag_filter_strips_valid_tags_without_buffering_or_merging_words() {
     assert_eq!(s1.text, "I said yes");
     assert_eq!(s1.removed_sounds, 1);
     assert_eq!(s1.other_tags, 0);
-    assert!(s1.has_spoken_words());
+    assert!(s1.spoken);
 
     // Split tag across two fragments is never buffered and passes through verbatim.
     let s2a = filter_fragment(f31, "[ch");
@@ -521,7 +534,7 @@ fn sound_tag_filter_strips_valid_tags_without_buffering_or_merging_words() {
     let s5 = filter_fragment(f31, "[gasp]");
     assert_eq!(s5.text, "");
     assert_eq!(s5.removed_sounds, 1);
-    assert!(!s5.has_spoken_words());
+    assert!(!s5.spoken);
 
     // Words on either side of a removed tag never join (`Thr[gasp]oat` -> two words).
     let s6 = filter_fragment(f31, "Thr[gasp]oat");
@@ -1000,13 +1013,16 @@ fn an_end_without_words_is_settled_where_an_app_asks_for_it() {
             mark(&mut tracker, 10_200, Activity::Started),
             silent(NextSpeech)
         );
-        let _heard = tracker.on_caption(ms(10_300), at(10_300), "yes");
+        let _heard = caption(&mut tracker, ms(10_300), at(10_300), "yes");
         mark(&mut tracker, 10_400, Activity::Ended);
         assert_eq!(tracker.on_tick(ms(11_200)), Some(("yes".into(), Quiet)));
         mark(&mut tracker, 12_000, Activity::Started);
         mark(&mut tracker, 12_100, Activity::Ended);
-        assert_eq!(tracker.on_session_close(), silent(Session));
-        assert_eq!(tracker.on_session_close(), None);
+        let unsent = [Activity::Started, Activity::Ended];
+        let owed = if unheard { 2 } else { 0 };
+        let settled = tracker.on_session_close(unsent);
+        assert_eq!(settled, vec![(String::new(), Session); owed]);
+        assert_eq!(tracker.on_session_close([]), []);
     }
 }
 
@@ -1027,18 +1043,18 @@ fn a_reply_that_answers_nobody_can_leave_the_utterance_open() {
         // The reply was playing before the person spoke.
         let mut early = tracker();
         early.on_reply_started();
-        let _heard = early.on_caption(ms(1), at, "wait");
+        let _heard = caption(&mut early, ms(1), at, "wait");
         assert_eq!(closes(&mut early), !only_answers_close);
         // The person is still speaking.
         let mut over = tracker();
         let _start = over.on_activity(ms(0), at, Activity::Started);
-        let _heard = over.on_caption(ms(1), at, "my name");
+        let _heard = caption(&mut over, ms(1), at, "my name");
         over.on_reply_started();
         assert_eq!(closes(&mut over), !only_answers_close);
         // The person stopped, and is answered.
         let mut answered = tracker();
         let _start = answered.on_activity(ms(0), at, Activity::Started);
-        let _heard = answered.on_caption(ms(1), at, "my name");
+        let _heard = caption(&mut answered, ms(1), at, "my name");
         let _end = answered.on_activity(ms(2), at, Activity::Ended);
         answered.on_reply_started();
         assert!(closes(&mut answered));

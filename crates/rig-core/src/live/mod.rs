@@ -1032,7 +1032,7 @@ pub use observer::{LinkObservation, LinkObserver, ObserverOptions, StartupOutcom
 pub use replies::{CallClosed, CallEnd, ReplyBoundary, ReplyEndReason, ReplyUsage};
 pub use setup::{CutSupport, HistoryItem, LiveCapabilities, LiveLimits, SetupError, VoiceId};
 pub use track::{DEFAULT_INPUT_TRACK_CAPACITY_BYTES, InputTrack, MIC_STALE, Pacing, TrackAt};
-pub use transcript::TranscriptFilter;
+pub use transcript::{FilterTranscript, FilteredFragment, TranscriptFilter};
 pub use utterance::{
     Activity, ActivityBatch, CaptionAdmission, SpeechDetector, UtteranceClose, Utterances,
 };
@@ -1047,7 +1047,8 @@ pub(crate) use setup::{
     extra_overrides, valid_voice_id, validate_extra_object, validate_named_voice, validate_tools,
 };
 pub(crate) use track::InputTrackState;
-pub(crate) use transcript::{FilteredFragment, filter_fragment};
+#[cfg(test)]
+pub(crate) use transcript::filter_fragment;
 pub(crate) use utterance::UtteranceTracker;
 
 /// `built` with the setup's extra fields merged over it, object by object.

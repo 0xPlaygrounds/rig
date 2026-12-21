@@ -76,6 +76,11 @@ pub struct ReplyBoundary {
     /// Whether a spoken caption from the person cuts the active reply on this
     /// side (default `false`).
     pub cut_on_caption: bool,
+    /// How long a cut reply must fall silent before what sounds next is another
+    /// reply (default zero: at once, or as soon as the provider hears the person
+    /// again). A provider that is not told of the cut can pause in the reply
+    /// it goes on speaking.
+    pub cut_ends_after: Duration,
     /// Minimum sounded duration for a reply to count as substantive (closing an
     /// open caller utterance when `Utterances::close_on_substantive_reply` is
     /// enabled). Default `None`.
@@ -91,6 +96,7 @@ impl Default for ReplyBoundary {
             silence_ends_after: Duration::from_secs(1),
             silence_level: None,
             cut_on_caption: false,
+            cut_ends_after: Duration::ZERO,
             substantive_after: None,
             hold_for_backend: false,
         }

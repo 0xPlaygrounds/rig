@@ -2,7 +2,7 @@ use super::*;
 use crate::completion::ToolDefinition;
 use crate::live::CallEnd;
 use crate::live::tests::{Bench, audio};
-use crate::live::{CommandId, LiveError, LiveLane, VoiceId};
+use crate::live::{CaptionAdmission, CommandId, LiveError, LiveLane, VoiceId};
 
 fn setup(tools: bool) -> LiveSetup {
     let name = "lookup".try_into().expect("a name");
@@ -4560,4 +4560,216 @@ fn a_refused_close_keeps_the_microphone_shut() {
         "error":{"code":"invalid_request"}}),
     ]);
     assert_eq!(mics(&mut peer), 1, "a refused close must not reopen it");
+}
+
+const TICK: Duration = Duration::from_millis(100);
+
+/// A session whose input track keeps wall time, filling it with silence.
+fn on_a_steady_track(utterances: Utterances) -> Bench<GptLive> {
+    let input = InputTrack::wall_time(AudioFormat::PCM_16K, TICK, TICK, true);
+    let machine = GptLive::new(setup(false))
+        .with_input_track(input)
+        .expect("supported codec")
+        .with_reply_boundary(ReplyBoundary {
+            substantive_after: Some(Duration::ZERO),
+            ..ReplyBoundary::default()
+        });
+    ready_with(machine.with_utterances(utterances))
+}
+
+fn pass(bench: &mut Bench<GptLive>, ticks: u32) {
+    for _ in 0..ticks {
+        bench.clock.advance(TICK);
+        let _ = bench.turn();
+        bench.drain();
+    }
+}
+
+fn mark(bench: &mut Bench<GptLive>, activity: Activity) {
+    bench.media(LiveMedia::Activity(activity));
+}
+
+fn caption(bench: &mut Bench<GptLive>, words: &str) -> Vec<String> {
+    bench.read([json!({"type":"session.input_transcript.delta","delta":words})]);
+    let heard = |event| match event {
+        LiveEvent::Heard { text, .. } => Some(text),
+        _ => None,
+    };
+    bench.told().into_iter().filter_map(heard).collect()
+}
+
+fn ended(bench: &mut Bench<GptLive>) -> bool {
+    let told = bench.told();
+    told.iter()
+        .any(|event| matches!(event, LiveEvent::PersonSaid { .. }))
+}
+
+fn heard_within_a_second() -> Utterances {
+    Utterances {
+        admission: CaptionAdmission::Heard {
+            after_end: Duration::from_secs(1),
+        },
+        ..Utterances::default()
+    }
+}
+
+/// The person says nothing, so only the silence that fills the track moves it.
+#[test]
+fn silence_takes_a_caption_out_of_reach_of_the_last_speech() {
+    let mut bench = on_a_steady_track(heard_within_a_second());
+    mark(&mut bench, Activity::Started);
+    mark(&mut bench, Activity::Ended);
+    pass(&mut bench, 10);
+    assert_eq!(
+        bench.session.machine().input_track_position().as_duration(),
+        TICK * 10
+    );
+    assert_eq!(caption(&mut bench, "late"), ["late"]);
+    pass(&mut bench, 1);
+    assert!(caption(&mut bench, "nobody").is_empty());
+}
+
+/// A detector that is behind cannot say that nobody spoke.
+#[test]
+fn a_detector_that_lags_drops_no_caption_until_it_has_caught_up() {
+    let mut bench = on_a_steady_track(heard_within_a_second());
+    mark(&mut bench, Activity::Ended);
+    pass(&mut bench, 11);
+    mark(&mut bench, Activity::Lagging { behind: TICK });
+    assert_eq!(caption(&mut bench, "behind"), ["behind"]);
+    let behind = Duration::ZERO;
+    mark(&mut bench, Activity::Lagging { behind });
+    assert!(caption(&mut bench, "nobody").is_empty());
+}
+
+/// The provider has not heard the end of what is still queued for it.
+#[test]
+fn a_mark_waits_for_the_audio_before_it_to_be_sent() {
+    let mut bench = on_a_steady_track(Utterances::default());
+    mark(&mut bench, Activity::Started);
+    bench.media(LiveMedia::Audio(vec![1; 3_200 * 10].into()));
+    mark(&mut bench, Activity::Ended);
+    caption(&mut bench, "my phone");
+    pass(&mut bench, 17);
+    assert!(!ended(&mut bench), "sent 700 ms ago");
+    pass(&mut bench, 1);
+    assert!(ended(&mut bench));
+    // Speech that begins again while audio is queued ends nothing yet either.
+    bench.media(LiveMedia::Audio(vec![1; 3_200 * 5].into()));
+    caption(&mut bench, "is lost");
+    mark(&mut bench, Activity::Started);
+    assert!(!ended(&mut bench));
+    pass(&mut bench, 5);
+    assert!(ended(&mut bench));
+}
+
+/// An app that stores the turn before it plays the answer needs them in that order.
+#[test]
+fn what_the_person_said_comes_before_the_sound_that_answers_it() {
+    let mut bench = on_a_steady_track(Utterances::default());
+    caption(&mut bench, "hello");
+    bench.read(stream(1, true));
+    let told = bench.told();
+    let said = told
+        .iter()
+        .position(|event| matches!(event, LiveEvent::PersonSaid { .. }));
+    let sound = told
+        .iter()
+        .position(|event| matches!(event, LiveEvent::Audio(_)));
+    assert!(
+        said.is_some() && said < sound,
+        "said at {said:?}, sound at {sound:?}"
+    );
+}
+
+/// An app's own rule decides what a caption shows and what counts as speech,
+/// and never sees what nobody said.
+#[test]
+fn an_apps_own_filter_reads_only_admitted_captions() {
+    struct Notes(Vec<String>);
+    impl FilterTranscript for Notes {
+        fn filter(&mut self, fragment: &str) -> FilteredFragment {
+            self.0.push(fragment.to_owned());
+            FilteredFragment {
+                text: self.0.join("|"),
+                spoken: !fragment.starts_with('('),
+                ..FilteredFragment::default()
+            }
+        }
+    }
+    let machine = GptLive::new(setup(false))
+        .with_input_track(InputTrack::wall_time(
+            AudioFormat::PCM_16K,
+            TICK,
+            TICK,
+            true,
+        ))
+        .expect("supported codec")
+        .with_reply_boundary(ReplyBoundary {
+            cut_on_caption: true,
+            ..ReplyBoundary::default()
+        })
+        .with_utterances(heard_within_a_second())
+        .with_input_transcript_filter(Notes(Vec::new()));
+    let mut bench = ready_with(machine);
+    mark(&mut bench, Activity::Ended);
+    bench.read(stream(1, true));
+    assert_eq!(caption(&mut bench, "(coughs"), ["(coughs"]);
+    assert_eq!(bench.session.machine().replies.open(), Some(1));
+    // The cough came 300 ms after the end, and the quiet starts again from it.
+    pass(&mut bench, 11);
+    assert!(caption(&mut bench, "nobody").is_empty());
+    mark(&mut bench, Activity::Started);
+    assert_eq!(caption(&mut bench, "wait"), ["(coughs|wait"]);
+    bench.read(stream(1, true));
+    assert_eq!(bench.session.machine().held(), 1, "words cut the reply");
+}
+
+/// A cough after the end of speech may precede more words.
+#[test]
+fn a_caption_without_words_restarts_the_quiet_and_opens_no_utterance() {
+    let mut bench = on_a_steady_track(Utterances {
+        unheard: true,
+        ..Utterances::default()
+    });
+    caption(&mut bench, "...");
+    pass(&mut bench, 20);
+    assert!(!ended(&mut bench), "nobody spoke");
+    mark(&mut bench, Activity::Started);
+    mark(&mut bench, Activity::Ended);
+    pass(&mut bench, 6);
+    caption(&mut bench, "...");
+    pass(&mut bench, 7);
+    assert!(!ended(&mut bench), "700 ms after it");
+    pass(&mut bench, 1);
+    assert!(ended(&mut bench));
+}
+
+/// The provider does not know of the cut, so one quiet frame inside what it
+/// goes on saying, or more of the person's words, begins no reply.
+#[test]
+fn a_cut_reply_can_pause_without_becoming_the_next_one() {
+    for (cut_ends_after, held) in [(TICK * 5, true), (Duration::ZERO, false)] {
+        let machine = GptLive::new(setup(false)).with_reply_boundary(ReplyBoundary {
+            cut_on_caption: true,
+            cut_ends_after,
+            ..ReplyBoundary::default()
+        });
+        let mut bench = ready_with(machine);
+        bench.read(stream(1, true));
+        caption(&mut bench, "wait");
+        caption(&mut bench, "please");
+        bench.read(stream(1, true));
+        bench.read(stream(1, false));
+        bench.read(stream(1, true));
+        assert_eq!(bench.session.machine().held() > 0, held);
+        bench.read(stream(5, false));
+        let _ = bench.told();
+        bench.read(stream(1, true));
+        let told = bench.told();
+        assert!(
+            told.iter()
+                .any(|event| matches!(event, LiveEvent::Audio(_)))
+        );
+    }
 }
