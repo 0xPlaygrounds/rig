@@ -1033,31 +1033,14 @@ fn tool_results_entry<'a, 'o>(
         .then(|| Entry::new(Message::tool_results(results)).with_facts(facts.into_iter().collect()))
 }
 
-/// Projects one result per original slot. Only calls that never settled
-/// pass through the exit filter. A missing result is omitted on exit.
+/// Project each winner exactly once per original slot, retaining its facts.
 fn reply_results<'a>(
     slots: impl IntoIterator<Item = ReplySlot<'a>>,
-    missing: Option<&Outcome>,
-    filter: Option<&ResultFilter>,
+    mut answer: impl FnMut(&ReplySlot<'a>) -> Option<Cow<'a, Outcome>>,
 ) -> Option<Entry> {
     tool_results_entry(slots.into_iter().map(|slot| {
-        let call = slot.call;
-        let outcome = call
-            .outcome
-            .or_else(|| call.if_stopped.map(|stopped| &stopped.0))
-            .or(missing);
-        let reviewed = filter
-            .filter(|_| !call.settled)
-            .and_then(|filter| (filter.0)(outcome?));
-        let result = reviewed
-            .map(Cow::Owned)
-            .or_else(|| outcome.map(Cow::Borrowed));
-        (
-            slot.original,
-            slot.asked,
-            facts(call.published, call.kept),
-            result,
-        )
+        let kept = facts(slot.call.published, slot.call.kept);
+        (slot.original, slot.asked, kept, answer(&slot))
     }))
 }
 
@@ -1156,7 +1139,17 @@ fn log_answered_results(
             continue;
         };
         let calls = reply_slots(reply, calls, &replies);
-        let results = reply_results(calls, None, filter.as_deref());
+        let results = reply_results(calls, |slot| {
+            let call = &slot.call;
+            let outcome = call
+                .outcome
+                .or_else(|| call.if_stopped.map(|stopped| &stopped.0))?;
+            let reviewed = filter
+                .as_deref()
+                .filter(|_| !call.settled)
+                .and_then(|filter| (filter.0)(outcome));
+            Some(reviewed.map_or(Cow::Borrowed(outcome), Cow::Owned))
+        });
         if let Ok(mut conversation) = agents.get_mut(agent)
             && let Some(results) = results
         {
@@ -2496,41 +2489,14 @@ pub(crate) fn commit_replies(
                 && !decisions.get(call.entity).is_ok_and(Decision::is_decided)
                 && call.agent.is_some_and(|of| of.0 == agent)
         };
-        if ending.is_none()
-            && inboxes.interrupts(agent)
-            && calls.iter().any(|slot| !slot.call.settled)
-            && calls
-                .iter()
-                .all(|slot| slot.call.settled || leaves(&slot.call))
-            && let Ok(mut conversation) = agents.get_mut(agent)
+        let unfinished = calls.iter().any(|slot| !slot.call.settled);
+        if unfinished
+            && (ending.is_some()
+                || !inboxes.interrupts(agent)
+                || calls
+                    .iter()
+                    .any(|slot| !slot.call.settled && !leaves(&slot.call)))
         {
-            state.reply = None;
-            let results = tool_results_entry(calls.iter().map(|slot| {
-                let call = &slot.call;
-                let outcome = match call.outcome {
-                    Some(outcome) if call.settled => Cow::Borrowed(outcome),
-                    _ if call.settled => Cow::Owned(Outcome::from(ToolResult::failed(
-                        ToolExecutionError::other("the call had no result"),
-                    ))),
-                    _ => Cow::Owned(receipt(slot.id, call.started)),
-                };
-                let kept = facts(call.published, call.kept);
-                (slot.original, slot.asked, kept, Some(outcome))
-            }));
-            if let Some(results) = results {
-                commit_results(&mut conversation, results);
-            }
-            for slot in calls.iter().filter(|slot| !slot.call.settled) {
-                let call = slot.call.entity;
-                let id = slot.id;
-                commands.queue(move |world: &mut World| {
-                    Detached::new(agent, reply, id).attach(world, call);
-                });
-            }
-            commands.spawn(turn_call(turn, agent));
-            continue;
-        }
-        if calls.iter().any(|slot| !slot.call.settled) {
             let settled = calls
                 .iter()
                 .filter(|slot| slot.call.settled)
@@ -2549,10 +2515,25 @@ pub(crate) fn commit_replies(
             continue;
         };
         state.reply = None;
-        let unanswered = Outcome::from(ToolResult::failed(ToolExecutionError::other(
-            "the call had no result",
-        )));
-        if let Some(results) = reply_results(calls, Some(&unanswered), None) {
+        let results = reply_results(calls, |slot| {
+            let call = &slot.call;
+            if !call.settled {
+                let (id, entity) = (slot.id, call.entity);
+                commands.queue(move |world: &mut World| {
+                    Detached::new(agent, reply, id).attach(world, entity)
+                });
+                return Some(Cow::Owned(receipt(id, call.started)));
+            }
+            // A stop override is not a result of interrupting a still-running batch.
+            let stopped = call.if_stopped.filter(|_| !unfinished).map(|s| &s.0);
+            Some(match call.outcome.or(stopped) {
+                Some(outcome) => Cow::Borrowed(outcome),
+                None => Cow::Owned(Outcome::from(ToolResult::failed(
+                    ToolExecutionError::other("the call had no result"),
+                ))),
+            })
+        });
+        if let Some(results) = results {
             commit_results(&mut conversation, results);
         }
         if !ending.is_some_and(TurnOutcome::is_stopping) {
