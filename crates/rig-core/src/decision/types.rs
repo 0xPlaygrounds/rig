@@ -756,15 +756,19 @@ impl CheckedAnswers {
         let all_named = positions.len() == questions.len();
         if all_named && !ordered {
             let position = |a: &Answer| a.name().and_then(|id| positions.get(id).copied());
-            if let Some(source) = &mut self.sources {
-                let mut paired: Vec<_> = self.values.drain(..).zip(source.rows.drain(..)).collect();
-                paired.sort_by_cached_key(|(answer, _)| position(answer));
-                for (answer, token) in paired {
-                    self.values.push(answer);
-                    source.rows.push(token);
-                }
-            } else {
-                self.values.sort_by_cached_key(position);
+            // Each answer moves with its own source.
+            let sources = self.sources.as_mut();
+            let mut rows = sources
+                .map(|s| std::mem::take(&mut s.rows))
+                .into_iter()
+                .flatten();
+            let answers = self.values.drain(..);
+            let mut paired: Vec<_> = answers.map(|answer| (answer, rows.next())).collect();
+            paired.sort_by_cached_key(|(answer, _)| position(answer));
+            let (answers, rows): (Vec<_>, Vec<_>) = paired.into_iter().unzip();
+            self.values = answers;
+            if let Some(sources) = &mut self.sources {
+                sources.rows = rows.into_iter().flatten().collect();
             }
         }
         for (question, answer) in questions.iter().zip(&mut self.values) {

@@ -6,14 +6,15 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use crate::error::ProviderError;
 
-use super::{decode_error, number};
+use super::{decode_error, decode_known, number, scrubbed_json_error};
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-pub(super) enum Distribution {
+enum Distribution {
     Rows(Vec<Members>),
     Object(Members),
     Null,
@@ -48,14 +49,21 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Members<T> {
 }
 
 pub(super) fn decode_distribution<K: Ord, const N: usize>(
-    distribution: Option<Distribution>,
-    (index, field): (usize, &str),
+    distribution: Option<(bool, &RawValue)>,
+    index: usize,
     aliases: [&str; N],
     label: impl Fn(String) -> Option<K>,
     value: impl Fn(Value) -> Option<K>,
 ) -> Result<Option<BTreeMap<K, f64>>, ProviderError> {
+    let Some((ordered, raw)) = distribution else {
+        return Ok(None);
+    };
+    let field = if ordered {
+        "probabilities"
+    } else {
+        "distribution"
+    };
     let error = |category| decode_error(format_args!("answers[{index}].{field}"), category);
-    let ordered = field == "probabilities";
     let mut out = BTreeMap::new();
     let mut insert = |key: Option<K>, probability: Value| {
         let key = key.ok_or_else(|| error("invalid_key"))?;
@@ -65,17 +73,17 @@ pub(super) fn decode_distribution<K: Ord, const N: usize>(
         }
         Ok(())
     };
-    match distribution {
-        None | Some(Distribution::Null) => return Ok(None),
-        Some(Distribution::Object(_) | Distribution::Invalid(_)) if ordered => {
+    match decode_known(raw.get().as_bytes()).map_err(scrubbed_json_error)? {
+        Distribution::Null => return Ok(None),
+        Distribution::Object(_) | Distribution::Invalid(_) if ordered => {
             return Err(error("expected_array"));
         }
-        Some(Distribution::Object(Members(entries))) => {
+        Distribution::Object(Members(entries)) => {
             for (key, p) in entries {
                 insert(label(key), p)?;
             }
         }
-        Some(Distribution::Rows(rows)) => {
+        Distribution::Rows(rows) => {
             for Members(fields) in rows {
                 let mut keys = aliases.map(|name| (name, None));
                 let mut probability = None;
@@ -110,7 +118,7 @@ pub(super) fn decode_distribution<K: Ord, const N: usize>(
                 insert(value(key), p)?;
             }
         }
-        Some(Distribution::Invalid(_)) => return Err(error("expected_object_or_array")),
+        Distribution::Invalid(_) => return Err(error("expected_object_or_array")),
     }
     Ok(Some(out))
 }

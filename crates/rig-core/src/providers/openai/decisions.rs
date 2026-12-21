@@ -452,12 +452,7 @@ impl Members<&RawValue> {
             // Defer even the shape check until we know this isn't a refusal.
             let rows = ordered && key == "probabilities";
             if rows || key == "distribution" {
-                let field = if rows {
-                    "probabilities"
-                } else {
-                    "distribution"
-                };
-                repeated |= distribution.replace((field, raw)).is_some();
+                repeated |= distribution.replace((rows, raw)).is_some();
                 // Rows also stay in the extension, in provider order.
                 if !rows {
                     continue;
@@ -523,14 +518,6 @@ impl Members<&RawValue> {
         if repeated {
             return Err(error("distribution", "duplicate_key"));
         }
-        let at = (
-            index,
-            distribution.map_or("distribution", |(field, _)| field),
-        );
-        let distribution = distribution
-            .map(|(_, raw)| decode_known(raw.get().as_bytes()))
-            .transpose()
-            .map_err(scrubbed_json_error)?;
         let required = |key: &str| {
             fields
                 .get(key)
@@ -544,7 +531,7 @@ impl Members<&RawValue> {
         let choices = |distribution, normalize: fn(ChoiceValue) -> ChoiceValue| {
             decode_distribution(
                 distribution,
-                at,
+                index,
                 ["choice", "value"],
                 |s| Some(normalize(s.into())),
                 |v| ChoiceValue::deserialize(v).ok().map(normalize),
@@ -577,7 +564,7 @@ impl Members<&RawValue> {
                 confidence: confidence()?,
                 distribution: decode_distribution(
                     distribution,
-                    at,
+                    index,
                     ["level", "score", "value"],
                     |s| s.parse().ok(),
                     |v| v.as_i64(),
