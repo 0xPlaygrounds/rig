@@ -154,52 +154,70 @@ pub trait Serve: WasmCompatSend + WasmCompatSync {
     }
 }
 
-/// Object-safe handler interface behind [`ErasedHandler`].
-trait Handler: WasmCompatSend + WasmCompatSync {
-    fn project(&self, request: &CompletionRequest, projection: Projection) -> RequestFit;
-    fn restore(&self, limit: u32) -> Option<u32>;
-    fn describe(&self) -> HandlerDescriptor;
-    fn dispatch(&self, kind: EffectKind, dispatch: Dispatch) -> WasmBoxedFuture<'_, Reply>;
-    fn touches(&self, kind: &EffectKind) -> Option<Touches>;
-    fn unsupported(&self, kind: &EffectKind) -> Vec<UnsupportedOption>;
+// Every query sent through the vtable has an inverse forwarding method on
+// ErasedHandler. Registration-time properties come from the cache instead.
+macro_rules! erase_queries {
+    ($($method:ident($($arg:ident: $ty:ty),*) -> $out:ty => $erased:ident;)+) => {
+        trait Handler: WasmCompatSend + WasmCompatSync {
+            $(fn $erased(&self, $($arg: $ty),*) -> $out;)+
+            fn dispatch(&self, kind: EffectKind, dispatch: Dispatch) -> WasmBoxedFuture<'_, Reply>;
+        }
+
+        impl<T: Serve> Handler for T {
+            $(fn $erased(&self, $($arg: $ty),*) -> $out {
+                self.$method($($arg),*)
+            })+
+            fn dispatch(&self, kind: EffectKind, dispatch: Dispatch) -> WasmBoxedFuture<'_, Reply> {
+                dispatch_observed(self, kind, dispatch)
+            }
+        }
+
+        impl Serve for ErasedHandler {
+            $(fn $method(&self, $($arg: $ty),*) -> $out {
+                self.inner.handler.$erased($($arg),*)
+            })+
+            fn key(&self) -> HandlerKey {
+                self.inner.key.clone()
+            }
+            fn requires_stable_history(&self) -> bool {
+                self.inner.requires_stable_history
+            }
+            fn checks_requests(&self) -> bool {
+                self.inner.checks_requests
+            }
+            async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
+                self.handle(kind, dispatch).await
+            }
+        }
+    };
 }
 
-impl<T: Serve> Handler for T {
-    fn project(&self, request: &CompletionRequest, projection: Projection) -> RequestFit {
-        self.request_fit(request, projection)
-    }
+erase_queries! {
+    descriptor() -> HandlerDescriptor => describe;
+    footprint(kind: &EffectKind) -> Option<Touches> => touches;
+    request_fit(request: &CompletionRequest, projection: Projection) -> RequestFit => project;
+    restore_window(limit: u32) -> Option<u32> => restore;
+    check(kind: &EffectKind) -> Vec<UnsupportedOption> => unsupported;
+}
 
-    fn restore(&self, limit: u32) -> Option<u32> {
-        self.restore_window(limit)
-    }
-
-    fn describe(&self) -> HandlerDescriptor {
-        self.descriptor()
-    }
-
-    fn dispatch(&self, kind: EffectKind, mut dispatch: Dispatch) -> WasmBoxedFuture<'_, Reply> {
-        let streaming = dispatch.is_stream();
-        // Forwarding passes the same dispatch. Only the outermost call claims
-        // its reply, unless a layer transfers observation to a fresh slot.
-        let observer = if std::mem::replace(&mut dispatch.forwarded, true) {
-            None
-        } else {
-            dispatch.observer.clone()
-        };
-        Box::pin(async move {
-            let reply = self.serve(kind, dispatch).await;
-            let seen = observer.and_then(|slot| lock(&slot).take());
-            reply.observed(streaming, seen)
-        })
-    }
-
-    fn touches(&self, kind: &EffectKind) -> Option<Touches> {
-        self.footprint(kind)
-    }
-
-    fn unsupported(&self, kind: &EffectKind) -> Vec<UnsupportedOption> {
-        self.check(kind)
-    }
+fn dispatch_observed(
+    handler: &impl Serve,
+    kind: EffectKind,
+    mut dispatch: Dispatch,
+) -> WasmBoxedFuture<'_, Reply> {
+    let streaming = dispatch.is_stream();
+    // Forwarding passes the same dispatch. Only the outermost call claims
+    // its reply, unless a layer transfers observation to a fresh slot.
+    let observer = if std::mem::replace(&mut dispatch.forwarded, true) {
+        None
+    } else {
+        dispatch.observer.clone()
+    };
+    Box::pin(async move {
+        let reply = handler.serve(kind, dispatch).await;
+        let seen = observer.and_then(|slot| lock(&slot).take());
+        reply.observed(streaming, seen)
+    })
 }
 
 /// Erasing only the tail keeps the registration and handler in one shared
@@ -458,45 +476,6 @@ impl Serve for Unavailable {
             ErrorKind::HandlerUnavailable,
             self.why.clone(),
         )))
-    }
-}
-
-/// Forwards serving to the wrapped handler; [`ErasedHandler::new`] clones instead of re-erasing.
-impl Serve for ErasedHandler {
-    fn descriptor(&self) -> HandlerDescriptor {
-        self.inner.handler.describe()
-    }
-
-    fn key(&self) -> HandlerKey {
-        self.inner.key.clone()
-    }
-
-    async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
-        self.handle(kind, dispatch).await
-    }
-
-    fn footprint(&self, kind: &EffectKind) -> Option<Touches> {
-        self.inner.handler.touches(kind)
-    }
-
-    fn request_fit(&self, request: &CompletionRequest, projection: Projection) -> RequestFit {
-        self.inner.handler.project(request, projection)
-    }
-
-    fn restore_window(&self, limit: u32) -> Option<u32> {
-        self.inner.handler.restore(limit)
-    }
-
-    fn check(&self, kind: &EffectKind) -> Vec<UnsupportedOption> {
-        self.inner.handler.unsupported(kind)
-    }
-
-    fn requires_stable_history(&self) -> bool {
-        self.inner.requires_stable_history
-    }
-
-    fn checks_requests(&self) -> bool {
-        self.inner.checks_requests
     }
 }
 
