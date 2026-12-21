@@ -72,7 +72,7 @@ pub enum DeliveryMode {
 
 /// Content read by a message's sender, such as an image file the user
 /// named. An image goes only to a model that reads images; another model
-/// gets the rest of the message, and the user is told.
+/// gets its label in place of the image, and the user is told.
 #[derive(Reflect, Clone, Debug, Serialize, Deserialize)]
 #[reflect(opaque, Clone, Debug)]
 pub struct Attachment {
@@ -519,6 +519,7 @@ pub(crate) fn carry_on_accepted(
 #[derive(SystemParam)]
 pub(crate) struct Inboxes<'w, 's> {
     work: Query<'w, 's, &'static AgentWork>,
+    reports: Query<'w, 's, (), With<BackgroundResult>>,
     accepted: Query<
         'w,
         's,
@@ -575,11 +576,12 @@ impl Inboxes<'_, '_> {
             })
     }
 
-    /// Whether `agent` accepted a steering message, whoever sent it, not
-    /// yet given to its model.
-    pub(crate) fn steering(&self, agent: Entity) -> bool {
-        self.pending(agent)
-            .any(|(_, _, message)| message.mode == DeliveryMode::Steer)
+    /// A report wakes its agent but must not produce another receipt by
+    /// interrupting the next reply's calls.
+    pub(crate) fn interrupts(&self, agent: Entity) -> bool {
+        self.pending(agent).any(|(entity, _, message)| {
+            message.mode == DeliveryMode::Steer && !self.reports.contains(entity)
+        })
     }
 
     /// A steer carries the turn on before anything queued. Inform messages
@@ -760,7 +762,6 @@ pub(crate) fn deliver<'a>(
     for (entity, message) in messages {
         let mut header = message.author.header();
         let mut content = Vec::with_capacity(message.parts.len());
-        let mut refused = Vec::new();
         for part in &message.parts {
             let attachment = match part {
                 MessagePart::Text(text) => {
@@ -794,15 +795,10 @@ pub(crate) fn deliver<'a>(
             match why {
                 Some(note) => {
                     notices.write(Notice::info(agent, note));
-                    refused.push(label.as_str());
+                    content.push(UserContent::text(label));
                 }
                 None => content.push(item.clone()),
             }
-        }
-        // A message of attachments alone keeps its header first, and the
-        // names of those the model cannot read when nothing else is left.
-        if content.is_empty() {
-            content.extend(refused.into_iter().map(UserContent::text));
         }
         if let Some(header) = header {
             content.insert(0, UserContent::text(header));

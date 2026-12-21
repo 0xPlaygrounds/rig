@@ -7,7 +7,7 @@
 //! calls are [`ToolRequest`] effects that run side by side unless their
 //! [`Footprint`]s conflict ([`Waiting`]); once all settled, their results go
 //! back in call order and the next `TurnCall` is spawned. A reply waits for
-//! its calls until a steering message comes, whoever sends it: a call
+//! its calls until a steer other than a [`BackgroundResult`] arrives. A call
 //! unfinished then is [`Detached`], answered with a receipt, and its result
 //! reaches its agent as a message when it settles. The kernel keeps no
 //! clock; [`NudgePlugin`](crate::nudge::NudgePlugin) is one.
@@ -46,7 +46,9 @@ use rig_core::conversation::{
 };
 use rig_core::effect::{self, EffectId, EffectKind, Family};
 use rig_core::error::{ErrorKind, ErrorReport};
-use rig_core::message::{AssistantContent, AssistantMessage, CallId, StopReason, UserContent};
+use rig_core::message::{
+    AssistantContent, AssistantMessage, CallId, StopReason, ToolResultContent, UserContent,
+};
 use rig_core::now_ms;
 use rig_core::serve::{Reply, stream_truncated};
 use rig_core::streaming::{Item, Part, Relayed, StreamEvent};
@@ -62,7 +64,9 @@ use super::agent::{
     LastUsage, Notice, Partial, Spawned, Stop, StopReached, StopScope, StopTurn, SystemPrompt,
     ToolAccess, Turn, TurnFailure, TurnOf, TurnOutcome,
 };
-use super::inbox::{DeliveryMode, Inboxes, Incoming, Unanswered, deliver, keep_on_the_way};
+use super::inbox::{
+    Attachment, DeliveryMode, Inboxes, Incoming, MessagePart, Unanswered, deliver, keep_on_the_way,
+};
 use super::model::{Connection, ReasoningSetting};
 use super::prompt::{PromptSection, SectionOf};
 use super::requests::Requests;
@@ -2390,20 +2394,32 @@ pub(crate) fn report_detached(
             .map(|id| format!("`{id}`"))
             .collect::<Vec<_>>()
             .join(", ");
-        let output = result.map_or_else(
-            || "the call had no result".to_owned(),
-            |result| result.output().render(),
-        );
-        let text = format!("Background call {ids} (`{name}`) {how}:\n{output}");
+        let text = format!("Background call {ids} (`{name}`) {how}:");
         let mode = if cancelled {
             DeliveryMode::Inform
         } else {
             DeliveryMode::Steer
         };
+        let mut message = Incoming::new(text, mode)
+            .with_author(Author::rig().titled(name))
+            .literal();
+        if let Some(result) = result {
+            for part in result.output().as_content() {
+                message.parts.push(match part {
+                    ToolResultContent::Image(image) => MessagePart::Attachment(Attachment {
+                        label: "[image]".into(),
+                        content: UserContent::Image(image.clone()),
+                    }),
+                    part => MessagePart::Text(part.to_text("")),
+                });
+            }
+        } else {
+            message
+                .parts
+                .push(MessagePart::Text("the call had no result".into()));
+        }
         world.spawn((
-            Incoming::new(text, mode)
-                .with_author(Author::rig().titled(name))
-                .literal(),
+            message,
             ForAgent(detached.agent),
             BackgroundResult(detached.agent),
         ));
@@ -2473,21 +2489,15 @@ pub(crate) fn commit_replies(
             continue;
         };
         let calls: Vec<_> = reply_slots(reply, calls, &replies).collect();
-        // A turn going on leaves its unfinished calls behind, started or not,
-        // held or not, once a steering message waits, from the user, another
-        // agent, a watch, a late result or the nudge. What a
-        // call does is not changed by it: nothing is skipped or released. A
-        // call with its answer in hand, or decided and answered when the
-        // pass starts its effects, is waited for: a result is never traded
-        // for a receipt.
-        let steering = inboxes.steering(agent);
+        // Detaching skips or releases nothing, even for held or queued calls.
+        // Wait for answers already decided: never trade a result for a receipt.
         let leaves = |call: &ReplyCallItem| {
             call.outcome.is_none()
                 && !decisions.get(call.entity).is_ok_and(Decision::is_decided)
                 && call.agent.is_some_and(|of| of.0 == agent)
         };
         if ending.is_none()
-            && steering
+            && inboxes.interrupts(agent)
             && calls.iter().any(|slot| !slot.call.settled)
             && calls
                 .iter()

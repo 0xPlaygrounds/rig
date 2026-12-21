@@ -114,13 +114,23 @@ impl ToolOutput {
 
     /// Render a stable text representation for telemetry and diagnostics.
     ///
-    /// This is a terminal rendering operation; the returned text is never used
-    /// to reconstruct structured output.
+    /// Image blocks render as `<image>`, never as their encoded payload.
+    /// Use [`Self::as_content`] for delivery to a model.
     pub fn render(&self) -> String {
         if let Some(text) = self.as_text() {
             text.to_string()
         } else if let Some(value) = self.as_json() {
             value.to_string()
+        } else if self
+            .content
+            .iter()
+            .any(|c| matches!(c, ToolResultContent::Image(_)))
+        {
+            self.content
+                .iter()
+                .map(|block| block.to_text("<image>"))
+                .collect::<Vec<_>>()
+                .join("\n")
         } else {
             serde_json::to_string(&self.content)
                 .unwrap_or_else(|_| "<structured tool output>".to_string())
