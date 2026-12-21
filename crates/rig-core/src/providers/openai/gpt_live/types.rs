@@ -385,7 +385,8 @@ pub enum BackendEvent {
         call: String,
         /// Tool name.
         name: String,
-        /// JSON arguments string.
+        /// Arguments as the model wrote them, unchecked like those of
+        /// [`LiveEvent::ToolCall`](crate::live::LiveEvent::ToolCall).
         arguments: String,
     },
     /// Any other recognized Responses stream event (`kind` + payload).
