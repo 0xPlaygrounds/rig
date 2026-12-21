@@ -95,6 +95,7 @@ features = [
     "scylladb",
     "socks",
     "sqlite",
+    "timotheia",
     "test-utils",
     "typesafeai",
     "vectorize",
@@ -457,6 +458,7 @@ rig-qdrant = { path = "crates/rig-qdrant", version = "0.48.0-rc.3", optional = t
 rig-s3vectors = { path = "crates/rig-s3vectors", version = "0.48.0-rc.3", optional = true, default-features = false }
 rig-scylladb = { path = "crates/rig-scylladb", version = "0.48.0-rc.3", optional = true, default-features = false }
 rig-sqlite = { path = "crates/rig-sqlite", version = "0.48.0-rc.3", optional = true, default-features = false }
+rig-timotheia = { path = "crates/rig-timotheia", version = "0.48.0-rc.3", optional = true, default-features = false }
 rig-surrealdb = { path = "crates/rig-surrealdb", version = "0.48.0-rc.3", optional = true, default-features = false }
 rig-vectorize = { path = "crates/rig-vectorize", version = "0.48.0-rc.3", optional = true, default-features = false }
 rig-vertexai = { path = "crates/rig-vertexai", version = "0.48.0-rc.3", optional = true, default-features = false }
@@ -533,6 +535,7 @@ qdrant = ["dep:rig-qdrant"]
 s3vectors = ["dep:rig-s3vectors"]
 scylladb = ["dep:rig-scylladb"]
 sqlite = ["dep:rig-sqlite"]
+timotheia = ["dep:rig-timotheia"]
 surrealdb = ["dep:rig-surrealdb"]
 vectorize = ["dep:rig-vectorize"]
 vertexai = ["dep:rig-vertexai"]
@@ -558,6 +561,7 @@ rustls = [
   "rig-reqwest?/rustls",
   "rig-fastembed?/hf-hub-rustls-tls",
   "rig-helixdb?/rustls",
+  "rig-timotheia?/rustls",
   "rig-lancedb?/rig-rustls",
   "rig-milvus?/rustls",
   "rig-vectorize?/rustls",
@@ -567,6 +571,7 @@ native-tls = [
   "rig-reqwest?/native-tls",
   "rig-fastembed?/hf-hub-native-tls",
   "rig-helixdb?/native-tls",
+  "rig-timotheia?/native-tls",
   "rig-lancedb?/rig-native-tls",
   "rig-milvus?/native-tls",
   "rig-vectorize?/native-tls",
