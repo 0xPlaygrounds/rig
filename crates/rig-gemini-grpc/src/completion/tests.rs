@@ -86,7 +86,11 @@ fn rpc_errors_carry_the_code_and_its_verdict() {
         rig_core::error::ErrorReport::from(&bad).code.as_deref(),
         Some("INVALID_ARGUMENT")
     );
-    assert!(bad.to_string().contains("dims"), "{bad}");
+    assert!(
+        bad.provider_response_body()
+            .is_some_and(|body| body.contains("dims"))
+    );
+    assert!(!bad.to_string().contains("dims"), "{bad}");
     assert_eq!(bad.provider_response_status(), None);
 }
 
