@@ -419,3 +419,46 @@ fn a_typed_rubric_reaches_openai_and_null_content_stays_out() {
         Some(&json!([{"label":"0","description":"fine"},{"label":"1","description":"stop"}]))
     );
 }
+
+/// A reader by position and a reader by name must see the same level.
+#[test]
+fn a_returned_label_must_name_the_level_at_its_position() {
+    use crate::decision::ScoreLevel;
+    let named = ["simple", "overloaded"];
+    let levels = (0..).zip(named);
+    let labelled = levels.map(|(at, name)| ScoreLevel::new(at).with_label(name));
+    let labelled = [Question::score(
+        Some("q".into()),
+        "rate",
+        labelled.collect(),
+    )];
+    let numbered = vec![ScoreLevel::new(0), ScoreLevel::new(1)];
+    let numbered = [Question::score(Some("q".into()), "rate", numbered)];
+    let accepts = |questions: &[Question], first: Value, second: Value| {
+        let rows = json!([
+            {"value":0,"label":first,"probability":0.75},
+            {"value":1,"label":second,"probability":0.25}
+        ]);
+        let reply = json!({"answers":[
+            {"name":"q","type":"score","score":0.25,"probabilities":rows}
+        ]});
+        let bytes = serde_json::to_vec(&reply).expect("json");
+        let strict = super::decode_response(&bytes).expect("rows");
+        let strict = strict.checked(Some(questions), None).is_ok();
+        let partial = Decisions::decode_partial(questions, &bytes).expect("framing");
+        let partial = partial
+            .answers
+            .first()
+            .is_some_and(|row| row.result.is_ok());
+        assert_eq!(strict, partial, "one check serves both");
+        strict
+    };
+    assert!(accepts(&labelled, json!("simple"), json!("overloaded")));
+    assert!(!accepts(&labelled, json!("overloaded"), json!("simple")));
+    assert!(!accepts(&labelled, json!("simple"), json!("invented")));
+    assert!(!accepts(&labelled, json!("simple"), json!(1)));
+    // Nobody named these levels, so no name can contradict the question.
+    assert!(accepts(&numbered, json!("low"), json!("high")));
+    // The provider need not repeat the labels.
+    assert!(accepts(&labelled, Value::Null, Value::Null));
+}

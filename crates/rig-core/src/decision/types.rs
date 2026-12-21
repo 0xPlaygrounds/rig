@@ -788,7 +788,28 @@ impl Answer {
         if let Question::Choice { choices, .. } = question {
             self.normalize_booleans(choices)?;
         }
-        validate_answer(question, self)
+        validate_answer(question, self)?;
+        self.check_labels(question)
+    }
+
+    /// Retained rows may repeat the name of a level the caller labelled. Whoever
+    /// reads them by name must see the level that the typed distribution holds.
+    fn check_labels(&self, question: &Question) -> Result<(), ProviderError> {
+        let (Question::Score { levels, .. }, Self::Score { .. }) = (question, self) else {
+            return Ok(());
+        };
+        let rows = self.extra().get("probabilities").and_then(Value::as_array);
+        let differs = |row: &Value| {
+            let value = row.get("value").and_then(Value::as_i64);
+            let level = levels.iter().find(|level| Some(level.value) == value);
+            let asked = level.and_then(|level| level.label.as_deref());
+            let named = row.get("label").filter(|label| !label.is_null());
+            asked.is_some() && named.is_some_and(|label| label.as_str() != asked)
+        };
+        if rows.into_iter().flatten().any(differs) {
+            return invalid_answer("score label differs from the requested rubric");
+        }
+        Ok(())
     }
 
     fn normalize_booleans(&mut self, choices: &[ChoiceOption]) -> Result<(), ProviderError> {

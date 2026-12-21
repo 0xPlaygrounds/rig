@@ -125,7 +125,8 @@ impl Decisions {
 /// Rows prefer `level`, then `score`, then `value` for scores, and `choice`
 /// before `value` otherwise. `probabilities` rows, the form OpenAI sends, go by
 /// `value`, which no other alias may contradict, and stay in [`Answer::extra`]
-/// in the provider's order. Recognized answer and distribution members must
+/// in the provider's order. A `label` in a score row must match the one the
+/// question gave the level at its `value`. Recognized answer and distribution members must
 /// be unique. Refusals ignore distribution errors. Weights need not sum to
 /// one or favor the selected alternative.
 ///
