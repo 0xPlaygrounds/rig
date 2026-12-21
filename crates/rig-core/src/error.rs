@@ -269,6 +269,10 @@ impl From<&http_client::Error> for OperationalError {
 
 /// A serde-able error crossing a wire boundary.
 ///
+/// `Display` summarizes provider replies, even for legacy reports whose
+/// `message` includes a raw body. Use [`OperationalError`] for untrusted
+/// reports of other kinds. Fields, `Debug` and serialization are not redacted.
+///
 /// Field semantics:
 /// - `retryable` is the one policy signal; it is decided at conversion time
 ///   from the source's own classification (see [`retryable_status`]).
@@ -374,14 +378,7 @@ impl ErrorReport {
         if self.kind == ErrorKind::Cancelled {
             return FailureClass::Cancelled;
         }
-        let reply = self
-            .provider_response
-            .as_ref()
-            .map(|response| response.class_and_stamp(self.code.as_deref()));
-        self.class_for_reply(reply)
-    }
-
-    fn class_for_reply(&self, reply: Option<(FailureClass, bool)>) -> FailureClass {
+        let reply = self.provider_response.as_ref();
         let code = self.code.as_deref();
         let named = code.and_then(crate::provider_response::classify_code);
         let fits = |class: &FailureClass| class.is_transient() == self.retryable;
@@ -389,7 +386,7 @@ impl ErrorReport {
         if let Some(class) = named.filter(fits)
             && !self.retryable
             && (code == Some(crate::provider_response::CACHE_EXPIRED)
-                || reply.is_some_and(|(_, stamped)| stamped))
+                || reply.is_some_and(|r| r.code != self.code))
         {
             return class;
         }
@@ -404,7 +401,7 @@ impl ErrorReport {
                 .and_then(crate::provider_response::classify_status)
         };
         let class = reply
-            .map(|(class, _)| class)
+            .map(ProviderResponseError::failure_class)
             .filter(fits)
             .or_else(|| named.filter(fits))
             .or_else(|| by_status().filter(fits))
@@ -455,6 +452,9 @@ impl ErrorReport {
 
 impl fmt::Display for ErrorReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.kind == ErrorKind::ProviderResponse || self.provider_response.is_some() {
+            return OperationalError::from(self).fmt(f);
+        }
         f.write_str(&self.message)
     }
 }
@@ -718,15 +718,9 @@ impl fmt::Display for ProviderError {
             Self::Request(error) => write!(f, "RequestError: {error}"),
             Self::Response(message) => write!(f, "ResponseError: {message}"),
             Self::Provider(message) => write!(f, "ProviderError: {message}"),
-            Self::ProviderResponse(response) => write!(f, "ProviderResponseError: {response}"),
-            Self::InvalidAuthentication(response) => {
-                write!(f, "invalid authentication: {response}")
-            }
-            Self::CacheExpired { name, response } => write!(
-                f,
-                "cached content `{name}` is expired or was deleted: {}",
-                response.body
-            ),
+            Self::ProviderResponse(_)
+            | Self::InvalidAuthentication(_)
+            | Self::CacheExpired { .. } => OperationalError::from(self).fmt(f),
             Self::MismatchedDimensions {
                 provider,
                 requested,
@@ -737,7 +731,7 @@ impl fmt::Display for ProviderError {
                  model was created with {requested} dimensions; this provider does not resize \
                  embeddings"
             ),
-            Self::Relayed(report) => f.write_str(&report.message),
+            Self::Relayed(report) => report.fmt(f),
             Self::Truncated => {
                 f.write_str("ResponseError: the reply ended before the provider ended it")
             }
@@ -1110,9 +1104,7 @@ impl From<&ProviderError> for ErrorReport {
         match error {
             ProviderError::InvalidAuthentication(_) => {
                 report.refusal = false;
-                // The report still carries the reply's own code. Reuse the
-                // verdict from attachment instead of parsing the body again.
-                if report.class_for_reply(Some((class, false))) != FailureClass::Auth {
+                if report.failure_class() != FailureClass::Auth {
                     let stamp = match report.code.as_deref() {
                         Some(code) if code.eq_ignore_ascii_case("authentication_error") => {
                             "invalid_api_key"
@@ -1142,7 +1134,10 @@ impl ErrorReport {
 
     /// Fill missing fields without replacing a relayed report's own verdict.
     fn attach(&mut self, response: ProviderResponseError) -> FailureClass {
-        let class = response.class_filling_code(&mut self.code);
+        let class = response.failure_class();
+        if self.code.is_none() {
+            self.code.clone_from(&response.code);
+        }
         self.refusal |= class == FailureClass::Refusal;
         if self.http_status.is_none() {
             self.http_status = response.status.map(|status| status.as_u16());

@@ -36,9 +36,10 @@ pub enum Error {
     #[error("Http error: {0}")]
     Protocol(#[from] http::Error),
     /// Failed HTTP response preserving its status, body, and headers.
+    /// `Display` omits the body; use [`Self::non_success_body`] for diagnostics.
     /// Transport failures without a response use [`Self::Transient`],
     /// [`Self::Permanent`] or a protocol variant.
-    #[error("Invalid status code {status} with message: {body}")]
+    #[error("Invalid status code {status}")]
     InvalidStatusCodeWithDetails {
         /// The non-success status.
         status: StatusCode,

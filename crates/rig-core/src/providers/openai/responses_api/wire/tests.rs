@@ -362,7 +362,10 @@ async fn an_error_envelope_on_a_success_fails_the_xai_call() {
     .expect_err("an error envelope fails the call");
 
     assert!(
-        error.to_string().contains("no capacity"),
+        !error.to_string().contains("no capacity")
+            && error
+                .provider_response_body()
+                .is_some_and(|body| body.contains("no capacity")),
         "the provider's own message must survive: {error}"
     );
 }

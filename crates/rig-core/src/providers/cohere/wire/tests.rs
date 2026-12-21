@@ -147,11 +147,7 @@ fn an_error_body_with_a_success_status_fails_the_turn() {
             &body,
         )
         .expect_err("an error body fails the native turn");
-        assert_eq!(
-            native.to_string(),
-            format!("ProviderResponseError: {sent}"),
-            "{mode:?}"
-        );
+        assert_eq!(native.provider_response_body(), Some(sent), "{mode:?}");
         let compatibility = folded(&cohere().completion("command-a-03-2025"), mode, &body);
         assert!(
             matches!(compatibility, Err(ProviderError::Truncated)),

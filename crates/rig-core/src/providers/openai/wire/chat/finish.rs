@@ -26,10 +26,11 @@ pub(crate) fn provider_error_envelope(
         .then(|| ProviderError::from_provider_body(data))
 }
 
-/// The message the envelope `error` was made from states, for the reply's log.
+/// Keep the warning when the provider sent a message, never its text.
 pub(crate) fn envelope_message(error: &ProviderError) -> Option<String> {
     let body = error.provider_response_json().ok()??;
-    body.get("error")?.str("message").map(str::to_owned)
+    body.get("error")?.str("message")?;
+    Some(error.to_string())
 }
 
 /// `reason` in the dialect's documented vocabulary

@@ -232,9 +232,9 @@ pub enum PromptError {
 
     /// The final answer missed the run's output schema, as
     /// [`rig_core::tool::validate::validate`] checks it, once the
-    /// output-retry budget was spent. The message names the problems and the
-    /// answer's first 200 characters; the fields keep all of them.
-    #[error("{}", schema_mismatch_message(.output, .output_tool.as_deref(), .problems))]
+    /// output-retry budget was spent. `Display` counts problems; inspect the
+    /// fields for the answer, tool and potentially sensitive diagnostics.
+    #[error("the answer does not satisfy the output schema (problems: {})", .problems.len())]
     OutputSchemaMismatch {
         /// The whole answer: the text, or the output tool call's arguments,
         /// re-serialized from their parsed JSON (key order and spacing may
@@ -275,23 +275,6 @@ pub(crate) fn join_problems(problems: &[Problem]) -> String {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("; ")
-}
-
-fn schema_mismatch_message(
-    output: &str,
-    output_tool: Option<&str>,
-    problems: &[Problem],
-) -> String {
-    let problems = join_problems(problems);
-    let excerpt = match output.char_indices().nth(200) {
-        Some((end, _)) => format!("{}…", output.get(..end).unwrap_or_default()),
-        None => output.to_owned(),
-    };
-    let answer = match output_tool {
-        Some(name) => format!("the output tool `{name}` call"),
-        None => "the answer".to_owned(),
-    };
-    format!("{answer} does not satisfy the output schema ({problems}): {excerpt}")
 }
 
 /// A relayed failure is the report the origin sent.

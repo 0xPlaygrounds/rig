@@ -9,6 +9,7 @@
 use std::time::{Duration, SystemTime};
 
 use http::StatusCode;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::FailureClass;
@@ -17,11 +18,11 @@ use crate::error::FailureClass;
 /// Callers must supply the provider's actual payload, not a generated diagnostic.
 /// Serialization omits headers, route and scrubbed retry hints. Deserialization
 /// restores them as `None`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields, rename = "ProviderResponseErrorWire")]
+/// `Display` shows only the operational summary; read the fields for the
+/// full diagnostic. `Debug` and serialization still contain sensitive data.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderResponseError {
     /// HTTP status of the provider response, when it was captured alongside the body.
-    #[serde(default, with = "status_u16")]
     pub status: Option<StatusCode>,
     /// Raw response body as returned by the provider.
     pub body: String,
@@ -29,43 +30,52 @@ pub struct ProviderResponseError {
     /// No body bytes are retained in that case. False does not guarantee a
     /// complete read: truncation and read errors do not set this flag, and
     /// serialization omits it.
-    #[serde(skip)]
     pub body_stalled: bool,
     /// Transport request ID from response headers or SDK metadata, when captured.
     pub provider_request_id: Option<String>,
     /// Captured response headers, including rate-limit metadata. `None` means
     /// not captured, rather than an empty header set. Volatile transport
     /// headers are excluded from serialization to keep replay records stable.
-    #[serde(skip)]
     pub headers: Option<http::HeaderMap>,
-    /// The provider's own machine-readable code for the failure, when the
-    /// transport reported one apart from the body: a gRPC status code name
-    /// (`UNAVAILABLE`), an AWS exception type (`ThrottlingException`).
-    /// `None` when the reply carried only a status and a body.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The explicit transport code, or the machine code captured from the
+    /// original envelope. Clearing `body` does not discard it. Construct a new
+    /// reply for a different payload and use [`Self::with_code`] for overrides.
     pub code: Option<String>,
     /// Transport retry hint, used when neither a non-success status nor a
     /// known provider code decides; refusals are never retryable.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transient: Option<bool>,
     /// Whether the decoder marked this error a content refusal.
     /// [`Self::is_refusal`] also inspects the preserved body for provider
     /// content-refusal verdicts. Refusal content in a successful model answer
     /// is separate.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refusal: bool,
     /// The provider and request path the reply answered, when the operation
     /// records them for diagnostics (model listing does). Omitted during
     /// serialization.
-    #[serde(skip)]
     pub route: Option<Box<str>>,
     /// Pre-classified failure class preserved when `body` was scrubbed so
     /// status-only re-classification cannot promote a final 429 to retryable.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     scrubbed_class: Option<FailureClass>,
+    origin: Origin,
+    supplement: Option<FailureClass>,
     /// Only scrubbed replies need separate storage for a parsed hint.
-    #[serde(skip)]
     pub(crate) retry_after_hint: Option<Box<RetryAfter>>,
+}
+
+// A numeric code is a fallback status only when there is no transport
+// label. A transport label, in turn, cannot hide a final envelope verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Envelope,
+    Transport,
+    EnvelopeNotFound,
+    TransportNotFound,
+}
+
+impl Origin {
+    fn explicit(self) -> bool {
+        matches!(self, Self::Transport | Self::TransportNotFound)
+    }
 }
 
 /// An HTTP date keeps aging while the response body is pending.
@@ -84,13 +94,40 @@ impl ProviderResponseError {
     /// Preserve a provider error body that has no HTTP status (gRPC / SDK
     /// transports).
     pub fn without_status(body: impl Into<String>) -> Self {
+        Self::capture(body.into(), None, false)
+    }
+
+    fn capture(body: String, code: Option<String>, infer_status: bool) -> Self {
+        let doc = serde_json::from_str(&body).unwrap_or_default();
+        let mut env = delivered(&doc).unwrap_or_default();
+        env.content_filter = doc.get("contentFilter").is_some();
+        let number = env.http_status();
+        let status = number
+            .filter(|_| infer_status && env.nested)
+            .and_then(|s| StatusCode::from_u16(s).ok());
+        let origin = match (code.is_some(), matches!(number, Some(404 | 410))) {
+            (false, false) => Origin::Envelope,
+            (true, false) => Origin::Transport,
+            (false, true) => Origin::EnvelopeNotFound,
+            (true, true) => Origin::TransportNotFound,
+        };
+        let supplement = if env.is_refusal() {
+            Some(FailureClass::Refusal)
+        } else if code.is_some() {
+            env.name.and_then(classify_code)
+        } else {
+            number.and_then(classify_status)
+        };
+        let code = code.or_else(|| env.code());
         Self {
-            status: None,
-            body: body.into(),
+            status,
+            body,
             body_stalled: false,
             provider_request_id: None,
             headers: None,
-            code: None,
+            code,
+            origin,
+            supplement,
             transient: None,
             refusal: false,
             route: None,
@@ -128,10 +165,7 @@ impl ProviderResponseError {
     /// (`{"error":{"code":503}}`) records it as the status, as the same
     /// envelope on a non-success response would carry it.
     pub fn from_body(body: impl Into<String>) -> Self {
-        let mut reply = Self::without_status(body);
-        let status = reply.located(|envelope| envelope.http_status().filter(|_| envelope.nested));
-        reply.status = status.and_then(|status| StatusCode::from_u16(status).ok());
-        reply
+        Self::capture(body.into(), None, true)
     }
 
     /// Mark the reply as the provider's verdict on the content: a refusal,
@@ -151,7 +185,15 @@ impl ProviderResponseError {
 
     /// Attach the provider's own machine-readable code for the failure.
     pub fn with_code(mut self, code: Option<String>) -> Self {
-        self.code = reported(code);
+        let code = reported(code);
+        if code.is_none() && !self.origin.explicit() {
+            return self;
+        }
+        let captured = Self::capture(std::mem::take(&mut self.body), code, false);
+        self.body = captured.body;
+        self.code = captured.code;
+        self.origin = captured.origin;
+        self.supplement = captured.supplement;
         self
     }
 
@@ -179,16 +221,12 @@ impl ProviderResponseError {
         if let Some(class) = self.scrubbed_class {
             return class == FailureClass::Refusal;
         }
-        self.refusal_with(|| self.located(|env| env.is_refusal()))
-    }
-
-    fn refusal_with(&self, from_body: impl FnOnce() -> bool) -> bool {
         self.refusal
             || self
                 .code
                 .as_deref()
                 .and_then(refusal_code)
-                .unwrap_or_else(from_body)
+                .unwrap_or(self.supplement == Some(FailureClass::Refusal))
     }
 
     /// What this reply means, decided in this order: a refusal is
@@ -203,42 +241,19 @@ impl ProviderResponseError {
     /// that is not transient is [`FailureClass::ContextOverflow`] when the
     /// status is 413 or the body says the context is full.
     ///
-    /// The body is read on every call, so the same envelope gets the same
-    /// verdict from every decoder and transport, streamed or unary.
+    /// Codes and refusal signals are captured at construction. Wording-based
+    /// overflow and model diagnostics require the original text.
     pub fn failure_class(&self) -> FailureClass {
-        self.located(|env| self.classify(env))
-    }
-
-    /// Only a named code can stamp a class onto a report. Compare it
-    /// while the envelope's name is still borrowed.
-    pub(crate) fn class_and_stamp(&self, named: Option<&str>) -> (FailureClass, bool) {
-        self.located(|env| {
-            let original = self.code.as_deref().or(env.name);
-            (self.classify(env), named.is_some() && named != original)
-        })
-    }
-
-    /// Fill an absent report code from the same reading of the body.
-    pub(crate) fn class_filling_code(&self, code: &mut Option<String>) -> FailureClass {
-        self.located(|env| {
-            if code.is_none() {
-                *code = self.code.clone().or_else(|| env.code());
-            }
-            self.classify(env)
-        })
-    }
-
-    fn classify(&self, env: &Envelope<'_>) -> FailureClass {
         if let Some(class) = self.scrubbed_class {
             return class;
         }
-        if self.refusal_with(|| env.is_refusal()) {
+        if self.is_refusal() {
             return FailureClass::Refusal;
         }
         // Even an unknown transport label hides the envelope code, except
         // that a spent quota or overflow wins over a transient label.
-        let body = env.name.and_then(classify_code);
-        let named = self.code.as_deref().map_or(body, classify_code);
+        let body = self.supplement.filter(|_| self.origin.explicit());
+        let named = self.code.as_deref().and_then(classify_code);
         let decisive = [named, body]
             .into_iter()
             .flatten()
@@ -251,9 +266,8 @@ impl ProviderResponseError {
                 .filter(|class| class.is_transient() == by_status.is_transient())
                 .unwrap_or(by_status)
         } else {
-            let number = env.http_status().filter(|_| self.code.is_none());
             named
-                .or_else(|| number.and_then(classify_status))
+                .or_else(|| self.supplement.filter(|_| !self.origin.explicit()))
                 .or_else(|| (self.transient == Some(true)).then_some(FailureClass::Transport))
                 .unwrap_or(FailureClass::Final)
         };
@@ -265,11 +279,13 @@ impl ProviderResponseError {
             return FailureClass::ContextOverflow;
         }
         let not_found = crate::error::is_not_found_signal(
-            self.status
-                .map(|s| s.as_u16())
-                .or_else(|| env.http_status()),
-            self.code.as_deref().or(env.name),
-        );
+            self.status.map(|s| s.as_u16()),
+            self.code.as_deref(),
+        ) || (self.status.is_none()
+            && matches!(
+                self.origin,
+                Origin::EnvelopeNotFound | Origin::TransportNotFound
+            ));
         if matches!(class, FailureClass::Final | FailureClass::Auth)
             && self.code.as_deref() != Some(CACHE_EXPIRED)
             && crate::error::says_model_unavailable(&self.body, not_found)
@@ -283,9 +299,7 @@ impl ProviderResponseError {
     /// names: its first nonempty string `code`, `status` or `type`, or else
     /// its numeric code in decimal (`"429"`).
     pub fn machine_code(&self) -> Option<String> {
-        self.code
-            .clone()
-            .or_else(|| self.located(|envelope| envelope.code()))
+        self.code.clone()
     }
 
     /// The error the body's envelope holds, as `{"error": ...}`, or the
@@ -296,14 +310,6 @@ impl ProviderResponseError {
             return Some(serde_json::json!({ "error": error }));
         }
         is_error_event(&doc).then_some(doc)
-    }
-
-    /// A missing envelope still leaves the transport fields to classify.
-    fn located<T>(&self, f: impl FnOnce(&Envelope<'_>) -> T) -> T {
-        let doc = serde_json::from_str(&self.body).unwrap_or_default();
-        let mut env = delivered(&doc).unwrap_or_default();
-        env.content_filter = doc.get("contentFilter").is_some();
-        f(&env)
     }
 
     /// Attach the transport request id the failed response reported.
@@ -321,41 +327,69 @@ impl ProviderResponseError {
 
 impl std::fmt::Display for ProviderResponseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.status {
-            Some(status) => write!(f, "status {status}: {}", self.body)?,
-            None => write!(f, "{}", self.body)?,
-        }
-        // The id support asks for belongs in the message a caller logs.
-        if let Some(request_id) = &self.provider_request_id {
-            write!(f, " (request id: {request_id})")?;
-        }
-        if let Some(route) = &self.route {
-            write!(f, " [{route}]")?;
-        }
-        Ok(())
+        crate::error::OperationalError::from(self).fmt(f)
     }
 }
 
 impl std::error::Error for ProviderResponseError {}
 
-mod status_u16 {
-    use http::StatusCode;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+// Preserve the existing wire shape: an envelope code travels in its body,
+// not as an explicit override. After removal carry the code separately.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderResponseErrorWire<S> {
+    status: Option<u16>,
+    body: S,
+    provider_request_id: Option<S>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<S>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transient: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    refusal: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scrubbed_class: Option<FailureClass>,
+}
 
-    pub(super) fn serialize<S: Serializer>(
-        status: &Option<StatusCode>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        status.map(|status| status.as_u16()).serialize(serializer)
+impl Serialize for ProviderResponseError {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Both fields are publicly mutable. Elide a code only when the
+        // body on the wire can still supply it.
+        let doc = serde_json::from_str(&self.body).unwrap_or_default();
+        let envelope = delivered(&doc);
+        let code = self.code.as_deref().filter(|_| {
+            self.origin.explicit() || envelope.as_ref().and_then(Envelope::code) != self.code
+        });
+        ProviderResponseErrorWire {
+            status: self.status.map(|s| s.as_u16()),
+            body: self.body.as_str(),
+            provider_request_id: self.provider_request_id.as_deref(),
+            code,
+            transient: self.transient,
+            refusal: self.refusal,
+            scrubbed_class: self.scrubbed_class.or_else(|| {
+                (envelope.is_none() && self.supplement.is_some()).then(|| self.failure_class())
+            }),
+        }
+        .serialize(serializer)
     }
+}
 
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<StatusCode>, D::Error> {
-        Option::<u16>::deserialize(deserializer)?
-            .map(StatusCode::from_u16)
-            .transpose()
-            .map_err(D::Error::custom)
+impl<'de> Deserialize<'de> for ProviderResponseError {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = ProviderResponseErrorWire::deserialize(deserializer)?;
+        Ok(Self {
+            status: wire
+                .status
+                .map(StatusCode::from_u16)
+                .transpose()
+                .map_err(serde::de::Error::custom)?,
+            provider_request_id: wire.provider_request_id,
+            transient: wire.transient,
+            refusal: wire.refusal,
+            scrubbed_class: wire.scrubbed_class,
+            ..Self::capture(wire.body, wire.code, false)
+        })
     }
 }
 

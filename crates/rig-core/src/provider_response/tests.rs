@@ -185,10 +185,9 @@ fn retry_after_headers() -> http::HeaderMap {
 }
 
 /// The transport id stamps onto the preserved response, so
-/// status, body and id all stay recoverable and the id appears in the
-/// logged message.
+/// status, body and id all stay recoverable without logging the id.
 #[test]
-fn stamping_a_request_id_keeps_status_body_and_names_the_id() {
+fn stamping_a_request_id_keeps_status_body_and_id_private() {
     let error = crate::error::ProviderError::from_http_response(
         StatusCode::NOT_FOUND,
         r#"{"error":"nope"}"#,
@@ -205,8 +204,8 @@ fn stamping_a_request_id_keeps_status_body_and_names_the_id() {
     assert_eq!(error.provider_response_body(), Some(r#"{"error":"nope"}"#));
     assert_eq!(error.provider_request_id(), Some("req_abc"));
     assert!(
-        error.to_string().contains("request id: req_abc"),
-        "the id support asks for appears in the message: {error}"
+        !error.to_string().contains("req_abc"),
+        "request id in display: {error}"
     );
 }
 
@@ -319,10 +318,7 @@ fn display_goldens_for_error_shapes() {
         r#"{"error":"nope"}"#,
     )
     .with_provider_request_id(Some("req_abc".to_string()));
-    assert_eq!(
-        with_id.to_string(),
-        r#"ProviderResponseError: status 404 Not Found: {"error":"nope"} (request id: req_abc)"#
-    );
+    assert_eq!(with_id.to_string(), "provider_response (final) [HTTP 404]");
 
     let without_id = crate::error::ProviderError::from_http_response(
         StatusCode::NOT_FOUND,
@@ -330,7 +326,7 @@ fn display_goldens_for_error_shapes() {
     );
     assert_eq!(
         without_id.to_string(),
-        r#"ProviderResponseError: status 404 Not Found: {"error":"nope"}"#
+        "provider_response (final) [HTTP 404]"
     );
 
     // A response-less transport failure is a transport error, and says so.
@@ -338,16 +334,13 @@ fn display_goldens_for_error_shapes() {
         crate::error::ProviderError::from_transport_error(crate::http_client::Error::StreamEnded);
     assert_eq!(dropped.to_string(), "HttpError: Stream ended");
 
-    // The transport's own rejection text names the status and body.
+    // The transport's own rejection text names only the status.
     let details = crate::http_client::Error::InvalidStatusCodeWithDetails {
         status: StatusCode::NOT_FOUND,
         body: "x".to_string(),
         headers: http::HeaderMap::new(),
     };
-    assert_eq!(
-        details.to_string(),
-        "Invalid status code 404 Not Found with message: x"
-    );
+    assert_eq!(details.to_string(), "Invalid status code 404 Not Found");
 
     // Capturing headers must never change the text a caller logs.
     for build in [

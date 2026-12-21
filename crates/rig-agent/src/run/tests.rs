@@ -980,7 +980,10 @@ fn a_malformed_output_tool_call_is_not_the_runs_output() {
     let error = run
         .next_step()
         .expect_err("malformed output arguments fail the run");
-    assert!(error.to_string().contains("not a JSON object"), "{error}");
+    assert!(matches!(
+        &error, PromptError::OutputSchemaMismatch { problems, output, .. }
+            if output == "{\"x\":" && problems.iter().any(|p| p.what.contains("not a JSON object"))
+    ));
 }
 
 #[test]
@@ -2442,9 +2445,9 @@ fn a_schema_run_fails_on_an_answer_that_misses_the_schema() {
     step_turn(&mut run, text_turn(&long_answer));
     let error = run.next_step().expect_err("mistyped field");
     let message = error.to_string();
-    assert!(
-        message.ends_with('…') && message.chars().count() < 400,
-        "{message}"
+    assert_eq!(
+        message,
+        "the answer does not satisfy the output schema (problems: 1)"
     );
     let (output, _, problems, chat_history) = expect_mismatch(error);
     assert_eq!(output, long_answer);

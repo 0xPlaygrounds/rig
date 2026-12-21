@@ -335,7 +335,10 @@ fn an_error_record_fails_and_a_cut_stream_is_truncated() {
     )
     .expect_err("the error fails the reply");
     assert!(
-        error.to_string().contains("unexpectedly stopped"),
+        !error.to_string().contains("unexpectedly stopped")
+            && error
+                .provider_response_body()
+                .is_some_and(|body| body.contains("unexpectedly stopped")),
         "{error}"
     );
 
