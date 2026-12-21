@@ -58,10 +58,7 @@ use std::{
 
 use serde_json::{Map, Number, Value};
 
-use crate::{
-    json_utils::compare_numbers,
-    tool::decode::{Whole, whole},
-};
+use crate::json_utils::{NotInteger, compare_numbers, whole};
 
 /// Where a value does not fit a schema, and how.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -470,10 +467,7 @@ fn closest(
 }
 
 fn count_limit(schema: &Map<String, Value>, key: &str) -> Option<u64> {
-    match schema.get(key).and_then(Value::as_number).and_then(whole) {
-        Some(Whole::Unsigned(limit)) => Some(limit),
-        _ => None,
-    }
+    whole(schema.get(key)?.as_number()?).ok()?.try_into().ok()
 }
 
 /// Checks a length, in `unit`s, against `schema`'s `min` and `max` keywords.
@@ -538,7 +532,7 @@ fn check_bounds(
 fn fits_type(types: &Value, value: Target<'_>) -> bool {
     let is = |name: &str| match name {
         "string" => matches!(value, Target::Value(Value::String(_))),
-        "integer" => matches!(value, Target::Value(Value::Number(n)) if whole(n).is_some()),
+        "integer" => matches!(value, Target::Value(Value::Number(n)) if whole(n).is_ok()),
         "number" => matches!(value, Target::Value(Value::Number(_))),
         "boolean" => matches!(value, Target::Value(Value::Bool(_))),
         "array" => matches!(value, Target::Value(Value::Array(_))),
@@ -589,16 +583,11 @@ fn kind(value: Target<'_>, integer: bool) -> &'static str {
         Target::Object(_) | Target::Value(Value::Object(_)) => "an object",
         Target::Value(Value::Null) => "null",
         Target::Value(Value::Bool(_)) => "a boolean",
-        Target::Value(Value::Number(number))
-            if number.as_f64().is_some_and(|n| n.fract() == 0.0) =>
-        {
-            if integer && whole(number).is_none() {
-                "a number out of an integer's range"
-            } else {
-                "a number"
-            }
-        }
-        Target::Value(Value::Number(_)) => "a number with a fraction",
+        Target::Value(Value::Number(number)) => match whole(number) {
+            Err(NotInteger::Fraction) => "a number with a fraction",
+            Err(NotInteger::OutOfRange) if integer => "a number out of an integer's range",
+            _ => "a number",
+        },
         Target::Value(Value::String(_)) => "a string",
         Target::Value(Value::Array(_)) => "an array",
     }

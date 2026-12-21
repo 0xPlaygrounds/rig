@@ -6,7 +6,30 @@ use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::sync::LazyLock;
 
-use crate::tool::decode::{Whole, whole};
+pub(crate) enum NotInteger {
+    Fraction,
+    OutOfRange,
+}
+
+/// The integer a signed or unsigned 64-bit field can hold, without rounding.
+pub(crate) fn whole(number: &serde_json::Number) -> Result<i128, NotInteger> {
+    let value = if let Some(value) = number.as_i128() {
+        value
+    } else if holds_literals() {
+        Literal::new(&number.to_string()).integer()?
+    } else {
+        // A saturating cast to either i128 endpoint fails the narrower check.
+        let float = number.as_f64().ok_or(NotInteger::OutOfRange)?;
+        if float.fract() != 0.0 {
+            return Err(NotInteger::Fraction);
+        }
+        float as i128
+    };
+    (i128::from(i64::MIN)..=i128::from(u64::MAX))
+        .contains(&value)
+        .then_some(value)
+        .ok_or(NotInteger::OutOfRange)
+}
 
 /// The numeric order of two JSON numbers, exact: integers compare as
 /// integers and an integer against a float rounds neither, so `5` equals
@@ -16,12 +39,7 @@ pub(crate) fn compare_numbers(a: &serde_json::Number, b: &serde_json::Number) ->
     if holds_literals() {
         return Some(compare_literals(&a.to_string(), &b.to_string()));
     }
-    let integer = |n: &serde_json::Number| {
-        n.as_i64()
-            .map(i128::from)
-            .or_else(|| n.as_u64().map(i128::from))
-    };
-    match (integer(a), integer(b)) {
+    match (a.as_i128(), b.as_i128()) {
         (Some(a), Some(b)) => Some(a.cmp(&b)),
         (Some(a), None) => compare_integer_float(a, b.as_f64()?),
         (None, Some(b)) => compare_integer_float(b, a.as_f64()?).map(Ordering::reverse),
@@ -41,6 +59,7 @@ fn holds_literals() -> bool {
 /// A JSON number literal as `sign * 0.digits * 10^(exponent + shift)`.
 /// `digits` has no leading or trailing zero, so one value has one form. The
 /// exponent stays text, since a literal's can be any length.
+#[derive(Default)]
 struct Literal<'a> {
     sign: i8,
     exponent_sign: i128,
@@ -72,6 +91,25 @@ impl<'a> Literal<'a> {
             },
             digits: digits.trim_end_matches('0').to_owned(),
         }
+    }
+
+    fn integer(&self) -> Result<i128, NotInteger> {
+        if self.sign == 0 {
+            return Ok(0);
+        }
+        // Measure the exponent against zero with the same bound as comparison.
+        // The last digit is nonzero, so a negative scale always means a fraction.
+        let width = self.exponent_gap(&Self::default()) + self.shift;
+        let scale = width - self.digits.len() as i128;
+        if scale < 0 {
+            return Err(NotInteger::Fraction);
+        }
+        // Even u64::MAX has only 20 digits, so the product fits in i128.
+        if width > 20 {
+            return Err(NotInteger::OutOfRange);
+        }
+        let digits: i128 = self.digits.parse().map_err(|_| NotInteger::OutOfRange)?;
+        Ok(i128::from(self.sign) * digits * 10_i128.pow(scale as u32))
     }
 
     /// This exponent's signed decimal digits, left-padded to `width`.
@@ -528,16 +566,15 @@ pub fn parse_partial_arguments(text: &str) -> serde_json::Map<String, serde_json
     {
         return object;
     }
-    let cut = without_partial_escape(&repaired);
+    let cut = repaired.as_ref();
     parse_partial_object(cut)
         .or_else(|| (cut != text).then(|| parse_partial_object(text)).flatten())
         .unwrap_or_default()
 }
 
-/// `text` with raw control characters inside strings escaped and each
-/// backslash that starts no valid escape doubled, as models sometimes write
-/// them. Borrows `text` without allocating when no repair is needed.
-fn repair_json(text: &str) -> Cow<'_, str> {
+/// Escape raw controls and double invalid backslashes in strings. An
+/// unfinished Unicode escape cuts the borrowed prefix short.
+fn repair_json(mut text: &str) -> Cow<'_, str> {
     use std::fmt::Write as _;
     let mut repaired = None;
     let mut from = 0;
@@ -551,12 +588,16 @@ fn repair_json(text: &str) -> Cow<'_, str> {
             continue;
         }
         if c == '\\' {
-            // A trailing backslash may begin an escape the next fragment ends.
-            match text.as_bytes().get(at + 1) {
-                None | Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' | b'u') => {
+            match text.as_bytes().get(at + 1..).unwrap_or_default() {
+                [] | [b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't', ..] => continue,
+                [b'u', tail @ ..] if tail.iter().take(4).all(u8::is_ascii_hexdigit) => {
+                    if tail.len() < 4 {
+                        text = text.get(..at).unwrap_or_default();
+                        break;
+                    }
                     continue;
                 }
-                Some(_) => quote = Quote::Inside,
+                _ => quote = Quote::Inside,
             }
         } else if !c.is_control() {
             continue;
@@ -579,26 +620,6 @@ fn repair_json(text: &str) -> Cow<'_, str> {
     };
     out.push_str(text.get(from..).unwrap_or_default());
     Cow::Owned(out)
-}
-
-/// `text` without a `\u` escape its end cuts short, which would otherwise
-/// cost the whole string it ends.
-fn without_partial_escape(text: &str) -> &str {
-    let digits = text
-        .bytes()
-        .rev()
-        .take(3)
-        .take_while(u8::is_ascii_hexdigit)
-        .count();
-    let Some(prefix) = text
-        .get(..text.len() - digits)
-        .and_then(|s| s.strip_suffix("\\u"))
-    else {
-        return text;
-    };
-    // An odd run escapes the backslash itself.
-    let escaping = prefix.bytes().rev().take_while(|&b| b == b'\\').count();
-    if escaping % 2 == 0 { prefix } else { text }
 }
 
 /// Deserializes `T`, mapping an explicit `null` to `T::default()`.
@@ -837,10 +858,7 @@ impl Lenient for serde_json::Value {
 
     fn as_u64_lenient(&self) -> Option<u64> {
         match self {
-            serde_json::Value::Number(number) => match whole(number)? {
-                Whole::Unsigned(unsigned) => Some(unsigned),
-                Whole::Signed(_) => None,
-            },
+            serde_json::Value::Number(number) => whole(number).ok()?.try_into().ok(),
             serde_json::Value::String(text) => text.trim().parse().ok(),
             _ => None,
         }
