@@ -29,7 +29,8 @@ mod retry;
 pub(crate) use rate_limits::rfc3339;
 pub use rate_limits::{Allowance, RateLimits};
 pub(crate) use retry::{
-    CONTEXT_OVERFLOW, is_not_found_signal, says_context_overflow, says_model_unavailable,
+    CONTEXT_OVERFLOW, context_overflow_lower, is_not_found_signal, model_unavailable_lower,
+    says_context_overflow, says_model_unavailable,
 };
 
 /// What a failure means for whoever decides what to do next: retry, wait,
@@ -1202,7 +1203,8 @@ impl From<ToolExecutionError> for ErrorReport {
 ///
 /// An [`ErrorKind::Tool`] report keeps its tool kind; other kinds map to the
 /// closest [`ToolErrorKind`]. Retryability, code, HTTP status, and refusal are
-/// copied, the message is model-visible, and the report is the `source()`.
+/// copied, the report's `Display` is model-visible, and the original report
+/// is the `source()` on native targets.
 impl From<ErrorReport> for ToolExecutionError {
     fn from(report: ErrorReport) -> Self {
         let kind = match report.kind {
@@ -1222,9 +1224,9 @@ impl From<ErrorReport> for ToolExecutionError {
             | ErrorKind::Other => ToolErrorKind::Other,
         };
         let mut error = if report.refusal {
-            ToolExecutionError::refused(report.message.clone())
+            ToolExecutionError::refused(report.to_string())
         } else {
-            ToolExecutionError::new(kind, report.message.clone())
+            ToolExecutionError::new(kind, report.to_string())
         }
         .with_retryable(report.retryable);
         if let Some(code) = &report.code {

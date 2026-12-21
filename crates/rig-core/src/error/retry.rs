@@ -176,7 +176,10 @@ pub(crate) fn is_not_found_signal(status: Option<u16>, code: Option<&str>) -> bo
 /// Whether `text`, in any case, says the requested model is invalid, retired,
 /// or unavailable.
 pub(crate) fn says_model_unavailable(text: &str, not_found: bool) -> bool {
-    let text = text.to_ascii_lowercase();
+    model_unavailable_lower(&text.to_ascii_lowercase(), not_found)
+}
+
+pub(crate) fn model_unavailable_lower(text: &str, not_found: bool) -> bool {
     MODEL_UNAVAILABLE.iter().any(|phrase| text.contains(phrase))
         || (not_found && text.contains("model"))
 }
@@ -184,23 +187,17 @@ pub(crate) fn says_model_unavailable(text: &str, not_found: bool) -> bool {
 /// Whether `text`, in any case, says the context is full, less rate limits
 /// that happen to mention tokens.
 pub(crate) fn says_context_overflow(text: &str) -> bool {
-    let text = text.to_ascii_lowercase();
-    says_overflow(&text) && !says_rate_limit(&text)
+    context_overflow_lower(&text.to_ascii_lowercase())
 }
 
-/// Whether lower-case `text` says the context is full.
-fn says_overflow(text: &str) -> bool {
-    OVERFLOW.iter().any(|phrase| text.contains(phrase))
-        || (text.contains("input token count") && text.contains("exceeds the maximum"))
-}
-
-/// Whether lower-case `text` is a rate limit or an outage whose words also
-/// match [`OVERFLOW`].
-fn says_rate_limit(text: &str) -> bool {
-    text.starts_with("throttling error:")
-        || text.starts_with("service unavailable:")
-        || text.contains("rate limit")
-        || text.contains("too many requests")
+pub(crate) fn context_overflow_lower(text: &str) -> bool {
+    let overflow = OVERFLOW.iter().any(|phrase| text.contains(phrase))
+        || (text.contains("input token count") && text.contains("exceeds the maximum"));
+    overflow
+        && !text.starts_with("throttling error:")
+        && !text.starts_with("service unavailable:")
+        && !text.contains("rate limit")
+        && !text.contains("too many requests")
 }
 
 /// `secs` as a duration, when it is a sane one.

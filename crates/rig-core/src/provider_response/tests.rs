@@ -1082,3 +1082,83 @@ fn classify_provider_code_reuses_canonical_tables_case_insensitively() {
         assert_eq!(classify_provider_code(unknown), None, "{unknown}");
     }
 }
+
+#[test]
+fn envelope_facts_freeze_only_when_the_wire_would_change_the_verdict() {
+    for (body, frozen) in [
+        (r#"{"type":"error","code":503}"#, true),
+        (r#"{"type":"error","code":"server_error"}"#, false),
+    ] {
+        let mut reply = ProviderResponseError::without_status(body);
+        reply.body.clear();
+        assert!(!reply.is_scrubbed());
+        let stored = serde_json::to_value(&reply).expect("encode");
+        let restored: ProviderResponseError = serde_json::from_value(stored).expect("decode");
+        assert_eq!(restored.failure_class(), FailureClass::Overloaded);
+        assert_eq!(restored.is_scrubbed(), frozen);
+    }
+}
+
+#[test]
+fn redaction_preserves_wording_in_context_even_with_a_competing_code() {
+    for (body, label, status, expected) in [
+        (
+            r#"{"error":{"code":"context_length_exceeded"}}"#,
+            Some("invalid_prompt"),
+            None,
+            FailureClass::ContextOverflow,
+        ),
+        (
+            r#"{"error":{"code":"context_length_exceeded","message":"rate limit"}}"#,
+            Some("invalid_prompt"),
+            None,
+            FailureClass::Final,
+        ),
+        (
+            "prompt too long",
+            None,
+            Some(StatusCode::TOO_MANY_REQUESTS),
+            FailureClass::RateLimited,
+        ),
+        ("prompt too long", None, None, FailureClass::ContextOverflow),
+        (
+            "the provided model identifier is invalid",
+            None,
+            None,
+            FailureClass::ModelUnavailable,
+        ),
+        (
+            "missing model",
+            None,
+            Some(StatusCode::NOT_FOUND),
+            FailureClass::ModelUnavailable,
+        ),
+        (
+            "missing model",
+            None,
+            Some(StatusCode::BAD_REQUEST),
+            FailureClass::Final,
+        ),
+    ] {
+        let mut reply =
+            ProviderResponseError::without_status(body).with_code(label.map(str::to_owned));
+        assert_eq!(
+            reply.clone().with_status(status).failure_class(),
+            expected,
+            "{body}"
+        );
+        reply.body.clear();
+        let reply = reply.with_status(status);
+        assert_eq!(reply.failure_class(), expected, "{body}");
+        let wire = serde_json::to_value(&reply).expect("serialize");
+        let back: ProviderResponseError = serde_json::from_value(wire).expect("read");
+        assert_eq!(back.failure_class(), expected, "{body}");
+        assert_eq!(
+            crate::ProviderError::ProviderResponse(back)
+                .report()
+                .failure_class(),
+            expected,
+            "{body}"
+        );
+    }
+}

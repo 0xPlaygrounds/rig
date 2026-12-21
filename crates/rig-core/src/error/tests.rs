@@ -1189,3 +1189,21 @@ fn operational_error_projects_provider_http_and_legacy_relays_without_content() 
     );
     assert_eq!(op_old, op_left);
 }
+
+#[test]
+fn envelope_facts_tool_feedback_does_not_replay_legacy_report_prose() {
+    for refused in [false, true] {
+        let mut report = ErrorReport::new(ErrorKind::ProviderResponse, "SYNTH_LEGACY_BODY")
+            .with_http_status(429)
+            .with_code("insufficient_quota");
+        report.refusal = refused;
+        let tool = ToolExecutionError::from(report.clone());
+        #[cfg(not(target_family = "wasm"))]
+        assert_eq!(tool.downcast_ref::<ErrorReport>(), Some(&report));
+        assert_eq!(tool.is_refusal(), refused);
+        assert_eq!(tool.code(), report.code.as_deref());
+        assert_eq!(tool.message(), report.to_string());
+        assert_eq!(tool.model_feedback(), Some(tool.message()));
+        assert!(!tool.to_string().contains("SYNTH_LEGACY_BODY"));
+    }
+}

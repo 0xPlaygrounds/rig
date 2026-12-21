@@ -2086,6 +2086,6 @@ fn a_relayed_provider_failure_never_prints_its_legacy_body() {
     for tool in [false, true] {
         let (failed, text) = super::answer(Some(&Err(report.clone())), tool);
         assert!(failed);
-        assert!(!text.expect("failure").contains("SYNTHETIC_BODY"));
+        assert!(text.is_some_and(|text| !text.contains("SYNTHETIC_BODY")));
     }
 }

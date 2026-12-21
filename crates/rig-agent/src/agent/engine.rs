@@ -1110,16 +1110,15 @@ async fn run_single_tool(
     // (format 5): the hooks see it on the event, the dispatch carries it to the
     // tool's sink, and what the tool published comes back the same way.
     let inbound = runner.stage.tool_context.for_dispatch();
-    let (scope, denied) = match DispatchScope::open(runner, ctx, kind, Some((call_id, &inbound)))
-        .await
-    {
-        Ok(scope) => (scope, None),
-        Err((_, report)) if report.kind == ErrorKind::Cancelled => return Err(report),
-        Err((scope, report)) => {
-            tracing::info!(tool_name = tool_name, reason = %report, "Tool call rejected");
-            (scope, Some(report))
-        }
-    };
+    let (scope, denied) =
+        match DispatchScope::open(runner, ctx, kind, Some((call_id, &inbound))).await {
+            Ok(scope) => (scope, None),
+            Err((_, report)) if report.kind == ErrorKind::Cancelled => return Err(report),
+            Err((scope, report)) => {
+                tracing::info!(tool_name = tool_name, reason = %report, "Tool call rejected");
+                (scope, Some(report))
+            }
+        };
     let mut published: Option<crate::tool::ToolContext> = None;
     let mut executed = false;
     let tool_entry = tool_snapshot.get(tool_name);

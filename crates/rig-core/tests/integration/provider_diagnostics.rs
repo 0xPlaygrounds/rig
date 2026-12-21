@@ -180,3 +180,61 @@ fn redaction_and_explicit_code_edits_reach_the_wire() -> anyhow::Result<()> {
     ensure!(back.code == reply.code && back.is_refusal());
     Ok(())
 }
+
+const QUOTA: &str = r#"{"error":{"code":"insufficient_quota"}}"#;
+
+#[test]
+fn envelope_facts_preserve_final_even_when_label_rules_out_refusal() {
+    let reply = ProviderResponseError::without_status(
+        r#"{"error":{"code":"invalid_prompt","message":"content exists risk"}}"#,
+    );
+    assert!(reply.is_refusal());
+    let overridden = reply.with_code(Some("server_error".into()));
+    assert_eq!(overridden.failure_class(), FailureClass::Final);
+}
+
+#[test]
+fn envelope_facts_survive_public_transport_edit() -> anyhow::Result<()> {
+    let mut reply = ProviderResponseError::new(StatusCode::TOO_MANY_REQUESTS, QUOTA);
+    reply.code = Some("server_error".into());
+    let back: ProviderResponseError = serde_json::from_value(serde_json::to_value(&reply)?)?;
+    ensure!(reply.failure_class() == back.failure_class());
+    ensure!(reply.failure_class() == FailureClass::Final);
+    Ok(())
+}
+
+fn check_redacted(mut reply: ProviderResponseError, class: FailureClass) -> anyhow::Result<()> {
+    let code = reply.machine_code();
+    reply.body = r#"{"error":"redacted"}"#.into();
+    ensure!(reply.failure_class() == class);
+    let back: ProviderResponseError = serde_json::from_value(serde_json::to_value(&reply)?)?;
+    ensure!(back.failure_class() == class);
+    ensure!(back.machine_code() == code);
+    let report = ProviderError::ProviderResponse(back).report();
+    ensure!(report.failure_class() == class && report.retryable == class.is_transient());
+    ensure!(report.code == code);
+    Ok(())
+}
+
+#[test]
+fn envelope_facts_preserve_numeric_fallback_after_redaction() -> anyhow::Result<()> {
+    check_redacted(
+        ProviderResponseError::without_status(r#"{"type":"error","code":503}"#),
+        FailureClass::Overloaded,
+    )
+}
+
+#[test]
+fn envelope_facts_preserve_quota_despite_override_after_redaction() -> anyhow::Result<()> {
+    let mut reply = ProviderResponseError::new(StatusCode::TOO_MANY_REQUESTS, QUOTA);
+    for cleared in [false, true] {
+        if cleared {
+            reply.body.clear();
+        }
+        let overridden = reply.clone().with_code(Some("server_error".into()));
+        ensure!(overridden.failure_class() == FailureClass::Final);
+        ensure!(overridden.machine_code().as_deref() == Some("server_error"));
+        check_redacted(overridden, FailureClass::Final)?;
+    }
+    Ok(())
+}
