@@ -19,8 +19,8 @@ pub const DEFAULT_CLOSE_WAIT: Duration = Duration::from_secs(10);
 /// Maximum number of unacknowledged receipted commands kept in flight at once.
 pub const MAX_PENDING_RECEIPTS: usize = 256;
 
-/// Monotonic identifier assigned to a live control command and correlated with
-/// provider acknowledgments (`client_event_id`) and refusals.
+/// Monotonic identifier for a live control command. A provider acknowledgment
+/// can identify the command only when the provider echoes its wire id.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct CommandId(NonZeroU64);
 
@@ -30,7 +30,8 @@ impl CommandId {
     /// Built-in machines refuse receipted controls unless their ids strictly
     /// increase in send-queue order, even after receipt settlement or eviction.
     /// Queuing a raw id advances automatic allocation past it. Queuing the
-    /// maximum id exhausts the session's receipted commands.
+    /// maximum id exhausts the session's receipted commands. GPT Live
+    /// includes error-only Responses items in this same sequence.
     #[must_use]
     pub const fn new(raw: NonZeroU64) -> Self {
         Self(raw)
@@ -600,7 +601,8 @@ pub struct LiveOptions {
     /// receipt is forgotten without notification. Timed entries never roll off.
     /// Deadlines apply only while the session is running. A fatal provider
     /// error refuses outstanding commands. On orderly close or link failure,
-    /// stop waiting for receipts when the session ends.
+    /// stop waiting for receipts when the session ends. A timeout does not
+    /// establish whether the provider processed the command.
     pub receipt_deadline: Option<Duration>,
     /// Policy deciding which provider errors the session survives.
     pub error_policy: ErrorPolicy,

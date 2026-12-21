@@ -117,7 +117,7 @@ async fn responses_backend_tool_round_routes_via_response_item_create_without_de
         // ToolResult MUST be sent as `response.item.create` (NOT commentary!)
         .expect(json!({
             "type": "response.item.create",
-            "client_event_id": "c-1",
+            "event_id":"c-1",
             "item": {
                 "type": "function_call_output",
                 "call_id": "fc_save_1",
@@ -125,13 +125,12 @@ async fn responses_backend_tool_round_routes_via_response_item_create_without_de
             }
         }))
         .send([json!({
-            "type": "response.item.created",
-            "client_event_id": "c-1"
+            "type": "response.item.created"
         })])
         // RunBackend MUST send `response.create`
         .expect(json!({
             "type": "response.create",
-            "client_event_id": "c-2"
+            "event_id": "c-2"
         }))
         .send([
             json!({
@@ -283,7 +282,7 @@ async fn responses_backend_tool_round_routes_via_response_item_create_without_de
         }
     }
 
-    ensure!(saw_tool_ack, "expected receipt for response.item.create");
+    ensure!(!saw_tool_ack, "an untagged item must not settle a command");
     ensure!(saw_run_ack, "expected receipt for response.create");
     ensure!(saw_text_delta, "expected BackendEvent::TextDelta");
     ensure!(events.iter().any(|ev| matches!(
@@ -306,6 +305,7 @@ async fn responses_backend_tool_round_routes_via_response_item_create_without_de
         .iter()
         .find(|f| f.value.get("type").and_then(Value::as_str) == Some("response.item.create"))
         .ok_or_else(|| anyhow::anyhow!("missing recorded response.item.create"))?;
+    ensure!(item_create.value.get("client_event_id").is_none());
     ensure!(
         item_create.value.get("delegation_id").is_none(),
         "response.item.create must NOT carry delegation_id: {}",
@@ -329,7 +329,7 @@ async fn gpt_live_sideband_sends_no_startup_refuses_audio_steers_controls_and_dr
         .expect_open(json!({"upgrade": "websocket", "path": "/v1/live/sessions/live_42/attach"}))
         .expect(json!({
             "type": "session.update",
-            "client_event_id": "sb-1",
+            "event_id": "sb-1",
             "session": {}
         }))
         .send([json!({
@@ -339,7 +339,8 @@ async fn gpt_live_sideband_sends_no_startup_refuses_audio_steers_controls_and_dr
         })])
         .expect(json!({
             "type": "session.thinking.append",
-            "client_event_id": "sb-2",
+            "event_id": "sb-2",
+            "delegation_id": null,
             "content": "Caller name verified."
         }))
         .send([json!({
@@ -348,7 +349,7 @@ async fn gpt_live_sideband_sends_no_startup_refuses_audio_steers_controls_and_dr
         })])
         .expect(json!({
             "type": "session.commentary.append",
-            "client_event_id": "sb-3",
+            "event_id": "sb-3",
             "delegation_id": null,
             "content": "Move to the next question."
         }))
@@ -541,6 +542,7 @@ async fn responses_backend_handles_failure_missing_delegation_id_concurrency_ded
         // Caller answers `fc_a` -> fake sends duplicate replay of `fc_a` AND then resumed completion WITHOUT delegation_id!
         .expect(json!({
             "type": "response.item.create",
+            "event_id":"c-1",
             "item": {"type": "function_call_output", "call_id": "fc_a"}
         }))
         .send([

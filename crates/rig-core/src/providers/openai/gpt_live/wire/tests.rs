@@ -61,8 +61,9 @@ fn tool_history_diagnostics_keep_their_order_and_tiers_their_names() {
             service_tier: Patch::Set(tier),
             ..SessionPatch::default()
         };
-        let patched = encode_session_patch(&patch).ok();
-        let patched = patched.and_then(|v| v.pointer("/delegation/service_tier").cloned());
+        let patched = encode_session_patch(&GptConfig::default(), &patch).ok();
+        let patched =
+            patched.and_then(|v| v.pointer("/delegation/responses/service_tier").cloned());
         assert_eq!(patched, Some(json!(name)));
     }
 }
@@ -91,9 +92,9 @@ fn only_clearing_both_reasoning_fields_clears_the_whole_object() {
             reasoning_summary,
             ..Default::default()
         };
-        let encoded = encode_session_patch(&patch);
+        let encoded = encode_session_patch(&GptConfig::default(), &patch);
         assert!(
-            matches!(encoded, Ok(ref body) if body.pointer("/delegation/reasoning") == expected.as_ref()),
+            matches!(encoded, Ok(ref body) if body.pointer("/delegation/responses/reasoning") == expected.as_ref()),
             "{patch:?}: {encoded:?}"
         );
     }
@@ -256,8 +257,8 @@ fn extra_cannot_replace_an_ancestor_of_a_typed_field() {
         extra: Some(json!({"delegation": delegation})),
         ..SessionPatch::default()
     };
-    assert!(encode_session_patch(&patch(json!({"untyped": 1}))).is_ok());
-    assert!(encode_session_patch(&patch(Value::Null)).is_err());
+    assert!(encode_session_patch(&GptConfig::default(), &patch(json!({"untyped": 1}))).is_ok());
+    assert!(encode_session_patch(&GptConfig::default(), &patch(Value::Null)).is_err());
 }
 
 #[test]

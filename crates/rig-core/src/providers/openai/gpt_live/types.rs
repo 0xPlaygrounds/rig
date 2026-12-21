@@ -65,7 +65,7 @@ pub struct ResponsesBackend {
     pub reasoning_summary: Option<String>,
     /// Output verbosity level for backend replies.
     pub verbosity: Option<Verbosity>,
-    /// Extra JSON object merged over the encoded backend delegation payload.
+    /// Extra JSON merged into the startup backend settings (`delegation.responses` by default).
     pub extra: Option<Value>,
 }
 
@@ -287,15 +287,17 @@ pub enum Patch<T> {
 
 /// Mid-session patch sent via [`GptLiveControl::Update`].
 ///
-/// Updates the backend Responses delegation settings, the voice's own
-/// instructions and voice, and optional extra fields.
+/// Updates `session.delegation.responses` on a Responses session. The Live
+/// API keeps the voice and frontend instructions immutable. Only custom routes
+/// using [`GptLive::with_legacy_wire`](super::GptLive::with_legacy_wire) can
+/// patch those fields and send flat backend settings.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SessionPatch {
     /// Backend instructions patch.
     pub instructions: Patch<String>,
-    /// Backend tool list patch.
+    /// Backend tool list patch. Use `Set(vec![])` to remove tools. Live refuses `Clear`.
     pub tools: Patch<Vec<ToolDefinition>>,
-    /// Backend tool choice policy patch.
+    /// Backend tool choice policy patch. Live requires an explicit choice instead of `Clear`.
     pub tool_choice: Patch<ToolChoice>,
     /// Backend parallel tool calls patch.
     pub parallel_tool_calls: Patch<bool>,
@@ -316,7 +318,8 @@ pub struct SessionPatch {
     pub voice: Option<VoiceId>,
     /// Additional JSON object merged into the `session` update payload. It
     /// may not set or replace a field the typed fields above set. With
-    /// [`Delegation::Decisions`], `delegation.questions` is also reserved:
+    /// [`Delegation::Decisions`], `delegation.decisions.questions` and its
+    /// legacy spelling `delegation.questions` are reserved:
     /// replies matched to tracked delegations are checked against the
     /// questions configured when each delegation started.
     pub extra: Option<Value>,
@@ -445,7 +448,8 @@ pub enum GptLiveControl {
     /// Request a resolved [`SessionSnapshot`] via [`GptLiveEvent::Described`].
     Describe,
     /// Append an input item directly to the Responses backend
-    /// (`response.item.create`, without `delegation_id`).
+    /// (`response.item.create`, without `delegation_id`). The provider can
+    /// report a correlated error without promising a positive acknowledgment.
     BackendItem(Value),
     /// Trigger a Responses backend turn (`response.create`) without holding the
     /// voice's speech.
