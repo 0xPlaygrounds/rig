@@ -16,14 +16,14 @@ use std::task::{Context, Poll, Waker};
 
 use rig_core::wasm_compat::WasmCompatSend;
 
-/// Why a log write wrote nothing.
+/// Why a log write failed.
 #[derive(Debug, thiserror::Error)]
 pub enum LogWriteError {
     /// The log is not the `len` bytes the writer read: another writer
     /// changed it. Nothing was written.
     #[error("the log changed since it was read")]
     Changed,
-    /// The store failed.
+    /// The store failed. Some or all of the bytes may have been written.
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -90,6 +90,17 @@ pub trait Store: Files {
     /// stopped session.
     fn append_log(&self, name: &str, len: u64, bytes: &[u8]) -> Result<(), LogWriteError>;
 
+    /// Whether an I/O error just returned by this store's [`Self::append_log`]
+    /// certifies that no bytes were appended and a later conditional append
+    /// is safe. [`crate::Writer`] may then queue more records and retry at
+    /// the same length. The default stops logging. An error kind alone is
+    /// not proof, nor is a later read outside the write's critical section.
+    /// A wrapper writing to multiple stores must not forward one store's
+    /// guarantee if another wrote any bytes or its outcome is unknown.
+    fn retryable_append(&self, _error: &io::Error) -> bool {
+        false
+    }
+
     /// Replaces the log `name` with `bytes`, under the condition
     /// [`Self::append_log`] has, atomically and durably: a reader, and a
     /// crash or power loss, leave the old log or the new, never a part of
@@ -115,10 +126,9 @@ pub trait Store: Files {
 /// content, so a store refuses one that does not pass. The two log writes
 /// check the log's length and write in one step, such as a conditional
 /// `UPDATE … WHERE octet_length(bytes) = $len` or one IndexedDB
-/// `readwrite` transaction, never a read followed by a write. An append
-/// adds its bytes whole, or at worst leaves a cut last line, which the next
-/// save sets aside: [`save_async`](crate::save_async) writes one turn with
-/// one append, so a cancelled or failed save never stores part of one.
+/// `readwrite` transaction, never a read followed by a write. A failed or
+/// cancelled append may leave complete records and a cut last line. The
+/// next save sets the cut line aside, not the complete records.
 /// [`io::ErrorKind::NotFound`] means there is no such log or file.
 ///
 /// Its futures are `Send` natively, and on browser wasm neither they nor
@@ -287,6 +297,10 @@ macro_rules! forward {
 
             fn append_log(&self, name: &str, len: u64, bytes: &[u8]) -> Result<(), LogWriteError> {
                 (**self).append_log(name, len, bytes)
+            }
+
+            fn retryable_append(&self, error: &io::Error) -> bool {
+                (**self).retryable_append(error)
             }
 
             fn replace_log(&self, name: &str, len: u64, bytes: &[u8]) -> Result<(), LogWriteError> {

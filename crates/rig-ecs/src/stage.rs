@@ -1443,9 +1443,11 @@ fn start(
             passes.moved::<Conversation>(agent);
         }
         unsaved = log.flush().err().map(|failure| {
-            let why = format!(
-                "Not run: the session can no longer be saved ({failure}). Nothing changed."
-            );
+            let why = if log.0.is_live() {
+                format!("Not run: session logging paused ({failure}). Logging will retry automatically. Nothing changed.")
+            } else {
+                format!("Not run: the session can no longer be saved (logging stopped after a previous failure: {failure}). Nothing changed.")
+            };
             ErrorReport::new(ErrorKind::Internal, why)
         });
     }

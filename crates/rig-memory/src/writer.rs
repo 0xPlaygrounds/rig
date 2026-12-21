@@ -54,6 +54,41 @@ impl Log {
     }
 }
 
+/// Maximum outstanding encoded bytes while logging is paused.
+const BACKLOG: usize = 8 * 1024 * 1024;
+
+enum Failure {
+    Paused { why: String, remaining: usize },
+    Changed(String),
+    Stopped(String),
+}
+
+impl Failure {
+    fn pause(why: String, logs: &HashMap<String, Log>) -> Self {
+        // Earlier writes in this flush may have cleared a child's queue.
+        let remaining = logs
+            .values()
+            .try_fold(BACKLOG, |left, log| left.checked_sub(log.pending.len()));
+        match remaining {
+            Some(remaining) => Self::Paused { why, remaining },
+            None => Self::overflow(&why),
+        }
+    }
+
+    fn overflow(why: &str) -> Self {
+        Self::Stopped(format!(
+            "{why}; session log backlog exceeded {BACKLOG} bytes"
+        ))
+    }
+
+    fn error(&self) -> SessionError {
+        match self {
+            Self::Paused { why, .. } | Self::Stopped(why) => io::Error::other(why.clone()).into(),
+            Self::Changed(log) => SessionError::Changed { log: log.clone() },
+        }
+    }
+}
+
 /// The records of every log, before and after they are written.
 #[derive(Default)]
 pub(crate) struct Book {
@@ -61,9 +96,7 @@ pub(crate) struct Book {
     next_n: u64,
     /// Records are queued only once started.
     live: bool,
-    /// Why the logging stopped: every record after a failed write is
-    /// dropped.
-    failure: Option<String>,
+    failure: Option<Failure>,
     /// Whether a flush wrote a record.
     wrote: bool,
     logs: HashMap<String, Log>,
@@ -72,11 +105,10 @@ pub(crate) struct Book {
     torn: HashMap<String, u64>,
 }
 
-/// The revision to acknowledge after a flush. A running writer also publishes
-/// the queued prefix, including a reset in place of a detached outbox.
+/// The revision to acknowledge after a flush. Notifications use a reset
+/// in place of a detached outbox even if staging failed.
 pub(crate) struct Staged {
     pub revision: (Lineage, u64),
-    queued: usize,
     reset: Option<ChangeRecord>,
     at: u64,
 }
@@ -124,7 +156,7 @@ impl Book {
     }
 
     fn is_live(&self) -> bool {
-        self.live && self.failure.is_none()
+        self.live && matches!(self.failure, None | Some(Failure::Paused { .. }))
     }
 
     /// The log `name`, started first with a header naming `parent` when it
@@ -160,13 +192,13 @@ impl Book {
     /// `by`. Whether it was queued: a record that is not stops the logging.
     fn append(&mut self, name: &str, t: u64, by: Option<&Author>, body: Out<'_>) -> bool {
         let Some(log) = self.logs.get_mut(name) else {
-            self.failure = Some("no log".to_owned());
+            self.failure = Some(Failure::Stopped("no log".to_owned()));
             return false;
         };
         let (Some(next_seq), Some(next_n)) =
             (log.next_seq.checked_add(1), self.next_n.checked_add(1))
         else {
-            self.failure = Some("record number overflow".to_owned());
+            self.failure = Some(Failure::Stopped("record number overflow".to_owned()));
             return false;
         };
         let stamp = Stamp {
@@ -174,21 +206,27 @@ impl Book {
             seq: log.next_seq,
             t,
         };
-        match write(&mut log.pending, stamp, by, body) {
-            Ok(()) => {
-                log.next_seq = next_seq;
-                self.next_n = next_n;
-                true
-            }
-            Err(failure) => {
-                self.failure = Some(failure.to_string());
-                false
-            }
+        let before = log.pending.len();
+        if let Err(error) = write(&mut log.pending, stamp, by, body) {
+            self.failure = Some(Failure::Stopped(error.to_string()));
+            return false;
         }
+        if let Some(Failure::Paused { remaining, why }) = &mut self.failure {
+            let Some(left) = remaining.checked_sub(log.pending.len() - before) else {
+                log.pending.truncate(before);
+                log.pending.shrink_to_fit();
+                self.failure = Some(Failure::overflow(why));
+                return false;
+            };
+            *remaining = left;
+        }
+        log.next_seq = next_seq;
+        self.next_n = next_n;
+        true
     }
 
     /// Stages a conversation without consuming its outbox. A running writer
-    /// acknowledges the queued prefix immediately. A session waits for flush.
+    /// acknowledges a successful stage immediately. A session waits for flush.
     pub fn stage(
         &mut self,
         put: &mut dyn FnMut(String, Vec<u8>) -> io::Result<()>,
@@ -216,7 +254,9 @@ impl Book {
             let stored = match store_change(&record.change, put) {
                 Ok(stored) => stored,
                 Err(failure) => {
-                    self.failure = Some(format!("storing an image failed: {failure}"));
+                    self.failure = Some(Failure::Stopped(format!(
+                        "storing an image failed: {failure}"
+                    )));
                     break;
                 }
             };
@@ -234,7 +274,6 @@ impl Book {
         }
         Some(Staged {
             revision: (lineage, held),
-            queued,
             reset,
             at,
         })
@@ -379,20 +418,22 @@ impl Book {
 
     /// Writes every queued record to `store`: each started log's records
     /// with one write, a subagent's log before its parent's, and the
-    /// [`SESSION`] log once any is started. A failed write stops the
-    /// logging; one the store refused because another writer changed the
-    /// log is [`SessionError::Changed`].
+    /// [`SESSION`] log once any is started. Only a certified no-write may
+    /// be retried. A conflict stays [`SessionError::Changed`].
     pub fn flush(&mut self, store: &dyn Store) -> Result<(), SessionError> {
-        now(self.flush_async(store))
+        now(self.flush_async(store, |error| store.retryable_append(error)))
     }
 
     /// [`Self::flush`] to an [`AsyncStore`](crate::AsyncStore).
     pub async fn flush_async<S: crate::AsyncStore + ?Sized>(
         &mut self,
         store: &S,
+        retryable: impl Fn(&io::Error) -> bool,
     ) -> Result<(), SessionError> {
-        if let Some(failure) = &self.failure {
-            return Err(io::Error::other(failure.clone()).into());
+        if let Some(failure) = &self.failure
+            && !self.is_live()
+        {
+            return Err(failure.error());
         }
         let any = self.logs.values().any(|log| log.started);
         let mut due: Vec<_> = self
@@ -403,36 +444,44 @@ impl Book {
             .collect();
         due.sort_unstable_by_key(|(name, log)| std::cmp::Reverse((log.depth, *name)));
         for (name, log) in due {
-            let written = async {
-                if let Some(cut) = self.torn.remove(name) {
-                    set_aside_tail_async(store, name, log.len, cut).await?;
+            if let Some(&cut) = self.torn.get(name) {
+                if let Err(error) = set_aside_tail_async(store, name, log.len, cut).await {
+                    self.failure = Some(match &error {
+                        SessionError::Changed { log } => Failure::Changed(log.clone()),
+                        _ => Failure::Stopped(error.to_string()),
+                    });
+                    return Err(error);
                 }
-                refused(
-                    name,
-                    store.append_log_async(name, log.len, &log.pending).await,
-                )
+                self.torn.remove(name);
             }
-            .await;
-            if let Err(failure) = written {
-                let why = format!("writing the log {name} failed: {failure}");
-                self.failure = Some(why.clone());
-                return Err(match failure {
-                    SessionError::Changed { .. } => failure,
-                    _ => io::Error::other(why).into(),
-                });
+            if let Err(error) = store.append_log_async(name, log.len, &log.pending).await {
+                let failure = match error {
+                    LogWriteError::Changed => Failure::Changed(name.clone()),
+                    LogWriteError::Io(error) => {
+                        let why = format!("writing the log {name} failed: {error}");
+                        if retryable(&error) {
+                            Failure::pause(why, &self.logs)
+                        } else {
+                            Failure::Stopped(why)
+                        }
+                    }
+                };
+                let error = failure.error();
+                self.failure = Some(failure);
+                return Err(error);
             }
             log.len += log.pending.len() as u64;
             log.pending.clear();
             self.wrote = true;
         }
+        self.failure = None;
         Ok(())
     }
 }
 
 /// A running session's logs, appended to as it runs. Every method takes
 /// `&self`, so clones share them. Nothing is logged before
-/// [`start`](Self::start), nor once a write failed; a default writer has no
-/// store and logs nothing.
+/// [`start`](Self::start). A default writer has no store and logs nothing.
 #[derive(Clone, Default)]
 pub struct Writer(Arc<Mutex<Inner>>);
 
@@ -481,15 +530,19 @@ impl Writer {
         }
     }
 
-    /// Whether records are logged: the writer was started, and no write
-    /// failed.
+    /// Whether records are being queued, including during a retryable failure.
     pub fn is_live(&self) -> bool {
         self.inner().book.is_live()
     }
 
-    /// Why the logging stopped, if it did.
+    /// The last outstanding failure. While [`Self::is_live`] the next flush
+    /// retries. Otherwise logging has stopped for this writer.
     pub fn failure(&self) -> Option<String> {
-        self.inner().book.failure.clone()
+        self.inner()
+            .book
+            .failure
+            .as_ref()
+            .map(|failure| failure.error().to_string())
     }
 
     /// Whether a [`flush`](Self::flush) wrote a record to the store, such
@@ -509,7 +562,9 @@ impl Writer {
     /// ([`ChangeRecord::at`]). When the conversation does not continue the log
     /// ([`Conversation::continues`]), as when a value made elsewhere
     /// replaced it, one [`Change::Reset`] to the whole value is queued
-    /// instead. Either way the conversation then continues the log.
+    /// instead. After staging, the conversation continues the queued log.
+    /// Even with logging disabled or stopped, this drains and returns changes
+    /// for notifications. Only [`Self::flush`] confirms writes.
     pub fn save(&self, log: &str, conversation: &mut Conversation) -> Vec<ChangeRecord> {
         let mut inner = self.inner();
         let Inner { store, book } = &mut *inner;
@@ -520,7 +575,6 @@ impl Writer {
         let mut changes = conversation.take_unsaved();
         let at = if let Some(Staged {
             revision: (lineage, held),
-            queued,
             reset,
             at,
         }) = staged
@@ -528,8 +582,11 @@ impl Writer {
             if let Some(reset) = reset {
                 changes = vec![reset];
             }
-            changes.truncate(queued);
-            conversation.continue_log(lineage, held);
+            // Notifications describe the live conversation, not the prefix
+            // that happened to fit before a terminal staging failure.
+            if book.is_live() {
+                conversation.continue_log(lineage, held);
+            }
             at
         } else {
             now_ms()
@@ -609,13 +666,18 @@ impl Writer {
     /// write, a subagent's log before its parent's, so a parent never
     /// refers to a subagent message that is not stored, and the [`SESSION`]
     /// log once any is started. No fsync: written is not yet proof against
-    /// a power cut. A failed write stops the logging ([`Self::failure`]).
+    /// a power cut. If the store certifies a [retryable append](Store::retryable_append),
+    /// the next flush retries at the original length, including new records
+    /// queued since. The 8 MiB limit while paused counts pending encoded bytes
+    /// across all logs, including the first refused batch. A successful append
+    /// frees that log's space. Exceeding the limit, even on the first refusal,
+    /// or any other failure stops logging permanently.
     ///
     /// # Errors
     ///
-    /// When the logging stopped, now or before: a write failed, so what
-    /// was queued is not stored and nothing more will be. A writer without
-    /// a store keeps nothing and never fails.
+    /// When any write failed or logging stopped. Check [`Self::failure`]
+    /// and [`Self::is_live`] before exiting: unwritten records are in memory
+    /// only. A writer without a store keeps nothing and never fails.
     pub fn flush(&self) -> Result<(), SessionError> {
         let mut inner = self.inner();
         let Inner { store, book } = &mut *inner;

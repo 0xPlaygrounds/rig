@@ -637,8 +637,7 @@ pub(crate) fn on_stop_turn(
     for requests in requests.iter_many(agents).flatten() {
         requests.end(&mut stopper.commands);
     }
-    // A failed write stops the logging, which the frame's log write shows;
-    // the turns stop all the same, and nothing more starts unsaved.
+    // Even if logging pauses or stops, turns stop and changes stay gated.
     if stopped {
         stopper.flush();
     }
