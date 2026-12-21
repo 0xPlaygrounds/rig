@@ -869,12 +869,12 @@ fn valid_content(value: &Value) -> bool {
     )
 }
 
-/// Check a batch with the caller's per-question rules. Keep the label separate
+/// Read a batch with the caller's per-question rules. Keep the label separate
 /// from the error so only Live's scrubbed setup diagnostics can include it.
-pub(crate) fn validate_questions(
+pub(crate) fn validate_questions<T>(
     questions: &[Question],
-    check: fn(&Question) -> Result<(), ProviderError>,
-) -> Result<(), (&str, ProviderError)> {
+    check: fn(&Question) -> Result<T, ProviderError>,
+) -> Result<Vec<T>, (&str, ProviderError)> {
     if questions.is_empty() {
         return Err((
             "0",
@@ -882,9 +882,10 @@ pub(crate) fn validate_questions(
         ));
     }
     let mut names = BTreeSet::new();
+    let mut checked = Vec::with_capacity(questions.len());
     for question in questions {
         let name = question.name();
-        check(question).map_err(|err| (name.unwrap_or("unnamed"), err))?;
+        checked.push(check(question).map_err(|err| (name.unwrap_or("unnamed"), err))?);
         if let Some(id) = name
             && !names.insert(id)
         {
@@ -894,7 +895,7 @@ pub(crate) fn validate_questions(
             ));
         }
     }
-    Ok(())
+    Ok(checked)
 }
 
 pub(super) fn validate_level_count(count: usize) -> Result<(), ProviderError> {

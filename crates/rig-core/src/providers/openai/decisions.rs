@@ -31,7 +31,7 @@ use serde_json::{Map, Value};
 use crate::completion::Usage;
 use crate::decision::{
     Answer, AnswerExtra, ChoiceValue, Decide, DecisionInput, DecisionMessage, DecisionPart,
-    DecisionRequest, DecisionResponse, Question, validate_question,
+    DecisionRequest, DecisionResponse, Question, ScoreLevel, validate_question,
 };
 use crate::error::{EncodeError, ProviderError};
 use crate::http_client::{NoRedirects, RequestBody};
@@ -78,7 +78,7 @@ impl Decisions {
         questions: &[Question],
         payload: &[u8],
     ) -> Result<DecisionResponse<Vec<QuestionOutcome>>, ProviderError> {
-        validate_questions(questions).map_err(|(_, err)| err)?;
+        encode_questions(questions).map_err(|(_, err)| err)?;
         decode_reply(payload, |rows| {
             let framing = || decode_error("answers", "expected_unique_named_batch");
             if rows.len() != questions.len() {
@@ -159,14 +159,10 @@ impl Wire for Decisions {
         if self.model.trim().is_empty() {
             return Err(EncodeError::request("decisions model must be nonempty"));
         }
-        validate_questions(&request.questions).map_err(|(_, err)| EncodeError::request(err))?;
+        let questions =
+            encode_questions(&request.questions).map_err(|(_, err)| EncodeError::request(err))?;
         let uri = decisions_uri(&self.provider.base_url)?;
         let input = encode_input(request.input)?;
-        let questions = request
-            .questions
-            .into_iter()
-            .map(encode_question)
-            .collect::<Result<_, _>>()?;
         let mut body = set_fields([
             ("model", Some(self.model.clone().into())),
             ("input", Some(input)),
@@ -256,36 +252,25 @@ fn encode_message(message: DecisionMessage) -> Value {
     object! {"role": "user", "content": content}
 }
 
-pub(super) fn validate_questions(questions: &[Question]) -> Result<(), (&str, ProviderError)> {
+/// The wire form of a batch, or the name of the question that has none.
+pub(super) fn encode_questions(
+    questions: &[Question],
+) -> Result<Vec<Value>, (&str, ProviderError)> {
     crate::decision::validate_questions(questions, |question| {
         validate_question(question)?;
-        if let Question::Score { levels, .. } = question
-            && levels.iter().any(|level| {
-                level.label.is_some() && level.description.as_ref().is_some_and(|d| !d.is_string())
-            })
-        {
-            return Err(ProviderError::request(
-                "OpenAI describes labelled score levels with text",
-            ));
-        }
-        if matches!(
-            question,
-            Question::Predicate {
-                criteria: Some(_),
-                ..
-            }
-        ) {
+        encode_question(question.clone())
+    })
+}
+
+fn encode_question(question: Question) -> Result<Value, ProviderError> {
+    let (kind, name, instructions, options) = match question {
+        Question::Predicate {
+            criteria: Some(_), ..
+        } => {
             return Err(ProviderError::request(
                 "OpenAI Decisions predicate questions do not accept criteria",
             ));
         }
-        Ok(())
-    })
-}
-
-/// Encode a member of a batch accepted by `validate_questions`.
-pub(super) fn encode_question(question: Question) -> Result<Value, EncodeError> {
-    let (kind, name, instructions, options) = match question {
         Question::Predicate {
             name, instructions, ..
         } => ("predicate", name, instructions, None),
@@ -310,20 +295,21 @@ pub(super) fn encode_question(question: Question) -> Result<Value, EncodeError> 
             instructions,
             levels,
         } => {
-            let levels = levels
-                .into_iter()
-                .map(|l| match (l.label, l.description) {
-                    // A labelled level is numbered by its position.
-                    (Some(label), description) => Value::Object(set_fields([
-                        ("label", Some(label.into())),
-                        ("description", description),
-                    ])),
-                    (None, None) => l.value.into(),
-                    (None, Some(description)) => {
-                        object! {"value": l.value, "description": description}
-                    }
-                })
-                .collect();
+            let level = |l: ScoreLevel| match (l.label, l.description) {
+                (Some(_), Some(description)) if !description.is_string() => Err(
+                    ProviderError::request("OpenAI describes labelled score levels with text"),
+                ),
+                // A labelled level is numbered by its position.
+                (Some(label), description) => Ok(Value::Object(set_fields([
+                    ("label", Some(label.into())),
+                    ("description", description),
+                ]))),
+                (None, None) => Ok(l.value.into()),
+                (None, Some(description)) => {
+                    Ok(object! {"value": l.value, "description": description})
+                }
+            };
+            let levels = levels.into_iter().map(level).collect::<Result<_, _>>()?;
             ("score", name, instructions, Some(("levels", levels)))
         }
     };

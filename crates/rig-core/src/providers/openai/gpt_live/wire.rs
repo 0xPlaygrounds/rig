@@ -21,9 +21,7 @@ use crate::live::{
 };
 use crate::message::{ToolChoice, ToolName};
 use crate::providers::internal::{object, set_fields};
-use crate::providers::openai::decisions::{
-    Members, decode_batch, encode_question, validate_questions,
-};
+use crate::providers::openai::decisions::{Members, decode_batch, encode_questions};
 use crate::providers::openai::encode_audio_format;
 use crate::providers::openai::realtime::{ParsedProviderError, ResponseItem, parse_provider_error};
 use crate::providers::openai::responses_api::ResponsesToolDefinition;
@@ -186,9 +184,7 @@ pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<()
         Delegation::Decisions { model, questions } => {
             let why = "Decisions delegation model must not be empty";
             validate_model("delegation.model", model, why)?;
-            validate_questions(questions).map_err(|(label, err)| {
-                SetupError::new("delegation.questions", label, err.to_string())
-            })?;
+            encode_delegated(questions)?;
         }
         Delegation::Responses(backend) => validate_responses_backend(backend)?,
     }
@@ -383,21 +379,19 @@ fn encode_responses_backend(backend: &ResponsesBackend) -> Result<Value, SetupEr
     Ok(merged(Value::Object(fields), backend.extra.clone()))
 }
 
+fn encode_delegated(questions: &[Question]) -> Result<Vec<Value>, SetupError> {
+    encode_questions(questions)
+        .map_err(|(label, err)| SetupError::new("delegation.questions", label, err.to_string()))
+}
+
 fn encode_delegation(setup: &LiveSetup, config: &GptConfig) -> Result<Option<Value>, SetupError> {
     match config.delegation.as_ref() {
         Delegation::Auto if setup.tools.is_empty() => Ok(None),
         Delegation::None => Ok(None),
         Delegation::Auto | Delegation::Client => Ok(Some(json!({"type": "client"}))),
         Delegation::Decisions { model, questions } => {
-            let encoded = questions
-                .iter()
-                .cloned()
-                .map(encode_question)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|err| {
-                    SetupError::new("delegation.questions", "invalid", err.to_string())
-                })?;
-            let settings = object! {"model": model.as_str(), "questions": encoded};
+            let questions = encode_delegated(questions)?;
+            let settings = object! {"model": model.as_str(), "questions": questions};
             Ok(Some(config.tagged("decisions", settings)))
         }
         Delegation::Responses(backend) => Ok(Some(
