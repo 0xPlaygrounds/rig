@@ -57,9 +57,8 @@ pub fn main_agent(agents: &MainAgentQuery) -> Option<Entity> {
 }
 
 /// A system that takes `tool` out of the model requests of every agent but
-/// the [`main_agent`]. Run it in
-/// [`PrepareSystems::Edit`]. It hides
-/// the tool; the tool itself still refuses a call from another agent.
+/// the [`main_agent`]. Run it in [`PrepareSystems::Edit`]. It hides the tool;
+/// the tool itself still refuses a call from another agent.
 pub fn main_agent_only(
     tool: &'static str,
 ) -> impl FnMut(Query<(&ForAgent, &mut ModelRequest), Added<Admitted>>, MainAgentQuery) {
