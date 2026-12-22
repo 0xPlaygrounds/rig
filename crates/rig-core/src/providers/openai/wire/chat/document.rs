@@ -206,6 +206,7 @@ fn merge_delta(
             (reasoning, Value::Array(details)) if REASONING_DETAIL_KEYS.contains(&reasoning) => {
                 merge_details(message, reasoning, details);
             }
+            ("content", Value::Array(_)) => append_list(message, key, value),
             (list, _) if APPENDED_LISTS.contains(&list) => append_list(message, key, value),
             ("audio", Value::Object(audio)) => {
                 merge_appending(message, key, audio, &["data", "transcript"]);
