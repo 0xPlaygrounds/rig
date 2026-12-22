@@ -59,8 +59,8 @@ pub const METADATA_USER_ID: OptionKey<Schema<AnthropicMessages>, String> =
 /// `inference_geo`: where inference runs.
 pub const INFERENCE_GEO: OptionKey<Schema<AnthropicMessages>, InferenceGeo> =
     KEYS.option(&["inference_geo"]);
-/// `speed`. [`Speed::Fast`] + beta [`FAST_MODE_BETA`], on Claude Fable 5.2,
-/// Opus 5.5, Opus 5 and Opus 4.8 only; refused on other listed models.
+/// `speed`. [`Speed::Fast`] + beta [`FAST_MODE_BETA`], refused on a listed
+/// model whose catalog entry has no `fast` mode.
 pub const SPEED: OptionKey<Schema<AnthropicMessages>, Speed> = KEYS.option(&["speed"]);
 /// `output_config.task_budget` + beta [`TASK_BUDGETS_BETA`].
 pub const TASK_BUDGET: OptionKey<Schema<AnthropicMessages>, TaskBudget> =

@@ -437,7 +437,7 @@ fn refusals_persist_across_serde_snapshots_and_skip_other_dialects() {
             CLAUDE_SONNET_5_5,
             opts().set(SPEED, Speed::Fast),
             "speed",
-            "fast mode runs on Claude Fable 5.2, Opus 5.5, Opus 5 and Opus 4.8 only",
+            "this model does not offer fast mode",
         ),
     ] {
         let req = with(CompletionRequest::new("hi"), &options);

@@ -82,7 +82,8 @@ impl RawPredict {
 
 /// Anthropic facts for `model`, including dated Vertex AI ids such as
 /// `claude-haiku-4-5@20251001`. Keep every alias in the catalog so request
-/// overrides also inherit the base model's limits, reasoning modes and pricing.
+/// overrides also inherit the base model's limits and reasoning modes. What
+/// Vertex AI offers and charges, its own entry says.
 fn claude_facts(model: &str) -> Option<ModelFacts> {
     static CATALOG: OnceLock<Catalog> = OnceLock::new();
     let anthropic = ProviderId::catalog(ANTHROPIC.name)?;
@@ -95,6 +96,9 @@ fn claude_facts(model: &str) -> Option<ModelFacts> {
                 && let Some(claude) = builtin.get_exact(anthropic, base)
             {
                 let mut dated = claude.clone();
+                dated.details.modes = spec.details.modes.clone();
+                dated.pricing = spec.pricing.clone();
+                catalog.insert(dated.clone());
                 dated.id = spec.id.clone();
                 catalog.insert(dated);
             }
