@@ -581,3 +581,14 @@ fn edit_caps_conflicts_and_never_falls_back_to_unguarded_write() {
     }
     std::fs::remove_file(&path).ok();
 }
+
+/// Two places that share text are two places: neither is picked in silence.
+#[test]
+fn overlapping_matches_are_ambiguous() {
+    let braces = "fn a() {\n  if b {\n    c {\n}\n}\n}\n";
+    let refused = apply("a.rs", braces, &[Replacement::new("}\n}\n", "x\n")]);
+    let why = format!("{:?}", refused.err().expect("refused"));
+    assert!(why.contains("matches 2 places"), "{why}");
+    let once = apply("a.rs", braces, &[Replacement::new("}\n}\n}\n", "}\n")]);
+    assert!(once.is_ok());
+}
