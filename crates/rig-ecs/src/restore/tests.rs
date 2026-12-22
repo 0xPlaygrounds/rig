@@ -879,6 +879,17 @@ fn restart_after(
     (app, said, store)
 }
 
+/// What a call did before the crash is what the model reads, also when its
+/// tool is not there after the restart.
+#[test]
+fn a_restart_without_the_tool_keeps_the_result_it_gave() {
+    let (_, said, _) = restart_after_crash(|app| {
+        app.insert_resource(RunTools::new(["wait"]));
+    });
+    assert!(said.contains("touched"), "{said}");
+    assert!(said.contains(&interrupted()), "{said}");
+}
+
 #[test]
 fn a_restart_stops_what_a_crash_left_and_keeps_what_finished() {
     let (mut app, said, store) = restart_after_crash(|_| {});
