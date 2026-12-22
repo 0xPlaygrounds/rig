@@ -96,9 +96,10 @@ fn claude_facts(model: &str) -> Option<ModelFacts> {
                 && let Some(claude) = builtin.get_exact(anthropic, base)
             {
                 let mut dated = claude.clone();
-                dated.id = spec.id.clone();
                 dated.details.modes = spec.details.modes.clone();
                 dated.pricing = spec.pricing.clone();
+                catalog.insert(dated.clone());
+                dated.id = spec.id.clone();
                 catalog.insert(dated);
             }
         }
