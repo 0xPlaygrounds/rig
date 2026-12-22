@@ -83,6 +83,7 @@ impl<'a> OpenAiModel<'a> {
             super::completion::GPT_6_1_SOL,
             super::completion::GPT_6_2_ASTRA,
             super::completion::GPT_6_2_SOL,
+            super::completion::GPT_6_3_ASTRA,
         ]
         .iter()
         .any(|prefix| self.name.starts_with(prefix));

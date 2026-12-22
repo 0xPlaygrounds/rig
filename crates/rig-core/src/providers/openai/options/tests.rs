@@ -1245,20 +1245,13 @@ fn gpt_6_2_and_6_3_refuse_effort_none_sampling_and_chat_tools() {
         .unwrap_or_else(|e| panic!("{model}: {e}"));
         assert_eq!(body["tools"][0]["name"], "lookup", "{model}");
     }
-    let variant = "gpt-6.2-sol-codex";
-    assert!(
-        OpenAiModel::new(ModelFacts::builtin(), variant)
-            .spec
-            .is_none()
-    );
-    assert_eq!(
-        refusal(encode_prepared(
-            &responses(&OPENAI, variant),
-            base_req(None).reasoning(Reasoning::Off)
-        ))
-        .0,
-        "reasoning"
-    );
+    for variant in ["gpt-6.2-sol-codex", "gpt-6.3-astra-codex"] {
+        let facts = ModelFacts::builtin();
+        assert!(OpenAiModel::new(facts, variant).spec.is_none());
+        let off = base_req(None).reasoning(Reasoning::Off);
+        let refused = refusal(encode_prepared(&responses(&OPENAI, variant), off));
+        assert_eq!(refused.0, "reasoning", "{variant}");
+    }
 }
 
 #[test]
