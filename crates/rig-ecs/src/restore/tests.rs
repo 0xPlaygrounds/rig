@@ -19,7 +19,7 @@ use crate::agent::{
     Agent, AgentId, CallOf, Conversation, LastUsage, Notice, NoticeLevel, Partial, StopTurn,
     SystemPrompt, ToolAccess, Turn, TurnFailure, TurnOf, TurnOutcome,
 };
-use crate::inbox::{Deliver, DeliveryMode, Incoming, Recalled, Unsent};
+use crate::inbox::{Deliver, DeliveryMode, Incoming, MessagePart, Recalled, Unsent};
 use crate::model::{Connection, ModelChoice, ReasoningSetting};
 use crate::restore::{CarryOn, Interrupted, Restored};
 use crate::retry::Verdict;
