@@ -431,6 +431,9 @@ pub enum GptLiveControl {
     CloseWithReceipt,
     /// Append text to one of the voice's context channels (standing
     /// instructions, private thinking facts, or delegation commentary).
+    ///
+    /// The provider adds it as input audio arrives. Without any, silence
+    /// included, it is never confirmed, and the session expires.
     Context {
         /// Target context channel.
         channel: ContextChannel,
