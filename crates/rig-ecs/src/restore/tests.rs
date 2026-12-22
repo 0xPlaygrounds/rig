@@ -2004,7 +2004,11 @@ fn a_message_in_parts_comes_back_with_all_its_text() {
         world.get::<Started>(message).is_some()
     }));
     drop(app);
-    assert_recalled(&store, &empty_model(), &["also the docs\nand the tests"]);
+    drop(assert_recalled(
+        &store,
+        &empty_model(),
+        &["also the docs\nand the tests"],
+    ));
 }
 
 #[test]
