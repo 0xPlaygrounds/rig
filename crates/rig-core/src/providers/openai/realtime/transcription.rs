@@ -185,6 +185,8 @@ pub struct RealtimeTranscription<C = ()> {
     turn_detection: Value,
     format: AudioFormat,
     ready: bool,
+    /// The app closed the session: nothing is heard any more.
+    closed: bool,
     /// Commits the provider has not settled, oldest first, with their numbers.
     commits: VecDeque<(u64, C)>,
     next: u64,
@@ -201,6 +203,7 @@ impl<C> RealtimeTranscription<C> {
             turn_detection: Value::Null,
             format: FORMAT,
             ready: false,
+            closed: false,
             commits: VecDeque::new(),
             next: 1,
         }
@@ -295,6 +298,10 @@ impl<C> RealtimeTranscription<C> {
                     encode_audio_frame(prefix, &samples, r#""}"#),
                 )
             }
+            TranscriptionCommand::Commit(commit) if self.closed => {
+                let error = closed_here();
+                out.emit(TranscriptionEvent::CommitRefused { commit, error })
+            }
             TranscriptionCommand::Commit(commit) if self.commits.len() == MAX_PENDING_RECEIPTS => {
                 let limit = MAX_PENDING_RECEIPTS;
                 let error = LiveError::TooManyPendingCommands { limit };
@@ -302,12 +309,11 @@ impl<C> RealtimeTranscription<C> {
             }
             TranscriptionCommand::Commit(commit) => {
                 let number = self.next;
-                let frame =
-                    format!(r#"{{"type":"input_audio_buffer.commit","event_id":"tr-{number}"}}"#);
-                out.send(LiveLane::Audio, frame)?;
                 self.next = number.saturating_add(1);
                 self.commits.push_back((number, commit));
-                Ok(())
+                let frame =
+                    format!(r#"{{"type":"input_audio_buffer.commit","event_id":"tr-{number}"}}"#);
+                out.send(LiveLane::Audio, frame)
             }
             TranscriptionCommand::Clear => {
                 let frame = r#"{"type":"input_audio_buffer.clear"}"#;
@@ -315,7 +321,8 @@ impl<C> RealtimeTranscription<C> {
             }
             TranscriptionCommand::Close => {
                 out.close(None);
-                Ok(())
+                self.closed = true;
+                self.abandon(&closed_here(), out)
             }
         }
     }
@@ -407,6 +414,12 @@ fn survivable(error: ParsedProviderError) -> LiveError {
     }
 }
 
+/// Why no commit is answered once the app closed the session.
+fn closed_here() -> LiveError {
+    let (code, reason) = (1000, "closed by the app".to_owned());
+    LiveError::Closed { code, reason }
+}
+
 impl<C> Machine for RealtimeTranscription<C> {
     type Link = LiveSocket;
     type Command = TranscriptionCommand<C>;
@@ -418,15 +431,14 @@ impl<C> Machine for RealtimeTranscription<C> {
         input: Input<Self::Command, LiveSocket>,
         out: &mut Tx<LiveSocket, Self::Event>,
     ) -> Result<ControlFlow<()>, ProviderError> {
-        match input {
+        let done = match input {
             // Control goes before the audio that already waits.
-            Input::Opened(_) => {
-                let setup = self.setup();
-                let setup = setup.map_err(|error| ProviderError::request(error.to_string()))?;
-                out.send(LiveLane::Control, setup)?;
-            }
-            Input::Command(command) => self.command(command, out)?,
-            Input::Frame(_, frame) => self.frame(&frame, out)?,
+            Input::Opened(_) => self
+                .setup()
+                .map_err(|error| ProviderError::request(error.to_string()))
+                .and_then(|setup| out.send(LiveLane::Control, setup)),
+            Input::Command(command) => self.command(command, out),
+            Input::Frame(_, frame) => self.frame(&frame, out),
             Input::Closed(close) => {
                 let why = LiveError::from_close(close.as_ref());
                 self.abandon(&why, out)?;
@@ -435,13 +447,13 @@ impl<C> Machine for RealtimeTranscription<C> {
                 }
                 return Ok(ControlFlow::Break(()));
             }
-            Input::Failed(error) => {
-                self.abandon(&LiveError::abnormal("link failed"), out)?;
-                return Err(error);
-            }
-            Input::Tick | Input::Lane(..) | Input::Datagram(_) => {}
+            Input::Failed(error) => Err(error),
+            Input::Tick | Input::Lane(..) | Input::Datagram(_) => Ok(()),
+        };
+        if done.is_err() {
+            self.transport_failed(out);
         }
-        Ok(ControlFlow::Continue(()))
+        done.map(|()| ControlFlow::Continue(()))
     }
 
     fn transport_failed(&mut self, out: &mut Tx<LiveSocket, Self::Event>) {

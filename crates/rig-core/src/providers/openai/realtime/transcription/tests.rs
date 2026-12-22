@@ -353,3 +353,89 @@ fn an_owner_learns_that_the_link_caught_up_without_a_word_from_the_peer() {
     ));
     assert_eq!(bench.told(), [taken("i", None)]);
 }
+
+/// Whatever ends the session, every commit is settled, and once.
+#[test]
+fn a_commit_is_settled_when_a_step_fails_and_when_the_app_closes() {
+    let lost = |told: Vec<TranscriptionEvent<&'static str>>| {
+        let lost = told.into_iter().filter_map(|event| match event {
+            CommitRefused { commit, .. } => Some(commit),
+            _ => None,
+        });
+        lost.collect::<Vec<_>>()
+    };
+    let full = |frames| {
+        let mut bench = Bench::unopened(RealtimeTranscription::new("m"));
+        let limits = crate::session::Limits {
+            reliable_frames: frames,
+            ..Default::default()
+        };
+        bench.session = bench.session.with_limits(limits);
+        bench
+    };
+    // The commit whose own frame found no room is refused with the rest.
+    let mut bench = full(1);
+    let first = bench.session.command(Duration::ZERO, Commit("a"));
+    assert!(first.is_ok());
+    let second = bench.session.command(Duration::ZERO, Commit("b"));
+    assert!(second.is_err());
+    assert_eq!(lost(bench.told()), ["a", "b"]);
+    // So is one that waits when audio finds no room.
+    let mut bench = full(1);
+    let first = bench.session.command(Duration::ZERO, Commit("a"));
+    assert!(first.is_ok());
+    let audio = Audio(vec![0; 8].into());
+    assert!(bench.session.command(Duration::ZERO, audio).is_err());
+    assert_eq!(lost(bench.told()), ["a"]);
+    // And one made before a setup that is refused.
+    let mut bench = Bench::unopened(RealtimeTranscription::new(" "));
+    let first = bench.session.command(Duration::ZERO, Commit("a"));
+    assert!(first.is_ok());
+    assert!(matches!(bench.turn(), Poll::Ready(Err(_))));
+    assert_eq!(lost(bench.told()), ["a"]);
+    // The link is not read once the app closed it.
+    let mut bench = Bench::open();
+    bench.ask(Commit("a"));
+    bench.ask(TranscriptionCommand::Close);
+    assert_eq!(lost(bench.told()), ["a"]);
+    let _late = bench.session.command(Duration::ZERO, Commit("b"));
+    let _end = bench.turn();
+    assert_eq!(lost(bench.told()), ["b"]);
+    // Nor when the commit follows before the close went out.
+    let mut bench = Bench::open();
+    let closed = bench
+        .session
+        .command(Duration::ZERO, TranscriptionCommand::Close);
+    assert!(closed.is_ok());
+    let late = bench.session.command(Duration::ZERO, Commit("late"));
+    assert!(late.is_ok());
+    bench.link.script().inbound.push_back(Recv::Closed(None));
+    let _end = bench.turn();
+    assert_eq!(lost(bench.told()), ["late"]);
+}
+
+#[test]
+fn one_commit_too_many_is_refused_and_takes_no_other_with_it() {
+    let mut bench = Bench::open();
+    for _ in 0..MAX_PENDING_RECEIPTS {
+        bench.ask(Commit("kept"));
+    }
+    bench.ask(Commit("extra"));
+    let told = bench.told();
+    let limit = MAX_PENDING_RECEIPTS;
+    let error = LiveError::TooManyPendingCommands { limit };
+    assert_eq!(
+        told,
+        [CommitRefused {
+            commit: "extra",
+            error
+        }]
+    );
+    for _ in 0..MAX_PENDING_RECEIPTS {
+        bench.hear(committed("item"));
+    }
+    assert_eq!(
+        bench.told(),
+        vec![taken("item", Some("kept")); MAX_PENDING_RECEIPTS]
+    );
+}
