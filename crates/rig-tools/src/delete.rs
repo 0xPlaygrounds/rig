@@ -1,5 +1,7 @@
 //! The `delete` tool.
 
+use std::path::Path;
+
 use rig_core::completion::ToolAnnotations;
 use rig_core::tool::{
     FilesChanged, Scope, Tool, ToolContext, ToolExecutionError, Touches, args_schema,
@@ -41,7 +43,9 @@ impl Tool for Delete {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        "Delete a file, not with `rm` in `shell`. Directories are refused.".to_owned()
+        "Delete a file, not with `rm` in `shell`. Directories are refused. A link is deleted \
+         itself, not the file it leads to."
+            .to_owned()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -62,8 +66,19 @@ impl Tool for Delete {
         args: DeleteArgs,
     ) -> Result<String, ToolExecutionError> {
         let (workspace, resolved) = self.root.plan(&args.path)?;
-        let change = crate::blocking(move || {
-            let path = resolved.to_string_lossy();
+        // `resolved` is the file a link leads to. What is deleted is the
+        // name that was given, in the directory it really is in.
+        let given = Path::new(&args.path);
+        let named = match (given.parent(), given.file_name()) {
+            (Some(dir), Some(name)) => {
+                let dir = dir.to_string_lossy();
+                let dir = self.root.place(if dir.is_empty() { "." } else { &dir })?;
+                dir.join(name)
+            }
+            _ => resolved.clone(),
+        };
+        let (change, target) = crate::blocking(move || {
+            let path = named.to_string_lossy();
             let failed = |error| io_error(&path, error);
             match workspace.stat(&resolved).map_err(failed)? {
                 Stat::File { .. } => {}
@@ -79,11 +94,20 @@ impl Tool for Delete {
                 }
             }
             let previous = workspace.previous(&resolved).unwrap_or_default();
-            workspace.remove(&resolved).map_err(failed)?;
-            Ok(Previous::change(Some(previous), &path, None))
+            workspace.remove(&named).map_err(failed)?;
+            let change = Previous::change(Some(previous), &path, None);
+            let left = matches!(workspace.stat(&resolved), Ok(Stat::File { .. }));
+            Ok((change, left.then_some(resolved)))
         })
         .await?;
-        let output = format!("Deleted {}.", args.path);
+        let output = match target {
+            Some(target) => format!(
+                "Deleted the link {}. The file it leads to, {}, is still there.",
+                args.path,
+                target.display()
+            ),
+            None => format!("Deleted {}.", args.path),
+        };
         crate::publish(context, output, FilesChanged(vec![change]), None)
     }
 }
