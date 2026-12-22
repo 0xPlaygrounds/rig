@@ -136,7 +136,7 @@ fn event(message: &Message) -> Option<Result<Value, ProviderError>> {
             .and_then(|header| header.value().as_string().ok())
             .map(|value| value.as_str())
     };
-    let payload = serde_json::from_slice(message.payload());
+    let payload = serde_json::from_slice::<Value>(message.payload());
     let (kind, payload) = match header(":message-type")? {
         "event" => (header(":event-type")?, payload),
         // Its type alone says what failed.
