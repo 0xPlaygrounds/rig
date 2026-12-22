@@ -93,10 +93,13 @@ impl Route {
 
     /// Test the same links and attachments the encoder will use, without
     /// materializing data URLs. Dialect restrictions apply before encoding.
+    /// OpenAI and Azure take video only for a model listed as reading it
+    /// (`reads_video`): a compatible server may be reached as either.
     pub(in crate::providers::openai) fn encodes(
         self,
         dialect: &Dialect,
         media: crate::completion::Media<'_>,
+        reads_video: bool,
     ) -> bool {
         use crate::completion::{Media, Place};
         let responses = self == Self::Responses;
@@ -123,7 +126,8 @@ impl Route {
             Media::Video(video) => {
                 chat_files
                     && rewrite != BodyRewrite::Mistral
-                    && ![dialects::OPENAI.name, dialects::AZURE.name].contains(&dialect.name)
+                    && (reads_video
+                        || ![dialects::OPENAI.name, dialects::AZURE.name].contains(&dialect.name))
                     && video.data.link(video.media_type.as_ref()).is_some()
             }
             Media::Document(document) => match document.attachment(responses) {

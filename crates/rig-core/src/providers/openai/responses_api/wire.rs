@@ -264,7 +264,7 @@ impl crate::completion::ReplayTarget for Responses {
     }
 
     fn encodes(&self, _model: &str, media: crate::completion::Media<'_>) -> bool {
-        Route::Responses.encodes(&self.provider.dialect, media)
+        Route::Responses.encodes(&self.provider.dialect, media, false)
     }
 
     /// A request naming `previous_response_id` or a `conversation`

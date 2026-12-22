@@ -532,6 +532,8 @@ struct Shape<'a> {
     model: Cow<'a, str>,
     context: Option<crate::message::Fingerprint>,
     accepts: Accepts,
+    /// Listed video input, which a wire's `encodes` may read.
+    video: bool,
     from_user: bool,
 }
 
@@ -553,6 +555,7 @@ impl Shape<'_> {
             model: Cow::Owned(self.model.into_owned()),
             context: self.context,
             accepts: self.accepts,
+            video: self.video,
             from_user: self.from_user,
         }
     }
@@ -686,6 +689,7 @@ pub(crate) fn adapt_for(
         model: Cow::Borrowed(model),
         context: request.context.filter(|_| target.binds_context(model)),
         accepts,
+        video: (target.facts()).is_some_and(|facts| facts.reads_video(target.provider(), model)),
         from_user: starts_with_user,
     };
     let resumed = memo.shape.as_ref() == Some(&same)

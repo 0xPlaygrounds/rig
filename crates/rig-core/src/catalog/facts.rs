@@ -107,6 +107,12 @@ impl ModelFacts {
             .map(Arc::as_ref)
     }
 
+    /// Whether `vendor`'s `model` is listed as reading video.
+    pub(crate) fn reads_video(&self, vendor: &str, model: &str) -> bool {
+        self.for_model(vendor, model)
+            .is_some_and(|spec| spec.input.video)
+    }
+
     /// Whether `vendor`'s `model` reads images: what its facts list, or, for
     /// a model the catalog does not list, what `rule` (the vendor's naming
     /// rule) says of its id. Every wire that filters images reads this, so
