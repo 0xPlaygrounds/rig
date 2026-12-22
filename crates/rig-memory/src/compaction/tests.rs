@@ -254,3 +254,23 @@ fn a_redacted_secret_is_in_no_summary_or_replaced_message() {
     );
     assert!(!all.contains("hunter2"), "{all}");
 }
+
+/// A cut text fits its budget, keeps whole characters, and is the start and
+/// the end of the text around the marker.
+#[test]
+fn a_cut_text_fits_its_budget_and_splits_no_character() {
+    for text in ["a\u{e9}\u{1f98a}".repeat(60), "\u{1f98a}".repeat(100)] {
+        for budget in 0..text.len() {
+            let cut = truncate_str(&text, budget);
+            assert!(cut.len() <= budget, "{budget}: {} bytes", cut.len());
+            let (head, tail) = match cut.split_once("\n[... ") {
+                Some((head, rest)) => (head, rest.split_once(" ...]\n").expect("a marker").1),
+                None => (&*cut, ""),
+            };
+            assert!(text.starts_with(head) && text.ends_with(tail), "{budget}");
+            // No more than a character is lost to the cut on either side.
+            let half = budget.saturating_sub(48) / 2;
+            assert!(head.len() + 4 > half && tail.len() + 4 > half, "{budget}");
+        }
+    }
+}
