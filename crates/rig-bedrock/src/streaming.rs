@@ -46,7 +46,8 @@ enum Open {
         input: String,
     },
     // The live decoder writes images and opaque items directly to Out.
-    Image,
+    // An image keeps the bytes that do not fill a base64 group yet.
+    Image(Vec<u8>),
     Opaque,
     // The raw document also needs partial blocks, including unknown unions.
     RawImage {
@@ -220,7 +221,7 @@ impl Open {
                 field("image", fields)
             }
             Self::Other { kind, fields } => field(kind, fields),
-            Self::Image | Self::Opaque => return None,
+            Self::Image(_) | Self::Opaque => return None,
         })
     }
 }
@@ -308,7 +309,7 @@ impl StreamState {
                 if whole && let Some(bytes) = image_bytes(body) {
                     out.push(index, bytes)?;
                 }
-                Open::Image
+                Open::Image(Vec::new())
             }
             // An image in a format Rig does not name keeps its JSON and does
             // not replay.
@@ -392,8 +393,21 @@ impl StreamState {
                     }
                 });
             }
-            ("image", Open::Image) => {
-                return out.push(index, image_bytes(body).unwrap_or_default());
+            // Each chunk is base64 of its own, so its padding must not land
+            // inside the image.
+            ("image", Open::Image(rest)) => {
+                rest.extend(
+                    BASE64_STANDARD
+                        .decode(image_bytes(body).unwrap_or_default())
+                        .map_err(|error| {
+                            ProviderError::Response(format!(
+                                "Converse sent an image that is not base64: {error}"
+                            ))
+                        })?,
+                );
+                let whole = rest.len() - rest.len() % 3;
+                let ready: Vec<u8> = rest.drain(..whole).collect();
+                return out.push(index, &BASE64_STANDARD.encode(ready));
             }
             _ => {
                 skip(kind);
@@ -415,6 +429,9 @@ impl StreamState {
         let Some(open) = self.open.remove(&index) else {
             return Ok(());
         };
+        if let Open::Image(rest) = &open {
+            out.push(index, &BASE64_STANDARD.encode(rest))?;
+        }
         if let Some(item) = open.finish(Projection::Replay(whole)) {
             out.edit(index, |slot| *slot = item)?;
         }

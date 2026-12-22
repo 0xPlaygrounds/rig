@@ -306,6 +306,32 @@ fn image_and_tool_result_deltas_assemble_at_their_stop() {
     ));
 }
 
+/// Each chunk of an image is base64 of its own: however the bytes are cut,
+/// the image is the bytes joined. A chunk that is not base64 fails the reply.
+#[test]
+fn image_chunks_join_as_bytes() {
+    let bytes = b"\x89PNG image";
+    let chunk = |data: &str| delta(0, json!({ "image": { "source": { "bytes": data } } }));
+    let read = |chunks: Vec<Value>| {
+        let mut events = vec![start(0, json!({ "image": { "format": "png" } }))];
+        events.extend(chunks);
+        events.push(stop(0));
+        events.extend(ended("end_turn"));
+        streamed(NOVA, events)
+    };
+    for size in 1..=bytes.len() {
+        let chunks = bytes.chunks(size);
+        let response = read(chunks.map(|c| chunk(&BASE64_STANDARD.encode(c))).collect());
+        let choice = response.expect("decodes").choice;
+        let whole = DocumentSourceKind::Base64(BASE64_STANDARD.encode(bytes));
+        assert!(
+            matches!(choice.as_slice(), [AssistantContent::Image(image)] if image.data == whole),
+            "{size}: {choice:?}"
+        );
+    }
+    assert!(read(vec![chunk("not base64!")]).is_err());
+}
+
 /// A stream that ends at its metadata without `messageStop` names no
 /// reason, so it fails, as pi's "Bedrock stream ended without a stop
 /// reason" does.
