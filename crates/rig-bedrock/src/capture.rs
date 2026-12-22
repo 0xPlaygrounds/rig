@@ -105,8 +105,9 @@ pub(crate) struct Events {
 
 impl Events {
     /// The JSON of each event or exception `bytes` completes, as
-    /// `{"<type>": <payload>}`.
-    pub(crate) fn read(&mut self, bytes: &[u8]) -> Vec<Value> {
+    /// `{"<type>": <payload>}`, and an error for what does not read: a
+    /// reply that lost an event is not whole.
+    pub(crate) fn read(&mut self, bytes: &[u8]) -> Vec<Result<Value, ProviderError>> {
         self.buffer.extend_from_slice(bytes);
         let mut events = Vec::new();
         loop {
@@ -114,8 +115,10 @@ impl Events {
                 Ok(DecodedFrame::Complete(message)) => events.extend(event(&message)),
                 Ok(DecodedFrame::Incomplete) => break,
                 Err(error) => {
-                    tracing::warn!(%error, "Converse sent bytes that are not an event stream");
                     self.buffer.clear();
+                    events.push(Err(ProviderError::Response(format!(
+                        "Converse sent bytes that are not an event stream: {error}"
+                    ))));
                     break;
                 }
             }
@@ -124,7 +127,7 @@ impl Events {
     }
 }
 
-fn event(message: &Message) -> Option<Value> {
+fn event(message: &Message) -> Option<Result<Value, ProviderError>> {
     let header = |name: &str| {
         message
             .headers()
@@ -133,13 +136,17 @@ fn event(message: &Message) -> Option<Value> {
             .and_then(|header| header.value().as_string().ok())
             .map(|value| value.as_str())
     };
-    let kind = match header(":message-type")? {
-        "event" => header(":event-type")?,
-        "exception" => header(":exception-type")?,
+    let payload = serde_json::from_slice(message.payload());
+    let (kind, payload) = match header(":message-type")? {
+        "event" => (header(":event-type")?, payload),
+        // Its type alone says what failed.
+        "exception" => (header(":exception-type")?, Ok(payload.unwrap_or_default())),
         _ => return None,
     };
-    let payload = serde_json::from_slice(message.payload()).unwrap_or(Value::Null);
-    Some(crate::streaming::field(kind, payload))
+    Some(match payload {
+        Ok(payload) => Ok(crate::streaming::field(kind, payload)),
+        Err(error) => Err(ProviderError::Json(error.into())),
+    })
 }
 
 #[cfg(test)]
