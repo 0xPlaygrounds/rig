@@ -214,26 +214,32 @@ impl SetupPhase {
     }
 }
 
-/// The Gemini Live machine.
-pub struct GeminiLive {
-    setup: LiveSetup,
-    phase: SetupPhase,
+/// What the app chose, which a reconnect keeps.
+#[derive(Clone, Default)]
+struct Config {
     options: LiveOptions,
-    ids: CommandIds,
     resumption: bool,
     invalidate_on_gap: bool,
     keep_calls: bool,
     unnamed_calls: bool,
     turn_events: bool,
+    context_compression: Option<ContextWindowCompression>,
+    pre_roll_cap: usize,
+    silent_timeout: Option<Duration>,
+}
+
+/// The Gemini Live machine.
+pub struct GeminiLive {
+    setup: LiveSetup,
+    phase: SetupPhase,
+    config: Config,
+    ids: CommandIds,
     /// Keys this side gave to waiting calls that came without an id.
     unnamed: Vec<String>,
     unnamed_count: u64,
     resume: Option<String>,
     last_resumption_handle: Option<String>,
-    context_compression: Option<ContextWindowCompression>,
-    pre_roll_cap: usize,
     pre_roll_buf: VecDeque<u8>,
-    silent_timeout: Option<Duration>,
     last_activity: Option<Duration>,
     /// The model the setup named on the wire, once it was sent.
     model: String,
@@ -247,21 +253,13 @@ impl GeminiLive {
         Self {
             setup,
             phase: SetupPhase::Initial(None),
-            options: LiveOptions::default(),
+            config: Config::default(),
             ids: CommandIds::new("gm"),
-            resumption: false,
-            invalidate_on_gap: false,
-            keep_calls: false,
-            unnamed_calls: false,
-            turn_events: false,
             unnamed: Vec::new(),
             unnamed_count: 0,
             resume: None,
             last_resumption_handle: None,
-            context_compression: None,
-            pre_roll_cap: 0,
             pre_roll_buf: VecDeque::new(),
-            silent_timeout: None,
             last_activity: None,
             model: String::new(),
             replies: Replies::new(AudioFormat::PCM_24K),
@@ -299,14 +297,14 @@ impl GeminiLive {
     /// Replace per-session [`LiveOptions`].
     #[must_use]
     pub fn with_options(mut self, options: LiveOptions) -> Self {
-        self.options = options;
+        self.config.options = options;
         self
     }
 
     /// Enable or disable emitting unrecognized JSON frames as [`LiveEvent::Raw`].
     #[must_use]
     pub fn with_raw_events(mut self, enabled: bool) -> Self {
-        self.options.raw_events = enabled;
+        self.config.options.raw_events = enabled;
         self
     }
 
@@ -327,7 +325,7 @@ impl GeminiLive {
     /// even when starting a fresh session without a prior handle.
     #[must_use]
     pub fn with_resumption(mut self, enabled: bool) -> Self {
-        self.resumption = enabled;
+        self.config.resumption = enabled;
         self
     }
 
@@ -337,7 +335,7 @@ impl GeminiLive {
     /// start fresh. Check `resumption_handle` first if replay is not safe.
     #[must_use]
     pub fn invalidate_on_gap(mut self) -> Self {
-        self.invalidate_on_gap = true;
+        self.config.invalidate_on_gap = true;
         self
     }
 
@@ -351,7 +349,7 @@ impl GeminiLive {
     /// bounded.
     #[must_use]
     pub fn keep_calls_after_turn(mut self) -> Self {
-        self.keep_calls = true;
+        self.config.keep_calls = true;
         self
     }
 
@@ -361,7 +359,7 @@ impl GeminiLive {
     /// comes. Two of them cannot be told from one that was repeated.
     #[must_use]
     pub fn with_unnamed_calls(mut self) -> Self {
-        self.unnamed_calls = true;
+        self.config.unnamed_calls = true;
         self
     }
 
@@ -370,7 +368,7 @@ impl GeminiLive {
     /// and a link that ended with no close frame look the same.
     #[must_use]
     pub fn with_turn_events(mut self) -> Self {
-        self.turn_events = true;
+        self.config.turn_events = true;
         self
     }
 
@@ -386,7 +384,7 @@ impl GeminiLive {
     /// (`setup.contextWindowCompression`).
     #[must_use]
     pub fn with_context_compression(mut self, compression: ContextWindowCompression) -> Self {
-        self.context_compression = Some(compression);
+        self.config.context_compression = Some(compression);
         self
     }
 
@@ -396,7 +394,7 @@ impl GeminiLive {
     #[must_use]
     pub fn with_pre_roll(mut self, duration: Duration) -> Self {
         // Keep 2-byte PCM16 sample alignment.
-        self.pre_roll_cap = AudioFormat::PCM_16K.bytes_for(duration) & !1;
+        self.config.pre_roll_cap = AudioFormat::PCM_16K.bytes_for(duration) & !1;
         self
     }
 
@@ -405,7 +403,7 @@ impl GeminiLive {
     /// inbound frame. `Duration::ZERO` disables the silent-socket timeout.
     #[must_use]
     pub fn with_silent_timeout(mut self, timeout: Duration) -> Self {
-        self.silent_timeout = (!timeout.is_zero()).then_some(timeout);
+        self.config.silent_timeout = (!timeout.is_zero()).then_some(timeout);
         self
     }
 
@@ -437,19 +435,11 @@ impl GeminiLive {
     pub fn for_reconnect(&self) -> Self {
         Self {
             phase: SetupPhase::Initial(self.phase.pending_recovery().cloned()),
-            options: self.options.clone(),
-            resumption: self.resumption,
-            invalidate_on_gap: self.invalidate_on_gap,
-            keep_calls: self.keep_calls,
-            unnamed_calls: self.unnamed_calls,
-            turn_events: self.turn_events,
+            config: self.config.clone(),
             resume: self
                 .resumption_handle()
                 .or(self.configured_resume())
                 .map(str::to_owned),
-            context_compression: self.context_compression,
-            pre_roll_cap: self.pre_roll_cap,
-            silent_timeout: self.silent_timeout,
             ..Self::new(self.setup.clone())
         }
     }
@@ -531,10 +521,10 @@ impl GeminiLive {
         });
         let session = match self.resume.as_deref() {
             Some(handle) => Some(object! { "handle": handle }),
-            None if self.resumption => Some(json!({})),
+            None if self.config.resumption => Some(json!({})),
             None => None,
         };
-        let compression = self.context_compression.map(|c| {
+        let compression = self.config.context_compression.map(|c| {
             object! {
                 "triggerTokens": c.trigger_tokens.to_string(),
                 "slidingWindow": object! { "targetTokens": c.target_tokens.to_string() },
@@ -898,7 +888,7 @@ impl LiveMachine for GeminiLive {
                 "session resumption handle must not be empty",
             ));
         }
-        if let Some(compression) = self.context_compression
+        if let Some(compression) = self.config.context_compression
             && (compression.target_tokens == 0
                 || compression.trigger_tokens < compression.target_tokens)
         {
@@ -1031,8 +1021,8 @@ impl Machine for GeminiLive {
     }
 
     fn deadline(&self) -> Option<Duration> {
-        self.last_activity
-            .and_then(|at| self.silent_timeout.map(|limit| at.saturating_add(limit)))
+        let limit = self.config.silent_timeout?;
+        Some(self.last_activity?.saturating_add(limit))
     }
 }
 
@@ -1082,13 +1072,13 @@ impl GeminiLive {
                 return Ok(ControlFlow::Continue(()));
             }
             Input::Command(LiveInput::Media(LiveMedia::Audio(samples)))
-                if !self.ready() && self.pre_roll_cap > 0 =>
+                if !self.ready() && self.config.pre_roll_cap > 0 =>
             {
                 if samples.len().is_multiple_of(2) {
                     AudioFormat::PCM_16K.enqueue_bounded(
                         &mut self.pre_roll_buf,
                         &samples,
-                        self.pre_roll_cap,
+                        self.config.pre_roll_cap,
                     );
                 } else {
                     let error = SetupError::new(
@@ -1107,7 +1097,7 @@ impl GeminiLive {
                 if matches!(close.as_ref().map(|c| c.code), Some(1003 | 1007 | 1008)) {
                     self.recover(None)?;
                 }
-                if self.turn_events
+                if self.config.turn_events
                     && let Some(close) = close.as_ref().filter(|close| close.code == 1000)
                 {
                     let why = LiveError::from_close(Some(close));
@@ -1118,7 +1108,7 @@ impl GeminiLive {
             }
             Input::Failed(error) => return self.replies.link_end(Err(error), out),
             Input::Tick => {
-                if let Some(limit) = self.silent_timeout
+                if let Some(limit) = self.config.silent_timeout
                     && Machine::deadline(self).is_some_and(|at| now >= at)
                 {
                     let timeout_err = LiveError::abnormal("silent timeout");
@@ -1133,7 +1123,7 @@ impl GeminiLive {
             }
         };
         let event = parse_object::<GeminiFrame<'_>>(&frame);
-        let Some(Some(event)) = readable(&self.options, frame.len(), event, out)? else {
+        let Some(Some(event)) = readable(&self.config.options, frame.len(), event, out)? else {
             return Ok(ControlFlow::Continue(()));
         };
         let mut recognized = false;
@@ -1157,7 +1147,8 @@ impl GeminiLive {
             let class = if !self.ready() {
                 ErrorClass::EndsSession
             } else {
-                self.options
+                self.config
+                    .options
                     .error_policy
                     .classify(code.as_deref(), None, &message)
             };
@@ -1217,7 +1208,7 @@ impl GeminiLive {
                 // JSON leaves out what is false: an update with neither field
                 // is how Gemini says that it cannot resume now.
                 (Some(false), _) | (None, None) => {
-                    if self.invalidate_on_gap {
+                    if self.config.invalidate_on_gap {
                         self.last_resumption_handle = None;
                         self.resume = None;
                     }
@@ -1258,7 +1249,7 @@ impl GeminiLive {
             for call in tool_call.function_calls.as_slice() {
                 let (id, name) = (call.id.as_str(), call.name.as_str());
                 if name.is_empty()
-                    || id.is_empty() && !self.unnamed_calls
+                    || id.is_empty() && !self.config.unnamed_calls
                     || self.replies.made(id)
                     || !id.is_empty() && candidates.iter().any(|(seen, _, _)| *seen == id)
                 {
@@ -1313,7 +1304,7 @@ impl GeminiLive {
             }
         }
         let Some(content) = event.server_content.0 else {
-            if !recognized && self.options.raw_events {
+            if !recognized && self.config.options.raw_events {
                 out.emit(LiveEvent::Raw(RawFrame {
                     kind: String::new(),
                     body: frame,
@@ -1332,7 +1323,8 @@ impl GeminiLive {
         if let Some(turn) = content.model_turn.0 {
             for part in turn.parts.as_slice().iter().filter_map(|p| p.0.as_ref()) {
                 if let Some(data) = part.inline_data.0.as_ref().and_then(|d| d.data.as_option())
-                    && let Some(data) = readable(&self.options, frame.len(), decode(data), out)?
+                    && let Some(data) =
+                        readable(&self.config.options, frame.len(), decode(data), out)?
                 {
                     let reply = self.replies.current(out)?;
                     if let Some(chunk) = self.replies.audio(Some(reply), None, data) {
@@ -1390,7 +1382,7 @@ impl GeminiLive {
                 ReplyStatus::Completed
             };
             self.replies
-                .provider_end(reply, status, !self.keep_calls, out)?;
+                .provider_end(reply, status, !self.config.keep_calls, out)?;
         }
         Ok(ControlFlow::Continue(()))
     }
@@ -1400,7 +1392,7 @@ impl GeminiLive {
         event: GeminiLiveEvent,
         out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
     ) -> Result<(), ProviderError> {
-        match self.turn_events {
+        match self.config.turn_events {
             true => out.emit(LiveEvent::Native(event)),
             false => Ok(()),
         }
