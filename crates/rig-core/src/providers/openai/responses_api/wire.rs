@@ -137,12 +137,11 @@ impl Wire for Responses {
     type Decoder = ResponsesDecoder;
     type Reassembler = super::streaming::document::Response;
 
-    /// Only OpenAI's contract composes native structured output with tools:
-    /// xAI's does not, and the ChatGPT backend takes no output schema.
+    /// The xAI contract does not compose native structured output with tools.
     fn describe(&self) -> Descriptor<'_> {
         completion_descriptor(
             self,
-            self.provider.dialect.quirks.responses.contract == ResponsesContract::OpenAi,
+            self.provider.dialect.quirks.responses.contract != ResponsesContract::Xai,
         )
     }
 
