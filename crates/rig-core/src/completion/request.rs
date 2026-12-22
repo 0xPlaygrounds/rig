@@ -1720,8 +1720,8 @@ impl CompletionRequest {
     /// Add a provider-hosted tool: appended to `additional_params.tools`,
     /// so a later [`Self::additional_params`] with a `tools` key replaces
     /// it. If `additional_params` is already an invalid non-null, non-object
-    /// value, it is preserved unchanged so request encoding rejects it
-    /// rather than silently discarding it.
+    /// value, or its `tools` are no array, it is preserved unchanged so
+    /// request encoding rejects it rather than silently discarding it.
     pub fn provider_tool(self, tool: ProviderToolDefinition) -> Self {
         self.provider_tools(vec![tool])
     }
@@ -1742,6 +1742,10 @@ impl CompletionRequest {
         let Value::Object(params) = params else {
             return self;
         };
+        let malformed = |tools: &Value| !tools.is_array() && !tools.is_null();
+        if params.get("tools").is_some_and(malformed) {
+            return self;
+        }
         let mut merged = match remove_preserving_order(params, "tools") {
             Some(Value::Array(existing)) => existing,
             _ => Vec::new(),
