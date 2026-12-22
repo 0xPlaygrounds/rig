@@ -18,6 +18,10 @@
 //! # }
 //! ```
 
+use crate::catalog::ModelFacts;
+use crate::completion::options::Mapping;
+use crate::completion::{Effort, ServiceTier};
+
 /// Global OpenAI-compatible base URL.
 pub const GLOBAL_API_BASE_URL: &str = "https://api.minimax.io/v1";
 /// China OpenAI-compatible base URL.
@@ -41,6 +45,7 @@ pub const MINIMAX_M2_5_HIGHSPEED: &str = "MiniMax-M2.5-highspeed";
 /// The MiniMax model families whose options differ on every wire.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Family {
+    /// M3.1 and M4: always think, take an effort level and have one tier.
     M31Flash,
     M3,
     Other,
@@ -56,7 +61,33 @@ pub(crate) fn family(model: &str) -> Family {
                 Family::M3
             }
         }
+        Some((id, _)) if id.eq_ignore_ascii_case("MiniMax-M4") => Family::M31Flash,
         _ => Family::Other,
+    }
+}
+
+/// Whether `model` takes the effort level `effort`: what its catalog entry
+/// lists, else, for a model without listed levels, whether its family does.
+pub(crate) fn takes_effort(facts: &ModelFacts, model: &str, effort: &Effort) -> bool {
+    let spec = facts.for_model(PROVIDER_NAME, model);
+    match spec.and_then(|spec| spec.reasoning.levels()) {
+        Some(levels) => levels.contains(effort),
+        None => family(model) == Family::M31Flash,
+    }
+}
+
+/// The service tier a model of `family` is sent on Messages and Responses;
+/// `refusal` is why any other is refused.
+pub(crate) fn service_tier(family: Family, tier: &ServiceTier, refusal: &str) -> Mapping {
+    let send = |tier| Mapping::Send(serde_json::json!({"service_tier": tier}));
+    let one_tier = family == Family::M31Flash;
+    match tier {
+        ServiceTier::Default if one_tier => Mapping::Omit("the standard tier is the only one"),
+        ServiceTier::Default => send("standard"),
+        ServiceTier::Priority if !one_tier => send("priority"),
+        ServiceTier::Priority | ServiceTier::Auto | ServiceTier::Flex => {
+            Mapping::unsupported(refusal)
+        }
     }
 }
 

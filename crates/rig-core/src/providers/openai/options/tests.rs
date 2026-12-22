@@ -1685,3 +1685,85 @@ fn cache_retention_for_duration_and_cache_mode_on_responses() {
         assert_refused(sent(&responses(&OPENAI, model), options), opt, model);
     }
 }
+
+/// MiniMax takes the efforts a model's catalog entry lists, so a new model
+/// needs no code. The wire checks the level itself: `encode` alone must
+/// refuse one the entry does not list.
+#[test]
+fn a_minimax_model_takes_the_efforts_its_entry_lists() {
+    let effort = |level| opts().reasoning(level);
+    for model in ["MiniMax-M4", "MiniMax-M4-Highspeed"] {
+        for level in [
+            Effort::Low,
+            Effort::Medium,
+            Effort::High,
+            Effort::XHigh,
+            Effort::Max,
+        ] {
+            let level_json = json!(level.as_str());
+            let chat_body = [
+                ("thinking", json!({"type": "adaptive"})),
+                ("reasoning_effort", level_json.clone()),
+            ];
+            assert_sent(
+                &chat(&MINIMAX, model),
+                effort(level),
+                &chat_body,
+                &[],
+                model,
+            );
+            let body = [("reasoning", json!({"effort": level_json}))];
+            assert_sent(
+                &responses(&MINIMAX, model),
+                effort(level),
+                &body,
+                &[],
+                model,
+            );
+        }
+        // Only M3 has a second tier.
+        let tier = |tier| sent(&responses(&MINIMAX, model), opts().service_tier(tier));
+        assert_refused(tier(ServiceTier::Priority), "service_tier", model);
+        let body = tier(ServiceTier::Default).expect("the only tier");
+        assert!(body.get("service_tier").is_none(), "{body}");
+        for refused in [Reasoning::Off, Effort::Minimal.into()] {
+            let options = opts().reasoning(refused);
+            assert_refused(sent(&chat(&MINIMAX, model), options), "reasoning", model);
+        }
+    }
+    let only_high = || {
+        let vendor = crate::providers::registry::ProviderId::catalog("minimax");
+        let mut spec =
+            crate::catalog::ModelSpec::new(vendor.expect("a catalog provider"), "MiniMax-M4");
+        spec.reasoning = crate::catalog::ReasoningSupport::Listed {
+            levels: vec![Effort::High],
+            budget: None,
+            can_disable: false,
+            default: None,
+        };
+        crate::catalog::ModelFacts::new(spec)
+    };
+    let chat = |model| chat(&MINIMAX, model);
+    let responses = |model| responses(&MINIMAX, model);
+    let narrow = chat("MiniMax-M4").with_facts(only_high());
+    assert!(sent(&narrow, effort(Effort::High)).is_ok());
+    assert_refused(sent(&narrow, effort(Effort::Low)), "reasoning", "chat");
+    let narrow = responses("MiniMax-M4").with_facts(only_high());
+    assert_refused(sent(&narrow, effort(Effort::Low)), "reasoning", "responses");
+    // MiniMax serves this one too, and documents the same fields for it.
+    assert!(sent(&chat("DeepSeek-Flash"), effort(Effort::High)).is_ok());
+    assert!(sent(&responses("DeepSeek-Flash"), effort(Effort::High)).is_ok());
+    assert_refused(
+        sent(&chat("DeepSeek-Flash"), effort(Effort::Medium)),
+        "reasoning",
+        "DeepSeek",
+    );
+    for model in ["MiniMax-M3", "MiniMax-M5-unlisted"] {
+        assert_refused(sent(&chat(model), effort(Effort::High)), "reasoning", model);
+        assert_refused(
+            sent(&responses(model), effort(Effort::High)),
+            "reasoning",
+            model,
+        );
+    }
+}

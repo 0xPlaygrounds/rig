@@ -19,8 +19,34 @@ fn the_longer_family_prefix_wins_in_any_ascii_case() {
     use super::{Family, family};
     assert!(matches!(family("mINimAx-M3.1-Flash"), Family::M31Flash));
     assert!(matches!(family("MINIMAX-m3.2"), Family::M3));
+    assert!(matches!(family("minimax-M4-highspeed"), Family::M31Flash));
     assert!(matches!(family("MiniMax-M"), Family::Other));
     assert!(matches!(family("MiniMax-M３"), Family::Other));
+}
+
+/// Only the families with two tiers are sent one.
+#[test]
+fn a_single_tier_family_is_sent_no_service_tier() {
+    use super::{Family, service_tier};
+    use crate::completion::{ServiceTier, options::Mapping};
+    let sends = |family, tier| match service_tier(family, &tier, "no") {
+        Mapping::Send(body) => body["service_tier"].as_str().map(str::to_owned),
+        Mapping::Omit(_) => Some(String::new()),
+        _ => None,
+    };
+    for (family, default, priority) in [
+        (Family::M3, "standard", Some("priority")),
+        (Family::Other, "standard", Some("priority")),
+        (Family::M31Flash, "", None),
+    ] {
+        assert_eq!(
+            sends(family, ServiceTier::Default).as_deref(),
+            Some(default)
+        );
+        assert_eq!(sends(family, ServiceTier::Priority).as_deref(), priority);
+        assert_eq!(sends(family, ServiceTier::Auto), None);
+        assert_eq!(sends(family, ServiceTier::Flex), None);
+    }
 }
 
 #[tokio::test]
