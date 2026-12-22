@@ -92,9 +92,7 @@ impl SessionMeta {
     pub fn relist(&mut self, session: &Session, listed: &BTreeSet<String>) {
         let main = session.main_agent();
         let is_main = |agent: &SavedAgent| main.is_some_and(|main| std::ptr::eq(agent, main));
-        let mut agents: Vec<_> = (session.agents.iter())
-            .filter(|agent| !agent.retired)
-            .collect();
+        let mut agents: Vec<_> = session.active_agents().collect();
         agents.sort_by_key(|agent| (!is_main(agent), agent.parent.is_some(), &agent.id));
         self.messages = main.map_or(0, |main| main.conversation.messages().len());
         self.model = main.and_then(|main| main.model()).unwrap_or_default();
