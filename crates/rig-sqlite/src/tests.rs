@@ -3210,3 +3210,28 @@ fn document_keys_are_qualified_after_their_optional_alias() -> anyhow::Result<()
     }
     Ok(())
 }
+
+/// A filter takes the first word of a column's declaration; a row is read by
+/// the whole of it. JSON is never read as a boolean.
+#[test]
+fn a_column_is_filtered_by_its_first_word_and_read_by_its_whole_type() {
+    let boolean = Some(SqliteMetadataType::Boolean);
+    let one = |declared| {
+        let column = DecodedColumn::from_column(Column::new("c", declared));
+        column.decode(0, ValueRef::Integer(1)).ok()
+    };
+    let (yes, number) = (Some(serde_json::json!(true)), Some(serde_json::json!(1)));
+    for (declared, filtered, read) in [
+        ("BOOLEAN", boolean, &yes),
+        ("BOOLEAN /* INT */", boolean, &number),
+        ("MY_BOOL", boolean, &yes),
+        ("BLOB BOOL", None, &number),
+        ("JSON BOOL", boolean, &number),
+        ("DECIMAL", None, &number),
+        ("VARCHAR(8)", Some(SqliteMetadataType::Text), &number),
+    ] {
+        let as_filter = SqliteMetadataType::from_column_type(declared);
+        assert_eq!(as_filter, filtered, "{declared}");
+        assert_eq!(&one(declared), read, "{declared}");
+    }
+}

@@ -245,13 +245,32 @@ impl SqliteMetadataType {
             "INTEGER" | "INT" | "INT64" | "INTEGER64" => Some(Self::Integer),
             "FLOAT" | "REAL" | "DOUBLE" | "FLOAT64" | "F64" => Some(Self::Float),
             "BOOLEAN" | "BOOL" => Some(Self::Boolean),
-            _ => match SqliteColumnAffinity::from_column_type(column_type) {
-                SqliteColumnAffinity::Text => Some(Self::Text),
-                SqliteColumnAffinity::Integer => Some(Self::Integer),
-                SqliteColumnAffinity::Float => Some(Self::Float),
-                SqliteColumnAffinity::Boolean => Some(Self::Boolean),
-                SqliteColumnAffinity::Numeric | SqliteColumnAffinity::Blob => None,
-            },
+            _ => Self::affinity(column_type),
+        }
+    }
+
+    /// The type a whole declaration names, as SQLite reads one. A numeric or
+    /// blob column has none here.
+    fn affinity(column_type: &str) -> Option<Self> {
+        if contains_ascii_ignore_case(column_type, b"INT") {
+            Some(Self::Integer)
+        } else if contains_ascii_ignore_case(column_type, b"CHAR")
+            || contains_ascii_ignore_case(column_type, b"CLOB")
+            || contains_ascii_ignore_case(column_type, b"TEXT")
+        {
+            Some(Self::Text)
+        } else if contains_ascii_ignore_case(column_type, b"BLOB") || column_type.trim().is_empty()
+        {
+            None
+        } else if contains_ascii_ignore_case(column_type, b"REAL")
+            || contains_ascii_ignore_case(column_type, b"FLOA")
+            || contains_ascii_ignore_case(column_type, b"DOUB")
+        {
+            Some(Self::Float)
+        } else if contains_ascii_ignore_case(column_type, b"BOOL") {
+            Some(Self::Boolean)
+        } else {
+            None
         }
     }
 
@@ -269,46 +288,11 @@ impl SqliteMetadataType {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SqliteColumnAffinity {
-    Text,
-    Integer,
-    Float,
-    Boolean,
-    Numeric,
-    Blob,
-}
-
 fn contains_ascii_ignore_case(haystack: &str, needle: &[u8]) -> bool {
     haystack
         .as_bytes()
         .windows(needle.len())
         .any(|window| window.eq_ignore_ascii_case(needle))
-}
-
-impl SqliteColumnAffinity {
-    fn from_column_type(column_type: &str) -> Self {
-        if contains_ascii_ignore_case(column_type, b"INT") {
-            Self::Integer
-        } else if contains_ascii_ignore_case(column_type, b"CHAR")
-            || contains_ascii_ignore_case(column_type, b"CLOB")
-            || contains_ascii_ignore_case(column_type, b"TEXT")
-        {
-            Self::Text
-        } else if contains_ascii_ignore_case(column_type, b"BLOB") || column_type.trim().is_empty()
-        {
-            Self::Blob
-        } else if contains_ascii_ignore_case(column_type, b"REAL")
-            || contains_ascii_ignore_case(column_type, b"FLOA")
-            || contains_ascii_ignore_case(column_type, b"DOUB")
-        {
-            Self::Float
-        } else if contains_ascii_ignore_case(column_type, b"BOOL") {
-            Self::Boolean
-        } else {
-            Self::Numeric
-        }
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1821,21 +1805,18 @@ fn sqlite_column_declares_json(column_type: &str) -> bool {
 struct DecodedColumn {
     column: Column,
     is_json: bool,
-    affinity: SqliteColumnAffinity,
+    is_boolean: bool,
 }
 
 impl DecodedColumn {
     fn from_column(column: Column) -> Self {
         let is_json = sqlite_column_declares_json(column.col_type);
-        let affinity = if is_json {
-            SqliteColumnAffinity::Text
-        } else {
-            SqliteColumnAffinity::from_column_type(column.col_type)
-        };
+        let is_boolean = !is_json
+            && SqliteMetadataType::affinity(column.col_type) == Some(SqliteMetadataType::Boolean);
         Self {
             column,
             is_json,
-            affinity,
+            is_boolean,
         }
     }
 
@@ -1844,10 +1825,10 @@ impl DecodedColumn {
             |message| sqlite_column_value_error(index, value.data_type(), &self.column, message);
         match value {
             ValueRef::Null => Ok(serde_json::Value::Null),
-            ValueRef::Integer(n @ (0 | 1)) if self.affinity == SqliteColumnAffinity::Boolean => {
+            ValueRef::Integer(n @ (0 | 1)) if self.is_boolean => {
                 Ok(serde_json::Value::Bool(n == 1))
             }
-            _ if self.affinity == SqliteColumnAffinity::Boolean => Err(invalid(
+            _ if self.is_boolean => Err(invalid(
                 "stored SQLite boolean value must be 0 or 1".to_string(),
             )),
             ValueRef::Integer(n) => Ok(serde_json::Value::Number(n.into())),
