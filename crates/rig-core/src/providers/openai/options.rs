@@ -512,6 +512,14 @@ pub(crate) static GATEWAY: OptionPolicy<Chat> = OptionPolicy(|_, _, fields| {
     )
 });
 
+/// OpenCode's gateways, on Chat and Responses: a gateway's, but for the
+/// effort levels the catalog lists for a model there.
+pub(crate) static OPENCODE: OptionPolicy<Chat> = OptionPolicy(|chat, request, fields| {
+    (GATEWAY.0)(chat, request, fields).with_listed_effort(chat, fields, |_, effort| {
+        Route::Chat.effort(effort.as_str())
+    })
+});
+
 /// OpenAI's Chat Completions, Azure Chat Completions, and Responses routes.
 fn openai(
     facts: &ModelFacts,
@@ -727,11 +735,18 @@ pub(crate) fn responses_options(
         ResponsesContract::OpenAi if is(&DOUBLEWORD) => Doubleword,
         ResponsesContract::OpenAi if is(&crate::providers::copilot::wire::DIALECT) => Copilot,
         ResponsesContract::OpenAi => {
-            return refuse_all(
+            let refused = refuse_all(
                 fields,
                 "no Responses option mapping is known for this provider; send it through \
                  `additional_params`",
             );
+            // By policy, not by name: a caller's gateway may be called so too.
+            if dialect.quirks.option_policy != &OPENCODE {
+                return refused;
+            }
+            return refused.with_listed_effort(responses, fields, |_, effort| {
+                Responses.effort(effort.as_str())
+            });
         }
     };
     policy.map(facts, model, fields)
