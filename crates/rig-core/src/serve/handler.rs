@@ -572,6 +572,7 @@ impl Reply {
 /// Reply transport and cancellation remain owned by the driver.
 pub struct Dispatch {
     id: EffectId,
+    inline: bool,
     streaming: bool,
     scopes: Vec<Arc<dyn std::any::Any + Send + Sync>>,
     observer: Option<Arc<Mutex<Option<Observed>>>>,
@@ -583,6 +584,7 @@ impl Dispatch {
     pub fn new(id: EffectId, streaming: bool) -> Self {
         Self {
             id,
+            inline: false,
             streaming,
             scopes: Vec::new(),
             observer: None,
@@ -593,6 +595,11 @@ impl Dispatch {
     /// The effect being served.
     pub const fn id(&self) -> EffectId {
         self.id
+    }
+
+    /// Inline calls use a placeholder id that a driver could also issue.
+    pub(super) fn tool_effect_id(&self) -> Option<EffectId> {
+        (!self.inline).then_some(self.id)
     }
 
     /// Whether the consumer requested streaming delivery.
@@ -756,6 +763,7 @@ pub async fn serve_inline_with(
     scopes: Vec<Arc<dyn std::any::Any + Send + Sync>>,
 ) -> Result<Answered, ErrorReport> {
     let mut dispatch = Dispatch::new(EffectId::from_raw(0), false);
+    dispatch.inline = true;
     dispatch.scopes = scopes;
     handler.handle(kind, dispatch).await.into_outcome().await
 }

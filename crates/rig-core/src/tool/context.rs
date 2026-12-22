@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::ToolExecutionError;
 use crate::conversation::CallRef;
+use crate::effect::EffectId;
 
 /// Context passed to every tool execution.
 ///
@@ -56,6 +57,8 @@ pub struct ToolContext {
     /// Publication clears them before the result is resolved.
     #[serde(skip)]
     scopes: Vec<Arc<dyn Any + Send + Sync>>,
+    #[serde(skip)]
+    pub(crate) effect_id: Option<EffectId>,
 }
 
 /// Explicitly published, durable tool-result metadata. Unlike [`ToolContext`],
@@ -235,7 +238,18 @@ impl ToolContext {
             inbound: BTreeMap::new(),
             result: BTreeMap::new(),
             scopes: Vec::new(),
+            effect_id: None,
         }
+    }
+
+    /// The [effect id](EffectId) assigned by the dispatcher for this tool call.
+    ///
+    /// Ids are unique within one dispatcher. Direct calls through
+    /// [`ToolAdapter::run_with`](crate::serve::adapters::ToolAdapter::run_with)
+    /// and inline calls through [`RegisteredTool::execute`](crate::tool::RegisteredTool::execute)
+    /// have no id. Serialization and publication omit the id.
+    pub const fn effect_id(&self) -> Option<EffectId> {
+        self.effect_id
     }
 
     /// Insert an inbound typed value, returning the displaced value if it decodes
@@ -290,14 +304,13 @@ impl ToolContext {
         self.inbound.is_empty() && self.result.is_empty()
     }
 
-    /// Build the snapshot one dispatch runs against: the same inbound values
-    /// and no result metadata. Runtimes call this per tool call so map-level
-    /// mutations inside the call cannot leak into the caller's context.
+    /// Snapshot inbound values and scopes for a new call, leaving the effect
+    /// id and result metadata empty. Changes to the snapshot's maps stay local.
     pub fn for_dispatch(&self) -> Self {
         Self {
             inbound: self.inbound.clone(),
-            result: BTreeMap::new(),
             scopes: self.scopes.clone(),
+            ..Self::new()
         }
     }
 
@@ -324,9 +337,10 @@ impl ToolContext {
         find_scope(&self.scopes)
     }
 
-    /// Drop the scopes: the call is over and the context is data again.
+    /// Drop the scopes and effect id when the call ends.
     pub fn clear_scope(&mut self) {
         self.scopes.clear();
+        self.effect_id = None;
     }
 
     /// Publish the result metadata a dispatch produced (see

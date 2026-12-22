@@ -299,7 +299,8 @@ growth on both surfaces. The `run_budget` example caps a run's total tokens
 and tool calls the same way, with counts kept in the scratchpad.
 
 Tools implement `rig_core::tool::Tool`, work in both runtimes, and receive
-each call's `&mut ToolContext`.
+each call's `&mut ToolContext`. Inside a tool, `ctx.effect_id()` gives the
+same id the agent's dispatch hook sees or the ECS runtime records for that call.
 
 `AgentBuilder::provider_tool` adds a provider-hosted tool, such as web search,
 to every request after the agent's function tools. The provider runs it; the
