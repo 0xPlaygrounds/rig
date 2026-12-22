@@ -17,14 +17,6 @@ use crate::providers::minimax::{Family as MiniMaxFamily, family as minimax_famil
 
 use super::wire::Messages;
 
-/// The models fast mode runs on.
-const FAST_MODELS: &[&str] = &[
-    super::completion::CLAUDE_FABLE_5_2,
-    super::completion::CLAUDE_OPUS_5_5,
-    super::completion::CLAUDE_OPUS_5,
-    super::completion::CLAUDE_OPUS_4_8,
-];
-
 /// The provider fields Anthropic's own API refuses for `request`: `top_k`
 /// on a model that fixes its sampling, and fast mode on a listed model that
 /// does not offer it. A model the catalog does not list is sent everything.
@@ -41,12 +33,9 @@ pub(super) fn claude_refused_fields(
         refused.push(("top_k", "this model does not take `top_k`".to_owned()));
     }
     if fields.get("speed").and_then(Value::as_str) == Some("fast")
-        && !FAST_MODELS.contains(&spec.id.as_str())
+        && !spec.details.modes.contains_key("fast")
     {
-        refused.push((
-            "speed",
-            "fast mode runs on Claude Fable 5.2, Opus 5.5, Opus 5 and Opus 4.8 only".to_owned(),
-        ));
+        refused.push(("speed", "this model does not offer fast mode".to_owned()));
     }
     refused
 }

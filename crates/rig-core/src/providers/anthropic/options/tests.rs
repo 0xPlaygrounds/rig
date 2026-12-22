@@ -568,3 +568,28 @@ fn dialect_and_gateway_option_policies() {
         .is_some()
     );
 }
+
+/// Fast mode follows the catalog, a caller's own entry included. Anthropic
+/// no longer offers it on Claude Opus 4.8.
+#[test]
+fn fast_mode_is_offered_where_the_catalog_lists_it() {
+    let fast = serde_json::Map::from_iter([("speed".to_owned(), json!("fast"))]);
+    let refused =
+        |wire: &Messages| !claude_refused_fields(wire, &request(opts()), &fast).is_empty();
+    let listed: Vec<_> = crate::catalog::Catalog::builtin()
+        .iter()
+        .filter(|spec| spec.provider.vendor() == "anthropic")
+        .collect();
+    let offered = |spec: &crate::catalog::ModelSpec| spec.details.modes.contains_key("fast");
+    assert!(listed.iter().any(|spec| offered(spec)));
+    for spec in &listed {
+        assert_eq!(refused(&wire(&spec.id)), !offered(spec), "{}", spec.id);
+    }
+
+    let mut spec = listed[0].clone();
+    for modes in [vec![], vec![("fast".to_owned(), Default::default())]] {
+        spec.details.modes = modes.into_iter().collect();
+        let bound = wire(&spec.id).with_facts(crate::catalog::ModelFacts::new(spec.clone()));
+        assert_eq!(refused(&bound), !offered(&spec));
+    }
+}

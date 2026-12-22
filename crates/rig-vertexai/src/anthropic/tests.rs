@@ -180,3 +180,26 @@ fn each_location_has_its_host() {
         );
     }
 }
+
+/// Fast mode and prices are Vertex AI's own, not those of Anthropic's API.
+#[test]
+fn a_versioned_id_takes_its_service_modes_and_prices_from_vertex() {
+    let mut differ = 0;
+    for spec in rig_core::catalog::Catalog::builtin().iter() {
+        let Some((base, _)) = spec.id.split_once('@') else {
+            continue;
+        };
+        if spec.provider.vendor() != crate::types::completion_response::PROVIDER_NAME {
+            continue;
+        }
+        let facts = claude_facts(&spec.id).expect("Anthropic is a catalog provider");
+        let Some(claude) = facts.for_model(ANTHROPIC.name, &spec.id) else {
+            continue;
+        };
+        assert_eq!(claude.details.modes, spec.details.modes, "{}", spec.id);
+        assert_eq!(claude.pricing, spec.pricing, "{}", spec.id);
+        let anthropic = facts.for_model(ANTHROPIC.name, base).expect("a base model");
+        differ += usize::from(anthropic.details.modes != claude.details.modes);
+    }
+    assert!(differ > 0, "no model tells the two apart");
+}
