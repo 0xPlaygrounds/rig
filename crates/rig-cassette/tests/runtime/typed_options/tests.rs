@@ -1355,8 +1355,14 @@ mod precedence {
         for key in ["max_output_tokens", "temperature"] {
             assert!(sent.get(key).is_none(), "{key} reached ChatGPT: {sent}");
         }
-        assert!(sent.pointer("/text/format").is_none(), "{sent}");
         assert_eq!(sent.get("store"), Some(&json!(false)), "{sent}");
+
+        // The backend takes an output schema, beside the verbosity.
+        assert_eq!(
+            sent.pointer("/text/format/type"),
+            Some(&json!("json_schema")),
+            "{sent}"
+        );
 
         // Mapped options and raw keys are no longer stripped.
         assert_eq!(
