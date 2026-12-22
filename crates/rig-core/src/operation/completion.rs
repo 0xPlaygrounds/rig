@@ -449,6 +449,7 @@ impl PendingCall {
     fn function(self) -> Option<ToolFunction> {
         let name = self.name?;
         if self.text.is_empty()
+            && !self.overflowed
             && let Some(announced) = self.announced
         {
             return Some(ToolFunction::new(name, announced));
