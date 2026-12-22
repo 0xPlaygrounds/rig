@@ -439,3 +439,16 @@ fn one_commit_too_many_is_refused_and_takes_no_other_with_it() {
         vec![taken("item", Some("kept")); MAX_PENDING_RECEIPTS]
     );
 }
+
+/// Only what this session reads of a nested object can make its frame
+/// unreadable.
+#[test]
+fn a_repeated_member_nobody_reads_does_not_hide_the_session() {
+    let mut bench = Bench::open();
+    let session = r#"{"id":"s","model":1,"model":2}"#;
+    bench.raw(format!(
+        r#"{{"type":"session.updated","session":{session}}}"#
+    ));
+    let session = Some("s".to_owned());
+    assert_eq!(bench.told(), [Ready { session }]);
+}

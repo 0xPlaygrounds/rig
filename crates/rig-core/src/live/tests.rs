@@ -1088,6 +1088,23 @@ fn a_mark_admits_captions_by_its_place_and_by_the_state_of_the_detector() {
     assert!(!admits(&mut tracker, 5_200));
 }
 
+/// A mark that closes nothing holds back none behind it: no later input may
+/// come to pass that one.
+#[test]
+fn one_tick_applies_every_mark_the_track_passed() {
+    let ms = Duration::from_millis;
+    let at = TrackAt(ms(100));
+    let mut tracker = UtteranceTracker::new(Utterances::default());
+    for activity in [Activity::Started, Activity::Ended] {
+        tracker.on_activity(at, activity);
+    }
+    assert_eq!(tracker.on_tick(ms(50), TrackAt(ms(50))), None);
+    assert_eq!(tracker.next_deadline(), None, "neither is reached");
+    assert_eq!(tracker.on_tick(ms(100), at), None);
+    let quiet = Utterances::default().quiet;
+    assert_eq!(tracker.next_deadline(), Some(ms(100) + quiet));
+}
+
 /// A mark settles no deadline that it sets: a turn answered before the next
 /// tick closed with the answer.
 #[test]

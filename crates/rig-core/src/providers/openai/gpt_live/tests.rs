@@ -4743,6 +4743,46 @@ fn a_caption_is_judged_by_every_mark_the_track_passed() {
     assert_eq!(caption(&mut bench, "hello"), ["hello"]);
 }
 
+/// The observer learns why a caption was taken. A detector that stops before it
+/// marked anything has marked nothing.
+#[test]
+fn the_reason_a_caption_is_admitted_names_the_state_of_the_detector() {
+    use crate::live::{LinkObservation, LinkObserver};
+    #[derive(Default)]
+    struct Reasons(std::sync::Mutex<Vec<String>>);
+    impl LinkObserver for Reasons {
+        fn observe(&self, observation: LinkObservation<'_>) {
+            if let LinkObservation::Decision {
+                kind: "caption_admission",
+                detail,
+            } = observation
+            {
+                let reason = crate::live::text(detail, "/reason").to_owned();
+                self.0.lock().expect("unpoisoned").push(reason);
+            }
+        }
+    }
+    let mut bench = on_a_steady_track(Utterances {
+        admission: CaptionAdmission::Heard { after_end: TICK },
+        ..Utterances::default()
+    });
+    let reasons = std::sync::Arc::new(Reasons::default());
+    bench.session = bench.session.with_observer(reasons.clone());
+    for activity in [
+        Activity::Stopped,
+        Activity::Started,
+        Activity::Ended,
+        Activity::Stopped,
+    ] {
+        mark(&mut bench, activity);
+        assert_eq!(caption(&mut bench, "word"), ["word"]);
+    }
+    assert_eq!(
+        *reasons.0.lock().expect("unpoisoned"),
+        ["unmarked", "speaking", "within_grace", "detector_stopped"]
+    );
+}
+
 /// An app may still speak, mark, ask and close before it reads that the session
 /// is over. Nothing of that is sent, and only a command that waits for a word is
 /// answered.
