@@ -129,6 +129,26 @@ fn tools_reach_a_host_path_through_its_transport() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A path right after `HOST:` has no directory to split it from: the file
+/// deleted is the host's, not one of that name here.
+#[test]
+fn a_delete_takes_the_file_of_a_bare_host_path() {
+    let home = scratch("bare");
+    std::fs::write(home.join("old.txt"), "old\n").ok();
+    let bench = Remote::new("bench", transport(&home), Launcher::default);
+    let delete = crate::Delete {
+        root: Root {
+            workspace: Arc::new(Hosts::new(Arc::new(Local), bench)),
+            ..Root::default()
+        },
+    };
+    let (deleted, _) = call(&delete, crate::DeleteArgs::new("bench:old.txt"));
+    let gone = !home.join("old.txt").exists();
+    std::fs::remove_dir_all(&home).ok();
+    assert_eq!(deleted, "Deleted bench:old.txt.");
+    assert!(gone);
+}
+
 /// A transport that ends with 255 fails a file operation with what it
 /// said; the command of a `shell` call there ends with that status.
 #[test]
