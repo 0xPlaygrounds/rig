@@ -4798,3 +4798,35 @@ fn each_way_a_backend_response_ends_is_an_end() {
         assert!(machine.pending_backend_delegations.is_empty(), "{end}");
     }
 }
+
+/// The provider ended the session, and the silence that fills the track must
+/// not go out on the link that is closing: that would turn a clean end into a
+/// failed one.
+#[test]
+fn a_track_that_fills_silence_stops_when_the_session_is_over() {
+    for asked in [false, true] {
+        let mut bench = on_a_steady_track(Utterances::default());
+        pass(&mut bench, 3);
+        if asked {
+            bench.native(GptLiveControl::CloseWithReceipt);
+        }
+        let sent = bench.sent().len();
+        bench.read([json!({"type": "session.closed", "reason": "close_requested"})]);
+        bench.media(LiveMedia::Audio(vec![1; 3_200].into()));
+        let ends = std::iter::repeat_with(|| {
+            bench.clock.advance(TICK);
+            bench.turn()
+        });
+        let end = ends.take(20).find(|turn| {
+            !matches!(
+                turn,
+                std::task::Poll::Pending | std::task::Poll::Ready(Ok(ControlFlow::Continue(())))
+            )
+        });
+        assert!(
+            !matches!(end, Some(std::task::Poll::Ready(Err(_)))),
+            "{asked}: {end:?}"
+        );
+        assert_eq!(bench.sent().len(), sent, "{asked}: nothing follows the end");
+    }
+}

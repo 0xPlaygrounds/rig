@@ -330,6 +330,8 @@ pub struct GptLive<W = LiveSocket> {
     substantive_fired: bool,
     /// When the provider's last event is due, once a close was sent.
     closing: Option<Duration>,
+    /// The session ended. The link may still be closing.
+    over: bool,
     wire: PhantomData<fn() -> W>,
 }
 
@@ -566,6 +568,7 @@ impl<W: LiveWire> GptLive<W> {
             speech: Speech::default(),
             substantive_fired: false,
             closing: None,
+            over: false,
             wire: PhantomData,
         }
     }
@@ -885,7 +888,7 @@ impl<W: LiveWire> Machine for GptLive<W> {
 
 impl<W: LiveWire> GptLive<W> {
     fn sends_audio(&self) -> bool {
-        self.ready && self.closing.is_none() && W::AUDIO == AudioRoute::Events
+        self.ready && self.closing.is_none() && !self.over && W::AUDIO == AudioRoute::Events
     }
 
     fn append_audio(
@@ -1782,6 +1785,7 @@ impl<W: LiveWire> GptLive<W> {
         out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<(), ProviderError> {
         self.closing = None;
+        self.over = true;
         self.item_errors = Receipts::default();
         if let Some(tracker) = self.utterances.as_mut() {
             let unsent = self.marks.drain(..).map(|(_, mark)| mark);
@@ -2151,7 +2155,7 @@ impl<W: LiveWire> GptLive<W> {
                 return self.hear(data, out).map_err(Stop::from);
             }
             Media(LiveMedia::Audio(samples)) => {
-                if self.closing.is_none()
+                if self.sends_audio()
                     && let Some(frame) = self.input_track.push(now, samples, out)?
                 {
                     Self::append_audio(frame, out)?;
