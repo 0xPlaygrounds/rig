@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use rig_core::catalog::ReasoningSupport;
+use rig_core::conversation::pairing;
 use rig_core::message::{
     AssistantContent, AssistantMessage, CallId, ToolCall, ToolFunction, ToolName,
     ToolResultContent, UserContent,
@@ -118,6 +119,48 @@ fn cut_point_never_splits_a_tool_call_and_result_pair() {
     let cut = find_cut_point(&messages, (0, messages.len()), 200);
     assert!(may_keep_from(&messages, cut), "cut={cut}");
     assert_ne!(cut, 2, "must not start kept slice on a tool result");
+}
+
+/// A system or user message may stand between a call and its result. A cut
+/// there would keep the result and drop its call.
+#[test]
+fn no_cut_falls_between_a_call_and_a_later_result() {
+    for between in [Message::system("a note"), Message::user("also this")] {
+        let [call, result] = tool_exchange("c1", "read", "body".to_owned());
+        let messages = [
+            Message::user("start"),
+            call,
+            between,
+            result,
+            Message::assistant("done"),
+            Message::user("next"),
+        ];
+        assert_eq!(pairing::validate(&messages), Ok(()));
+        let legal: Vec<usize> = (0..=messages.len())
+            .filter(|&at| may_keep_from(&messages, at))
+            .collect();
+        assert_eq!(legal, [0, 1, 4, 5, 6]);
+        for at in 0..=messages.len() {
+            let mut conversation = Conversation::from_messages(messages.clone());
+            let Some(cut) = plan_compaction_at(&conversation, at) else {
+                assert!([0, 2, 3].contains(&at), "{at}");
+                continue;
+            };
+            apply_summary(&mut conversation, &cut.replaces, "so far").expect("applied");
+            let kept: Vec<Message> = conversation
+                .messages()
+                .iter()
+                .map(|m| (**m).clone())
+                .collect();
+            assert_eq!(pairing::validate(&kept), Ok(()), "cut at {at}");
+        }
+        for tokens in [1, 10, 100, 100_000] {
+            assert!(may_keep_from(
+                &messages,
+                find_cut_point(&messages, (0, messages.len()), tokens)
+            ));
+        }
+    }
 }
 
 #[test]
