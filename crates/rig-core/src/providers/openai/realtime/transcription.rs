@@ -45,7 +45,7 @@ use crate::live::{
     OptObj, OptStr, OptU64, SetupError, encode_audio_frame, parse_object,
 };
 use crate::providers::internal::{object, set_fields};
-use crate::providers::openai::OpenAIConfig;
+use crate::providers::openai::{OpenAIConfig, wire::ObjectId};
 use crate::session::{Input, Machine, Tx};
 
 /// The code of a commit that held too little audio.
@@ -470,16 +470,9 @@ struct Frame<'a> {
     content_index: OptU64,
     delta: OptStr<'a>,
     transcript: OptStr<'a>,
-    session: OptObj<Session<'a>>,
+    session: OptObj<ObjectId<'a>>,
     usage: OptObj<Usage<'a>>,
     error: Option<&'a RawValue>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct Session<'a> {
-    #[serde(borrow)]
-    id: OptStr<'a>,
 }
 
 #[derive(Default, Deserialize)]

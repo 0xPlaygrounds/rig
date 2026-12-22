@@ -25,7 +25,7 @@ use crate::providers::openai::decisions::{Members, decode_response, encode_quest
 use crate::providers::openai::encode_audio_format;
 use crate::providers::openai::realtime::{ParsedProviderError, ResponseItem, parse_provider_error};
 use crate::providers::openai::responses_api::ResponsesToolDefinition;
-use crate::providers::openai::wire::Route;
+use crate::providers::openai::wire::{ObjectId, Route};
 
 /// Internal GPT Live–specific session configuration attached to [`super::GptLive`].
 #[derive(Clone, Debug, Default)]
@@ -439,8 +439,8 @@ pub(super) struct GptLiveFrame<'a> {
     pub(super) end_ms: OptU64,
     pub(super) session: Option<&'a RawValue>,
     pub(super) delegation: OptObj<GptLiveDelegation<'a>>,
-    pub(super) item: OptObj<GptLiveId<'a>>,
-    pub(super) response: OptObj<GptLiveId<'a>>,
+    pub(super) item: OptObj<ObjectId<'a>>,
+    pub(super) response: OptObj<ObjectId<'a>>,
     pub(super) event: Option<&'a RawValue>,
     pub(super) usage: Option<&'a RawValue>,
     pub(super) context_window: Option<&'a RawValue>,
@@ -484,12 +484,6 @@ pub(super) struct GptLiveDelegation<'a> {
     pub(super) id: OptStr<'a>,
     pub(super) target: OptStr<'a>,
     pub(super) response_id: OptStr<'a>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct GptLiveId<'a> {
-    #[serde(default, borrow)]
-    pub(super) id: OptStr<'a>,
 }
 
 #[derive(Serialize)]

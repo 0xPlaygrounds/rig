@@ -39,13 +39,7 @@ struct ResponseIds<'a> {
     #[serde(default, borrow)]
     response_id: OptStr<'a>,
     #[serde(default, borrow)]
-    response: OptObj<ResponseBody<'a>>,
-}
-
-#[derive(Deserialize)]
-struct ResponseBody<'a> {
-    #[serde(default, borrow)]
-    id: OptStr<'a>,
+    response: OptObj<super::ObjectId<'a>>,
 }
 
 /// Decode a nested Responses event from `response.event` using rig's Responses
