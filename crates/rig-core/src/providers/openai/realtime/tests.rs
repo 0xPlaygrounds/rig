@@ -414,8 +414,11 @@ fn a_cut_stops_the_replys_audio_and_is_not_held_behind_queued_microphone_audio()
     assert_eq!(bench.sent().len(), before, "link is blocked");
     bench.unblock();
     bench.drain();
-    let mut order = vec!["response.cancel", "conversation.item.truncate"];
+    let mut order = vec!["response.cancel"];
     order.extend(["input_audio_buffer.append"; 5]);
+    bench.assert_kinds(before, &order);
+    bench.feed("delta:a:4800 cancel:a");
+    order.push("conversation.item.truncate");
     bench.assert_kinds(before, &order);
     let sent = bench.sent();
     let tr = sent
@@ -427,7 +430,7 @@ fn a_cut_stops_the_replys_audio_and_is_not_held_behind_queued_microphone_audio()
         (&json!(1_000), &json!("item_a"))
     );
 
-    bench.feed("delta:a:4800 created:b delta:b:4800 delta:a:4800 trunc:item_a:1000");
+    bench.feed("created:b delta:b:4800 delta:a:4800 trunc:item_a:1000");
     let told = bench.told();
     assert_eq!((audio(&told), bench.held()), (vec![(2, 0, 4_800)], 2));
     assert!(told.contains(&truncated(1, 1_000)));
@@ -512,6 +515,11 @@ fn what_comes_for_a_reply_that_was_cut_or_ended_is_not_a_new_replys() {
     ];
     assert_eq!(bench.told(), w);
     bench.assert_kinds(1, &["response.cancel", "conversation.item.truncate"]);
+    // Nothing is left to generate, so a cut now is told at once.
+    let mut ended = ready(true);
+    ended.feed("created:a delta:a:4800 ok:a");
+    ended.cut(1, 50);
+    ended.assert_kinds(1, &["conversation.item.truncate"]);
 }
 
 #[test]
@@ -525,12 +533,10 @@ fn a_cut_names_the_item_the_person_was_hearing_and_the_setup_as_sent_decides_who
     bench.feed("speech");
     bench.cut(1, 150);
     let tr = |item: &str, idx: u64, end: u64| json!({"type": "conversation.item.truncate", "item_id": item, "content_index": idx, "audio_end_ms": end});
-    let w = [
-        json!({"type": "response.cancel"}),
-        tr("j", 1, 50),
-        tr("k", 0, 0),
-    ];
-    assert_eq!(bench.sent()[1..], w);
+    let cancel = json!({"type": "response.cancel"});
+    bench.assert_kinds(1, &["response.cancel"]);
+    bench.feed("cancel:a");
+    assert_eq!(bench.sent()[1..], [cancel, tr("j", 1, 50), tr("k", 0, 0)]);
     bench.told();
     bench.feed("trunc:j:1:50 trunc:k:0:0");
     assert_eq!(bench.told(), [truncated(1, 150)]);

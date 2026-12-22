@@ -230,6 +230,26 @@ const XAI_FORMATS: [AudioFormat; 9] = [
     AudioFormat::G711A,
 ];
 
+/// A part of a cut reply, and where in it playback stopped.
+type Unheard = (String, u64, Duration);
+
+/// Have the provider forget the part past where it was heard.
+fn truncate<W: LiveWire>(
+    (item, index, heard): Unheard,
+    out: &mut Tx<W, LiveEvent>,
+) -> Result<(), ProviderError> {
+    let end = u64::try_from(heard.as_millis()).unwrap_or(u64::MAX);
+    send(
+        out,
+        json!({
+            "type": "conversation.item.truncate",
+            "item_id": item,
+            "content_index": index,
+            "audio_end_ms": end,
+        }),
+    )
+}
+
 /// Remember a new id, or report a repeat without refreshing its place.
 fn repeated(recent: &mut VecDeque<String>, id: &str) -> bool {
     repeated_bounded(recent, 64, id)
@@ -378,6 +398,8 @@ pub struct Realtime<W = LiveSocket> {
     /// The reply the provider plays on its track, and the status its
     /// generation ended with, once it has.
     playing: Option<(u64, Option<ReplyStatus>)>,
+    /// What was not heard of cut replies the provider still generates.
+    truncations: Vec<(u64, Unheard)>,
     wire: PhantomData<fn() -> W>,
 }
 
@@ -476,6 +498,7 @@ impl<W: LiveWire> Realtime<W> {
             interrupting: false,
             starts: VecDeque::new(),
             playing: None,
+            truncations: Vec::new(),
             wire: PhantomData,
         }
     }
@@ -800,6 +823,9 @@ impl<W: LiveWire> Realtime<W> {
         // A reply the provider cancelled takes no result for its calls.
         let retire = status == ReplyStatus::Cut;
         self.replies.provider_end(reply, status, retire, out)?;
+        for (_, unheard) in self.truncations.extract_if(.., |(cut, _)| *cut == reply) {
+            truncate(unheard, out)?;
+        }
         self.answer(out)
     }
 
@@ -1420,17 +1446,16 @@ impl<W: LiveWire> Realtime<W> {
         } else if known.is_none() || unheard.is_empty() {
             out.emit(LiveEvent::NotTruncated { reply })?;
         }
-        for (item, index, heard) in unheard.into_iter().filter(|_| known.is_some()) {
-            let end = u64::try_from(heard.as_millis()).unwrap_or(u64::MAX);
-            send(
-                out,
-                json!({
-                    "type": "conversation.item.truncate",
-                    "item_id": item,
-                    "content_index": index,
-                    "audio_end_ms": end,
-                }),
-            )?;
+        // OpenAI writes the whole transcript back when the reply ends, so an
+        // earlier truncation takes only the audio and the model still knows
+        // what nobody heard.
+        let hold = generating && self.dialect == RealtimeDialect::OpenAi;
+        for unheard in unheard.into_iter().filter(|_| known.is_some()) {
+            if hold {
+                self.truncations.push((reply, unheard));
+            } else {
+                truncate(unheard, out)?;
+            }
         }
         Ok(())
     }
