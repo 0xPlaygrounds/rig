@@ -36,6 +36,7 @@ use super::GeminiConfig;
 use crate::error::{EncodeError, ProviderError};
 use crate::http_client::{NoBody, Request};
 use crate::json_utils::Lenient;
+use crate::link::Close;
 use crate::live::{
     Activity, AudioFormat, CallClosed, Caller, CommandId, CommandIds, CutSupport, ErrorClass,
     HistoryItem, InlineList, LiveCapabilities, LiveControl, LiveError, LiveEvent, LiveInput,
@@ -499,15 +500,12 @@ fn format_gemini_model_name(model: &str) -> Result<String, SetupError> {
 }
 
 impl GeminiLive {
-    /// Only a setup refusal sends a second setup, using the still-pending fallback.
+    /// Only a setup refusal sends a second setup, once the fallback is the active one.
     fn send_setup(
         &mut self,
         out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
     ) -> Result<(), ProviderError> {
-        let setup = match &self.phase {
-            SetupPhase::Awaiting(Some(fallback)) => fallback,
-            _ => &self.setup,
-        };
+        let setup = &self.setup;
         let speech = setup
             .voice
             .as_ref()
@@ -1014,17 +1012,15 @@ impl GeminiLive {
         &mut self,
         out: Option<&mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>>,
     ) -> Result<bool, ProviderError> {
-        if !matches!(self.phase, SetupPhase::Awaiting(Some(_))) {
+        let SetupPhase::Awaiting(Some(fallback)) = &mut self.phase else {
             return Ok(false);
-        }
+        };
+        self.setup = std::mem::take(fallback);
+        self.phase = SetupPhase::Awaiting(None);
         self.resume = None;
         self.last_resumption_handle = None;
         if let Some(out) = out {
             self.send_setup(out)?;
-        }
-        if let SetupPhase::Awaiting(Some(fallback)) = &mut self.phase {
-            self.setup = std::mem::take(fallback);
-            self.phase = SetupPhase::Awaiting(None);
         }
         Ok(true)
     }
@@ -1078,14 +1074,13 @@ impl GeminiLive {
                 if matches!(close.as_ref().map(|c| c.code), Some(1003 | 1007 | 1008)) {
                     self.recover(None)?;
                 }
-                if self.config.turn_events
-                    && let Some(close) = close.as_ref().filter(|close| close.code == 1000)
-                {
-                    let why = LiveError::from_close(Some(close));
-                    self.replies.close_calls(CallClosed::Session(why), out)?;
-                    out.emit(LiveEvent::Ended(close.reason.clone()))?;
+                let normal = |close: &Close| close.code == 1000 && self.config.turn_events;
+                let ended = close.clone().filter(normal);
+                let end = self.replies.link_end(Ok(close), out)?;
+                if let Some(close) = ended {
+                    out.emit(LiveEvent::Ended(close.reason))?;
                 }
-                return self.replies.link_end(Ok(close), out);
+                return Ok(end);
             }
             Input::Failed(error) => return self.replies.link_end(Err(error), out),
             Input::Tick => {
