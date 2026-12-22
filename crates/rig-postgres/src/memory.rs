@@ -27,7 +27,9 @@ use rig_core::{
     conversation::Conversation,
     wasm_compat::{WasmCompatSend, WasmCompatSync},
 };
-use rig_memory::{AsyncStore, LogWriteError, SessionError, check_log_name, check_name, save_async};
+use rig_memory::{
+    AsyncStore, LogWriteError, SessionError, check_log_name, check_name, save_async, session_prefix,
+};
 use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction};
 use tokio::sync::{Mutex, MutexGuard};
 
@@ -118,17 +120,8 @@ impl PostgresSessionStore {
     ///
     /// `InvalidInput` if the session ID is not a log name or contains NUL.
     pub fn session(&self, session_id: impl Into<String>) -> io::Result<Self> {
-        let id = session_id.into();
-        check_log_name(&id)?;
-        if id.contains('\0') {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("NUL in session ID {id:?}"),
-            ));
-        }
-        // A backslash is forbidden in every public name, including legacy nested files.
         Ok(Self {
-            prefix: Some(format!("\\{id}/")),
+            prefix: Some(session_prefix(session_id)?),
             pool: self.pool.clone(),
         })
     }

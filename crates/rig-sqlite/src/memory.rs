@@ -21,7 +21,7 @@
 
 use std::io;
 
-use rig_memory::{AsyncStore, LogWriteError, check_log_name, check_name};
+use rig_memory::{AsyncStore, LogWriteError, check_log_name, check_name, session_prefix};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use tokio_rusqlite::Connection;
 
@@ -106,17 +106,8 @@ impl SqliteSessionStore {
     ///
     /// `InvalidInput` if the session ID is not a log name or contains NUL.
     pub fn session(&self, session_id: impl Into<String>) -> io::Result<Self> {
-        let id = session_id.into();
-        check_log_name(&id)?;
-        if id.contains('\0') {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("NUL in session ID {id:?}"),
-            ));
-        }
-        // A backslash is forbidden in every public name, including legacy nested files.
         Ok(Self {
-            prefix: Some(format!("\\{id}/")),
+            prefix: Some(session_prefix(session_id)?),
             conn: self.conn.clone(),
         })
     }
