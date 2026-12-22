@@ -363,3 +363,49 @@ fn every_family_thinks_like_a_built_in_entry_that_lists_its_controls() {
         assert_eq!(super::named_thinking(name), &spec.reasoning, "{name}");
     }
 }
+
+/// A row that lists levels takes those, whatever budget it lists too, and a
+/// row that lists no controls goes by its family.
+#[test]
+fn a_rows_levels_outrank_its_budget_and_a_row_without_controls_goes_by_family() {
+    use super::{Api, Mapping, Route, thinking};
+    use crate::catalog::ModelSpec;
+    use crate::providers::registry::ProviderId;
+
+    let bound = |model: &str, reasoning| {
+        let vendor = ProviderId::catalog(crate::providers::gemini::PROVIDER_NAME);
+        let mut spec = ModelSpec::new(vendor.expect("a catalog provider"), model);
+        spec.reasoning = reasoning;
+        ModelFacts::new(spec)
+    };
+    let both = ReasoningSupport::Listed {
+        levels: vec![Effort::Low],
+        budget: Some(0..=100),
+        can_disable: true,
+        default: None,
+    };
+    let facts = bound("gemini-both", both);
+    let sent = |reasoning: Reasoning| {
+        let api = Api::GenerateContent(Route::Rest);
+        match api.reasoning(thinking(&facts, "gemini-both"), &reasoning) {
+            Mapping::Send(value) => Some(value["generationConfig"]["thinkingConfig"].clone()),
+            _ => None,
+        }
+    };
+    assert_eq!(
+        sent(Effort::Low.into()),
+        Some(json!({"thinkingLevel": "low"}))
+    );
+    assert_eq!(
+        sent(Reasoning::Off),
+        Some(json!({"thinkingLevel": "minimal"}))
+    );
+    assert_eq!(sent(Reasoning::Budget { tokens: 50 }), None);
+
+    let unlisted = bound(
+        "gemini-2.5-pro",
+        ReasoningSupport::Unknown { default: None },
+    );
+    let family = thinking(&unlisted, "gemini-2.5-pro");
+    assert_eq!(family.budget(), Some(&(128..=32_768)));
+}
