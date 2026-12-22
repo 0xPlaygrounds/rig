@@ -16,8 +16,8 @@ use serde_json::Value;
 
 use crate::AgentPlugin;
 use crate::agent::{
-    Agent, AgentId, CallOf, Conversation, LastUsage, Notice, NoticeLevel, Partial, StopTurn,
-    SystemPrompt, ToolAccess, Turn, TurnFailure, TurnOf, TurnOutcome,
+    Agent, AgentId, CallOf, Conversation, LastUsage, Notice, NoticeLevel, Partial, RunTools,
+    StopTurn, SystemPrompt, ToolAccess, Turn, TurnFailure, TurnOf, TurnOutcome,
 };
 use crate::inbox::{Deliver, DeliveryMode, Incoming, Recalled, Unsent};
 use crate::model::{Connection, ModelChoice, ReasoningSetting};
@@ -877,6 +877,17 @@ fn restart_after(
     let marks = aside_kinds(&mut app);
     assert!(!marks.iter().any(|kind| kind == "rig.call"), "{said}");
     (app, said, store)
+}
+
+/// What a call did before the crash is what the model reads, also when its
+/// tool is not there after the restart.
+#[test]
+fn a_restart_without_the_tool_keeps_the_result_it_gave() {
+    let (_, said, _) = restart_after_crash(|app| {
+        app.insert_resource(RunTools::new(["wait"]));
+    });
+    assert!(said.contains("touched"), "{said}");
+    assert!(said.contains(&interrupted()), "{said}");
 }
 
 #[test]
