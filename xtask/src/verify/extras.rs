@@ -284,12 +284,7 @@ impl<'ast> Visit<'ast> for Guard<'_> {
             && is_pub(&item.vis)
             && let syn::Type::Path(ty) = &*item.ty
         {
-            let segments: Vec<String> = ty
-                .path
-                .segments
-                .iter()
-                .map(|segment| segment.ident.to_string())
-                .collect();
+            let segments = segments(&ty.path);
             if segments.iter().any(|segment| segment == EXTENSION) {
                 self.report(
                     item.span(),
@@ -302,12 +297,7 @@ impl<'ast> Visit<'ast> for Guard<'_> {
 
     fn visit_path(&mut self, path: &'ast syn::Path) {
         if self.decode {
-            let segments = path
-                .segments
-                .iter()
-                .map(|segment| segment.ident.to_string())
-                .collect();
-            self.check_segments(segments, true, path.span());
+            self.check_segments(segments(path), true, path.span());
         }
         visit::visit_path(self, path);
     }
