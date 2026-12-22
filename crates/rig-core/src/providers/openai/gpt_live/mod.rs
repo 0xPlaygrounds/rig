@@ -2189,7 +2189,8 @@ impl<W: LiveWire> GptLive<W> {
         let invalid = |field, value: &str, reason| {
             Err(LiveError::Invalid(SetupError::new(field, value, reason)).into())
         };
-        match &control {
+        // Whether the command makes a Responses item, which only an error answers.
+        let backend = match &control {
             Cut { reply, played } => return self.replies.local_cut(*reply, *played, out),
             Close => {
                 if !self.ready {
@@ -2249,16 +2250,13 @@ impl<W: LiveWire> GptLive<W> {
                     "backend item must be a JSON object with a non-empty string `type`",
                 );
             }
-            _ => {}
-        }
-        let config = &self.config;
-        // Defer an unknown-call refusal until after the usual id and capacity checks.
-        let backend = match &control {
+            Text(_) | Native(BackendItem(_)) => Ok(true),
+            // Defer an unknown-call refusal until after the usual id and capacity checks.
             ToolResult { reply, call, .. } => self.replies.backend_result(*reply, call),
             _ => Ok(false),
         };
-        let item =
-            matches!(control, Text(_) | Native(BackendItem(_))) || matches!(backend, Ok(true));
+        let config = &self.config;
+        let item = matches!(backend, Ok(true));
         // Error-only ids must never evict commands waiting for an acknowledgment.
         let (table, deadline) = if item && !config.legacy {
             (&mut self.item_errors, None)
