@@ -465,3 +465,41 @@ fn connect_or_template_connects_unlisted_model_without_mutating_catalog() {
     assert_ne!(cross.reasoning, claude.reasoning);
     assert_eq!(cross.pricing, None);
 }
+
+/// The model that is asked for is the one called: a dated snapshot by its
+/// own id, with the facts of the entry it versions, and a listed id as it
+/// is. A family the vendor has no provider for is refused.
+#[test]
+fn a_reference_connects_to_the_model_it_names_not_the_entry_it_matched() {
+    let vendor = ProviderId::catalog("anthropic").expect("a catalog vendor");
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut connector = Connector::default();
+    let seen = Arc::clone(&asked);
+    connector.provide(
+        vendor,
+        move |spec: &ModelSpec, _: &Catalog, _: &Transport| {
+            seen.lock().expect("seen").push(spec.id.clone());
+            Ok(adapted(spec, Model::text("ok").into()))
+        },
+    );
+    let base = "claude-sonnet-4-6";
+    let snapshot = "claude-sonnet-4-6-20990101";
+    let listed = connector.catalog().resolve("anthropic/claude-sonnet-4-6");
+    let listed = listed.expect("listed").shared();
+    for id in [snapshot, base] {
+        let reference = format!("anthropic/{id}");
+        let (spec, _) = connector.connect(&reference).expect("connects");
+        assert_eq!(spec.id, id);
+        assert_eq!(spec.context_window, listed.context_window);
+        assert_eq!(spec.pricing, listed.pricing);
+        let template = connector.connect_or_template(&reference, None);
+        assert_eq!(template.expect("connects").0.id, id);
+    }
+    let asked = std::mem::take(&mut *asked.lock().expect("asked"));
+    assert_eq!(asked, [snapshot, snapshot, base, base]);
+    // The catalog itself still holds the base alone.
+    assert!(connector.catalog().get_exact(vendor, snapshot).is_none());
+
+    let wrong = connector.connect("anthropic/gemini:claude-sonnet-4-6");
+    assert!(matches!(wrong, Err(ConnectError::Selection(_))));
+}

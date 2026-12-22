@@ -293,7 +293,9 @@ impl Connector {
     }
 
     /// The catalog model `reference` names, as [`Catalog::resolve`] finds
-    /// it, and that model as an effect handler: from the provider
+    /// it, and that model as an effect handler. A dated snapshot the
+    /// catalog lists only by its base is called by its own id, with the
+    /// base's facts. The handler is from the provider
     /// registered for its vendor, else its provider's client built from the
     /// environment, on the shared HTTP client of the `reqwest` feature, or,
     /// without a key in either, the handler of a sign-in that serves it. The
@@ -309,7 +311,17 @@ impl Connector {
         &self,
         reference: &str,
     ) -> Result<(Arc<ModelSpec>, ErasedHandler), ConnectError> {
-        self.connect_spec(self.catalog.resolve(reference)?.shared())
+        let mut spec = self.catalog.resolve(reference)?.shared();
+        // A snapshot is described by the entry it versions, and is still the
+        // model to call; so is the API family the reference names.
+        if let Some(asked) = super::Reference::parse(reference)
+            && (asked.model != spec.id || asked.format.is_some())
+        {
+            let spec = Arc::make_mut(&mut spec);
+            spec.id = asked.model.to_owned();
+            spec.provider = spec.provider.selecting(asked.format)?;
+        }
+        self.connect_spec(spec)
     }
 
     /// Connect directly to an explicit [`ModelSpec`] without requiring it to
