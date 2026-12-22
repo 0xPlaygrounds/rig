@@ -4830,3 +4830,28 @@ fn a_track_that_fills_silence_stops_when_the_session_is_over() {
         assert_eq!(bench.sent().len(), sent, "{asked}: nothing follows the end");
     }
 }
+
+/// The provider refuses text without a Responses backend and ends the call
+/// with that error, so one message must not reach it.
+#[test]
+fn text_is_refused_here_when_no_backend_can_take_it() {
+    let questions = vec![crate::decision::Question::predicate(None, "Angry?")];
+    let model = "gpt-6-luna".to_owned();
+    for delegation in [
+        Delegation::None,
+        Delegation::Client,
+        Delegation::Decisions { model, questions },
+    ] {
+        let mut bench = ready_with(GptLive::new(setup(false)).with_delegation(delegation));
+        let sent = bench.sent().len();
+        let text = bench.control(LiveControl::Text("hello".into()));
+        let run = bench.native(GptLiveControl::RunBackend);
+        let told = bench.told();
+        for command in [text, run] {
+            assert!(told.iter().any(|event| matches!(event, LiveEvent::Refused {
+                command: refused, error: LiveError::Unsupported(_)
+            } if *refused == command)));
+        }
+        assert_eq!(bench.sent().len(), sent);
+    }
+}

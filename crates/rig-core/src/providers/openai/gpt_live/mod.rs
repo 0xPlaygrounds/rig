@@ -2222,6 +2222,19 @@ impl<W: LiveWire> GptLive<W> {
                     "Decisions replies are checked against the questions configured at startup",
                 );
             }
+            // The provider answers these with an error that ends the session.
+            Text(_) | Native(BackendItem(_) | RunBackend)
+                if !self.config.legacy
+                    && matches!(
+                        *self.config.delegation,
+                        Delegation::None | Delegation::Client | Delegation::Decisions { .. }
+                    ) =>
+            {
+                return Err(LiveError::Unsupported(
+                    "GPT Live takes text and backend items only with Delegation::Responses",
+                )
+                .into());
+            }
             Native(BackendItem(item)) if text(item, "/type").trim().is_empty() => {
                 let kind = if item.is_object() {
                     "object missing non-empty `type`"
