@@ -16,8 +16,8 @@ use serde_json::Value;
 
 use crate::AgentPlugin;
 use crate::agent::{
-    Agent, AgentId, CallOf, Conversation, LastUsage, Notice, NoticeLevel, Partial, StopTurn,
-    SystemPrompt, ToolAccess, Turn, TurnFailure, TurnOf, TurnOutcome,
+    Agent, AgentId, CallOf, Conversation, LastUsage, Notice, NoticeLevel, Partial, RunTools,
+    StopTurn, SystemPrompt, ToolAccess, Turn, TurnFailure, TurnOf, TurnOutcome,
 };
 use crate::inbox::{Deliver, DeliveryMode, Incoming, Recalled, Unsent};
 use crate::model::{Connection, ModelChoice, ReasoningSetting};
@@ -34,7 +34,7 @@ use crate::test_support::{
     Ended, edit, first_agent, log_ended, model_connection, need, need_ok, push_message, run_until,
     session_app as app, stalling_stream_handler, test_tool,
 };
-use crate::tools::{AppToolsExt, Footprint, RunTools, ToolRequest};
+use crate::tools::{AppToolsExt, Footprint, ToolRequest};
 use crate::turn::{RetryVerdict, TurnCall};
 use rig_core::Model;
 use rig_core::completion::{CompletionResponse, FinishReason};
