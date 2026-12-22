@@ -230,12 +230,9 @@ const XAI_FORMATS: [AudioFormat; 9] = [
     AudioFormat::G711A,
 ];
 
-/// A part of a cut reply, and where in it playback stopped.
-type Unheard = (String, u64, Duration);
-
-/// Have the provider forget the part past where it was heard.
+/// Have the provider forget a part of a cut reply past where it was heard.
 fn truncate<W: LiveWire>(
-    (item, index, heard): Unheard,
+    (item, index, heard): (String, u64, Duration),
     out: &mut Tx<W, LiveEvent>,
 ) -> Result<(), ProviderError> {
     let end = u64::try_from(heard.as_millis()).unwrap_or(u64::MAX);
@@ -398,8 +395,9 @@ pub struct Realtime<W = LiveSocket> {
     /// The reply the provider plays on its track, and the status its
     /// generation ended with, once it has.
     playing: Option<(u64, Option<ReplyStatus>)>,
-    /// What was not heard of cut replies the provider still generates.
-    truncations: Vec<(u64, Unheard)>,
+    /// The parts not heard to their end of cut replies the provider still
+    /// generates, each with where in it playback stopped.
+    truncations: Vec<(u64, (String, u64, Duration))>,
     wire: PhantomData<fn() -> W>,
 }
 
