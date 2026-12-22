@@ -823,7 +823,7 @@ fn the_catalog_says_which_models_continue_a_prefill() {
         ("vertexai", "claude-haiku-4-5@20251001", true),
         ("anthropic", "claude-opus-4-6", false),
         ("anthropic", "claude-opus-5-5", false),
-        ("openai", "gpt-5", false),
+        ("openai", "gpt-5.4", false),
     ] {
         assert_eq!(
             spec(catalog, vendor, model).compat.prefill,
@@ -1587,12 +1587,14 @@ fn the_builtin_catalog_lists_gemini_4_argon_and_gpt_6_input_limits() {
             "{vendor}"
         );
     }
-    assert_eq!(
-        spec(catalog, "gcp.gemini", "gemini-4-neon")
-            .reasoning
-            .default_effort(),
-        Some(Effort::High)
-    );
+    for model in ["gemini-4-neon", "gemini-helium"] {
+        let listed = spec(catalog, "gcp.gemini", model);
+        assert_eq!(
+            listed.reasoning.default_effort(),
+            Some(Effort::High),
+            "{model}"
+        );
+    }
     let grok_build = spec(catalog, "xai", "grok-build-0.1");
     assert_eq!(grok_build.context_window, Some(500_000));
     assert_eq!(grok_build.reasoning.default_effort(), Some(Effort::High));
