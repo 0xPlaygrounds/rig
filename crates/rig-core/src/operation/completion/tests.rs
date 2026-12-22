@@ -1739,3 +1739,30 @@ fn a_queued_trailing_part_keeps_the_visible_prefix_canonical() {
             .all(|block| block.native_item().is_some())
     );
 }
+
+/// Arguments that were dropped for their length leave the call invalid,
+/// also when none of them were kept and the provider had announced some.
+#[test]
+fn a_call_whose_first_fragment_is_too_long_is_invalid() {
+    let call = |fragments: &[&str]| {
+        let mut call = PendingCall {
+            name: Some(ToolName::new("write").expect("a tool name")),
+            announced: Some(serde_json::json!({})),
+            ..PendingCall::default()
+        };
+        let mut notes = Vec::new();
+        for fragment in fragments {
+            call.push(fragment, &mut notes);
+        }
+        (call.function().expect("a named call"), notes.len())
+    };
+    let long = "x".repeat(MAX_TOOL_INPUT_BYTES + 1);
+    for fragments in [vec![long.as_str()], vec!["null", long.as_str()]] {
+        let (function, notes) = call(&fragments);
+        assert!(function.invalid_arguments.is_some());
+        assert_eq!(notes, 1);
+    }
+    let (function, notes) = call(&[]);
+    assert!(function.invalid_arguments.is_none());
+    assert_eq!(notes, 0);
+}
