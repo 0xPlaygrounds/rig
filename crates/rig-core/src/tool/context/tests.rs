@@ -179,6 +179,23 @@ fn kept_facts_are_without_old_text_and_bounded() {
     assert!(size <= MAX, "{size}");
 }
 
+/// The budget is what the facts encode to, to the byte.
+#[test]
+fn facts_that_fit_the_budget_exactly_are_kept() {
+    use crate::tool::ExitStatus;
+
+    let mut context = ToolContext::new();
+    assert!(context.insert_result(ExitStatus::Exited(3)).is_ok());
+    for _ in 0..2 {
+        let facts = context.result_context();
+        let size = serde_json::to_vec(&facts).map_or(0, |json| json.len());
+        assert_eq!(facts.kept(size), facts);
+        assert_ne!(facts.kept(size - 1), facts);
+        let id = RequestId("a \"quoted\" id".to_owned());
+        assert!(context.insert_result(id).is_ok());
+    }
+}
+
 /// A budget below an empty map's `{}` keeps nothing and still encodes to
 /// those 2 bytes; a budget of exactly 2 keeps nothing either.
 #[test]

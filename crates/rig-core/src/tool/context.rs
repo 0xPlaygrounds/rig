@@ -152,7 +152,8 @@ impl ToolResultContext {
             })
             .collect();
         sized.sort_by_key(|(size, ..)| *size);
-        let mut room = max_bytes.saturating_sub(2);
+        // Two braces, a colon for each entry and a comma for each but one.
+        let mut room = max_bytes.saturating_sub(1);
         let mut fits = BTreeMap::new();
         for (size, key, value) in sized {
             if size > room {
