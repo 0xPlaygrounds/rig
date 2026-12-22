@@ -512,6 +512,9 @@ impl wire::Responses {
             .chain(additional)
             .map(|tool| json!(tool))
             .collect();
+        if codex && request.output_schema.is_some() {
+            tracing::warn!("The ChatGPT backend takes no output schema; ignoring output_schema");
+        }
         let text = request
             .output_schema
             .as_ref()
