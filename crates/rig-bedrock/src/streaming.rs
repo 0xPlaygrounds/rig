@@ -407,7 +407,7 @@ impl StreamState {
                 );
                 let whole = rest.len() - rest.len() % 3;
                 let ready: Vec<u8> = rest.drain(..whole).collect();
-                return out.push(index, BASE64_STANDARD.encode(ready));
+                return out.push(index, &BASE64_STANDARD.encode(ready));
             }
             _ => {
                 skip(kind);
@@ -430,7 +430,7 @@ impl StreamState {
             return Ok(());
         };
         if let Open::Image(rest) = &open {
-            out.push(index, BASE64_STANDARD.encode(rest))?;
+            out.push(index, &BASE64_STANDARD.encode(rest))?;
         }
         if let Some(item) = open.finish(Projection::Replay(whole)) {
             out.edit(index, |slot| *slot = item)?;
