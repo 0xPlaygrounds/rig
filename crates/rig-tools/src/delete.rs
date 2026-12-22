@@ -67,16 +67,18 @@ impl Tool for Delete {
     ) -> Result<String, ToolExecutionError> {
         let (workspace, resolved) = self.root.plan(&args.path)?;
         // `resolved` is the file a link leads to. What is deleted is the
-        // name that was given, in the directory it really is in.
+        // name that was given, in the directory it really is in. A name that
+        // does not split there, such as `host:file`, is no link here.
         let given = Path::new(&args.path);
         let named = match (given.parent(), given.file_name()) {
             (Some(dir), Some(name)) => {
                 let dir = dir.to_string_lossy();
                 let dir = self.root.place(if dir.is_empty() { "." } else { &dir })?;
-                dir.join(name)
+                Some(dir.join(name)).filter(|named| workspace.canonical(named) == resolved)
             }
-            _ => resolved.clone(),
+            _ => None,
         };
+        let named = named.unwrap_or_else(|| resolved.clone());
         let (change, target) = crate::blocking(move || {
             let path = named.to_string_lossy();
             let failed = |error| io_error(&path, error);
