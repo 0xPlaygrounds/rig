@@ -805,6 +805,72 @@ fn every_shipped_dialect_states_its_option_policy() {
     }
 }
 
+/// OpenCode takes the efforts the catalog lists for a model on that gateway,
+/// and refuses everything else, as a gateway does.
+#[test]
+fn opencode_takes_the_efforts_its_own_entries_list() {
+    use crate::providers::openai::wire::{Dialect, OPENCODE, OPENCODE_GO};
+    let effort = |level: Effort| opts().reasoning(level);
+    for (dialect, model, level) in [
+        (&OPENCODE, "glm-5.3", Effort::High),
+        (&OPENCODE_GO, "glm-5.3", Effort::High),
+        (&OPENCODE, "kimi-k3", Effort::Low),
+        (&OPENCODE_GO, "kimi-k3", Effort::Max),
+    ] {
+        let body = [("reasoning_effort", json!(level.as_str()))];
+        assert_sent(&chat(dialect, model), effort(level), &body, &[], model);
+    }
+    for (dialect, model) in [(&OPENCODE, "gpt-5.4"), (&OPENCODE_GO, "gpt-6-luna")] {
+        let body = [("reasoning", json!({"effort": "high"}))];
+        let wire = responses(dialect, model);
+        assert_sent(&wire, effort(Effort::High), &body, &[], model);
+        assert_refused(
+            sent(&wire, opts().reasoning(Reasoning::Off)),
+            "reasoning",
+            model,
+        );
+        assert_refused(sent(&wire, opts().top_p(0.5)), "top_p", model);
+    }
+    let refused = |wire: &Chat, options: GenerationOptions, option: &str| {
+        assert_refused(sent(wire, options), option, &wire.model);
+    };
+    let glm = chat(&OPENCODE, "glm-5.3");
+    refused(&glm, opts().reasoning(Reasoning::Off), "reasoning");
+    refused(
+        &glm,
+        opts().reasoning(Reasoning::Budget { tokens: 2048 }),
+        "reasoning",
+    );
+    refused(&glm, effort(Effort::High).seed(7), "seed");
+    // Go lists only `max` for Kimi K3, and Zen no level for Big Pickle.
+    refused(
+        &chat(&OPENCODE_GO, "kimi-k3"),
+        effort(Effort::Low),
+        "reasoning",
+    );
+    refused(
+        &chat(&OPENCODE, "big-pickle"),
+        effort(Effort::High),
+        "reasoning",
+    );
+    // The wire checks the level itself: `encode` alone runs no catalog rule.
+    let request = CompletionRequest::new("hi").options(effort(Effort::Medium));
+    assert!(glm.encode(request.clone(), Mode::Unary).is_err());
+    let gpt = responses(&OPENCODE, "gpt-5.4");
+    let minimal = CompletionRequest::new("hi").options(effort(Effort::Minimal));
+    assert!(gpt.encode(minimal, Mode::Unary).is_err());
+
+    // A caller's own gateway of that name is still any gateway.
+    const NAMESAKE: Dialect = Dialect::gateway("opencode", "https://proxy.example/v1", "KEY");
+    refused(
+        &chat(&NAMESAKE, "glm-5.3"),
+        effort(Effort::High),
+        "reasoning",
+    );
+    let wire = responses(&NAMESAKE, "gpt-5.4");
+    assert_refused(sent(&wire, effort(Effort::High)), "reasoning", "namesake");
+}
+
 mod responses {
     use super::*;
 
@@ -1684,70 +1750,4 @@ fn cache_retention_for_duration_and_cache_mode_on_responses() {
     ] {
         assert_refused(sent(&responses(&OPENAI, model), options), opt, model);
     }
-}
-
-/// OpenCode takes the efforts the catalog lists for a model on that gateway,
-/// and refuses everything else, as a gateway does.
-#[test]
-fn opencode_takes_the_efforts_its_own_entries_list() {
-    use crate::providers::openai::wire::{Dialect, OPENCODE, OPENCODE_GO};
-    let effort = |level: Effort| opts().reasoning(level);
-    for (dialect, model, level) in [
-        (&OPENCODE, "glm-5.3", Effort::High),
-        (&OPENCODE_GO, "glm-5.3", Effort::High),
-        (&OPENCODE, "kimi-k3", Effort::Low),
-        (&OPENCODE_GO, "kimi-k3", Effort::Max),
-    ] {
-        let body = [("reasoning_effort", json!(level.as_str()))];
-        assert_sent(&chat(dialect, model), effort(level), &body, &[], model);
-    }
-    for (dialect, model) in [(&OPENCODE, "gpt-5.4"), (&OPENCODE_GO, "gpt-6-luna")] {
-        let body = [("reasoning", json!({"effort": "high"}))];
-        let wire = responses(dialect, model);
-        assert_sent(&wire, effort(Effort::High), &body, &[], model);
-        assert_refused(
-            sent(&wire, opts().reasoning(Reasoning::Off)),
-            "reasoning",
-            model,
-        );
-        assert_refused(sent(&wire, opts().top_p(0.5)), "top_p", model);
-    }
-    let refused = |wire: &Chat, options: GenerationOptions, option: &str| {
-        assert_refused(sent(wire, options), option, &wire.model);
-    };
-    let glm = chat(&OPENCODE, "glm-5.3");
-    refused(&glm, opts().reasoning(Reasoning::Off), "reasoning");
-    refused(
-        &glm,
-        opts().reasoning(Reasoning::Budget { tokens: 2048 }),
-        "reasoning",
-    );
-    refused(&glm, effort(Effort::High).seed(7), "seed");
-    // Go lists only `max` for Kimi K3, and Zen no level for Big Pickle.
-    refused(
-        &chat(&OPENCODE_GO, "kimi-k3"),
-        effort(Effort::Low),
-        "reasoning",
-    );
-    refused(
-        &chat(&OPENCODE, "big-pickle"),
-        effort(Effort::High),
-        "reasoning",
-    );
-    // The wire checks the level itself: `encode` alone runs no catalog rule.
-    let request = CompletionRequest::new("hi").options(effort(Effort::Medium));
-    assert!(glm.encode(request.clone(), Mode::Unary).is_err());
-    let gpt = responses(&OPENCODE, "gpt-5.4");
-    let minimal = CompletionRequest::new("hi").options(effort(Effort::Minimal));
-    assert!(gpt.encode(minimal, Mode::Unary).is_err());
-
-    // A caller's own gateway of that name is still any gateway.
-    const NAMESAKE: Dialect = Dialect::gateway("opencode", "https://proxy.example/v1", "KEY");
-    refused(
-        &chat(&NAMESAKE, "glm-5.3"),
-        effort(Effort::High),
-        "reasoning",
-    );
-    let wire = responses(&NAMESAKE, "gpt-5.4");
-    assert_refused(sent(&wire, effort(Effort::High)), "reasoning", "namesake");
 }

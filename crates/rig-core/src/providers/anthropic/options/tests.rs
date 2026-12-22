@@ -424,6 +424,34 @@ fn output_config_thinking_and_passthrough_merging() {
     );
 }
 
+/// OpenCode's Messages models take the efforts the catalog lists for them
+/// there, spelled as each model takes them.
+#[test]
+fn opencode_takes_the_efforts_its_own_entries_list() {
+    use crate::providers::anthropic::wire::{Dialect, OPENCODE, OPENCODE_GO, compatible};
+    let effort = |level: Effort| request(opts().reasoning(level));
+    let refuses = |wire: &Messages, options| wire.encode(request(options), Mode::Unary).is_err();
+    let opus = gateway(&OPENCODE, CLAUDE_OPUS_5_6);
+    let body = unary_ok(&opus, effort(Effort::High));
+    assert_eq!(body["thinking"]["type"], "adaptive");
+    assert_eq!(body["output_config"]["effort"], "high");
+    let qwen = gateway(&OPENCODE_GO, "qwen3.8-flash");
+    let body = unary_ok(&qwen, effort(Effort::Low));
+    assert_eq!(body["output_config"]["effort"], "low");
+    assert!(body.get("thinking").is_none(), "{body}");
+
+    assert!(refuses(&qwen, opts().reasoning(Effort::High)));
+    assert!(refuses(&opus, opts().reasoning(Reasoning::Off)));
+    assert!(refuses(
+        &opus,
+        opts().reasoning(Reasoning::Budget { tokens: 2048 })
+    ));
+    assert!(refuses(&opus, opts().reasoning(Effort::High).top_p(0.5)));
+    const NAMESAKE: Dialect = compatible("opencode", "https://proxy.example", "KEY", None);
+    let proxied = gateway(&NAMESAKE, CLAUDE_OPUS_5_6);
+    assert!(refuses(&proxied, opts().reasoning(Effort::High)));
+}
+
 #[test]
 fn dialect_and_gateway_option_policies() {
     let zai = gateway(&ZAI, "glm-5");
@@ -567,32 +595,4 @@ fn dialect_and_gateway_option_policies() {
         .pointer("/output_config/format")
         .is_some()
     );
-}
-
-/// OpenCode's Messages models take the efforts the catalog lists for them
-/// there, spelled as each model takes them.
-#[test]
-fn opencode_takes_the_efforts_its_own_entries_list() {
-    use crate::providers::anthropic::wire::{Dialect, OPENCODE, OPENCODE_GO, compatible};
-    let effort = |level: Effort| request(opts().reasoning(level));
-    let refuses = |wire: &Messages, options| wire.encode(request(options), Mode::Unary).is_err();
-    let opus = gateway(&OPENCODE, CLAUDE_OPUS_5_6);
-    let body = unary_ok(&opus, effort(Effort::High));
-    assert_eq!(body["thinking"]["type"], "adaptive");
-    assert_eq!(body["output_config"]["effort"], "high");
-    let qwen = gateway(&OPENCODE_GO, "qwen3.8-flash");
-    let body = unary_ok(&qwen, effort(Effort::Low));
-    assert_eq!(body["output_config"]["effort"], "low");
-    assert!(body.get("thinking").is_none(), "{body}");
-
-    assert!(refuses(&qwen, opts().reasoning(Effort::High)));
-    assert!(refuses(&opus, opts().reasoning(Reasoning::Off)));
-    assert!(refuses(
-        &opus,
-        opts().reasoning(Reasoning::Budget { tokens: 2048 })
-    ));
-    assert!(refuses(&opus, opts().reasoning(Effort::High).top_p(0.5)));
-    const NAMESAKE: Dialect = compatible("opencode", "https://proxy.example", "KEY", None);
-    let proxied = gateway(&NAMESAKE, CLAUDE_OPUS_5_6);
-    assert!(refuses(&proxied, opts().reasoning(Effort::High)));
 }
