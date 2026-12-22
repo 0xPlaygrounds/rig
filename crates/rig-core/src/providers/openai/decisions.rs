@@ -420,12 +420,12 @@ fn decode_usage(usage: &Value) -> Result<Usage, ProviderError> {
 }
 
 fn take_refusal_reason(fields: &mut Map<String, Value>) -> Option<String> {
-    let reason = remove_preserving_order(fields, "reason");
-    let message = remove_preserving_order(fields, "message");
-    match reason.or(message) {
-        Some(Value::String(reason)) => Some(reason),
+    let mut take = |key: &str| match remove_preserving_order(fields, key) {
+        Some(Value::String(text)) => Some(text),
         _ => None,
-    }
+    };
+    let (reason, message) = (take("reason"), take("message"));
+    reason.or(message)
 }
 
 fn number(value: &Value) -> Option<f64> {
