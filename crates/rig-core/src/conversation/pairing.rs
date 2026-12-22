@@ -443,7 +443,6 @@ fn walk(
         .filter(|(index, _)| parting.pop_if(|at| *at == *index).is_none())
         .peekable();
 
-    let mut kept = false;
     let mut saw_non_result = false;
     while let Some((index, message)) = iter.next() {
         let previous = walk.after_turn.take();
@@ -479,7 +478,6 @@ fn walk(
             Some(Message::User { mut content }) if !content.is_empty() => {
                 saw_non_result |= walk.resolve(index, &mut content);
                 if !content.is_empty() {
-                    kept = true;
                     if walk.sources.is_none()
                         && let Some((_, first)) = walk.pending.first_mut()
                     {
@@ -489,11 +487,11 @@ fn walk(
                     }
                 }
                 if !continues_step(iter.peek().and_then(|(_, next)| next.as_ref())) {
-                    // Only a non-empty batch of results can continue across a system.
-                    if !kept || saw_non_result || walk.waiting.is_empty() {
+                    // A batch of results alone continues across a system,
+                    // also when no call asked for any of them.
+                    if saw_non_result || walk.waiting.is_empty() {
                         walk.close();
                     }
-                    kept = false;
                     saw_non_result = false;
                 }
             }
