@@ -755,6 +755,26 @@ fn scrubber_reframes_binary_event_stream_payloads() {
     );
 }
 
+/// Scrubbing a recording with nothing to hide changes nothing, also where
+/// its base64 does not decode.
+#[test]
+fn a_base64_body_with_nothing_to_scrub_is_unchanged() {
+    for body in ["AJ+Slg==", "", "not base64!"] {
+        let mut then = cassette_response();
+        then.body = Some(body.to_owned());
+        then.body_encoding = BodyEncoding::Base64;
+        let mut interaction = CassetteInteraction {
+            when: cassette_request("/v1"),
+            then,
+        };
+        let changed =
+            Scrubber::default().scrub_interactions(std::slice::from_mut(&mut interaction));
+        assert!(!changed, "{body}");
+        assert_eq!(interaction.then.body.as_deref(), Some(body));
+        assert_eq!(interaction.then.body_encoding, BodyEncoding::Base64);
+    }
+}
+
 #[test]
 fn body_matching_compares_base64_bytes() {
     let headers = axum::http::HeaderMap::new();

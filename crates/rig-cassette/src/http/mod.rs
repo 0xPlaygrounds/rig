@@ -1351,12 +1351,11 @@ impl BodyEncoding {
         matches!(self, Self::Utf8)
     }
 
-    /// Move the recorded text or decode it, leaving malformed evidence intact.
+    /// Moves the recorded text out, or decodes it and leaves the base64 in
+    /// `body`, malformed or not.
     fn take(self, body: &mut Option<String>) -> Result<Option<Bytes>, base64::DecodeError> {
         if let (Self::Base64, Some(text)) = (self, body.as_deref()) {
-            let bytes = BASE64_STANDARD.decode(text)?;
-            *body = None;
-            return Ok(Some(bytes.into()));
+            return BASE64_STANDARD.decode(text).map(|bytes| Some(bytes.into()));
         }
         Ok(body.take().map(Bytes::from))
     }
@@ -2983,25 +2982,12 @@ impl Scrubber {
                 };
                 return (Some(PreparedBody::withheld(summary)), Some(original));
             }
-            let (bytes, original) = match encoding {
-                BodyEncoding::Base64 => {
-                    let Some(decoded) = body
-                        .as_deref()
-                        .and_then(|text| BASE64_STANDARD.decode(text).ok())
-                    else {
-                        return (None, None);
-                    };
-                    let raw = body.take().unwrap_or_default();
-                    (Bytes::from(decoded), OriginalBody::Base64(raw))
-                }
-                BodyEncoding::Utf8 => {
-                    let Some(text) = body.take() else {
-                        return (None, None);
-                    };
-                    let bytes = Bytes::from(text);
-                    let original = OriginalBody::Utf8(bytes.clone());
-                    (bytes, original)
-                }
+            let Ok(Some(bytes)) = encoding.take(body) else {
+                return (None, None);
+            };
+            let original = match body.take() {
+                Some(raw) => OriginalBody::Base64(raw),
+                None => OriginalBody::Utf8(bytes.clone()),
             };
             let headers: Vec<_> = headers.iter().map(NameValue::pair).collect();
             (Some(PreparedBody::fixture(bytes, &headers)), Some(original))
