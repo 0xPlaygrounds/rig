@@ -1238,17 +1238,6 @@ fn sqlite_unsupported_filter(reason: impl Into<String>) -> FilterError {
     ))
 }
 
-fn sqlite_json_type_name(value: &serde_json::Value) -> &'static str {
-    match value {
-        serde_json::Value::Null => "null",
-        serde_json::Value::Bool(_) => "boolean",
-        serde_json::Value::Number(_) => "number",
-        serde_json::Value::String(_) => "string",
-        serde_json::Value::Array(_) => "array",
-        serde_json::Value::Object(_) => "object",
-    }
-}
-
 fn sqlite_metadata_filter_param(
     column: &SqliteMetadataColumn,
     value: &serde_json::Value,
@@ -1264,7 +1253,7 @@ fn sqlite_metadata_filter_param(
             "`{}` is a {} metadata column and requires {expected}; got {}",
             column.name,
             column.metadata_type.vec0_name(),
-            sqlite_json_type_name(value)
+            rig_core::json_utils::json_value_kind(value)
         ))
     };
     match column.metadata_type {

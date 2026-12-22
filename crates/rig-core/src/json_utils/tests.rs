@@ -212,6 +212,21 @@ fn json_error_category_tells_a_cut_text_from_a_wrong_one() {
     assert_eq!(category("\"a\""), Err("data"));
 }
 
+#[test]
+fn json_value_kind_names_every_type() {
+    let kinds = [
+        ("null", serde_json::json!(null)),
+        ("boolean", serde_json::json!(true)),
+        ("number", serde_json::json!(1.5)),
+        ("string", serde_json::json!("1")),
+        ("array", serde_json::json!([])),
+        ("object", serde_json::json!({})),
+    ];
+    for (kind, value) in kinds {
+        assert_eq!(json_value_kind(&value), kind);
+    }
+}
+
 /// A binary format's deserializer: not human-readable and not
 /// self-describing, so it reads only the type its caller names.
 struct Binary(f64);

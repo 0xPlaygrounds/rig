@@ -227,12 +227,7 @@ impl Invocation {
             Value::Object(arguments) => Some(arguments),
             other => {
                 // Never silently turn invalid input into a no-argument call.
-                let kind = match other {
-                    Value::Bool(_) => "boolean",
-                    Value::Number(_) => "number",
-                    Value::String(_) => "string",
-                    _ => "array",
-                };
+                let kind = rig_core::json_utils::json_value_kind(&other);
                 return Err(ToolExecutionError::invalid_args(format!(
                     "MCP tool '{name}' received invalid arguments: expected a JSON object or null, got {kind}"
                 )));

@@ -4,6 +4,7 @@
 use serde_json::{Map, Value};
 
 use crate::completion::ToolDefinition;
+use crate::json_utils::json_value_kind;
 
 use super::{AudioFormat, AudioRoute, LiveWire};
 
@@ -260,7 +261,7 @@ pub(crate) fn validate_extra_object<'a>(
     value.as_object().map(Some).ok_or_else(|| {
         SetupError::new(
             field,
-            json_kind(value),
+            json_value_kind(value),
             "extra overrides must be a JSON object",
         )
     })
@@ -283,17 +284,6 @@ pub(crate) fn extra_overrides(extra: &Map<String, Value>, path: &[&str]) -> bool
     level.contains_key(*last)
 }
 
-fn json_kind(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "boolean",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-    }
-}
-
 /// Validate that each tool definition's `parameters` is a JSON object schema with
 /// `"type": "object"`.
 pub(crate) fn validate_tools(
@@ -314,7 +304,7 @@ pub(crate) fn validate_tools(
             Some("object") => return Ok(()),
             Some(s) if case_insensitive_type && s.eq_ignore_ascii_case("object") => return Ok(()),
             Some(s) => scrub_setup_value(s),
-            None => json_kind(kind).to_owned(),
+            None => json_value_kind(kind).to_owned(),
         };
         Err(invalid(format!(
             "tool parameters `type` must be `object`, got `{got}`"

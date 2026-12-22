@@ -313,6 +313,21 @@ pub fn json_error_category(error: &serde_json::Error) -> &'static str {
     }
 }
 
+/// JSON Schema's name for the type of `value`, for a message.
+///
+/// For rig's own crates; not covered by semver.
+#[doc(hidden)]
+pub fn json_value_kind(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
 /// The field names `T`'s derived `Deserialize` reads, as the input spells
 /// them. Empty for a type that does not deserialize as a plain struct, such
 /// as an enum or a struct with a flattened field.
