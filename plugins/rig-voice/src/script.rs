@@ -167,6 +167,35 @@ impl<F: Fn(Up)> Runner<'_, F> {
         self.downs.recv_timeout(remaining)
     }
 
+    /// The first `wanted` note to arrive within `ms`; every other is queued.
+    /// `Err` when the script must stop.
+    fn wait_note(
+        &mut self,
+        line: usize,
+        ms: u64,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Result<Option<String>, Flow> {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        loop {
+            match self.recv_until(deadline) {
+                Ok(Down::Stop) | Err(RecvTimeoutError::Disconnected) => return Err(Flow::Stop),
+                Ok(Down::Note(text) | Down::Reminder { text, .. }) => {
+                    if wanted(&text) {
+                        return Ok(Some(text));
+                    }
+                    self.queue_note(text);
+                }
+                Ok(Down::Result { id, output }) => {
+                    self.trace.record(
+                        "script_unexpected_result",
+                        json!({"line": line, "id": id, "output": output}),
+                    );
+                }
+                Err(RecvTimeoutError::Timeout) => return Ok(None),
+            }
+        }
+    }
+
     fn queue_note(&mut self, text: String) {
         self.trace
             .record("script_note_queued", json!({"text": text}));
@@ -195,19 +224,8 @@ impl<F: Fn(Up)> Runner<'_, F> {
     }
 
     fn run_sleep(&mut self, line: usize, ms: u64) -> Flow {
-        let deadline = Instant::now() + Duration::from_millis(ms);
-        loop {
-            match self.recv_until(deadline) {
-                Ok(Down::Stop) | Err(RecvTimeoutError::Disconnected) => return Flow::Stop,
-                Ok(Down::Note(text) | Down::Reminder { text, .. }) => self.queue_note(text),
-                Ok(Down::Result { id, output }) => {
-                    self.trace.record(
-                        "script_unexpected_result",
-                        json!({"line": line, "id": id, "output": output}),
-                    );
-                }
-                Err(RecvTimeoutError::Timeout) => break,
-            }
+        if let Err(stop) = self.wait_note(line, ms, |_| false) {
+            return stop;
         }
         let mut fields = step_fields(line, "sleep_ms");
         fields.insert("ms".to_owned(), json!(ms));
@@ -291,28 +309,12 @@ impl<F: Fn(Up)> Runner<'_, F> {
             .position(|note| matcher.is_match(note))
             .and_then(|index| self.pending_notes.remove(index));
 
-        let matched = if let Some(note) = queued_hit {
-            Some(note)
-        } else {
-            let deadline = Instant::now() + Duration::from_millis(step.timeout_ms);
-            loop {
-                match self.recv_until(deadline) {
-                    Ok(Down::Stop) | Err(RecvTimeoutError::Disconnected) => return Flow::Stop,
-                    Ok(Down::Note(text) | Down::Reminder { text, .. }) => {
-                        if matcher.is_match(&text) {
-                            break Some(text);
-                        }
-                        self.queue_note(text);
-                    }
-                    Ok(Down::Result { id, output }) => {
-                        self.trace.record(
-                            "script_unexpected_result",
-                            json!({"line": line, "id": id, "output": output}),
-                        );
-                    }
-                    Err(RecvTimeoutError::Timeout) => break None,
-                }
-            }
+        let matched = match queued_hit {
+            Some(note) => Some(note),
+            None => match self.wait_note(line, step.timeout_ms, |note| matcher.is_match(note)) {
+                Ok(note) => note,
+                Err(stop) => return stop,
+            },
         };
 
         let Some(note) = matched else {
@@ -354,27 +356,14 @@ impl<F: Fn(Up)> Runner<'_, F> {
             return self.finish_step(fields, Some(reason));
         }
 
-        let deadline = Instant::now() + Duration::from_millis(step.for_ms);
-        loop {
-            match self.recv_until(deadline) {
-                Ok(Down::Stop) | Err(RecvTimeoutError::Disconnected) => return Flow::Stop,
-                Ok(Down::Note(text) | Down::Reminder { text, .. }) => {
-                    if matcher.is_match(&text) {
-                        fields.insert("note".to_owned(), json!(text));
-                        let reason =
-                            format!("unexpected note arrived matching {:?}", step.pattern.raw());
-                        return self.finish_step(fields, Some(reason));
-                    }
-                    self.queue_note(text);
-                }
-                Ok(Down::Result { id, output }) => {
-                    self.trace.record(
-                        "script_unexpected_result",
-                        json!({"line": line, "id": id, "output": output}),
-                    );
-                }
-                Err(RecvTimeoutError::Timeout) => return self.finish_step(fields, None),
+        match self.wait_note(line, step.for_ms, |note| matcher.is_match(note)) {
+            Ok(None) => self.finish_step(fields, None),
+            Ok(Some(note)) => {
+                fields.insert("note".to_owned(), json!(note));
+                let reason = format!("unexpected note arrived matching {:?}", step.pattern.raw());
+                self.finish_step(fields, Some(reason))
             }
+            Err(stop) => stop,
         }
     }
 
