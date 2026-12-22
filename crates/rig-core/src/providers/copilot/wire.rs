@@ -89,8 +89,8 @@ static HOOKS: DialectHooks = DialectHooks {
 
 /// The `GET /models` catalogue's `data`, each entry naming its id, its name,
 /// its vendor, its modality under `capabilities.type` and its tool-call
-/// support under `capabilities.supports.tool_calls`. The whole catalogue
-/// comes in one reply.
+/// support under `capabilities.supports.tool_calls` and its token limits
+/// under `capabilities.limits`. The whole catalogue comes in one reply.
 fn catalogue(event: Value) -> ModelList {
     let text =
         |entry: &Value, pointer: &str| entry.at(pointer).and_then(Value::as_str).map(str::to_owned);
@@ -105,6 +105,10 @@ fn catalogue(event: Value) -> ModelList {
             model.supports_tool_calls = entry
                 .at("/capabilities/supports/tool_calls")
                 .and_then(Value::as_bool);
+            let limits = entry.at("/capabilities/limits");
+            let limit = |key: &str| u32::try_from(limits?.u64(key)?).ok();
+            model.context_length = limit("max_context_window_tokens");
+            model.max_output_tokens = limit("max_output_tokens");
             Some(model)
         })
         .collect();
