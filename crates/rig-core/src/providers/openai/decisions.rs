@@ -31,19 +31,21 @@ use serde_json::{Map, Value};
 use crate::completion::Usage;
 use crate::decision::{
     Answer, AnswerExtra, ChoiceValue, Decide, DecisionInput, DecisionMessage, DecisionPart,
-    DecisionRequest, DecisionResponse, Question, validate_question,
+    DecisionRequest, DecisionResponse, Question, ScoreLevel, validate_question,
 };
 use crate::error::{EncodeError, ProviderError};
-use crate::http_client::NoRedirects;
+use crate::http_client::{NoRedirects, RequestBody};
 use crate::json_utils::{Lenient, remove_preserving_order};
 use crate::providers::internal::wire::decode_known;
 use crate::providers::internal::{object, set_fields};
-use crate::wire::{Decoder, Descriptor, Encoded, Flow, Mode, Out, Wire, WireEvent, WireFrame};
+use crate::wire::{
+    Body, Decoder, Descriptor, Encoded, Flow, Mode, Out, Wire, WireEvent, WireFrame,
+};
 
 pub(super) use self::distribution::Members;
 use self::distribution::decode_distribution;
 use super::OpenAIConfig;
-use super::wire::{Route, chat::reported, json_post_to};
+use super::wire::{Route, chat::reported, encoded, json_post_to};
 
 /// OpenAI's Decisions wire (`POST .../decisions`).
 /// Direct encoding and GPT Live setup both reject predicate criteria in
@@ -56,7 +58,58 @@ pub struct Decisions {
     pub model: String,
 }
 
+/// A named question's checked answer or its local error, in request order.
+pub struct QuestionOutcome {
+    /// Request identity, even when the answer is malformed.
+    pub name: String,
+    /// Original zero-based position in the provider array.
+    pub wire_index: usize,
+    /// A refusal is a valid answer. A malformed or unoffered answer is an error.
+    pub result: Result<Answer, ProviderError>,
+}
+
 impl Decisions {
+    /// Decode a named batch, keeping what each answer says on its own.
+    /// Unlike the ordinary strict call, a bad answer does not discard valid siblings.
+    ///
+    /// # Errors
+    /// Rejects invalid requests, malformed envelopes and ambiguous or missing identities.
+    pub fn decode_partial(
+        questions: &[Question],
+        payload: &[u8],
+    ) -> Result<DecisionResponse<Vec<QuestionOutcome>>, ProviderError> {
+        encode_questions(questions).map_err(|(_, err)| err)?;
+        decode_reply(payload, |rows| {
+            let framing = || decode_error("answers", "expected_unique_named_batch");
+            if rows.len() != questions.len() {
+                return Err(framing());
+            }
+            let mut named = BTreeMap::new();
+            for (wire_index, row) in rows.into_iter().enumerate() {
+                let mut names = row.0.iter().filter(|(key, _)| key == "name");
+                let raw = names.next().ok_or_else(framing)?.1;
+                let name: String = decode_known(raw.get().as_bytes()).map_err(|_| framing())?;
+                if names.next().is_some() || named.insert(name, (wire_index, row)).is_some() {
+                    return Err(framing());
+                }
+            }
+            let outcome = |question: &Question| {
+                let row = question.name().and_then(|id| named.remove_entry(id));
+                let (name, (wire_index, row)) = row.ok_or_else(framing)?;
+                let result = row.decode(wire_index).and_then(|mut answer| {
+                    answer.check_against(question)?;
+                    Ok(answer)
+                });
+                Ok(QuestionOutcome {
+                    name,
+                    wire_index,
+                    result,
+                })
+            };
+            questions.iter().map(outcome).collect()
+        })
+    }
+
     /// Create a Decisions wire for `model` on `provider`.
     pub fn new(provider: OpenAIConfig, model: impl Into<String>) -> Self {
         Self {
@@ -70,7 +123,10 @@ impl Decisions {
 ///
 /// Distribution keys must be unique after conversion to the answer's key type.
 /// Rows prefer `level`, then `score`, then `value` for scores, and `choice`
-/// before `value` otherwise. Recognized answer and distribution members must
+/// before `value` otherwise. `probabilities` rows, the form OpenAI sends, go by
+/// `value`, which no other alias may contradict, and stay in [`Answer::extra`]
+/// in the provider's order. A `label` in a score row must match the one the
+/// question gave the level at its `value`. Recognized answer and distribution members must
 /// be unique. Refusals ignore distribution errors. Weights need not sum to
 /// one or favor the selected alternative.
 ///
@@ -106,14 +162,10 @@ impl Wire for Decisions {
         if self.model.trim().is_empty() {
             return Err(EncodeError::request("decisions model must be nonempty"));
         }
-        validate_questions(&request.questions).map_err(|(_, err)| EncodeError::request(err))?;
+        let questions =
+            encode_questions(&request.questions).map_err(|(_, err)| EncodeError::request(err))?;
         let uri = decisions_uri(&self.provider.base_url)?;
         let input = encode_input(request.input)?;
-        let questions = request
-            .questions
-            .into_iter()
-            .map(encode_question)
-            .collect::<Result<_, _>>()?;
         let mut body = set_fields([
             ("model", Some(self.model.clone().into())),
             ("input", Some(input)),
@@ -146,19 +198,28 @@ impl Wire for Decisions {
     }
 }
 
+pub(crate) fn post_request(
+    provider: &OpenAIConfig,
+    body: bytes::Bytes,
+) -> Result<http::Request<RequestBody>, EncodeError> {
+    let uri = decisions_uri(&provider.base_url)?;
+    let builder = http::Request::post(uri).header("Content-Type", "application/json");
+    let body = Body::Bytes(body.into());
+    let encoded = encoded(provider, builder.extension(NoRedirects), body)?;
+    Ok(encoded.request.map(Body::into_request))
+}
+
 /// Validate that `base_url` is an absolute HTTP(S) URL and append `/decisions`.
 fn decisions_uri(base_url: &str) -> Result<String, EncodeError> {
-    let mut parsed = url::Url::parse(base_url)
-        .map_err(|_| EncodeError::request("decisions base URL must be an absolute HTTP(S) URL"))?;
+    let invalid = || EncodeError::request("decisions base URL must be an absolute HTTP(S) URL");
+    let mut parsed = url::Url::parse(base_url).map_err(|_| invalid())?;
     if !matches!(parsed.scheme(), "http" | "https")
         || parsed.host_str().is_none()
         || parsed.fragment().is_some()
         || !parsed.username().is_empty()
         || parsed.password().is_some()
     {
-        return Err(EncodeError::request(
-            "decisions base URL must be an absolute HTTP(S) URL",
-        ));
+        return Err(invalid());
     }
     parsed
         .path_segments_mut()
@@ -194,34 +255,38 @@ fn encode_message(message: DecisionMessage) -> Value {
     object! {"role": "user", "content": content}
 }
 
-fn alternative(value: Value, description: Option<Value>) -> Value {
-    match description {
-        None => value,
-        Some(description) => object! {"value": value, "description": description},
+/// The wire form of a batch, or the name of the question that has none.
+pub(super) fn encode_questions(
+    questions: &[Question],
+) -> Result<Vec<Value>, (&str, ProviderError)> {
+    crate::decision::validate_questions(questions, |question| {
+        validate_question(question)?;
+        encode_question(question.clone())
+    })
+}
+
+/// OpenAI takes only text here. Structured content goes as its JSON.
+fn prose(content: Value) -> Value {
+    match content {
+        Value::String(_) => content,
+        other => other.to_string().into(),
     }
 }
 
-pub(super) fn validate_questions(questions: &[Question]) -> Result<(), (&str, ProviderError)> {
-    crate::decision::validate_questions(questions, |question| {
-        validate_question(question)?;
-        if matches!(
-            question,
-            Question::Predicate {
-                criteria: Some(_),
-                ..
-            }
-        ) {
+/// An absent description is left out: OpenAI refuses null.
+fn description(content: Option<Value>) -> Option<Value> {
+    content.filter(|content| !content.is_null()).map(prose)
+}
+
+fn encode_question(question: Question) -> Result<Value, ProviderError> {
+    let (kind, name, instructions, options) = match question {
+        Question::Predicate {
+            criteria: Some(_), ..
+        } => {
             return Err(ProviderError::request(
                 "OpenAI Decisions predicate questions do not accept criteria",
             ));
         }
-        Ok(())
-    })
-}
-
-/// Encode a member of a batch accepted by `validate_questions`.
-pub(super) fn encode_question(question: Question) -> Result<Value, EncodeError> {
-    let (kind, name, instructions, options) = match question {
         Question::Predicate {
             name, instructions, ..
         } => ("predicate", name, instructions, None),
@@ -232,7 +297,12 @@ pub(super) fn encode_question(question: Question) -> Result<Value, EncodeError> 
         } => {
             let choices = choices
                 .into_iter()
-                .map(|c| alternative(c.value.into_json_value(), c.description))
+                .map(|c| {
+                    Value::Object(set_fields([
+                        ("value", Some(c.value.into_json_value())),
+                        ("description", description(c.description)),
+                    ]))
+                })
                 .collect();
             ("choice", name, instructions, Some(("choices", choices)))
         }
@@ -241,21 +311,26 @@ pub(super) fn encode_question(question: Question) -> Result<Value, EncodeError> 
             instructions,
             levels,
         } => {
-            let levels = levels
-                .into_iter()
-                .map(|l| alternative(l.value.into(), l.description))
-                .collect();
+            let level = |(at, l): (i64, ScoreLevel)| {
+                if l.value != at {
+                    return Err(ProviderError::request(
+                        "OpenAI numbers score levels from zero in order",
+                    ));
+                }
+                let label = l.label.unwrap_or_else(|| at.to_string());
+                Ok(Value::Object(set_fields([
+                    ("label", Some(label.into())),
+                    ("description", description(l.description)),
+                ])))
+            };
+            let levels = (0..).zip(levels).map(level).collect::<Result<_, _>>()?;
             ("score", name, instructions, Some(("levels", levels)))
         }
-    };
-    let instructions = match instructions {
-        Value::String(text) => text,
-        other => serde_json::to_string(&other)?,
     };
     let mut obj = set_fields([
         ("type", Some(kind.into())),
         ("name", name.map(Value::String)),
-        ("instructions", Some(Value::String(instructions))),
+        ("instructions", Some(prose(instructions))),
     ]);
     if let Some((key, options)) = options {
         obj.insert(key.into(), Value::Array(options));
@@ -270,14 +345,13 @@ fn scrubbed_json_error(error: serde_json::Error) -> ProviderError {
         serde_json::error::Category::Data => "data",
         serde_json::error::Category::Eof => "eof",
     };
-    ProviderError::Response(format!(
-        "decisions decode error ({category} at line {}, column {})",
-        error.line(),
-        error.column()
-    ))
+    decode_error(
+        format_args!("line {}, column {}", error.line(), error.column()),
+        category,
+    )
 }
 
-fn decode_error(position: &str, category: &str) -> ProviderError {
+fn decode_error(position: impl std::fmt::Display, category: &str) -> ProviderError {
     ProviderError::Response(format!("decisions decode error ({category} at {position})"))
 }
 
@@ -294,16 +368,21 @@ struct Reply<'a> {
 pub(crate) fn decode_response(
     payload: &[u8],
 ) -> Result<DecisionResponse<Vec<Answer>>, ProviderError> {
-    let reply: Reply<'_> = decode_known(payload).map_err(scrubbed_json_error)?;
+    decode_reply(payload, |rows| {
+        let rows = rows.into_iter().enumerate();
+        rows.map(|(index, answer)| answer.decode(index)).collect()
+    })
+}
+
+fn decode_reply<'a, A>(
+    payload: &'a [u8],
+    answers: impl FnOnce(Vec<Members<&'a RawValue>>) -> Result<A, ProviderError>,
+) -> Result<DecisionResponse<A>, ProviderError> {
+    let reply: Reply<'a> = decode_known(payload).map_err(scrubbed_json_error)?;
     Ok(DecisionResponse {
         model: reply.model,
         usage: reply.usage.as_ref().map(decode_usage).transpose()?,
-        answers: reply
-            .answers
-            .into_iter()
-            .enumerate()
-            .map(|(index, answer)| answer.decode(index))
-            .collect::<Result<_, _>>()?,
+        answers: answers(reply.answers)?,
         extra: reply.extra,
         provider_request_id: None,
     })
@@ -365,16 +444,21 @@ fn answer_extra(mut fields: Map<String, Value>, known: &[&str]) -> AnswerExtra {
 
 impl Members<&RawValue> {
     fn decode(self, index: usize) -> Result<Answer, ProviderError> {
-        let error =
-            |field: &str, category| decode_error(&format!("answers[{index}].{field}"), category);
+        let error = |field: &str, category| {
+            decode_error(format_args!("answers[{index}].{field}"), category)
+        };
         let mut fields = Map::new();
         let mut distribution = None;
         let mut repeated = false;
         for (key, raw) in self.0 {
             // Defer even the shape check until we know this isn't a refusal.
-            if key == "distribution" {
-                repeated |= distribution.replace(raw).is_some();
-                continue;
+            let rows = key == "probabilities";
+            if rows || key == "distribution" {
+                repeated |= distribution.replace((rows, raw)).is_some();
+                // Rows also stay in the extension, in provider order.
+                if !rows {
+                    continue;
+                }
             }
             let known = matches!(
                 key.as_str(),
@@ -436,10 +520,6 @@ impl Members<&RawValue> {
         if repeated {
             return Err(error("distribution", "duplicate_key"));
         }
-        let distribution = distribution
-            .map(|raw| decode_known(raw.get().as_bytes()))
-            .transpose()
-            .map_err(scrubbed_json_error)?;
         let required = |key: &str| {
             fields
                 .get(key)

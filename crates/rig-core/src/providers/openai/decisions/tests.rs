@@ -199,3 +199,274 @@ fn usage_keeps_reported_zeroes_and_rejects_malformed_counts_without_echoing_them
         }
     }
 }
+
+#[test]
+fn rows_are_checked_without_sorting_the_provider_evidence() {
+    let rows = json!([{"value":"true","probability":0.2},{"value":true,"probability":0.8}]);
+    let reply =
+        json!({"answers":[{"name":"q","type":"choice","choice":true,"probabilities":rows}]});
+    let bytes = serde_json::to_vec(&reply).expect("json");
+    let modern = super::decode_response(&bytes).expect("modern");
+    assert!(
+        matches!(modern.answers.first(),Some(Answer::Choice{distribution:Some(d),..}) if d.len()==2)
+    );
+    assert_eq!(
+        modern
+            .answers
+            .first()
+            .and_then(|a| a.extra().get("probabilities")),
+        Some(&rows)
+    );
+    for fields in [
+        r#""distribution":null,"probabilities":[]"#,
+        r#""probabilities":[],"probabilities":[]"#,
+        r#""probabilities":[{"value":true,"probability":0.2},{"value":true,"probability":0.8}]"#,
+        r#""probabilities":[{"value":true,"value":false,"probability":0.2}]"#,
+    ] {
+        let body = format!(r#"{{"answers":[{{"type":"choice","choice":true,{fields}}}]}}"#);
+        assert!(super::decode_response(body.as_bytes()).is_err());
+    }
+}
+
+#[test]
+fn partial_batches_preserve_siblings_but_reject_ambiguous_identity() {
+    use crate::decision::ChoiceOption;
+    let questions = ["a", "b", "c"].map(|name| {
+        Question::choice(
+            Some(name.into()),
+            "select",
+            vec![ChoiceOption::new(true), ChoiceOption::new("true")],
+        )
+    });
+    let payload = br#"{"answers":[{"name":"c","type":"choice","choice":true},{"name":"b","type":"choice","choice":"alien"},{"name":"a","type":"choice","choice":"true"}]}"#;
+    assert!(
+        super::decode_response(payload)
+            .expect("frame")
+            .checked(Some(&questions), None)
+            .is_err()
+    );
+    let batch = Decisions::decode_partial(&questions, payload).expect("identifiable rows");
+    let [a, b, c] = batch.answers.as_slice() else {
+        panic!("three rows")
+    };
+    assert_eq!([a.wire_index, b.wire_index, c.wire_index], [2, 1, 0]);
+    assert!(matches!(&a.result,Ok(Answer::Choice{choice:ChoiceValue::String(s),..}) if s=="true"));
+    assert!(b.result.is_err());
+    assert!(matches!(&c.result,Ok(Answer::Choice{choice,..}) if choice.as_bool()==Some(true)));
+    for bad in [
+        r#""name":"a""#,
+        r#""name":"unknown""#,
+        r#""name":"b","name":"b""#,
+        r#""name":null"#,
+    ] {
+        let body = std::str::from_utf8(payload)
+            .expect("json")
+            .replace(r#""name":"b""#, bad);
+        assert!(Decisions::decode_partial(&questions, body.as_bytes()).is_err());
+    }
+    let malformed = std::str::from_utf8(payload)
+        .expect("json")
+        .replace(r#""alien""#, "42");
+    let batch =
+        Decisions::decode_partial(&questions, malformed.as_bytes()).expect("known identities");
+    assert_eq!(
+        batch
+            .answers
+            .iter()
+            .map(|row| row.result.is_ok())
+            .collect::<Vec<_>>(),
+        [true, false, true]
+    );
+}
+
+#[test]
+fn ordered_rows_cannot_assign_a_weight_to_two_different_alternatives() {
+    use crate::decision::ChoiceOption;
+    let questions = [Question::choice(
+        Some("q".into()),
+        "choose",
+        vec![ChoiceOption::new("A"), ChoiceOption::new("B")],
+    )];
+    let raw = br#"{"answers":[{"type":"choice","name":"q","choice":"A","probabilities":[{"choice":"A","value":"B","probability":1}]}]}"#;
+    let response = Decisions::decode_partial(&questions, raw).expect("intact framing");
+    assert!(
+        response
+            .answers
+            .first()
+            .is_some_and(|row| row.result.is_err())
+    );
+}
+
+#[test]
+fn a_refusal_ignores_rows_in_either_spelling() {
+    for rows in [
+        r#"{"a":1}"#,
+        "7",
+        r#"[{"probability":1}]"#,
+        r#"[{"value":"a","choice":"b","probability":1}]"#,
+    ] {
+        for kind in ["distribution", "probabilities"] {
+            let body = format!(
+                r#"{{"answers":[{{"name":"q","type":"refusal","reason":"no","{kind}":{rows}}}]}}"#
+            );
+            let reply = super::decode_response(body.as_bytes());
+            assert!(
+                matches!(
+                    reply.as_ref().map(|r| r.answers.as_slice()),
+                    Ok([Answer::Refusal { .. }])
+                ),
+                "{body}: {:?}",
+                reply.err()
+            );
+        }
+    }
+}
+
+#[test]
+fn the_raw_post_carries_the_dialects_own_headers() {
+    use crate::wire::Mode;
+    let provider = OpenAIConfig::with_key(&crate::providers::copilot::DIALECT, "synthetic")
+        .with_base_url("https://unit.invalid/v1");
+    let names = |h: &http::HeaderMap| {
+        h.keys()
+            .map(|k| k.as_str().to_owned())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let wire = Decisions::new(provider.clone(), "m")
+        .encode(
+            crate::decision::DecisionRequest::new("x", vec![Question::predicate(None, "ok?")]),
+            Mode::Unary,
+        )
+        .expect("encoded");
+    let raw = super::post_request(&provider, bytes::Bytes::from_static(b"{}")).expect("request");
+    assert_eq!(names(raw.headers()), names(wire.request.headers()));
+}
+
+#[test]
+fn no_alias_of_any_kind_may_contradict_an_ordered_row() {
+    for (answer, row, accepted) in [
+        (
+            r#""type":"choice","choice":"a""#,
+            r#""value":"a","score":99"#,
+            false,
+        ),
+        (
+            r#""type":"choice","choice":"a""#,
+            r#""score":"b","score":"a","value":"a""#,
+            false,
+        ),
+        (
+            r#""type":"score","score":1"#,
+            r#""value":1,"choice":"other""#,
+            false,
+        ),
+        (
+            r#""type":"score","score":1"#,
+            r#""value":1,"level":1,"score":1"#,
+            true,
+        ),
+        (
+            r#""type":"choice","choice":"a""#,
+            r#""value":"a","rank":7"#,
+            true,
+        ),
+    ] {
+        let body =
+            format!(r#"{{"answers":[{{{answer},"probabilities":[{{{row},"probability":1}}]}}]}}"#);
+        let reply = super::decode_response(body.as_bytes());
+        assert_eq!(reply.is_ok(), accepted, "{body}");
+    }
+}
+
+#[test]
+fn a_predicate_distribution_has_only_two_alternatives() {
+    let questions = [Question::predicate(Some("q".into()), "ok?")];
+    for field in ["distribution", "probabilities"] {
+        for (key, accepted) in [("true", true), (r#""false""#, true), (r#""purple""#, false)] {
+            let body = format!(
+                r#"{{"answers":[{{"name":"q","type":"predicate","probability":0.5,"{field}":[{{"value":{key},"probability":0.5}}]}}]}}"#
+            );
+            let reply = super::decode_response(body.as_bytes()).expect("readable");
+            let checked = reply.checked(Some(&questions), None);
+            assert_eq!(checked.is_ok(), accepted, "{body}");
+        }
+    }
+}
+
+#[test]
+fn a_typed_rubric_reaches_openai_and_null_content_stays_out() {
+    use crate::decision::{ChoiceOption, Query, Score};
+    let mut questions = vec![Question::choice(
+        None,
+        "pick",
+        vec![
+            ChoiceOption::with_description("a", Value::Null),
+            ChoiceOption::with_description("b", json!(["x"])),
+        ],
+    )];
+    let score = Score::new("Risk?", [("low", "fine"), ("high", "stop")]).expect("rubric");
+    score.collect(None, &mut questions).expect("question");
+    let encoded = super::encode_questions(&questions).expect("valid");
+    let [choice, score] = encoded.as_slice() else {
+        panic!("two questions")
+    };
+    assert_eq!(
+        choice.get("choices"),
+        Some(&json!([{"value":"a"},{"value":"b","description":r#"["x"]"#}]))
+    );
+    assert_eq!(
+        score.get("levels"),
+        Some(&json!([{"label":"0","description":"fine"},{"label":"1","description":"stop"}]))
+    );
+}
+
+/// A reader by position and a reader by name must see the same level.
+#[test]
+fn a_returned_label_must_name_the_level_at_its_position() {
+    use crate::decision::ScoreLevel;
+    let named = ["simple", "overloaded"];
+    let levels = (0..).zip(named);
+    let labelled = levels.map(|(at, name)| ScoreLevel::new(at).with_label(name));
+    let labelled = [Question::score(
+        Some("q".into()),
+        "rate",
+        labelled.collect(),
+    )];
+    let numbered = vec![ScoreLevel::new(0), ScoreLevel::new(1)];
+    let numbered = [Question::score(Some("q".into()), "rate", numbered)];
+    let accepts = |questions: &[Question], first: Value, second: Value| {
+        let rows = json!([
+            {"value":0,"label":first,"probability":0.75},
+            {"value":1,"label":second,"probability":0.25}
+        ]);
+        let reply = json!({"answers":[
+            {"name":"q","type":"score","score":0.25,"probabilities":rows}
+        ]});
+        let bytes = serde_json::to_vec(&reply).expect("json");
+        let strict = super::decode_response(&bytes).expect("rows");
+        let strict = strict.checked(Some(questions), None).is_ok();
+        let partial = Decisions::decode_partial(questions, &bytes).expect("framing");
+        let partial = partial
+            .answers
+            .first()
+            .is_some_and(|row| row.result.is_ok());
+        assert_eq!(strict, partial, "one check serves both");
+        strict
+    };
+    assert!(accepts(&labelled, json!("simple"), json!("overloaded")));
+    assert!(!accepts(&labelled, json!("overloaded"), json!("simple")));
+    assert!(!accepts(&labelled, json!("simple"), json!("invented")));
+    assert!(!accepts(&labelled, json!("simple"), json!(1)));
+    // Nobody named these levels, so no name can contradict the question.
+    assert!(accepts(&numbered, json!("low"), json!("high")));
+    // The provider need not repeat the labels.
+    assert!(accepts(&labelled, Value::Null, Value::Null));
+    // A refusal holds no distribution for its extra rows to contradict.
+    let rows = json!([{"value":0,"label":"overloaded","probability":0.75}]);
+    let refused = json!({"answers":[
+        {"name":"q","type":"refusal","refusal":"no","probabilities":rows}
+    ]});
+    let refused = serde_json::to_vec(&refused).expect("json");
+    let refused = super::decode_response(&refused).expect("a refusal");
+    assert!(refused.checked(Some(&labelled), None).is_ok());
+}

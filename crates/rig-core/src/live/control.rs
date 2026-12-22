@@ -79,7 +79,7 @@ impl CommandIds {
     pub(crate) fn next(&self) -> CommandId {
         let raw = self
             .next
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                 cur.checked_add(1)
             })
             .unwrap_or(u64::MAX);
@@ -112,6 +112,7 @@ pub struct Receipt {
 #[derive(Debug)]
 struct PendingReceipt<M> {
     command: CommandId,
+    prefix: &'static str,
     due: Option<Duration>,
     meta: M,
 }
@@ -145,6 +146,7 @@ impl<M> Receipts<M> {
             };
             return Err(SetupError::new("client_event_id", command.to_string(), why).into());
         }
+        // A full table can roll only an untimed entry for another untimed entry.
         let evict = if self.0.len() == MAX_PENDING_RECEIPTS {
             let full = LiveError::TooManyPendingCommands {
                 limit: MAX_PENDING_RECEIPTS,
@@ -152,12 +154,7 @@ impl<M> Receipts<M> {
             if deadline.is_some() {
                 return Err(full);
             }
-            Some(
-                self.0
-                    .iter()
-                    .position(|entry| entry.due.is_none())
-                    .ok_or(full)?,
-            )
+            Some(self.0.iter().position(|e| e.due.is_none()).ok_or(full)?)
         } else {
             None
         };
@@ -170,7 +167,12 @@ impl<M> Receipts<M> {
             if let Some(pos) = evict {
                 self.0.remove(pos);
             }
-            self.0.push(PendingReceipt { command, due, meta });
+            self.0.push(PendingReceipt {
+                command,
+                prefix: ids.prefix,
+                due,
+                meta,
+            });
         };
         Ok((wire, register))
     }
@@ -180,17 +182,15 @@ impl<M> Receipts<M> {
         self.0.iter().map(|entry| (entry.command, &entry.meta))
     }
 
-    /// Update admission metadata without changing command order or deadlines.
-    pub(crate) fn metadata_mut(&mut self) -> impl Iterator<Item = &mut M> {
-        self.0.iter_mut().map(|entry| &mut entry.meta)
-    }
-
     /// Take the first eligible receipt, leaving mismatches in place.
     pub(crate) fn take(
         &mut self,
-        mut matches: impl FnMut(CommandId, &M) -> bool,
+        mut matches: impl FnMut((&str, CommandId), &M) -> bool,
     ) -> Option<(CommandId, M)> {
-        let pos = self.0.iter().position(|e| matches(e.command, &e.meta))?;
+        let pos = self
+            .0
+            .iter()
+            .position(|e| matches((e.prefix, e.command), &e.meta))?;
         let entry = self.0.remove(pos);
         Some((entry.command, entry.meta))
     }
@@ -203,7 +203,8 @@ impl<M> Receipts<M> {
         matches: impl Fn(&M) -> bool,
     ) -> Option<(CommandId, M)> {
         let id = parse_prefixed_wire_id(ids.prefix, wire)?;
-        self.take(|cmd, meta| cmd == id && matches(meta))
+        // Changing the active prefix must not relabel an outstanding command.
+        self.take(|key, meta| key == (ids.prefix, id) && matches(meta))
     }
 
     pub(crate) fn next_deadline(&self) -> Option<Duration> {
@@ -312,20 +313,15 @@ impl ErrorMatch {
     }
 
     fn matches(&self, code: Option<&str>, param: Option<&str>, message: &str) -> bool {
-        let Some(actual_code) = code else {
-            return false;
-        };
+        let Some(actual) = code else { return false };
         match self {
-            Self::Code(expected) => actual_code == expected,
+            Self::Code(code) => actual == code,
             Self::CodeAndParam {
-                code: expected_code,
-                param: expected_param,
-            } => actual_code == expected_code && param == Some(expected_param.as_str()),
-            Self::CodeAndMessage {
-                code: expected_code,
-                contains,
-            } => {
-                actual_code == expected_code
+                code,
+                param: expected,
+            } => actual == code && param == Some(expected),
+            Self::CodeAndMessage { code, contains } => {
+                actual == code
                     && message
                         .to_ascii_lowercase()
                         .contains(&contains.to_ascii_lowercase())
@@ -401,11 +397,12 @@ pub struct RawFrame {
     pub body: String,
 }
 
-/// Cumulative token usage reported by a live session.
+/// Cumulative usage reported by a live session.
 ///
 /// Every counter is optional so an omitted field remains `None` and is never
 /// conflated with a reported `Some(0)`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct LiveUsage {
     /// Total input tokens consumed so far, when reported.
     pub input_tokens: Option<u64>,
@@ -421,6 +418,8 @@ pub struct LiveUsage {
     pub output_text_tokens: Option<u64>,
     /// Output audio tokens produced so far, when reported.
     pub output_audio_tokens: Option<u64>,
+    /// Session time the provider reports so far, when it reports one.
+    pub session_time: Option<Duration>,
 }
 
 /// Context-window fill ratio reported alongside [`LiveUsage`].
@@ -609,6 +608,10 @@ pub struct LiveOptions {
     /// Timeout waiting for the provider's close confirmation after sending
     /// [`super::LiveControl::Close`] (default 10 s).
     pub close_wait: Duration,
+    /// Skip a frame that is not JSON, and audio that is not base64, and tell
+    /// it as [`LiveError::Unreadable`]. By default either ends the session.
+    /// What the skipped frame said is lost, such as the end of a reply.
+    pub skip_unreadable: bool,
 }
 
 impl Default for LiveOptions {
@@ -618,6 +621,7 @@ impl Default for LiveOptions {
             receipt_deadline: None,
             error_policy: ErrorPolicy::survive_all(),
             close_wait: DEFAULT_CLOSE_WAIT,
+            skip_unreadable: false,
         }
     }
 }

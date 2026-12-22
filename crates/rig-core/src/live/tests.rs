@@ -222,9 +222,40 @@ fn end(replies: &mut Replies, reply: u64) -> Option<ReplyStatus> {
     }
 }
 
+/// Cut `reply` at `played`, telling a failed queue from a refusal.
+fn cut(
+    replies: &mut Replies,
+    reply: u64,
+    played: Duration,
+    out: &mut Tx<LiveSocket, LiveEvent>,
+) -> Result<Option<Vec<(String, u64, Duration)>>, LiveError> {
+    replies.cut(reply, played, out).map_err(|stop| match stop {
+        Stop::Refused(error) => error,
+        Stop::Failed(_) => LiveError::abnormal("queue failed"),
+    })
+}
+
+/// Send the next result, or fail to: its call and whether it was the last.
+fn due(
+    replies: &mut Replies,
+    out: &mut Tx<LiveSocket, LiveEvent>,
+    works: bool,
+) -> Result<Option<(String, bool)>, String> {
+    let mut sent = String::new();
+    let last = replies.send_due(out, |_, call, _| {
+        sent.push_str(call);
+        works.then_some(()).ok_or(ProviderError::Truncated)
+    });
+    Ok(last
+        .map_err(|error| error.to_string())?
+        .map(|last| (sent, last)))
+}
+
 /// Whether the call `id` of `reply` is announced, as that reply's, or `None` for too many.
 fn call(replies: &mut Replies, reply: u64, id: &str, name: &str) -> Option<bool> {
-    let announced: Option<LiveEvent> = replies.call(reply, (id, name), "{}".into()).ok()?;
+    let announced: Option<LiveEvent> = replies
+        .announce(reply, id, Caller::Client(name), "{}".into())
+        .ok()?;
     let call = LiveEvent::ToolCall {
         reply,
         call: id.into(),
@@ -233,6 +264,33 @@ fn call(replies: &mut Replies, reply: u64, id: &str, name: &str) -> Option<bool>
     };
     assert!(announced.iter().all(|announced| *announced == call));
     Some(announced.is_some())
+}
+
+fn caption(
+    tracker: &mut UtteranceTracker,
+    now: Duration,
+    at: TrackAt,
+    words: &str,
+) -> Vec<LiveEvent> {
+    let mut out = Tx::<LiveSocket, LiveEvent>::default();
+    let spoken = |_: &mut _| crate::live::FilteredFragment {
+        text: words.into(),
+        spoken: true,
+        ..Default::default()
+    };
+    let heard = tracker.on_caption(now, at, &mut out, spoken);
+    assert_eq!(heard.expect("a caption").text, words);
+    std::iter::from_fn(|| out.take()).collect()
+}
+
+fn mark(
+    tracker: &mut UtteranceTracker,
+    now: Duration,
+    at: TrackAt,
+    activity: Activity,
+) -> Option<(String, UtteranceClose)> {
+    tracker.on_activity(at, activity);
+    tracker.pass_marks(now, at)
 }
 
 #[test]
@@ -245,26 +303,34 @@ fn utterance_deadline_wins_a_tie_before_the_next_caption() {
         ..Utterances::default()
     });
     let start = TrackAt(Duration::ZERO);
-    tracker.on_activity(Duration::ZERO, start, Activity::Ended);
-    tracker.on_caption(Duration::ZERO, start, "first");
+    mark(&mut tracker, Duration::ZERO, start, Activity::Ended);
+    caption(&mut tracker, Duration::ZERO, start, "first");
     assert_eq!(tracker.next_deadline(), Some(due));
-    let next = tracker.on_caption(due, TrackAt(due), "second");
+    let next = caption(&mut tracker, due, TrackAt(due), "second");
     assert_eq!(
-        next.closed_before,
-        Some(("first".into(), UtteranceClose::Deadline))
+        next,
+        [LiveEvent::PersonSaid {
+            text: "first".into(),
+            why: UtteranceClose::Deadline
+        }]
     );
     assert_eq!(tracker.next_deadline(), Some(due + due));
 }
 
 #[test]
 fn audio_is_placed_in_its_own_reply_and_a_cut_reply_is_held_back() {
+    let mut out = Tx::<LiveSocket, LiveEvent>::default();
     let mut replies = Replies::new(AudioFormat::PCM_24K);
-    let first = replies.named("a").expect("room");
-    let second = replies.named("b").expect("room");
+    let first = replies.named("a", false).expect("room");
+    let second = replies.named("b", false).expect("room");
     assert_eq!((first, second), (Some(1), Some(2)));
-    assert_eq!(replies.named("a").ok(), Some(None), "a reply begins once");
     assert_eq!(
-        (replies.named("").ok(), replies.of("")),
+        replies.named("a", false).ok(),
+        Some(None),
+        "a reply begins once"
+    );
+    assert_eq!(
+        (replies.named("", false).ok(), replies.of("")),
         (Some(None), None),
         "no name is no reply's"
     );
@@ -284,10 +350,17 @@ fn audio_is_placed_in_its_own_reply_and_a_cut_reply_is_held_back() {
     // Cut 150 ms in: the first part was heard whole, the second for 50 ms.
     let heard = Duration::from_millis(150);
     let unheard = vec![("j".to_owned(), 0, Duration::from_millis(50))];
-    assert_eq!(replies.cut(1, heard), Ok(Some(unheard)));
-    assert_eq!(replies.cut(1, heard), Ok(None), "a reply is cut once");
+    assert_eq!(cut(&mut replies, 1, heard, &mut out), Ok(Some(unheard)));
+    assert_eq!(
+        cut(&mut replies, 1, heard, &mut out),
+        Ok(None),
+        "a reply is cut once"
+    );
     assert_eq!(replies.saying("a"), Some(1), "cut, it is still said");
-    assert_eq!(replies.cut(9, heard), Err(LiveError::UnknownReply(9)));
+    assert_eq!(
+        cut(&mut replies, 9, heard, &mut out),
+        Err(LiveError::UnknownReply(9))
+    );
     let confirmed = |replies: &Replies, item| replies.truncated(item, 0, Duration::from_millis(50));
     assert_eq!(confirmed(&replies, "j"), Some((1, heard)));
     assert_eq!(confirmed(&replies, "k"), None, "that reply was not cut");
@@ -304,7 +377,8 @@ fn audio_is_placed_in_its_own_reply_and_a_cut_reply_is_held_back() {
         (Some(ReplyStatus::Cut), 2)
     );
     // A reply that ended can still be cut, where the person had not heard all of it.
-    assert_eq!(replies.cut(2, Duration::from_secs(9)), Ok(Some(Vec::new())));
+    let whole = cut(&mut replies, 2, Duration::from_secs(9), &mut out);
+    assert_eq!(whole, Ok(Some(Vec::new())));
 
     let long = AudioFormat::pcm16(std::num::NonZeroU32::MIN).duration(u64::MAX);
     assert_eq!(long.as_secs(), u64::MAX / 2, "no length plateaus");
@@ -317,7 +391,7 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
     let mut replies = Replies::new(AudioFormat::PCM_24K);
     let answer = |replies: &mut Replies, reply, id: &str| replies.answer(reply, id, "sunny".into());
     let unknown = |id: &str| Err(LiveError::UnknownCall(id.to_owned()));
-    let first = replies.start().expect("room");
+    let first = replies.start(None).expect("room");
     assert_eq!(
         answer(&mut replies, first, "x"),
         unknown("x"),
@@ -325,7 +399,7 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
     );
     assert_eq!(call(&mut replies, first, "x", "weather"), Some(true));
     // A call is announced once, whichever reply names it again.
-    let second = replies.start().expect("room");
+    let second = replies.start(None).expect("room");
     assert_eq!(call(&mut replies, first, "x", "weather"), Some(false));
     assert_eq!(call(&mut replies, second, "x", "weather"), Some(false));
     assert_eq!(answer(&mut replies, second, "x"), unknown("x"));
@@ -338,13 +412,13 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
     );
     // Its result waits for its own reply's end, not another's.
     assert_eq!(end(&mut replies, second), Some(ReplyStatus::Completed));
-    assert!(replies.due().is_none());
+    assert_eq!(due(&mut replies, &mut out, true), Ok(None));
     assert_eq!(end(&mut replies, first), Some(ReplyStatus::Completed));
-    let due = replies.due().expect("the result");
-    assert_eq!((due.call.as_str(), due.last), ("x", true));
-    assert!(replies.due().is_some(), "not queued yet");
-    replies.queued("x", &mut out).expect("queue");
-    assert!(replies.due().is_none(), "sent once");
+    // A send that fails leaves the result due.
+    assert!(due(&mut replies, &mut out, false).is_err());
+    let sent = due(&mut replies, &mut out, true);
+    assert_eq!(sent, Ok(Some(("x".to_owned(), true))));
+    assert_eq!(due(&mut replies, &mut out, true), Ok(None), "sent once");
     assert_eq!(
         call(&mut replies, first, "late", ""),
         Some(false),
@@ -352,7 +426,7 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
     );
 
     // A cut, and an end that retires, leave no call waiting; so does taking one back.
-    let third = replies.start().expect("room");
+    let third = replies.start(None).expect("room");
     for id in ["c1", "c2", "c3"] {
         assert_eq!(call(&mut replies, third, id, ""), Some(true));
     }
@@ -360,9 +434,12 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
         .cancel("c3", CallClosed::Withdrawn, &mut out)
         .expect("withdraw");
     assert_eq!(answer(&mut replies, third, "c1"), Ok(()));
-    assert_eq!(replies.cut(third, Duration::ZERO), Ok(Some(Vec::new())));
-    replies.cut_calls(third, &mut out).expect("cut");
-    replies.cut_calls(third, &mut out).expect("duplicate cut");
+    let now = Duration::ZERO;
+    assert_eq!(
+        cut(&mut replies, third, now, &mut out),
+        Ok(Some(Vec::new()))
+    );
+    assert_eq!(cut(&mut replies, third, now, &mut out), Ok(None));
     let events: Vec<_> = std::iter::from_fn(|| out.take()).collect();
     assert!(matches!(events.as_slice(), [
         LiveEvent::ToolCallEnded { reply: 1, call: a, end: CallEnd::Queued },
@@ -379,18 +456,22 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
     );
 
     // Eight replies are kept: the oldest that ended with no call waiting makes room.
-    let open: Vec<_> = (0..KEPT - 3).map(|_| replies.start().ok()).collect();
+    let open: Vec<_> = (0..KEPT - 3).map(|_| replies.start(None).ok()).collect();
     assert_eq!(open.last(), Some(&Some(8)));
-    let waiting = replies.start().expect("the first reply made room");
+    let waiting = replies.start(None).expect("the first reply made room");
     assert_eq!(call(&mut replies, waiting, "w", ""), Some(true));
     assert_eq!(end(&mut replies, waiting), Some(ReplyStatus::Completed));
     // A cut after a reply's end leaves its call waiting.
-    assert_eq!(replies.cut(waiting, Duration::ZERO), Ok(Some(Vec::new())));
-    assert_eq!(replies.start().ok(), Some(10), "the second made room");
+    assert_eq!(
+        cut(&mut replies, waiting, now, &mut out),
+        Ok(Some(Vec::new()))
+    );
+    assert_eq!(replies.start(None).ok(), Some(10), "the second made room");
     assert_eq!(end(&mut replies, third), Some(ReplyStatus::Cut));
-    assert!(replies.due().is_none(), "a cut reply's result is not sent");
-    assert_eq!(replies.start().ok(), Some(11), "the third did");
-    assert!(replies.start().is_err(), "the rest are open or wait");
+    let kept_back = due(&mut replies, &mut out, true);
+    assert_eq!(kept_back, Ok(None), "a cut reply's result is not sent");
+    assert_eq!(replies.start(None).ok(), Some(11), "the third did");
+    assert!(replies.start(None).is_err(), "the rest are open or wait");
     assert_eq!(
         replies.name(waiting, "w"),
         Ok(""),
@@ -446,7 +527,7 @@ fn sound_tag_filter_strips_valid_tags_without_buffering_or_merging_words() {
     assert_eq!(s1.text, "I said yes");
     assert_eq!(s1.removed_sounds, 1);
     assert_eq!(s1.other_tags, 0);
-    assert!(s1.has_spoken_words());
+    assert!(s1.spoken);
 
     // Split tag across two fragments is never buffered and passes through verbatim.
     let s2a = filter_fragment(f31, "[ch");
@@ -470,7 +551,7 @@ fn sound_tag_filter_strips_valid_tags_without_buffering_or_merging_words() {
     let s5 = filter_fragment(f31, "[gasp]");
     assert_eq!(s5.text, "");
     assert_eq!(s5.removed_sounds, 1);
-    assert!(!s5.has_spoken_words());
+    assert!(!s5.spoken);
 
     // Words on either side of a removed tag never join (`Thr[gasp]oat` -> two words).
     let s6 = filter_fragment(f31, "Thr[gasp]oat");
@@ -514,6 +595,43 @@ fn sound_tag_filter_strips_valid_tags_without_buffering_or_merging_words() {
         filter_fragment(f31, "[prefix [gasp] suffix]").text,
         "[prefix suffix]"
     );
+}
+
+#[test]
+fn a_paced_track_accounts_for_loss_and_keeps_the_newest_samples() {
+    let ms = Duration::from_millis;
+    let track = InputTrack::wall_time(AudioFormat::PCM_24K, ms(100), ms(110), false)
+        .with_backlog_report(Some(ms(1000)));
+    let mut state = InputTrackState::new(track);
+    let mut out = Tx::<LiveSocket, LiveEvent>::default();
+    let mut sent = 0;
+    let mut last = None;
+    for tick in 0..100 {
+        let audio = Bytes::from(vec![u8::try_from(tick).expect("small index"); 48_000]);
+        assert!(matches!(
+            state.push(ms(tick * 100), audio, &mut out),
+            Ok(None)
+        ));
+        let (chunk, _) = state.on_tick(ms((tick + 1) * 100)).expect("one packet");
+        sent += chunk.len();
+    }
+    assert!(matches!(out.take(), Some(LiveEvent::InputBacklog { .. })));
+    for tick in 101..=1100 {
+        let Some((chunk, _)) = state.on_tick(ms(tick * 100)) else {
+            break;
+        };
+        last = chunk.last().copied();
+        sent += chunk.len();
+    }
+    assert_eq!(last, Some(99));
+    assert_eq!(state.queued_duration(), Duration::ZERO);
+    let offered = 100 * track.format.bytes_for(ms(1000));
+    let before_last_push = 99 * track.format.bytes_for(ms(110));
+    assert_eq!(
+        state.dropped_bytes(),
+        (offered - before_last_push - track.capacity_bytes) as u64
+    );
+    assert_eq!(sent as u64 + state.dropped_bytes(), offered as u64);
 }
 
 #[test]
@@ -575,6 +693,7 @@ fn alaw_event_silence_floor_and_pcm16_track_alignment_invariants() {
         .on_tick(Duration::from_millis(40))
         .map(|(chunk, _)| chunk.to_vec());
     assert_eq!(sent, Some(vec![0x33, 0x44]));
+    assert_eq!(state.dropped_bytes(), 2);
     // 1 trailing byte [0x55] remains -> still must NOT emit 1 byte.
     assert_eq!(state.on_tick(Duration::from_millis(60)), None);
 }
@@ -811,5 +930,253 @@ fn admit_handles_new_controls_across_all_routes_and_readiness() {
             assert_eq!(admit(route, false, &input), Err(LiveError::NotReady));
             assert_eq!(admit(route, true, &input), Ok(()));
         }
+    }
+}
+
+/// One corrupt frame, and one corrupt piece of audio, on every live machine.
+#[test]
+fn an_unreadable_frame_ends_a_session_unless_it_may_be_skipped() {
+    use crate::providers::gemini::live::GeminiLive;
+    use crate::providers::openai::gpt_live::GptLive;
+    use crate::providers::openai::realtime::Realtime;
+    use serde_json::json;
+
+    fn check<M: LiveMachine>(machine: impl Fn(LiveOptions) -> M, up: &[Value], audio: &Value)
+    where
+        M::Link: LiveWire,
+        M::NativeEvent: std::fmt::Debug,
+    {
+        for frame in ["{\"type\":".to_owned(), audio.to_string()] {
+            for skip in [false, true] {
+                let options = LiveOptions {
+                    skip_unreadable: skip,
+                    ..LiveOptions::default()
+                };
+                let mut bench = Bench::open(machine(options));
+                bench.read(up.iter().cloned());
+                let _ready = bench.told();
+                let bytes = frame.len();
+                let corrupt = Recv::Frame(LiveLane::Control, frame.clone());
+                bench.link.script().inbound.push_back(corrupt);
+                let turn = bench.turn();
+                if !skip {
+                    assert!(matches!(turn, Poll::Ready(Err(_))), "{frame}: {turn:?}");
+                    continue;
+                }
+                assert!(
+                    matches!(turn, Poll::Ready(Ok(ControlFlow::Continue(())))),
+                    "{frame}: {turn:?}"
+                );
+                let told = bench.told();
+                let skipped = LiveError::Unreadable { bytes };
+                assert!(
+                    matches!(told.as_slice(), [LiveEvent::Error(error)] if *error == skipped),
+                    "{told:?}"
+                );
+            }
+        }
+    }
+
+    let setup = |model: &str| LiveSetup {
+        model: model.into(),
+        ..LiveSetup::default()
+    };
+    let session = json!({"id": "s", "model": "m"});
+    check(
+        |options| Realtime::new(setup("m")).with_options(options),
+        &[
+            json!({"type": "session.created", "session": session}),
+            json!({"type": "session.updated", "session": session}),
+        ],
+        &json!({"type": "response.output_audio.delta", "response_id": "r", "delta": "%"}),
+    );
+    check(
+        |options| GeminiLive::new(setup("m")).with_options(options),
+        &[json!({"setupComplete": {}})],
+        &json!({"serverContent": {"modelTurn": {"parts": [{"inlineData": {"data": "%"}}]}}}),
+    );
+    check(
+        |options| GptLive::new(setup("gpt-live-1")).with_options(options),
+        &[json!({"type": "session.started", "session": session})],
+        &json!({"type": "session.output_audio.delta", "delta": "%"}),
+    );
+}
+
+/// Each end of speech is settled once and in order, whether or not words came.
+#[test]
+fn an_end_without_words_is_settled_where_an_app_asks_for_it() {
+    use UtteranceClose::{NextSpeech, Quiet, Session};
+    let ms = Duration::from_millis;
+    let at = |ms: u64| TrackAt(Duration::from_millis(ms));
+    for unheard in [false, true] {
+        let mut tracker = UtteranceTracker::new(Utterances {
+            unheard,
+            ..Utterances::default()
+        });
+        let mark = |tracker: &mut UtteranceTracker, now: u64, activity| {
+            mark(tracker, ms(now), at(now), activity)
+        };
+        let silent = |why| unheard.then(|| (String::new(), why));
+        mark(&mut tracker, 0, Activity::Started);
+        mark(&mut tracker, 100, Activity::Ended);
+        assert_eq!(tracker.on_tick(ms(899), at(899)), None);
+        assert_eq!(tracker.on_tick(ms(900), at(900)), silent(Quiet));
+        assert_eq!(tracker.on_tick(ms(9_000), at(9_000)), None, "once");
+        // Speech that starts again settles an end that is still open.
+        mark(&mut tracker, 10_000, Activity::Started);
+        mark(&mut tracker, 10_100, Activity::Ended);
+        assert_eq!(
+            mark(&mut tracker, 10_200, Activity::Started),
+            silent(NextSpeech)
+        );
+        let _heard = caption(&mut tracker, ms(10_300), at(10_300), "yes");
+        mark(&mut tracker, 10_400, Activity::Ended);
+        assert_eq!(
+            tracker.on_tick(ms(11_200), at(11_200)),
+            Some(("yes".into(), Quiet))
+        );
+        mark(&mut tracker, 12_000, Activity::Started);
+        mark(&mut tracker, 12_100, Activity::Ended);
+        for unsent in [Activity::Started, Activity::Ended] {
+            tracker.on_activity(at(13_000), unsent);
+        }
+        let owed = if unheard { 2 } else { 0 };
+        let settled: Vec<_> = tracker.on_session_close().collect();
+        assert_eq!(settled, vec![(String::new(), Session); owed]);
+        assert_eq!(tracker.on_session_close().next(), None);
+    }
+}
+
+/// A mark holds from its place on the track, and what it says of the detector
+/// from the moment it is told.
+#[test]
+fn a_mark_admits_captions_by_its_place_and_by_the_state_of_the_detector() {
+    let ms = Duration::from_millis;
+    let at = |ms: u64| TrackAt(Duration::from_millis(ms));
+    let heard = Utterances {
+        admission: CaptionAdmission::Heard { after_end: ms(100) },
+        ..Utterances::default()
+    };
+    let admits = |tracker: &mut UtteranceTracker, now: u64| {
+        let mut out = Tx::<LiveSocket, LiveEvent>::default();
+        let word = |_: &mut _| crate::live::FilteredFragment {
+            text: "word".into(),
+            spoken: true,
+            ..Default::default()
+        };
+        let heard = tracker.on_caption(ms(now), at(now), &mut out, word);
+        !heard.expect("a caption").text.is_empty()
+    };
+    // An end the app places ahead of the audio counts from there.
+    let mut tracker = UtteranceTracker::new(heard);
+    mark(&mut tracker, ms(0), at(0), Activity::Started);
+    mark(&mut tracker, ms(200), at(200), Activity::EndedAt(at(500)));
+    assert!(admits(&mut tracker, 600));
+    assert!(!admits(&mut tracker, 601));
+    // A detector that stopped cannot vouch for silence, though the track has
+    // not reached that point. One that started again can.
+    tracker.on_activity(at(9_000), Activity::Stopped);
+    assert!(admits(&mut tracker, 700));
+    tracker.on_activity(at(9_000), Activity::Started);
+    assert!(!admits(&mut tracker, 800));
+    // One that stops before it marked anything leaves the captions unmarked.
+    let mut tracker = UtteranceTracker::new(heard);
+    mark(&mut tracker, ms(0), at(0), Activity::Stopped);
+    assert!(admits(&mut tracker, 5_000));
+    mark(&mut tracker, ms(5_000), at(5_000), Activity::Started);
+    mark(&mut tracker, ms(5_001), at(5_001), Activity::Ended);
+    assert!(!admits(&mut tracker, 5_200));
+}
+
+/// A mark that closes nothing holds back none behind it: no later input may
+/// come to pass that one.
+#[test]
+fn one_tick_applies_every_mark_the_track_passed() {
+    let ms = Duration::from_millis;
+    let at = TrackAt(ms(100));
+    let mut tracker = UtteranceTracker::new(Utterances::default());
+    for activity in [Activity::Started, Activity::Ended] {
+        tracker.on_activity(at, activity);
+    }
+    assert_eq!(tracker.on_tick(ms(50), TrackAt(ms(50))), None);
+    assert_eq!(tracker.next_deadline(), None, "neither is reached");
+    assert_eq!(tracker.on_tick(ms(100), at), None);
+    let quiet = Utterances::default().quiet;
+    assert_eq!(tracker.next_deadline(), Some(ms(100) + quiet));
+}
+
+/// A mark settles no deadline that it sets: a turn answered before the next
+/// tick closed with the answer.
+#[test]
+fn a_mark_leaves_the_close_to_the_answer_or_the_clock() {
+    let (now, at) = (Duration::ZERO, TrackAt(Duration::ZERO));
+    let mut tracker = UtteranceTracker::new(Utterances {
+        quiet: now,
+        ..Utterances::default()
+    });
+    mark(&mut tracker, now, at, Activity::Started);
+    caption(&mut tracker, now, at, "hello");
+    assert_eq!(mark(&mut tracker, now, at, Activity::Ended), None);
+    let mut answered = tracker;
+    let said = Some(("hello".into(), UtteranceClose::Reply));
+    assert_eq!(answered.on_substantive_reply(), said);
+    assert_eq!(answered.on_tick(now, at), None, "once");
+}
+
+/// An app that lets one utterance run on over a new start still hears of the
+/// end it is owed.
+#[test]
+fn an_owed_end_outlives_speech_that_starts_again() {
+    let ms = Duration::from_millis;
+    let at = |ms: u64| TrackAt(Duration::from_millis(ms));
+    let mut tracker = UtteranceTracker::new(Utterances {
+        unheard: true,
+        close_on_next_speech: false,
+        ..Utterances::default()
+    });
+    mark(&mut tracker, ms(0), at(0), Activity::Started);
+    mark(&mut tracker, ms(100), at(100), Activity::Ended);
+    assert_eq!(
+        mark(&mut tracker, ms(200), at(200), Activity::Started),
+        None
+    );
+    assert_eq!(tracker.next_deadline(), None);
+    let owed = Some((String::new(), UtteranceClose::NextSpeech));
+    assert_eq!(mark(&mut tracker, ms(300), at(300), Activity::Ended), owed);
+}
+
+/// With both sides talking, only a reply that began after the person did, and
+/// after they stopped, ends their turn.
+#[test]
+fn a_reply_that_answers_nobody_can_leave_the_utterance_open() {
+    let ms = Duration::from_millis;
+    let at = TrackAt(Duration::ZERO);
+    for only_answers_close in [false, true] {
+        let tracker = || {
+            UtteranceTracker::new(Utterances {
+                only_answers_close,
+                ..Utterances::default()
+            })
+        };
+        let closes = |tracker: &mut UtteranceTracker| tracker.on_substantive_reply().is_some();
+        // The reply was playing before the person spoke.
+        let mut early = tracker();
+        early.on_reply_started();
+        let _heard = caption(&mut early, ms(1), at, "wait");
+        assert_eq!(closes(&mut early), !only_answers_close);
+        // The person is still speaking.
+        let mut over = tracker();
+        let _start = mark(&mut over, ms(0), at, Activity::Started);
+        let _heard = caption(&mut over, ms(1), at, "my name");
+        over.on_reply_started();
+        assert_eq!(closes(&mut over), !only_answers_close);
+        // The person stopped, and is answered.
+        let mut answered = tracker();
+        let _start = mark(&mut answered, ms(0), at, Activity::Started);
+        let _heard = caption(&mut answered, ms(1), at, "my name");
+        let _end = mark(&mut answered, ms(2), at, Activity::Ended);
+        answered.on_reply_started();
+        assert!(closes(&mut answered));
+        assert!(!closes(&mut answered), "nothing is open");
     }
 }

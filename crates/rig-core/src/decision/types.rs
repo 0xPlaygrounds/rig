@@ -231,10 +231,7 @@ impl ChoiceValue {
 
     /// String label for string-keyed wire maps (such as Jev's JSON object keys).
     pub fn wire_key(&self) -> String {
-        match self {
-            Self::Boolean(value) => value.to_string(),
-            Self::String(value) => value.clone(),
-        }
+        self.to_string()
     }
 }
 
@@ -321,8 +318,12 @@ impl ChoiceOption {
 /// One ordered rubric level in [`Question::Score`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScoreLevel {
-    /// Numeric score value for this level (e.g. `1..=5` on OpenAI Decisions, or `0..N` on Jev).
+    /// Numeric score value for this level. OpenAI and Jev number levels from
+    /// zero in order, and refuse any other scale before sending.
     pub value: i64,
+    /// Optional name of this level. Label every level of a rubric or none.
+    /// OpenAI needs a name, so an unlabelled level goes by its number there.
+    pub label: Option<String>,
     /// Optional rubric description for this level.
     pub description: Option<Value>,
 }
@@ -332,14 +333,23 @@ impl ScoreLevel {
     pub const fn new(value: i64) -> Self {
         Self {
             value,
+            label: None,
             description: None,
         }
+    }
+
+    /// This level named `label`.
+    #[must_use]
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
     }
 
     /// Create a numeric score level with a description.
     pub fn with_description(value: i64, description: Value) -> Self {
         Self {
             value,
+            label: None,
             description: Some(description),
         }
     }
@@ -722,12 +732,15 @@ impl DecisionResponse<Vec<Answer>> {
     }
 }
 
+// Only static diagnostics may leave the answer checker. Never include provider values.
+fn invalid_answer(why: &'static str) -> Result<(), ProviderError> {
+    Err(ProviderError::Response(why.into()))
+}
+
 impl CheckedAnswers {
     fn align(&mut self, questions: &[Question]) -> Result<(), ProviderError> {
         if self.values.len() != questions.len() {
-            return Err(ProviderError::Response(
-                "response answer count differs from requested questions".into(),
-            ));
+            return invalid_answer("response answer count differs from requested questions");
         }
         let mut positions = BTreeMap::new();
         let mut ordered = true;
@@ -737,69 +750,82 @@ impl CheckedAnswers {
             if let Some(name) = name
                 && (name.is_empty() || positions.insert(name, index).is_some())
             {
-                return Err(ProviderError::Response(
-                    "requested question IDs must be nonempty and unique".into(),
-                ));
+                return invalid_answer("requested question IDs must be nonempty and unique");
             }
         }
         let all_named = positions.len() == questions.len();
         if all_named && !ordered {
             let position = |a: &Answer| a.name().and_then(|id| positions.get(id).copied());
-            if let Some(source) = &mut self.sources {
-                let mut paired: Vec<_> = self.values.drain(..).zip(source.rows.drain(..)).collect();
-                paired.sort_by_cached_key(|(answer, _)| position(answer));
-                for (answer, token) in paired {
-                    self.values.push(answer);
-                    source.rows.push(token);
-                }
-            } else {
-                self.values.sort_by_cached_key(position);
+            // Each answer moves with its own source.
+            let sources = self.sources.as_mut();
+            let mut rows = sources
+                .map(|s| std::mem::take(&mut s.rows))
+                .into_iter()
+                .flatten();
+            let answers = self.values.drain(..);
+            let mut paired: Vec<_> = answers.map(|answer| (answer, rows.next())).collect();
+            paired.sort_by_cached_key(|(answer, _)| position(answer));
+            let (answers, rows): (Vec<_>, Vec<_>) = paired.into_iter().unzip();
+            self.values = answers;
+            if let Some(sources) = &mut self.sources {
+                sources.rows = rows.into_iter().flatten().collect();
             }
         }
         for (question, answer) in questions.iter().zip(&mut self.values) {
             // Mixed batches are positional. Providers may omit an ID, but never substitute one.
             let id = answer.name();
             if !ordered && (all_named || id.is_some()) && id != question.name() {
-                return Err(ProviderError::Response(
-                    "response question IDs differ from request".into(),
-                ));
+                return invalid_answer("response question IDs differ from request");
             }
-            if let Question::Choice { choices, .. } = question {
-                answer.normalize_booleans(choices)?;
-            }
-            validate_answer(question, answer)?;
+            answer.check_against(question)?;
         }
         Ok(())
     }
 }
 
 impl Answer {
-    fn normalize_booleans(&mut self, choices: &[ChoiceOption]) -> Result<(), ProviderError> {
-        let Self::Choice {
-            choice,
-            distribution,
-            ..
-        } = self
-        else {
-            return Ok(());
-        };
-        // Object keys lose type information. An explicitly declared string always wins.
-        for (flag, label) in [(true, "true"), (false, "false")] {
-            if !choices.iter().any(|opt| opt.value.as_bool() == Some(flag))
-                || choices.iter().any(|opt| opt.value.as_str() == Some(label))
-            {
-                continue;
+    pub(crate) fn check_against(&mut self, question: &Question) -> Result<(), ProviderError> {
+        if let Question::Choice { choices, .. } = question
+            && let Self::Choice {
+                choice,
+                distribution,
+                ..
+            } = self
+        {
+            // Object keys lose type information. An explicitly declared string always wins.
+            for (flag, label) in [(true, "true"), (false, "false")] {
+                if !choices.iter().any(|opt| opt.value.as_bool() == Some(flag))
+                    || choices.iter().any(|opt| opt.value.as_str() == Some(label))
+                {
+                    continue;
+                }
+                if choice.as_str() == Some(label) {
+                    *choice = flag.into();
+                }
+                if let Some(dist) = distribution
+                    && let Some(p) = dist.remove(&ChoiceValue::from(label))
+                    && dist.insert(flag.into(), p).is_some()
+                {
+                    return invalid_answer("choice distribution contains duplicate alternatives");
+                }
             }
-            if choice.as_str() == Some(label) {
-                *choice = flag.into();
-            }
-            if let Some(dist) = distribution
-                && let Some(p) = dist.remove(&ChoiceValue::from(label))
-                && dist.insert(flag.into(), p).is_some()
-            {
-                return Err(ProviderError::Response(
-                    "choice distribution contains duplicate alternatives".into(),
-                ));
+        }
+        validate_answer(question, self)?;
+        // Retained rows may repeat the name of a level the caller labelled. Whoever
+        // reads them by name must see the level that the typed distribution holds.
+        if let Question::Score { levels, .. } = question
+            && let Self::Score { extra, .. } = self
+            && let Some(Value::Array(rows)) = extra.0.get("probabilities")
+        {
+            let differs = |row: &Value| {
+                let value = row.get("value").and_then(Value::as_i64);
+                let level = levels.iter().find(|level| Some(level.value) == value);
+                let asked = level.and_then(|level| level.label.as_deref());
+                let named = row.get("label").filter(|label| !label.is_null());
+                asked.is_some() && named.is_some_and(|label| label.as_str() != asked)
+            };
+            if rows.iter().any(differs) {
+                return invalid_answer("score label differs from the requested rubric");
             }
         }
         Ok(())
@@ -814,9 +840,7 @@ impl Answer {
                 .iter()
                 .chain(distribution.into_iter().flat_map(BTreeMap::values));
             if !values.all(|p| (0.0..=1.0).contains(p)) {
-                return Err(ProviderError::Response(
-                    "probability must be finite and within 0..=1".into(),
-                ));
+                return invalid_answer("probability must be finite and within 0..=1");
             }
             Ok(())
         }
@@ -832,7 +856,7 @@ impl Answer {
                 ..
             } => probabilities(*confidence, distribution.as_ref()),
             Self::Score { score, .. } if !score.is_finite() => {
-                Err(ProviderError::Response("score must be finite".into()))
+                invalid_answer("score must be finite")
             }
             Self::Score {
                 confidence,
@@ -860,12 +884,12 @@ fn valid_content(value: &Value) -> bool {
     )
 }
 
-/// Check a batch with the caller's per-question rules. Keep the label separate
+/// Read a batch with the caller's per-question rules. Keep the label separate
 /// from the error so only Live's scrubbed setup diagnostics can include it.
-pub(crate) fn validate_questions(
+pub(crate) fn validate_questions<T>(
     questions: &[Question],
-    check: fn(&Question) -> Result<(), ProviderError>,
-) -> Result<(), (&str, ProviderError)> {
+    check: fn(&Question) -> Result<T, ProviderError>,
+) -> Result<Vec<T>, (&str, ProviderError)> {
     if questions.is_empty() {
         return Err((
             "0",
@@ -873,9 +897,10 @@ pub(crate) fn validate_questions(
         ));
     }
     let mut names = BTreeSet::new();
+    let mut checked = Vec::with_capacity(questions.len());
     for question in questions {
         let name = question.name();
-        check(question).map_err(|err| (name.unwrap_or("unnamed"), err))?;
+        checked.push(check(question).map_err(|err| (name.unwrap_or("unnamed"), err))?);
         if let Some(id) = name
             && !names.insert(id)
         {
@@ -885,7 +910,7 @@ pub(crate) fn validate_questions(
             ));
         }
     }
-    Ok(())
+    Ok(checked)
 }
 
 pub(super) fn validate_level_count(count: usize) -> Result<(), ProviderError> {
@@ -928,7 +953,7 @@ pub fn validate_question(question: &Question) -> Result<(), ProviderError> {
             }
             let mut seen = BTreeSet::new();
             for option in choices {
-                if matches!(&option.value, ChoiceValue::String(s) if s.is_empty()) {
+                if option.value.as_str() == Some("") {
                     return Err(ProviderError::request("choice label cannot be empty"));
                 }
                 if !seen.insert(&option.value) {
@@ -940,6 +965,11 @@ pub fn validate_question(question: &Question) -> Result<(), ProviderError> {
         }
         Question::Score { levels, .. } => {
             validate_level_count(levels.len())?;
+            let named =
+                |level: &ScoreLevel| level.label.as_ref().is_some_and(|l| !l.trim().is_empty());
+            if levels.iter().any(|level| level.label.is_some()) && !levels.iter().all(named) {
+                return Err(ProviderError::request("name every score level or none"));
+            }
             // At most ten levels. Check the prefix to keep the first diagnostic in order.
             for (i, level) in levels.iter().enumerate() {
                 if levels.iter().take(i).any(|old| old.value == level.value) {
@@ -957,7 +987,13 @@ pub fn validate_question(question: &Question) -> Result<(), ProviderError> {
 pub fn validate_answer(question: &Question, answer: &Answer) -> Result<(), ProviderError> {
     answer.validate_bounds()?;
     match (question, answer) {
-        (_, Answer::Refusal { .. }) | (Question::Predicate { .. }, Answer::Predicate { .. }) => {}
+        (_, Answer::Refusal { .. }) => {}
+        (Question::Predicate { .. }, Answer::Predicate { distribution, .. }) => {
+            let mut keys = distribution.iter().flat_map(BTreeMap::keys);
+            if keys.any(|key| key.as_bool().is_none()) {
+                return invalid_answer("predicate distribution contains a non-boolean alternative");
+            }
+        }
         (
             Question::Choice { choices, .. },
             Answer::Choice {
@@ -968,14 +1004,10 @@ pub fn validate_answer(question: &Question, answer: &Answer) -> Result<(), Provi
         ) => {
             let known = |key: &ChoiceValue| choices.iter().any(|opt| &opt.value == key);
             if !known(choice) {
-                return Err(ProviderError::Response(
-                    "choice answer is not among the requested alternatives".into(),
-                ));
+                return invalid_answer("choice answer is not among the requested alternatives");
             }
             if !distribution.iter().flat_map(BTreeMap::keys).all(known) {
-                return Err(ProviderError::Response(
-                    "choice distribution contains an unknown alternative".into(),
-                ));
+                return invalid_answer("choice distribution contains an unknown alternative");
             }
         }
         (
@@ -991,38 +1023,26 @@ pub fn validate_answer(question: &Question, answer: &Answer) -> Result<(), Provi
             let min = values.clone().min().unwrap_or(0) as f64;
             let max = values.max().unwrap_or(0) as f64;
             if !(min..=max).contains(score) {
-                return Err(ProviderError::Response(
-                    "score is outside the requested rubric".into(),
-                ));
+                return invalid_answer("score is outside the requested rubric");
             }
             let known = |k: &i64| levels.iter().any(|level| level.value == *k);
             if !distribution.iter().flat_map(BTreeMap::keys).all(known) {
-                return Err(ProviderError::Response(
-                    "score distribution contains an unknown level".into(),
-                ));
+                return invalid_answer("score distribution contains an unknown level");
             }
             if let Some(legend) = legend {
                 if distribution.iter().any(|dist| dist.len() != levels.len()) {
-                    return Err(ProviderError::Response(
-                        "score levels differ from the requested rubric".into(),
-                    ));
+                    return invalid_answer("score levels differ from the requested rubric");
                 }
                 let matches = |(idx, level): (usize, &ScoreLevel)| match &level.description {
                     Some(desc) => legend.get(&idx) == Some(desc),
                     None => legend.get(&idx) == Some(&Value::from(level.value)),
                 };
                 if legend.len() != levels.len() || !levels.iter().enumerate().all(matches) {
-                    return Err(ProviderError::Response(
-                        "score legend differs from the requested rubric".into(),
-                    ));
+                    return invalid_answer("score legend differs from the requested rubric");
                 }
             }
         }
-        _ => {
-            return Err(ProviderError::Response(
-                "answer kind differs from question kind".into(),
-            ));
-        }
+        _ => return invalid_answer("answer kind differs from question kind"),
     }
     Ok(())
 }

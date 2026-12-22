@@ -127,28 +127,26 @@ impl InputTrack {
     /// Validate that wall-time pacing parameters are representable and cover
     /// at least one whole sample per tick.
     pub(crate) fn validate(&self) -> Result<(), LiveError> {
-        if let Pacing::WallTime {
+        let Pacing::WallTime {
             tick,
             max_per_tick,
             fill_silence,
         } = self.pacing
-        {
-            if self.format.bytes_for(tick.min(max_per_tick)) == 0 {
-                return Err(LiveError::Invalid(SetupError::new(
-                    "input_track.pacing",
-                    format!("tick={tick:?}, max_per_tick={max_per_tick:?}"),
-                    "wall-time pacing tick and max_per_tick must cover at least one sample",
-                )));
-            }
-            if fill_silence && tick > max_per_tick {
-                return Err(LiveError::Invalid(SetupError::new(
-                    "input_track.pacing",
-                    format!("tick={tick:?}, max_per_tick={max_per_tick:?}"),
-                    "wall-time silence fill tick cannot exceed max_per_tick",
-                )));
-            }
-        }
-        Ok(())
+        else {
+            return Ok(());
+        };
+        let reason = if self.format.bytes_for(tick.min(max_per_tick)) == 0 {
+            "wall-time pacing tick and max_per_tick must cover at least one sample"
+        } else if fill_silence && tick > max_per_tick {
+            "wall-time silence fill tick cannot exceed max_per_tick"
+        } else {
+            return Ok(());
+        };
+        Err(LiveError::Invalid(SetupError::new(
+            "input_track.pacing",
+            format!("tick={tick:?}, max_per_tick={max_per_tick:?}"),
+            reason,
+        )))
     }
 }
 
@@ -158,6 +156,7 @@ pub(crate) struct InputTrackState {
     config: InputTrack,
     queue: VecDeque<u8>,
     handed_bytes: u64,
+    dropped_bytes: u64,
     next_due: Option<Duration>,
     next_backlog_threshold: Option<Duration>,
 }
@@ -169,6 +168,7 @@ impl InputTrackState {
             config,
             queue: VecDeque::new(),
             handed_bytes: 0,
+            dropped_bytes: 0,
             next_due: None,
             next_backlog_threshold: config.backlog_report,
         }
@@ -178,9 +178,23 @@ impl InputTrackState {
         self.config.format
     }
 
-    /// Track position of the newest audio handed over (including bytes still queued).
+    /// Track position of the newest audio handed over (including bytes still queued)
+    /// and of the silence that filled the gaps between it.
     pub(crate) fn position(&self) -> TrackAt {
         TrackAt(self.config.format.duration(self.handed_bytes))
+    }
+
+    /// Track position the pacer has sent up to. Half a sample waits for its other
+    /// half and holds nothing back.
+    pub(crate) fn sent(&self) -> TrackAt {
+        let queued = self.queue.len() - self.queue.len() % self.format().bytes_per_sample();
+        let sent = self.handed_bytes.saturating_sub(queued as u64);
+        TrackAt(self.config.format.duration(sent))
+    }
+
+    /// Input bytes evicted by the pacing queue, before any socket handoff.
+    pub(crate) const fn dropped_bytes(&self) -> u64 {
+        self.dropped_bytes
     }
 
     /// Duration of audio currently waiting in the pacing queue.
@@ -229,9 +243,13 @@ impl InputTrackState {
             return Ok(Some(self.frame(now, data)));
         };
         self.arm(now, tick);
+        let offered = self.queue.len().saturating_add(data.len());
         self.config
             .format
             .enqueue_bounded(&mut self.queue, &data, self.config.capacity_bytes);
+        // Count the actual loss, including sample alignment and an oversized first push.
+        let evicted = offered.saturating_sub(self.queue.len());
+        self.dropped_bytes = self.dropped_bytes.saturating_add(evicted as u64);
         let queued = self.queued_duration();
         while let Some(threshold) = self.next_backlog_threshold.filter(|&at| at <= queued) {
             out.emit(LiveEvent::InputBacklog { queued: threshold })?;
@@ -255,28 +273,27 @@ impl InputTrackState {
         let due = self.next_due.filter(|&due| now >= due)?;
         let format = self.format();
         let bps = format.bytes_per_sample();
-        let chunk = if self.queue.len() >= bps {
-            let take = format
-                .bytes_for(max_per_tick)
-                .max(bps)
-                .min(self.queue.len());
-            let chunk: Vec<_> = self.queue.drain(..take - take % bps).collect();
-            if let Some(base) = self.config.backlog_report
+        let queued = self.queue.len();
+        let chunk = if fill_silence && queued == 0 {
+            // Never inject silence into a partial sample.
+            let silence = format.silence_bytes(tick);
+            self.handed_bytes = self.handed_bytes.saturating_add(silence.len() as u64);
+            silence
+        } else {
+            let whole = queued - queued % bps;
+            let take = whole.min(format.bytes_for(max_per_tick).max(bps));
+            let chunk = self.queue.drain(..take).collect::<Bytes>();
+            if take > 0
+                && let Some(base) = self.config.backlog_report
                 && self.queued_duration() < base
             {
                 self.next_backlog_threshold = Some(base);
             }
-            Some(Bytes::from(chunk))
-        } else if fill_silence && self.queue.is_empty() {
-            // Never inject silence into a partial sample.
-            let silence = format.silence_bytes(tick);
-            (!silence.is_empty()).then_some(silence)
-        } else {
-            None
+            chunk
         };
         self.next_due =
             (fill_silence || self.queue.len() >= bps).then(|| next_period(due, now, tick));
-        Some(self.frame(now, chunk?))
+        (!chunk.is_empty()).then(|| self.frame(now, chunk))
     }
 }
 

@@ -2,9 +2,13 @@
 //! [`Activity`] marks, caption admission, and exact-deadline provider-neutral
 //! [`Utterances`] assembly (`L15`).
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use super::track::TrackAt;
+use super::{FilteredFragment, LiveEvent, LiveWire};
+use crate::error::ProviderError;
+use crate::session::Tx;
 use crate::wasm_compat::WasmCompatSend;
 
 /// Caller speech activity mark emitted by a [`SpeechDetector`] or supplied
@@ -19,9 +23,11 @@ pub enum Activity {
     EndedAt(TrackAt),
     /// The speech detector stopped (for example closed input or inference failure).
     Stopped,
-    /// The speech detector fell behind real time by `behind`.
+    /// The speech detector fell behind real time by `behind`. Until it reports
+    /// zero it cannot vouch for silence, so [`CaptionAdmission::Heard`] admits
+    /// every caption.
     Lagging {
-        /// Estimated processing lag behind real time.
+        /// Estimated processing lag behind real time, or zero once caught up.
         behind: Duration,
     },
 }
@@ -97,7 +103,8 @@ pub enum CaptionAdmission {
     Every,
     /// Admit fragments while the person is speaking or within `after_end` of
     /// track time after speech ended; drop late fragments outside that window.
-    /// Before any mark is received, or after [`Activity::Stopped`], admit all.
+    /// Before any mark is received, after [`Activity::Stopped`], or while the
+    /// detector is [`Activity::Lagging`], admit all.
     Heard {
         /// Track-time grace window after [`Activity::Ended`] / [`Activity::EndedAt`].
         after_end: Duration,
@@ -143,6 +150,17 @@ pub struct Utterances {
     /// Close an open utterance with [`UtteranceClose::Reply`] when a
     /// substantive assistant reply begins (default `true`).
     pub close_on_substantive_reply: bool,
+    /// Let only an answer close an utterance with [`UtteranceClose::Reply`]
+    /// (default `false`): a reply that began after the person's words did,
+    /// and not while a detector still hears the person. Where both sides can
+    /// speak at once, a reply that was already playing answers nothing the
+    /// person says over it.
+    pub only_answers_close: bool,
+    /// Also tell an end of speech that no caption accounts for, as a
+    /// [`LiveEvent::PersonSaid`](super::LiveEvent::PersonSaid) with no text
+    /// (default `false`). Every [`Activity::Ended`] is then settled once, in
+    /// order, so an app can match them to its own.
+    pub unheard: bool,
 }
 
 impl Default for Utterances {
@@ -153,47 +171,53 @@ impl Default for Utterances {
             deadline_after_end: Duration::from_millis(2_500),
             close_on_next_speech: true,
             close_on_substantive_reply: true,
+            only_answers_close: false,
+            unheard: false,
         }
     }
 }
 
-/// Outcome of feeding a caption fragment to [`UtteranceTracker`].
-pub(crate) struct AdmissionOutcome {
-    /// Previously open utterance whose deadline had already elapsed before this
-    /// caption arrived.
-    pub(crate) closed_before: Option<(String, UtteranceClose)>,
-    pub(crate) admitted: bool,
-    pub(crate) reason: &'static str,
-}
-
 #[derive(Clone, Copy)]
 enum Detector {
-    Unmarked,
     Speaking,
     Ended(TrackAt),
     Stopped,
+}
+
+/// The utterance that is open. All of it ends at one close.
+#[derive(Default)]
+struct Utterance {
+    /// Session times at which its close clock started, and from which its quiet
+    /// counts.
+    clock: Option<(Duration, Duration)>,
+    /// A detector ended the speech, and no close settled that end yet.
+    owes_end: bool,
+    /// The reply that sounds now began over the words of this utterance.
+    answering: bool,
+    text: String,
 }
 
 /// Pure sans-I/O utterance assembler driven by exact session-time deadlines
 /// and [`TrackAt`] positions.
 pub(crate) struct UtteranceTracker {
     config: Utterances,
-    detector: Detector,
-    /// Session time at which the current open utterance's close clock started.
-    ended_at_session: Option<Duration>,
-    /// Session time of the most recently admitted fragment for the open utterance.
-    last_fragment_session: Option<Duration>,
-    text: String,
+    /// The last mark the track passed, once one said more than that it stopped.
+    detector: Option<Detector>,
+    /// Marks the track is not sent up to: the provider has not heard them.
+    marks: VecDeque<(TrackAt, Detector)>,
+    /// The detector is behind, so its last end does not mean silence since.
+    lagging: bool,
+    open: Utterance,
 }
 
 impl UtteranceTracker {
     pub(crate) fn new(config: Utterances) -> Self {
         Self {
             config,
-            detector: Detector::Unmarked,
-            ended_at_session: None,
-            last_fragment_session: None,
-            text: String::new(),
+            detector: None,
+            marks: VecDeque::new(),
+            lagging: false,
+            open: Utterance::default(),
         }
     }
 
@@ -204,9 +228,8 @@ impl UtteranceTracker {
     }
 
     fn next_close(&self) -> Option<(Duration, UtteranceClose)> {
-        let end = self.ended_at_session?;
-        let last = self.last_fragment_session.unwrap_or(end);
-        let quiet = end.max(last).saturating_add(self.config.quiet);
+        let (end, last) = self.open.clock?;
+        let quiet = last.saturating_add(self.config.quiet);
         let hard = end.saturating_add(self.config.deadline_after_end);
         Some(if hard <= quiet {
             (hard, UtteranceClose::Deadline)
@@ -215,110 +238,169 @@ impl UtteranceTracker {
         })
     }
 
-    /// Apply a caller [`Activity`] mark at session time `now` and input track
-    /// position `track_at`. Settles any already-due boundary first, then may
-    /// close a remaining open utterance with [`UtteranceClose::NextSpeech`].
-    pub(crate) fn on_activity(
+    /// Take a caller [`Activity`] mark, with the input track handed over up to
+    /// `newest`. What it says of the detector itself holds at once. Its place
+    /// in the speech waits for [`Self::pass_marks`].
+    pub(crate) fn on_activity(&mut self, newest: TrackAt, activity: Activity) {
+        self.marks.push_back(match activity {
+            Activity::Lagging { behind } => {
+                self.lagging = !behind.is_zero();
+                return;
+            }
+            Activity::Started => (newest, Detector::Speaking),
+            Activity::Ended => (newest, Detector::Ended(newest)),
+            Activity::EndedAt(end) => (end.min(newest), Detector::Ended(end)),
+            Activity::Stopped => (newest, Detector::Stopped),
+        });
+    }
+
+    /// Apply the marks the input track is `sent` up to, as far as the next one
+    /// that closes an utterance. Ask until there is none. A boundary already
+    /// due at session time `now` is settled before each mark.
+    pub(crate) fn pass_marks(
         &mut self,
         now: Duration,
-        track_at: TrackAt,
-        activity: Activity,
-    ) -> impl IntoIterator<Item = (String, UtteranceClose)> + use<> {
-        let mut closed = self.on_tick(now);
-        match activity {
-            Activity::Started => {
-                if self.config.close_on_next_speech && closed.is_none() {
-                    closed = self.finish(UtteranceClose::NextSpeech);
+        sent: TrackAt,
+    ) -> Option<(String, UtteranceClose)> {
+        while let Some((_, mark)) = self.marks.pop_front_if(|(at, _)| *at <= sent) {
+            let mut closed = self.take_due(now);
+            match mark {
+                Detector::Speaking => {
+                    if self.config.close_on_next_speech && closed.is_none() {
+                        closed = self.finish(UtteranceClose::NextSpeech);
+                    }
+                    self.open.clock = None;
                 }
-                self.detector = Detector::Speaking;
-                self.ended_at_session = None;
-                self.last_fragment_session = None;
-            }
-            Activity::Ended | Activity::EndedAt(_) => {
-                let end = if let Activity::EndedAt(at) = activity {
-                    at
-                } else {
-                    track_at
-                };
-                self.detector = Detector::Ended(end);
-                self.ended_at_session = Some(now);
-            }
-            Activity::Stopped => {
-                if !matches!(self.detector, Detector::Unmarked) {
-                    self.detector = Detector::Stopped;
+                Detector::Ended(_) => {
+                    // A second end with no start between settles the first.
+                    if self.open.owes_end && closed.is_none() {
+                        closed = self.finish(UtteranceClose::NextSpeech);
+                    }
+                    self.open.clock = Some((now, now));
+                    self.open.owes_end = self.config.unheard;
                 }
-                if !self.text.is_empty() {
-                    self.ended_at_session.get_or_insert(now);
+                Detector::Stopped => {
+                    if !self.open.text.is_empty() {
+                        self.open.clock.get_or_insert((now, now));
+                    }
                 }
             }
-            Activity::Lagging { .. } => {}
-        }
-        closed
-    }
-
-    /// Evaluate caption admission for `text` arriving at session time `now`
-    /// and current input track position `track_at`.
-    pub(crate) fn on_caption(
-        &mut self,
-        now: Duration,
-        track_at: TrackAt,
-        text: &str,
-    ) -> AdmissionOutcome {
-        // Settle any already-due boundary before mutating fragment timestamps.
-        let closed_before = self.on_tick(now);
-        let (admitted, reason) = match self.config.admission {
-            CaptionAdmission::Every => (true, "every"),
-            CaptionAdmission::Heard { after_end } => match self.detector {
-                Detector::Unmarked => (true, "unmarked"),
-                Detector::Stopped => (true, "detector_stopped"),
-                Detector::Speaking => (true, "speaking"),
-                Detector::Ended(end) if track_at.0 <= end.0.saturating_add(after_end) => {
-                    (true, "within_grace")
-                }
-                Detector::Ended(_) => (false, "unheard"),
-            },
-        };
-        let trimmed = text.trim();
-        if admitted && !trimmed.is_empty() {
-            if !self.text.is_empty() {
-                self.text.push(' ');
+            // One that stops before it marked anything has marked nothing.
+            if self.detector.is_some() || !matches!(mark, Detector::Stopped) {
+                self.detector = Some(mark);
             }
-            self.text.push_str(trimmed);
-            self.last_fragment_session = Some(now);
-            if !matches!(self.detector, Detector::Speaking) {
-                self.ended_at_session.get_or_insert(now);
+            if closed.is_some() {
+                return closed;
             }
-        }
-        AdmissionOutcome {
-            closed_before,
-            admitted,
-            reason,
-        }
-    }
-
-    /// Advance deadlines at session time `now`, emitting a closed utterance if
-    /// `Quiet` or `Deadline` has been reached.
-    pub(crate) fn on_tick(&mut self, now: Duration) -> Option<(String, UtteranceClose)> {
-        let (_, why) = self.next_close().filter(|(at, _)| now >= *at)?;
-        self.finish(why)
-    }
-
-    /// Close any open utterance when a substantive assistant reply starts.
-    pub(crate) fn on_substantive_reply(&mut self) -> Option<(String, UtteranceClose)> {
-        if self.config.close_on_substantive_reply {
-            return self.finish(UtteranceClose::Reply);
         }
         None
     }
 
-    /// Close any open utterance when the session ends.
-    pub(crate) fn on_session_close(&mut self) -> Option<(String, UtteranceClose)> {
+    /// Pass the marks the track is `sent` up to, then close the utterance whose
+    /// `Quiet` or `Deadline` was reached at session time `now`. Ask until there
+    /// is none.
+    pub(crate) fn on_tick(
+        &mut self,
+        now: Duration,
+        sent: TrackAt,
+    ) -> Option<(String, UtteranceClose)> {
+        self.pass_marks(now, sent).or_else(|| self.take_due(now))
+    }
+
+    fn take_due(&mut self, now: Duration) -> Option<(String, UtteranceClose)> {
+        let (_, why) = self.next_close().filter(|(at, _)| now >= *at)?;
+        self.finish(why)
+    }
+
+    /// Take a caption that arrives at session time `now` with the input track
+    /// `sent` up to a position. One that is not admitted comes back empty, and
+    /// `filter` never sees it. One without spoken words joins the open
+    /// utterance, or restarts the quiet after an end of speech, but opens
+    /// nothing.
+    pub(crate) fn on_caption<W: LiveWire, E>(
+        &mut self,
+        now: Duration,
+        sent: TrackAt,
+        out: &mut Tx<W, LiveEvent<E>>,
+        filter: impl FnOnce(&mut Tx<W, LiveEvent<E>>) -> FilteredFragment,
+    ) -> Result<FilteredFragment, ProviderError> {
+        while let Some((text, why)) = self.on_tick(now, sent) {
+            out.emit(LiveEvent::PersonSaid { text, why })?;
+        }
+        let stopped = matches!(self.marks.back(), Some((_, Detector::Stopped)));
+        let (admitted, reason) = match self.config.admission {
+            CaptionAdmission::Every => (true, "every"),
+            CaptionAdmission::Heard { after_end } => match self.detector {
+                None => (true, "unmarked"),
+                Some(Detector::Stopped) => (true, "detector_stopped"),
+                Some(Detector::Speaking) => (true, "speaking"),
+                Some(Detector::Ended(end)) if sent.0 <= end.0.saturating_add(after_end) => {
+                    (true, "within_grace")
+                }
+                Some(Detector::Ended(_)) if self.lagging => (true, "detector_lagging"),
+                // It stopped, though the track has not reached that point yet.
+                Some(Detector::Ended(_)) if stopped => (true, "detector_stopped"),
+                Some(Detector::Ended(_)) => (false, "unheard"),
+            },
+        };
+        out.note_with("caption_admission", || {
+            serde_json::json!({
+                "admitted": admitted,
+                "reason": reason,
+                "track_ms": u64::try_from(sent.0.as_millis()).unwrap_or(u64::MAX),
+            })
+        });
+        if !admitted {
+            return Ok(FilteredFragment::default());
+        }
+        let caption = filter(out);
+        let text = caption.text.trim();
+        let open = !self.open.text.is_empty();
+        if (open || caption.spoken) && !text.is_empty() {
+            if open {
+                self.open.text.push(' ');
+            }
+            self.open.text.push_str(text);
+            if !matches!(self.detector, Some(Detector::Speaking)) {
+                self.open.clock.get_or_insert((now, now));
+            }
+        }
+        if let Some((_, last)) = &mut self.open.clock {
+            *last = now.max(*last);
+        }
+        Ok(caption)
+    }
+
+    /// A reply first sounded. It answers the person only if they spoke before.
+    pub(crate) fn on_reply_started(&mut self) {
+        self.open.answering = !self.open.text.is_empty();
+    }
+
+    /// Close any open utterance when a substantive assistant reply starts.
+    pub(crate) fn on_substantive_reply(&mut self) -> Option<(String, UtteranceClose)> {
+        let answers = self.open.answering && !matches!(self.detector, Some(Detector::Speaking));
+        let closes = self.config.close_on_substantive_reply
+            && (answers || !self.config.only_answers_close)
+            && !self.open.text.is_empty();
+        closes.then(|| self.finish(UtteranceClose::Reply)).flatten()
+    }
+
+    /// Close any open utterance when the session ends, and settle each end of
+    /// speech the track never reached.
+    pub(crate) fn on_session_close(
+        &mut self,
+    ) -> impl Iterator<Item = (String, UtteranceClose)> + use<> {
+        let ends = std::mem::take(&mut self.marks).into_iter();
+        let ends = ends.filter(|(_, mark)| matches!(mark, Detector::Ended(_)));
+        let ends = if self.config.unheard { ends.count() } else { 0 };
+        let unsent = std::iter::repeat_n((String::new(), UtteranceClose::Session), ends);
         self.finish(UtteranceClose::Session)
+            .into_iter()
+            .chain(unsent)
     }
 
     fn finish(&mut self, why: UtteranceClose) -> Option<(String, UtteranceClose)> {
-        self.ended_at_session = None;
-        self.last_fragment_session = None;
-        (!self.text.is_empty()).then(|| (std::mem::take(&mut self.text), why))
+        let open = std::mem::take(&mut self.open);
+        (open.owes_end || !open.text.is_empty()).then_some((open.text, why))
     }
 }

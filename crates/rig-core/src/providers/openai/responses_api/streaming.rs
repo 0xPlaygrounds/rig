@@ -55,7 +55,8 @@ pub(crate) fn is_lifecycle_event(kind: &str) -> bool {
 }
 
 /// The status a terminal lifecycle event of `kind` gives its response, whose
-/// body `stated`: `response.incomplete` and `response.failed` name theirs,
+/// body `stated`: `response.incomplete`, `response.failed` and
+/// `response.cancelled` name theirs,
 /// and `response.completed` keeps a terminal `incomplete`, `failed` or
 /// `cancelled` its body states and is otherwise `completed`.
 pub(in crate::providers::openai) fn terminal_status(
@@ -71,6 +72,7 @@ pub(in crate::providers::openai) fn terminal_status(
         },
         "response.incomplete" => Some("incomplete"),
         "response.failed" => Some("failed"),
+        "response.cancelled" => Some("cancelled"),
         _ => None,
     }
 }

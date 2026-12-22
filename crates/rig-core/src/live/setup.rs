@@ -108,6 +108,9 @@ fn scrub_setup_value(raw: &str) -> String {
 /// One retained conversation turn supplied at session start.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HistoryItem {
+    /// Application-authored context in dialogue order. GPT Live accepts this
+    /// role; providers without a developer role reject it before connecting.
+    Developer(String),
     /// Spoken or typed person message.
     Person(String),
     /// Prior assistant reply.
@@ -291,39 +294,44 @@ fn json_kind(value: &Value) -> &'static str {
     }
 }
 
-/// Validate that a tool definition's `parameters` is a JSON object schema with
+/// Validate that each tool definition's `parameters` is a JSON object schema with
 /// `"type": "object"`.
-pub(crate) fn validate_tool_object_schema(
-    tool: &ToolDefinition,
+pub(crate) fn validate_tools(
+    tools: &[ToolDefinition],
     field: &'static str,
     case_insensitive_type: bool,
 ) -> Result<(), SetupError> {
-    let invalid = |reason: String| SetupError::new(field, tool.name.as_str(), reason);
-    let obj = tool
-        .parameters
-        .as_object()
-        .ok_or_else(|| invalid("tool parameters must be a JSON object schema".into()))?;
-    let kind = obj
-        .get("type")
-        .ok_or_else(|| invalid("tool parameters must declare `type: \"object\"`".into()))?;
-    let got = match kind.as_str() {
-        Some("object") => return Ok(()),
-        Some(s) if case_insensitive_type && s.eq_ignore_ascii_case("object") => return Ok(()),
-        Some(s) => scrub_setup_value(s),
-        None => json_kind(kind).to_owned(),
-    };
-    Err(invalid(format!(
-        "tool parameters `type` must be `object`, got `{got}`"
-    )))
+    tools.iter().try_for_each(|tool| {
+        let invalid = |reason: String| SetupError::new(field, tool.name.as_str(), reason);
+        let obj = tool
+            .parameters
+            .as_object()
+            .ok_or_else(|| invalid("tool parameters must be a JSON object schema".into()))?;
+        let kind = obj
+            .get("type")
+            .ok_or_else(|| invalid("tool parameters must declare `type: \"object\"`".into()))?;
+        let got = match kind.as_str() {
+            Some("object") => return Ok(()),
+            Some(s) if case_insensitive_type && s.eq_ignore_ascii_case("object") => return Ok(()),
+            Some(s) => scrub_setup_value(s),
+            None => json_kind(kind).to_owned(),
+        };
+        Err(invalid(format!(
+            "tool parameters `type` must be `object`, got `{got}`"
+        )))
+    })
 }
 
 /// Validate a built-in voice name (non-empty ASCII identifier characters).
-pub(crate) fn validate_named_voice(name: &str) -> Result<(), SetupError> {
-    if name.is_empty()
-        || !name
+pub(crate) fn valid_voice_id(name: &str) -> bool {
+    !name.is_empty()
+        && name
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+pub(crate) fn validate_named_voice(name: &str) -> Result<(), SetupError> {
+    if !valid_voice_id(name) {
         return Err(SetupError::new(
             "voice",
             name,

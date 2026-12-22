@@ -1,6 +1,6 @@
 //! Integration tests for Gemini Live: credential-sourced WebSocket dialing,
 //! one-shot `SetupRecovery`, session resumption & `goAway`, grouped startup
-//! history (`historyConfig.initialHistoryInClientContent`), batched tool calls
+//! history (sent undeclared, see `historyConfig`), batched tool calls
 //! with `live_provider_boundary` telemetry, context window compression,
 //! pre-roll audio buffering, and silent-socket timeouts.
 
@@ -364,17 +364,18 @@ async fn resumption_handle_go_away_and_resume_skips_initial_history() -> Result<
     Ok(())
 }
 
+// Tracing registers callsites process-wide. Keep the local subscriber's lifetime
+// separate from tests that also emit the tool or turn boundary without a subscriber.
+static BOUNDARY_SITES: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 #[tokio::test]
 async fn startup_history_groups_adjacent_same_role_turns_with_tool_calls_and_results() -> Result<()>
 {
+    let _sites = BOUNDARY_SITES.read().await;
     let clock = FakeClock(Clock::new());
     let script = Script::new()
         .expect_open(json!({"upgrade": "websocket"}))
-        .expect(json!({
-            "setup": {
-                "historyConfig": {"initialHistoryInClientContent": true}
-            }
-        }))
+        .expect(json!({"setup": {}}))
         .send([json!({"setupComplete": {}})])
         .expect(json!({"clientContent": {"turnComplete": false}}))
         .send([json!({
@@ -469,11 +470,39 @@ async fn startup_history_groups_adjacent_same_role_turns_with_tool_calls_and_res
 
 #[tokio::test]
 async fn three_tool_calls_arrive_as_one_ordered_batch_with_boundary_facts() -> Result<()> {
+    let _isolation = rig_core::test_utils::scoped_tracing_subscriber_guard().await;
+    let _sites = BOUNDARY_SITES.write().await;
     let captured = Arc::new(Mutex::new(Vec::new()));
     let subscriber = Registry::default().with(BoundaryCapture {
         events: Arc::clone(&captured),
     });
     let _guard = tracing::subscriber::set_default(subscriber);
+
+    // Warm both `live_provider_boundary` callsites and rebuild tracing's global
+    // interest cache so an unguarded concurrent or earlier test cannot leave
+    // either callsite cached as `Interest::never()`.
+    {
+        use rig_core::live::{LiveLane, LiveSocket};
+        use rig_core::session::{Input, Machine, Tx};
+
+        let mut warm = GeminiLive::new(base_setup());
+        let mut tx = Tx::<LiveSocket, LiveEvent<GeminiLiveEvent>>::default();
+        for frame in [
+            r#"{"setupComplete":{}}"#,
+            r#"{"toolCall":{"functionCalls":[{"id":"warm","name":"noop","args":{}}]}}"#,
+            r#"{"serverContent":{"turnComplete":true}}"#,
+        ] {
+            let _ = warm.step(
+                Duration::ZERO,
+                Input::Frame(LiveLane::Control, frame.into()),
+                &mut tx,
+            )?;
+        }
+        tracing::callsite::rebuild_interest_cache();
+        if let Ok(mut guard) = captured.lock() {
+            guard.clear();
+        }
+    }
 
     let clock = FakeClock(Clock::new());
     let script = Script::new()
@@ -754,6 +783,7 @@ fn gemini_batch_rejects_malformed_preflights_overflow_and_drains_unsettled_on_tr
     use rig_core::live::{LiveInput, LiveLane, LiveMachine, LiveSocket};
     use rig_core::session::{Input, Machine, Tx};
 
+    let _sites = BOUNDARY_SITES.blocking_read();
     // 1. Mixed malformed (missing id / missing name) + valid batch emits ONLY
     // the valid calls (never `call == ""`) and deduplicates repeated IDs.
     let mut m = GeminiLive::new(base_setup());

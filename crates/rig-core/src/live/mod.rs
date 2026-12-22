@@ -597,11 +597,11 @@ pub enum LiveEvent<E = Infallible> {
     },
     /// Audio of a reply. None is emitted for a reply after it was cut or ended.
     Audio(AudioChunk),
-    /// What a reply says, as text. A cut does not stop it: a piece that
-    /// comes for a cut reply before its end is told. A piece that is not
-    /// `done` adds to the text of its reply, item and part. A `done` one is
-    /// the whole text of those, and replaces what the pieces said; it may
-    /// come after the reply ended.
+    /// What a reply says, as text. A piece that is not `done` adds to
+    /// the text of its reply, item and part. A `done` piece replaces it.
+    /// Audio transcripts can continue after a cut and a final transcript
+    /// may follow the reply's end. OpenAI Realtime text-only output stops
+    /// at a cut or end. This event alone is not a cue to synthesize audio.
     Said {
         /// The reply.
         reply: u64,
@@ -623,7 +623,10 @@ pub enum LiveEvent<E = Infallible> {
         call: String,
         /// The tool, empty where the provider names none.
         name: String,
-        /// Its arguments as JSON text, empty where the provider gives none.
+        /// Its arguments as the model wrote them, empty where the provider
+        /// gives none. They may not be valid JSON: parse them before running
+        /// the tool, and answer a bad call with the error, since the provider
+        /// waits for a result either way.
         arguments: String,
     },
     /// The machine finished tracking an announced call. Match both ids to
@@ -838,6 +841,13 @@ pub enum LiveError {
         /// Maximum number of pending receipted commands allowed at once.
         limit: usize,
     },
+    /// The provider sent a frame, or audio in one, that could not be read. It
+    /// was skipped, as [`LiveOptions::skip_unreadable`] asks.
+    #[error("a frame of {bytes} bytes could not be read and was skipped")]
+    Unreadable {
+        /// The size of the frame.
+        bytes: usize,
+    },
     /// A context append exceeded the provider's size or token limit.
     #[error("command exceeded provider size limit")]
     TooLong {
@@ -959,10 +969,9 @@ impl<M: LiveMachine> LinkSession<M> {
         control: LiveControl<M::NativeControl>,
     ) -> Result<ControlFlow<(), CommandId>, ProviderError> {
         let id = self.machine.next_command_id();
-        match self.command(now, LiveInput::Control(id, control))? {
-            ControlFlow::Continue(()) => Ok(ControlFlow::Continue(id)),
-            ControlFlow::Break(()) => Ok(ControlFlow::Break(())),
-        }
+        Ok(self
+            .command(now, LiveInput::Control(id, control))?
+            .map_continue(|()| id))
     }
 
     /// Send a provider-specific command with the same id allocation and
@@ -998,14 +1007,8 @@ impl<M: LiveMachine> LinkSession<M> {
         observer: Arc<dyn LinkObserver>,
         options: ObserverOptions,
     ) -> Self {
-        let prefix = self.machine.command_id_prefix();
-        self.with_tap(Box::new(LiveTap::new(
-            observer,
-            options,
-            prefix,
-            M::is_audio_wire_frame,
-            M::is_startup_wire_frame,
-        )))
+        let tap = LiveTap::new(&self.machine, observer, options);
+        self.with_tap(Box::new(tap))
     }
 }
 
@@ -1026,10 +1029,10 @@ pub use control::{
     LiveOptions, LiveUsage, MAX_PENDING_RECEIPTS, RawFrame, Receipt, split_at_lines,
 };
 pub use observer::{LinkObservation, LinkObserver, ObserverOptions, StartupOutcome, StartupPhase};
-pub use replies::{CallClosed, CallEnd, ReplyBoundary, ReplyEndReason};
+pub use replies::{CallClosed, CallEnd, ReplyBoundary, ReplyEndReason, ReplyUsage};
 pub use setup::{CutSupport, HistoryItem, LiveCapabilities, LiveLimits, SetupError, VoiceId};
 pub use track::{DEFAULT_INPUT_TRACK_CAPACITY_BYTES, InputTrack, MIC_STALE, Pacing, TrackAt};
-pub use transcript::TranscriptFilter;
+pub use transcript::{FilterTranscript, FilteredFragment, TranscriptFilter};
 pub use utterance::{
     Activity, ActivityBatch, CaptionAdmission, SpeechDetector, UtteranceClose, Utterances,
 };
@@ -1039,12 +1042,13 @@ pub(crate) use json::{InlineList, OptBool, OptObj, OptStr, OptU64, parse_object}
 use observer::LiveTap;
 #[cfg(test)]
 use replies::{CALLS, KEPT};
-pub(crate) use replies::{Replies, contains_token};
+pub(crate) use replies::{Caller, Replies, contains_token};
 pub(crate) use setup::{
-    extra_overrides, validate_extra_object, validate_named_voice, validate_tool_object_schema,
+    extra_overrides, valid_voice_id, validate_extra_object, validate_named_voice, validate_tools,
 };
 pub(crate) use track::InputTrackState;
-pub(crate) use transcript::{FilteredFragment, filter_fragment};
+#[cfg(test)]
+pub(crate) use transcript::filter_fragment;
 pub(crate) use utterance::UtteranceTracker;
 
 /// `built` with the setup's extra fields merged over it, object by object.
@@ -1061,6 +1065,23 @@ pub(crate) fn decode(field: &str) -> Result<Bytes, ProviderError> {
     let decoded =
         decoded.map_err(|_| ProviderError::Response("live audio that is not base64".into()))?;
     Ok(decoded.into())
+}
+
+/// What was `read` of a frame of `bytes`, or `None` once it was told as
+/// skipped.
+pub(crate) fn readable<T, W: LiveWire, E>(
+    options: &LiveOptions,
+    bytes: usize,
+    read: Result<T, ProviderError>,
+    out: &mut Tx<W, LiveEvent<E>>,
+) -> Result<Option<T>, ProviderError> {
+    match read {
+        Err(_) if options.skip_unreadable => {
+            out.emit(LiveEvent::Error(LiveError::Unreadable { bytes }))?;
+            Ok(None)
+        }
+        read => read.map(Some),
+    }
 }
 
 /// Audio as a base64 field.
@@ -1141,6 +1162,35 @@ impl<C> LiveInput<C> {
 }
 
 impl<E> LiveEvent<E> {
+    /// Setup accepted without a format echo. Keep the negotiated codecs.
+    pub(crate) fn ready(session: Option<String>, model: String) -> Self {
+        Self::Ready {
+            session,
+            model,
+            input: None,
+            output: None,
+        }
+    }
+
+    pub(crate) fn heard_delta(text: String) -> Self {
+        Self::Heard {
+            item: None,
+            content_index: None,
+            text,
+            done: false,
+        }
+    }
+
+    pub(crate) fn said_delta(reply: u64, text: String) -> Self {
+        Self::Said {
+            reply,
+            item: None,
+            content_index: None,
+            text,
+            done: false,
+        }
+    }
+
     fn refusal(id: Option<CommandId>, error: LiveError) -> Self {
         match id {
             Some(command) => Self::Refused { command, error },

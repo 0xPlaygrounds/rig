@@ -48,27 +48,27 @@
 use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::ops::ControlFlow;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use indexmap::IndexMap;
 use serde_json::{Value, json};
 
 use super::OpenAIConfig;
-use super::realtime::{ParsedProviderError, ResponseItem, parse_provider_error};
+use super::realtime::{ParsedProviderError, ResponseItem, parse_provider_error, signal};
 use crate::error::{EncodeError, LinkError, ProviderError};
 use crate::http_client::{NoBody, Request};
 #[cfg(test)]
 use crate::live::encode;
 use crate::live::{
-    Answer, AudioFormat, AudioRoute, CallClosed, CommandId, CommandIds, CutSupport, ErrorClass,
-    ErrorMatch, ErrorPolicy, FilteredFragment, InputTrack, InputTrackState, LiveCapabilities,
-    LiveChannel, LiveControl, LiveError, LiveEvent, LiveInput, LiveLane, LiveLimits, LiveMachine,
-    LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket, LiveWire, Offer, RawFrame,
-    Receipt, Receipts, Replies, ReplyBoundary, ReplyEndReason, ReplyStatus, SetupError,
-    SilenceLevel, Stop, TrackAt, TranscriptFilter, UtteranceTracker, Utterances, Voice, closed,
-    contains_token, decode, encode_audio_frame, filter_fragment, parse_object, remember_bounded,
-    send, send_mic_frame_until, text,
+    Answer, AudioFormat, AudioRoute, CallClosed, Caller, CommandId, CommandIds, CutSupport,
+    ErrorClass, ErrorMatch, ErrorPolicy, FilterTranscript, FilteredFragment, InputTrack,
+    InputTrackState, LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent, LiveInput,
+    LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket,
+    LiveWire, Offer, RawFrame, Receipt, Receipts, Replies, ReplyBoundary, ReplyEndReason,
+    ReplyStatus, SetupError, SilenceLevel, Stop, TrackAt, TranscriptFilter, UtteranceTracker,
+    Utterances, Voice, closed, contains_token, decode, encode_audio_frame, parse_object, readable,
+    remember_bounded, send, send_mic_frame_until, text,
 };
 use crate::providers::internal::object;
 use crate::session::{Input, Machine, Tx};
@@ -103,8 +103,8 @@ enum DecisionMatch {
 
 /// Kind of in-flight receipted command, stored inside the bounded [`Receipts`]
 /// table so eviction, timeout, refusal, and ack-kind matching stay unified.
-#[derive(Clone, Debug, Eq, PartialEq)]
 enum PendingKind {
+    Close,
     Text,
     Context(ContextChannel),
     AddDecisionItem,
@@ -112,8 +112,9 @@ enum PendingKind {
     Mute(bool),
     Update,
     BackendItem,
-    /// Only a delegation ready to resume at admission can own the run.
-    RunBackend(Option<String>),
+    /// Only a delegation ready to resume at admission can own the run. This is
+    /// that very delegation, never a later one of its name.
+    RunBackend(Option<Weak<str>>),
 }
 
 /// Validate a single GPT Live URL resource identifier (`session_id`, `call`).
@@ -197,7 +198,7 @@ impl OpenAIConfig {
 /// delegations, tool rounds, failures, and resumed turns settle independently.
 #[derive(Clone, Debug, Default)]
 struct BackendDelegation {
-    id: String,
+    id: Arc<str>,
     /// Rounds in binding order for retirement.
     response_ids: IndexMap<String, BackendRound>,
     waiting_calls: Vec<String>,
@@ -242,6 +243,21 @@ enum BackendTarget {
     Ignore,
 }
 
+/// How the reply in progress sounds so far. Its end replaces all of it.
+#[derive(Default)]
+struct Speech {
+    /// Bytes of silence since it last sounded, or since it began.
+    quiet: u64,
+    /// Bytes of its sound told to the app, once it sounded at all. Sound after
+    /// a cut is held back, so this can stay zero.
+    sounded: Option<u64>,
+    /// Silence already ended it but for a pending delegation
+    /// (`boundary.hold_for_backend`).
+    held_for_backend: bool,
+    /// The provider transcribed the person since it was cut.
+    heard: bool,
+}
+
 /// The GPT Live machine.
 ///
 /// A receipt needs the command's canonical wire id and a matching acknowledgment.
@@ -283,6 +299,7 @@ enum BackendTarget {
 /// to select a delegation.
 pub struct GptLive<W = LiveSocket> {
     setup: Option<LiveSetup>,
+    started_id: Option<String>,
     config: GptConfig,
     configured_model: String,
     backend_history: Vec<Value>,
@@ -290,8 +307,8 @@ pub struct GptLive<W = LiveSocket> {
     input_track: InputTrackState,
     boundary: ReplyBoundary,
     utterances: Option<UtteranceTracker>,
-    input_filter: TranscriptFilter,
-    output_filter: TranscriptFilter,
+    input_filter: Box<dyn FilterTranscript>,
+    output_filter: Box<dyn FilterTranscript>,
     ids: CommandIds,
     receipts: Receipts<PendingKind>,
     item_errors: Receipts<PendingKind>,
@@ -306,22 +323,13 @@ pub struct GptLive<W = LiveSocket> {
     settled_backend_calls: VecDeque<BackendCall>,
     ready: bool,
     replies: Replies,
-    /// Bytes of silence since the reply in progress last sounded, or since
-    /// it began, and whether it has sounded.
-    quiet: u64,
-    sounded: bool,
-    /// Non-silent output bytes emitted in the active reply (drives
-    /// `boundary.substantive_after` without counting trailing silence).
-    sounded_bytes: u64,
+    speech: Speech,
     /// Whether the last sounded reply crossed `boundary.substantive_after`.
     substantive_fired: bool,
-    /// Whether silence already reached `silence_ends_after` while holding for a
-    /// pending delegation (`boundary.hold_for_backend`).
-    held_for_backend: bool,
-    /// The provider transcribed the person since the reply in progress was cut.
-    heard: bool,
     /// When the provider's last event is due, once a close was sent.
     closing: Option<Duration>,
+    /// The session ended. The link may still be closing.
+    over: bool,
     wire: PhantomData<fn() -> W>,
 }
 
@@ -343,22 +351,40 @@ impl GptLive {
     /// # Errors
     /// Returns [`SetupError`] naming the offending field and a scrubbed value.
     pub fn validate(setup: &LiveSetup) -> Result<(), SetupError> {
-        validate_setup(setup, &GptConfig::default())
+        startup_session::<LiveChannel>(setup, &GptConfig::default(), DEFAULT_FORMAT).map(drop)
+    }
+
+    fn primary() -> Self {
+        Self::on_wire(
+            GptConfig::default(),
+            CommandIds::new("c"),
+            Self::default_options(),
+        )
     }
 
     /// A machine for a WebSocket that starts its session with `setup`.
     #[must_use]
     pub fn new(setup: LiveSetup) -> Self {
-        let model = setup.model.clone();
-        Self::on_wire(
-            Some(setup),
-            GptConfig::default(),
-            model,
-            Vec::new(),
-            DEFAULT_FORMAT,
-            CommandIds::new("c"),
-            Self::default_options(),
-        )
+        Self {
+            configured_model: setup.model.clone(),
+            setup: Some(setup),
+            ..Self::primary()
+        }
+    }
+
+    /// Take over a primary WebSocket immediately after the caller has read
+    /// `session.started`, for example after negotiating a fork. Pass the same
+    /// socket to [`LinkSession::from_opened`](crate::session::LinkSession::from_opened).
+    /// The first turn emits `Ready` without sending setup again. Configure the
+    /// negotiated input track and delegation before that turn. Do not use this
+    /// for a sideband or a connection with outstanding commands.
+    #[must_use]
+    pub fn from_started_socket(session: String, model: String) -> Self {
+        Self {
+            configured_model: model,
+            started_id: Some(session),
+            ..Self::primary()
+        }
     }
 
     /// Validate `setup` and construct a WebSocket [`GptLive`] machine.
@@ -411,7 +437,7 @@ impl GptLive {
     /// default on the wire).
     #[must_use]
     pub fn with_store(mut self, store: bool) -> Self {
-        self.config.store = Some(store);
+        self.config.store = store;
         self
     }
 
@@ -437,22 +463,19 @@ impl GptLive {
             )
         })?;
         let (session, backend_history) =
-            start_with_history::<LiveChannel>(setup, &self.config, DEFAULT_FORMAT)?;
-        let mut machine = GptLive::on_wire(
-            None,
-            self.config,
-            self.configured_model,
+            startup_session::<LiveChannel>(&setup, &self.config, DEFAULT_FORMAT)?;
+        let machine = GptLive {
+            configured_model: self.configured_model,
             backend_history,
-            heard,
-            self.ids,
-            self.options,
-        );
-        machine.input_track = self.input_track;
-        machine.boundary = self.boundary;
-        machine.utterances = self.utterances;
-        machine.input_filter = self.input_filter;
-        machine.output_filter = self.output_filter;
-        Ok((machine, session))
+            input_track: self.input_track,
+            boundary: self.boundary,
+            utterances: self.utterances,
+            input_filter: self.input_filter,
+            output_filter: self.output_filter,
+            replies: Replies::new(heard),
+            ..GptLive::on_wire(self.config, self.ids, self.options)
+        };
+        Ok((machine, Value::Object(session)))
     }
 
     /// By default, audio rate limits, decision and Responses validation failures,
@@ -500,39 +523,32 @@ impl GptLive {
     /// an explicit [`LiveControl::Close`] sends `session.close`.
     #[must_use]
     pub fn sideband(options: LiveOptions) -> GptLive<LiveSideband> {
-        GptLive::on_wire(
-            None,
-            GptConfig::default(),
-            String::new(),
-            Vec::new(),
-            DEFAULT_FORMAT,
-            CommandIds::new("sb"),
-            options,
-        )
+        GptLive::on_wire(GptConfig::default(), CommandIds::new("sb"), options)
     }
 }
 
 impl<W: LiveWire> GptLive<W> {
-    fn on_wire(
-        setup: Option<LiveSetup>,
-        config: GptConfig,
-        configured_model: String,
-        backend_history: Vec<Value>,
-        output_format: AudioFormat,
-        ids: CommandIds,
-        options: LiveOptions,
-    ) -> Self {
+    /// Treat a correlated rejection of `CloseWithReceipt` as terminal even
+    /// when the same provider error is survivable for other commands.
+    #[must_use]
+    pub fn end_on_close_refusal(mut self) -> Self {
+        self.config.terminal_close_refusal = true;
+        self
+    }
+
+    fn on_wire(config: GptConfig, ids: CommandIds, options: LiveOptions) -> Self {
         Self {
-            setup,
+            setup: None,
+            started_id: None,
             config,
-            configured_model,
-            backend_history,
+            configured_model: String::new(),
+            backend_history: Vec::new(),
             options,
             input_track: InputTrackState::new(InputTrack::as_received(DEFAULT_FORMAT)),
             boundary: ReplyBoundary::default(),
             utterances: None,
-            input_filter: TranscriptFilter::None,
-            output_filter: TranscriptFilter::None,
+            input_filter: Box::new(TranscriptFilter::None),
+            output_filter: Box::new(TranscriptFilter::None),
             ids,
             receipts: Receipts::default(),
             item_errors: Receipts::default(),
@@ -545,14 +561,11 @@ impl<W: LiveWire> GptLive<W> {
             standalone_backend_calls: Vec::new(),
             settled_backend_calls: VecDeque::new(),
             ready: false,
-            replies: Replies::new(output_format),
-            quiet: 0,
-            sounded: false,
-            sounded_bytes: 0,
+            replies: Replies::new(DEFAULT_FORMAT),
+            speech: Speech::default(),
             substantive_fired: false,
-            held_for_backend: false,
-            heard: false,
             closing: None,
+            over: false,
             wire: PhantomData,
         }
     }
@@ -573,7 +586,9 @@ impl<W: LiveWire> GptLive<W> {
             )
         })?;
         let input_format = self.input_track.format();
-        startup_session::<W2>(setup, &self.config, input_format)
+        let (mut session, _) = startup_session::<W2>(setup, &self.config, input_format)?;
+        session.retain(|key, _| key != "input");
+        Ok(Value::Object(session))
     }
 
     /// Build the prepared startup `session` payload for this machine's own
@@ -603,10 +618,25 @@ impl<W: LiveWire> GptLive<W> {
         Ok(self)
     }
 
-    /// Current input track position (including bytes still queued in pacing).
+    /// Current input track position: the audio handed over (including bytes still
+    /// queued in pacing) and the silence that filled the gaps between it.
     #[must_use]
     pub fn input_track_position(&self) -> TrackAt {
         self.input_track.position()
+    }
+
+    /// Duration still held by the input pacer. Excludes media already queued on the link.
+    #[must_use]
+    pub fn input_backlog(&self) -> Duration {
+        self.input_track.queued_duration()
+    }
+
+    /// Cumulative microphone bytes discarded by the current pacing queue at capacity.
+    /// This does not count link losses or provider refusals. Replacing the input track
+    /// resets the counter.
+    #[must_use]
+    pub fn input_dropped_bytes(&self) -> u64 {
+        self.input_track.dropped_bytes()
     }
 
     /// Configure [`ReplyBoundary`] rules (silence duration, silence floor,
@@ -625,17 +655,23 @@ impl<W: LiveWire> GptLive<W> {
         self
     }
 
-    /// Configure an opt-in [`TranscriptFilter`] for inbound person captions (`Heard`).
+    /// Configure an opt-in filter for inbound person captions (`Heard`): a
+    /// [`TranscriptFilter`] or your own. It is given only captions that
+    /// [`Utterances::admission`] admits.
     #[must_use]
-    pub fn with_input_transcript_filter(mut self, filter: TranscriptFilter) -> Self {
-        self.input_filter = filter;
+    pub fn with_input_transcript_filter(mut self, filter: impl FilterTranscript + 'static) -> Self {
+        self.input_filter = Box::new(filter);
         self
     }
 
-    /// Configure an opt-in [`TranscriptFilter`] for outbound assistant transcripts (`Said`).
+    /// Configure an opt-in filter for outbound assistant transcripts (`Said`): a
+    /// [`TranscriptFilter`] or your own.
     #[must_use]
-    pub fn with_output_transcript_filter(mut self, filter: TranscriptFilter) -> Self {
-        self.output_filter = filter;
+    pub fn with_output_transcript_filter(
+        mut self,
+        filter: impl FilterTranscript + 'static,
+    ) -> Self {
+        self.output_filter = Box::new(filter);
         self
     }
 
@@ -728,10 +764,9 @@ use crate::providers::openai::wire::backend::{BackendTerminal, decode_backend_re
 use wire::{
     ContextAppend, DecisionId, DecisionItemDelete, DecodedDecision, GptConfig, GptLiveFrame,
     GptLiveSession, ItemCreate, MAX_APPEND_TOKENS, MAX_HISTORY_ITEMS, MAX_INSTRUCTION_TOKENS,
-    SimpleCommand, context_channel_event, decode_decision_frame, decode_session_snapshot,
-    decode_transport_event, decode_usage_event, encode_decision_item, encode_session_patch,
-    is_size_refusal, parse_size_limit, start_with_history, startup_session, validate_setup,
-    validate_setup_for_wire,
+    context_channel_event, decode_decision_frame, decode_session_snapshot, decode_transport_event,
+    decode_usage_event, encode_decision_item, encode_session_patch, is_size_refusal,
+    parse_size_limit, startup_session,
 };
 
 impl<W: LiveWire> LiveMachine for GptLive<W> {
@@ -767,7 +802,7 @@ impl<W: LiveWire> LiveMachine for GptLive<W> {
 
     fn validate_setup(&self) -> Result<(), SetupError> {
         if let Some(setup) = &self.setup {
-            validate_setup_for_wire::<W>(setup, &self.config, self.input_track.format())?;
+            startup_session::<W>(setup, &self.config, self.input_track.format())?;
         }
         Ok(())
     }
@@ -836,19 +871,13 @@ impl<W: LiveWire> Machine for GptLive<W> {
     }
 
     fn deadline(&self) -> Option<Duration> {
-        let track_due = self
-            .sends_audio()
-            .then(|| self.input_track.deadline())
-            .flatten();
-        let utterance_due = self
-            .utterances
-            .as_ref()
-            .and_then(UtteranceTracker::next_deadline);
         [
             self.closing,
             self.receipts.next_deadline(),
-            track_due,
-            utterance_due,
+            self.input_track.deadline().filter(|_| self.sends_audio()),
+            self.utterances
+                .as_ref()
+                .and_then(UtteranceTracker::next_deadline),
         ]
         .into_iter()
         .flatten()
@@ -882,42 +911,43 @@ impl<W: LiveWire> GptLive<W> {
         let frame = match input {
             Input::Frame(_, frame) => frame,
             Input::Opened(_) => {
-                // A sideband attaches to an already-running session: it sends no
-                // `session.start` and becomes ready immediately so the caller
-                // can request a receipt/snapshot via `Describe` or send controls.
-                if W::AUDIO == AudioRoute::Elsewhere {
+                // Both an attached sideband and an already started primary skip setup.
+                if W::AUDIO == AudioRoute::Elsewhere || self.started_id.is_some() {
                     if !std::mem::replace(&mut self.ready, true) {
-                        out.emit(LiveEvent::Ready {
-                            session: None,
-                            model: self.configured_model.clone(),
-                            input: None,
-                            output: None,
-                        })?;
+                        if self.started_id.is_some() {
+                            self.input_track.on_ready(now);
+                        }
+                        out.emit(LiveEvent::ready(
+                            self.started_id.take(),
+                            self.configured_model.clone(),
+                        ))?;
                     }
                     return Ok(ControlFlow::Continue(()));
                 }
                 // The setup is the first frame, unless an offer carried it. A
                 // request before the session started is refused.
                 if let Some(setup) = self.setup.take() {
-                    let (session, backend_history) =
-                        start_with_history::<W>(setup, &self.config, self.input_track.format())
-                            .map_err(|err| ProviderError::request(err.to_string()))?;
-                    self.backend_history = backend_history;
+                    let format = self.input_track.format();
+                    let (session, backend) = startup_session::<W>(&setup, &self.config, format)
+                        .map_err(|err| ProviderError::request(err.to_string()))?;
+                    self.backend_history = backend;
                     send(out, object! {"type": "session.start", "session": session})?;
                 }
+                return Ok(ControlFlow::Continue(()));
+            }
+            // Sound and marks may still come while the link closes.
+            Input::Command(LiveInput::Media(_)) if self.over => {
                 return Ok(ControlFlow::Continue(()));
             }
             Input::Command(command) => {
                 return command.apply(self.ready, out, |input, out| self.ask(now, input, out));
             }
             Input::Closed(close) => {
-                let close_err = LiveError::from_close(close.as_ref());
-                self.shutdown(&close_err, None, out)?;
+                self.shutdown(&LiveError::from_close(close.as_ref()), None, out)?;
                 return closed(close, out);
             }
             Input::Failed(error) => {
-                let fail_err = LiveError::abnormal("link failed");
-                self.shutdown(&fail_err, None, out)?;
+                self.shutdown(&LiveError::abnormal("link failed"), None, out)?;
                 return Err(error);
             }
             Input::Tick => {
@@ -927,14 +957,13 @@ impl<W: LiveWire> GptLive<W> {
                 {
                     Self::append_audio(frame, out)?;
                 }
-                if let Some(tracker) = self.utterances.as_mut()
-                    && let Some((text, why)) = tracker.on_tick(now)
-                {
-                    out.emit(LiveEvent::PersonSaid { text, why })?;
+                if let Some(tracker) = self.utterances.as_mut() {
+                    while let Some((text, why)) = tracker.on_tick(now, self.input_track.sent()) {
+                        out.emit(LiveEvent::PersonSaid { text, why })?;
+                    }
                 }
                 if self.closing.is_some_and(|due| now >= due) {
-                    let timeout_err = LiveError::abnormal("close timed out");
-                    self.shutdown(&timeout_err, None, out)?;
+                    self.shutdown(&LiveError::abnormal("close timed out"), None, out)?;
                     return Err(LinkError::CloseTimedOut(self.options.close_wait).into());
                 }
                 return Ok(ControlFlow::Continue(()));
@@ -943,22 +972,20 @@ impl<W: LiveWire> GptLive<W> {
                 return Ok(ControlFlow::Continue(()));
             }
         };
-        let Some(event) = parse_object::<GptLiveFrame<'_>>(&frame)
-            .or_else(|err| wire::decision_route(&frame).map(Some).ok_or(err))?
-        else {
+        let event = parse_object::<GptLiveFrame<'_>>(&frame)
+            .or_else(|err| wire::decision_route(&frame).map(Some).ok_or(err));
+        let Some(Some(event)) = readable(&self.options, frame.len(), event, out)? else {
             return Ok(ControlFlow::Continue(()));
         };
         let mut raw = false;
-        match event.kind.as_str() {
+        let kind = event.kind.as_str();
+        let delegation = event.delegation_id.as_option().filter(|id| !id.is_empty());
+        match kind {
             "session.started" if !std::mem::replace(&mut self.ready, true) => {
                 self.input_track.on_ready(now);
                 for item in std::mem::take(&mut self.backend_history) {
-                    send(
-                        out,
-                        ItemCreate {
-                            item: ResponseItem::Backend(&item),
-                        },
-                    )?;
+                    let item = ResponseItem::Backend(&item);
+                    send(out, ItemCreate { item })?;
                 }
                 let info = event
                     .session
@@ -970,71 +997,54 @@ impl<W: LiveWire> GptLive<W> {
                 } else {
                     info.model.into_owned()
                 };
-                out.emit(LiveEvent::Ready {
-                    session,
-                    model,
-                    input: None,
-                    output: None,
-                })?;
+                out.emit(LiveEvent::ready(session, model))?;
             }
             "session.output_audio.delta" if W::AUDIO == AudioRoute::Events => {
-                self.hear(decode(event.delta.as_str())?, out)?;
+                let data = decode(event.delta.as_str());
+                if let Some(data) = readable(&self.options, frame.len(), data, out)? {
+                    self.hear(data, out)?;
+                }
             }
             // Reflected input audio (e.g. on a sideband or SIP session) is never
             // assistant output audio.
             "session.input_audio.append" => {}
             "session.input_transcript.delta" => {
-                let Some(caption) = Self::caption(self.input_filter, "input", event.delta, out)
-                else {
+                let delta = event.delta.0.unwrap_or_default();
+                if delta.is_empty() {
                     return Ok(ControlFlow::Continue(()));
+                }
+                // A filter that keeps state sees only what the app does.
+                let mut filter = |out: &mut Tx<W, LiveEvent<GptLiveEvent>>| {
+                    Self::caption(&mut *self.input_filter, "input", &delta, out)
                 };
-                if let Some(tracker) = self.utterances.as_mut() {
-                    let track_at = self.input_track.position();
-                    let outcome = tracker.on_caption(now, track_at, &caption.text);
-                    if let Some((text, why)) = outcome.closed_before {
-                        out.emit(LiveEvent::PersonSaid { text, why })?;
-                    }
-                    out.note_with("caption_admission", || {
-                        json!({
-                            "admitted": outcome.admitted,
-                            "reason": outcome.reason,
-                            "track_ms": u64::try_from(track_at.0.as_millis()).unwrap_or(u64::MAX),
-                        })
-                    });
-                    if !outcome.admitted {
-                        return Ok(ControlFlow::Continue(()));
-                    }
+                let caption = match self.utterances.as_mut() {
+                    Some(said) => said.on_caption(now, self.input_track.sent(), out, filter)?,
+                    None => filter(out),
+                };
+                if caption.text.is_empty() {
+                    return Ok(ControlFlow::Continue(()));
                 }
                 if let Some(open) = self.replies.open()
-                    && caption.has_spoken_words()
+                    && caption.spoken
                 {
                     // Only a later caption can start a reply after this cut.
                     if self.replies.is_cut(open) {
-                        self.heard = true;
+                        self.speech.heard = self.boundary.cut_ends_after.is_zero();
                     } else if self.boundary.cut_on_caption {
                         self.replies.interrupt(open, out)?;
+                        out.emit(LiveEvent::NotTruncated { reply: open })?;
                     }
                 }
-                out.emit(LiveEvent::Heard {
-                    item: None,
-                    content_index: None,
-                    text: caption.text,
-                    done: false,
-                })?;
+                out.emit(LiveEvent::heard_delta(caption.text))?;
             }
             "session.output_transcript.delta" => {
-                let Some(caption) = Self::caption(self.output_filter, "output", event.delta, out)
-                else {
+                let delta = event.delta.0.unwrap_or_default();
+                let caption = Self::caption(&mut *self.output_filter, "output", &delta, out);
+                if caption.text.is_empty() {
                     return Ok(ControlFlow::Continue(()));
-                };
-                let reply = self.speaking(self.heard, out)?;
-                out.emit(LiveEvent::Said {
-                    reply,
-                    item: None,
-                    content_index: None,
-                    text: caption.text,
-                    done: false,
-                })?;
+                }
+                let reply = self.speaking(self.speech.heard, out)?;
+                out.emit(LiveEvent::said_delta(reply, caption.text))?;
             }
             "session.delegation.created" => {
                 let Some(delegation) = event.delegation.0 else {
@@ -1084,34 +1094,28 @@ impl<W: LiveWire> GptLive<W> {
                         evicted
                     }
                     DelegationTarget::Responses => {
-                        if matches!(
-                            self.response_owner(
-                                Some(call),
-                                response.as_deref(),
-                                None,
-                                BackendTerminal::None,
-                            ),
-                            Some(BackendTarget::Ignore)
-                        ) {
+                        let id = response.as_deref();
+                        let owner =
+                            self.response_owner(Some(call), id, None, BackendTerminal::None);
+                        if matches!(owner, Some(BackendTarget::Ignore)) {
                             return Ok(ControlFlow::Continue(()));
                         }
-                        let pending = &self.pending_backend_delegations;
-                        let known = pending.iter().position(|d| d.id == call);
-                        let evicted = if known.is_none() && pending.len() == MAX_PENDING_DECISIONS {
-                            self.retire_backend(0, CallClosed::Evicted, out)?
-                        } else {
-                            None
-                        };
-                        let idx = known.unwrap_or_else(|| {
-                            let idx = self.pending_backend_delegations.len();
-                            self.pending_backend_delegations
-                                .push_back(BackendDelegation {
-                                    id: call.to_owned(),
-                                    ..BackendDelegation::default()
-                                });
+                        let mut evicted = None;
+                        let idx = if let Some(idx) = self.delegation_index(call) {
                             idx
-                        });
-                        self.bind_response(idx, response.as_deref(), BackendRound::OPEN)?;
+                        } else {
+                            if self.pending_backend_delegations.len() == MAX_PENDING_DECISIONS {
+                                evicted = self.retire_backend(0, CallClosed::Evicted, out)?;
+                            }
+                            let pending = &mut self.pending_backend_delegations;
+                            let idx = pending.len();
+                            pending.push_back(BackendDelegation {
+                                id: call.into(),
+                                ..BackendDelegation::default()
+                            });
+                            idx
+                        };
+                        self.bind_response(idx, id, BackendRound::OPEN)?;
                         evicted
                     }
                     _ => None,
@@ -1131,13 +1135,14 @@ impl<W: LiveWire> GptLive<W> {
                     response,
                 }))?;
                 if let Some(reply) = client_reply
-                    && let Some(called) = self.replies.call(reply, (call, ""), String::new())?
+                    && let Some(called) =
+                        self.replies
+                            .announce(reply, call, Caller::Client(""), String::new())?
                 {
                     out.emit(called)?;
                 }
             }
             "response.event" => {
-                let delegation = event.delegation_id.as_option().filter(|id| !id.is_empty());
                 if let Some(raw_event) = event.event
                     && let Some(decoded) = decode_backend_response_event(
                         delegation.map(str::to_owned),
@@ -1184,7 +1189,8 @@ impl<W: LiveWire> GptLive<W> {
                     {
                         let reply = self.speaking(true, out)?;
                         if let Some(called) =
-                            self.replies.backend_call(reply, (&call, name), arguments)?
+                            self.replies
+                                .announce(reply, &call, Caller::Backend(name), arguments)?
                         {
                             self.record_backend_call(target, response_id, call, out)?;
                             out.emit(called)?;
@@ -1204,7 +1210,6 @@ impl<W: LiveWire> GptLive<W> {
                     return Ok(ControlFlow::Continue(()));
                 }
                 let run = self.accept_run(&event, out)?;
-                let delegation = event.delegation_id.as_option().filter(|id| !id.is_empty());
                 if run.is_some() || delegation.is_some() {
                     self.backend_event(delegation, outer.or(body), BackendRound::OPEN, run, out)?;
                 }
@@ -1261,13 +1266,17 @@ impl<W: LiveWire> GptLive<W> {
             | "session.input_audio.unmuted"
             | "session.muted"
             | "session.unmuted" => {
-                let muted = event.kind.as_str().ends_with(".muted");
-                self.accept(&event, out, |k| *k == PendingKind::Mute(muted))?;
+                let muted = kind.ends_with(".muted");
+                self.accept(
+                    &event,
+                    out,
+                    |k| matches!(k, PendingKind::Mute(m) if *m == muted),
+                )?;
                 out.emit(LiveEvent::Native(GptLiveEvent::Muted(muted)))?;
             }
             "session.updated" => {
                 let command = self
-                    .accept(&event, out, |k| *k == PendingKind::Update)?
+                    .accept(&event, out, |k| matches!(k, PendingKind::Update))?
                     .map(|(command, _)| command);
                 let snapshot = event.session.and_then(decode_session_snapshot);
                 if command.is_some() || snapshot.is_some() {
@@ -1281,7 +1290,7 @@ impl<W: LiveWire> GptLive<W> {
             | "session.decision_item.created"
             | "decision.item.deleted"
             | "session.decision_item.deleted" => {
-                let created = event.kind.as_str().ends_with(".created");
+                let created = kind.ends_with(".created");
                 let item = event
                     .item_id
                     .as_option()
@@ -1312,18 +1321,19 @@ impl<W: LiveWire> GptLive<W> {
             | "response.item.created" => {
                 use ContextChannel::{Commentary, Instructions, Thinking};
                 use PendingKind::{BackendItem, Context, Text};
-                let accepted = self.accept(&event, out, |kind| {
+                let accepted = self.accept(&event, out, |pending| {
                     matches!(
-                        (event.kind.as_str(), kind),
+                        (kind, pending),
                         ("session.commentary.appended", Context(Commentary))
                             | ("session.instructions.appended", Context(Instructions))
                             | ("session.thinking.appended", Context(Thinking) | Text)
                             | ("response.item.created", BackendItem | Text)
                     )
                 })?;
-                raw = accepted.is_none() && event.kind.as_str() == "response.item.created";
+                raw = accepted.is_none() && kind == "response.item.created";
             }
             "session.closed" => {
+                self.accept(&event, out, |kind| matches!(kind, PendingKind::Close))?;
                 let reason = event.reason.into_owned();
                 let close_err = LiveError::Closed {
                     code: 1000,
@@ -1331,6 +1341,11 @@ impl<W: LiveWire> GptLive<W> {
                 };
                 self.shutdown(&close_err, None, out)?;
                 self.receipts = Receipts::default();
+                if let Some((usage, context)) = decode_usage_event(event.usage, None)
+                    && usage != crate::live::LiveUsage::default()
+                {
+                    out.emit(LiveEvent::Usage { usage, context })?;
+                }
                 if let Some(snapshot) = event.session.and_then(decode_session_snapshot) {
                     out.emit(LiveEvent::Native(GptLiveEvent::Described {
                         command: None,
@@ -1359,17 +1374,15 @@ impl<W: LiveWire> GptLive<W> {
         Ok(ControlFlow::Continue(()))
     }
 
-    /// Report sound tag counts and return nonempty text.
+    /// Filter one fragment and report its sound tag counts.
     fn caption(
-        filter: TranscriptFilter,
+        filter: &mut dyn FilterTranscript,
         channel: &str,
-        delta: crate::live::OptStr<'_>,
+        fragment: &str,
         out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
-    ) -> Option<FilteredFragment> {
-        let filtered = filter_fragment(filter, delta.0.unwrap_or_default());
-        if let TranscriptFilter::SoundTags { report: true, .. } = filter
-            && (filtered.removed_sounds > 0 || filtered.other_tags > 0)
-        {
+    ) -> FilteredFragment {
+        let filtered = filter.filter(fragment);
+        if filtered.removed_sounds > 0 || filtered.other_tags > 0 {
             out.note_with("sound_tags", || {
                 json!({
                     "channel": channel,
@@ -1378,7 +1391,7 @@ impl<W: LiveWire> GptLive<W> {
                 })
             });
         }
-        (!filtered.text.is_empty()).then_some(filtered)
+        filtered
     }
 
     /// Take a matching receipt and emit acceptance before any provider event.
@@ -1401,6 +1414,12 @@ impl<W: LiveWire> GptLive<W> {
         Ok(Some((command, kind)))
     }
 
+    fn delegation_index(&self, name: &str) -> Option<usize> {
+        self.pending_backend_delegations
+            .iter()
+            .position(|d| *d.id == *name)
+    }
+
     fn accept_run(
         &mut self,
         event: &GptLiveFrame<'_>,
@@ -1410,8 +1429,10 @@ impl<W: LiveWire> GptLive<W> {
         let Some((cmd, PendingKind::RunBackend(resume))) = self.accept(event, out, run)? else {
             return Ok(None);
         };
-        let pending = &self.pending_backend_delegations;
-        let owner = resume.and_then(|id| pending.iter().position(|d| d.id == id));
+        let owner = resume.and_then(|run| run.upgrade()).and_then(|id| {
+            let mut pending = self.pending_backend_delegations.iter();
+            pending.position(|d| Arc::ptr_eq(&d.id, &id))
+        });
         let target = owner.map_or(BackendTarget::Standalone, BackendTarget::Delegation);
         Ok(Some((cmd, target)))
     }
@@ -1428,28 +1449,21 @@ impl<W: LiveWire> GptLive<W> {
         use BackendTarget::{Delegation, Ignore, Provisional, Standalone};
         let id = response?;
         let failed = terminal == BackendTerminal::Failed;
-        let standalone = if delegation.is_some() {
-            Ignore
-        } else {
-            Standalone
-        };
+        let standalone = delegation.map_or(Standalone, |_| Ignore);
         if let Some(end) = self.response_ends.get(id) {
             return match *end {
+                ResponseEnd::Standalone if failed => Some(standalone),
                 ResponseEnd::Provisional { through, round } => {
                     if let Some((cmd, target)) = run {
                         return Some(if Some(cmd) <= through { target } else { Ignore });
                     }
-                    if round.terminal == BackendTerminal::Completed {
-                        if delegation.is_some() && round.tools {
-                            return None;
-                        }
-                        if failed && delegation.is_none() {
-                            return Some(Provisional);
-                        }
+                    let completed = round.terminal == BackendTerminal::Completed;
+                    match delegation {
+                        Some(_) if completed && round.tools => None,
+                        None if completed && failed => Some(Provisional),
+                        _ => Some(Ignore),
                     }
-                    Some(Ignore)
                 }
-                ResponseEnd::Standalone if failed => Some(standalone),
                 _ => Some(Ignore),
             };
         }
@@ -1461,7 +1475,7 @@ impl<W: LiveWire> GptLive<W> {
             .enumerate()
             .find_map(|(idx, owner)| {
                 let round = owner.response_ids.get(id)?;
-                let conflict = delegation.is_some_and(|name| owner.id != name)
+                let conflict = delegation.is_some_and(|name| *owner.id != *name)
                     || (!failed && round.terminal == BackendTerminal::Completed);
                 Some(if conflict { Ignore } else { Delegation(idx) })
             })
@@ -1511,11 +1525,11 @@ impl<W: LiveWire> GptLive<W> {
         Ok(round)
     }
 
-    fn pending_runs(&self) -> impl DoubleEndedIterator<Item = (CommandId, Option<&str>)> {
+    fn pending_runs(&self) -> impl DoubleEndedIterator<Item = (CommandId, Option<Arc<str>>)> {
         self.receipts
             .pending()
             .filter_map(|(cmd, kind)| match kind {
-                PendingKind::RunBackend(name) => Some((cmd, name.as_deref())),
+                PendingKind::RunBackend(run) => Some((cmd, run.as_ref().and_then(Weak::upgrade))),
                 _ => None,
             })
     }
@@ -1539,7 +1553,7 @@ impl<W: LiveWire> GptLive<W> {
                 || self.settled_backend_calls.iter().any(owns)
         };
         if let (Some(name), Some((_, target))) = (delegation, run)
-            && !matches!(target, Delegation(i) if pending.get(i).is_some_and(|d| d.id == name))
+            && !matches!(target, Delegation(i) if pending.get(i).is_some_and(|d| *d.id == *name))
         {
             return Ok(Ignore);
         }
@@ -1553,15 +1567,12 @@ impl<W: LiveWire> GptLive<W> {
             }
             target
         } else if let Some(name) = delegation {
-            pending
-                .iter()
-                .position(|d| d.id == name)
-                .map_or(Provisional, Delegation)
+            self.delegation_index(name).map_or(Provisional, Delegation)
         } else if terminal != BackendTerminal::Failed
             && pending.len() == 1
             && pending.front().is_some_and(|d| {
                 self.pending_runs()
-                    .all(|(_, name)| name == Some(d.id.as_str()))
+                    .all(|(_, owner)| owner.is_some_and(|id| Arc::ptr_eq(&id, &d.id)))
             })
             && !tools()
         {
@@ -1661,45 +1672,33 @@ impl<W: LiveWire> GptLive<W> {
         let Some(entry) = self.pending_backend_delegations.remove(idx) else {
             return Ok(None);
         };
-        // Keep the command receiptable, but never resume a later owner of this name.
-        for kind in self.receipts.metadata_mut() {
-            if let PendingKind::RunBackend(resume) = kind
-                && resume.as_ref() == Some(&entry.id)
-            {
-                *resume = None;
-            }
-        }
         for call in &entry.waiting_calls {
             self.replies.cancel(call, why.clone(), out)?;
         }
         for id in entry.settled_calls.into_iter().chain(entry.waiting_calls) {
-            remember(
-                &mut self.settled_backend_calls,
-                BackendCall { id, response: None },
-            );
+            let call = BackendCall { id, response: None };
+            remember(&mut self.settled_backend_calls, call);
         }
         for id in entry.response_ids.into_keys() {
             self.end_response(id, ResponseEnd::Retired);
         }
-        Ok(Some(entry.id))
+        Ok(Some(entry.id.to_string()))
     }
 
     /// Replacement never refreshes FIFO order. At most one additional entry
     /// per outstanding call survives beyond the replay window.
     fn end_response(&mut self, id: String, end: ResponseEnd) {
         self.response_ends.insert(id, end);
-        let old = self
-            .response_ends
-            .len()
-            .saturating_sub(MAX_PENDING_DECISIONS);
+        let ends = &mut self.response_ends;
+        let old = ends.len().saturating_sub(MAX_PENDING_DECISIONS);
         for pos in (0..old).rev() {
-            if let Some((id, _)) = self.response_ends.get_index(pos)
+            if let Some((id, _)) = ends.get_index(pos)
                 && !self
                     .standalone_backend_calls
                     .iter()
                     .any(|c| c.response.as_ref() == Some(id))
                 && let Some((_, ResponseEnd::Provisional { through, .. })) =
-                    self.response_ends.shift_remove_index(pos)
+                    ends.shift_remove_index(pos)
             {
                 self.lost_terminal_through = self.lost_terminal_through.max(through);
             }
@@ -1716,14 +1715,14 @@ impl<W: LiveWire> GptLive<W> {
     fn record_backend_call(
         &mut self,
         target: BackendTarget,
-        response_id: Option<String>,
-        call: String,
+        response: Option<String>,
+        id: String,
         out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<(), ProviderError> {
         if let BackendTarget::Delegation(idx) = target
             && let Some(entry) = self.pending_backend_delegations.get_mut(idx)
         {
-            entry.waiting_calls.push(call);
+            entry.waiting_calls.push(id);
             return Ok(());
         }
         if self.standalone_backend_calls.len() >= MAX_PENDING_DECISIONS {
@@ -1731,28 +1730,21 @@ impl<W: LiveWire> GptLive<W> {
             self.replies.cancel(&evicted.id, CallClosed::Evicted, out)?;
             remember(&mut self.settled_backend_calls, evicted);
         }
-        self.standalone_backend_calls.push(BackendCall {
-            id: call,
-            response: response_id,
-        });
+        self.standalone_backend_calls
+            .push(BackendCall { id, response });
         Ok(())
     }
 
     fn take_pending_backend_call(&mut self, call: &str) {
-        for entry in &mut self.pending_backend_delegations {
-            if let Some(pos) = entry.waiting_calls.iter().position(|c| c == call) {
-                let removed = entry.waiting_calls.remove(pos);
-                remember(&mut entry.settled_calls, removed);
+        for owner in &mut self.pending_backend_delegations {
+            if let Some(pos) = owner.waiting_calls.iter().position(|c| c == call) {
+                remember(&mut owner.settled_calls, owner.waiting_calls.remove(pos));
                 return;
             }
         }
-        if let Some(pos) = self
-            .standalone_backend_calls
-            .iter()
-            .position(|c| c.id == call)
-        {
-            let removed = self.standalone_backend_calls.remove(pos);
-            remember(&mut self.settled_backend_calls, removed);
+        let waiting = &mut self.standalone_backend_calls;
+        if let Some(pos) = waiting.iter().position(|c| c.id == call) {
+            remember(&mut self.settled_backend_calls, waiting.remove(pos));
         }
     }
 
@@ -1763,17 +1755,21 @@ impl<W: LiveWire> GptLive<W> {
         out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<(), ProviderError> {
         self.closing = None;
+        (self.ready, self.over) = (false, true);
         self.item_errors = Receipts::default();
-        if let Some(tracker) = self.utterances.as_mut()
-            && let Some((text, why)) = tracker.on_session_close()
-        {
-            out.emit(LiveEvent::PersonSaid { text, why })?;
+        if let Some(tracker) = self.utterances.as_mut() {
+            for (text, why) in tracker.on_session_close() {
+                out.emit(LiveEvent::PersonSaid { text, why })?;
+            }
         }
         // Each queue has unique names. Keep only the first occurrence across queues.
         self.pending_backend_delegations
-            .retain(|d| !self.pending_decisions.contains_key(&d.id));
+            .retain(|d| !self.pending_decisions.contains_key(&*d.id));
         let decisions = self.pending_decisions.drain(..).map(|(id, _)| id);
-        let backend = self.pending_backend_delegations.drain(..).map(|d| d.id);
+        let backend = self
+            .pending_backend_delegations
+            .drain(..)
+            .map(|d| d.id.to_string());
         let first = native.map(|id| id.delegation);
         let rest = decisions
             .chain(backend)
@@ -1814,28 +1810,27 @@ impl<W: LiveWire> GptLive<W> {
             return Ok(DecisionMatch::Fresh);
         };
         // Two matches would splice together independent terminals.
-        if matches.next().is_none() {
-            if seen.event.is_none() {
-                seen.event.clone_from(&id.event);
-            } else if seen.delegation.is_none()
-                && let Some(name) = &id.delegation
-            {
-                // Only the replay could have been checked against this question set.
-                if self
-                    .pending_decisions
-                    .get(name)
-                    .and_then(|d| d.questions())
-                    .is_some()
-                {
-                    if !checked_completion {
-                        return Ok(DecisionMatch::Replay);
-                    }
-                    seen.delegation.clone_from(&id.delegation);
-                    return Ok(DecisionMatch::CheckedAlias);
-                }
-                seen.delegation.clone_from(&id.delegation);
-                self.finish_delegation(Some(name), out)?;
+        if matches.next().is_some() {
+            return Ok(DecisionMatch::Replay);
+        }
+        if seen.event.is_none() {
+            seen.event.clone_from(&id.event);
+        } else if seen.delegation.is_none()
+            && let Some(name) = &id.delegation
+        {
+            // Only the replay could have been checked against this question set.
+            let checked = self
+                .pending_decisions
+                .get(name)
+                .is_some_and(|d| d.questions().is_some());
+            if checked && !checked_completion {
+                return Ok(DecisionMatch::Replay);
             }
+            seen.delegation.clone_from(&id.delegation);
+            if checked {
+                return Ok(DecisionMatch::CheckedAlias);
+            }
+            self.finish_delegation(Some(name), out)?;
         }
         Ok(DecisionMatch::Replay)
     }
@@ -1903,10 +1898,6 @@ impl<W: LiveWire> GptLive<W> {
         if let Some(cut) = self.replies.open().filter(cut) {
             self.end(cut, ReplyEndReason::Cut, out)?;
         }
-        if self.replies.open().is_none() {
-            self.sounded_bytes = 0;
-            self.held_for_backend = false;
-        }
         self.replies.current(out)
     }
 
@@ -1916,13 +1907,7 @@ impl<W: LiveWire> GptLive<W> {
         why: ReplyEndReason,
         out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<(), ProviderError> {
-        (
-            self.quiet,
-            self.sounded,
-            self.sounded_bytes,
-            self.heard,
-            self.held_for_backend,
-        ) = (0, false, 0, false, false);
+        self.speech = Speech::default();
         // A delegation outlives the sound of its reply: its answer is said later.
         if let Some(ended) = self.replies.end(reply, ReplyStatus::Completed, why) {
             out.emit(ended)?;
@@ -1940,7 +1925,7 @@ impl<W: LiveWire> GptLive<W> {
         &mut self,
         out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<(), ProviderError> {
-        if self.held_for_backend
+        if self.speech.held_for_backend
             && let Some(reply) = self.replies.open()
             && !self.waiting_for_backend(reply)
         {
@@ -1973,47 +1958,53 @@ impl<W: LiveWire> GptLive<W> {
             (None, true) => return Ok(()),
             (Some(reply), true) => reply,
             // What sounds after the provider heard the person is not the reply that was cut.
-            (_, false) => self.speaking(self.heard, out)?,
+            (_, false) => self.speaking(self.speech.heard, out)?,
         };
         let cut = self.replies.is_cut(reply);
-        self.quiet = match silent {
-            true => self.quiet.saturating_add(data.len() as u64),
+        self.speech.quiet = match silent {
+            true => self.speech.quiet.saturating_add(data.len() as u64),
             false => {
-                self.held_for_backend = false;
+                self.speech.held_for_backend = false;
                 0
             }
         };
-        self.sounded |= !silent;
+        if !silent && self.speech.sounded.is_none() {
+            self.speech.sounded = Some(0);
+            if let Some(tracker) = self.utterances.as_mut() {
+                tracker.on_reply_started();
+            }
+        }
         // Silence before a reply first sounds is counted, and is not the reply's audio.
-        if self.sounded
+        if let Some(told) = &mut self.speech.sounded
             && let Some(chunk) = self.replies.audio(Some(reply), None, data)
         {
-            let bytes = chunk.data.len() as u64;
-            out.emit(LiveEvent::Audio(chunk))?;
             if !silent {
-                if self.sounded_bytes == 0 {
+                if *told == 0 {
                     self.substantive_fired = false;
                 }
-                self.sounded_bytes = self.sounded_bytes.saturating_add(bytes);
+                *told = told.saturating_add(chunk.data.len() as u64);
             }
-        }
-        if !self.substantive_fired
-            && self.sounded_bytes != 0
-            && let Some(min_dur) = self.boundary.substantive_after
-            && self.replies.format.duration(self.sounded_bytes) >= min_dur
-        {
-            self.substantive_fired = true;
-            if let Some(tracker) = self.utterances.as_mut()
-                && let Some((text, why)) = tracker.on_substantive_reply()
+            // The person's words come before the sound that answers them.
+            if !self.substantive_fired
+                && *told > 0
+                && let Some(min_dur) = self.boundary.substantive_after
+                && self.replies.format.duration(*told) >= min_dur
             {
-                out.emit(LiveEvent::PersonSaid { text, why })?;
+                self.substantive_fired = true;
+                if let Some(tracker) = self.utterances.as_mut()
+                    && let Some((text, why)) = tracker.on_substantive_reply()
+                {
+                    out.emit(LiveEvent::PersonSaid { text, why })?;
+                }
             }
+            out.emit(LiveEvent::Audio(chunk))?;
         }
-        if cut && silent {
+        let quiet = self.replies.format.duration(self.speech.quiet);
+        if cut && silent && quiet >= self.boundary.cut_ends_after {
             self.end(reply, ReplyEndReason::Cut, out)?;
-        } else if self.replies.format.duration(self.quiet) >= self.boundary.silence_ends_after {
+        } else if quiet >= self.boundary.silence_ends_after {
             if self.boundary.hold_for_backend && self.waiting_for_backend(reply) {
-                self.held_for_backend = true;
+                self.speech.held_for_backend = true;
             } else {
                 self.end(reply, ReplyEndReason::Silence, out)?;
             }
@@ -2032,8 +2023,7 @@ impl<W: LiveWire> GptLive<W> {
             code,
             message,
             param,
-            client_event_id,
-            event_id,
+            ..
         } = parsed;
         let generic = native.is_none();
         let local = native.is_some() && code.is_none();
@@ -2060,16 +2050,6 @@ impl<W: LiveWire> GptLive<W> {
             id.delegation = Some(name);
             id.event = None;
         }
-        let error = LiveError::Provider {
-            code: if local {
-                Some("decode_error".into())
-            } else {
-                code
-            },
-            message,
-            param,
-            class,
-        };
         if let Some(id) = &decision
             && matches!(self.decision_match(id, false, out)?, DecisionMatch::Replay)
         {
@@ -2081,8 +2061,8 @@ impl<W: LiveWire> GptLive<W> {
         }
         let echo = event
             .error_echo(
-                client_event_id.as_deref(),
-                self.config.legacy.then_some(event_id.as_deref()).flatten(),
+                parsed.client_event_id.as_deref(),
+                parsed.event_id.as_deref().filter(|_| self.config.legacy),
             )
             .filter(|_| generic);
         let (command, kind) = echo
@@ -2092,6 +2072,22 @@ impl<W: LiveWire> GptLive<W> {
                     .or_else(|| self.item_errors.take_wire(&self.ids, wire, |_| true))
             })
             .unzip();
+        let class =
+            if self.config.terminal_close_refusal && matches!(kind, Some(PendingKind::Close)) {
+                ErrorClass::EndsSession
+            } else {
+                class
+            };
+        let error = LiveError::Provider {
+            code: if local {
+                Some("decode_error".into())
+            } else {
+                code
+            },
+            message,
+            param,
+            class,
+        };
         if class == ErrorClass::EndsSession {
             self.shutdown(&error, decision.filter(|_| !generic), out)?;
         } else if matches!(kind, Some(PendingKind::Context(_)))
@@ -2121,47 +2117,40 @@ impl<W: LiveWire> GptLive<W> {
         input: LiveInput<GptLiveControl>,
         out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<(), Stop> {
-        match input {
-            LiveInput::Media(LiveMedia::Track(data)) if self.ready => self.hear(data, out)?,
-            LiveInput::Media(LiveMedia::Audio(samples)) => {
-                if self.closing.is_some() {
-                    return Ok(());
-                }
-                if let Some(frame) = self.input_track.push(now, samples, out)? {
+        use LiveInput::{Control, Media};
+        let (command, control) = match input {
+            Control(id, control) => (id, control),
+            Media(LiveMedia::Track(data)) if self.ready => {
+                return self.hear(data, out).map_err(Stop::from);
+            }
+            Media(LiveMedia::Audio(samples)) => {
+                if self.sends_audio()
+                    && let Some(frame) = self.input_track.push(now, samples, out)?
+                {
                     Self::append_audio(frame, out)?;
                 }
+                return Ok(());
             }
-            LiveInput::Media(LiveMedia::Activity(activity)) => {
+            Media(LiveMedia::Activity(activity)) => {
                 if let Some(tracker) = self.utterances.as_mut() {
-                    let track_at = self.input_track.position();
-                    for (text, why) in tracker.on_activity(now, track_at, activity) {
+                    tracker.on_activity(self.input_track.position(), activity);
+                    while let Some((text, why)) = tracker.pass_marks(now, self.input_track.sent()) {
                         out.emit(LiveEvent::PersonSaid { text, why })?;
                     }
                 }
+                return Ok(());
             }
-            // A track sounds from the connection's start: what is read before the
-            // session is ready is no reply's, and is not counted. The provider
-            // decides when the person stopped.
-            LiveInput::Media(LiveMedia::Track(_) | LiveMedia::EndOfSpeech) => {}
-            LiveInput::Control(command, control) => {
-                self.apply_control(command, now, control, out)?
-            }
-        }
-        Ok(())
-    }
-
-    /// Apply an admitted control, distinguishing refusal from session failure.
-    fn apply_control(
-        &mut self,
-        command: CommandId,
-        now: Duration,
-        control: LiveControl<GptLiveControl>,
-        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
-    ) -> Result<(), Stop> {
+            // Ignore track frames before startup. The provider detects end of speech.
+            Media(LiveMedia::Track(_) | LiveMedia::EndOfSpeech) => return Ok(()),
+        };
         use GptLiveControl::*;
         use LiveControl::{Close, Cut, Native, Text, ToolResult};
 
-        match &control {
+        let invalid = |field, value: &str, reason| {
+            Err(LiveError::Invalid(SetupError::new(field, value, reason)).into())
+        };
+        // Whether the command makes a Responses item, which only an error answers.
+        let backend = match &control {
             Cut { reply, played } => return self.replies.local_cut(*reply, *played, out),
             Close => {
                 if !self.ready {
@@ -2172,23 +2161,16 @@ impl<W: LiveWire> GptLive<W> {
                 }
                 return Ok(());
             }
+            Native(CloseWithReceipt) if self.closing.is_some() => {
+                return Err(LiveError::Unsupported("session close already requested").into());
+            }
             Native(Context {
                 about: Some(id), ..
             }) if id.trim().is_empty() => {
-                return Err(LiveError::Invalid(SetupError::new(
-                    "delegation_id",
-                    "",
-                    "delegation id must not be empty",
-                ))
-                .into());
+                return invalid("delegation_id", "", "delegation id must not be empty");
             }
             Native(RemoveDecisionItem(id)) if id.trim().is_empty() => {
-                return Err(LiveError::Invalid(SetupError::new(
-                    "decision_item_id",
-                    id,
-                    "decision item id must not be empty",
-                ))
-                .into());
+                return invalid("decision_item_id", id, "decision item id must not be empty");
             }
             Native(Update(patch))
                 if self.config.delegation.questions().is_some()
@@ -2197,11 +2179,23 @@ impl<W: LiveWire> GptLive<W> {
                             || extra.pointer("/delegation/decisions/questions").is_some()
                     }) =>
             {
-                return Err(LiveError::Invalid(SetupError::new(
+                return invalid(
                     "session_update.extra.delegation",
                     "questions",
                     "Decisions replies are checked against the questions configured at startup",
-                ))
+                );
+            }
+            // The provider answers these with an error that ends the session.
+            Text(_) | Native(BackendItem(_) | RunBackend)
+                if !self.config.legacy
+                    && matches!(
+                        *self.config.delegation,
+                        Delegation::None | Delegation::Client | Delegation::Decisions { .. }
+                    ) =>
+            {
+                return Err(LiveError::Unsupported(
+                    "GPT Live takes text and backend items only with Delegation::Responses",
+                )
                 .into());
             }
             Native(BackendItem(item)) if text(item, "/type").trim().is_empty() => {
@@ -2210,23 +2204,19 @@ impl<W: LiveWire> GptLive<W> {
                 } else {
                     wire::json_value_kind(item)
                 };
-                return Err(LiveError::Invalid(SetupError::new(
+                return invalid(
                     "backend_item",
                     kind,
                     "backend item must be a JSON object with a non-empty string `type`",
-                ))
-                .into());
+                );
             }
-            _ => {}
-        }
-        let config = &self.config;
-        // Defer an unknown-call refusal until after the usual id and capacity checks.
-        let backend = match &control {
+            Text(_) | Native(BackendItem(_)) => Ok(true),
+            // Defer an unknown-call refusal until after the usual id and capacity checks.
             ToolResult { reply, call, .. } => self.replies.backend_result(*reply, call),
             _ => Ok(false),
         };
-        let item =
-            matches!(control, Text(_) | Native(BackendItem(_))) || matches!(backend, Ok(true));
+        let config = &self.config;
+        let item = matches!(backend, Ok(true));
         // Error-only ids must never evict commands waiting for an acknowledgment.
         let (table, deadline) = if item && !config.legacy {
             (&mut self.item_errors, None)
@@ -2234,8 +2224,8 @@ impl<W: LiveWire> GptLive<W> {
             (&mut self.receipts, self.options.receipt_deadline)
         };
         let (wire, register) = table.prepare(&mut self.ids, command, now, deadline)?;
-        let create = |out: &mut _, item: ResponseItem<'_>| {
-            send(out, config.command(&wire, ItemCreate { item }))
+        let create = |out: &mut _, item: ResponseItem<'_>, kind| {
+            send(out, config.command(&wire, ItemCreate { item })).map(|()| kind)
         };
         let append = |out: &mut _, channel, content: &str, about: Option<&str>| {
             let event = ContextAppend {
@@ -2248,26 +2238,20 @@ impl<W: LiveWire> GptLive<W> {
             };
             send(out, config.command(&wire, event)).map(|()| PendingKind::Context(channel))
         };
-        let simple = |out: &mut _, kind| {
-            let event = SimpleCommand { kind };
-            send(out, config.command(&wire, event))
-        };
+        let simple = |out: &mut _, kind| send(out, config.command(&wire, signal(kind)));
         let mut queued = None;
         let pending = match control {
-            Text(said) => {
-                create(out, ResponseItem::user(&said))?;
-                PendingKind::Text
+            Text(said) => create(out, ResponseItem::user(said), PendingKind::Text)?,
+            Native(BackendItem(item)) => {
+                create(out, ResponseItem::Backend(&item), PendingKind::BackendItem)?
             }
             ToolResult { call, output, .. } => {
                 let kind = if backend? {
-                    create(
-                        out,
-                        ResponseItem::FunctionCallOutput {
-                            call_id: &call,
-                            output: &output,
-                        },
-                    )?;
-                    PendingKind::BackendItem
+                    let item = ResponseItem::FunctionCallOutput {
+                        call_id: &call,
+                        output: &output,
+                    };
+                    create(out, item, PendingKind::BackendItem)?
                 } else {
                     append(out, ContextChannel::Commentary, &output, Some(&call))?
                 };
@@ -2294,6 +2278,11 @@ impl<W: LiveWire> GptLive<W> {
                 send(out, config.command(&wire, delete))?;
                 PendingKind::RemoveDecisionItem(item_id)
             }
+            Native(CloseWithReceipt) => {
+                simple(out, "session.close")?;
+                self.closing = Some(now.saturating_add(self.options.close_wait));
+                PendingKind::Close
+            }
             Native(Mute(muted)) => {
                 let kind = if muted {
                     "session.input_audio.mute"
@@ -2309,16 +2298,9 @@ impl<W: LiveWire> GptLive<W> {
                 } else {
                     json!({})
                 };
-                let update = object! {
-                    "type": "session.update",
-                    "session": session,
-                };
+                let update = object! {"type": "session.update", "session": session};
                 send(out, config.command(&wire, update))?;
                 PendingKind::Update
-            }
-            Native(BackendItem(item)) => {
-                create(out, ResponseItem::Backend(&item))?;
-                PendingKind::BackendItem
             }
             Native(RunBackend) => {
                 simple(out, "response.create")?;
@@ -2328,7 +2310,7 @@ impl<W: LiveWire> GptLive<W> {
                         && owner.waiting_calls.is_empty()
                         && !owner.settled_calls.is_empty()
                 });
-                PendingKind::RunBackend(resume.map(|d| d.id.clone()))
+                PendingKind::RunBackend(resume.map(|d| Arc::downgrade(&d.id)))
             }
             Cut { .. } | Close => return Ok(()),
         };

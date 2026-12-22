@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use crate::error::{EncodeError, ProviderError};
-use crate::http_client::MultipartForm;
+use crate::http_client::{MultipartForm, RequestBody};
 use crate::streaming::Item;
 use crate::telemetry::{GenAiOperation, SpanBuilder};
 use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
@@ -104,6 +104,13 @@ impl Body {
     /// An empty body, for a `GET`.
     pub fn empty() -> Self {
         Self::Bytes(Vec::new())
+    }
+
+    pub(crate) fn into_request(self) -> RequestBody {
+        match self {
+            Self::Bytes(bytes) => RequestBody::Bytes(bytes.into()),
+            Self::Multipart(form) => RequestBody::Multipart(form),
+        }
     }
 }
 

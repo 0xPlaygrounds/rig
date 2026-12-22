@@ -44,6 +44,13 @@ pub use route::{OpenAiDecoder, OpenAiEvent, OpenAiReassembler, OpenAiWire, Route
 pub(super) use modality::json_post_to;
 pub(crate) use modality::{encoded, json_post};
 
+/// The id of a nested provider object, and nothing else it holds.
+#[derive(Deserialize)]
+pub(super) struct ObjectId<'a> {
+    #[serde(default, borrow)]
+    pub(super) id: crate::live::OptStr<'a>,
+}
+
 /// Backend selected through the Hugging Face router.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SubRoute {

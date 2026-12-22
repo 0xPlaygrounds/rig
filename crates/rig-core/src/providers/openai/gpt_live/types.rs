@@ -241,31 +241,29 @@ pub struct DecisionItem {
 }
 
 impl DecisionItem {
+    fn text(role: DecisionItemRole, text: impl Into<String>) -> Self {
+        Self {
+            role,
+            content: vec![DecisionItemPart::Text(text.into())],
+        }
+    }
+
     /// Construct a single-text user decision context item.
     #[must_use]
     pub fn user(text: impl Into<String>) -> Self {
-        Self {
-            role: DecisionItemRole::User,
-            content: vec![DecisionItemPart::Text(text.into())],
-        }
+        Self::text(DecisionItemRole::User, text)
     }
 
     /// Construct a single-text system decision context item.
     #[must_use]
     pub fn system(text: impl Into<String>) -> Self {
-        Self {
-            role: DecisionItemRole::System,
-            content: vec![DecisionItemPart::Text(text.into())],
-        }
+        Self::text(DecisionItemRole::System, text)
     }
 
     /// Construct a single-text assistant decision context item.
     #[must_use]
     pub fn assistant(text: impl Into<String>) -> Self {
-        Self {
-            role: DecisionItemRole::Assistant,
-            content: vec![DecisionItemPart::Text(text.into())],
-        }
+        Self::text(DecisionItemRole::Assistant, text)
     }
 }
 
@@ -387,7 +385,8 @@ pub enum BackendEvent {
         call: String,
         /// Tool name.
         name: String,
-        /// JSON arguments string.
+        /// Arguments as the model wrote them, unchecked like those of
+        /// [`LiveEvent::ToolCall`](crate::live::LiveEvent::ToolCall).
         arguments: String,
     },
     /// Any other recognized Responses stream event (`kind` + payload).
@@ -425,8 +424,16 @@ pub struct SessionSnapshot {
 /// [`LiveControl::Native`](crate::live::LiveControl::Native).
 #[derive(Clone, Debug, PartialEq)]
 pub enum GptLiveControl {
+    /// Send `session.close` with a command id. Only a matching `session.closed`
+    /// acknowledges it. An uncorrelated close still ends the session.
+    /// Unlike [`LiveControl::Close`](crate::live::LiveControl::Close), this requires
+    /// a ready session and space in the pending receipt table.
+    CloseWithReceipt,
     /// Append text to one of the voice's context channels (standing
     /// instructions, private thinking facts, or delegation commentary).
+    ///
+    /// The provider adds it as input audio arrives. Without any, silence
+    /// included, it is never confirmed, and the session expires.
     Context {
         /// Target context channel.
         channel: ContextChannel,

@@ -482,6 +482,9 @@ pub struct Score<L> {
 
 impl<L: Ord> Score<L> {
     /// Define an ordered, typed rubric. Array order determines zero-based rubric positions.
+    /// The keys stay on this side and the provider sees only the descriptions.
+    /// To send names, label the levels of a
+    /// [`Question::Score`](super::Question::Score).
     ///
     /// ```compile_fail,E0080
     /// use rig_core::decision::Score;
@@ -572,6 +575,7 @@ impl DynamicScore {
         for (value, desc) in (0_i64..).zip(descriptions).take(MAX_LEVELS + 1) {
             levels.push(ScoreLevel {
                 value,
+                label: None,
                 description: description(content(desc?)?),
             });
         }

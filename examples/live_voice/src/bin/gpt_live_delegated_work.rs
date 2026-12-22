@@ -121,7 +121,8 @@ async fn main() -> Result<()> {
     let setup = LiveSetup {
         model: voice_model,
         instructions: "You are a concise form-filling assistant. Collect the caller's full name \
-            and mailing address. Delegate form saves to the backend."
+            and mailing address. Each time the caller gives an answer, delegate it before you \
+            reply."
             .into(),
         voice: Some(VoiceId::Named("marin".into())),
         history: vec![
@@ -136,7 +137,9 @@ async fn main() -> Result<()> {
         pacing: Pacing::WallTime {
             tick: Duration::from_millis(100),
             max_per_tick: Duration::from_millis(110),
-            fill_silence: false,
+            // Context is added as the audio goes on: with none, it is never
+            // confirmed and the session expires after 30 seconds.
+            fill_silence: true,
         },
         stale_after: None,
         backlog_report: Some(Duration::from_millis(500)),

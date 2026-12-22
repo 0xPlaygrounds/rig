@@ -49,7 +49,9 @@ fn tool_history_diagnostics_keep_their_order_and_tiers_their_names() {
             delegation: delegation.into(),
             ..GptConfig::default()
         };
-        let reason = validate_setup(&setup, &config).err().map(|e| e.reason);
+        let reason =
+            startup_session::<crate::live::LiveSocket>(&setup, &config, AudioFormat::PCM_24K);
+        let reason = reason.err().map(|e| e.reason);
         let named = reason.map(|r| said.is_some_and(|s| r.contains(s)));
         assert_eq!(named, said.map(|_| true));
     }
