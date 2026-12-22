@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::Write as _;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -126,15 +127,21 @@ fn new(home: &Home, name: &str, source: Option<&Path>) -> Result<(), Box<dyn Err
         .into());
     }
     let directory = home.plugins().join(name);
-    if directory.exists() {
-        return Err(format!(
+    fs::create_dir_all(home.plugins())?;
+    // Making the directory is the check that it is free: of two commands
+    // with one name, only the one that made it writes there, or removes it.
+    fs::create_dir(&std::fs::DirBuilder::new(), &directory).map_err(|error| -> Box<dyn Error> {
+        if error.kind() != ErrorKind::AlreadyExists {
+            return error.into();
+        }
+        format!(
             "{} exists already; `rig plugin add <type> --path {}` adds it, or pick \
              another name",
             directory.display(),
             directory.display()
         )
-        .into());
-    }
+        .into()
+    })?;
     let library = name.replace('-', "_");
     let type_name = type_name(name);
     fs::create_dir_all(directory.join("src"))?;

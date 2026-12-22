@@ -84,6 +84,35 @@ fn a_new_plugin_crate_is_an_extra_of_the_home() {
     );
 }
 
+/// Of commands that make one plugin at once, one makes it, and the others
+/// leave its crate alone.
+#[test]
+fn a_plugin_made_twice_at_once_is_made_once() {
+    for round in 0..40 {
+        let home = home_with(&format!("new-race-{round}"), COMMENTED);
+        let start = std::sync::Barrier::new(4);
+        let made = std::thread::scope(|scope| {
+            let runs: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        run(&home, &["new", "word-count"]).is_ok()
+                    })
+                })
+                .collect();
+            let runs = runs.into_iter().map(|run| run.join().unwrap_or(false));
+            runs.filter(|made| *made).count()
+        });
+        assert_eq!(made, 1, "round {round}");
+        let extras = need_ok!(config::chosen(&home)).extra;
+        assert_eq!(extras.len(), 1, "round {round}");
+        let directory = home.plugins().join("word-count");
+        for file in ["Cargo.toml", "src/lib.rs", ".cargo/config.toml"] {
+            assert!(directory.join(file).is_file(), "round {round}: {file}");
+        }
+    }
+}
+
 #[test]
 fn plugin_help_anywhere_succeeds_without_creating_a_home() {
     let home = old_home("help");
