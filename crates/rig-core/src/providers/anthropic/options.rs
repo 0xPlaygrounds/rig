@@ -180,6 +180,14 @@ pub(super) static GATEWAY: OptionPolicy<Messages> = OptionPolicy(|_, _, fields| 
     )
 });
 
+/// OpenCode's gateways: a gateway's, but for the effort levels the catalog
+/// lists for a model there.
+pub(super) static OPENCODE: OptionPolicy<Messages> = OptionPolicy(|wire, request, fields| {
+    (GATEWAY.0)(wire, request, fields).with_listed_effort(wire, fields, |spec, effort| {
+        claude_reasoning(Some(spec), &effort.into(), None)
+    })
+});
+
 /// Anthropic's own API (section 2.1 of `TYPED_OPTIONS.md`).
 fn anthropic(wire: &Messages, request: &CompletionRequest, fields: OptionFields<'_>) -> OptionMap {
     let model = &wire.model;
