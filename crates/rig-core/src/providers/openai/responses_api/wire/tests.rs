@@ -490,6 +490,19 @@ fn the_chatgpt_body_sends_the_model_requested_model_reads() {
     }
 }
 
+/// An agent asks for structured output through a tool where the wire cannot
+/// send a schema beside tools, so a wire must not claim that it can.
+#[test]
+fn only_openai_claims_native_output_with_tools() {
+    let composes = |wire: &Responses| {
+        let capabilities = wire.describe().capabilities;
+        capabilities.completion.composes_native_output_with_tools
+    };
+    assert!(composes(&openai()));
+    assert!(!composes(&chatgpt()));
+    assert!(!composes(&xai()));
+}
+
 /// A wire's `store` goes on every request, with the reasoning ciphertext a
 /// stateless request replays by. A request's own `store`, in its provider
 /// options or `additional_params`, replaces it, and a wire without one
@@ -521,17 +534,4 @@ fn a_wire_store_is_sent_unless_the_request_sets_its_own() {
     assert!(saved.get("store").is_none(), "{saved}");
     let read: Responses = serde_json::from_value(saved).expect("the wire reads");
     assert_eq!(read.store, None);
-}
-
-/// An agent asks for structured output through a tool where the wire cannot
-/// send a schema beside tools, so a wire must not claim that it can.
-#[test]
-fn only_openai_claims_native_output_with_tools() {
-    let composes = |wire: &Responses| {
-        let capabilities = wire.describe().capabilities;
-        capabilities.completion.composes_native_output_with_tools
-    };
-    assert!(composes(&openai()));
-    assert!(!composes(&chatgpt()));
-    assert!(!composes(&xai()));
 }
