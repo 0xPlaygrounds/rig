@@ -167,3 +167,20 @@ fn spec_keeps_the_fields_a_harness_lists() {
     assert_eq!(kept(named), Some(("Named".to_owned(), Some(123_456))));
     assert_eq!(kept(bare), Some(("bridge-test-bare".to_owned(), None)));
 }
+
+#[test]
+fn claude_discovery_extends_the_fallback_without_replacing_known_limits() {
+    let pid = crate::test_support::need_ok!(ProviderId::declare(Vendor::ClaudeCode.as_str()));
+    let catalog = Catalog::builtin();
+    let fallback = crate::plugin::claude_specs(catalog, pid, Vec::new());
+    let known = crate::test_support::need!(fallback.iter().find(|s| s.input_limit().is_some()));
+    let new = Listed::id("claude-future-99".to_owned());
+    let merged =
+        crate::plugin::claude_specs(catalog, pid, vec![Listed::id(known.id.to_string()), new]);
+    assert_eq!(merged.len(), fallback.len() + 1);
+    let retained = crate::test_support::need!(merged.iter().find(|s| s.id == known.id));
+    assert_eq!(retained.input_limit(), known.input_limit());
+    let added = crate::test_support::need!(merged.iter().find(|s| s.id == "claude-future-99"));
+    assert_eq!(added.provider, pid);
+    assert!(added.tools && added.pricing.is_none() && added.input_limit().is_none());
+}

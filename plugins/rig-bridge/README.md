@@ -10,7 +10,7 @@ works in rig without an API key:
 
 | Vendor | Program | Driven over | Models |
 | --- | --- | --- | --- |
-| `claude-code/` | Claude Code (`claude`) | `claude --print` with streamed JSON | Anthropic's, by API id |
+| `claude-code/` | Claude Code (`claude`) | `claude --print` with streamed JSON | Claude Code's resolved model IDs plus Rig's built-in Anthropic models |
 | `grok-build/` | Grok Build (`grok`) | Agent Client Protocol, `grok agent stdio` | what `grok models` lists |
 | `antigravity/` | Antigravity (`agy`) | Agent Client Protocol, `agy acp` | what `agy models` lists |
 | `codex/` | Codex (`codex`) | its app server, `codex app-server` | what `codex debug models` lists |
@@ -28,6 +28,15 @@ sign-in: an API key in rig's environment (`ANTHROPIC_API_KEY`, `XAI_API_KEY`,
 `GEMINI_API_KEY`, `OPENAI_API_KEY`, `META_API_KEY` and the like) is not passed
 on to it. Linux and macOS only. A program that is not installed leaves its
 models out of `/model`.
+
+At startup and on `/reload`, Rig asks Claude Code for its model list with an
+`initialize` control request, without sending a prompt. For example, if the
+`opus` alias resolves to `claude-opus-5-6`, select it with
+`/model claude-code/claude-opus-5-6`. Rig keeps the concrete ID rather than
+following an alias that could change during a conversation. If the program
+does not list models or the probe times out, the built-in list still works.
+New IDs have no assumed token limits or prices. Listing a model does not
+guarantee account access.
 
 ## What the program is used for
 
