@@ -784,7 +784,7 @@ fn every_shipped_dialect_states_its_option_policy() {
         &chat::MINIMAX_CHINA,
         &chat::MOONSHOT_CHINA,
     ];
-    let gateways = ["chatgpt", "opencode", "opencode-go"];
+    let gateways = ["chatgpt"];
     for dialect in chat::all().chain(regional) {
         let refuses = dialect.quirks.option_policy == chat::Quirks::openai().option_policy;
         assert_eq!(
@@ -803,6 +803,72 @@ fn every_shipped_dialect_states_its_option_policy() {
             dialect.name
         );
     }
+}
+
+/// OpenCode takes the efforts the catalog lists for a model on that gateway,
+/// and refuses everything else, as a gateway does.
+#[test]
+fn opencode_takes_the_efforts_its_own_entries_list() {
+    use crate::providers::openai::wire::{Dialect, OPENCODE, OPENCODE_GO};
+    let effort = |level: Effort| opts().reasoning(level);
+    for (dialect, model, level) in [
+        (&OPENCODE, "glm-5.3", Effort::High),
+        (&OPENCODE_GO, "glm-5.3", Effort::High),
+        (&OPENCODE, "kimi-k3", Effort::Low),
+        (&OPENCODE_GO, "kimi-k3", Effort::Max),
+    ] {
+        let body = [("reasoning_effort", json!(level.as_str()))];
+        assert_sent(&chat(dialect, model), effort(level), &body, &[], model);
+    }
+    for (dialect, model) in [(&OPENCODE, "gpt-5.4"), (&OPENCODE_GO, "gpt-6-luna")] {
+        let body = [("reasoning", json!({"effort": "high"}))];
+        let wire = responses(dialect, model);
+        assert_sent(&wire, effort(Effort::High), &body, &[], model);
+        assert_refused(
+            sent(&wire, opts().reasoning(Reasoning::Off)),
+            "reasoning",
+            model,
+        );
+        assert_refused(sent(&wire, opts().top_p(0.5)), "top_p", model);
+    }
+    let refused = |wire: &Chat, options: GenerationOptions, option: &str| {
+        assert_refused(sent(wire, options), option, &wire.model);
+    };
+    let glm = chat(&OPENCODE, "glm-5.3");
+    refused(&glm, opts().reasoning(Reasoning::Off), "reasoning");
+    refused(
+        &glm,
+        opts().reasoning(Reasoning::Budget { tokens: 2048 }),
+        "reasoning",
+    );
+    refused(&glm, effort(Effort::High).seed(7), "seed");
+    // Go lists only `max` for Kimi K3, and Zen no level for Big Pickle.
+    refused(
+        &chat(&OPENCODE_GO, "kimi-k3"),
+        effort(Effort::Low),
+        "reasoning",
+    );
+    refused(
+        &chat(&OPENCODE, "big-pickle"),
+        effort(Effort::High),
+        "reasoning",
+    );
+    // The wire checks the level itself: `encode` alone runs no catalog rule.
+    let request = CompletionRequest::new("hi").options(effort(Effort::Medium));
+    assert!(glm.encode(request.clone(), Mode::Unary).is_err());
+    let gpt = responses(&OPENCODE, "gpt-5.4");
+    let minimal = CompletionRequest::new("hi").options(effort(Effort::Minimal));
+    assert!(gpt.encode(minimal, Mode::Unary).is_err());
+
+    // A caller's own gateway of that name is still any gateway.
+    const NAMESAKE: Dialect = Dialect::gateway("opencode", "https://proxy.example/v1", "KEY");
+    refused(
+        &chat(&NAMESAKE, "glm-5.3"),
+        effort(Effort::High),
+        "reasoning",
+    );
+    let wire = responses(&NAMESAKE, "gpt-5.4");
+    assert_refused(sent(&wire, effort(Effort::High)), "reasoning", "namesake");
 }
 
 mod responses {
@@ -1245,20 +1311,13 @@ fn gpt_6_2_and_6_3_refuse_effort_none_sampling_and_chat_tools() {
         .unwrap_or_else(|e| panic!("{model}: {e}"));
         assert_eq!(body["tools"][0]["name"], "lookup", "{model}");
     }
-    let variant = "gpt-6.2-sol-codex";
-    assert!(
-        OpenAiModel::new(ModelFacts::builtin(), variant)
-            .spec
-            .is_none()
-    );
-    assert_eq!(
-        refusal(encode_prepared(
-            &responses(&OPENAI, variant),
-            base_req(None).reasoning(Reasoning::Off)
-        ))
-        .0,
-        "reasoning"
-    );
+    for variant in ["gpt-6.2-sol-codex", "gpt-6.3-astra-codex"] {
+        let facts = ModelFacts::builtin();
+        assert!(OpenAiModel::new(facts, variant).spec.is_none());
+        let off = base_req(None).reasoning(Reasoning::Off);
+        let refused = refusal(encode_prepared(&responses(&OPENAI, variant), off));
+        assert_eq!(refused.0, "reasoning", "{variant}");
+    }
 }
 
 #[test]
@@ -1683,5 +1742,87 @@ fn cache_retention_for_duration_and_cache_mode_on_responses() {
         ),
     ] {
         assert_refused(sent(&responses(&OPENAI, model), options), opt, model);
+    }
+}
+
+/// MiniMax takes the efforts a model's catalog entry lists, so a new model
+/// needs no code. The wire checks the level itself: `encode` alone must
+/// refuse one the entry does not list.
+#[test]
+fn a_minimax_model_takes_the_efforts_its_entry_lists() {
+    let effort = |level| opts().reasoning(level);
+    for model in ["MiniMax-M4", "MiniMax-M4-Highspeed"] {
+        for level in [
+            Effort::Low,
+            Effort::Medium,
+            Effort::High,
+            Effort::XHigh,
+            Effort::Max,
+        ] {
+            let level_json = json!(level.as_str());
+            let chat_body = [
+                ("thinking", json!({"type": "adaptive"})),
+                ("reasoning_effort", level_json.clone()),
+            ];
+            assert_sent(
+                &chat(&MINIMAX, model),
+                effort(level),
+                &chat_body,
+                &[],
+                model,
+            );
+            let body = [("reasoning", json!({"effort": level_json}))];
+            assert_sent(
+                &responses(&MINIMAX, model),
+                effort(level),
+                &body,
+                &[],
+                model,
+            );
+        }
+        // Only M3 has a second tier.
+        let tier = |tier| sent(&responses(&MINIMAX, model), opts().service_tier(tier));
+        assert_refused(tier(ServiceTier::Priority), "service_tier", model);
+        let body = tier(ServiceTier::Default).expect("the only tier");
+        assert!(body.get("service_tier").is_none(), "{body}");
+        for refused in [Reasoning::Off, Effort::Minimal.into()] {
+            let options = opts().reasoning(refused);
+            assert_refused(sent(&chat(&MINIMAX, model), options), "reasoning", model);
+        }
+    }
+    let only_high = || {
+        let vendor = crate::providers::registry::ProviderId::catalog("minimax");
+        let mut spec =
+            crate::catalog::ModelSpec::new(vendor.expect("a catalog provider"), "MiniMax-M4");
+        spec.reasoning = crate::catalog::ReasoningSupport::Listed {
+            levels: vec![Effort::High],
+            budget: None,
+            can_disable: false,
+            default: None,
+        };
+        crate::catalog::ModelFacts::new(spec)
+    };
+    let chat = |model| chat(&MINIMAX, model);
+    let responses = |model| responses(&MINIMAX, model);
+    let narrow = chat("MiniMax-M4").with_facts(only_high());
+    assert!(sent(&narrow, effort(Effort::High)).is_ok());
+    assert_refused(sent(&narrow, effort(Effort::Low)), "reasoning", "chat");
+    let narrow = responses("MiniMax-M4").with_facts(only_high());
+    assert_refused(sent(&narrow, effort(Effort::Low)), "reasoning", "responses");
+    // MiniMax serves this one too, and documents the same fields for it.
+    assert!(sent(&chat("DeepSeek-Flash"), effort(Effort::High)).is_ok());
+    assert!(sent(&responses("DeepSeek-Flash"), effort(Effort::High)).is_ok());
+    assert_refused(
+        sent(&chat("DeepSeek-Flash"), effort(Effort::Medium)),
+        "reasoning",
+        "DeepSeek",
+    );
+    for model in ["MiniMax-M3", "MiniMax-M5-unlisted"] {
+        assert_refused(sent(&chat(model), effort(Effort::High)), "reasoning", model);
+        assert_refused(
+            sent(&responses(model), effort(Effort::High)),
+            "reasoning",
+            model,
+        );
     }
 }

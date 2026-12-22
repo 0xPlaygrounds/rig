@@ -946,14 +946,23 @@ fn qwen3_4b_configuration_is_exactly_scoped() -> Result<(), CandleError> {
         Err(CandleError::UnsupportedModelFamily(_))
     ));
     config.model_type = "qwen3".to_string();
-    config.hidden_size = 4096;
-    assert!(matches!(
-        validate_qwen3_config(&config, definition),
-        Err(CandleError::ArtifactMismatch {
-            artifact: "config.json",
-            ..
-        })
-    ));
+    let changes: [fn(&mut Qwen3Config); 4] = [
+        |config| config.hidden_size = 4096,
+        |config| config.num_attention_heads = 30,
+        |config| config.num_key_value_heads = 7,
+        |config| config.head_dim = 127,
+    ];
+    for change in changes {
+        let mut config = config.clone();
+        change(&mut config);
+        assert!(matches!(
+            validate_qwen3_config(&config, definition),
+            Err(CandleError::ArtifactMismatch {
+                artifact: "config.json",
+                ..
+            })
+        ));
+    }
     Ok(())
 }
 

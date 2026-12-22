@@ -90,12 +90,18 @@ pub struct ModelsPage {
 #[derive(Debug, Deserialize)]
 struct ModelEntry {
     id: String,
-    display_name: String,
+    display_name: Option<String>,
+    max_input_tokens: Option<u32>,
+    max_tokens: Option<u32>,
 }
 
 impl From<ModelEntry> for ModelInfo {
     fn from(entry: ModelEntry) -> Self {
-        ModelInfo::new(entry.id, entry.display_name)
+        let mut model = ModelInfo::from_id(entry.id);
+        model.name = entry.display_name;
+        model.context_length = entry.max_input_tokens;
+        model.max_output_tokens = entry.max_tokens;
+        model
     }
 }
 
@@ -125,3 +131,6 @@ impl Wire for Verify {
         VerifyDecoder
     }
 }
+
+#[cfg(test)]
+mod tests;

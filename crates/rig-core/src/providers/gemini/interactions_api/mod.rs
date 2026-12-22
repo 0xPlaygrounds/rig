@@ -471,6 +471,15 @@ fn create_base(
             "response_mime_type is required when response_format is set",
         ));
     }
+    // A caller's own format, in the raw parameters, takes the schema's place.
+    let schema = request.output_schema.as_ref();
+    let format = schema.filter(|_| !set("response_format")).map(|schema| {
+        json!({
+            "type": "text",
+            "mime_type": "application/json",
+            "schema": schema.to_value(),
+        })
+    });
     let choice = request.tool_choice.as_ref().map(|choice| match choice {
         Choice::Auto => json!("auto"),
         Choice::None => json!("none"),
@@ -497,6 +506,7 @@ fn create_base(
             (!config.is_empty()).then_some(Value::Object(config)),
         ),
         ("tools", chat::nonempty(tools)),
+        ("response_format", format),
         (
             "system_instruction",
             (!system.is_empty()).then(|| Value::String(system.join("\n\n"))),

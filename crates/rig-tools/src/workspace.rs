@@ -793,11 +793,17 @@ impl Workspace for Local {
     }
 
     fn files(&self, root: &Path, glob: Option<&str>, listing: Listing) -> io::Result<Listed> {
-        let mut walk = walk(root, listing, |_| true);
+        let mut listed = listed(&walk(root, listing, |_| true));
         if let Some(glob) = glob {
-            walk.overrides(globbed(root, glob)?);
+            // Not the walk's overrides, which outrank the ignore rules.
+            let globs = globbed(root, glob)?;
+            let excluded = |path: &Path, dir| globs.matched(path, dir).is_ignore();
+            listed.files.retain(|path| {
+                let mut dirs = path.ancestors().skip(1).take_while(|dir| *dir != root);
+                path == root || !(excluded(path, false) || dirs.any(|dir| excluded(dir, true)))
+            });
         }
-        Ok(listed(&walk))
+        Ok(listed)
     }
 
     fn spawn(

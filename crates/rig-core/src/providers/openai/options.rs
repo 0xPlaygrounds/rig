@@ -17,7 +17,7 @@ use crate::completion::{
 };
 use crate::error::EncodeError;
 use crate::providers::internal::refuse_all;
-use crate::providers::minimax::{Family as MiniMaxFamily, family as minimax_family};
+use crate::providers::minimax::{Family as MiniMaxFamily, family as minimax_family, takes_effort};
 
 use self::Compatible::*;
 use super::wire::{Chat, Route, Route::Responses};
@@ -83,6 +83,7 @@ impl<'a> OpenAiModel<'a> {
             super::completion::GPT_6_1_SOL,
             super::completion::GPT_6_2_ASTRA,
             super::completion::GPT_6_2_SOL,
+            super::completion::GPT_6_3_ASTRA,
         ]
         .iter()
         .any(|prefix| self.name.starts_with(prefix));
@@ -512,6 +513,14 @@ pub(crate) static GATEWAY: OptionPolicy<Chat> = OptionPolicy(|_, _, fields| {
     )
 });
 
+/// OpenCode's gateways, on Chat and Responses: a gateway's, but for the
+/// effort levels the catalog lists for a model there.
+pub(crate) static OPENCODE: OptionPolicy<Chat> = OptionPolicy(|chat, request, fields| {
+    (GATEWAY.0)(chat, request, fields).with_listed_effort(chat, fields, |_, effort| {
+        Route::Chat.effort(effort.as_str())
+    })
+});
+
 /// OpenAI's Chat Completions, Azure Chat Completions, and Responses routes.
 fn openai(
     facts: &ModelFacts,
@@ -727,11 +736,18 @@ pub(crate) fn responses_options(
         ResponsesContract::OpenAi if is(&DOUBLEWORD) => Doubleword,
         ResponsesContract::OpenAi if is(&crate::providers::copilot::wire::DIALECT) => Copilot,
         ResponsesContract::OpenAi => {
-            return refuse_all(
+            let refused = refuse_all(
                 fields,
                 "no Responses option mapping is known for this provider; send it through \
                  `additional_params`",
             );
+            // By policy, not by name: a caller's gateway may be called so too.
+            if dialect.quirks.option_policy != &OPENCODE {
+                return refused;
+            }
+            return refused.with_listed_effort(responses, fields, |_, effort| {
+                Responses.effort(effort.as_str())
+            });
         }
     };
     policy.map(facts, model, fields)
@@ -1062,21 +1078,10 @@ impl Compatible<'_> {
             Together | Venice | LlamaCpp => {
                 Mapping::unsupported(format!("{} has no service tiers", self.label()))
             }
-            MiniMax(Responses, family) => match (tier, family) {
-                (ServiceTier::Default, MiniMaxFamily::M31Flash) => {
-                    Mapping::Omit("the standard tier is the only one")
-                }
-                (ServiceTier::Default, MiniMaxFamily::M3 | MiniMaxFamily::Other) => {
-                    send("service_tier", "standard")
-                }
-                (ServiceTier::Priority, MiniMaxFamily::M3 | MiniMaxFamily::Other) => {
-                    send("service_tier", "priority")
-                }
-                (ServiceTier::Priority, MiniMaxFamily::M31Flash)
-                | (ServiceTier::Auto | ServiceTier::Flex, _) => {
-                    Mapping::unsupported("MiniMax takes the standard and priority tiers only")
-                }
-            },
+            MiniMax(Responses, family) => {
+                let refusal = "MiniMax takes the standard and priority tiers only";
+                crate::providers::minimax::service_tier(family, tier, refusal)
+            }
             Doubleword => flex_priority("Doubleword takes the flex and priority tiers only"),
             Codex => flex_priority(NO_CODEX),
             DeepSeek
@@ -1227,14 +1232,16 @@ impl Compatible<'_> {
                 (Reasoning::Effort(Effort::Minimal), _) => {
                     Mapping::unsupported("MiniMax has no `minimal` effort level")
                 }
-                (Reasoning::Effort(effort), MiniMaxFamily::M31Flash) => match endpoint {
-                    Route::Chat => Mapping::Send(json!({
-                        "thinking": {"type": "adaptive"},
-                        "reasoning_effort": effort.as_str(),
-                    })),
-                    Route::Responses => Responses.effort(effort.as_str()),
-                },
-                (Reasoning::Effort(_), MiniMaxFamily::M3 | MiniMaxFamily::Other) => {
+                (Reasoning::Effort(effort), _) if takes_effort(facts, model, effort) => {
+                    match endpoint {
+                        Route::Chat => Mapping::Send(json!({
+                            "thinking": {"type": "adaptive"},
+                            "reasoning_effort": effort.as_str(),
+                        })),
+                        Route::Responses => Responses.effort(effort.as_str()),
+                    }
+                }
+                (Reasoning::Effort(_), _) => {
                     Mapping::unsupported("this model takes no effort level")
                 }
                 (Reasoning::Budget { .. }, _) => Mapping::unsupported(endpoint.minimax_refusal()),

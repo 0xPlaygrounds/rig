@@ -122,11 +122,19 @@ struct Runner<'a, F> {
     failed: usize,
 }
 
+/// What every step records first.
+fn step_fields(line: usize, kind: &str) -> Map<String, Value> {
+    Map::from_iter([
+        ("line".to_owned(), json!(line)),
+        ("kind".to_owned(), json!(kind)),
+    ])
+}
+
 impl<F: Fn(Up)> Runner<'_, F> {
     fn execute(&mut self, step: &Step) -> Flow {
         match &step.kind {
-            StepKind::Heard(text) => self.run_heard(step.line, text),
-            StepKind::Said(text) => self.run_said(step.line, text),
+            StepKind::Heard(text) => self.run_text(step.line, "heard", text, Up::Heard),
+            StepKind::Said(text) => self.run_text(step.line, "said", text, Up::Said),
             StepKind::Call(call) => self.run_call(step.line, call),
             StepKind::SleepMs(ms) => self.run_sleep(step.line, *ms),
             StepKind::AwaitNote(await_note) => self.run_await_note(step.line, await_note),
@@ -136,14 +144,56 @@ impl<F: Fn(Up)> Runner<'_, F> {
         }
     }
 
-    fn finish_step(&mut self, pass: bool, mut fields: Map<String, Value>) {
-        if pass {
-            self.passed += 1;
-        } else {
+    /// Record a step and go on: it failed when there is a `reason`.
+    fn finish_step(&mut self, mut fields: Map<String, Value>, reason: Option<String>) -> Flow {
+        let pass = reason.is_none();
+        if let Some(reason) = reason {
             self.failed += 1;
+            fields.insert("reason".to_owned(), json!(reason));
+        } else {
+            self.passed += 1;
         }
         fields.insert("pass".to_owned(), json!(pass));
         self.trace.record("script_step", Value::Object(fields));
+        Flow::Continue
+    }
+
+    /// The next message before `deadline`. Past it, one that waits stays.
+    fn recv_until(&self, deadline: Instant) -> Result<Down, RecvTimeoutError> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(RecvTimeoutError::Timeout);
+        }
+        self.downs.recv_timeout(remaining)
+    }
+
+    /// The first `wanted` note to arrive within `ms`; every other is queued.
+    /// `Err` when the script must stop.
+    fn wait_note(
+        &mut self,
+        line: usize,
+        ms: u64,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Result<Option<String>, Flow> {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        loop {
+            match self.recv_until(deadline) {
+                Ok(Down::Stop) | Err(RecvTimeoutError::Disconnected) => return Err(Flow::Stop),
+                Ok(Down::Note(text) | Down::Reminder { text, .. }) => {
+                    if wanted(&text) {
+                        return Ok(Some(text));
+                    }
+                    self.queue_note(text);
+                }
+                Ok(Down::Result { id, output }) => {
+                    self.trace.record(
+                        "script_unexpected_result",
+                        json!({"line": line, "id": id, "output": output}),
+                    );
+                }
+                Err(RecvTimeoutError::Timeout) => return Ok(None),
+            }
+        }
     }
 
     fn queue_note(&mut self, text: String) {
@@ -152,102 +202,49 @@ impl<F: Fn(Up)> Runner<'_, F> {
         self.pending_notes.push_back(text);
     }
 
-    fn run_heard(&mut self, line: usize, template: &str) -> Flow {
-        let mut fields = Map::new();
-        fields.insert("line".to_owned(), json!(line));
-        fields.insert("kind".to_owned(), json!("heard"));
-        match interpolate(template, &self.vars) {
+    fn run_text(&mut self, line: usize, kind: &str, template: &str, up: fn(String) -> Up) -> Flow {
+        let mut fields = step_fields(line, kind);
+        let reason = match interpolate(template, &self.vars) {
             Ok(text) => {
                 fields.insert("text".to_owned(), json!(text));
-                (self.tell)(Up::Heard(text));
-                self.finish_step(true, fields);
+                (self.tell)(up(text));
+                None
             }
-            Err(reason) => {
-                fields.insert("reason".to_owned(), json!(reason));
-                self.finish_step(false, fields);
-            }
-        }
-        Flow::Continue
-    }
-
-    fn run_said(&mut self, line: usize, template: &str) -> Flow {
-        let mut fields = Map::new();
-        fields.insert("line".to_owned(), json!(line));
-        fields.insert("kind".to_owned(), json!("said"));
-        match interpolate(template, &self.vars) {
-            Ok(text) => {
-                fields.insert("text".to_owned(), json!(text));
-                (self.tell)(Up::Said(text));
-                self.finish_step(true, fields);
-            }
-            Err(reason) => {
-                fields.insert("reason".to_owned(), json!(reason));
-                self.finish_step(false, fields);
-            }
-        }
-        Flow::Continue
+            Err(reason) => Some(reason),
+        };
+        self.finish_step(fields, reason)
     }
 
     fn run_mark(&mut self, line: usize, label: &str) -> Flow {
         self.trace
             .record("script_mark", json!({"line": line, "mark": label}));
-        let mut fields = Map::new();
-        fields.insert("line".to_owned(), json!(line));
-        fields.insert("kind".to_owned(), json!("mark"));
+        let mut fields = step_fields(line, "mark");
         fields.insert("mark".to_owned(), json!(label));
-        self.finish_step(true, fields);
-        Flow::Continue
+        self.finish_step(fields, None)
     }
 
     fn run_sleep(&mut self, line: usize, ms: u64) -> Flow {
-        let deadline = Instant::now() + Duration::from_millis(ms);
-        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-            if remaining.is_zero() {
-                break;
-            }
-            match self.downs.recv_timeout(remaining) {
-                Ok(Down::Stop) | Err(RecvTimeoutError::Disconnected) => return Flow::Stop,
-                Ok(Down::Note(text) | Down::Reminder { text, .. }) => self.queue_note(text),
-                Ok(Down::Result { id, output }) => {
-                    self.trace.record(
-                        "script_unexpected_result",
-                        json!({"line": line, "id": id, "output": output}),
-                    );
-                }
-                Err(RecvTimeoutError::Timeout) => break,
-            }
+        if let Err(stop) = self.wait_note(line, ms, |_| false) {
+            return stop;
         }
-        let mut fields = Map::new();
-        fields.insert("line".to_owned(), json!(line));
-        fields.insert("kind".to_owned(), json!("sleep_ms"));
+        let mut fields = step_fields(line, "sleep_ms");
         fields.insert("ms".to_owned(), json!(ms));
-        self.finish_step(true, fields);
-        Flow::Continue
+        self.finish_step(fields, None)
     }
 
     fn run_call(&mut self, line: usize, call: &CallStep) -> Flow {
-        let mut fields = Map::new();
-        fields.insert("line".to_owned(), json!(line));
-        fields.insert("kind".to_owned(), json!("call"));
+        let mut fields = step_fields(line, "call");
         fields.insert("name".to_owned(), json!(call.name));
 
         let arguments = match interpolate_json(&call.arguments, &self.vars) {
             Ok(value) => value,
-            Err(reason) => {
-                fields.insert("reason".to_owned(), json!(reason));
-                self.finish_step(false, fields);
-                return Flow::Continue;
-            }
+            Err(reason) => return self.finish_step(fields, Some(reason)),
         };
         let arguments_json = match serde_json::to_string(&arguments) {
             Ok(serialized) => serialized,
             Err(error) => {
-                fields.insert(
-                    "reason".to_owned(),
-                    json!(format!("cannot serialize arguments: {error}")),
-                );
-                self.finish_step(false, fields);
-                return Flow::Continue;
+                let reason = format!("cannot serialize arguments: {error}");
+                return self.finish_step(fields, Some(reason));
             }
         };
         fields.insert("arguments".to_owned(), arguments);
@@ -264,19 +261,7 @@ impl<F: Fn(Up)> Runner<'_, F> {
 
         let deadline = Instant::now() + Duration::from_millis(call.timeout_ms);
         let output = loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                fields.insert(
-                    "reason".to_owned(),
-                    json!(format!(
-                        "timed out after {} ms waiting for result of call {call_id} ({})",
-                        call.timeout_ms, call.name
-                    )),
-                );
-                self.finish_step(false, fields);
-                return Flow::Continue;
-            }
-            match self.downs.recv_timeout(remaining) {
+            match self.recv_until(deadline) {
                 Ok(Down::Stop) | Err(RecvTimeoutError::Disconnected) => return Flow::Stop,
                 Ok(Down::Note(text) | Down::Reminder { text, .. }) => self.queue_note(text),
                 Ok(Down::Result { id, output }) if id == call_id => break output,
@@ -287,55 +272,35 @@ impl<F: Fn(Up)> Runner<'_, F> {
                     );
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    fields.insert(
-                        "reason".to_owned(),
-                        json!(format!(
-                            "timed out after {} ms waiting for result of call {call_id} ({})",
-                            call.timeout_ms, call.name
-                        )),
+                    let reason = format!(
+                        "timed out after {} ms waiting for result of call {call_id} ({})",
+                        call.timeout_ms, call.name
                     );
-                    self.finish_step(false, fields);
-                    return Flow::Continue;
+                    return self.finish_step(fields, Some(reason));
                 }
             }
         };
 
         fields.insert("output".to_owned(), json!(output));
-        let (pass, reason, captured) = self.check_text(
+        if let Some(expect) = &call.expect {
+            fields.insert("expect".to_owned(), json!(expect.raw()));
+        }
+        self.check_text(
+            fields,
             &output,
             call.expect.as_ref(),
             call.reject.as_ref(),
             &call.capture,
-        );
-        if let Some(expect) = &call.expect {
-            fields.insert("expect".to_owned(), json!(expect.raw()));
-        }
-        if let Some(reject) = &call.reject {
-            fields.insert("reject".to_owned(), json!(reject.raw()));
-        }
-        if !captured.is_empty() {
-            fields.insert("captured".to_owned(), json!(captured));
-        }
-        if let Some(reason) = reason {
-            fields.insert("reason".to_owned(), json!(reason));
-        }
-        self.finish_step(pass, fields);
-        Flow::Continue
+        )
     }
 
     fn run_await_note(&mut self, line: usize, step: &AwaitNoteStep) -> Flow {
-        let mut fields = Map::new();
-        fields.insert("line".to_owned(), json!(line));
-        fields.insert("kind".to_owned(), json!("await_note"));
+        let mut fields = step_fields(line, "await_note");
         fields.insert("pattern".to_owned(), json!(step.pattern.raw()));
 
         let matcher = match step.pattern.resolve(&self.vars) {
             Ok(regex) => regex,
-            Err(reason) => {
-                fields.insert("reason".to_owned(), json!(reason));
-                self.finish_step(false, fields);
-                return Flow::Continue;
-            }
+            Err(reason) => return self.finish_step(fields, Some(reason)),
         };
 
         let queued_hit = self
@@ -344,79 +309,37 @@ impl<F: Fn(Up)> Runner<'_, F> {
             .position(|note| matcher.is_match(note))
             .and_then(|index| self.pending_notes.remove(index));
 
-        let matched = if let Some(note) = queued_hit {
-            Some(note)
-        } else {
-            let deadline = Instant::now() + Duration::from_millis(step.timeout_ms);
-            loop {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break None;
-                }
-                match self.downs.recv_timeout(remaining) {
-                    Ok(Down::Stop) | Err(RecvTimeoutError::Disconnected) => return Flow::Stop,
-                    Ok(Down::Note(text) | Down::Reminder { text, .. }) => {
-                        if matcher.is_match(&text) {
-                            break Some(text);
-                        }
-                        self.queue_note(text);
-                    }
-                    Ok(Down::Result { id, output }) => {
-                        self.trace.record(
-                            "script_unexpected_result",
-                            json!({"line": line, "id": id, "output": output}),
-                        );
-                    }
-                    Err(RecvTimeoutError::Timeout) => break None,
-                }
-            }
+        let matched = match queued_hit {
+            Some(note) => Some(note),
+            None => match self.wait_note(line, step.timeout_ms, |note| matcher.is_match(note)) {
+                Ok(note) => note,
+                Err(stop) => return stop,
+            },
         };
 
         let Some(note) = matched else {
             let queued: Vec<&str> = self.pending_notes.iter().map(String::as_str).collect();
             fields.insert("pending_notes".to_owned(), json!(queued));
-            fields.insert(
-                "reason".to_owned(),
-                json!(format!(
-                    "timed out after {} ms waiting for note matching {:?}",
-                    step.timeout_ms,
-                    step.pattern.raw()
-                )),
+            let reason = format!(
+                "timed out after {} ms waiting for note matching {:?}",
+                step.timeout_ms,
+                step.pattern.raw()
             );
-            self.finish_step(false, fields);
-            return Flow::Continue;
+            return self.finish_step(fields, Some(reason));
         };
 
         fields.insert("note".to_owned(), json!(note));
-        let (pass, reason, captured) =
-            self.check_text(&note, None, step.reject.as_ref(), &step.capture);
-        if let Some(reject) = &step.reject {
-            fields.insert("reject".to_owned(), json!(reject.raw()));
-        }
-        if !captured.is_empty() {
-            fields.insert("captured".to_owned(), json!(captured));
-        }
-        if let Some(reason) = reason {
-            fields.insert("reason".to_owned(), json!(reason));
-        }
-        self.finish_step(pass, fields);
-        Flow::Continue
+        self.check_text(fields, &note, None, step.reject.as_ref(), &step.capture)
     }
 
     fn run_no_note(&mut self, line: usize, step: &NoNoteStep) -> Flow {
-        let mut fields = Map::new();
-        fields.insert("line".to_owned(), json!(line));
-        fields.insert("kind".to_owned(), json!("no_note"));
+        let mut fields = step_fields(line, "no_note");
         fields.insert("pattern".to_owned(), json!(step.pattern.raw()));
         fields.insert("for_ms".to_owned(), json!(step.for_ms));
 
         let matcher = match step.pattern.resolve(&self.vars) {
             Ok(regex) => regex,
-            Err(reason) => {
-                fields.insert("reason".to_owned(), json!(reason));
-                self.finish_step(false, fields);
-                return Flow::Continue;
-            }
+            Err(reason) => return self.finish_step(fields, Some(reason)),
         };
 
         if let Some(index) = self
@@ -426,86 +349,46 @@ impl<F: Fn(Up)> Runner<'_, F> {
         {
             let note = self.pending_notes.remove(index).unwrap_or_default();
             fields.insert("note".to_owned(), json!(note));
-            fields.insert(
-                "reason".to_owned(),
-                json!(format!(
-                    "unexpected note already queued matching {:?}",
-                    step.pattern.raw()
-                )),
+            let reason = format!(
+                "unexpected note already queued matching {:?}",
+                step.pattern.raw()
             );
-            self.finish_step(false, fields);
-            return Flow::Continue;
+            return self.finish_step(fields, Some(reason));
         }
 
-        let deadline = Instant::now() + Duration::from_millis(step.for_ms);
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                self.finish_step(true, fields);
-                return Flow::Continue;
+        match self.wait_note(line, step.for_ms, |note| matcher.is_match(note)) {
+            Ok(None) => self.finish_step(fields, None),
+            Ok(Some(note)) => {
+                fields.insert("note".to_owned(), json!(note));
+                let reason = format!("unexpected note arrived matching {:?}", step.pattern.raw());
+                self.finish_step(fields, Some(reason))
             }
-            match self.downs.recv_timeout(remaining) {
-                Ok(Down::Stop) | Err(RecvTimeoutError::Disconnected) => return Flow::Stop,
-                Ok(Down::Note(text) | Down::Reminder { text, .. }) => {
-                    if matcher.is_match(&text) {
-                        fields.insert("note".to_owned(), json!(text));
-                        fields.insert(
-                            "reason".to_owned(),
-                            json!(format!(
-                                "unexpected note arrived matching {:?}",
-                                step.pattern.raw()
-                            )),
-                        );
-                        self.finish_step(false, fields);
-                        return Flow::Continue;
-                    }
-                    self.queue_note(text);
-                }
-                Ok(Down::Result { id, output }) => {
-                    self.trace.record(
-                        "script_unexpected_result",
-                        json!({"line": line, "id": id, "output": output}),
-                    );
-                }
-                Err(RecvTimeoutError::Timeout) => {
-                    self.finish_step(true, fields);
-                    return Flow::Continue;
-                }
-            }
+            Err(stop) => stop,
         }
     }
 
     fn run_expect_instructions(&mut self, line: usize, check: &InstructionsStep) -> Flow {
-        let mut fields = Map::new();
-        fields.insert("line".to_owned(), json!(line));
-        fields.insert("kind".to_owned(), json!("expect_instructions"));
+        let mut fields = step_fields(line, "expect_instructions");
         fields.insert("pattern".to_owned(), json!(check.expect.raw()));
-        if let Some(reject) = &check.reject {
-            fields.insert("reject".to_owned(), json!(reject.raw()));
-        }
-        let (pass, reason, captured) = self.check_text(
+        self.check_text(
+            fields,
             self.instructions,
             Some(&check.expect),
             check.reject.as_ref(),
             &check.capture,
-        );
-        if !captured.is_empty() {
-            fields.insert("captured".to_owned(), json!(captured));
-        }
-        if let Some(reason) = reason {
-            fields.insert("reason".to_owned(), json!(reason));
-        }
-        self.finish_step(pass, fields);
-        Flow::Continue
+        )
     }
 
+    /// Finish a step by what `text` must and must not match, with what it
+    /// captures.
     fn check_text(
         &mut self,
+        mut fields: Map<String, Value>,
         text: &str,
         expect: Option<&PatternSpec>,
         reject: Option<&PatternSpec>,
         captures: &[(String, PatternSpec)],
-    ) -> (bool, Option<String>, BTreeMap<String, String>) {
+    ) -> Flow {
         let mut errors = Vec::new();
         let mut captured = BTreeMap::new();
 
@@ -520,6 +403,7 @@ impl<F: Fn(Up)> Runner<'_, F> {
             }
         }
         if let Some(reject) = reject {
+            fields.insert("reject".to_owned(), json!(reject.raw()));
             match reject.resolve(&self.vars) {
                 Ok(regex) => {
                     if regex.is_match(text) {
@@ -554,11 +438,10 @@ impl<F: Fn(Up)> Runner<'_, F> {
             }
         }
 
-        if errors.is_empty() {
-            (true, None, captured)
-        } else {
-            (false, Some(errors.join("; ")), captured)
+        if !captured.is_empty() {
+            fields.insert("captured".to_owned(), json!(captured));
         }
+        self.finish_step(fields, (!errors.is_empty()).then(|| errors.join("; ")))
     }
 
     fn wait_for_stop(&self) {

@@ -251,10 +251,13 @@ impl<O> AgentBuilder<Running<O>> {
     /// beside it. A call's footprint is what its tool says of it
     /// ([`Tool::footprint`](crate::tool::Tool::footprint)), read from the
     /// arguments the model sent, so a dispatch hook that rewrites them does
-    /// not change whom the call waits for. A tool that cannot say may change
-    /// anything ([`Touches::default`]). Off by default: calls start in call order
-    /// as slots free up. The setting is not saved with the run.
+    /// not change whom the call waits for. A tool that cannot say goes by its
+    /// annotations ([`Touches::from_hints`]): one that only reads runs beside
+    /// other readers, and any other may change anything
+    /// ([`Touches::default`]). Off by default: calls start in call order as
+    /// slots free up. The setting is not saved with the run.
     ///
+    /// [`Touches::from_hints`]: rig_core::tool::Touches::from_hints
     /// [`Touches::must_wait`]: rig_core::tool::Touches::must_wait
     /// [`Touches::default`]: rig_core::tool::Touches::default
     pub fn ordered_by_footprint(mut self, ordered: bool) -> Self {

@@ -26,105 +26,52 @@ pub enum Route {
     Grpc,
 }
 
-/// The thinking a Gemini model takes, from its catalog entry.
-enum Thinking<'a> {
-    /// These levels, and whether thinking turns off (Gemma 4, by level
-    /// `minimal`). Gemini 3 cannot turn it off.
-    Levels {
-        levels: &'a [Effort],
-        can_disable: bool,
-    },
-    /// A token budget in this range (Gemini 2.5), and whether `0` turns it
-    /// off.
-    Budget {
-        range: std::ops::RangeInclusive<u32>,
-        can_disable: bool,
-    },
-    /// A model that does not think.
-    None,
-    /// A model the catalog does not list.
-    Unknown,
-}
-
 /// The thinking `model` takes, by its id past a `models/` prefix. An id
 /// the catalog does not list is looked up as the model it versions: without
 /// a `-001` revision or a `-preview…`/`-exp…` tag. Failing that, or when
 /// its entry does not say which thinking controls it takes, its family
 /// decides ([`named_thinking`]).
-fn thinking<'f>(facts: &'f ModelFacts, model: &str) -> Thinking<'f> {
+fn thinking<'f>(facts: &'f ModelFacts, model: &str) -> &'f ReasoningSupport {
     let model = model.to_ascii_lowercase();
-    let model = model.strip_prefix("models/").unwrap_or(&model);
-    let lookup = |model: &str| facts.for_model(super::PROVIDER_NAME, model);
-    let Some(spec) = lookup(model).or_else(|| lookup(versioned_model(model)?)) else {
-        return named_thinking(model);
-    };
-    match &spec.reasoning {
-        ReasoningSupport::Listed {
-            levels,
-            budget: Some(range),
-            can_disable,
-            ..
-        } if levels.is_empty() => Thinking::Budget {
-            range: range.clone(),
-            can_disable: *can_disable,
-        },
-        ReasoningSupport::Listed {
-            levels,
-            can_disable,
-            ..
-        } => Thinking::Levels {
-            levels,
-            can_disable: *can_disable,
-        },
-        // A thinking row that lists no controls: its family decides, as for
-        // a model the catalog does not list.
-        ReasoningSupport::Unknown { .. } => named_thinking(model),
-        _ => Thinking::None,
+    let model = super::bare_model(&model);
+    let lookup = |id: &str| facts.for_model(super::PROVIDER_NAME, id);
+    match lookup(model).or_else(|| lookup(versioned_model(model)?)) {
+        Some(spec) if !matches!(spec.reasoning, ReasoningSupport::Unknown { .. }) => {
+            &spec.reasoning
+        }
+        _ => named_thinking(model),
     }
 }
 
-const LOW_TO_HIGH: &[Effort] = &[Effort::Low, Effort::Medium, Effort::High];
-const MINIMAL_TO_HIGH: &[Effort] = &[Effort::Minimal, Effort::Low, Effort::Medium, Effort::High];
+/// The families of ids the catalog does not list, by what the id starts
+/// with, and the built-in entry each thinks like.
+const FAMILIES: [(&str, &str); 11] = [
+    ("gemini-3.8-flash", "gemini-3.8-flash"),
+    ("gemini-3.7-flash", "gemini-3.7-flash"),
+    ("gemini-3.6-flash", "gemini-3.6-flash"),
+    ("gemini-3.5-flash", "gemini-3.5-flash"),
+    ("gemini-3.1-pro", "gemini-3.1-pro-preview"),
+    ("gemini-3.1-flash-lite", "gemini-3.1-flash-lite"),
+    ("gemini-3-flash-preview", "gemini-3-flash-preview"),
+    ("gemini-3-pro", "gemini-3-pro-preview"),
+    ("gemini-2.5-flash-lite", "gemini-2.5-flash-lite"),
+    ("gemini-2.5-flash", "gemini-2.5-flash"),
+    ("gemini-2.5-pro", "gemini-2.5-pro"),
+];
 
 /// The thinking of a model the catalog does not list, by the family its id
-/// starts with (`gemini-2.5-flash-latest`, a `-tts` variant): Gemini 3's
-/// levels, Gemini 2.5's budgets, no thinking before 2.5, and otherwise
-/// unknown.
-fn named_thinking(model: &str) -> Thinking<'static> {
-    let levels = |levels| Thinking::Levels {
-        levels,
-        can_disable: false,
-    };
-    match model {
-        id if id.starts_with("gemini-3.8-flash") || id.starts_with("gemini-3.7-flash") => {
-            levels(LOW_TO_HIGH)
-        }
-        id if id.starts_with("gemini-3.6-flash") || id.starts_with("gemini-3.5-flash") => {
-            levels(MINIMAL_TO_HIGH)
-        }
-        id if id.starts_with("gemini-3.1-pro") => levels(LOW_TO_HIGH),
-        id if id.starts_with("gemini-3.1-flash-lite")
-            || id.starts_with("gemini-3-flash-preview") =>
-        {
-            levels(MINIMAL_TO_HIGH)
-        }
-        id if id.starts_with("gemini-3-pro") => levels(&[Effort::Low, Effort::High]),
-        id if id.starts_with("gemini-2.5-flash-lite") => Thinking::Budget {
-            range: 512..=24_576,
-            can_disable: true,
-        },
-        id if id.starts_with("gemini-2.5-flash") => Thinking::Budget {
-            range: 0..=24_576,
-            can_disable: true,
-        },
-        id if id.starts_with("gemini-2.5-pro") => Thinking::Budget {
-            range: 128..=32_768,
-            can_disable: false,
-        },
-        _ => match super::completion::gemini_major(model) {
-            Some(major) if major < 2 || model.starts_with("gemini-2.0") => Thinking::None,
-            _ => Thinking::Unknown,
-        },
+/// starts with (`gemini-2.5-flash-latest`, a `-tts` variant); no thinking
+/// before 2.5, and otherwise unknown.
+fn named_thinking(model: &str) -> &'static ReasoningSupport {
+    let family = FAMILIES.iter().find(|(name, _)| model.starts_with(name));
+    if let Some((_, id)) = family
+        && let Some(spec) = ModelFacts::builtin().for_model(super::PROVIDER_NAME, id)
+    {
+        return &spec.reasoning;
+    }
+    match super::completion::gemini_major(model) {
+        Some(major) if major < 2 || model.starts_with("gemini-2.0") => &ReasoningSupport::None,
+        _ => &ReasoningSupport::Unknown { default: None },
     }
 }
 
@@ -164,7 +111,7 @@ impl Api {
         })
     }
 
-    fn reasoning(self, thinking: Thinking<'_>, reasoning: &Reasoning) -> Mapping {
+    fn reasoning(self, thinking: &ReasoningSupport, reasoning: &Reasoning) -> Mapping {
         let budget =
             |tokens: u32| self.config(json!({"thinkingConfig": {"thinkingBudget": tokens}}));
         let level = |effort: Effort| match self {
@@ -173,6 +120,9 @@ impl Api {
             }
             Self::Interactions => self.config(json!({"thinking_level": effort.as_str()})),
         };
+        // A model that lists levels takes those, whatever budget it lists.
+        let range = (thinking.budget())
+            .filter(|_| thinking.levels().is_some_and(|levels| levels.is_empty()));
         match reasoning {
             Reasoning::Off | Reasoning::Budget { .. } if matches!(self, Self::Interactions) => {
                 Mapping::unsupported(
@@ -180,14 +130,12 @@ impl Api {
                 )
             }
             Reasoning::Off => match thinking {
-                Thinking::Budget {
-                    can_disable: true, ..
-                } => budget(0),
-                Thinking::Levels {
-                    can_disable: true, ..
-                } => level(Effort::Minimal),
-                Thinking::None => Mapping::Omit("the model does not think"),
-                _ => Mapping::unsupported("this model cannot turn thinking off"),
+                ReasoningSupport::None => Mapping::Omit("the model does not think"),
+                _ if thinking.can_disable() != Some(true) => {
+                    Mapping::unsupported("this model cannot turn thinking off")
+                }
+                _ if range.is_some() => budget(0),
+                _ => level(Effort::Minimal),
             },
             Reasoning::Effort(Effort::XHigh)
                 if matches!(self, Self::GenerateContent(Route::Grpc)) =>
@@ -195,36 +143,37 @@ impl Api {
                 Mapping::unsupported("the gRPC proto has no `xhigh` thinking level")
             }
             Reasoning::Effort(effort) => match thinking {
-                Thinking::Levels { levels, .. } if levels.contains(effort) => level(*effort),
-                Thinking::Levels { .. } => Mapping::unsupported(format!(
-                    "this model has no `{}` thinking level",
-                    effort.as_str()
-                )),
-                Thinking::Budget { .. } | Thinking::None if matches!(self, Self::Interactions) => {
+                ReasoningSupport::Listed { levels, .. } if levels.contains(effort) => {
+                    level(*effort)
+                }
+                ReasoningSupport::Listed { .. } if range.is_none() => Mapping::unsupported(
+                    format!("this model has no `{}` thinking level", effort.as_str()),
+                ),
+                ReasoningSupport::Listed { .. } | ReasoningSupport::None
+                    if matches!(self, Self::Interactions) =>
+                {
                     Mapping::unsupported("this model takes no thinking level")
                 }
                 _ if matches!(effort, Effort::XHigh | Effort::Max) => {
                     Mapping::unsupported(UNLISTED_LEVEL)
                 }
-                Thinking::Budget { .. } => Mapping::unsupported(
+                ReasoningSupport::Listed { .. } => Mapping::unsupported(
                     "Gemini 2.5 takes a thinking budget, and rig has no effort-to-budget table",
                 ),
-                Thinking::None => Mapping::unsupported("the model does not think"),
-                Thinking::Unknown => level(*effort),
+                ReasoningSupport::None => Mapping::unsupported("the model does not think"),
+                ReasoningSupport::Unknown { .. } => level(*effort),
             },
-            Reasoning::Budget { tokens } => match thinking {
-                Thinking::Budget { range, .. } if !range.contains(tokens) => {
-                    Mapping::unsupported(format!(
-                        "this model takes a thinking budget from {} to {}",
-                        range.start(),
-                        range.end()
-                    ))
-                }
-                Thinking::Budget { .. } | Thinking::Unknown => budget(*tokens),
-                Thinking::Levels { .. } => {
+            Reasoning::Budget { tokens } => match (range, thinking) {
+                (Some(range), _) if !range.contains(tokens) => Mapping::unsupported(format!(
+                    "this model takes a thinking budget from {} to {}",
+                    range.start(),
+                    range.end()
+                )),
+                (Some(_), _) | (_, ReasoningSupport::Unknown { .. }) => budget(*tokens),
+                (_, ReasoningSupport::Listed { .. }) => {
                     Mapping::unsupported("this model takes a thinking level, not a budget")
                 }
-                Thinking::None => Mapping::unsupported("the model does not think"),
+                (_, ReasoningSupport::None) => Mapping::unsupported("the model does not think"),
             },
         }
     }

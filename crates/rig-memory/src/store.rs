@@ -305,6 +305,32 @@ pub fn check_log_name(name: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// What a database store writes before each name of the session `id`, so
+/// many sessions share its tables. No name a store takes holds a backslash,
+/// so none falls in another session's keys.
+///
+/// ```
+/// use rig_memory::session_prefix;
+///
+/// assert_eq!(session_prefix("s1").unwrap(), r"\s1/");
+/// assert!(session_prefix("a/b").is_err());
+/// assert!(session_prefix("s\0").is_err());
+/// ```
+///
+/// # Errors
+///
+/// [`io::ErrorKind::InvalidInput`] when `id` is not a log name
+/// ([`check_log_name`]) or contains NUL.
+pub fn session_prefix(id: impl Into<String>) -> io::Result<String> {
+    let id = id.into();
+    check_log_name(&id)?;
+    if id.contains('\0') {
+        let why = format!("NUL in session ID {id:?}");
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+    }
+    Ok(format!("\\{id}/"))
+}
+
 /// The longest name, in bytes, [`check_new_log_name`] allows: with its
 /// file's extension it fits the 255 bytes every disk allows a file name.
 pub const MAX_NEW_LOG_NAME: usize = 200;

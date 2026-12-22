@@ -247,17 +247,6 @@ pub(crate) fn validate_qwen3_config(
             ("vocab_size", config.vocab_size, 151_936),
         ],
     )?;
-    if !config
-        .num_attention_heads
-        .is_multiple_of(config.num_key_value_heads)
-        || !config.head_dim.is_multiple_of(2)
-    {
-        return Err(CandleError::InvalidConfigurationValue {
-            field: "attention dimensions",
-            reason: "Qwen3 attention heads must divide KV heads and head_dim must be even"
-                .to_string(),
-        });
-    }
     let expected = gguf_requirements(definition)?;
     if config.hidden_act != "silu"
         || config.attention_bias

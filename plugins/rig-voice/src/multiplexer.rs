@@ -467,8 +467,9 @@ pub(crate) fn install_bar(app: &mut App) {
     let prefix = keys.prefix.as_deref().unwrap_or("ctrl+b");
     let parsed = match prefix.is_empty() {
         true => None,
-        false => match prefix.parse::<rig_tui::Keys>() {
-            Ok(keys) => keys.presses().first().copied(),
+        // One key: the next one is the command.
+        false => match prefix.parse::<rig_tui::KeyPress>() {
+            Ok(press) => Some(press),
             Err(why) => {
                 let said = format!("multiplexer.prefix: {why}");
                 app.world_mut().write_message(Notice::error(None, said));

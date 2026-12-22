@@ -286,8 +286,8 @@ pub fn add_view(app: &mut App) {
         .add_observer(clipboard::type_pasted)
         .add_observer(clipboard::warn_copy_missed)
         .add_observer(render::redraw_on_remove)
-        .add_observer(render::redraw_on_hint_disabled)
-        .add_observer(render::redraw_on_hint_enabled)
+        .add_observer(render::redraw_on_hint::<Add<bevy_ecs::entity_disabling::Disabled>>)
+        .add_observer(render::redraw_on_hint::<Remove<bevy_ecs::entity_disabling::Disabled>>)
         .add_systems(
             Startup,
             (

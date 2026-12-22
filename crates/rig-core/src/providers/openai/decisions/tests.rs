@@ -470,3 +470,16 @@ fn a_returned_label_must_name_the_level_at_its_position() {
     let refused = super::decode_response(&refused).expect("a refusal");
     assert!(refused.checked(Some(&labelled), None).is_ok());
 }
+
+#[test]
+fn a_null_reason_does_not_hide_the_message() {
+    for refusal in [
+        json!({"type": "refusal", "reason": null, "message": "policy"}),
+        json!({"refusal": {"reason": null, "message": "policy"}}),
+    ] {
+        let response = decode_response(json!({"answers": [refusal]})).expect("decodes");
+        let answer = response.answers.first().expect("an answer");
+        let kept = matches!(answer, Answer::Refusal { reason: Some(s), .. } if s == "policy");
+        assert!(kept, "{refusal}");
+    }
+}

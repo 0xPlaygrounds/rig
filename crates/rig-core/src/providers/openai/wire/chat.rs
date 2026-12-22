@@ -822,8 +822,9 @@ impl crate::completion::ReplayTarget for Chat {
         }
     }
 
-    fn encodes(&self, _model: &str, media: crate::completion::Media<'_>) -> bool {
-        Route::Chat.encodes(&self.provider.dialect, media)
+    fn encodes(&self, model: &str, media: crate::completion::Media<'_>) -> bool {
+        let dialect = &self.provider.dialect;
+        Route::Chat.encodes(dialect, media, self.facts.reads_video(dialect.name, model))
     }
 
     /// A `call|item` id joins its sanitized halves with `_`, ending a result

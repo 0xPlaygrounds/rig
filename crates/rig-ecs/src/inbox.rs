@@ -662,10 +662,10 @@ pub(crate) fn settle_unsent(
 ) {
     let mut unsent: Vec<_> = unsent.iter().collect();
     unsent.sort_unstable_by_key(|(_, effect, ..)| effect.id());
-    let mut typed: HashMap<Entity, Vec<&str>> = HashMap::new();
+    let mut typed: HashMap<Entity, Vec<String>> = HashMap::new();
     for (agent, Unanswered(texts)) in &unanswered {
         commands.entity(agent).try_remove::<Unanswered>();
-        let texts = texts.iter().map(|text| text.trim());
+        let texts = texts.iter().map(|text| text.trim().to_owned());
         typed.entry(agent).or_default().extend(texts);
     }
     for (entity, _, message, &ForAgent(agent), decision) in unsent {
@@ -681,7 +681,8 @@ pub(crate) fn settle_unsent(
             commands
                 .entity(entity)
                 .try_insert_if_new(Outcome::custom("recalled"));
-            typed.entry(agent).or_default().push(message.text().trim());
+            let text = message.joined_text().trim().to_owned();
+            typed.entry(agent).or_default().push(text);
         } else {
             deliver(
                 agent,

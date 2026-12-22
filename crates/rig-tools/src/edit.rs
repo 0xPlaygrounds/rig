@@ -770,12 +770,19 @@ fn alike(one: &str, other: &str) -> f64 {
 /// whitespace and typographic punctuation evened out. A loose match must be
 /// the only one; `replace_all` takes exact matches only.
 fn locate(text: &str, old: &str, replace_all: bool) -> Result<Found, Miss> {
-    let mut exact = memchr::memmem::find_iter(text.as_bytes(), old.as_bytes()).peekable();
-    if exact.peek().is_some() {
+    let find = memchr::memmem::Finder::new(old);
+    if find.find(text.as_bytes()).is_some() {
         let starts = if replace_all {
-            exact.collect()
+            find.find_iter(text.as_bytes()).collect()
         } else {
-            vec![unique(exact, Some(text))?]
+            // Places may overlap, such as `}\n}` in `}\n}\n}`.
+            let mut from = 0;
+            let places = std::iter::from_fn(|| {
+                let at = from + find.find(text.as_bytes().get(from..)?)?;
+                from = at + 1;
+                Some(at)
+            });
+            vec![unique(places, Some(text))?]
         };
         return Ok(Found {
             starts,

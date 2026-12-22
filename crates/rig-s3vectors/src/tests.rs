@@ -47,3 +47,16 @@ fn extension_operators_build_the_documented_filter_shapes() {
         })
     );
 }
+
+/// S3Vectors gives distances: the closest matches are the smallest.
+#[test]
+fn a_threshold_keeps_the_closest_matches() {
+    let kept = |threshold| {
+        let distances = [0.0, 0.2, 0.5, 1.4];
+        let kept = distances.into_iter().filter(|d| reaches(*d, threshold));
+        kept.collect::<Vec<_>>()
+    };
+    assert_eq!(kept(Some(0.5)), [0.0, 0.2, 0.5]);
+    assert_eq!(kept(Some(-0.1)), [0.0; 0]);
+    assert_eq!(kept(None), [0.0, 0.2, 0.5, 1.4]);
+}

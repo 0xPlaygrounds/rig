@@ -236,8 +236,18 @@ impl Plugin for VoicePlugin {
         }
         let settings = app.world().resource::<VoiceSettings>().clone();
         let key = settings.key.as_deref().unwrap_or(DEFAULT_KEY);
-        let keys = key.parse::<Keys>().or_else(|_| DEFAULT_KEY.parse::<Keys>());
+        let keys = key.parse::<Keys>();
+        if let Err(why) = &keys {
+            let why = format!("voice.key: {why}; use /voice, or set another key");
+            app.world_mut().write_message(Notice::error(None, why));
+        }
         if let Ok(keys) = keys {
+            // Said once, when the app starts.
+            let hint = match key {
+                DEFAULT_KEY => "Ctrl+T voice",
+                key => format!("{key} voice").leak(),
+            };
+            app.add_key_hint(KeyHint::new(hint, 4));
             let binding = KeyBinding::new(keys, "Voice: open or close the microphone");
             app.add_key_binding(
                 binding,
@@ -246,7 +256,6 @@ impl Plugin for VoicePlugin {
                 },
             );
         }
-        app.add_key_hint(KeyHint::new("Ctrl+T voice", 4));
         app.init_resource::<VoiceWanted>()
             .init_resource::<VoiceTuning>()
             .init_resource::<Live>()
@@ -357,13 +366,16 @@ fn reconcile(world: &mut World) {
     let settings = world.resource::<VoiceSettings>().clone();
     let settings = world.resource::<VoiceTuning>().over(settings);
     let named = wanted.provider.as_deref().or(settings.provider.as_deref());
-    let provider = named.and_then(Provider::named).unwrap_or(Provider::OpenAi);
+    let provider = named.map_or(Ok(Provider::OpenAi), |name| {
+        Provider::named(name)
+            .ok_or_else(|| format!("no provider is called `{name}`; use openai, gemini or xai"))
+    });
     let running = world
         .resource::<Live>()
         .session
         .as_ref()
         .map(|(provider, _)| *provider);
-    if running.is_some() && (!wanted.open || running != Some(provider)) {
+    if running.is_some() && (!wanted.open || running != provider.as_ref().ok().copied()) {
         let mut live = world.resource_mut::<Live>();
         (live.session, live.phase) = (None, Phase::Off);
         return;
@@ -371,12 +383,16 @@ fn reconcile(world: &mut World) {
     if !wanted.open || running.is_some() {
         return;
     }
+    let agent = world.resource::<ShownAgent>().0;
+    let provider = match provider {
+        Ok(provider) => provider,
+        Err(why) => return refuse(world, agent, why),
+    };
     let model = match provider {
         Provider::OpenAi => &settings.openai_model,
         Provider::Gemini => &settings.gemini_model,
         Provider::Xai => &settings.xai_model,
     };
-    let agent = world.resource::<ShownAgent>().0;
     let home = world.resource::<RigHome>().0.root().to_path_buf();
     // The session's own files, where it has a directory.
     let paths = world.get_resource::<SessionPaths>();
@@ -455,14 +471,16 @@ fn reconcile(world: &mut World) {
             live.questions.clear();
             live.trace = trace;
         }
-        Err(why) => {
-            world.resource_mut::<VoiceWanted>().open = false;
-            world
-                .resource_mut::<VoiceLog>()
-                .push(Kind::Error, why.clone());
-            world.write_message(Notice::error(agent, format!("Voice: {why}.")));
-        }
+        Err(why) => refuse(world, agent, why),
     }
+}
+
+/// Leaves the microphone closed and says why.
+fn refuse(world: &mut World, agent: Option<Entity>, why: String) {
+    world.resource_mut::<VoiceWanted>().open = false;
+    let notice = Notice::error(agent, format!("Voice: {why}."));
+    world.resource_mut::<VoiceLog>().push(Kind::Error, why);
+    world.write_message(notice);
 }
 
 /// Takes what the session tells: logs what was heard and said, and does

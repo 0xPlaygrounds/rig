@@ -16,10 +16,10 @@ use serde_json::Value;
 
 use crate::AgentPlugin;
 use crate::agent::{
-    Agent, AgentId, CallOf, Conversation, LastUsage, Notice, NoticeLevel, Partial, StopTurn,
-    SystemPrompt, ToolAccess, Turn, TurnFailure, TurnOf, TurnOutcome,
+    Agent, AgentId, CallOf, Conversation, LastUsage, Notice, NoticeLevel, Partial, RunTools,
+    StopTurn, SystemPrompt, ToolAccess, Turn, TurnFailure, TurnOf, TurnOutcome,
 };
-use crate::inbox::{Deliver, DeliveryMode, Incoming, Recalled, Unsent};
+use crate::inbox::{Deliver, DeliveryMode, Incoming, MessagePart, Recalled, Unsent};
 use crate::model::{Connection, ModelChoice, ReasoningSetting};
 use crate::restore::{CarryOn, Interrupted, Restored};
 use crate::retry::Verdict;
@@ -877,6 +877,17 @@ fn restart_after(
     let marks = aside_kinds(&mut app);
     assert!(!marks.iter().any(|kind| kind == "rig.call"), "{said}");
     (app, said, store)
+}
+
+/// What a call did before the crash is what the model reads, also when its
+/// tool is not there after the restart.
+#[test]
+fn a_restart_without_the_tool_keeps_the_result_it_gave() {
+    let (_, said, _) = restart_after_crash(|app| {
+        app.insert_resource(RunTools::new(["wait"]));
+    });
+    assert!(said.contains("touched"), "{said}");
+    assert!(said.contains(&interrupted()), "{said}");
 }
 
 #[test]
@@ -1990,6 +2001,25 @@ fn a_message_waiting_for_a_model_call_a_crash_cut_comes_back_to_the_user() {
     let mut app = assert_recalled(&store, &model, &["also the docs"]);
     assert!(!said(&mut app).contains("also the docs"));
     assert_eq!(model.request_count(), 0);
+}
+
+/// A message in parts, as an editor sends one, comes back whole.
+#[test]
+fn a_message_in_parts_comes_back_with_all_its_text() {
+    let store = MemoryStore::default();
+    let (mut app, agent) = need!(start_halfway(&store));
+    let mut steer = Incoming::new("also the docs", DeliveryMode::Steer);
+    steer.parts.push(MessagePart::Text("and the tests".into()));
+    let message = app.world_mut().spawn((steer, ForAgent(agent))).id();
+    assert!(run_until(&mut app, |world| {
+        world.get::<Started>(message).is_some()
+    }));
+    drop(app);
+    drop(assert_recalled(
+        &store,
+        &empty_model(),
+        &["also the docs\nand the tests"],
+    ));
 }
 
 #[test]

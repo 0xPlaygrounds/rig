@@ -13,17 +13,9 @@ use crate::completion::history::declares_tools;
 use crate::completion::options::{Mapping, OptionFields, OptionMap, OptionPolicy};
 use crate::completion::{CacheRetention, CompletionRequest, Effort, Reasoning, ServiceTier};
 use crate::message::ToolChoice;
-use crate::providers::minimax::{Family as MiniMaxFamily, family as minimax_family};
+use crate::providers::minimax::{Family as MiniMaxFamily, family as minimax_family, takes_effort};
 
 use super::wire::Messages;
-
-/// The models fast mode runs on.
-const FAST_MODELS: &[&str] = &[
-    super::completion::CLAUDE_FABLE_5_2,
-    super::completion::CLAUDE_OPUS_5_5,
-    super::completion::CLAUDE_OPUS_5,
-    super::completion::CLAUDE_OPUS_4_8,
-];
 
 /// The provider fields Anthropic's own API refuses for `request`: `top_k`
 /// on a model that fixes its sampling, and fast mode on a listed model that
@@ -41,12 +33,9 @@ pub(super) fn claude_refused_fields(
         refused.push(("top_k", "this model does not take `top_k`".to_owned()));
     }
     if fields.get("speed").and_then(Value::as_str) == Some("fast")
-        && !FAST_MODELS.contains(&spec.id.as_str())
+        && !spec.details.modes.contains_key("fast")
     {
-        refused.push((
-            "speed",
-            "fast mode runs on Claude Fable 5.2, Opus 5.5, Opus 5 and Opus 4.8 only".to_owned(),
-        ));
+        refused.push(("speed", "this model does not offer fast mode".to_owned()));
     }
     refused
 }
@@ -176,7 +165,7 @@ fn stop_sequences(stop: &[String]) -> Mapping {
 // `Quirks::option_policy` names.
 pub(super) static ANTHROPIC: OptionPolicy<Messages> = OptionPolicy(anthropic);
 pub(super) static MINIMAX: OptionPolicy<Messages> =
-    OptionPolicy(|wire, _, fields| minimax(&wire.model, fields));
+    OptionPolicy(|wire, _, fields| minimax(wire, fields));
 pub(super) static XIAOMIMIMO: OptionPolicy<Messages> =
     OptionPolicy(|_, request, fields| xiaomimimo(request, fields));
 pub(super) static OLLAMA: OptionPolicy<Messages> = OptionPolicy(|_, _, fields| ollama(fields));
@@ -189,6 +178,14 @@ pub(super) static GATEWAY: OptionPolicy<Messages> = OptionPolicy(|_, _, fields| 
         fields,
         "no option mapping is known for this Messages-format provider",
     )
+});
+
+/// OpenCode's gateways: a gateway's, but for the effort levels the catalog
+/// lists for a model there.
+pub(super) static OPENCODE: OptionPolicy<Messages> = OptionPolicy(|wire, request, fields| {
+    (GATEWAY.0)(wire, request, fields).with_listed_effort(wire, fields, |spec, effort| {
+        claude_reasoning(Some(spec), &effort.into(), None)
+    })
 });
 
 /// Anthropic's own API (section 2.1 of `TYPED_OPTIONS.md`).
@@ -242,10 +239,10 @@ fn anthropic(wire: &Messages, request: &CompletionRequest, fields: OptionFields<
     }
 }
 
-/// MiniMax's Messages endpoint: block-level cache markers, and reasoning
-/// only on the M3 models.
-fn minimax(model: &str, fields: OptionFields<'_>) -> OptionMap {
-    let family = minimax_family(model);
+/// MiniMax's Messages endpoint: block-level cache markers, thinking off only
+/// on M3, and the effort levels the model takes.
+fn minimax(wire: &Messages, fields: OptionFields<'_>) -> OptionMap {
+    let family = minimax_family(&wire.model);
     OptionMap {
         reasoning: Mapping::of(fields.reasoning, |reasoning| match reasoning {
             Reasoning::Off if family == MiniMaxFamily::M3 => {
@@ -255,7 +252,7 @@ fn minimax(model: &str, fields: OptionFields<'_>) -> OptionMap {
             Reasoning::Effort(Effort::Minimal) => {
                 Mapping::unsupported("MiniMax has no `minimal` effort level")
             }
-            Reasoning::Effort(effort) if family == MiniMaxFamily::M31Flash => {
+            Reasoning::Effort(effort) if takes_effort(&wire.facts, &wire.model, effort) => {
                 Mapping::Send(json!({"output_config": {"effort": effort.as_str()}}))
             }
             Reasoning::Effort(_) => Mapping::unsupported("this model takes no effort level"),
@@ -271,12 +268,9 @@ fn minimax(model: &str, fields: OptionFields<'_>) -> OptionMap {
             }
         }),
         cache_mode: Mapping::no_cache_mode(fields.cache_mode),
-        service_tier: Mapping::of(fields.service_tier, |tier| match tier {
-            ServiceTier::Default => Mapping::Send(json!({"service_tier": "standard"})),
-            ServiceTier::Priority => Mapping::Send(json!({"service_tier": "priority"})),
-            ServiceTier::Auto | ServiceTier::Flex => {
-                Mapping::unsupported("MiniMax takes only the standard and priority tiers")
-            }
+        service_tier: Mapping::of(fields.service_tier, |tier| {
+            let refusal = "MiniMax takes only the standard and priority tiers";
+            crate::providers::minimax::service_tier(family, tier, refusal)
         }),
         verbosity: Mapping::refuse(fields.verbosity, "MiniMax has no verbosity setting"),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |parallel| match parallel {

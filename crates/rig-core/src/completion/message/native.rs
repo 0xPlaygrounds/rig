@@ -167,26 +167,15 @@ impl Fingerprint {
     /// JSON object inside must already be canonical (wrapped in
     /// [`Canonical`], or with sorted keys and no floats).
     pub(crate) fn of_canonical(value: &impl Serialize) -> Self {
-        let mut hash = Fnv(FNV_OFFSET);
-        let _ = serde_json::to_writer(&mut hash, value);
-        Self(hash.0)
-    }
-}
-
-/// FNV-1a over the bytes written to it.
-struct Fnv(u64);
-
-impl std::io::Write for Fnv {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        for &byte in bytes {
-            self.0 ^= u64::from(byte);
-            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+        // FNV-1a over the bytes, those before a failure included.
+        let mut hash = FNV_OFFSET;
+        let _ = crate::json_utils::visit_json(value, |bytes| {
+            for &byte in bytes {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        });
+        Self(hash)
     }
 }
 

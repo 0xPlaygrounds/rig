@@ -133,3 +133,25 @@ fn the_instruction_asks_for_a_transcript_not_a_translation() {
     assert!(instruction.starts_with("Transcribe "), "{instruction}");
     assert!(!instruction.contains("Translate"), "{instruction}");
 }
+
+#[test]
+fn the_callers_content_type_outranks_the_filename() {
+    let wire = Transcriptions {
+        provider: crate::providers::gemini::GeminiConfig::new("test-key"),
+        model: GEMINI_3_FLASH_PREVIEW.to_owned(),
+    };
+    for (content_type, filename, expected) in [
+        (Some("audio/wav"), "audio.mp3", "audio/wav"),
+        (Some("audio/ogg"), "file", "audio/ogg"),
+        (None, "audio.mp3", "audio/mpeg"),
+        (None, "file", "audio/mpeg"),
+    ] {
+        let mut request = transcription_request();
+        request.content_type = content_type.map(str::to_owned);
+        request.filename = filename.to_owned();
+        let encoded = wire.encode(request, Mode::Unary).expect("encodes");
+        let body = crate::test_utils::json_body(&encoded.request);
+        let sent = &body["contents"][0]["parts"][0]["inlineData"]["mimeType"];
+        assert_eq!(sent, expected, "{content_type:?} {filename}");
+    }
+}

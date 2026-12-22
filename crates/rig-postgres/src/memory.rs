@@ -27,7 +27,9 @@ use rig_core::{
     conversation::Conversation,
     wasm_compat::{WasmCompatSend, WasmCompatSync},
 };
-use rig_memory::{AsyncStore, LogWriteError, SessionError, check_log_name, check_name, save_async};
+use rig_memory::{
+    AsyncStore, LogWriteError, SessionError, check_log_name, check_name, save_async, session_prefix,
+};
 use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction};
 use tokio::sync::{Mutex, MutexGuard};
 
@@ -81,15 +83,7 @@ impl PostgresSessionStore {
     ///
     /// When the database cannot be reached or the tables cannot be made.
     pub async fn open(pool: PgPool) -> io::Result<Self> {
-        let (made,): (bool,) = sqlx::query_as(
-            "SELECT count(*) = 3 FROM pg_catalog.pg_tables
-             WHERE schemaname = current_schema()
-             AND tablename IN ('rig_memory_logs', 'rig_memory_log_chunks', 'rig_memory_files')",
-        )
-        .fetch_one(&pool)
-        .await
-        .map_err(io::Error::other)?;
-        if !made {
+        if !Self::has_tables(&pool).await? {
             let mut tx = pool.begin_with(BEGIN).await.map_err(io::Error::other)?;
             sqlx::raw_sql(SCHEMA)
                 .execute(&mut *tx)
@@ -100,6 +94,24 @@ impl PostgresSessionStore {
         Ok(Self { pool, prefix: None })
     }
 
+    /// Whether the store's tables are all in the current schema, so
+    /// [`open`](Self::open) would make none.
+    ///
+    /// # Errors
+    ///
+    /// When the database cannot be reached.
+    pub async fn has_tables(pool: &PgPool) -> io::Result<bool> {
+        let (made,): (bool,) = sqlx::query_as(
+            "SELECT count(*) = 3 FROM pg_catalog.pg_tables
+             WHERE schemaname = current_schema()
+             AND tablename IN ('rig_memory_logs', 'rig_memory_log_chunks', 'rig_memory_files')",
+        )
+        .fetch_one(pool)
+        .await
+        .map_err(io::Error::other)?;
+        Ok(made)
+    }
+
     /// Shares this database connection but selects the named session instead.
     /// Calling this on a scoped store selects a sibling, not a nested scope.
     /// The unscoped store retains the original, unprefixed keys.
@@ -108,17 +120,8 @@ impl PostgresSessionStore {
     ///
     /// `InvalidInput` if the session ID is not a log name or contains NUL.
     pub fn session(&self, session_id: impl Into<String>) -> io::Result<Self> {
-        let id = session_id.into();
-        check_log_name(&id)?;
-        if id.contains('\0') {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("NUL in session ID {id:?}"),
-            ));
-        }
-        // A backslash is forbidden in every public name, including legacy nested files.
         Ok(Self {
-            prefix: Some(format!("\\{id}/")),
+            prefix: Some(session_prefix(session_id)?),
             pool: self.pool.clone(),
         })
     }

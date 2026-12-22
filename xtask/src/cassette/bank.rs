@@ -175,18 +175,19 @@ pub(crate) fn run(root: &Path, args: &[String]) -> Result<(), String> {
     let pinned = pin(&dir, &cassettes, &candidates)?;
     // An entry whose fixture is gone is still a real recording; what the
     // bank reads off it is read again.
+    let reread = |kept: &Entry| {
+        entry(
+            &kept.provider,
+            &kept.encoder,
+            &kept.then.exchange(),
+            kept.source.clone(),
+        )
+    };
     candidates.extend(
         committed
             .iter()
             .filter(|kept| !source_exists(&cassettes, &kept.source))
-            .map(|kept| {
-                entry(
-                    &kept.provider,
-                    &kept.encoder,
-                    &kept.then.exchange(),
-                    kept.source.clone(),
-                )
-            }),
+            .map(reread),
     );
     for (fixture, script) in committed_scripts {
         if !cassettes.join(&fixture).is_file() {
@@ -196,14 +197,7 @@ pub(crate) fn run(root: &Path, args: &[String]) -> Result<(), String> {
     // A re-recorded fixture can stop giving a key a kept script still names;
     // the committed reply that gave it is still a real recording.
     let stranded: Vec<Entry> = stranded(&committed, &candidates, &scripts)
-        .map(|kept| {
-            entry(
-                &kept.provider,
-                &kept.encoder,
-                &kept.then.exchange(),
-                kept.source.clone(),
-            )
-        })
+        .map(reread)
         .collect();
     candidates.extend(stranded);
     let bank = build(candidates);

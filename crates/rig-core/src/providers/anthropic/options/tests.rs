@@ -281,6 +281,56 @@ fn catalog_and_reasoning_matrix() {
     }
 }
 
+/// As on MiniMax's other wires, a model takes the efforts its catalog entry
+/// lists, and `encode` alone refuses any other.
+#[test]
+fn a_minimax_model_takes_the_efforts_its_entry_lists() {
+    let effort = |level: Effort| request(opts().reasoning(level));
+    let refuses = |wire: &Messages, level| wire.encode(effort(level), Mode::Unary).is_err();
+    for model in [
+        "MiniMax-M4",
+        "MiniMax-M4-Highspeed",
+        "MiniMax-M3.1-unlisted",
+    ] {
+        let wire = gateway(&MINIMAX, model);
+        let body = unary_ok(&wire, effort(Effort::XHigh));
+        assert_eq!(body["output_config"]["effort"], "xhigh", "{model}");
+        assert!(refuses(&wire, Effort::Minimal), "{model}");
+        let tier = |tier| request(opts().service_tier(tier));
+        assert!(
+            unary_ok(&wire, tier(ServiceTier::Default))
+                .get("service_tier")
+                .is_none()
+        );
+        assert_eq!(
+            refused(unary(&wire, tier(ServiceTier::Priority))),
+            "service_tier"
+        );
+    }
+    let m3 = gateway(&MINIMAX, "MiniMax-M3");
+    let body = unary_ok(&m3, request(opts().service_tier(ServiceTier::Priority)));
+    assert_eq!(body["service_tier"], "priority");
+    assert!(!refuses(&gateway(&MINIMAX, "DeepSeek-Flash"), Effort::High));
+    for model in ["MiniMax-M3", "MiniMax-M5-unlisted"] {
+        assert!(refuses(&gateway(&MINIMAX, model), Effort::High), "{model}");
+    }
+    let only_high = {
+        let vendor = crate::providers::registry::ProviderId::catalog("minimax");
+        let mut spec =
+            crate::catalog::ModelSpec::new(vendor.expect("a catalog provider"), "MiniMax-M4");
+        spec.reasoning = crate::catalog::ReasoningSupport::Listed {
+            levels: vec![Effort::High],
+            budget: None,
+            can_disable: false,
+            default: None,
+        };
+        crate::catalog::ModelFacts::new(spec)
+    };
+    let narrow = gateway(&MINIMAX, "MiniMax-M4").with_facts(only_high);
+    assert!(!refuses(&narrow, Effort::High));
+    assert!(refuses(&narrow, Effort::Low));
+}
+
 #[test]
 fn the_remaining_options_take_their_documented_cells() {
     let w = wire(CLAUDE_OPUS_4_6);
@@ -422,6 +472,34 @@ fn output_config_thinking_and_passthrough_merging() {
         streamed["output_config"]["format"]["schema"]["type"],
         "object"
     );
+}
+
+/// OpenCode's Messages models take the efforts the catalog lists for them
+/// there, spelled as each model takes them.
+#[test]
+fn opencode_takes_the_efforts_its_own_entries_list() {
+    use crate::providers::anthropic::wire::{Dialect, OPENCODE, OPENCODE_GO, compatible};
+    let effort = |level: Effort| request(opts().reasoning(level));
+    let refuses = |wire: &Messages, options| wire.encode(request(options), Mode::Unary).is_err();
+    let opus = gateway(&OPENCODE, CLAUDE_OPUS_5_6);
+    let body = unary_ok(&opus, effort(Effort::High));
+    assert_eq!(body["thinking"]["type"], "adaptive");
+    assert_eq!(body["output_config"]["effort"], "high");
+    let qwen = gateway(&OPENCODE_GO, "qwen3.8-flash");
+    let body = unary_ok(&qwen, effort(Effort::Low));
+    assert_eq!(body["output_config"]["effort"], "low");
+    assert!(body.get("thinking").is_none(), "{body}");
+
+    assert!(refuses(&qwen, opts().reasoning(Effort::High)));
+    assert!(refuses(&opus, opts().reasoning(Reasoning::Off)));
+    assert!(refuses(
+        &opus,
+        opts().reasoning(Reasoning::Budget { tokens: 2048 })
+    ));
+    assert!(refuses(&opus, opts().reasoning(Effort::High).top_p(0.5)));
+    const NAMESAKE: Dialect = compatible("opencode", "https://proxy.example", "KEY", None);
+    let proxied = gateway(&NAMESAKE, CLAUDE_OPUS_5_6);
+    assert!(refuses(&proxied, opts().reasoning(Effort::High)));
 }
 
 #[test]
@@ -567,4 +645,29 @@ fn dialect_and_gateway_option_policies() {
         .pointer("/output_config/format")
         .is_some()
     );
+}
+
+/// Fast mode follows the catalog, a caller's own entry included. Anthropic
+/// no longer offers it on Claude Opus 4.8.
+#[test]
+fn fast_mode_is_offered_where_the_catalog_lists_it() {
+    let fast = serde_json::Map::from_iter([("speed".to_owned(), json!("fast"))]);
+    let refused =
+        |wire: &Messages| !claude_refused_fields(wire, &request(opts()), &fast).is_empty();
+    let listed: Vec<_> = crate::catalog::Catalog::builtin()
+        .iter()
+        .filter(|spec| spec.provider.vendor() == "anthropic")
+        .collect();
+    let offered = |spec: &crate::catalog::ModelSpec| spec.details.modes.contains_key("fast");
+    assert!(listed.iter().any(|spec| offered(spec)));
+    for spec in &listed {
+        assert_eq!(refused(&wire(&spec.id)), !offered(spec), "{}", spec.id);
+    }
+
+    let mut spec = listed[0].clone();
+    for modes in [vec![], vec![("fast".to_owned(), Default::default())]] {
+        spec.details.modes = modes.into_iter().collect();
+        let bound = wire(&spec.id).with_facts(crate::catalog::ModelFacts::new(spec.clone()));
+        assert_eq!(refused(&bound), !offered(&spec));
+    }
 }

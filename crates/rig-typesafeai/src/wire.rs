@@ -327,12 +327,7 @@ fn check_mass(probabilities: &BTreeMap<String, f64>) -> Result<(f64, bool), Prov
 }
 
 fn scrubbed_jev_json_error(error: serde_json::Error) -> ProviderError {
-    let category = match error.classify() {
-        serde_json::error::Category::Io => "io",
-        serde_json::error::Category::Syntax => "syntax",
-        serde_json::error::Category::Data => "data",
-        serde_json::error::Category::Eof => "eof",
-    };
+    let category = rig_core::json_utils::json_error_category(&error);
     ProviderError::Response(format!(
         "jev decode error ({category} at line {} column {})",
         error.line(),

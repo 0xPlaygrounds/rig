@@ -168,39 +168,28 @@ mod plugin {
                     (&settings.codex, &["debug", "models"]),
                     (&settings.muse, &["exec", "--list-models"]),
                 ];
-                let ([grok_out, agy_out, codex_out, muse_out], copilot_models, claude_models) =
+                let model_probes: [(&Path, fn(&Processes, &Path, &Path, Duration) -> Vec<Listed>);
+                    2] = [
+                    (&settings.copilot, crate::copilot::discover_models),
+                    (&settings.claude, crate::claude::discover_models),
+                ];
+                let ([grok_out, agy_out, codex_out, muse_out], [copilot_models, claude_models]) =
                     std::thread::scope(|scope| {
                         let handles = cli_probes.map(|(program, args)| {
                             scope.spawn(|| listing(processes, program, args, scratch_root))
                         });
-                        let copilot_h = scope.spawn(|| {
-                            installed(&settings.copilot)
-                                .map(|program| {
-                                    crate::copilot::discover_models(
-                                        processes,
-                                        &program,
-                                        scratch_root,
-                                        LISTING,
-                                    )
-                                })
-                                .unwrap_or_default()
-                        });
-                        let claude_h = scope.spawn(|| {
-                            installed(&settings.claude)
-                                .map(|program| {
-                                    crate::claude::discover_models(
-                                        processes,
-                                        &program,
-                                        scratch_root,
-                                        LISTING,
-                                    )
-                                })
-                                .unwrap_or_default()
+                        let models = model_probes.map(|(program, probe)| {
+                            scope.spawn(move || {
+                                installed(program)
+                                    .map(|program| {
+                                        probe(processes, &program, scratch_root, LISTING)
+                                    })
+                                    .unwrap_or_default()
+                            })
                         });
                         (
                             handles.map(|handle| handle.join().unwrap_or_default()),
-                            copilot_h.join().unwrap_or_default(),
-                            claude_h.join().unwrap_or_default(),
+                            models.map(|handle| handle.join().unwrap_or_default()),
                         )
                     });
 

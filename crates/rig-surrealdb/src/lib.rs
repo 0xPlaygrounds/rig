@@ -141,6 +141,10 @@ where
 
 /// SurrealQL predicate over the matched record.
 ///
+/// A record [`InsertDocuments`] wrote has the fields `embedded_text`,
+/// `embedding` and `document`. The last is the document as one JSON string,
+/// so a condition on a field inside it matches none of those records.
+///
 /// Field names, text queries, and regex patterns are spliced in verbatim, so
 /// they must not carry untrusted input; values are rendered through SurrealDB's
 /// own SQL escaping.
@@ -286,10 +290,15 @@ where
             ""
         };
         let distance = format!("{}($vec, embedding)", self.distance_function);
+        let (threshold, limit) = (req.threshold().unwrap_or(0.), req.samples() as usize);
+        // Part of the query: bound as a value it would be a string, which
+        // is true for every record.
+        let filter = req.into_filter();
+        let filter = filter.map_or_else(|| "true".to_owned(), |filter| filter.0);
         let query = format!(
             "SELECT id{fields}, {distance} as distance \
              from type::table($tablename) \
-             where {distance} >= $threshold AND $filter \
+             where {distance} >= $threshold AND ({filter}) \
              order by distance desc LIMIT $limit"
         );
         let mut response = self
@@ -297,13 +306,8 @@ where
             .query(query.as_str())
             .bind(("vec", embedded_query))
             .bind(("tablename", self.documents_table.clone()))
-            .bind(("threshold", req.threshold().unwrap_or(0.)))
-            .bind(("limit", req.samples() as usize))
-            .bind((
-                "filter",
-                req.into_filter()
-                    .map_or_else(|| "true".to_owned(), |filter| filter.0),
-            ))
+            .bind(("threshold", threshold))
+            .bind(("limit", limit))
             .await
             .map_err(VectorStoreError::datastore)?;
         Ok(match P::COLUMNS {

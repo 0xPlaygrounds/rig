@@ -629,3 +629,25 @@ fn the_huggingface_sub_route_selects_the_provider_by_model_suffix() {
     raw_conflict.additional_params = Some(json!({"model": format!("{MODEL}:fastest")}));
     assert!(sent(&together, raw_conflict).is_err());
 }
+
+/// A local server usually runs without a key, and refuses an empty one.
+#[test]
+fn a_key_that_is_optional_may_be_unset() {
+    for dialect in [&dialects::LLAMACPP, &dialects::OLLAMA] {
+        let set = std::env::var(dialect.api_key_env).unwrap_or_default();
+        let config = OpenAIConfig::from_env_with(dialect).expect(dialect.name);
+        assert_eq!(
+            config.api_key.is_empty(),
+            set.is_empty(),
+            "{}",
+            dialect.name
+        );
+        let sent = auth_headers(&config);
+        assert_eq!(sent.contains_key("authorization"), !set.is_empty());
+    }
+    let missing = Dialect {
+        api_key_env: "RIG_TEST_A_KEY_NOBODY_SETS",
+        ..dialects::GROQ
+    };
+    assert!(OpenAIConfig::from_env_with(&missing).is_err());
+}

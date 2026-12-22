@@ -5,8 +5,9 @@
 
 use serde_json::Value;
 
-use super::{CacheMode, CacheRetention, Reasoning, ServiceTier, Verbosity};
-use crate::completion::CompletionRequest;
+use super::{CacheMode, CacheRetention, Effort, Reasoning, ServiceTier, Verbosity};
+use crate::catalog::ModelSpec;
+use crate::completion::{CompletionRequest, ReplayTarget};
 
 /// Every option but the policy, borrowed, as a wire's
 /// [`map_options`](crate::completion::ReplayTarget::map_options) reads it.
@@ -227,6 +228,27 @@ pub struct OptionMap {
 }
 
 impl OptionMap {
+    /// This map, answering an effort as the model's entry on the target's
+    /// own provider says: a level it lists is spelled by `spell`, and any
+    /// other is refused. An entry that lists no levels changes nothing.
+    pub(crate) fn with_listed_effort(
+        mut self,
+        target: &dyn ReplayTarget,
+        fields: OptionFields<'_>,
+        spell: impl FnOnce(&ModelSpec, Effort) -> Mapping,
+    ) -> Self {
+        let facts = target.facts();
+        let spec = facts.and_then(|facts| facts.for_model(target.provider(), target.model()));
+        if let Some(spec) = spec
+            && let Some(reasoning @ Reasoning::Effort(effort)) = fields.reasoning
+            && matches!(spec.reasoning.levels(), Some([_, ..]))
+        {
+            self.reasoning = (spec.reasoning.refusal(reasoning))
+                .map_or_else(|| spell(spec, *effort), Mapping::unsupported);
+        }
+        self
+    }
+
     /// Every option's name and answer, in field order.
     pub(super) fn into_slots(self) -> [(OptionName, Mapping); 10] {
         let OptionMap {

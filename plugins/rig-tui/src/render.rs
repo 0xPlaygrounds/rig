@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use bevy_ecs::change_detection::Tick;
 use bevy_ecs::entity_disabling::Disabled;
+use bevy_ecs::event::{EntityEvent, EventPattern};
 use bevy_ecs::prelude::*;
 use bevy_ecs::query::{Allow, SpawnDetails};
 use bevy_ecs::schedule::ScheduleLabel;
@@ -182,24 +183,13 @@ pub(crate) fn redraw_on_remove(
     redraw.write(RequestRedraw);
 }
 
-/// Redraws when a [`KeyHint`] is disabled at runtime.
-pub(crate) fn redraw_on_hint_disabled(
-    event: On<Add<Disabled>>,
+/// Redraws when a [`KeyHint`] is disabled or enabled again at runtime.
+pub(crate) fn redraw_on_hint<E: EventPattern<Event: EntityEvent>>(
+    event: On<E>,
     hints: Query<(), (With<KeyHint>, Allow<Disabled>)>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    if hints.contains(event.entity) {
-        redraw.write(RequestRedraw);
-    }
-}
-
-/// Redraws when a [`KeyHint`] is re-enabled at runtime.
-pub(crate) fn redraw_on_hint_enabled(
-    event: On<Remove<Disabled>>,
-    hints: Query<(), (With<KeyHint>, Allow<Disabled>)>,
-    mut redraw: MessageWriter<RequestRedraw>,
-) {
-    if hints.contains(event.entity) {
+    if hints.contains(event.event_target()) {
         redraw.write(RequestRedraw);
     }
 }

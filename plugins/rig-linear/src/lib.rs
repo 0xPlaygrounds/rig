@@ -566,7 +566,7 @@ impl Plugin for LinearPlugin {
                     sync_section.in_set(PrepareSystems::Input),
                     // Only removes `report_outcome` from subagent `ModelRequest.request.tools`,
                     // commuting with other `PrepareSystems::Edit` systems.
-                    hide_outcome_from_subagents
+                    main_agent_only(OUTCOME_TOOL)
                         .in_set(PrepareSystems::Edit)
                         .ambiguous_with(PrepareSystems::Edit),
                 ),
@@ -1075,28 +1075,6 @@ impl Linear {
         if let Some(url) = started.url {
             self.linked.insert(url.clone());
             commands.spawn(SessionLink::new(SESSION_LINK_LABEL, url));
-        }
-    }
-}
-
-/// Removes [`OUTCOME_TOOL`] from subagent model requests during
-/// [`PrepareSystems::Edit`] so only the main agent sees and invokes it.
-fn hide_outcome_from_subagents(
-    mut calls: Query<(&ForAgent, &mut ModelRequest), Added<Admitted>>,
-    agents: MainAgentQuery,
-) {
-    let main = main_agent(&agents);
-    for (for_agent, mut call) in &mut calls {
-        if main != Some(for_agent.0)
-            && call
-                .request
-                .tools
-                .iter()
-                .any(|tool| tool.name.as_str() == OUTCOME_TOOL)
-        {
-            call.request_mut()
-                .tools
-                .retain(|tool| tool.name.as_str() != OUTCOME_TOOL);
         }
     }
 }

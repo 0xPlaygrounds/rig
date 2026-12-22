@@ -105,6 +105,15 @@ fn hidden_files_are_listed_when_asked_for_or_named() {
         run(ListArgs::new(".").glob(".github/**")),
         ".github/workflows/ci.yml\n"
     );
+    // A glob narrows what is listed: it brings back no ignored file.
+    for glob in [".env", "**/.env*", ".env*"] {
+        let listed = run(ListArgs::new(".").glob(glob));
+        assert!(!listed.contains(".env\n"), "{glob}: {listed}");
+    }
+    for glob in ["!*.rs", "!src/", "!src"] {
+        let listed = run(ListArgs::new(".").glob(glob).hidden());
+        assert_eq!(listed, ".github/workflows/ci.yml\n.gitignore\n", "{glob}");
+    }
     std::fs::remove_dir_all(dir).ok();
 }
 

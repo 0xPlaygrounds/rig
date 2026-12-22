@@ -32,6 +32,16 @@ pub(crate) struct Check {
 fn cargo(args: &[&str]) -> Step {
     Step::new("cargo", args)
 }
+
+/// One bench of `package`, compiled and not run.
+fn bench(package: &str, name: &str, features: Option<&str>) -> Step {
+    let mut args = vec!["check", "--locked", "-p", package];
+    if let Some(features) = features {
+        args.extend(["--features", features]);
+    }
+    args.extend(["--bench", name]);
+    cargo(&args)
+}
 /// The rig agent's non-plugin packages, none of them a default member.
 pub(crate) const HARNESS_PACKAGES: &[&str] = &[
     "rig-ecs",
@@ -183,113 +193,19 @@ pub(super) fn all() -> Vec<Check> {
                 // feature it requires, or cargo refuses `--bin rig`.
                 cargo(&["check", "--locked", "-p", "rig", "--bin", "rig"]),
                 // The divan benches compile here and run nowhere in CI.
-                cargo(&[
-                    "check",
-                    "--locked",
-                    "-p",
-                    "rig-candle",
-                    "--bench",
-                    "inference_overhead",
-                ]),
-                cargo(&[
-                    "check",
-                    "--locked",
-                    "-p",
-                    "rig-cassette",
-                    "--features",
-                    "http,jsonl",
-                    "--bench",
-                    "wire",
-                ]),
-                cargo(&[
-                    "check",
-                    "--locked",
-                    "-p",
-                    "rig-sqlite",
-                    "--features",
-                    "memory",
-                    "--bench",
-                    "sqlite",
-                ]),
-                cargo(&[
-                    "check",
-                    "--locked",
-                    "-p",
-                    "rig-cassette",
-                    "--features",
-                    "http",
-                    "--bench",
-                    "agent",
-                ]),
-                cargo(&[
-                    "check",
-                    "--locked",
-                    "-p",
-                    "rig-bedrock",
-                    "--bench",
-                    "streaming",
-                ]),
-                cargo(&[
-                    "check",
-                    "--locked",
-                    "-p",
-                    "rig-memory",
-                    "--features",
-                    "fs",
-                    "--bench",
-                    "session",
-                ]),
-                cargo(&[
-                    "check",
-                    "--locked",
-                    "-p",
-                    "rig-gemini-grpc",
-                    "--bench",
-                    "rest",
-                ]),
-                cargo(&["check", "--locked", "-p", "rig-tools", "--bench", "tools"]),
-                cargo(&[
-                    "check",
-                    "--locked",
-                    "-p",
-                    "rig-markdown",
-                    "--bench",
-                    "markdown",
-                ]),
-                cargo(&[
-                    "check",
-                    "--locked",
-                    "-p",
-                    "rig-core",
-                    "--bench",
-                    "vector_search",
-                ]),
-                cargo(&[
-                    "check",
-                    "--locked",
-                    "-p",
-                    "rig-core",
-                    "--bench",
-                    "stream_framing",
-                ]),
-                cargo(&[
-                    "check",
-                    "--locked",
-                    "-p",
-                    "rig-core",
-                    "--bench",
-                    "live_latency",
-                ]),
-                cargo(&[
-                    "check",
-                    "--locked",
-                    "-p",
-                    "rig-webrtc",
-                    "--features",
-                    "opus",
-                    "--bench",
-                    "audio",
-                ]),
+                bench("rig-candle", "inference_overhead", None),
+                bench("rig-cassette", "wire", Some("http,jsonl")),
+                bench("rig-sqlite", "sqlite", Some("memory")),
+                bench("rig-cassette", "agent", Some("http")),
+                bench("rig-bedrock", "streaming", None),
+                bench("rig-memory", "session", Some("fs")),
+                bench("rig-gemini-grpc", "rest", None),
+                bench("rig-tools", "tools", None),
+                bench("rig-markdown", "markdown", None),
+                bench("rig-core", "vector_search", None),
+                bench("rig-core", "stream_framing", None),
+                bench("rig-core", "live_latency", None),
+                bench("rig-webrtc", "audio", Some("opus")),
             ],
         ),
         // The agent's signals, closed-pipe check and process groups, and the

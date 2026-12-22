@@ -344,3 +344,72 @@ fn reacts_to_stop_promptly_during_sleep_and_wait() {
         began.elapsed()
     );
 }
+
+/// A failed step tells the holder nothing, records why, and the script goes
+/// on; what a failed check captured is still there for later steps.
+#[test]
+fn a_failed_step_records_its_reason_and_the_script_goes_on() {
+    let dir = TempDir::new("failed-steps");
+    let trace = dir.path().join("debug.jsonl");
+    let script = dir.path().join("script.jsonl");
+    let steps = [
+        r#"{"heard": "{{missing}}"}"#,
+        r#"{"said": "{{missing}}"}"#,
+        r#"{"expect_instructions": "nowhere", "reject": "be", "capture": {"who": "be (\\w+)"}}"#,
+        r#"{"said": "{{who}}"}"#,
+    ];
+    std::fs::write(&script, steps.join("\n")).expect("write");
+    let (tx, rx) = channel::<Down>();
+    // No step here waits, so this is read only once the script is done.
+    tx.send(Down::Stop).expect("open");
+    let told = Mutex::new(Vec::new());
+    let tell = |up: Up| match up {
+        Up::Heard(text) => told.lock().expect("told").push(format!("heard {text}")),
+        Up::Said(text) => told.lock().expect("told").push(format!("said {text}")),
+        _ => {}
+    };
+    run(&script, &test_config(&trace, "be brief"), &rx, &tell).expect("the script runs");
+    assert_eq!(*told.lock().expect("told"), ["said brief"]);
+
+    let events = read_trace(&trace);
+    let steps: Vec<_> = events.iter().filter(|e| e["t"] == "script_step").collect();
+    let passed: Vec<_> = steps.iter().map(|step| step["pass"].as_bool()).collect();
+    assert_eq!(passed, [Some(false), Some(false), Some(false), Some(true)]);
+    for step in &steps[..2] {
+        assert!(
+            step["reason"]
+                .as_str()
+                .expect("a reason")
+                .contains("missing")
+        );
+    }
+    let reason = steps[2]["reason"].as_str().expect("a reason");
+    assert!(reason.contains("did not match expect"), "{reason}");
+    assert!(reason.contains("; matched forbidden reject"), "{reason}");
+    assert_eq!(steps[2]["captured"], json!({"who": "brief"}));
+    assert!(steps[3].get("reason").is_none());
+}
+
+/// Past its deadline a wait ends without taking a message that is there.
+#[test]
+fn an_expired_wait_leaves_the_message_for_the_next_step() {
+    let dir = TempDir::new("expired");
+    let config = test_config(&dir.path().join("debug.jsonl"), "");
+    let (tx, rx) = channel::<Down>();
+    let runner = Runner {
+        trace: &config.trace,
+        instructions: "",
+        downs: &rx,
+        tell: &|_| {},
+        next_call_id: 0,
+        pending_notes: VecDeque::new(),
+        vars: BTreeMap::new(),
+        passed: 0,
+        failed: 0,
+    };
+    tx.send(Down::Note("kept".to_owned())).expect("open");
+    let expired = runner.recv_until(Instant::now());
+    assert!(matches!(expired, Err(RecvTimeoutError::Timeout)));
+    let next = runner.recv_until(Instant::now() + Duration::from_secs(5));
+    assert!(matches!(next, Ok(Down::Note(text)) if text == "kept"));
+}

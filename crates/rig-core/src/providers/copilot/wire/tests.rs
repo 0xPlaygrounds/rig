@@ -270,6 +270,11 @@ async fn model_listing_reads_catalogue_path_and_tool_call_support() {
     assert_eq!(opus.name.as_deref(), Some("Claude Opus 4.7"));
     assert_eq!(opus.r#type.as_deref(), Some("chat"));
     assert_eq!(opus.supports_tool_calls, Some(true));
+    for model in &models {
+        let chat = model.r#type.as_deref() == Some("chat");
+        assert!(!chat || model.context_length.is_some(), "{model:?}");
+        assert!(!chat || model.max_output_tokens.is_some(), "{model:?}");
+    }
 
     let dialect = Dialect {
         quirks: Quirks {

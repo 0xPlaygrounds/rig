@@ -1384,6 +1384,91 @@ async fn ordered_calls_on_one_file_run_one_after_the_other() {
     );
 }
 
+/// A dynamic tool annotated `annotations` that logs each call's start and end.
+fn look_tool(
+    annotations: rig_core::completion::ToolAnnotations,
+    log: &Arc<Mutex<Vec<String>>>,
+) -> crate::tool::DynamicTool {
+    let log = Arc::clone(log);
+    crate::tool::DynamicTool::new(
+        rig_core::message::ToolName::new("look").expect("tool name"),
+        "Look.",
+        json!({"type": "object"}),
+        move |args| {
+            let log = Arc::clone(&log);
+            Box::pin(async move {
+                let push = |what: &str| {
+                    let line = format!("{what} {}", args["id"]);
+                    log.lock().expect("log").push(line);
+                };
+                push("start");
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                push("end");
+                Ok(rig_core::tool::ToolOutput::text("seen"))
+            })
+        },
+    )
+    .with_annotations(annotations)
+}
+
+fn look_call(id: u32) -> MessageToolCall {
+    let name = rig_core::message::ToolName::new("look").expect("tool name");
+    MessageToolCall::from_wire(
+        format!("tc{id}"),
+        ToolFunction::new(name, json!({"id": id})),
+    )
+}
+
+/// Ordered by footprint, two calls of a dynamic tool overlap only when the
+/// tool is annotated as read-only.
+#[tokio::test]
+async fn ordered_calls_of_a_dynamic_tool_overlap_when_it_only_reads() {
+    for (read_only, expected) in [
+        (true, ["start 1", "start 2"]),
+        (false, ["start 1", "end 1"]),
+    ] {
+        let calls = [1, 2].map(|id| AssistantContent::ToolCall(look_call(id)));
+        let model = Model::from_turns([MockTurn::from_contents(calls), MockTurn::text("done")]);
+        let log = Arc::default();
+        let annotations =
+            rig_core::completion::ToolAnnotations::default().with_read_only(read_only);
+        let run = AgentBuilder::new(model)
+            .tool(look_tool(annotations, &log))
+            .build()
+            .prompt("go")
+            .max_turns(3)
+            .tool_concurrency(2)
+            .ordered_by_footprint(true)
+            .run();
+        tokio::time::timeout(std::time::Duration::from_secs(5), run)
+            .await
+            .expect("the run finishes")
+            .expect("the run succeeds");
+        let log = log.lock().expect("log");
+        assert_eq!(log.get(..2), Some(&expected.map(String::from)[..]));
+    }
+}
+
+/// An annotation is a hint: it lets a call run beside readers, but never
+/// marks it as one that may run again.
+#[test]
+fn an_annotated_read_is_independent_and_an_unknown_tool_may_change_anything() {
+    use rig_core::tool::{Scope, Touches};
+    let annotations = rig_core::completion::ToolAnnotations::default().with_read_only(true);
+    let mut set = crate::tool::ToolSet::default();
+    assert_eq!(
+        super::footprint(&set.catalog(), &look_call(1)),
+        Touches::Writes(Scope::Anything)
+    );
+    set.add_tool(look_tool(annotations, &Arc::default()));
+    assert_eq!(
+        super::footprint(&set.catalog(), &look_call(1)),
+        Touches::Independent
+    );
+}
+
 /// Ordered by footprint, calls on different files still run side by side.
 #[tokio::test]
 async fn ordered_calls_on_different_files_overlap() {

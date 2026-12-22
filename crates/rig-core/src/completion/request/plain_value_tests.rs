@@ -201,12 +201,22 @@ fn provider_tools_preserve_invalid_non_object_additional_params() {
         serde_json::json!(true),
         serde_json::json!(7),
         serde_json::json!("oops"),
+        serde_json::json!({"tools": {"type": "web_search"}}),
+        serde_json::json!({"tools": "web_search", "user": "u"}),
     ] {
         let request = CompletionRequest::new("hi")
             .additional_params(invalid.clone())
             .provider_tool(ProviderToolDefinition::new("web_search"));
         assert_eq!(request.additional_params, Some(invalid));
     }
+
+    let null_tools = CompletionRequest::new("hi")
+        .additional_params(serde_json::json!({"tools": null}))
+        .provider_tool(ProviderToolDefinition::new("web_search"));
+    assert_eq!(
+        null_tools.additional_params,
+        Some(serde_json::json!({"tools": [{"type": "web_search"}]}))
+    );
 
     let from_null = CompletionRequest::new("hi")
         .additional_params(serde_json::Value::Null)

@@ -220,11 +220,17 @@ fn document_to_json_value(value: Document) -> Value {
     }
 }
 
+/// Whether a match at `distance` is as close as `threshold` asks.
+fn reaches(distance: f64, threshold: Option<f64>) -> bool {
+    threshold.is_none_or(|farthest| distance <= farthest)
+}
+
 impl ProjectedIndex for S3VectorsVectorStore {
     type Filter = S3SearchFilter;
 
     /// Returns matches scored by distance and keyed by vector key. The document
-    /// is the stored [`CreateRecord`] metadata wrapper. Errors when a hit carries no
+    /// is the stored [`CreateRecord`] metadata wrapper. A request threshold is
+    /// the largest distance a match may have, as smaller is closer. Errors when a hit carries no
     /// metadata or it does not deserialize into the requested type.
     async fn search<P: SearchProjection>(
         &self,
@@ -265,10 +271,9 @@ impl ProjectedIndex for S3VectorsVectorStore {
             let distance = vector.distance.ok_or_else(|| {
                 VectorStoreError::DatastoreError("S3Vectors response missing distance".into())
             })? as f64;
-            if threshold.is_some_and(|threshold| distance < threshold) {
-                continue;
+            if reaches(distance, threshold) {
+                hits.push((distance, vector));
             }
-            hits.push((distance, vector));
         }
         hits.into_iter()
             .map(|(distance, vector)| {

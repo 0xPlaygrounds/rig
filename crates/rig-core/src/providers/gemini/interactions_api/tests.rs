@@ -551,3 +551,45 @@ fn resume_refuses_an_id_that_retargets_the_path() {
         );
     }
 }
+
+/// The schema a caller asks for is sent, on both modes and beside tools, and
+/// a format set in the raw parameters is left alone.
+#[test]
+fn an_output_schema_is_sent_as_the_response_format() {
+    #[derive(schemars::JsonSchema)]
+    #[allow(dead_code)]
+    struct City {
+        name: String,
+        /// Every district, with its people.
+        districts: Vec<District>,
+    }
+    #[derive(schemars::JsonSchema)]
+    #[allow(dead_code)]
+    struct District {
+        name: String,
+        people: Option<u32>,
+    }
+    let schema = schemars::schema_for!(City);
+    let sent = |request: CompletionRequest, mode| {
+        let encoded = wire(FLASH_3).encode(request, mode).expect("encodes");
+        crate::test_utils::json_body(&encoded.request)
+    };
+    let request = || CompletionRequest::new("Describe Paris.").output_schema(schema.clone());
+    let format = json!({
+        "type": "text",
+        "mime_type": "application/json",
+        "schema": schema.clone().to_value(),
+    });
+    for mode in [Mode::Unary, Mode::Streaming] {
+        assert_eq!(sent(request(), mode)["response_format"], format);
+        let mut with_tool = request();
+        with_tool.tools.push(tool("lookup").into());
+        assert_eq!(sent(with_tool, mode)["response_format"], format);
+        let plain = sent(CompletionRequest::new("hi"), mode);
+        assert!(plain.get("response_format").is_none(), "{plain}");
+    }
+    let raw =
+        json!({"response_format": {"type": "object"}, "response_mime_type": "application/json"});
+    let own = sent(request().additional_params(raw.clone()), Mode::Unary);
+    assert_eq!(own["response_format"], raw["response_format"]);
+}

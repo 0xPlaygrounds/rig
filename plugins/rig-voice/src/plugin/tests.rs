@@ -3,6 +3,7 @@ mod config;
 mod navigate;
 mod ordering;
 mod rename;
+mod settings;
 #[cfg(unix)]
 mod workspace;
 

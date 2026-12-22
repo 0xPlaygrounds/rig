@@ -272,10 +272,21 @@ pub(crate) fn merge_value(lower: &mut serde_json::Value, upper: serde_json::Valu
 /// The byte length of `value`'s JSON text, counted as it is written without
 /// building the string; 0 when `value` does not serialize.
 pub fn json_len(value: &impl serde::Serialize) -> usize {
-    struct Len(usize);
-    impl std::io::Write for Len {
+    let (len, result) = visit_json(value, |_| {});
+    result.map_or(0, |()| len)
+}
+
+/// Hand `visit` each piece of `value`'s JSON text as it is written. Returns
+/// how many bytes were written, and the error that stopped it, if any.
+pub(crate) fn visit_json(
+    value: &impl serde::Serialize,
+    visit: impl FnMut(&[u8]),
+) -> (usize, serde_json::Result<()>) {
+    struct Sink<F>(F, usize);
+    impl<F: FnMut(&[u8])> std::io::Write for Sink<F> {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 += bytes.len();
+            (self.0)(bytes);
+            self.1 += bytes.len();
             Ok(bytes.len())
         }
 
@@ -283,8 +294,38 @@ pub fn json_len(value: &impl serde::Serialize) -> usize {
             Ok(())
         }
     }
-    let mut len = Len(0);
-    serde_json::to_writer(&mut len, value).map_or(0, |()| len.0)
+    let mut sink = Sink(visit, 0);
+    let result = serde_json::to_writer(&mut sink, value);
+    (sink.1, result)
+}
+
+/// What kind of failure `error` is, in a word, for a message that must not
+/// quote the text it came from.
+///
+/// For rig's own crates; not covered by semver.
+#[doc(hidden)]
+pub fn json_error_category(error: &serde_json::Error) -> &'static str {
+    match error.classify() {
+        serde_json::error::Category::Io => "io",
+        serde_json::error::Category::Syntax => "syntax",
+        serde_json::error::Category::Data => "data",
+        serde_json::error::Category::Eof => "eof",
+    }
+}
+
+/// JSON Schema's name for the type of `value`, for a message.
+///
+/// For rig's own crates; not covered by semver.
+#[doc(hidden)]
+pub fn json_value_kind(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
 }
 
 /// The field names `T`'s derived `Deserialize` reads, as the input spells

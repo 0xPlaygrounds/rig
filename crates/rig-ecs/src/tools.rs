@@ -29,6 +29,7 @@ use std::sync::Arc;
 
 use super::agent::{AgentId, CallOf, Notice, RunTools, SpawnedBy, ToolAccess, TurnFailure};
 use super::effects::Handler;
+use super::restore::Interrupted;
 use super::stage::{
     Admitted, CallCancel, Decision, Effect, ForAgent, Outcome, Settled, Started, SupersededBy,
 };
@@ -656,7 +657,9 @@ pub(crate) struct MissingTools(HashMap<String, u32>);
 /// that the kernel refuses ([`ToolStarts`]), unless it is decided: after
 /// the answers from a record and before every gate, so no gate sees it,
 /// and one after the gates reads its [`Outcome`]. Run on every pass, so
-/// what changed since, such as the agent's [`ToolAccess`], counts.
+/// what changed since, such as the agent's [`ToolAccess`], counts. A call a
+/// restart [`Interrupted`] is not one to start: it is answered with the
+/// result it has, or as cut short, whatever tools there are now.
 pub(crate) fn refuse_calls(
     calls: Query<
         (
@@ -672,6 +675,7 @@ pub(crate) fn refuse_calls(
             Without<Outcome>,
             Without<Settled>,
             Without<SupersededBy>,
+            Without<Interrupted>,
         ),
     >,
     tools: ToolStarts,

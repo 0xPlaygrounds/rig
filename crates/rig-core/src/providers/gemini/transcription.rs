@@ -36,10 +36,12 @@ fn transcription_body(
     if let Some(temp) = request.temperature {
         generation_config.insert("temperature".to_owned(), Value::from(temp));
     }
-    // The request supplies no explicit MIME type, so infer it from the filename.
-    let mime_type = mime_guess::from_path(Path::new(&request.filename))
-        .first()
-        .map_or_else(|| "audio/mpeg".to_string(), |mime| mime.to_string());
+    // The caller's own type, else the one the filename names.
+    let guessed = || mime_guess::from_path(Path::new(&request.filename)).first();
+    let mime_type = request
+        .content_type
+        .or_else(|| guessed().map(|mime| mime.to_string()))
+        .unwrap_or_else(|| "audio/mpeg".to_owned());
     let mut parts = vec![super::completion::inline_data(
         Some(mime_type),
         BASE64_STANDARD.encode(request.data),

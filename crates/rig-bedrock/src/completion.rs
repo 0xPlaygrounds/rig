@@ -495,7 +495,7 @@ impl Transport<Converse> for BedrockRuntime {
                 let mut events = Events::default();
                 while let Some(chunk) = capture::chunk(&mut body).await {
                     for event in events.read(&chunk?) {
-                        yield ConverseFrame::Event(event);
+                        yield ConverseFrame::Event(event?);
                     }
                 }
             };

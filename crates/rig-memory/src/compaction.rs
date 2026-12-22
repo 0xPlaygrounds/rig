@@ -11,7 +11,7 @@ use rig_core::completion::{
     AssistantContent, CacheRetention, CompletionRequest, CompletionResponse, Effort, Message,
     Reasoning, UnsupportedOption,
 };
-use rig_core::conversation::{Author, Change, Conversation, Entry, MessageId, Spliced};
+use rig_core::conversation::{Author, Change, Conversation, Entry, MessageId, Spliced, pairing};
 use rig_core::message::{StopReason, UserContent};
 use serde::{Deserialize, Serialize};
 
@@ -145,9 +145,11 @@ fn is_plain_user(message: &Message) -> bool {
     )
 }
 
-/// Whether keeping `messages[at..]` leaves no orphaned tool result at the cut boundary.
+/// Whether keeping `messages[at..]` leaves no orphaned tool result: none
+/// comes before the first assistant message kept, also behind a system or
+/// user message.
 pub fn may_keep_from(messages: &[impl Borrow<Message>], at: usize) -> bool {
-    !messages.get(at).is_some_and(|m| is_tool_result(m.borrow()))
+    pairing::safe_start(messages, at) == at.min(messages.len())
 }
 
 /// First legal message index in `from..to` keeping approximately `keep_recent_tokens`.
@@ -243,22 +245,13 @@ fn truncate_str(text: &str, max_bytes: usize) -> Cow<'_, str> {
         return Cow::Borrowed(text);
     }
     if max_bytes < 48 {
-        let mut end = max_bytes;
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = text.floor_char_boundary(max_bytes);
         return Cow::Owned(text.get(..end).unwrap_or_default().to_owned());
     }
     let marker = format!("\n[... {} bytes omitted ...]\n", text.len() - max_bytes);
     let keep = max_bytes.saturating_sub(marker.len());
-    let mut head = keep / 2;
-    while head > 0 && !text.is_char_boundary(head) {
-        head -= 1;
-    }
-    let mut tail = text.len().saturating_sub(keep - keep / 2);
-    while tail < text.len() && !text.is_char_boundary(tail) {
-        tail += 1;
-    }
+    let head = text.floor_char_boundary(keep / 2);
+    let tail = text.ceil_char_boundary(text.len().saturating_sub(keep - keep / 2));
     Cow::Owned(format!(
         "{}{marker}{}",
         text.get(..head).unwrap_or_default(),
@@ -539,7 +532,8 @@ pub fn summarized_in_log(
             .filter_map(|id| before.entry(before.index_of(*id)?));
         replaced.entry(summary).or_insert_with(|| taken.collect());
     })
-    .read(store, log)?;
+    .read(store, log)
+    .and_then(crate::session::conversation_of)?;
     Ok(replaced)
 }
 
