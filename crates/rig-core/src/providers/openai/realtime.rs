@@ -49,7 +49,7 @@
 //! # }
 //! ```
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
@@ -397,7 +397,7 @@ pub struct Realtime<W = LiveSocket> {
     playing: Option<(u64, Option<ReplyStatus>)>,
     /// The parts not heard to their end of cut replies the provider still
     /// generates, each with where in it playback stopped.
-    truncations: Vec<(u64, (String, u64, Duration))>,
+    truncations: BTreeMap<u64, Vec<(String, u64, Duration)>>,
     wire: PhantomData<fn() -> W>,
 }
 
@@ -496,7 +496,7 @@ impl<W: LiveWire> Realtime<W> {
             interrupting: false,
             starts: VecDeque::new(),
             playing: None,
-            truncations: Vec::new(),
+            truncations: BTreeMap::new(),
             wire: PhantomData,
         }
     }
@@ -821,7 +821,7 @@ impl<W: LiveWire> Realtime<W> {
         // A reply the provider cancelled takes no result for its calls.
         let retire = status == ReplyStatus::Cut;
         self.replies.provider_end(reply, status, retire, out)?;
-        for (_, unheard) in self.truncations.extract_if(.., |(cut, _)| *cut == reply) {
+        for unheard in self.truncations.remove(&reply).into_iter().flatten() {
             truncate(unheard, out)?;
         }
         self.answer(out)
@@ -1420,6 +1420,10 @@ impl<W: LiveWire> Realtime<W> {
         played: Option<Duration>,
         out: &mut Tx<W, LiveEvent>,
     ) -> Result<(), Stop> {
+        if W::AUDIO == AudioRoute::Elsewhere {
+            let why = "a sideband cuts nothing: cuts are the call's";
+            return Err(LiveError::Unsupported(why).into());
+        }
         let playing = self.playing.as_ref().filter(|playing| playing.0 == reply);
         // The provider generates a reply until its `response.done`.
         let generating =
@@ -1443,15 +1447,13 @@ impl<W: LiveWire> Realtime<W> {
             send(out, signal("output_audio_buffer.clear"))?;
         } else if known.is_none() || unheard.is_empty() {
             out.emit(LiveEvent::NotTruncated { reply })?;
-        }
-        // OpenAI writes the whole transcript back when the reply ends, so an
-        // earlier truncation takes only the audio and the model still knows
-        // what nobody heard.
-        let hold = generating && self.dialect == RealtimeDialect::OpenAi;
-        for unheard in unheard.into_iter().filter(|_| known.is_some()) {
-            if hold {
-                self.truncations.push((reply, unheard));
-            } else {
+        } else if self.dialect == RealtimeDialect::OpenAi && self.replies.is_cut(reply) {
+            // OpenAI writes the whole transcript back when the reply ends, so an
+            // earlier truncation takes only the audio and the model still knows
+            // what nobody heard.
+            self.truncations.insert(reply, unheard);
+        } else {
+            for unheard in unheard {
                 truncate(unheard, out)?;
             }
         }
@@ -1502,13 +1504,6 @@ impl<W: LiveWire> Realtime<W> {
                 send(out, signal("response.create"))?;
             }
             Control(_, Cut { reply, played }) => self.cut(reply, Some(played), out)?,
-            Control(_, Native(RealtimeControl::Cancel { .. }))
-                if W::AUDIO == AudioRoute::Elsewhere =>
-            {
-                return Err(
-                    LiveError::Unsupported("a sideband cuts nothing: cuts are the call's").into(),
-                );
-            }
             Control(_, Native(RealtimeControl::Cancel { reply })) => self.cut(reply, None, out)?,
             Control(
                 _,

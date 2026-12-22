@@ -440,6 +440,25 @@ fn a_cut_stops_the_replys_audio_and_is_not_held_behind_queued_microphone_audio()
 }
 
 #[test]
+fn a_cut_of_an_older_reply_is_truncated_only_once_that_reply_ended() {
+    let mut bench = ready(true);
+    bench.feed("created:a delta:a:4800 created:b delta:b:4800");
+    bench.cut(1, 50);
+    bench.cut(2, 25);
+    bench.assert_kinds(1, &["response.cancel"]);
+    bench.feed("cancel:b");
+    bench.feed("ok:a");
+    let sent = bench.sent();
+    let cuts = sent
+        .iter()
+        .filter(|frame| text(frame, "/type") == "conversation.item.truncate");
+    let cuts: Vec<_> = cuts
+        .map(|frame| (text(frame, "/item_id"), frame["audio_end_ms"].as_u64()))
+        .collect();
+    assert_eq!(cuts, [("item_b", Some(25)), ("item_a", Some(50))]);
+}
+
+#[test]
 fn a_reply_the_provider_is_cancelling_takes_no_cancel_and_one_with_no_audio_no_truncate() {
     let mut bench = ready(false);
     bench.feed("created:a delta:a:9600 speech");
