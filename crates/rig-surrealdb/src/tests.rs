@@ -1,9 +1,9 @@
-use super::{Mem, SurrealSearchFilter, SurrealVectorStore};
+use super::{CreateRecord, Mem, SurrealDistanceFunction, SurrealSearchFilter, SurrealVectorStore};
 use rig_core::{
     embeddings::Embedding,
     vector_store::{
         VectorStoreIndex,
-        request::{DynamicSearchFilter, Filter},
+        request::{DynamicSearchFilter, Filter, SearchFilter, VectorSearchRequest},
     },
 };
 use serde_json::json;
@@ -84,4 +84,56 @@ async fn surreal_vector_store_supports_type_erased_queries() {
     let vector_store = SurrealVectorStore::with_defaults(MockEmbeddingModel::model(), surreal);
 
     assert_dyn(vector_store);
+}
+
+/// A filter decides which records come back, whatever operators it joins,
+/// and never widens what the threshold lets through.
+#[allow(clippy::panic_in_result_fn, clippy::indexing_slicing)]
+#[tokio::test]
+async fn a_search_returns_only_the_records_its_filter_matches() -> anyhow::Result<()> {
+    let surreal = Surreal::new::<Mem>(()).await?;
+    surreal.use_ns("test").use_db("test").await?;
+    // The mock embeds a query to zeros, so a record's distance is its length.
+    for (text, length) in [("a", 1.0), ("b", 2.0), ("it's", 3.0)] {
+        let record = CreateRecord {
+            document: json!({ "text": text }).to_string(),
+            embedded_text: text.to_owned(),
+            embedding: vec![length, 0.0, 0.0],
+        };
+        let created: Option<CreateRecord> = surreal.create("documents").content(record).await?;
+        assert!(created.is_some());
+    }
+    let model = MockEmbeddingModel::model();
+    let store = SurrealVectorStore::new(model, surreal, None, SurrealDistanceFunction::Euclidean);
+    let text = |text: &str| {
+        let value = surrealdb::types::Value::from_t(text.to_owned());
+        SurrealSearchFilter::eq("embedded_text", value)
+    };
+    for (filter, threshold, expected) in [
+        (None, None, vec!["it's", "b", "a"]),
+        (Some(text("a")), None, vec!["a"]),
+        (Some(text("it's")), None, vec!["it's"]),
+        (Some(text("missing")), None, vec![]),
+        (Some(text("a").or(text("b"))), None, vec!["b", "a"]),
+        // The threshold holds for each side of an `OR`.
+        (Some(text("b").or(text("a"))), Some(1.5), vec!["b"]),
+        (Some(text("a").not()), None, vec!["it's", "b"]),
+    ] {
+        let mut request = VectorSearchRequest::new("query", 10);
+        if let Some(filter) = filter.clone() {
+            request = request.with_filter(filter);
+        }
+        if let Some(threshold) = threshold {
+            request = request.with_threshold(threshold);
+        }
+        let found = store.top_n::<serde_json::Value>(request.clone()).await?;
+        let found: Vec<_> = found
+            .iter()
+            .filter_map(|found| found.document["text"].as_str())
+            .collect();
+        assert_eq!(found, expected, "{filter:?} {threshold:?}");
+        let ids = store.top_n_ids(request).await?;
+        assert_eq!(ids.len(), expected.len(), "{filter:?} {threshold:?}");
+    }
+    Ok(())
 }
