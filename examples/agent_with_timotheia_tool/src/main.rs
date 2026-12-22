@@ -10,7 +10,7 @@
 use anyhow::{Context, Result};
 use rig::ModelExt;
 use rig::providers::openai::{GPT_4O, OpenAI};
-use rig::tool::DynamicTool;
+use rig::tool::{DynamicTool, ToolExecutionError};
 
 const TEMPLATES_URL: &str = "https://api.timotheia.com/api/v1/templates";
 
@@ -43,9 +43,7 @@ fn summarize_templates(catalogue: &serde_json::Value, name: Option<&str>) -> Str
     let lines: Vec<String> = templates
         .iter()
         .filter(|template| {
-            name.is_none_or(|wanted| {
-                template.get("name").and_then(|n| n.as_str()) == Some(wanted)
-            })
+            name.is_none_or(|wanted| template.get("name").and_then(|n| n.as_str()) == Some(wanted))
         })
         .map(|template| {
             let field = |key: &str| {
@@ -54,7 +52,12 @@ fn summarize_templates(catalogue: &serde_json::Value, name: Option<&str>) -> Str
                     .and_then(|value| value.as_str())
                     .unwrap_or_default()
             };
-            format!("{} — {}: {}", field("name"), field("title"), field("description"))
+            format!(
+                "{} — {}: {}",
+                field("name"),
+                field("title"),
+                field("description")
+            )
         })
         .collect();
     if lines.is_empty() {
@@ -80,7 +83,11 @@ async fn main() -> Result<()> {
             "timotheia_templates",
             "List Timotheia escrow templates, or look one up by name. \
              Read-only; no wallet or API key involved.",
-            |args: TemplateArgs| async move { fetch_templates(args.name).await },
+            |args: TemplateArgs| async move {
+                fetch_templates(args.name)
+                    .await
+                    .map_err(|error| ToolExecutionError::network(error.to_string()))
+            },
         )?])
         .max_tokens(1024)
         .max_turns(3)
