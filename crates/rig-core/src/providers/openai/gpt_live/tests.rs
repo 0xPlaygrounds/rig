@@ -984,6 +984,28 @@ fn responses_patch_is_sparse_and_protects_typed_fields() {
     );
 }
 
+/// A refusal before the session starts refuses the session itself, whatever its code, so nobody
+/// waits for a start that never comes.
+#[test]
+fn a_refusal_before_the_start_ends_the_session() {
+    for code in ["invalid_request_error", "content_filter"] {
+        let mut bench = Bench::open(GptLive::new(setup(false)));
+        let _ = bench.told();
+        bench.read([json!({"type":"error","error":{"code":code,"message":"no"}})]);
+        let told = bench.told();
+        assert!(
+            matches!(
+                told.as_slice(),
+                [LiveEvent::Error(LiveError::Provider {
+                    class: ErrorClass::EndsSession,
+                    ..
+                })]
+            ),
+            "{code}: {told:?}"
+        );
+    }
+}
+
 /// Local refusals must not send a partial update or register a receipt.
 #[test]
 fn updates_cannot_switch_known_delegation_modes() {

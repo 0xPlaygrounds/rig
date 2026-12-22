@@ -479,8 +479,9 @@ impl GptLive {
     }
 
     /// By default, audio rate limits, decision and Responses validation failures,
-    /// immutable field errors, moderation, size errors and selected `invalid_value`
-    /// messages are survivable. A survivable error need not be a size error.
+    /// immutable field errors, moderation, size errors and selected
+    /// `invalid_value` messages are survivable. A survivable error need not be a size error.
+    /// An error before the session starts ends it under every policy.
     #[must_use]
     pub fn default_error_policy() -> ErrorPolicy {
         let codes = [
@@ -2029,6 +2030,9 @@ impl<W: LiveWire> GptLive<W> {
         let local = native.is_some() && code.is_none();
         let class = if local {
             ErrorClass::Survivable
+        } else if !self.ready {
+            // Nothing else was asked for yet: this refuses the session itself.
+            ErrorClass::EndsSession
         } else {
             self.options
                 .error_policy
