@@ -254,7 +254,8 @@ pub fn decode_recording_reply(
     let mut map = reply_object(status, body)?;
     let mut take = |key: &str| remove_preserving_order(&mut map, key);
     let session_id = non_empty_str(take("session_id").as_ref());
-    let url = non_empty_str(take("url").or_else(|| take("recording_url")).as_ref());
+    let url = non_empty_str(take("url").as_ref())
+        .or_else(|| non_empty_str(take("recording_url").as_ref()));
     let status_str = non_empty_str(take("status").as_ref());
     let extra = map.into_iter().collect();
     Ok(RecordingReply {

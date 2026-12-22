@@ -226,6 +226,13 @@ fn decoders_scrub_error_bodies_and_parse_valid_replies() {
     assert_eq!(ok_rec.url.as_deref(), Some("https://cdn.example/rec.wav"));
     assert_eq!(ok_rec.status.as_deref(), Some("ready"));
 
+    for url in ["null", "\"\""] {
+        let body = format!(r#"{{"url":{url},"recording_url":"https://cdn.example/b.wav"}}"#);
+        let reply = decode_recording_reply(StatusCode::OK, body.as_bytes())
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(reply.url.as_deref(), Some("https://cdn.example/b.wav"));
+    }
+
     assert!(decode_ack_reply(StatusCode::NO_CONTENT).is_ok());
     assert!(decode_ack_reply(StatusCode::BAD_GATEWAY).is_err());
 }
