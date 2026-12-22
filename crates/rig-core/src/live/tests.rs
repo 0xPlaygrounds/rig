@@ -374,7 +374,7 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
     let mut replies = Replies::new(AudioFormat::PCM_24K);
     let answer = |replies: &mut Replies, reply, id: &str| replies.answer(reply, id, "sunny".into());
     let unknown = |id: &str| Err(LiveError::UnknownCall(id.to_owned()));
-    let first = replies.start().expect("room");
+    let first = replies.start(None).expect("room");
     assert_eq!(
         answer(&mut replies, first, "x"),
         unknown("x"),
@@ -382,7 +382,7 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
     );
     assert_eq!(call(&mut replies, first, "x", "weather"), Some(true));
     // A call is announced once, whichever reply names it again.
-    let second = replies.start().expect("room");
+    let second = replies.start(None).expect("room");
     assert_eq!(call(&mut replies, first, "x", "weather"), Some(false));
     assert_eq!(call(&mut replies, second, "x", "weather"), Some(false));
     assert_eq!(answer(&mut replies, second, "x"), unknown("x"));
@@ -409,7 +409,7 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
     );
 
     // A cut, and an end that retires, leave no call waiting; so does taking one back.
-    let third = replies.start().expect("room");
+    let third = replies.start(None).expect("room");
     for id in ["c1", "c2", "c3"] {
         assert_eq!(call(&mut replies, third, id, ""), Some(true));
     }
@@ -439,9 +439,9 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
     );
 
     // Eight replies are kept: the oldest that ended with no call waiting makes room.
-    let open: Vec<_> = (0..KEPT - 3).map(|_| replies.start().ok()).collect();
+    let open: Vec<_> = (0..KEPT - 3).map(|_| replies.start(None).ok()).collect();
     assert_eq!(open.last(), Some(&Some(8)));
-    let waiting = replies.start().expect("the first reply made room");
+    let waiting = replies.start(None).expect("the first reply made room");
     assert_eq!(call(&mut replies, waiting, "w", ""), Some(true));
     assert_eq!(end(&mut replies, waiting), Some(ReplyStatus::Completed));
     // A cut after a reply's end leaves its call waiting.
@@ -449,12 +449,12 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
         cut(&mut replies, waiting, now, &mut out),
         Ok(Some(Vec::new()))
     );
-    assert_eq!(replies.start().ok(), Some(10), "the second made room");
+    assert_eq!(replies.start(None).ok(), Some(10), "the second made room");
     assert_eq!(end(&mut replies, third), Some(ReplyStatus::Cut));
     let kept_back = due(&mut replies, &mut out, true);
     assert_eq!(kept_back, Ok(None), "a cut reply's result is not sent");
-    assert_eq!(replies.start().ok(), Some(11), "the third did");
-    assert!(replies.start().is_err(), "the rest are open or wait");
+    assert_eq!(replies.start(None).ok(), Some(11), "the third did");
+    assert!(replies.start(None).is_err(), "the rest are open or wait");
     assert_eq!(
         replies.name(waiting, "w"),
         Ok(""),

@@ -254,8 +254,9 @@ impl Replies {
         self.kept.iter_mut().find(|reply| reply.number == number)
     }
 
-    /// Begin the next reply and return its number, from 1.
-    pub(crate) fn start(&mut self) -> Result<u64, ProviderError> {
+    /// Begin the next reply and return its number, from 1. `named` is the key
+    /// the provider knows it by, and whether it is text only.
+    pub(crate) fn start(&mut self, named: Option<(&str, bool)>) -> Result<u64, ProviderError> {
         if self.kept.len() == KEPT {
             // Prefer a fully settled reply. Equal candidates stay in age order.
             let (oldest, reply) = self
@@ -289,6 +290,8 @@ impl Replies {
             .ok_or_else(|| too_many("replies"))?;
         self.kept.push_back(Reply {
             number: self.count,
+            key: named.map(|(key, _)| key.to_owned()),
+            text_only: named.is_some_and(|(_, text_only)| text_only),
             ..Reply::default()
         });
         Ok(self.count)
@@ -304,12 +307,7 @@ impl Replies {
         if key.is_empty() || self.of(key).is_some() {
             return Ok(None);
         }
-        let number = self.start()?;
-        if let Some(reply) = self.kept.back_mut() {
-            reply.key = Some(key.to_owned());
-            reply.text_only = text_only;
-        }
-        Ok(Some(number))
+        self.start(Some((key, text_only))).map(Some)
     }
 
     fn keyed(&self, key: &str) -> Option<&Reply> {
@@ -360,7 +358,7 @@ impl Replies {
         if let Some(reply) = self.open() {
             return Ok(reply);
         }
-        let reply = self.start()?;
+        let reply = self.start(None)?;
         out.emit(LiveEvent::ReplyStarted { reply })?;
         Ok(reply)
     }
