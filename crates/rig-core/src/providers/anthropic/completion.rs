@@ -49,6 +49,13 @@ pub const CLAUDE_FABLE_5_2: &str = "claude-fable-5-2";
 /// tool choice, so the extractor uses native structured output instead of
 /// forcing its `submit` tool.
 pub const CLAUDE_FABLE_5_1: &str = "claude-fable-5-1";
+/// Claude Opus 5.6, API ID `claude-opus-5-6`: takes the same requests as
+/// [`CLAUDE_OPUS_5_5`].
+pub const CLAUDE_OPUS_5_6: &str = "claude-opus-5-6";
+/// Claude Sonnet 5.6, API ID `claude-sonnet-5-6`: takes the same requests as
+/// [`CLAUDE_OPUS_5_6`]. Unlike on Claude Sonnet 5.5, thinking cannot be turned
+/// off, and the default effort is medium.
+pub const CLAUDE_SONNET_5_6: &str = "claude-sonnet-5-6";
 /// Claude Opus 5.5, API ID `claude-opus-5-5`: 128K default `max_tokens`,
 /// mid-conversation system messages kept in `messages`. It rejects a forced
 /// tool choice, so the extractor uses native structured output instead of

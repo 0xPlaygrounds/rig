@@ -94,13 +94,6 @@ pub const GPT_5_2_PRO: &str = "gpt-5.2-pro";
 /// `gpt-5.1` completion model
 pub const GPT_5_1: &str = "gpt-5.1";
 
-/// `gpt-5` completion model
-pub const GPT_5: &str = "gpt-5";
-/// `gpt-5-mini` completion model.
-pub const GPT_5_MINI: &str = "gpt-5-mini";
-/// `gpt-5-nano` completion model.
-pub const GPT_5_NANO: &str = "gpt-5-nano";
-
 /// `gpt-4o-2024-11-20` completion model.
 pub const GPT_4O_2024_11_20: &str = "gpt-4o-2024-11-20";
 /// `gpt-4o` completion model
@@ -112,8 +105,6 @@ pub const GPT_4_32K: &str = "gpt-4-32k";
 /// `gpt-4-32k-0613` completion model
 pub const GPT_4_32K_0613: &str = "gpt-4-32k-0613";
 
-/// `o3` completion model
-pub const O3: &str = "o3";
 /// `o1-preview` completion model
 pub const O1_PREVIEW: &str = "o1-preview";
 /// `o1-mini` completion model.

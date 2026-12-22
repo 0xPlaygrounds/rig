@@ -491,6 +491,34 @@
           "binds_context": true
         }
       },
+      "claude-opus-5-6": {
+        "source": "https://platform.claude.com/docs/en/about-claude/models/overview https://platform.claude.com/docs/en/about-claude/pricing https://platform.claude.com/docs/en/models/opus-5-6/migration-guide https://platform.claude.com/docs/en/build-with-claude/effort; live check: GET https://api.anthropic.com/v1/models on 2026-12-22 lists all five efforts and only adaptive thinking",
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          }
+        ],
+        "rig": {
+          "cache": [
+            "none",
+            "short",
+            "long"
+          ],
+          "adaptive_thinking": true,
+          "sampling": "never",
+          "reasoning_default": "medium",
+          "mid_conversation_system": true,
+          "rejects_forced_tool_choice": true,
+          "binds_context": true
+        }
+      },
       "claude-sonnet-4-0": {
         "source": "https://platform.claude.com/docs/en/about-claude/pricing crates/rig-cassette/fixtures/cassettes/anthropic/models/list_models_smoke.yaml https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/claude-prompting-best-practices#migrating-away-from-prefilled-responses",
         "name": "Claude Sonnet 4",
@@ -664,6 +692,34 @@
           "rejects_forced_tool_choice": true,
           "binds_context": true
         }
+      },
+      "claude-sonnet-5-6": {
+        "source": "https://platform.claude.com/docs/en/about-claude/models/overview https://platform.claude.com/docs/en/about-claude/pricing https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide https://platform.claude.com/docs/en/build-with-claude/effort; live check: GET https://api.anthropic.com/v1/models on 2026-12-22 lists all five efforts and only adaptive thinking",
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          }
+        ],
+        "rig": {
+          "cache": [
+            "none",
+            "short",
+            "long"
+          ],
+          "adaptive_thinking": true,
+          "sampling": "never",
+          "reasoning_default": "medium",
+          "mid_conversation_system": true,
+          "rejects_forced_tool_choice": true,
+          "binds_context": true
+        }
       }
     }
   },
@@ -751,6 +807,21 @@
           "prefill": true
         },
         "source": "https://platform.claude.com/docs/en/about-claude/models/overview https://platform.claude.com/docs/en/about-claude/pricing crates/rig-cassette/fixtures/cassettes/anthropic/models/list_models_smoke.yaml https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/claude-prompting-best-practices#migrating-away-from-prefilled-responses (carried over from the review row of anthropic/claude-sonnet-4-5, which this refresh retires)"
+      },
+      "global.amazon.ergo-1.0": {
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          }
+        ],
+        "source": "unverified: kept rig's value from models.dev's 2026-12-11 data; its 2026-12-22 data drops it"
       },
       "global.anthropic.claude-sonnet-4-5-20250929-v1:0": {
         "rig": {
@@ -965,6 +1036,21 @@
           ]
         }
       },
+      "us.amazon.ergo-1.0": {
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          }
+        ],
+        "source": "unverified: kept rig's value from models.dev's 2026-12-11 data; its 2026-12-22 data drops it"
+      },
       "us.anthropic.claude-sonnet-4-5-20250929-v1:0": {
         "rig": {
           "cache": [
@@ -975,6 +1061,14 @@
           "prefill": true
         },
         "source": "https://platform.claude.com/docs/en/about-claude/models/overview https://platform.claude.com/docs/en/about-claude/pricing crates/rig-cassette/fixtures/cassettes/anthropic/models/list_models_smoke.yaml https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/claude-prompting-best-practices#migrating-away-from-prefilled-responses (carried over from the review row of anthropic/claude-sonnet-4-5, which this refresh retires)"
+      },
+      "us.openai.gpt-5.4": {
+        "temperature": true,
+        "source": "unverified: kept rig's value from models.dev's 2026-12-11 data; its 2026-12-22 data drops it, and it keeps true for aws_bedrock/openai.gpt-5.4"
+      },
+      "us.openai.gpt-5.5": {
+        "temperature": false,
+        "source": "unverified: models.dev's 2026-12-22 value, which is what the review holds for aws_bedrock/openai.gpt-5.5"
       },
       "us.openai.gpt-5.6-luna": {
         "source": "unverified: models.dev set temperature on every GPT-5.5 and later row on 2026-11-17 with no other change, against OpenAI's guidance to omit sampling parameters while these models reason; main's value is kept, so rig's rule by the model's name still decides",
@@ -1014,6 +1108,15 @@
   },
   "azure.openai": {
     "models": {
+      "deepseek-v4.1-flash": {
+        "modalities": {
+          "input": [
+            "text",
+            "image"
+          ]
+        },
+        "source": "unverified: kept rig's value from models.dev's 2026-12-11 data; its 2026-12-22 data drops it"
+      },
       "gpt-3.5-turbo-16k": {
         "name": "gpt-3.5-turbo-16k",
         "modalities": {
@@ -1035,6 +1138,12 @@
           ]
         },
         "tool_call": true
+      },
+      "gpt-5-pro": {
+        "source": "https://developers.openai.com/api/docs/pricing (carried over from the review row of openai/gpt-5-pro, which OpenAI no longer serves)",
+        "rig": {
+          "sampling": "never"
+        }
       },
       "gpt-5.5": {
         "source": "unverified: models.dev set temperature on every GPT-5.5 and later row on 2026-11-17 with no other change, against OpenAI's guidance to omit sampling parameters while these models reason; main's value is kept, so rig's rule by the model's name still decides",
@@ -1861,6 +1970,15 @@
           "reasoning_default": "high"
         }
       },
+      "gemini-3.1-flash-lite-image": {
+        "tool_call": true,
+        "source": "live check: generateContent with one function declaration returned a functionCall in 2 of 2 calls on 2026-12-22; models.dev's data of that day says no tools"
+      },
+      "gemini-3.1-flash-tts-preview": {
+        "reasoning": false,
+        "reasoning_options": [],
+        "source": "live check: GET https://generativelanguage.googleapis.com/v1beta/models does not list `thinking` for this model on 2026-12-22"
+      },
       "gemini-3.1-pro-preview": {
         "source": "https://ai.google.dev/gemini-api/docs/thinking https://ai.google.dev/gemini-api/docs/pricing",
         "rig": {
@@ -1967,6 +2085,12 @@
           "reasoning_default": "high"
         }
       },
+      "gemini-helium": {
+        "source": "https://ai.google.dev/gemini-api/docs/thinking",
+        "rig": {
+          "reasoning_default": "high"
+        }
+      },
       "gemini-nano-banana-2.1": {
         "source": "https://ai.google.dev/gemini-api/docs/models/gemini-nano-banana-2.1 https://ai.google.dev/gemini-api/docs/pricing",
         "note": "not on models.dev; output is the image price, text and thinking output is $7.50",
@@ -2051,6 +2175,70 @@
   },
   "groq": {
     "models": {
+      "llama-3.1-8b-instant": {
+        "name": "Llama 3.1 8B",
+        "description": "Compact Llama instruction model for fast chat and local deployment",
+        "family": "llama",
+        "canonical_model_id": "meta/llama-3.1-8b-instruct",
+        "reasoning": false,
+        "tool_call": true,
+        "temperature": true,
+        "attachment": false,
+        "modalities": {
+          "input": [
+            "text"
+          ],
+          "output": [
+            "text"
+          ]
+        },
+        "limit": {
+          "context": 131072,
+          "output": 131072
+        },
+        "cost": {
+          "input": 0.05,
+          "output": 0.08
+        },
+        "knowledge": "2023-12",
+        "release_date": "2024-07-23",
+        "last_updated": "2024-07-23",
+        "open_weights": true,
+        "status": "deprecated",
+        "source": "https://console.groq.com/docs/models https://console.groq.com/docs/deprecations (retired 2026-08-16 for all but enterprise customers); facts from models.dev's 2026-12-11 data"
+      },
+      "llama-3.3-70b-versatile": {
+        "name": "Llama 3.3 70B",
+        "description": "Open Llama instruction model for multilingual chat, reasoning, and coding",
+        "family": "llama",
+        "canonical_model_id": "meta/llama-3.3-70b-instruct",
+        "reasoning": false,
+        "tool_call": true,
+        "temperature": true,
+        "attachment": false,
+        "modalities": {
+          "input": [
+            "text"
+          ],
+          "output": [
+            "text"
+          ]
+        },
+        "limit": {
+          "context": 131072,
+          "output": 32768
+        },
+        "cost": {
+          "input": 0.59,
+          "output": 0.79
+        },
+        "knowledge": "2023-12",
+        "release_date": "2024-12-06",
+        "last_updated": "2024-12-06",
+        "open_weights": true,
+        "status": "deprecated",
+        "source": "https://console.groq.com/docs/models https://console.groq.com/docs/deprecations (retired 2026-08-16 for all but enterprise customers); facts from models.dev's 2026-12-11 data"
+      },
       "minimaxai/minimax-m2.7": {
         "name": "MiniMax M2.7",
         "reasoning": true,
@@ -2196,6 +2384,16 @@
             "text"
           ]
         }
+      },
+      "moonshotai/Kimi-K2.5": {
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "video"
+          ]
+        },
+        "source": "unverified: kept rig's value from models.dev's 2026-12-11 data; its 2026-12-22 data drops it"
       },
       "moonshotai/Kimi-K2.6": {
         "modalities": {
@@ -2474,6 +2672,14 @@
   },
   "minimax": {
     "models": {
+      "MiniMax-M3": {
+        "temperature": true,
+        "source": "unverified: kept rig's value from models.dev's 2026-12-11 data; its 2026-12-22 data drops it"
+      },
+      "MiniMax-M3.1-Flash": {
+        "temperature": true,
+        "source": "unverified: kept rig's value from models.dev's 2026-12-11 data; its 2026-12-22 data drops it"
+      },
       "image-01": {
         "source": "https://platform.minimax.io/docs/api-reference/image-generation-t2i https://platform.minimax.io/docs/api-reference/image-generation-i2i https://platform.minimax.io/docs/faq/models",
         "name": "image-01",
@@ -3239,7 +3445,7 @@
       },
       "gpt-4.1-2025-04-14": {
         "from": "openai/gpt-4.1",
-        "source": "https://developers.openai.com/api/docs/pricing"
+        "source": "https://developers.openai.com/api/docs/pricing; live check: listed by GET https://api.openai.com/v1/models on 2026-12-22"
       },
       "gpt-4.1-mini": {
         "source": "https://developers.openai.com/api/docs/pricing",
@@ -3338,46 +3544,6 @@
           "output": [
             "audio"
           ]
-        }
-      },
-      "gpt-5": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "rig": {
-          "cache": [
-            "short",
-            "long"
-          ],
-          "sampling": "never"
-        }
-      },
-      "gpt-5-mini": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "rig": {
-          "cache": [
-            "short",
-            "long"
-          ],
-          "sampling": "never"
-        }
-      },
-      "gpt-5-nano": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "rig": {
-          "cache": [
-            "short",
-            "long"
-          ],
-          "sampling": "never"
-        }
-      },
-      "gpt-5-pro": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "rig": {
-          "cache": [
-            "short",
-            "long"
-          ],
-          "sampling": "never"
         }
       },
       "gpt-5.1": {
@@ -3643,6 +3809,20 @@
           "reasoning_default": "medium"
         }
       },
+      "gpt-6-luna-healthcare": {
+        "source": "unverified: copied from openai/gpt-6-luna, the model this healthcare variant names",
+        "rig": {
+          "cache": [
+            "none",
+            "short",
+            "long"
+          ],
+          "prompt_cache_options": true,
+          "sampling": "reasoning_off",
+          "chat_tools": "reasoning_off",
+          "reasoning_default": "medium"
+        }
+      },
       "gpt-6-sol": {
         "source": "https://developers.openai.com/api/docs/pricing https://developers.openai.com/api/docs/guides/latest-model",
         "rig": {
@@ -3687,6 +3867,20 @@
       },
       "gpt-6.1-terra": {
         "source": "https://developers.openai.com/api/docs/pricing https://developers.openai.com/api/docs/guides/latest-model",
+        "rig": {
+          "cache": [
+            "none",
+            "short",
+            "long"
+          ],
+          "prompt_cache_options": true,
+          "sampling": "reasoning_off",
+          "chat_tools": "never",
+          "reasoning_default": "medium"
+        }
+      },
+      "gpt-6.1-terra-healthcare": {
+        "source": "unverified: copied from openai/gpt-6.1-terra, the model this healthcare variant names",
         "rig": {
           "cache": [
             "none",
@@ -3760,6 +3954,20 @@
       "gpt-6.3-astra": {
         "source": "https://developers.openai.com/api/docs/models/gpt-6.3-astra (effort low to max with no off, 30-minute and 12-hour cache writes)",
         "note": "chat_tools, sampling and reasoning_default are unverified: copied from openai/gpt-6.2-astra; the GPT-6.3 Astra page does not state them",
+        "rig": {
+          "cache": [
+            "none",
+            "short",
+            "long"
+          ],
+          "prompt_cache_options": true,
+          "sampling": "reasoning_off",
+          "chat_tools": "never",
+          "reasoning_default": "medium"
+        }
+      },
+      "gpt-6.3-astra-healthcare": {
+        "source": "unverified: copied from openai/gpt-6.3-astra, the model this healthcare variant names",
         "rig": {
           "cache": [
             "none",
@@ -3919,24 +4127,6 @@
         },
         "note": "o1-mini and o1-preview predate `reasoning_effort`; the API rejects the parameter on them"
       },
-      "o3": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "rig": {
-          "cache": [
-            "short"
-          ],
-          "sampling": "never"
-        }
-      },
-      "o3-pro": {
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "rig": {
-          "cache": [
-            "short"
-          ],
-          "sampling": "never"
-        }
-      },
       "tts-1": {
         "name": "TTS-1",
         "modalities": {
@@ -3976,6 +4166,18 @@
         },
         "source": "https://platform.claude.com/docs/en/about-claude/models/overview https://platform.claude.com/docs/en/about-claude/pricing crates/rig-cassette/fixtures/cassettes/anthropic/models/list_models_smoke.yaml https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/claude-prompting-best-practices#migrating-away-from-prefilled-responses (carried over from the review row of anthropic/claude-sonnet-4-5, which this refresh retires)"
       },
+      "gpt-5": {
+        "source": "https://developers.openai.com/api/docs/pricing (carried over from the review row of openai/gpt-5, which OpenAI no longer serves)",
+        "rig": {
+          "sampling": "never"
+        }
+      },
+      "gpt-5-nano": {
+        "source": "https://developers.openai.com/api/docs/pricing (carried over from the review row of openai/gpt-5-nano, which OpenAI no longer serves)",
+        "rig": {
+          "sampling": "never"
+        }
+      },
       "gpt-5.3-codex-spark": {
         "rig": {
           "sampling": "reasoning_off"
@@ -4014,6 +4216,44 @@
   },
   "openrouter": {
     "models": {
+      "amazon/ergo-1.0": {
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "minimal",
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          },
+          {
+            "type": "budget_tokens"
+          }
+        ],
+        "source": "unverified: kept rig's value from models.dev's 2026-12-11 data; its 2026-12-22 data drops it; https://openrouter.ai/api/v1/models lists `reasoning` for amazon/ergo-1.0"
+      },
+      "amazon/ergo-1.0:tee": {
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "minimal",
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          },
+          {
+            "type": "budget_tokens"
+          }
+        ],
+        "source": "unverified: kept rig's value from models.dev's 2026-12-11 data; its 2026-12-22 data drops it; https://openrouter.ai/api/v1/models lists `reasoning` for amazon/ergo-1.0"
+      },
       "anthropic/claude-3.7-sonnet": {
         "name": "Claude 3.7 Sonnet",
         "reasoning": true,
@@ -4147,6 +4387,42 @@
           ]
         }
       },
+      "perplexity/sonar-deep-research": {
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "minimal",
+              "low",
+              "medium",
+              "high",
+              "xhigh"
+            ]
+          },
+          {
+            "type": "budget_tokens"
+          }
+        ],
+        "source": "https://openrouter.ai/api/v1/models (2026-12-22): takes `reasoning`, which is mandatory, so it cannot be turned off; effort and budget unverified: kept from models.dev's 2026-12-11 data"
+      },
+      "perplexity/sonar-reasoning-pro": {
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "minimal",
+              "low",
+              "medium",
+              "high",
+              "xhigh"
+            ]
+          },
+          {
+            "type": "budget_tokens"
+          }
+        ],
+        "source": "https://openrouter.ai/api/v1/models (2026-12-22): takes `reasoning`, which is mandatory, so it cannot be turned off; effort and budget unverified: kept from models.dev's 2026-12-11 data"
+      },
       "qwen/qwen3-coder-30b-a3b-instruct": {
         "source": "https://openrouter.ai/api/v1/models (read 2026-11-17: supported_parameters lists neither response_format nor structured_outputs)",
         "structured_output": false
@@ -4204,6 +4480,198 @@
             "text"
           ]
         }
+      },
+      "Qwen/Qwen3.6-Plus": {
+        "name": "Qwen3.6 Plus",
+        "description": "Earlier Qwen multimodal workhorse for million-token agent and document tasks",
+        "family": "qwen-plus",
+        "canonical_model_id": "alibaba/qwen3.6-plus",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "toggle"
+          }
+        ],
+        "tool_call": true,
+        "structured_output": true,
+        "temperature": true,
+        "attachment": false,
+        "modalities": {
+          "input": [
+            "text"
+          ],
+          "output": [
+            "text"
+          ]
+        },
+        "limit": {
+          "context": 1000000,
+          "output": 65536
+        },
+        "cost": {
+          "input": 0.5,
+          "output": 3
+        },
+        "release_date": "2026-04-02",
+        "last_updated": "2026-04-02",
+        "open_weights": false,
+        "status": "deprecated",
+        "source": "https://docs.together.ai/docs/deprecations (served until 2027-01-04); facts from models.dev's 2026-12-11 data"
+      },
+      "Qwen/Qwen3.7-Max": {
+        "name": "Qwen3.7 Max",
+        "description": "Qwen frontier model tuned for agent frameworks, coding assistants, and long tasks",
+        "family": "qwen-max",
+        "canonical_model_id": "alibaba/qwen3.7-max",
+        "reasoning": true,
+        "reasoning_options": [],
+        "tool_call": true,
+        "structured_output": true,
+        "temperature": true,
+        "attachment": false,
+        "modalities": {
+          "input": [
+            "text"
+          ],
+          "output": [
+            "text"
+          ]
+        },
+        "limit": {
+          "context": 1000000,
+          "output": 131072
+        },
+        "cost": {
+          "input": 2.5,
+          "output": 7.5,
+          "cache_read": 0.5
+        },
+        "release_date": "2026-05-21",
+        "last_updated": "2026-05-21",
+        "open_weights": false,
+        "status": "deprecated",
+        "source": "https://docs.together.ai/docs/deprecations (served until 2027-01-04); facts from models.dev's 2026-12-11 data"
+      },
+      "Qwen/Qwen3.7-Plus": {
+        "name": "Qwen3.7 Plus",
+        "description": "Multimodal Qwen workhorse for long-context agents, visual inputs, and coding",
+        "family": "qwen-plus",
+        "canonical_model_id": "alibaba/qwen3.7-plus",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "toggle"
+          }
+        ],
+        "tool_call": true,
+        "structured_output": true,
+        "temperature": true,
+        "attachment": false,
+        "modalities": {
+          "input": [
+            "text"
+          ],
+          "output": [
+            "text"
+          ]
+        },
+        "limit": {
+          "context": 1000000,
+          "output": 131072
+        },
+        "cost": {
+          "input": 0.32,
+          "output": 1.28
+        },
+        "release_date": "2026-06-02",
+        "last_updated": "2026-06-02",
+        "open_weights": false,
+        "status": "deprecated",
+        "source": "https://docs.together.ai/docs/deprecations (served until 2027-01-04); facts from models.dev's 2026-12-11 data"
+      },
+      "Qwen/Qwen3.8-Flash": {
+        "name": "Qwen3.8 Flash",
+        "description": "Qwen vision-language model for visual reasoning, documents, and agent tasks",
+        "family": "qwen-flash",
+        "canonical_model_id": "alibaba/qwen3.8-flash",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "toggle"
+          },
+          {
+            "type": "effort",
+            "values": [
+              "low",
+              "medium",
+              "xhigh"
+            ]
+          }
+        ],
+        "tool_call": true,
+        "structured_output": true,
+        "temperature": true,
+        "attachment": true,
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "video"
+          ],
+          "output": [
+            "text"
+          ]
+        },
+        "limit": {
+          "context": 1000000,
+          "output": 131072
+        },
+        "cost": {
+          "input": 0.15,
+          "output": 0.47
+        },
+        "release_date": "2026-08-26",
+        "last_updated": "2026-08-26",
+        "open_weights": false,
+        "status": "deprecated",
+        "source": "https://docs.together.ai/docs/deprecations (served until 2027-01-04); facts from models.dev's 2026-12-11 data"
+      },
+      "Qwen/Qwen4-Max": {
+        "name": "Qwen4 Max",
+        "description": "Flagship multimodal model for coding, office productivity, frontend design, and complex agentic tasks",
+        "family": "qwen-max",
+        "canonical_model_id": "alibaba/qwen4-max",
+        "reasoning": true,
+        "reasoning_options": [],
+        "tool_call": true,
+        "structured_output": true,
+        "temperature": true,
+        "attachment": true,
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "video",
+            "pdf"
+          ],
+          "output": [
+            "text"
+          ]
+        },
+        "limit": {
+          "context": 1000000,
+          "output": 262144
+        },
+        "cost": {
+          "input": 1.5,
+          "output": 4.5,
+          "cache_read": 0.075
+        },
+        "release_date": "2026-11-16",
+        "last_updated": "2026-11-16",
+        "open_weights": false,
+        "status": "deprecated",
+        "source": "https://docs.together.ai/docs/deprecations (served until 2027-01-04); facts from models.dev's 2026-12-11 data"
       },
       "WhereIsAI/UAE-Large-V1": {
         "name": "WhereIsAI/UAE-Large-V1",
@@ -4342,6 +4810,21 @@
   },
   "venice": {
     "models": {
+      "amazon-ergo-1-0": {
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          }
+        ],
+        "source": "unverified: kept rig's value from models.dev's 2026-12-11 data; its 2026-12-22 data drops it"
+      },
       "elevenlabs/scribe-v2": {
         "name": "elevenlabs/scribe-v2",
         "modalities": {
@@ -5110,6 +5593,27 @@
             "text"
           ]
         }
+      }
+    }
+  },
+  "gemini-grpc": {
+    "models": {
+      "gemini-3.1-flash-lite-image": {
+        "tool_call": true,
+        "source": "unverified: copied from gcp.gemini/gemini-3.1-flash-lite-image, checked live over REST"
+      },
+      "gemini-3.1-flash-tts-preview": {
+        "reasoning": false,
+        "reasoning_options": [],
+        "source": "unverified: copied from gcp.gemini/gemini-3.1-flash-tts-preview"
+      }
+    }
+  },
+  "vertexai": {
+    "models": {
+      "gemini-3.1-flash-lite-image": {
+        "tool_call": true,
+        "source": "unverified: copied from gcp.gemini/gemini-3.1-flash-lite-image, checked live over the Gemini API"
       }
     }
   }

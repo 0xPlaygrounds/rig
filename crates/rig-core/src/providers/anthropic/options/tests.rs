@@ -6,7 +6,8 @@ use crate::error::ProviderError;
 use crate::operation::Completion;
 use crate::providers::anthropic::completion::{
     CLAUDE_FABLE_5, CLAUDE_FABLE_5_2, CLAUDE_HAIKU_4_5, CLAUDE_OPUS_4_6, CLAUDE_OPUS_4_8,
-    CLAUDE_OPUS_5, CLAUDE_OPUS_5_5, CLAUDE_SONNET_4_6, CLAUDE_SONNET_5, CLAUDE_SONNET_5_5,
+    CLAUDE_OPUS_5, CLAUDE_OPUS_5_5, CLAUDE_OPUS_5_6, CLAUDE_SONNET_4_6, CLAUDE_SONNET_5,
+    CLAUDE_SONNET_5_5, CLAUDE_SONNET_5_6,
 };
 use crate::providers::anthropic::wire::{
     ANTHROPIC, AnthropicConfig, MINIMAX, OLLAMA, XIAOMIMIMO, ZAI, compatible,
@@ -129,8 +130,20 @@ fn catalog_and_reasoning_matrix() {
             .as_deref(),
         Some("between_tools")
     );
+    // Claude Sonnet 5.6 answers `between_tools` with an error, and thinks less
+    // by default than Claude Sonnet 5.5.
+    for m in [CLAUDE_OPUS_5_6, CLAUDE_SONNET_5_6] {
+        let listed = spec(m).expect("listed");
+        assert_eq!(listed.compat, spec(CLAUDE_OPUS_5_5).expect("listed").compat);
+        assert_eq!(
+            listed.reasoning.default_effort(),
+            Some(Effort::Medium),
+            "{m}"
+        );
+    }
     for (m, can_disable) in [
         ("claude-opus-5-5-20260101", Some(false)),
+        (CLAUDE_SONNET_5_6, Some(false)),
         (CLAUDE_FABLE_5, Some(false)),
         (CLAUDE_OPUS_5, Some(true)),
     ] {
@@ -150,6 +163,8 @@ fn catalog_and_reasoning_matrix() {
         (CLAUDE_OPUS_4_8, Effort::Max),
         (CLAUDE_SONNET_5, Effort::Low),
         (CLAUDE_OPUS_5_5, Effort::Medium),
+        (CLAUDE_OPUS_5_6, Effort::Max),
+        (CLAUDE_SONNET_5_6, Effort::Low),
         (CLAUDE_FABLE_5_2, Effort::Max),
         ("custom-model", Effort::High),
         ("custom-model", Effort::Max),
@@ -180,6 +195,8 @@ fn catalog_and_reasoning_matrix() {
 
     for (m, r) in [
         (CLAUDE_OPUS_5_5, Reasoning::Off),
+        (CLAUDE_OPUS_5_6, Reasoning::Off),
+        (CLAUDE_SONNET_5_6, Reasoning::Off),
         (CLAUDE_FABLE_5, Reasoning::Off),
         (CLAUDE_FABLE_5_2, Reasoning::Off),
         (CLAUDE_HAIKU_4_5, Reasoning::Effort(Effort::High)),
@@ -192,10 +209,10 @@ fn catalog_and_reasoning_matrix() {
     ] {
         assert_eq!(refused(reason(m, r)), "reasoning", "{m}: {r:?}");
     }
-    assert_eq!(
-        refused(unary(&wire(CLAUDE_FABLE_5_2), request(opts().top_p(0.5)))),
-        "top_p"
-    );
+    for m in [CLAUDE_FABLE_5_2, CLAUDE_OPUS_5_6, CLAUDE_SONNET_5_6] {
+        let top_p = unary(&wire(m), request(opts().top_p(0.5)));
+        assert_eq!(refused(top_p), "top_p", "{m}");
+    }
 
     for m in [
         "claude-opus-4-0",
