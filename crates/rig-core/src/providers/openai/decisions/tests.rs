@@ -461,4 +461,12 @@ fn a_returned_label_must_name_the_level_at_its_position() {
     assert!(accepts(&numbered, json!("low"), json!("high")));
     // The provider need not repeat the labels.
     assert!(accepts(&labelled, Value::Null, Value::Null));
+    // A refusal holds no distribution for its extra rows to contradict.
+    let rows = json!([{"value":0,"label":"overloaded","probability":0.75}]);
+    let refused = json!({"answers":[
+        {"name":"q","type":"refusal","refusal":"no","probabilities":rows}
+    ]});
+    let refused = serde_json::to_vec(&refused).expect("json");
+    let refused = super::decode_response(&refused).expect("a refusal");
+    assert!(refused.checked(Some(&labelled), None).is_ok());
 }

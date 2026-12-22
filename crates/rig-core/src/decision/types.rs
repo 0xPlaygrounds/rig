@@ -785,57 +785,47 @@ impl CheckedAnswers {
 
 impl Answer {
     pub(crate) fn check_against(&mut self, question: &Question) -> Result<(), ProviderError> {
-        if let Question::Choice { choices, .. } = question {
-            self.normalize_booleans(choices)?;
+        if let Question::Choice { choices, .. } = question
+            && let Self::Choice {
+                choice,
+                distribution,
+                ..
+            } = self
+        {
+            // Object keys lose type information. An explicitly declared string always wins.
+            for (flag, label) in [(true, "true"), (false, "false")] {
+                if !choices.iter().any(|opt| opt.value.as_bool() == Some(flag))
+                    || choices.iter().any(|opt| opt.value.as_str() == Some(label))
+                {
+                    continue;
+                }
+                if choice.as_str() == Some(label) {
+                    *choice = flag.into();
+                }
+                if let Some(dist) = distribution
+                    && let Some(p) = dist.remove(&ChoiceValue::from(label))
+                    && dist.insert(flag.into(), p).is_some()
+                {
+                    return invalid_answer("choice distribution contains duplicate alternatives");
+                }
+            }
         }
         validate_answer(question, self)?;
-        self.check_labels(question)
-    }
-
-    /// Retained rows may repeat the name of a level the caller labelled. Whoever
-    /// reads them by name must see the level that the typed distribution holds.
-    fn check_labels(&self, question: &Question) -> Result<(), ProviderError> {
-        let (Question::Score { levels, .. }, Self::Score { .. }) = (question, self) else {
-            return Ok(());
-        };
-        let rows = self.extra().get("probabilities").and_then(Value::as_array);
-        let differs = |row: &Value| {
-            let value = row.get("value").and_then(Value::as_i64);
-            let level = levels.iter().find(|level| Some(level.value) == value);
-            let asked = level.and_then(|level| level.label.as_deref());
-            let named = row.get("label").filter(|label| !label.is_null());
-            asked.is_some() && named.is_some_and(|label| label.as_str() != asked)
-        };
-        if rows.into_iter().flatten().any(differs) {
-            return invalid_answer("score label differs from the requested rubric");
-        }
-        Ok(())
-    }
-
-    fn normalize_booleans(&mut self, choices: &[ChoiceOption]) -> Result<(), ProviderError> {
-        let Self::Choice {
-            choice,
-            distribution,
-            ..
-        } = self
-        else {
-            return Ok(());
-        };
-        // Object keys lose type information. An explicitly declared string always wins.
-        for (flag, label) in [(true, "true"), (false, "false")] {
-            if !choices.iter().any(|opt| opt.value.as_bool() == Some(flag))
-                || choices.iter().any(|opt| opt.value.as_str() == Some(label))
-            {
-                continue;
-            }
-            if choice.as_str() == Some(label) {
-                *choice = flag.into();
-            }
-            if let Some(dist) = distribution
-                && let Some(p) = dist.remove(&ChoiceValue::from(label))
-                && dist.insert(flag.into(), p).is_some()
-            {
-                return invalid_answer("choice distribution contains duplicate alternatives");
+        // Retained rows may repeat the name of a level the caller labelled. Whoever
+        // reads them by name must see the level that the typed distribution holds.
+        if let Question::Score { levels, .. } = question
+            && let Self::Score { extra, .. } = self
+            && let Some(Value::Array(rows)) = extra.0.get("probabilities")
+        {
+            let differs = |row: &Value| {
+                let value = row.get("value").and_then(Value::as_i64);
+                let level = levels.iter().find(|level| Some(level.value) == value);
+                let asked = level.and_then(|level| level.label.as_deref());
+                let named = row.get("label").filter(|label| !label.is_null());
+                asked.is_some() && named.is_some_and(|label| label.as_str() != asked)
+            };
+            if rows.iter().any(differs) {
+                return invalid_answer("score label differs from the requested rubric");
             }
         }
         Ok(())
