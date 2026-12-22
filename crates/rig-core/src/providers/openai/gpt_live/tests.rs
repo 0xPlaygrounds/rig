@@ -1428,7 +1428,7 @@ fn setup_validation_blocks_fail_open_extra_bypass_and_secret_leaks() {
         );
     }
     assert_setup_err(
-        wire::validate_setup_for_wire::<LiveSocket>(
+        wire::startup_session::<LiveSocket>(
             &setup(false),
             &wire::GptConfig::default(),
             AudioFormat::PCM_8K,
@@ -4379,8 +4379,14 @@ fn startup_preserves_developer_history_between_spoken_turns() {
         HistoryItem::Assistant("Done".into()),
     ];
     let (startup, backend) =
-        start_with_history::<LiveSocket>(setup, &GptConfig::default(), DEFAULT_FORMAT)
+        startup_session::<LiveSocket>(&setup, &GptConfig::default(), DEFAULT_FORMAT)
             .expect("frontend history");
+    let startup = Value::Object(startup);
+    let told = GptLive::new(setup).startup().expect("a startup payload");
+    assert!(
+        told.get("input").is_none(),
+        "startup leaves the history out"
+    );
     assert_eq!(startup.pointer("/input/1/role"), Some(&json!("developer")));
     assert_eq!(
         startup.pointer("/input/1/content/0"),
@@ -4389,6 +4395,38 @@ fn startup_preserves_developer_history_between_spoken_turns() {
     assert_eq!(startup.pointer("/input/2/role"), Some(&json!("assistant")));
     assert!(backend.is_empty());
 }
+
+/// The first refusal in a fixed order wins, whichever wire asks and whatever
+/// else is wrong with the setup.
+#[test]
+fn a_setup_with_several_mistakes_names_the_first_of_them() {
+    let mut wrong = setup(false);
+    wrong.voice = Some(VoiceId::Custom { id: "bad".into() });
+    wrong.extra = Some(json!({"store": true}));
+    let mut machine = GptLive::new(wrong).with_client_permissions(ClientPermissions {
+        send: Permissions::Only(vec!["a b".into()]),
+        receive: Permissions::Only(vec![" ".into()]),
+    });
+    for expected in ["voice", "client.send", "client.receive", "extra", "client"] {
+        let told = [
+            machine.validate_setup().err(),
+            machine.startup().err(),
+            machine.startup_for::<LiveSocket>().err(),
+        ];
+        for error in told {
+            assert_eq!(error.map(|e| e.field), Some(expected));
+        }
+        let setup = machine.setup.as_mut().expect("not started");
+        let client = machine.config.client.as_mut().expect("permissions");
+        match expected {
+            "voice" => setup.voice = None,
+            "client.send" => client.send = Permissions::All,
+            "client.receive" => client.receive = Permissions::All,
+            _ => setup.extra = None,
+        }
+    }
+}
+
 #[test]
 fn closure_caption_does_not_leak_trailing_audio_or_end_the_next_turn() {
     let machine = GptLive::new(setup(false)).with_reply_boundary(ReplyBoundary {

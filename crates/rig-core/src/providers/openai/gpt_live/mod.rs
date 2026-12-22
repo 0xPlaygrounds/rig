@@ -353,7 +353,7 @@ impl GptLive {
     /// # Errors
     /// Returns [`SetupError`] naming the offending field and a scrubbed value.
     pub fn validate(setup: &LiveSetup) -> Result<(), SetupError> {
-        validate_setup(setup, &GptConfig::default())
+        startup_session::<LiveChannel>(setup, &GptConfig::default(), DEFAULT_FORMAT).map(drop)
     }
 
     fn primary() -> Self {
@@ -439,7 +439,7 @@ impl GptLive {
     /// default on the wire).
     #[must_use]
     pub fn with_store(mut self, store: bool) -> Self {
-        self.config.store = Some(store);
+        self.config.store = store;
         self
     }
 
@@ -465,7 +465,7 @@ impl GptLive {
             )
         })?;
         let (session, backend_history) =
-            start_with_history::<LiveChannel>(setup, &self.config, DEFAULT_FORMAT)?;
+            startup_session::<LiveChannel>(&setup, &self.config, DEFAULT_FORMAT)?;
         let machine = GptLive {
             configured_model: self.configured_model,
             backend_history,
@@ -477,7 +477,7 @@ impl GptLive {
             replies: Replies::new(heard),
             ..GptLive::on_wire(self.config, self.ids, self.options)
         };
-        Ok((machine, session))
+        Ok((machine, Value::Object(session)))
     }
 
     /// By default, audio rate limits, decision and Responses validation failures,
@@ -589,7 +589,9 @@ impl<W: LiveWire> GptLive<W> {
             )
         })?;
         let input_format = self.input_track.format();
-        startup_session::<W2>(setup, &self.config, input_format)
+        let (mut session, _) = startup_session::<W2>(setup, &self.config, input_format)?;
+        session.retain(|key, _| key != "input");
+        Ok(Value::Object(session))
     }
 
     /// Build the prepared startup `session` payload for this machine's own
@@ -767,7 +769,7 @@ use wire::{
     GptLiveSession, ItemCreate, MAX_APPEND_TOKENS, MAX_HISTORY_ITEMS, MAX_INSTRUCTION_TOKENS,
     context_channel_event, decode_decision_frame, decode_session_snapshot, decode_transport_event,
     decode_usage_event, encode_decision_item, encode_session_patch, is_size_refusal,
-    parse_size_limit, start_with_history, startup_session, validate_setup, validate_setup_for_wire,
+    parse_size_limit, startup_session,
 };
 
 impl<W: LiveWire> LiveMachine for GptLive<W> {
@@ -803,7 +805,7 @@ impl<W: LiveWire> LiveMachine for GptLive<W> {
 
     fn validate_setup(&self) -> Result<(), SetupError> {
         if let Some(setup) = &self.setup {
-            validate_setup_for_wire::<W>(setup, &self.config, self.input_track.format())?;
+            startup_session::<W>(setup, &self.config, self.input_track.format())?;
         }
         Ok(())
     }
@@ -928,10 +930,10 @@ impl<W: LiveWire> GptLive<W> {
                 // The setup is the first frame, unless an offer carried it. A
                 // request before the session started is refused.
                 if let Some(setup) = self.setup.take() {
-                    let (session, backend_history) =
-                        start_with_history::<W>(setup, &self.config, self.input_track.format())
-                            .map_err(|err| ProviderError::request(err.to_string()))?;
-                    self.backend_history = backend_history;
+                    let format = self.input_track.format();
+                    let (session, backend) = startup_session::<W>(&setup, &self.config, format)
+                        .map_err(|err| ProviderError::request(err.to_string()))?;
+                    self.backend_history = backend;
                     send(out, object! {"type": "session.start", "session": session})?;
                 }
                 return Ok(ControlFlow::Continue(()));

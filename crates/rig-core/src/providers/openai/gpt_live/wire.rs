@@ -35,7 +35,7 @@ pub(super) struct GptConfig {
     pub(super) terminal_close_refusal: bool,
     pub(super) legacy: bool,
     pub(super) client: Option<ClientPermissions>,
-    pub(super) store: Option<bool>,
+    pub(super) store: bool,
 }
 
 impl GptConfig {
@@ -79,9 +79,9 @@ pub(super) const MAX_INSTRUCTION_TOKENS: u32 = 16_384;
 /// GPT Live single context-append token budget exposed on `LiveLimits`.
 pub(super) const MAX_APPEND_TOKENS: u32 = 500;
 
-fn validate_voice(voice: &VoiceId) -> Result<(), SetupError> {
+fn encode_voice(voice: &VoiceId) -> Result<Value, SetupError> {
     let id = match voice {
-        VoiceId::Named(name) => return validate_named_voice(name),
+        VoiceId::Named(name) => return validate_named_voice(name).map(|()| name.as_str().into()),
         VoiceId::Custom { id } => id,
     };
     // A custom id's suffix follows the built-in voice identifier grammar.
@@ -92,50 +92,43 @@ fn validate_voice(voice: &VoiceId) -> Result<(), SetupError> {
         let why = "custom voice id must start with `voice_` followed by identifier characters";
         return Err(SetupError::new("voice", id, why));
     }
-    Ok(())
+    Ok(json!({"id": id}))
 }
 
-fn session_audio(voice: Option<&VoiceId>, format: Option<AudioFormat>) -> Option<Value> {
-    let output = voice.map(|voice| {
-        let voice = match voice {
-            VoiceId::Named(name) => Value::String(name.clone()),
-            VoiceId::Custom { id } => json!({"id": id}),
-        };
-        object! {"voice": voice}
-    });
+fn session_audio(voice: Option<Value>, format: Option<AudioFormat>) -> Option<Value> {
     let audio = set_fields([
         ("format", format.map(encode_audio_format)),
-        ("output", output),
+        ("output", voice.map(|voice| object! {"voice": voice})),
     ]);
     (!audio.is_empty()).then_some(Value::Object(audio))
 }
 
-fn permissions_json(permissions: &Permissions) -> Value {
-    match permissions {
-        Permissions::All => Value::String("all".to_owned()),
-        Permissions::Only(events) => json!(events),
-    }
-}
-
-fn validate_permissions(field: &'static str, permissions: &Permissions) -> Result<(), SetupError> {
-    if let Permissions::Only(events) = permissions
-        && let Some(event) = events
-            .iter()
-            .find(|event| event.trim().is_empty() || event.bytes().any(|b| b.is_ascii_whitespace()))
+fn encode_permissions(field: &'static str, allowed: &Permissions) -> Result<Value, SetupError> {
+    let Permissions::Only(events) = allowed else {
+        return Ok("all".into());
+    };
+    if let Some(event) = events
+        .iter()
+        .find(|event| event.trim().is_empty() || event.bytes().any(|b| b.is_ascii_whitespace()))
     {
         let why = "event permission name must be a non-empty identifier without whitespace";
         return Err(SetupError::new(field, event, why));
     }
-    Ok(())
+    Ok(json!(events))
 }
 
-/// Validate `setup` and GPT Live config against OpenAI GPT Live's pre-connect rules.
-pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<(), SetupError> {
+/// Build the startup `session` payload for `setup` on wire `W`, with the spoken
+/// history last, as `input`. The history items for the backend come apart, to
+/// be queued via `response.item.create` once the session starts. This is the
+/// only check of a setup.
+pub(super) fn startup_session<W: LiveWire>(
+    setup: &LiveSetup,
+    config: &GptConfig,
+    input_format: AudioFormat,
+) -> Result<(Map<String, Value>, Vec<Value>), SetupError> {
     let delegation = config.delegation.as_ref();
     validate_model("model", &setup.model, "model must not be empty")?;
-    if let Some(voice) = &setup.voice {
-        validate_voice(voice)?;
-    }
+    let voice = setup.voice.as_ref().map(encode_voice).transpose()?;
     if let Some(language) = &setup.input_language {
         let why = "GPT Live sets no input transcription language at startup";
         return Err(SetupError::new("input_language", language.as_str(), why));
@@ -152,41 +145,65 @@ pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<()
         return Err(SetupError::new("history", history_len.to_string(), why));
     }
     let responses = matches!(delegation, Delegation::Responses(_));
+    let encode = |v: &Value| serde_json::to_string(v).unwrap_or_else(|_| "{}".to_owned());
+    let (mut frontend, mut backend) = (Vec::new(), Vec::new());
     for item in &setup.history {
-        let invalid = |kind, why| SetupError::new("history", kind, why);
+        let invalid = |kind, why| Err(SetupError::new("history", kind, why));
+        if responses {
+            item.validate_tool()?;
+        }
         match item {
-            HistoryItem::Backend(value) => {
-                if !responses {
-                    let why = "backend history items require Delegation::Responses";
-                    return Err(invalid("backend", why));
-                }
-                if crate::live::text(value, "/type").trim().is_empty() {
-                    let why =
-                        "backend history item must be a JSON object with a non-empty string `type`";
-                    return Err(invalid("backend", why));
-                }
+            HistoryItem::Backend(_) if !responses => {
+                return invalid("backend", "backend history items require Delegation::Responses");
             }
-            HistoryItem::ToolCall { .. } | HistoryItem::ToolResult { .. } => {
-                if !responses {
-                    let why =
-                        "tool call/result history items on GPT Live require Delegation::Responses";
-                    return Err(invalid("tool_history", why));
-                }
-                item.validate_tool()?;
+            HistoryItem::ToolCall { .. } | HistoryItem::ToolResult { .. } if !responses => {
+                let why = "tool call/result history items on GPT Live require Delegation::Responses";
+                return invalid("tool_history", why);
             }
-            HistoryItem::Developer(_) | HistoryItem::Person(_) | HistoryItem::Assistant(_) => {}
+            HistoryItem::Backend(value) if crate::live::text(value, "/type").trim().is_empty() => {
+                let why = "backend history item must be a JSON object with a non-empty string `type`";
+                return invalid("backend", why);
+            }
+            HistoryItem::Backend(value) => backend.push(value.clone()),
+            HistoryItem::Developer(text) => frontend.push(object! {
+                "type": "message", "role": "developer", "content": vec![Route::Responses.text_part(text.clone())]
+            }),
+            HistoryItem::Person(text) => {
+                frontend.push(message(DecisionItemRole::User, text.clone()));
+            }
+            HistoryItem::Assistant(text) => {
+                frontend.push(message(DecisionItemRole::Assistant, text.clone()));
+            }
+            HistoryItem::ToolCall {
+                id,
+                name,
+                arguments,
+            } => backend.push(object! {
+                "type": "function_call",
+                "call_id": id.as_str(),
+                "name": name.as_str(),
+                "arguments": encode(arguments),
+            }),
+            HistoryItem::ToolResult { id, output, .. } => backend.push(object! {
+                "type": "function_call_output",
+                "call_id": id.as_str(),
+                "output": match output {
+                    Value::String(s) => s.clone(),
+                    other => encode(other),
+                },
+            }),
         }
     }
 
-    encode_delegation(setup, config)?;
-
-    if let Some(ClientPermissions { send, receive }) = &config.client {
-        validate_permissions("client.send", send)?;
-        validate_permissions("client.receive", receive)?;
-    }
-    let Some(extra) = validate_extra_object(&setup.extra, "extra")? else {
-        return Ok(());
-    };
+    let encoded = encode_delegation(setup, config)?;
+    let client = config.client.as_ref().map(|allowed| {
+        let send = encode_permissions("client.send", &allowed.send)?;
+        let receive = encode_permissions("client.receive", &allowed.receive)?;
+        let channel = object! {"allowed_client_events": send, "allowed_server_events": receive};
+        Ok::<_, SetupError>(object! {"data_channel": channel})
+    });
+    let client = client.transpose()?;
+    let extra = validate_extra_object(&setup.extra, "extra")?;
     let why = "must be set through the typed GptLive / LiveSetup field, not `extra`";
     let explicit = !matches!(delegation, Delegation::Auto);
     let rules: &[(&[&str], bool)] = &[
@@ -195,49 +212,51 @@ pub(super) fn validate_setup(setup: &LiveSetup, config: &GptConfig) -> Result<()
         (&["client"], true),
         (&["model"], true),
         (&["delegation"], explicit),
-        (&["audio", "output", "voice"], setup.voice.is_some()),
+        (&["audio", "output", "voice"], voice.is_some()),
     ];
-    if let Some(field) = overridden_field(extra, rules) {
+    if let Some(field) = extra.and_then(|extra| overridden_field(extra, rules)) {
         return Err(SetupError::new("extra", &field, format!("`{field}` {why}")));
     }
-    Ok(())
+    // A track's codec is its offer's: the format is named only where audio is in the events.
+    let format = (W::AUDIO == AudioRoute::Events).then_some(input_format);
+    if let Some(format) = format
+        && !super::GptLive::SUPPORTED_INPUT_FORMATS.contains(&format)
+    {
+        return Err(SetupError::new(
+            "audio.format",
+            format!("{format:?}"),
+            "GPT Live socket supports PCM 24 kHz, PCM 16 kHz, G.711 mu-law, and G.711 A-law",
+        ));
+    }
+    if client.is_some() && W::AUDIO != AudioRoute::Track {
+        let why = "client data-channel permissions require a WebRTC session";
+        return Err(SetupError::new("client", "data_channel", why));
+    }
+    if format.is_some() && extra.is_some_and(|extra| extra_overrides(extra, &["audio", "format"])) {
+        let why = "`audio.format` must be configured through InputTrack, not `extra`";
+        return Err(SetupError::new("extra", "audio.format", why));
+    }
+    let mut session = set_fields([
+        ("model", Some(setup.model.clone().into())),
+        ("instructions", Some(setup.instructions.clone().into())),
+        ("store", Some(config.store.into())),
+        ("audio", session_audio(voice, format)),
+        ("delegation", encoded),
+        ("client", client),
+    ]);
+    if let Some(extra) = extra {
+        crate::json_utils::deep_merge(&mut session, extra.clone());
+    }
+    if !frontend.is_empty() {
+        session.insert("input".to_owned(), Value::Array(frontend));
+    }
+    Ok((session, backend))
 }
 
 fn overridden_field(extra: &Map<String, Value>, rules: &[(&[&str], bool)]) -> Option<String> {
     rules.iter().find_map(|&(path, protected)| {
         (protected && extra_overrides(extra, path)).then(|| path.join("."))
     })
-}
-
-/// Validate `setup` together with wire-specific transport constraints (`W` and
-/// `input_format`).
-pub(super) fn validate_setup_for_wire<W: LiveWire>(
-    setup: &LiveSetup,
-    config: &GptConfig,
-    input_format: AudioFormat,
-) -> Result<(), SetupError> {
-    validate_setup(setup, config)?;
-    if W::AUDIO == AudioRoute::Events
-        && !super::GptLive::SUPPORTED_INPUT_FORMATS.contains(&input_format)
-    {
-        return Err(SetupError::new(
-            "audio.format",
-            format!("{input_format:?}"),
-            "GPT Live socket supports PCM 24 kHz, PCM 16 kHz, G.711 mu-law, and G.711 A-law",
-        ));
-    }
-    if config.client.is_some() && W::AUDIO != AudioRoute::Track {
-        let why = "client data-channel permissions require a WebRTC session";
-        return Err(SetupError::new("client", "data_channel", why));
-    }
-    if W::AUDIO == AudioRoute::Events
-        && let Some(Value::Object(extra)) = &setup.extra
-        && extra_overrides(extra, &["audio", "format"])
-    {
-        let why = "`audio.format` must be configured through InputTrack, not `extra`";
-        return Err(SetupError::new("extra", "audio.format", why));
-    }
-    Ok(())
 }
 
 fn validate_model(field: &'static str, model: &str, why: &str) -> Result<(), SetupError> {
@@ -378,88 +397,6 @@ fn encode_delegation(setup: &LiveSetup, config: &GptConfig) -> Result<Option<Val
             config.tagged("responses", encode_responses_backend(backend)?),
         )),
     }
-}
-
-/// Build the pure startup `session` payload for `setup` on wire `W` without
-/// conversation history.
-///
-/// Used identically by [`super::GptLive::startup`], [`super::GptLive::into_call`],
-/// and [`start_with_history`].
-pub(super) fn startup_session<W: LiveWire>(
-    setup: &LiveSetup,
-    config: &GptConfig,
-    input_format: AudioFormat,
-) -> Result<Value, SetupError> {
-    validate_setup_for_wire::<W>(setup, config, input_format)?;
-    // A track's codec is its offer's: the format is named only where audio is in the events.
-    let format = (W::AUDIO == AudioRoute::Events).then_some(input_format);
-    let client = config.client.as_ref().map(|perms| {
-        object! {
-            "data_channel": object! {
-                "allowed_client_events": permissions_json(&perms.send),
-                "allowed_server_events": permissions_json(&perms.receive),
-            }
-        }
-    });
-    let session = set_fields([
-        ("model", Some(setup.model.clone().into())),
-        ("instructions", Some(setup.instructions.clone().into())),
-        ("store", Some(config.store.unwrap_or(false).into())),
-        ("audio", session_audio(setup.voice.as_ref(), format)),
-        ("delegation", encode_delegation(setup, config)?),
-        ("client", client),
-    ]);
-    Ok(merged(Value::Object(session), setup.extra.clone()))
-}
-
-/// Build the startup `session` payload with frontend `history` placed in
-/// `session.input`, plus any backend history items to queue via
-/// `response.item.create` once the session starts.
-pub(super) fn start_with_history<W: LiveWire>(
-    setup: LiveSetup,
-    config: &GptConfig,
-    input_format: AudioFormat,
-) -> Result<(Value, Vec<Value>), SetupError> {
-    let mut session = startup_session::<W>(&setup, config, input_format)?;
-    let encode = |v: &Value| serde_json::to_string(v).unwrap_or_else(|_| "{}".to_owned());
-    let mut frontend = Vec::new();
-    let mut backend = Vec::new();
-    for item in setup.history {
-        match item {
-            HistoryItem::Developer(text) => frontend.push(object! {
-                "type": "message", "role": "developer", "content": vec![Route::Responses.text_part(text)]
-            }),
-            HistoryItem::Person(text) => frontend.push(message(DecisionItemRole::User, text)),
-            HistoryItem::Assistant(text) => {
-                frontend.push(message(DecisionItemRole::Assistant, text))
-            }
-            HistoryItem::ToolCall {
-                id,
-                name,
-                arguments,
-            } => backend.push(object! {
-                "type": "function_call",
-                "call_id": id,
-                "name": name,
-                "arguments": encode(&arguments),
-            }),
-            HistoryItem::ToolResult { id, output, .. } => backend.push(object! {
-                "type": "function_call_output",
-                "call_id": id,
-                "output": match output {
-                    Value::String(s) => s,
-                    other => encode(&other),
-                },
-            }),
-            HistoryItem::Backend(value) => backend.push(value),
-        }
-    }
-    if !frontend.is_empty()
-        && let Some(obj) = session.as_object_mut()
-    {
-        obj.insert("input".to_owned(), Value::Array(frontend));
-    }
-    Ok((session, backend))
 }
 
 fn text_part(role: DecisionItemRole, text: String) -> Value {
@@ -747,9 +684,7 @@ pub(super) fn encode_session_patch(
     config: &GptConfig,
     patch: &SessionPatch,
 ) -> Result<Value, LiveError> {
-    if let Some(voice) = &patch.voice {
-        validate_voice(voice)?;
-    }
+    let voice = patch.voice.as_ref().map(encode_voice).transpose()?;
     let immutable = LiveError::Unsupported("GPT Live frontend settings are immutable");
     if let Some(extra) = &patch.extra {
         let field = "session_update.extra";
@@ -866,7 +801,7 @@ pub(super) fn encode_session_patch(
     let session = set_fields([
         ("delegation", delegation),
         ("instructions", instructions),
-        ("audio", session_audio(patch.voice.as_ref(), None)),
+        ("audio", session_audio(voice, None)),
     ]);
     Ok(merged(Value::Object(session), patch.extra.clone()))
 }
