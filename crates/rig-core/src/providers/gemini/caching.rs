@@ -623,25 +623,6 @@ pub(crate) fn digests(model: &str, parsed: &Parsed<'_>) -> Digested {
     }
 }
 
-/// `io::Write` sink that feeds bytes straight into a [`Sha256`] hasher while
-/// counting how many bytes were written.
-struct HashCounter<'a> {
-    hasher: &'a mut Sha256,
-    len: usize,
-}
-
-impl std::io::Write for HashCounter<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.hasher.update(buf);
-        self.len += buf.len();
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Bytes removed from compact JSON by dropping all thought signatures.
 fn signature_bytes(value: &serde_json::Value) -> usize {
     match value {
@@ -673,9 +654,9 @@ fn digest(hasher: &mut Sha256, fragment: &str) -> u64 {
         hasher.update(fragment.as_bytes());
         return (fragment.len() / 4) as u64;
     };
-    let mut hash = HashCounter { hasher, len: 0 };
-    let _ = serde_json::to_writer(&mut hash, &crate::json_utils::CanonicalRef(&value));
-    ((hash.len - signature_bytes(&value)) / 4) as u64
+    let canonical = crate::json_utils::CanonicalRef(&value);
+    let (len, _) = crate::json_utils::visit_json(&canonical, |bytes| hasher.update(bytes));
+    ((len - signature_bytes(&value)) / 4) as u64
 }
 
 /// Whether a content is the user's text: a new user turn, not a tool result.

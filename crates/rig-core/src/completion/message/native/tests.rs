@@ -261,6 +261,19 @@ fn a_reasoning_blob_is_read_where_its_wire_put_it() {
     );
 }
 
+/// A value that stops serializing part-way is still told from others by
+/// what it wrote.
+#[test]
+fn a_fingerprint_hashes_the_bytes_written_before_a_failure() {
+    let broken = |text: &'static str| {
+        let map: std::collections::BTreeMap<(u8, u8), u8> = [((1, 2), 3)].into();
+        (text, map)
+    };
+    let hash = Fingerprint::of_canonical(&broken("a"));
+    assert_eq!(hash, Fingerprint::of_canonical(&broken("a")));
+    assert_ne!(hash, Fingerprint::of_canonical(&broken("b")));
+}
+
 /// Stored native items carry these values, so a change to the projection or
 /// to how it is hashed would stale every saved item.
 #[test]

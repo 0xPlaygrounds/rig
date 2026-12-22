@@ -184,6 +184,25 @@ fn json_len_counts_the_serialized_bytes_and_is_zero_on_failure() {
     assert_eq!(json_len(&unserializable), 0);
 }
 
+#[test]
+fn visit_json_hands_over_every_byte_written_even_before_a_failure() {
+    fn check(value: &impl serde::Serialize, serializes: bool) {
+        let mut written = Vec::new();
+        let expected = serde_json::to_writer(&mut written, value);
+        let mut seen = Vec::new();
+        let (len, result) = visit_json(value, |bytes| seen.extend_from_slice(bytes));
+        assert_eq!((expected.is_ok(), result.is_ok()), (serializes, serializes));
+        assert!(!written.is_empty());
+        assert_eq!((len, seen), (written.len(), written));
+    }
+    check(
+        &serde_json::json!({"h\u{e9}": [{"a\"b": 1.5}, [], "\n"]}),
+        true,
+    );
+    let unserializable: std::collections::BTreeMap<(u8, u8), u8> = [((1, 2), 3)].into();
+    check(&("h\u{e9}", unserializable), false);
+}
+
 /// A binary format's deserializer: not human-readable and not
 /// self-describing, so it reads only the type its caller names.
 struct Binary(f64);
