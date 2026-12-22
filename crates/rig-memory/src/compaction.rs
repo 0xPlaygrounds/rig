@@ -539,7 +539,8 @@ pub fn summarized_in_log(
             .filter_map(|id| before.entry(before.index_of(*id)?));
         replaced.entry(summary).or_insert_with(|| taken.collect());
     })
-    .read(store, log)?;
+    .read(store, log)
+    .and_then(crate::session::conversation_of)?;
     Ok(replaced)
 }
 

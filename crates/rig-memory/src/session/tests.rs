@@ -1028,6 +1028,10 @@ fn a_failed_image_read_fails_the_load() {
         let read = crate::read_conversation(&gate, agent);
         assert!(matches!(read, Err(SessionError::Io(_))), "{read:?}");
     }
+    let records = crate::history(&gate, "agent");
+    assert!(matches!(records, Err(SessionError::Io(_))), "{records:?}");
+    let replaced = crate::compaction::summarized_in_log(&gate, "agent");
+    assert!(matches!(replaced, Err(SessionError::Io(_))), "{replaced:?}");
 
     gate.unreadable
         .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1040,6 +1044,8 @@ fn a_failed_image_read_fails_the_load() {
     assert!(
         matches!(session.repairs.as_slice(), [Repair::LostImage { log, .. }] if log == "agent")
     );
+    let records = crate::history(&gate, "agent").expect("a missing blob is a placeholder");
+    assert!(!records.is_empty());
     let loaded = load(&gate, "agent").expect("a missing blob is a placeholder");
     assert_eq!(loaded.messages().len(), conversation.messages().len());
 }
