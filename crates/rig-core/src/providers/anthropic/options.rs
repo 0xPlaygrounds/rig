@@ -271,17 +271,9 @@ fn minimax(wire: &Messages, fields: OptionFields<'_>) -> OptionMap {
             }
         }),
         cache_mode: Mapping::no_cache_mode(fields.cache_mode),
-        service_tier: Mapping::of(fields.service_tier, |tier| match tier {
-            ServiceTier::Default if family == MiniMaxFamily::M31Flash => {
-                Mapping::Omit("the standard tier is the only one")
-            }
-            ServiceTier::Default => Mapping::Send(json!({"service_tier": "standard"})),
-            ServiceTier::Priority if family != MiniMaxFamily::M31Flash => {
-                Mapping::Send(json!({"service_tier": "priority"}))
-            }
-            ServiceTier::Priority | ServiceTier::Auto | ServiceTier::Flex => {
-                Mapping::unsupported("MiniMax takes only the standard and priority tiers")
-            }
+        service_tier: Mapping::of(fields.service_tier, |tier| {
+            let refusal = "MiniMax takes only the standard and priority tiers";
+            crate::providers::minimax::service_tier(family, tier, refusal)
         }),
         verbosity: Mapping::refuse(fields.verbosity, "MiniMax has no verbosity setting"),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |parallel| match parallel {

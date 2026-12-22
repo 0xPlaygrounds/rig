@@ -1062,21 +1062,10 @@ impl Compatible<'_> {
             Together | Venice | LlamaCpp => {
                 Mapping::unsupported(format!("{} has no service tiers", self.label()))
             }
-            MiniMax(Responses, family) => match (tier, family) {
-                (ServiceTier::Default, MiniMaxFamily::M31Flash) => {
-                    Mapping::Omit("the standard tier is the only one")
-                }
-                (ServiceTier::Default, MiniMaxFamily::M3 | MiniMaxFamily::Other) => {
-                    send("service_tier", "standard")
-                }
-                (ServiceTier::Priority, MiniMaxFamily::M3 | MiniMaxFamily::Other) => {
-                    send("service_tier", "priority")
-                }
-                (ServiceTier::Priority, MiniMaxFamily::M31Flash)
-                | (ServiceTier::Auto | ServiceTier::Flex, _) => {
-                    Mapping::unsupported("MiniMax takes the standard and priority tiers only")
-                }
-            },
+            MiniMax(Responses, family) => {
+                let refusal = "MiniMax takes the standard and priority tiers only";
+                crate::providers::minimax::service_tier(family, tier, refusal)
+            }
             Doubleword => flex_priority("Doubleword takes the flex and priority tiers only"),
             Codex => flex_priority(NO_CODEX),
             DeepSeek

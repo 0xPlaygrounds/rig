@@ -19,8 +19,8 @@
 //! ```
 
 use crate::catalog::ModelFacts;
-use crate::completion::Effort;
-use crate::providers::openai::wire::MINIMAX;
+use crate::completion::options::Mapping;
+use crate::completion::{Effort, ServiceTier};
 
 /// Global OpenAI-compatible base URL.
 pub const GLOBAL_API_BASE_URL: &str = "https://api.minimax.io/v1";
@@ -69,10 +69,25 @@ pub(crate) fn family(model: &str) -> Family {
 /// Whether `model` takes the effort level `effort`: what its catalog entry
 /// lists, else, for a model without listed levels, whether its family does.
 pub(crate) fn takes_effort(facts: &ModelFacts, model: &str, effort: &Effort) -> bool {
-    let spec = facts.for_model(MINIMAX.name, model);
+    let spec = facts.for_model(PROVIDER_NAME, model);
     match spec.and_then(|spec| spec.reasoning.levels()) {
         Some(levels) => levels.contains(effort),
         None => family(model) == Family::M31Flash,
+    }
+}
+
+/// The service tier a model of `family` is sent on Messages and Responses;
+/// `refusal` is why any other is refused.
+pub(crate) fn service_tier(family: Family, tier: &ServiceTier, refusal: &str) -> Mapping {
+    let send = |tier| Mapping::Send(serde_json::json!({"service_tier": tier}));
+    let one_tier = family == Family::M31Flash;
+    match tier {
+        ServiceTier::Default if one_tier => Mapping::Omit("the standard tier is the only one"),
+        ServiceTier::Default => send("standard"),
+        ServiceTier::Priority if !one_tier => send("priority"),
+        ServiceTier::Priority | ServiceTier::Auto | ServiceTier::Flex => {
+            Mapping::unsupported(refusal)
+        }
     }
 }
 
