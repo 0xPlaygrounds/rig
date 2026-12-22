@@ -331,8 +331,9 @@ impl GeminiLive {
         self
     }
 
-    /// Discard both configured and observed handles on an explicit non-resumable
-    /// update after setup. Until a new checkpoint arrives, `for_reconnect` would
+    /// Discard both configured and observed handles when the provider says after
+    /// setup that it cannot resume now, which some models do at each turn. An
+    /// older handle would still resume, without what came after it. Until a new checkpoint arrives, `for_reconnect` would
     /// start fresh. Check `resumption_handle` first if replay is not safe.
     #[must_use]
     pub fn invalidate_on_gap(mut self) -> Self {
@@ -1210,16 +1211,23 @@ impl GeminiLive {
             recognized = true;
             // Ignore resumption updates before setup acceptance so a refused
             // initial setup can never poison a recovered session's handle.
-            if self.ready() && self.invalidate_on_gap && update.resumable == Some(false) {
-                self.last_resumption_handle = None;
-                self.resume = None;
-            } else if self.ready()
-                && update.resumable != Some(false)
-                && let Some(handle) = update.new_handle.0.filter(|h| !h.is_empty())
-            {
-                let handle = handle.into_owned();
-                self.last_resumption_handle = Some(handle.clone());
-                out.emit(LiveEvent::Native(GeminiLiveEvent::Resumable { handle }))?;
+            let handle = update.new_handle.0.filter(|h| !h.is_empty());
+            match (update.resumable, handle) {
+                _ if !self.ready() => {}
+                // JSON leaves out what is false: an update with neither field
+                // is how Gemini says that it cannot resume now.
+                (Some(false), _) | (None, None) => {
+                    if self.invalidate_on_gap {
+                        self.last_resumption_handle = None;
+                        self.resume = None;
+                    }
+                }
+                (_, Some(handle)) => {
+                    let handle = handle.into_owned();
+                    self.last_resumption_handle = Some(handle.clone());
+                    out.emit(LiveEvent::Native(GeminiLiveEvent::Resumable { handle }))?;
+                }
+                (Some(true), None) => {}
             }
         }
 

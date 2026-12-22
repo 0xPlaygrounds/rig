@@ -772,6 +772,15 @@ fn non_resumable_progress_blocks_both_old_handles_until_a_fresh_checkpoint() {
         peer.session.machine().for_reconnect().configured_resume(),
         Some("next")
     );
+    // The real provider leaves the false field out.
+    peer.read([json!({"sessionResumptionUpdate": {}})]);
+    assert_eq!(peer.session.machine().resumption_handle(), None);
+    let mut kept = ready();
+    kept.read([
+        json!({"sessionResumptionUpdate": {"newHandle": "good", "resumable": true}}),
+        json!({"sessionResumptionUpdate": {}}),
+    ]);
+    assert_eq!(kept.session.machine().resumption_handle(), Some("good"));
 }
 
 #[test]
