@@ -1,6 +1,6 @@
 //! Integration tests for Gemini Live: credential-sourced WebSocket dialing,
 //! one-shot `SetupRecovery`, session resumption & `goAway`, grouped startup
-//! history (`historyConfig.initialHistoryInClientContent`), batched tool calls
+//! history (sent undeclared, see `historyConfig`), batched tool calls
 //! with `live_provider_boundary` telemetry, context window compression,
 //! pre-roll audio buffering, and silent-socket timeouts.
 
@@ -375,11 +375,7 @@ async fn startup_history_groups_adjacent_same_role_turns_with_tool_calls_and_res
     let clock = FakeClock(Clock::new());
     let script = Script::new()
         .expect_open(json!({"upgrade": "websocket"}))
-        .expect(json!({
-            "setup": {
-                "historyConfig": {"initialHistoryInClientContent": true}
-            }
-        }))
+        .expect(json!({"setup": {}}))
         .send([json!({"setupComplete": {}})])
         .expect(json!({"clientContent": {"turnComplete": false}}))
         .send([json!({

@@ -958,13 +958,12 @@ fn a_normal_close_is_told_apart_from_a_lost_link() {
 
 #[test]
 fn appended_history_asks_for_no_reply() {
-    let mut bench = Bench::open(GeminiLive::new(setup()).with_client_history());
+    let mut bench = Bench::open(GeminiLive::new(setup()));
     let sent = bench.sent();
+    // Gemini 3 models that are told of history take the first text that asks for
+    // a reply as its end, and say nothing.
     let declared = sent.first().and_then(|s| s.pointer("/setup/historyConfig"));
-    assert_eq!(
-        declared,
-        Some(&json!({"initialHistoryInClientContent": true}))
-    );
+    assert_eq!(declared, None);
     bench.read([json!({"setupComplete": {"sessionId": "s1"}})]);
     let ready = bench.told();
     assert!(matches!(ready.as_slice(), [LiveEvent::Ready { session: Some(id), .. }] if id == "s1"));

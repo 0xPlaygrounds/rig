@@ -118,8 +118,7 @@ pub enum GeminiLiveControl {
     /// of them. Either every result is sent or, when one names no waiting
     /// call or names it twice, none is.
     ToolResults(Vec<GeminiToolResult>),
-    /// Add turns to the conversation without asking for a reply. Needs
-    /// [`GeminiLive::with_client_history`].
+    /// Add turns to the conversation without asking for a reply.
     Append(Vec<HistoryItem>),
 }
 
@@ -223,7 +222,6 @@ pub struct GeminiLive {
     ids: CommandIds,
     resumption: bool,
     invalidate_on_gap: bool,
-    client_history: bool,
     keep_calls: bool,
     unnamed_calls: bool,
     turn_events: bool,
@@ -253,7 +251,6 @@ impl GeminiLive {
             ids: CommandIds::new("gm"),
             resumption: false,
             invalidate_on_gap: false,
-            client_history: false,
             keep_calls: false,
             unnamed_calls: false,
             turn_events: false,
@@ -340,15 +337,6 @@ impl GeminiLive {
     #[must_use]
     pub fn invalidate_on_gap(mut self) -> Self {
         self.invalidate_on_gap = true;
-        self
-    }
-
-    /// Declare that history can come from this side after setup, which
-    /// [`GeminiLiveControl::Append`] needs. A setup that starts with history
-    /// declares it by itself.
-    #[must_use]
-    pub fn with_client_history(mut self) -> Self {
-        self.client_history = true;
         self
     }
 
@@ -451,7 +439,6 @@ impl GeminiLive {
             options: self.options.clone(),
             resumption: self.resumption,
             invalidate_on_gap: self.invalidate_on_gap,
-            client_history: self.client_history,
             keep_calls: self.keep_calls,
             unnamed_calls: self.unnamed_calls,
             turn_events: self.turn_events,
@@ -546,8 +533,6 @@ impl GeminiLive {
             None if self.resumption => Some(json!({})),
             None => None,
         };
-        let history = (self.client_history || self.resume.is_none() && !setup.history.is_empty())
-            .then(|| json!({"initialHistoryInClientContent": true}));
         let compression = self.context_compression.map(|c| {
             object! {
                 "triggerTokens": c.trigger_tokens.to_string(),
@@ -568,7 +553,6 @@ impl GeminiLive {
             ("outputAudioTranscription", Some(json!({}))),
             ("tools", tools),
             ("sessionResumption", session),
-            ("historyConfig", history),
             ("contextWindowCompression", compression),
         ]));
         let frame = object! {"setup": merged(message, setup.extra.clone())};
