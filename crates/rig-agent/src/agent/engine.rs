@@ -800,13 +800,15 @@ async fn report_output(
 }
 
 /// What `call` may read and change: what its tool says of the arguments the
-/// model sent, else anything ([`Touches::default`]), with `.` and `..`
-/// folded away.
+/// model sent, else what its annotations hint ([`Touches::from_hints`]),
+/// else anything ([`Touches::default`]), with `.` and `..` folded away.
 fn footprint(catalog: &ToolCatalog, call: &ToolCall) -> Touches {
-    catalog
-        .get(call.function.name.as_str())
-        .and_then(|tool| tool.handler().footprint(&EffectKind::from(call)))
-        .unwrap_or_default()
+    let Some(tool) = catalog.get(call.function.name.as_str()) else {
+        return Touches::default();
+    };
+    tool.handler()
+        .footprint(&EffectKind::from(call))
+        .unwrap_or_else(|| Touches::from_hints(&tool.definition().annotations))
         .normalized()
 }
 
