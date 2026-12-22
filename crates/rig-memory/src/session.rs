@@ -277,9 +277,7 @@ impl Fold<'_> {
             Body::Change(mut recorded) => {
                 if let Some(blob) = blob {
                     let _ = messages_mut(&mut recorded.change, &mut |message| {
-                        if let Err(failure) = load_images_with(message, blob)
-                            && !matches!(self, Fold::History(_))
-                        {
+                        if let Err(failure) = load_images_with(message, blob) {
                             log.lost.push(failure);
                         }
                         Ok(())
@@ -792,7 +790,7 @@ pub async fn save_async<S: crate::AsyncStore + ?Sized>(
 /// As [`load`].
 pub fn history(store: &dyn Store, log: &str) -> Result<Vec<(Stamp, LogRecord)>, SessionError> {
     let mut records = Vec::new();
-    Fold::History(&mut records).read(store, log)?;
+    conversation_of(Fold::History(&mut records).read(store, log)?)?;
     Ok(records)
 }
 
