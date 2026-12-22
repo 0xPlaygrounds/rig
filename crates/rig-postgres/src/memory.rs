@@ -81,15 +81,7 @@ impl PostgresSessionStore {
     ///
     /// When the database cannot be reached or the tables cannot be made.
     pub async fn open(pool: PgPool) -> io::Result<Self> {
-        let (made,): (bool,) = sqlx::query_as(
-            "SELECT count(*) = 3 FROM pg_catalog.pg_tables
-             WHERE schemaname = current_schema()
-             AND tablename IN ('rig_memory_logs', 'rig_memory_log_chunks', 'rig_memory_files')",
-        )
-        .fetch_one(&pool)
-        .await
-        .map_err(io::Error::other)?;
-        if !made {
+        if !Self::has_tables(&pool).await? {
             let mut tx = pool.begin_with(BEGIN).await.map_err(io::Error::other)?;
             sqlx::raw_sql(SCHEMA)
                 .execute(&mut *tx)
@@ -98,6 +90,24 @@ impl PostgresSessionStore {
             tx.commit().await.map_err(io::Error::other)?;
         }
         Ok(Self { pool, prefix: None })
+    }
+
+    /// Whether the store's tables are all in the current schema, so
+    /// [`open`](Self::open) would make none.
+    ///
+    /// # Errors
+    ///
+    /// When the database cannot be reached.
+    pub async fn has_tables(pool: &PgPool) -> io::Result<bool> {
+        let (made,): (bool,) = sqlx::query_as(
+            "SELECT count(*) = 3 FROM pg_catalog.pg_tables
+             WHERE schemaname = current_schema()
+             AND tablename IN ('rig_memory_logs', 'rig_memory_log_chunks', 'rig_memory_files')",
+        )
+        .fetch_one(pool)
+        .await
+        .map_err(io::Error::other)?;
+        Ok(made)
     }
 
     /// Shares this database connection but selects the named session instead.

@@ -212,18 +212,8 @@ async fn connect(backend: DbBackend, create: bool) -> io::Result<Option<Db>> {
                 .connect_with(options)
                 .await
                 .map_err(io::Error::other)?;
-            if !create {
-                let (made,): (bool,) = sqlx::query_as(
-                    "SELECT count(*) = 3 FROM pg_catalog.pg_tables
-                     WHERE schemaname = current_schema()
-                     AND tablename IN ('rig_memory_logs', 'rig_memory_log_chunks', 'rig_memory_files')",
-                )
-                .fetch_one(&pool)
-                .await
-                .map_err(io::Error::other)?;
-                if !made {
-                    return Ok(None);
-                }
+            if !create && !PostgresSessionStore::has_tables(&pool).await? {
+                return Ok(None);
             }
             let db = PostgresSessionStore::open(pool).await?;
             Ok(Some(Db::Postgres(db)))
