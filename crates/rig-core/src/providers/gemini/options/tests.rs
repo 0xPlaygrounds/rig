@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use crate::catalog::ReasoningSupport;
+use crate::catalog::{ModelFacts, ReasoningSupport};
 use crate::completion::{
     CacheRetention, CompletionRequest, Effort, GenerationOptions, OnUnsupported,
     ProviderToolDefinition, Reasoning, ServiceTier,
@@ -318,28 +318,48 @@ fn a_resumed_interaction_refuses_options_and_raw_params() {
 
 #[test]
 fn uncatalogued_names_keep_specific_prefixes_and_unknown_families() {
-    use super::{Thinking, named_thinking};
-
-    assert!(matches!(
-        named_thinking("gemini-2.5-flash-lite-future"),
-        Thinking::Budget { range, can_disable: true } if range == (512..=24_576)
-    ));
-    assert!(matches!(
-        named_thinking("gemini-2.5-flash-future"),
-        Thinking::Budget { range, can_disable: true } if range == (0..=24_576)
-    ));
-    assert!(matches!(
-        named_thinking("gemini-3-pro-preview-future"),
-        Thinking::Levels {
-            levels: [Effort::Low, Effort::High],
-            can_disable: false
-        }
-    ));
-    for model in ["gemini-3.9-flash", "gemini-2.1-pro", "unknown"] {
-        assert!(matches!(named_thinking(model), Thinking::Unknown));
+    let named = |model| super::thinking(ModelFacts::builtin(), model);
+    let budget = |model| {
+        let thinking = named(model);
+        assert_eq!(thinking.levels(), Some(&[][..]), "{model}");
+        (thinking.budget().cloned(), thinking.can_disable())
+    };
+    assert_eq!(
+        budget("gemini-2.5-flash-lite-future"),
+        (Some(512..=24_576), Some(true))
+    );
+    assert_eq!(
+        budget("gemini-2.5-flash-future"),
+        (Some(0..=24_576), Some(true))
+    );
+    for model in ["gemini-3-pro", "gemini-3-pro-preview-future"] {
+        let levels = [Effort::Low, Effort::High];
+        assert_eq!(named(model).levels(), Some(&levels[..]), "{model}");
+        assert_eq!(named(model).can_disable(), Some(false), "{model}");
     }
-    assert!(matches!(
-        named_thinking("gemini-2.0-flash-future"),
-        Thinking::None
-    ));
+    let levels = [Effort::Low, Effort::Medium, Effort::High];
+    assert_eq!(named("gemini-3.1-pro-latest").levels(), Some(&levels[..]));
+    for model in [
+        "gemini-4-neon-high",
+        "gemini-3.9-flash",
+        "gemini-2.1-pro",
+        "unknown",
+    ] {
+        let unknown = matches!(named(model), ReasoningSupport::Unknown { .. });
+        assert!(unknown, "{model}");
+    }
+    assert_eq!(named("gemini-2.0-flash-future"), &ReasoningSupport::None);
+}
+
+/// A refresh that drops a family's entry, or its controls, would leave the
+/// family's unlisted ids unchecked.
+#[test]
+fn every_family_thinks_like_a_built_in_entry_that_lists_its_controls() {
+    for (name, id) in super::FAMILIES {
+        let spec = ModelFacts::builtin().for_model(crate::providers::gemini::PROVIDER_NAME, id);
+        let spec = spec.unwrap_or_else(|| panic!("{id} is not in the catalog"));
+        let listed = matches!(spec.reasoning, ReasoningSupport::Listed { .. });
+        assert!(listed, "{id}");
+        assert_eq!(super::named_thinking(name), &spec.reasoning, "{name}");
+    }
 }
