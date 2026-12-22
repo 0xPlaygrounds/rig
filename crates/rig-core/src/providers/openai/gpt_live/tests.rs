@@ -2,7 +2,7 @@ use super::*;
 use crate::completion::ToolDefinition;
 use crate::live::CallEnd;
 use crate::live::tests::{Bench, audio};
-use crate::live::{CaptionAdmission, CommandId, LiveError, LiveLane, VoiceId};
+use crate::live::{Activity, CaptionAdmission, CommandId, LiveError, LiveLane, VoiceId};
 
 fn setup(tools: bool) -> LiveSetup {
     let name = "lookup".try_into().expect("a name");
@@ -4699,6 +4699,86 @@ fn a_mark_waits_for_the_audio_before_it_to_be_sent() {
     assert!(!ended(&mut bench));
     pass(&mut bench, 5);
     assert!(ended(&mut bench));
+}
+
+/// A mark that closes nothing does not hold back the one behind it, on a track
+/// that sends nothing more.
+#[test]
+fn every_mark_the_track_passed_is_applied_at_once() {
+    let input = InputTrack::wall_time(AudioFormat::PCM_16K, TICK, TICK, false);
+    let machine = GptLive::new(setup(false))
+        .with_input_track(input)
+        .expect("supported codec");
+    let mut bench = ready_with(machine.with_utterances(Utterances::default()));
+    bench.media(LiveMedia::Audio(vec![1; 3_200].into()));
+    mark(&mut bench, Activity::Started);
+    mark(&mut bench, Activity::Ended);
+    pass(&mut bench, 1);
+    caption(&mut bench, "hello");
+    pass(&mut bench, 7);
+    assert!(!ended(&mut bench));
+    pass(&mut bench, 1);
+    assert!(ended(&mut bench));
+}
+
+/// Audio that found no room moves the track on, past a mark that waited.
+#[test]
+fn a_caption_is_judged_by_every_mark_the_track_passed() {
+    let input = InputTrack::wall_time(AudioFormat::PCM_16K, TICK, TICK, true);
+    let machine = GptLive::new(setup(false))
+        .with_input_track(input.with_capacity_bytes(6_400))
+        .expect("supported codec");
+    let mut bench = ready_with(machine.with_utterances(Utterances {
+        admission: CaptionAdmission::Heard { after_end: TICK },
+        ..Utterances::default()
+    }));
+    mark(&mut bench, Activity::Started);
+    mark(&mut bench, Activity::Ended);
+    pass(&mut bench, 5);
+    assert!(caption(&mut bench, "ghost").is_empty());
+    bench.media(LiveMedia::Audio(vec![1; 6_400].into()));
+    mark(&mut bench, Activity::Started);
+    assert!(caption(&mut bench, "early").is_empty());
+    bench.media(LiveMedia::Audio(vec![1; 6_400].into()));
+    assert_eq!(caption(&mut bench, "hello"), ["hello"]);
+}
+
+/// An app may still speak, mark, ask and close before it reads that the session
+/// is over. Nothing of that is sent, and only a command that waits for a word is
+/// answered.
+#[test]
+fn nothing_an_app_asks_after_the_end_is_sent_or_told() {
+    let machine = GptLive::new(setup(false))
+        .with_utterances(Utterances {
+            unheard: true,
+            ..Utterances::default()
+        })
+        .with_close_wait(Duration::ZERO);
+    let mut bench = ready_with(machine);
+    bench.read([json!({"type": "session.closed", "reason": "expired"})]);
+    assert!(matches!(bench.told().last(), Some(LiveEvent::Ended(_))));
+    let sent = bench.sent().len();
+    mark(&mut bench, Activity::Started);
+    mark(&mut bench, Activity::Ended);
+    bench.media(LiveMedia::Audio(vec![1; 4_800].into()));
+    bench.media(LiveMedia::Track(vec![1; 4_800].into()));
+    bench.control(LiveControl::Close);
+    let late = [GptLiveControl::CloseWithReceipt, GptLiveControl::Describe];
+    let late = late.map(|command| bench.native(command));
+    bench.clock.advance(Duration::from_secs(2));
+    let end = bench.turn();
+    assert!(
+        !matches!(end, std::task::Poll::Ready(Err(_))),
+        "a close that never went out cannot time out: {end:?}"
+    );
+    let told = bench.told();
+    let refused = told.iter().map(|event| match event {
+        LiveEvent::Refused { command, error } => Some((*command, error.clone())),
+        _ => None,
+    });
+    let refused: Vec<_> = refused.collect();
+    assert_eq!(refused, late.map(|id| Some((id, LiveError::NotReady))));
+    assert_eq!(bench.sent().len(), sent);
 }
 
 /// An app that stores the turn before it plays the answer needs them in that order.

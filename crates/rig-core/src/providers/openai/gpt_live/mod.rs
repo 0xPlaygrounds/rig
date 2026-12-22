@@ -61,14 +61,14 @@ use crate::http_client::{NoBody, Request};
 #[cfg(test)]
 use crate::live::encode;
 use crate::live::{
-    Activity, Answer, AudioFormat, AudioRoute, CallClosed, Caller, CommandId, CommandIds,
-    CutSupport, ErrorClass, ErrorMatch, ErrorPolicy, FilterTranscript, FilteredFragment,
-    InputTrack, InputTrackState, LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent,
-    LiveInput, LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband,
-    LiveSocket, LiveWire, Offer, RawFrame, Receipt, Receipts, Replies, ReplyBoundary,
-    ReplyEndReason, ReplyStatus, SetupError, SilenceLevel, Stop, TrackAt, TranscriptFilter,
-    UtteranceTracker, Utterances, Voice, closed, contains_token, decode, encode_audio_frame,
-    parse_object, readable, remember_bounded, send, send_mic_frame_until, text,
+    Answer, AudioFormat, AudioRoute, CallClosed, Caller, CommandId, CommandIds, CutSupport,
+    ErrorClass, ErrorMatch, ErrorPolicy, FilterTranscript, FilteredFragment, InputTrack,
+    InputTrackState, LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent, LiveInput,
+    LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket,
+    LiveWire, Offer, RawFrame, Receipt, Receipts, Replies, ReplyBoundary, ReplyEndReason,
+    ReplyStatus, SetupError, SilenceLevel, Stop, TrackAt, TranscriptFilter, UtteranceTracker,
+    Utterances, Voice, closed, contains_token, decode, encode_audio_frame, parse_object, readable,
+    remember_bounded, send, send_mic_frame_until, text,
 };
 use crate::providers::internal::object;
 use crate::session::{Input, Machine, Tx};
@@ -307,8 +307,6 @@ pub struct GptLive<W = LiveSocket> {
     input_track: InputTrackState,
     boundary: ReplyBoundary,
     utterances: Option<UtteranceTracker>,
-    /// Marks the track has not been sent up to: the provider has not heard them.
-    marks: VecDeque<(TrackAt, Activity)>,
     input_filter: Box<dyn FilterTranscript>,
     output_filter: Box<dyn FilterTranscript>,
     ids: CommandIds,
@@ -549,7 +547,6 @@ impl<W: LiveWire> GptLive<W> {
             input_track: InputTrackState::new(InputTrack::as_received(DEFAULT_FORMAT)),
             boundary: ReplyBoundary::default(),
             utterances: None,
-            marks: VecDeque::new(),
             input_filter: Box::new(TranscriptFilter::None),
             output_filter: Box::new(TranscriptFilter::None),
             ids,
@@ -890,7 +887,7 @@ impl<W: LiveWire> Machine for GptLive<W> {
 
 impl<W: LiveWire> GptLive<W> {
     fn sends_audio(&self) -> bool {
-        self.ready && self.closing.is_none() && !self.over && W::AUDIO == AudioRoute::Events
+        self.ready && self.closing.is_none() && W::AUDIO == AudioRoute::Events
     }
 
     fn append_audio(
@@ -938,6 +935,10 @@ impl<W: LiveWire> GptLive<W> {
                 }
                 return Ok(ControlFlow::Continue(()));
             }
+            // Sound and marks may still come while the link closes.
+            Input::Command(LiveInput::Media(_)) if self.over => {
+                return Ok(ControlFlow::Continue(()));
+            }
             Input::Command(command) => {
                 return command.apply(self.ready, out, |input, out| self.ask(now, input, out));
             }
@@ -956,11 +957,10 @@ impl<W: LiveWire> GptLive<W> {
                 {
                     Self::append_audio(frame, out)?;
                 }
-                self.pass_marks(now, out)?;
-                if let Some(tracker) = self.utterances.as_mut()
-                    && let Some((text, why)) = tracker.on_tick(now)
-                {
-                    out.emit(LiveEvent::PersonSaid { text, why })?;
+                if let Some(tracker) = self.utterances.as_mut() {
+                    while let Some((text, why)) = tracker.on_tick(now, self.input_track.sent()) {
+                        out.emit(LiveEvent::PersonSaid { text, why })?;
+                    }
                 }
                 if self.closing.is_some_and(|due| now >= due) {
                     self.shutdown(&LiveError::abnormal("close timed out"), None, out)?;
@@ -1013,28 +1013,14 @@ impl<W: LiveWire> GptLive<W> {
                 if delta.is_empty() {
                     return Ok(ControlFlow::Continue(()));
                 }
-                if let Some(tracker) = self.utterances.as_mut() {
-                    let track_at = self.input_track.sent();
-                    let outcome = tracker.admit(now, track_at);
-                    if let Some((text, why)) = outcome.closed_before {
-                        out.emit(LiveEvent::PersonSaid { text, why })?;
-                    }
-                    out.note_with("caption_admission", || {
-                        json!({
-                            "admitted": outcome.admitted,
-                            "reason": outcome.reason,
-                            "track_ms": u64::try_from(track_at.0.as_millis()).unwrap_or(u64::MAX),
-                        })
-                    });
-                    if !outcome.admitted {
-                        return Ok(ControlFlow::Continue(()));
-                    }
-                }
                 // A filter that keeps state sees only what the app does.
-                let caption = Self::caption(&mut *self.input_filter, "input", &delta, out);
-                if let Some(tracker) = self.utterances.as_mut() {
-                    tracker.on_caption(now, &caption.text, caption.spoken);
-                }
+                let mut filter = |out: &mut Tx<W, LiveEvent<GptLiveEvent>>| {
+                    Self::caption(&mut *self.input_filter, "input", &delta, out)
+                };
+                let caption = match self.utterances.as_mut() {
+                    Some(said) => said.on_caption(now, self.input_track.sent(), out, filter)?,
+                    None => filter(out),
+                };
                 if caption.text.is_empty() {
                     return Ok(ControlFlow::Continue(()));
                 }
@@ -1386,24 +1372,6 @@ impl<W: LiveWire> GptLive<W> {
             }))?;
         }
         Ok(ControlFlow::Continue(()))
-    }
-
-    /// Apply every mark the input track is now sent up to.
-    fn pass_marks(
-        &mut self,
-        now: Duration,
-        out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
-    ) -> Result<(), ProviderError> {
-        let sent = self.input_track.sent();
-        let Some(tracker) = self.utterances.as_mut() else {
-            return Ok(());
-        };
-        while let Some((at, activity)) = self.marks.pop_front_if(|(at, _)| at.0 <= sent.0) {
-            for (text, why) in tracker.on_activity(now, at, activity) {
-                out.emit(LiveEvent::PersonSaid { text, why })?;
-            }
-        }
-        Ok(())
     }
 
     /// Filter one fragment and report its sound tag counts.
@@ -1787,11 +1755,10 @@ impl<W: LiveWire> GptLive<W> {
         out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<(), ProviderError> {
         self.closing = None;
-        self.over = true;
+        (self.ready, self.over) = (false, true);
         self.item_errors = Receipts::default();
         if let Some(tracker) = self.utterances.as_mut() {
-            let unsent = self.marks.drain(..).map(|(_, mark)| mark);
-            for (text, why) in tracker.on_session_close(unsent) {
+            for (text, why) in tracker.on_session_close() {
                 out.emit(LiveEvent::PersonSaid { text, why })?;
             }
         }
@@ -2165,18 +2132,11 @@ impl<W: LiveWire> GptLive<W> {
                 return Ok(());
             }
             Media(LiveMedia::Activity(activity)) => {
-                let Some(tracker) = self.utterances.as_mut() else {
-                    return Ok(());
-                };
-                tracker.on_detector(activity);
-                if !matches!(activity, Activity::Lagging { .. }) {
-                    let newest = self.input_track.position();
-                    let at = match activity {
-                        Activity::EndedAt(at) if at.0 < newest.0 => at,
-                        _ => newest,
-                    };
-                    self.marks.push_back((at, activity));
-                    self.pass_marks(now, out)?;
+                if let Some(tracker) = self.utterances.as_mut() {
+                    tracker.on_activity(self.input_track.position(), activity);
+                    while let Some((text, why)) = tracker.pass_marks(now, self.input_track.sent()) {
+                        out.emit(LiveEvent::PersonSaid { text, why })?;
+                    }
                 }
                 return Ok(());
             }

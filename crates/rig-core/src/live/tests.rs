@@ -271,12 +271,26 @@ fn caption(
     now: Duration,
     at: TrackAt,
     words: &str,
-) -> crate::live::utterance::AdmissionOutcome {
-    let outcome = tracker.admit(now, at);
-    if outcome.admitted {
-        tracker.on_caption(now, words, true);
-    }
-    outcome
+) -> Vec<LiveEvent> {
+    let mut out = Tx::<LiveSocket, LiveEvent>::default();
+    let spoken = |_: &mut _| crate::live::FilteredFragment {
+        text: words.into(),
+        spoken: true,
+        ..Default::default()
+    };
+    let heard = tracker.on_caption(now, at, &mut out, spoken);
+    assert_eq!(heard.expect("a caption").text, words);
+    std::iter::from_fn(|| out.take()).collect()
+}
+
+fn mark(
+    tracker: &mut UtteranceTracker,
+    now: Duration,
+    at: TrackAt,
+    activity: Activity,
+) -> Option<(String, UtteranceClose)> {
+    tracker.on_activity(at, activity);
+    tracker.pass_marks(now, at)
 }
 
 #[test]
@@ -289,13 +303,16 @@ fn utterance_deadline_wins_a_tie_before_the_next_caption() {
         ..Utterances::default()
     });
     let start = TrackAt(Duration::ZERO);
-    tracker.on_activity(Duration::ZERO, start, Activity::Ended);
+    mark(&mut tracker, Duration::ZERO, start, Activity::Ended);
     caption(&mut tracker, Duration::ZERO, start, "first");
     assert_eq!(tracker.next_deadline(), Some(due));
     let next = caption(&mut tracker, due, TrackAt(due), "second");
     assert_eq!(
-        next.closed_before,
-        Some(("first".into(), UtteranceClose::Deadline))
+        next,
+        [LiveEvent::PersonSaid {
+            text: "first".into(),
+            why: UtteranceClose::Deadline
+        }]
     );
     assert_eq!(tracker.next_deadline(), Some(due + due));
 }
@@ -997,15 +1014,14 @@ fn an_end_without_words_is_settled_where_an_app_asks_for_it() {
             ..Utterances::default()
         });
         let mark = |tracker: &mut UtteranceTracker, now: u64, activity| {
-            let closed = tracker.on_activity(ms(now), at(now), activity);
-            closed.into_iter().next()
+            mark(tracker, ms(now), at(now), activity)
         };
         let silent = |why| unheard.then(|| (String::new(), why));
         mark(&mut tracker, 0, Activity::Started);
         mark(&mut tracker, 100, Activity::Ended);
-        assert_eq!(tracker.on_tick(ms(899)), None);
-        assert_eq!(tracker.on_tick(ms(900)), silent(Quiet));
-        assert_eq!(tracker.on_tick(ms(9_000)), None, "once");
+        assert_eq!(tracker.on_tick(ms(899), at(899)), None);
+        assert_eq!(tracker.on_tick(ms(900), at(900)), silent(Quiet));
+        assert_eq!(tracker.on_tick(ms(9_000), at(9_000)), None, "once");
         // Speech that starts again settles an end that is still open.
         mark(&mut tracker, 10_000, Activity::Started);
         mark(&mut tracker, 10_100, Activity::Ended);
@@ -1015,15 +1031,101 @@ fn an_end_without_words_is_settled_where_an_app_asks_for_it() {
         );
         let _heard = caption(&mut tracker, ms(10_300), at(10_300), "yes");
         mark(&mut tracker, 10_400, Activity::Ended);
-        assert_eq!(tracker.on_tick(ms(11_200)), Some(("yes".into(), Quiet)));
+        assert_eq!(
+            tracker.on_tick(ms(11_200), at(11_200)),
+            Some(("yes".into(), Quiet))
+        );
         mark(&mut tracker, 12_000, Activity::Started);
         mark(&mut tracker, 12_100, Activity::Ended);
-        let unsent = [Activity::Started, Activity::Ended];
+        for unsent in [Activity::Started, Activity::Ended] {
+            tracker.on_activity(at(13_000), unsent);
+        }
         let owed = if unheard { 2 } else { 0 };
-        let settled = tracker.on_session_close(unsent);
+        let settled: Vec<_> = tracker.on_session_close().collect();
         assert_eq!(settled, vec![(String::new(), Session); owed]);
-        assert_eq!(tracker.on_session_close([]), []);
+        assert_eq!(tracker.on_session_close().next(), None);
     }
+}
+
+/// A mark holds from its place on the track, and what it says of the detector
+/// from the moment it is told.
+#[test]
+fn a_mark_admits_captions_by_its_place_and_by_the_state_of_the_detector() {
+    let ms = Duration::from_millis;
+    let at = |ms: u64| TrackAt(Duration::from_millis(ms));
+    let heard = Utterances {
+        admission: CaptionAdmission::Heard { after_end: ms(100) },
+        ..Utterances::default()
+    };
+    let admits = |tracker: &mut UtteranceTracker, now: u64| {
+        let mut out = Tx::<LiveSocket, LiveEvent>::default();
+        let word = |_: &mut _| crate::live::FilteredFragment {
+            text: "word".into(),
+            spoken: true,
+            ..Default::default()
+        };
+        let heard = tracker.on_caption(ms(now), at(now), &mut out, word);
+        !heard.expect("a caption").text.is_empty()
+    };
+    // An end the app places ahead of the audio counts from there.
+    let mut tracker = UtteranceTracker::new(heard);
+    mark(&mut tracker, ms(0), at(0), Activity::Started);
+    mark(&mut tracker, ms(200), at(200), Activity::EndedAt(at(500)));
+    assert!(admits(&mut tracker, 600));
+    assert!(!admits(&mut tracker, 601));
+    // A detector that stopped cannot vouch for silence, though the track has
+    // not reached that point. One that started again can.
+    tracker.on_activity(at(9_000), Activity::Stopped);
+    assert!(admits(&mut tracker, 700));
+    tracker.on_activity(at(9_000), Activity::Started);
+    assert!(!admits(&mut tracker, 800));
+    // One that stops before it marked anything leaves the captions unmarked.
+    let mut tracker = UtteranceTracker::new(heard);
+    mark(&mut tracker, ms(0), at(0), Activity::Stopped);
+    assert!(admits(&mut tracker, 5_000));
+    mark(&mut tracker, ms(5_000), at(5_000), Activity::Started);
+    mark(&mut tracker, ms(5_001), at(5_001), Activity::Ended);
+    assert!(!admits(&mut tracker, 5_200));
+}
+
+/// A mark settles no deadline that it sets: a turn answered before the next
+/// tick closed with the answer.
+#[test]
+fn a_mark_leaves_the_close_to_the_answer_or_the_clock() {
+    let (now, at) = (Duration::ZERO, TrackAt(Duration::ZERO));
+    let mut tracker = UtteranceTracker::new(Utterances {
+        quiet: now,
+        ..Utterances::default()
+    });
+    mark(&mut tracker, now, at, Activity::Started);
+    caption(&mut tracker, now, at, "hello");
+    assert_eq!(mark(&mut tracker, now, at, Activity::Ended), None);
+    let mut answered = tracker;
+    let said = Some(("hello".into(), UtteranceClose::Reply));
+    assert_eq!(answered.on_substantive_reply(), said);
+    assert_eq!(answered.on_tick(now, at), None, "once");
+}
+
+/// An app that lets one utterance run on over a new start still hears of the
+/// end it is owed.
+#[test]
+fn an_owed_end_outlives_speech_that_starts_again() {
+    let ms = Duration::from_millis;
+    let at = |ms: u64| TrackAt(Duration::from_millis(ms));
+    let mut tracker = UtteranceTracker::new(Utterances {
+        unheard: true,
+        close_on_next_speech: false,
+        ..Utterances::default()
+    });
+    mark(&mut tracker, ms(0), at(0), Activity::Started);
+    mark(&mut tracker, ms(100), at(100), Activity::Ended);
+    assert_eq!(
+        mark(&mut tracker, ms(200), at(200), Activity::Started),
+        None
+    );
+    assert_eq!(tracker.next_deadline(), None);
+    let owed = Some((String::new(), UtteranceClose::NextSpeech));
+    assert_eq!(mark(&mut tracker, ms(300), at(300), Activity::Ended), owed);
 }
 
 /// With both sides talking, only a reply that began after the person did, and
@@ -1047,15 +1149,15 @@ fn a_reply_that_answers_nobody_can_leave_the_utterance_open() {
         assert_eq!(closes(&mut early), !only_answers_close);
         // The person is still speaking.
         let mut over = tracker();
-        let _start = over.on_activity(ms(0), at, Activity::Started);
+        let _start = mark(&mut over, ms(0), at, Activity::Started);
         let _heard = caption(&mut over, ms(1), at, "my name");
         over.on_reply_started();
         assert_eq!(closes(&mut over), !only_answers_close);
         // The person stopped, and is answered.
         let mut answered = tracker();
-        let _start = answered.on_activity(ms(0), at, Activity::Started);
+        let _start = mark(&mut answered, ms(0), at, Activity::Started);
         let _heard = caption(&mut answered, ms(1), at, "my name");
-        let _end = answered.on_activity(ms(2), at, Activity::Ended);
+        let _end = mark(&mut answered, ms(2), at, Activity::Ended);
         answered.on_reply_started();
         assert!(closes(&mut answered));
         assert!(!closes(&mut answered), "nothing is open");
