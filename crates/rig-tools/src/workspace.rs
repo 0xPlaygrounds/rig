@@ -7,7 +7,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -442,7 +442,12 @@ impl dyn Workspace {
         let resolved = self.resolve(base, path);
         if confine {
             let root = self.resolve(base, ".");
-            if !resolved.starts_with(&root) {
+            // `Remote::canonical` keeps `..` above `~`; `Path::starts_with`
+            // ignores trailing `..` components, so reject them explicitly.
+            let confined = resolved
+                .strip_prefix(&root)
+                .is_ok_and(|rest| !rest.components().any(|part| part == Component::ParentDir));
+            if !confined {
                 return Err(ToolExecutionError::permission_denied(format!(
                     "{path} is outside {}, the only directory this tool works in",
                     root.display()

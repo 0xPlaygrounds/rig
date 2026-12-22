@@ -237,6 +237,51 @@ fn host_paths_fold_and_join_as_scp_reads_them() {
     assert!(Remote::new("a", Vec::<String>::new(), Launcher::default).is_err());
 }
 
+/// Confined placement rejects `..` remaining after `~` or `HOST:~`,
+/// which [`Remote::canonical`] preserves for remote shells.
+#[test]
+fn confined_place_rejects_parent_dir_after_home() {
+    let bench = Remote::new("bench", ["true"], Launcher::default);
+    assert!(bench.is_ok());
+    let Ok(bench) = bench else {
+        return;
+    };
+    let remote: &dyn Workspace = &bench;
+    for (base, path) in [
+        (None, "../etc/passwd"),
+        (None, "~/../../etc/passwd"),
+        (None, "sub/../../outside"),
+        (None, ".."),
+        (Some(Path::new("~")), "../etc/passwd"),
+        (Some(Path::new("~")), "~/../~"),
+    ] {
+        assert!(
+            remote.place(base, true, path).is_err(),
+            "expected refusal for base={base:?}, path={path}"
+        );
+    }
+    assert!(remote.place(None, true, "src/../lib.rs").is_ok());
+    assert!(remote.place(None, true, "..notes").is_ok());
+    assert!(remote.place(None, false, "../etc/passwd").is_ok());
+
+    let hosts: &dyn Workspace = &Hosts::new(Arc::new(Local), [bench]);
+    let home = Path::new("bench:~");
+    for path in [
+        "../other",
+        "bench:../other",
+        "bench:~/../other",
+        "sub/../../outside",
+        "..",
+    ] {
+        assert!(
+            hosts.place(Some(home), true, path).is_err(),
+            "expected refusal for path={path}"
+        );
+    }
+    assert!(hosts.place(Some(home), true, "src/../lib.rs").is_ok());
+    assert!(hosts.place(Some(home), false, "bench:~/../other").is_ok());
+}
+
 /// [`transport`], first appending a line to `log` for each call.
 fn counted(home: &Path, log: &Path) -> Vec<String> {
     vec![
