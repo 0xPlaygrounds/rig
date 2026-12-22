@@ -73,7 +73,11 @@ impl OpenAIConfig {
     pub(crate) fn credential_from_env(dialect: &Dialect) -> Result<(String, Auth), EnvError> {
         let name = dialect.api_key_env;
         let Some(alternative) = dialect.alternate_auth else {
-            return Ok((env::required(name)?, dialect.quirks.auth));
+            let key = match dialect.quirks.auth {
+                Auth::OptionalBearer => env::optional(name)?.unwrap_or_default(),
+                _ => env::required(name)?,
+            };
+            return Ok((key, dialect.quirks.auth));
         };
         if let Some(key) = env::optional(name)? {
             return Ok((key, dialect.quirks.auth));
