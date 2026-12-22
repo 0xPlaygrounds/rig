@@ -339,12 +339,7 @@ fn encode_question(question: Question) -> Result<Value, ProviderError> {
 }
 
 fn scrubbed_json_error(error: serde_json::Error) -> ProviderError {
-    let category = match error.classify() {
-        serde_json::error::Category::Io => "io",
-        serde_json::error::Category::Syntax => "syntax",
-        serde_json::error::Category::Data => "data",
-        serde_json::error::Category::Eof => "eof",
-    };
+    let category = crate::json_utils::json_error_category(&error);
     decode_error(
         format_args!("line {}, column {}", error.line(), error.column()),
         category,

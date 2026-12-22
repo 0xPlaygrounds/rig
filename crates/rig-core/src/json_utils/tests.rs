@@ -203,6 +203,15 @@ fn visit_json_hands_over_every_byte_written_even_before_a_failure() {
     check(&("h\u{e9}", unserializable), false);
 }
 
+#[test]
+fn json_error_category_tells_a_cut_text_from_a_wrong_one() {
+    let category = |text| serde_json::from_str::<u8>(text).map_err(|e| json_error_category(&e));
+    assert_eq!(category("1"), Ok(1));
+    assert_eq!(category(""), Err("eof"));
+    assert_eq!(category("}"), Err("syntax"));
+    assert_eq!(category("\"a\""), Err("data"));
+}
+
 /// A binary format's deserializer: not human-readable and not
 /// self-describing, so it reads only the type its caller names.
 struct Binary(f64);

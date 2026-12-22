@@ -299,6 +299,20 @@ pub(crate) fn visit_json(
     (sink.1, result)
 }
 
+/// What kind of failure `error` is, in a word, for a message that must not
+/// quote the text it came from.
+///
+/// For rig's own crates; not covered by semver.
+#[doc(hidden)]
+pub fn json_error_category(error: &serde_json::Error) -> &'static str {
+    match error.classify() {
+        serde_json::error::Category::Io => "io",
+        serde_json::error::Category::Syntax => "syntax",
+        serde_json::error::Category::Data => "data",
+        serde_json::error::Category::Eof => "eof",
+    }
+}
+
 /// The field names `T`'s derived `Deserialize` reads, as the input spells
 /// them. Empty for a type that does not deserialize as a plain struct, such
 /// as an enum or a struct with a flattened field.

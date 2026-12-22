@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess};
 
 use crate::error::ProviderError;
-use crate::json_utils::Field;
+use crate::json_utils::{Field, json_error_category};
 
 /// Parse a live JSON frame directly into a borrowed typed object `T` without
 /// building a `serde_json::Value` DOM tree. Valid non-object JSON (such as
@@ -15,12 +15,7 @@ pub(crate) fn parse_object<'a, T: Deserialize<'a>>(
     frame: &'a str,
 ) -> Result<Option<T>, ProviderError> {
     let err = |error: serde_json::Error| {
-        let category = match error.classify() {
-            serde_json::error::Category::Io => "io",
-            serde_json::error::Category::Syntax => "syntax",
-            serde_json::error::Category::Data => "data",
-            serde_json::error::Category::Eof => "eof",
-        };
+        let category = json_error_category(&error);
         ProviderError::Response(format!(
             "a live event that is not JSON ({category} at line {} column {})",
             error.line(),
