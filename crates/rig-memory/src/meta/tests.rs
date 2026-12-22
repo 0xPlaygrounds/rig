@@ -138,3 +138,32 @@ fn try_read_distinguishes_missing_from_corrupt_and_unreadable() {
         "{denied:?}"
     );
 }
+
+/// An agent under a retired one is gone with it, as a restore has it.
+#[test]
+fn relisting_takes_nothing_from_under_a_retired_agent() {
+    let agent = |id: &str, key: &str| crate::SavedAgent {
+        id: id.to_owned(),
+        saved: BTreeMap::from([(key.to_owned(), json!(id))]),
+        ..crate::SavedAgent::default()
+    };
+    let session = crate::Session {
+        agents: vec![
+            crate::SavedAgent {
+                retired: true,
+                ..agent("gone", "a")
+            },
+            crate::SavedAgent {
+                parent: Some("gone".to_owned()),
+                ..agent("under", "goal")
+            },
+            agent("live", "kept"),
+        ],
+        ..crate::Session::default()
+    };
+    let listed = ["a", "goal", "kept"].map(str::to_owned);
+    let mut meta = SessionMeta::default();
+    meta.relist(&session, &listed.into_iter().collect());
+    let left: Vec<_> = meta.listed.keys().map(String::as_str).collect();
+    assert_eq!(left, ["kept"]);
+}
