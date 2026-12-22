@@ -1351,11 +1351,12 @@ impl BodyEncoding {
         matches!(self, Self::Utf8)
     }
 
-    /// Moves the recorded text out, or decodes it and leaves the base64 in
-    /// `body`, malformed or not.
+    /// Move the recorded text or decode it, leaving malformed evidence intact.
     fn take(self, body: &mut Option<String>) -> Result<Option<Bytes>, base64::DecodeError> {
         if let (Self::Base64, Some(text)) = (self, body.as_deref()) {
-            return BASE64_STANDARD.decode(text).map(|bytes| Some(bytes.into()));
+            let bytes = BASE64_STANDARD.decode(text)?;
+            *body = None;
+            return Ok(Some(bytes.into()));
         }
         Ok(body.take().map(Bytes::from))
     }
@@ -2962,8 +2963,7 @@ enum OriginalBody {
         had_body: bool,
         encoding: BodyEncoding,
     },
-    Utf8(Bytes),
-    Base64(String),
+    Bytes(Bytes),
 }
 
 /// The cassette's own steps of the shared [`Scrubber`].
@@ -2985,10 +2985,7 @@ impl Scrubber {
             let Ok(Some(bytes)) = encoding.take(body) else {
                 return (None, None);
             };
-            let original = match body.take() {
-                Some(raw) => OriginalBody::Base64(raw),
-                None => OriginalBody::Utf8(bytes.clone()),
-            };
+            let original = OriginalBody::Bytes(bytes.clone());
             let headers: Vec<_> = headers.iter().map(NameValue::pair).collect();
             (Some(PreparedBody::fixture(bytes, &headers)), Some(original))
         };
@@ -3117,24 +3114,14 @@ impl Scrubber {
                     let (body, encoding) = recorded_body(&bytes);
                     return (body, encoding, None);
                 }
-                let (body, body_changed) = match encoding {
-                    BodyEncoding::Utf8 => {
-                        let body_changed = !matches!(
-                            &original,
-                            Some(OriginalBody::Utf8(orig)) if orig.as_ref() == bytes.as_ref()
-                        );
-                        (String::from_utf8_lossy(&bytes).into_owned(), body_changed)
-                    }
-                    BodyEncoding::Base64 => {
-                        let encoded = BASE64_STANDARD.encode(&bytes);
-                        let body_changed = !matches!(
-                            &original,
-                            Some(OriginalBody::Base64(orig)) if *orig == encoded
-                        );
-                        (encoded, body_changed)
-                    }
+                changed |= !matches!(
+                    &original,
+                    Some(OriginalBody::Bytes(orig)) if *orig == bytes
+                );
+                let body = match encoding {
+                    BodyEncoding::Utf8 => String::from_utf8_lossy(&bytes).into_owned(),
+                    BodyEncoding::Base64 => BASE64_STANDARD.encode(&bytes),
                 };
-                changed |= body_changed;
                 (Some(body), encoding, None)
             };
         let (req_original, res_original) = originals;
