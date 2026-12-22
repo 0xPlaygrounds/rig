@@ -866,6 +866,51 @@ fn a_call_without_an_id_can_be_announced_and_answered_without_one() {
     assert_eq!(ids, [Some(json!("unnamed-1")), None, None]);
 }
 
+/// The provider may name a call as this side would name one that has no id, in
+/// either order, in one message or two.
+#[test]
+fn a_call_with_an_id_is_never_taken_for_one_without() {
+    let named = json!({"id": "unnamed-1", "name": "named"});
+    let bare = json!({"name": "bare"});
+    let one = |calls: &[&Value]| json!({"toolCall": {"functionCalls": calls}});
+    for frames in [
+        vec![one(&[&named, &bare])],
+        vec![one(&[&bare, &named])],
+        vec![one(&[&bare]), one(&[&named])],
+    ] {
+        for withdrawn in [false, true] {
+            let mut bench = Bench::open(GeminiLive::new(setup()).with_unnamed_calls());
+            bench.read([json!({"setupComplete": {}})]);
+            bench.read(frames.clone());
+            // A repeat of the call that has an id is no third call.
+            bench.read([one(&[&named])]);
+            if withdrawn {
+                bench.read([json!({"toolCallCancellation": {"ids": ["unnamed-1"]}})]);
+            }
+            let told = bench.told();
+            let calls = told.iter().filter_map(|event| match event {
+                LiveEvent::ToolCall { call, name, .. } => Some((name.as_str(), call.clone())),
+                _ => None,
+            });
+            let calls: Vec<_> = calls.collect();
+            assert_eq!(calls.len(), 2, "{frames:?}: {told:?}");
+            for (_, call) in &calls {
+                bench.control(result(1, call));
+            }
+            let sent = answers(&bench);
+            let row = |name: &str| {
+                let rows = sent
+                    .iter()
+                    .filter_map(|answer| answer.pointer("/functionResponses/0"));
+                let mut rows = rows.filter(|row| text(row, "/name") == name);
+                rows.next().map(|row| row.get("id").cloned())
+            };
+            let kept = (!withdrawn).then_some(Some(json!("unnamed-1")));
+            assert_eq!((row("named"), row("bare")), (kept, Some(None)));
+        }
+    }
+}
+
 #[test]
 fn a_kept_call_is_answered_after_its_turn_unless_the_provider_withdraws_it() {
     for end in ["turnComplete", "interrupted"] {
@@ -903,6 +948,51 @@ fn a_kept_call_is_answered_after_its_turn_unless_the_provider_withdraws_it() {
     bench.read([json!({"setupComplete": {}})].into_iter().chain(turn));
     bench.control(result(1, "c1"));
     assert_eq!(answers(&bench).len(), 1);
+}
+
+#[test]
+fn a_reconnected_machine_keeps_every_choice_and_no_call() {
+    let machine = GeminiLive::new(setup())
+        .with_unnamed_calls()
+        .with_turn_events()
+        .with_raw_events(true)
+        .with_resumption(true)
+        .with_pre_roll(Duration::from_secs(1))
+        .with_silent_timeout(Duration::from_secs(9))
+        .invalidate_on_gap();
+    let bare = json!({"toolCall": {"functionCalls": [{"name": "bare"}]}});
+    let done = content(json!({"generationComplete": true}));
+    let mut bench = Bench::open(machine.for_reconnect().for_reconnect());
+    let silent = Duration::from_secs(9);
+    assert_eq!(Machine::deadline(bench.session.machine()), Some(silent));
+    let sent = bench.sent();
+    assert!(sent[0].pointer("/setup/sessionResumption").is_some());
+    bench.media(LiveMedia::Audio(vec![1; 64].into()));
+    bench.read([json!({"setupComplete": {}})]);
+    assert_eq!(bench.sent().len(), 2, "the early audio went once it could");
+    let update = json!({"newHandle": "h", "resumable": true});
+    bench.read([json!({"sessionResumptionUpdate": update})]);
+    assert_eq!(bench.session.machine().resumption_handle(), Some("h"));
+    bench.read([
+        json!({"sessionResumptionUpdate": {}}),
+        json!({"mystery": 1}),
+        bare,
+        done,
+    ]);
+    assert_eq!(bench.session.machine().resumption_handle(), None);
+    let told = bench.told();
+    let has = |wanted: fn(&LiveEvent<_>) -> bool| told.iter().any(wanted);
+    assert!(has(|event| matches!(event, LiveEvent::Raw(_))));
+    assert!(has(|event| matches!(event, LiveEvent::ToolCall { .. })));
+    assert!(has(|event| matches!(
+        event,
+        LiveEvent::Native(GeminiLiveEvent::GenerationComplete)
+    )));
+    let again = bench.session.machine().for_reconnect();
+    let mut bench = Bench::open(again);
+    bench.read([json!({"setupComplete": {}})]);
+    bench.control(result(1, "unnamed-1"));
+    assert!(answers(&bench).is_empty(), "the call was the old session's");
 }
 
 #[test]
@@ -962,6 +1052,10 @@ fn a_normal_close_is_told_apart_from_a_lost_link() {
         let normal = |e: &LiveEvent<_>| matches!(e, LiveEvent::Ended(why) if why == "bye");
         assert_eq!(count(normal), usize::from(ended), "{code:?}: {told:?}");
         assert_eq!(count(|e| matches!(e, LiveEvent::ToolCallEnded { .. })), 1);
+        let at = |wanted: fn(&LiveEvent<_>) -> bool| told.iter().position(wanted);
+        let call = at(|e| matches!(e, LiveEvent::ToolCallEnded { .. }));
+        let end = at(|e| matches!(e, LiveEvent::Ended(_) | LiveEvent::Error(_)));
+        assert!(end.is_none_or(|end| call < Some(end)), "{told:?}");
     }
 }
 

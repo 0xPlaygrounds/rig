@@ -25,7 +25,7 @@
 //! ```
 
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::ControlFlow;
 use std::time::Duration;
 
@@ -236,8 +236,11 @@ pub struct GeminiLive {
     phase: SetupPhase,
     config: Config,
     ids: CommandIds,
-    /// Keys this side gave to waiting calls that came without an id.
-    unnamed: Vec<String>,
+    /// The provider's id of each kept call that has one, with the key the app
+    /// knows the call by. The two differ only where another call already has
+    /// that key. Those of calls no longer kept go when the next calls are
+    /// announced.
+    named: BTreeMap<String, String>,
     unnamed_count: u64,
     resume: Option<String>,
     last_resumption_handle: Option<String>,
@@ -257,7 +260,7 @@ impl GeminiLive {
             phase: SetupPhase::Initial(None),
             config: Config::default(),
             ids: CommandIds::new("gm"),
-            unnamed: Vec::new(),
+            named: BTreeMap::new(),
             unnamed_count: 0,
             resume: None,
             last_resumption_handle: None,
@@ -358,7 +361,9 @@ impl GeminiLive {
     /// Announce a call that came without an id, under a key of this side, and
     /// send its answer without one. By default such a call is skipped as
     /// malformed, and a model that made it waits for an answer that never
-    /// comes. Two of them cannot be told from one that was repeated.
+    /// comes. Two of them cannot be told from one that was repeated. A call
+    /// whose id is already such a key gets a key of this side too, and keeps
+    /// its id on the wire.
     #[must_use]
     pub fn with_unnamed_calls(mut self) -> Self {
         self.config.unnamed_calls = true;
@@ -778,7 +783,7 @@ enum ClientFrame<'a> {
         turns: Cow<'a, [ClientTurn<'a>]>,
         turn_complete: bool,
     },
-    ToolResponse(ToolResponse<Vec<FunctionResponse<ToolOutput<'a>, &'a str>>>),
+    ToolResponse(ToolResponse<Vec<FunctionResponse<ToolOutput<'a>, Cow<'a, str>>>>),
 }
 
 #[derive(Clone, Serialize)]
@@ -1212,13 +1217,12 @@ impl GeminiLive {
             // Skip repeats and calls that name no tool before opening a reply
             // or mutating `Replies`: neither can be answered.
             let capacity = self.replies.remaining_call_capacity();
-            self.unnamed.retain(|key| self.replies.made(key));
-            let mut candidates: Vec<(Cow<'_, str>, _, _)> = Vec::new();
+            let mut candidates: Vec<(&str, _, _)> = Vec::new();
             for call in tool_call.function_calls.as_slice() {
                 let (id, name) = (call.id.as_str(), call.name.as_str());
                 if name.is_empty()
                     || id.is_empty() && !self.config.unnamed_calls
-                    || self.replies.made(id)
+                    || self.named.get(id).is_some_and(|key| self.replies.made(key))
                     || !id.is_empty() && candidates.iter().any(|(seen, _, _)| *seen == id)
                 {
                     continue;
@@ -1228,24 +1232,29 @@ impl GeminiLive {
                         "too many tool calls in one reply".to_owned(),
                     ));
                 }
-                let id = match id {
-                    "" => Cow::Owned(self.name_call()),
-                    id => Cow::Borrowed(id),
-                };
                 candidates.push((id, name, call.args.map_or("", RawValue::get)));
             }
             if !candidates.is_empty() {
                 let reply = self.replies.current(out)?;
+                self.named.retain(|_, key| self.replies.made(key));
                 let mut admitted: Vec<LiveEvent<GeminiLiveEvent>> =
                     Vec::with_capacity(candidates.len());
                 for (id, name, arguments) in candidates {
+                    let mut key = id.to_owned();
+                    while key.is_empty() || self.replies.made(&key) {
+                        self.unnamed_count = self.unnamed_count.wrapping_add(1);
+                        key = format!("unnamed-{}", self.unnamed_count);
+                    }
                     if let Some(ev) = self.replies.announce(
                         reply,
-                        &id,
+                        &key,
                         Caller::Client(name),
                         arguments.to_owned(),
                     )? {
                         admitted.push(ev);
+                        if !id.is_empty() {
+                            self.named.insert(id.to_owned(), key);
+                        }
                     }
                 }
                 if !admitted.is_empty() {
@@ -1268,7 +1277,9 @@ impl GeminiLive {
         if let Some(cancel) = event.tool_call_cancellation.0 {
             recognized = true;
             for id in cancel.ids.as_slice().iter().filter_map(OptStr::as_option) {
-                self.replies.cancel(id, CallClosed::Withdrawn, out)?;
+                if let Some(key) = self.named.get(id) {
+                    self.replies.cancel(key, CallClosed::Withdrawn, out)?;
+                }
             }
         }
         let Some(content) = event.server_content.0 else {
@@ -1366,18 +1377,6 @@ impl GeminiLive {
         }
     }
 
-    /// A key for a call the provider sent without an id. No tracked call has it.
-    fn name_call(&mut self) -> String {
-        loop {
-            self.unnamed_count = self.unnamed_count.wrapping_add(1);
-            let key = format!("unnamed-{}", self.unnamed_count);
-            if !self.replies.made(&key) {
-                self.unnamed.push(key.clone());
-                return key;
-            }
-        }
-    }
-
     /// Send `results` in one message, or refuse them all.
     fn answer(
         &mut self,
@@ -1387,34 +1386,33 @@ impl GeminiLive {
         if results.is_empty() {
             return Err(LiveError::Unsupported("a batch of tool results needs one").into());
         }
-        let mut calls = Vec::with_capacity(results.len());
-        for (at, result) in results.iter().enumerate() {
-            calls.push(match &result.call {
-                GeminiCall::Resumed(name) => (None, name.clone()),
+        let mut calls = Vec::new();
+        let mut function_responses = Vec::with_capacity(results.len());
+        for result in results {
+            let (id, name) = match &result.call {
+                GeminiCall::Resumed(name) => (None, name.into()),
                 GeminiCall::Waiting { reply, call } => {
                     let name = self.replies.name(*reply, call)?.to_owned();
-                    if results.iter().take(at).any(|r| r.call == result.call) {
+                    if calls.contains(&call) {
                         return Err(LiveError::UnknownCall(call.clone()).into());
                     }
-                    (Some(call.as_str()), name)
+                    calls.push(call);
+                    let named = self.named.iter().find(|(_, key)| *key == call);
+                    (named.map(|(id, _)| id.into()), name.into())
                 }
-            });
-        }
-        let responses = results.iter().zip(&calls).map(|(result, (call, name))| {
-            let id = call.filter(|call| !self.unnamed.iter().any(|key| key == call));
-            FunctionResponse {
+            };
+            function_responses.push(FunctionResponse {
                 id,
-                name: name.as_str(),
+                name,
                 response: ToolOutput::of(&result.output),
                 scheduling: result.scheduling,
-            }
-        });
-        let function_responses = responses.collect();
+            });
+        }
         send(
             out,
             ClientFrame::ToolResponse(ToolResponse { function_responses }),
         )?;
-        for call in calls.iter().filter_map(|(call, _)| *call) {
+        for call in calls {
             self.replies.queued(call, out)?;
         }
         Ok(())
