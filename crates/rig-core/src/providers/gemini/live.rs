@@ -35,6 +35,7 @@ use serde_json::{Value, json, value::RawValue};
 use super::GeminiConfig;
 use crate::error::{EncodeError, ProviderError};
 use crate::http_client::{NoBody, Request};
+use crate::json_utils::Lenient;
 use crate::live::{
     Activity, AudioFormat, CallClosed, Caller, CommandId, CommandIds, CutSupport, ErrorClass,
     HistoryItem, InlineList, LiveCapabilities, LiveControl, LiveError, LiveEvent, LiveInput,
@@ -474,16 +475,27 @@ fn mic_frame(samples: &[u8]) -> String {
     )
 }
 
-/// Format a Gemini Live model name, preserving fully qualified Vertex AI
-/// resource names (`projects/.../models/...`) and `models/...` prefixes while
+/// Check and format a Gemini Live model name, preserving fully qualified Vertex
+/// AI resource names (`projects/.../models/...`) and `models/...` prefixes while
 /// qualifying bare Gemini model identifiers with `models/`.
-fn format_gemini_model_name(model: &str) -> String {
+fn format_gemini_model_name(model: &str) -> Result<String, SetupError> {
     let trimmed = model.trim();
-    if trimmed.starts_with("projects/") || trimmed.starts_with("models/") {
-        trimmed.to_owned()
+    let named = if let Some(rest) = trimmed.strip_prefix("projects/") {
+        rest.rsplit_once("/models/")
+            .is_some_and(|(prefix, name)| !prefix.is_empty() && !name.is_empty())
     } else {
-        format!("models/{trimmed}")
+        !trimmed
+            .strip_prefix("models/")
+            .unwrap_or(trimmed)
+            .is_empty()
+    };
+    if !named {
+        return Err(SetupError::new("model", model, "model must not be empty"));
     }
+    if trimmed.starts_with("projects/") || trimmed.starts_with("models/") {
+        return Ok(trimmed.to_owned());
+    }
+    Ok(format!("models/{trimmed}"))
 }
 
 impl GeminiLive {
@@ -530,11 +542,10 @@ impl GeminiLive {
                 "slidingWindow": object! { "targetTokens": c.target_tokens.to_string() },
             }
         });
+        let model = format_gemini_model_name(&setup.model)
+            .map_err(|err| ProviderError::request(err.to_string()))?;
         let message = Value::Object(set_fields([
-            (
-                "model",
-                Some(Value::String(format_gemini_model_name(&setup.model))),
-            ),
+            ("model", Some(Value::String(model))),
             ("generationConfig", Some(Value::Object(generation))),
             (
                 "systemInstruction",
@@ -552,12 +563,14 @@ impl GeminiLive {
     }
 }
 
-/// Group startup `HistoryItem`s into Gemini `clientContent.turns`, merging
-/// adjacent same-role items into a single turn while preserving tool calls
-/// (`functionCall`) and tool results (`functionResponse`).
-fn encode_initial_history_turns<'a>(history: &'a [HistoryItem]) -> Vec<ClientTurn<'a>> {
-    let mut turns: Vec<ClientTurn<'a>> = Vec::new();
-    let mut push = |role: &'a str, part: ClientPart<'a>| match turns.last_mut() {
+/// The message that tells Gemini `history` and asks for no reply, or `None`
+/// when it holds no turn. Adjacent items of one role become a single turn that
+/// preserves tool calls (`functionCall`) and tool results (`functionResponse`).
+/// This is the only check of what Gemini takes as history.
+fn history_frame(history: &[HistoryItem]) -> Result<Option<ClientFrame<'_>>, SetupError> {
+    let invalid = |value, why| Err(SetupError::new("history", value, why));
+    let mut turns: Vec<ClientTurn<'_>> = Vec::new();
+    let mut push = |role, part| match turns.last_mut() {
         Some(last) if last.role == role => last.parts.to_mut().push(part),
         _ => turns.push(ClientTurn {
             role,
@@ -565,23 +578,19 @@ fn encode_initial_history_turns<'a>(history: &'a [HistoryItem]) -> Vec<ClientTur
         }),
     };
     for item in history {
+        item.validate_tool()?;
         match item {
-            // Rejected by preflight; never attribute application context to a person.
-            HistoryItem::Developer(_) => {}
+            // Never attribute application context to a person.
+            HistoryItem::Developer(_) => {
+                return invalid("developer", "Gemini Live has no developer history role");
+            }
             HistoryItem::Person(text) => push("user", ClientPart::Text(text)),
             HistoryItem::Assistant(text) => push("model", ClientPart::Text(text)),
             HistoryItem::ToolCall {
                 id,
                 name,
-                arguments,
-            } => {
-                let args = if arguments.is_object() {
-                    Cow::Borrowed(arguments)
-                } else {
-                    Cow::Owned(json!({}))
-                };
-                push("model", ClientPart::FunctionCall { id, name, args });
-            }
+                arguments: args,
+            } => push("model", ClientPart::FunctionCall { id, name, args }),
             HistoryItem::ToolResult { id, name, output } => {
                 let response = if output.is_object() {
                     ToolOutput::Value(output)
@@ -599,22 +608,24 @@ fn encode_initial_history_turns<'a>(history: &'a [HistoryItem]) -> Vec<ClientTur
                 );
             }
             HistoryItem::Backend(value) => {
-                if let Some((role, parts)) = history_parts(value) {
-                    for part in parts {
-                        push(role, ClientPart::Backend(part));
-                    }
+                let parts = value.arr("parts");
+                let role = value.str("role").filter(|_| !parts.is_empty());
+                let Some(role @ ("user" | "model")) = role else {
+                    return invalid(
+                        "backend",
+                        "Gemini Live backend history item must be an object with `role` (`user`/`model`) and non-empty `parts`",
+                    );
+                };
+                for part in parts {
+                    push(role, ClientPart::Backend(part));
                 }
             }
         }
     }
-    turns
-}
-
-fn history_parts(value: &Value) -> Option<(&str, &[Value])> {
-    Some((
-        value.get("role")?.as_str()?,
-        value.get("parts")?.as_array()?,
-    ))
+    Ok((!turns.is_empty()).then_some(ClientFrame::ClientContent {
+        turns: turns.into(),
+        turn_complete: false,
+    }))
 }
 
 /// Parse a Google protobuf JSON duration (for example `"30s"`, `"1.5s"`,
@@ -766,13 +777,13 @@ struct GeminiInlineData<'a> {
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 enum ClientFrame<'a> {
     ClientContent {
-        turns: &'a [ClientTurn<'a>],
+        turns: Cow<'a, [ClientTurn<'a>]>,
         turn_complete: bool,
     },
     ToolResponse(ToolResponse<Vec<FunctionResponse<ToolOutput<'a>, &'a str>>>),
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct ClientTurn<'a> {
     role: &'a str,
     parts: Cow<'a, [ClientPart<'a>]>,
@@ -785,7 +796,7 @@ enum ClientPart<'a> {
     FunctionCall {
         id: &'a str,
         name: &'a str,
-        args: Cow<'a, Value>,
+        args: &'a Value,
     },
     FunctionResponse(FunctionResponse<ToolOutput<'a>, &'a str>),
     #[serde(untagged)]
@@ -905,7 +916,6 @@ impl LiveMachine for GeminiLive {
     }
 
     fn is_audio_wire_frame(obj: &serde_json::Map<String, Value>) -> bool {
-        use crate::json_utils::Lenient;
         if let Some(input) = obj.get("realtimeInput")
             && ["audio", "mediaChunks", "media_chunks"]
                 .iter()
@@ -929,17 +939,7 @@ impl LiveMachine for GeminiLive {
 
 fn validate_gemini_live_setup(setup: &LiveSetup) -> Result<(), SetupError> {
     let invalid = |field, value: &str, reason| Err(SetupError::new(field, value, reason));
-    let trimmed = setup.model.trim();
-    let model_ok = if let Some(rest) = trimmed.strip_prefix("projects/") {
-        rest.rsplit_once("/models/")
-            .is_some_and(|(prefix, name)| !prefix.is_empty() && !name.is_empty())
-    } else {
-        let bare = trimmed.strip_prefix("models/").unwrap_or(trimmed);
-        !bare.is_empty()
-    };
-    if !model_ok {
-        return invalid("model", &setup.model, "model must not be empty");
-    }
+    format_gemini_model_name(&setup.model)?;
     if let Some(language) = &setup.input_language {
         return invalid(
             "input_language",
@@ -949,26 +949,7 @@ fn validate_gemini_live_setup(setup: &LiveSetup) -> Result<(), SetupError> {
     }
     setup.validate_named_voice("Gemini Live")?;
     validate_tools(&setup.tools, "tools", true)?;
-    for item in &setup.history {
-        if matches!(item, HistoryItem::Developer(_)) {
-            return invalid(
-                "history",
-                "developer",
-                "Gemini Live has no developer history role",
-            );
-        }
-        item.validate_tool()?;
-        if let HistoryItem::Backend(value) = item
-            && !history_parts(value)
-                .is_some_and(|(role, parts)| matches!(role, "user" | "model") && !parts.is_empty())
-        {
-            return invalid(
-                "history",
-                "backend",
-                "Gemini Live backend history item must be an object with `role` (`user`/`model`) and non-empty `parts`",
-            );
-        }
-    }
+    history_frame(&setup.history)?;
     if let Some(extra) = validate_extra_object(&setup.extra, "extra")? {
         for reserved in [
             "sessionResumption",
@@ -1173,19 +1154,11 @@ impl GeminiLive {
             recognized = true;
             if !self.ready() {
                 self.phase = SetupPhase::Accepted;
-                let history_turns = self
-                    .resume
-                    .is_none()
-                    .then(|| encode_initial_history_turns(&self.setup.history))
-                    .filter(|turns| !turns.is_empty());
-                if let Some(turns) = history_turns {
-                    send(
-                        out,
-                        ClientFrame::ClientContent {
-                            turns: &turns,
-                            turn_complete: false,
-                        },
-                    )?;
+                if self.resume.is_none()
+                    && let Some(history) = history_frame(&self.setup.history)
+                        .map_err(|err| ProviderError::request(err.to_string()))?
+                {
+                    send(out, history)?;
                 }
                 if !self.pre_roll_buf.is_empty() {
                     let frame = mic_frame(self.pre_roll_buf.make_contiguous());
@@ -1488,10 +1461,10 @@ impl GeminiLive {
                 send(
                     out,
                     ClientFrame::ClientContent {
-                        turns: &[ClientTurn {
+                        turns: Cow::Borrowed(&[ClientTurn {
                             role: "user",
                             parts: Cow::Borrowed(&[ClientPart::Text(&said)]),
-                        }],
+                        }]),
                         turn_complete: true,
                     },
                 )?;
@@ -1518,24 +1491,10 @@ impl GeminiLive {
                 self.answer(&results, out)?;
             }
             LiveInput::Control(_, LiveControl::Native(GeminiLiveControl::Append(history))) => {
-                let history = LiveSetup {
-                    model: self.setup.model.clone(),
-                    history,
-                    ..LiveSetup::default()
-                };
-                validate_gemini_live_setup(&history).map_err(LiveError::Invalid)?;
-                let turns = encode_initial_history_turns(&history.history);
-                if turns.is_empty() {
+                let Some(history) = history_frame(&history).map_err(LiveError::Invalid)? else {
                     return Err(LiveError::Unsupported("history to append needs a turn").into());
-                }
-                let turn_complete = false;
-                send(
-                    out,
-                    ClientFrame::ClientContent {
-                        turns: &turns,
-                        turn_complete,
-                    },
-                )?;
+                };
+                send(out, history)?;
             }
             LiveInput::Control(_, LiveControl::Close) => self.replies.local_close(out)?,
         }
