@@ -11,7 +11,7 @@ use rig_core::completion::{
     AssistantContent, CacheRetention, CompletionRequest, CompletionResponse, Effort, Message,
     Reasoning, UnsupportedOption,
 };
-use rig_core::conversation::{Author, Change, Conversation, Entry, MessageId, Spliced};
+use rig_core::conversation::{Author, Change, Conversation, Entry, MessageId, Spliced, pairing};
 use rig_core::message::{StopReason, UserContent};
 use serde::{Deserialize, Serialize};
 
@@ -145,9 +145,11 @@ fn is_plain_user(message: &Message) -> bool {
     )
 }
 
-/// Whether keeping `messages[at..]` leaves no orphaned tool result at the cut boundary.
+/// Whether keeping `messages[at..]` leaves no orphaned tool result: none
+/// comes before the first assistant message kept, also behind a system or
+/// user message.
 pub fn may_keep_from(messages: &[impl Borrow<Message>], at: usize) -> bool {
-    !messages.get(at).is_some_and(|m| is_tool_result(m.borrow()))
+    pairing::safe_start(messages, at) == at.min(messages.len())
 }
 
 /// First legal message index in `from..to` keeping approximately `keep_recent_tokens`.
