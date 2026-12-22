@@ -34,7 +34,7 @@ use crate::test_support::{
     Ended, edit, first_agent, log_ended, model_connection, need, need_ok, push_message, run_until,
     session_app as app, stalling_stream_handler, test_tool,
 };
-use crate::tools::{AppToolsExt, Footprint, ToolRequest};
+use crate::tools::{AppToolsExt, Footprint, RunTools, ToolRequest};
 use crate::turn::{RetryVerdict, TurnCall};
 use rig_core::Model;
 use rig_core::completion::{CompletionResponse, FinishReason};
