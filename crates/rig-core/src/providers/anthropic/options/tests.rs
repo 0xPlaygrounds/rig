@@ -568,3 +568,53 @@ fn dialect_and_gateway_option_policies() {
         .is_some()
     );
 }
+
+/// As on MiniMax's other wires, a model takes the efforts its catalog entry
+/// lists, and `encode` alone refuses any other.
+#[test]
+fn a_minimax_model_takes_the_efforts_its_entry_lists() {
+    let effort = |level: Effort| request(opts().reasoning(level));
+    let refuses = |wire: &Messages, level| wire.encode(effort(level), Mode::Unary).is_err();
+    for model in [
+        "MiniMax-M4",
+        "MiniMax-M4-Highspeed",
+        "MiniMax-M3.1-unlisted",
+    ] {
+        let wire = gateway(&MINIMAX, model);
+        let body = unary_ok(&wire, effort(Effort::XHigh));
+        assert_eq!(body["output_config"]["effort"], "xhigh", "{model}");
+        assert!(refuses(&wire, Effort::Minimal), "{model}");
+        let tier = |tier| request(opts().service_tier(tier));
+        assert!(
+            unary_ok(&wire, tier(ServiceTier::Default))
+                .get("service_tier")
+                .is_none()
+        );
+        assert_eq!(
+            refused(unary(&wire, tier(ServiceTier::Priority))),
+            "service_tier"
+        );
+    }
+    let m3 = gateway(&MINIMAX, "MiniMax-M3");
+    let body = unary_ok(&m3, request(opts().service_tier(ServiceTier::Priority)));
+    assert_eq!(body["service_tier"], "priority");
+    assert!(!refuses(&gateway(&MINIMAX, "DeepSeek-Flash"), Effort::High));
+    for model in ["MiniMax-M3", "MiniMax-M5-unlisted"] {
+        assert!(refuses(&gateway(&MINIMAX, model), Effort::High), "{model}");
+    }
+    let only_high = {
+        let vendor = crate::providers::registry::ProviderId::catalog("minimax");
+        let mut spec =
+            crate::catalog::ModelSpec::new(vendor.expect("a catalog provider"), "MiniMax-M4");
+        spec.reasoning = crate::catalog::ReasoningSupport::Listed {
+            levels: vec![Effort::High],
+            budget: None,
+            can_disable: false,
+            default: None,
+        };
+        crate::catalog::ModelFacts::new(spec)
+    };
+    let narrow = gateway(&MINIMAX, "MiniMax-M4").with_facts(only_high);
+    assert!(!refuses(&narrow, Effort::High));
+    assert!(refuses(&narrow, Effort::Low));
+}

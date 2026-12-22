@@ -238,13 +238,13 @@ Model classes (rig constants at `crates/rig-core/src/providers/anthropic/complet
 
 | option | JSON |
 |---|---|
-| `Off` | M2.x (every rig constant): unsupported, always-on thinking. M3: `"thinking":{"type":"disabled"}`. M3.1-Flash: unsupported (400) |
-| `Effort(_)` | M3.1-Flash: `"output_config":{"effort":"low".."max"}`; every rig constant: unsupported |
+| `Off` | M2.x (every rig constant): unsupported, always-on thinking. M3: `"thinking":{"type":"disabled"}`. M3.1-Flash, M4: unsupported (400) |
+| `Effort(_)` | the levels the catalog lists for the model (M4, M3.1-Flash, DeepSeek-Flash): `"output_config":{"effort":"low".."max"}`; every rig constant: unsupported |
 | `Budget` | unsupported [unverified] |
 | `cache None` | omit (passive caching cannot be disabled) |
 | `cache Short` | `Mapping::Place`: the base builder writes block-level `{"type":"ephemeral"}` markers on tools, system and the last message block, at most 4; the top-level marker is undocumented [unverified], so this dialect places explicit breakpoints |
 | `cache Long` | unsupported: 5 minute TTL only |
-| `ServiceTier::Default` / `Priority` | `"service_tier":"standard"` / `"priority"`; `Auto`, `Flex` unsupported |
+| `ServiceTier::Default` / `Priority` | `"service_tier":"standard"` / `"priority"`; on M4 and M3.1-Flash omit / unsupported; `Auto`, `Flex` unsupported |
 | `verbosity`, `seed` | unsupported |
 | `parallel_tool_calls: false` | unsupported [unverified] |
 | `top_p` | `"top_p":p` |
@@ -467,8 +467,9 @@ deprecated API. `Effort(Low/Medium/High)` `"reasoning_effort":..` on
 `stop` supported; `seed` [unverified].
 
 **MiniMax** (`"minimax"`, OpenAI half; https://platform.minimax.io/docs/api-reference/text-openai-api):
-`Off` `"thinking":{"type":"disabled"}` (M3; M3.1-Flash unsupported);
-`Effort` `"thinking":{"type":"adaptive"},"reasoning_effort":..`; `Budget`,
+`Off` `"thinking":{"type":"disabled"}` (M3; M3.1-Flash, M4 unsupported);
+`Effort`, at a level the catalog lists for the model,
+`"thinking":{"type":"adaptive"},"reasoning_effort":..`; `Budget`,
 cache `None`/`Long`, `service_tier`, `verbosity` unsupported; cache `Short`
 omit; `top_p`, `stop` supported; `seed`, `parallel_tool_calls` [unverified].
 
@@ -589,11 +590,11 @@ unknown fields); no `prompt_cache_key`. [GQR].
 
 **MiniMax Responses** (`"minimax"`, Responses route): `Off`
 `"reasoning":{"effort":"none"}` on MiniMax-M3, unsupported elsewhere
-(M3.1-Flash rejects it, M2.x ignores it); `Effort(e)` `{"effort":"<e>"}` on
-M3.1-Flash except `Minimal`, unsupported elsewhere, as on Chat; `Budget`
-unsupported; cache as MiniMax Chat; `Default` `"standard"` (omit on
-M3.1-Flash), `Priority` `"priority"` except on M3.1-Flash, `Auto`, `Flex`
-unsupported; `verbosity`, `seed`, `stop` unsupported; `parallel_tool_calls`
+(M3.1-Flash and M4 reject it, M2.x ignores it); `Effort(e)`
+`{"effort":"<e>"}` at a level the catalog lists for the model, unsupported
+elsewhere, as on Chat; `Budget` unsupported; cache as MiniMax Chat; `Default`
+`"standard"` (omit on M3.1-Flash and M4), `Priority` `"priority"` except on
+those two, `Auto`, `Flex` unsupported; `verbosity`, `seed`, `stop` unsupported; `parallel_tool_calls`
 and `top_p` unsupported (accepted and ignored); `cache_key`
 `"prompt_cache_key"`. [MMR].
 

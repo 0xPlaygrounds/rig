@@ -19,6 +19,7 @@ fn the_longer_family_prefix_wins_in_any_ascii_case() {
     use super::{Family, family};
     assert!(matches!(family("mINimAx-M3.1-Flash"), Family::M31Flash));
     assert!(matches!(family("MINIMAX-m3.2"), Family::M3));
+    assert!(matches!(family("minimax-M4-highspeed"), Family::M31Flash));
     assert!(matches!(family("MiniMax-M"), Family::Other));
     assert!(matches!(family("MiniMax-M３"), Family::Other));
 }

@@ -17,7 +17,7 @@ use crate::completion::{
 };
 use crate::error::EncodeError;
 use crate::providers::internal::refuse_all;
-use crate::providers::minimax::{Family as MiniMaxFamily, family as minimax_family};
+use crate::providers::minimax::{Family as MiniMaxFamily, family as minimax_family, takes_effort};
 
 use self::Compatible::*;
 use super::wire::{Chat, Route, Route::Responses};
@@ -1227,14 +1227,16 @@ impl Compatible<'_> {
                 (Reasoning::Effort(Effort::Minimal), _) => {
                     Mapping::unsupported("MiniMax has no `minimal` effort level")
                 }
-                (Reasoning::Effort(effort), MiniMaxFamily::M31Flash) => match endpoint {
-                    Route::Chat => Mapping::Send(json!({
-                        "thinking": {"type": "adaptive"},
-                        "reasoning_effort": effort.as_str(),
-                    })),
-                    Route::Responses => Responses.effort(effort.as_str()),
-                },
-                (Reasoning::Effort(_), MiniMaxFamily::M3 | MiniMaxFamily::Other) => {
+                (Reasoning::Effort(effort), _) if takes_effort(facts, model, effort) => {
+                    match endpoint {
+                        Route::Chat => Mapping::Send(json!({
+                            "thinking": {"type": "adaptive"},
+                            "reasoning_effort": effort.as_str(),
+                        })),
+                        Route::Responses => Responses.effort(effort.as_str()),
+                    }
+                }
+                (Reasoning::Effort(_), _) => {
                     Mapping::unsupported("this model takes no effort level")
                 }
                 (Reasoning::Budget { .. }, _) => Mapping::unsupported(endpoint.minimax_refusal()),
