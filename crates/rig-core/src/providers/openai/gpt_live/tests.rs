@@ -984,6 +984,43 @@ fn responses_patch_is_sparse_and_protects_typed_fields() {
     );
 }
 
+/// The live endpoint answers a backend run it cannot start with `invalid_request_error` and keeps
+/// the session: the voice still takes text and answers.
+#[test]
+fn an_invalid_request_refuses_one_command_and_the_session_goes_on() {
+    let mut bench = ready_with(
+        GptLive::new(setup(false))
+            .with_delegation(Delegation::responses(ResponsesBackend::new("gpt-5"))),
+    );
+    let run = bench.native(GptLiveControl::RunBackend);
+    bench.read([json!({"type":"error","error":{
+        "type":"invalid_request_error","code":"invalid_request_error",
+        "message":"Responses websocket connection error: Open a new WebSocket connection and retry.",
+        "param":null,"client_event_id":format!("c-{run}")
+    }})]);
+    let told = bench.told();
+    assert!(
+        matches!(told.as_slice(), [LiveEvent::Refused {
+            command, error: LiveError::Provider { class: ErrorClass::Survivable, .. }
+        }] if *command == run),
+        "{told:?}"
+    );
+    let sent = bench.sent().len();
+    let context = bench.native(GptLiveControl::Context {
+        channel: ContextChannel::Commentary,
+        text: "Say hello".into(),
+        about: None,
+    });
+    assert_eq!(bench.sent().len(), sent + 1, "the voice still takes text");
+    bench.read([json!({"type":"session.commentary.appended",
+        "client_event_id":format!("c-{context}"),"start_ms":1,"end_ms":2})]);
+    let told = bench.told();
+    assert!(
+        matches!(told.as_slice(), [LiveEvent::Accepted { command, .. }] if *command == context),
+        "{told:?}"
+    );
+}
+
 /// A refusal before the session starts refuses the session itself, whatever its code, so nobody
 /// waits for a start that never comes.
 #[test]

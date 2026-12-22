@@ -479,7 +479,7 @@ impl GptLive {
     }
 
     /// By default, audio rate limits, decision and Responses validation failures,
-    /// immutable field errors, moderation, size errors and selected
+    /// immutable field errors, invalid requests, moderation, size errors and selected
     /// `invalid_value` messages are survivable. A survivable error need not be a size error.
     /// An error before the session starts ends it under every policy.
     #[must_use]
@@ -489,6 +489,7 @@ impl GptLive {
             "decision_failed",
             "responses_validation_failed",
             "immutable_field_update",
+            "invalid_request_error",
             "content_filter",
         ];
         let codes = codes
