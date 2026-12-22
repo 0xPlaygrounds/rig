@@ -145,7 +145,7 @@ fn a_delete_takes_the_file_of_a_bare_host_path() {
     let (deleted, _) = call(&delete, crate::DeleteArgs::new("bench:old.txt"));
     let gone = !home.join("old.txt").exists();
     std::fs::remove_dir_all(&home).ok();
-    assert_eq!(deleted, "Deleted bench:old.txt.");
+    assert_eq!(deleted.ok().as_deref(), Some("Deleted bench:old.txt."));
     assert!(gone);
 }
 
