@@ -310,6 +310,50 @@ fn results_may_split_around_system_and_user_messages() {
     );
 }
 
+/// A batch holding only results no call asked for leaves the calls waiting,
+/// so the real answer after a system message still answers its call.
+#[test]
+fn a_batch_of_orphans_does_not_end_the_wait_for_the_real_result() {
+    let real = Message::User {
+        content: vec![UserContent::ToolResult(ToolResult {
+            is_error: false,
+            call: id("real"),
+            name: crate::message::ToolName::new("add").expect("tool name"),
+            content: vec![ToolResultContent::text("the real answer")],
+        })],
+    };
+    let turn = assistant(vec![call("real")]);
+    let system = Message::system("context");
+    let history = [
+        turn.clone(),
+        results(&["ghost"]),
+        system.clone(),
+        real.clone(),
+    ];
+    let expected = [turn, real, system];
+    let check = |paired: Paired| {
+        assert_eq!(paired.repairs, [orphan(1, "ghost")]);
+        assert_eq!(paired.messages, expected);
+    };
+    assert_eq!(repairs(&history), [orphan(1, "ghost")]);
+    check(repair(history.to_vec()));
+    let slots = || history.iter().cloned().map(Some).collect();
+    check(pair(slots(), Pairing::canonical()));
+    let unanswered = Pairing {
+        answers: false,
+        ..Pairing::canonical()
+    };
+    check(pair(slots(), unanswered));
+
+    let mut conversation = crate::conversation::Conversation::default();
+    for message in history {
+        conversation.push(message);
+    }
+    conversation.normalize(crate::conversation::Author::rig());
+    let kept: Vec<&Message> = conversation.messages().iter().map(|m| &**m).collect();
+    assert_eq!(kept, expected.iter().collect::<Vec<_>>());
+}
+
 #[test]
 fn a_duplicate_result_for_an_answered_call_is_an_orphan() {
     let history = vec![
