@@ -20,9 +20,11 @@
 
 use bevy_ecs::schedule::ScheduleLabel;
 use bevy_ecs::system::SystemParam;
+use rig_core::completion::ToolDefinition;
 use rig_ecs::agent::{Agent, AgentId, SpawnedBy};
 use rig_ecs::prelude::*;
-use rig_ecs::stage::AgentLoop;
+use rig_ecs::stage::{Admitted, AgentLoop, ForAgent};
+use rig_ecs::turn::ModelRequest;
 
 /// The id of the session's current agent, the top-level agent the user
 /// talks to when none is named ([`main_agent`]); empty before one was
@@ -52,6 +54,25 @@ pub fn main_agent(agents: &MainAgentQuery) -> Option<Entity> {
     named
         .or_else(|| agents.agents.iter().min_by_key(|(_, id)| &id.0))
         .map(|(entity, _)| entity)
+}
+
+/// A system that takes `tool` out of the model requests of every agent but
+/// the [`main_agent`]. Run it in
+/// [`PrepareSystems::Edit`](rig_ecs::stage::PrepareSystems::Edit). It hides
+/// the tool; the tool itself still refuses a call from another agent.
+pub fn main_agent_only(
+    tool: &'static str,
+) -> impl FnMut(Query<(&ForAgent, &mut ModelRequest), Added<Admitted>>, MainAgentQuery) {
+    move |mut calls, agents| {
+        let main = main_agent(&agents);
+        for (agent, mut call) in &mut calls {
+            // A request without the tool is left as it is, unchanged.
+            let named = |it: &ToolDefinition| it.name.as_str() == tool;
+            if main != Some(agent.0) && call.request.tools.iter().any(|it| named(it)) {
+                call.request_mut().tools.retain(|it| !named(it));
+            }
+        }
+    }
 }
 
 /// The agent the user looks at, which a picker's command runs for: the

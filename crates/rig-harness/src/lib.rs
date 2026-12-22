@@ -127,7 +127,7 @@ pub mod prelude {
     pub use crate::host::signals::{self, ExitWhenUnread};
     pub use crate::main_agent::{
         CurrentAgent, CurrentAgentPlugin, CurrentAgentSystems, MainAgentQuery, ShownAgent,
-        main_agent,
+        main_agent, main_agent_only,
     };
     pub use crate::per_call::{
         AppPerCallExt, CallPlace, FilesSeen, PerCall, PerCallShell, PerCallSystems, PerCallTool,

@@ -203,7 +203,7 @@ impl Plugin for DevlogPlugin {
             AgentPass,
             // Only removes `devlog` from subagent `ModelRequest.request.tools`,
             // which commutes with other `PrepareSystems::Edit` systems.
-            hide_devlog_from_subagents
+            main_agent_only(tool::TOOL_NAME)
                 .in_set(PrepareSystems::Edit)
                 .ambiguous_with(PrepareSystems::Edit),
         )
@@ -241,27 +241,6 @@ impl Plugin for DevlogPlugin {
         tool::register_tool(app);
         app.world_mut().resource_mut::<DevlogRuntime>().persistence =
             Persistence::Pending(resolved);
-    }
-}
-
-/// Removes the main-agent-only `devlog` tool from subagent model requests before admission.
-fn hide_devlog_from_subagents(
-    mut calls: Query<(&ForAgent, &mut ModelRequest), Added<Admitted>>,
-    agents: MainAgentQuery,
-) {
-    let main = main_agent(&agents);
-    for (for_agent, mut call) in &mut calls {
-        if main != Some(for_agent.0)
-            && call
-                .request
-                .tools
-                .iter()
-                .any(|tool| tool.name.as_str() == tool::TOOL_NAME)
-        {
-            call.request_mut()
-                .tools
-                .retain(|tool| tool.name.as_str() != tool::TOOL_NAME);
-        }
     }
 }
 
