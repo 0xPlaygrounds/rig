@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use rig_core::catalog::ReasoningSupport;
+use rig_core::conversation::pairing;
 use rig_core::message::{
     AssistantContent, AssistantMessage, CallId, ToolCall, ToolFunction, ToolName,
     ToolResultContent, UserContent,
