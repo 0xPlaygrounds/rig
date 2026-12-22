@@ -522,3 +522,47 @@ fn a_wire_store_is_sent_unless_the_request_sets_its_own() {
     let read: Responses = serde_json::from_value(saved).expect("the wire reads");
     assert_eq!(read.store, None);
 }
+
+/// An image reaches a model only when the provider serving it lists image
+/// input: another vendor's entry or naming rule decides only for an id the
+/// serving provider does not list.
+#[test]
+fn an_image_goes_only_to_a_model_whose_serving_entry_reads_images() {
+    use crate::catalog::ModelSpec;
+    use crate::providers::openai::wire::{Dialect, GROQ, MOONSHOT, OPENAI};
+    use crate::providers::registry::ProviderId;
+
+    let body = |dialect: &'static Dialect, model: &str, facts: Option<ModelFacts>| {
+        let mut wire = OpenAIConfig::with_key(dialect, "key").responses(model);
+        if let Some(facts) = facts {
+            wire = wire.with_facts(facts);
+        }
+        let image = message::UserContent::image_url("https://example.com/a.png", None, None);
+        let history = vec![Message::User {
+            content: vec![message::UserContent::text("look"), image],
+        }];
+        prepared_body_of(&wire, turn(history)).to_string()
+    };
+    let spec = |vendor: &str, model: &str, reads: bool| {
+        let vendor = ProviderId::catalog(vendor).expect("a catalog provider");
+        let mut spec = ModelSpec::new(vendor, model);
+        spec.input.image = reads;
+        Some(ModelFacts::new(spec))
+    };
+    let gpt_oss = "openai/gpt-oss-120b";
+    for (dialect, model, facts, sent) in [
+        (&MOONSHOT, "kimi-k2-thinking", None, false),
+        (&GROQ, gpt_oss, None, false),
+        (&GROQ, gpt_oss, spec("groq", gpt_oss, true), true),
+        (&OPENAI, "gpt-5.2", None, true),
+        // Not listed by the provider: the vendor's entry, then its rule.
+        (&GROQ, "openai/gpt-9", spec("openai", "gpt-9", false), false),
+        (&GROQ, "openai/gpt-4-32k-0613", None, false),
+        (&GROQ, "a-new-model", None, true),
+    ] {
+        let body = body(dialect, model, facts);
+        assert_eq!(body.contains("input_image"), sent, "{model}: {body}");
+        let omitted = body.contains(crate::completion::history::IMAGE_OMITTED);
+        assert_eq!(omitted, !sent, "{model}: {body}");
+    }
+}

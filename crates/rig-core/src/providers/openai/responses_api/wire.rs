@@ -12,7 +12,7 @@ use crate::json_utils::Lenient;
 use crate::operation::Completion;
 pub(crate) use crate::providers::openai::wire::ResponsesContract;
 use crate::providers::openai::wire::route::completion_descriptor;
-use crate::providers::openai::wire::{OpenAIConfig, Route};
+use crate::providers::openai::wire::{Dialect, OpenAIConfig, Route};
 use crate::wire::{Descriptor, Encoded, Mode, Wire};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -247,11 +247,7 @@ impl crate::completion::ReplayTarget for Responses {
     /// documented model calls tools except `o1-mini` and `o1-preview`, past
     /// a `vendor/` prefix.
     fn accepts(&self, model: &str) -> crate::completion::Accepts {
-        let images = reads_images(
-            &self.facts,
-            self.provider.dialect.quirks.responses.contract,
-            model,
-        );
+        let images = reads_images(&self.facts, &self.provider.dialect, model);
         let model = model
             .rsplit('/')
             .next()
@@ -302,23 +298,22 @@ impl crate::completion::ReplayTarget for Responses {
     }
 }
 
-/// Whether `model` reads images, past a `vendor/` prefix: its catalog
-/// entry's input, or for a model the catalog does not list its vendor's
-/// documented text-only models. An unknown model reads them.
-fn reads_images(facts: &ModelFacts, contract: ResponsesContract, model: &str) -> bool {
-    let model = model.rsplit('/').next().unwrap_or_default();
-    match contract {
-        ResponsesContract::Xai => facts.reads_images_or(
-            crate::providers::xai::DIALECT.name,
-            model,
-            crate::providers::xai::reads_images,
-        ),
-        ResponsesContract::OpenAi | ResponsesContract::Codex => facts.reads_images_or(
-            crate::providers::openai::wire::OPENAI.name,
-            model,
-            crate::providers::openai::reads_images,
-        ),
-    }
+/// Whether `model` reads images: what the dialect's own catalog entry
+/// lists, else, past a `vendor/` prefix, what the entry or the naming rule
+/// of the vendor whose contract it speaks says. An unknown model reads them.
+fn reads_images(facts: &ModelFacts, dialect: &Dialect, model: &str) -> bool {
+    use crate::providers::{openai, xai};
+    facts.reads_images_or(dialect.name, model, |model| {
+        let model = model.rsplit('/').next().unwrap_or_default();
+        match dialect.quirks.responses.contract {
+            ResponsesContract::Xai => {
+                facts.reads_images_or(xai::DIALECT.name, model, xai::reads_images)
+            }
+            ResponsesContract::OpenAi | ResponsesContract::Codex => {
+                facts.reads_images_or(openai::wire::OPENAI.name, model, openai::reads_images)
+            }
+        }
+    })
 }
 
 #[cfg(test)]
