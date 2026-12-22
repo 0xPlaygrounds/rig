@@ -982,3 +982,57 @@ fn a_stopped_reply_goes_back_as_its_text() {
         ]))
     );
 }
+
+/// A video reaches a model on OpenAI's or Azure's dialect only when the facts
+/// bound to the wire list it, as a compatible server may be reached as
+/// either. Copies of a model share the last history they prepared, so facts
+/// that differ in video alone must not reuse each other's.
+#[test]
+fn video_follows_the_facts_bound_to_the_wire() {
+    use crate::catalog::{ModelFacts, ModelSpec};
+    use crate::message::VideoMediaType;
+    use crate::providers::openai::wire::AZURE;
+    use crate::providers::registry::ProviderId;
+
+    let clip = UserContent::video_url("https://example.test/clip.mp4", Some(VideoMediaType::MP4));
+    let turns = vec![
+        Message::from(clip),
+        Message::assistant("ok"),
+        Message::user("and now?"),
+    ];
+    let bound = |dialect: &'static Dialect, video: bool| {
+        let vendor = ProviderId::catalog(dialect.name).expect("a catalog provider");
+        let mut spec = ModelSpec::new(vendor, "my-vlm");
+        spec.input.video = video;
+        wire(dialect, "my-vlm").with_facts(ModelFacts::new(spec))
+    };
+    for dialect in [&OPENAI, &AZURE] {
+        for (first, then) in [(false, true), (true, false)] {
+            let mut model = crate::driver::Model::new(
+                bound(dialect, first),
+                crate::test_utils::RecordingHttpClient::new("{}"),
+            );
+            for video in [first, then] {
+                model = model.clone();
+                model.wire = bound(dialect, video);
+                let request = CompletionRequest::from(turns.clone());
+                let _ = futures::executor::block_on(model.call(request));
+                let requests = model.transport.requests();
+                let body = String::from_utf8_lossy(&requests.last().expect("sent").body);
+                assert_eq!(
+                    body.contains("video_url"),
+                    video,
+                    "{}: {body}",
+                    dialect.name
+                );
+                assert_eq!(body.contains("video omitted"), !video, "{body}");
+            }
+        }
+    }
+
+    // Unlisted models and other dialects keep their rule.
+    let sends = |wire: &Chat| sent(wire, turns.clone()).to_string().contains("video_url");
+    assert!(!sends(&wire(&OPENAI, "gpt-5.2")));
+    assert!(!sends(&wire(&OPENAI, "my-vlm")));
+    assert!(sends(&wire(&OPENROUTER, "openai/gpt-4o")));
+}
