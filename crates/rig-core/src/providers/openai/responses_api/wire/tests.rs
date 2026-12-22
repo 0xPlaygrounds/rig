@@ -490,17 +490,38 @@ fn the_chatgpt_body_sends_the_model_requested_model_reads() {
     }
 }
 
-/// An agent asks for structured output through a tool where the wire cannot
-/// send a schema beside tools, so a wire must not claim that it can.
+/// An agent asks for structured output through a tool where the wire does not
+/// take a schema beside tools. OpenAI and the ChatGPT backend take one, and
+/// are sent it, with tools and without.
 #[test]
-fn only_openai_claims_native_output_with_tools() {
-    let composes = |wire: &Responses| {
-        let capabilities = wire.describe().capabilities;
-        capabilities.completion.composes_native_output_with_tools
-    };
-    assert!(composes(&openai()));
-    assert!(!composes(&chatgpt()));
-    assert!(!composes(&xai()));
+fn a_schema_is_sent_beside_tools_wherever_they_compose() {
+    let schema = crate::schemars::json_schema!({
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+    });
+    for (wire, composes) in [(openai(), true), (chatgpt(), true), (xai(), false)] {
+        let capabilities = wire.describe().capabilities.completion;
+        assert_eq!(capabilities.composes_native_output_with_tools, composes);
+        let lookup = crate::completion::ToolDefinition::new(
+            crate::message::ToolName::new("lookup").expect("a tool name"),
+            "Look something up",
+            serde_json::json!({"type": "object", "properties": {}}),
+        );
+        for tools in [vec![], vec![lookup]] {
+            let mut request = CompletionRequest::new("hi").output_schema(schema.clone());
+            request.tools = tools.into_iter().map(Into::into).collect();
+            for mode in [Mode::Unary, Mode::Streaming] {
+                let encoded = wire.encode(request.clone(), mode).expect("encodes");
+                let body = json_body(&encoded.request);
+                let format = &body["text"]["format"];
+                assert_eq!(format["type"], "json_schema", "{body}");
+                assert_eq!(
+                    format["schema"]["properties"]["city"]["type"], "string",
+                    "{body}"
+                );
+            }
+        }
+    }
 }
 
 /// A wire's `store` goes on every request, with the reasoning ciphertext a

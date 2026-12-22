@@ -201,7 +201,7 @@ pub enum ResponsesContract {
     /// that is protocol on every dialect and the decoder always reads it.
     Xai,
     /// Always-streamed Codex responses with optional content-type and envelope fields.
-    /// Requests omit sampling controls, storage, metadata, and structured output.
+    /// Requests omit sampling controls, storage and metadata.
     Codex,
 }
 
