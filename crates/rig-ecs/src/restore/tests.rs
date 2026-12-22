@@ -1992,6 +1992,21 @@ fn a_message_waiting_for_a_model_call_a_crash_cut_comes_back_to_the_user() {
     assert_eq!(model.request_count(), 0);
 }
 
+/// A message in parts, as an editor sends one, comes back whole.
+#[test]
+fn a_message_in_parts_comes_back_with_all_its_text() {
+    let store = MemoryStore::default();
+    let (mut app, agent) = need!(start_halfway(&store));
+    let mut steer = Incoming::new("also the docs", DeliveryMode::Steer);
+    steer.parts.push(MessagePart::Text("and the tests".into()));
+    let message = app.world_mut().spawn((steer, ForAgent(agent))).id();
+    assert!(run_until(&mut app, |world| {
+        world.get::<Started>(message).is_some()
+    }));
+    drop(app);
+    assert_recalled(&store, &empty_model(), &["also the docs\nand the tests"]);
+}
+
 #[test]
 fn a_message_sent_as_the_exit_stops_a_turn_is_kept_for_the_restart() {
     // A report its stopped turn sends, as a subagent's is.
