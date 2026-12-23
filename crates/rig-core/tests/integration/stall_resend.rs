@@ -245,6 +245,39 @@ async fn the_wait_for_output_stands_without_idle_and_is_told_first() -> Result<(
     Ok(())
 }
 
+/// A stall is a timeout, so it switches models where the fallback names timeouts.
+#[tokio::test]
+async fn a_stall_switches_models_only_where_the_fallback_names_timeouts() -> Result<()> {
+    use rig_core::driver::Fallback;
+    use rig_core::error::FailureClass;
+    let wait = Duration::from_secs(2);
+    for switches in [false, true] {
+        let clock = ManualClock::default();
+        let scripts = vec![SseScript::Headless, SseScript::Answer("second".into())];
+        let http = SseHttp::new(clock.clone(), scripts);
+        let client = OpenAIConfig::new("sk-test").connect(DynHttpClient::new(http.clone()));
+        let mut fallback = Fallback::to([client.chat("gpt-4.1-mini")]);
+        if switches {
+            fallback = fallback.on([FailureClass::Timeout]);
+        }
+        let model = client
+            .chat("gpt-4o-mini")
+            .with_clock(Arc::new(clock.clone()))
+            .layer(StallPolicy::new(wait * 10).with_output_within(wait))
+            .layer(fallback);
+        let finish = model.stream(CompletionRequest::new("hello"))?.finish();
+        tokio::pin!(finish);
+        ensure!(futures::poll!(&mut finish).is_pending());
+        clock.advance(wait);
+        match tokio::time::timeout(Duration::from_secs(5), finish).await? {
+            Ok(reply) => ensure!(switches && reply.text() == "second"),
+            Err(error) => ensure!(!switches && matches!(error, ProviderError::Stalled(_))),
+        }
+        ensure!(http.sent_times().len() == 1 + usize::from(switches));
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn idle_after_refusal_spends_only_matching_typed_retries() -> Result<()> {
     use rig_core::driver::{Backoff, RetryPolicy};

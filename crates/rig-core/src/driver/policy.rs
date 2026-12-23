@@ -511,7 +511,8 @@ pub struct StallPolicy {
     /// only where a late answer is worth less than none.
     ///
     /// As `idle`, it bounds streams only, and a wait longer than about 24
-    /// days is no bound.
+    /// days is no bound. A stall is a [`FailureClass::Timeout`], which a
+    /// [`Fallback`] switches models on only when its [`on`](Fallback::on) names it.
     pub output: Option<Duration>,
 }
 
