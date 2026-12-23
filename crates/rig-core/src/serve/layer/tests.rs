@@ -1,6 +1,6 @@
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use futures::StreamExt;
@@ -513,6 +513,45 @@ fn a_footprint_passes_through_every_wrapper() {
     );
     let (echo, _) = echo();
     assert_eq!(wrapped(echo).footprint(&kind), None);
+}
+
+#[tokio::test]
+async fn layering_a_registered_tool_keeps_its_definition_key_and_liveness() {
+    use crate::{
+        completion::ToolAnnotations,
+        effect::Key,
+        message::ToolName,
+        tool::{DynamicTool, RegisteredTool, ToolContext, ToolOutput},
+    };
+
+    let live = Arc::new(AtomicBool::new(true));
+    let owner = live.clone();
+    let tool = DynamicTool::new(
+        ToolName::new_unchecked("lookup"),
+        "Lookup",
+        json!({"type": "object"}),
+        |_| Box::pin(async { Ok(ToolOutput::text("found")) }),
+    )
+    .with_annotations(ToolAnnotations::default().with_read_only(true))
+    .with_provenance(json!({"source": "catalog"}))
+    .with_liveness(move || owner.load(Ordering::SeqCst));
+    let definition = tool.definition();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let registered = RegisteredTool::from(tool)
+        .with_key(Key::new_unchecked("tools/tool:lookup#1".into()))
+        .layered(Policy::observing("audit", &seen));
+
+    assert_eq!(registered.definition().as_ref(), &definition);
+    assert_eq!(registered.key().as_str(), "tools/tool:lookup#1");
+    assert!(registered.is_live());
+    let result = registered
+        .execute("{}".into(), &mut ToolContext::new())
+        .await;
+    assert_eq!(result.output().as_text(), Some("found"));
+    assert_eq!(*crate::lock(&seen), ["audit.before", "audit.after"]);
+
+    live.store(false, Ordering::SeqCst);
+    assert!(!registered.is_live());
 }
 
 /// A layer's denial reaches a tool call as a refusal, not a failure, and
