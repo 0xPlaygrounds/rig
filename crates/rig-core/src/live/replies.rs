@@ -63,6 +63,9 @@ pub enum ReplyEndReason {
     Provider,
     /// Ended once a held backend delegation settled.
     Backend,
+    /// The session ended in the middle of the reply. Its status is
+    /// [`ReplyStatus::Cut`].
+    Session,
 }
 
 /// Configurable reply boundary rules for continuous-stream live wires (`L14`).
@@ -77,9 +80,11 @@ pub struct ReplyBoundary {
     /// side (default `false`).
     pub cut_on_caption: bool,
     /// How long a cut reply must fall silent before what sounds next is another
-    /// reply (default zero: at once, or as soon as the provider hears the person
-    /// again). A provider that is not told of the cut can pause in the reply
-    /// it goes on speaking.
+    /// reply (default zero: half a second, or as soon as the provider hears the
+    /// person again, not counting late words of the question it answers). A
+    /// provider that is not told of the cut can pause in the reply it goes on
+    /// speaking, and can also answer the person with no silence before it:
+    /// with more than zero, that answer is held back until it pauses.
     pub cut_ends_after: Duration,
     /// Minimum sounded duration for a reply to count as substantive (closing an
     /// open caller utterance when `Utterances::close_on_substantive_reply` is
@@ -726,19 +731,19 @@ impl Replies {
         )
     }
 
-    /// Settle outstanding calls on a failed step before returning its error.
+    /// Settle calls and replies on a failed step before returning its error.
     pub(crate) fn finish_turn<W: LiveWire, E>(
         &mut self,
         turn: Result<ControlFlow<()>, ProviderError>,
         out: &mut Tx<W, LiveEvent<E>>,
     ) -> Result<ControlFlow<()>, ProviderError> {
         if turn.is_err() {
-            self.close_calls(CallClosed::MachineFailed, out)?;
+            self.close(CallClosed::MachineFailed, out)?;
         }
         turn
     }
 
-    /// Settle outstanding calls before reporting the link's own end.
+    /// Settle calls and replies before reporting the link's own end.
     pub(crate) fn link_end<W: LiveWire, E>(
         &mut self,
         end: Result<Option<Close>, ProviderError>,
@@ -748,7 +753,7 @@ impl Replies {
             Ok(close) => LiveError::from_close(close.as_ref()),
             Err(_) => LiveError::abnormal("link failed"),
         };
-        self.close_calls(CallClosed::Session(why), out)?;
+        self.close(CallClosed::Session(why), out)?;
         super::closed(end?, out)
     }
 
@@ -756,17 +761,41 @@ impl Replies {
         &mut self,
         out: &mut Tx<W, LiveEvent<E>>,
     ) -> Result<(), ProviderError> {
-        self.close_calls(CallClosed::LocalClose, out)?;
+        self.close(CallClosed::LocalClose, out)?;
         out.close(None);
         Ok(())
     }
 
-    pub(crate) fn close_calls<W: LiveWire, E>(
+    /// The session is over: no call is waiting and no reply is open.
+    pub(crate) fn close<W: LiveWire, E>(
         &mut self,
         why: CallClosed,
         out: &mut Tx<W, LiveEvent<E>>,
     ) -> Result<(), ProviderError> {
-        self.finish(|_, _| true, Some(&why), out)
+        self.finish(|_, _| true, Some(&why), out)?;
+        let kept: Vec<u64> = self.kept.iter().map(|reply| reply.number).collect();
+        for reply in kept {
+            if let Some(ended) = self.end(reply, ReplyStatus::Cut, ReplyEndReason::Session) {
+                out.emit(ended)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Where the next reply would find no room, close the calls of the oldest
+    /// one, which nobody answered. For a provider that never waits for them.
+    pub(crate) fn make_room<W: LiveWire, E>(
+        &mut self,
+        out: &mut Tx<W, LiveEvent<E>>,
+    ) -> Result<(), ProviderError> {
+        let waits = |reply: &Reply| reply.ended && reply.pending().next().is_some();
+        if self.kept.len() < KEPT || !self.kept.iter().all(waits) {
+            return Ok(());
+        }
+        let Some(oldest) = self.kept.front().map(|reply| reply.number) else {
+            return Ok(());
+        };
+        self.retire(oldest, CallClosed::Evicted, out)
     }
 
     /// Backend tools and client delegations have independent id spaces.

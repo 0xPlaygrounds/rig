@@ -399,6 +399,7 @@ fn realtime_layout(dir: Dir, message: &Message<'_>) -> Option<Layout> {
     // An item's content may hold audio: only its text and its transcript are kept.
     let asked = Layout::Fields(&[
         ("/type", Kind::String),
+        ("/event_id", Kind::String),
         ("/item/type", Kind::String),
         ("/item/role", Kind::String),
         ("/item/call_id", Kind::String),

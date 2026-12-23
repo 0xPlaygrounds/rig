@@ -176,6 +176,13 @@ fn each_law_catches_its_mistake() {
             put(end, Told(ended(2, ReplyStatus::Completed))),
         ),
         (
+            "reply-closes",
+            "a reply is left open",
+            without(at(|fact| {
+                matches!(fact, Told(LiveEvent::ReplyEnded { reply: 2, .. }))
+            })),
+        ),
+        (
             "sound-has-a-home",
             "a reply sounds after its end",
             put(end, Told(sound(2, 100))),
@@ -197,6 +204,19 @@ fn each_law_catches_its_mistake() {
             put(end, Told(call_ended(failed))),
         ),
         ("call-ends-once", "a call is forgotten", without(answered)),
+        ("answer-is-awaited", "the end of a reply closes its call", {
+            let why = CallClosed::ReplyEnded;
+            let unsent = false;
+            let mut facts = swap(answered, Told(call_ended(CallEnd::Closed { why, unsent })));
+            facts.insert(
+                answered + 1,
+                Told(LiveEvent::Refused {
+                    command: id(2),
+                    error: LiveError::UnknownCall("c".into()),
+                }),
+            );
+            facts
+        }),
         (
             "command-told-once",
             "a command is refused twice",

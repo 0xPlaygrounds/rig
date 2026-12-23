@@ -198,7 +198,7 @@ fn a_cut_holds_back_the_rest_of_the_reply_until_the_provider_falls_silent() {
         "the provider takes no cut and no end of speech"
     );
     // The provider talks on for a while after the person spoke over it.
-    bench.read([stream(15, true), stream(1, false), stream(2, true)].concat());
+    bench.read([stream(15, true), stream(5, false), stream(2, true)].concat());
     let told = bench.told();
     assert_eq!(
         audio(&told),
@@ -215,7 +215,7 @@ fn a_cut_holds_back_the_rest_of_the_reply_until_the_provider_falls_silent() {
         status: ReplyStatus::Cut,
         why: ReplyEndReason::Cut,
     }));
-    assert_eq!(bench.session.machine().held(), 16);
+    assert_eq!(bench.session.machine().held(), 20);
 }
 
 #[test]
@@ -619,7 +619,7 @@ fn a_session_begun_with_an_offer_sends_no_start_and_its_replies_are_the_tracks_s
     // What the track still carries of the cut reply is held back until it falls silent.
     hear(
         &mut bench,
-        [track(5, 900), track(1, 0), track(1, 900)].concat(),
+        [track(5, 900), track(25, 0), track(1, 900)].concat(),
     );
     let told = bench.told();
     let ended = |reply, status| LiveEvent::ReplyEnded {
@@ -639,7 +639,7 @@ fn a_session_begun_with_an_offer_sends_no_start_and_its_replies_are_the_tracks_s
         Some(&[(2, 0, 320), (2, 20, 320), (3, 0, 320)][..])
     );
     // The cut reply's from its cut to the silence that ends it: a frame before the session is none.
-    assert_eq!(bench.session.machine().held(), 6);
+    assert_eq!(bench.session.machine().held(), 30);
 }
 
 #[test]
@@ -691,7 +691,7 @@ fn silence_after_a_cut_of_a_reply_that_never_sounded_is_not_counted_as_held_back
         reply: 1,
         played: Duration::ZERO,
     });
-    bench.read(stream(1, false));
+    bench.read(stream(5, false));
     let ended = LiveEvent::ReplyEnded {
         reply: 1,
         status: ReplyStatus::Cut,
@@ -2532,6 +2532,7 @@ fn a_fatal_native_terminal_precedes_call_and_receipt_drain() {
             LiveEvent::PersonSaid { why: crate::live::UtteranceClose::Session, .. },
             LiveEvent::Native(GptLiveEvent::DecisionFailed { delegation, error }),
             LiveEvent::ToolCallEnded { call, end: CallEnd::Closed { why: CallClosed::Session(_), .. }, .. },
+            LiveEvent::ReplyEnded { why: ReplyEndReason::Session, .. },
             LiveEvent::Refused { command: one, .. }, LiveEvent::Refused { command: two, .. },
             LiveEvent::Error(fatal),
         ] if delegation.as_deref() == id && error == fatal && call == "call" && (*one, *two) == (first, second)));
@@ -3683,7 +3684,7 @@ fn a_backend_call_outlives_a_cut_and_takes_one_result() {
     let mut bench = with_backend_call();
     cut_call(&mut bench, true);
     // Silence ends the cut reply. The backend holds the next one.
-    bench.read(stream(1, false));
+    bench.read(stream(5, false));
     bench.read(stream(1, true));
     bench.read(stream(10, false));
     assert!(bench.told().contains(&LiveEvent::ReplyStarted { reply: 2 }));
@@ -4578,7 +4579,7 @@ fn closure_caption_does_not_leak_trailing_audio_or_end_the_next_turn() {
             LiveEvent::Heard { .. }
         ]
     ));
-    peer.read([stream(15, true), stream(1, false), stream(2, true)].concat());
+    peer.read([stream(15, true), stream(5, false), stream(2, true)].concat());
     let events = peer.told();
     assert_eq!(audio(&events), [(2, 0, 4800), (2, 100, 4800)]);
     assert!(
@@ -5060,6 +5061,45 @@ fn a_cut_reply_can_pause_without_becoming_the_next_one() {
             told.iter()
                 .any(|event| matches!(event, LiveEvent::Audio(_)))
         );
+    }
+}
+
+/// The provider begins to answer over the last word of a question and
+/// transcribes that word later: it is neither a barge-in nor a next question.
+/// The times are of a recorded call.
+#[test]
+fn a_late_word_of_the_question_ends_no_reply() {
+    let heard = |from: u64, word: &str| json!({"type": "session.input_transcript.delta", "start_ms": from, "end_ms": from + 200, "delta": word});
+    let said = |from: u64, word: &str| json!({"type": "session.output_transcript.delta", "start_ms": from, "end_ms": from + 200, "delta": word});
+    for by_caption in [false, true] {
+        let machine = GptLive::new(setup(false)).with_reply_boundary(ReplyBoundary {
+            cut_on_caption: by_caption,
+            ..ReplyBoundary::default()
+        });
+        let mut bench = ready_with(machine);
+        // The reply can sound before its own first word is transcribed.
+        bench.read([heard(3400, " the")]);
+        bench.read(stream(1, true));
+        if !by_caption {
+            let played = Duration::ZERO;
+            bench.control(LiveControl::Cut { reply: 1, played });
+        }
+        bench.read([heard(3800, " sea"), said(3800, " Long")]);
+        // It pauses for a frame, as in the middle of a sentence.
+        bench.read(stream(1, true));
+        bench.read(stream(1, false));
+        bench.read(stream(1, true));
+        let machine = bench.session.machine();
+        assert_eq!(machine.replies.open(), Some(1));
+        assert_eq!(machine.replies.is_cut(1), !by_caption);
+        // These words are the person's next ones, and the answer needs no silence.
+        bench.read([heard(6800, " What's")]);
+        bench.read(stream(1, true));
+        if by_caption {
+            assert!(bench.session.machine().replies.is_cut(1));
+        } else {
+            assert_eq!(bench.session.machine().replies.open(), Some(2));
+        }
     }
 }
 

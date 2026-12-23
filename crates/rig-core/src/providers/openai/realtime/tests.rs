@@ -3,7 +3,7 @@ use crate::completion::ToolDefinition;
 use crate::error::LinkError;
 use crate::kit::{interleave, permute};
 use crate::live::tests::{Bench, audio};
-use crate::live::{CallEnd, LiveError};
+use crate::live::{CallEnd, ErrorPolicy, LiveError};
 use crate::session::{Limits, LinkSession};
 use std::task::Poll;
 
@@ -821,6 +821,13 @@ const ORDERS: &str = "\
     ScFX:3+ ScUX:3+ ScXSD:4+";
 const STATUSES: [&str; 5] = ["completed", "cancelled", "failed", "incomplete", "odd"];
 
+/// The first reply, where the session ended before it did.
+const LEFT_OPEN: LiveEvent = LiveEvent::ReplyEnded {
+    reply: 1,
+    status: ReplyStatus::Cut,
+    why: ReplyEndReason::Session,
+};
+
 #[test]
 fn a_transport_failure_ends_a_call_with_a_held_result_once() {
     let bound = Limits::default().stuck.expect("stuck bound");
@@ -863,7 +870,8 @@ fn a_transport_failure_ends_a_call_with_a_held_result_once() {
         } else {
             CallClosed::MachineFailed
         };
-        assert_eq!(bench.told(), [ended_call("c", why, true)], "{mode}");
+        let told = [ended_call("c", why, true), LEFT_OPEN];
+        assert_eq!(bench.told(), told, "{mode}");
         assert!(matches!(
             bench.turn(),
             Poll::Ready(Ok(ControlFlow::Break(())))
@@ -901,7 +909,8 @@ fn a_failed_heartbeat_ends_the_call_announced_in_the_same_turn() {
     let mut evs = std::iter::from_fn(|| session.event());
     assert!(evs.any(|e| matches!(e, LiveEvent::ToolCall { call, .. } if call == "c")));
     let rest: Vec<_> = evs.collect();
-    assert_eq!(rest, [ended_call("c", CallClosed::MachineFailed, false)]);
+    let closed = ended_call("c", CallClosed::MachineFailed, false);
+    assert_eq!(rest, [closed, LEFT_OPEN]);
 }
 
 #[test]
@@ -1292,6 +1301,66 @@ fn a_language_receipt_needs_its_own_control_frame_handed_over() {
     bench.unblock();
     bench.read([echo("early"), echo("second")]);
     assert_eq!(bench.told(), [accepted(second, "second")]);
+}
+
+/// Each item goes out under its command's id, a result also where it waited
+/// for its reply to end, and an error by that id is the command's refusal.
+#[test]
+fn a_refused_item_is_told_with_its_command_once() {
+    let strict = LiveOptions {
+        error_policy: ErrorPolicy::strict(),
+        ..Default::default()
+    };
+    let mut bench = open_ready(Realtime::new(setup()).with_options(strict));
+    bench.feed("created:a call:a:c");
+    let past = ConversationItem::FunctionCallOutput {
+        call_id: "past".into(),
+        output: "x".into(),
+    };
+    bench.answer(1, "c");
+    bench.say("hello");
+    bench.native(RealtimeControl::Append(past));
+    bench.feed("ok:a");
+    let _ = bench.told();
+    let sent = bench.sent();
+    let items = sent
+        .iter()
+        .filter(|frame| text(frame, "/type") == "conversation.item.create");
+    let ids: Vec<_> = items.map(|item| text(item, "/event_id")).collect();
+    assert_eq!(ids, ["rt-2", "rt-3", "rt-1"]);
+    for id in ids {
+        let error = json!({"type": "error", "error": {"message": "no", "event_id": id}});
+        bench.read([error]);
+        let told = bench.told();
+        assert!(
+            matches!(told.as_slice(), [LiveEvent::Refused { command, .. }]
+                if format!("rt-{command}") == id),
+            "{told:?}"
+        );
+    }
+    // Of a call it does not know, OpenAI gives no id, and only its message says which.
+    let past = |call: &str| {
+        let (call_id, output) = (call.into(), "x".into());
+        RealtimeControl::Append(ConversationItem::FunctionCallOutput { call_id, output })
+    };
+    let asked = [bench.native(past("call_1")), bench.native(past("call_12"))];
+    let _ = bench.told();
+    let unknown = |call: &str| {
+        let message = format!("Tool call ID '{call}' not found in conversation.");
+        json!({"type": "error", "error": {"code": "invalid_tool_call_id", "message": message, "event_id": null}})
+    };
+    bench.read([unknown("call_12"), unknown("call_1")]);
+    let told = bench.told();
+    assert!(
+        matches!(told.as_slice(), [LiveEvent::Refused { command: one, .. }, LiveEvent::Refused { command: two, .. }]
+            if [*two, *one] == asked),
+        "{told:?}"
+    );
+    assert_eq!(bench.link.script().closed, None);
+    let mut xai = open_ready(Realtime::new(setup()).with_dialect(RealtimeDialect::Xai));
+    xai.say("hello");
+    let sent = xai.sent();
+    assert!(sent.iter().all(|frame| frame.get("event_id").is_none()));
 }
 
 #[test]

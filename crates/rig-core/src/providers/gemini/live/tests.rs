@@ -399,7 +399,7 @@ fn a_tool_result_names_its_call_and_is_not_held_behind_queued_microphone_audio()
 }
 
 #[test]
-fn a_call_takes_no_result_once_its_turn_was_interrupted_or_complete() {
+fn a_call_takes_one_result_and_also_after_its_turn() {
     let result = |reply, call: &str| LiveControl::ToolResult {
         reply,
         call: call.into(),
@@ -446,7 +446,11 @@ fn a_call_takes_no_result_once_its_turn_was_interrupted_or_complete() {
             _ => None,
         })
         .collect();
-    assert_eq!(unknown, ["c1", "c2", "c3"]);
+    assert_eq!(
+        unknown,
+        ["c2"],
+        "only the second result of a call is refused"
+    );
     let sent = bench.sent();
     let ids: Vec<_> = sent
         .get(before..)
@@ -454,16 +458,15 @@ fn a_call_takes_no_result_once_its_turn_was_interrupted_or_complete() {
         .iter()
         .map(|s| text(s, "/toolResponse/functionResponses/0/id"))
         .collect();
-    assert_eq!(ids, ["c2"]);
+    assert_eq!(ids, ["c1", "c2", "c3"]);
 
     for end in ["turnComplete", "interrupted"] {
         for cuts in 0..4 {
             let mut bench = ready();
             bench.read([tool_call_msg("c1")]);
-            assert!(
-                !bench.owed("c1", vec![content(json!({(end): true}))], cuts),
-                "{end} {cuts}"
-            );
+            // Only a cut of the reply in progress closes its calls.
+            let owed = bench.owed("c1", vec![content(json!({(end): true}))], cuts);
+            assert_eq!(owed, cuts & 1 == 0, "{end} {cuts}");
         }
     }
 }
@@ -582,7 +585,10 @@ fn a_silent_timeout_ends_an_outstanding_call_with_the_session_verdict() {
     );
     assert!(matches!(
         bench.told().as_slice(),
-        [LiveEvent::ToolCallEnded { call, end: CallEnd::Closed { why: CallClosed::Session(LiveError::Closed { code: 1006, reason }), unsent: false }, .. }]
+        [
+            LiveEvent::ToolCallEnded { call, end: CallEnd::Closed { why: CallClosed::Session(LiveError::Closed { code: 1006, reason }), unsent: false }, .. },
+            LiveEvent::ReplyEnded { reply: 1, status: ReplyStatus::Cut, why: ReplyEndReason::Session },
+        ]
             if call == "a" && reason == "silent timeout"
     ));
 }
@@ -914,7 +920,7 @@ fn a_call_with_an_id_is_never_taken_for_one_without() {
 #[test]
 fn a_kept_call_is_answered_after_its_turn_unless_the_provider_withdraws_it() {
     for end in ["turnComplete", "interrupted"] {
-        let mut bench = Bench::open(GeminiLive::new(setup()).keep_calls_after_turn());
+        let mut bench = Bench::open(GeminiLive::new(setup()));
         bench.read([
             json!({"setupComplete": {}}),
             tool_call_msg("c1"),
@@ -941,12 +947,35 @@ fn a_kept_call_is_answered_after_its_turn_unless_the_provider_withdraws_it() {
         );
         assert_eq!(answers(&bench).len(), 1);
     }
-    // A reconnected machine keeps the choice.
-    let kept = GeminiLive::new(setup()).keep_calls_after_turn();
+    // So it is on a reconnected machine.
+    let kept = GeminiLive::new(setup());
     let mut bench = Bench::open(kept.for_reconnect());
     let turn = [tool_call_msg("c1"), content(json!({"turnComplete": true}))];
     bench.read([json!({"setupComplete": {}})].into_iter().chain(turn));
     bench.control(result(1, "c1"));
+    assert_eq!(answers(&bench).len(), 1);
+}
+
+/// An app may answer no call at all: that costs it the oldest ones only.
+#[test]
+fn calls_nobody_answers_never_end_the_session() {
+    let mut bench = ready();
+    let calls: Vec<_> = (1..=20).map(|n| format!("c{n}")).collect();
+    for call in &calls {
+        bench.read([tool_call_msg(call), content(json!({"turnComplete": true}))]);
+    }
+    let evicted = CallEnd::Closed {
+        why: CallClosed::Evicted,
+        unsent: false,
+    };
+    let told = bench.told();
+    let closed = told.iter().filter_map(|event| match event {
+        LiveEvent::ToolCallEnded { call, end, .. } => Some((call, end)),
+        _ => None,
+    });
+    let oldest = calls.iter().take(12).map(|call| (call, &evicted));
+    assert_eq!(closed.collect::<Vec<_>>(), oldest.collect::<Vec<_>>());
+    bench.control(result(13, "c13"));
     assert_eq!(answers(&bench).len(), 1);
 }
 

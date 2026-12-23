@@ -256,6 +256,26 @@ struct Speech {
     held_for_backend: bool,
     /// The provider transcribed the person since it was cut.
     heard: bool,
+    /// Where on the session's timeline it began: at its first words, or just
+    /// past the last ones heard before it sounded.
+    said_from_ms: Option<u64>,
+}
+
+/// How far into a reply the question it answers can still be heard: the
+/// provider begins to answer over the last word, and transcribes it late.
+const QUESTION_TAIL_MS: u64 = 500;
+
+/// The silence that ends a cut reply where [`ReplyBoundary::cut_ends_after`]
+/// is zero. The provider pauses for a frame or two in the middle of speech.
+const CUT_PAUSE: Duration = Duration::from_millis(500);
+
+impl Speech {
+    /// Whether words at `start_ms` are of the question this reply answers.
+    /// Words without a place on the timeline are taken for new ones.
+    fn answers(&self, start_ms: Option<u64>) -> bool {
+        let from = self.said_from_ms.zip(start_ms);
+        from.is_some_and(|(said, heard)| heard <= said.saturating_add(QUESTION_TAIL_MS))
+    }
 }
 
 /// The GPT Live machine.
@@ -324,6 +344,8 @@ pub struct GptLive<W = LiveSocket> {
     ready: bool,
     replies: Replies,
     speech: Speech,
+    /// Where on the session's timeline the latest words of the person begin.
+    heard_to_ms: Option<u64>,
     /// Whether the last sounded reply crossed `boundary.substantive_after`.
     substantive_fired: bool,
     /// When the provider's last event is due, once a close was sent.
@@ -559,6 +581,7 @@ impl<W: LiveWire> GptLive<W> {
             ready: false,
             replies: Replies::new(DEFAULT_FORMAT),
             speech: Speech::default(),
+            heard_to_ms: None,
             substantive_fired: false,
             closing: None,
             over: false,
@@ -863,7 +886,7 @@ impl<W: LiveWire> Machine for GptLive<W> {
     }
 
     fn transport_failed(&mut self, out: &mut Tx<W, LiveEvent<GptLiveEvent>>) {
-        let _ = self.replies.close_calls(CallClosed::MachineFailed, out);
+        let _ = self.replies.close(CallClosed::MachineFailed, out);
     }
 
     fn deadline(&self) -> Option<Duration> {
@@ -1017,15 +1040,17 @@ impl<W: LiveWire> GptLive<W> {
                     Some(said) => said.on_caption(now, self.input_track.sent(), out, filter)?,
                     None => filter(out),
                 };
+                self.heard_to_ms = event.start_ms.0.or(self.heard_to_ms);
                 if caption.text.is_empty() {
                     return Ok(ControlFlow::Continue(()));
                 }
                 if let Some(open) = self.replies.open()
                     && caption.spoken
+                    && !self.speech.answers(event.start_ms.0)
                 {
                     // Only a later caption can start a reply after this cut.
                     if self.replies.is_cut(open) {
-                        self.speech.heard = self.boundary.cut_ends_after.is_zero();
+                        self.speech.heard |= self.boundary.cut_ends_after.is_zero();
                     } else if self.boundary.cut_on_caption {
                         self.replies.interrupt(open, out)?;
                         out.emit(LiveEvent::NotTruncated { reply: open })?;
@@ -1040,6 +1065,8 @@ impl<W: LiveWire> GptLive<W> {
                     return Ok(ControlFlow::Continue(()));
                 }
                 let reply = self.speaking(self.speech.heard, out)?;
+                let from = &mut self.speech.said_from_ms;
+                *from = from.or(event.start_ms.0);
                 out.emit(LiveEvent::said_delta(reply, caption.text))?;
             }
             "session.delegation.created" => {
@@ -1782,8 +1809,7 @@ impl<W: LiveWire> GptLive<W> {
         self.standalone_responses.clear();
         self.settled_backend_calls.clear();
         self.standalone_backend_calls.clear();
-        self.replies
-            .close_calls(CallClosed::Session(error.clone()), out)
+        self.replies.close(CallClosed::Session(error.clone()), out)
     }
 
     fn decided(&self, id: &str) -> bool {
@@ -1966,6 +1992,9 @@ impl<W: LiveWire> GptLive<W> {
         };
         if !silent && self.speech.sounded.is_none() {
             self.speech.sounded = Some(0);
+            let from = &mut self.speech.said_from_ms;
+            let heard = self.heard_to_ms;
+            *from = from.or(heard.map(|heard| heard.saturating_add(QUESTION_TAIL_MS)));
             if let Some(tracker) = self.utterances.as_mut() {
                 tracker.on_reply_started();
             }
@@ -1996,7 +2025,11 @@ impl<W: LiveWire> GptLive<W> {
             out.emit(LiveEvent::Audio(chunk))?;
         }
         let quiet = self.replies.format.duration(self.speech.quiet);
-        if cut && silent && quiet >= self.boundary.cut_ends_after {
+        let cut_ends_after = match self.boundary.cut_ends_after {
+            Duration::ZERO => CUT_PAUSE,
+            chosen => chosen,
+        };
+        if cut && silent && quiet >= cut_ends_after {
             self.end(reply, ReplyEndReason::Cut, out)?;
         } else if quiet >= self.boundary.silence_ends_after {
             if self.boundary.hold_for_backend && self.waiting_for_backend(reply) {

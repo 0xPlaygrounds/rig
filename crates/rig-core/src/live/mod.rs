@@ -542,7 +542,7 @@ pub enum ReplyStatus {
     /// end, the machine takes its silence for one.
     Completed,
     /// It was cut before its end: by a [`LiveControl::Cut`], or by the
-    /// provider, as when the person spoke.
+    /// provider, as when the person spoke, or by the end of the session.
     Cut,
     /// Any other end, in the provider's word.
     Other(String),
@@ -641,7 +641,8 @@ pub enum LiveEvent<E = Infallible> {
         /// Whether the result entered the local send queue or the call closed.
         end: CallEnd,
     },
-    /// A reply ended.
+    /// A reply ended. Told once for each [`Self::ReplyStarted`], also where the
+    /// session ends first. Dropping a session tells nothing.
     ReplyEnded {
         /// The reply.
         reply: u64,

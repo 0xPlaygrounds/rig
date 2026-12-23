@@ -26,7 +26,8 @@ use std::fmt::Debug;
 use std::time::Duration;
 
 use crate::live::{
-    Activity, CommandId, ErrorClass, LiveControl, LiveError, LiveEvent, ReplyStatus, UtteranceClose,
+    Activity, CallClosed, CallEnd, CommandId, ErrorClass, LiveControl, LiveError, LiveEvent,
+    ReplyStatus, UtteranceClose,
 };
 
 /// What the application asked of the session.
@@ -152,8 +153,8 @@ struct Seen {
     cut: BTreeSet<u64>,
     /// The bytes of sound each reply gave: summed durations would round apart.
     sound: BTreeMap<u64, u64>,
-    /// Each tool call announced, and whether it is still open.
-    calls: BTreeMap<(u64, String), bool>,
+    /// Each tool call announced, and how it ended, if it did.
+    calls: BTreeMap<(u64, String), Option<CallEnd>>,
     /// Each command asked, and whether its answer was told.
     commands: BTreeMap<CommandId, (Asked, bool)>,
     /// A detector marked an end of speech.
@@ -217,10 +218,10 @@ impl Seen {
                     *self.sound.entry(chunk.reply).or_default() += chunk.data.len() as u64;
                 }
                 LiveEvent::ToolCall { reply, call, .. } => {
-                    self.calls.insert((*reply, call.clone()), true);
+                    self.calls.insert((*reply, call.clone()), None);
                 }
-                LiveEvent::ToolCallEnded { reply, call, .. } => {
-                    self.calls.insert((*reply, call.clone()), false);
+                LiveEvent::ToolCallEnded { reply, call, end } => {
+                    self.calls.insert((*reply, call.clone()), Some(end.clone()));
                 }
                 LiveEvent::Accepted { command, .. } | LiveEvent::Refused { command, .. } => {
                     let Some((asked, told)) = self.commands.get_mut(command) else {
@@ -279,7 +280,7 @@ pub const LAWS: &[Law] = &[
     },
     Law {
         id: "reply-closes",
-        says: "Replies are numbered in order from 1, and each ends at most once",
+        says: "Replies are numbered in order from 1, and each ends once, before the session does",
         reads: |seen, fact| match fact {
             Fact::Told(LiveEvent::ReplyStarted { reply }) => {
                 match seen.replies.keys().next_back().map_or(1, |last| last + 1) {
@@ -291,6 +292,10 @@ pub const LAWS: &[Law] = &[
                 Some(true) => Ok(true),
                 Some(false) => Err(format!("reply {reply} ended again")),
                 None => Err(format!("reply {reply} ended and never began")),
+            },
+            Fact::Over(_) => match seen.replies.iter().find(|(_, open)| **open) {
+                Some((reply, _)) => Err(format!("reply {reply} never ended")),
+                None => Ok(false),
             },
             _ => Ok(false),
         },
@@ -351,16 +356,42 @@ pub const LAWS: &[Law] = &[
             }
             Fact::Told(LiveEvent::ToolCallEnded { reply, call, .. }) => {
                 match seen.calls.get(&(*reply, call.clone())) {
-                    Some(true) => Ok(true),
-                    Some(false) => Err(format!("call {call} ended again")),
+                    Some(None) => Ok(true),
+                    Some(Some(_)) => Err(format!("call {call} ended again")),
                     None => Err(format!("call {call} ended and was never announced")),
                 }
             }
-            Fact::Over(_) => match seen.calls.iter().find(|(_, open)| **open) {
+            Fact::Over(_) => match seen.calls.iter().find(|(_, end)| end.is_none()) {
                 Some(((_, call), _)) => Err(format!("call {call} never ended")),
                 None => Ok(false),
             },
             _ => Ok(false),
+        },
+    },
+    Law {
+        id: "answer-is-awaited",
+        says: "A tool call still takes its answer after its reply ended, unless the reply was cut",
+        reads: |seen, fact| {
+            let Fact::Told(LiveEvent::Refused { command, error }) = fact else {
+                return Ok(matches!(
+                    fact,
+                    Fact::Told(LiveEvent::ToolCallEnded {
+                        end: CallEnd::Queued,
+                        ..
+                    })
+                ));
+            };
+            let Some((Asked::ToolResult(reply, call), _)) = seen.commands.get(command) else {
+                return Ok(false);
+            };
+            let closed = match seen.calls.get(&(*reply, call.clone())) {
+                Some(Some(CallEnd::Closed { why, .. })) => *why == CallClosed::ReplyEnded,
+                _ => false,
+            };
+            match closed && !seen.cut.contains(reply) {
+                true => Err(format!("the answer to {call} was refused: {error}")),
+                false => Ok(false),
+            }
         },
     },
     Law {

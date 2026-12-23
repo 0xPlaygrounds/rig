@@ -6,8 +6,11 @@
 //! after [`LiveEvent::Ready`] instead of sending [`LiveMedia::EndOfSpeech`].
 //! The provider takes no cut from the client,
 //! so a cut holds the rest of its audio back on this side. A model turn is
-//! one reply, with its tool calls: a call takes no result once its turn
-//! was interrupted, completed or cut, or the provider took it back.
+//! one reply, with its tool calls. A call waits for its result after its turn
+//! completed or was interrupted, since Gemini often completes the turn right
+//! after a call and answers in the next one. It takes none once its reply was
+//! cut or the provider took it back. Of eight replies that all wait for a
+//! result, the next one closes the oldest one's calls.
 //!
 //! ```no_run
 //! use rig_core::link::socket::Sockets;
@@ -222,7 +225,6 @@ struct Config {
     options: LiveOptions,
     resumption: bool,
     invalidate_on_gap: bool,
-    keep_calls: bool,
     unnamed_calls: bool,
     turn_events: bool,
     context_compression: Option<ContextWindowCompression>,
@@ -341,20 +343,6 @@ impl GeminiLive {
     #[must_use]
     pub fn invalidate_on_gap(mut self) -> Self {
         self.config.invalidate_on_gap = true;
-        self
-    }
-
-    /// Take results for a call after its turn completed or was interrupted.
-    ///
-    /// Gemini often completes the turn right after a call and answers in the
-    /// next one, once it has the result. By default the call ends with its
-    /// turn and such a result is refused. With this, it waits until it is
-    /// answered, the provider withdraws it or the session ends: answer every
-    /// call, because replies with waiting calls are kept and their number is
-    /// bounded.
-    #[must_use]
-    pub fn keep_calls_after_turn(mut self) -> Self {
-        self.config.keep_calls = true;
         self
     }
 
@@ -1001,7 +989,7 @@ impl Machine for GeminiLive {
     }
 
     fn transport_failed(&mut self, out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>) {
-        let _ = self.replies.close_calls(CallClosed::MachineFailed, out);
+        let _ = self.replies.close(CallClosed::MachineFailed, out);
     }
 
     fn deadline(&self) -> Option<Duration> {
@@ -1093,8 +1081,7 @@ impl GeminiLive {
                     && Machine::deadline(self).is_some_and(|at| now >= at)
                 {
                     let timeout_err = LiveError::abnormal("silent timeout");
-                    self.replies
-                        .close_calls(CallClosed::Session(timeout_err), out)?;
+                    self.replies.close(CallClosed::Session(timeout_err), out)?;
                     return Err(ProviderError::Stalled(limit));
                 }
                 return Ok(ControlFlow::Continue(()));
@@ -1141,7 +1128,7 @@ impl GeminiLive {
             };
             if class == ErrorClass::EndsSession {
                 self.replies
-                    .close_calls(CallClosed::Session(live_error.clone()), out)?;
+                    .close(CallClosed::Session(live_error.clone()), out)?;
             }
             out.emit(LiveEvent::Error(live_error))?;
             if class == ErrorClass::EndsSession {
@@ -1235,7 +1222,7 @@ impl GeminiLive {
                 candidates.push((id, name, call.args.map_or("", RawValue::get)));
             }
             if !candidates.is_empty() {
-                let reply = self.replies.current(out)?;
+                let reply = self.speaking(out)?;
                 self.named.retain(|_, key| self.replies.made(key));
                 let mut admitted: Vec<LiveEvent<GeminiLiveEvent>> =
                     Vec::with_capacity(candidates.len());
@@ -1305,7 +1292,7 @@ impl GeminiLive {
                     && let Some(data) =
                         readable(&self.config.options, frame.len(), decode(data), out)?
                 {
-                    let reply = self.replies.current(out)?;
+                    let reply = self.speaking(out)?;
                     if let Some(chunk) = self.replies.audio(Some(reply), None, data) {
                         out.emit(LiveEvent::Audio(chunk))?;
                     }
@@ -1318,7 +1305,7 @@ impl GeminiLive {
         }
         if let Some(said) = content.output_transcription.0 {
             if let Some(text) = said.text.0 {
-                let reply = self.replies.current(out)?;
+                let reply = self.speaking(out)?;
                 out.emit(LiveEvent::said_delta(reply, text.into_owned()))?;
             }
             if said.finished.0 {
@@ -1360,10 +1347,18 @@ impl GeminiLive {
             } else {
                 ReplyStatus::Completed
             };
-            self.replies
-                .provider_end(reply, status, !self.config.keep_calls, out)?;
+            self.replies.provider_end(reply, status, false, out)?;
         }
         Ok(ControlFlow::Continue(()))
+    }
+
+    /// The reply in progress, or the next one.
+    fn speaking(
+        &mut self,
+        out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
+    ) -> Result<u64, ProviderError> {
+        self.replies.make_room(out)?;
+        self.replies.current(out)
     }
 
     fn turn_event(

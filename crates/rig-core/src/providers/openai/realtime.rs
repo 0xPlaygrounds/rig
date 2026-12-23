@@ -67,9 +67,9 @@ use crate::live::{
     ErrorClass, InlineList, LanguageTag, LiveCapabilities, LiveChannel, LiveControl, LiveError,
     LiveEvent, LiveInput, LiveLane, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband,
     LiveSocket, LiveWire, Offer, OptObj, OptStr, OptU64, RawFrame, Receipt, Receipts, Replies,
-    ReplyStatus, SetupError, Stop, Voice, VoiceId, decode, encode_audio_frame, extra_overrides,
-    merged, parse_object, readable, repeated_bounded, send, send_mic_frame, validate_extra_object,
-    validate_tools,
+    ReplyStatus, SetupError, Stop, Voice, VoiceId, contains_token, decode, encode_audio_frame,
+    extra_overrides, merged, parse_object, readable, repeated_bounded, send, send_mic_frame,
+    validate_extra_object, validate_tools,
 };
 #[cfg(test)]
 use crate::live::{ReplyEndReason, encode, text};
@@ -106,6 +106,9 @@ pub enum RealtimeControl {
     SetLanguage(LanguageTag),
     /// Append context after `Ready`, without asking for a response or
     /// executing historical tool calls. Queue admission is not a receipt.
+    /// OpenAI's refusal of an item, this or of a text or a tool result, is
+    /// told as [`LiveEvent::Refused`] where its error says which item it
+    /// means, and else as [`LiveEvent::Error`].
     /// Use unique historical ids. An id tracked by a live reply is refused.
     /// Use [`LiveControl::ToolResult`] for an outstanding live call instead.
     Append(ConversationItem),
@@ -383,6 +386,10 @@ pub struct Realtime<W = LiveSocket> {
     /// Pending in-place `SetLanguage` commands waiting on a matching
     /// `session.updated` (bounded and deadline-tracked via [`Receipts`]).
     pending_language_updates: Receipts<(LanguageTag, MainHandoff)>,
+    /// Commands that gave the conversation an item, which only an error
+    /// answers, with the call an item is the result of. Kept apart so that
+    /// they evict no update.
+    item_errors: Receipts<Option<String>>,
     /// Server event ids, including the update that made the session ready.
     updates: VecDeque<String>,
     /// The provider cancels a reply the person speaks over, by the setup as sent.
@@ -490,6 +497,7 @@ impl<W: LiveWire> Realtime<W> {
             transcription_model: (W::AUDIO != AudioRoute::Elsewhere)
                 .then(|| TRANSCRIPTION_MODEL.to_owned()),
             pending_language_updates: Receipts::default(),
+            item_errors: Receipts::default(),
             updates: VecDeque::new(),
             interrupts: false,
             replies: Replies::new(format),
@@ -827,12 +835,34 @@ impl<W: LiveWire> Realtime<W> {
         self.answer(out)
     }
 
+    /// The id to send with the item `command` gives, by which an error names
+    /// it. xAI is not known to take one.
+    fn item_id(
+        &mut self,
+        command: CommandId,
+        now: Duration,
+        result_of: Option<String>,
+    ) -> Result<Option<String>, LiveError> {
+        if self.dialect != RealtimeDialect::OpenAi {
+            return Ok(None);
+        }
+        let ids = &mut self.ids;
+        let (wire, register) = self.item_errors.prepare(ids, command, now, None)?;
+        register(result_of);
+        Ok(Some(wire))
+    }
+
     /// Send the results that may go: those of calls whose reply ended. The
     /// reply is asked to go on once none of that reply's calls is left.
     fn answer(&mut self, out: &mut Tx<W, LiveEvent>) -> Result<(), ProviderError> {
+        let (asked, prefix) = (&self.item_errors, self.ids.prefix());
         while let Some(last) = self.replies.send_due(out, |out, call_id, output| {
+            let of = |(_, call): &(_, &Option<String>)| call.as_deref() == Some(call_id);
+            let command = asked.pending().rev().find(of).map(|(command, _)| command);
+            let event_id = command.map(|command| format!("{prefix}-{command}"));
             let item = ResponseItem::FunctionCallOutput { call_id, output };
-            send(out, ConversationCreate { item })
+            let event_id = event_id.as_deref();
+            send(out, ConversationCreate { event_id, item })
         })? {
             if last {
                 send(out, signal("response.create"))?;
@@ -877,7 +907,9 @@ pub(super) fn signal(kind: &'static str) -> impl Serialize {
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename = "conversation.item.create")]
-struct ConversationCreate<T> {
+struct ConversationCreate<'a, T> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    event_id: Option<&'a str>,
     item: T,
 }
 
@@ -1101,7 +1133,7 @@ impl<W: LiveWire> Machine for Realtime<W> {
     }
 
     fn transport_failed(&mut self, out: &mut Tx<W, LiveEvent>) {
-        let _ = self.replies.close_calls(CallClosed::MachineFailed, out);
+        let _ = self.replies.close(CallClosed::MachineFailed, out);
     }
 
     fn deadline(&self) -> Option<Duration> {
@@ -1380,15 +1412,36 @@ impl<W: LiveWire> Realtime<W> {
                     .as_deref()
                     .or(parsed.event_id.as_deref())
                     .and_then(|wire| {
-                        self.pending_language_updates
-                            .take_wire(&self.ids, wire, |(_, frame)| out.handed_over(*frame))
+                        let update = self.pending_language_updates.take_wire(
+                            &self.ids,
+                            wire,
+                            |(_, frame)| out.handed_over(*frame),
+                        );
+                        let update = update.map(|(command, _)| (command, false));
+                        update.or_else(|| {
+                            let item = self.item_errors.take_wire(&self.ids, wire, |_| true);
+                            item.map(|(command, _)| (command, true))
+                        })
                     })
-                    .map(|(command, _)| command);
-                let class = self.options.error_policy.classify(
-                    parsed.code.as_deref(),
-                    parsed.param.as_deref(),
-                    &parsed.message,
-                );
+                    // OpenAI names a call it does not know in the message only.
+                    .or_else(|| {
+                        let unknown = parsed.code.as_deref() == Some("invalid_tool_call_id");
+                        let item = self.item_errors.take(|_, call| {
+                            let call = call.as_deref().filter(|_| unknown);
+                            call.is_some_and(|call| contains_token(&parsed.message, call))
+                        });
+                        item.map(|(command, _)| (command, true))
+                    });
+                // The provider refused one item and keeps the session.
+                let class = match command {
+                    Some((_, true)) => ErrorClass::Survivable,
+                    _ => self.options.error_policy.classify(
+                        parsed.code.as_deref(),
+                        parsed.param.as_deref(),
+                        &parsed.message,
+                    ),
+                };
+                let command = command.map(|(command, _)| command);
                 let error = LiveError::Provider {
                     code: parsed.code,
                     message: parsed.message,
@@ -1397,7 +1450,7 @@ impl<W: LiveWire> Realtime<W> {
                 };
                 if class == ErrorClass::EndsSession {
                     self.replies
-                        .close_calls(CallClosed::Session(error.clone()), out)?;
+                        .close(CallClosed::Session(error.clone()), out)?;
                 }
                 self.pending_language_updates.report(command, error, out)?;
             }
@@ -1498,25 +1551,28 @@ impl<W: LiveWire> Realtime<W> {
                 out.send(lane, r#"{"type":"input_audio_buffer.commit"}"#.to_owned())?;
                 out.send(lane, r#"{"type":"response.create"}"#.to_owned())?;
             }
-            Control(_, Text(said)) => {
-                let item = ResponseItem::user(said);
-                send(out, ConversationCreate { item })?;
+            Control(command, Text(said)) => {
+                let event_id = self.item_id(command, now, None)?;
+                let (event_id, item) = (event_id.as_deref(), ResponseItem::user(said));
+                send(out, ConversationCreate { event_id, item })?;
                 send(out, signal("response.create"))?;
             }
             Control(_, Cut { reply, played }) => self.cut(reply, Some(played), out)?,
             Control(_, Native(RealtimeControl::Cancel { reply })) => self.cut(reply, None, out)?,
             Control(
-                _,
+                command,
                 ToolResult {
                     reply,
                     call,
                     output,
                 },
             ) => {
+                self.replies.name(reply, &call)?;
+                self.item_id(command, now, Some(call.clone()))?;
                 self.replies.answer(reply, &call, output)?;
                 self.answer(out)?;
             }
-            Control(_, Native(RealtimeControl::Append(item))) => {
+            Control(command, Native(RealtimeControl::Append(item))) => {
                 if self.dialect != RealtimeDialect::OpenAi {
                     return Err(LiveError::Unsupported(
                         "conversation history requires OpenAI Realtime",
@@ -1530,7 +1586,13 @@ impl<W: LiveWire> Realtime<W> {
                 {
                     return Err(LiveError::Unsupported("history reuses a live call id").into());
                 }
-                send(out, ConversationCreate { item })?;
+                let result_of = match &item {
+                    ConversationItem::FunctionCallOutput { call_id, .. } => Some(call_id.clone()),
+                    _ => None,
+                };
+                let event_id = self.item_id(command, now, result_of)?;
+                let event_id = event_id.as_deref();
+                send(out, ConversationCreate { event_id, item })?;
             }
             Control(command, Native(RealtimeControl::SetLanguage(tag))) => {
                 let model = self.transcription_model.as_deref().ok_or(LiveError::Unsupported(
