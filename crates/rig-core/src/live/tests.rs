@@ -1047,6 +1047,68 @@ fn an_end_without_words_is_settled_where_an_app_asks_for_it() {
     }
 }
 
+/// A close says that speech ended only where a detector said so. Captions that
+/// pause, or run long, end an utterance at the same times without one.
+#[test]
+fn a_close_without_an_end_of_speech_is_told_as_a_guess() {
+    use UtteranceClose::{Deadline, Guessed, Quiet};
+    let ms = Duration::from_millis;
+    let at = |ms: u64| TrackAt(Duration::from_millis(ms));
+    // What the detector says and when, the captions, then the close.
+    let run = |admission, marks: &[(u64, Activity)], captions: &[u64]| {
+        let mut tracker = UtteranceTracker::new(Utterances {
+            admission,
+            ..Utterances::default()
+        });
+        (0..10_000).step_by(100).find_map(|now| {
+            for (_, activity) in marks.iter().filter(|(when, _)| *when == now) {
+                assert_eq!(mark(&mut tracker, ms(now), at(now), *activity), None);
+            }
+            // A caption first settles what is due.
+            if captions.contains(&now) {
+                let told = caption(&mut tracker, ms(now), at(now), "a");
+                if let Some(LiveEvent::PersonSaid { why, .. }) = told.first() {
+                    return Some((now, *why));
+                }
+            }
+            let (_, why) = tracker.on_tick(ms(now), at(now))?;
+            Some((now, why))
+        })
+    };
+    let (started, ended, stopped) = (Activity::Started, Activity::Ended, Activity::Stopped);
+    let every = CaptionAdmission::Every;
+    let grace = CaptionAdmission::Heard {
+        after_end: ms(4_000),
+    };
+    let long: Vec<u64> = (0..4_000).step_by(500).collect();
+    let speech = [(0, started), (1_000, ended)];
+    for (admission, marks, captions, close) in [
+        // No detector: the captions paused, and then they ran long.
+        (every, &[][..], &[0][..], (800, Guessed)),
+        (grace, &[], &[0], (800, Guessed)),
+        (every, &[], &long, (2_500, Guessed)),
+        // A detector that heard the speech end.
+        (every, &speech, &[500], (1_800, Quiet)),
+        (every, &speech, &long, (3_500, Deadline)),
+        // Its end was settled before the words came: the grace says whose they are.
+        (every, &speech, &[3_000], (3_800, Guessed)),
+        (grace, &speech, &[3_000], (3_800, Quiet)),
+        // It missed this speech, or stopped in the middle of it.
+        (every, &speech, &[7_000], (7_800, Guessed)),
+        (
+            every,
+            &[(0, started), (1_000, stopped)],
+            &[500],
+            (1_800, Guessed),
+        ),
+        // The end came while the guess was still open.
+        (every, &[(600, ended)], &[0], (1_400, Quiet)),
+    ] {
+        let told = run(admission, marks, captions);
+        assert_eq!(told, Some(close), "{admission:?} {marks:?} {captions:?}");
+    }
+}
+
 /// A mark holds from its place on the track, and what it says of the detector
 /// from the moment it is told.
 #[test]
