@@ -876,6 +876,89 @@ async fn frames_within_the_idle_timeout_never_stall() {
     assert!(response.is_ok(), "a trickling reply ends: {response:?}");
 }
 
+/// A provider's heartbeats keep a reply alive, as Claude's pings do for minutes
+/// while it thinks. Where a policy bounds the wait for output, they do not, and
+/// the reply is sent again if the policy says so. Output keeps it alive.
+#[tokio::test]
+async fn heartbeats_are_no_output() {
+    use std::time::Duration;
+    const START: &str = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"c\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n";
+    const PING: &str = "data: {\"type\":\"ping\"}\n\n";
+    const OPEN: &str = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
+    const TEXT: &str = "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n";
+    const END: [&str; 2] = [
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+    ];
+    let wait = Duration::from_millis(400);
+    let gap = wait / 8;
+    let run = async |middle: &[&'static str], policy: super::StallPolicy| {
+        let mut chunks = vec![START];
+        chunks.extend(middle);
+        chunks.extend(END);
+        let started = std::time::Instant::now();
+        let wire = crate::providers::anthropic::AnthropicConfig::new("k").completion("c");
+        let reply = Model::new(wire, PacedStreamingClient { chunks, gap })
+            .layer(policy)
+            .stream(prompt().max_tokens(16))
+            .expect("the stream opens")
+            .finish()
+            .await;
+        (reply.map(|reply| reply.text()), started.elapsed())
+    };
+    let thinking = [&[PING; 16][..], &[OPEN, TEXT]].concat();
+    let idle = super::StallPolicy::new(wait);
+    // The time between frames is never long.
+    let (reply, _) = run(&thinking, idle).await;
+    assert_eq!(reply.expect("a reply that pings"), "hi");
+    let bounded = super::StallPolicy::new(wait * 10).with_output_within(wait);
+    let (reply, took) = run(&thinking, bounded).await;
+    assert!(matches!(reply, Err(ProviderError::Stalled(after)) if after == wait));
+    assert!(took < wait * 2, "stalled after {took:?}");
+    let (reply, took) = run(&thinking, bounded.with_resend_before_output(1)).await;
+    assert!(matches!(reply, Err(ProviderError::Stalled(_))));
+    assert!(took >= wait * 2, "sent again: {took:?}");
+    // An event Rig does not model is no output either, though it is delivered.
+    let unknown = [&["data: {\"type\":\"beat\"}\n\n"; 16][..], &[OPEN, TEXT]].concat();
+    let (reply, _) = run(&unknown, bounded).await;
+    assert!(matches!(reply, Err(ProviderError::Stalled(after)) if after == wait));
+    let speaking = [&[OPEN][..], &[TEXT; 16]].concat();
+    let (reply, took) = run(&speaking, bounded).await;
+    assert_eq!(reply.expect("a reply that speaks"), "hi".repeat(16));
+    assert!(took > wait * 2, "{took:?}");
+}
+
+/// The wait for output is the caller's: a reply that has come in full is read to
+/// its end, however long the caller was away between two items.
+#[tokio::test]
+async fn a_slow_reader_does_not_run_out_the_wait_for_output() {
+    let wait = std::time::Duration::from_millis(200);
+    // The first is not modeled, and is handed over all the same. A frame that
+    // delivers nothing comes before what is still to be read.
+    let whole = PacedStreamingClient {
+        chunks: vec![
+            "data: {\"type\":\"gateway_info\"}\n\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"c\"}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+            "data: {\"type\":\"ping\"}\n\ndata: {\"type\":\"ping\"}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" there\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+        ],
+        gap: std::time::Duration::ZERO,
+    };
+    let wire = crate::providers::anthropic::AnthropicConfig::new("k").completion("c");
+    let mut stream = Model::new(wire, whole)
+        .layer(super::StallPolicy::new(wait * 50).with_output_within(wait))
+        .stream(prompt().max_tokens(16))
+        .expect("the stream opens");
+    while let Some(item) = stream.next().await {
+        assert!(item.is_ok(), "{item:?}");
+        tokio::time::sleep(wait * 3 / 2).await;
+    }
+    let reply = stream.finish().await.expect("a whole reply");
+    assert_eq!(reply.text(), "hi there");
+}
+
 /// Opening a reply and its first frame share one idle timeout: a reply that
 /// opens late and sends its first frame as late again stalls.
 #[tokio::test]

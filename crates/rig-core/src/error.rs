@@ -556,7 +556,9 @@ pub enum ProviderError {
     Truncated,
     /// A streamed reply sent no frame for this long, from when it was sent
     /// to its first frame or between two, and was dropped. Bytes that are
-    /// no frame, such as an event stream's comments, do not count.
+    /// no frame, such as an event stream's comments, do not count. Or it
+    /// delivered nothing for this long, where a
+    /// [`StallPolicy`](crate::driver::StallPolicy::output) bounds that.
     /// Retryable.
     Stalled(std::time::Duration),
     /// The operation exceeded its configured total deadline (including any
@@ -738,7 +740,7 @@ impl fmt::Display for ProviderError {
             }
             Self::Stalled(idle) => write!(
                 f,
-                "TimeoutError: the streamed reply sent no event for {}s",
+                "TimeoutError: the streamed reply sent nothing new for {}s",
                 idle.as_secs_f64()
             ),
             Self::TimedOut(total) => write!(

@@ -215,6 +215,36 @@ impl HttpClientExt for SseHttp {
     }
 }
 
+/// The wait for output keeps what `idle` promises when `idle` is off: a refusal
+/// whose body stalls is that refusal, and is not sent again. Where both waits
+/// ran out, the one that ran out first is told.
+#[tokio::test]
+async fn the_wait_for_output_stands_without_idle_and_is_told_first() -> Result<()> {
+    let (idle, wait) = (Duration::from_secs(6), Duration::from_secs(2));
+    let run = async |idle, script, passed| {
+        let clock = ManualClock::default();
+        let http = SseHttp::new(clock.clone(), vec![script]);
+        let model = OpenAIConfig::new("sk-test")
+            .connect(DynHttpClient::new(http.clone()))
+            .chat("gpt-4o-mini")
+            .with_clock(Arc::new(clock.clone()))
+            .layer(StallPolicy::new(idle).with_output_within(wait));
+        let finish = model.stream(CompletionRequest::new("hello"))?.finish();
+        tokio::pin!(finish);
+        ensure!(futures::poll!(&mut finish).is_pending());
+        clock.advance(passed);
+        let ended = tokio::time::timeout(Duration::from_secs(5), finish).await?;
+        ensure!(http.sent_times().len() == 1);
+        Ok(ended.err())
+    };
+    let refused = SseScript::Refused(StatusCode::FORBIDDEN, "0");
+    let error = run(Duration::MAX, refused, wait).await?;
+    ensure!(error.is_some_and(|e| e.provider_response_status() == Some(StatusCode::FORBIDDEN)));
+    let error = run(idle, SseScript::Headless, idle * 2).await?;
+    ensure!(matches!(error, Some(ProviderError::Stalled(after)) if after == wait));
+    Ok(())
+}
+
 #[tokio::test]
 async fn idle_after_refusal_spends_only_matching_typed_retries() -> Result<()> {
     use rig_core::driver::{Backoff, RetryPolicy};
@@ -585,10 +615,7 @@ async fn pre_output_stall_ignores_comments_and_resends_once_at_bound() -> Result
             .connect(DynHttpClient::new(http.clone()))
             .chat("gpt-4o-mini")
             .with_clock(Arc::new(clock.clone()))
-            .layer(StallPolicy {
-                idle,
-                resend_before_output: 1,
-            });
+            .layer(StallPolicy::new(idle).with_resend_before_output(1));
 
         let stream = model.stream(CompletionRequest::new("hello"))?;
         let finish_fut = stream.finish();
@@ -628,10 +655,7 @@ async fn pre_output_stall_ignores_comments_and_resends_once_at_bound() -> Result
         .connect(DynHttpClient::new(http0.clone()))
         .chat("gpt-4o-mini")
         .with_clock(Arc::new(clock0.clone()))
-        .layer(StallPolicy {
-            idle: Duration::from_secs(6),
-            resend_before_output: 0,
-        });
+        .layer(StallPolicy::new(Duration::from_secs(6)).with_resend_before_output(0));
     let fut0 = model0.stream(CompletionRequest::new("hello"))?.finish();
     tokio::pin!(fut0);
     for _ in 0..6 {
@@ -665,10 +689,7 @@ async fn post_output_stall_never_resends_and_returns_stalled() -> Result<()> {
         .connect(DynHttpClient::new(http.clone()))
         .chat("gpt-4o-mini")
         .with_clock(Arc::new(clock.clone()))
-        .layer(StallPolicy {
-            idle: Duration::from_secs(6),
-            resend_before_output: 1,
-        });
+        .layer(StallPolicy::new(Duration::from_secs(6)).with_resend_before_output(1));
 
     let mut stream = model.stream(CompletionRequest::new("hello"))?;
     let first = stream.next().await;

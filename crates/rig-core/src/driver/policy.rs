@@ -24,7 +24,7 @@ use super::{Exchange, LONGEST_TIMER, Model, Reply, Transport};
 use crate::error::{FailureClass, ProviderError};
 use crate::observer::{AttemptMeta, CallId};
 use crate::session::{Clock as SessionClock, LinkSession};
-use crate::streaming::{Reading, Streamed, Taken};
+use crate::streaming::{Item, Reading, Streamed, Taken};
 use crate::telemetry::{ProviderRequestSpan, RequestTelemetry, ResponseTelemetry};
 use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend, WasmCompatSync};
 use crate::wire::{
@@ -490,12 +490,29 @@ impl RetryPolicy {
 /// precedence regardless of which attempt finished first. Retry and fallback
 /// still apply to that failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StallPolicy {
     /// Maximum silence between frames before failing as [`ProviderError::Stalled`].
     pub idle: Duration,
     /// Number of times to resend the identical request if it stalls before
     /// emitting any output item. Default `0`.
     pub resend_before_output: u8,
+    /// Maximum time the caller waits for the first item of a stream, or for
+    /// the next, whatever else arrives, before the reply fails as
+    /// [`ProviderError::Stalled`]. Default `None`. The first wait starts when
+    /// the request is sent. Time the caller spends elsewhere does not count.
+    ///
+    /// What reaches the caller as no item does not end the wait: a heartbeat
+    /// such as Claude's `ping`, which resets `idle`, and work that is told
+    /// only once it is done, such as thinking that is not shown, a hosted
+    /// tool's input or an image. An event Rig does not model does not end it
+    /// either, though it is delivered and so rules out a resend. Claude can
+    /// think for minutes at a high effort and send only pings, so set this
+    /// only where a late answer is worth less than none.
+    ///
+    /// As `idle`, it bounds streams only, and a wait longer than about 24
+    /// days is no bound.
+    pub output: Option<Duration>,
 }
 
 impl StallPolicy {
@@ -505,7 +522,16 @@ impl StallPolicy {
         Self {
             idle,
             resend_before_output: 0,
+            output: None,
         }
+    }
+
+    /// Also fail a reply whose next item takes longer than `wait`: see
+    /// [`output`](Self::output).
+    #[must_use]
+    pub const fn with_output_within(mut self, wait: Duration) -> Self {
+        self.output = Some(wait);
+        self
     }
 
     /// Configure how many pre-output stall resends are allowed.
@@ -872,6 +898,7 @@ struct StartContext {
     exchange: Exchange,
     now: Duration,
     idle: Option<Duration>,
+    output: Option<Duration>,
     deadline: Option<(Duration, Duration)>,
     telemetry: ProviderRequestSpan,
     clock: SharedClock,
@@ -942,7 +969,7 @@ fn start_encoded<W: Wire, T: Transport<W>>(
     mut ctx: StartContext,
 ) -> Result<ActiveAttempt<W::Op>, ProviderError> {
     let unary = ctx.exchange.mode == Mode::Unary;
-    let provisional = ctx.idle.map(|_| Arc::default());
+    let provisional = ctx.idle.or(ctx.output).map(|_| Arc::default());
     ctx.exchange.provisional = provisional.clone();
     let opening = {
         let _entered = ctx.telemetry.span().enter();
@@ -964,7 +991,7 @@ fn start_encoded<W: Wire, T: Transport<W>>(
         ((!whole).then(|| wire.reassembler()), Some(wire.decoder()))
     }));
     reply.provisional = provisional;
-    reply.idle = ctx.idle;
+    (reply.idle, reply.output) = (ctx.idle, ctx.output);
     reply.http = unary.then(Default::default);
     Ok(ActiveAttempt {
         session: Box::new(LinkSession::new(reply, opening)),
@@ -973,16 +1000,23 @@ fn start_encoded<W: Wire, T: Transport<W>>(
             started_at: ctx.now,
             clock: ctx.clock,
         },
+        away_since: None,
     })
 }
 
 pub(super) struct ActiveAttempt<Op: Operation> {
     session: Box<dyn Session<Op>>,
     guard: AttemptSpanGuard,
+    /// When the caller was handed something, until it asks for more.
+    away_since: Option<Duration>,
 }
 
 impl<Op: Operation> ActiveAttempt<Op> {
     fn poll_turn(&mut self, cx: &mut Context<'_>) -> Poll<Result<ControlFlow<()>, ProviderError>> {
+        if let Some(left) = self.away_since.take() {
+            let away = self.guard.clock.now().saturating_sub(left);
+            self.session.parts_mut().0.waiting_since += away;
+        }
         let poll = {
             let _entered = self.guard.telemetry.span().enter();
             self.session.poll_turn(cx, &self.guard.clock)
@@ -1020,7 +1054,18 @@ impl<Op: Operation> ActiveAttempt<Op> {
 
     fn take(&mut self, how: Disposition) -> Option<Taken<Op::Event>> {
         let (state, items) = self.session.parts_mut();
-        state.take_next(how, || items.pop_front())
+        let mut output = false;
+        let taken = state.take_next(how, || {
+            let item = items.pop_front();
+            output = matches!(item, Some(Ok(Item::Event(_))));
+            item
+        })?;
+        let now = self.guard.clock.now();
+        if output {
+            (state.waiting_since, self.away_since) = (now, Some(now));
+        }
+        self.away_since.get_or_insert(now);
+        Some(taken)
     }
 
     fn finish(&mut self, now: Duration, outcome: Result<&str, &ProviderError>) {
@@ -1389,11 +1434,14 @@ impl<Op: Operation> Dispatch<Op> {
 
         let (leaf, cand_plan) = self.active();
         let describe = leaf.describe();
-        let idle = self
-            .pick(|p| p.stall)
+        let stall = self.pick(|p| p.stall);
+        let streamed =
+            |wait: &Duration| self.exchange.mode == Mode::Streaming && *wait <= LONGEST_TIMER;
+        let idle = stall
             .map(|stall| stall.idle)
             .or_else(|| leaf.idle_timeout())
-            .filter(|idle| self.exchange.mode == Mode::Streaming && *idle <= LONGEST_TIMER);
+            .filter(streamed);
+        let output = stall.and_then(|stall| stall.output).filter(streamed);
         let max_bytes = self
             .plan
             .limits
@@ -1419,6 +1467,7 @@ impl<Op: Operation> Dispatch<Op> {
             exchange,
             now,
             idle,
+            output,
             deadline: self.deadline_pair(),
             telemetry,
             clock: self.clock.clone(),
@@ -1470,7 +1519,9 @@ impl<Op: Operation> Dispatch<Op> {
                 return self.reject(error, false, || *output = state);
             }
             Ok(_) if self.exchange.mode == Mode::Unary => {
-                let ActiveAttempt { session, mut guard } = attempt;
+                let ActiveAttempt {
+                    session, mut guard, ..
+                } = attempt;
                 let mut state = session.into_state();
                 let response = Op::response_telemetry(&state);
                 let status = state.status;

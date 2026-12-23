@@ -692,17 +692,20 @@ pub(crate) struct Reply<Op: Operation, F, D, R> {
     /// How long the reply may send no frame, and when the last one came.
     pub(crate) idle: Option<Duration>,
     last_frame: Duration,
+    /// How long the caller may wait for an item.
+    pub(crate) output: Option<Duration>,
     provisional: Option<Arc<Mutex<Option<Box<ProviderError>>>>>,
     frame: std::marker::PhantomData<fn(F)>,
 }
 
 impl<Op: Operation, F, D, R> Reply<Op, F, D, R> {
     fn with_state(
-        state: State<Op>,
+        mut state: State<Op>,
         decoder: Option<D>,
         reassembler: Option<R>,
         started_at: Duration,
     ) -> Self {
+        state.waiting_since = started_at;
         Self {
             state,
             make: None,
@@ -711,9 +714,20 @@ impl<Op: Operation, F, D, R> Reply<Op, F, D, R> {
             http: None,
             idle: None,
             last_frame: started_at,
+            output: None,
             provisional: None,
             frame: std::marker::PhantomData,
         }
+    }
+
+    /// When each wait of the reply runs out, and how long it is.
+    fn waits(&self) -> impl Iterator<Item = (Duration, Duration)> + use<Op, F, D, R> {
+        let waits = [
+            (self.last_frame, self.idle),
+            (self.state.waiting_since, self.output),
+        ];
+        let waits = waits.into_iter();
+        waits.filter_map(|(last, wait)| wait.map(|wait| (last.saturating_add(wait), wait)))
     }
 }
 
@@ -780,6 +794,8 @@ impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassembl
         input: Input<Infallible, Downlink<F>>,
         out: &mut Tx<Self::Link, Self::Event>,
     ) -> Result<ControlFlow<()>, ProviderError> {
+        // The wait that ran out first.
+        let overdue = self.waits().filter(|(due, _)| now >= *due).min();
         let (state, items) = (&mut self.state, &mut out.events);
         // A link sends nothing before it opens, when the decoder is built.
         let decoder = self.decoder.as_mut().ok_or(ProviderError::Truncated);
@@ -826,15 +842,15 @@ impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassembl
                 Ok(Flow::More) => Err(ProviderError::Truncated),
                 ended => ended,
             },
-            Input::Tick => match self.idle {
-                Some(idle) if now >= self.last_frame.saturating_add(idle) => {
+            Input::Tick => match overdue {
+                Some((_, wait)) => {
                     let refusal = self
                         .provisional
                         .take()
                         .and_then(|slot| crate::lock(&slot).take());
-                    Err(refusal.map_or(ProviderError::Stalled(idle), |error| *error))
+                    Err(refusal.map_or(ProviderError::Stalled(wait), |error| *error))
                 }
-                _ => return Ok(ControlFlow::Continue(())),
+                None => return Ok(ControlFlow::Continue(())),
             },
             Input::Failed(error) => {
                 self.http = None;
@@ -860,7 +876,7 @@ impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassembl
     }
 
     fn deadline(&self) -> Option<Duration> {
-        Some(self.last_frame.saturating_add(self.idle?))
+        self.waits().map(|(due, _)| due).min()
     }
 }
 

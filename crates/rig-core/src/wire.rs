@@ -379,6 +379,8 @@ pub(crate) mod reply {
         pub(crate) route: String,
         /// What the steps reported for the log, until an item is next asked for.
         pub(crate) notes: Vec<Note>,
+        /// When the caller began to wait for the item it waits for.
+        pub(crate) waiting_since: std::time::Duration,
     }
 
     /// What a step reports for the reply's log. A step only queues it: it
@@ -455,6 +457,7 @@ pub(crate) mod reply {
                 status: None,
                 route: String::new(),
                 notes: Vec::new(),
+                waiting_since: std::time::Duration::ZERO,
             }
         }
 
