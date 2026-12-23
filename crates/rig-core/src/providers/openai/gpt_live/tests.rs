@@ -1021,25 +1021,68 @@ fn an_invalid_request_refuses_one_command_and_the_session_goes_on() {
     );
 }
 
-/// A refusal before the session starts refuses the session itself, whatever its code, so nobody
-/// waits for a start that never comes.
+/// The endpoint may complain of a session it then starts, as it does of a backend
+/// model that does not exist: the voice works all the same.
 #[test]
-fn a_refusal_before_the_start_ends_the_session() {
-    for code in ["invalid_request_error", "content_filter"] {
-        let mut bench = Bench::open(GptLive::new(setup(false)));
-        let _ = bench.told();
-        bench.read([json!({"type":"error","error":{"code":code,"message":"no"}})]);
-        let told = bench.told();
-        assert!(
-            matches!(
-                told.as_slice(),
-                [LiveEvent::Error(LiveError::Provider {
-                    class: ErrorClass::EndsSession,
+fn an_error_before_the_start_leaves_a_session_that_starts() {
+    let mut bench = Bench::open(GptLive::new(setup(false)));
+    let _ = bench.told();
+    bench.read([
+        json!({"type":"error","error":{"code":"responses_validation_failed",
+            "message":"The model does not exist","param":"session.delegation.responses"}}),
+        json!({"type":"session.started","session":{"id":"s","model":"gpt-live-1"}}),
+    ]);
+    let told = bench.told();
+    assert!(
+        matches!(
+            told.as_slice(),
+            [
+                LiveEvent::Error(LiveError::Provider {
+                    class: ErrorClass::Survivable,
                     ..
-                })]
-            ),
-            "{code}: {told:?}"
-        );
+                }),
+                LiveEvent::Ready { .. },
+                ..
+            ]
+        ),
+        "{told:?}"
+    );
+}
+
+/// A refused command is told to its caller and ends nothing, whatever the code
+/// and the policy. The same error without a command is the policy's to judge.
+#[test]
+fn no_code_makes_a_refused_command_end_the_session() {
+    for code in [json!("invalid_value"), json!("unheard_of"), json!(null)] {
+        for policy in [GptLive::default_error_policy(), ErrorPolicy::strict()] {
+            let error = |id: Option<String>| {
+                json!({"type":"error","client_event_id":id,
+                    "error":{"code":code,"message":"no","param":"item_id"}})
+            };
+            let mut bench = ready_with(GptLive::new(setup(false)).with_error_policy(policy));
+            let command = bench.native(GptLiveControl::Mute(true));
+            bench.read([error(Some(format!("c-{command}")))]);
+            let told = bench.told();
+            assert!(
+                matches!(told.as_slice(), [LiveEvent::Refused {
+                    command: refused,
+                    error: LiveError::Provider { class: ErrorClass::Survivable, .. },
+                }] if *refused == command),
+                "{code}: {told:?}"
+            );
+            bench.read([error(None)]);
+            let told = bench.told();
+            assert!(
+                matches!(
+                    told.as_slice(),
+                    [LiveEvent::Error(LiveError::Provider {
+                        class: ErrorClass::EndsSession,
+                        ..
+                    })]
+                ),
+                "{code}: {told:?}"
+            );
+        }
     }
 }
 
