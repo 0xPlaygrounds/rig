@@ -261,3 +261,22 @@ fn each_law_catches_its_mistake() {
     ]);
     assert!(broken(drained).is_empty());
 }
+
+/// Rig places a sound by the bytes before it; Gemini sends some of one sample.
+#[test]
+fn sounds_of_one_sample_leave_no_gap() {
+    let ready = good().swap_remove(0);
+    let format = AudioFormat::PCM_24K;
+    let mut facts = vec![ready, Fact::Told(LiveEvent::ReplyStarted { reply: 1 })];
+    facts.extend((0..5).map(|n| {
+        let at = format.duration(2 * n);
+        let data = vec![1; 2].into();
+        Fact::Told(LiveEvent::Audio(AudioChunk {
+            reply: 1,
+            at,
+            format,
+            data,
+        }))
+    }));
+    assert!(!broken(facts).contains(&"sound-is-whole"));
+}

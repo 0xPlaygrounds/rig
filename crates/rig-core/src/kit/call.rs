@@ -144,8 +144,8 @@ struct Seen {
     replies: BTreeMap<u64, bool>,
     /// The replies that were cut, by either side.
     cut: BTreeSet<u64>,
-    /// Where the next sound of each reply starts.
-    sound: BTreeMap<u64, Duration>,
+    /// The bytes of sound each reply gave: summed durations would round apart.
+    sound: BTreeMap<u64, u64>,
     /// Each tool call announced, and whether it is still open.
     calls: BTreeMap<(u64, String), bool>,
     /// Each command asked, and whether its answer was told.
@@ -208,8 +208,7 @@ impl Seen {
                     }
                 }
                 LiveEvent::Audio(chunk) => {
-                    let end = chunk.at + chunk.format.duration(chunk.data.len() as u64);
-                    self.sound.insert(chunk.reply, end);
+                    *self.sound.entry(chunk.reply).or_default() += chunk.data.len() as u64;
                 }
                 LiveEvent::ToolCall { reply, call, .. } => {
                     self.calls.insert((*reply, call.clone()), true);
@@ -307,7 +306,8 @@ pub const LAWS: &[Law] = &[
         says: "The sounds of a reply follow each other with no gap and no overlap",
         reads: |seen, fact| match fact {
             Fact::Told(LiveEvent::Audio(chunk)) => {
-                let next = seen.sound.get(&chunk.reply).copied().unwrap_or_default();
+                let before = seen.sound.get(&chunk.reply).copied().unwrap_or_default();
+                let next = chunk.format.duration(before);
                 match chunk.at == next {
                     true => Ok(true),
                     false => Err(format!("sound at {:?} where {next:?} was next", chunk.at)),
