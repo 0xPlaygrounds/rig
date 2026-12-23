@@ -481,7 +481,8 @@ impl GptLive {
     /// By default, audio rate limits, decision and Responses validation failures,
     /// immutable field errors, invalid requests, moderation, size errors and selected
     /// `invalid_value` messages are survivable. A survivable error need not be a size error.
-    /// An error before the session starts ends it under every policy.
+    /// An error before the session starts, or one that refuses to close it, ends it
+    /// under every policy.
     #[must_use]
     pub fn default_error_policy() -> ErrorPolicy {
         let codes = [
@@ -530,14 +531,6 @@ impl GptLive {
 }
 
 impl<W: LiveWire> GptLive<W> {
-    /// Treat a correlated rejection of `CloseWithReceipt` as terminal even
-    /// when the same provider error is survivable for other commands.
-    #[must_use]
-    pub fn end_on_close_refusal(mut self) -> Self {
-        self.config.terminal_close_refusal = true;
-        self
-    }
-
     fn on_wire(config: GptConfig, ids: CommandIds, options: LiveOptions) -> Self {
         Self {
             setup: None,
@@ -2077,12 +2070,11 @@ impl<W: LiveWire> GptLive<W> {
                     .or_else(|| self.item_errors.take_wire(&self.ids, wire, |_| true))
             })
             .unzip();
-        let class =
-            if self.config.terminal_close_refusal && matches!(kind, Some(PendingKind::Close)) {
-                ErrorClass::EndsSession
-            } else {
-                class
-            };
+        // A session asked to close stays muted and takes no second close.
+        let class = match kind {
+            Some(PendingKind::Close) => ErrorClass::EndsSession,
+            _ => class,
+        };
         let error = LiveError::Provider {
             code: if local {
                 Some("decode_error".into())

@@ -118,8 +118,8 @@ pub enum UtteranceClose {
     /// A detector marked the end of speech, and no caption fragment arrived for
     /// [`Utterances::quiet`] after the later of that mark and the last fragment.
     Quiet,
-    /// Reached [`Utterances::deadline_after_end`] after the speech end mark
-    /// while fragments continued arriving.
+    /// Reached [`Utterances::deadline_after_end`] after a detector marked the end
+    /// of speech, while fragments continued arriving.
     Deadline,
     /// A guess: captions paused for [`Utterances::quiet`], or went on for
     /// [`Utterances::deadline_after_end`], and no detector marked an end of this
@@ -150,10 +150,11 @@ pub struct Utterances {
     /// mark it counts from the last fragment, and closes with
     /// [`UtteranceClose::Guessed`].
     pub quiet: Duration,
-    /// Hard cap after the speech end mark before closing with
-    /// [`UtteranceClose::Deadline`] (default `2.5 s`). Without an end mark it
-    /// counts from the first fragment, and closes with
-    /// [`UtteranceClose::Guessed`].
+    /// Hard cap from when the speech could be over before closing with
+    /// [`UtteranceClose::Deadline`] (default `2.5 s`): from the speech end mark,
+    /// or from the first fragment after that end was settled. Without an end
+    /// mark it counts from the detector's stop, or from the first fragment, and
+    /// closes with [`UtteranceClose::Guessed`].
     pub deadline_after_end: Duration,
     /// Close an open utterance with [`UtteranceClose::NextSpeech`] when the
     /// next [`Activity::Started`] arrives (default `true`).

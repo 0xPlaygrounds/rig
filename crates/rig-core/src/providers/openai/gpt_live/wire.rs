@@ -32,7 +32,6 @@ use crate::providers::openai::wire::{ObjectId, Route};
 pub(super) struct GptConfig {
     pub(super) delegation: Arc<Delegation>,
     pub(super) decision_source_limit: usize,
-    pub(super) terminal_close_refusal: bool,
     pub(super) legacy: bool,
     pub(super) client: Option<ClientPermissions>,
     pub(super) store: bool,

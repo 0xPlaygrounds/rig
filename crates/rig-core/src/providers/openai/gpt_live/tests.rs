@@ -4618,9 +4618,7 @@ fn a_rejected_close_cannot_strand_the_session_or_restart_capture() {
     policy
         .survivable
         .push(crate::live::ErrorMatch::code("invalid_request"));
-    let machine = GptLive::new(setup(false))
-        .with_error_policy(policy)
-        .end_on_close_refusal();
+    let machine = GptLive::new(setup(false)).with_error_policy(policy);
     let mut peer = ready_with(machine);
     let mute = peer.native(GptLiveControl::Mute(true));
     let close = peer.native(GptLiveControl::CloseWithReceipt);
@@ -4642,7 +4640,7 @@ fn a_refused_close_keeps_the_microphone_shut() {
     let refusal = crate::live::ErrorMatch::code("invalid_request");
     policy.survivable.push(refusal);
     let machine = GptLive::new(setup(false)).with_error_policy(policy);
-    let mut peer = ready_with(machine.end_on_close_refusal());
+    let mut peer = ready_with(machine);
     let mics = |peer: &mut Bench<GptLive>| {
         peer.media(LiveMedia::Audio(vec![0; 960].into()));
         let sent = peer.sent();
