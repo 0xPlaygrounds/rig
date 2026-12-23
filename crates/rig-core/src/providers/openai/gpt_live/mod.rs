@@ -481,6 +481,10 @@ impl GptLive {
     /// By default, audio rate limits, decision and Responses validation failures,
     /// immutable field errors, moderation, size errors and selected `invalid_value`
     /// messages are survivable. A survivable error need not be a size error.
+    ///
+    /// A policy judges the errors that name no pending command. One that names
+    /// one never ends the session, under any policy, but for a refused
+    /// [`GptLiveControl::CloseWithReceipt`], which always does.
     #[must_use]
     pub fn default_error_policy() -> ErrorPolicy {
         let codes = [
@@ -528,14 +532,6 @@ impl GptLive {
 }
 
 impl<W: LiveWire> GptLive<W> {
-    /// Treat a correlated rejection of `CloseWithReceipt` as terminal even
-    /// when the same provider error is survivable for other commands.
-    #[must_use]
-    pub fn end_on_close_refusal(mut self) -> Self {
-        self.config.terminal_close_refusal = true;
-        self
-    }
-
     fn on_wire(config: GptConfig, ids: CommandIds, options: LiveOptions) -> Self {
         Self {
             setup: None,
@@ -2050,15 +2046,6 @@ impl<W: LiveWire> GptLive<W> {
             id.delegation = Some(name);
             id.event = None;
         }
-        if let Some(id) = &decision
-            && matches!(self.decision_match(id, false, out)?, DecisionMatch::Replay)
-        {
-            if !generic || class == ErrorClass::EndsSession {
-                return Ok(());
-            }
-            // A generic refusal may independently acknowledge a command.
-            decision = None;
-        }
         let echo = event
             .error_echo(
                 parsed.client_event_id.as_deref(),
@@ -2072,12 +2059,22 @@ impl<W: LiveWire> GptLive<W> {
                     .or_else(|| self.item_errors.take_wire(&self.ids, wire, |_| true))
             })
             .unzip();
-        let class =
-            if self.config.terminal_close_refusal && matches!(kind, Some(PendingKind::Close)) {
-                ErrorClass::EndsSession
-            } else {
-                class
-            };
+        // The endpoint refuses a command and keeps the session, whatever the
+        // code. One asked to close stays muted and takes no second close.
+        let class = match kind {
+            Some(PendingKind::Close) => ErrorClass::EndsSession,
+            Some(_) => ErrorClass::Survivable,
+            None => class,
+        };
+        if let Some(id) = &decision
+            && matches!(self.decision_match(id, false, out)?, DecisionMatch::Replay)
+        {
+            if !generic || class == ErrorClass::EndsSession {
+                return Ok(());
+            }
+            // A generic refusal may independently acknowledge a command.
+            decision = None;
+        }
         let error = LiveError::Provider {
             code: if local {
                 Some("decode_error".into())

@@ -1,6 +1,6 @@
 //! Proof `P-L15`: Caller activity (`Activity`), caption admission (`Every` vs
 //! `Heard { after_end }`, unmarked/stopped fallback, observer `Decision` drop
-//! record), and all five `UtteranceClose` reasons (`Quiet`, `Deadline`,
+//! record), and the `UtteranceClose` reasons (`Quiet`, `Deadline`,
 //! `NextSpeech`, `Reply`, `Session`), including tick-only closes without any
 //! incoming provider frame.
 

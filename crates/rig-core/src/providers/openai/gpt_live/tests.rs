@@ -984,6 +984,108 @@ fn responses_patch_is_sparse_and_protects_typed_fields() {
     );
 }
 
+/// The live endpoint answers a backend run it cannot start with `invalid_request_error` and keeps
+/// the session: the voice still takes text and answers.
+#[test]
+fn an_invalid_request_refuses_one_command_and_the_session_goes_on() {
+    let mut bench = ready_with(
+        GptLive::new(setup(false))
+            .with_delegation(Delegation::responses(ResponsesBackend::new("gpt-5"))),
+    );
+    let run = bench.native(GptLiveControl::RunBackend);
+    bench.read([json!({"type":"error","error":{
+        "type":"invalid_request_error","code":"invalid_request_error",
+        "message":"Responses websocket connection error: Open a new WebSocket connection and retry.",
+        "param":null,"client_event_id":format!("c-{run}")
+    }})]);
+    let told = bench.told();
+    assert!(
+        matches!(told.as_slice(), [LiveEvent::Refused {
+            command, error: LiveError::Provider { class: ErrorClass::Survivable, .. }
+        }] if *command == run),
+        "{told:?}"
+    );
+    let sent = bench.sent().len();
+    let context = bench.native(GptLiveControl::Context {
+        channel: ContextChannel::Commentary,
+        text: "Say hello".into(),
+        about: None,
+    });
+    assert_eq!(bench.sent().len(), sent + 1, "the voice still takes text");
+    bench.read([json!({"type":"session.commentary.appended",
+        "client_event_id":format!("c-{context}"),"start_ms":1,"end_ms":2})]);
+    let told = bench.told();
+    assert!(
+        matches!(told.as_slice(), [LiveEvent::Accepted { command, .. }] if *command == context),
+        "{told:?}"
+    );
+}
+
+/// The endpoint may complain of a session it then starts, as it does of a backend
+/// model that does not exist: the voice works all the same.
+#[test]
+fn an_error_before_the_start_leaves_a_session_that_starts() {
+    let mut bench = Bench::open(GptLive::new(setup(false)));
+    let _ = bench.told();
+    bench.read([
+        json!({"type":"error","error":{"code":"responses_validation_failed",
+            "message":"The model does not exist","param":"session.delegation.responses"}}),
+        json!({"type":"session.started","session":{"id":"s","model":"gpt-live-1"}}),
+    ]);
+    let told = bench.told();
+    assert!(
+        matches!(
+            told.as_slice(),
+            [
+                LiveEvent::Error(LiveError::Provider {
+                    class: ErrorClass::Survivable,
+                    ..
+                }),
+                LiveEvent::Ready { .. },
+                ..
+            ]
+        ),
+        "{told:?}"
+    );
+}
+
+/// A refused command is told to its caller and ends nothing, whatever the code
+/// and the policy. The same error without a command is the policy's to judge.
+#[test]
+fn no_code_makes_a_refused_command_end_the_session() {
+    for code in [json!("invalid_value"), json!("unheard_of"), json!(null)] {
+        for policy in [GptLive::default_error_policy(), ErrorPolicy::strict()] {
+            let error = |id: Option<String>| {
+                json!({"type":"error","client_event_id":id,
+                    "error":{"code":code,"message":"no","param":"item_id"}})
+            };
+            let mut bench = ready_with(GptLive::new(setup(false)).with_error_policy(policy));
+            let command = bench.native(GptLiveControl::Mute(true));
+            bench.read([error(Some(format!("c-{command}")))]);
+            let told = bench.told();
+            assert!(
+                matches!(told.as_slice(), [LiveEvent::Refused {
+                    command: refused,
+                    error: LiveError::Provider { class: ErrorClass::Survivable, .. },
+                }] if *refused == command),
+                "{code}: {told:?}"
+            );
+            bench.read([error(None)]);
+            let told = bench.told();
+            assert!(
+                matches!(
+                    told.as_slice(),
+                    [LiveEvent::Error(LiveError::Provider {
+                        class: ErrorClass::EndsSession,
+                        ..
+                    })]
+                ),
+                "{code}: {told:?}"
+            );
+        }
+    }
+}
+
 /// Local refusals must not send a partial update or register a receipt.
 #[test]
 fn updates_cannot_switch_known_delegation_modes() {
@@ -2264,17 +2366,19 @@ fn strict_replays_reconcile_partial_ids_without_claiming_other_work() {
             json!({"type":"decision.event","delegation_id":"b",
                 "event":{"type":"decision.failed","delegation_id":"a"}}),
         ]);
-        assert!(bench.told().is_empty());
+        // The replay is told to nobody; the command it names was refused.
+        assert!(matches!(bench.told().as_slice(), [LiveEvent::Refused {
+            command: refused, error: LiveError::Provider { class: ErrorClass::Survivable, .. },
+        }] if *refused == command));
         bench.read([
             json!({"type":"response.item.created","client_event_id":wire}),
             decision_done("b"),
             json!({"type":"session.closed","reason":"done"}),
         ]);
         assert!(matches!(bench.told().as_slice(), [
-            LiveEvent::Accepted { command: accepted, .. },
             LiveEvent::Native(GptLiveEvent::Decided { delegation: Some(id), .. }),
             LiveEvent::Ended(_),
-        ] if *accepted == command && id == "b"));
+        ] if id == "b"));
     }
 }
 
@@ -3624,6 +3728,31 @@ fn a_backend_call_outlives_a_cut_and_takes_one_result() {
     ));
 }
 
+/// A tool result the endpoint refused can be sent again as a backend item, and
+/// the backend resumed.
+#[test]
+fn a_refused_backend_result_can_be_sent_again() {
+    let mut bench = with_backend_call();
+    let _ = bench.told();
+    let command = bench.control(tool_result(1, "x", "too much"));
+    bench.read([
+        json!({"type":"error","client_event_id":format!("c-{command}"),
+            "error":{"code":"unheard_of","message":"no"}}),
+        backend_completion("a"),
+    ]);
+    let told = bench.told();
+    let refused = |event: &LiveEvent<GptLiveEvent>| matches!(event, LiveEvent::Refused { command: id, .. } if *id == command);
+    assert!(told.iter().any(refused), "{told:?}");
+    let before = bench.sent().len();
+    bench.native(GptLiveControl::BackendItem(
+        json!({"type":"function_call_output","call_id":"x","output":"ok"}),
+    ));
+    bench.native(GptLiveControl::RunBackend);
+    let sent = bench.sent();
+    let sent: Vec<_> = sent.iter().skip(before).map(|f| text(f, "/type")).collect();
+    assert_eq!(sent, ["response.item.create", "response.create"]);
+}
+
 #[test]
 fn commentary_and_native_failure_do_not_settle_a_backend_tool_with_the_same_id() {
     let mut bench = with_backend_call();
@@ -4559,9 +4688,7 @@ fn a_rejected_close_cannot_strand_the_session_or_restart_capture() {
     policy
         .survivable
         .push(crate::live::ErrorMatch::code("invalid_request"));
-    let machine = GptLive::new(setup(false))
-        .with_error_policy(policy)
-        .end_on_close_refusal();
+    let machine = GptLive::new(setup(false)).with_error_policy(policy);
     let mut peer = ready_with(machine);
     let mute = peer.native(GptLiveControl::Mute(true));
     let close = peer.native(GptLiveControl::CloseWithReceipt);
@@ -4583,7 +4710,7 @@ fn a_refused_close_keeps_the_microphone_shut() {
     let refusal = crate::live::ErrorMatch::code("invalid_request");
     policy.survivable.push(refusal);
     let machine = GptLive::new(setup(false)).with_error_policy(policy);
-    let mut peer = ready_with(machine.end_on_close_refusal());
+    let mut peer = ready_with(machine);
     let mics = |peer: &mut Bench<GptLive>| {
         peer.media(LiveMedia::Audio(vec![0; 960].into()));
         let sent = peer.sent();

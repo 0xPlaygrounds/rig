@@ -346,7 +346,9 @@ impl Default for ErrorPolicy {
 }
 
 impl ErrorPolicy {
-    /// Survive no provider error: every error ends the session.
+    /// Survive no provider error: every error ends the session. On GPT Live an
+    /// error that names a pending command does not, unless that is a close: end
+    /// the session on its [`Refused`](super::LiveEvent::Refused) if you want that.
     #[must_use]
     pub fn strict() -> Self {
         Self {

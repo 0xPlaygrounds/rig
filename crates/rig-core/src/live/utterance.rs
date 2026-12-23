@@ -115,12 +115,19 @@ pub enum CaptionAdmission {
 /// [`LiveEvent::PersonSaid`](super::LiveEvent::PersonSaid).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UtteranceClose {
-    /// No caption fragment arrived for [`Utterances::quiet`] after the later of
-    /// the speech end mark and the last fragment.
+    /// A detector marked the end of speech, and no caption fragment arrived for
+    /// [`Utterances::quiet`] after the later of that mark and the last fragment.
     Quiet,
-    /// Reached [`Utterances::deadline_after_end`] after the speech end mark
-    /// while fragments continued arriving.
+    /// Reached [`Utterances::deadline_after_end`] after a detector marked the end
+    /// of speech, while fragments continued arriving.
     Deadline,
+    /// A guess: captions paused for [`Utterances::quiet`], or went on for
+    /// [`Utterances::deadline_after_end`], and no detector marked an end of this
+    /// speech. There is no detector, or it missed the speech or stopped, so the
+    /// person may still be speaking. Words that come after their own end was
+    /// settled are a guess too, unless [`CaptionAdmission::Heard`] admits them
+    /// within its grace.
+    Guessed,
     /// A new [`Activity::Started`] arrived.
     NextSpeech,
     /// A substantive assistant reply began while the utterance was open.
@@ -132,17 +139,22 @@ pub enum UtteranceClose {
 /// Provider-neutral caller utterance assembly configuration (`L15`).
 ///
 /// Off by default (`None` on live machines). When enabled, exact deadlines
-/// drive [`UtteranceClose::Quiet`] and [`UtteranceClose::Deadline`] without
-/// periodic polling.
+/// drive [`UtteranceClose::Quiet`], [`UtteranceClose::Deadline`] and
+/// [`UtteranceClose::Guessed`] without periodic polling.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Utterances {
     /// Caption admission policy.
     pub admission: CaptionAdmission,
     /// Silence after the later of the end mark and the last fragment before
-    /// closing with [`UtteranceClose::Quiet`] (default `800 ms`).
+    /// closing with [`UtteranceClose::Quiet`] (default `800 ms`). Without an end
+    /// mark it counts from the last fragment, and closes with
+    /// [`UtteranceClose::Guessed`].
     pub quiet: Duration,
-    /// Hard cap after the speech end mark before closing with
-    /// [`UtteranceClose::Deadline`] (default `2.5 s`).
+    /// Hard cap from when the speech could be over before closing with
+    /// [`UtteranceClose::Deadline`] (default `2.5 s`): from the speech end mark,
+    /// or from the first fragment after that end was settled. Without an end
+    /// mark it counts from the detector's stop, or from the first fragment, and
+    /// closes with [`UtteranceClose::Guessed`].
     pub deadline_after_end: Duration,
     /// Close an open utterance with [`UtteranceClose::NextSpeech`] when the
     /// next [`Activity::Started`] arrives (default `true`).
@@ -184,12 +196,30 @@ enum Detector {
     Stopped,
 }
 
+/// The timers of an open utterance the person is not known to be speaking.
+struct CloseClock {
+    /// The session time it started at.
+    start: Duration,
+    /// The session time its quiet counts from.
+    last: Duration,
+    /// A detector marked the end of this speech.
+    marked: bool,
+}
+
+impl CloseClock {
+    fn at(now: Duration, marked: bool) -> Self {
+        Self {
+            start: now,
+            last: now,
+            marked,
+        }
+    }
+}
+
 /// The utterance that is open. All of it ends at one close.
 #[derive(Default)]
 struct Utterance {
-    /// Session times at which its close clock started, and from which its quiet
-    /// counts.
-    clock: Option<(Duration, Duration)>,
+    clock: Option<CloseClock>,
     /// A detector ended the speech, and no close settled that end yet.
     owes_end: bool,
     /// The reply that sounds now began over the words of this utterance.
@@ -221,21 +251,22 @@ impl UtteranceTracker {
         }
     }
 
-    /// Exact session-time deadline for closing the open utterance (`Quiet` or
-    /// `Deadline`), or `None` when no close timer is armed.
+    /// Exact session-time deadline for closing the open utterance (`Quiet`,
+    /// `Deadline` or `Guessed`), or `None` when no close timer is armed.
     pub(crate) fn next_deadline(&self) -> Option<Duration> {
         self.next_close().map(|(at, _)| at)
     }
 
     fn next_close(&self) -> Option<(Duration, UtteranceClose)> {
-        let (end, last) = self.open.clock?;
-        let quiet = last.saturating_add(self.config.quiet);
-        let hard = end.saturating_add(self.config.deadline_after_end);
-        Some(if hard <= quiet {
-            (hard, UtteranceClose::Deadline)
-        } else {
-            (quiet, UtteranceClose::Quiet)
-        })
+        let clock = self.open.clock.as_ref()?;
+        let quiet = clock.last.saturating_add(self.config.quiet);
+        let hard = clock.start.saturating_add(self.config.deadline_after_end);
+        let why = match clock.marked {
+            false => UtteranceClose::Guessed,
+            true if hard <= quiet => UtteranceClose::Deadline,
+            true => UtteranceClose::Quiet,
+        };
+        Some((hard.min(quiet), why))
     }
 
     /// Take a caller [`Activity`] mark, with the input track handed over up to
@@ -276,12 +307,12 @@ impl UtteranceTracker {
                     if self.open.owes_end && closed.is_none() {
                         closed = self.finish(UtteranceClose::NextSpeech);
                     }
-                    self.open.clock = Some((now, now));
+                    self.open.clock = Some(CloseClock::at(now, true));
                     self.open.owes_end = self.config.unheard;
                 }
                 Detector::Stopped => {
                     if !self.open.text.is_empty() {
-                        self.open.clock.get_or_insert((now, now));
+                        self.open.clock.get_or_insert(CloseClock::at(now, false));
                     }
                 }
             }
@@ -297,7 +328,7 @@ impl UtteranceTracker {
     }
 
     /// Pass the marks the track is `sent` up to, then close the utterance whose
-    /// `Quiet` or `Deadline` was reached at session time `now`. Ask until there
+    /// close timer was reached at session time `now`. Ask until there
     /// is none.
     pub(crate) fn on_tick(
         &mut self,
@@ -328,15 +359,20 @@ impl UtteranceTracker {
             out.emit(LiveEvent::PersonSaid { text, why })?;
         }
         let stopped = matches!(self.marks.back(), Some((_, Detector::Stopped)));
+        // Words in the grace of an end belong to the speech it ended.
+        let marked = match (self.config.admission, self.detector) {
+            (CaptionAdmission::Heard { after_end }, Some(Detector::Ended(end))) => {
+                sent.0 <= end.0.saturating_add(after_end)
+            }
+            _ => false,
+        };
         let (admitted, reason) = match self.config.admission {
             CaptionAdmission::Every => (true, "every"),
-            CaptionAdmission::Heard { after_end } => match self.detector {
+            CaptionAdmission::Heard { .. } => match self.detector {
                 None => (true, "unmarked"),
                 Some(Detector::Stopped) => (true, "detector_stopped"),
                 Some(Detector::Speaking) => (true, "speaking"),
-                Some(Detector::Ended(end)) if sent.0 <= end.0.saturating_add(after_end) => {
-                    (true, "within_grace")
-                }
+                Some(Detector::Ended(_)) if marked => (true, "within_grace"),
                 Some(Detector::Ended(_)) if self.lagging => (true, "detector_lagging"),
                 // It stopped, though the track has not reached that point yet.
                 Some(Detector::Ended(_)) if stopped => (true, "detector_stopped"),
@@ -362,11 +398,11 @@ impl UtteranceTracker {
             }
             self.open.text.push_str(text);
             if !matches!(self.detector, Some(Detector::Speaking)) {
-                self.open.clock.get_or_insert((now, now));
+                self.open.clock.get_or_insert(CloseClock::at(now, marked));
             }
         }
-        if let Some((_, last)) = &mut self.open.clock {
-            *last = now.max(*last);
+        if let Some(clock) = &mut self.open.clock {
+            clock.last = now.max(clock.last);
         }
         Ok(caption)
     }
