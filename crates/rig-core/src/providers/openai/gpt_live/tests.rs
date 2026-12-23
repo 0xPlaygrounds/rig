@@ -2366,17 +2366,19 @@ fn strict_replays_reconcile_partial_ids_without_claiming_other_work() {
             json!({"type":"decision.event","delegation_id":"b",
                 "event":{"type":"decision.failed","delegation_id":"a"}}),
         ]);
-        assert!(bench.told().is_empty());
+        // The replay is told to nobody; the command it names was refused.
+        assert!(matches!(bench.told().as_slice(), [LiveEvent::Refused {
+            command: refused, error: LiveError::Provider { class: ErrorClass::Survivable, .. },
+        }] if *refused == command));
         bench.read([
             json!({"type":"response.item.created","client_event_id":wire}),
             decision_done("b"),
             json!({"type":"session.closed","reason":"done"}),
         ]);
         assert!(matches!(bench.told().as_slice(), [
-            LiveEvent::Accepted { command: accepted, .. },
             LiveEvent::Native(GptLiveEvent::Decided { delegation: Some(id), .. }),
             LiveEvent::Ended(_),
-        ] if *accepted == command && id == "b"));
+        ] if id == "b"));
     }
 }
 
@@ -3724,6 +3726,31 @@ fn a_backend_call_outlives_a_cut_and_takes_one_result() {
             }
         ]
     ));
+}
+
+/// A tool result the endpoint refused can be sent again as a backend item, and
+/// the backend resumed.
+#[test]
+fn a_refused_backend_result_can_be_sent_again() {
+    let mut bench = with_backend_call();
+    let _ = bench.told();
+    let command = bench.control(tool_result(1, "x", "too much"));
+    bench.read([
+        json!({"type":"error","client_event_id":format!("c-{command}"),
+            "error":{"code":"unheard_of","message":"no"}}),
+        backend_completion("a"),
+    ]);
+    let told = bench.told();
+    let refused = |event: &LiveEvent<GptLiveEvent>| matches!(event, LiveEvent::Refused { command: id, .. } if *id == command);
+    assert!(told.iter().any(refused), "{told:?}");
+    let before = bench.sent().len();
+    bench.native(GptLiveControl::BackendItem(
+        json!({"type":"function_call_output","call_id":"x","output":"ok"}),
+    ));
+    bench.native(GptLiveControl::RunBackend);
+    let sent = bench.sent();
+    let sent: Vec<_> = sent.iter().skip(before).map(|f| text(f, "/type")).collect();
+    assert_eq!(sent, ["response.item.create", "response.create"]);
 }
 
 #[test]

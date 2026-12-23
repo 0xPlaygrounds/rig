@@ -482,9 +482,9 @@ impl GptLive {
     /// immutable field errors, moderation, size errors and selected `invalid_value`
     /// messages are survivable. A survivable error need not be a size error.
     ///
-    /// A policy judges the errors that name no command. One that refuses a
-    /// command never ends the session, under any policy, but for a refused close,
-    /// which always does.
+    /// A policy judges the errors that name no pending command. One that names
+    /// one never ends the session, under any policy, but for a refused
+    /// [`GptLiveControl::CloseWithReceipt`], which always does.
     #[must_use]
     pub fn default_error_policy() -> ErrorPolicy {
         let codes = [
@@ -2046,15 +2046,6 @@ impl<W: LiveWire> GptLive<W> {
             id.delegation = Some(name);
             id.event = None;
         }
-        if let Some(id) = &decision
-            && matches!(self.decision_match(id, false, out)?, DecisionMatch::Replay)
-        {
-            if !generic || class == ErrorClass::EndsSession {
-                return Ok(());
-            }
-            // A generic refusal may independently acknowledge a command.
-            decision = None;
-        }
         let echo = event
             .error_echo(
                 parsed.client_event_id.as_deref(),
@@ -2075,6 +2066,15 @@ impl<W: LiveWire> GptLive<W> {
             Some(_) => ErrorClass::Survivable,
             None => class,
         };
+        if let Some(id) = &decision
+            && matches!(self.decision_match(id, false, out)?, DecisionMatch::Replay)
+        {
+            if !generic || class == ErrorClass::EndsSession {
+                return Ok(());
+            }
+            // A generic refusal may independently acknowledge a command.
+            decision = None;
+        }
         let error = LiveError::Provider {
             code: if local {
                 Some("decode_error".into())
