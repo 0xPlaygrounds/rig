@@ -2584,7 +2584,7 @@ fn strict_provider_failures_drain_once_but_local_decode_errors_stay_local() {
 
 #[test]
 fn a_delayed_ack_cannot_settle_a_reused_command_id() {
-    let mut bench = ready();
+    let mut bench = ready().lawless("it numbers its own commands, and one twice");
     let raw = |bench: &mut Bench<GptLive>, id| {
         let input = LiveInput::Control(id, LiveControl::Native(GptLiveControl::Describe));
         let turn = bench.session.command(Duration::ZERO, input);
@@ -2650,7 +2650,8 @@ fn refusals_preserve_pending_receipts_and_answerable_calls() {
             GptLive::new(setup(true))
                 .with_legacy_wire()
                 .with_receipt_deadline(deadline),
-        );
+        )
+        .lawless("it gives many commands one number");
         // The client delegation is itself a call. The backend delegation owns a distinct call.
         bench.read([
             json!({"type":"session.started","session":{"id":"s"}}),
@@ -4234,7 +4235,8 @@ fn changing_prefix_cannot_relabel_pending_receipts_or_item_errors() {
     let mut first = ready_with(GptLive::new(setup(false)).with_command_prefix("a"));
     let old = first.native(GptLiveControl::Mute(true));
     let item = first.control(LiveControl::Text("hello".into()));
-    let mut next = Bench::open(first.session.into_machine().with_command_prefix("b"));
+    let next = Bench::open(first.session.into_machine().with_command_prefix("b"));
+    let mut next = next.lawless("another session asked for what it settles");
     let fresh = next.native(GptLiveControl::Mute(true));
     let ack =
         |prefix, id| json!({"type":"session.muted","client_event_id":format!("{prefix}-{id}")});
@@ -4252,7 +4254,8 @@ fn changing_prefix_cannot_relabel_pending_receipts_or_item_errors() {
         matches!(next.told().as_slice(), [Native(Muted(true)), Native(Muted(true)), Error(_), Accepted { command, .. }, Native(Muted(true)), Native(Muted(true))] if *command == fresh)
     );
 
-    let mut restored = Bench::open(next.session.into_machine().with_command_prefix("a"));
+    let restored = Bench::open(next.session.into_machine().with_command_prefix("a"));
+    let mut restored = restored.lawless("another session asked for what it settles");
     restored.read([ack("a", old), error("a")]);
     assert!(
         matches!(restored.told().as_slice(), [Accepted { command, .. }, Native(Muted(true)), Refused { command: rejected, .. }] if *command == old && *rejected == item)
@@ -4331,7 +4334,8 @@ fn recovery_keeps_unread_decisions_even_when_the_machine_suppresses_replays() {
                 model: "gpt-6-luna".into(),
                 questions: vec![question],
             }),
-    );
+    )
+    .lawless("it leaves events in the session it takes apart");
     let frame = predicate_answer("first", Some("a"), "q");
     first.read([
         json!({"type":"session.started"}),

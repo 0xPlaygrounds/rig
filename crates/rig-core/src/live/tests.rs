@@ -1,32 +1,71 @@
 use super::*;
 use crate::http_client::{Error as HttpError, ResponseBody};
+use crate::kit::call::{Asked, Timeline, Verdict};
 use crate::kit::{Manual, Memory};
 use crate::link::Recv;
 use crate::session::{Clock, LinkSession};
 use crate::wasm_compat::WasmCompatSend;
 use http::Response;
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::task::Poll;
 
 /// A voice machine on a folded memory link that opened: one socket.
-pub(crate) struct Bench<M: Machine> {
+pub(crate) struct Bench<M: LiveMachine> {
     pub(crate) session: LinkSession<M>,
     pub(crate) link: Memory<M::Link>,
     pub(crate) clock: Manual,
+    /// What the session told and the test has not read.
+    unread: VecDeque<LiveEvent<M::NativeEvent>>,
+    call: Judged,
+}
+
+/// The timeline of a bench's session. Every law of a call is held against it at
+/// the end of its test.
+#[derive(Default)]
+struct Judged {
+    call: Timeline,
+    /// Why the laws do not apply to the test's session.
+    lawless: Option<&'static str>,
+}
+
+impl Drop for Judged {
+    fn drop(&mut self) {
+        if std::thread::panicking() || self.lawless.is_some() {
+            return;
+        }
+        for (law, verdict) in self.call.judge() {
+            let broken = matches!(&verdict, Verdict::Broken(..));
+            assert!(
+                !broken,
+                "{}: {}\n{verdict:?}\n{:#?}",
+                law.id, law.says, self.call
+            );
+        }
+    }
 }
 
 impl<M: LiveMachine> Bench<M>
 where
     M::Link: LiveWire,
+    M::NativeEvent: Clone,
+    M::NativeControl: std::fmt::Debug,
 {
     /// A session whose link opened, before its first turn.
     pub(crate) fn unopened(machine: M) -> Self {
         let (link, clock) = (Memory::default(), Manual::default());
         let session = LinkSession::from_opened(machine, link.folded());
+        Self::on(session, link, clock)
+    }
+
+    /// `session`, which runs on `link` by `clock`.
+    pub(crate) fn on(session: LinkSession<M>, link: Memory<M::Link>, clock: Manual) -> Self {
         Self {
             session,
             link,
             clock,
+            unread: VecDeque::new(),
+            call: Judged::default(),
         }
     }
 
@@ -42,7 +81,34 @@ where
     /// One poll of a turn: it never waits.
     pub(crate) fn turn(&mut self) -> Poll<Result<ControlFlow<()>, ProviderError>> {
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        self.session.poll_turn(&mut cx, &self.clock)
+        let turned = self.session.poll_turn(&mut cx, &self.clock);
+        self.hear();
+        match &turned {
+            Poll::Ready(Ok(ControlFlow::Break(()))) => self.call.call.over(self.clock.now(), None),
+            Poll::Ready(Err(error)) => {
+                let error = error.to_string();
+                self.call.call.over(self.clock.now(), Some(error));
+            }
+            _ => {}
+        }
+        turned
+    }
+
+    /// This bench for a session no real call could be, and `why` it could not.
+    pub(crate) fn lawless(mut self, why: &'static str) -> Self {
+        self.call.lawless = Some(why);
+        self
+    }
+
+    /// Take what the session told onto the timeline. A lawless session keeps it.
+    fn hear(&mut self) {
+        while self.call.lawless.is_none()
+            && let Some(event) = self.session.event()
+        {
+            let now = self.clock.now();
+            self.call.call.told(now, event.clone().into_common());
+            self.unread.push_back(event);
+        }
     }
 
     /// Deliver each of `events` and turn the session once for it.
@@ -60,6 +126,10 @@ where
 
     /// Send a media input at the clock's time, then turn so queued frames go.
     pub(crate) fn media(&mut self, media: LiveMedia) {
+        self.hear();
+        if let LiveMedia::Activity(activity) = &media {
+            self.call.call.marked(self.clock.now(), *activity);
+        }
         let asked = self.session.media(self.clock.now(), media);
         assert!(matches!(asked, Ok(ControlFlow::Continue(()))), "{asked:?}");
         let _handed_over = self.turn();
@@ -67,10 +137,13 @@ where
 
     /// Send a control command at the clock's time, then turn so queued frames go.
     pub(crate) fn control(&mut self, control: LiveControl<M::NativeControl>) -> CommandId {
+        self.hear();
+        let what = Asked::of(&control);
         let asked = self.session.control(self.clock.now(), control);
         let Ok(ControlFlow::Continue(id)) = asked else {
             panic!("expected control command to continue: {asked:?}");
         };
+        self.call.call.asked(self.clock.now(), id, what);
         let _handed_over = self.turn();
         id
     }
@@ -91,7 +164,9 @@ where
 
     /// The events emitted since the last call.
     pub(crate) fn told(&mut self) -> Vec<LiveEvent<M::NativeEvent>> {
-        std::iter::from_fn(|| self.session.event()).collect()
+        self.hear();
+        let rest = std::iter::from_fn(|| self.session.event());
+        self.unread.drain(..).chain(rest).collect()
     }
 
     /// Whether `call` takes a result after `end` is read: a frame goes, or the
@@ -944,7 +1019,8 @@ fn an_unreadable_frame_ends_a_session_unless_it_may_be_skipped() {
     fn check<M: LiveMachine>(machine: impl Fn(LiveOptions) -> M, up: &[Value], audio: &Value)
     where
         M::Link: LiveWire,
-        M::NativeEvent: std::fmt::Debug,
+        M::NativeEvent: Clone + std::fmt::Debug,
+        M::NativeControl: std::fmt::Debug,
     {
         for frame in ["{\"type\":".to_owned(), audio.to_string()] {
             for skip in [false, true] {

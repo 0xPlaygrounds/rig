@@ -636,7 +636,8 @@ fn a_calls_offer_carries_the_setup_and_its_channel_sends_none() {
     bench.read([json!({"type": "session.updated", "session": {"model": "gpt-realtime-mini"}})]);
     assert!(matches!(bench.told().as_slice(), [LiveEvent::Ready { .. }]));
 
-    let mut early = Bench::open(for_call_8k(setup()).0);
+    let early = Bench::open(for_call_8k(setup()).0);
+    let mut early = early.lawless("its reply begins before its session");
     early.feed("created:a started:a");
     early.media(frame());
     assert_eq!((audio(&early.told()), early.held()), (vec![], 1));
@@ -1273,11 +1274,7 @@ fn a_replayed_session_update_cannot_accept_another_language_command() {
 fn a_language_receipt_needs_its_own_control_frame_handed_over() {
     let link = crate::kit::Memory::<LiveSocket>::default();
     let session = LinkSession::from_opened(Realtime::new(setup()).manual_turns(), link.ordered());
-    let mut bench = Bench {
-        session,
-        link,
-        clock: Default::default(),
-    };
+    let mut bench = Bench::on(session, link, Default::default());
     let _ = bench.turn();
     bench.feed("session:created session:updated");
     assert!(matches!(bench.told().as_slice(), [LiveEvent::Ready { .. }]));

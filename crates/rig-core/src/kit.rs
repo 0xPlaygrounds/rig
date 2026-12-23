@@ -2,7 +2,7 @@
 //! scripted per-lane readiness, the same as a folded link, a manual clock,
 //! and seeded interleavings to show a machine does not depend on order
 //! between lanes. [`model`] holds the lane lifecycle as a model to compare
-//! a session on any edge with.
+//! a session on any edge with, and [`call`] the laws of a voice call.
 //!
 //! ```
 //! use rig_core::kit::interleave;
@@ -11,6 +11,7 @@
 //! assert_eq!(merged.len(), 4);
 //! ```
 
+pub mod call;
 #[cfg(test)]
 mod ending;
 pub mod model;

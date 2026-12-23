@@ -1040,6 +1040,9 @@ fn a_normal_close_is_told_apart_from_a_lost_link() {
     use crate::link::{Close, Recv};
     for (code, ended) in [(Some(1000), true), (Some(1011), false), (None, false)] {
         let mut bench = Bench::open(GeminiLive::new(setup()).with_turn_events());
+        if code.is_none() {
+            bench = bench.lawless("a link that ends with no close frame tells no reason");
+        }
         bench.read([json!({"setupComplete": {}}), tool_call_msg("c1")]);
         let close = code.map(|code| Close {
             code,

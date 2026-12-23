@@ -1,0 +1,416 @@
+//! A voice call as one [`Timeline`] of facts, and the [`LAWS`] every call
+//! keeps, on any provider and whoever plays it: a fake, a tape or the real
+//! one. A law reads the timeline and nothing else.
+//!
+//! ```
+//! use std::time::Duration;
+//! use rig_core::kit::call::{LAWS, Timeline, Verdict};
+//! use rig_core::live::{LiveEvent, ReplyEndReason, ReplyStatus};
+//!
+//! let mut call = Timeline::default();
+//! call.told(Duration::ZERO, LiveEvent::ReplyStarted { reply: 1 });
+//! let (status, why) = (ReplyStatus::Completed, ReplyEndReason::Provider);
+//! call.told(Duration::ZERO, LiveEvent::ReplyEnded { reply: 2, status, why });
+//! let broken: Vec<_> = call.judge().filter(|(_, verdict)| verdict.is_broken()).collect();
+//! assert_eq!(broken.len(), 1);
+//! ```
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Debug;
+use std::time::Duration;
+
+use crate::live::{
+    Activity, CommandId, ErrorClass, LiveControl, LiveError, LiveEvent, ReplyStatus, UtteranceClose,
+};
+
+/// What the application asked of the session.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Asked {
+    /// Text from the person.
+    Text,
+    /// Stop a reply.
+    Cut(u64),
+    /// The result of a tool call: its reply and its id.
+    ToolResult(u64, String),
+    /// A provider's own control, by its name.
+    Native(String),
+    /// End the session.
+    Close,
+}
+
+/// One thing that happened in a call.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Fact {
+    /// The session told the application.
+    Told(LiveEvent<()>),
+    /// The application asked the session.
+    Asked(CommandId, Asked),
+    /// The application's speech detector marked the person's track.
+    Marked(Activity),
+    /// The session is over, with the error that ended it, if one did.
+    Over(Option<String>),
+}
+
+/// What happened in one call, in the order the application saw it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Timeline(pub Vec<(Duration, Fact)>);
+
+/// What a [`Law`] says of a timeline.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Verdict {
+    /// It holds, and the call put it to the test.
+    Kept,
+    /// Nothing in the call puts it to the test.
+    Untested,
+    /// The fact at this index breaks it.
+    Broken(usize, String),
+}
+
+impl Verdict {
+    /// Whether the law was broken.
+    #[must_use]
+    pub fn is_broken(&self) -> bool {
+        matches!(self, Self::Broken(..))
+    }
+}
+
+/// Something true of every call.
+pub struct Law {
+    /// Its name.
+    pub id: &'static str,
+    /// What it says.
+    pub says: &'static str,
+    /// Reads one fact at a time.
+    reads: fn(&mut Seen, &Fact) -> Step,
+}
+
+/// Whether a fact put a law to the test, or why it breaks the law.
+type Step = Result<bool, String>;
+
+impl Timeline {
+    /// The session told `event` at `at`.
+    pub fn told(&mut self, at: Duration, event: LiveEvent<()>) {
+        self.0.push((at, Fact::Told(event)));
+    }
+
+    /// The application asked for `what` as `command` at `at`.
+    pub fn asked(&mut self, at: Duration, command: CommandId, what: Asked) {
+        self.0.push((at, Fact::Asked(command, what)));
+    }
+
+    /// The application's detector marked the track at `at`.
+    pub fn marked(&mut self, at: Duration, activity: Activity) {
+        self.0.push((at, Fact::Marked(activity)));
+    }
+
+    /// The session ended at `at`, with `error` if one ended it. Only the first
+    /// end counts.
+    pub fn over(&mut self, at: Duration, error: Option<String>) {
+        if !self.0.iter().any(|(_, fact)| matches!(fact, Fact::Over(_))) {
+            self.0.push((at, Fact::Over(error)));
+        }
+    }
+
+    /// What each of the [`LAWS`] says of this call.
+    pub fn judge(&self) -> impl Iterator<Item = (&'static Law, Verdict)> + '_ {
+        LAWS.iter().map(|law| (law, law.judge(self)))
+    }
+}
+
+impl Law {
+    /// What the law says of `call`.
+    #[must_use]
+    pub fn judge(&self, call: &Timeline) -> Verdict {
+        let (mut seen, mut tested) = (Seen::default(), false);
+        for (index, (_, fact)) in call.0.iter().enumerate() {
+            match (self.reads)(&mut seen, fact) {
+                Ok(tests) => tested |= tests,
+                Err(why) => return Verdict::Broken(index, why),
+            }
+            seen.take(fact);
+        }
+        match tested {
+            true => Verdict::Kept,
+            false => Verdict::Untested,
+        }
+    }
+}
+
+/// What came before the fact a law reads.
+#[derive(Default)]
+struct Seen {
+    ready: bool,
+    /// Each reply that began, and whether it is still open.
+    replies: BTreeMap<u64, bool>,
+    /// The replies that were cut, by either side.
+    cut: BTreeSet<u64>,
+    /// Where the next sound of each reply starts.
+    sound: BTreeMap<u64, Duration>,
+    /// Each tool call announced, and whether it is still open.
+    calls: BTreeMap<(u64, String), bool>,
+    /// Each command asked, and whether its answer was told.
+    commands: BTreeMap<CommandId, (Asked, bool)>,
+    /// A detector marked an end of speech.
+    end_marked: bool,
+    /// The provider said that the session ended.
+    ended: bool,
+    /// Something that ends a session came: a close, its end, or a fatal error.
+    ending: bool,
+    /// A refusal that ends the session, which the session's own error must follow.
+    drained: Option<LiveError>,
+    over: bool,
+}
+
+fn fatal(error: &LiveError) -> bool {
+    matches!(
+        error,
+        LiveError::Provider {
+            class: ErrorClass::EndsSession,
+            ..
+        } | LiveError::Closed { .. }
+    )
+}
+
+impl Asked {
+    /// What `control` asks.
+    pub fn of<C: Debug>(control: &LiveControl<C>) -> Self {
+        match control {
+            LiveControl::Text(_) => Self::Text,
+            LiveControl::Cut { reply, .. } => Self::Cut(*reply),
+            LiveControl::ToolResult { reply, call, .. } => Self::ToolResult(*reply, call.clone()),
+            LiveControl::Native(native) => {
+                let name = format!("{native:?}");
+                let end = name.find(|c: char| !c.is_alphanumeric());
+                Self::Native(name.split_at(end.unwrap_or(name.len())).0.to_owned())
+            }
+            LiveControl::Close => Self::Close,
+        }
+    }
+
+    fn closes(&self) -> bool {
+        matches!(self, Self::Close)
+            || matches!(self, Self::Native(name) if name.starts_with("Close"))
+    }
+}
+
+impl Seen {
+    fn take(&mut self, fact: &Fact) {
+        match fact {
+            Fact::Told(event) => match event {
+                LiveEvent::Ready { .. } => self.ready = true,
+                LiveEvent::ReplyStarted { reply } => {
+                    self.replies.insert(*reply, true);
+                }
+                LiveEvent::ReplyEnded { reply, status, .. } => {
+                    self.replies.insert(*reply, false);
+                    if *status == ReplyStatus::Cut {
+                        self.cut.insert(*reply);
+                    }
+                }
+                LiveEvent::Audio(chunk) => {
+                    let end = chunk.at + chunk.format.duration(chunk.data.len() as u64);
+                    self.sound.insert(chunk.reply, end);
+                }
+                LiveEvent::ToolCall { reply, call, .. } => {
+                    self.calls.insert((*reply, call.clone()), true);
+                }
+                LiveEvent::ToolCallEnded { reply, call, .. } => {
+                    self.calls.insert((*reply, call.clone()), false);
+                }
+                LiveEvent::Accepted { command, .. } | LiveEvent::Refused { command, .. } => {
+                    let Some((asked, told)) = self.commands.get_mut(command) else {
+                        return;
+                    };
+                    *told = true;
+                    if let LiveEvent::Refused { error, .. } = event {
+                        // A cut that was refused cut nothing.
+                        if let Asked::Cut(reply) = asked {
+                            self.cut.remove(reply);
+                        }
+                        if fatal(error) {
+                            self.drained = (!asked.closes()).then(|| error.clone());
+                            self.ending = true;
+                        }
+                    }
+                }
+                LiveEvent::Ended(_) => (self.ended, self.ending) = (true, true),
+                LiveEvent::Error(error) if fatal(error) => {
+                    (self.ending, self.drained) = (true, None);
+                }
+                _ => {}
+            },
+            Fact::Asked(command, asked) => {
+                if let Asked::Cut(reply) = asked {
+                    self.cut.insert(*reply);
+                }
+                self.ending |= asked.closes();
+                self.commands.insert(*command, (asked.clone(), false));
+            }
+            Fact::Marked(Activity::Ended | Activity::EndedAt(_)) => self.end_marked = true,
+            Fact::Marked(_) => {}
+            Fact::Over(_) => self.over = true,
+        }
+    }
+}
+
+/// The laws every call keeps.
+pub const LAWS: &[Law] = &[
+    Law {
+        id: "ready-first",
+        says: "A session is ready once, before it hears, speaks or calls a tool",
+        reads: |seen, fact| match fact {
+            Fact::Told(LiveEvent::Ready { .. }) if seen.ready => Err("ready again".into()),
+            Fact::Told(LiveEvent::Ready { .. }) => Ok(true),
+            Fact::Told(
+                LiveEvent::ReplyStarted { .. }
+                | LiveEvent::Audio(_)
+                | LiveEvent::Said { .. }
+                | LiveEvent::Heard { .. }
+                | LiveEvent::PersonSaid { .. }
+                | LiveEvent::ToolCall { .. },
+            ) if !seen.ready => Err("before the session was ready".into()),
+            _ => Ok(false),
+        },
+    },
+    Law {
+        id: "reply-closes",
+        says: "Replies are numbered in order from 1, and each ends at most once",
+        reads: |seen, fact| match fact {
+            Fact::Told(LiveEvent::ReplyStarted { reply }) => {
+                match seen.replies.keys().next_back().map_or(1, |last| last + 1) {
+                    next if next == *reply => Ok(true),
+                    next => Err(format!("reply {reply} began where {next} was next")),
+                }
+            }
+            Fact::Told(LiveEvent::ReplyEnded { reply, .. }) => match seen.replies.get(reply) {
+                Some(true) => Ok(true),
+                Some(false) => Err(format!("reply {reply} ended again")),
+                None => Err(format!("reply {reply} ended and never began")),
+            },
+            _ => Ok(false),
+        },
+    },
+    Law {
+        id: "sound-has-a-home",
+        says: "Every sound is of a reply that began and has not ended",
+        reads: |seen, fact| match fact {
+            Fact::Told(LiveEvent::Audio(chunk)) => match seen.replies.get(&chunk.reply) {
+                Some(true) => Ok(true),
+                Some(false) => Err(format!("sound of reply {}, which ended", chunk.reply)),
+                None => Err(format!("sound of reply {}, which never began", chunk.reply)),
+            },
+            _ => Ok(false),
+        },
+    },
+    Law {
+        id: "sound-is-whole",
+        says: "The sounds of a reply follow each other with no gap and no overlap",
+        reads: |seen, fact| match fact {
+            Fact::Told(LiveEvent::Audio(chunk)) => {
+                let next = seen.sound.get(&chunk.reply).copied().unwrap_or_default();
+                match chunk.at == next {
+                    true => Ok(true),
+                    false => Err(format!("sound at {:?} where {next:?} was next", chunk.at)),
+                }
+            }
+            _ => Ok(false),
+        },
+    },
+    Law {
+        id: "cut-means-quiet",
+        says: "A reply that was cut gives no more sound and calls no more tools",
+        reads: |seen, fact| match fact {
+            Fact::Told(LiveEvent::Audio(chunk)) if seen.cut.contains(&chunk.reply) => {
+                Err(format!("sound of reply {}, which was cut", chunk.reply))
+            }
+            Fact::Told(LiveEvent::ToolCall { reply, .. }) if seen.cut.contains(reply) => {
+                Err(format!("a tool call of reply {reply}, which was cut"))
+            }
+            Fact::Asked(_, Asked::Cut(_)) => Ok(true),
+            _ => Ok(false),
+        },
+    },
+    Law {
+        id: "call-ends-once",
+        says: "A tool call is announced once, by an open reply, and ends once, before the session does",
+        reads: |seen, fact| match fact {
+            Fact::Told(LiveEvent::ToolCall { reply, call, .. }) => {
+                if seen.calls.contains_key(&(*reply, call.clone())) {
+                    return Err(format!("call {call} was announced again"));
+                }
+                match seen.replies.get(reply) {
+                    Some(true) => Ok(true),
+                    _ => Err(format!("call {call} of reply {reply}, which is not open")),
+                }
+            }
+            Fact::Told(LiveEvent::ToolCallEnded { reply, call, .. }) => {
+                match seen.calls.get(&(*reply, call.clone())) {
+                    Some(true) => Ok(true),
+                    Some(false) => Err(format!("call {call} ended again")),
+                    None => Err(format!("call {call} ended and was never announced")),
+                }
+            }
+            Fact::Over(_) => match seen.calls.iter().find(|(_, open)| **open) {
+                Some(((_, call), _)) => Err(format!("call {call} never ended")),
+                None => Ok(false),
+            },
+            _ => Ok(false),
+        },
+    },
+    Law {
+        id: "command-told-once",
+        says: "An answer names a command that was asked, and a command is answered at most once",
+        reads: |seen, fact| match fact {
+            Fact::Told(
+                LiveEvent::Accepted { command, .. } | LiveEvent::Refused { command, .. },
+            ) => match seen.commands.get(command) {
+                Some((_, false)) => Ok(true),
+                Some((asked, true)) => Err(format!("{asked:?} was answered again")),
+                None => Err(format!("{command:?} was never asked")),
+            },
+            _ => Ok(false),
+        },
+    },
+    Law {
+        id: "refusal-is-local",
+        says: "A refused command ends no session, unless it was to close it",
+        reads: |seen, fact| match (fact, &seen.drained) {
+            (Fact::Told(LiveEvent::Refused { .. }), _) => Ok(true),
+            // An error that ends the session refuses what still waits, then tells itself.
+            (Fact::Over(_) | Fact::Asked(..), Some(error)) => {
+                Err(format!("a refusal ended the session: {error}"))
+            }
+            _ => Ok(false),
+        },
+    },
+    Law {
+        id: "one-end",
+        says: "A session ends once, for a reason that was told, and says and does nothing after it",
+        reads: |seen, fact| match fact {
+            Fact::Over(None) if !seen.ending => Err("the session ended for no reason".into()),
+            Fact::Over(_) => Ok(true),
+            Fact::Told(event) if seen.over => Err(format!("told after the end: {event:?}")),
+            Fact::Told(LiveEvent::Ended(_)) if seen.ended => Err("ended again".into()),
+            Fact::Told(
+                LiveEvent::ReplyStarted { .. } | LiveEvent::Audio(_) | LiveEvent::ToolCall { .. },
+            ) if seen.ended => Err("the session went on after its end".into()),
+            _ => Ok(false),
+        },
+    },
+    Law {
+        id: "guess-is-labelled",
+        says: "An end of speech is told as detected only where a detector marked one",
+        reads: |seen, fact| match fact {
+            Fact::Told(LiveEvent::PersonSaid { why, .. }) => match why {
+                UtteranceClose::Quiet | UtteranceClose::Deadline if !seen.end_marked => {
+                    Err(format!("{why:?}, and no end of speech was marked"))
+                }
+                _ => Ok(true),
+            },
+            _ => Ok(false),
+        },
+    },
+];
+
+#[cfg(test)]
+mod tests;
