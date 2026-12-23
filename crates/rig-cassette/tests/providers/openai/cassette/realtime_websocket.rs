@@ -72,11 +72,12 @@ async fn a_session_that_skips_a_cause_or_is_early_for_a_need_fails_the_replay() 
         },
     )
     .await;
-    // Every cause and need the wrapper declares is pinned.
+    // A microphone frame went out between the truncation and its confirmation,
+    // so this tape does not show that the one waits for the other.
     let pins = [
         r#"pinned cause /type["session.update"]"#,
         r#"pinned cause /type["input_audio_buffer.append"]"#,
-        r#"pinned cause /type["conversation.item.truncate"]"#,
+        r#"unpinned cause /type["conversation.item.truncate"]"#,
         r#"pinned cause /type["response.create"]"#,
         r#"pinned need /type["session.update"]"#,
         r#"pinned need /type["input_audio_buffer.append"]"#,
