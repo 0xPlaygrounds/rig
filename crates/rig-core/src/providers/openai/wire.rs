@@ -354,6 +354,10 @@ pub struct Quirks {
     /// Whether a streaming request asks for the usage chunk through
     /// `stream_options`.
     pub stream_include_usage: bool,
+    /// Whether a stream must end with `[DONE]`. Off, one that stops after a
+    /// finish reason has ended too, as some servers never send the sentinel;
+    /// on, it is truncated, since text and usage may follow the reason.
+    pub requires_done: bool,
     /// Whether a stream's `[DONE]` ends the turn when no finish reason
     /// arrived, as a tool call when the reply holds one and a stop otherwise.
     /// Off, such a stream is truncated.
@@ -454,6 +458,7 @@ impl Quirks {
             supports_image_tool_results: false,
             later_system: crate::completion::LaterSystem::InPlace,
             stream_include_usage: true,
+            requires_done: false,
             done_without_finish_reason: false,
             output_cap: OutputCap::Legacy,
             native_finish_reason: false,
@@ -483,6 +488,13 @@ impl Quirks {
             responses: ResponsesQuirks::openai(),
             catalog_priced: true,
         }
+    }
+
+    /// These quirks for a server that ends every stream with `[DONE]`: one
+    /// that stops without it is truncated, also after a finish reason.
+    pub const fn requiring_done(mut self) -> Self {
+        self.requires_done = true;
+        self
     }
 
     /// These quirks without the streamed usage chunk: a streaming request

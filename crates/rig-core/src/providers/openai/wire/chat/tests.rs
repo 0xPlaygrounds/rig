@@ -227,6 +227,32 @@ async fn the_done_sentinel_without_a_finish_fails() {
     assert!(matches!(res, Err(ProviderError::Truncated)));
 }
 
+/// A stream may go on after its finish reason, so where a server always sends
+/// `[DONE]` a dialect can ask for it: a stream that stops before is cut.
+#[tokio::test]
+async fn a_dialect_can_require_the_done_sentinel() {
+    use crate::providers::openai::wire::{Dialect, Quirks};
+    const FINISH: &str = "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+    const USAGE: &str = "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4,\"total_tokens\":7}}\n\n";
+    let strict = || {
+        let dialect = Dialect::gateway("acme", "https://api.acme.test/v1", "ACME_API_KEY")
+            .with_quirks(Quirks::openai().requiring_done());
+        OpenAIConfig::new("k").with_dialect(&dialect).chat("m")
+    };
+    for (sent, ends) in [
+        (format!("{HI_CHUNK}{FINISH}"), false),
+        (format!("{HI_CHUNK}{FINISH}{USAGE}"), false),
+        (format!("{HI_CHUNK}{FINISH}{USAGE}data: [DONE]\n\n"), true),
+    ] {
+        let (_, lenient) = drain_stream(wire(), Bytes::from(sent.clone())).await;
+        assert_eq!(lenient.expect("ends at its reason").text(), "hi");
+        match drain_stream(strict(), Bytes::from(sent)).await.1 {
+            Ok(reply) => assert!(ends && reply.usage.total_tokens == Some(7), "{reply:?}"),
+            Err(error) => assert!(!ends && matches!(error, ProviderError::Truncated)),
+        }
+    }
+}
+
 #[tokio::test]
 async fn done_sentinel_and_lenient_quirk_stream_behavior() {
     const TEXT_DONE: &str = concat!(
