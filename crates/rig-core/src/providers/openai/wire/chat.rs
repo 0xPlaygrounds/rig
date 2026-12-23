@@ -1514,6 +1514,14 @@ impl ChatDecoder {
         self.end_message(out)
     }
 
+    /// End a stream that sends no more, unless it gave no finish reason.
+    fn stopped(&mut self, out: Out<'_, Completion>) -> Result<Flow, ProviderError> {
+        if self.finish.is_none() {
+            return Err(ProviderError::Truncated);
+        }
+        self.end(out)
+    }
+
     fn end_message(&mut self, mut out: Out<'_, Completion>) -> Result<Flow, ProviderError> {
         self.close_writing(&mut out)?;
         self.close_reasoning(&mut out)?;
@@ -1672,7 +1680,7 @@ impl Decoder<Completion> for ChatDecoder {
                         FinishReason::ToolCalls
                     });
                 }
-                self.eof(out)
+                self.stopped(out)
             }
             // A bare string is the whole answer, ended: pi's stop for a
             // reply that names no reason.
@@ -1691,12 +1699,13 @@ impl Decoder<Completion> for ChatDecoder {
     }
 
     /// A stream that stops after a finish reason without `[DONE]` still
-    /// ended: some dialects (Perplexity) never send the sentinel.
+    /// ended, unless the dialect [requires it](Quirks::requires_done): some
+    /// (Perplexity) never send the sentinel.
     fn eof(&mut self, out: Out<'_, Completion>) -> Result<Flow, ProviderError> {
-        if self.finish.is_none() {
+        if self.quirks.requires_done {
             return Err(ProviderError::Truncated);
         }
-        self.end(out)
+        self.stopped(out)
     }
 }
 
