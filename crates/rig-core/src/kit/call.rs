@@ -87,12 +87,10 @@ pub struct Law {
     pub id: &'static str,
     /// What it says.
     pub says: &'static str,
-    /// Reads one fact at a time.
-    reads: fn(&mut Seen, &Fact) -> Step,
+    /// Reads one fact at a time: whether it put the law to the test, or why it
+    /// breaks the law.
+    reads: fn(&mut Seen, &Fact) -> Result<bool, String>,
 }
-
-/// Whether a fact put a law to the test, or why it breaks the law.
-type Step = Result<bool, String>;
 
 impl Timeline {
     /// The session told `event` at `at`.
