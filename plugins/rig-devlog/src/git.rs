@@ -429,7 +429,7 @@ impl GitStore {
     /// Writes `devlog.md` and `state.json` to `self.ref_name` using pure Git plumbing and pushes
     /// to `self.remote` when configured.
     pub fn save_to_ref(
-        &self,
+        &mut self,
         launcher: &Launcher,
         state: &DevlogState,
         wip: Option<&str>,
@@ -461,28 +461,32 @@ impl GitStore {
             devlog: Some(commit.clone()),
             wip: wip.map(str::to_owned),
         };
-        let remote = self.active_remote(git);
-        let publish = || {
-            self.update_local(git, &self.observed, &next)?;
-            match (remote, &self.remote_at_load) {
-                (Some(name), Some(expected)) => self.push_pair(git, name, expected, &next),
-                _ if self.remote.is_none() => Ok(()),
-                _ => Err(GitError::CommandFailed {
-                    args: "push".into(),
-                    stderr: "the configured remote or its startup ref versions are unavailable"
-                        .into(),
-                }),
-            }
-        };
-        if let Err(err) = publish() {
+        let remote = self.active_remote(git).map(str::to_owned);
+        let local = self.update_local(git, &self.observed, &next);
+        if local.is_ok() {
+            self.observed = next.clone();
+        }
+        let publish = local.and_then(|()| match (remote.as_deref(), &self.remote_at_load) {
+            (Some(name), Some(expected)) => self.push_pair(git, name, expected, &next),
+            _ if self.remote.is_none() => Ok(()),
+            _ => Err(GitError::CommandFailed {
+                args: "push".into(),
+                stderr: "the configured remote or its startup ref versions are unavailable".into(),
+            }),
+        });
+        if let Err(err) = publish {
             let refs = git.retain(&next)?;
             let location = remote
+                .as_deref()
                 .filter(|name| git.publish_recovery(name, &refs).is_ok())
                 .map_or_else(|| self.repo.display().to_string(), str::to_owned);
             return Err(GitError::Handoff {
                 recovery: format!("{location}: {}", refs.join(" ")),
                 detail: err.to_string(),
             });
+        }
+        if remote.is_some() {
+            self.remote_at_load = Some(next);
         }
         Ok(SavedDevlog {
             url: self.blob_url(git, &commit),

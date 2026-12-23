@@ -339,7 +339,7 @@ pub(crate) async fn run_with_wake(
         }
         None => None,
     };
-    let (mut sender, started, unanswered) = match start(&config, &http, &redactor).await {
+    let (mut sender, mut started, unanswered) = match start(&config, &http, &redactor).await {
         Ok(started) => started,
         Err(why) => {
             warn!("{}", redactor.text(&refused(&why)));
@@ -358,6 +358,7 @@ pub(crate) async fn run_with_wake(
     if let Some(url) = &started.url {
         eprintln!("Linear agent session: {url}");
     }
+    started.listening = listener.is_some();
     tell_app(&told, wake.as_ref(), Told::Started(started)).await;
     let has_unanswered_prompt = unanswered
         .iter()

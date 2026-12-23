@@ -23,19 +23,21 @@ use std::time::Duration;
 use async_channel::{Receiver, Sender};
 use bevy_log::warn;
 use rig_basics::models::ModelLabel;
-use rig_basics::print::InitialPrompt;
+use rig_basics::print::{HeadlessTurnEnded, InitialPrompt};
 use rig_basics::redact::{RecordRedactSystems, RedactPlugin};
 use rig_core::effect::{Answered, EffectKind, EffectRecord};
 use rig_core::tool::{ToolExecutionError, ToolOutput};
+use rig_harness::clock::{Due, WakeAt};
 use rig_harness::prelude::*;
 use rig_harness::rig_ecs::StopTurnsOnExit;
 use rig_harness::rig_ecs::agent::ToolAccess;
 use rig_harness::rig_ecs::model::ModelChoice;
-use rig_harness::run::{AppRunExt, RunStartSystems, Starting};
+use rig_harness::run::{AppRunExt, KeepRunning, RunStartSystems, Starting};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
 pub use crate::plan::PlanStep;
+use rig_basics::external_session::SessionInputWait;
 pub use rig_basics::external_session::{
     ExternalSession, OutcomeKind, PlanItem, PlanStatus, ReportedOutcome, SessionCloseSystems,
     SessionLink, SessionPlan,
@@ -84,6 +86,9 @@ pub const PLAN_ENV: &str = "RIG_LINEAR_PLAN";
 /// The variable naming the address of the webhook port, which replaces
 /// `[linear] listen`.
 pub const LISTEN_ENV: &str = "RIG_LINEAR_LISTEN";
+
+/// Seconds to keep listening after `needs_input`. Zero disables the wait.
+pub const WAIT_FOR_INPUT_ENV: &str = "RIG_LINEAR_WAIT_FOR_INPUT_SECS";
 
 /// Variable enabling or disabling `<issue>` pre-fetch (`1`/`true` vs `0`/`false`).
 pub const PREFETCH_ENV: &str = "RIG_LINEAR_PREFETCH";
@@ -168,8 +173,8 @@ const SPACING: Duration = Duration::from_secs(1);
 /// What the outcome tool says to the model.
 const OUTCOME_DESCRIPTION: &str = "End the run by reporting its outcome on the Linear issue \
 it is shown on. `status` is `done` when the task is complete, `gave_up` when it cannot be \
-completed, `needs_input` when a person must answer first. `summary` is posted as written, in \
-Markdown, for the people watching the issue: what was done or why not, and what is needed from \
+completed, `needs_input` when further input is required to continue. `summary` is posted as \
+written, in Markdown, for the people watching the issue: what was done or why not, and what is needed from \
 them. With `needs_input`, `options` may list short clickable choices for them to pick from. \
 Call it once, as the last thing you do.";
 
@@ -192,6 +197,9 @@ pub struct LinearSettings {
     /// session's `prompted` webhooks, for a person's message or stop, unless
     /// [`LISTEN_ENV`] names one; none by default.
     pub listen: Option<String>,
+    /// How long to wait for a reply after `needs_input`, when listening.
+    /// Zero by default. [`WAIT_FOR_INPUT_ENV`] overrides this setting.
+    pub wait_for_input_secs: u32,
     /// The scopes the client credentials ask for, comma-separated;
     /// [`DEFAULT_SCOPE`] by default.
     pub scope: String,
@@ -225,6 +233,7 @@ impl Default for LinearSettings {
             api_url: DEFAULT_API_URL.to_owned(),
             heartbeat_minutes: 10,
             listen: None,
+            wait_for_input_secs: 0,
             scope: DEFAULT_SCOPE.to_owned(),
             plan: Vec::new(),
             prefetch_issue: true,
@@ -267,6 +276,7 @@ struct Setup {
     require_outcome: bool,
     done_state: Option<String>,
     pull_request_state: Option<String>,
+    wait_for_input: Duration,
 }
 
 /// The Linear agent session id saved with this rig session, so a reload
@@ -334,6 +344,9 @@ struct Linear {
     issue_section: Option<String>,
     /// Frozen prior elicitation body shown in `<linear>` when resuming.
     last_elicitation: Option<String>,
+    listening: bool,
+    wait_for_input: Duration,
+    input_wait: Option<Entity>,
 }
 
 impl Linear {
@@ -370,6 +383,9 @@ impl Linear {
             reported_done: false,
             issue_section: None,
             last_elicitation: None,
+            listening: false,
+            wait_for_input: setup.wait_for_input,
+            input_wait: None,
         }
     }
 
@@ -418,6 +434,24 @@ impl Linear {
             self.queue(Job::Activity(activity));
             self.update_plan(|plan| plan.end(outcome));
             self.reported = true;
+        }
+    }
+
+    fn clear_input_wait(&mut self, commands: &mut Commands) -> bool {
+        if let Some(wait) = self.input_wait.take() {
+            commands.entity(wait).despawn();
+            return true;
+        }
+        false
+    }
+
+    /// A reply ends the wait for input, running or ran out: the
+    /// `needs_input` it answers is spent, and the run may report again.
+    fn resume(&mut self, reported: Option<&ReportedOutcome>, commands: &mut Commands) {
+        let asked = reported.is_some_and(|outcome| outcome.status == OutcomeKind::NeedsInput);
+        if self.clear_input_wait(commands) || asked {
+            self.reported = false;
+            commands.remove_resource::<ReportedOutcome>();
         }
     }
 
@@ -531,7 +565,10 @@ impl Plugin for LinearPlugin {
                 Target::Session(_) | Target::Saved(_) => None,
             },
         };
-        if setup.config.prefetch_issue {
+        // A `needs_input` reported before the webhook port opens would not
+        // wait for the reply, so a run that waits holds its start until then.
+        let waits = setup.config.listen.is_some() && !setup.wait_for_input.is_zero();
+        if setup.config.prefetch_issue || waits {
             app.run_after_start();
             app.world_mut()
                 .spawn((Name::new("linear"), LinearStarting, Starting));
@@ -546,12 +583,15 @@ impl Plugin for LinearPlugin {
             )
             .add_observer(publish_link)
             .add_observer(turn_started)
+            .add_observer(resume_on_input)
+            .add_observer(checkpoint_input_wait)
             .configure_sets(Last, SessionCloseSystems.after(RecordRedactSystems))
             .add_systems(Startup, start)
             .add_systems(
                 Update,
                 (
                     take_told,
+                    expire_input_wait,
                     sync_section,
                     sync_plan,
                     sync_model,
@@ -690,6 +730,9 @@ fn configure(
         given(env(PULL_REQUEST_STATE_ENV)).or_else(|| given(settings.pull_request_state.clone()));
     let protected_states =
         csv_env_or_setting(PROTECTED_STATES_ENV, env, &settings.protected_states);
+    let wait_for_input = given(env(WAIT_FOR_INPUT_ENV))
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(settings.wait_for_input_secs);
     Some(Setup {
         config: Config {
             api_url: settings.api_url.clone(),
@@ -713,6 +756,7 @@ fn configure(
         require_outcome,
         done_state,
         pull_request_state,
+        wait_for_input: Duration::from_secs(u64::from(wait_for_input)),
     })
 }
 
@@ -784,7 +828,7 @@ fn section_with_elicitation(
 ) -> String {
     let mut text = section(issue, can_report_outcome);
     if let Some(question) = last_elicitation.map(str::trim).filter(|q| !q.is_empty()) {
-        text.push_str("\n\nYour previous question on this session (awaiting the user's reply):\n");
+        text.push_str("\n\nYour previous question on this session (awaiting a reply):\n");
         text.push_str(question);
     }
     text
@@ -975,6 +1019,7 @@ fn take_told(
     mut external: Option<ResMut<ExternalSession>>,
     agents: MainAgentQuery,
     starting: Query<Entity, With<LinearStarting>>,
+    reported: Option<Res<ReportedOutcome>>,
     mut commands: Commands,
 ) {
     while let Ok(told) = linear.told.try_recv() {
@@ -991,6 +1036,7 @@ fn take_told(
                 let quoted = quote(&body, &linear.redactor);
                 let ack = match main_agent(&agents) {
                     Some(agent) => {
+                        linear.resume(reported.as_deref(), &mut commands);
                         let title = format!("{} on Linear", by.as_deref().unwrap_or("a person"));
                         let author = Author::plugin(ORIGIN).titled(title);
                         let message = Deliver::new(agent, body, DeliveryMode::Steer);
@@ -1003,6 +1049,29 @@ fn take_told(
             }
             Told::Stop { by } => linear.stop(by.as_deref(), &mut commands),
         }
+    }
+}
+
+fn expire_input_wait(
+    mut linear: ResMut<Linear>,
+    due: Query<(), With<Due>>,
+    mut commands: Commands,
+) {
+    if linear.input_wait.is_some_and(|wait| due.contains(wait)) {
+        linear.clear_input_wait(&mut commands);
+    }
+}
+
+fn checkpoint_input_wait(
+    ended: On<HeadlessTurnEnded>,
+    agents: MainAgentQuery,
+    linear: Res<Linear>,
+    mut commands: Commands,
+) {
+    if main_agent(&agents) == Some(ended.agent)
+        && let Some(wait) = linear.input_wait
+    {
+        commands.entity(wait).try_insert(SessionInputWait);
     }
 }
 
@@ -1058,6 +1127,7 @@ impl Linear {
         external: Option<&mut ExternalSession>,
         commands: &mut Commands,
     ) {
+        self.listening = started.listening;
         if let Some(token) = started.exchanged_token.as_deref() {
             self.redactor.add(token.to_owned());
         }
@@ -1093,6 +1163,25 @@ fn publish_link(
         return;
     }
     linear.queue(Job::Links(vec![link.clone()]));
+}
+
+/// The main agent takes in a message that carries its work on, from
+/// Linear or from anywhere else, such as JSON stdin: the wait for input
+/// ends.
+fn resume_on_input(
+    accepted: On<Add<rig_harness::rig_ecs::prelude::Started>>,
+    messages: Query<(&Incoming, &ForAgent)>,
+    agents: MainAgentQuery,
+    reported: Option<Res<ReportedOutcome>>,
+    mut linear: ResMut<Linear>,
+    mut commands: Commands,
+) {
+    if let Ok((message, &ForAgent(agent))) = messages.get(accepted.entity)
+        && message.mode != DeliveryMode::Inform
+        && main_agent(&agents) == Some(agent)
+    {
+        linear.resume(reported.as_deref(), &mut commands);
+    }
 }
 
 /// A turn of the main agent starts: what it does shows again, and it may
@@ -1168,6 +1257,17 @@ fn report_outcome(
             summary: linear.redactor.text(summary),
             options,
         });
+        linear.clear_input_wait(&mut commands);
+        if called.args.status == OutcomeKind::NeedsInput
+            && linear.listening
+            && !linear.wait_for_input.is_zero()
+        {
+            linear.input_wait = Some(
+                commands
+                    .spawn((KeepRunning, WakeAt::after(linear.wait_for_input)))
+                    .id(),
+            );
+        }
         // Transition to needs_input_state before posting the elicitation so a
         // fast human reply between the two writes sees it and resumes cleanly.
         if matches!(called.args.status, OutcomeKind::NeedsInput)

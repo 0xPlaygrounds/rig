@@ -234,6 +234,8 @@ pub(crate) struct Started {
     pub(crate) last_elicitation: Option<String>,
     /// Exchanged client-credentials access token to add to `Linear.redactor`.
     pub(crate) exchanged_token: Option<String>,
+    /// Whether the app can receive new prompts over the webhook listener.
+    pub(crate) listening: bool,
 }
 
 /// The opening event and the inputs to the sender's catch-up decision.

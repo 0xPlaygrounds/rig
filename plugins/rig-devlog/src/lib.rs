@@ -22,7 +22,8 @@ use std::path::{Path, PathBuf};
 use bevy_log::{info, warn};
 use chrono::Utc;
 use rig_basics::external_session::{
-    ExternalSession, OutcomeKind, ReportedOutcome, SessionCloseSystems, SessionLink, SessionPlan,
+    ExternalSession, OutcomeKind, ReportedOutcome, SessionCloseSystems, SessionInputWait,
+    SessionLink, SessionPlan,
 };
 use rig_basics::redact::{RecordRedactSystems, RedactPlugin};
 use rig_core::completion::AssistantContent;
@@ -127,6 +128,7 @@ pub(crate) struct DevlogRuntime {
     /// The cold-start section is a snapshot, never regenerated after removal.
     prompt_attached: bool,
     saved_on_exit: bool,
+    checkpoint: Option<WaitCheckpoint>,
     pub(crate) restore_status: RestoreStatus,
     pub(crate) state: DevlogState,
     pub(crate) current_run_summary: Option<String>,
@@ -134,6 +136,11 @@ pub(crate) struct DevlogRuntime {
     pub(crate) files_modified: Vec<String>,
     pub(crate) commands: Vec<CommandRecord>,
     pub(crate) last_assistant_reply: Option<String>,
+}
+
+struct WaitCheckpoint {
+    wait: Entity,
+    saved: bool,
 }
 
 /// Effects can arrive while waiting for an issue. Only a loaded store accepts edits.
@@ -209,11 +216,7 @@ impl Plugin for DevlogPlugin {
         )
         .add_systems(
             Last,
-            (
-                observe_effects,
-                save_on_exit.run_if(on_message::<AppExit>),
-                ApplyDeferred,
-            )
+            (observe_effects, save_handoff, ApplyDeferred)
                 .chain()
                 .in_set(DevlogSaveSystems),
         );
@@ -535,8 +538,9 @@ fn ingest_effect(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn save_on_exit(
+fn save_handoff(
     mut exits: MessageReader<AppExit>,
+    waiting: Query<Entity, With<SessionInputWait>>,
     secrets: Option<Res<Secrets>>,
     reported: Option<Res<ReportedOutcome>>,
     external: Option<Res<ExternalSession>>,
@@ -545,18 +549,27 @@ fn save_on_exit(
     mut runtime: ResMut<DevlogRuntime>,
     mut commands: Commands,
 ) {
-    let Some(last_exit) = exits.read().last() else {
-        return;
-    };
+    let last_exit = exits.read().last();
     if runtime.saved_on_exit {
         return;
     }
-
-    let runtime = &mut *runtime;
-    let Some(store) = runtime.persistence.store() else {
+    let wait = waiting.iter().next();
+    if !reported
+        .as_ref()
+        .is_some_and(|outcome| outcome.status == OutcomeKind::NeedsInput)
+    {
+        runtime.checkpoint = None;
+    }
+    let previous = runtime
+        .checkpoint
+        .as_ref()
+        .filter(|checkpoint| wait.is_none_or(|wait| wait == checkpoint.wait));
+    let exiting = last_exit.is_some();
+    if previous.is_some_and(|checkpoint| checkpoint.saved)
+        || (!exiting && (wait.is_none() || previous.is_some()))
+    {
         return;
-    };
-    runtime.saved_on_exit = true;
+    }
 
     let launcher = processes
         .as_deref()
@@ -565,11 +578,25 @@ fn save_on_exit(
     let exit_reason = reason_res
         .as_deref()
         .cloned()
-        .unwrap_or_else(|| ExitReason::of(last_exit));
+        .or_else(|| last_exit.map(ExitReason::of))
+        .unwrap_or(ExitReason::Quit);
     let secrets = secrets.as_deref();
+    let save_failure = |message: String| {
+        if exiting {
+            handoff_failure(&message, secrets);
+        } else {
+            warn!("devlog: {}", scrub_text(&message, secrets));
+        }
+    };
 
+    let runtime = &mut *runtime;
     let (outcome, summary, options) =
         resolve_run_outcome(reported.as_deref(), &exit_reason, runtime);
+    let Persistence::Ready(store) = &mut runtime.persistence else {
+        return;
+    };
+    runtime.saved_on_exit = exiting;
+    runtime.checkpoint = wait.map(|wait| WaitCheckpoint { wait, saved: false });
 
     let preserve_checkout = matches!(
         runtime.restore_status,
@@ -596,10 +623,10 @@ fn save_on_exit(
             Ok(Some(saved)) => (Some(saved.commit), saved.skipped_files),
             Ok(None) => (None, Vec::new()),
             Err(err) => {
-                handoff_failure(
-                    &format!("unable to capture WIP for {}: {err}", store.ref_name),
-                    secrets,
-                );
+                save_failure(format!(
+                    "unable to capture WIP for {}: {err}",
+                    store.ref_name
+                ));
                 return;
             }
         }
@@ -635,6 +662,11 @@ fn save_on_exit(
 
     match store.save_to_ref(&launcher, &runtime.state, wip.as_deref()) {
         Ok(saved) => {
+            if let Some(checkpoint) = runtime.checkpoint.as_mut() {
+                checkpoint.saved = true;
+            }
+            runtime.current_run_summary = None;
+            runtime.last_assistant_reply = None;
             if let Some(url) = saved.url {
                 let redacted_url = scrub_text(&url, secrets);
                 commands.spawn((
@@ -644,10 +676,12 @@ fn save_on_exit(
             }
         }
         Err(err) => {
-            handoff_failure(
-                &format!("could not publish {}: {err}", store.ref_name),
-                secrets,
-            );
+            if let Some(entry) = runtime.state.runs.pop() {
+                runtime.files_read = entry.files_read;
+                runtime.files_modified = entry.files_modified;
+                runtime.commands = entry.commands;
+            }
+            save_failure(format!("could not publish {}: {err}", store.ref_name));
         }
     }
 }
