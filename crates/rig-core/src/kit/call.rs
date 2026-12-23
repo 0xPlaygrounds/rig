@@ -8,11 +8,17 @@
 //! use rig_core::live::{LiveEvent, ReplyEndReason, ReplyStatus};
 //!
 //! let mut call = Timeline::default();
+//! call.told(Duration::ZERO, LiveEvent::Ready {
+//!     session: None,
+//!     model: "voice".into(),
+//!     input: None,
+//!     output: None,
+//! });
 //! call.told(Duration::ZERO, LiveEvent::ReplyStarted { reply: 1 });
 //! let (status, why) = (ReplyStatus::Completed, ReplyEndReason::Provider);
 //! call.told(Duration::ZERO, LiveEvent::ReplyEnded { reply: 2, status, why });
-//! let broken: Vec<_> = call.judge().filter(|(_, verdict)| verdict.is_broken()).collect();
-//! assert_eq!(broken.len(), 1);
+//! let broken = call.judge().filter(|(_, verdict)| verdict.is_broken());
+//! assert_eq!(broken.map(|(law, _)| law.id).collect::<Vec<_>>(), ["reply-closes"]);
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet};
