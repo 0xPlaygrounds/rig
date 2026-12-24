@@ -5220,3 +5220,69 @@ fn a_provider_that_answers_sound_with_nothing_ends_the_session() {
     bench.media(sound());
     lives(&mut bench, limit * 99);
 }
+
+/// The provider drops a result that comes while the person speaks. The app that marks
+/// their speech has it wait for the answer to them.
+#[test]
+fn a_result_waits_for_the_answer_where_the_app_marks_speech() {
+    let delegated =
+        || json!({"type":"session.delegation.created","delegation":{"id":"d1","target":"client"}});
+    let frames = |byte: u8, count: usize| {
+        (0..count).map(move |_| {
+            let sound = encode(&[byte; 4_800]);
+            json!({"type":"session.output_audio.delta","delta":sound})
+        })
+    };
+    let given = |bench: &Bench<GptLive>| {
+        let sent = bench.sent();
+        let of = |frame: &&Value| text(frame, "/type") == "session.commentary.append";
+        sent.iter().filter(of).count()
+    };
+    let pass = |bench: &mut Bench<GptLive>, time: u64| {
+        bench.clock.advance(Duration::from_secs(time));
+        let _turned = bench.turn();
+    };
+    let called = |marks: &[Activity]| {
+        let mut bench = ready();
+        bench.read([delegated()]);
+        for activity in marks {
+            mark(&mut bench, *activity);
+        }
+        bench.control(tool_result(1, "d1", "18"));
+        bench
+    };
+    assert_eq!(given(&called(&[])), 1, "nobody marks anything");
+    let mut bench = called(&[Activity::Started]);
+    let told = bench.told();
+    let ended = |event: &LiveEvent<GptLiveEvent>| matches!(event, LiveEvent::ToolCallEnded { .. });
+    assert!(!told.iter().any(ended), "{told:?}");
+    assert_unknown_result(&mut bench, 1, "d1", "19");
+    // What it still says over them answers nothing.
+    bench.read(frames(1, 2).chain(frames(0, 6)));
+    assert_eq!(given(&bench), 0);
+    mark(&mut bench, Activity::Ended);
+    bench.read(
+        frames(1, 2)
+            .chain(frames(0, 3))
+            .chain(frames(1, 2))
+            .chain(frames(0, 4)),
+    );
+    assert_eq!(given(&bench), 0, "it has not paused for long");
+    bench.read(frames(0, 1));
+    assert_eq!(given(&bench), 1);
+    let told = bench.told();
+    assert_eq!(told.iter().filter(|event| ended(event)).count(), 1);
+    pass(&mut bench, 60);
+    let late = |event: &LiveEvent<GptLiveEvent>| matches!(event, LiveEvent::Refused { .. });
+    assert!(!bench.told().iter().any(late), "its receipt is in no hurry");
+
+    // Nothing answers a cough, and a detector that died vouches for nothing.
+    let mut bench = called(&[Activity::Started, Activity::Ended]);
+    pass(&mut bench, 4);
+    assert_eq!(given(&bench), 0);
+    pass(&mut bench, 1);
+    assert_eq!(given(&bench), 1);
+    let mut bench = called(&[Activity::Started]);
+    mark(&mut bench, Activity::Stopped);
+    assert_eq!(given(&bench), 1);
+}

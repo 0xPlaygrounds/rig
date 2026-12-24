@@ -61,14 +61,14 @@ use crate::http_client::{NoBody, Request};
 #[cfg(test)]
 use crate::live::encode;
 use crate::live::{
-    Answer, AudioFormat, AudioRoute, CallClosed, Caller, CommandId, CommandIds, CutSupport,
-    ErrorClass, ErrorMatch, ErrorPolicy, FilterTranscript, FilteredFragment, InputTrack,
-    InputTrackState, LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent, LiveInput,
-    LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband, LiveSocket,
-    LiveWire, Offer, RawFrame, Receipt, Receipts, Replies, ReplyBoundary, ReplyEndReason,
-    ReplyStatus, SetupError, SilenceLevel, Stop, TrackAt, TranscriptFilter, UtteranceTracker,
-    Utterances, Voice, closed, contains_token, decode, encode_audio_frame, parse_object, readable,
-    remember_bounded, send, send_mic_frame_until, text,
+    Activity, Answer, AudioFormat, AudioRoute, CallClosed, Caller, CommandId, CommandIds,
+    CutSupport, ErrorClass, ErrorMatch, ErrorPolicy, FilterTranscript, FilteredFragment, Floor,
+    InputTrack, InputTrackState, LiveCapabilities, LiveChannel, LiveControl, LiveError, LiveEvent,
+    LiveInput, LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband,
+    LiveSocket, LiveWire, Offer, RawFrame, Receipt, Receipts, Replies, ReplyBoundary,
+    ReplyEndReason, ReplyStatus, SetupError, SilenceLevel, Stop, TrackAt, TranscriptFilter,
+    UtteranceTracker, Utterances, Voice, closed, contains_token, decode, encode_audio_frame,
+    parse_object, readable, remember_bounded, send, send_mic_frame_until, text,
 };
 use crate::providers::internal::object;
 use crate::session::{Input, Machine, Tx};
@@ -348,6 +348,11 @@ pub struct GptLive<W = LiveSocket> {
     heard_to_ms: Option<u64>,
     /// Whether the last sounded reply crossed `boundary.substantive_after`.
     substantive_fired: bool,
+    /// What the person said, where the app marks their speech: this wire tells nothing
+    /// of it in time.
+    floor: Floor,
+    /// The tool results that wait for it: each call, and its message.
+    held: Vec<(String, String)>,
     /// When the provider's last event is due, once a close was sent.
     closing: Option<Duration>,
     /// How long the provider may send nothing after it was sent sound.
@@ -587,6 +592,8 @@ impl<W: LiveWire> GptLive<W> {
             speech: Speech::default(),
             heard_to_ms: None,
             substantive_fired: false,
+            floor: Floor::default(),
+            held: Vec::new(),
             closing: None,
             silent_timeout: None,
             silent: None,
@@ -915,6 +922,7 @@ impl<W: LiveWire> Machine for GptLive<W> {
     fn deadline(&self) -> Option<Duration> {
         [
             self.closing,
+            self.floor.until().filter(|_| !self.held.is_empty()),
             self.stalls(),
             self.receipts.next_deadline(),
             self.input_track.deadline().filter(|_| self.sends_audio()),
@@ -929,6 +937,21 @@ impl<W: LiveWire> Machine for GptLive<W> {
 }
 
 impl<W: LiveWire> GptLive<W> {
+    /// Send the results that waited, once nothing the person said is unanswered.
+    fn give(&mut self, out: &mut Tx<W, LiveEvent<GptLiveEvent>>) -> Result<(), ProviderError> {
+        if !self.floor.is_free() {
+            return Ok(());
+        }
+        for (call, frame) in std::mem::take(&mut self.held) {
+            if self.replies.given(&call) {
+                out.send(LiveLane::Control, frame)?;
+                self.replies.queued(&call, out)?;
+                self.maybe_release_held_reply(out)?;
+            }
+        }
+        Ok(())
+    }
+
     /// When the provider will have been silent for too long.
     fn stalls(&self) -> Option<Duration> {
         let silent = self.silent.filter(|_| self.sends_audio())?;
@@ -1001,6 +1024,10 @@ impl<W: LiveWire> GptLive<W> {
             }
             Input::Tick => {
                 self.receipts.expire(now, out)?;
+                if self.floor.until().is_some_and(|at| now >= at) {
+                    self.floor.clear();
+                    self.give(out)?;
+                }
                 if self.sends_audio()
                     && let Some(frame) = self.input_track.on_tick(now)
                 {
@@ -2013,7 +2040,10 @@ impl<W: LiveWire> GptLive<W> {
         });
         let silent = self.replies.format.is_silent(&data, silence_level);
         let reply = match (self.replies.open(), silent) {
-            (None, true) => return Ok(()),
+            (None, true) => {
+                self.floor.said();
+                return self.give(out);
+            }
             (Some(reply), true) => reply,
             // What sounds after the provider heard the person is not the reply that was cut.
             (_, false) => self.speaking(self.speech.heard, out)?,
@@ -2026,6 +2056,12 @@ impl<W: LiveWire> GptLive<W> {
                 0
             }
         };
+        if !silent {
+            self.floor.answers();
+        } else if self.replies.format.duration(self.speech.quiet) >= CUT_PAUSE {
+            self.floor.said();
+            self.give(out)?;
+        }
         if !silent && self.speech.sounded.is_none() {
             self.speech.sounded = Some(0);
             let from = &mut self.speech.said_from_ms;
@@ -2072,9 +2108,10 @@ impl<W: LiveWire> GptLive<W> {
                 self.speech.held_for_backend = true;
             } else {
                 self.end(reply, ReplyEndReason::Silence, out)?;
+                self.floor.said();
             }
         }
-        Ok(())
+        self.give(out)
     }
 
     fn handle_error(
@@ -2198,6 +2235,16 @@ impl<W: LiveWire> GptLive<W> {
                 return Ok(());
             }
             Media(LiveMedia::Activity(activity)) => {
+                match activity {
+                    Activity::Started => self.floor.speaks(now),
+                    Activity::Ended | Activity::EndedAt(_) => self.floor.stopped(now),
+                    // It vouches for nothing any more.
+                    Activity::Stopped => {
+                        self.floor.clear();
+                        self.give(out)?;
+                    }
+                    Activity::Lagging { .. } => {}
+                }
                 if let Some(tracker) = self.utterances.as_mut() {
                     tracker.on_activity(self.input_track.position(), activity);
                     while let Some((text, why)) = tracker.pass_marks(now, self.input_track.sent()) {
@@ -2283,11 +2330,16 @@ impl<W: LiveWire> GptLive<W> {
         };
         let config = &self.config;
         let item = matches!(backend, Ok(true));
+        let holds = matches!(control, ToolResult { .. })
+            && matches!(backend, Ok(false))
+            && !self.floor.is_free();
         // Error-only ids must never evict commands waiting for an acknowledgment.
         let (table, deadline) = if item && !config.legacy {
             (&mut self.item_errors, None)
         } else {
-            (&mut self.receipts, self.options.receipt_deadline)
+            // One that is held may wait for longer than its receipt could take.
+            let deadline = self.options.receipt_deadline.filter(|_| !holds);
+            (&mut self.receipts, deadline)
         };
         let (wire, register) = table.prepare(&mut self.ids, command, now, deadline)?;
         let create = |out: &mut _, item: ResponseItem<'_>, kind| {
@@ -2310,6 +2362,23 @@ impl<W: LiveWire> GptLive<W> {
             Text(said) => create(out, ResponseItem::user(said), PendingKind::Text)?,
             Native(BackendItem(item)) => {
                 create(out, ResponseItem::Backend(&item), PendingKind::BackendItem)?
+            }
+            ToolResult {
+                reply,
+                call,
+                output,
+            } if holds => {
+                let event = ContextAppend {
+                    kind: context_channel_event(ContextChannel::Commentary),
+                    delegation_id: Some(Some(call.as_str())),
+                    content: &output,
+                };
+                let frame = serde_json::to_string(&config.command(&wire, event));
+                let frame = frame.map_err(|error| ProviderError::request(error.to_string()))?;
+                self.replies.name(reply, &call)?;
+                self.replies.answer(reply, &call, output)?;
+                self.held.push((call, frame));
+                PendingKind::Context(ContextChannel::Commentary)
             }
             ToolResult { call, output, .. } => {
                 let kind = if backend? {
