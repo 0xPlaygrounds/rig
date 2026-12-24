@@ -1029,7 +1029,8 @@ fn a_reconnected_machine_keeps_every_choice_and_no_call() {
 
 #[test]
 fn one_batch_answers_every_call_or_none() {
-    let mut bench = ready();
+    let mut bench = Bench::open(GeminiLive::new(setup()).with_resume("handle"));
+    bench.read([json!({"setupComplete": {}})]);
     bench.read([tool_call_msg("c1"), tool_call_msg("c2")]);
     let batch = |calls: &[(&str, Option<FunctionResponseScheduling>)]| {
         let results = calls.iter().map(|(call, scheduling)| GeminiToolResult {
@@ -1064,6 +1065,12 @@ fn one_batch_answers_every_call_or_none() {
         {"id": "c1", "name": "get_weather", "response": ok},
     ]);
     assert_eq!(answers(&bench), [json!({"functionResponses": rows})]);
+
+    // A session that resumed nothing never made the call: the provider would say nothing.
+    let mut fresh = ready();
+    fresh.native(batch(&[("earlier", None)]));
+    assert_eq!(fresh.told().iter().filter(|e| refused(e)).count(), 1);
+    assert!(answers(&fresh).is_empty());
 }
 
 /// A normal end is final. A link that just stopped may be resumed.

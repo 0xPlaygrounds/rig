@@ -138,7 +138,8 @@ pub enum GeminiCall {
         call: String,
     },
     /// One made on a connection this session resumed, by the tool's name. It
-    /// goes without an id, because this connection issued none.
+    /// goes without an id, because this connection issued none. Refused where this
+    /// session resumed nothing: the provider would ignore it.
     Resumed(String),
 }
 
@@ -1481,6 +1482,10 @@ impl GeminiLive {
         let mut held = Vec::with_capacity(results.len());
         for result in results {
             let (id, name) = match &result.call {
+                // The provider ignores a result for a call its session never made.
+                GeminiCall::Resumed(name) if self.resume.is_none() => {
+                    return Err(LiveError::UnknownCall(name.clone()).into());
+                }
                 GeminiCall::Resumed(name) => (None::<Cow<'_, str>>, name.into()),
                 GeminiCall::Waiting { reply, call } => {
                     let name = self.replies.name(*reply, call)?.to_owned();
