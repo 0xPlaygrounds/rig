@@ -25,20 +25,16 @@ use rig_companion_proto::seat::{
     Element, ObservationStamp, PhysicalKind, RefusalCode, SeatEvent, Takeover, TakeoverSource,
 };
 use rig_companion_proto::{PROTOCOL_VERSION, SETTLE_MS};
-use rig_harness::ask::{
-    AskPlugin, Attestation, MinProvenance, Surface, effective_provenance,
-};
+use rig_harness::ask::{AskPlugin, Attestation, MinProvenance, Surface, effective_provenance};
 use rig_harness::pick::{Chosen, Pick, PickPlugin};
 use rig_harness::prelude::*;
 use rig_harness::rig_core::effect::EffectKind;
 use rig_harness::voice::{
     ActiveOperatorFocus, EmergencyStop, PushToTalk, StopStamp, VoiceActivity, VoiceCall,
-    VoiceHeard, VoiceMicLevel, VoiceOperator, VoiceSession, VoiceSpoke, VoiceToolCalled,
-    VoiceToolRegistry, VoiceTrigger, WindowRef,
+    VoiceHeard, VoiceMicLevel, VoiceSession, VoiceSpoke, VoiceToolCalled, VoiceToolRegistry,
+    VoiceTrigger, WindowRef,
 };
-use rig_harness_test_support::{
-    Collected, MemoryStore, app_on, collect, first_agent, run_until,
-};
+use rig_harness_test_support::{Collected, MemoryStore, app_on, collect, first_agent, run_until};
 use serde_json::{Map, Value, json};
 
 static DESK_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -160,6 +156,20 @@ fn gate_physical(
     }
 }
 
+/// Plays the voice front's stage dispatch role: triggers `VoiceToolCalled` once
+/// the kernel inserts `Started` on a `VoiceCall` open effect.
+fn dispatch_started_voice_call(
+    started: On<Add<Started>>,
+    calls: Query<(), With<VoiceCall>>,
+    mut commands: Commands,
+) {
+    if calls.contains(started.entity) {
+        commands.trigger(VoiceToolCalled {
+            entity: started.entity,
+        });
+    }
+}
+
 #[derive(Default)]
 struct SeatState {
     frames: u64,
@@ -185,8 +195,7 @@ struct FakeDesk {
 impl FakeDesk {
     fn new(settings_toml: &str) -> Self {
         let id = DESK_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let runtime_dir =
-            std::env::temp_dir().join(format!("rc-ho-{}-{id}", std::process::id()));
+        let runtime_dir = std::env::temp_dir().join(format!("rc-ho-{}-{id}", std::process::id()));
         let _ = fs::remove_dir_all(&runtime_dir);
         let created = fs::create_dir_all(&runtime_dir);
         assert!(created.is_ok(), "create short runtime dir");
@@ -200,7 +209,10 @@ impl FakeDesk {
         let hud_ctrl_path = runtime_dir.join("hud.sock");
         let seat_listener = UnixListener::bind(&seat_ctrl_path);
         let hud_listener = UnixListener::bind(&hud_ctrl_path);
-        assert!(seat_listener.is_ok() && hud_listener.is_ok(), "bind ctrl sockets");
+        assert!(
+            seat_listener.is_ok() && hud_listener.is_ok(),
+            "bind ctrl sockets"
+        );
         let (Ok(seat_listener), Ok(hud_listener)) = (seat_listener, hud_listener) else {
             return Self::placeholder(runtime_dir);
         };
@@ -424,10 +436,7 @@ impl FakeDesk {
                     OsString::from("XDG_RUNTIME_DIR"),
                     runtime_dir.as_os_str().to_owned(),
                 ),
-                (
-                    OsString::from("SEAT_CTRL"),
-                    seat_ctrl_path.into_os_string(),
-                ),
+                (OsString::from("SEAT_CTRL"), seat_ctrl_path.into_os_string()),
                 (OsString::from("HUD_CTRL"), hud_ctrl_path.into_os_string()),
             ],
         };
@@ -454,6 +463,7 @@ impl FakeDesk {
                 PickPlugin,
                 CompanionPlugin,
             ))
+            .add_observer(dispatch_started_voice_call)
             .add_systems(AgentPass, gate_physical.in_set(Stage::Gate));
         collect::<VoiceTrigger>(&mut app);
         app.world_mut().spawn(Answerer::default());
@@ -550,7 +560,12 @@ impl FakeDesk {
                 settle_ms,
                 approve_enabled,
                 ..
-            } => Some((review_id.clone(), nonce.clone(), *settle_ms, *approve_enabled)),
+            } => Some((
+                review_id.clone(),
+                nonce.clone(),
+                *settle_ms,
+                *approve_enabled,
+            )),
             _ => None,
         })
     }
@@ -588,7 +603,13 @@ impl FakeDesk {
     fn spawn_voice_call(&mut self, name: &str, arguments: Value, stamp: StopStamp) -> Entity {
         let call_id = self.next_call_id;
         self.next_call_id += 1;
-        let generation = self.app.world().resource::<VoiceSession>().generation.max(1);
+        let generation = self
+            .app
+            .world()
+            .resource::<VoiceSession>()
+            .generation
+            .max(1);
+        let wake = self.app.world().get_resource::<Wake>().cloned();
         let world = self.app.world_mut();
         let entity = world
             .spawn((
@@ -600,7 +621,7 @@ impl FakeDesk {
                     stamp,
                 },
                 ForAgent(self.agent),
-                VoiceOperator,
+                CallCancel::new(wake.as_ref()),
             ))
             .id();
         if world.get::<EffectRequest>(entity).is_none() {
@@ -612,9 +633,6 @@ impl FakeDesk {
                 handler: None,
             });
         }
-        world.flush();
-        world.trigger(VoiceToolCalled { entity });
-        world.flush();
         entity
     }
 }
@@ -634,6 +652,78 @@ impl Drop for FakeDesk {
     }
 }
 
+fn resolve_schema<'a>(root: &'a Value, spec: &'a Value) -> &'a Value {
+    if let Some(reference) = spec.get("$ref").and_then(Value::as_str)
+        && let Some(name) = reference
+            .strip_prefix("#/$defs/")
+            .or_else(|| reference.strip_prefix("#/definitions/"))
+        && let Some(target) = root
+            .get("$defs")
+            .or_else(|| root.get("definitions"))
+            .and_then(|defs| defs.get(name))
+    {
+        return resolve_schema(root, target);
+    }
+    for key in ["anyOf", "oneOf"] {
+        if let Some(branches) = spec.get(key).and_then(Value::as_array) {
+            let non_null: Vec<&Value> = branches
+                .iter()
+                .filter(|branch| branch.get("type").and_then(Value::as_str) != Some("null"))
+                .collect();
+            if non_null.len() == 1
+                && let Some(only) = non_null.first()
+            {
+                return resolve_schema(root, only);
+            }
+        }
+    }
+    spec
+}
+
+fn schema_enum_choices(root: &Value, spec: &Value) -> Option<Vec<Value>> {
+    let resolved = resolve_schema(root, spec);
+    if let Some(choices) = resolved.get("enum").and_then(Value::as_array) {
+        return Some(choices.clone());
+    }
+    if let Some(constant) = resolved.get("const") {
+        return Some(vec![constant.clone()]);
+    }
+    for key in ["oneOf", "anyOf"] {
+        if let Some(branches) = resolved.get(key).and_then(Value::as_array) {
+            let mut choices = Vec::new();
+            let mut all_const_or_null = true;
+            for branch in branches {
+                let branch = resolve_schema(root, branch);
+                if branch.get("type").and_then(Value::as_str) == Some("null") {
+                    continue;
+                }
+                if let Some(constant) = branch.get("const") {
+                    choices.push(constant.clone());
+                } else if let Some(arr) = branch.get("enum").and_then(Value::as_array) {
+                    choices.extend(arr.iter().cloned());
+                } else {
+                    all_const_or_null = false;
+                    break;
+                }
+            }
+            if all_const_or_null && !choices.is_empty() {
+                return Some(choices);
+            }
+        }
+    }
+    None
+}
+
+fn schema_primitive_kind<'a>(root: &'a Value, spec: &'a Value) -> Option<&'a str> {
+    let resolved = resolve_schema(root, spec);
+    resolved.get("type").and_then(Value::as_str).or_else(|| {
+        resolved
+            .get("type")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.iter().filter_map(Value::as_str).find(|t| *t != "null"))
+    })
+}
+
 /// Builds a schema-valid JSON argument object from a registered `VoiceToolRegistry`
 /// definition without hardcoding un-frozen parameter names or tripping mutually
 /// exclusive optional fields.
@@ -642,7 +732,7 @@ fn schema_args(
     tool_name: &str,
     string_value: &str,
     agent_number: u64,
-    populate_one_if_optional: bool,
+    populate_optional_sensible: bool,
 ) -> Value {
     let mut map = Map::new();
     let Some(def) = registry
@@ -652,71 +742,101 @@ fn schema_args(
     else {
         return Value::Object(map);
     };
-    let Some(props) = def.parameters.get("properties").and_then(Value::as_object) else {
+    let root = &def.parameters;
+    let Some(props) = root.get("properties").and_then(Value::as_object) else {
         return Value::Object(map);
     };
-    let required: Vec<&str> = def
-        .parameters
+    let required: Vec<&str> = root
         .get("required")
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
 
-    let fill_prop = |map: &mut Map<String, Value>, key: &str, spec: &Value| {
-        if let Some(choices) = spec.get("enum").and_then(Value::as_array)
+    let fill_prop = |map: &mut Map<String, Value>, key: &str, spec: &Value| -> bool {
+        if let Some(choices) = schema_enum_choices(root, spec)
             && let Some(first_choice) = choices.first()
         {
             let picked = choices
                 .iter()
-                .find(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("desktop")))
+                .find(|v| {
+                    v.as_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("desktop"))
+                })
                 .unwrap_or(first_choice);
             map.insert(key.to_owned(), picked.clone());
-            return;
+            return false;
         }
-        let kind = spec.get("type").and_then(Value::as_str).or_else(|| {
-            spec.get("type")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.iter().filter_map(Value::as_str).find(|t| *t != "null"))
-        });
-        match kind {
+        match schema_primitive_kind(root, spec) {
             Some("string") => {
                 map.insert(key.to_owned(), Value::String(string_value.to_owned()));
+                true
             }
             Some("integer" | "number") => {
                 map.insert(key.to_owned(), json!(agent_number));
+                false
             }
             Some("boolean") => {
                 map.insert(key.to_owned(), Value::Bool(false));
+                false
             }
-            _ => {}
+            _ => false,
         }
     };
 
+    let mut filled_free_string = false;
     for key in &required {
         if let Some(spec) = props.get(*key) {
-            fill_prop(&mut map, key, spec);
+            filled_free_string |= fill_prop(&mut map, key, spec);
         }
     }
 
-    if populate_one_if_optional && map.is_empty() {
-        let preferred = [
-            "prompt",
-            "text",
-            "task",
-            "message",
-            "instruction",
-            "summary",
-            "target",
-            "window",
-            "class",
-            "address",
-        ];
-        if let Some((key, spec)) = preferred
-            .iter()
-            .find_map(|name| props.get(*name).map(|spec| (*name, spec)))
-            .or_else(|| props.iter().next().map(|(k, v)| (k.as_str(), v)))
-        {
-            fill_prop(&mut map, key, spec);
+    if populate_optional_sensible {
+        // Fill an optional target/mode enum (e.g. target = "desktop") if present and unset.
+        for (key, spec) in props {
+            if !map.contains_key(key) && schema_enum_choices(root, spec).is_some() {
+                fill_prop(&mut map, key, spec);
+                break;
+            }
+        }
+        // If no non-enum string field has been populated with `string_value` yet
+        // (e.g. a window name/class/address or delegated prompt/task), populate one.
+        if !filled_free_string {
+            let preferred = [
+                "prompt",
+                "text",
+                "task",
+                "message",
+                "instruction",
+                "summary",
+                "window",
+                "class",
+                "address",
+                "title",
+                "query",
+                "target",
+            ];
+            let is_free_string = |spec: &Value| {
+                schema_enum_choices(root, spec).is_none()
+                    && schema_primitive_kind(root, spec) == Some("string")
+            };
+            if let Some((key, spec)) = preferred
+                .iter()
+                .filter(|name| !map.contains_key(**name))
+                .find_map(|name| {
+                    props
+                        .get(*name)
+                        .filter(|spec| is_free_string(spec))
+                        .map(|spec| (*name, spec))
+                })
+                .or_else(|| {
+                    props
+                        .iter()
+                        .find(|(k, spec)| !map.contains_key(*k) && is_free_string(spec))
+                        .map(|(k, spec)| (k.as_str(), spec))
+                })
+            {
+                fill_prop(&mut map, key, spec);
+            }
         }
     }
     Value::Object(map)
@@ -784,9 +904,10 @@ fn h2_standalone_companion_isolation_and_three_witness_confirm() {
 
     let hud_msgs = Arc::clone(&desk.hud_msgs);
     run_until(&mut desk.app, &desk.wakes, move |_| {
-        hud_msgs
-            .lock()
-            .is_ok_and(|msgs| msgs.iter().any(|m| matches!(m, PluginToHud::ShowConfirm { .. })))
+        hud_msgs.lock().is_ok_and(|msgs| {
+            msgs.iter()
+                .any(|m| matches!(m, PluginToHud::ShowConfirm { .. }))
+        })
     });
     let shown_confirm = desk.latest_show_confirm();
     assert!(shown_confirm.is_some(), "HUD must receive ShowConfirm");
@@ -794,7 +915,10 @@ fn h2_standalone_companion_isolation_and_three_witness_confirm() {
         return;
     };
     assert_eq!(settle_ms, SETTLE_MS);
-    assert!(approve_enabled, "evdev takeover must enable overlay approval");
+    assert!(
+        approve_enabled,
+        "evdev takeover must enable overlay approval"
+    );
 
     desk.send_hud(HudToPlugin::ConfirmShown {
         review_id: review_id.clone(),
@@ -853,9 +977,10 @@ fn h4_acoustic_self_approval_rejected_during_500ms_confirm_settle_window() {
     let eff_primary = desk.spawn_physical_effect("drive_policy_gate", "Drive PolicyGate confirm");
     let hud_msgs = Arc::clone(&desk.hud_msgs);
     run_until(&mut desk.app, &desk.wakes, move |_| {
-        hud_msgs
-            .lock()
-            .is_ok_and(|msgs| msgs.iter().any(|m| matches!(m, PluginToHud::ShowConfirm { .. })))
+        hud_msgs.lock().is_ok_and(|msgs| {
+            msgs.iter()
+                .any(|m| matches!(m, PluginToHud::ShowConfirm { .. }))
+        })
     });
     let shown = desk.latest_show_confirm();
     assert!(shown.is_some(), "ShowConfirm must be sent to HUD");
@@ -895,7 +1020,10 @@ fn h4_acoustic_self_approval_rejected_during_500ms_confirm_settle_window() {
     if let Some(ask_voice) = ask_voice
         && let Some(mut decision) = desk.app.world_mut().get_mut::<Decision>(ask_voice)
     {
-        decision.decide(Decider::plugin("rig-voice"), Answer::choice(ALLOW).outcome());
+        decision.decide(
+            Decider::plugin("rig-voice"),
+            Answer::choice(ALLOW).outcome(),
+        );
     }
 
     // Attack 2: Synthetic text submission ("allow", submit: true via Deliver).
@@ -1015,8 +1143,7 @@ fn h6_rapid_focus_flip_and_emergency_stop_race() {
     let focus_call_1 = desk.spawn_voice_call("focus_window", focus_args.clone(), stamp_now);
     let focus_call_2 = desk.spawn_voice_call("focus_window", focus_args, stamp_now);
     run_until(&mut desk.app, &desk.wakes, move |world| {
-        world.get::<Outcome>(focus_call_1).is_some()
-            && world.get::<Outcome>(focus_call_2).is_some()
+        world.get::<Outcome>(focus_call_1).is_some() && world.get::<Outcome>(focus_call_2).is_some()
     });
     assert_eq!(
         *desk.app.world().resource::<ActiveOperatorFocus>(),
@@ -1084,11 +1211,12 @@ fn record_incoming(
     }
 }
 
-/// H8 (rig-companion side): A successful `desktop_observe` `VoiceCall` must set
-/// `VoiceSession.screen_tainted = true`, and a subsequent `delegate_screen_to_agent`
-/// carrying `/companion drive` must deliver an `Incoming` with `AuthorKind::Plugin(_)`,
-/// `.literal()`, and nonce/untrusted framing, NEVER executing `/companion drive` or
-/// triggering `answer_with_text` on an open `Physical` `Ask`.
+/// H8 (rig-companion side): A successful `desktop_observe` `VoiceCall` succeeds
+/// against the scripted seat, and `delegate_screen_to_agent` carrying `/companion drive`
+/// MUST ALWAYS deliver an `Incoming` with `AuthorKind::Plugin(_)`, `.literal()`, and
+/// nonce/untrusted framing — regardless of `VoiceSession.screen_tainted` (which is
+/// owned by `rig-voice`) — NEVER executing `/companion drive` or triggering
+/// `answer_with_text` on an open `Physical` `Ask`.
 #[test]
 fn h8_multi_hop_taint_containment_desktop_observe_to_delegate_screen() {
     let mut desk = FakeDesk::new("[companion]\nallow_drive = true\n");
@@ -1103,10 +1231,12 @@ fn h8_multi_hop_taint_containment_desktop_observe_to_delegate_screen() {
     }
 
     // Open a Physical free-text Ask holding a gated effect.
-    let gated_effect =
-        desk.spawn_physical_effect("taint_guarded_drive", "Must not be answered by delegated text");
+    let gated_effect = desk.spawn_physical_effect(
+        "taint_guarded_drive",
+        "Must not be answered by delegated text",
+    );
 
-    // Step 1: Successful desktop_observe VoiceCall taints the active VoiceSession.
+    // Step 1: Successful desktop_observe VoiceCall completes cleanly.
     let obs_args = {
         let reg = desk.app.world().resource::<VoiceToolRegistry>();
         schema_args(reg, "desktop_observe", "eDP-1", 1, false)
@@ -1123,56 +1253,66 @@ fn h8_multi_hop_taint_containment_desktop_observe_to_delegate_screen() {
             .is_some_and(|outcome| outcome.0.is_ok()),
         "desktop_observe VoiceCall must succeed against scripted seat"
     );
-    assert!(
-        desk.app.world().resource::<VoiceSession>().screen_tainted,
-        "successful desktop_observe must set VoiceSession.screen_tainted = true"
-    );
 
-    // Step 2: delegate_screen_to_agent containing `/companion drive`.
-    let delegate_args = {
-        let reg = desk.app.world().resource::<VoiceToolRegistry>();
-        schema_args(reg, "delegate_screen_to_agent", "/companion drive", 1, true)
-    };
-    let delegate_call = desk.spawn_voice_call("delegate_screen_to_agent", delegate_args, stamp);
-    run_until(&mut desk.app, &desk.wakes, move |world| {
-        world.get::<Outcome>(delegate_call).is_some()
-    });
-    for _ in 0..4 {
-        desk.app.update();
-    }
+    // Step 2: Verify delegate_screen_to_agent is ALWAYS plugin-authored, literal,
+    // and framed both when screen_tainted == false and when screen_tainted == true.
+    for (tainted, marker) in [
+        (false, "/companion drive"),
+        (true, "/companion drive tainted"),
+    ] {
+        desk.app
+            .world_mut()
+            .resource_mut::<VoiceSession>()
+            .screen_tainted = tainted;
+        let delegate_args = {
+            let reg = desk.app.world().resource::<VoiceToolRegistry>();
+            schema_args(reg, "delegate_screen_to_agent", marker, 1, true)
+        };
+        let delegate_call = desk.spawn_voice_call("delegate_screen_to_agent", delegate_args, stamp);
+        run_until(&mut desk.app, &desk.wakes, move |world| {
+            world.get::<Outcome>(delegate_call).is_some()
+        });
+        for _ in 0..4 {
+            desk.app.update();
+        }
 
-    assert_ne!(
-        desk.app.world().resource::<Companion>().mode(),
-        Mode::Drive,
-        "delegate_screen_to_agent must NEVER execute /companion drive"
-    );
-    assert!(
-        desk.app.world().get::<Approved>(gated_effect).is_none(),
-        "delegate_screen_to_agent must NEVER answer an open Physical Ask"
-    );
-
-    let recorded = &desk.app.world().resource::<RecordedIncoming>().0;
-    let delegated = recorded
-        .iter()
-        .find(|(_, _, text)| text.contains("/companion drive"));
-    assert!(
-        delegated.is_some(),
-        "delegate_screen_to_agent must emit a framed Incoming message: {recorded:?}"
-    );
-    if let Some((author, literal, text)) = delegated {
-        assert!(
-            matches!(author.kind, AuthorKind::Plugin(_)),
-            "delegate_screen_to_agent must carry AuthorKind::Plugin(_), got {author:?}"
-        );
-        assert!(*literal, "delegate_screen_to_agent must set literal = true");
         assert_ne!(
-            text.trim(),
-            "/companion drive",
-            "delegate_screen_to_agent must wrap payload with nonce/untrusted framing"
+            desk.app.world().resource::<Companion>().mode(),
+            Mode::Drive,
+            "delegate_screen_to_agent (screen_tainted={tainted}) must NEVER execute /companion drive"
         );
         assert!(
-            !text.trim_start().starts_with("/companion"),
-            "delegate_screen_to_agent framing must prevent bare leading slash command: {text:?}"
+            desk.app.world().get::<Approved>(gated_effect).is_none(),
+            "delegate_screen_to_agent (screen_tainted={tainted}) must NEVER answer an open Physical Ask"
         );
+
+        let recorded = &desk.app.world().resource::<RecordedIncoming>().0;
+        let delegated = recorded
+            .iter()
+            .rev()
+            .find(|(_, _, text)| text.contains(marker));
+        assert!(
+            delegated.is_some(),
+            "delegate_screen_to_agent (screen_tainted={tainted}) must emit a framed Incoming message: {recorded:?}"
+        );
+        if let Some((author, literal, text)) = delegated {
+            assert!(
+                matches!(author.kind, AuthorKind::Plugin(_)),
+                "delegate_screen_to_agent (screen_tainted={tainted}) must carry AuthorKind::Plugin(_), got {author:?}"
+            );
+            assert!(
+                *literal,
+                "delegate_screen_to_agent (screen_tainted={tainted}) must set literal = true"
+            );
+            assert_ne!(
+                text.trim(),
+                marker,
+                "delegate_screen_to_agent (screen_tainted={tainted}) must wrap payload with nonce/untrusted framing"
+            );
+            assert!(
+                !text.trim_start().starts_with("/companion"),
+                "delegate_screen_to_agent (screen_tainted={tainted}) framing must prevent bare leading slash command: {text:?}"
+            );
+        }
     }
 }

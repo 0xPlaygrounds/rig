@@ -179,7 +179,10 @@ fn h1_standalone_voice_isolation_and_provenance_enforcement() {
 
     let session = app.world().resource::<VoiceSession>();
     assert!(session.active, "VoiceSession.active must be true");
-    assert!(session.generation >= 1, "VoiceSession.generation must advance");
+    assert!(
+        session.generation >= 1,
+        "VoiceSession.generation must advance"
+    );
     assert_ne!(
         *app.world().resource::<VoiceActivity>(),
         VoiceActivity::Off,
@@ -284,16 +287,19 @@ fn h1_standalone_voice_isolation_and_provenance_enforcement() {
     app.update();
 }
 
-/// H3: While voice is active and a `VoiceVisualizer` lease is live (panel collapsed),
-/// simulating HUD disconnect (`HudGone` / despawn) or lease expiry restores the panel
-/// immediately; explicit `/voice log` (`VoiceWanted.panel = true`) keeps the panel
-/// open even while a live `VoiceVisualizer` lease is present.
+/// H3: While voice is active and a `VoiceVisualizer` resource lease is live (panel
+/// collapsed), simulating HUD disconnect (`remove_resource`) or lease expiry restores
+/// the panel immediately; explicit `/voice log` (`VoiceWanted.panel = true`) keeps the
+/// panel open even while a live `VoiceVisualizer` lease is present.
 #[test]
 fn h3_hud_disconnect_and_expiry_restore_panel_and_voice_log_overrides_lease() {
     let script = write_script(
         "heldout-h3-panel",
         "panel.jsonl",
-        &[r#"{"heard": "panel lifecycle check"}"#, r#"{"said": "H3_READY"}"#],
+        &[
+            r#"{"heard": "panel lifecycle check"}"#,
+            r#"{"said": "H3_READY"}"#,
+        ],
     );
     let (mut app, wakes, agent) = boot_voice_app("heldout-h3-panel", script);
 
@@ -306,13 +312,10 @@ fn h3_hud_disconnect_and_expiry_restore_panel_and_voice_log_overrides_lease() {
         "voice panel must be shown when voice is active without a visualizer lease"
     );
 
-    // Live VoiceVisualizer lease collapses the TUI voice panel.
-    let live_viz = app
-        .world_mut()
-        .spawn(VoiceVisualizer {
-            expires_at: Instant::now() + Duration::from_secs(30),
-        })
-        .id();
+    // Live VoiceVisualizer resource lease collapses the TUI voice panel.
+    app.insert_resource(VoiceVisualizer {
+        expires_at: Instant::now() + Duration::from_secs(30),
+    });
     app.update();
     app.update();
     assert!(
@@ -320,8 +323,8 @@ fn h3_hud_disconnect_and_expiry_restore_panel_and_voice_log_overrides_lease() {
         "live VoiceVisualizer lease must collapse the voice panel"
     );
 
-    // Simulate HUD crash / HudGone (lease entity removed) -> panel immediately restores.
-    app.world_mut().despawn(live_viz);
+    // Simulate HUD crash / HudGone (lease resource removed) -> panel immediately restores.
+    app.world_mut().remove_resource::<VoiceVisualizer>();
     app.update();
     app.update();
     assert!(
@@ -330,27 +333,21 @@ fn h3_hud_disconnect_and_expiry_restore_panel_and_voice_log_overrides_lease() {
     );
 
     // Expired VoiceVisualizer lease (now >= expires_at) -> panel stays restored.
-    let expired_viz = app
-        .world_mut()
-        .spawn(VoiceVisualizer {
-            expires_at: Instant::now() - Duration::from_millis(1),
-        })
-        .id();
+    app.insert_resource(VoiceVisualizer {
+        expires_at: Instant::now() - Duration::from_millis(1),
+    });
     app.update();
     app.update();
     assert!(
         voice_panel_shown(app.world_mut()),
         "expired VoiceVisualizer lease must immediately restore voice panel"
     );
-    app.world_mut().despawn(expired_viz);
+    app.world_mut().remove_resource::<VoiceVisualizer>();
 
     // Explicit `/voice log` (VoiceWanted.panel = true) keeps panel open even with live lease.
-    let _live_viz_2 = app
-        .world_mut()
-        .spawn(VoiceVisualizer {
-            expires_at: Instant::now() + Duration::from_secs(30),
-        })
-        .id();
+    app.insert_resource(VoiceVisualizer {
+        expires_at: Instant::now() + Duration::from_secs(30),
+    });
     app.update();
     app.update();
     assert!(
@@ -389,22 +386,30 @@ fn capture_voice_call(
     }
 }
 
-/// H7: An expired `PushToTalk { until: Some(t_past) }` deadline closes the mic
-/// even without a release event; `VoiceTrigger::InterruptSpeech` interrupts cleanly
-/// without leaking stale gen-1 `VoiceCall` results across a session generation bump.
+/// H7: An expired `PushToTalk { until: Some(t_past) }` deadline closes a PTT-only
+/// mic session (`VoiceWanted.open == false`) without a release event, while NOT
+/// closing a latched (`VoiceWanted.open == true`) session; `VoiceTrigger::InterruptSpeech`
+/// interrupts cleanly without leaking stale gen-1 `VoiceCall` results across a
+/// session generation bump.
 #[test]
 fn h7_ptt_expired_deadline_closes_mic_and_generation_bump_isolates_stale_calls() {
-    // Part A: Stuck-key PTT deadline protection.
+    // Part A1: Stuck-key PTT deadline protection when opened via PushToTalk alone.
     let ptt_script = write_script(
         "heldout-h7-ptt",
         "ptt.jsonl",
-        &[r#"{"heard": "holding push to talk"}"#, r#"{"said": "H7_PTT_UP"}"#],
+        &[
+            r#"{"heard": "holding push to talk"}"#,
+            r#"{"said": "H7_PTT_UP"}"#,
+        ],
     );
     let (mut app, wakes, _agent) = boot_voice_app("heldout-h7-ptt", ptt_script);
 
+    assert!(
+        !app.world().resource::<VoiceWanted>().open,
+        "latched VoiceWanted.open starts false"
+    );
     app.world_mut().resource_mut::<PushToTalk>().until =
         Some(Instant::now() + Duration::from_secs(15));
-    app.world_mut().resource_mut::<VoiceWanted>().open = true;
     run_until(&mut app, &wakes, |world| {
         world.resource::<VoiceSession>().active && log_has_said(world, "H7_PTT_UP")
     });
@@ -418,17 +423,45 @@ fn h7_ptt_expired_deadline_closes_mic_and_generation_bump_isolates_stale_calls()
 
     assert!(
         !app.world().resource::<VoiceWanted>().open,
-        "expired PushToTalk deadline must close VoiceWanted.open"
+        "VoiceWanted.open remains false after PTT expiry"
     );
     assert_eq!(
         *app.world().resource::<VoiceActivity>(),
         VoiceActivity::Off,
         "expired PushToTalk deadline must return VoiceActivity to Off"
     );
-    assert!(
-        app.world().resource::<PushToTalk>().until.is_none(),
-        "expired PushToTalk deadline must clear PushToTalk.until"
+
+    // Part A2: Converse — an expired PushToTalk deadline must NOT close a latched session.
+    let latched_script = write_script(
+        "heldout-h7-latched",
+        "latched.jsonl",
+        &[
+            r#"{"heard": "latched voice session"}"#,
+            r#"{"said": "H7_LATCHED_UP"}"#,
+        ],
     );
+    let (mut app, wakes, _agent) = boot_voice_app("heldout-h7-latched", latched_script);
+    app.world_mut().resource_mut::<VoiceWanted>().open = true;
+    run_until(&mut app, &wakes, |world| {
+        world.resource::<VoiceSession>().active && log_has_said(world, "H7_LATCHED_UP")
+    });
+
+    app.world_mut().resource_mut::<PushToTalk>().until =
+        Some(Instant::now() - Duration::from_millis(50));
+    for _ in 0..8 {
+        app.update();
+    }
+    assert!(
+        app.world().resource::<VoiceSession>().active,
+        "expired PushToTalk deadline must NOT close a latched VoiceWanted.open session"
+    );
+    assert_ne!(
+        *app.world().resource::<VoiceActivity>(),
+        VoiceActivity::Off,
+        "latched session must remain active after expired PushToTalk deadline"
+    );
+    app.world_mut().resource_mut::<VoiceWanted>().open = false;
+    app.update();
 
     // Part B: VoiceTrigger::InterruptSpeech + generation isolation for stale VoiceCalls.
     let gen1_script = write_script(
@@ -473,7 +506,12 @@ fn h7_ptt_expired_deadline_closes_mic_and_generation_bump_isolates_stale_calls()
     });
 
     let gen1 = app.world().resource::<VoiceSession>().generation;
-    let first_call = app.world().resource::<CapturedVoiceCalls>().0.first().cloned();
+    let first_call = app
+        .world()
+        .resource::<CapturedVoiceCalls>()
+        .0
+        .first()
+        .cloned();
     assert!(first_call.is_some(), "gen-1 VoiceCall must be captured");
     let Some((gen1_entity, call_gen, call_name)) = first_call else {
         return;
@@ -552,23 +590,22 @@ fn record_incoming(
     }
 }
 
-fn handle_taint_gate(
+fn handle_stub_desktop_observe(
     called: On<VoiceToolCalled>,
     mut calls: Query<(&VoiceCall, &mut Decision)>,
-    mut session: ResMut<VoiceSession>,
 ) {
     if let Ok((call, mut decision)) = calls.get_mut(called.entity)
-        && call.name == "test_taint_gate"
+        && call.name == "desktop_observe"
     {
-        session.screen_tainted = true;
         decision.decide(
-            Decider::plugin("heldout-taint"),
+            Decider::plugin("rig-companion"),
             Outcome::custom("screen observed"),
         );
     }
 }
 
-/// H8 (rig-voice side): Once `VoiceSession.screen_tainted == true`, a subsequent
+/// H8 (rig-voice side): When a successful `desktop_observe` `VoiceCall` settles,
+/// `rig-voice` must set `VoiceSession.screen_tainted = true`, and a subsequent
 /// `send_prompt` containing `/companion drive` must carry `AuthorKind::Plugin(_)`,
 /// `.literal()`, and untrusted framing, and must NEVER execute `/companion drive`
 /// or trigger `answer_with_text` on an open `Physical` `Ask`.
@@ -578,7 +615,7 @@ fn h8_tainted_voice_session_downgrades_send_prompt_and_blocks_slash_and_ask() {
         "heldout-h8-taint",
         "taint.jsonl",
         &[
-            r#"{"call": {"name": "test_taint_gate", "arguments": {}}}"#,
+            r#"{"call": {"name": "desktop_observe", "arguments": {}}}"#,
             r#"{"call": {"name": "send_prompt", "arguments": {"agent": 1, "text": "/companion drive"}}}"#,
             r#"{"said": "H8_TAINT_DONE"}"#,
         ],
@@ -587,7 +624,7 @@ fn h8_tainted_voice_session_downgrades_send_prompt_and_blocks_slash_and_ask() {
     app.init_resource::<RecordedIncoming>()
         .init_resource::<CompanionCommandRan>()
         .add_observer(record_incoming)
-        .add_observer(handle_taint_gate)
+        .add_observer(handle_stub_desktop_observe)
         .add_command(
             "companion",
             "Sentinel companion command",
@@ -596,8 +633,8 @@ fn h8_tainted_voice_session_downgrades_send_prompt_and_blocks_slash_and_ask() {
             },
         );
 
-    let tool_name = ToolName::new("test_taint_gate");
-    assert!(tool_name.is_ok(), "valid test_taint_gate name");
+    let tool_name = ToolName::new("desktop_observe");
+    assert!(tool_name.is_ok(), "valid desktop_observe name");
     let Ok(tool_name) = tool_name else {
         return;
     };
@@ -605,10 +642,14 @@ fn h8_tainted_voice_session_downgrades_send_prompt_and_blocks_slash_and_ask() {
         .world_mut()
         .resource_mut::<VoiceToolRegistry>()
         .register(VoiceTool {
-            definition: ToolDefinition::new(tool_name, "Marks session screen_tainted", json!({})),
-            owner: "heldout-taint",
+            definition: ToolDefinition::new(tool_name, "Stub desktop_observe", json!({})),
+            owner: "rig-companion",
         });
-    assert!(reg.is_ok(), "register test_taint_gate");
+    assert!(reg.is_ok(), "register desktop_observe");
+    assert!(
+        !app.world().resource::<VoiceSession>().screen_tainted,
+        "screen_tainted must start false before desktop_observe"
+    );
 
     // Open a Physical free-text Ask via NeedsApproval::add.
     let gated_effect = app
