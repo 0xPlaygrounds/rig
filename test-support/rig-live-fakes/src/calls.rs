@@ -242,7 +242,7 @@ impl Realtime {
                 let asked = Self::pressed(ready, 1, Value::Null).send(Self::begins(1));
                 let cut = self
                     .speaks(asked, 1, "item_q1")
-                    .expect(json!({"type": "response.cancel"}))
+                    .expect(json!({"type": "response.cancel", "response_id": "resp_1"}))
                     .send(self.said(1, "client_cancelled", "item_q1"));
                 let again = Self::pressed(Self::truncates(cut, 1), 2, json!("item_a1"));
                 self.answers(again.send(Self::begins(2)), 2, "item_q2")
@@ -312,7 +312,7 @@ impl Realtime {
                     "status": "completed", "content": content});
                 let cut = self
                     .speaks(Self::asks(ready), 1, "item_q1")
-                    .expect(json!({"type": "response.cancel"}))
+                    .expect(json!({"type": "response.cancel", "response_id": "resp_1"}))
                     .send(self.said(1, "client_cancelled", "item_q1"));
                 let taken = Self::truncates(cut, 1)
                     .expect(json!({"type": "conversation.item.create",

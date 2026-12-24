@@ -961,6 +961,13 @@ pub(super) fn signal(kind: &'static str) -> impl Serialize {
 }
 
 #[derive(Serialize)]
+#[serde(tag = "type", rename = "response.cancel")]
+struct ResponseCancel<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_id: Option<&'a str>,
+}
+
+#[derive(Serialize)]
 #[serde(tag = "type", rename = "conversation.item.create")]
 struct ConversationCreate<'a, T> {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1602,7 +1609,10 @@ impl<W: LiveWire> Realtime<W> {
         };
         // A reply the provider is cancelling itself takes no cancel.
         if generating && !self.interrupting {
-            send(out, signal("response.cancel"))?;
+            // By its id: one that began meanwhile is not the one to cancel.
+            let of = self.dialect == RealtimeDialect::OpenAi;
+            let response_id = self.generating.as_deref().filter(|id| of && !id.is_empty());
+            send(out, ResponseCancel { response_id })?;
         }
         // The provider paces a track itself: it drops what it has
         // not sent of the reply it plays, and no other reply's.

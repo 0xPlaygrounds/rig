@@ -630,7 +630,7 @@ fn a_cut_names_the_item_the_person_was_hearing_and_the_setup_as_sent_decides_who
     bench.feed("speech");
     bench.cut(1, 150);
     let tr = |item: &str, idx: u64, end: u64| json!({"type": "conversation.item.truncate", "item_id": item, "content_index": idx, "audio_end_ms": end});
-    let cancel = json!({"type": "response.cancel"});
+    let cancel = json!({"type": "response.cancel", "response_id": "a"});
     bench.assert_kinds(1, &["response.cancel"]);
     bench.feed("cancel:a");
     assert_eq!(bench.sent()[1..], [cancel, tr("j", 1, 50), tr("k", 0, 0)]);

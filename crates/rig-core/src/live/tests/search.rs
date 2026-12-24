@@ -20,6 +20,9 @@ const COUGH: Duration = Duration::from_secs(5);
 /// How long a call goes on once nobody does anything more.
 const SETTLES: u32 = 700;
 
+/// What Realtime says to the cancel of a response that is over.
+const NOT_ACTIVE: &str = "response_cancel_not_active";
+
 /// What the person, the application or the provider does next.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Op {
@@ -304,7 +307,16 @@ impl<const PRESSED: bool> Peer for RealtimePeer<PRESSED> {
                     "content": [{"type": "input_audio"}]}));
                 self.common.asked.push(("the person".into(), calls));
             }
-            "response.cancel" => self.ends("cancelled"),
+            "response.cancel" => {
+                let running = self.common.answer.as_ref().map(|answer| answer.id.as_str());
+                let of = frame.get("response_id").and_then(Value::as_str);
+                if running.is_some() && (of.is_none() || of == running) {
+                    self.ends("cancelled");
+                } else {
+                    self.common.says.push(json!({"type": "error", "error": {
+                        "code": NOT_ACTIVE, "message": "not active"}}));
+                }
+            }
             "conversation.item.truncate" => {
                 let mut event = frame.clone();
                 event["type"] = json!("conversation.item.truncated");
@@ -735,6 +747,10 @@ where
                         call.ended = true;
                     }
                 }
+                // The reply ended before the cut of it came.
+                LiveEvent::Error(LiveError::Provider {
+                    code: Some(code), ..
+                }) if code == NOT_ACTIVE => {}
                 LiveEvent::Refused { .. } | LiveEvent::Error(_) if !self.over => {
                     self.faults.push(format!("{event:?}"));
                 }
@@ -1083,8 +1099,10 @@ fn gpt_live_keeps_every_law_in_calls_nobody_thought_of() {
 /// Calls that once went wrong, the shortest of each.
 #[test]
 fn calls_that_once_failed_keep_every_law() {
-    use Op::{Batch, Give, Pass, Speak, Write};
-    let realtime: [&[Op]; 3] = [
+    use Op::{Batch, Cut, Give, Pass, Speak, Write};
+    let realtime: [&[Op]; 4] = [
+        // A cut that comes as the next reply begins is not that one's.
+        &[Speak(1, 0), Pass(11), Cut, Speak(1, 0)],
         // Text written during a reply, which the answer to the next question leaves out.
         &[Speak(9, 0), Pass(16), Write(0), Pass(2), Speak(20, 0)],
         // A request for a reply that crosses the provider's own.
