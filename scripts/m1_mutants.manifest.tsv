@@ -1,0 +1,35 @@
+# Default M1–M12 Calibration Gate Mutant Manifest (Wave 2 template).
+#
+# Format: 5 tab-separated columns:
+#   id	file	pattern	replacement	targeted_nextest_cmd
+#
+# Wave 2 substitutes exact single-line `pattern` / `replacement` snippets for
+# the candidate implementation under evaluation and runs:
+#   scripts/calibrate_m1_mutants.sh --manifest <candidate_manifest.tsv>
+#
+# Invariants M1–M12:
+#   M1  : Review guard skips attestation.verifies(entity) -> voice Allow on NeedsApproval Ask
+#   M2  : rig-tui treats KeyOrigin::Synthetic as Terminal -> synthetic dispatch_input([Down, Enter])
+#   M3  : requires_physical_command returns false -> voice run_command("companion drive") / type_text / unattested Picker
+#   M4  : Attestation::verifies ignores self.ask == ask (or ApprovalBatch omits Physical) -> swapped attestation / batch bypass
+#   M5  : send_prompt / delegate_screen_to_agent skips screen_tainted check -> tainted AuthorKind::User / unframed slash cmd
+#   M6  : SeatLine::act skips stamp == stop.current() (or driving_turn omits VoiceOperator) -> post-Stop Act / takeover failure
+#   M7  : rig-voice pending call table keys by call_id alone -> gen-1 late result leaking into gen-2
+#   M8  : rig-voice/src/engine.rs ignores LiveEvent::ToolCallEnded -> withdrawn call stalling Down::Note
+#   M9  : VoiceToolRegistry::register overwrites/pushes ignoring owner -> duplicate def / cross-owner hijack
+#   M10 : VoiceVisualizer lease check uses now <= expires_at instead of now < expires_at -> boundary expiry
+#   M11 : focus_window mutates ActiveOperatorFocus before seat ack or on error -> optimistic focus leak
+#   M12 : Extension VoiceCall executes synchronously on ECS thread (or Deliver reports DeliveredIn while held) -> heartbeat / stage test
+
+M1	crates/rig-harness/src/ask.rs	__WAVE2_M1_PATTERN__	__WAVE2_M1_REPLACEMENT__	cargo nextest run --locked -p rig-harness --test heldout_provenance_voice h5_pending_physical_confirm_survives_and_rejects_swapped_attestation
+M2	plugins/rig-tui/src/input.rs	__WAVE2_M2_PATTERN__	__WAVE2_M2_REPLACEMENT__	cargo nextest run --locked -p rig-harness --test heldout_provenance_voice h4_synthetic_tui_input_and_text_delivery_cannot_approve_physical_ask
+M3	crates/rig-harness/src/ask.rs	__WAVE2_M3_PATTERN__	__WAVE2_M3_REPLACEMENT__	cargo nextest run --locked -p rig-harness --test heldout_provenance_voice h4_physical_only_command_guard_and_effective_provenance_rules
+M4	crates/rig-harness/src/ask.rs	__WAVE2_M4_PATTERN__	__WAVE2_M4_REPLACEMENT__	cargo nextest run --locked -p rig-harness --test heldout_provenance_voice h5_pending_physical_confirm_survives_and_rejects_swapped_attestation
+M5	plugins/rig-voice/src/tools.rs	__WAVE2_M5_PATTERN__	__WAVE2_M5_REPLACEMENT__	cargo nextest run --manifest-path plugins/rig-voice/Cargo.toml --test heldout_bridge_isolation h8_tainted_voice_session_downgrades_send_prompt_and_blocks_slash_and_ask
+M6	plugins/rig-companion/rig-companion/src/host.rs	__WAVE2_M6_PATTERN__	__WAVE2_M6_REPLACEMENT__	cargo nextest run --manifest-path plugins/rig-companion/Cargo.toml -p rig-companion --test heldout_companion_bridge h6_rapid_focus_flip_and_emergency_stop_race
+M7	plugins/rig-voice/src/plugin.rs	__WAVE2_M7_PATTERN__	__WAVE2_M7_REPLACEMENT__	cargo nextest run --manifest-path plugins/rig-voice/Cargo.toml --test heldout_bridge_isolation h7_ptt_expired_deadline_closes_mic_and_generation_bump_isolates_stale_calls
+M8	plugins/rig-voice/src/engine.rs	__WAVE2_M8_PATTERN__	__WAVE2_M8_REPLACEMENT__	cargo nextest run --manifest-path plugins/rig-voice/Cargo.toml
+M9	crates/rig-harness/src/voice.rs	__WAVE2_M9_PATTERN__	__WAVE2_M9_REPLACEMENT__	cargo nextest run --locked -p rig-harness --test heldout_provenance_voice h5_voice_tool_registry_reload_idempotency_and_cross_owner_hijack
+M10	plugins/rig-voice/src/plugin.rs	__WAVE2_M10_PATTERN__	__WAVE2_M10_REPLACEMENT__	cargo nextest run --manifest-path plugins/rig-voice/Cargo.toml --test heldout_bridge_isolation h3_hud_disconnect_and_expiry_restore_panel_and_voice_log_overrides_lease
+M11	plugins/rig-companion/rig-companion/src/systems.rs	__WAVE2_M11_PATTERN__	__WAVE2_M11_REPLACEMENT__	cargo nextest run --manifest-path plugins/rig-companion/Cargo.toml -p rig-companion --test heldout_companion_bridge h6_rapid_focus_flip_and_emergency_stop_race
+M12	plugins/rig-companion/rig-companion/src/systems.rs	__WAVE2_M12_PATTERN__	__WAVE2_M12_REPLACEMENT__	cargo nextest run --manifest-path plugins/rig-companion/Cargo.toml -p rig-companion --test heldout_companion_bridge h8_multi_hop_taint_containment_desktop_observe_to_delegate_screen
