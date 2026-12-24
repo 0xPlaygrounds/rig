@@ -564,27 +564,13 @@ fn a_result_that_comes_during_another_reply_waits_for_its_end() {
     bench.feed("created:c ok:b ok:c");
     assert_eq!(bench.count_sent("response.create"), 1);
 
-    // One that began with what the person wrote answers it, though Rig's request for a
-    // reply is refused because of it.
-    let mut bench = ready(false);
-    bench.say("hello");
-    let written = json!({"type": "message", "role": "user", "content": [{"type": "input_text"}]});
-    bench.read([json!({"type": "conversation.item.added", "item": written})]);
-    bench.feed("created:b");
-    bench.read([busy()]);
-    bench.feed("ok:b");
-    assert_eq!(bench.count_sent("response.create"), 1);
-
-    // It does not answer what was written after that.
+    // Two at once are answered one after the other, and each once.
     let mut bench = ready(false);
     bench.say("hello");
     bench.say("and more");
-    bench.read([json!({"type": "conversation.item.added", "item": written})]);
-    bench.feed("created:b");
-    bench.read([json!({"type": "conversation.item.added", "item": written})]);
-    assert_eq!(bench.count_sent("response.create"), 1);
-    bench.feed("ok:b");
-    assert_eq!(bench.count_sent("response.create"), 2);
+    bench.assert_kinds(1, &result);
+    bench.feed("created:b ok:b");
+    bench.assert_kinds(1, &result.repeat(2));
 
     // What the person writes is asked for in the same way.
     let mut bench = ready(false);
@@ -594,22 +580,16 @@ fn a_result_that_comes_during_another_reply_waits_for_its_end() {
     bench.feed("ok:a");
     assert_eq!(bench.count_sent("response.create"), 1);
 
-    // Unless the next reply begins with it in the conversation, and answers it. Speech
-    // that is taken in meanwhile is not it.
-    for (content, asked) in [("input_text", 0), ("input_audio", 1)] {
-        let mut bench = ready(false);
-        bench.feed("created:a");
-        bench.say("hello");
-        let content = json!([{"type": content}]);
-        bench.read([
-            json!({"type": "conversation.item.added", "item": {"type": "message",
-            "role": "user", "content": content}}),
-        ]);
-        bench.feed("speech cancel:a");
-        bench.read([json!({"type": "input_audio_buffer.speech_stopped"})]);
-        bench.feed("created:b ok:b");
-        assert_eq!(bench.count_sent("response.create"), asked);
-    }
+    // It is told only then: a reply to what the person says meanwhile would leave it out.
+    let mut bench = ready(false);
+    bench.feed("created:a");
+    bench.say("hello");
+    bench.feed("speech cancel:a");
+    bench.read([json!({"type": "input_audio_buffer.speech_stopped"})]);
+    bench.feed("created:b");
+    bench.assert_kinds(1, &[]);
+    bench.feed("ok:b");
+    bench.assert_kinds(1, &result);
 }
 
 #[test]
@@ -937,7 +917,13 @@ fn a_transport_failure_ends_a_call_with_a_held_result_once() {
         bench.answer(1, "c");
         if matches!(mode, "send" | "stuck") {
             bench.block();
-            bench.say("next");
+            let next = ConversationItem::Message {
+                role: MessageRole::User,
+                content: vec![MessageContent::InputText {
+                    text: "next".into(),
+                }],
+            };
+            bench.native(RealtimeControl::Append(next));
             assert!(bench.session.pending(LiveLane::Control) > 0);
         }
         assert!(bench.told().is_empty());
@@ -1287,7 +1273,7 @@ fn a_sideband_sets_what_its_setup_holds_steers_the_call_and_refuses_what_is_the_
     bench.say("Say goodbye.");
     // Only one reply is asked for at a time: the provider would refuse the other.
     let steered = ["conversation.item.create", "response.create"].repeat(2);
-    bench.assert_kinds(1, steered.split_at(3).0);
+    bench.assert_kinds(1, steered.split_at(2).0);
     bench.feed("created:b ok:b");
     bench.assert_kinds(1, &steered);
     assert_eq!(bench.ptr(1, "/item/call_id"), Some(json!("c1")));
@@ -1429,7 +1415,7 @@ fn a_refused_item_is_told_with_its_command_once() {
         .iter()
         .filter(|frame| text(frame, "/type") == "conversation.item.create");
     let ids: Vec<_> = items.map(|item| text(item, "/event_id")).collect();
-    assert_eq!(ids, ["rt-2", "rt-3", "rt-1"]);
+    assert_eq!(ids, ["rt-3", "rt-1", "rt-2"]);
     for id in ids {
         let error = json!({"type": "error", "error": {"message": "no", "event_id": id}});
         bench.read([error]);

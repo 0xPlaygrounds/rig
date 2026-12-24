@@ -237,9 +237,6 @@ const DEAD_AIR: Duration = Duration::from_secs(10);
 /// speaks: a machine may wait thirty seconds for the end of speech, and five for an answer.
 const HELD: Duration = Duration::from_secs(40);
 
-/// How long before a reply something may be asked that the reply did not know of.
-const CROSSES: Duration = Duration::from_secs(1);
-
 /// What came before the fact a law reads.
 #[derive(Default)]
 struct Seen {
@@ -253,10 +250,9 @@ struct Seen {
     owed: Option<Duration>,
     /// The person speaks, or has left.
     speaks: bool,
-    /// Something was asked that no reply that began can have answered.
-    asks: bool,
-    /// When the application last wrote or gave a result.
-    wrote: Option<Duration>,
+    /// How many things were asked that no reply began to answer. One reply may answer
+    /// several, so there may be fewer left than this.
+    asks: usize,
     /// The latest reply ended where its provider said so, and was not cut.
     said: bool,
     /// The results the application gave, and when.
@@ -362,17 +358,18 @@ impl Seen {
             }
             Fact::Asked(_, Asked::Text | Asked::Native(_))
             | Fact::Told(LiveEvent::ToolCallEnded { .. }) => {
-                (self.asks, self.wrote) = (true, Some(self.now));
+                self.asks += 1;
             }
             Fact::Told(LiveEvent::ReplyStarted { .. }) => {
-                let crossed = |at: Duration| self.now.saturating_sub(at) < CROSSES;
-                self.asks = self.wrote.is_some_and(crossed);
+                self.asks = self.asks.saturating_sub(1);
                 self.said = false;
             }
             Fact::Told(LiveEvent::ReplyEnded { status, why, .. }) => {
                 self.said = *status == ReplyStatus::Completed && *why == ReplyEndReason::Provider;
             }
-            Fact::Person(_) | Fact::Told(LiveEvent::PersonStarted { .. }) => self.asks = true,
+            Fact::Person(Person::Asked) => self.asks += 1,
+            // The provider takes a noise for a question.
+            Fact::Told(LiveEvent::PersonStarted { .. }) if !self.speaks => self.asks += 1,
             _ => {}
         }
         if matches!(
@@ -618,11 +615,11 @@ pub const LAWS: &[Law] = &[
     },
     Law {
         id: "answers-once",
-        says: "A reply that was said to its end is followed by another only where something was \
-            asked after it began",
+        says: "After a reply that was said to its end, another begins only where something asked \
+            is left to answer",
         reads: |seen, fact| match fact {
             Fact::Told(LiveEvent::ReplyStarted { reply }) if seen.playback.is_some() => {
-                match seen.said && !seen.asks {
+                match seen.said && seen.asks == 0 {
                     true => Err(format!("reply {reply} answers nothing new")),
                     false => Ok(seen.said),
                 }

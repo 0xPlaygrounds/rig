@@ -328,7 +328,9 @@ impl Peer for RealtimePeer {
     }
 
     fn sent(&mut self, frame: &Value, _calls: &[Asks]) {
-        let result = text(frame, "/item/type") == "function_call_output";
+        // What is told during a reply, or before what the person says is answered, stands
+        // before that answer, and real models then leave it out.
+        let result = is(frame, "conversation.item.create");
         let create = is(frame, "response.create");
         if (result || create) && (self.generates || self.common.turn.swallows(self.common.now)) {
             let what = if result {
@@ -998,7 +1000,7 @@ fn gpt_live_keeps_every_law_in_calls_nobody_thought_of() {
 fn calls_that_once_failed_keep_every_law() {
     use Op::{Batch, Give, Pass, Speak, Write};
     let realtime: [&[Op]; 3] = [
-        // Text written during a reply, which the next question's answer answers too.
+        // Text written during a reply, which the answer to the next question leaves out.
         &[Speak(9, 0), Pass(16), Write(0), Pass(2), Speak(20, 0)],
         // A request for a reply that crosses the provider's own.
         &[Speak(19, 2), Pass(19), Write(0), Pass(5), Speak(1, 0)],
