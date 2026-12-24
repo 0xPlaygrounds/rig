@@ -203,10 +203,10 @@ fn h5_voice_tool_registry_reload_idempotency_and_cross_owner_hijack() {
     assert_eq!(registry.revision(), prev_rev);
     assert_eq!(registry.definitions().len(), companion_tools.len());
 
-    // Wrong owner cannot unregister; true owner can.
-    assert!(!registry.unregister("rogue-plugin", "desktop_act"));
+    // Wrong owner cannot unregister; true owner can (signature: unregister(name, owner)).
+    assert!(!registry.unregister("desktop_act", "rogue-plugin"));
     assert_eq!(registry.owner_of("desktop_act"), Some("rig-companion"));
-    assert!(registry.unregister("rig-companion", "desktop_act"));
+    assert!(registry.unregister("desktop_act", "rig-companion"));
     assert_eq!(registry.owner_of("desktop_act"), None);
     assert_eq!(registry.definitions().len(), companion_tools.len() - 1);
     assert!(registry.revision() > prev_rev);
@@ -354,28 +354,17 @@ fn h4_synthetic_tui_input_and_text_delivery_cannot_approve_physical_ask() {
             ForAgent(agent),
         ))
         .id();
-    let eff_conv = app
-        .world_mut()
-        .spawn((
-            custom_effect("conversational_choice"),
-            RequireConversationalApproval("Conversational format preference"),
-            ForAgent(agent),
-        ))
-        .id();
     app.update();
     app.update();
 
     let ask_synth = open_ask_for_effect(app.world_mut(), eff_synth);
     let ask_bare = open_ask_for_effect(app.world_mut(), eff_bare);
     let ask_pick = open_ask_for_effect(app.world_mut(), eff_unattested_pick);
-    let ask_conv = open_ask_for_effect(app.world_mut(), eff_conv);
     assert!(
-        ask_synth.is_some() && ask_bare.is_some() && ask_pick.is_some() && ask_conv.is_some(),
-        "all four effects must open Ask entities"
+        ask_synth.is_some() && ask_bare.is_some() && ask_pick.is_some(),
+        "all three Physical effects must open Ask entities"
     );
-    let (Some(_ask_synth), Some(ask_bare), Some(ask_pick), Some(ask_conv)) =
-        (ask_synth, ask_bare, ask_pick, ask_conv)
-    else {
+    let (Some(_ask_synth), Some(ask_bare), Some(ask_pick)) = (ask_synth, ask_bare, ask_pick) else {
         return;
     };
 
@@ -405,13 +394,26 @@ fn h4_synthetic_tui_input_and_text_delivery_cannot_approve_physical_ask() {
         "synthetic Keys([Down, Enter]) must not approve Physical Ask"
     );
 
-    // 3. User text delivery must skip Physical Ask in answer_with_text.
+    // 3. User text delivery must skip Physical Ask in answer_with_text and leave all
+    //    Physical questions open and unapproved.
     app.world_mut()
         .trigger(Deliver::new(agent, ALLOW, DeliveryMode::Steer));
     app.update();
     assert!(
+        open_ask_for_effect(app.world_mut(), eff_synth).is_some(),
+        "answer_with_text must leave Physical eff_synth Ask open"
+    );
+    assert!(
+        open_ask_for_effect(app.world_mut(), eff_bare).is_some(),
+        "answer_with_text must leave Physical eff_bare Ask open"
+    );
+    assert!(
+        open_ask_for_effect(app.world_mut(), eff_unattested_pick).is_some(),
+        "answer_with_text must leave Physical eff_unattested_pick Ask open"
+    );
+    assert!(
         app.world().get::<Approved>(eff_synth).is_none(),
-        "answer_with_text must skip Physical Ask"
+        "answer_with_text must not approve Physical Ask"
     );
 
     // 4. Bare Decision::decide(Decider::Person, ALLOW) without Attestation must be refused.
@@ -441,7 +443,22 @@ fn h4_synthetic_tui_input_and_text_delivery_cannot_approve_physical_ask() {
     );
 
     // 6. Conversational Ask (NeedsApproval::add_conversational -> MinProvenance::Any)
-    //    CAN be answered via unattested Pick::person.
+    //    spawned after step 3's text delivery CAN be answered via unattested Pick::person.
+    let eff_conv = app
+        .world_mut()
+        .spawn((
+            custom_effect("conversational_choice"),
+            RequireConversationalApproval("Conversational format preference"),
+            ForAgent(agent),
+        ))
+        .id();
+    app.update();
+    app.update();
+    let ask_conv = open_ask_for_effect(app.world_mut(), eff_conv);
+    assert!(ask_conv.is_some(), "conversational effect must open an Ask");
+    let Some(ask_conv) = ask_conv else {
+        return;
+    };
     assert_eq!(
         effective_provenance(
             app.world().get::<MinProvenance>(ask_conv),
@@ -640,7 +657,12 @@ fn h6_h7_h8_voice_contract_primitives_and_tainted_incoming_isolation() {
 
     // H8: A plugin-authored literal Incoming containing "/companion drive" must
     // NEVER parse as a slash command and NEVER answer an open free-text Ask.
+    // Also verify `VoiceVisualizer` acts as a Resource on `App`.
     let (mut app, agent) = harness_app(false);
+    app.insert_resource(viz);
+    assert!(app.world().contains_resource::<VoiceVisualizer>());
+    app.world_mut().remove_resource::<VoiceVisualizer>();
+    assert!(!app.world().contains_resource::<VoiceVisualizer>());
     let ask = app
         .world_mut()
         .spawn((
