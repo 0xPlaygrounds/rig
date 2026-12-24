@@ -67,7 +67,7 @@ use crate::live::{
     ErrorClass, Floor, InlineList, LanguageTag, LiveCapabilities, LiveChannel, LiveControl,
     LiveError, LiveEvent, LiveInput, LiveLane, LiveMachine, LiveMedia, LiveOptions, LiveSetup,
     LiveSideband, LiveSocket, LiveWire, Offer, OptObj, OptStr, OptU64, RawFrame, Receipt, Receipts,
-    Replies, ReplyStatus, SetupError, Stop, Voice, VoiceId, contains_token, decode,
+    Replies, Reply, ReplyStatus, SetupError, Stop, Voice, VoiceId, contains_token, decode,
     encode_audio_frame, extra_overrides, merged, parse_object, readable, repeated_bounded, send,
     send_mic_frame, validate_extra_object, validate_tools,
 };
@@ -900,16 +900,15 @@ impl<W: LiveWire> Realtime<W> {
         if self.generating.is_some() || self.asked || !self.floor.is_free() {
             return Ok(());
         }
-        let (asked, prefix) = (&self.item_errors, self.ids.prefix());
-        while let Some(last) = self.replies.send_due(out, |out, call_id, output| {
-            let of = |(_, call): &(_, &Option<String>)| call.as_deref() == Some(call_id);
-            let command = asked.pending().rev().find(of).map(|(command, _)| command);
-            let event_id = command.map(|command| format!("{prefix}-{command}"));
+        for (reply, call, output) in self.replies.due(Reply::has_ended) {
+            let of = |(_, asked): &(_, &Option<String>)| asked.as_deref() == Some(&*call);
+            let command = self.item_errors.pending().rev().find(of);
+            let event_id = command.map(|(command, _)| format!("{}-{command}", self.ids.prefix()));
+            let (event_id, call_id, output) = (event_id.as_deref(), &*call, &*output);
             let item = ResponseItem::FunctionCallOutput { call_id, output };
-            let event_id = event_id.as_deref();
-            send(out, ConversationCreate { event_id, item })
-        })? {
-            self.owes |= last;
+            send(out, ConversationCreate { event_id, item })?;
+            self.replies.queued(&call, out)?;
+            self.owes |= !self.replies.has_waiting_calls(reply);
         }
         for (event_id, said) in self.written.drain(..) {
             let (event_id, item) = (event_id.as_deref(), ResponseItem::user(said));
@@ -1676,7 +1675,7 @@ impl<W: LiveWire> Realtime<W> {
             ) => {
                 self.replies.name(reply, &call)?;
                 self.item_id(command, now, Some(call.clone()))?;
-                self.replies.answer(reply, &call, output)?;
+                self.replies.answer(reply, &call, output, false)?;
                 self.answer(out)?;
             }
             Control(command, Native(RealtimeControl::Append(item))) => {

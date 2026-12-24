@@ -1013,7 +1013,9 @@ fn a_full_queue_distinguishes_the_result_from_the_follow_up_request() {
             .announce(reply, "c", Caller::Client("lookup"), "{}".into())
             .expect("room");
         out.emit(call.expect("announcement")).expect("emit");
-        m.replies.answer(reply, "c", "ok".into()).expect("pending");
+        m.replies
+            .answer(reply, "c", "ok".into(), false)
+            .expect("pending");
         for _ in room..Limits::default().reliable_frames {
             out.send(LiveLane::Control, String::new()).expect("space");
         }

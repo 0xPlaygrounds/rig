@@ -316,14 +316,18 @@ fn due(
     out: &mut Tx<LiveSocket, LiveEvent>,
     works: bool,
 ) -> Result<Option<(String, bool)>, String> {
-    let mut sent = String::new();
-    let last = replies.send_due(out, |_, call, _| {
-        sent.push_str(call);
-        works.then_some(()).ok_or(ProviderError::Truncated)
-    });
-    Ok(last
-        .map_err(|error| error.to_string())?
-        .map(|last| (sent, last)))
+    let next = replies.due(replies::Reply::has_ended).into_iter().next();
+    let Some((reply, call, _)) = next else {
+        return Ok(None);
+    };
+    if !works {
+        return Err(ProviderError::Truncated.to_string());
+    }
+    replies
+        .queued(&call, out)
+        .map_err(|error| error.to_string())?;
+    let last = !replies.has_waiting_calls(reply);
+    Ok(Some((call, last)))
 }
 
 /// Whether the call `id` of `reply` is announced, as that reply's, or `None` for too many.
@@ -464,7 +468,8 @@ fn audio_is_placed_in_its_own_reply_and_a_cut_reply_is_held_back() {
 fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
     let mut out = Tx::<LiveSocket, LiveEvent>::default();
     let mut replies = Replies::new(AudioFormat::PCM_24K);
-    let answer = |replies: &mut Replies, reply, id: &str| replies.answer(reply, id, "sunny".into());
+    let answer =
+        |replies: &mut Replies, reply, id: &str| replies.answer(reply, id, "sunny".into(), false);
     let unknown = |id: &str| Err(LiveError::UnknownCall(id.to_owned()));
     let first = replies.start(None).expect("room");
     assert_eq!(

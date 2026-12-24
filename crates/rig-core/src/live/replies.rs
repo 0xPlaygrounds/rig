@@ -130,8 +130,12 @@ enum Owed {
     Waiting(String),
     /// A backend tool round survives playback cuts and native client decisions.
     Backend,
-    /// Given, and not yet sent.
-    Given(String),
+    /// Given, and not yet sent: what goes on the wire for it, as its machine wrote it.
+    Given {
+        payload: String,
+        /// The application said that it waits for no other call of its reply.
+        alone: bool,
+    },
     /// Sent, or never to be: the call was taken back or retired with its reply.
     Done,
 }
@@ -159,7 +163,7 @@ pub struct ReplyUsage {
 }
 
 #[derive(Default)]
-struct Reply {
+pub(crate) struct Reply {
     number: u64,
     /// The provider's name for it, where it gave one.
     key: Option<String>,
@@ -175,6 +179,16 @@ struct Reply {
 impl Reply {
     fn accepts_input(&self) -> bool {
         !self.ended && self.heard.is_none()
+    }
+
+    pub(crate) fn has_ended(&self) -> bool {
+        self.ended
+    }
+
+    /// Whether it made a call whose result this side has not given.
+    pub(crate) fn awaits(&self) -> bool {
+        let mut calls = self.calls.iter();
+        calls.any(|call| matches!(call.answer, Owed::Waiting(_)))
     }
 
     fn pending(&self) -> impl Iterator<Item = &Call> {
@@ -554,7 +568,7 @@ impl Replies {
     ) -> Result<Option<LiveEvent<E>>, ProviderError> {
         let clash = match (self.tracked(id), &caller) {
             (Some(Owed::Backend), Caller::Client(_))
-            | (Some(Owed::Waiting(_) | Owed::Given(_)), Caller::Backend(_)) => true,
+            | (Some(Owed::Waiting(_) | Owed::Given { .. }), Caller::Backend(_)) => true,
             (Some(_), _) => return Ok(None),
             (None, _) => false,
         };
@@ -608,24 +622,6 @@ impl Replies {
         self.tracked(id).is_some()
     }
 
-    /// The place of the call of the id `id` among all that are tracked, in the order they
-    /// were made.
-    pub(crate) fn place(&mut self, id: &str) -> Option<usize> {
-        self.calls_mut().position(|(_, call)| call.id == id)
-    }
-
-    /// Whether `reply` made a call whose result this side has not given.
-    pub(crate) fn awaits(&mut self, reply: u64) -> bool {
-        let waits = |call: &Call| matches!(call.answer, Owed::Waiting(_));
-        self.calls_mut()
-            .any(|(of, call)| of == reply && waits(call))
-    }
-
-    /// Whether the call of the id `id` was given its result, which waits to be sent.
-    pub(crate) fn given(&self, id: &str) -> bool {
-        matches!(self.tracked(id), Some(Owed::Given(_)))
-    }
-
     /// Whether a backend call of the id `id` still waits for its result.
     pub(crate) fn awaits_backend(&self, id: &str) -> bool {
         matches!(self.tracked(id), Some(Owed::Backend))
@@ -663,33 +659,42 @@ impl Replies {
         Ok(matches!(self.waiting(reply, id)?, Owed::Backend))
     }
 
-    /// Hold the result until the reply ends.
-    pub(crate) fn answer(&mut self, reply: u64, id: &str, output: String) -> Result<(), LiveError> {
-        *self.waiting(reply, id)? = Owed::Given(output);
+    /// Hold the result `payload` until it is [`Self::due`], or `alone` until its machine
+    /// may send anything.
+    pub(crate) fn answer(
+        &mut self,
+        reply: u64,
+        id: &str,
+        payload: String,
+        alone: bool,
+    ) -> Result<(), LiveError> {
+        *self.waiting(reply, id)? = Owed::Given { payload, alone };
         Ok(())
     }
 
-    /// Hand the next result that may go to `send`, and settle its call only
-    /// once that succeeded: a failed send leaves it to the session's terminal
-    /// drain. Returns whether it was the last its reply waited for.
-    pub(crate) fn send_due<W: LiveWire, E>(
-        &mut self,
-        out: &mut Tx<W, LiveEvent<E>>,
-        send: impl FnOnce(&mut Tx<W, LiveEvent<E>>, &str, &str) -> Result<(), ProviderError>,
-    ) -> Result<Option<bool>, ProviderError> {
-        let mut ended = self.kept.iter().filter(|reply| reply.ended);
-        let Some((call, output, last)) = ended.find_map(|reply| {
-            reply.pending().find_map(|call| match &call.answer {
-                Owed::Given(output) => Some((call, output, reply.pending().nth(1).is_none())),
-                _ => None,
-            })
-        }) else {
-            return Ok(None);
-        };
-        send(out, &call.id, output)?;
-        let id = call.id.clone();
-        self.queued(&id, out)?;
-        Ok(Some(last))
+    /// The results that go now, in the order their calls were made: those of the replies
+    /// that `may_go`, and those that wait for no other. Each with its reply and call.
+    /// Settle one with [`Self::queued`] only once it was sent: a failed send leaves it to
+    /// the session's terminal drain.
+    pub(crate) fn due(&self, may_go: impl Fn(&Reply) -> bool) -> Vec<(u64, String, String)> {
+        let mut due = Vec::new();
+        for reply in &self.kept {
+            let all = may_go(reply);
+            for call in &reply.calls {
+                if let Owed::Given { payload, alone } = &call.answer
+                    && (all || *alone)
+                {
+                    due.push((reply.number, call.id.clone(), payload.clone()));
+                }
+            }
+        }
+        due
+    }
+
+    /// Whether a result was given and not sent.
+    pub(crate) fn holds(&self) -> bool {
+        let mut calls = self.kept.iter().flat_map(|reply| &reply.calls);
+        calls.any(|call| matches!(call.answer, Owed::Given { .. }))
     }
 
     /// Only the transition out of an outstanding state emits a terminal event.
@@ -707,7 +712,7 @@ impl Replies {
                 None => CallEnd::Queued,
                 Some(why) => CallEnd::Closed {
                     why: why.clone(),
-                    unsent: matches!(call.answer, Owed::Given(_)),
+                    unsent: matches!(call.answer, Owed::Given { .. }),
                 },
             };
             out.emit(LiveEvent::ToolCallEnded {

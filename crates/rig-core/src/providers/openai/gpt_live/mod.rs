@@ -351,8 +351,6 @@ pub struct GptLive<W = LiveSocket> {
     /// What the person said, where the app marks their speech: this wire tells nothing
     /// of it in time.
     floor: Floor,
-    /// The tool results that wait for it: each call, and its message.
-    held: Vec<(String, String)>,
     /// When the provider's last event is due, once a close was sent.
     closing: Option<Duration>,
     /// How long the provider may send nothing after it was sent sound.
@@ -593,7 +591,6 @@ impl<W: LiveWire> GptLive<W> {
             heard_to_ms: None,
             substantive_fired: false,
             floor: Floor::default(),
-            held: Vec::new(),
             closing: None,
             silent_timeout: None,
             silent: None,
@@ -922,7 +919,7 @@ impl<W: LiveWire> Machine for GptLive<W> {
     fn deadline(&self) -> Option<Duration> {
         [
             self.closing,
-            self.floor.until().filter(|_| !self.held.is_empty()),
+            self.floor.until().filter(|_| self.replies.holds()),
             self.stalls(),
             self.receipts.next_deadline(),
             self.input_track.deadline().filter(|_| self.sends_audio()),
@@ -942,12 +939,10 @@ impl<W: LiveWire> GptLive<W> {
         if !self.floor.is_free() {
             return Ok(());
         }
-        for (call, frame) in std::mem::take(&mut self.held) {
-            if self.replies.given(&call) {
-                out.send(LiveLane::Control, frame)?;
-                self.replies.queued(&call, out)?;
-                self.maybe_release_held_reply(out)?;
-            }
+        for (_, call, frame) in self.replies.due(|_| true) {
+            out.send(LiveLane::Control, frame)?;
+            self.replies.queued(&call, out)?;
+            self.maybe_release_held_reply(out)?;
         }
         Ok(())
     }
@@ -2376,8 +2371,7 @@ impl<W: LiveWire> GptLive<W> {
                 let frame = serde_json::to_string(&config.command(&wire, event));
                 let frame = frame.map_err(|error| ProviderError::request(error.to_string()))?;
                 self.replies.name(reply, &call)?;
-                self.replies.answer(reply, &call, output)?;
-                self.held.push((call, frame));
+                self.replies.answer(reply, &call, frame, false)?;
                 PendingKind::Context(ContextChannel::Commentary)
             }
             ToolResult { call, output, .. } => {

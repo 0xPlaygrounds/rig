@@ -223,15 +223,6 @@ impl SetupPhase {
     }
 }
 
-/// A tool result that waits to be sent.
-struct Held {
-    /// Its reply and call, unless another connection made the call.
-    of: Option<(u64, String)>,
-    /// The app said what it goes with, so it waits for no other call.
-    batch: bool,
-    response: Value,
-}
-
 /// What the app chose, which a reconnect keeps.
 #[derive(Clone, Default)]
 struct Config {
@@ -263,8 +254,9 @@ pub struct GeminiLive {
     last_activity: Option<Duration>,
     /// What the person said, which models from 3.8 on tell of (`voiceActivity`).
     floor: Floor,
-    /// The results that wait to be sent, in the order they were given.
-    held: Vec<Held>,
+    /// The results that wait to be sent and are for calls of another connection. Those of
+    /// this one wait in its replies.
+    resumed: Vec<String>,
     /// The model the setup named on the wire, once it was sent.
     model: String,
     replies: Replies,
@@ -286,7 +278,7 @@ impl GeminiLive {
             pre_roll_buf: VecDeque::new(),
             last_activity: None,
             floor: Floor::default(),
-            held: Vec::new(),
+            resumed: Vec::new(),
             model: String::new(),
             replies: Replies::new(AudioFormat::PCM_24K),
         }
@@ -822,7 +814,7 @@ enum ClientFrame<'a> {
         turns: Cow<'a, [ClientTurn<'a>]>,
         turn_complete: bool,
     },
-    ToolResponse(ToolResponse<Vec<Value>>),
+    ToolResponse(ToolResponse<Vec<Box<RawValue>>>),
 }
 
 #[derive(Clone, Serialize)]
@@ -1078,14 +1070,14 @@ impl GeminiLive {
 
     /// When a held result waits for an answer no longer.
     fn unanswered(&self) -> Option<Duration> {
-        self.floor.until().filter(|_| !self.held.is_empty())
+        let holds = self.replies.holds() || !self.resumed.is_empty();
+        self.floor.until().filter(|_| holds)
     }
 
     /// Send the results that waited, in one message, once nothing the person said is
-    /// unanswered. One waits on for the other calls of the reply that made its call.
-    ///
-    /// A model that is told one of two results speaks of both. An app that sends a
-    /// batch itself says what goes together.
+    /// unanswered. One waits on for the other calls of the reply that made its call: a
+    /// model that is told one of two results speaks of both. An app that sends a batch
+    /// itself says what goes together.
     fn give(
         &mut self,
         out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
@@ -1093,32 +1085,26 @@ impl GeminiLive {
         if !self.floor.is_free() {
             return Ok(());
         }
-        let replies = &mut self.replies;
-        // The provider withdrew the others meanwhile.
-        self.held
-            .retain(|held| held.of.as_ref().is_none_or(|(_, call)| replies.given(call)));
-        let (mut due, held): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held)
-            .into_iter()
-            .partition(|held| {
-                let of = held.of.as_ref().filter(|_| !held.batch);
-                of.is_none_or(|(reply, _)| !replies.awaits(*reply))
-            });
-        self.held = held;
-        if due.is_empty() {
-            return Ok(());
-        }
         // The model takes them for the results of its calls in the order it made them,
         // whatever their ids say.
-        if !due.iter().any(|held| held.batch) {
-            due.sort_by_key(|held| held.of.as_ref().and_then(|(_, call)| replies.place(call)));
+        let due = self.replies.due(|reply| !reply.awaits());
+        let (calls, mut function_responses): (Vec<_>, Vec<_>) = due
+            .into_iter()
+            .map(|(_, call, response)| (call, response))
+            .unzip();
+        function_responses.append(&mut self.resumed);
+        if function_responses.is_empty() {
+            return Ok(());
         }
-        let (calls, function_responses): (Vec<_>, Vec<_>) =
-            due.into_iter().map(|held| (held.of, held.response)).unzip();
+        let responses = function_responses.into_iter().map(RawValue::from_string);
+        let function_responses = responses
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| ProviderError::request(error.to_string()))?;
         send(
             out,
             ClientFrame::ToolResponse(ToolResponse { function_responses }),
         )?;
-        for (_, call) in calls.into_iter().flatten() {
+        for call in calls {
             self.replies.queued(&call, out)?;
         }
         Ok(())
@@ -1509,7 +1495,7 @@ impl GeminiLive {
             return Err(LiveError::Unsupported("a batch of tool results needs one").into());
         }
         let mut calls = Vec::new();
-        let mut held = Vec::with_capacity(results.len());
+        let mut responses = Vec::with_capacity(results.len());
         for result in results {
             let (id, name) = match &result.call {
                 // The provider ignores a result for a call its session never made.
@@ -1527,29 +1513,22 @@ impl GeminiLive {
                     (named.map(|(id, _)| id.into()), name.into())
                 }
             };
-            let response = serde_json::to_value(FunctionResponse {
+            let response = serde_json::to_string(&FunctionResponse {
                 id,
                 name,
                 response: ToolOutput::of(&result.output),
                 scheduling: result.scheduling,
             });
-            let response = response.map_err(|error| ProviderError::request(error.to_string()))?;
-            let of = match &result.call {
-                GeminiCall::Waiting { reply, call } => Some((*reply, call.clone())),
-                GeminiCall::Resumed(_) => None,
-            };
-            held.push(Held {
-                of,
-                batch,
-                response,
-            });
+            responses.push(response.map_err(|error| ProviderError::request(error.to_string()))?);
         }
-        for result in results {
-            if let GeminiCall::Waiting { reply, call } = &result.call {
-                self.replies.answer(*reply, call, result.output.clone())?;
+        for (result, response) in results.iter().zip(responses) {
+            match &result.call {
+                GeminiCall::Waiting { reply, call } => {
+                    self.replies.answer(*reply, call, response, batch)?;
+                }
+                GeminiCall::Resumed(_) => self.resumed.push(response),
             }
         }
-        self.held.append(&mut held);
         Ok(self.give(out)?)
     }
 

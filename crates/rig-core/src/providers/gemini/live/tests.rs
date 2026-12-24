@@ -1059,10 +1059,11 @@ fn one_batch_answers_every_call_or_none() {
     assert!(answers(&bench).is_empty());
     bench.native(batch(&[("c2", silent), ("earlier", None), ("c1", None)]));
     let ok = json!({"ok": true});
+    // In the order of the calls: the model takes them so, whatever their ids say.
     let rows = json!([
+        {"id": "c1", "name": "get_weather", "response": ok},
         {"id": "c2", "name": "get_weather", "response": ok, "scheduling": "SILENT"},
         {"name": "lookup", "response": ok},
-        {"id": "c1", "name": "get_weather", "response": ok},
     ]);
     assert_eq!(answers(&bench), [json!({"functionResponses": rows})]);
 

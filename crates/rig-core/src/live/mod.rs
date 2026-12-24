@@ -1047,7 +1047,7 @@ pub(crate) use json::{InlineList, OptBool, OptObj, OptStr, OptU64, parse_object}
 use observer::LiveTap;
 #[cfg(test)]
 use replies::{CALLS, KEPT};
-pub(crate) use replies::{Caller, Replies, contains_token};
+pub(crate) use replies::{Caller, Replies, Reply, contains_token};
 pub(crate) use setup::{
     extra_overrides, valid_voice_id, validate_extra_object, validate_named_voice, validate_tools,
 };
