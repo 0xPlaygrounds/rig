@@ -1,0 +1,49 @@
+[package]
+name = "rig-companion-hud"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "MIT"
+publish = false
+
+# Own workspace so Bevy renderer features and lockfile never pollute rig-companion.
+[workspace]
+
+[dependencies]
+rig-companion-proto = { path = "../rig-companion-proto" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Single-threaded executor on purpose: the HUD runs a handful of tiny systems per
+# frame, and fewer pools means a smaller RSS and a faster cold start.
+bevy = { version = "0.20.1", default-features = false, features = [
+    "std",
+    "async_executor",
+    "bevy_log",
+    "bevy_asset",
+    "bevy_color",
+    "bevy_window",
+    "bevy_render",
+    "bevy_core_pipeline",
+    "bevy_sprite",
+    "bevy_sprite_render",
+    "bevy_text",
+    "system_font_discovery",
+] }
+bytemuck = { version = "1", features = ["derive"] }
+# Only to turn on `dlopen`: system font fallback then needs neither fontconfig
+# headers to build nor the library to start.
+fontique = { version = "0.11", default-features = false, features = ["fontconfig-dlopen"] }
+libc = "0.2"
+raw-window-handle = "0.6"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = "symbols"
