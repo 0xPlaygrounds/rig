@@ -56,6 +56,7 @@ pub mod services;
 pub mod settings;
 pub mod successor;
 pub mod timings;
+pub mod voice;
 pub mod watch;
 pub mod workspace;
 
@@ -113,7 +114,11 @@ pub mod prelude {
     pub use bevy_app::OnAppExitSystems;
 
     pub use crate::agent_title::AgentTitle;
-    pub use crate::ask::{Answer, AnswerRefused, Answerer, Answerers, Ask, AskSystems, Choice};
+    pub use crate::ask::{
+        Answer, AnswerRefused, Answerer, Answerers, Ask, AskSystems, Attestation, Choice,
+        MinProvenance, PhysicalFront, PhysicalOnly, Surface, effective_provenance,
+        requires_physical_command,
+    };
     pub use crate::clock::{Due, KeepAwake, WakeAt};
     pub use crate::harness_protocol::end::FailCode;
     pub use crate::harness_protocol::{Home, StartReason};
@@ -144,6 +149,12 @@ pub mod prelude {
     pub use crate::settings::{AppSettingsExt, Settings};
     pub use crate::successor::{resend, resend_on};
     pub use crate::timings::{PluginTimings, SystemTimings};
+    pub use crate::voice::{
+        ActiveOperatorFocus, EmergencyStop, NameTaken, PushToTalk, StopStamp, VoiceActivity,
+        VoiceCall, VoiceHeard, VoiceMicLevel, VoiceOperator, VoiceSession, VoiceSpoke, VoiceTool,
+        VoiceToolCalled, VoiceToolRegistry, VoiceTrigger, VoiceVisualizer, WindowRef,
+        frame_untrusted,
+    };
     pub use crate::watch::{FileChanges, FileWatch, WatchEvent};
     pub use crate::workspace::ProjectWorkspace;
     pub use crate::{

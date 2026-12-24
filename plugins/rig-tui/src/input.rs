@@ -32,8 +32,11 @@ use super::view::{ItemRow, TranscriptView, TuiView};
 use rig_ecs::agent::{ActiveTurn, Notice, StopTurn};
 use rig_ecs::inbox::{Deliver, DeliveryMode, Incoming};
 use rig_ecs::prelude::Author;
-use rig_ecs::stage::{Decision, Effect, ForAgent, Holds, Outcome, Settled, SupersededBy};
+use rig_ecs::stage::{
+    Decision, Effect, ForAgent, HoldOf, Holds, Outcome, Settled, SupersededBy,
+};
 use rig_ecs::tasks::Wake;
+use rig_harness::ask::{Ask, MinProvenance, PhysicalFront, Surface, effective_provenance};
 use rig_harness::main_agent::ShownAgent;
 use rig_harness::pick::{Chosen, Pick, Ticked};
 use rig_harness::prelude::{Exit, ExitReason, Processes, Scratch};
@@ -217,6 +220,93 @@ impl InputContext {
     }
 }
 
+/// Whose hands an item of the input came from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum KeyOrigin {
+    /// The person's, at the terminal: as it was read, changed by nobody.
+    Terminal,
+    /// Anyone else's: a plugin's, or a voice model's typing.
+    #[default]
+    Synthetic,
+}
+
+/// What the terminal reported that still waits in the [`PendingInput`], each
+/// with its place there. The `PendingInput` is every plugin's to write, so an
+/// item counts as the terminal's only where it is still the very one the
+/// terminal put there.
+#[derive(Resource, Debug, Default)]
+pub(crate) struct TerminalQueue(Vec<(usize, KeyInput)>);
+
+impl TerminalQueue {
+    /// Puts what the terminal reported at the end of `pending`.
+    pub(crate) fn push(&mut self, pending: &mut PendingInput, event: Event) {
+        let (item, at) = (KeyInput::Event(event), pending.0.len());
+        // Those of items a plugin took out since.
+        self.0.retain(|(place, _)| *place < at);
+        self.0.push((at, item.clone()));
+        pending.0.push(item);
+    }
+
+    /// Takes everything `pending`, each item with whose it is.
+    fn take(&mut self, pending: &mut PendingInput) -> VecDeque<(KeyInput, KeyOrigin)> {
+        let mut reported = std::mem::take(&mut self.0).into_iter().peekable();
+        let items = std::mem::take(&mut pending.0).into_iter().enumerate();
+        items
+            .map(|(at, item)| {
+                let here = reported.next_if(|(place, _)| *place <= at);
+                let origin = match here {
+                    Some((place, known)) if place == at && known == item => KeyOrigin::Terminal,
+                    _ => KeyOrigin::Synthetic,
+                };
+                (item, origin)
+            })
+            .collect()
+    }
+
+    /// Puts back what a frame had no room for.
+    fn put_back(&mut self, pending: &mut PendingInput, left: VecDeque<(KeyInput, KeyOrigin)>) {
+        self.0.clear();
+        pending.0.clear();
+        for (at, (item, origin)) in left.into_iter().enumerate() {
+            if origin == KeyOrigin::Terminal {
+                self.0.push((at, item.clone()));
+            }
+            pending.0.push(item);
+        }
+    }
+}
+
+/// The right to answer for the person at the terminal's keyboard.
+#[derive(Resource)]
+pub(crate) struct TerminalFront(pub(crate) PhysicalFront);
+
+/// Puts `events` in the [`PendingInput`] as if the terminal had reported them,
+/// for a view driven without one, such as a test's. Only who may attest the
+/// person's hands may say so: `front` stands for [`Surface::Terminal`].
+///
+/// # Errors
+///
+/// When `front` is another surface's, or the app has no terminal view.
+pub fn report_events(
+    world: &mut World,
+    front: &PhysicalFront,
+    events: impl IntoIterator<Item = Event>,
+) -> Result<(), &'static str> {
+    if front.surface() != Surface::Terminal {
+        return Err("Only the terminal's front reports its events.");
+    }
+    if !world.contains_resource::<PendingInput>() || !world.contains_resource::<TerminalQueue>() {
+        return Err("No terminal view available for input.");
+    }
+    world.resource_scope(|world, mut queue: Mut<TerminalQueue>| {
+        let mut pending = world.resource_mut::<PendingInput>();
+        for event in events {
+            queue.push(&mut pending, event);
+        }
+    });
+    Ok(())
+}
+
 /// Terminal events read by the input thread. Dropping it stops the thread.
 #[derive(Resource)]
 pub(crate) struct TerminalInput {
@@ -279,10 +369,14 @@ impl Drop for TerminalInput {
 }
 
 /// Passes on what the input thread read.
-pub(crate) fn receive_events(input: Res<TerminalInput>, mut events: ResMut<PendingInput>) {
-    let mut read = input.events.try_iter().peekable();
-    if read.peek().is_some() {
-        events.0.extend(read.map(KeyInput::Event));
+pub(crate) fn receive_events(
+    input: Res<TerminalInput>,
+    mut events: ResMut<PendingInput>,
+    mut queue: ResMut<TerminalQueue>,
+) {
+    // Only what was read marks them changed.
+    for event in input.events.try_iter() {
+        queue.push(&mut events, event);
     }
 }
 
@@ -300,6 +394,11 @@ pub(crate) fn clear_events(mut events: ResMut<PendingInput>) {
 pub(crate) struct FrameKeys {
     used: usize,
     replacement: Option<std::vec::IntoIter<KeyInput>>,
+    /// The item being done, when the terminal reported it. A filter that
+    /// changes it makes it its own.
+    reported: Option<KeyInput>,
+    /// A key met a question that only the person's own keys answer.
+    withheld: bool,
 }
 
 pub(crate) fn fresh_key(frame: Res<FrameKeys>) -> bool {
@@ -402,6 +501,8 @@ pub(crate) fn protect_paste(world: &mut World) {
 
 /// Dispatches a batch through [`TuiKeys`] in `Update`, after terminal input.
 /// Refuses a missing or busy view, a pending copy or insufficient frame budget.
+/// It is nobody's own hand: it stops at a question only those answer
+/// ([`MinProvenance::Physical`]), whose selection, ticks and text it leaves.
 /// A filtered or redirected paste with submit can stop partway through. No
 /// remaining keys are queued and earlier input is not rolled back.
 pub fn dispatch_input(world: &mut World, batch: InputBatch) -> Result<(), &'static str> {
@@ -424,18 +525,21 @@ pub fn dispatch_input(world: &mut World, batch: InputBatch) -> Result<(), &'stat
     }
     refresh_input(world);
     let mut queue = VecDeque::with_capacity(count);
+    let synthetic = |event| (KeyInput::Event(event), KeyOrigin::Synthetic);
     let dispatch = match batch {
         InputBatch::Paste { text, submit } => {
-            queue.push_back(KeyInput::Event(Event::Paste(text)));
+            queue.push_back(synthetic(Event::Paste(text)));
             if submit {
-                queue.push_back(KeyInput::Event(Event::Key(KeyCode::Enter.into())));
+                queue.push_back(synthetic(Event::Key(KeyCode::Enter.into())));
             }
             Dispatch::Paste(Route::current(world).ok_or("No destination for paste.")?)
         }
         InputBatch::Keys(keys) => {
-            queue.extend(keys.into_iter().map(|press| {
-                KeyInput::Event(Event::Key(KeyEvent::new(press.code, press.modifiers)))
-            }));
+            queue.extend(
+                keys.into_iter().map(|press| {
+                    synthetic(Event::Key(KeyEvent::new(press.code, press.modifiers)))
+                }),
+            );
             Dispatch::Keys
         }
     };
@@ -457,8 +561,11 @@ pub(crate) fn run_keys(world: &mut World) {
     {
         return;
     }
-    let queue = std::mem::take(&mut world.resource_mut::<PendingInput>().0);
-    let _ = run_queue(world, queue.into(), Dispatch::Queued);
+    world.init_resource::<TerminalQueue>();
+    let queue = world.resource_scope(|world, mut queue: Mut<TerminalQueue>| {
+        queue.take(&mut world.resource_mut::<PendingInput>())
+    });
+    let _ = run_queue(world, queue, Dispatch::Queued);
 }
 
 enum Dispatch {
@@ -469,7 +576,7 @@ enum Dispatch {
 
 fn run_queue(
     world: &mut World,
-    mut queue: VecDeque<KeyInput>,
+    mut queue: VecDeque<(KeyInput, KeyOrigin)>,
     dispatch: Dispatch,
 ) -> Result<(), &'static str> {
     let immediate = !matches!(dispatch, Dispatch::Queued);
@@ -478,7 +585,8 @@ fn run_queue(
     // A burst routed to a panel can leave a large draft untouched. Keep one
     // snapshot until an event actually changes it, never across batches.
     let mut text = None;
-    while let Some(item) = queue.pop_front() {
+    world.resource_mut::<FrameKeys>().withheld = false;
+    while let Some((item, origin)) = queue.pop_front() {
         let done = world.resource::<FrameKeys>().used;
         let view = world.get_resource::<TuiView>();
         let copying = matches!(
@@ -489,8 +597,10 @@ fn run_queue(
             if immediate {
                 return Err("Input interrupted by pending copy or frame limit.");
             }
-            queue.push_front(item);
-            world.resource_mut::<PendingInput>().0 = queue.into();
+            queue.push_front((item, origin));
+            world.resource_scope(|world, mut waiting: Mut<TerminalQueue>| {
+                waiting.put_back(&mut world.resource_mut::<PendingInput>(), queue);
+            });
             if let Some(wake) = world.get_resource::<Wake>() {
                 wake.wake();
             }
@@ -503,7 +613,9 @@ fn run_queue(
             }
             world.insert_resource(PasteGuard { route, enter });
         }
-        world.resource_mut::<FrameKeys>().used += 1;
+        let mut frame = world.resource_mut::<FrameKeys>();
+        frame.used += 1;
+        frame.reported = (origin == KeyOrigin::Terminal).then(|| item.clone());
         let mut next = Some(item);
         let waiting = queue.len();
         while let Some(event) = next {
@@ -520,14 +632,21 @@ fn run_queue(
                     }
                 }
             }
-            queue.extend(world.resource_mut::<PendingInput>().0.drain(..));
-            next = world
-                .resource_mut::<FrameKeys>()
+            let pushed = world.resource_mut::<PendingInput>().0.split_off(0);
+            queue.extend(pushed.into_iter().map(|item| (item, KeyOrigin::Synthetic)));
+            let mut frame = world.resource_mut::<FrameKeys>();
+            // Only the first item of a replacement can be the one reported.
+            frame.reported = None;
+            next = frame
                 .replacement
                 .as_mut()
                 .and_then(Iterator::next);
         }
         world.resource_mut::<FrameKeys>().replacement = None;
+        if immediate && world.resource::<FrameKeys>().withheld {
+            world.remove_resource::<PasteGuard>();
+            return Err(HANDS_ONLY);
+        }
         if matches!(dispatch, Dispatch::Paste(_))
             && (world.remove_resource::<PasteGuard>().is_none() || queue.len() != waiting)
         {
@@ -603,7 +722,50 @@ pub(crate) struct Context<'w, 's> {
     history: Res<'w, PromptHistory>,
     choices: Choices<'w, 's>,
     showing: Query<'w, 's, (Entity, &'static mut PickerInput)>,
+    trust: Trust<'w, 's>,
     commands: Commands<'w, 's>,
+}
+
+/// What an input nobody's hand gave is told where only the person's own keys
+/// count.
+const HANDS_ONLY: &str = "The open question needs the person's own keys. Ask them to answer it.";
+
+/// Which questions only the person's own keys answer, and the right to say
+/// that they did.
+#[derive(SystemParam)]
+struct Trust<'w, 's> {
+    front: Option<Res<'w, TerminalFront>>,
+    asks: Query<'w, 's, (Option<&'static MinProvenance>, Has<HoldOf>), With<Ask>>,
+    frame: ResMut<'w, FrameKeys>,
+}
+
+impl Trust<'_, '_> {
+    /// Whether an input of `origin` is to leave `shown` alone: a question that
+    /// needs the person's own keys. It is then reported to whoever sent it.
+    fn withholds(&mut self, shown: Entity, origin: KeyOrigin) -> bool {
+        let withheld = origin == KeyOrigin::Synthetic
+            && self.asks.get(shown).is_ok_and(|(explicit, held)| {
+                effective_provenance(explicit, held) == MinProvenance::Physical
+            });
+        self.frame.withheld |= withheld;
+        withheld
+    }
+
+    /// Picks `chosen` on `shown`, attested when the person's own key did it.
+    fn pick(
+        &self,
+        commands: &mut Commands,
+        shown: Entity,
+        chosen: Option<Chosen>,
+        origin: KeyOrigin,
+    ) {
+        match self.front.as_deref() {
+            Some(TerminalFront(front)) if origin == KeyOrigin::Terminal => {
+                front.pick(commands, shown, chosen);
+            }
+            _ => commands.trigger(Pick::person(shown, chosen)),
+        }
+    }
 }
 
 impl Context<'_, '_> {
@@ -636,6 +798,8 @@ pub(crate) struct Target<'a, 'w> {
     editor: Option<Entity>,
     /// Whether `input` is the main editor (not a panel's).
     main: bool,
+    /// Whose hands the item being done came from.
+    origin: KeyOrigin,
     /// Waiting user messages of the shown busy agent, oldest first, so Up on
     /// an empty main editor pops the newest back into the input.
     waiting: &'a mut Vec<(&'w Effect, Entity, &'w str)>,
@@ -723,11 +887,17 @@ pub(crate) fn read_input(
         let pane = pane_entity
             .and_then(|p| panes.get_mut(p).ok())
             .map(|(_, v, s, _)| (v, s));
+        // A forwarder's own item, or a filter's, is not what was reported.
+        let origin = match &context.trust.frame.reported {
+            Some(reported) if done == 0 && *reported == item => KeyOrigin::Terminal,
+            _ => KeyOrigin::Synthetic,
+        };
         let mut target = Target {
             view: &mut view,
             input,
             editor,
             main,
+            origin,
             waiting: &mut recallable,
             pane,
         };
@@ -787,6 +957,9 @@ pub(crate) fn read_input(
         let picker = context.showing.iter_mut().find(|(_, c)| !c.in_input());
         if let Some((entity, mut choosing)) = picker {
             target.view.pending.clear();
+            if context.trust.withholds(entity, origin) {
+                continue;
+            }
             let shown = context.choices.shown(entity);
             if let Event::Paste(text) = event {
                 choosing
@@ -806,6 +979,10 @@ pub(crate) fn read_input(
                 }
                 close(entity, chosen, &mut target, &mut context);
             }
+        } else if let Some(ask) = target.input.answering()
+            && context.trust.withholds(ask, origin)
+        {
+            // What is typed there is the person's answer.
         } else if let Event::Paste(text) = event {
             // Paste whole, including newlines. A panel without an editor reads the event itself.
             if in_panel || !matches!(context.scope(reading), KeyScope::Panel(_)) {
@@ -988,7 +1165,14 @@ fn act(action: InputAction, target: &mut Target, context: &mut Context) {
         main,
         waiting,
         pane,
+        origin,
     } = target;
+    let origin = *origin;
+    if let Some(ask) = input.answering()
+        && context.trust.withholds(ask, origin)
+    {
+        return;
+    }
     if *main && view.completion.handle(action, input) {
         return;
     }
@@ -1110,9 +1294,11 @@ fn act(action: InputAction, target: &mut Target, context: &mut Context) {
             answer_inline(usize::from(number), target, context);
         }
         Do::DismissInline => {
-            if let Some(&ask) = view.inline.first() {
+            if let Some(&ask) = view.inline.first()
+                && !context.trust.withholds(ask, origin)
+            {
                 view.inline.remove(0);
-                commands.trigger(Pick::person(ask, None));
+                context.trust.pick(commands, ask, None, origin);
             }
         }
     }
@@ -1128,7 +1314,7 @@ const ANSWER_FIRST: &str =
 /// The next one is the `main` input's to answer: closed from a panel's
 /// editor, [`pick::queue_choices`] shows it there this frame.
 fn close(ask: Entity, chosen: Option<Chosen>, target: &mut Target, context: &mut Context) {
-    context.commands.trigger(Pick::person(ask, chosen));
+    context.trust.pick(&mut context.commands, ask, chosen, target.origin);
     target.view.queue.retain(|&queued| queued != ask);
     if target.main {
         return pick::show_first(
@@ -1177,6 +1363,9 @@ fn answer_inline(number: usize, target: &mut Target, context: &mut Context) {
     let Some(&ask) = target.view.inline.first() else {
         return;
     };
+    if context.trust.withholds(ask, target.origin) {
+        return;
+    }
     let Some(shown) = context.choices.shown(ask) else {
         return;
     };
@@ -1185,9 +1374,8 @@ fn answer_inline(number: usize, target: &mut Target, context: &mut Context) {
     };
     if index < shown.items.len() {
         target.view.inline.remove(0);
-        context
-            .commands
-            .trigger(Pick::person(ask, Some(Chosen::item(index))));
+        let chosen = Some(Chosen::item(index));
+        context.trust.pick(&mut context.commands, ask, chosen, target.origin);
     } else if index == shown.items.len() && shown.free_text && context.showing.is_empty() {
         target.view.inline.remove(0);
         target.view.queue.insert(0, ask);

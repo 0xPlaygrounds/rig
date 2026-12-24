@@ -466,8 +466,9 @@ pub struct CallCancel(pub(crate) CancelScope);
 
 impl CallCancel {
     /// A scope that wakes the loop when its work drops its last cleanup
-    /// guard.
-    pub(crate) fn new(wake: Option<&Wake>) -> Self {
+    /// guard. The kernel inserts one on what it runs; whoever spawns an open
+    /// effect whose work can be cancelled inserts it with the effect.
+    pub fn new(wake: Option<&Wake>) -> Self {
         match wake.cloned() {
             Some(wake) => Self(CancelScope::notifying(move || wake.wake())),
             None => Self(CancelScope::new()),
@@ -477,6 +478,12 @@ impl CallCancel {
     /// The token the effect's work observes.
     pub fn token(&self) -> CancelToken {
         self.0.token()
+    }
+
+    /// Cancels the effect's work for `reason`, for the owner of an open
+    /// effect, who then answers it too.
+    pub fn cancel(&self, reason: CancelReason) {
+        self.0.cancel(reason);
     }
 }
 

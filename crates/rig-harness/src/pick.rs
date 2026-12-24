@@ -48,7 +48,7 @@ use rig_ecs::AppPluginExt;
 use rig_ecs::agent::Notice;
 use rig_ecs::stage::{Decision, Outcome, Settled};
 
-use crate::ask::{Answer, Ask};
+use crate::ask::{Answer, Ask, Attestation, PHYSICAL_REQUIRED, requires_physical_command};
 use crate::host::cli::Cli;
 use crate::main_agent::{CurrentAgentPlugin, ShownAgent};
 use rig_ecs::commands::{CommandRuns, run_chosen};
@@ -293,9 +293,11 @@ pub enum PickPreview {
 
 /// A front triggers it on a [`Picker`] or an open [`Ask`] when the user
 /// picks, or with `None` closes it, with [`Pick::person`]; a plugin that
-/// answers a question itself names itself in `by`. The harness carries out
-/// the choice, and the question's record names who answered it.
-#[derive(EntityEvent, Reflect, Clone, Debug)]
+/// answers a question itself names itself, with [`Pick::plugin`]. The harness
+/// carries out the choice, and the question's record names who answered it.
+/// Only [`PhysicalFront::pick`](crate::ask::PhysicalFront::pick) makes one
+/// that attests the person's own hands; a clone of it does not.
+#[derive(EntityEvent, Reflect, Debug)]
 #[reflect(Event, Clone, Debug)]
 pub struct Pick {
     /// The picker or question.
@@ -306,6 +308,20 @@ pub struct Pick {
     /// Reflection leaves it out and reads it as a person.
     #[reflect(ignore, default = "person")]
     pub by: Decider,
+    /// That the person picked on a surface they touch.
+    #[reflect(ignore)]
+    attestation: Option<Attestation>,
+}
+
+impl Clone for Pick {
+    fn clone(&self) -> Self {
+        Self {
+            entity: self.entity,
+            chosen: self.chosen.clone(),
+            by: self.by.clone(),
+            attestation: None,
+        }
+    }
 }
 
 /// [`Decider::Person`], for reflection.
@@ -320,7 +336,33 @@ impl Pick {
             entity,
             chosen,
             by: Decider::Person,
+            attestation: None,
         }
+    }
+
+    /// What the plugin `by` chose on `entity` itself.
+    pub fn plugin(entity: Entity, chosen: Option<Chosen>, by: impl Into<String>) -> Self {
+        Self {
+            by: Decider::plugin(by.into()),
+            ..Self::person(entity, chosen)
+        }
+    }
+
+    /// What the person chose on `entity`, as `attestation` says.
+    pub(crate) fn attested(
+        entity: Entity,
+        chosen: Option<Chosen>,
+        attestation: Attestation,
+    ) -> Self {
+        Self {
+            attestation: Some(attestation),
+            ..Self::person(entity, chosen)
+        }
+    }
+
+    /// Whether the person picked on `entity` with their own hands.
+    fn is_attested(&self) -> bool {
+        (self.attestation.as_ref()).is_some_and(|proof| proof.verifies(self.entity))
     }
 }
 
@@ -413,6 +455,7 @@ fn unshown(picker: &Picker) -> String {
 /// else the one shown, but not those an unticked branch switches off
 /// ([`PickItem::parent`]), and triggers [`Picked`] with every item chosen
 /// before despawning the picker; answers a question, a closed one refused.
+/// A command only the person may run is left out of a pick nobody attested.
 fn pick(
     pick: On<Pick>,
     pickers: Query<(&Picker, Option<&Ticked>)>,
@@ -436,8 +479,17 @@ fn pick(
             .filter_map(|index| picker.items.get(*index))
             .filter(|item| switched_on(item));
         if let Some(agent) = picker.agent.or(shown.0) {
+            let attested = pick.is_attested();
             for item in items.filter(|item| !item.command.is_empty()) {
-                commands.queue(run_chosen(agent, item.command.clone()));
+                let line = item.command.clone();
+                commands.queue(move |world: &mut World| {
+                    if attested || !requires_physical_command(world, &line) {
+                        run_chosen(agent, line).apply(world);
+                        return;
+                    }
+                    let why = format!("/{line} needs the person's own hands: {PHYSICAL_REQUIRED}");
+                    world.write_message(Notice::error(agent, why));
+                });
             }
         }
         commands.trigger(Picked {
@@ -469,6 +521,13 @@ fn pick(
         }
         None => Outcome::refused("The user closed the question."),
     };
+    if decision.is_decided() {
+        return;
+    }
+    // Only with the decision it proves: an earlier one stays unproven.
+    if let Some(proof) = pick.attestation.as_ref().filter(|_| pick.is_attested()) {
+        commands.entity(entity).try_insert(proof.again());
+    }
     decision.decide(pick.by.clone(), outcome);
 }
 

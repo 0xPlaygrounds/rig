@@ -13,6 +13,11 @@
 //! the agent answers it, unless the question is [`inline`](Ask::inline).
 //! Choices from a list are a [`Picker`](crate::pick::Picker) instead.
 //!
+//! A question that needs the person's own hands ([`MinProvenance::Physical`],
+//! as one that is a hold does unless it says otherwise) is answered only
+//! through a [`PhysicalFront`]: a line typed to the agent leaves it open, and
+//! an accepted answer without its [`Attestation`] is refused.
+//!
 //! ```
 //! use rig_harness::prelude::*;
 //!
@@ -42,12 +47,19 @@ use rig_core::conversation::AuthorKind;
 use rig_core::effect::{Answered as EffectOutcome, Decider, EffectKind};
 use rig_ecs::inbox::Incoming;
 use rig_ecs::stage::{
-    AgentPass, Decision, Effect, EffectRequest, ForAgent, IncomingMessages, Outcome, PluginEffects,
-    ReadyToStart, Settled, Stage,
+    AgentPass, Decision, Effect, EffectRequest, ForAgent, HoldOf, IncomingMessages, Outcome,
+    PluginEffects, ReadyToStart, Settled, Stage,
 };
 
 use rig_ecs::commands::CommandSystems;
 use serde::{Deserialize, Serialize};
+
+mod provenance;
+
+pub use provenance::{
+    Attestation, MinProvenance, PHYSICAL_REQUIRED, PhysicalFront, PhysicalOnly, Surface,
+    effective_provenance, requires_physical_command,
+};
 
 /// A question for the user. Spawn it with the agent it is about
 /// (`ForAgent`), if any; it is an open effect, recorded with its answer.
@@ -339,6 +351,7 @@ impl Plugin for AskPlugin {
             AskSystems.in_set(Stage::Gate).after(CommandSystems),
         )
         .add_systems(AgentPass, answer_with_text.in_set(AskSystems));
+        provenance::add_guard(app);
     }
 }
 
@@ -362,11 +375,19 @@ fn request(mut world: DeferredWorld, context: HookContext) {
 
 /// The user's next line to an agent with a question open that takes text
 /// answers the oldest such question that is not inline, and goes no
-/// further.
+/// further. One that needs the person's own hands waits for them: a line may
+/// come from anywhere.
 fn answer_with_text(
     mut typed: Query<(&Incoming, &ForAgent, &mut Decision), (ReadyToStart, IncomingMessages)>,
     mut asks: Query<
-        (&Ask, &ForAgent, &Effect, &mut Decision),
+        (
+            &Ask,
+            &ForAgent,
+            &Effect,
+            Option<&MinProvenance>,
+            Has<HoldOf>,
+            &mut Decision,
+        ),
         (PluginEffects, Without<Outcome>, Without<Settled>),
     >,
 ) {
@@ -377,10 +398,14 @@ fn answer_with_text(
         }
         let open = asks
             .iter_mut()
-            .filter(|(question, to, _, decision)| {
-                question.free_text && !question.inline && to.0 == agent && !decision.is_decided()
+            .filter(|(question, to, _, needs, held, decision)| {
+                question.free_text
+                    && !question.inline
+                    && to.0 == agent
+                    && effective_provenance(*needs, *held) == MinProvenance::Any
+                    && !decision.is_decided()
             })
-            .min_by_key(|(_, _, effect, _)| effect.id());
+            .min_by_key(|(_, _, effect, ..)| effect.id());
         let Some((.., mut decision)) = open else {
             continue;
         };

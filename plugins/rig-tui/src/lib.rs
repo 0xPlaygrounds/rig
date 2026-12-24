@@ -77,7 +77,8 @@ use bevy_ecs::schedule::common_conditions::any_match_filter;
 use rig_ecs::stage::AgentLoop;
 use rig_harness::prelude::launcher::{BUILD_ORIGIN, Refused};
 use rig_harness::prelude::{
-    Answerer, AppCliExt, AppKeepsExt, AppPluginExt, Front, RigHome, ShownAgent,
+    Answerer, AppCliExt, AppKeepsExt, AppPluginExt, Front, PhysicalFront, RigHome, ShownAgent,
+    Surface,
 };
 
 pub use complete::{Candidate, Completion, CompletionKind, CompletionSource, CompletionTrigger};
@@ -87,7 +88,7 @@ pub use hints::{AppKeyHintsExt, HintWhen, KeyHint};
 pub use history::{HistorySystems, PromptHistory, Sent};
 pub use input::{
     CommandPrefix, ForwardInput, InputBatch, InputContext, InputSystems, KeyInput, PendingInput,
-    PrepareInput, TuiKeys, cancel_key_sequence, dispatch_input, refresh_input,
+    PrepareInput, TuiKeys, cancel_key_sequence, dispatch_input, refresh_input, report_events,
 };
 pub use keys::{
     AppKeyBindingsExt, InputAction, KeyBinding, KeyFocus, KeyPress, KeyPressed, KeyScope, Keys,
@@ -169,6 +170,8 @@ pub struct TuiViewPlugin;
 
 impl Plugin for TuiViewPlugin {
     fn build(&self, app: &mut App) {
+        let front = PhysicalFront::claim(app, Surface::Terminal);
+        app.insert_resource(input::TerminalFront(front));
         // What other plugins use is there in any run; without the
         // terminal, no frame is ever due.
         status::add(app);
@@ -193,6 +196,7 @@ impl Plugin for TuiViewPlugin {
             .init_resource::<PromptHistory>()
             .init_resource::<TerminalFocus>()
             .init_resource::<PendingInput>()
+            .init_resource::<input::TerminalQueue>()
             .init_resource::<input::FrameKeys>()
             .add_systems(First, input::reset_budget)
             .init_resource::<selection::ClickClock>()

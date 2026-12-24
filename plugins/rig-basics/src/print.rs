@@ -156,6 +156,10 @@ impl Plugin for PrintPlugin {
         if !json && !app.runs_front(FRONT) {
             return;
         }
+        // Whoever drives the run is its person: the choices given with it, and
+        // the answers on stdin, are theirs.
+        let front = PhysicalFront::claim(app, Surface::Client);
+        app.insert_resource(Client(front));
         // Output an app sends elsewhere has no reader of stdout to lose.
         if !json || !app.world().contains_resource::<JsonOut>() {
             app.init_resource::<ExitWhenUnread>();
@@ -340,6 +344,10 @@ fn hold_calls(
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PrintSystems;
 
+/// The right to answer for whoever drives the run.
+#[derive(Resource)]
+struct Client(PhysicalFront);
+
 /// The choices `--answer` gives, in order; none without it.
 #[derive(Resource)]
 struct Answers(Vec<String>);
@@ -347,11 +355,12 @@ struct Answers(Vec<String>);
 /// Answers each question with the first of the `--answer` choices it
 /// offers, or refuses it, saying why.
 fn answer(
-    mut asks: Query<(&Ask, &mut Decision), (ReadyToStart, PluginEffects)>,
-    answers: Res<Answers>,
+    mut asks: Query<(Entity, &Ask, &mut Decision), (ReadyToStart, PluginEffects)>,
+    (answers, client): (Res<Answers>, Res<Client>),
     mut notices: MessageWriter<Notice>,
+    mut commands: Commands,
 ) {
-    for (ask, mut decision) in &mut asks {
+    for (entity, ask, mut decision) in &mut asks {
         if decision.is_decided() {
             continue;
         }
@@ -375,6 +384,7 @@ fn answer(
             notices.write(Notice::warn(None, why.clone()));
             Outcome::refused(why)
         } else {
+            commands.entity(entity).insert(client.0.attest(entity));
             answer.outcome()
         };
         decision.decide(Decider::plugin(ORIGIN), outcome);
@@ -1734,6 +1744,7 @@ struct Requested<'w, 's> {
         ),
         (Without<Outcome>, Without<Settled>),
     >,
+    client: Res<'w, Client>,
     commands: Commands<'w, 's>,
 }
 
@@ -1855,6 +1866,8 @@ fn carry_out(requested: &mut Requested, request: Request) -> Result<Option<Value
             if !decision.decide(Decider::Person, answer.outcome()) {
                 return Err("the question was already answered".to_owned());
             }
+            let proof = requested.client.0.attest(entity);
+            requested.commands.entity(entity).insert(proof);
         }
         Request::State => return Ok(Some(requested.state())),
     }

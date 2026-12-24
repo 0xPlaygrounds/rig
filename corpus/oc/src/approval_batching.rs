@@ -5,8 +5,8 @@
 //! agent, each ticked at first with its full arguments as its [`Choice::more`], plus a note
 //! ([`Answer`]'s text). In the terminal view Space ticks, `a` ticks all, `n` none and `e` shows the
 //! full arguments. The ticked calls are [`Approved`] and run; the others are refused with "denied
-//! by user" and the note, and closing the question denies them all. Calls that need no approval are
-//! never held.
+//! by user" and the note, and closing the question denies them all. Only the user's own hands answer
+//! it ([`MinProvenance::Physical`]). Calls that need no approval are never held.
 //!
 //! A call of the reply the open question shows joins it, and the fronts keep the user's ticks; a
 //! call of another reply waits in [`QueuedRows`] for the next question. An interrupt cancels the
@@ -373,7 +373,7 @@ fn gather(
     if let Some(agent) = batch.agent() {
         question.insert(ForAgent(agent));
     }
-    let new = question.insert(batch).id();
+    let new = question.insert((batch, MinProvenance::Physical)).id();
     if let Some(old) = old {
         commands.entity(old).insert(SupersededBy(new));
     }
@@ -393,14 +393,16 @@ fn keys() -> rig_tui::ChoiceKeys {
 }
 
 /// Carries out each answer: the ticked calls are approved, the others
-/// refused with the note; a question closed unanswered refuses them all.
+/// refused with the note; a question closed unanswered, or answered without
+/// the user's own hands, refuses them all.
 /// Every call is let go.
 fn answered(
-    questions: Query<(Entity, &ApprovalBatch, &Outcome), Added<Outcome>>,
+    questions: Query<(Entity, &ApprovalBatch, &Outcome, Option<&Attestation>), Added<Outcome>>,
     mut calls: Query<&mut Decision, ToolCalls>,
     mut commands: Commands,
 ) {
-    for (question, batch, outcome) in &questions {
+    for (question, batch, outcome, attestation) in &questions {
+        let approved = attestation.and_then(|proof| Approved::from_attestation(question, proof));
         let answer = Answer::of(outcome).unwrap_or_default();
         let why = match answer.text.as_deref().map(str::trim) {
             Some(note) if !note.is_empty() => format!("{DENIED}: {note}"),
@@ -409,8 +411,8 @@ fn answered(
         // Before the holds go, so `forget` leaves the question alone.
         commands.entity(question).remove::<ApprovalBatch>();
         for row in &batch.rows {
-            if answer.is(&row.id.to_string()) {
-                commands.entity(row.call).try_insert(Approved);
+            if let Some(approved) = approved.filter(|_| answer.is(&row.id.to_string())) {
+                commands.entity(row.call).try_insert(approved);
             } else if let Ok(mut decision) = calls.get_mut(row.call) {
                 decision.decide(Decider::Person, Outcome::refused(why.clone()));
             }

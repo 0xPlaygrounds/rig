@@ -55,6 +55,7 @@ fn internal(root: &Path, target: &Path, step: &Step) -> Result<(), Error> {
         "@options-guards" => super::guards::check(root).map_err(invalid),
         "@driver-adoption" => crate::driver_adoption::check(root).map_err(invalid),
         "@random-ids" => crate::random_ids::check(root).map_err(invalid),
+        "@physical-provenance" => super::provenance::check(root).map_err(invalid),
         "@stage-order" => crate::stage_order::check(root).map_err(invalid),
         "@copy" => match step.args.as_slice() {
             [from, to] => fs::copy(root.join(from), root.join(to))

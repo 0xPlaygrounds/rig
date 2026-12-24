@@ -118,6 +118,7 @@ pub(super) fn all() -> Vec<Check> {
                 Step::new("@options-guards", &[]),
                 Step::new("@driver-adoption", &[]),
                 Step::new("@random-ids", &[]),
+                Step::new("@physical-provenance", &[]),
                 Step::new("@stage-order", &[]),
                 Step::new(
                     "node",
