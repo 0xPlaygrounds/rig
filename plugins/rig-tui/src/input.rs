@@ -318,6 +318,7 @@ pub(crate) fn clear_events(mut events: ResMut<PendingInput>) {
 // event (Some(empty)) must bypass filters; None starts a new unit.
 #[derive(Resource, Default)]
 pub(crate) struct FrameKeys {
+    physical: Option<KeyInput>,
     used: usize,
     replacement: Option<std::vec::IntoIter<KeyInput>>,
 }
@@ -432,7 +433,7 @@ pub fn dispatch_input(world: &mut World, batch: InputBatch) -> Result<(), &'stat
     {
         return Err("No terminal view available for input.");
     }
-    if !world.resource::<PendingInput>().0.is_empty() {
+    if !world.resource::<PendingInput>().0.is_empty() || world.get_resource::<TerminalQueue>().is_some_and(|queue| !queue.0.is_empty()) {
         return Err("Earlier terminal input is still pending.");
     }
     let count = match &batch {
@@ -471,22 +472,47 @@ pub fn dispatch_input(world: &mut World, batch: InputBatch) -> Result<(), &'stat
 /// frame's first item (so the frame copies the drag), the rest waits for the next
 /// frame, which it wakes.
 pub(crate) fn run_keys(world: &mut World) {
+    // Keep public input out of the trusted batch, including input that was
+    // already pending when the terminal reader woke up.
+    let mut synthetic = match world.get_resource_mut::<PendingInput>() {
+        Some(mut events) if !events.0.is_empty() => std::mem::take(&mut events.0),
+        _ => Vec::new(),
+    };
     if let Some(mut events) = world.get_resource_mut::<TerminalQueue>() && !events.0.is_empty() {
         let queue = std::mem::take(&mut events.0);
-        let _ = run_queue(world, queue.into(), Dispatch::Terminal);
+        let _ = run_queue(world, queue.into(), Dispatch::Terminal(&mut synthetic));
     }
-    if world
-        .get_resource::<PendingInput>()
-        .is_none_or(|events| events.0.is_empty())
-    {
-        return;
+    if !synthetic.is_empty() {
+        let _ = run_queue(world, synthetic.into(), Dispatch::Queued);
     }
-    let queue = std::mem::take(&mut world.resource_mut::<PendingInput>().0);
-    let _ = run_queue(world, queue.into(), Dispatch::Queued);
 }
 
-enum Dispatch {
-    Terminal,
+fn physical_question(world: &World) -> bool {
+    world.get_resource::<TuiView>().is_some_and(|view| {
+        view.queue.first().into_iter().chain(view.inline.first()).any(|&ask| {
+            world.get::<Ask>(ask).is_some() && effective_provenance(
+                world.get::<MinProvenance>(ask), world.get::<HoldOf>(ask).is_some(),
+            ) == MinProvenance::Physical
+        })
+    })
+}
+
+/// A replacement injected by an input filter is not the physical key.
+pub(crate) fn check_origin(world: &mut World) {
+    let raw = world.resource_mut::<FrameKeys>().physical.take();
+    let terminal = raw.is_some_and(|raw| {
+        world.resource::<PendingInput>().0.as_slice() == [raw]
+    });
+    if !terminal {
+        world.insert_resource(KeyOrigin::Synthetic);
+        if physical_question(world) {
+            world.resource_mut::<PendingInput>().0.clear();
+        }
+    }
+}
+
+enum Dispatch<'a> {
+    Terminal(&'a mut Vec<KeyInput>),
     Queued,
     Keys,
     Paste(Route),
@@ -495,21 +521,17 @@ enum Dispatch {
 fn run_queue(
     world: &mut World,
     mut queue: VecDeque<KeyInput>,
-    dispatch: Dispatch,
+    mut dispatch: Dispatch<'_>,
 ) -> Result<(), &'static str> {
-    let immediate = !matches!(dispatch, Dispatch::Queued | Dispatch::Terminal);
+    let immediate = !matches!(dispatch, Dispatch::Queued | Dispatch::Terminal(_));
     let mut main = world.query_filtered::<&Editor, With<MainEditor>>();
     let mut panes = world.query_filtered::<&mut TranscriptView, With<MainPane>>();
     // A burst routed to a panel can leave a large draft untouched. Keep one
     // snapshot until an event actually changes it, never across batches.
     let mut text = None;
     while let Some(item) = queue.pop_front() {
-        let origin = if matches!(dispatch, Dispatch::Terminal) { KeyOrigin::Terminal } else { KeyOrigin::Synthetic };
-        if origin == KeyOrigin::Synthetic && world.get_resource::<TuiView>().is_some_and(|v| {
-            v.queue.first().into_iter().chain(v.inline.first()).any(|&ask| {
-                world.get::<Ask>(ask).is_some() && effective_provenance(world.get::<MinProvenance>(ask), world.get::<HoldOf>(ask).is_some()) == MinProvenance::Physical
-            })
-        }) {
+        let terminal = matches!(dispatch, Dispatch::Terminal(_));
+        if !terminal && physical_question(world) {
             return Err("Physical confirmation is required to answer this question.");
         }
         let done = world.resource::<FrameKeys>().used;
@@ -523,7 +545,7 @@ fn run_queue(
                 return Err("Input interrupted by pending copy or frame limit.");
             }
             queue.push_front(item);
-            if matches!(dispatch, Dispatch::Terminal) {
+            if matches!(dispatch, Dispatch::Terminal(_)) {
                 world.resource_mut::<TerminalQueue>().0 = queue.into();
             } else {
                 world.resource_mut::<PendingInput>().0 = queue.into();
@@ -544,12 +566,16 @@ fn run_queue(
         let mut next = Some(item);
         let waiting = queue.len();
         while let Some(event) = next {
+            if terminal && world.resource::<FrameKeys>().replacement.is_none() {
+                world.resource_mut::<FrameKeys>().physical = Some(event.clone());
+                world.insert_resource(KeyOrigin::Terminal);
+            }
             world.resource_mut::<PendingInput>().0.push(event);
             if text.is_none() {
                 text = main.single(world).ok().map(|input| input.text().to_owned());
             }
-            world.insert_resource(origin);
             world.run_schedule(TuiKeys);
+            world.resource_mut::<FrameKeys>().physical = None;
             world.insert_resource(KeyOrigin::Synthetic);
             if main.single(world).ok().map(Editor::text) != text.as_deref() {
                 text = None;
@@ -559,7 +585,13 @@ fn run_queue(
                     }
                 }
             }
-            queue.extend(world.resource_mut::<PendingInput>().0.drain(..));
+            let left = std::mem::take(&mut world.resource_mut::<PendingInput>().0);
+            if let Dispatch::Terminal(synthetic) = &mut dispatch {
+                // Input emitted by a binding must be re-dispatched as synthetic.
+                synthetic.extend(left);
+            } else {
+                queue.extend(left);
+            }
             next = world
                 .resource_mut::<FrameKeys>()
                 .replacement

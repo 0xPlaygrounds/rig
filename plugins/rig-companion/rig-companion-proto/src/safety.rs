@@ -221,6 +221,7 @@ impl HoldMachine {
         matches!(self.phase, HoldPhase::Held { deadline_ms, .. } if now_ms >= deadline_ms)
     }
 
+    #[expect(clippy::result_unit_err, reason = "the actuator retains the error; the state machine only tracks whether release was confirmed")]
     pub fn release_all<F: FnMut(&[String], &[u8]) -> Result<(), ()>>(
         &mut self,
         mut release_fn: F,

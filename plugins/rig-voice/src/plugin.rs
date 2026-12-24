@@ -378,6 +378,8 @@ fn api_key(home: &std::path::Path, provider: Provider) -> Result<String, String>
 /// Opens or closes the session as [`VoiceWanted`] says.
 fn reconcile(world: &mut World) {
     let wanted = world.resource::<VoiceWanted>().clone();
+    let pushed = world.resource::<PushToTalk>().until.is_some_and(|until| std::time::Instant::now() < until);
+    let open = wanted.open || pushed;
     let settings = world.resource::<VoiceSettings>().clone();
     let settings = world.resource::<VoiceTuning>().over(settings);
     let named = wanted.provider.as_deref().or(settings.provider.as_deref());
@@ -390,12 +392,12 @@ fn reconcile(world: &mut World) {
         .session
         .as_ref()
         .map(|(provider, _)| *provider);
-    if running.is_some() && (!wanted.open || running != provider.as_ref().ok().copied()) {
+    if running.is_some() && (!open || running != provider.as_ref().ok().copied()) {
         let mut live = world.resource_mut::<Live>();
         (live.session, live.phase) = (None, Phase::Off);
         return;
     }
-    if !wanted.open || running.is_some() {
+    if !open || running.is_some() {
         return;
     }
     let agent = world.resource::<ShownAgent>().0;
@@ -498,6 +500,7 @@ fn reconcile(world: &mut World) {
 /// Leaves the microphone closed and says why.
 fn refuse(world: &mut World, agent: Option<Entity>, why: String) {
     world.resource_mut::<VoiceWanted>().open = false;
+    world.resource_mut::<PushToTalk>().until = None;
     let notice = Notice::error(agent, format!("Voice: {why}."));
     world.resource_mut::<VoiceLog>().push(Kind::Error, why);
     world.write_message(notice);
@@ -838,7 +841,7 @@ fn panel_state(
         Phase::Listening => format!("voice · ● {provider}"),
     };
     let next = PanelState {
-        shown: wanted.panel || (wanted.open && !lease.is_some_and(|l| l.active(std::time::Instant::now()))),
+        shown: wanted.panel || ((wanted.open || live.session.is_some()) && !lease.is_some_and(|l| l.active(std::time::Instant::now()))),
         width: settings.panel_width.unwrap_or(38),
         title,
     };
@@ -985,7 +988,6 @@ fn triggers(mut input: MessageReader<VoiceTrigger>, mut wanted: ResMut<VoiceWant
         }
     }
     if let Some(until) = push.until && until > std::time::Instant::now() {
-        wanted.open = true;
         send(Down::MicUntil(until));
     }
 }

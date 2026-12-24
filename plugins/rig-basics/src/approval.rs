@@ -96,17 +96,21 @@ impl NeedsApproval {
 #[derive(Component, Clone, Copy, Debug)]
 #[component(storage = "SparseSet")]
 pub struct Approved {
-    physical: bool,
+    // Only a verified physical answer has no policy author.
     policy: Option<&'static str>,
 }
 
 impl Approved {
-    pub fn is_physical(&self) -> bool { self.physical && self.policy.is_none() }
+    pub fn is_physical(&self) -> bool {
+        self.policy.is_none()
+    }
 
-    pub fn policy(by: &'static str) -> Self { Self { physical: false, policy: Some(by) } }
+    pub fn policy(by: &'static str) -> Self {
+        Self { policy: Some(by) }
+    }
 
     pub fn from_attestation(ask: Entity, att: &Attestation) -> Option<Self> {
-        att.verifies(ask).then_some(Self { physical: true, policy: None })
+        att.verifies(ask).then_some(Self { policy: None })
     }
 }
 
@@ -219,11 +223,11 @@ fn answered(
         let approved = att.and_then(|a| Approved::from_attestation(ask, a)).or_else(|| {
             (*provenance == MinProvenance::Any).then_some(Approved::policy("conversation"))
         });
-        match Answer::of(outcome) {
-            Some(answer) if answer.is(ALLOW) && approved.is_some() => {
-                if let Some(approved) = approved { commands.entity(effect).insert(approved); }
+        match (Answer::of(outcome), approved) {
+            (Some(answer), Some(approved)) if answer.is(ALLOW) => {
+                commands.entity(effect).insert(approved);
             }
-            answer => {
+            (answer, _) => {
                 let reason = answer.and_then(|answer| answer.text);
                 let why = match reason.as_deref().map(str::trim) {
                     Some(reason) if !reason.is_empty() => format!("The user denied this: {reason}"),

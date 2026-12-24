@@ -210,3 +210,15 @@ fn a_picker_cannot_bypass_a_physical_command() {
     world.flush();
     assert!(world.get::<Picker>(picker).is_some());
 }
+
+#[test]
+fn a_physical_batch_does_not_consume_an_incoming_line() {
+    let (mut app, agent) = app();
+    let ask = Ask::new("Batch approvals").multiple().free_text().choice("1", "one");
+    let batch = app.world_mut().spawn((ask, ForAgent(agent), super::MinProvenance::Physical)).id();
+    app.update();
+    app.world_mut().trigger(Deliver::new(agent, "approve", DeliveryMode::Queue));
+    app.update();
+    assert!(app.world().get::<Ask>(batch).is_some());
+    assert!(app.world().get::<Outcome>(batch).is_none());
+}

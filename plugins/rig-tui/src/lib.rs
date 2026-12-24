@@ -344,6 +344,7 @@ pub fn add_view(app: &mut App) {
                     .after(ForwardInput)
                     .before(InputSystems::Dispatch)
                     .run_if(resource_exists::<input::PasteGuard>),
+                input::check_origin.after(ForwardInput).after(input::protect_paste).before(InputSystems::Dispatch),
                 input::read_input.in_set(InputSystems::Dispatch),
                 // The next key of the frame acts on the list for what this
                 // one typed.

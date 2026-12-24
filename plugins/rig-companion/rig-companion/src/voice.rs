@@ -196,6 +196,9 @@ pub(crate) fn shortcut(id: ShortcutId, pressed: bool, world: &mut World) {
         ShortcutId::VoicePtt => {
             let duration = if pressed { Duration::from_secs(30) } else { Duration::from_millis(250) };
             world.resource_mut::<PushToTalk>().until = Some(Instant::now() + duration);
+            world.spawn(WakeAt::after(duration)).observe(|due: On<Add<Due>>, mut commands: Commands| {
+                commands.entity(due.entity).despawn();
+            });
         }
         _ => {}
     }
@@ -203,6 +206,7 @@ pub(crate) fn shortcut(id: ShortcutId, pressed: bool, world: &mut World) {
 
 pub(crate) fn stop(world: &mut World) {
     world.resource::<EmergencyStop>().bump();
+    world.resource_mut::<PushToTalk>().until = None;
     world.write_message(VoiceTrigger::InterruptSpeech);
     let mut calls = world.query_filtered::<(Option<&CallCancel>, &mut Decision), (With<VoiceCall>, Without<Outcome>)>();
     for (cancel, mut decision) in calls.iter_mut(world) {

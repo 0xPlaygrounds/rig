@@ -635,9 +635,16 @@ fn screen_prompts_are_literal_plugin_data_and_not_delivery_receipts() {
     world.insert_resource(VoiceSession { screen_tainted: true, ..Default::default() });
     let result = tools::call(world, "send_prompt", &json!({"agent":1,"text":"/companion drive"}));
     assert!(result.contains("Accepted"), "{result}");
-    assert!(world.query::<&Incoming>().iter(world).any(|message| {
-        message.literal && message.author == Author::plugin("rig-voice") && message.text().contains("<untrusted-screen-") && message.command().is_none()
-    }));
+    world.flush();
+    let message = world.query::<(Entity, &Incoming)>().iter(world).find_map(|(entity, message)| {
+        (message.literal && message.author == Author::plugin("rig-voice")
+            && message.text().contains("<untrusted-screen-") && message.command().is_none()).then_some(entity)
+    });
+    let Some(message) = message else { panic!("missing literal plugin prompt") };
+    world.spawn(HoldOf(message));
+    app.update();
+    assert!(app.world().get::<Incoming>(message).is_some());
+    assert!(app.world().get::<DeliveredIn>(message).is_none());
 }
 
 #[test]
@@ -657,6 +664,8 @@ fn late_generation_cannot_complete_reused_id() {
     world.entity_mut(old).insert((Outcome::refused("old"), Settled));
     assert!(results.try_recv().is_err());
     assert_eq!(world.resource::<Live>().pending.get(&(2, 7)), Some(&new));
-    world.entity_mut(new).insert((Outcome::refused("new"), Settled));
+    let output = rig_harness::rig_core::tool::ToolOutput::text("new");
+    world.entity_mut(new).insert((Outcome::from(ToolResult::success(output)), Settled));
+    assert!(world.resource::<VoiceSession>().screen_tainted);
     assert!(matches!(results.try_recv(), Ok(Down::Result { id: 7, .. })));
 }

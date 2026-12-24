@@ -71,6 +71,7 @@ pub struct TeamFact {
 }
 
 impl TeamFact {
+    #[cfg(any(feature = "tui", test))]
     pub(crate) const DECLARED_INPUT: &str = "declared input";
 }
 

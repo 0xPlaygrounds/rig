@@ -1266,3 +1266,33 @@ fn focus_requires_a_successful_seat_ack_while_the_ecs_keeps_running() {
     desk.until(|d| d.app.world().get::<Settled>(second).is_some());
     assert!(matches!(desk.app.world().resource::<ActiveOperatorFocus>(), ActiveOperatorFocus::Desktop(w) if w.address == "0x2"));
 }
+
+#[test]
+fn screen_delegation_reports_acceptance_and_never_runs_commands() {
+    let mut desk = desk("", Takeover::Evdev);
+    let world = desk.app.world_mut();
+    world.insert_resource(ShownAgent(Some(desk.agent)));
+    let call = VoiceCall {
+        session_generation: 1,
+        call_id: 1,
+        name: "delegate_screen_to_agent".into(),
+        arguments: json!({"text":"/companion drive"}),
+        stamp: world.resource::<EmergencyStop>().current(),
+    };
+    let cancel = CallCancel::new(Some(world.resource::<Wake>()));
+    let entity = world.spawn((call, cancel)).id();
+    desk.app.update();
+    let world = desk.app.world_mut();
+    world.trigger(VoiceToolCalled { entity });
+    world.flush();
+    let (message, prompt) = world.query::<(Entity, &Incoming)>().single(world).unwrap();
+    assert_eq!(prompt.author, Author::plugin(PLUGIN));
+    assert!(prompt.literal && prompt.command().is_none());
+    assert!(prompt.text().contains("<untrusted-screen-") && prompt.text().contains("/companion drive"));
+    world.spawn(HoldOf(message));
+    desk.app.update();
+    let world = desk.app.world();
+    assert!(world.get::<DeliveredIn>(message).is_none());
+    assert!(world.get::<Outcome>(entity).unwrap().tool_result().output().render().contains("Accepted"));
+    assert_eq!(desk.mode(), Mode::Guide);
+}
