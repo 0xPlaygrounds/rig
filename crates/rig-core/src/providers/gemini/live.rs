@@ -1278,14 +1278,8 @@ impl GeminiLive {
             .as_ref()
             .map(|voice| voice.kind.as_str())
         {
-            Some("ACTIVITY_START") => {
-                self.floor.speaks(now);
-                out.emit(LiveEvent::PersonStarted { item: None })?;
-            }
-            Some("ACTIVITY_END") => {
-                self.floor.stopped(now);
-                out.emit(LiveEvent::PersonStopped)?;
-            }
+            Some("ACTIVITY_START") => self.floor.speaks(now),
+            Some("ACTIVITY_END") => self.floor.stopped(now),
             _ => {}
         }
 
@@ -1421,9 +1415,8 @@ impl GeminiLive {
                 "live provider boundary"
             );
         }
-        // The provider heard the person over its reply and stopped it. Where it reports
-        // their speech, that was told already.
-        if content.interrupted.0 && !self.floor.is_theirs() {
+        // The provider heard the person over its reply and stopped it.
+        if content.interrupted.0 {
             out.emit(LiveEvent::PersonStarted { item: None })?;
         }
         if content.generation_complete.0 {
