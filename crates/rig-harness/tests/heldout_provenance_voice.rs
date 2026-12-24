@@ -373,7 +373,7 @@ fn h4_synthetic_tui_input_and_text_delivery_cannot_approve_physical_ask() {
         ask_synth.is_some() && ask_bare.is_some() && ask_pick.is_some() && ask_conv.is_some(),
         "all four effects must open Ask entities"
     );
-    let (Some(ask_synth), Some(ask_bare), Some(ask_pick), Some(ask_conv)) =
+    let (Some(_ask_synth), Some(ask_bare), Some(ask_pick), Some(ask_conv)) =
         (ask_synth, ask_bare, ask_pick, ask_conv)
     else {
         return;

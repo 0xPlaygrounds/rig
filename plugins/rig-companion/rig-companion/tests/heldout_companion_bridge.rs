@@ -426,9 +426,9 @@ impl FakeDesk {
                 ),
                 (
                     OsString::from("SEAT_CTRL"),
-                    seat_ctrl_path.into_os_str(),
+                    seat_ctrl_path.into_os_string(),
                 ),
-                (OsString::from("HUD_CTRL"), hud_ctrl_path.into_os_str()),
+                (OsString::from("HUD_CTRL"), hud_ctrl_path.into_os_string()),
             ],
         };
 
