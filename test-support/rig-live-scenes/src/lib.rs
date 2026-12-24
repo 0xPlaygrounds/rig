@@ -84,6 +84,11 @@ pub enum Step {
         /// What they say, how long after they fell silent, and how often at most.
         again: Option<(Clip, Duration, u32)>,
     },
+    /// This many calls wait for their results.
+    Calls(usize),
+    /// The application gives the call that came last the first of these results whose
+    /// word is in its arguments.
+    Give(&'static [(&'static str, &'static str)]),
     /// Time passes.
     Pause(Duration),
     /// The application gives the tool's result.
@@ -171,6 +176,8 @@ pub struct Caller {
     /// The provider told that it hears the person.
     heard: bool,
     tool: Option<(u64, String)>,
+    /// Every call that waits, with its arguments, in the order they came.
+    calls: Vec<(u64, String, String)>,
     /// The result given, for a call the model makes again where the provider withdrew
     /// the one it answered.
     result: Option<String>,
@@ -246,13 +253,22 @@ impl Caller {
                 }
             }
             LiveEvent::PersonStarted { .. } => self.heard = true,
-            LiveEvent::ToolCall { reply, call, .. } => self.tool = Some((*reply, call.clone())),
+            LiveEvent::ToolCall {
+                reply,
+                call,
+                arguments,
+                ..
+            } => {
+                self.tool = Some((*reply, call.clone()));
+                self.calls.push((*reply, call.clone(), arguments.clone()));
+            }
             LiveEvent::ToolCallEnded {
                 call,
                 end: CallEnd::Closed { .. },
                 ..
             } => {
                 self.tool.take_if(|(_, waits)| waits == call);
+                self.calls.retain(|(_, waits, _)| waits != call);
             }
             _ => {}
         }
@@ -291,6 +307,15 @@ impl Caller {
         (self.speaking, self.heard) = (true, false);
         self.before = self.replies.keys().next_back().copied().unwrap_or(0);
         self.timeline.person(now, Person::Speaks);
+    }
+
+    /// What was said until now answers nothing that is asked or given from here on.
+    fn asks_anew(&mut self) {
+        self.before = 0;
+        for reply in self.replies.values_mut() {
+            (reply.answers, reply.said) = (false, false);
+            reply.words.clear();
+        }
     }
 
     /// What to do at `now`, or none until something more happens. Call it again
@@ -340,17 +365,32 @@ impl Caller {
                     }
                     None
                 }
+                Step::Calls(many) if self.calls.len() < many => return None,
+                Step::Calls(_) => None,
+                Step::Give(results) => {
+                    let (reply, call, arguments) = self.calls.pop()?;
+                    self.tool = None;
+                    self.asks_anew();
+                    let known = |(word, _): &&(&str, &str)| arguments.contains(word);
+                    let output = results
+                        .iter()
+                        .find(known)
+                        .map_or("{}", |(_, result)| result);
+                    let output = output.to_owned();
+                    Some(Act::Return {
+                        reply,
+                        call,
+                        output,
+                    })
+                }
                 Step::Pause(time) if now < since + time => return None,
                 Step::Pause(_) => None,
                 Step::Return(output) => {
                     let (reply, call) = self.tool.take()?;
+                    self.calls.retain(|(_, waits, _)| *waits != call);
                     self.result = Some(output.clone());
                     // The answer may come in any reply, the one that called too.
-                    self.before = 0;
-                    for reply in self.replies.values_mut() {
-                        (reply.answers, reply.said) = (false, false);
-                        reply.words.clear();
-                    }
+                    self.asks_anew();
                     Some(Act::Return {
                         reply,
                         call,

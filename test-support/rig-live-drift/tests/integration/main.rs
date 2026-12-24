@@ -26,17 +26,21 @@ fn told(drift: &BTreeSet<Drift>) -> Vec<String> {
 #[tokio::test]
 async fn every_fake_plays_every_scene_and_keeps_the_laws() -> Result<()> {
     let calls = MODELS.iter().flat_map(|model| {
-        Scene::ALL.map(|scene| async move {
-            let call = model.faked(scene, |script| script).await?;
-            let (who, broken) = (model.name, call.broken().collect::<Vec<_>>());
-            ensure!(
-                call.invalid.is_none(),
-                "{who} {scene:?}: {:?}",
-                call.invalid
-            );
-            ensure!(broken.is_empty(), "{who} {scene:?}: {broken:?}");
-            Ok(())
-        })
+        let tells = |scene: &Scene| model.skips(*scene).is_none();
+        Scene::ALL
+            .into_iter()
+            .filter(tells)
+            .map(move |scene| async move {
+                let call = model.faked(scene, |script| script).await?;
+                let (who, broken) = (model.name, call.broken().collect::<Vec<_>>());
+                ensure!(
+                    call.invalid.is_none(),
+                    "{who} {scene:?}: {:?}",
+                    call.invalid
+                );
+                ensure!(broken.is_empty(), "{who} {scene:?}: {broken:?}");
+                Ok(())
+            })
     });
     try_join_all(calls).await?;
     Ok(())

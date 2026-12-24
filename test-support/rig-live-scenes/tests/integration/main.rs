@@ -226,3 +226,36 @@ fn only_the_words_of_the_result_tell_it() {
     caller.told(ms(900), words(3, "teen degrees."));
     assert_eq!(caller.next(ms(900)), Some(Act::Close));
 }
+
+#[test]
+fn the_call_that_came_last_is_given_its_own_result_first() {
+    let call = |call: &str, city: &str| LiveEvent::ToolCall {
+        reply: 1,
+        call: call.into(),
+        name: "weather".into(),
+        arguments: format!("{{\"city\":\"{city}\"}}"),
+    };
+    let give = || Step::Give(&[("Paris", "18"), ("London", "7")]);
+    let steps = vec![
+        Step::Say(clip(100)),
+        Step::Calls(2),
+        give(),
+        give(),
+        Step::Close,
+    ];
+    let mut caller = asked(steps);
+    caller.told(ms(500), LiveEvent::ReplyStarted { reply: 1 });
+    caller.told(ms(500), call("p", "Paris"));
+    assert_eq!(caller.next(ms(500)), None);
+    caller.told(ms(500), call("l", "London"));
+    for (call, output) in [("l", "7"), ("p", "18")] {
+        let (reply, call, output) = (1, call.to_owned(), output.to_owned());
+        let act = Act::Return {
+            reply,
+            call,
+            output,
+        };
+        assert_eq!(caller.next(ms(500)), Some(act));
+    }
+    assert_eq!(caller.next(ms(500)), Some(Act::Close));
+}

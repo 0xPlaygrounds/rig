@@ -18,20 +18,12 @@ pub struct Known {
 }
 
 /// The differences that stay.
-pub const KNOWN: &[Known] = &[
-    Known {
-        model: "gpt-realtime",
-        scenes: &[],
-        says: "only the fake: rate_limits.updated",
-        reason: "how often an account is told its limits is its own: always on one, rarely on another",
-    },
-    Known {
-        model: "gemini-4-live",
-        scenes: &[Scene::Refusals],
-        says: "after \"answers no call\"",
-        reason: "it speaks of a result nobody asked for, calls a tool, or does nothing",
-    },
-];
+pub const KNOWN: &[Known] = &[Known {
+    model: "gpt-realtime",
+    scenes: &[],
+    says: "only the fake: rate_limits.updated",
+    reason: "how often an account is told its limits is its own: always on one, rarely on another",
+}];
 
 /// The entry that explains `drift` of the fake of `model` in `scene`.
 #[must_use]

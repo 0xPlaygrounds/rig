@@ -81,6 +81,18 @@ fn steps(scene: Scene, once_heard: bool, refused: &[&'static str]) -> Vec<Step> 
                 vec![Step::Close],
             ]
         }
+        Scene::TwoTools => {
+            // "Compare the weather in Paris and London."
+            let both = say(include_bytes!("../clips/both.wav"));
+            let weather = Step::Give(&[
+                ("Paris", r#"{"celsius":18,"sky":"clear"}"#),
+                ("London", r#"{"celsius":7,"sky":"rain"}"#),
+            ]);
+            let wait = Step::Pause(Duration::from_secs(2));
+            // The second call is answered first.
+            let given = vec![Step::Calls(2), wait.clone(), weather.clone(), wait, weather];
+            vec![settled, both, given, end()]
+        }
         Scene::Refusals => {
             let ask = refused.iter().map(|name| Step::Ask(name));
             let asked = ask.flat_map(|ask| [ask, Step::Pause(ANSWER)]).collect();

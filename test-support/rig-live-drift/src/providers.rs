@@ -6,9 +6,7 @@ use anyhow::{Context, Result};
 use rig_core::completion::ToolDefinition;
 use rig_core::live::{LiveControl, LiveSetup};
 use rig_core::providers::gemini::GeminiConfig;
-use rig_core::providers::gemini::live::{
-    GeminiCall, GeminiLive, GeminiLiveControl, GeminiToolResult,
-};
+use rig_core::providers::gemini::live::GeminiLive;
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::providers::openai::gpt_live::{ContextChannel, GptLive, GptLiveControl};
 use rig_core::providers::openai::realtime::{
@@ -96,14 +94,7 @@ fn gemini(config: &GeminiConfig, model: &str, bound: Duration) -> Result<Subject
         machine: GeminiLive::new(setup(model)?).with_silent_timeout(bound),
         dial: config.live_socket()?,
         hears_the_person: true,
-        refusals: vec![(
-            "answers no call",
-            LiveControl::Native(GeminiLiveControl::ToolResults(vec![GeminiToolResult {
-                call: GeminiCall::Resumed("nobody".into()),
-                output: "{}".into(),
-                scheduling: None,
-            }])),
-        )],
+        refusals: Vec::new(),
     })
 }
 
@@ -185,6 +176,19 @@ pub enum Lost {
 }
 
 impl Model {
+    /// Why `scene` tells nothing of this model, if it tells nothing. It is not checked.
+    #[must_use]
+    pub fn skips(&self, scene: Scene) -> Option<&'static str> {
+        let both = ["gpt-realtime-2.1", "gemini-4-live"].contains(&self.name);
+        match (scene, self.fake) {
+            (Scene::Refusals, Provider::Gemini25 | Provider::Gemini38) => {
+                Some("it refuses no command")
+            }
+            (Scene::TwoTools, _) if !both => Some("it calls one tool at a time"),
+            _ => None,
+        }
+    }
+
     /// Plays the tool scene with the model's fake, which is `lost` at `moment`.
     ///
     /// # Errors
