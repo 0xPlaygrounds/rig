@@ -54,7 +54,15 @@ fn input_items(message: Message) -> Result<Vec<Value>, EncodeError> {
         tools: Default::default(),
         calls: Default::default(),
     };
-    super::input(&[message.into()], &wire, "gpt-5", &mut custom, false, false, &[])
+    super::input(
+        &[message.into()],
+        &wire,
+        "gpt-5",
+        &mut custom,
+        false,
+        false,
+        &[],
+    )
 }
 
 fn tool_name(name: &str) -> ToolName {

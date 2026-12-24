@@ -1876,10 +1876,11 @@ fn exact_duration_cache_retention_maps_to_provider_tiers() {
         "cache",
         "openrouter 10m rejected",
     );
+    let moonshot_1h = json!({"mode": "implicit", "ttl": "1h"});
     assert_sent(
         &chat(&MOONSHOT, "kimi-k2.5"),
         opts().cache(CacheRetention::For(Duration::from_secs(3600))),
-        &[("cache_control", json!({"type": "ephemeral", "ttl": "1h"}))],
+        &[("prompt_cache_options", moonshot_1h)],
         &[],
         "moonshot 1h",
     );

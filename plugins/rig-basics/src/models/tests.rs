@@ -1144,6 +1144,7 @@ fn cache_command_picks_sets_refuses_and_remembers_retention() {
 
     // Invalid `/cache` argument reports an error notice.
     run(&mut app, agent, "cache 30m");
+    app.update();
     let notices = told(&app);
     assert!(
         notices
