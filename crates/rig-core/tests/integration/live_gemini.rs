@@ -823,7 +823,8 @@ fn gemini_batch_rejects_malformed_preflights_overflow_and_drains_unsettled_on_tr
         "expected only valid deduplicated calls, got {announced:?}"
     );
 
-    // Answer c_answer and cancel c_cancel, then close transport -> ONLY c_wait fails!
+    // Answer c_answer and cancel c_cancel, then close the transport: the answer waited
+    // for c_wait, and was never sent.
     let cmd = m.next_command_id();
     let _ = m.step(
         Duration::ZERO,
@@ -852,7 +853,7 @@ fn gemini_batch_rejects_malformed_preflights_overflow_and_drains_unsettled_on_tr
         })
         .collect();
     ensure!(
-        matches!(settled.as_slice(), [(1, a, CallEnd::Queued), (1, b, CallEnd::Closed { why: CallClosed::Withdrawn, unsent: false })] if a == "c_answer" && b == "c_cancel"),
+        matches!(settled.as_slice(), [(1, call, CallEnd::Closed { why: CallClosed::Withdrawn, unsent: false })] if call == "c_cancel"),
         "{settled:?}"
     );
     let _ = m.step(Duration::ZERO, Input::Closed(None), &mut tx)?;
@@ -863,17 +864,18 @@ fn gemini_batch_rejects_malformed_preflights_overflow_and_drains_unsettled_on_tr
             end:
                 CallEnd::Closed {
                     why: CallClosed::Session(_),
-                    ..
+                    unsent,
                 },
             ..
         } = ev
         {
-            failed.push(call);
+            failed.push((call, unsent));
         }
     }
+    let expected = [("c_answer".to_owned(), true), ("c_wait".to_owned(), false)];
     ensure!(
-        failed == vec!["c_wait"],
-        "transport close must fail only unsettled c_wait: {failed:?}"
+        failed == expected,
+        "the held answer is told unsent: {failed:?}"
     );
 
     // 2. Oversized 33-call batch is rejected BEFORE opening a reply or mutating Replies.

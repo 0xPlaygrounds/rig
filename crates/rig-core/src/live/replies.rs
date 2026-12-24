@@ -605,6 +605,19 @@ impl Replies {
         self.tracked(id).is_some()
     }
 
+    /// The place of the call of the id `id` among all that are tracked, in the order they
+    /// were made.
+    pub(crate) fn place(&mut self, id: &str) -> Option<usize> {
+        self.calls_mut().position(|(_, call)| call.id == id)
+    }
+
+    /// Whether `reply` made a call whose result this side has not given.
+    pub(crate) fn awaits(&mut self, reply: u64) -> bool {
+        let waits = |call: &Call| matches!(call.answer, Owed::Waiting(_));
+        self.calls_mut()
+            .any(|(of, call)| of == reply && waits(call))
+    }
+
     /// Whether the call of the id `id` was given its result, which waits to be sent.
     pub(crate) fn given(&self, id: &str) -> bool {
         matches!(self.tracked(id), Some(Owed::Given(_)))

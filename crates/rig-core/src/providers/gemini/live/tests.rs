@@ -865,10 +865,12 @@ fn a_call_without_an_id_can_be_announced_and_answered_without_one() {
     for call in &calls {
         bench.control(result(1, call));
     }
-    let ids: Vec<_> = answers(&bench)
+    let sent = answers(&bench);
+    let rows = sent
         .iter()
-        .map(|answer| answer.pointer("/functionResponses/0/id").cloned())
-        .collect();
+        .flat_map(|answer| answer.pointer("/functionResponses"));
+    let rows = rows.filter_map(Value::as_array).flatten();
+    let ids: Vec<_> = rows.map(|row| row.get("id").cloned()).collect();
     assert_eq!(ids, [Some(json!("unnamed-1")), None, None]);
 }
 
@@ -907,7 +909,8 @@ fn a_call_with_an_id_is_never_taken_for_one_without() {
             let row = |name: &str| {
                 let rows = sent
                     .iter()
-                    .filter_map(|answer| answer.pointer("/functionResponses/0"));
+                    .filter_map(|answer| answer.pointer("/functionResponses")?.as_array())
+                    .flatten();
                 let mut rows = rows.filter(|row| text(row, "/name") == name);
                 rows.next().map(|row| row.get("id").cloned())
             };
@@ -1265,4 +1268,59 @@ fn a_result_waits_for_the_answer_to_what_the_person_asked_meanwhile() {
         done(),
     ]);
     assert_eq!(results(&bench), 0);
+}
+
+/// A model that is told one of two results speaks of both.
+#[test]
+fn the_results_of_one_replys_calls_go_together_once_each_is_given() {
+    let results = |bench: &Bench<GeminiLive>| {
+        let sent = bench.sent().into_iter();
+        let of = |frame: Value| {
+            let of = frame
+                .pointer("/toolResponse/functionResponses")?
+                .as_array()?
+                .clone();
+            Some(
+                of.iter()
+                    .map(|result| text(result, "/id").to_owned())
+                    .collect(),
+            )
+        };
+        sent.filter_map(of).collect::<Vec<Vec<String>>>()
+    };
+    let called = || {
+        let mut bench = ready();
+        bench.read([tool_call_msg("c1"), tool_call_msg("c2")]);
+        bench
+    };
+    let mut bench = called();
+    bench.control(result(1, "c2"));
+    assert!(results(&bench).is_empty());
+    bench.control(result(1, "c1"));
+    assert_eq!(results(&bench), [["c1", "c2"]], "in the order of the calls");
+
+    // One that is withdrawn is not waited for, nor one of another reply.
+    let mut bench = called();
+    bench.control(result(1, "c2"));
+    bench.read([json!({"toolCallCancellation": {"ids": ["c1"]}})]);
+    assert_eq!(results(&bench), [["c2"]]);
+    let mut bench = ready();
+    bench.read([tool_call_msg("c1"), content(json!({"turnComplete": true}))]);
+    bench.read([tool_call_msg("c2")]);
+    bench.control(result(2, "c2"));
+    assert_eq!(results(&bench), [["c2"]]);
+
+    // An app that sends a batch itself says what goes together.
+    let mut bench = called();
+    let result = GeminiToolResult {
+        call: GeminiCall::Waiting {
+            reply: 1,
+            call: "c2".into(),
+        },
+        output: "{}".into(),
+        scheduling: None,
+    };
+    let batch = GeminiLiveControl::ToolResults(vec![result]);
+    bench.control(LiveControl::Native(batch));
+    assert_eq!(results(&bench), [["c2"]]);
 }

@@ -250,8 +250,9 @@ pub struct GeminiLive {
     last_activity: Option<Duration>,
     /// What the person said, which models from 3.8 on tell of (`voiceActivity`).
     floor: Floor,
-    /// The results that wait for it: the calls of each message, and its text.
-    held: Vec<(Vec<String>, String)>,
+    /// The results that wait to be sent together, each with its reply and call. One for
+    /// a call of another connection has none.
+    held: Vec<(Option<(u64, String)>, Value)>,
     /// The model the setup named on the wire, once it was sent.
     model: String,
     replies: Replies,
@@ -785,7 +786,7 @@ enum ClientFrame<'a> {
         turns: Cow<'a, [ClientTurn<'a>]>,
         turn_complete: bool,
     },
-    ToolResponse(ToolResponse<Vec<FunctionResponse<ToolOutput<'a>, Cow<'a, str>>>>),
+    ToolResponse(ToolResponse<Vec<Value>>),
 }
 
 #[derive(Clone, Serialize)]
@@ -1044,23 +1045,42 @@ impl GeminiLive {
         self.floor.until().filter(|_| !self.held.is_empty())
     }
 
-    /// Nothing the person said is unanswered: send what waited for that.
-    fn settled(
+    /// Send the results that waited, in one message, once nothing the person said is
+    /// unanswered and no reply that made one of the calls waits for another.
+    ///
+    /// A model that is told one of two results speaks of both. An app that sends a
+    /// `batch` itself says what goes together.
+    fn give(
         &mut self,
+        batch: bool,
         out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
     ) -> Result<(), ProviderError> {
-        self.floor.clear();
-        for (mut calls, frame) in std::mem::take(&mut self.held) {
-            // The provider withdrew the others meanwhile.
-            let of_this = !calls.is_empty();
-            calls.retain(|call| self.replies.given(call));
-            if of_this && calls.is_empty() {
-                continue;
-            }
-            out.send(LiveLane::Control, frame)?;
-            for call in calls {
-                self.replies.queued(&call, out)?;
-            }
+        let replies = &mut self.replies;
+        // The provider withdrew the others meanwhile.
+        self.held
+            .retain(|(of, _)| of.as_ref().is_none_or(|(_, call)| replies.given(call)));
+        let mut owners = self.held.iter().filter_map(|(of, _)| of.as_ref());
+        if !self.floor.is_free()
+            || self.held.is_empty()
+            || !batch && owners.any(|(reply, _)| replies.awaits(*reply))
+        {
+            return Ok(());
+        }
+        // The model takes them for the results of its calls in the order it made them,
+        // whatever their ids say.
+        if !batch {
+            let replies = &mut self.replies;
+            self.held
+                .sort_by_key(|(of, _)| of.as_ref().and_then(|(_, call)| replies.place(call)));
+        }
+        let (calls, results): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held).into_iter().unzip();
+        let function_responses = results;
+        send(
+            out,
+            ClientFrame::ToolResponse(ToolResponse { function_responses }),
+        )?;
+        for (_, call) in calls.into_iter().flatten() {
+            self.replies.queued(&call, out)?;
         }
         Ok(())
     }
@@ -1125,7 +1145,8 @@ impl GeminiLive {
             Input::Failed(error) => return self.replies.link_end(Err(error), out),
             Input::Tick => {
                 if self.unanswered().is_some_and(|at| now >= at) {
-                    self.settled(out)?;
+                    self.floor.clear();
+                    self.give(false, out)?;
                 }
                 if let Some(limit) = self.config.silent_timeout
                     && self.stalls().is_some_and(|at| now >= at)
@@ -1264,7 +1285,8 @@ impl GeminiLive {
         if let Some(tool_call) = event.tool_call.0 {
             recognized = true;
             // The model waits for this side now.
-            self.settled(out)?;
+            self.floor.clear();
+            self.give(false, out)?;
             // Skip repeats and calls that name no tool before opening a reply
             // or mutating `Replies`: neither can be answered.
             let capacity = self.replies.remaining_call_capacity();
@@ -1332,6 +1354,7 @@ impl GeminiLive {
                     self.replies.cancel(key, CallClosed::Withdrawn, out)?;
                 }
             }
+            self.give(false, out)?;
         }
         let Some(content) = event.server_content.0 else {
             if !recognized && self.config.options.raw_events {
@@ -1419,9 +1442,7 @@ impl GeminiLive {
         }
         if content.turn_complete.0 {
             self.floor.said();
-            if self.floor.is_free() {
-                self.settled(out)?;
-            }
+            self.give(false, out)?;
         }
         Ok(ControlFlow::Continue(()))
     }
@@ -1450,16 +1471,17 @@ impl GeminiLive {
     fn answer(
         &mut self,
         results: &[GeminiToolResult],
+        batch: bool,
         out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
     ) -> Result<(), Stop> {
         if results.is_empty() {
             return Err(LiveError::Unsupported("a batch of tool results needs one").into());
         }
         let mut calls = Vec::new();
-        let mut function_responses = Vec::with_capacity(results.len());
+        let mut held = Vec::with_capacity(results.len());
         for result in results {
             let (id, name) = match &result.call {
-                GeminiCall::Resumed(name) => (None, name.into()),
+                GeminiCall::Resumed(name) => (None::<Cow<'_, str>>, name.into()),
                 GeminiCall::Waiting { reply, call } => {
                     let name = self.replies.name(*reply, call)?.to_owned();
                     if calls.contains(&call) {
@@ -1470,32 +1492,26 @@ impl GeminiLive {
                     (named.map(|(id, _)| id.into()), name.into())
                 }
             };
-            function_responses.push(FunctionResponse {
+            let response = serde_json::to_value(FunctionResponse {
                 id,
                 name,
                 response: ToolOutput::of(&result.output),
                 scheduling: result.scheduling,
             });
+            let response = response.map_err(|error| ProviderError::request(error.to_string()))?;
+            let of = match &result.call {
+                GeminiCall::Waiting { reply, call } => Some((*reply, call.clone())),
+                GeminiCall::Resumed(_) => None,
+            };
+            held.push((of, response));
         }
-        let frame = ClientFrame::ToolResponse(ToolResponse { function_responses });
-        if self.floor.is_free() {
-            send(out, frame)?;
-            for call in calls {
-                self.replies.queued(call, out)?;
-            }
-            return Ok(());
-        }
-        let frame = serde_json::to_string(&frame).map_err(EncodeError::request);
-        let frame = frame.map_err(ProviderError::from)?;
         for result in results {
             if let GeminiCall::Waiting { reply, call } = &result.call {
                 self.replies.answer(*reply, call, result.output.clone())?;
             }
         }
-        // One for a call of another connection waits with no call of this one.
-        self.held
-            .push((calls.into_iter().cloned().collect(), frame));
-        Ok(())
+        self.held.append(&mut held);
+        Ok(self.give(batch, out)?)
     }
 
     fn ask(
@@ -1558,10 +1574,10 @@ impl GeminiLive {
                     output,
                     scheduling: None,
                 };
-                self.answer(&[result], out)?;
+                self.answer(&[result], false, out)?;
             }
             LiveInput::Control(_, LiveControl::Native(GeminiLiveControl::ToolResults(results))) => {
-                self.answer(&results, out)?;
+                self.answer(&results, true, out)?;
             }
             LiveInput::Control(_, LiveControl::Native(GeminiLiveControl::Append(history))) => {
                 let Some(history) = history_frame(&history).map_err(LiveError::Invalid)? else {
