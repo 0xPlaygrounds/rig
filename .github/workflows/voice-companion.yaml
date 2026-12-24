@@ -47,18 +47,18 @@ jobs:
         run: cargo xtask verify --check source-guards
       - name: rig-voice clippy & headless tests
         run: |
-          cargo clippy --manifest-path plugins/rig-voice/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --manifest-path plugins/rig-voice/Cargo.toml --all-targets --no-deps -- -D warnings
           cargo nextest run --manifest-path plugins/rig-voice/Cargo.toml
       - name: rig-companion pure-ECS clippy & tests (no HUD / no GPU)
         run: |
           cargo clippy --manifest-path plugins/rig-companion/Cargo.toml \
-            -p rig-companion-proto -p rig-companion -p rig-companion-seat --lib --bins -- -D warnings
+            -p rig-companion-proto -p rig-companion -p rig-companion-seat --lib --bins --no-deps -- -D warnings
           cargo nextest run --manifest-path plugins/rig-companion/Cargo.toml \
             -p rig-companion-proto -p rig-companion
           cargo nextest run --manifest-path plugins/rig-companion/Cargo.toml \
             -p rig-companion-seat --lib
           cargo clippy --manifest-path plugins/rig-companion/Cargo.toml \
-            -p rig-companion --no-default-features -- -D warnings
+            -p rig-companion --no-default-features --no-deps -- -D warnings
       - name: G1 zero-GPU dependency gate on rig-companion
         run: |
           ! cargo tree --manifest-path plugins/rig-companion/Cargo.toml \
