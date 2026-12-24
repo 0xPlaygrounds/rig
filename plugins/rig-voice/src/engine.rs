@@ -145,6 +145,13 @@ pub enum Up {
     /// Check an unsupported spoken action against the current roster.
     ClaimCheck(String),
     Call { id: u64, name: String, arguments: String },
+    /// The provider wants no result of this call any more: the person spoke
+    /// over it, or its reply was cut.
+    CallCancelled { id: u64 },
+    /// Whether the model's voice sounds, told when it changes.
+    Speaking(bool),
+    /// How loud the microphone is, from 0 to 255, told when it changes.
+    Level(u8),
     /// Cumulative usage, as the provider reports it.
     Usage(String),
     /// The provider refused something; the session goes on.
@@ -165,6 +172,11 @@ pub enum Down {
     Note(String),
     /// Discard this note if its question closes before the line goes quiet.
     Reminder { text: String, open: std::sync::Weak<()> },
+    /// Keep the microphone open until then, however quiet it is and whatever
+    /// plays; a time that passed lets the gate decide again.
+    MicUntil(Instant),
+    /// Stop speaking now, and forget the rest of the reply.
+    Interrupt,
     Stop,
 }
 
@@ -450,6 +462,13 @@ impl Io {
         }
     }
 
+    /// How much audio was given to the speaker and did not sound yet.
+    fn unheard(&self) -> Duration {
+        self.speaker.as_ref().map_or(Duration::ZERO, |speaker| {
+            Duration::from_secs_f64(speaker.held() as f64 / f64::from(speaker.rate.max(1)))
+        })
+    }
+
     fn playing(&self) -> bool {
         self.wire.as_ref().is_some_and(audio::Wire::playing)
             || self.speaker.as_ref().is_some_and(|speaker| speaker.held() > 0)
@@ -482,6 +501,50 @@ impl Levels {
 fn loudness(frame: &[i16]) -> u32 {
     let sum: f64 = frame.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
     (sum / frame.len().max(1) as f64).sqrt() as u32
+}
+
+/// A loudness as [`Up::Level`] tells it: in steps coarse enough that a room's
+/// noise is not news.
+fn level(loudness: u32) -> u8 {
+    const LOUD: u32 = 8_192;
+    const STEP: u32 = 16;
+    let steps = loudness.min(LOUD) * STEP / LOUD;
+    u8::try_from((steps * STEP).min(255)).unwrap_or(u8::MAX)
+}
+
+/// The calls that wait for a result, by the id the holder knows them by.
+#[derive(Default)]
+struct Calls {
+    waiting: HashMap<u64, (u64, String)>,
+    last: u64,
+}
+
+impl Calls {
+    /// A call the provider announced; its id for the holder.
+    fn announced(&mut self, reply: u64, call: String) -> u64 {
+        self.last += 1;
+        self.waiting.insert(self.last, (reply, call));
+        self.last
+    }
+
+    /// The provider's ids of call `id`, which no longer waits.
+    fn answered(&mut self, id: u64) -> Option<(u64, String)> {
+        self.waiting.remove(&id)
+    }
+
+    /// The provider's side of a call ended. One still waiting then never gets
+    /// its result: what to tell the holder.
+    fn ended(&mut self, reply: u64, call: &str) -> Option<Up> {
+        let waiting = |(_, (of, known)): &(&u64, &(u64, String))| *of == reply && known == call;
+        let id = self.waiting.iter().find(waiting).map(|(id, _)| *id)?;
+        self.waiting.remove(&id);
+        Some(Up::CallCancelled { id })
+    }
+
+    /// Whether every call has its result, so that a note may be sent.
+    fn is_empty(&self) -> bool {
+        self.waiting.is_empty()
+    }
 }
 
 /// Only direct, first-person or subjectless confirmations, not recaps or status.
@@ -629,8 +692,10 @@ where
     let (mut traced, mut levels, mut levels_at) = ((false, false), Levels::default(), Duration::ZERO);
     let mut sounded = true;
     let mut next_frame = None::<Duration>;
-    // The calls that wait for a result, by the id the holder knows them by.
-    let (mut calls, mut next_call) = (HashMap::<u64, (u64, String)>::new(), 0_u64);
+    let mut calls = Calls::default();
+    // The reply that may still sound, and how much of its audio came.
+    let mut sounding = None::<(u64, Duration)>;
+    let (mut mic_until, mut told_level, mut told_speaking) = (Duration::ZERO, 0_u8, false);
     // The gate: when it was last loud, and the frames from just before it.
     let (mut loud_at, mut recent) = (None::<Duration>, VecDeque::<Vec<u8>>::new());
     // When the speaker last held something, for the echo that follows it.
@@ -673,7 +738,7 @@ where
             loop {
                 match downs.try_recv() {
                     Ok(Down::Result { id, output }) => {
-                        if let Some((reply, call)) = calls.remove(&id) {
+                        if let Some((reply, call)) = calls.answered(id) {
                             settled_at = now;
                             trace.record("result_sent", json!({"id": id}));
                             let result = LiveControl::ToolResult { reply, call, output };
@@ -685,6 +750,24 @@ where
                     }
                     Ok(Down::Note(note)) => notes.push_back((note, None)),
                     Ok(Down::Reminder { text, open }) => notes.push_back((text, Some(open))),
+                    Ok(Down::MicUntil(until)) => {
+                        mic_until = now + until.saturating_duration_since(Instant::now());
+                        // The person speaks: nothing talks over them.
+                        if mic_until > now {
+                            io.hush();
+                        }
+                    }
+                    Ok(Down::Interrupt) => {
+                        let unheard = io.unheard();
+                        io.hush();
+                        if let Some((reply, came)) = sounding.take() {
+                            trace.record("interrupted", json!({"reply": reply}));
+                            let cut = LiveControl::Cut { reply, played: came.saturating_sub(unheard) };
+                            if session.control(now, cut).map_err(|e| failed(&e))?.is_break() {
+                                over.get_or_insert(Over::Provider("the session closed".to_owned()));
+                            }
+                        }
+                    }
                     Ok(Down::Stop) | Err(TryRecvError::Disconnected) => {
                         if !stopping {
                             stopping = true;
@@ -711,7 +794,9 @@ where
             // a moment after the last sample left the queue.
             // Wires never loop playback back into the input, so a peer can
             // answer immediately after the last packet, with no echo tail.
-            let echo = !config.barge_in
+            let held_open = now < mic_until;
+            let echo = !held_open
+                && !config.barge_in
                 && io.echo.is_none()
                 && match &io.wire {
                     Some(_) => playing,
@@ -723,7 +808,7 @@ where
                 }
                 io.deafen();
             }
-            if loudness(&samples) >= config.gate && !echo {
+            if held_open || (loudness(&samples) >= config.gate && !echo) {
                 loud_at = Some(now);
             }
             // Semantic VAD can need more silence than HANG. Automatic turns
@@ -731,6 +816,15 @@ where
             let open = !echo && (speaking || loud_at.is_some_and(|at| now < at + HANG));
             let loud = loudness(&samples);
             levels.note(loud, open);
+            let shown = if open { level(loud) } else { 0 };
+            if shown != told_level {
+                told_level = shown;
+                tell(Up::Level(shown));
+            }
+            if playing != told_speaking {
+                told_speaking = playing;
+                tell(Up::Speaking(playing));
+            }
             if traced != (open, echo) {
                 traced = (open, echo);
                 trace.record("gate", json!({"open": open, "echo": echo, "loudness": loud, "gate": config.gate}));
@@ -817,6 +911,7 @@ where
                 LiveEvent::ReplyStarted { reply, .. } => {
                     trace.record("reply_started", json!({"reply": reply}));
                     sounded = false;
+                    sounding = Some((reply, Duration::ZERO));
                     (replying, settled_at) = (true, now);
                     flush(&mut heard, Up::Heard);
                 }
@@ -841,19 +936,29 @@ where
                     }
                     active_at = now;
                     played_at = Some(now);
+                    if let Some((_, came)) = &mut sounding {
+                        let samples = chunk.data.len() as f64 / 2.0;
+                        *came += Duration::from_secs_f64(samples / f64::from(output_rate.max(1)));
+                    }
                     io.play(&chunk.data, output_rate)?;
                 }
                 LiveEvent::ToolCall { reply, call, name, arguments } => {
                     flush(&mut heard, Up::Heard);
                     active_at = now;
-                    next_call += 1;
-                    trace.record("call", json!({"id": next_call, "name": name.to_string()}));
-                    calls.insert(next_call, (reply, call));
+                    let id = calls.announced(reply, call);
+                    trace.record("call", json!({"id": id, "name": name.to_string()}));
                     tell(Up::Call {
-                        id: next_call,
+                        id,
                         name: name.to_string(),
                         arguments: arguments.to_string(),
                     });
+                }
+                LiveEvent::ToolCallEnded { reply, call, .. } => {
+                    if let Some(cancelled) = calls.ended(reply, &call) {
+                        settled_at = now;
+                        trace.record("call_cancelled", json!({"call": call}));
+                        tell(cancelled);
+                    }
                 }
                 LiveEvent::Usage { usage, .. } => {
                     trace.record("usage", json!({

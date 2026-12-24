@@ -5,9 +5,10 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use rig_harness::prelude::*;
+use rig_harness::rig_core::message::ToolResultContent;
 use rig_harness::rig_ecs::session_log::ReflectSaved;
 use rig_tui::{
     AppKeyBindingsExt, AppKeyHintsExt, AppStatus, AppStatusPartsExt, FRONT, KeyBinding, KeyHint,
@@ -198,6 +199,31 @@ struct Live {
     question_wake: Option<Entity>,
     /// The running session's debug trace.
     trace: Trace,
+    /// The calls other plugins answer, by the session that asked and its id
+    /// for each: ids start over with every session.
+    pending: std::collections::HashMap<(u64, u64), Entity>,
+    /// Whether the model's voice sounds.
+    speaking: bool,
+    /// The last utterance told of.
+    utterance: u64,
+    /// The revision of the tools the session was told.
+    revision: u64,
+    /// The push to talk the session was told.
+    held: Option<Instant>,
+}
+
+impl Live {
+    fn send(&self, down: Down) {
+        if let Some(Ok(handle)) = self.session.as_ref().map(|(_, handle)| handle.lock()) {
+            handle.send(down);
+        }
+    }
+
+    /// Lets the session go; its calls are cancelled by [`publish`].
+    fn close(&mut self) {
+        (self.session, self.phase) = (None, Phase::Off);
+        (self.speaking, self.held) = (false, None);
+    }
 }
 
 /// The background file within `RIG_HOME`.
@@ -224,6 +250,15 @@ impl Plugin for VoicePlugin {
         app.add_setting::<VoiceSettings>("voice")
             .register_type::<VoiceWanted>()
             .register_type::<VoiceTuning>()
+            .init_resource::<VoiceToolRegistry>()
+            .init_resource::<EmergencyStop>()
+            .init_resource::<VoiceSession>()
+            .init_resource::<VoiceActivity>()
+            .init_resource::<VoiceMicLevel>()
+            .init_resource::<PushToTalk>()
+            .add_message::<VoiceTrigger>()
+            .add_message::<VoiceHeard>()
+            .add_message::<VoiceSpoke>()
             .add_observer(tools::guard_typed);
         if !app.is_plugin_added::<crate::MultiplexerPlugin>() {
             app.add_plugins(crate::MultiplexerPlugin);
@@ -256,6 +291,9 @@ impl Plugin for VoicePlugin {
                 },
             );
         }
+        offer_tools(app.world_mut());
+        app.world_mut()
+            .spawn((Name::new("voice operator"), VoiceOperator));
         app.init_resource::<VoiceWanted>()
             .init_resource::<VoiceTuning>()
             .init_resource::<Live>()
@@ -277,7 +315,14 @@ impl Plugin for VoicePlugin {
             .add_systems(Startup, log::spawn_panel)
             .add_systems(
                 Update,
-                (log::follow_session, reconcile, pump, tell_changes)
+                (
+                    log::follow_session,
+                    steer,
+                    reconcile,
+                    pump,
+                    tell_changes,
+                    publish,
+                )
                     .chain()
                     .after(CurrentAgentSystems)
                     .before(rig_tui::ChoiceSystems),
@@ -295,8 +340,143 @@ impl Plugin for VoicePlugin {
                 log::redraw.run_if(resource_changed::<PanelState>),
             )
             .add_systems(PostUpdate, log::draw_panel.in_set(TuiSystems::Draw))
-            .add_observer(tell_turn_end);
+            .add_observer(tell_turn_end)
+            .add_observer(call_started)
+            .add_observer(call_settled);
     }
+}
+
+/// Offers this plugin's own tools beside the others', so no other takes one of
+/// their names unseen.
+fn offer_tools(world: &mut World) {
+    for definition in tools::definitions() {
+        let owner = tools::NAME;
+        let mut registry = world.resource_mut::<VoiceToolRegistry>();
+        if let Err(taken) = registry.register(VoiceTool { definition, owner }) {
+            world.write_message(Notice::error(None, format!("Voice: {taken}.")));
+        }
+    }
+}
+
+/// Carries out what the person asked of the session from outside: a
+/// [`VoiceTrigger`], or [`PushToTalk`].
+fn steer(
+    mut triggers: MessageReader<VoiceTrigger>,
+    talk: Res<PushToTalk>,
+    mut live: ResMut<Live>,
+    mut wanted: ResMut<VoiceWanted>,
+) {
+    for trigger in triggers.read() {
+        match trigger {
+            VoiceTrigger::Toggle => wanted.open = !wanted.open,
+            VoiceTrigger::InterruptSpeech => live.send(Down::Interrupt),
+        }
+    }
+    let now = Instant::now();
+    let until = talk.until.filter(|until| *until > now);
+    if until.is_some() && !wanted.open {
+        wanted.open = true;
+    }
+    // One still connecting is told once it listens, if the key is still down.
+    if live.held != until && live.phase == Phase::Listening {
+        live.held = until;
+        live.send(Down::MicUntil(until.unwrap_or(now)));
+    }
+}
+
+/// Says what the session does, and cancels the calls no session waits for.
+fn publish(world: &mut World) {
+    let live = world.resource::<Live>();
+    let session = VoiceSession {
+        active: live.session.is_some(),
+        ..*world.resource::<VoiceSession>()
+    };
+    let waits = |key: &(u64, u64)| session.active && key.0 == session.generation;
+    let lost: Vec<_> = (live.pending.iter())
+        .filter(|(key, _)| !waits(key))
+        .map(|(key, call)| (*key, *call))
+        .collect();
+    let activity = match live.phase {
+        Phase::Off => VoiceActivity::Off,
+        Phase::Connecting => VoiceActivity::Connecting,
+        Phase::Listening if live.speaking => VoiceActivity::Speaking,
+        Phase::Listening if live.pending.len() > lost.len() => VoiceActivity::Working,
+        Phase::Listening => VoiceActivity::Listening,
+    };
+    for (key, call) in lost {
+        world.resource_mut::<Live>().pending.remove(&key);
+        cancel_voice_call(world, call, "The voice session that asked for this ended.");
+    }
+    if activity == VoiceActivity::Off {
+        let mut level = world.resource_mut::<VoiceMicLevel>();
+        level.set_if_neq(VoiceMicLevel(0));
+    }
+    world.resource_mut::<VoiceSession>().set_if_neq(session);
+    world.resource_mut::<VoiceActivity>().set_if_neq(activity);
+}
+
+/// Hands a call that went through the stages to its tool's owner.
+fn call_started(
+    started: On<Add<Started>>,
+    calls: Query<(), With<VoiceCall>>,
+    mut commands: Commands,
+) {
+    if calls.contains(started.entity) {
+        commands.trigger(VoiceToolCalled {
+            entity: started.entity,
+        });
+    }
+}
+
+/// The tools whose answers hold what is on the screen.
+const SCREEN_TOOLS: [&str; 2] = ["desktop_observe", "desktop_act"];
+
+/// Gives the model the answer of a call it still waits for: this session's,
+/// and not cancelled.
+fn call_settled(
+    settled: On<Add<Settled>>,
+    calls: Query<(&VoiceCall, &Outcome)>,
+    mut live: ResMut<Live>,
+    mut session: ResMut<VoiceSession>,
+) {
+    let Ok((call, outcome)) = calls.get(settled.entity) else {
+        return;
+    };
+    let key = (call.session_generation, call.call_id);
+    if live.pending.get(&key) != Some(&settled.entity) {
+        return;
+    }
+    live.pending.remove(&key);
+    if key.0 != session.generation {
+        return;
+    }
+    let result = outcome.tool_result();
+    // Before the model can act on it.
+    if outcome.0.is_ok()
+        && result.is_success()
+        && SCREEN_TOOLS.contains(&call.name.as_str())
+        && !session.screen_tainted
+    {
+        session.screen_tainted = true;
+    }
+    let output = spoken(result.output().as_content());
+    live.send(Down::Result {
+        id: call.call_id,
+        output,
+    });
+}
+
+/// A tool's answer as a model that reads only text gets it.
+fn spoken(content: &[ToolResultContent]) -> String {
+    let parts: Vec<String> = content
+        .iter()
+        .map(|part| match part {
+            ToolResultContent::Text(text) => text.text.clone(),
+            ToolResultContent::Json { value } => value.to_string(),
+            _ => "[An image, which you cannot see.]".to_owned(),
+        })
+        .collect();
+    parts.join("\n")
 }
 
 /// `/voice [on|off|openai|gemini|xai|log]`; alone it toggles.
@@ -339,7 +519,7 @@ fn voice_config(
     };
     if *tuning != next {
         *tuning = next;
-        (live.session, live.phase) = (None, Phase::Off);
+        live.close();
     }
 }
 
@@ -375,9 +555,14 @@ fn reconcile(world: &mut World) {
         .session
         .as_ref()
         .map(|(provider, _)| *provider);
-    if running.is_some() && (!wanted.open || running != provider.as_ref().ok().copied()) {
-        let mut live = world.resource_mut::<Live>();
-        (live.session, live.phase) = (None, Phase::Off);
+    // A session keeps the tools it was told: new ones need a new session, once
+    // nothing is said or done in this one.
+    let live = world.resource::<Live>();
+    let stale = live.revision != world.resource::<VoiceToolRegistry>().revision()
+        && live.pending.is_empty()
+        && !live.speaking;
+    if running.is_some() && (!wanted.open || stale || running != provider.as_ref().ok().copied()) {
+        world.resource_mut::<Live>().close();
         return;
     }
     if !wanted.open || running.is_some() {
@@ -440,7 +625,7 @@ fn reconcile(world: &mut World) {
             voice: Some(voice.clone()),
             key,
             instructions,
-            tools: tools::definitions(),
+            tools: world.resource::<VoiceToolRegistry>().definitions(),
             source: match (&settings.script, &settings.wire, &settings.clip) {
                 (Some(script), _, _) => Source::Script(script.clone()),
                 (_, Some(dir), _) => Source::Wire(dir.join("operator.sock")),
@@ -464,7 +649,14 @@ fn reconcile(world: &mut World) {
     match opened {
         Ok(handle) => {
             let selected = roster::selected(world);
+            let revision = world.resource::<VoiceToolRegistry>().revision();
+            // Its briefing holds what the last one said, so one that saw the
+            // screen taints the next.
+            let mut session = world.resource_mut::<VoiceSession>();
+            session.generation += 1;
+            session.active = true;
             let mut live = world.resource_mut::<Live>();
+            (live.revision, live.held) = (revision, None);
             live.session = Some((provider, Mutex::new(handle)));
             live.phase = Phase::Connecting;
             live.announced = selected;
@@ -512,6 +704,12 @@ fn pump(world: &mut World) {
                     .trace
                     .record("heard", serde_json::json!({"text": text}));
                 world.resource_mut::<Guard>().heard();
+                let utterance_id = next_utterance(world);
+                world.write_message(VoiceHeard {
+                    utterance_id,
+                    text: text.clone(),
+                    is_final: true,
+                });
                 world.resource_mut::<VoiceLog>().push(Kind::Heard, text);
             }
             Up::Said(text) => {
@@ -520,6 +718,12 @@ fn pump(world: &mut World) {
                     .trace
                     .record("said", serde_json::json!({"text": text}));
                 world.resource_mut::<Guard>().said(&text);
+                let utterance_id = next_utterance(world);
+                world.write_message(VoiceSpoke {
+                    utterance_id,
+                    text: text.clone(),
+                    is_final: true,
+                });
                 world.resource_mut::<VoiceLog>().push(Kind::Said, text);
             }
             Up::ClaimCheck(text) => {
@@ -537,6 +741,17 @@ fn pump(world: &mut World) {
                 }
             }
             Up::Usage(_) => {}
+            Up::Speaking(speaking) => world.resource_mut::<Live>().speaking = speaking,
+            Up::Level(level) => {
+                let mut shown = world.resource_mut::<VoiceMicLevel>();
+                shown.set_if_neq(VoiceMicLevel(level));
+            }
+            Up::CallCancelled { id } => {
+                let key = (world.resource::<VoiceSession>().generation, id);
+                if let Some(call) = world.resource_mut::<Live>().pending.remove(&key) {
+                    cancel_voice_call(world, call, "The voice model took this call back.");
+                }
+            }
             Up::Problem(why) => world.resource_mut::<VoiceLog>().push(Kind::Error, why),
             Up::Call {
                 id,
@@ -549,7 +764,12 @@ fn pump(world: &mut World) {
                     _ => String::new(),
                 };
                 tell_changes(world);
-                let began = std::time::Instant::now();
+                let owner = world.resource::<VoiceToolRegistry>().owner_of(&name);
+                if owner.is_some_and(|owner| owner != tools::NAME) {
+                    ask_owner(world, id, name, arguments);
+                    continue;
+                }
+                let began = Instant::now();
                 let output = tools::call(world, &name, &arguments);
                 let did = tools::head(
                     &format!("{name} → {}{given}", tools::head(&output, 90)),
@@ -568,13 +788,9 @@ fn pump(world: &mut World) {
                 world.resource::<Wake>().wake();
             }
             // The wish stands, so the next frame opens another, briefed anew.
-            Up::Expired => {
-                let mut live = world.resource_mut::<Live>();
-                (live.session, live.phase) = (None, Phase::Off);
-            }
+            Up::Expired => world.resource_mut::<Live>().close(),
             Up::Ended(ended) => {
-                let mut live = world.resource_mut::<Live>();
-                (live.session, live.phase) = (None, Phase::Off);
+                world.resource_mut::<Live>().close();
                 // Asked to stop, the wish already says so: a provider change reopens.
                 if let Err(why) = ended {
                     world.resource_mut::<VoiceWanted>().open = false;
@@ -587,6 +803,33 @@ fn pump(world: &mut World) {
             }
         }
     }
+}
+
+fn next_utterance(world: &mut World) -> u64 {
+    let mut live = world.resource_mut::<Live>();
+    live.utterance += 1;
+    live.utterance
+}
+
+/// Spawns the call `id` of a tool another plugin answers. The loop goes on
+/// while it works.
+fn ask_owner(world: &mut World, id: u64, name: String, arguments: Value) {
+    let generation = world.resource::<VoiceSession>().generation;
+    let call = VoiceCall {
+        session_generation: generation,
+        call_id: id,
+        name: name.clone(),
+        arguments,
+        stamp: world.resource::<EmergencyStop>().current(),
+    };
+    let cancel = CallCancel::new(Some(world.resource::<Wake>()));
+    let call = world.spawn((call, cancel)).id();
+    let mut live = world.resource_mut::<Live>();
+    live.pending.insert((generation, id), call);
+    live.trace
+        .record("tool_asked", serde_json::json!({"id": id, "name": name}));
+    world.resource_mut::<VoiceLog>().push(Kind::Call, name);
+    world.resource::<Wake>().wake();
 }
 
 /// Tells the listening model something the person did not say, and logs it.
@@ -783,8 +1026,11 @@ fn panel_state(
     live: Res<Live>,
     wanted: Res<VoiceWanted>,
     settings: Res<VoiceSettings>,
+    visualizer: Option<Res<VoiceVisualizer>>,
     mut state: ResMut<PanelState>,
 ) {
+    // `/voice log` asks for the panel whoever else shows the session.
+    let leased = visualizer.is_some_and(|lease| lease.is_active(Instant::now()));
     let provider = live
         .session
         .as_ref()
@@ -795,7 +1041,7 @@ fn panel_state(
         Phase::Listening => format!("voice · ● {provider}"),
     };
     let next = PanelState {
-        shown: wanted.open || wanted.panel,
+        shown: wanted.panel || (wanted.open && !leased),
         width: settings.panel_width.unwrap_or(38),
         title,
     };
@@ -845,7 +1091,9 @@ fn instructions(more: Option<&str>, briefing: &str) -> String {
         The briefing below is only where things stood when you connected.\n\
         - An agent waiting on a question is blocked, not working. When rig asks the person \
         a question you are told. Read it to them briefly, and answer \
-        it by question id with answer_question only as they say. Never answer a question for them.\n\
+        it by question id with answer_question only as they say. Never answer a question for them. \
+        One that needs their own hands they answer on screen: their spoken yes does not count, so \
+        tell them, and do not look for another way.\n\
         - When a list is open on screen, call look to read it, then choose with press_keys (up, \
         down, enter, esc, tab, space) or type_text to filter.\n\
         - To dictate into the input without sending, use type_text.\n\

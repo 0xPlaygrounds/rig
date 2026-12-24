@@ -20,6 +20,7 @@ use crate::policy::{Vet, is_stale};
 use crate::project::{self, Shown};
 use crate::settings::{CompanionSettings, PrivacySettings};
 use crate::tools::{self, Ancestors, Desk, Memory, args_of};
+use crate::voice::{self, Voice};
 use crate::{ACT_TOOL, DRAW_TOOL, MODE_TOOL, OBSERVE_TOOL, PLUGIN};
 
 /// One pointer or key action a reply, and no detaching: in [`PrepareSystems::Compose`].
@@ -70,7 +71,22 @@ pub(crate) fn build(app: &mut App) {
                 gate.in_set(CompanionGateSystems),
             ),
         );
+    // Handing over the pointer, or the applications, is for the person's own hands.
+    let world = app.world_mut();
+    let mut names = world.query_filtered::<(Entity, &Name), With<SlashCommand>>();
+    let command = names.iter(world).find(|(_, name)| name.as_str() == "/companion").map(|(entity, _)| entity);
+    if let Some(command) = command {
+        world.entity_mut(command).insert(PhysicalOnly(raises));
+    }
+    let front = PhysicalFront::claim(app, Surface::Overlay);
+    app.insert_resource(confirm::Overlay(front));
     tools::add(app);
+    voice::add(app);
+}
+
+/// Whether these arguments of `/companion` name a mode above `guide`.
+fn raises(args: &str) -> bool {
+    args.split_whitespace().any(|word| named(word).is_some_and(|mode| mode > Mode::Guide))
 }
 
 /// Why nothing may start here, if so: only a person sitting at a Wayland desktop has one to
@@ -124,6 +140,7 @@ pub(crate) fn finish(app: &mut App) {
         for tool in tools {
             world.entity_mut(tool).insert(Disabled);
         }
+        voice::withdraw(world);
         world.resource_mut::<Companion>().disabled = Some(why);
         return;
     }
@@ -144,7 +161,8 @@ pub(crate) fn finish(app: &mut App) {
         }
     });
     let wake = world.get_resource_or_init::<Wake>().clone();
-    let host = Host::new(launch, crate::host::nonce(), wake);
+    let emergency = world.get_resource_or_init::<EmergencyStop>().clone();
+    let host = Host::new(launch, crate::host::nonce(), wake, emergency);
     world.insert_resource(CloseOnDrop(host.clone()));
     world.insert_resource(host);
     app.add_observer(confirm::disarm_for_question)
@@ -155,7 +173,8 @@ pub(crate) fn finish(app: &mut App) {
             Update,
             follow.before(rig_harness::rig_ecs::stage::AgentLoop),
         )
-        .add_systems(PostUpdate, (confirm::present, project::project).chain())
+        .add_systems(PreUpdate, voice::renew_lease)
+        .add_systems(PostUpdate, (confirm::present, project::project, project::transcripts).chain())
         .add_systems(
             Last,
             (|host: Res<Host>| host.close())
@@ -340,9 +359,10 @@ fn stop_agents(
     companion: &Companion,
     shown: Option<Entity>,
     acting: &Query<(&ForAgent, &ToolRequest), (ToolCalls, Without<Settled>)>,
+    agents: &Query<(), With<Agent>>,
     commands: &mut Commands,
 ) {
-    let mut agents: Vec<Entity> = shown.into_iter().chain(companion.driver()).collect();
+    let mut agents: Vec<Entity> = shown.into_iter().chain(companion.driver()).filter(|agent| agents.contains(*agent)).collect();
     agents.extend(
         acting
             .iter()
@@ -363,11 +383,8 @@ fn follow(
     main: MainAgentQuery,
     turns: Query<(), With<ActiveTurn>>,
     acting: Query<(&ForAgent, &ToolRequest), (ToolCalls, Without<Settled>)>,
-    memory: Res<Memory>,
-    mut questions: Query<
-        &mut Decision,
-        (With<HoldOf>, PluginEffects, Without<Outcome>, Without<Settled>),
-    >,
+    (memory, agents): (Res<Memory>, Query<(), With<Agent>>),
+    (overlay, mut voice): (Res<confirm::Overlay>, Voice),
     mut companion: ResMut<Companion>,
     mut saved: ResMut<SavedMode>,
     mut confirm: ResMut<Confirm>,
@@ -388,6 +405,7 @@ fn follow(
             HostEvent::HudGone(why) => {
                 host.seat().heard_stop();
                 companion.overlay = false;
+                voice.end_lease();
                 confirm.forget();
                 if companion.end_drive(DisarmReason::ModeLowered, Some(&host), &mut saved) {
                     notices.write(Notice::warn(None, "Drive ended: its Stop left the screen with the overlay."));
@@ -396,8 +414,9 @@ fn follow(
             }
             HostEvent::Hud(HudToPlugin::UserStop { .. }) => {
                 host.seat().heard_stop();
-                stop_agents(&companion, looked_at, &acting, &mut commands);
+                stop_agents(&companion, looked_at, &acting, &agents, &mut commands);
                 companion.stop(DisarmReason::UserStop, Some(&host), &mut saved);
+                voice.stop(&mut commands);
             }
             HostEvent::Hud(HudToPlugin::UserTogglePause { .. }) => {
                 host.seat().heard_stop();
@@ -413,7 +432,7 @@ fn follow(
             }
             HostEvent::Hud(HudToPlugin::ConfirmDecision { review_id, nonce, approved, input_at_ms, .. }) => {
                 if let Some(decided) = confirm.decided(&review_id, nonce, approved, input_at_ms) {
-                    confirm::answer(&mut questions, decided);
+                    confirm::answer(&overlay, &mut commands, decided);
                 }
             }
             HostEvent::Hud(_) => {}
@@ -432,10 +451,14 @@ fn follow(
                 // Physical input during an active Drive turn (including between acts / post-act
                 // settle) takes over immediately, unless a Confirm card is open for the person to
                 // click without cancelling it.
-                let driving_turn = companion.driver().is_some_and(|agent| turns.contains(agent));
+                // The voice operator has no turns: it may act at any moment.
+                let driving_turn = companion
+                    .driver()
+                    .is_some_and(|driver| turns.contains(driver) || voice.is_operator(driver));
                 if companion.mode() == Mode::Drive && driving_turn && !confirm.is_open() {
                     host.seat().heard_stop();
-                    stop_agents(&companion, None, &acting, &mut commands);
+                    voice.stop(&mut commands);
+                    stop_agents(&companion, None, &acting, &agents, &mut commands);
                     if companion.stop(DisarmReason::Takeover, Some(&host), &mut saved) {
                         notices.write(Notice::warn(
                             None,
@@ -446,14 +469,16 @@ fn follow(
             }
             HostEvent::Seat(SeatEvent::Takeover { source, .. }) => {
                 host.seat().heard_stop();
+                voice.stop(&mut commands);
                 // Touching the machine stops whoever acts on it; Escape twice is a Stop, and
                 // stops the agent the person looks at too.
                 let looked_at = looked_at.filter(|_| source == TakeoverSource::EscapeDouble);
-                stop_agents(&companion, looked_at, &acting, &mut commands);
+                stop_agents(&companion, looked_at, &acting, &agents, &mut commands);
                 if companion.stop(DisarmReason::Takeover, Some(&host), &mut saved) {
                     notices.write(Notice::warn(None, "You took over: the companion is back in guide mode."));
                 }
             }
+            HostEvent::Seat(SeatEvent::Shortcut { id, pressed, .. }) => voice.shortcut(id, pressed),
             HostEvent::Seat(SeatEvent::HeldUnknown) => {
                 notices.write(Notice::error(
                     None,
@@ -471,7 +496,7 @@ fn follow(
     }
     // A press may be reported before or after the click it proves.
     if let Some(decided) = confirm.prove(!host.seat().is_armed()) {
-        confirm::answer(&mut questions, decided);
+        confirm::answer(&overlay, &mut commands, decided);
     }
 }
 
@@ -501,6 +526,8 @@ fn command(
     host: Option<Res<Host>>,
     settings: Res<CompanionSettings>,
     acting: Query<(&ForAgent, &ToolRequest), (ToolCalls, Without<Settled>)>,
+    agents: Query<(), With<Agent>>,
+    mut voice: Voice,
     mut companion: ResMut<Companion>,
     mut saved: ResMut<SavedMode>,
     mut notices: MessageWriter<Notice>,
@@ -521,7 +548,8 @@ fn command(
             if let Some(host) = host {
                 host.seat().disarm(DisarmReason::UserStop);
             }
-            stop_agents(&companion, Some(agent), &acting, &mut commands);
+            voice.stop(&mut commands);
+            stop_agents(&companion, Some(agent), &acting, &agents, &mut commands);
             companion.stop(DisarmReason::UserStop, host, &mut saved);
             Notice::info(agent, companion.describe())
         }

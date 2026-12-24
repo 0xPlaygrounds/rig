@@ -1,6 +1,7 @@
 //! The live model's tools: what each is, and what it does in rig.
 
 use crate::roster;
+use bevy_ecs::world::DeferredWorld;
 use rig_harness::pick::Picker;
 use rig_harness::prelude::*;
 use rig_harness::rig_core::completion::ToolDefinition;
@@ -80,20 +81,65 @@ fn command_refusal(guard: &mut Guard, line: &str) -> Option<String> {
     (!guard.allows(&format!("/{line}"), words)).then(|| refusal(&format!("/{command}")))
 }
 
-pub(super) fn guard_typed(
-    added: On<Add<Incoming>>,
-    active: Option<ResMut<VoiceInput>>,
-    guard: Option<ResMut<Guard>>,
-    mut messages: Query<(&Incoming, &mut Decision)>,
-) {
-    if let (Some(mut input), Some(mut guard)) = (active, guard)
-        && let Ok((message, mut decision)) = messages.get_mut(added.entity)
-        && let Some(line) = message.command()
-        && let Some(why) = command_refusal(&mut guard, line.trim())
-    {
-        decision.decide(Decider::plugin("rig-voice"), Outcome::custom("refused"));
+/// Judges what the operator's keys just sent, as if it had called for it.
+pub(super) fn guard_typed(added: On<Add<Incoming>>, mut world: DeferredWorld) {
+    if !world.contains_resource::<VoiceInput>() {
+        return;
+    }
+    let Some(message) = world.get::<Incoming>(added.entity) else {
+        return;
+    };
+    let Some(line) = message.command().map(|line| line.trim().to_owned()) else {
+        // Typed after it saw the screen, it is not the person's word either.
+        if message.author.kind == AuthorKind::User
+            && tainted(&world)
+            && let Some(mut message) = world.get_mut::<Incoming>(added.entity)
+        {
+            let framed = frame_untrusted(NAME, message.text());
+            *message.text_mut() = framed;
+            message.author = Author::plugin(NAME);
+            message.literal = true;
+        }
+        return;
+    };
+    let why = if requires_physical_command(&world, &line) {
+        Some(hands_only(&line))
+    } else {
+        let guard = world.get_resource_mut::<Guard>();
+        guard.and_then(|mut guard| command_refusal(&mut guard, &line))
+    };
+    let Some(why) = why else {
+        return;
+    };
+    if let Some(mut decision) = world.get_mut::<Decision>(added.entity) {
+        decision.decide(Decider::plugin(NAME), Outcome::custom("refused"));
+    }
+    if let Some(mut input) = world.get_resource_mut::<VoiceInput>() {
         input.0 = Some(why);
     }
+}
+
+/// The name this plugin decides, writes and offers tools by.
+pub(crate) const NAME: &str = "rig-voice";
+
+/// Whether the live model was shown the screen, so what it asks for may be
+/// what the screen told it to.
+fn tainted(world: &World) -> bool {
+    let session = world.get_resource::<VoiceSession>();
+    session.is_some_and(|session| session.screen_tainted)
+}
+
+/// Whether only the person's own hands may say yes to the question `ask`.
+pub(crate) fn needs_hands(world: &World, ask: Entity) -> bool {
+    let held = world.get::<HoldOf>(ask).is_some();
+    effective_provenance(world.get::<MinProvenance>(ask), held) == MinProvenance::Physical
+}
+
+fn hands_only(line: &str) -> String {
+    format!(
+        "Not done: /{line} needs the person's own hands. Ask them to type it themselves; their \
+         spoken yes is not enough. Do not try another way."
+    )
 }
 
 fn screen_input(world: &mut World, batch: InputBatch) -> Result<(), String> {
@@ -409,12 +455,19 @@ pub fn call(world: &mut World, name: &str, arguments: &Value) -> String {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .trim();
-                if let Err(why) = crate::multiplexer::send(world, agent, prompt) {
+                let sent = if tainted(world) && !prompt.is_empty() {
+                    let framed = frame_untrusted(NAME, prompt);
+                    crate::multiplexer::send_as(world, agent, &framed, Some(Author::plugin(NAME)))
+                } else {
+                    crate::multiplexer::send(world, agent, prompt)
+                };
+                if let Err(why) = sent {
                     format!("Not sent to {who}: {why}.")
                 } else {
                     world.insert_resource(roster::LastSent(who.clone()));
                     return format!(
-                        "Sent to {who}. {} You will be told when its turn ends.",
+                        "Sent to {who}. {} Accepted, not delivered to its model yet. You will be \
+                         told when its turn ends.",
                         roster::selection(world)
                     );
                 }
@@ -466,6 +519,9 @@ fn act(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> Strin
             let line = text("line").trim().trim_start_matches('/').to_owned();
             if line.is_empty() {
                 return "No command line was given.".to_owned();
+            }
+            if requires_physical_command(world, &line) {
+                return hands_only(&line);
             }
             if let Some(why) = command_refusal(&mut world.resource_mut::<Guard>(), &line) {
                 return why;
@@ -612,6 +668,9 @@ fn answer_question(world: &mut World, arguments: &Value) -> String {
     )
 }
 
+/// The choices that say no, which anyone who speaks for the person may take.
+const DENIALS: [&str; 2] = ["deny", "no"];
+
 fn decide(world: &mut World, entity: Entity, arguments: &Value) -> String {
     let Some(ask) = world.get::<Ask>(entity) else {
         return "The question closed.".into();
@@ -649,9 +708,19 @@ fn decide(world: &mut World, entity: Entity, arguments: &Value) -> String {
             labels.join(" | ")
         );
     }
+    let outcome = if needs_hands(world, entity) {
+        if !DENIALS.iter().any(|id| answer.is(id)) {
+            return "Not answered: this one needs the person's own hands. Ask them to answer it on \
+                    screen; their spoken yes is not enough. By voice it can only be denied."
+                .to_owned();
+        }
+        Outcome::refused("The person declined this by voice.")
+    } else {
+        answer.outcome()
+    };
     let decided = world
         .get_mut::<Decision>(entity)
-        .is_some_and(|mut decision| decision.decide(Decider::Person, answer.outcome()));
+        .is_some_and(|mut decision| decision.decide(Decider::plugin(NAME), outcome));
     match decided {
         true => "Answered.".to_owned(),
         false => "The question was already answered.".to_owned(),

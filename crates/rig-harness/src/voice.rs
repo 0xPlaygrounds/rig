@@ -33,9 +33,11 @@ use bevy_ecs::lifecycle::HookContext;
 use bevy_ecs::prelude::*;
 use bevy_ecs::world::DeferredWorld;
 use rig_core::completion::ToolDefinition;
-use rig_core::effect::EffectKind;
+use rig_core::conversation::StopCause;
+use rig_core::effect::{Decider, EffectKind};
+use rig_core::tool::CancelReason;
 use rig_ecs::agent::AgentId;
-use rig_ecs::stage::EffectRequest;
+use rig_ecs::stage::{CallCancel, Decision, EffectRequest, Outcome, Settled};
 
 /// A tool a plugin offers the live model.
 #[derive(Clone, Debug, PartialEq)]
@@ -180,6 +182,33 @@ fn request_voice_call(mut world: DeferredWorld, context: HookContext) {
             kind,
             handler: None,
         });
+}
+
+/// Stops the open call `call` and answers it with `why`, for a stop by the
+/// person or a call the live model takes back.
+pub fn cancel_voice_call(world: &mut World, call: Entity, why: &str) {
+    let Ok(mut call) = world.get_entity_mut(call) else {
+        return;
+    };
+    if !call.contains::<VoiceCall>() || call.contains::<Settled>() {
+        return;
+    }
+    // First, so its work ends rather than answers.
+    if let Some(cancel) = call.get::<CallCancel>() {
+        cancel.cancel(CancelReason::Stopped(StopCause::User));
+    }
+    if let Some(mut decision) = call.get_mut::<Decision>() {
+        decision.decide(Decider::Person, Outcome::refused(why));
+    }
+}
+
+/// Stops every open [`VoiceCall`], each answered with `why`.
+pub fn cancel_voice_calls(world: &mut World, why: &str) {
+    let mut open = world.query_filtered::<Entity, (With<VoiceCall>, Without<Settled>)>();
+    let open: Vec<Entity> = open.iter(world).collect();
+    for call in open {
+        cancel_voice_call(world, call, why);
+    }
 }
 
 /// Triggered on a [`VoiceCall`] once it started: its tool's owner answers it.

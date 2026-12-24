@@ -1665,3 +1665,52 @@ fn an_overlay_opening_under_the_mouse_breaks_a_click_streak() {
         Some(Selection::Dragging(drag)) if drag.unit == SelectUnit::Char
     ));
 }
+
+/// M2: only a key the terminal reported, changed by nobody, moves or answers a
+/// question for the person's own hands.
+#[test]
+fn a_synthetic_key_leaves_a_physical_question_alone_and_a_terminal_one_answers_it() {
+    use super::{TerminalQueue, run_keys};
+    use rig_harness::ask::{Answer, Ask, Attestation, MinProvenance};
+
+    let (mut app, _) = view_app();
+    let ask = Ask::new("Go?").choice("deny", "Deny").choice("allow", "Allow");
+    let question = (ask.free_text(), MinProvenance::Physical);
+    let question = app.world_mut().spawn(question).id();
+    app.update();
+    let shown = |app: &App| app.world().get::<PickerInput>(question).cloned();
+    let before = shown(&app);
+    assert!(before.is_some());
+    let press = |code| InputBatch::Keys(vec![KeyPress::key(code)]);
+    for batch in [
+        press(KeyCode::Down),
+        press(KeyCode::Tab),
+        press(KeyCode::Char('a')),
+        press(KeyCode::Enter),
+        InputBatch::Paste {
+            text: "allow".to_owned(),
+            submit: true,
+        },
+    ] {
+        assert!(dispatch_input(app.world_mut(), batch).is_err());
+        assert_eq!(shown(&app), before);
+    }
+    let key = |code: KeyCode| Event::Key(code.into());
+    // A plugin's own keys, queued as the terminal's are.
+    push(&mut app, KeyInput::Event(key(KeyCode::Down)));
+    push(&mut app, KeyInput::Event(key(KeyCode::Enter)));
+    run_keys(app.world_mut());
+    assert_eq!(shown(&app), before);
+
+    let world = app.world_mut();
+    world.resource_scope(|world, mut queue: Mut<TerminalQueue>| {
+        let mut pending = world.resource_mut::<PendingInput>();
+        queue.push(&mut pending, key(KeyCode::Down));
+        queue.push(&mut pending, key(KeyCode::Enter));
+    });
+    app.update();
+    let world = app.world();
+    let outcome = world.get::<rig_ecs::stage::Outcome>(question);
+    assert_eq!(outcome.and_then(Answer::of), Some(Answer::choice("allow")));
+    assert!(world.get::<Attestation>(question).is_some());
+}

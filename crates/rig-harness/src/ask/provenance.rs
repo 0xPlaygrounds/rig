@@ -1,8 +1,8 @@
 //! Who may answer a question. An [`Ask`] that needs [`MinProvenance::Physical`]
 //! is answered only with an [`Attestation`], which only a [`PhysicalFront`]
 //! makes: the one a surface the person touches claims once per app. An
-//! accepted answer without one is refused in [`Stage::Review`], whoever
-//! decided it. A question that is a hold ([`HoldOf`]) needs one unless it says
+//! accepted answer without one is refused before any reviewer reads it,
+//! whoever decided it. A question that is a hold ([`HoldOf`]) needs one unless it says
 //! otherwise.
 //!
 //! ```
@@ -20,7 +20,7 @@ use bevy_ecs::prelude::*;
 use rig_core::effect::Decider;
 use rig_ecs::commands::SlashCommand;
 use rig_ecs::stage::{
-    AgentPass, Decision, HoldOf, Outcome, PluginEffects, ReviewSystems, Settled, Stage,
+    AgentPass, AroundReview, Decision, HoldOf, Outcome, PluginEffects, Settled,
 };
 
 use super::{Answer, Ask};
@@ -192,10 +192,9 @@ pub(super) fn add_guard(app: &mut App) {
     app.add_systems(
         AgentPass,
         (
-            require_attestation.before(ReviewSystems::Edit),
-            require_attestation.after(ReviewSystems::Act),
-        )
-            .in_set(Stage::Review),
+            require_attestation.in_set(AroundReview::Before),
+            require_attestation.in_set(AroundReview::After),
+        ),
     );
 }
 

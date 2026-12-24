@@ -1,7 +1,7 @@
 //! What the agents are doing, as the overlay shows it.
 
 use bevy_ecs::prelude::*;
-use rig_companion_proto::hud::{AgentPip, CompanionState, Mode, PipState, PluginToHud};
+use rig_companion_proto::hud::{AgentPip, CompanionState, Mode, PipState, PluginToHud, Speaker};
 use rig_harness::prelude::*;
 use rig_harness::roster::Seats;
 
@@ -77,20 +77,32 @@ pub(crate) fn turn_ended(
     }
 }
 
-/// Whether rig-voice shows its microphone open. Its state is private; its status item is not.
-#[cfg(feature = "tui")]
-fn listening(world: &World) -> bool {
-    world.get_resource::<rig_tui::AppStatus>().is_some_and(|status| {
-        status
-            .0
-            .iter()
-            .any(|item| item.name == "voice" && item.text.starts_with('●'))
-    })
+/// What the voice session does, as the overlay shows it while the agent looked at is not busy.
+fn voice_state(world: &World) -> Option<CompanionState> {
+    let level = world.get_resource::<VoiceMicLevel>().map_or(0, |level| level.0);
+    match world.get_resource::<VoiceActivity>()? {
+        VoiceActivity::Off | VoiceActivity::Connecting => None,
+        VoiceActivity::Listening => Some(CompanionState::Listening { mic_level: Some(f32::from(level) / 255.0) }),
+        VoiceActivity::Speaking => Some(CompanionState::Listening { mic_level: None }),
+        VoiceActivity::Working => Some(CompanionState::Working { label: "voice".to_owned(), agent_id: String::new() }),
+    }
 }
 
-#[cfg(not(feature = "tui"))]
-fn listening(_: &World) -> bool {
-    false
+/// Shows what the person and the voice model say, but never beside a question: it could talk the
+/// person into an answer.
+pub(crate) fn transcripts(
+    host: Res<Host>,
+    mut heard: MessageReader<VoiceHeard>,
+    mut spoke: MessageReader<VoiceSpoke>,
+) {
+    let heard = heard.read().map(|said| (said.utterance_id, Speaker::User, &said.text, said.is_final));
+    let spoke = spoke.read().map(|said| (said.utterance_id, Speaker::Assistant, &said.text, said.is_final));
+    let mut said: Vec<_> = heard.chain(spoke).collect();
+    said.sort_by_key(|(utterance, ..)| *utterance);
+    for (_, speaker, text, is_final) in said {
+        let text = plain(text).chars().take(1_000).collect();
+        let _ = host.hud().draw(PluginToHud::Transcript { speaker, text, is_final });
+    }
 }
 
 /// Tells the overlay what changed: every agent, numbered as the user numbers them, and what the
@@ -154,6 +166,7 @@ pub(crate) fn project(
         pip.active = true;
     }
     let companion = world.resource::<Companion>();
+    let voice = voice_state(world);
     let state = match rows.get(active) {
         _ if companion.paused => CompanionState::Paused,
         _ if !waiting.is_empty() => CompanionState::WaitingConfirm,
@@ -165,7 +178,7 @@ pub(crate) fn project(
                     agent_id: pip.id.clone(),
                 },
                 (PipState::Working, None, _) => CompanionState::Thinking,
-                _ if listening(world) => CompanionState::Listening { mic_level: None },
+                _ if voice.is_some() => voice.unwrap_or_default(),
                 (_, _, Some(LastTurn::Failed(msg))) => CompanionState::Error { msg: msg.clone() },
                 (_, _, Some(LastTurn::Done(summary))) => CompanionState::Done { summary: summary.clone() },
                 _ => CompanionState::Idle,

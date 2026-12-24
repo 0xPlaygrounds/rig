@@ -1,4 +1,4 @@
-//! The four tools. Each observer decides again what Gate decided, then hands the waiting to a
+//! The four tools, and what the voice operator's share with them. Each observer decides again what Gate decided, then hands the waiting to a
 //! worker thread.
 
 use std::collections::{HashMap, VecDeque};
@@ -15,7 +15,7 @@ use rig_harness::rig_core::tool::{CancelScope, ToolOutput};
 use serde::de::DeserializeOwned;
 
 use crate::args::{ActArgs, DrawArgs, ModeArgs, ObserveArgs, globalize};
-use crate::host::{Host, NoAnswer, lock};
+use crate::host::{Host, NoAnswer, Ticket, lock};
 use crate::mode::{Companion, DriveIdle, SavedMode, name};
 use crate::policy::{Case, Seen, Vet, is_terminal, plain, vet};
 use crate::settings::{CompanionSettings, PrivacySettings};
@@ -214,7 +214,7 @@ pub(crate) fn add(app: &mut App) {
 }
 
 /// Answers `call` with `work`, run on a thread of its own.
-fn answer(
+pub(crate) fn answer(
     commands: &mut Commands,
     wake: &Wake,
     call: Entity,
@@ -229,11 +229,11 @@ fn answer(
     commands.entity(call).insert(Running::answering(IoTaskPool::get(), wake, task));
 }
 
-fn token(cancels: &Query<&CallCancel>, call: Entity) -> CancelToken {
+pub(crate) fn token(cancels: &Query<&CallCancel>, call: Entity) -> CancelToken {
     cancels.get(call).map_or_else(|_| CancelScope::new().token(), CallCancel::token)
 }
 
-fn decide(calls: &mut Query<&mut Decision>, call: Entity, answer: Result<String, String>) {
+pub(crate) fn decide(calls: &mut Query<&mut Decision>, call: Entity, answer: Result<String, String>) {
     if let Ok(mut decision) = calls.get_mut(call) {
         let outcome = match answer {
             Ok(text) => Outcome::from(ToolResult::success(ToolOutput::text(text))),
@@ -245,33 +245,48 @@ fn decide(calls: &mut Query<&mut Decision>, call: Entity, answer: Result<String,
 
 fn on_mode(
     called: On<ToolCalled<ModeArgs>>,
-    state: Query<(Has<Approved>, Has<Detached>)>,
-    settings: Res<CompanionSettings>,
-    host: Option<Res<Host>>,
-    mut companion: ResMut<Companion>,
-    mut saved: ResMut<SavedMode>,
+    state: Query<(Option<&Approved>, Has<Detached>)>,
+    mut dial: Dial,
     mut calls: Query<&mut Decision>,
-    mut commands: Commands,
 ) {
-    let Some(to) = called.args.mode.map(Mode::from) else {
-        return decide(&mut calls, called.call, Ok(companion.describe()));
-    };
-    let (approved, detached) = state.get(called.call).unwrap_or((false, true));
-    // Read again: the mode, the setting's reach or the takeover may have changed since Gate.
-    let why = match companion.vet(to, called.agent, &settings) {
-        Vet::Refuse(why) => Some(why),
-        Vet::Ask(_) if !approved => Some("raising the mode needs the user's approval".to_owned()),
-        Vet::Ask(_) if detached => Some("the approval came after the conversation moved on; ask again".to_owned()),
-        _ => None,
-    };
-    if let Some(why) = why {
-        return decide(&mut calls, called.call, Err(why));
+    let (approved, detached) = state.get(called.call).unwrap_or((None, true));
+    let approved = approved.is_some_and(Approved::is_physical);
+    let answer = dial.turn(called.args.mode.map(Mode::from), called.agent, approved, detached);
+    decide(&mut calls, called.call, answer);
+}
+
+/// The mode, and what changing it takes.
+#[derive(SystemParam)]
+pub(crate) struct Dial<'w, 's> {
+    settings: Res<'w, CompanionSettings>,
+    host: Option<Res<'w, Host>>,
+    companion: ResMut<'w, Companion>,
+    saved: ResMut<'w, SavedMode>,
+    commands: Commands<'w, 's>,
+}
+
+impl Dial<'_, '_> {
+    /// Changes the mode to `to` for `driver`, or reads it. `approved` is whether the person
+    /// approved that with their own hands.
+    pub(crate) fn turn(&mut self, to: Option<Mode>, driver: Entity, approved: bool, detached: bool) -> Result<String, String> {
+        let Some(to) = to else {
+            return Ok(self.companion.describe());
+        };
+        // Read again: the mode, the setting's reach or the takeover may have changed since Gate.
+        match self.companion.vet(to, driver, &self.settings) {
+            Vet::Refuse(why) => return Err(why),
+            Vet::Ask(_) if !approved => return Err("raising the mode needs the user's approval".to_owned()),
+            Vet::Ask(_) if detached => {
+                return Err("the approval came after the conversation moved on; ask again".to_owned());
+            }
+            _ => {}
+        }
+        self.companion.set(to, Some(driver), DisarmReason::ModeLowered, self.host.as_deref(), &mut self.saved);
+        if to == Mode::Drive {
+            restart_idle(&mut self.commands, &self.settings);
+        }
+        Ok(self.companion.describe())
     }
-    companion.set(to, Some(called.agent), DisarmReason::ModeLowered, host.as_deref(), &mut saved);
-    if to == Mode::Drive {
-        restart_idle(&mut commands, &settings);
-    }
-    decide(&mut calls, called.call, Ok(companion.describe()));
 }
 
 /// Starts Drive's idle time over.
@@ -300,7 +315,7 @@ struct Looker {
     cancel: CancelToken,
 }
 
-fn no_answer(why: &NoAnswer) -> String {
+pub(crate) fn no_answer(why: &NoAnswer) -> String {
     match why {
         NoAnswer::Gone => "the desktop seat is not running; `/companion status` says why",
         NoAnswer::Revoked => "stopped before it began: the user stopped it, or an approval opened",
@@ -385,129 +400,205 @@ impl Looker {
     }
 }
 
-fn on_observe(
-    called: On<ToolCalled<ObserveArgs>>,
-    companion: Res<Companion>,
-    privacy: Res<PrivacySettings>,
-    memory: Res<Memory>,
-    host: Option<Res<Host>>,
-    cancels: Query<&CallCancel>,
-    wake: Res<Wake>,
-    mut calls: Query<&mut Decision>,
-    mut commands: Commands,
-) {
-    let scope = Scope::try_from(called.args.clone());
-    let refusal = match (&scope, companion.disabled()) {
-        (_, Some(why)) => Some(format!("the companion is off: {why}")),
-        _ if companion.paused => Some("the user paused the companion; wait until they resume it".to_owned()),
-        (Err(why), _) => Some(why.clone()),
-        _ => None,
-    };
-    let (Some(host), Ok(scope), None) = (host, scope, refusal.clone()) else {
-        let why = refusal.unwrap_or_else(|| "the companion is not running".to_owned());
-        return decide(&mut calls, called.call, Err(why));
-    };
-    let looker = Looker {
-        host: host.clone(),
-        memory: memory.clone(),
-        privacy: privacy.clone(),
-        agent: called.agent,
-        mode: companion.mode(),
-        cancel: token(&cancels, called.call),
-    };
-    answer(&mut commands, &wake, called.call, move || looker.output("", scope));
+/// Who calls a tool, and with what standing.
+#[derive(Clone, Copy)]
+pub(crate) struct Caller {
+    pub(crate) call: Entity,
+    /// The agent, or the voice operator.
+    pub(crate) agent: Entity,
+    /// Whether the person approved it with their own hands.
+    pub(crate) approved: bool,
+    pub(crate) detached: bool,
+    /// The emergency stops when it was asked; `None` for as they are now.
+    pub(crate) stamp: Option<StopStamp>,
 }
 
-fn on_draw(
-    called: On<ToolCalled<DrawArgs>>,
-    desk: Desk,
-    host: Option<Res<Host>>,
-    mut calls: Query<&mut Decision>,
-) {
-    let draw = || {
-        if let Some(why) = desk.companion.disabled() {
+/// What it takes to look at the desktop, draw on it and act on it.
+#[derive(SystemParam)]
+pub(crate) struct Hands<'w, 's> {
+    pub(crate) desk: Desk<'w, 's>,
+    privacy: Res<'w, PrivacySettings>,
+    pub(crate) host: Option<Res<'w, Host>>,
+    cancels: Query<'w, 's, &'static CallCancel>,
+    pub(crate) wake: Res<'w, Wake>,
+    calls: Query<'w, 's, &'static mut Decision>,
+    pub(crate) commands: Commands<'w, 's>,
+}
+
+impl Hands<'_, '_> {
+    pub(crate) fn decide(&mut self, call: Entity, answer: Result<String, String>) {
+        decide(&mut self.calls, call, answer);
+    }
+
+    /// Whether `call` still waits for its answer.
+    pub(crate) fn waits(&self, call: Entity) -> bool {
+        self.calls.get(call).is_ok_and(|decision| !decision.is_decided())
+    }
+
+    fn looker(&self, host: &Host, caller: Caller) -> Looker {
+        Looker {
+            host: host.clone(),
+            memory: self.desk.memory.clone(),
+            privacy: self.privacy.clone(),
+            agent: caller.agent,
+            mode: self.desk.companion.mode(),
+            cancel: token(&self.cancels, caller.call),
+        }
+    }
+
+    /// Looks at the screen for `caller`, off the main thread.
+    pub(crate) fn observe(&mut self, caller: Caller, args: ObserveArgs) {
+        let scope = Scope::try_from(args);
+        let companion = &self.desk.companion;
+        let refusal = match (&scope, companion.disabled()) {
+            (_, Some(why)) => Some(format!("the companion is off: {why}")),
+            _ if companion.paused => Some("the user paused the companion; wait until they resume it".to_owned()),
+            (Err(why), _) => Some(why.clone()),
+            _ => None,
+        };
+        let (Some(host), Ok(scope), None) = (self.host.as_deref(), scope, refusal.clone()) else {
+            let why = refusal.unwrap_or_else(|| "the companion is not running".to_owned());
+            return self.decide(caller.call, Err(why));
+        };
+        let looker = self.looker(host, caller);
+        answer(&mut self.commands, &self.wake, caller.call, move || looker.output("", scope));
+    }
+
+    /// Draws for `caller`; a drawing without an id is called `unnamed`.
+    pub(crate) fn draw(&mut self, caller: Caller, args: &DrawArgs, unnamed: &str) {
+        let drawn = self.drawn(caller.agent, args, unnamed);
+        self.decide(caller.call, drawn);
+    }
+
+    fn drawn(&self, agent: Entity, args: &DrawArgs, unnamed: &str) -> Result<String, String> {
+        if let Some(why) = self.desk.companion.disabled() {
             return Err(format!("the companion is off: {why}"));
         }
         // Before the question is even on screen: nothing an agent does may move or cover it.
-        if desk.is_confirming() {
+        if self.desk.is_confirming() {
             return Err("an approval is waiting for the user; nothing is drawn beside it".to_owned());
         }
-        let seen = match &called.args.obs {
+        let seen = match &args.obs {
             Some(obs) => Some(
-                desk.memory
-                    .seen(called.agent, obs)
+                self.desk
+                    .memory
+                    .seen(agent, obs)
                     .ok_or_else(|| format!("`{obs}` is no observation of yours"))?,
             ),
             None => None,
         };
-        let unnamed = format!("ink-{}", called.effect);
-        let message = called.args.message(seen.as_ref().map(|seen| &seen.stamp), &unnamed)?;
+        let message = args.message(seen.as_ref().map(|seen| &seen.stamp), unnamed)?;
         let done = match &message {
             PluginToHud::Draw { id, .. } => format!("Drew `{id}`."),
             _ => "Done.".to_owned(),
         };
-        let host = host.ok_or("the companion is not running")?;
+        let host = self.host.as_deref().ok_or("the companion is not running")?;
         host.hud().draw(message).map(|()| done)
-    };
-    decide(&mut calls, called.call, draw());
+    }
+
+    /// Acts on the desktop for `caller`, off the main thread.
+    pub(crate) fn act(&mut self, caller: Caller, args: &ActArgs) {
+        // Approving starts a call without Gate, so this is where the rules bind.
+        let (vetted, planned) = self.desk.plan(caller.agent, args);
+        let refusal = match vetted {
+            _ if caller.detached => {
+                Some("the conversation moved on while this waited; look again and act anew".to_owned())
+            }
+            Vet::Refuse(why) => Some(why),
+            Vet::Ask(why) if !caller.approved => Some(format!("needs the user's approval: {why}")),
+            _ => None,
+        };
+        let (Some(host), Some(Planned { action, seen }), None) = (self.host.as_deref(), planned, refusal.clone()) else {
+            let why = refusal.unwrap_or_else(|| "the companion is not running".to_owned());
+            return self.decide(caller.call, Err(why));
+        };
+        let mode = self.desk.companion.mode();
+        // Issued with the decision: whatever stops the agent from here on spends it.
+        let ticket = match caller.stamp {
+            Some(stamp) => host.seat().ticket_for(stamp),
+            None => host.seat().ticket(),
+        };
+        let looker = self.looker(host, caller);
+        if mode == Mode::Drive {
+            restart_idle(&mut self.commands, &self.desk.settings);
+        }
+        let Some(ticket) = ticket else {
+            return self.decide(caller.call, Err(no_answer(&NoAnswer::Revoked)));
+        };
+        answer(&mut self.commands, &self.wake, caller.call, move || looker.act(ticket, mode, &seen, action));
+    }
+
+    /// Focuses `window` for `caller`; the seat's answer comes as a [`Done`] of the call.
+    pub(crate) fn focus(&mut self, caller: Caller, window: String) {
+        let companion = &self.desk.companion;
+        let refusal = match companion.disabled() {
+            Some(why) => Some(format!("the companion is off: {why}")),
+            None if companion.paused => Some("the user paused the companion; wait until they resume it".to_owned()),
+            None if companion.mode() == Mode::Guide => {
+                Some("guide mode only looks and points; ask for a higher mode with `companion_mode`".to_owned())
+            }
+            None if self.desk.is_confirming() => {
+                Some("an approval is waiting for the user; nothing acts beside it".to_owned())
+            }
+            None => None,
+        };
+        let mode = companion.mode();
+        let (Some(host), None) = (self.host.as_deref(), refusal.clone()) else {
+            let why = refusal.unwrap_or_else(|| "the companion is not running".to_owned());
+            return self.decide(caller.call, Err(why));
+        };
+        let ticket = match caller.stamp {
+            Some(stamp) => host.seat().ticket_for(stamp),
+            None => host.seat().ticket(),
+        };
+        let looker = self.looker(host, caller);
+        let Some(ticket) = ticket else {
+            return self.decide(caller.call, Err(no_answer(&NoAnswer::Revoked)));
+        };
+        let ask = move || {
+            let excluded = looker.privacy.excluded_apps.clone();
+            let answered = looker.host.seat().focus(ticket, mode, window, excluded, &looker.cancel);
+            match answered.map_err(|why| no_answer(&why))? {
+                SeatEvent::Focused { address, class, title, own, .. } => {
+                    Ok(Focused { window: WindowRef { address, class, title }, own })
+                }
+                SeatEvent::Refused { code, why, .. } => Err(format!("refused ({code:?}): {why}")),
+                other => Err(format!("the seat answered something else: {other:?}")),
+            }
+        };
+        let work = async move {
+            let answered = blocking(move || ask().map_err(ToolExecutionError::other)).await;
+            answered.map_err(|error| error.message().to_owned())
+        };
+        self.commands
+            .entity(caller.call)
+            .insert(Running::spawn(IoTaskPool::get(), &self.wake, work));
+    }
 }
 
-fn on_act(
-    called: On<ToolCalled<ActArgs>>,
-    state: Query<(Has<Approved>, Has<Detached>)>,
-    desk: Desk,
-    privacy: Res<PrivacySettings>,
-    host: Option<Res<Host>>,
-    cancels: Query<&CallCancel>,
-    wake: Res<Wake>,
-    mut calls: Query<&mut Decision>,
-    mut commands: Commands,
-) {
-    let (approved, detached) = state.get(called.call).unwrap_or((false, true));
-    // Approving starts a call without Gate, so this is where the rules bind.
-    let (vetted, planned) = desk.plan(called.agent, &called.args);
-    let refusal = match vetted {
-        _ if detached => Some("the conversation moved on while this waited; look again and act anew".to_owned()),
-        Vet::Refuse(why) => Some(why),
-        Vet::Ask(why) if !approved => Some(format!("needs the user's approval: {why}")),
-        _ => None,
-    };
-    let (Some(host), Some(Planned { action, seen }), None) = (host, planned, refusal.clone()) else {
-        let why = refusal.unwrap_or_else(|| "the companion is not running".to_owned());
-        return decide(&mut calls, called.call, Err(why));
-    };
-    let mode = desk.companion.mode();
-    if mode == Mode::Drive {
-        restart_idle(&mut commands, &desk.settings);
-    }
-    // Issued with the decision: whatever stops the agent from here on spends it.
-    let Some(ticket) = host.seat().ticket() else {
-        return decide(&mut calls, called.call, Err(no_answer(&NoAnswer::Revoked)));
-    };
-    let looker = Looker {
-        host: host.clone(),
-        memory: desk.memory.clone(),
-        privacy: privacy.clone(),
-        agent: called.agent,
-        mode,
-        cancel: token(&cancels, called.call),
-    };
-    answer(&mut commands, &wake, called.call, move || {
-        let seat = looker.host.seat();
+/// The window the seat says has the focus now, and whether it is rig's own terminal.
+#[derive(Clone, Debug)]
+pub(crate) struct Focused {
+    pub(crate) window: WindowRef,
+    pub(crate) own: bool,
+}
+
+impl Looker {
+    fn act(&self, ticket: Ticket, mode: Mode, seen: &Seen, action: Action) -> Result<ToolOutput, String> {
         let obs = seen.stamp.obs.clone();
-        let answered = seat.act(ticket, mode, obs, action.clone(), &looker.cancel);
-        looker.memory.point(&action, matches!(answered, Ok(SeatEvent::Acted { .. })));
+        let answered = self.host.seat().act(ticket, mode, obs, action.clone(), &self.cancel);
+        self.memory.point(&action, matches!(answered, Ok(SeatEvent::Acted { .. })));
         match answered.map_err(|why| no_answer(&why))? {
             SeatEvent::Acted { .. } => {}
             SeatEvent::Refused { code, why, .. } => return Err(format!("refused ({code:?}): {why}")),
             other => return Err(format!("the seat answered something else: {other:?}")),
         }
-        looker.memory.type_into(&seen, &action);
+        self.memory.type_into(seen, &action);
         if let Action::Click { x, y, .. } = action {
             // Beside the click, never on it: the companion takes clicks itself.
             let monitor = Some(seen.stamp.monitor.clone());
             // Unless a question is on it by now, and then it stays where it is.
-            let _ = looker.host.hud().draw(PluginToHud::MoveTo { x: x + 56.0, y: y + 40.0, monitor, ripple: true });
+            let _ = self.host.hud().draw(PluginToHud::MoveTo { x: x + 56.0, y: y + 40.0, monitor, ripple: true });
         }
         std::thread::sleep(Duration::from_millis(150));
         let scope = if action.is_element_only() {
@@ -516,8 +607,40 @@ fn on_act(
             Scope::Monitor { monitor: Some(seen.stamp.monitor.clone()), region: None }
         };
         // The act is done either way; a private window now on screen only hides the result.
-        looker.output("Done. ", scope).or_else(|why| {
+        self.output("Done. ", scope).or_else(|why| {
             Ok(ToolOutput::text(format!("Done, but the desktop could not be observed after it: {why}")))
         })
-    });
+    }
+}
+
+/// The agent that calls a tool; its approval counts only when the person's hands gave it.
+fn caller(call: Entity, agent: Entity, state: &Query<(Option<&Approved>, Has<Detached>)>) -> Caller {
+    let (approved, detached) = state.get(call).unwrap_or((None, true));
+    let approved = approved.is_some_and(Approved::is_physical);
+    Caller { call, agent, approved, detached, stamp: None }
+}
+
+fn on_observe(
+    called: On<ToolCalled<ObserveArgs>>,
+    state: Query<(Option<&Approved>, Has<Detached>)>,
+    mut hands: Hands,
+) {
+    hands.observe(caller(called.call, called.agent, &state), called.args.clone());
+}
+
+fn on_draw(
+    called: On<ToolCalled<DrawArgs>>,
+    state: Query<(Option<&Approved>, Has<Detached>)>,
+    mut hands: Hands,
+) {
+    let unnamed = format!("ink-{}", called.effect);
+    hands.draw(caller(called.call, called.agent, &state), &called.args, &unnamed);
+}
+
+fn on_act(
+    called: On<ToolCalled<ActArgs>>,
+    state: Query<(Option<&Approved>, Has<Detached>)>,
+    mut hands: Hands,
+) {
+    hands.act(caller(called.call, called.agent, &state), &called.args);
 }

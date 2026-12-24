@@ -19,7 +19,7 @@ use rig_companion_proto::safety::{
 };
 use rig_companion_proto::seat::{
     Action, ClientSnap, LayerSnap, ObservationStamp, PhysicalKind, RefusalCode, Scope, SeatEvent, SeatRequest,
-    Takeover, TakeoverSource,
+    ShortcutId, Takeover, TakeoverSource,
 };
 use rig_companion_proto::{HOLD_DEFAULT_MS, MAX_SEAT_LINE_BYTES, OBSERVATION_MAX_AGE_MS};
 
@@ -30,7 +30,7 @@ use crate::keymap::{Chord, KeymapState, MOD_SHIFT, resolve_keys, typed_char};
 use crate::meta::{Fixture, Hyprland, Metadata, Snapshot, Sway, Unidentified, logical};
 use crate::now_ms;
 use crate::shared::{self, Own, is_return, is_terminal};
-use crate::wl::{CAPTURE, Engine, Raster, WlInput};
+use crate::wl::{CAPTURE, Engine, Press, Raster, WlInput};
 
 /// Observations whose pixels are kept for the check under the pointer.
 const KEPT_OBSERVATIONS: usize = 3;
@@ -46,6 +46,8 @@ const PATCH_PERCENT: usize = 10;
 const LAST_WORDS: Duration = Duration::from_millis(100);
 /// How long the loop may take to end by itself once its parent is gone.
 const GRACE: Duration = Duration::from_millis(300);
+/// How long a window may take to get the focus it was given.
+const FOCUS: Duration = Duration::from_millis(700);
 /// How often a wait for the accessibility thread looks for its answer.
 const GLANCE: Duration = Duration::from_millis(2);
 
@@ -256,9 +258,11 @@ impl Ctl {
         }
         match self.wl.pump() {
             Ok(presses) => {
-                for at_ms in presses {
-                    if self.escape.press(at_ms) {
-                        self.stop(at_ms, TakeoverSource::EscapeDouble);
+                for press in presses {
+                    let (event, stops) = shortcut(press, &mut self.escape);
+                    self.out.send(&event);
+                    if stops {
+                        self.stop(press.at_ms, TakeoverSource::EscapeDouble);
                     }
                 }
             }
@@ -359,7 +363,7 @@ impl Ctl {
                 }
                 let before = self.queue.len();
                 self.queue.retain(|(_, queued)| {
-                    !matches!(queued, SeatRequest::Act { req: r, .. } | SeatRequest::Observe { req: r, .. } if *r == req)
+                    !matches!(queued, SeatRequest::Act { req: r, .. } | SeatRequest::Observe { req: r, .. } | SeatRequest::Focus { req: r, .. } if *r == req)
                 });
                 if self.queue.len() < before {
                     self.refuse(req, RefusalCode::Disarmed, "cancelled".to_owned());
@@ -368,13 +372,13 @@ impl Ctl {
             SeatRequest::Shutdown => {
                 self.quit.get_or_insert(0);
             }
-            SeatRequest::Observe { req, .. } | SeatRequest::Act { req, .. }
+            SeatRequest::Observe { req, .. } | SeatRequest::Act { req, .. } | SeatRequest::Focus { req, .. }
                 if self.queue.len() >= MAX_QUEUE =>
             {
                 self.refuse(req, RefusalCode::Policy, "too many requests wait".to_owned());
             }
             // Refused as it comes in: nothing granted later is meant for it.
-            SeatRequest::Act { req, epoch, .. } => match self.holds(epoch, self.fence) {
+            SeatRequest::Act { req, epoch, .. } | SeatRequest::Focus { req, epoch, .. } => match self.holds(epoch, self.fence) {
                 Ok(()) => self.queue.push_back((self.fence, request)),
                 Err(why) => {
                     let (code, why) = explain(why);
@@ -642,6 +646,41 @@ fn watch_over(signals: RawFd) {
     let _ = std::thread::Builder::new().name("watchdog".to_owned()).spawn(watch);
 }
 
+/// What the parent is told of a shortcut, and whether it stops everything. Only the stop
+/// shortcut counts towards the double press: tapping another twice is not a stop.
+fn shortcut(press: Press, escape: &mut DoubleEscape) -> (SeatEvent, bool) {
+    let Press { id, pressed, at_ms } = press;
+    let stops = id == ShortcutId::Stop && pressed && escape.press(at_ms);
+    (SeatEvent::Shortcut { id, pressed, at_ms }, stops)
+}
+
+/// The one mapped window of the address, or else the class, `window`.
+fn pick_window<'a>(now: &'a Snapshot, window: &str, excluded_apps: &[String]) -> Result<&'a ClientSnap, Fail> {
+    let window = window.trim();
+    let class = |c: &ClientSnap| c.class.as_deref().unwrap_or_default().trim().to_owned();
+    let mapped = || now.clients.iter().filter(|c| c.mapped);
+    let found = match mapped().find(|c| c.address == window) {
+        Some(client) => client,
+        None => {
+            let mut named = mapped().filter(|c| !window.is_empty() && class(c).eq_ignore_ascii_case(window));
+            match (named.next(), named.next()) {
+                (Some(client), None) => client,
+                (Some(_), Some(_)) => {
+                    return refused(RefusalCode::Policy, "several windows have that class; name one by its address");
+                }
+                (None, _) => return refused(RefusalCode::Policy, "no such window"),
+            }
+        }
+    };
+    if class(found).is_empty() || found.pid.is_none() {
+        return refused(RefusalCode::UnidentifiedWindow, "that window cannot be identified");
+    }
+    if excluded_apps.iter().any(|app| class(found).eq_ignore_ascii_case(app.trim())) {
+        return refused(RefusalCode::ExcludedApp, "that application is excluded");
+    }
+    Ok(found)
+}
+
 struct Seat {
     ctl: Ctl,
     meta: Box<dyn Metadata>,
@@ -758,7 +797,7 @@ impl Seat {
             let instance = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").unwrap_or_default();
             match Hyprland::connect(&config.runtime, &instance) {
                 Ok(hyprland) => {
-                    shortcut = wl.register_stop() && stop_is_bound(&hyprland);
+                    shortcut = wl.register_shortcuts() && stop_is_bound(&hyprland);
                     if !shortcut {
                         eprintln!(
                             "rig-companion-seat: nothing presses the stop shortcut; add a \
@@ -885,8 +924,52 @@ impl Seat {
                         }
                     }
                 }
+                SeatRequest::Focus { req, epoch, window, excluded_apps } => {
+                    self.ctl.job = Some(Job { req, lease: Some((epoch, fence)) });
+                    self.ctl.cancelled = false;
+                    let focused = self.focus(req, &window, &excluded_apps);
+                    self.ctl.job = None;
+                    self.ctl.cancelled = false;
+                    match focused {
+                        Ok(event) => self.ctl.out.send(&event),
+                        Err(Fail::Refused(code, why)) => self.ctl.refuse(req, code, why),
+                        Err(Fail::HeldUnknown(_)) => return 1,
+                    }
+                }
                 _ => {}
             }
+        }
+    }
+
+    /// Focuses `window` and answers once the compositor says it has the focus.
+    fn focus(&mut self, req: u64, window: &str, excluded_apps: &[String]) -> Result<SeatEvent, Fail> {
+        self.ctl.revoked()?;
+        let mode = self.ctl.armed.map_or(Mode::Guide, |(_, mode)| mode);
+        if mode == Mode::Guide {
+            return refused(RefusalCode::Mode, "not allowed in guide mode");
+        }
+        let now = look(&mut *self.meta)?;
+        let client = pick_window(&now, window, excluded_apps)?.clone();
+        self.meta.focus(&client.address).or_else(|e| {
+            refused(RefusalCode::Policy, format!("the compositor did not focus the window: {e}"))
+        })?;
+        let until = Instant::now() + FOCUS;
+        loop {
+            let now = look(&mut *self.meta)?;
+            if now.focus.as_deref() == Some(client.address.as_str()) {
+                let own = now.own(&self.own.pids(), self.ctl.headless).contains(&client.address);
+                return Ok(SeatEvent::Focused {
+                    req,
+                    title: self.meta.title(&client.address).unwrap_or_default(),
+                    class: client.class.unwrap_or_default(),
+                    address: client.address,
+                    own,
+                });
+            }
+            if Instant::now() >= until {
+                return refused(RefusalCode::FocusUnknown, "the window did not take the focus");
+            }
+            self.ctl.listen(now_ms() + 20)?;
         }
     }
 
@@ -1468,3 +1551,6 @@ impl Seat {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

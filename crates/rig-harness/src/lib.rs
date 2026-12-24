@@ -153,7 +153,7 @@ pub mod prelude {
         ActiveOperatorFocus, EmergencyStop, NameTaken, PushToTalk, StopStamp, VoiceActivity,
         VoiceCall, VoiceHeard, VoiceMicLevel, VoiceOperator, VoiceSession, VoiceSpoke, VoiceTool,
         VoiceToolCalled, VoiceToolRegistry, VoiceTrigger, VoiceVisualizer, WindowRef,
-        frame_untrusted,
+        cancel_voice_call, cancel_voice_calls, frame_untrusted,
     };
     pub use crate::watch::{FileChanges, FileWatch, WatchEvent};
     pub use crate::workspace::ProjectWorkspace;

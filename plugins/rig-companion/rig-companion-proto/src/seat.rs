@@ -27,6 +27,14 @@ pub enum SeatRequest {
         obs: String,
         action: Action,
     },
+    /// Give a window the keyboard focus, under the lease of `epoch`.
+    Focus {
+        req: u64,
+        epoch: u64,
+        /// Its address, or its class when only one window has it.
+        window: String,
+        excluded_apps: Vec<String>,
+    },
     Cancel {
         req: u64,
     },
@@ -64,6 +72,49 @@ pub enum SeatEvent {
         source: TakeoverSource,
     },
     HeldUnknown,
+    /// The window has the focus now.
+    Focused {
+        req: u64,
+        address: String,
+        class: String,
+        title: String,
+        /// Whether it is, or may be, the terminal the agent runs in.
+        own: bool,
+    },
+    /// A global shortcut went down or up.
+    Shortcut {
+        id: ShortcutId,
+        pressed: bool,
+        at_ms: u64,
+    },
+}
+
+/// The global shortcuts the seat registers with the compositor.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ShortcutId {
+    /// Pressed twice, it stops whatever acts.
+    Stop,
+    /// Opens or closes the microphone.
+    VoiceToggle,
+    /// Holds the microphone open while it is down.
+    VoicePtt,
+    /// Silences the voice.
+    VoiceInterrupt,
+}
+
+impl ShortcutId {
+    pub const ALL: [Self; 4] = [Self::Stop, Self::VoiceToggle, Self::VoicePtt, Self::VoiceInterrupt];
+
+    /// What a bind calls it, after `rig-companion:`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::VoiceToggle => "voice-toggle",
+            Self::VoicePtt => "voice-ptt",
+            Self::VoiceInterrupt => "voice-interrupt",
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

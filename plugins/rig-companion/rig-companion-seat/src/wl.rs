@@ -11,7 +11,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rig_companion_proto::hud::Rect;
-use rig_companion_proto::seat::ScrollDir;
+use rig_companion_proto::seat::{ScrollDir, ShortcutId};
 use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
@@ -126,6 +126,14 @@ impl Raster {
     }
 }
 
+/// A registered shortcut went down (`pressed`) or up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Press {
+    pub id: ShortcutId,
+    pub pressed: bool,
+    pub at_ms: u64,
+}
+
 #[derive(Default)]
 struct Capture {
     /// Whose events these are: an abandoned frame's may still arrive.
@@ -146,7 +154,7 @@ struct State {
     vptr: Option<zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1>,
     screencopy: Option<zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1>,
     shortcuts: Option<hyprland_global_shortcuts_manager_v1::HyprlandGlobalShortcutsManagerV1>,
-    pressed: Vec<u64>,
+    pressed: Vec<Press>,
     capture: Capture,
     synced: u32,
 }
@@ -239,18 +247,21 @@ impl Dispatch<wl_callback::WlCallback, u32> for State {
     }
 }
 
-impl Dispatch<hyprland_global_shortcut_v1::HyprlandGlobalShortcutV1, ()> for State {
+impl Dispatch<hyprland_global_shortcut_v1::HyprlandGlobalShortcutV1, ShortcutId> for State {
     fn event(
         state: &mut Self,
         _: &hyprland_global_shortcut_v1::HyprlandGlobalShortcutV1,
         event: hyprland_global_shortcut_v1::Event,
-        (): &(),
+        &id: &ShortcutId,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let hyprland_global_shortcut_v1::Event::Pressed { .. } = event {
-            state.pressed.push(crate::now_ms());
-        }
+        use hyprland_global_shortcut_v1::Event;
+        let pressed = match event {
+            Event::Pressed { .. } => true,
+            Event::Released { .. } => false,
+        };
+        state.pressed.push(Press { id, pressed, at_ms: crate::now_ms() });
     }
 }
 
@@ -373,19 +384,27 @@ impl Engine {
         .find_map(|(missing, name)| missing.then_some(name))
     }
 
-    /// Registers the stop shortcut; whether the compositor offers them.
-    pub fn register_stop(&mut self) -> bool {
+    /// Registers every shortcut; whether the compositor offers them.
+    pub fn register_shortcuts(&mut self) -> bool {
         let Some(manager) = &self.state.shortcuts else {
             return false;
         };
-        manager.register_shortcut(
-            "stop".to_owned(),
-            "rig-companion".to_owned(),
-            "Stop the companion (press twice)".to_owned(),
-            "Escape".to_owned(),
-            &self.qh,
-            (),
-        );
+        for id in ShortcutId::ALL {
+            let (what, trigger) = match id {
+                ShortcutId::Stop => ("Stop the companion (press twice)", "Escape"),
+                ShortcutId::VoiceToggle => ("Voice: open or close the microphone", ""),
+                ShortcutId::VoicePtt => ("Voice: talk while held", ""),
+                ShortcutId::VoiceInterrupt => ("Voice: be quiet", ""),
+            };
+            manager.register_shortcut(
+                id.name().to_owned(),
+                "rig-companion".to_owned(),
+                what.to_owned(),
+                trigger.to_owned(),
+                &self.qh,
+                id,
+            );
+        }
         self.conn.flush().is_ok()
     }
 
@@ -394,13 +413,13 @@ impl Engine {
         self.conn.as_fd().as_raw_fd()
     }
 
-    /// Whether [`pump`](Self::pump) has stop presses to report already.
+    /// Whether [`pump`](Self::pump) has shortcuts to report already.
     pub fn has_presses(&self) -> bool {
         !self.state.pressed.is_empty()
     }
 
-    /// Handles what arrived, without waiting; the stop shortcut's presses since.
-    pub fn pump(&mut self) -> Result<Vec<u64>, String> {
+    /// Handles what arrived, without waiting; the shortcuts pressed and released since.
+    pub fn pump(&mut self) -> Result<Vec<Press>, String> {
         self.turn(Duration::ZERO)?;
         Ok(std::mem::take(&mut self.state.pressed))
     }

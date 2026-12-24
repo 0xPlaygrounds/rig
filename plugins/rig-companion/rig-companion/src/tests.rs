@@ -1205,3 +1205,5 @@ fn physical_input_between_actions_stops_active_drive_turn() {
     assert_eq!(desk.mode(), Mode::Drive, "moving to Confirm card must not abort Drive");
     assert_eq!(desk.asks().len(), 1);
 }
+
+mod voice;

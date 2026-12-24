@@ -24,6 +24,7 @@ tokio = { version = "1", features = ["rt", "time"] }
 futures = "0.3"
 
 [dev-dependencies]
+bevy_tasks = { version = "0.20", default-features = false }
 rig-basics = { version = "0.48.0-rc.3", default-features = false }
 rig-workspaces = { path = "../rig-workspaces" }
 rig-harness-test-support = { path = "../../test-support/rig-harness-test-support", default-features = false }

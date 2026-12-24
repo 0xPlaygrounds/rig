@@ -159,7 +159,11 @@ impl Question {
             .get::<Ask>(self.entity)
             .map(question)
             .unwrap_or_default();
-        format!("{} asks question {}: {ask}", self.who(world), self.id)
+        let hands = match crate::tools::needs_hands(world, self.entity) {
+            true => " It needs the person's own hands: they answer it on screen. By voice it can only be denied.",
+            false => "",
+        };
+        format!("{} asks question {}: {ask}{hands}", self.who(world), self.id)
     }
 }
 
@@ -254,6 +258,13 @@ fn tool(call: &ToolCall) -> String {
 pub fn status(world: &mut World, agent: Entity) -> String {
     let open = questions(world);
     let mut lines = vec![describe(world, agent, &open)];
+    let mut inbox = world.query_filtered::<&ForAgent, (With<Incoming>, Without<Outcome>)>();
+    let waiting = inbox.iter(world).filter(|of| of.0 == agent).count();
+    if waiting > 0 {
+        lines.push(format!(
+            "Messages accepted but not delivered to its model yet: {waiting}"
+        ));
+    }
     let mut calls = world.query_filtered::<(&ToolRequest, &ForAgent), Without<Outcome>>();
     let running: Vec<_> = calls
         .iter(world)

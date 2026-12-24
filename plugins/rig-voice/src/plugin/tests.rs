@@ -1,3 +1,4 @@
+mod calls;
 mod close;
 mod config;
 mod navigate;

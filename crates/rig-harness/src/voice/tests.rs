@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use rig_ecs::prelude::*;
+use rig_ecs::prelude::{AgentPlugin, App, Started};
 use rig_ecs::session_log::SessionStore;
 use rig_memory::MemoryStore;
 

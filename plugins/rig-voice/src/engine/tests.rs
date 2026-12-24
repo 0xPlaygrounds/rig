@@ -378,3 +378,29 @@ fn wire_reclaims_only_stale_sockets_and_drops_only_its_own() -> Result<(), Strin
     std::fs::remove_file(&a).map_err(|e| e.to_string())?;
     std::fs::remove_dir(dir).map_err(|e| e.to_string())
 }
+
+/// M8: a call the provider ended without a result no longer holds back notes.
+#[test]
+fn a_call_the_provider_ended_is_cancelled_once_and_no_longer_waits() {
+    let mut calls = Calls::default();
+    let first = calls.announced(1, "a".to_owned());
+    let second = calls.announced(2, "a".to_owned());
+    assert_ne!(first, second);
+    assert_eq!(calls.ended(3, "a"), None, "another reply's");
+    assert_eq!(calls.ended(1, "a"), Some(Up::CallCancelled { id: first }));
+    assert_eq!(calls.ended(1, "a"), None);
+    assert_eq!(calls.answered(first), None, "too late");
+    assert!(!calls.is_empty());
+    // Ended because its result was sent: nothing was cancelled.
+    assert_eq!(calls.answered(second), Some((2, "a".to_owned())));
+    assert_eq!(calls.ended(2, "a"), None);
+    assert!(calls.is_empty());
+}
+
+#[test]
+fn a_level_rises_in_steps_and_never_overflows() {
+    assert_eq!(level(0), 0);
+    assert_eq!(level(100), 0, "a quiet room");
+    assert!(level(1_000) < level(4_000));
+    assert_eq!(level(u32::MAX), 255);
+}
