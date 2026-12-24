@@ -341,6 +341,8 @@ fn heard_mistakes() -> Vec<(&'static str, &'static str, Vec<(u64, Fact)>)> {
     let cut = |at, played| (at, Ask(id(1), Asked::Cut(1, Duration::from_millis(played))));
     let completed = (500, Told(ended(1, ReplyStatus::Completed)));
     let quiet = |at| (at, Told(LiveEvent::PersonStopped));
+    // Nothing at all happens before the person gives up.
+    let left = |at| (at, Fact::Person(Person::HangsUp));
     vec![
         (
             "cut-is-honest",
@@ -372,7 +374,7 @@ fn heard_mistakes() -> Vec<(&'static str, &'static str, Vec<(u64, Fact)>)> {
             answered()
                 .into_iter()
                 .take(3)
-                .chain([quiet(10_001)])
+                .chain([left(10_001)])
                 .collect(),
         ),
         ("no-dead-air", "silence after the answer to a tool", {

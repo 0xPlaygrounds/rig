@@ -243,7 +243,17 @@ impl Model {
         let whole = async {
             let call = self.call(scene, key, base, &clock).await?;
             let played = tokio::time::timeout(Duration::from_secs(5), fake.finish()).await;
-            played.context("it waits for more than the application did")??;
+            let played = match played {
+                Ok(played) => played.map(drop).map_err(anyhow::Error::from),
+                Err(_) => Err(anyhow::anyhow!(
+                    "it waits for more than the application did"
+                )),
+            };
+            // What the call broke says more than which frame the fake missed.
+            played.with_context(|| {
+                let broken: Vec<_> = call.broken().collect();
+                format!("the call broke {broken:?}")
+            })?;
             anyhow::Ok(call)
         };
         let call = tokio::select! {

@@ -54,6 +54,9 @@ pub enum Person {
     Speaks,
     /// They finished something that wants an answer.
     Asked,
+    /// They waited for nothing any more, and left. Silence is no fact of its own: a
+    /// call that ends in it is judged by when the person gave up.
+    HangsUp,
 }
 
 /// One thing that happened in a call.
@@ -315,7 +318,8 @@ impl Seen {
                 ..
             }) => Some(self.now),
             Fact::Told(LiveEvent::Audio(chunk)) if chunk.data.iter().any(|byte| *byte != 0) => None,
-            Fact::Person(Person::Speaks) | Fact::Told(LiveEvent::ToolCall { .. }) => None,
+            Fact::Person(Person::Speaks | Person::HangsUp)
+            | Fact::Told(LiveEvent::ToolCall { .. }) => None,
             _ if self.ending || self.ended => None,
             _ => return,
         };

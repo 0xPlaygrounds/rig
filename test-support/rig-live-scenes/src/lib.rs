@@ -246,6 +246,12 @@ impl Caller {
         frame
     }
 
+    /// The person gives up at `now` and leaves the scene where it is.
+    pub fn hangs_up(&mut self, now: Duration) {
+        self.closing = true;
+        self.timeline.person(now, Person::HangsUp);
+    }
+
     /// Whether the person is in the middle of saying something.
     #[must_use]
     pub fn speaks(&self) -> bool {

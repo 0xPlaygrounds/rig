@@ -162,7 +162,9 @@ fn a_provider_that_goes_silent_breaks_a_law() {
     let mut caller = asked(vec![Step::Say(clip(100)), Step::Answered]);
     caller.told(ms(9_000), LiveEvent::PersonStopped);
     assert!(broken(&caller).is_empty());
-    caller.told(ms(12_000), LiveEvent::PersonStopped);
+    // Nothing more happens but that the person gives up.
+    caller.hangs_up(ms(12_000));
+    assert!(!caller.listens());
     assert_eq!(broken(&caller), ["no-dead-air"]);
 }
 

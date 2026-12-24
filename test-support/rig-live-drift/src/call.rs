@@ -208,6 +208,7 @@ where
         };
         let now = clock.now();
         if now >= LONGEST {
+            caller.hangs_up(now);
             break Err(format!("nothing ended it, at {:?}", caller.step()));
         }
         while let Some(event) = session.event() {
