@@ -185,6 +185,15 @@ pub enum Lost {
 }
 
 impl Model {
+    /// Why no fake can play `scene` as the model does, if none can. It is not checked.
+    #[must_use]
+    pub fn unsteady(&self, scene: Scene) -> Option<&'static str> {
+        (self.fake == Provider::GptLive && scene == Scene::Overlap).then_some(
+            "it often drops a result that comes while the person speaks, and tells nobody \
+             that they do",
+        )
+    }
+
     /// Plays the tool scene with the model's fake, which is `lost` at `moment`.
     ///
     /// # Errors

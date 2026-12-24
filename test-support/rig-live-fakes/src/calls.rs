@@ -39,6 +39,8 @@ pub enum Scene {
     /// that question is answered. Gemini 2.5 withdraws the call and makes it again.
     Meantime,
     /// The same, whose result comes while the person still asks the second question.
+    /// GPT Live tells it, or does not, as it happens to go: its fake plays
+    /// [`Self::Meantime`].
     Overlap,
     /// The commands the provider refuses, in order, then one question. On Realtime
     /// a malformed item and a result for no call; on GPT Live the removal of an
@@ -161,7 +163,8 @@ impl Provider {
 }
 
 const QUESTION: &str = "What is the capital of France?";
-const ANSWER: &str = "The capital of France is Paris.";
+/// Of the two questions a tool scene asks meanwhile, it answers the second.
+const ANSWER: &str = "The answer is twelve.";
 const WEATHER: &str = "It is clear and 18 degrees.";
 
 struct Realtime {
@@ -209,6 +212,8 @@ impl Realtime {
                 let called = Self::calls(Self::asks(ready))
                     .hear(true)
                     .send([Self::started(2)]);
+                // What is asked of it now, it says over the person.
+                let called = called.busy(Duration::from_secs(1));
                 // It still answers when the result is there, and would refuse to go on. The
                 // newer models have not begun to speak by then.
                 let asked = Self::heard(called, 2, json!("item_call"));
@@ -689,12 +694,13 @@ fn gemini(scene: Scene, newer: bool) -> Script {
             if newer {
                 // A result that comes before this answer is lost in the question.
                 let asked = called.send(complete(true)).hear(true);
-                let asked = asked.send([activity("ACTIVITY_START")]).hear(false);
+                let asked = asked.send([activity("ACTIVITY_START")]);
+                let asked = asked.busy(Duration::from_secs(1)).hear(false);
                 let stopped = [
+                    json!({}),
                     heard(),
                     activity("ACTIVITY_END"),
                     content(json!({})),
-                    json!({}),
                 ];
                 // It tells that they stopped a second after they did.
                 let answered = asked.busy(Duration::from_millis(1_500)).send(stopped);
@@ -716,9 +722,11 @@ fn gemini(scene: Scene, newer: bool) -> Script {
                     .send(complete(false))
                     .send([heard()]);
                 let told = stops(again).send([call("call_2")]).expect(result("call_2"));
-                told.send([content(json!({"outputTranscription": {"text": WEATHER}}))])
-                    .audio(Audio::speech(12).burst())
-                    .send(complete(true))
+                told.send([content(
+                    json!({"outputTranscription": {"text": format!("{WEATHER} {ANSWER}")}}),
+                )])
+                .audio(Audio::speech(12).burst())
+                .send(complete(true))
             }
         }
         Scene::Tool => {
