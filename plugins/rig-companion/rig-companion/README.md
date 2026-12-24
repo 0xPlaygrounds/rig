@@ -41,6 +41,26 @@ An approval on the overlay that nobody answers in two minutes leaves the overlay
 the terminal. So does one too long to show whole: it is approved in the terminal only. While one is
 open the agent draws, says and moves nothing on the overlay.
 
+## With voice
+
+Where `rig-voice` is loaded, its live model may use the desktop through the same modes and rules:
+`desktop_observe`, `desktop_act`, `overlay_draw`, `companion_mode`, `focus_window` and
+`delegate_screen_to_agent`. Your spoken yes approves nothing: raising the mode and risky acts wait
+for your click on the overlay or your keys in the terminal, and so does a spoken
+`/companion drive`. The overlay shows what you and the voice say, and the terminal's voice panel
+makes room for it unless you ask for it with `/voice log`.
+
+The seat registers global shortcuts for the voice, which you bind as you like:
+
+```
+bind = SUPER, V, global, rig-companion:voice-toggle
+bind = SUPER, space, global, rig-companion:voice-ptt
+bind = SUPER, X, global, rig-companion:voice-interrupt
+```
+
+Where the seat hears the keyboard, these are touches of it too: pressing one while the voice drives
+takes the desktop back.
+
 ## Taking over
 
 If the seat can read every physical keyboard and pointer in `/dev/input` (the `input` group),

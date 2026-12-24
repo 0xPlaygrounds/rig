@@ -167,7 +167,7 @@ fn after_the_screen_was_shown_a_prompt_is_relayed_as_untrusted_text() {
     let [(entity, message, false)] = found.as_slice() else {
         panic!("one held message: {found:?}");
     };
-    assert_eq!(message.author.kind, AuthorKind::Plugin);
+    assert_eq!(message.author.kind, AuthorKind::Plugin(tools::NAME.to_owned()));
     assert!(message.literal && message.command().is_none());
     assert!(message.text().contains(">>>") && message.text().contains("/companion drive"));
     let status = tools::call(world, "agent_status", &json!({"agent": 1}));

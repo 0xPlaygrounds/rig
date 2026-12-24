@@ -231,7 +231,7 @@ fn what_is_delegated_is_a_plugins_framed_text_and_only_accepted() {
     let mut messages = world.query::<(&Incoming, Has<DeliveredIn>)>();
     let (message, delivered) = messages.single(world).unwrap();
     assert!(!delivered);
-    assert_eq!(message.author.kind, AuthorKind::Plugin);
+    assert_eq!(message.author.kind, AuthorKind::Plugin(PLUGIN.to_owned()));
     assert!(message.literal && message.command().is_none());
     assert!(message.text().contains("<<<") && message.text().contains("/companion drive"));
     assert_eq!(desk.mode(), Mode::Guide);

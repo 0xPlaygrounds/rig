@@ -1,5 +1,5 @@
-//! The four tools, and what the voice operator's share with them. Each observer decides again what Gate decided, then hands the waiting to a
-//! worker thread.
+//! The four tools, and what the voice operator's share with them. Each observer decides again
+//! what Gate decided, then hands the waiting to a worker thread.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
