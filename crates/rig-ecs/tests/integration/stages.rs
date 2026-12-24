@@ -4803,9 +4803,9 @@ fn root_agent_and_subagent_pick_their_default_cache_retention_and_honour_overrid
     );
 
     // 2. Root agent on a prompt_cache_options (30m short / 12h long) model defaults to Short.
-    let mut app = app();
+    let mut second = self::app();
     let gpt6 = Model::from_stream_turns([answer("ok")]);
-    let root = connected(&mut app, &gpt6);
+    let root = connected(&mut second, &gpt6);
     if let Some(mut conn) = connection(&gpt6) {
         let mut compat = Compat::default();
         compat.prompt_cache_options = true;
@@ -4818,10 +4818,10 @@ fn root_agent_and_subagent_pick_their_default_cache_retention_and_honour_overrid
                 CacheRetention::Long,
             ]));
         conn.spec = Arc::new(spec);
-        app.world_mut().entity_mut(root).insert(conn);
+        second.world_mut().entity_mut(root).insert(conn);
     }
-    steer(&mut app, root, "go");
-    assert_ended(&mut app);
+    steer(&mut second, root, "go");
+    assert_ended(&mut second);
     let retentions: Vec<_> = gpt6
         .requests()
         .iter()
