@@ -8,7 +8,9 @@ use std::sync::Arc;
 use bevy_ecs::prelude::*;
 use bevy_reflect::prelude::*;
 use rig_core::catalog::{Connector, ModelSpec};
-use rig_core::completion::{CompletionRequest, Reasoning, UnsupportedOption};
+use rig_core::completion::{
+    CacheRetention, CompletionRequest, GenerationOptions, Reasoning, UnsupportedOption,
+};
 use rig_core::effect::EffectKind;
 use rig_core::providers::registry::ConnectError;
 use rig_core::serve::Serve;
@@ -202,6 +204,15 @@ pub struct ReportedWindow {
 #[reflect(opaque, Component, Saved, Default, Clone, Serialize, Deserialize)]
 pub struct ReasoningSetting(pub Option<Reasoning>);
 
+/// The prompt-cache setting sent with each request, or `None` for the
+/// agent's default policy. It never changes in place. Saved with the session.
+#[derive(
+    Component, Reflect, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[component(immutable)]
+#[reflect(opaque, Component, Saved, Default, Clone, Serialize, Deserialize)]
+pub struct CacheSetting(pub Option<CacheRetention>);
+
 /// Who made a model or reasoning choice, which says whether it outlives
 /// the run.
 #[derive(Reflect, Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,6 +246,18 @@ pub struct SetReasoning {
     pub entity: Entity,
     /// The setting.
     pub effort: ReasoningSetting,
+    /// Who chose it.
+    pub kind: ChoiceKind,
+}
+
+/// Choose the agent's prompt-cache setting; `None` is the agent default.
+#[derive(EntityEvent, Reflect, Clone, Debug)]
+#[reflect(Event, Clone, Debug)]
+pub struct SetCache {
+    /// The agent.
+    pub entity: Entity,
+    /// The setting.
+    pub cache: CacheSetting,
     /// Who chose it.
     pub kind: ChoiceKind,
 }
@@ -429,6 +452,28 @@ impl Connection {
             .into_iter()
             .find(|refusal| refusal.option == "reasoning")
     }
+
+    /// Why this model cannot take `cache`: its catalog entry refuses it
+    /// ([`ModelSpec::validate`]), or its route does, as the handler's check
+    /// says with nothing sent. `None` when it takes it or `cache` is `None`.
+    pub(crate) fn refuses_cache(&self, cache: Option<CacheRetention>) -> Option<UnsupportedOption> {
+        let cache = cache?;
+        let options = GenerationOptions {
+            cache: Some(cache),
+            ..GenerationOptions::default()
+        };
+        if let Err(refusal) = self.spec.validate(&options) {
+            return Some(refusal);
+        }
+        let kind = EffectKind::Completion {
+            request: CompletionRequest::new("").options(options).into(),
+            stream: true,
+        };
+        let refused = self.handler.0.check(&kind);
+        refused
+            .into_iter()
+            .find(|refusal| refusal.option == "cache")
+    }
 }
 
 /// Restore the window before a queued turn can read the static catalog probe.
@@ -510,6 +555,65 @@ pub(crate) fn on_set_reasoning(
                     "Reasoning: {}.",
                     connection.spec.reasoning.name_of(set.effort.0)
                 ),
+            ));
+        }
+        Some(refusal) => {
+            notices.write(Notice::error(set.entity, format!("{refusal}.")));
+        }
+    }
+}
+
+/// Resets a prompt-cache setting the agent's model does not take, whichever
+/// of the two was inserted last, with a warning.
+pub(crate) fn check_cache(
+    inserted: On<Insert<(Connection, CacheSetting)>>,
+    agents: Query<(&Connection, &CacheSetting)>,
+    mut commands: Commands,
+    mut notices: MessageWriter<Notice>,
+) {
+    let agent = inserted.entity;
+    let Ok((connection, cache)) = agents.get(agent) else {
+        return;
+    };
+    if let Some(refusal) = connection.refuses_cache(cache.0) {
+        commands.entity(agent).insert(CacheSetting(None));
+        notices.write(Notice::warn(
+            agent,
+            format!("Cache reset to default: {refusal}."),
+        ));
+    }
+}
+
+/// Sets the agent's prompt-cache setting after checking it against the model,
+/// and says it was [`ChoiceTaken`].
+pub(crate) fn on_set_cache(
+    set: On<SetCache>,
+    agents: Query<(Option<&Connection>, Has<ActiveTurn>), With<Agent>>,
+    mut commands: Commands,
+    mut notices: MessageWriter<Notice>,
+) {
+    let Ok((connection, busy)) = agents.get(set.entity) else {
+        return;
+    };
+    if busy {
+        notices.write(Notice::turn_running(set.entity));
+        return;
+    }
+    let Some(connection) = connection else {
+        notices.write(Notice::no_model(set.entity));
+        return;
+    };
+    match connection.refuses_cache(set.cache.0) {
+        None => {
+            commands.entity(set.entity).insert(set.cache);
+            commands.trigger(ChoiceTaken {
+                entity: set.entity,
+                kind: set.kind,
+                model: None,
+            });
+            notices.write(Notice::info(
+                set.entity,
+                format!("Cache: {}.", connection.spec.cache_label_of(set.cache.0)),
             ));
         }
         Some(refusal) => {

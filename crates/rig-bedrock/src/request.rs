@@ -54,6 +54,9 @@ pub(crate) fn body(
 fn checkpoint(cache: CacheRetention) -> Value {
     match cache {
         CacheRetention::Long => json!({ "cachePoint": { "type": "default", "ttl": "1h" } }),
+        CacheRetention::For(duration) if duration == std::time::Duration::from_secs(3600) => {
+            json!({ "cachePoint": { "type": "default", "ttl": "1h" } })
+        }
         _ => json!({ "cachePoint": { "type": "default" } }),
     }
 }

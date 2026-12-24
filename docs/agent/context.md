@@ -12,7 +12,13 @@ date and no tool rules. Each tool says in its own description when to pick
 it.
 
 Models whose catalog entry lists a prompt cache get it, with the agent's id
-as the cache key where the provider takes one.
+as the cache key where the provider takes one. By default, a root agent
+requests `long` retention where `short` is brief (`1h` on Anthropic, Bedrock,
+Vertex, OpenRouter, OpenCode and Moonshot; `24h` on pre-5.6 OpenAI, Venice and
+ChatGPT) and `short` (`30m`) on GPT-5.6 and later Responses models; short-lived
+subagents default to `short` when the model supports it. Use `/cache` to pick
+or override retention (`default`, `off`, `short`, `long`, or a duration such as
+`1h` or `30m`), or set `cache` under `[model]` in `RIG_HOME/settings.toml`.
 
 ## The project
 

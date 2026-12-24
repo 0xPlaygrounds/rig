@@ -129,6 +129,48 @@ fn checkpoints_follow_the_cache_retention() {
     );
 }
 
+#[test]
+fn checkpoints_accept_exact_five_minute_and_one_hour_durations() {
+    use std::time::Duration;
+
+    let request = |cache| {
+        CompletionRequest::from(vec![Message::system("Be brief."), Message::user("hi")])
+            .cache(cache)
+    };
+    let five_m = sent(
+        ANTHROPIC_CLAUDE_SONNET_5,
+        request(CacheRetention::For(Duration::from_secs(300))),
+    )
+    .expect("5m");
+    assert_eq!(
+        five_m.pointer("/system/1"),
+        Some(&json!({"cachePoint": {"type": "default"}}))
+    );
+    let one_h = sent(
+        ANTHROPIC_CLAUDE_SONNET_5,
+        request(CacheRetention::For(Duration::from_secs(3600))),
+    )
+    .expect("1h");
+    assert_eq!(
+        one_h.pointer("/system/1"),
+        Some(&json!({"cachePoint": {"type": "default", "ttl": "1h"}}))
+    );
+    assert_eq!(
+        refused(sent(
+            ANTHROPIC_CLAUDE_SONNET_5,
+            request(CacheRetention::For(Duration::from_secs(600))),
+        )),
+        Some("cache")
+    );
+    assert_eq!(
+        refused(sent(
+            "us.anthropic.claude-3-7-sonnet-20250219-v1:0",
+            request(CacheRetention::For(Duration::from_secs(3600))),
+        )),
+        Some("cache")
+    );
+}
+
 /// A Claude model the catalog says does not reason (an override can say
 /// so) is answered by the shared rule: `Off` sends no thinking, and an
 /// effort or budget is refused because the model does not reason.

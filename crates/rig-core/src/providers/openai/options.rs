@@ -4,6 +4,8 @@
 //! Responses share, which the catalog holds: whether a model reasons, the
 //! effort levels it takes, its sampling rule and its prompt cache.
 
+use std::time::Duration;
+
 use serde_json::{Map, Value, json};
 
 use crate::catalog::{ChatTools, ModelFacts, ModelSpec, Sampling};
@@ -22,6 +24,24 @@ use crate::providers::minimax::{Family as MiniMaxFamily, family as minimax_famil
 use self::Compatible::*;
 use super::wire::{Chat, Route, Route::Responses};
 
+const FIVE_MINUTES: Duration = Duration::from_secs(300);
+const ONE_HOUR: Duration = Duration::from_secs(3600);
+const TWENTY_FOUR_HOURS: Duration = Duration::from_secs(86_400);
+
+/// Parsed `(major, minor)` version of an OpenAI `gpt-<major>[.<minor>]` model id.
+pub(crate) fn gpt_version(model: &str) -> Option<(u32, u32)> {
+    let name = model.rsplit('/').next().unwrap_or(model);
+    let rest = name.strip_prefix("gpt-")?;
+    let separator = |c: char| !c.is_ascii_digit();
+    let major = rest.split(separator).next()?;
+    let minor = rest
+        .strip_prefix(major)?
+        .strip_prefix('.')
+        .and_then(|s| s.split(separator).next()?.parse().ok())
+        .unwrap_or(0);
+    Some((major.parse().ok()?, minor))
+}
+
 /// The catalog and the name resolve independently per field. In particular,
 /// a listed model without a sampling rule still uses its name for sampling.
 #[derive(Clone, Copy)]
@@ -36,16 +56,7 @@ impl<'a> OpenAiModel<'a> {
     fn new(facts: &'a ModelFacts, model: &'a str) -> Self {
         let name = model.rsplit('/').next().unwrap_or(model);
         let gpt = name.strip_prefix("gpt-");
-        let version = gpt.and_then(|rest| {
-            let separator = |c: char| !c.is_ascii_digit();
-            let major = rest.split(separator).next()?;
-            let minor = rest
-                .strip_prefix(major)?
-                .strip_prefix('.')
-                .and_then(|s| s.split(separator).next()?.parse().ok())
-                .unwrap_or(0);
-            Some((major.parse().ok()?, minor))
-        });
+        let version = gpt_version(name);
         // Only a single-digit GPT major followed by a separator or end of name reasons.
         let reasons_by_name = match gpt {
             Some(rest) => version.map(|_| {
@@ -233,6 +244,13 @@ fn openai_cache(model: OpenAiModel<'_>, cache: &CacheRetention, endpoint: Route)
         CacheRetention::For(_) if options => Mapping::unsupported(
             "custom prompt cache retention durations are supported on Responses only",
         ),
+        CacheRetention::For(duration) if !options && *duration == TWENTY_FOUR_HOURS => {
+            if honours(CacheRetention::Long) {
+                Mapping::Send(json!({"prompt_cache_retention": "24h"}))
+            } else {
+                Mapping::unsupported("this model has no extended cache retention")
+            }
+        }
         CacheRetention::For(_) => {
             Mapping::unsupported("custom prompt cache retention durations require GPT-5.6 or later")
         }
@@ -594,10 +612,16 @@ fn openrouter_cache(model: &str, cache: &CacheRetention) -> Mapping {
         (CacheRetention::None, false) => Mapping::Omit("no cache marker is sent"),
         (CacheRetention::Short, true) => Mapping::Omit("this upstream caches automatically"),
         (CacheRetention::Short, false) => send("cache_control", json!({"type": "ephemeral"})),
+        (CacheRetention::For(duration), false) if *duration == FIVE_MINUTES => {
+            send("cache_control", json!({"type": "ephemeral"}))
+        }
         (CacheRetention::Long, true) => {
             Mapping::unsupported("this upstream has no one-hour cache retention")
         }
         (CacheRetention::Long, false) => {
+            send("cache_control", json!({"type": "ephemeral", "ttl": "1h"}))
+        }
+        (CacheRetention::For(duration), false) if *duration == ONE_HOUR => {
             send("cache_control", json!({"type": "ephemeral", "ttl": "1h"}))
         }
         (CacheRetention::For(_), _) => {
@@ -697,7 +721,15 @@ fn moonshot_cache(cache: &CacheRetention) -> Mapping {
             "prompt_cache_options",
             json!({"mode": "implicit", "ttl": "5m"}),
         ),
+        CacheRetention::For(duration) if *duration == FIVE_MINUTES => send(
+            "prompt_cache_options",
+            json!({"mode": "implicit", "ttl": "5m"}),
+        ),
         CacheRetention::Long => send(
+            "prompt_cache_options",
+            json!({"mode": "implicit", "ttl": "1h"}),
+        ),
+        CacheRetention::For(duration) if *duration == ONE_HOUR => send(
             "prompt_cache_options",
             json!({"mode": "implicit", "ttl": "1h"}),
         ),
@@ -1018,6 +1050,9 @@ impl Compatible<'_> {
                 }
                 CacheRetention::Short => send("prompt_cache_retention", "default"),
                 CacheRetention::Long => send("prompt_cache_retention", "24h"),
+                CacheRetention::For(duration) if *duration == TWENTY_FOUR_HOURS => {
+                    send("prompt_cache_retention", "24h")
+                }
                 CacheRetention::For(_) => {
                     Mapping::unsupported("Venice does not take custom cache retention durations")
                 }
@@ -1042,6 +1077,9 @@ impl Compatible<'_> {
             Doubleword => Mapping::unsupported(NO_DOUBLEWORD),
             Codex => match cache {
                 CacheRetention::Long => Mapping::Omit("the backend keeps prompts for 24 hours"),
+                CacheRetention::For(duration) if *duration == TWENTY_FOUR_HOURS => {
+                    Mapping::Omit("the backend keeps prompts for 24 hours")
+                }
                 CacheRetention::None | CacheRetention::Short | CacheRetention::For(_) => {
                     Mapping::unsupported("the ChatGPT backend keeps prompts for 24 hours")
                 }

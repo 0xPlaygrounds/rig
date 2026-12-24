@@ -204,7 +204,13 @@ fn anthropic(wire: &Messages, request: &CompletionRequest, fields: OptionFields<
             ),
             CacheRetention::None => Mapping::Omit("no cache marker is sent"),
             CacheRetention::Short => Mapping::Send(json!({"cache_control": {"type": "ephemeral"}})),
+            CacheRetention::For(duration) if *duration == std::time::Duration::from_secs(300) => {
+                Mapping::Send(json!({"cache_control": {"type": "ephemeral"}}))
+            }
             CacheRetention::Long => {
+                Mapping::Send(json!({"cache_control": {"type": "ephemeral", "ttl": "1h"}}))
+            }
+            CacheRetention::For(duration) if *duration == std::time::Duration::from_secs(3600) => {
                 Mapping::Send(json!({"cache_control": {"type": "ephemeral", "ttl": "1h"}}))
             }
             CacheRetention::For(_) => Mapping::unsupported(

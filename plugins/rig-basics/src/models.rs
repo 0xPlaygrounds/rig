@@ -51,9 +51,9 @@ mod tui;
 
 /// Gives the agent the user talks to the model `--model` names, or no
 /// model when the catalog lists none by that name, else the [`FirstPick`]
-/// when it has none, and adds `/model` and `/effort`, each a picker
+/// when it has none, and adds `/model`, `/effort` and `/cache`, each a picker
 /// without arguments; with the `tui` feature, each agent's status line
-/// shows its model and reasoning setting.
+/// shows its model, reasoning and cache retention settings.
 #[derive(Default)]
 pub struct ModelsPlugin;
 
@@ -69,6 +69,11 @@ impl Plugin for ModelsPlugin {
             "effort",
             "Pick the reasoning setting, or set it with /effort <level> or /effort <n> tokens",
             effort,
+        )
+        .add_command(
+            "cache",
+            "Pick the prompt-cache retention, or set it with /cache <default|off|short|long|duration>",
+            cache,
         )
         .init_resource::<TypedChoices>()
         .add_systems(First, choose_invoked_model);
@@ -439,6 +444,44 @@ fn effort(
             commands.trigger(SetReasoning {
                 entity: args.agent,
                 effort: ReasoningSetting(reasoning),
+                kind: typed.0,
+            });
+        }
+        Err(why) => {
+            let why = format!("{}: {why}.", spec.display_name);
+            notices.write(Notice::error(args.agent, why));
+        }
+    }
+}
+
+/// `/cache <setting>` sets the agent's prompt-cache retention, as its model
+/// reads the text ([`ModelSpec::parse_cache`]); without arguments, a picker
+/// lets the user pick one. Refused without a model.
+///
+/// [`ModelSpec::parse_cache`]: rig_harness::rig_core::catalog::ModelSpec::parse_cache
+fn cache(
+    In(args): In<CommandArgs>,
+    agents: Query<&Connection>,
+    typed: Res<TypedChoices>,
+    mut commands: Commands,
+    mut notices: MessageWriter<Notice>,
+) {
+    let Ok(Connection { spec, .. }) = agents.get(args.agent) else {
+        notices.write(Notice::error(
+            args.agent,
+            "Pick a model first: /model <vendor/model>.",
+        ));
+        return;
+    };
+    if args.args.is_empty() {
+        pick::pick_cache(args.agent, spec, &mut commands);
+        return;
+    }
+    match spec.parse_cache(&args.args) {
+        Ok(cache) => {
+            commands.trigger(SetCache {
+                entity: args.agent,
+                cache: CacheSetting(cache),
                 kind: typed.0,
             });
         }

@@ -70,7 +70,7 @@ picked from a list or run by a key only shows the reason.
 While nothing is typed, the input's top row shows the keys and its bottom
 row shows the status line:
 
-- the model and the reasoning setting,
+- the model, the reasoning setting and the prompt-cache retention,
 - what the agent is doing, and for how long
   ([If rig seems stuck](context.md#if-rig-seems-stuck)),
 - the shown agent's tokens: uncached input, output
@@ -97,9 +97,9 @@ hide = ["cost", "cache"]
 ```
 
 The parts rig draws are `session`, `title` (a subagent's name), `model`,
-`reasoning`, `status` (what the agent is doing), `subagents`, `others`
-(other agents at work), `turn` (what the running turn spent), `reload`,
-`copied`, `tokens`, `cache`, `cost`, `budget` and `context`.
+`reasoning`, `cache_retention`, `status` (what the agent is doing),
+`subagents`, `others` (other agents at work), `turn` (what the running turn
+spent), `reload`, `copied`, `tokens`, `cache`, `cost`, `budget` and `context`.
 
 - Another plugin's parts are hidden by their names in the same way. A name
   nothing draws does nothing.

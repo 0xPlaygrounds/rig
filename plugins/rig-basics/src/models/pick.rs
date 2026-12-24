@@ -178,3 +178,16 @@ pub(super) fn pick_effort(agent: Entity, spec: &ModelSpec, commands: &mut Comman
         ..Picker::new(title).for_agent(agent)
     });
 }
+
+/// Lets the user pick one of the prompt-cache settings of `spec`.
+pub(super) fn pick_cache(agent: Entity, spec: &ModelSpec, commands: &mut Commands) {
+    let title = format!("Cache retention for {}", spec.display_name);
+    commands.spawn(Picker {
+        items: spec
+            .cache_choices()
+            .into_iter()
+            .map(|choice| PickItem::new(choice.label(), format!("cache {}", choice.name)))
+            .collect(),
+        ..Picker::new(title).for_agent(agent)
+    });
+}

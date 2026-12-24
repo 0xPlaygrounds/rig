@@ -1096,3 +1096,87 @@ fn an_effort_without_a_default_reaches_the_model_named_with_model() {
     let high = ReasoningSetting(Some(Reasoning::Budget { tokens: 16384 }));
     assert_eq!(app.world().get::<ReasoningSetting>(agent), Some(&high));
 }
+
+#[test]
+fn cache_command_picks_sets_refuses_and_remembers_retention() {
+    use rig_harness::rig_core::completion::CacheRetention;
+
+    // `/cache` without args opens a picker listing default, off, short, long.
+    let (mut app, wakes, home, agent) = on_sonnet("defaults-cache-picker", 3);
+    run(&mut app, agent, "cache");
+    let picker = first_picker(app.world_mut());
+    assert!(picker.is_some());
+    if let Some(picker) = picker {
+        let commands: Vec<&str> = picker
+            .items
+            .iter()
+            .map(|item| item.command.as_str())
+            .collect();
+        assert_eq!(
+            commands,
+            ["cache default", "cache off", "cache short", "cache long"]
+        );
+    }
+
+    // `/cache 5m` resolves to Short and persists once the turn answers.
+    run(&mut app, agent, "cache 5m");
+    assert_eq!(
+        app.world().get::<CacheSetting>(agent),
+        Some(&CacheSetting(Some(CacheRetention::Short)))
+    );
+    ask(&mut app, &wakes, agent, "Hello.");
+    assert_eq!(
+        saved(&home),
+        format!("{HAIKU}effort = \"default\"\ncache = \"short\"\n")
+    );
+
+    // `/cache default` resets to None and updates the existing `cache` key.
+    run(&mut app, agent, "cache default");
+    assert_eq!(
+        app.world().get::<CacheSetting>(agent),
+        Some(&CacheSetting(None))
+    );
+    ask(&mut app, &wakes, agent, "Again.");
+    assert_eq!(
+        saved(&home),
+        format!("{HAIKU}effort = \"default\"\ncache = \"default\"\n")
+    );
+
+    // Invalid `/cache` argument reports an error notice.
+    run(&mut app, agent, "cache 30m");
+    let notices = told(&app);
+    assert!(
+        notices
+            .iter()
+            .any(|text| text.contains("cache settings") && text.contains("30m")),
+        "{notices:?}"
+    );
+}
+
+#[test]
+fn a_saved_cache_setting_is_applied_and_invalid_settings_refuse_the_run() {
+    use rig_harness::rig_core::completion::CacheRetention;
+
+    let (mut app, wakes, _, agent) = sonnet_remembering(
+        "defaults-cache-saved",
+        None,
+        &format!("{HAIKU}cache = \"off\"\n"),
+    );
+    ask(&mut app, &wakes, agent, "Hello.");
+    assert_eq!(
+        app.world().get::<CacheSetting>(agent),
+        Some(&CacheSetting(Some(CacheRetention::None)))
+    );
+
+    let mut bad = App::new();
+    bad.insert_resource(rig_harness::settings::Settings::from_toml(
+        "[model]\ndefault = \"x/y\"\ncache = \"bogus\"\n",
+    ))
+    .add_plugins(DefaultsPlugin);
+    let settings = bad.world().resource::<rig_harness::settings::Settings>();
+    let problems = settings.problems().join("\n");
+    assert!(
+        problems.contains("[model]") && problems.contains("bogus"),
+        "{problems}"
+    );
+}

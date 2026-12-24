@@ -61,13 +61,13 @@ use web_time::Instant;
 
 use super::agent::{
     ActiveTurn, Agent, AgentId, CacheKey, CallOf, Calls, ContextStale, Conversation, EffectParent,
-    LastUsage, Notice, Partial, Spawned, Stop, StopReached, StopScope, StopTurn, SystemPrompt,
-    ToolAccess, Turn, TurnFailure, TurnOf, TurnOutcome,
+    LastUsage, Notice, Partial, Spawned, SpawnedBy, Stop, StopReached, StopScope, StopTurn,
+    SystemPrompt, ToolAccess, Turn, TurnFailure, TurnOf, TurnOutcome,
 };
 use super::inbox::{
     Attachment, DeliveryMode, Inboxes, Incoming, MessagePart, Unanswered, deliver, keep_on_the_way,
 };
-use super::model::{Connection, ReasoningSetting};
+use super::model::{CacheSetting, Connection, ReasoningSetting};
 use super::prompt::{PromptSection, SectionOf};
 use super::requests::Requests;
 use super::restore::{CarryOn, Interrupted, KeptFacts, Restored, commit_results, mark_calls};
@@ -1202,6 +1202,7 @@ pub(crate) struct Builder {
     cache: Option<&'static CacheKey>,
     connection: Option<&'static Connection>,
     effort: &'static ReasoningSetting,
+    cache_setting: &'static CacheSetting,
     prompt: &'static SystemPrompt,
     access: &'static ToolAccess,
     conversation: &'static mut Conversation,
@@ -1348,14 +1349,18 @@ fn build(
         role: builder.prompt.0.clone(),
         sections: sections.collect(),
     };
-    // Leave model-specific defaults (such as `cache`) unset until `Adapted::fit`
-    // runs after `PrepareSystems::Edit`, so plugins that reroute `connection`
-    // (feature flags, model routers, fallbacks) get the target model's defaults
-    // rather than the agent's previous model's.
-    let options = match builder.effort.0 {
+    // Leave model-specific defaults (such as default `cache`) unset until
+    // `route_calls` / `Adapted::fit` run after `PrepareSystems::Edit`, so
+    // plugins that reroute `connection` get the target model's defaults.
+    // An explicit agent `CacheSetting` is carried on the request and checked
+    // against any rerouted model in `route_calls`.
+    let mut options = match builder.effort.0 {
         Some(reasoning) => GenerationOptions::default().reasoning(reasoning),
         None => GenerationOptions::default(),
     };
+    if let Some(cache) = builder.cache_setting.0 {
+        options = options.cache(cache);
+    }
     let mut request = CompletionRequest::from(Vec::new())
         .tools(offered.map(|def| def.0.clone()))
         .options(options.cache_key(CacheKey::of(builder.cache, builder.id)));
@@ -1377,16 +1382,19 @@ fn build(
 /// target spec or wire refuses it.
 pub(crate) fn route_calls(
     mut calls: Query<(Entity, &mut ModelRequest, Option<&ForAgent>), Added<Admitted>>,
-    agents: Query<&Connection, With<Agent>>,
+    agents: Query<(Option<&Connection>, Has<SpawnedBy>), With<Agent>>,
     mut commands: Commands,
 ) {
     for (call, mut model, agent) in &mut calls {
-        let own = agent.and_then(|&ForAgent(agent)| agents.get(agent).ok());
+        let (own, subagent) = agent
+            .and_then(|&ForAgent(agent)| agents.get(agent).ok())
+            .unwrap_or((None, false));
         let Some(connection) = model.connection.as_ref().or(own).cloned() else {
             continue;
         };
+        let rerouted = own.is_none_or(|from| !Arc::ptr_eq(&from.spec, &connection.spec));
         if let Some(effort) = model.request.options.reasoning
-            && own.is_none_or(|from| !Arc::ptr_eq(&from.spec, &connection.spec))
+            && rerouted
         {
             let carried = own
                 .map_or(ReasoningSetting(Some(effort)), |from| {
@@ -1401,6 +1409,15 @@ pub(crate) fn route_calls(
             if fitted != Some(effort) {
                 model.request_mut().options.reasoning = fitted;
             }
+        }
+        if let Some(cache) = model.request.options.cache
+            && rerouted
+            && connection.refuses_cache(Some(cache)).is_some()
+        {
+            model.request_mut().options.cache = None;
+        }
+        if subagent && model.request.options.cache.is_none() {
+            model.request_mut().options.cache = connection.spec.subagent_default_cache();
         }
         commands.entity(call).try_insert(Adapted(connection));
     }
@@ -1459,9 +1476,9 @@ impl Adapted {
             request.tools.clear();
         }
         // An option the request leaves unset takes the final routed model's
-        // default, whoever built or rerouted the request.
+        // coding-agent default, whoever built or rerouted the request.
         if request.options.cache.is_none() {
-            request.options.cache = spec.default_options(request.options.reasoning).cache;
+            request.options.cache = spec.agent_default_cache();
         }
         let dropped = spec.fit(request);
         if let Some(history) = history {

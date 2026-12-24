@@ -29,7 +29,7 @@ use rig_core::effect::EffectId;
 use rig_memory::{check_new_log_name, same_log_name};
 
 use super::agent::{Agent, AgentId, EffectParent, NotYours, SpawnedBy, SystemPrompt, ToolAccess};
-use super::model::{Connection, ModelChoice, Models, ReasoningSetting};
+use super::model::{CacheSetting, Connection, ModelChoice, Models, ReasoningSetting};
 use super::tools::ToolDef;
 
 /// Where a new agent comes from: whose settings it takes, and where it goes.
@@ -102,6 +102,7 @@ struct Settings {
     parent: Option<&'static SpawnedBy>,
     model: Option<&'static ModelChoice>,
     effort: &'static ReasoningSetting,
+    cache: &'static CacheSetting,
     prompt: &'static SystemPrompt,
     access: &'static ToolAccess,
     connection: Option<&'static Connection>,
@@ -209,7 +210,11 @@ impl Spawner<'_, '_> {
         if let Some(under) = under {
             agent.insert(EffectParent(under));
         }
-        agent.insert((Agent::new(), Name::new(name), prompt, access, effort));
+        let cache = match origin {
+            Origin::Like(_) => from.map(|from| *from.cache).unwrap_or_default(),
+            Origin::Root | Origin::ChildOf(_) => CacheSetting::default(),
+        };
+        agent.insert((Agent::new(), Name::new(name), prompt, access, effort, cache));
         let entity = agent.id();
         // Once the agent has its id, the world holds it.
         self.commands.queue(move |world: &mut World| {
