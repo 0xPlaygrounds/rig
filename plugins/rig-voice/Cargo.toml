@@ -9,10 +9,10 @@ publish = false
 [workspace]
 
 [dependencies]
-rig-harness = "0.48.0-rc.2"
-rig-tui = "0.48.0-rc.2"
+rig-harness = "0.48.0-rc.3"
+rig-tui = "0.48.0-rc.3"
 # The WebSocket backend of the live sessions.
-rig-http = { version = "0.48.0-rc.2", features = ["tungstenite-rustls"] }
+rig-http = { version = "0.48.0-rc.3", features = ["tungstenite-rustls"] }
 bevy_ecs = { version = "0.20", default-features = false }
 bevy_reflect = { version = "0.20", default-features = false }
 serde = { version = "1", features = ["derive"] }
@@ -24,12 +24,15 @@ tokio = { version = "1", features = ["rt", "time"] }
 futures = "0.3"
 
 [dev-dependencies]
+rig-basics = { version = "0.48.0-rc.3", default-features = false }
 rig-workspaces = { path = "../rig-workspaces" }
 rig-harness-test-support = { path = "../../test-support/rig-harness-test-support", default-features = false }
 
 # Built on its own (the examples), this crate takes rig from this checkout.
 # The agent project patches these itself.
 [patch.crates-io]
+rig-basics = { path = "../../plugins/rig-basics" }
+rig-cassette = { path = "../../crates/rig-cassette" }
 rig-core = { path = "../../crates/rig-core" }
 rig-derive = { path = "../../crates/rig-derive" }
 rig-ecs = { path = "../../crates/rig-ecs" }

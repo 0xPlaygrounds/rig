@@ -1,0 +1,65 @@
+name: Voice & Companion (Headless ECS)
+
+on:
+  pull_request:
+    paths:
+      - "crates/rig-harness/**"
+      - "crates/rig-ecs/**"
+      - "plugins/rig-basics/**"
+      - "plugins/rig-tui/**"
+      - "plugins/rig-acp/**"
+      - "plugins/rig-voice/**"
+      - "plugins/rig-companion/**"
+      - "corpus/ct/src/timed_grants.rs"
+      - "corpus/oc/src/approval_batching.rs"
+      - "test-support/rig-harness-test-support/**"
+      - "xtask/**"
+      - ".github/workflows/voice-companion.yaml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  voice-and-companion:
+    name: headless / voice + companion + provenance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/rust-setup
+        with:
+          components: "clippy"
+          nextest: "true"
+          alsa: "true"
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: voice-companion
+      - name: Workspace provenance & corpus tests
+        run: |
+          cargo nextest run --locked \
+            -p rig-harness -p rig-basics -p rig-tui -p rig-acp \
+            -p corpus-ct -p corpus-oc
+      - name: xtask source-guards
+        run: cargo xtask verify --check source-guards
+      - name: rig-voice clippy & headless tests
+        run: |
+          cargo clippy --manifest-path plugins/rig-voice/Cargo.toml --all-targets -- -D warnings
+          cargo nextest run --manifest-path plugins/rig-voice/Cargo.toml
+      - name: rig-companion pure-ECS clippy & tests (no HUD / no GPU)
+        run: |
+          cargo clippy --manifest-path plugins/rig-companion/Cargo.toml \
+            -p rig-companion-proto -p rig-companion -p rig-companion-seat --lib --bins -- -D warnings
+          cargo nextest run --manifest-path plugins/rig-companion/Cargo.toml \
+            -p rig-companion-proto -p rig-companion
+          cargo nextest run --manifest-path plugins/rig-companion/Cargo.toml \
+            -p rig-companion-seat --lib
+          cargo clippy --manifest-path plugins/rig-companion/Cargo.toml \
+            -p rig-companion --no-default-features -- -D warnings
+      - name: G1 zero-GPU dependency gate on rig-companion
+        run: |
+          ! cargo tree --manifest-path plugins/rig-companion/Cargo.toml \
+            -p rig-companion -e normal --prefix none | grep -E '^(wgpu|winit|bevy_render|bevy_winit)\b'
