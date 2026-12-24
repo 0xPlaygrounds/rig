@@ -1047,7 +1047,15 @@ fn gemini(scene: Scene, newer: bool) -> Script {
                 false => ready,
             };
             let resumed = if newer { "handle_1" } else { "handle_2" };
-            let lost = answers(asks(first, false))
+            // The older models cannot resume in the middle of a turn, and say so.
+            let asks = |script: Script| match newer {
+                true => asks(script, false),
+                false => {
+                    let speaks = script.hear(true);
+                    asks(speaks.send([json!({"sessionResumptionUpdate": {}})]), true)
+                }
+            };
+            let lost = answers(asks(first))
                 .send((!newer).then(|| handle(resumed)))
                 .expect_close(Value::Null)
                 .expect_open(json!({"upgrade": "websocket"}))
@@ -1055,8 +1063,8 @@ fn gemini(scene: Scene, newer: bool) -> Script {
                 .send([json!({"setupComplete": {}})])
                 .send(only_newer(vec![handle("handle_3")]));
             let country = json!({"outputTranscription": {"text": "You asked about France."}});
-            let told = answers(asks(lost, false).send([content(country)]));
-            answers(asks(told, false).audio(Audio::speech(1).burst()))
+            let told = answers(asks(lost).send([content(country)]));
+            answers(asks(told).audio(Audio::speech(1).burst()))
         }
         Scene::Remembers => {
             let told = ready.expect(json!({"clientContent": {"turnComplete": false}}));
