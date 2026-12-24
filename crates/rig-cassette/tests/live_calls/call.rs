@@ -510,7 +510,12 @@ where
     };
     let mut parts = VecDeque::from([steps(scene, subject.hears_the_person, &refused)]);
     if scene == Scene::Resumes {
-        parts.push_back(steps(Scene::Remembers, subject.hears_the_person, &refused));
+        // "Which country did I ask you about before?"
+        let country = say(include_bytes!("clips/before.wav"));
+        let settled = vec![Step::Pause(Duration::from_secs(1))];
+        let told = vec![Step::Told(&["france"]), Step::Pause(Duration::from_secs(3))];
+        let lucky = steps(Scene::Remembers, subject.hears_the_person, &refused);
+        parts.push_back([settled, country, told, lucky].concat());
     }
     let (mut machine, mut call) = (subject.machine, Call::default());
     while let Some(steps) = parts.pop_front() {

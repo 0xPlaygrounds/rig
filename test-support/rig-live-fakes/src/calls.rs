@@ -56,8 +56,8 @@ pub enum Scene {
     WrittenOver,
     /// A tool whose result comes while the model talks on, as it was asked to.
     Talking,
-    /// The link is lost after an answer, and resumed. Then a question about what was said
-    /// before the first session began.
+    /// The link is lost after an answer, and resumed. Then a question about that one, and
+    /// one about what was said before the first session began.
     Resumes,
     /// The application ends the person's turns itself: a question over an answer that nobody
     /// cuts.
@@ -1046,13 +1046,17 @@ fn gemini(scene: Scene, newer: bool) -> Script {
                 true => ready.expect(json!({"clientContent": {"turnComplete": false}})),
                 false => ready,
             };
+            let resumed = if newer { "handle_1" } else { "handle_2" };
             let lost = answers(asks(first, false))
-                .send([handle("handle_2")])
+                .send((!newer).then(|| handle(resumed)))
                 .expect_close(Value::Null)
                 .expect_open(json!({"upgrade": "websocket"}))
-                .expect(json!({"setup": {"sessionResumption": {"handle": "handle_2"}}}))
-                .send([json!({"setupComplete": {}})]);
-            answers(asks(lost, false).audio(Audio::speech(1).burst()))
+                .expect(json!({"setup": {"sessionResumption": {"handle": resumed}}}))
+                .send([json!({"setupComplete": {}})])
+                .send(only_newer(vec![handle("handle_3")]));
+            let country = json!({"outputTranscription": {"text": "You asked about France."}});
+            let told = answers(asks(lost, false).send([content(country)]));
+            answers(asks(told, false).audio(Audio::speech(1).burst()))
         }
         Scene::Remembers => {
             let told = ready.expect(json!({"clientContent": {"turnComplete": false}}));
