@@ -341,7 +341,7 @@ impl Plugin for AskPlugin {
             AgentPass,
             AskSystems.in_set(Stage::Gate).after(CommandSystems),
         )
-        .add_systems(AgentPass, provenance::guard.after(Stage::Arrive).before(Stage::Review))
+        .add_systems(AgentPass, provenance::guard.in_set(rig_ecs::stage::ReviewSystems::Guard))
         .add_systems(AgentPass, answer_with_text.in_set(AskSystems));
     }
 }

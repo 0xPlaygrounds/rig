@@ -196,6 +196,8 @@ pub enum PrepareSystems {
 /// The phases of [`Stage::Review`], run in this order.
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ReviewSystems {
+    /// Check invariants on arrival before any reviewer sees the answer.
+    Guard,
     /// An [`Outcome`], a failed model call's
     /// [`RetryVerdict`](super::turn::RetryVerdict) or a turn's proposed
     /// [`TurnOutcome`] is edited in place.
@@ -847,6 +849,7 @@ pub(crate) fn build(app: &mut App) {
                 Enter(Stage::Arrive),
                 Stage::Arrive,
                 Enter(Stage::Review),
+                ReviewSystems::Guard,
                 Stage::Review,
                 Enter(Stage::Commit),
                 Stage::Commit,
