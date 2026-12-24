@@ -1,0 +1,52 @@
+[package]
+name = "rig-companion-seat"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+default-run = "rig-companion-seat"
+
+[features]
+# Compile-time test doors: replayed evdev bytes and a scripted accessibility tree. They exist
+# only in the separate `rig-companion-seat-testkit` binary, never in `rig-companion-seat`.
+test-replay = []
+
+[[bin]]
+name = "rig-companion-seat"
+path = "src/main.rs"
+
+[[bin]]
+name = "rig-companion-seat-testkit"
+path = "src/bin/testkit.rs"
+required-features = ["test-replay"]
+
+[[test]]
+name = "headless"
+required-features = ["test-replay"]
+
+[[test]]
+name = "plugin_e2e"
+required-features = ["test-replay"]
+
+[dependencies]
+rig-companion-proto = { path = "../rig-companion-proto" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wayland-backend = "0.3"
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-scanner = "0.31"
+png = "0.18"
+base64 = "0.22"
+libc = "0.2"
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
+[dev-dependencies]
+# The grader's witness and headless Sway sources are compiled into the tests by path.
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+rig-companion = { path = "../rig-companion", default-features = false }
+rig-harness = "0.48.0-rc.2"
+rig-basics = { version = "0.48.0-rc.2", default-features = false }
+rig-core = { version = "0.48.0-rc.2", features = ["test-utils"] }
+rig-harness-test-support = { path = "../../../test-support/rig-harness-test-support", default-features = false }

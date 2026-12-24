@@ -166,6 +166,8 @@ exclude = [
     "crates/rig-tungstenite",
     # A prototype built as a user plugin, in a workspace of its own for now.
     "plugins/rig-voice",
+    # Desktop companion plugin + Bevy HUD, in its own workspace so GPU deps never enter rig.
+    "plugins/rig-companion",
     # Data/infra dirs under examples/ that are not Cargo packages.
     "examples/documents",
     "examples/otel",

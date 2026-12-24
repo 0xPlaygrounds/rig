@@ -1,0 +1,4 @@
+/target/
+/rig-companion-hud/target/
+*.out/
+*.log
