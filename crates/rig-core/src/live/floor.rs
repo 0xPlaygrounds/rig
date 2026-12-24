@@ -49,6 +49,12 @@ impl Floor {
         self.0.take_if(|turn| matches!(turn, Turn::Answered));
     }
 
+    /// The model called a tool. It heard all that was said to it, and waits for this side,
+    /// unless they speak on.
+    pub(crate) fn calls(&mut self) {
+        self.0.take_if(|turn| !matches!(turn, Turn::Spoken(_)));
+    }
+
     /// Nobody waits for the model.
     pub(crate) fn clear(&mut self) {
         self.0 = None;

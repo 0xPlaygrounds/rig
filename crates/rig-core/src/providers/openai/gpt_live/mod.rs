@@ -1151,6 +1151,8 @@ impl<W: LiveWire> GptLive<W> {
                         {
                             return Ok(ControlFlow::Continue(()));
                         }
+                        // What it says while the tool runs answers nobody who spoke since.
+                        self.floor.calls();
                         client_reply = Some(self.speaking(true, out)?);
                         None
                     }

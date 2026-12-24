@@ -587,6 +587,9 @@ impl Peer for GptLivePeer {
     }
 
     fn read(&mut self, event: &Value) {
+        if is(event, "session.delegation.created") && self.common.turn != Turn::Speaks {
+            self.common.turn = Turn::Free;
+        }
         if !is(event, "session.output_audio.delta") {
             return;
         }

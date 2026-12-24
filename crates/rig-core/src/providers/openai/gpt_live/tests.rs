@@ -5276,6 +5276,15 @@ fn a_result_waits_for_the_answer_where_the_app_marks_speech() {
     let late = |event: &LiveEvent<GptLiveEvent>| matches!(event, LiveEvent::Refused { .. });
     assert!(!bench.told().iter().any(late), "its receipt is in no hurry");
 
+    // Nobody spoke since the call: it goes at once, whatever the model goes on to say.
+    let mut bench = ready();
+    mark(&mut bench, Activity::Started);
+    mark(&mut bench, Activity::Ended);
+    bench.read([delegated()]);
+    bench.read(frames(1, 9));
+    bench.control(tool_result(1, "d1", "18"));
+    assert_eq!(given(&bench), 1);
+
     // Nothing answers a cough, and a detector that died vouches for nothing.
     let mut bench = called(&[Activity::Started, Activity::Ended]);
     pass(&mut bench, 4);
