@@ -18,7 +18,7 @@ use serde_json::json;
 
 use crate::call::{Call, NOTE, Subject, play};
 
-fn setup(model: &str) -> Result<LiveSetup> {
+fn setup(model: &str, scene: Scene) -> Result<LiveSetup> {
     let city =
         json!({"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]});
     Ok(LiveSetup {
@@ -27,13 +27,25 @@ fn setup(model: &str) -> Result<LiveSetup> {
             sentence. For any question about the weather, call get_weather without saying anything first, and then say what it answers. Never go back to a story that was interrupted."
             .to_owned(),
         tools: vec![ToolDefinition::new("get_weather".try_into()?, "The weather in a city right now.", city)],
+        history: match scene {
+            Scene::Remembers => vec![
+                HistoryItem::Person(NOTE.into()),
+                HistoryItem::Assistant("Noted.".into()),
+            ],
+            _ => Vec::new(),
+        },
         ..LiveSetup::default()
     })
 }
 
-fn realtime(config: &OpenAIConfig, model: &str, bound: Duration) -> Result<Subject<Realtime>> {
+fn realtime(
+    config: &OpenAIConfig,
+    model: &str,
+    scene: Scene,
+    bound: Duration,
+) -> Result<Subject<Realtime>> {
     Ok(Subject {
-        machine: Realtime::new(setup(model)?).with_reply_timeout(bound),
+        machine: Realtime::new(setup(model, scene)?).with_reply_timeout(bound),
         dial: config.realtime_socket(model)?,
         hears_the_person: true,
         note: LiveControl::Native(RealtimeControl::Append(ConversationItem::Message {
@@ -63,8 +75,13 @@ fn realtime(config: &OpenAIConfig, model: &str, bound: Duration) -> Result<Subje
     })
 }
 
-fn gpt_live(config: &OpenAIConfig, model: &str, bound: Duration) -> Result<Subject<GptLive>> {
-    let mut setup = setup(model)?;
+fn gpt_live(
+    config: &OpenAIConfig,
+    model: &str,
+    scene: Scene,
+    bound: Duration,
+) -> Result<Subject<GptLive>> {
+    let mut setup = setup(model, scene)?;
     setup.instructions = "Speak English. When asked for a story, tell a long one. Answer any other question in one short \
         sentence. For any question about the weather, delegate to the client, and say what it answers. Never go back to a story that was interrupted.".into();
     setup.tools.clear();
@@ -98,9 +115,14 @@ fn gpt_live(config: &OpenAIConfig, model: &str, bound: Duration) -> Result<Subje
     })
 }
 
-fn gemini(config: &GeminiConfig, model: &str, bound: Duration) -> Result<Subject<GeminiLive>> {
+fn gemini(
+    config: &GeminiConfig,
+    model: &str,
+    scene: Scene,
+    bound: Duration,
+) -> Result<Subject<GeminiLive>> {
     Ok(Subject {
-        machine: GeminiLive::new(setup(model)?).with_silent_timeout(bound),
+        machine: GeminiLive::new(setup(model, scene)?).with_silent_timeout(bound),
         dial: config.live_socket()?,
         hears_the_person: true,
         note: LiveControl::Native(GeminiLiveControl::Append(vec![HistoryItem::Person(
@@ -200,7 +222,11 @@ impl Model {
             (Scene::Noted, Provider::Gemini25) => {
                 Some("it makes no use of what it is told in the middle of a call")
             }
-            (Scene::Written, Provider::GptLive) => Some("it takes no text"),
+            (Scene::Written | Scene::WrittenOver, Provider::GptLive) => Some("it takes no text"),
+            (Scene::WrittenOver, Provider::Gemini25 | Provider::Gemini38) => {
+                Some("what is written interrupts it, and the question spoken next cuts the answer")
+            }
+            (Scene::Remembers, Provider::Realtime { .. }) => Some("it starts with no history"),
             _ => None,
         }
     }
@@ -272,7 +298,7 @@ impl Model {
             Provider::Realtime { .. } => {
                 Box::pin(play(
                     scene,
-                    realtime(&openai(key, base), &name, bound)?,
+                    realtime(&openai(key, base), &name, scene, bound)?,
                     clock,
                 ))
                 .await
@@ -280,7 +306,7 @@ impl Model {
             Provider::GptLive => {
                 Box::pin(play(
                     scene,
-                    gpt_live(&openai(key, base), &name, bound)?,
+                    gpt_live(&openai(key, base), &name, scene, bound)?,
                     clock,
                 ))
                 .await
@@ -291,7 +317,7 @@ impl Model {
                     Some(base) => config.with_base_url(base),
                     None => config,
                 };
-                Box::pin(play(scene, gemini(&config, &name, bound)?, clock)).await
+                Box::pin(play(scene, gemini(&config, &name, scene, bound)?, clock)).await
             }
         }
     }

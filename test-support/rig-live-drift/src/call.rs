@@ -78,6 +78,36 @@ fn steps(scene: Scene, once_heard: bool, refused: &[&'static str]) -> Vec<Step> 
                 told,
             ]
         }
+        Scene::Remembers => {
+            // "What is my lucky number?"
+            let lucky = say(include_bytes!("../clips/lucky.wav"));
+            let told = vec![Step::Told(&["12", "twelve"]), Step::Close];
+            vec![settled, lucky, told]
+        }
+        Scene::WrittenOver => {
+            let written = Step::Write("What is seven plus five? Answer in one word.");
+            let told = [&["paris"][..], &["12", "twelve"]].map(Step::Told);
+            // Long enough for an answer that nobody asked for.
+            let left = vec![Step::Pause(Duration::from_secs(3)), Step::Close];
+            vec![
+                settled,
+                story(),
+                came(),
+                vec![written],
+                capital(),
+                told.to_vec(),
+                left,
+            ]
+        }
+        Scene::Talking => {
+            // "Tell me about the sea while you check the weather in Paris."
+            let both = say(include_bytes!("../clips/while.wav"));
+            let wait = Step::Pause(Duration::from_secs(3));
+            let result = Step::Return(r#"{"celsius":18,"sky":"clear"}"#.to_owned());
+            let called = vec![Step::Called { again: None }, wait, result];
+            let told = vec![Step::Told(&["18", "eighteen"]), Step::Close];
+            vec![settled, both, called, told]
+        }
         Scene::Tool => {
             let wait = Step::Pause(Duration::from_secs(6));
             let result = Step::Return(r#"{"celsius":18,"sky":"clear"}"#.to_owned());

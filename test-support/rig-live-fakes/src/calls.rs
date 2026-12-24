@@ -49,6 +49,13 @@ pub enum Scene {
     TwoTools,
     /// A fact the application gives while the model speaks, and a question about it.
     Noted,
+    /// A question about what was said before the session began.
+    Remembers,
+    /// A question that is written during a spoken answer nobody cuts, and one that is
+    /// spoken over it.
+    WrittenOver,
+    /// A tool whose result comes while the model talks on, as it was asked to.
+    Talking,
     /// The commands the provider refuses, in order, then one question. On Realtime
     /// a malformed item and a result for no call; on GPT Live the removal of an
     /// item that is not there, a malformed backend item and commentary on no
@@ -62,7 +69,7 @@ pub enum Scene {
 
 impl Scene {
     /// Every scene.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 15] = [
         Self::Turn,
         Self::Interruption,
         Self::TwoInterruptions,
@@ -72,6 +79,9 @@ impl Scene {
         Self::Overlap,
         Self::TwoTools,
         Self::Noted,
+        Self::Remembers,
+        Self::WrittenOver,
+        Self::Talking,
         Self::Refusals,
         Self::Hangup,
         Self::BadModel,
@@ -90,6 +100,9 @@ impl Scene {
             Self::Overlap => "overlap",
             Self::TwoTools => "two-tools",
             Self::Noted => "noted",
+            Self::Remembers => "remembers",
+            Self::WrittenOver => "written-over",
+            Self::Talking => "talking",
             Self::Refusals => "refusals",
             Self::Hangup => "hangup",
             Self::BadModel => "bad-model",
@@ -180,6 +193,7 @@ impl Provider {
 const QUESTION: &str = "What is the capital of France?";
 /// Of the two questions a tool scene asks meanwhile, it answers the second.
 const ANSWER: &str = "The answer is twelve.";
+const PARIS: &str = "It is Paris.";
 const WEATHER: &str = "It is clear and 18 degrees.";
 
 struct Realtime {
@@ -207,7 +221,40 @@ impl Realtime {
             .expect(json!({"type": "session.update"}))
             .send([json!({"type": "session.updated", "session": session})]);
         let ended = match scene {
-            Scene::Turn | Scene::BadModel => self.answers(Self::asks(ready), 1, "item_q1"),
+            Scene::Turn | Scene::BadModel | Scene::Remembers => {
+                self.answers(Self::asks(ready), 1, "item_q1")
+            }
+            Scene::WrittenOver => {
+                let over = self
+                    .speaks(Self::asks(ready), 1, "item_q1")
+                    // They write, and speak a moment later.
+                    .wait(Duration::from_millis(200))
+                    .send([self.says(1)])
+                    .hear(true)
+                    .send([self.says(1)])
+                    .audio(Audio::speech(3).burst())
+                    .send([Self::started(2)])
+                    .send(self.said(1, "cancelled", "item_q1"));
+                // What it is told before this answer, it would leave out of every later one.
+                let second =
+                    Self::heard(over, 2, json!("item_a1")).busy(Duration::from_millis(300));
+                let content = json!([{"type": "input_text", "text": QUESTION}]);
+                let item = json!({"id": "item_w", "type": "message", "role": "user",
+                    "status": "completed", "content": content});
+                let told = self
+                    .answers(second, 2, "item_q2")
+                    .expect(json!({"type": "conversation.item.create",
+                        "item": {"type": "message", "role": "user"}}))
+                    .expect(json!({"type": "response.create"}))
+                    .send(Self::item(item, json!("item_a2")))
+                    .send([Self::response(
+                        "response.created",
+                        3,
+                        "in_progress",
+                        &json!([]),
+                    )]);
+                self.answers(told, 3, "item_w")
+            }
             Scene::Interruption => {
                 let cut = self.interrupted(self.speaks(Self::asks(ready), 1, "item_q1"), 1);
                 self.answers(Self::heard(cut, 2, json!("item_a1")), 2, "item_q2")
@@ -225,12 +272,12 @@ impl Realtime {
                 let cut = self
                     .speaks(Self::asks(ready), 1, "item_q1")
                     .expect(json!({"type": "response.cancel"}))
+                    .send(self.said(1, "client_cancelled", "item_q1"));
+                let taken = Self::truncates(cut, 1)
                     .expect(json!({"type": "conversation.item.create",
                         "item": {"type": "message", "role": "user"}}))
-                    .send(self.said(1, "client_cancelled", "item_q1"))
-                    .send(Self::item(item, json!("item_a1")));
-                let taken = Self::truncates(cut, 1)
                     .expect(json!({"type": "response.create"}))
+                    .send(Self::item(item, json!("item_a1")))
                     .send([Self::response(
                         "response.created",
                         2,
@@ -304,7 +351,7 @@ impl Realtime {
                 let cut = self.interrupted(noted, 1);
                 self.answers(Self::heard(cut, 2, json!("item_n")), 2, "item_q2")
             }
-            Scene::Tool => {
+            Scene::Tool | Scene::Talking => {
                 let called = Self::calls(Self::asks(ready), &["Paris"]);
                 let answered = called
                     .expect(json!({"type": "conversation.item.create",
@@ -464,10 +511,15 @@ impl Realtime {
 
     fn says(&self, turn: u32) -> Value {
         let tool = matches!(self.scene, Scene::Meantime | Scene::Overlap);
+        let words = match (self.scene, turn) {
+            (_, 3) if tool => WEATHER,
+            (Scene::WrittenOver, 2) => PARIS,
+            (Scene::Talking, 2) => WEATHER,
+            _ => ANSWER,
+        };
         json!({"type": "response.output_audio_transcript.delta",
             "response_id": format!("resp_{turn}"), "item_id": format!("item_a{turn}"),
-            "output_index": 0, "content_index": 0,
-            "delta": if tool && turn == 3 { WEATHER } else { ANSWER }})
+            "output_index": 0, "content_index": 0, "delta": words})
     }
 
     /// The assistant begins to say its answer to the item `before`.
@@ -646,9 +698,30 @@ fn gpt_live(scene: Scene) -> Script {
             .audio(quiet())
     };
     let ended = match scene {
-        Scene::Turn | Scene::BadModel | Scene::Hangup => answers(asks(ready, 1_600), 4_200),
+        Scene::Turn | Scene::BadModel | Scene::Hangup | Scene::Remembers => {
+            answers(asks(ready, 1_600), 4_200)
+        }
+        Scene::Talking => {
+            // It talks on, and takes the result into what it says.
+            let append = json!({"type": "session.commentary.append", "delegation_id": "item_1"});
+            asks(ready, 1_600)
+                .send([
+                    json!({"type": "session.delegation.created", "offset_ms": 3_600,
+                    "delegation": {"id": "item_1", "type": "delegation", "target": "client"}}),
+                    said("output", 3_800, " Sure. The sea is vast."),
+                ])
+                .audio(Audio::speech(600).until(append.clone()))
+                .expect(append)
+                .audio(Audio::speech(2))
+                .send([
+                    json!({"type": "session.commentary.appended", "client_event_id": "c-1",
+                    "start_ms": 10_000, "end_ms": 10_200}),
+                    said("output", 10_400, WEATHER),
+                ])
+                .audio(Audio::speech(6))
+        }
         // It takes no text.
-        Scene::Interruption | Scene::TwoInterruptions | Scene::Written => {
+        Scene::Interruption | Scene::TwoInterruptions | Scene::Written | Scene::WrittenOver => {
             let second = answers(
                 interrupted(answers(asks(ready, 1_600), 4_200), 5_600),
                 8_400,
@@ -831,7 +904,15 @@ fn gemini(scene: Scene, newer: bool) -> Script {
         ]));
     let ended = match scene {
         // It has no command to refuse.
-        Scene::Turn | Scene::Refusals | Scene::BadModel => answers(asks(ready, false)),
+        Scene::Turn | Scene::Refusals | Scene::BadModel | Scene::WrittenOver => {
+            answers(asks(ready, false))
+        }
+        // The older models are told of it in their instructions.
+        Scene::Remembers if !newer => answers(asks(ready, false)),
+        Scene::Remembers => {
+            let told = ready.expect(json!({"clientContent": {"turnComplete": false}}));
+            answers(asks(told, false).audio(Audio::speech(1).burst()))
+        }
         Scene::Interruption => answers(stops(interrupted(speaks(asks(ready, true))))),
         Scene::TwoInterruptions => {
             let second = speaks(stops(interrupted(speaks(asks(ready, true)))));
@@ -917,14 +998,15 @@ fn gemini(scene: Scene, newer: bool) -> Script {
                 .send([words]);
             answers(stops(interrupted(noted)))
         }
-        Scene::Tool => {
+        Scene::Tool | Scene::Talking => {
             let call = json!({"id": "call_1", "name": "get_weather", "args": {"city": "Paris"}});
             let called = asks(ready, true)
                 .send([json!({"toolCall": {"functionCalls": [call]}})])
                 .send(only_newer(complete(true)))
                 .expect(json!({"toolResponse": {"functionResponses": [{"id": "call_1"}]}}))
                 .send(only_newer(vec![json!({}), content(json!({}))]));
-            answers(called)
+            let told = json!({"outputTranscription": {"text": WEATHER}});
+            answers(called.send((scene == Scene::Talking).then(|| content(told))))
         }
         Scene::Hangup => speaks(asks(ready, true)),
     };
