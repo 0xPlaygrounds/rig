@@ -1142,15 +1142,14 @@ fn cache_command_picks_sets_refuses_and_remembers_retention() {
         format!("{HAIKU}effort = \"default\"\ncache = \"default\"\n")
     );
 
-    // Invalid `/cache` argument reports an error notice.
+    // Invalid `/cache` argument recalls the command with the valid choices.
     run(&mut app, agent, "cache 30m");
-    app.update();
-    let notices = told(&app);
+    let refused = recalled(&app);
     assert!(
-        notices
+        refused
             .iter()
             .any(|text| text.contains("cache settings") && text.contains("30m")),
-        "{notices:?}"
+        "{refused:?}"
     );
 }
 
