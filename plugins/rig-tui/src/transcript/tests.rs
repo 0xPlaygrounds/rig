@@ -1917,19 +1917,23 @@ fn sticky_prompt_follows_the_displayed_history_across_compactions() {
         app.add_plugins(crate::sticky::StickyPromptPlugin);
     });
     app.insert_resource(crate::TuiTestScreen::new(60, 12));
-    let pinned = |app: &App| screen_rows(app).first().map(|row| row.trim_end().to_owned());
+    let pinned = |app: &App| {
+        screen_rows(app)
+            .first()
+            .is_some_and(|row| row.trim_end() == "› keep me")
+    };
     say(&mut app, agent, Message::user("keep me"));
     say(&mut app, agent, Message::assistant("detail\n\n".repeat(30)));
-    assert_eq!(pinned(&app).as_deref(), Some("› keep me"));
+    assert!(pinned(&app));
     for summary in ["first summary", "nested summary"] {
         assert!(compact(&mut app, agent, 1, summary).is_some());
-        assert_eq!(pinned(&app).as_deref(), Some("› keep me"));
+        assert!(pinned(&app));
     }
     app.world_mut()
         .entity_mut(agent)
         .insert(crate::Replaced::default());
     app.update();
-    assert_ne!(pinned(&app).as_deref(), Some("› keep me"));
+    assert!(!pinned(&app));
 }
 
 /// The rows of `agent`'s transcript in the main pane at `width` columns.
