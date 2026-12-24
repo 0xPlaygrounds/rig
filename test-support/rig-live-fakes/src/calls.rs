@@ -56,6 +56,14 @@ pub enum Scene {
     WrittenOver,
     /// A tool whose result comes while the model talks on, as it was asked to.
     Talking,
+    /// The link is lost after an answer, and resumed. Then a question about what was said
+    /// before the first session began.
+    Resumes,
+    /// The application ends the person's turns itself: a question over an answer that nobody
+    /// cuts.
+    Pressed,
+    /// The same, while a tool runs, whose result comes while they speak.
+    PressedAtTool,
     /// The commands the provider refuses, in order, then one question. On Realtime
     /// a malformed item and a result for no call; on GPT Live the removal of an
     /// item that is not there, a malformed backend item and commentary on no
@@ -69,7 +77,7 @@ pub enum Scene {
 
 impl Scene {
     /// Every scene.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 18] = [
         Self::Turn,
         Self::Interruption,
         Self::TwoInterruptions,
@@ -82,6 +90,9 @@ impl Scene {
         Self::Remembers,
         Self::WrittenOver,
         Self::Talking,
+        Self::Resumes,
+        Self::Pressed,
+        Self::PressedAtTool,
         Self::Refusals,
         Self::Hangup,
         Self::BadModel,
@@ -103,6 +114,9 @@ impl Scene {
             Self::Remembers => "remembers",
             Self::WrittenOver => "written-over",
             Self::Talking => "talking",
+            Self::Resumes => "resumes",
+            Self::Pressed => "pressed",
+            Self::PressedAtTool => "pressed-at-tool",
             Self::Refusals => "refusals",
             Self::Hangup => "hangup",
             Self::BadModel => "bad-model",
@@ -221,8 +235,44 @@ impl Realtime {
             .expect(json!({"type": "session.update"}))
             .send([json!({"type": "session.updated", "session": session})]);
         let ended = match scene {
-            Scene::Turn | Scene::BadModel | Scene::Remembers => {
+            Scene::Turn | Scene::BadModel | Scene::Remembers | Scene::Resumes => {
                 self.answers(Self::asks(ready), 1, "item_q1")
+            }
+            Scene::Pressed => {
+                // It refuses to answer during its answer, and is asked again after it.
+                let asked = Self::pressed(ready, 1, Value::Null).send(Self::begins(1));
+                let speaks = self
+                    .speaks(asked, 1, "item_q1")
+                    .wait(Duration::from_millis(700))
+                    .send([self.says(1)])
+                    .audio(Audio::speech(3).burst());
+                let over = Self::pressed(speaks, 2, json!("item_a1"));
+                let busy = json!({"type": "invalid_request_error", "param": null, "event_id": null,
+                    "code": "conversation_already_has_active_response",
+                    "message": "The conversation already has an active response."});
+                let refused = over
+                    .send([json!({"type": "error", "error": busy})])
+                    .send(self.said(1, "completed", "item_q1"))
+                    .expect(json!({"type": "response.create"}));
+                self.answers(refused.send(Self::begins(2)), 2, "item_q2")
+            }
+            Scene::PressedAtTool => {
+                let asked = Self::pressed(ready, 1, Value::Null).send(Self::begins(1));
+                let called = Self::calls(asked, &["Paris"]);
+                let again = Self::pressed(called, 2, json!("item_call")).send(Self::begins(2));
+                let given = self
+                    .answers(again, 2, "item_q2")
+                    .expect(json!({"type": "conversation.item.create",
+                        "item": {"type": "function_call_output", "call_id": "call_1"}}))
+                    .expect(json!({"type": "response.create"}))
+                    .send(Self::result("item_a2"))
+                    .send([Self::response(
+                        "response.created",
+                        3,
+                        "in_progress",
+                        &json!([]),
+                    )]);
+                self.answers(given, 3, "item_r")
             }
             Scene::WrittenOver => {
                 let over = self
@@ -440,6 +490,32 @@ impl Realtime {
         Self::heard(script.hear(true).send([Self::started(1)]), 1, Value::Null)
     }
 
+    /// The application ends the person's turn, `before` being the last item, and asks for a
+    /// response.
+    fn pressed(script: Script, turn: u32, before: Value) -> Script {
+        let item = format!("item_q{turn}");
+        script
+            .expect(json!({"type": "input_audio_buffer.commit"}))
+            .expect(json!({"type": "response.create"}))
+            .send([
+                json!({"type": "input_audio_buffer.committed", "item_id": item,
+                "previous_item_id": before}),
+            ])
+            .send(Self::item(
+                json!({"id": item, "type": "message", "role": "user", "status": "completed",
+                    "content": [{"type": "input_audio", "transcript": null}]}),
+                before,
+            ))
+    }
+
+    /// A response to the question of `turn` begins.
+    fn begins(turn: u32) -> [Value; 2] {
+        [
+            Self::response("response.created", turn, "in_progress", &json!([])),
+            Self::piece(&format!("item_q{turn}")),
+        ]
+    }
+
     /// The person stops, `before` being the last item, and a response begins.
     fn heard(script: Script, turn: u32, before: Value) -> Script {
         let item = format!("item_q{turn}");
@@ -510,7 +586,10 @@ impl Realtime {
     }
 
     fn says(&self, turn: u32) -> Value {
-        let tool = matches!(self.scene, Scene::Meantime | Scene::Overlap);
+        let tool = matches!(
+            self.scene,
+            Scene::Meantime | Scene::Overlap | Scene::PressedAtTool
+        );
         let words = match (self.scene, turn) {
             (_, 3) if tool => WEATHER,
             (Scene::WrittenOver, 2) => PARIS,
@@ -698,9 +777,13 @@ fn gpt_live(scene: Scene) -> Script {
             .audio(quiet())
     };
     let ended = match scene {
-        Scene::Turn | Scene::BadModel | Scene::Hangup | Scene::Remembers => {
-            answers(asks(ready, 1_600), 4_200)
-        }
+        Scene::Turn
+        | Scene::BadModel
+        | Scene::Hangup
+        | Scene::Remembers
+        | Scene::Resumes
+        | Scene::Pressed
+        | Scene::PressedAtTool => answers(asks(ready, 1_600), 4_200),
         Scene::Talking => {
             // It talks on, and takes the result into what it says.
             let append = json!({"type": "session.commentary.append", "delegation_id": "item_1"});
@@ -714,9 +797,9 @@ fn gpt_live(scene: Scene) -> Script {
                 .expect(append)
                 .audio(Audio::speech(2))
                 .send([
+                    said("output", 10_400, WEATHER),
                     json!({"type": "session.commentary.appended", "client_event_id": "c-1",
                     "start_ms": 10_000, "end_ms": 10_200}),
-                    said("output", 10_400, WEATHER),
                 ])
                 .audio(Audio::speech(6))
         }
@@ -754,9 +837,9 @@ fn gpt_live(scene: Scene) -> Script {
                 .send([
                     // It transcribes behind what it has understood.
                     said("input", 7_200, " of France?"),
+                    said("output", 9_000, WEATHER),
                     json!({"type": "session.commentary.appended", "client_event_id": "c-1",
                         "start_ms": 9_000, "end_ms": 9_200}),
-                    said("output", 9_000, WEATHER),
                 ])
                 .audio(Audio::speech(6))
         }
@@ -897,18 +980,80 @@ fn gemini(scene: Scene, newer: bool) -> Script {
             .send(complete(false))
             .send((!newer).then(heard))
     };
+    // The application says when the person begins and stops.
+    let pressed = |script: Script| {
+        script
+            .expect(json!({"realtimeInput": {"activityStart": {}}}))
+            .send(only_newer(vec![activity("ACTIVITY_START")]))
+            .send((!newer).then(heard))
+    };
+    let ended = |script: Script| {
+        script
+            .expect(json!({"realtimeInput": {"activityEnd": {}}}))
+            .send([heard()])
+            .send(only_newer(vec![
+                activity("ACTIVITY_END"),
+                content(json!({})),
+            ]))
+            .send((!newer).then(thinks))
+    };
     let ready = opened
         .send([json!({"setupComplete": {}})])
         .send(only_newer(vec![
             json!({"sessionResumptionUpdate": {"newHandle": "handle_1", "resumable": true}}),
         ]));
-    let ended = match scene {
+    let played = match scene {
         // It has no command to refuse.
         Scene::Turn | Scene::Refusals | Scene::BadModel | Scene::WrittenOver => {
             answers(asks(ready, false))
         }
+        Scene::Pressed => {
+            let over = pressed(speaks(ended(pressed(ready))));
+            let more = json!({"outputTranscription": {"text": " And more."}});
+            let cut = over
+                .audio(Audio::speech(3).burst())
+                .send(only_newer(vec![json!({})]))
+                .send([content(more), content(json!({"interrupted": true}))])
+                .send(complete(false));
+            answers(ended(cut))
+        }
+        Scene::PressedAtTool => {
+            let call = |id: &str| {
+                let call = json!({"id": id, "name": "get_weather", "args": {"city": "Paris"}});
+                json!({"toolCall": {"functionCalls": [call]}})
+            };
+            let result = |id: &str| json!({"toolResponse": {"functionResponses": [{"id": id}]}});
+            let told = || content(json!({"outputTranscription": {"text": WEATHER}}));
+            let called = ended(pressed(ready)).send([call("call_1")]);
+            if newer {
+                let again = pressed(called.send(complete(true)));
+                let given = answers(ended(again)).expect(result("call_1"));
+                answers(given.send([told()]))
+            } else {
+                let withdrawn = json!({"toolCallCancellation": {"ids": ["call_1"]}});
+                let again = pressed(called)
+                    .send([withdrawn, content(json!({"interrupted": true}))])
+                    .send(complete(false));
+                let given = ended(again).send([call("call_2")]).expect(result("call_2"));
+                answers(given.send([told()]).audio(Audio::speech(1).burst()))
+            }
+        }
         // The older models are told of it in their instructions.
         Scene::Remembers if !newer => answers(asks(ready, false)),
+        Scene::Resumes => {
+            let handle = |handle: &str| json!({"sessionResumptionUpdate": {"newHandle": handle, "resumable": true}});
+            let first = match newer {
+                true => ready.expect(json!({"clientContent": {"turnComplete": false}})),
+                false => ready,
+            };
+            let lost = answers(asks(first, false))
+                .send([handle("handle_2")])
+                .expect_close(Value::Null)
+                .expect_open(json!({"upgrade": "websocket"}))
+                .expect(json!({"setup": {"sessionResumption": {"handle": "handle_2"}}}))
+                .send([json!({"setupComplete": {}})]);
+            answers(asks(lost, false).audio(Audio::speech(1).burst()))
+        }
         Scene::Remembers => {
             let told = ready.expect(json!({"clientContent": {"turnComplete": false}}));
             answers(asks(told, false).audio(Audio::speech(1).burst()))
@@ -1006,14 +1151,14 @@ fn gemini(scene: Scene, newer: bool) -> Script {
                 .expect(json!({"toolResponse": {"functionResponses": [{"id": "call_1"}]}}))
                 .send(only_newer(vec![json!({}), content(json!({}))]));
             let told = json!({"outputTranscription": {"text": WEATHER}});
-            if scene == Scene::Talking {
-                let sound = Audio::speech(1).burst();
-                answers(called.audio(sound).send([content(told)]))
-            } else {
-                answers(called)
+            let sound = Audio::speech(1).burst();
+            match (scene, newer) {
+                (Scene::Talking, true) => answers(called.audio(sound).send([content(told)])),
+                (Scene::Talking, false) => answers(called.send([content(told)]).audio(sound)),
+                _ => answers(called),
             }
         }
         Scene::Hangup => speaks(asks(ready, true)),
     };
-    ended.expect_close(json!({}))
+    played.expect_close(json!({}))
 }

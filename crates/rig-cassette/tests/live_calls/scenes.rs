@@ -102,6 +102,8 @@ pub enum Step {
     Told(&'static [&'static str]),
     /// The application asks for something of its own, by name.
     Ask(&'static str),
+    /// The network fails: the link is gone, and neither side said so.
+    Lose,
     /// The application ends the call.
     Close,
 }
@@ -131,6 +133,8 @@ pub enum Act {
     },
     /// Ask for what [`Step::Ask`] named.
     Ask(&'static str),
+    /// Drop the link.
+    Lose,
     /// Close the session.
     Close,
 }
@@ -152,7 +156,7 @@ impl Act {
             }),
             Self::Write(text) => Some(LiveControl::Text(text.to_owned())),
             Self::Close => Some(LiveControl::Close),
-            Self::Speaks | Self::Ask(_) => None,
+            Self::Speaks | Self::Ask(_) | Self::Lose => None,
         }
     }
 }
@@ -433,6 +437,7 @@ impl Caller {
                     None
                 }
                 Step::Ask(name) => Some(Act::Ask(name)),
+                Step::Lose => Some(Act::Lose),
                 Step::Close => {
                     self.closing = true;
                     Some(Act::Close)

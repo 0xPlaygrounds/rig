@@ -28,7 +28,7 @@ fn setup(model: &str, scene: Scene) -> Result<LiveSetup> {
             .to_owned(),
         tools: vec![ToolDefinition::new("get_weather".try_into()?, "The weather in a city right now.", city)],
         history: match scene {
-            Scene::Remembers => vec![
+            Scene::Remembers | Scene::Resumes => vec![
                 HistoryItem::Person(NOTE.into()),
                 HistoryItem::Assistant("Noted.".into()),
             ],
@@ -45,8 +45,15 @@ fn realtime(
     bound: Duration,
 ) -> Result<Subject<Realtime>> {
     Ok(Subject {
-        machine: Realtime::new(setup(model, scene)?).with_reply_timeout(bound),
+        machine: match scene {
+            Scene::Pressed | Scene::PressedAtTool => {
+                Realtime::new(setup(model, scene)?).manual_turns()
+            }
+            _ => Realtime::new(setup(model, scene)?),
+        }
+        .with_reply_timeout(bound),
         dial: config.realtime_socket(model)?,
+        resumes: None,
         hears_the_person: true,
         note: LiveControl::Native(RealtimeControl::Append(ConversationItem::Message {
             role: MessageRole::User,
@@ -88,6 +95,7 @@ fn gpt_live(
     Ok(Subject {
         machine: GptLive::new(setup).with_silent_timeout(bound),
         dial: config.live_socket()?,
+        resumes: None,
         hears_the_person: false,
         note: LiveControl::Native(GptLiveControl::Context {
             channel: ContextChannel::Thinking,
@@ -121,9 +129,17 @@ fn gemini(
     scene: Scene,
     bound: Duration,
 ) -> Result<Subject<GeminiLive>> {
+    let mut setup = setup(model, scene)?;
+    if matches!(scene, Scene::Pressed | Scene::PressedAtTool) {
+        setup.extra = Some(json!({"realtimeInputConfig": {
+            "automaticActivityDetection": {"disabled": true}}}));
+    }
     Ok(Subject {
-        machine: GeminiLive::new(setup(model, scene)?).with_silent_timeout(bound),
+        machine: GeminiLive::new(setup)
+            .with_silent_timeout(bound)
+            .with_resumption(scene == Scene::Resumes),
         dial: config.live_socket()?,
+        resumes: Some(GeminiLive::for_reconnect),
         hears_the_person: true,
         note: LiveControl::Native(GeminiLiveControl::Append(vec![HistoryItem::Person(
             NOTE.into(),
@@ -225,6 +241,12 @@ impl Model {
             (Scene::Written | Scene::WrittenOver, Provider::GptLive) => Some("it takes no text"),
             (Scene::WrittenOver, Provider::Gemini25 | Provider::Gemini38) => {
                 Some("what is written interrupts it, and the question spoken next cuts the answer")
+            }
+            (Scene::Resumes, Provider::Realtime { .. } | Provider::GptLive) => {
+                Some("it resumes no session")
+            }
+            (Scene::Pressed | Scene::PressedAtTool, Provider::GptLive) => {
+                Some("it hears all the time")
             }
             (Scene::Remembers, Provider::Realtime { .. }) => Some("it starts with no history"),
             _ => None,
