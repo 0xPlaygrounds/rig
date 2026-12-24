@@ -484,7 +484,9 @@ pub enum LiveMedia {
 #[derive(Clone, Debug, PartialEq)]
 pub enum LiveControl<C = Infallible> {
     /// Text from the person. A provider that takes none answers it with
-    /// [`LiveEvent::Error`] or [`LiveEvent::Refused`].
+    /// [`LiveEvent::Error`] or [`LiveEvent::Refused`]. It interrupts a reply on some
+    /// providers, and on OpenAI Realtime is answered after it: to have it answered
+    /// now, [`Self::Cut`] that reply first.
     Text(String),
     /// Stop the reply: no more of its audio is emitted and no new tool call
     /// of it is announced. Each machine states which cuts and ends retire

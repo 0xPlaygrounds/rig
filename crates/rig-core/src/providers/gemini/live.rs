@@ -123,7 +123,9 @@ pub enum GeminiLiveControl {
     /// of them. Either every result is sent or, when one names no waiting
     /// call or names it twice, none is.
     ToolResults(Vec<GeminiToolResult>),
-    /// Add turns to the conversation without asking for a reply.
+    /// Add turns to the conversation without asking for a reply. The 2.5 models take
+    /// them and make no use of them, and nothing tells so: give those what they need
+    /// to know in the setup, or in a tool's result.
     Append(Vec<HistoryItem>),
 }
 
