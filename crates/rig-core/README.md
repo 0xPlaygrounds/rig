@@ -448,8 +448,9 @@ interrupt their own reply and take no cut from the client; the event is
 `NotTruncated`. A reply owns its audio and its tool calls: audio and a tool
 call that come for a reply that was cut or ended are dropped, a tool result
 for a call that does not wait is `LiveError::UnknownCall`, and a session that
-would have to forget a reply in progress or a waiting call fails instead. Gemini
-Live never waits for a result, so there the oldest waiting call is closed.
+would have to forget a reply in progress fails instead. Of eight replies that all
+wait for a result, the next one closes the oldest one's calls, as
+`CallClosed::Evicted`.
 The same names differ in reach by provider: GPT Live takes text only with a
 Responses backend, names no tool in its call, and reports no start of
 speech; Gemini Live reports the person only when it interrupts a reply. The

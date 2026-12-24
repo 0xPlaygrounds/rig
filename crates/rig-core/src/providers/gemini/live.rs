@@ -1348,7 +1348,7 @@ impl GeminiLive {
                 candidates.push((id, name, call.args.map_or("", RawValue::get)));
             }
             if !candidates.is_empty() {
-                let reply = self.speaking(out)?;
+                let reply = self.replies.current(out)?;
                 self.named.retain(|_, key| self.replies.made(key));
                 let mut admitted: Vec<LiveEvent<GeminiLiveEvent>> =
                     Vec::with_capacity(candidates.len());
@@ -1423,7 +1423,7 @@ impl GeminiLive {
                     && let Some(data) =
                         readable(&self.config.options, frame.len(), decode(data), out)?
                 {
-                    let reply = self.speaking(out)?;
+                    let reply = self.replies.current(out)?;
                     if let Some(chunk) = self.replies.audio(Some(reply), None, data) {
                         out.emit(LiveEvent::Audio(chunk))?;
                     }
@@ -1436,7 +1436,7 @@ impl GeminiLive {
         }
         if let Some(said) = content.output_transcription.0 {
             if let Some(text) = said.text.0 {
-                let reply = self.speaking(out)?;
+                let reply = self.replies.current(out)?;
                 out.emit(LiveEvent::said_delta(reply, text.into_owned()))?;
             }
             if said.finished.0 {
@@ -1485,15 +1485,6 @@ impl GeminiLive {
             self.give(out)?;
         }
         Ok(ControlFlow::Continue(()))
-    }
-
-    /// The reply in progress, or the next one.
-    fn speaking(
-        &mut self,
-        out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
-    ) -> Result<u64, ProviderError> {
-        self.replies.make_room(out)?;
-        self.replies.current(out)
     }
 
     fn turn_event(

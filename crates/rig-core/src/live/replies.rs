@@ -37,7 +37,8 @@ pub enum CallClosed {
     ReplyEnded,
     /// The provider withdrew the call or settled it through another route.
     Withdrawn,
-    /// Local tracking reached its limit.
+    /// Local tracking reached its limit, as where eight replies waited for results when
+    /// the next one began, and this call was of the oldest.
     Evicted,
     /// The app asked to close the session. The call closes at the request,
     /// before the provider confirms the shutdown.
@@ -231,8 +232,9 @@ fn too_many(what: &str) -> ProviderError {
 /// Eight replies are kept. The next one takes the place of the oldest that
 /// ended with no call waiting, or else of the oldest that ended with only
 /// backend calls outstanding. Those calls stay tracked under their reply's
-/// number, up to `KEPT * CALLS` of them. Where there is no such reply, or a
-/// reply makes a thirty-third call, the session fails. So does a call whose
+/// number, up to `KEPT * CALLS` of them. Where there is no such reply,
+/// [`Replies::make_room`] closes the calls of the oldest that ended. Where none
+/// ended, or a reply makes a thirty-third call, the session fails. So does a call whose
 /// id an outstanding call of the other kind holds.
 pub(crate) struct Replies {
     pub(crate) format: AudioFormat,
@@ -363,6 +365,7 @@ impl Replies {
         if let Some(reply) = self.open() {
             return Ok(reply);
         }
+        self.make_room(out)?;
         let reply = self.start(None)?;
         out.emit(LiveEvent::ReplyStarted { reply })?;
         Ok(reply)
@@ -800,20 +803,23 @@ impl Replies {
         Ok(())
     }
 
-    /// Where the next reply would find no room, close the calls of the oldest
-    /// one, which nobody answered. For a provider that never waits for them.
+    /// Where the next reply would find no room, close the calls of the oldest one that
+    /// ended, which the application did not answer.
     pub(crate) fn make_room<W: LiveWire, E>(
         &mut self,
         out: &mut Tx<W, LiveEvent<E>>,
     ) -> Result<(), ProviderError> {
-        let waits = |reply: &Reply| reply.ended && reply.pending().next().is_some();
-        if self.kept.len() < KEPT || !self.kept.iter().all(waits) {
+        let settled = |reply: &Reply| {
+            let mut calls = reply.pending();
+            reply.ended && calls.all(|call| matches!(call.answer, Owed::Backend))
+        };
+        if self.kept.len() < KEPT || self.kept.iter().any(settled) {
             return Ok(());
         }
-        let Some(oldest) = self.kept.front().map(|reply| reply.number) else {
-            return Ok(());
-        };
-        self.retire(oldest, CallClosed::Evicted, out)
+        match self.kept.iter().find(|reply| reply.ended) {
+            Some(oldest) => self.retire(oldest.number, CallClosed::Evicted, out),
+            None => Ok(()),
+        }
     }
 
     /// Backend tools and client delegations have independent id spaces.

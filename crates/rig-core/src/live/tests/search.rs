@@ -1030,3 +1030,18 @@ fn calls_that_once_failed_keep_every_law() {
     }
     assert!(report.is_empty(), "{report}");
 }
+
+/// An application may never answer some of its calls. That costs it those calls, and
+/// not the session.
+#[test]
+fn tools_that_never_end_do_not_end_the_call() {
+    let ops = [Op::Speak(3, 1), Op::Pass(25)].repeat(12);
+    let ended = [
+        ("Realtime", play::<RealtimePeer>(&ops)),
+        ("Gemini", play::<GeminiPeer>(&ops)),
+        ("GPT Live", play::<GptLivePeer>(&ops)),
+    ];
+    for (who, why) in ended {
+        assert_eq!(why, None, "{who}");
+    }
+}

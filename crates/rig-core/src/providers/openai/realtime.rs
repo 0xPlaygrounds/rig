@@ -1310,6 +1310,9 @@ impl<W: LiveWire> Realtime<W> {
                 self.owes = false;
                 self.floor.answers();
                 let text_only = self.text_mode(response.output_modalities.as_ref());
+                if self.replies.of(response.id.as_str()).is_none() {
+                    self.replies.make_room(out)?;
+                }
                 if let Some(reply) = self.replies.named(response.id.as_str(), text_only)? {
                     self.interrupting = false;
                     out.emit(LiveEvent::ReplyStarted { reply })?;
