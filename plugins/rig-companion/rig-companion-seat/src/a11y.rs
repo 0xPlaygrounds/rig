@@ -94,6 +94,7 @@ impl<T> Drop for Errand<T> {
 }
 
 /// The accessibility tree on a thread of its own, taking one errand at a time.
+#[expect(clippy::type_complexity, reason = "the channel's payload is the worker's single private field")]
 pub struct Worker(Sender<Box<dyn FnOnce(&mut dyn Accessibility) + Send>>);
 
 impl Worker {
