@@ -366,7 +366,7 @@ fn gather(
     };
     rows.sort_by_key(|row| row.agent);
     let batch = ApprovalBatch { rows };
-    let mut question = commands.spawn(batch.ask());
+    let mut question = commands.spawn((batch.ask(), MinProvenance::Physical));
     #[cfg(feature = "tui")]
     question.insert(keys());
     // Several agents' question is the front's, not one agent's.
@@ -396,11 +396,12 @@ fn keys() -> rig_tui::ChoiceKeys {
 /// refused with the note; a question closed unanswered refuses them all.
 /// Every call is let go.
 fn answered(
-    questions: Query<(Entity, &ApprovalBatch, &Outcome), Added<Outcome>>,
+    questions: Query<(Entity, &ApprovalBatch, &Outcome, Option<&Attestation>), Added<Outcome>>,
     mut calls: Query<&mut Decision, ToolCalls>,
     mut commands: Commands,
 ) {
-    for (question, batch, outcome) in &questions {
+    for (question, batch, outcome, att) in &questions {
+        let approved = att.and_then(|a| Approved::from_attestation(question, a));
         let answer = Answer::of(outcome).unwrap_or_default();
         let why = match answer.text.as_deref().map(str::trim) {
             Some(note) if !note.is_empty() => format!("{DENIED}: {note}"),
@@ -409,8 +410,8 @@ fn answered(
         // Before the holds go, so `forget` leaves the question alone.
         commands.entity(question).remove::<ApprovalBatch>();
         for row in &batch.rows {
-            if answer.is(&row.id.to_string()) {
-                commands.entity(row.call).try_insert(Approved);
+            if let Some(approved) = approved.filter(|_| answer.is(&row.id.to_string())) {
+                commands.entity(row.call).try_insert(approved);
             } else if let Ok(mut decision) = calls.get_mut(row.call) {
                 decision.decide(Decider::Person, Outcome::refused(why.clone()));
             }

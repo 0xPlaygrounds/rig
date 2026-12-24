@@ -17,6 +17,14 @@ use crate::translate;
 #[cfg(test)]
 mod tests;
 
+#[derive(Resource)]
+struct Client(PhysicalFront);
+
+pub(super) fn install(app: &mut App) {
+    let front = PhysicalFront::claim(app, Surface::Client);
+    app.insert_resource(Client(front));
+}
+
 /// Why a question the client cannot show is closed, for the model.
 const UNSHOWN: &str = "The client cannot show this question. Go on without an answer: make \
                        reasonable assumptions and say what you assumed.";
@@ -198,8 +206,9 @@ pub(super) fn answer_with(commands: &mut Commands, ask: Entity, answer: Option<A
         }
         match answer {
             Some(answer) => {
-                if let Some(mut decision) = world.get_mut::<Decision>(ask) {
-                    decision.decide(Decider::Person, answer.outcome());
+                if world.get_mut::<Decision>(ask).is_some_and(|mut d| d.decide(Decider::Person, answer.outcome())) {
+                    let att = world.resource::<Client>().0.attest(ask);
+                    world.entity_mut(ask).insert(att);
                 }
             }
             None => {

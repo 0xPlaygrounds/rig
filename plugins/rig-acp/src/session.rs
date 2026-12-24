@@ -304,6 +304,7 @@ fn wait_for_open(
 /// Makes this app the session's process: serves ACP on stdio, waits for the
 /// request that opens the session, and names its client's MCP servers.
 pub(crate) fn install(app: &mut App) {
+    questions::install(app);
     let world = app.world();
     let (Some(runtime), Some(wake)) = (
         world.get_resource::<TokioRuntime>(),

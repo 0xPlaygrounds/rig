@@ -48,7 +48,7 @@ use rig_ecs::AppPluginExt;
 use rig_ecs::agent::Notice;
 use rig_ecs::stage::{Decision, Outcome, Settled};
 
-use crate::ask::{Answer, Ask};
+use crate::ask::{Answer, Ask, Attestation, PhysicalOnly, matches_command};
 use crate::host::cli::Cli;
 use crate::main_agent::{CurrentAgentPlugin, ShownAgent};
 use rig_ecs::commands::{CommandRuns, run_chosen};
@@ -295,9 +295,11 @@ pub enum PickPreview {
 /// picks, or with `None` closes it, with [`Pick::person`]; a plugin that
 /// answers a question itself names itself in `by`. The harness carries out
 /// the choice, and the question's record names who answered it.
-#[derive(EntityEvent, Reflect, Clone, Debug)]
-#[reflect(Event, Clone, Debug)]
+#[derive(EntityEvent, Reflect, Debug)]
+#[reflect(Event, Debug)]
 pub struct Pick {
+    #[reflect(ignore)]
+    attestation: Option<Attestation>,
     /// The picker or question.
     pub entity: Entity,
     /// What was chosen, or `None` when it was closed.
@@ -314,12 +316,17 @@ fn person() -> Decider {
 }
 
 impl Pick {
+    pub(crate) fn attested(entity: Entity, chosen: Option<Chosen>, att: Attestation) -> Self {
+        Self { attestation: Some(att), ..Self::person(entity, chosen) }
+    }
+
     /// What the user chose on `entity` through a front.
     pub fn person(entity: Entity, chosen: Option<Chosen>) -> Self {
         Self {
             entity,
             chosen,
             by: Decider::Person,
+            attestation: None,
         }
     }
 }
@@ -414,7 +421,8 @@ fn unshown(picker: &Picker) -> String {
 /// ([`PickItem::parent`]), and triggers [`Picked`] with every item chosen
 /// before despawning the picker; answers a question, a closed one refused.
 fn pick(
-    pick: On<Pick>,
+    mut pick: On<Pick>,
+    rules: Query<(&Name, &PhysicalOnly)>,
     pickers: Query<(&Picker, Option<&Ticked>)>,
     mut asks: Query<(&Ask, &mut Decision), (Without<Outcome>, Without<Settled>)>,
     shown: Res<ShownAgent>,
@@ -435,6 +443,11 @@ fn pick(
         let items = (items.iter())
             .filter_map(|index| picker.items.get(*index))
             .filter(|item| switched_on(item));
+        if !pick.attestation.as_ref().is_some_and(|a| a.verifies(entity))
+            && items.clone().any(|item| rules.iter().any(|(name, rule)| matches_command(name, rule, &item.command)))
+        {
+            return;
+        }
         if let Some(agent) = picker.agent.or(shown.0) {
             for item in items.filter(|item| !item.command.is_empty()) {
                 commands.queue(run_chosen(agent, item.command.clone()));
@@ -469,7 +482,12 @@ fn pick(
         }
         None => Outcome::refused("The user closed the question."),
     };
-    decision.decide(pick.by.clone(), outcome);
+    if !decision.is_decided() {
+        if let Some(att) = pick.attestation.take() {
+            commands.entity(entity).insert(att);
+        }
+        decision.decide(pick.by.clone(), outcome);
+    }
 }
 
 #[cfg(test)]

@@ -156,6 +156,8 @@ impl Plugin for PrintPlugin {
         if !json && !app.runs_front(FRONT) {
             return;
         }
+        let front = PhysicalFront::claim(app, Surface::Client);
+        app.insert_resource(PrintFront(front));
         // Output an app sends elsewhere has no reader of stdout to lose.
         if !json || !app.world().contains_resource::<JsonOut>() {
             app.init_resource::<ExitWhenUnread>();
@@ -344,14 +346,19 @@ pub struct PrintSystems;
 #[derive(Resource)]
 struct Answers(Vec<String>);
 
+#[derive(Resource)]
+struct PrintFront(PhysicalFront);
+
 /// Answers each question with the first of the `--answer` choices it
 /// offers, or refuses it, saying why.
 fn answer(
-    mut asks: Query<(&Ask, &mut Decision), (ReadyToStart, PluginEffects)>,
+    front: Res<PrintFront>,
+    mut commands: Commands,
+    mut asks: Query<(Entity, &Ask, &mut Decision), (ReadyToStart, PluginEffects)>,
     answers: Res<Answers>,
     mut notices: MessageWriter<Notice>,
 ) {
-    for (ask, mut decision) in &mut asks {
+    for (entity, ask, mut decision) in &mut asks {
         if decision.is_decided() {
             continue;
         }
@@ -375,6 +382,7 @@ fn answer(
             notices.write(Notice::warn(None, why.clone()));
             Outcome::refused(why)
         } else {
+            commands.entity(entity).insert(front.0.attest(entity));
             answer.outcome()
         };
         decision.decide(Decider::plugin(ORIGIN), outcome);
@@ -1711,6 +1719,7 @@ enum Request {
 /// What a request needs of the app.
 #[derive(SystemParam)]
 struct Requested<'w, 's> {
+    front: Res<'w, PrintFront>,
     background: BackgroundWork<'w, 's>,
     agents: Query<
         'w,
@@ -1855,6 +1864,7 @@ fn carry_out(requested: &mut Requested, request: Request) -> Result<Option<Value
             if !decision.decide(Decider::Person, answer.outcome()) {
                 return Err("the question was already answered".to_owned());
             }
+            requested.commands.entity(entity).insert(requested.front.0.attest(entity));
         }
         Request::State => return Ok(Some(requested.state())),
     }

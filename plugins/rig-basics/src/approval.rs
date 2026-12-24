@@ -34,7 +34,7 @@ use rig_ecs::stage::{
 use rig_ecs::tools::ToolRequest;
 
 use crate::preview::PreviewSystems;
-use rig_harness::ask::{Answer, Answerers, Ask};
+use rig_harness::ask::{Answer, Answerers, Ask, Attestation, MinProvenance};
 
 /// The choice that lets an effect go on.
 pub const ALLOW: &str = "allow";
@@ -48,6 +48,7 @@ pub const DENY: &str = "deny";
 pub struct NeedsApproval {
     /// Why, by whom.
     pub reasons: Vec<ApprovalReason>,
+    pub provenance: MinProvenance,
 }
 
 /// Why a plugin wants an effect approved.
@@ -64,16 +65,27 @@ impl NeedsApproval {
     /// it has that one:
     /// `commands.entity(call).queue(NeedsApproval::add("guard", "…"))`.
     pub fn add(by: impl Into<String>, text: impl Into<String>) -> impl EntityCommand {
+        Self::request(by, text, MinProvenance::Physical)
+    }
+
+    pub fn add_conversational(by: impl Into<String>, text: impl Into<String>) -> impl EntityCommand {
+        Self::request(by, text, MinProvenance::Any)
+    }
+
+    fn request(by: impl Into<String>, text: impl Into<String>, provenance: MinProvenance) -> impl EntityCommand {
         let reason = ApprovalReason {
             by: by.into(),
             text: text.into(),
         };
         move |mut entity: EntityWorldMut| match entity.get_mut::<Self>() {
-            Some(mut needs) if !needs.reasons.contains(&reason) => needs.reasons.push(reason),
-            Some(_) => {}
+            Some(mut needs) => {
+                if provenance == MinProvenance::Physical { needs.provenance = provenance; }
+                if !needs.reasons.contains(&reason) { needs.reasons.push(reason); }
+            }
             None => {
                 entity.insert(Self {
                     reasons: vec![reason],
+                    provenance,
                 });
             }
         }
@@ -81,9 +93,22 @@ impl NeedsApproval {
 }
 
 /// On an effect the user approved: it is never asked about again.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Debug)]
 #[component(storage = "SparseSet")]
-pub struct Approved;
+pub struct Approved {
+    physical: bool,
+    policy: Option<&'static str>,
+}
+
+impl Approved {
+    pub fn is_physical(&self) -> bool { self.physical && self.policy.is_none() }
+
+    pub fn policy(by: &'static str) -> Self { Self { physical: false, policy: Some(by) } }
+
+    pub fn from_attestation(ask: Entity, att: &Attestation) -> Option<Self> {
+        att.verifies(ask).then_some(Self { physical: true, policy: None })
+    }
+}
 
 /// The harness's asking, in Gate after every gate and preview and before the
 /// kernel's fallback:
@@ -176,7 +201,7 @@ fn ask(
             .choice(DENY, "Deny")
             .choice(ALLOW, "Allow")
             .free_text();
-        let mut asking = commands.spawn((ask, Approving, HoldOf(effect)));
+        let mut asking = commands.spawn((ask, Approving, needs.provenance, HoldOf(effect)));
         if let Some(agent) = agent {
             asking.insert(ForAgent(agent));
         }
@@ -186,14 +211,17 @@ fn ask(
 /// Carries out each answer: the effect is approved, or refused with the
 /// reason typed, and the question lets go of it.
 fn answered(
-    asks: Query<(Entity, &Outcome, &HoldOf), (With<Approving>, Added<Outcome>)>,
+    asks: Query<(Entity, &Outcome, &HoldOf, &MinProvenance, Option<&Attestation>), (With<Approving>, Added<Outcome>)>,
     mut effects: Query<&mut Decision, Without<Ask>>,
     mut commands: Commands,
 ) {
-    for (ask, outcome, &HoldOf(effect)) in &asks {
+    for (ask, outcome, &HoldOf(effect), provenance, att) in &asks {
+        let approved = att.and_then(|a| Approved::from_attestation(ask, a)).or_else(|| {
+            (*provenance == MinProvenance::Any).then_some(Approved::policy("conversation"))
+        });
         match Answer::of(outcome) {
-            Some(answer) if answer.is(ALLOW) => {
-                commands.entity(effect).insert(Approved);
+            Some(answer) if answer.is(ALLOW) && approved.is_some() => {
+                if let Some(approved) = approved { commands.entity(effect).insert(approved); }
             }
             answer => {
                 let reason = answer.and_then(|answer| answer.text);
