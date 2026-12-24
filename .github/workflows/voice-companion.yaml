@@ -25,8 +25,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  voice-and-companion:
-    name: headless / voice + companion + provenance
+  workspace-provenance-guards:
+    name: headless / workspace-provenance-guards
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -37,7 +37,7 @@ jobs:
           alsa: "true"
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
-          key: voice-companion
+          key: voice-companion-workspace-provenance-guards
       - name: Workspace provenance & corpus tests
         run: |
           cargo nextest run --locked \
@@ -45,10 +45,38 @@ jobs:
             -p corpus-ct -p corpus-oc
       - name: xtask source-guards
         run: cargo xtask verify --check source-guards
+  rig-voice:
+    name: headless / rig-voice
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/rust-setup
+        with:
+          components: "clippy"
+          nextest: "true"
+          alsa: "true"
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: voice-companion-rig-voice
+          workspaces: plugins/rig-voice
       - name: rig-voice clippy & headless tests
         run: |
           cargo clippy --manifest-path plugins/rig-voice/Cargo.toml --all-targets --no-deps -- -D warnings
           cargo nextest run --manifest-path plugins/rig-voice/Cargo.toml
+  rig-companion:
+    name: headless / rig-companion
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/rust-setup
+        with:
+          components: "clippy"
+          nextest: "true"
+          alsa: "true"
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: voice-companion-rig-companion
+          workspaces: plugins/rig-companion
       - name: rig-companion pure-ECS clippy & tests (no HUD / no GPU)
         run: |
           cargo clippy --manifest-path plugins/rig-companion/Cargo.toml \

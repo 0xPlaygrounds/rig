@@ -966,9 +966,6 @@ fn briefing(world: &mut World) -> String {
     out.join("\n")
 }
 
-#[cfg(test)]
-mod tests;
-
 fn next_utterance(world: &mut World) -> u64 {
     let mut live = world.resource_mut::<Live>();
     live.utterance += 1;
@@ -1040,3 +1037,6 @@ fn finish_extension(settled: On<Add<Settled>>, calls: Query<(&VoiceCall, &Outcom
         handle.send(Down::Result { id: key.1, output });
     }
 }
+
+#[cfg(test)]
+mod tests;

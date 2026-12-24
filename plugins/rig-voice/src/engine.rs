@@ -924,11 +924,11 @@ where
 }
 
 
-#[cfg(all(test, unix))]
-mod tests;
-
 fn end_call(calls: &mut HashMap<u64, (u64, String)>, reply: u64, call: &str) -> Option<u64> {
     let id = calls.iter().find_map(|(&id, (r, c))| (*r == reply && c == call).then_some(id))?;
     calls.remove(&id);
     Some(id)
 }
+
+#[cfg(all(test, unix))]
+mod tests;
