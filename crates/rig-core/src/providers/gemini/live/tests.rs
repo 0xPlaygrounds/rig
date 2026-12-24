@@ -1169,3 +1169,100 @@ fn turn_events_report_how_a_turn_ended_even_when_it_said_nothing() {
         ]
     );
 }
+
+/// A result that comes between a question and its answer is taken for part of the
+/// question, and never told.
+#[test]
+fn a_result_waits_for_the_answer_to_what_the_person_asked_meanwhile() {
+    let voice = |kind: &str| json!({"voiceActivity": {"type": kind, "audioOffset": "1s"}});
+    let (starts, stops) = (|| voice("ACTIVITY_START"), || voice("ACTIVITY_END"));
+    let done = || content(json!({"turnComplete": true}));
+    let says = || content(json!({"outputTranscription": {"text": "Paris."}}));
+    let results = |bench: &Bench<GeminiLive>| {
+        let sent = bench.sent();
+        let of = |frame: &&Value| frame.get("toolResponse").is_some();
+        sent.iter().filter(of).count()
+    };
+    let called = || {
+        let mut bench = ready();
+        bench.read([starts(), stops(), tool_call_msg("c1"), done()]);
+        bench
+    };
+    let pass = |bench: &mut Bench<GeminiLive>, time: Duration| {
+        bench.clock.advance(time);
+        let _turned = bench.turn();
+    };
+    let second = Duration::from_secs(1);
+
+    let mut bench = called();
+    bench.control(result(1, "c1"));
+    assert_eq!(results(&bench), 1, "nobody asked anything");
+
+    // Given while they speak, before the answer, and during it.
+    for given in 0..3 {
+        let mut bench = called();
+        for (at, event) in [starts(), stops(), says()].into_iter().enumerate() {
+            bench.read([event]);
+            if at == given {
+                bench.control(result(1, "c1"));
+                let again = bench.control(result(1, "c1"));
+                let told = bench.told();
+                let error = LiveError::UnknownCall("c1".into());
+                let refused = LiveEvent::Refused {
+                    command: again,
+                    error,
+                };
+                assert!(told.contains(&refused), "it is taken once: {told:?}");
+            }
+            assert_eq!(results(&bench), 0, "{given} {at}");
+        }
+        bench.read([done()]);
+        assert_eq!(results(&bench), 1, "{given}");
+        let told = bench.told();
+        let queued = |event: &LiveEvent<GeminiLiveEvent>| {
+            let end = CallEnd::Queued;
+            matches!(event, LiveEvent::ToolCallEnded { end: at, .. } if *at == end)
+        };
+        assert_eq!(told.iter().filter(|event| queued(event)).count(), 1);
+    }
+
+    // The end of the reply they speak over does not answer them.
+    let mut bench = called();
+    bench.read([
+        says(),
+        starts(),
+        content(json!({"interrupted": true})),
+        done(),
+    ]);
+    bench.control(result(1, "c1"));
+    assert_eq!(results(&bench), 0);
+
+    // A cough gets no answer.
+    let mut bench = called();
+    bench.read([starts(), stops()]);
+    bench.control(result(1, "c1"));
+    pass(&mut bench, second * 4);
+    assert_eq!(results(&bench), 0);
+    pass(&mut bench, second);
+    assert_eq!(results(&bench), 1);
+
+    // A model that calls a tool waits for this side.
+    let mut bench = called();
+    bench.read([starts(), stops()]);
+    bench.control(result(1, "c1"));
+    bench.read([tool_call_msg("c2")]);
+    assert_eq!(results(&bench), 1);
+    bench.control(result(2, "c2"));
+    assert_eq!(results(&bench), 2);
+
+    // One the provider withdraws meanwhile is not sent.
+    let mut bench = called();
+    bench.read([starts(), stops()]);
+    bench.control(result(1, "c1"));
+    bench.read([
+        json!({"toolCallCancellation": {"ids": ["c1"]}}),
+        says(),
+        done(),
+    ]);
+    assert_eq!(results(&bench), 0);
+}

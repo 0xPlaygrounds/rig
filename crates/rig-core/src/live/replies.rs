@@ -605,6 +605,11 @@ impl Replies {
         self.tracked(id).is_some()
     }
 
+    /// Whether the call of the id `id` was given its result, which waits to be sent.
+    pub(crate) fn given(&self, id: &str) -> bool {
+        matches!(self.tracked(id), Some(Owed::Given(_)))
+    }
+
     /// Whether a backend call of the id `id` still waits for its result.
     pub(crate) fn awaits_backend(&self, id: &str) -> bool {
         matches!(self.tracked(id), Some(Owed::Backend))

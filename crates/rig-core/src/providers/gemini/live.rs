@@ -219,6 +219,25 @@ impl SetupPhase {
     }
 }
 
+/// How long a result waits for the answer to something the person said, once they
+/// stopped: a cough gets none.
+const UNANSWERED: Duration = Duration::from_secs(5);
+
+/// How long it waits for them to stop, in case that is never told.
+const UNSTOPPED: Duration = Duration::from_secs(30);
+
+/// What the person said that the model has not answered yet. Models from 3.8 on tell of
+/// it (`voiceActivity`), and take a tool's result that comes meanwhile for a part of it.
+#[derive(Clone, Copy)]
+enum Question {
+    /// They speak. It is taken to be over at this time.
+    Spoken(Duration),
+    /// They stopped, and nothing answers yet. Nothing will from this time on.
+    Asked(Duration),
+    /// The model answers.
+    Answered,
+}
+
 /// What the app chose, which a reconnect keeps.
 #[derive(Clone, Default)]
 struct Config {
@@ -248,6 +267,9 @@ pub struct GeminiLive {
     last_resumption_handle: Option<String>,
     pre_roll_buf: VecDeque<u8>,
     last_activity: Option<Duration>,
+    question: Option<Question>,
+    /// The results that wait for its answer: the calls of each message, and its text.
+    held: Vec<(Vec<String>, String)>,
     /// The model the setup named on the wire, once it was sent.
     model: String,
     replies: Replies,
@@ -268,6 +290,8 @@ impl GeminiLive {
             last_resumption_handle: None,
             pre_roll_buf: VecDeque::new(),
             last_activity: None,
+            question: None,
+            held: Vec::new(),
             model: String::new(),
             replies: Replies::new(AudioFormat::PCM_24K),
         }
@@ -652,7 +676,15 @@ struct GeminiFrame<'a> {
     usage_metadata: OptObj<GeminiUsage>,
     session_resumption_update: OptObj<GeminiResumptionUpdate<'a>>,
     go_away: OptObj<GeminiGoAway<'a>>,
+    voice_activity: OptObj<GeminiVoiceActivity<'a>>,
     error: OptObj<GeminiError<'a>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct GeminiVoiceActivity<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: OptStr<'a>,
 }
 
 #[derive(Default, Deserialize)]
@@ -993,8 +1025,7 @@ impl Machine for GeminiLive {
     }
 
     fn deadline(&self) -> Option<Duration> {
-        let limit = self.config.silent_timeout?;
-        Some(self.last_activity?.saturating_add(limit))
+        self.stalls().into_iter().chain(self.unanswered()).min()
     }
 }
 
@@ -1016,6 +1047,45 @@ impl GeminiLive {
             self.send_setup(out)?;
         }
         Ok(true)
+    }
+
+    /// When the provider will have been silent for too long.
+    fn stalls(&self) -> Option<Duration> {
+        Some(
+            self.last_activity?
+                .saturating_add(self.config.silent_timeout?),
+        )
+    }
+
+    /// When a held result waits for an answer no longer.
+    fn unanswered(&self) -> Option<Duration> {
+        match self.question {
+            Some(Question::Spoken(until) | Question::Asked(until)) if !self.held.is_empty() => {
+                Some(until)
+            }
+            _ => None,
+        }
+    }
+
+    /// Nothing the person said is unanswered: send what waited for that.
+    fn settled(
+        &mut self,
+        out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
+    ) -> Result<(), ProviderError> {
+        self.question = None;
+        for (mut calls, frame) in std::mem::take(&mut self.held) {
+            // The provider withdrew the others meanwhile.
+            let of_this = !calls.is_empty();
+            calls.retain(|call| self.replies.given(call));
+            if of_this && calls.is_empty() {
+                continue;
+            }
+            out.send(LiveLane::Control, frame)?;
+            for call in calls {
+                self.replies.queued(&call, out)?;
+            }
+        }
+        Ok(())
     }
 
     fn advance(
@@ -1077,8 +1147,11 @@ impl GeminiLive {
             }
             Input::Failed(error) => return self.replies.link_end(Err(error), out),
             Input::Tick => {
+                if self.unanswered().is_some_and(|at| now >= at) {
+                    self.settled(out)?;
+                }
                 if let Some(limit) = self.config.silent_timeout
-                    && Machine::deadline(self).is_some_and(|at| now >= at)
+                    && self.stalls().is_some_and(|at| now >= at)
                 {
                     let timeout_err = LiveError::abnormal("silent timeout");
                     self.replies.close(CallClosed::Session(timeout_err), out)?;
@@ -1199,8 +1272,22 @@ impl GeminiLive {
             out.emit(LiveEvent::Native(GeminiLiveEvent::GoAway { time_left }))?;
         }
 
+        // It is no event of the session, so where they are asked for it is told as raw.
+        match event
+            .voice_activity
+            .0
+            .as_ref()
+            .map(|voice| voice.kind.as_str())
+        {
+            Some("ACTIVITY_START") => self.question = Some(Question::Spoken(now + UNSTOPPED)),
+            Some("ACTIVITY_END") => self.question = Some(Question::Asked(now + UNANSWERED)),
+            _ => {}
+        }
+
         if let Some(tool_call) = event.tool_call.0 {
             recognized = true;
+            // The model waits for this side now.
+            self.settled(out)?;
             // Skip repeats and calls that name no tool before opening a reply
             // or mutating `Replies`: neither can be answered.
             let capacity = self.replies.remaining_call_capacity();
@@ -1286,6 +1373,10 @@ impl GeminiLive {
                 self.turn_event(GeminiLiveEvent::HeardFinished, out)?;
             }
         }
+        let speaks = content.model_turn.0.is_some() || content.output_transcription.0.is_some();
+        if speaks && matches!(self.question, Some(Question::Asked(_))) {
+            self.question = Some(Question::Answered);
+        }
         if let Some(turn) = content.model_turn.0 {
             for part in turn.parts.as_slice().iter().filter_map(|p| p.0.as_ref()) {
                 if let Some(data) = part.inline_data.0.as_ref().and_then(|d| d.data.as_option())
@@ -1349,6 +1440,9 @@ impl GeminiLive {
             };
             self.replies.provider_end(reply, status, false, out)?;
         }
+        if content.turn_complete.0 && matches!(self.question, Some(Question::Answered)) {
+            self.settled(out)?;
+        }
         Ok(ControlFlow::Continue(()))
     }
 
@@ -1403,13 +1497,24 @@ impl GeminiLive {
                 scheduling: result.scheduling,
             });
         }
-        send(
-            out,
-            ClientFrame::ToolResponse(ToolResponse { function_responses }),
-        )?;
-        for call in calls {
-            self.replies.queued(call, out)?;
+        let frame = ClientFrame::ToolResponse(ToolResponse { function_responses });
+        if self.question.is_none() {
+            send(out, frame)?;
+            for call in calls {
+                self.replies.queued(call, out)?;
+            }
+            return Ok(());
         }
+        let frame = serde_json::to_string(&frame).map_err(EncodeError::request);
+        let frame = frame.map_err(ProviderError::from)?;
+        for result in results {
+            if let GeminiCall::Waiting { reply, call } = &result.call {
+                self.replies.answer(*reply, call, result.output.clone())?;
+            }
+        }
+        // One for a call of another connection waits with no call of this one.
+        self.held
+            .push((calls.into_iter().cloned().collect(), frame));
         Ok(())
     }
 
