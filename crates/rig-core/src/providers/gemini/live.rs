@@ -547,7 +547,8 @@ impl GeminiLive {
         let refused = |err: SetupError| ProviderError::request(err.to_string());
         let model = format_gemini_model_name(&setup.model).map_err(refused)?;
         let mut instructions = Cow::Borrowed(setup.instructions.as_str());
-        if self.resume.is_none() && forgets_turns(&model) {
+        // A session that is resumed goes by the instructions it is resumed with.
+        if forgets_turns(&model) {
             let turns = history_turns(&setup.history).map_err(refused)?;
             if !turns.is_empty() {
                 let turns = serde_json::to_string(&turns)

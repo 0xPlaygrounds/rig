@@ -1169,7 +1169,7 @@ fn a_model_that_forgets_turns_is_told_of_them_in_its_instructions() {
             let told = text(first, "/setup/systemInstruction/parts/0/text");
             assert!(told.starts_with("Be brief."), "{told}");
             let knows = told.contains("lucky number is twelve") && told.contains("saved");
-            assert_eq!(knows, forgets && !resumes, "{model} {resumes}: {told}");
+            assert_eq!(knows, forgets, "{model} {resumes}: {told}");
             let turns = sent
                 .iter()
                 .any(|frame| frame.get("clientContent").is_some());
