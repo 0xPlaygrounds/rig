@@ -221,6 +221,8 @@ impl HoldMachine {
         matches!(self.phase, HoldPhase::Held { deadline_ms, .. } if now_ms >= deadline_ms)
     }
 
+    // Why a release failed changes nothing: what is held is then unknown.
+    #[allow(clippy::result_unit_err)]
     pub fn release_all<F: FnMut(&[String], &[u8]) -> Result<(), ()>>(
         &mut self,
         mut release_fn: F,
