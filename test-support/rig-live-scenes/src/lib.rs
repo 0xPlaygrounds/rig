@@ -75,7 +75,7 @@ pub enum Step {
     Came(Duration),
     /// The person heard this much of the latest reply.
     Heard(Duration),
-    /// The reply the person speaks over is cut: at once, or once the provider told
+    /// The reply the person speaks over is cut, or the latest where they do not: at once, or once the provider told
     /// that it hears them.
     Cut {
         /// Wait for the provider.
@@ -355,7 +355,11 @@ impl Caller {
                 }
                 Step::Cut { once_heard: true } if !self.heard => return None,
                 Step::Cut { .. } => {
-                    let reply = self.before;
+                    let latest = self.replies.keys().next_back().copied();
+                    let reply = match self.before {
+                        0 => latest.unwrap_or(0),
+                        before => before,
+                    };
                     // A player knows its place by the frames it has played.
                     let heard = self.playback.heard(now, reply);
                     let frames = heard.as_millis() / FRAME.as_millis();

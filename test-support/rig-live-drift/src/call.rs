@@ -58,20 +58,25 @@ fn steps(scene: Scene, once_heard: bool, refused: &[&'static str]) -> Vec<Step> 
         }
         Scene::Written => {
             let written = Step::Write("What is seven plus five? Answer in one word.");
+            // Some providers would answer it only once they have told the whole story.
+            let cut = Step::Cut { once_heard: false };
             let told = vec![Step::Told(&["12", "twelve"]), Step::Close];
-            vec![settled, story(), came(), vec![written], told]
+            vec![settled, story(), came(), vec![cut, written], told]
         }
-        Scene::LateInterruption => {
-            // "Count slowly from one to twenty."
-            let count = say(include_bytes!("../clips/count.wav"));
-            let asks = [
-                vec![Step::Heard(Duration::from_millis(1_500))],
-                say_now(SUM),
-            ]
-            .concat();
-            let cut = vec![Step::Cut { once_heard }];
+        Scene::Noted => {
+            // "What is my lucky number?"
+            let lucky = say(include_bytes!("../clips/lucky.wav"));
+            let noted = vec![Step::Ask(NOTES), Step::Pause(Duration::from_secs(1))];
             let told = vec![Step::Told(&["12", "twelve"]), Step::Close];
-            vec![settled, count, asks, cut, told]
+            vec![
+                settled,
+                story(),
+                came(),
+                noted,
+                lucky,
+                vec![Step::Cut { once_heard }],
+                told,
+            ]
         }
         Scene::Tool => {
             let wait = Step::Pause(Duration::from_secs(6));
@@ -127,6 +132,11 @@ fn steps(scene: Scene, once_heard: bool, refused: &[&'static str]) -> Vec<Step> 
     };
     parts.concat()
 }
+
+/// The act that gives the provider [`NOTE`].
+const NOTES: &str = "notes a fact";
+/// What the application tells the model in the middle of a call.
+pub const NOTE: &str = "My lucky number is twelve.";
 
 const CAPITAL: &[u8] = include_bytes!("../clips/capital.wav");
 const SUM: &[u8] = include_bytes!("../clips/sum.wav");
@@ -185,6 +195,8 @@ pub struct Subject<M: Voice> {
     pub dial: Request<NoBody>,
     /// The provider reports the person's speech, so a cut waits for it.
     pub hears_the_person: bool,
+    /// What gives it [`NOTE`] without asking for an answer.
+    pub note: LiveControl<M::NativeControl>,
     /// The commands it refuses, by name.
     pub refusals: Vec<(&'static str, LiveControl<M::NativeControl>)>,
 }
@@ -322,8 +334,9 @@ where
                     continue;
                 }
                 Act::Ask(name) => {
-                    let mut refusals = subject.refusals.iter();
-                    let command = refusals.find(|(of, _)| *of == name);
+                    let notes = (NOTES, subject.note.clone());
+                    let mut commands = subject.refusals.iter().chain([&notes]);
+                    let command = commands.find(|(of, _)| *of == name);
                     (name, command.map(|(_, command)| command.clone()))
                 }
                 Act::Cut { .. } => ("cuts", next.control()),

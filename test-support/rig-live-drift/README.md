@@ -6,7 +6,7 @@ Checks the fakes of [`rig-live-fakes`](../rig-live-fakes) against the real provi
 OPENAI_API_KEY=… GEMINI_API_KEY=… cargo run -p rig-live-drift
 ```
 
-One application plays seven short calls (a question, an interruption, a slow tool, a question while a tool runs, refused commands, a hangup
+One application plays twelve short calls (`Scene` in `rig-live-fakes/src/calls.rs`: questions, interruptions, tools, refused commands, a hangup
 and a model that does not exist) through Rig's own machines. Its other side is a fake of
 `rig_live_fakes::calls`, and then the provider itself, several times. The check fails where:
 

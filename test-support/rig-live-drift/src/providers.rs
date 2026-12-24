@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use rig_core::completion::ToolDefinition;
-use rig_core::live::{LiveControl, LiveSetup};
+use rig_core::live::{HistoryItem, LiveControl, LiveSetup};
 use rig_core::providers::gemini::GeminiConfig;
-use rig_core::providers::gemini::live::GeminiLive;
+use rig_core::providers::gemini::live::{GeminiLive, GeminiLiveControl};
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::providers::openai::gpt_live::{ContextChannel, GptLive, GptLiveControl};
 use rig_core::providers::openai::realtime::{
@@ -16,7 +16,7 @@ use rig_live_fakes::calls::{Moment, Provider, Scene};
 use rig_live_fakes::{Clock, Fake, Script};
 use serde_json::json;
 
-use crate::call::{Call, Subject, play};
+use crate::call::{Call, NOTE, Subject, play};
 
 fn setup(model: &str) -> Result<LiveSetup> {
     let city =
@@ -36,6 +36,10 @@ fn realtime(config: &OpenAIConfig, model: &str, bound: Duration) -> Result<Subje
         machine: Realtime::new(setup(model)?).with_reply_timeout(bound),
         dial: config.realtime_socket(model)?,
         hears_the_person: true,
+        note: LiveControl::Native(RealtimeControl::Append(ConversationItem::Message {
+            role: MessageRole::User,
+            content: vec![MessageContent::InputText { text: NOTE.into() }],
+        })),
         refusals: vec![
             (
                 "sends a malformed item",
@@ -68,6 +72,11 @@ fn gpt_live(config: &OpenAIConfig, model: &str, bound: Duration) -> Result<Subje
         machine: GptLive::new(setup).with_silent_timeout(bound),
         dial: config.live_socket()?,
         hears_the_person: false,
+        note: LiveControl::Native(GptLiveControl::Context {
+            channel: ContextChannel::Thinking,
+            text: NOTE.into(),
+            about: None,
+        }),
         refusals: vec![
             (
                 "removes no item",
@@ -94,6 +103,9 @@ fn gemini(config: &GeminiConfig, model: &str, bound: Duration) -> Result<Subject
         machine: GeminiLive::new(setup(model)?).with_silent_timeout(bound),
         dial: config.live_socket()?,
         hears_the_person: true,
+        note: LiveControl::Native(GeminiLiveControl::Append(vec![HistoryItem::Person(
+            NOTE.into(),
+        )])),
         refusals: Vec::new(),
     })
 }
@@ -185,10 +197,10 @@ impl Model {
                 Some("it refuses no command")
             }
             (Scene::TwoTools, _) if !both => Some("it calls one tool at a time"),
-            (Scene::Written, Provider::GptLive) => Some("it takes no text"),
-            (Scene::LateInterruption, Provider::GptLive) => {
-                Some("it speaks no faster than it is heard")
+            (Scene::Noted, Provider::Gemini25) => {
+                Some("it makes no use of what it is told in the middle of a call")
             }
+            (Scene::Written, Provider::GptLive) => Some("it takes no text"),
             _ => None,
         }
     }
