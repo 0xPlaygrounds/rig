@@ -31,8 +31,9 @@ Two commands read calls and make none:
 - `show FILE...` prints a call as people read it: who said what, and what happened when.
 - `compare DIR DIR` puts the calls of two versions of Rig side by side. It gives `k of n` with a 95% interval for
   each case, what went wrong in each call, and whether the difference is more than luck, however many cases are
-  looked at. Make both sets at the same time, one with each version, and with enough `--runs`: 5 against 5 only
-  shows a difference of all to none, and telling 90% from 80% takes about 200 of each.
+  looked at. Make both sets at the same time, one with each version, and with enough `--runs`: 5 against 5 shows
+  no less than a difference of all to none, and that only where few cases are compared. Telling 90% from 80% takes
+  about 200 of each.
 
 When it finds drift, the provider is right. Change `rig-live-fakes/src/calls.rs`, and replay. Where Rig itself does
 the wrong thing on the changed fake, that is a bug in Rig.

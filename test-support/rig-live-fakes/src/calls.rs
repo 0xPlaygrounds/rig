@@ -227,7 +227,7 @@ impl Realtime {
                     .expect(json!({"type": "response.cancel"}))
                     .expect(json!({"type": "conversation.item.create",
                         "item": {"type": "message", "role": "user"}}))
-                    .send(self.said(1, "cancelled", "item_q1"))
+                    .send(self.said(1, "client_cancelled", "item_q1"))
                     .send(Self::item(item, json!("item_a1")));
                 let taken = Self::truncates(cut, 1)
                     .expect(json!({"type": "response.create"}))
@@ -299,7 +299,8 @@ impl Realtime {
                     .speaks(Self::asks(ready), 1, "item_q1")
                     .expect(json!({"type": "conversation.item.create",
                         "item": {"type": "message", "role": "user"}}))
-                    .send(Self::item(item, json!("item_a1")));
+                    .send(Self::item(item, json!("item_a1")))
+                    .send([self.says(1)]);
                 let cut = self.interrupted(noted, 1);
                 self.answers(Self::heard(cut, 2, json!("item_n")), 2, "item_q2")
             }
@@ -434,9 +435,11 @@ impl Realtime {
     }
 
     fn response(kind: &str, turn: u32, status: &str, output: &Value) -> Value {
-        let details = match status {
-            "cancelled" => json!({"type": "cancelled", "reason": "turn_detected"}),
-            _ => Value::Null,
+        let cancelled = |why: &str| ("cancelled", json!({"type": "cancelled", "reason": why}));
+        let (status, details) = match status {
+            "cancelled" => cancelled("turn_detected"),
+            "client_cancelled" => cancelled("client_cancelled"),
+            status => (status, Value::Null),
         };
         json!({"type": kind, "response": {"object": "realtime.response",
             "id": format!("resp_{turn}"), "conversation_id": "conv_1", "status": status,
@@ -495,7 +498,7 @@ impl Realtime {
     fn said(&self, turn: u32, status: &str, before: &str) -> [Value; 6] {
         let (response, id) = (format!("resp_{turn}"), format!("item_a{turn}"));
         let item = match status {
-            "cancelled" => "incomplete",
+            "cancelled" | "client_cancelled" => "incomplete",
             status => status,
         };
         let part = json!([{"type": "output_audio", "transcript": ANSWER}]);
@@ -692,6 +695,7 @@ fn gpt_live(scene: Scene) -> Script {
                 .send([
                     json!({"type": "session.thinking.appended", "client_event_id": "c-1",
                     "start_ms": 5_600, "end_ms": 5_800}),
+                    said("output", 5_800, " There is more."),
                 ]);
             answers(interrupted(noted, 6_800), 9_600)
         }
@@ -907,8 +911,10 @@ fn gemini(scene: Scene, newer: bool) -> Script {
             answers(called)
         }
         Scene::Noted => {
-            let noted = speaks(asks(ready, true));
-            let noted = noted.ignore(json!({"clientContent": {"turnComplete": false}}));
+            let words = content(json!({"outputTranscription": {"text": " There is more."}}));
+            let noted = speaks(asks(ready, true))
+                .expect(json!({"clientContent": {"turnComplete": false}}))
+                .send([words]);
             answers(stops(interrupted(noted)))
         }
         Scene::Tool => {

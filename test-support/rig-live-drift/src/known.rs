@@ -31,6 +31,18 @@ pub const KNOWN: &[Known] = &[
         says: "/item/phase = ",
         reason: "a story that is just begun is as often commentary as an answer",
     },
+    Known {
+        model: "gpt-realtime-mini",
+        scenes: &[Scene::Hangup],
+        says: "only the fake: conversation.item.input_audio_transcription.completed",
+        reason: "the call may be over before it has written down the question",
+    },
+    Known {
+        model: "gemini-3.8",
+        scenes: &[Scene::TwoInterruptions],
+        says: "the fake lacks: generationComplete after \"speaks\"",
+        reason: "it has often made all of a short answer before the person speaks over it",
+    },
 ];
 
 /// The entry that explains `drift` of the fake of `model` in `scene`.
