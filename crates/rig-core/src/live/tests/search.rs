@@ -992,3 +992,39 @@ fn gemini_keeps_every_law_in_calls_nobody_thought_of() {
 fn gpt_live_keeps_every_law_in_calls_nobody_thought_of() {
     search::<GptLivePeer>();
 }
+
+/// Calls that once went wrong, the shortest of each.
+#[test]
+fn calls_that_once_failed_keep_every_law() {
+    use Op::{Batch, Give, Pass, Speak, Write};
+    let realtime: [&[Op]; 3] = [
+        // Text written during a reply, which the next question's answer answers too.
+        &[Speak(9, 0), Pass(16), Write(0), Pass(2), Speak(20, 0)],
+        // A request for a reply that crosses the provider's own.
+        &[Speak(19, 2), Pass(19), Write(0), Pass(5), Speak(1, 0)],
+        // Two texts at once: a reply to the first does not answer the second.
+        &[Write(0), Write(0)],
+    ];
+    let gemini: [&[Op]; 2] = [
+        // One result of an earlier reply waits for a tool that never ends.
+        &[
+            Speak(1, 2),
+            Pass(12),
+            Give(0),
+            Speak(1, 1),
+            Pass(20),
+            Give(1),
+        ],
+        // The app sends one of two results on its own while the person speaks.
+        &[Speak(1, 2), Pass(12), Speak(9, 0), Pass(2), Batch(0)],
+    ];
+    let realtime = realtime.map(|ops| (ops, play::<RealtimePeer>(ops)));
+    let gemini = gemini.map(|ops| (ops, play::<GeminiPeer>(ops)));
+    let mut report = String::new();
+    for (ops, why) in realtime.into_iter().chain(gemini) {
+        if let Some(why) = why {
+            let _ = writeln!(report, "{ops:?}\n  {why}");
+        }
+    }
+    assert!(report.is_empty(), "{report}");
+}

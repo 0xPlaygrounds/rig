@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use crate::live::{
     Activity, CallClosed, CallEnd, CommandId, ErrorClass, LiveControl, LiveError, LiveEvent,
-    ReplyStatus, UtteranceClose,
+    ReplyEndReason, ReplyStatus, UtteranceClose,
 };
 
 /// What the application asked of the session.
@@ -233,6 +233,13 @@ const FRAME: Duration = Duration::from_millis(100);
 /// The longest a person who asked something waits for a sound.
 const DEAD_AIR: Duration = Duration::from_secs(10);
 
+/// The longest a result that waits for nothing but the person stays here, once nobody
+/// speaks: a machine may wait thirty seconds for the end of speech, and five for an answer.
+const HELD: Duration = Duration::from_secs(40);
+
+/// How long before a reply something may be asked that the reply did not know of.
+const CROSSES: Duration = Duration::from_secs(1);
+
 /// What came before the fact a law reads.
 #[derive(Default)]
 struct Seen {
@@ -246,6 +253,16 @@ struct Seen {
     owed: Option<Duration>,
     /// The person speaks, or has left.
     speaks: bool,
+    /// Something was asked that no reply that began can have answered.
+    asks: bool,
+    /// When the application last wrote or gave a result.
+    wrote: Option<Duration>,
+    /// The latest reply ended where its provider said so, and was not cut.
+    said: bool,
+    /// The results the application gave, and when.
+    given: BTreeMap<(u64, String), Duration>,
+    /// When anybody last spoke, or a reply began or ended.
+    stirred: Duration,
     ready: bool,
     /// Each reply that began, and whether it is still open.
     replies: BTreeMap<u64, bool>,
@@ -324,6 +341,56 @@ impl Seen {
         (waits && heard && !self.speaks).then(|| playback.ends())
     }
 
+    /// A result that was given and has not gone, though nothing holds it.
+    fn stuck(&self) -> Option<&(u64, String)> {
+        let open = |call: &(u64, String)| matches!(self.calls.get(call), Some(None));
+        let waits = |reply: u64| {
+            let mut calls = self.calls.iter().filter(|((of, _), _)| *of == reply);
+            calls.any(|(call, end)| end.is_none() && !self.given.contains_key(call))
+        };
+        let late = |at: Duration| self.now.saturating_sub(at.max(self.stirred)) > HELD;
+        let mut given = self.given.iter();
+        let stuck = given.find(|(call, at)| open(call) && late(**at) && !waits(call.0));
+        stuck.map(|(call, _)| call)
+    }
+
+    /// Follows what is asked and what may answer it.
+    fn follow(&mut self, fact: &Fact) {
+        match fact {
+            Fact::Asked(_, Asked::ToolResult(reply, call)) => {
+                self.given.insert((*reply, call.clone()), self.now);
+            }
+            Fact::Asked(_, Asked::Text | Asked::Native(_))
+            | Fact::Told(LiveEvent::ToolCallEnded { .. }) => {
+                (self.asks, self.wrote) = (true, Some(self.now));
+            }
+            Fact::Told(LiveEvent::ReplyStarted { .. }) => {
+                let crossed = |at: Duration| self.now.saturating_sub(at) < CROSSES;
+                self.asks = self.wrote.is_some_and(crossed);
+                self.said = false;
+            }
+            Fact::Told(LiveEvent::ReplyEnded { status, why, .. }) => {
+                self.said = *status == ReplyStatus::Completed && *why == ReplyEndReason::Provider;
+            }
+            Fact::Person(_) | Fact::Told(LiveEvent::PersonStarted { .. }) => self.asks = true,
+            _ => {}
+        }
+        if matches!(
+            fact,
+            Fact::Person(_)
+                | Fact::Marked(_)
+                | Fact::Told(
+                    LiveEvent::PersonStarted { .. }
+                        | LiveEvent::PersonStopped
+                        | LiveEvent::ReplyStarted { .. }
+                        | LiveEvent::ReplyEnded { .. }
+                        | LiveEvent::Audio(_)
+                )
+        ) {
+            self.stirred = self.now;
+        }
+    }
+
     /// Follows who waits for whom.
     fn wait(&mut self, fact: &Fact) {
         self.owed = match fact {
@@ -349,6 +416,7 @@ impl Seen {
 
     fn take(&mut self, fact: &Fact) {
         self.wait(fact);
+        self.follow(fact);
         match fact {
             Fact::Person(Person::Listens) => self.playback = Some(Playback::default()),
             Fact::Person(what) => self.speaks = *what != Person::Asked,
@@ -545,6 +613,32 @@ pub const LAWS: &[Law] = &[
                 Err(format!("silence since {since:?}"))
             }
             (Some(_), Some(_)) => Ok(matches!(fact, Fact::Told(LiveEvent::Audio(_)))),
+            _ => Ok(false),
+        },
+    },
+    Law {
+        id: "answers-once",
+        says: "A reply that was said to its end is followed by another only where something was \
+            asked after it began",
+        reads: |seen, fact| match fact {
+            Fact::Told(LiveEvent::ReplyStarted { reply }) if seen.playback.is_some() => {
+                match seen.said && !seen.asks {
+                    true => Err(format!("reply {reply} answers nothing new")),
+                    false => Ok(seen.said),
+                }
+            }
+            _ => Ok(false),
+        },
+    },
+    Law {
+        id: "result-goes",
+        says: "A tool's result goes once nobody speaks, unless its reply waits for another",
+        reads: |seen, fact| match (seen.stuck(), fact) {
+            (Some((_, call)), _) if !seen.ending => Err(format!("the result of {call} never went")),
+            (_, Fact::Told(LiveEvent::ToolCallEnded { reply, call, end })) => {
+                let given = seen.given.contains_key(&(*reply, call.clone()));
+                Ok(given && *end == CallEnd::Queued)
+            }
             _ => Ok(false),
         },
     },

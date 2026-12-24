@@ -87,6 +87,9 @@ fn good() -> Vec<Fact> {
         Ask(id(2), Asked::ToolResult(2, "c".into())),
         Told(call_ended(CallEnd::Queued)),
         Told(ended(2, ReplyStatus::Completed)),
+        Ask(id(5), Asked::Text),
+        Told(LiveEvent::ReplyStarted { reply: 3 }),
+        Told(ended(3, ReplyStatus::Completed)),
         Ask(id(3), Asked::Native("Mute".into())),
         Told(refused),
         Ask(id(4), Asked::Native("CloseWithReceipt".into())),
@@ -172,7 +175,7 @@ fn each_law_catches_its_mistake() {
         (
             "reply-closes",
             "a number is left out",
-            put(end, Told(LiveEvent::ReplyStarted { reply: 4 })),
+            put(end, Told(LiveEvent::ReplyStarted { reply: 5 })),
         ),
         (
             "reply-closes",
@@ -334,6 +337,30 @@ fn answered() -> Vec<(u64, Fact)> {
     ]
 }
 
+/// A result may wait for as long as another tool of its reply, or the person, takes.
+#[test]
+fn a_result_that_waits_for_something_is_not_stuck() {
+    use Fact::{Asked as Ask, Told};
+    let call = |of: &str| {
+        let tool = LiveEvent::ToolCall {
+            reply: 1,
+            call: of.into(),
+            name: "weather".into(),
+            arguments: String::new(),
+        };
+        (500, Told(tool))
+    };
+    let given = (600, Ask(id(1), Asked::ToolResult(1, "c".into())));
+    let left = |at| (at, Fact::Person(Person::HangsUp));
+    let ended = (600, Told(ended(1, ReplyStatus::Completed)));
+    let two = vec![call("c"), call("d"), ended.clone(), given.clone()];
+    let other = [answered(), two, vec![left(90_000)]].concat();
+    assert!(broken_at(other).is_empty());
+    let speaks = vec![(30_000, Fact::Person(Person::Speaks)), left(69_000)];
+    let one = vec![call("c"), ended, given];
+    assert!(broken_at([answered(), one, speaks].concat()).is_empty());
+}
+
 /// The mistakes that only show in what the person heard, and when.
 fn heard_mistakes() -> Vec<(&'static str, &'static str, Vec<(u64, Fact)>)> {
     use Fact::{Asked as Ask, Told};
@@ -393,10 +420,29 @@ fn heard_mistakes() -> Vec<(&'static str, &'static str, Vec<(u64, Fact)>)> {
             // The tool itself may take as long as it likes.
             and(vec![
                 (500, Told(tool)),
-                completed,
+                completed.clone(),
                 (30_000, Told(queued)),
                 quiet(40_001),
             ])
+        }),
+        (
+            "answers-once",
+            "a question is answered again",
+            and(vec![
+                completed.clone(),
+                (3_000, Told(LiveEvent::ReplyStarted { reply: 2 })),
+                (3_000, Told(ended(2, ReplyStatus::Completed))),
+            ]),
+        ),
+        ("result-goes", "a result is given and kept", {
+            let tool = LiveEvent::ToolCall {
+                reply: 1,
+                call: "c".into(),
+                name: "weather".into(),
+                arguments: String::new(),
+            };
+            let given = (600, Ask(id(1), Asked::ToolResult(1, "c".into())));
+            and(vec![(500, Told(tool)), completed, given, left(40_700)])
         }),
     ]
 }
