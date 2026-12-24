@@ -70,6 +70,12 @@ pub enum ScriptError {
         expected: Value,
         actual: Value,
     },
+    #[error("step {step}: listening for {expected}, got {actual}")]
+    Unheard {
+        step: usize,
+        expected: &'static str,
+        actual: Value,
+    },
     #[error("step {step}: connection {conn} sent an invalid frame ({reason}): {actual}")]
     Invalid {
         step: usize,
@@ -313,6 +319,8 @@ pub(crate) struct Engine {
     conns: HashMap<usize, Out>,
     pending: VecDeque<Frame>,
     current: Option<usize>,
+    /// The step in progress listens to the microphone.
+    hearing: bool,
     /// Sockets a `close` step closed, whose endings answer that close.
     closed: HashSet<usize>,
     /// Dialed sockets, aborted with the engine.
@@ -332,6 +340,7 @@ impl Engine {
             conns: HashMap::new(),
             pending: VecDeque::new(),
             current: None,
+            hearing: false,
             closed: HashSet::new(),
             sockets: JoinSet::new(),
         }
@@ -427,6 +436,12 @@ impl Engine {
                 self.current = Some(frame.conn);
                 Ok(())
             }
+            Step::Hear { speech } => {
+                self.hearing = true;
+                let heard = self.hear(step, *speech).await;
+                self.hearing = false;
+                heard
+            }
             Step::Send(event) => self.send(step, event.clone()).await,
             Step::Respond { status, body } => {
                 let (conn, tx) = self.http(step)?;
@@ -462,6 +477,31 @@ impl Engine {
                     .spawn(net::run_socket(ws, conn, self.shared.clone(), rx));
                 self.current = Some(conn);
                 Ok(())
+            }
+        }
+    }
+
+    /// Takes frames in until one of the microphone is speech, or silence.
+    async fn hear(&mut self, step: usize, speech: bool) -> Result<(), ScriptError> {
+        loop {
+            let frame = self.next(step).await?;
+            let sounds = match frame.kind {
+                FrameKind::Sent => self.shared.protocol.sounds(&frame.value),
+                FrameKind::Open | FrameKind::Close => None,
+            };
+            match sounds {
+                Some(sounds) if sounds == speech => {
+                    self.current = Some(frame.conn);
+                    return Ok(());
+                }
+                Some(_) => {}
+                None => {
+                    return Err(ScriptError::Unheard {
+                        step,
+                        expected: if speech { "speech" } else { "silence" },
+                        actual: frame.value,
+                    });
+                }
             }
         }
     }
@@ -550,7 +590,8 @@ impl Engine {
             });
         }
         let answer = end && self.closed.contains(&conn);
-        let ignored = !end && self.script.ignores(&frame.value);
+        let microphone = self.hearing && self.shared.protocol.sounds(&frame.value).is_some();
+        let ignored = !end && !microphone && self.script.ignores(&frame.value);
         Ok((!answer && !ignored).then_some(frame))
     }
 

@@ -1,0 +1,37 @@
+//! Differences between a fake and its provider that are left as they are.
+
+use rig_live_fakes::calls::Scene;
+
+use crate::compare::Drift;
+use crate::providers::Model;
+
+/// One difference, and why the fake keeps it.
+pub struct Known {
+    /// The start of the names of the models that show it.
+    pub model: &'static str,
+    /// The scenes it shows in, or none for all.
+    pub scenes: &'static [Scene],
+    /// The start of the line that tells it.
+    pub says: &'static str,
+    /// Why it stays.
+    pub reason: &'static str,
+}
+
+/// The differences that stay.
+pub const KNOWN: &[Known] = &[Known {
+    model: "gpt-realtime",
+    scenes: &[],
+    says: "only the fake: rate_limits.updated",
+    reason: "one account is told its limits after every response and another never",
+}];
+
+/// The entry that explains `drift` of the fake of `model` in `scene`.
+#[must_use]
+pub fn known(model: &Model, scene: Scene, drift: &Drift) -> Option<&'static Known> {
+    let says = drift.to_string();
+    KNOWN.iter().find(|known| {
+        model.name.starts_with(known.model)
+            && (known.scenes.is_empty() || known.scenes.contains(&scene))
+            && says.starts_with(known.says)
+    })
+}

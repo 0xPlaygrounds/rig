@@ -1,0 +1,578 @@
+//! Fakes of whole calls: what each provider does when a person asks, interrupts,
+//! waits for a tool, sends something it refuses, or hangs up.
+//!
+//! A [`Provider`] plays one side of a [`Scene`], reacting to the microphone and to
+//! the commands of any client. `rig-live-drift` plays the same scenes on the real
+//! providers, and tells where a fake here does something else.
+
+use serde_json::{Value, json};
+
+use crate::{Audio, Protocol, Script};
+
+/// A provider whose behavior in a call is known, by the family of its model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Provider {
+    /// OpenAI Realtime. Its newer models name the phase of each item.
+    Realtime { phases: bool },
+    /// OpenAI GPT Live.
+    GptLive,
+    /// Gemini Live 2.5: a turn that calls a tool completes once it was answered.
+    Gemini25,
+    /// Gemini Live 3.8 and 4: a turn that calls a tool completes at once, and the
+    /// server reports voice activity and resumption handles unasked.
+    Gemini38,
+}
+
+/// A call in which the person says what the scene needs, and the provider answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Scene {
+    /// One question and its answer.
+    Turn,
+    /// A second question over the answer to the first.
+    Interruption,
+    /// A tool call named `get_weather`, answered at any later time, then the answer.
+    Tool,
+    /// The commands the provider refuses, in order, then one question. On Realtime
+    /// a malformed item and a result for no call; on GPT Live the removal of an
+    /// item that is not there, a malformed backend item and commentary on no
+    /// delegation; on Gemini, which refuses none, a result for no call.
+    Refusals,
+    /// A question whose answer the client hangs up on.
+    Hangup,
+    /// A model that does not exist.
+    BadModel,
+}
+
+impl Scene {
+    /// Every scene.
+    pub const ALL: [Self; 6] = [
+        Self::Turn,
+        Self::Interruption,
+        Self::Tool,
+        Self::Refusals,
+        Self::Hangup,
+        Self::BadModel,
+    ];
+
+    /// Its name, for people.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Turn => "turn",
+            Self::Interruption => "interruption",
+            Self::Tool => "slow-tool",
+            Self::Refusals => "refusals",
+            Self::Hangup => "hangup",
+            Self::BadModel => "bad-model",
+        }
+    }
+}
+
+impl Provider {
+    /// The wire it speaks.
+    #[must_use]
+    pub const fn protocol(self) -> Protocol {
+        match self {
+            Self::Realtime { .. } => Protocol::OpenAiRealtime,
+            Self::GptLive => Protocol::GptLive,
+            Self::Gemini25 | Self::Gemini38 => Protocol::GeminiLive,
+        }
+    }
+
+    /// Its side of `scene`, from the handshake to the end of the call.
+    #[must_use]
+    pub fn play(self, scene: Scene) -> Script {
+        match self {
+            Self::Realtime { phases } => Realtime { phases, scene }.play(),
+            Self::GptLive => gpt_live(scene),
+            Self::Gemini25 | Self::Gemini38 => gemini(scene, self == Self::Gemini38),
+        }
+    }
+}
+
+const QUESTION: &str = "What is the capital of France?";
+const ANSWER: &str = "The capital of France is Paris.";
+
+struct Realtime {
+    phases: bool,
+    scene: Scene,
+}
+
+impl Realtime {
+    fn play(&self) -> Script {
+        let scene = self.scene;
+        let opened = Script::new()
+            .ignore(json!({"type": "input_audio_buffer.append"}))
+            .expect_open(json!({"upgrade": "websocket"}));
+        if scene == Scene::BadModel {
+            let error = json!({"type": "invalid_request_error", "code": "model_not_found",
+                "message": "The model does not exist.", "param": null, "event_id": null});
+            return opened
+                .send([json!({"type": "error", "error": error})])
+                .close(4004, "");
+        }
+        let session = json!({"type": "realtime", "object": "realtime.session", "id": "sess_1",
+            "model": "gpt-realtime"});
+        let ready = opened
+            .send([json!({"type": "session.created", "session": session})])
+            .expect(json!({"type": "session.update"}))
+            .send([json!({"type": "session.updated", "session": session})]);
+        let ended = match scene {
+            Scene::Turn | Scene::BadModel => self.answers(Self::asks(ready), 1, "item_q1"),
+            Scene::Interruption => {
+                let cut = self
+                    .speaks(Self::asks(ready), 1, "item_q1")
+                    .hear(true)
+                    .send([Self::says(1)])
+                    .audio(Audio::speech(3).burst())
+                    .send([Self::started(2)])
+                    .send(self.said(1, "cancelled", "item_q1"))
+                    .expect(json!({"type": "conversation.item.truncate", "item_id": "item_a1"}))
+                    .send([
+                        json!({"type": "conversation.item.truncated", "item_id": "item_a1",
+                        "content_index": 0, "audio_end_ms": 600}),
+                    ]);
+                self.answers(Self::heard(cut, 2), 2, "item_q2")
+            }
+            Scene::Tool => {
+                let called = Self::calls(Self::asks(ready));
+                let answered = called
+                    .expect(json!({"type": "conversation.item.create",
+                        "item": {"type": "function_call_output", "call_id": "call_1"}}))
+                    .expect(json!({"type": "response.create"}))
+                    .send(Self::item(
+                        json!({"id": "item_r", "type": "function_call_output",
+                            "call_id": "call_1", "output": "{}"}),
+                        json!("item_call"),
+                    ))
+                    .send([Self::response(
+                        "response.created",
+                        2,
+                        "in_progress",
+                        &json!([]),
+                    )]);
+                self.answers(answered, 2, "item_r")
+            }
+            Scene::Refusals => {
+                let refused = |script: Script, item: Value, code: &str, param: Value, id: Value| {
+                    let error = json!({"type": "invalid_request_error", "code": code,
+                        "message": "Tool call ID 'call_nobody' not found in conversation.",
+                        "param": param, "event_id": id});
+                    script
+                        .expect(json!({"type": "conversation.item.create", "item": item}))
+                        .send([json!({"type": "error", "error": error})])
+                };
+                let script = refused(
+                    ready,
+                    json!({"type": "message"}),
+                    "invalid_value",
+                    json!("item.content[0].type"),
+                    json!("rt-1"),
+                );
+                let script = refused(
+                    script,
+                    json!({"type": "function_call_output"}),
+                    "invalid_tool_call_id",
+                    Value::Null,
+                    Value::Null,
+                );
+                self.answers(Self::asks(script), 1, "item_q1")
+            }
+            Scene::Hangup => self.speaks(Self::asks(ready), 1, "item_q1"),
+        };
+        ended.expect_close(json!({}))
+    }
+
+    fn started(turn: u32) -> Value {
+        json!({"type": "input_audio_buffer.speech_started", "audio_start_ms": 200,
+            "item_id": format!("item_q{turn}")})
+    }
+
+    /// The person asks the first question, and a response to it begins.
+    fn asks(script: Script) -> Script {
+        Self::heard(script.hear(true).send([Self::started(1)]), 1)
+    }
+
+    /// The person stops, and a response begins.
+    fn heard(script: Script, turn: u32) -> Script {
+        let item = format!("item_q{turn}");
+        let before = match turn {
+            1 => Value::Null,
+            turn => json!(format!("item_a{}", turn - 1)),
+        };
+        script
+            .hear(false)
+            .send([
+                json!({"type": "input_audio_buffer.speech_stopped", "audio_end_ms": 2_000,
+                    "item_id": item}),
+                json!({"type": "input_audio_buffer.committed", "item_id": item,
+                    "previous_item_id": before}),
+            ])
+            .send(Self::item(
+                json!({"id": item, "type": "message", "role": "user", "status": "completed",
+                    "content": [{"type": "input_audio", "transcript": null}]}),
+                before,
+            ))
+            .send([
+                Self::response("response.created", turn, "in_progress", &json!([])),
+                json!({"type": "conversation.item.input_audio_transcription.delta",
+                    "item_id": item, "content_index": 0, "delta": QUESTION}),
+            ])
+    }
+
+    /// The whole of what the person said, which comes while the answer does.
+    fn transcribed(question: &str) -> Value {
+        json!({"type": "conversation.item.input_audio_transcription.completed",
+            "item_id": question, "content_index": 0, "transcript": QUESTION,
+            "usage": {"type": "tokens", "total_tokens": 1}})
+    }
+
+    /// An item the conversation takes whole.
+    fn item(item: Value, before: Value) -> [Value; 2] {
+        ["conversation.item.added", "conversation.item.done"]
+            .map(|kind| json!({"type": kind, "previous_item_id": before, "item": item}))
+    }
+
+    fn response(kind: &str, turn: u32, status: &str, output: &Value) -> Value {
+        let details = match status {
+            "cancelled" => json!({"type": "cancelled", "reason": "turn_detected"}),
+            _ => Value::Null,
+        };
+        json!({"type": kind, "response": {"object": "realtime.response",
+            "id": format!("resp_{turn}"), "conversation_id": "conv_1", "status": status,
+            "status_details": details, "output": output, "usage": null,
+            "audio": {"output": {"format": {"type": "audio/pcm", "rate": 24_000}}}}})
+    }
+
+    /// The assistant's message of `turn`.
+    fn message(&self, turn: u32, status: &str, content: Value) -> Value {
+        let mut item = json!({"id": format!("item_a{turn}"), "type": "message",
+            "role": "assistant", "status": status, "content": content});
+        if let (true, Some(fields)) = (self.phases, item.as_object_mut()) {
+            // A story that is spoken over was mostly on its way to an answer.
+            let phase = match (self.scene, turn) {
+                (Scene::Interruption, 1) => "commentary",
+                _ => "final_answer",
+            };
+            fields.insert("phase".into(), json!(phase));
+        }
+        item
+    }
+
+    fn says(turn: u32) -> Value {
+        json!({"type": "response.output_audio_transcript.delta",
+            "response_id": format!("resp_{turn}"), "item_id": format!("item_a{turn}"),
+            "output_index": 0, "content_index": 0, "delta": ANSWER})
+    }
+
+    /// The assistant begins to say its answer to the item `before`.
+    fn speaks(&self, script: Script, turn: u32, before: &str) -> Script {
+        let (response, id) = (format!("resp_{turn}"), format!("item_a{turn}"));
+        let item = self.message(turn, "in_progress", json!([]));
+        script
+            .send([
+                json!({"type": "response.output_item.added", "response_id": response,
+                    "output_index": 0, "item": item}),
+                json!({"type": "conversation.item.added", "item": item,
+                    "previous_item_id": before}),
+                json!({"type": "response.content_part.added", "response_id": response,
+                    "item_id": id, "output_index": 0, "content_index": 0,
+                    "part": {"type": "audio", "transcript": ""}}),
+                Self::says(turn),
+            ])
+            .send(
+                before
+                    .starts_with("item_q")
+                    .then(|| Self::transcribed(before)),
+            )
+            .audio(Audio::speech(12).burst())
+    }
+
+    /// The end of what [`Self::speaks`] began.
+    fn said(&self, turn: u32, status: &str, before: &str) -> [Value; 6] {
+        let (response, id) = (format!("resp_{turn}"), format!("item_a{turn}"));
+        let item = match status {
+            "cancelled" => "incomplete",
+            status => status,
+        };
+        let part = json!([{"type": "output_audio", "transcript": ANSWER}]);
+        // Only a later answer names what it follows.
+        let before = (turn > 1).then_some(before);
+        let item = self.message(turn, item, part);
+        let at = |mut event: Value| {
+            if let Some(fields) = event.as_object_mut() {
+                fields.insert("response_id".into(), json!(response));
+                fields.insert("output_index".into(), json!(0));
+            }
+            event
+        };
+        [
+            at(json!({"type": "response.output_audio.done", "item_id": id, "content_index": 0})),
+            at(
+                json!({"type": "response.output_audio_transcript.done", "item_id": id,
+                "content_index": 0, "transcript": ANSWER}),
+            ),
+            at(
+                json!({"type": "response.content_part.done", "item_id": id, "content_index": 0,
+                "part": {"type": "audio", "transcript": ANSWER}}),
+            ),
+            json!({"type": "conversation.item.done", "previous_item_id": before, "item": item}),
+            at(json!({"type": "response.output_item.done", "item": item})),
+            Self::response("response.done", turn, status, &json!([item])),
+        ]
+    }
+
+    fn answers(&self, script: Script, turn: u32, before: &str) -> Script {
+        let limits = json!([{"name": "tokens", "limit": 1, "remaining": 1, "reset_seconds": 0}]);
+        self.speaks(script, turn, before)
+            .send(self.said(turn, "completed", before))
+            .send([json!({"type": "rate_limits.updated", "rate_limits": limits})])
+    }
+
+    /// The model calls `get_weather` as `call_1`.
+    fn calls(script: Script) -> Script {
+        let arguments = r#"{"city":"Paris"}"#;
+        let item = |status: &str, arguments: &str| {
+            json!({"id": "item_call", "type": "function_call", "status": status,
+                "call_id": "call_1", "name": "get_weather", "arguments": arguments})
+        };
+        let (open, done) = (item("in_progress", ""), item("completed", arguments));
+        let at = |mut event: Value| {
+            if let Some(fields) = event.as_object_mut() {
+                fields.insert("response_id".into(), json!("resp_1"));
+                fields.insert("output_index".into(), json!(0));
+            }
+            event
+        };
+        let limits = json!([{"name": "tokens", "limit": 1, "remaining": 1, "reset_seconds": 0}]);
+        script.send([
+            at(json!({"type": "response.output_item.added", "item": open})),
+            json!({"type": "conversation.item.added", "previous_item_id": "item_q1", "item": open}),
+            at(
+                json!({"type": "response.function_call_arguments.delta", "item_id": "item_call",
+                "call_id": "call_1", "delta": arguments}),
+            ),
+            at(
+                json!({"type": "response.function_call_arguments.done", "item_id": "item_call",
+                "call_id": "call_1", "name": "get_weather", "arguments": arguments}),
+            ),
+            json!({"type": "conversation.item.done", "previous_item_id": null, "item": done}),
+            at(json!({"type": "response.output_item.done", "item": done})),
+            Self::response("response.done", 1, "completed", &json!([done])),
+            json!({"type": "rate_limits.updated", "rate_limits": limits}),
+            Self::transcribed("item_q1"),
+        ])
+    }
+}
+
+/// GPT Live streams sound without a break, silence included, and says no more of a
+/// turn than its transcripts do.
+fn gpt_live(scene: Scene) -> Script {
+    let started = Script::new()
+        .ignore(json!({"type": "session.input_audio.append"}))
+        .expect_open(json!({"upgrade": "websocket"}))
+        .expect(json!({"type": "session.start"}));
+    if scene == Scene::BadModel {
+        let error = json!({"type": "invalid_request_error", "code": "invalid_model",
+            "message": "The model is not supported."});
+        return started
+            .send([json!({"type": "error", "error": error})])
+            .expect_close(json!({}));
+    }
+    let session = json!({"id": "live_1", "model": "gpt-live-1.1", "status": "active"});
+    let said = |kind: &str, start: u64, words: &str| {
+        json!({"type": format!("session.{kind}_transcript.delta"), "delta": words,
+            "start_ms": start, "end_ms": start + 200})
+    };
+    let quiet = || Audio::silence(3);
+    let asks = |script: Script, start: u64| {
+        script
+            .hear(true)
+            .audio(quiet())
+            .send([said("input", start, " What is the capital")])
+            .hear(false)
+            .audio(quiet())
+            .send([said("input", start + 1_800, " of France?")])
+            .audio(quiet())
+    };
+    // Told every fifteen seconds, whatever happens.
+    let usage = json!({"type": "session.usage.updated", "usage": {"seconds": 15},
+        "context_window": {"usage_ratio": 0.01}});
+    let answers = |script: Script, start: u64| {
+        script
+            .send([said("output", start, ANSWER)])
+            .audio(Audio::speech(12))
+    };
+    let ready = started
+        .send([json!({"type": "session.started", "session": session})])
+        .audio(quiet());
+    let ended = match scene {
+        Scene::Turn | Scene::BadModel | Scene::Hangup => answers(asks(ready, 1_600), 4_200),
+        Scene::Interruption => {
+            // It is not told of a cut, and speaks on.
+            let cut = answers(asks(ready, 1_600), 4_200)
+                .hear(true)
+                .audio(Audio::speech(3))
+                .send([
+                    said("output", 5_600, " And more."),
+                    said("input", 6_000, " What is the capital"),
+                ])
+                .hear(false)
+                .audio(quiet())
+                .send([said("input", 7_800, " of France?")])
+                .audio(quiet());
+            answers(cut, 8_400)
+        }
+        Scene::Tool => {
+            let called = asks(ready, 1_600)
+                .send([
+                    json!({"type": "session.delegation.created", "offset_ms": 3_600,
+                    "delegation": {"id": "item_1", "type": "delegation", "target": "client"}}),
+                    said("output", 3_800, " Let me check."),
+                ])
+                .audio(quiet().until(json!({"type": "session.commentary.append"})))
+                .expect(json!({"type": "session.commentary.append", "delegation_id": "item_1"}))
+                .audio(quiet())
+                .send([said("output", 10_400, " It is")])
+                .send([
+                    json!({"type": "session.commentary.appended", "client_event_id": "c-1",
+                    "start_ms": 10_000, "end_ms": 10_200}),
+                ]);
+            answers(called.send([usage]), 10_800)
+        }
+        Scene::Refusals => {
+            let refused = [
+                ("decision.item.delete", Value::Null, "item_id"),
+                ("response.item.create", json!("invalid_value"), "item"),
+                ("session.commentary.append", Value::Null, "delegation_id"),
+            ];
+            let script = (1..)
+                .zip(refused)
+                .fold(ready, |script, (at, (kind, code, param))| {
+                    let error = json!({"type": "invalid_request_error", "code": code,
+                        "message": "Unknown.", "param": param,
+                        "client_event_id": format!("c-{at}")});
+                    script
+                        .expect(json!({"type": kind}))
+                        .send([json!({"type": "error", "error": error})])
+                        .audio(quiet())
+                });
+            let asked = script.hear(true).audio(quiet()).send([usage]);
+            let asked = asked
+                .send([said("input", 14_000, " What is the capital")])
+                .hear(false)
+                .audio(quiet())
+                .send([said("input", 15_800, " of France?")])
+                .audio(quiet());
+            answers(asked, 16_600)
+        }
+    };
+    let closed = json!({"type": "session.closed", "reason": "close_requested",
+        "session": session, "usage": {"seconds": 17}});
+    ended
+        .audio(Audio::silence(600).until(json!({"type": "session.close"})))
+        .expect(json!({"type": "session.close"}))
+        .audio(Audio::silence(1).burst())
+        .send([closed])
+        .close(1000, "")
+}
+
+/// Gemini Live, where `newer` models are 3.8 and later.
+fn gemini(scene: Scene, newer: bool) -> Script {
+    let opened = Script::new()
+        .ignore(json!({"realtimeInput": {"audio": {}}}))
+        .expect_open(json!({"upgrade": "websocket"}))
+        .expect(json!({"setup": {}}));
+    if scene == Scene::BadModel {
+        return opened.close(1008, "the model is not found");
+    }
+    let only_newer = |events: Vec<Value>| if newer { events } else { Vec::new() };
+    let content = |content: Value| json!({"serverContent": content});
+    let activity = |kind: &str| json!({"voiceActivity": {"type": kind, "audioOffset": "0.640s"}});
+    let heard = || content(json!({"inputTranscription": {"text": QUESTION}}));
+    let stops = |script: Script| {
+        let script = script
+            .hear(false)
+            .send(only_newer(vec![json!({})]))
+            .send([heard()]);
+        script.send(match newer {
+            true => vec![activity("ACTIVITY_END"), content(json!({})), json!({})],
+            false => vec![content(json!({"modelTurn": {"parts": [
+                {"text": "I should answer.", "thought": true}]}}))],
+        })
+    };
+    // The older models transcribe as the person speaks, but a short first question.
+    let asks = |script: Script, early: bool| {
+        let script = script
+            .hear(true)
+            .send(only_newer(vec![activity("ACTIVITY_START")]));
+        stops(match early && !newer {
+            true => script.send([heard()]),
+            false => script,
+        })
+    };
+    let complete = |done: bool| {
+        let mut events = Vec::new();
+        if done {
+            events.push(content(json!({"generationComplete": true})));
+        }
+        let mut turn = content(json!({"turnComplete": true}));
+        if let Some(fields) = turn.as_object_mut() {
+            fields.insert("usageMetadata".into(), json!({"totalTokenCount": 1}));
+        }
+        events.push(turn);
+        events
+    };
+    let speaks = |script: Script| {
+        script
+            .send([content(json!({"outputTranscription": {"text": ANSWER}}))])
+            .audio(Audio::speech(12).burst())
+            .send(only_newer(vec![json!({})]))
+    };
+    let answers = |script: Script| speaks(script).send(complete(true));
+    let ready = opened
+        .send([json!({"setupComplete": {}})])
+        .send(only_newer(vec![
+            json!({"sessionResumptionUpdate": {"newHandle": "handle_1", "resumable": true}}),
+        ]));
+    let ended = match scene {
+        Scene::Turn | Scene::BadModel => answers(asks(ready, false)),
+        Scene::Interruption => {
+            let cut = speaks(asks(ready, true))
+                .hear(true)
+                .audio(Audio::speech(3).burst())
+                .send(only_newer(vec![json!({})]))
+                .send([content(
+                    json!({"outputTranscription": {"text": " And more."}}),
+                )])
+                .send(only_newer(vec![activity("ACTIVITY_START")]))
+                .send([content(json!({"interrupted": true}))])
+                .send(only_newer(vec![json!({})]))
+                .send(complete(false))
+                .send((!newer).then(heard));
+            answers(stops(cut))
+        }
+        Scene::Tool => {
+            let call = json!({"id": "call_1", "name": "get_weather", "args": {"city": "Paris"}});
+            let called = asks(ready, true)
+                .send([json!({"toolCall": {"functionCalls": [call]}})])
+                .send(only_newer(complete(true)))
+                .expect(json!({"toolResponse": {"functionResponses": [{"id": "call_1"}]}}))
+                .send(only_newer(vec![json!({}), content(json!({}))]));
+            answers(called)
+        }
+        Scene::Refusals => {
+            let script = ready.expect(json!({"toolResponse": {}}));
+            // The newer models speak of a result that nobody asked for.
+            answers(asks(
+                match newer {
+                    true => answers(script.send([json!({}), content(json!({}))])),
+                    false => script,
+                },
+                true,
+            ))
+        }
+        Scene::Hangup => speaks(asks(ready, true)),
+    };
+    ended.expect_close(json!({}))
+}

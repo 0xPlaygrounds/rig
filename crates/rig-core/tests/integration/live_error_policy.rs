@@ -66,8 +66,7 @@ async fn default_gpt_live_policy_survives_four_classes_and_ends_on_unknown() -> 
             // Case 4: content_filter naming append c-1
             json!({
                 "type": "error",
-                "client_event_id": "c-1",
-                "error": {"code": "content_filter", "message": "blocked by moderation", "param": "item.content"}
+                "error": {"client_event_id": "c-1", "code": "content_filter", "message": "blocked by moderation", "param": "item.content"}
             }),
             // Prove the session is still alive by emitting a transcript delta!
             json!({"type": "session.output_transcript.delta", "delta": "still alive"}),

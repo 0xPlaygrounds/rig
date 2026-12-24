@@ -329,8 +329,8 @@ async fn append_too_long_refuses_without_auto_resend_and_accepts_split_parts() -
         }))
         .send([json!({
             "type": "error",
-            "client_event_id": "c-1",
             "error": {
+                "client_event_id": "c-1",
                 "code": "invalid_value",
                 "message": "Input exceeds maximum of 500 tokens",
                 "param": "content"

@@ -1,0 +1,169 @@
+//! The parts of the check that need no provider: every fake plays every scene to its
+//! end through Rig and breaks no law, and what differs is found.
+
+use std::collections::BTreeSet;
+
+use anyhow::{Result, ensure};
+use futures::future::{try_join, try_join_all};
+use rig_live_drift::call::{Call, Entry};
+use rig_live_drift::compare::{ALWAYS, APART, Drift, Shown, drift, varied};
+use rig_live_drift::plants::{PLANTS, Plant};
+use rig_live_drift::providers::MODELS;
+use rig_live_fakes::calls::Scene;
+
+fn call(text: &str) -> Result<Shown> {
+    Ok(Shown::of(&Call::from_text(text)?))
+}
+
+fn told(drift: &BTreeSet<Drift>) -> Vec<String> {
+    drift.iter().map(Drift::to_string).collect()
+}
+
+#[tokio::test]
+async fn every_fake_plays_every_scene_and_keeps_the_laws() -> Result<()> {
+    let calls = MODELS.iter().flat_map(|model| {
+        Scene::ALL.map(|scene| async move {
+            let call = model.faked(scene, |script| script).await?;
+            let (who, broken) = (model.name, call.broken().collect::<Vec<_>>());
+            ensure!(
+                call.invalid.is_none(),
+                "{who} {scene:?}: {:?}",
+                call.invalid
+            );
+            ensure!(broken.is_empty(), "{who} {scene:?}: {broken:?}");
+            Ok(())
+        })
+    });
+    try_join_all(calls).await?;
+    Ok(())
+}
+
+/// Against real calls that did just what the fake does, only the mistake is drift.
+#[tokio::test]
+async fn every_planted_mistake_is_drift() -> Result<()> {
+    let fits = |plant: &Plant| MODELS.iter().any(|model| plant.fits(model.fake));
+    ensure!(
+        PLANTS.iter().all(fits),
+        "a mistake that no fake can make proves nothing"
+    );
+    let checks = PLANTS.iter().flat_map(|plant| {
+        let models = MODELS.iter().filter(|model| plant.fits(model.fake));
+        models.map(move |model| async move {
+            let right = model.faked(plant.scene, |script| script);
+            let wrong = model.faked(plant.scene, |script| script.change(plant.change()));
+            let (right, wrong) = try_join(right, wrong).await?;
+            let right = Shown::of(&right);
+            let real = [right.clone(), right.clone(), right.clone()];
+            let missed = drift(&Shown::of(&wrong), &real, &[]).is_empty();
+            ensure!(!missed, "{} does not see: {}", model.name, plant.says);
+            let cried = told(&drift(&right, &real, &[]));
+            ensure!(cried.is_empty(), "{} against itself: {cried:?}", model.name);
+            Ok(())
+        })
+    });
+    try_join_all(checks).await?;
+    Ok(())
+}
+
+#[test]
+fn what_varies_is_no_drift_and_what_never_does_is() -> Result<()> {
+    let real = [
+        call("# asks\n< {\"type\":\"a\"}\n< {\"type\":\"b\"}\n")?,
+        call("# asks\n< {\"type\":\"a\"}\n< {\"type\":\"b\"}\n< {\"type\":\"c\"}\n")?,
+        call("# asks\n< {\"type\":\"a\"}\n< {\"type\":\"b\"}\n")?,
+    ];
+    let same = call("# asks\n< {\"type\":\"a\"}\n< {\"type\":\"b\"}\n")?;
+    ensure!(drift(&same, &real, &[]).is_empty(), "the same calls differ");
+    ensure!(
+        varied(&real).values().collect::<Vec<_>>().first() == Some(&&(1, 3)),
+        "c came once in three"
+    );
+    let other = call("# asks\n< {\"type\":\"a\"}\n< {\"type\":\"d\"}\n")?;
+    ensure!(
+        told(&drift(&other, &real, &[]))
+            .iter()
+            .any(|told| told == "the fake lacks: b after \"asks\"")
+            && told(&drift(&other, &real, &[]))
+                .iter()
+                .any(|told| told == "only the fake: d after \"asks\""),
+        "what is missing and what is made up"
+    );
+    // Two real calls are too few to say that a provider always does something.
+    let few = real.get(..2).unwrap_or_default();
+    let quiet = call("# asks\n< {\"type\":\"a\"}\n")?;
+    ensure!(
+        drift(&quiet, few, few).is_empty(),
+        "two calls prove no rule"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_id_is_null_absent_ours_or_seen_before() -> Result<()> {
+    let error = |id: &str| {
+        call(&format!(
+            "# asks\n> {{\"event_id\":\"mine\"}}\n< {{\"type\":\"first\",\"item_id\":\"theirs\"}}\n\
+             < {{\"type\":\"error\",\"error\":{{\"code\":null{id}}}}}\n"
+        ))
+    };
+    let kinds = [
+        "",
+        ",\"event_id\":null",
+        ",\"event_id\":\"mine\"",
+        ",\"event_id\":\"theirs\"",
+        ",\"event_id\":\"other\"",
+    ];
+    for real in kinds {
+        for fake in kinds {
+            let calls = [error(real)?, error(real)?, error(real)?];
+            let differs = !drift(&error(fake)?, &calls, &[]).is_empty();
+            ensure!(differs == (real != fake), "{real:?} and {fake:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_call_is_the_same_after_its_file() -> Result<()> {
+    let text = "# dials\n> {\"a\":1}\n< {\"b\":null}\nclosed 1008\ninvalid it ended\n";
+    let call = Call::from_text(text)?;
+    ensure!(call.to_text() == text, "{}", call.to_text());
+    ensure!(
+        call.trace.first() == Some(&Entry::Act("dials".into())),
+        "the act"
+    );
+    ensure!(
+        Call::from_text("what is this").is_err(),
+        "a line of no kind"
+    );
+    Ok(())
+}
+
+/// Two events that only happen side by side come in one order by chance for a while.
+#[test]
+fn an_order_is_a_rule_for_one_thing_or_after_many_calls() -> Result<()> {
+    let calls = |a: &str, b: &str| {
+        let line = |event: &str| format!("< {{{event}}}\n");
+        let text = format!("# asks\n{}{}", line(a), line(b));
+        call(&text)
+    };
+    let (a, b) = (r#""type":"a","item_id":"1""#, r#""type":"b","item_id":"1""#);
+    let (c, piece) = (
+        r#""type":"c","item_id":"2""#,
+        r#""type":"b.delta","item_id":"1""#,
+    );
+    for (first, second, one) in [(a, b, true), (a, c, false), (a, piece, false)] {
+        let (right, wrong) = (calls(first, second)?, calls(second, first)?);
+        let real = vec![right; APART];
+        let (few, least) = (real.split_at(APART - 1).0, real.split_at(ALWAYS).0);
+        let reordered = |every: &[Shown]| {
+            let drift = drift(&wrong, least, every);
+            drift
+                .iter()
+                .any(|drift| matches!(drift, Drift::Reordered(..)))
+        };
+        ensure!(reordered(few) == one, "{second} in few calls");
+        ensure!(reordered(&real), "{second} in many calls");
+    }
+    Ok(())
+}

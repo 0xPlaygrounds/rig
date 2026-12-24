@@ -450,7 +450,7 @@ async fn staggered_receipt_deadlines_rearm_and_noncanonical_ids_never_correlate(
             json!({"type": "response.item.created", "event_id": "e1", "client_event_id": "c-+1"}),
             json!({"type": "response.item.created", "event_id": "e2", "client_event_id": "sb-1"}),
             // Error naming an unissued id must NOT emit Refused, only Error.
-            json!({"type": "error", "client_event_id": "c-999", "error": {"code": "content_filter", "message": "unmatched"}}),
+            json!({"type": "error", "error": {"client_event_id": "c-999", "code": "content_filter", "message": "unmatched"}}),
         ])
         .expect(json!({"type": "response.item.create", "client_event_id": "c-2"}))
         .expect(json!({"type": "response.item.create", "client_event_id": "c-3"}))

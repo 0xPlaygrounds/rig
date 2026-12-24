@@ -285,7 +285,7 @@ async fn gpt_live_keeps_the_laws_when_a_call_goes_wrong() -> Result<()> {
             ])
             .expect(json!({"type": "response.item.create"}))
             .send([
-                json!({"type": "error", "client_event_id": "c-2", "error": {
+                json!({"type": "error", "error": {"client_event_id": "c-2",
                     "code": "content_filter", "message": "no", "param": "item.content"}}),
                 audio(),
             ]);

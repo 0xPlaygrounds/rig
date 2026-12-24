@@ -15357,6 +15357,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rig-live-drift"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "futures",
+ "rig-core",
+ "rig-http",
+ "rig-live-fakes",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "rig-live-fakes"
 version = "0.0.0"
 dependencies = [
