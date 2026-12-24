@@ -1331,3 +1331,41 @@ fn the_results_of_one_replys_calls_go_together_once_each_is_given() {
     bench.control(LiveControl::Native(batch));
     assert_eq!(results(&bench), [["c2"]]);
 }
+
+/// The model speaks faster than it is heard: the person can speak over a reply that
+/// ended, and the provider then interrupts nothing.
+#[test]
+fn a_person_who_speaks_is_told_once_whatever_the_model_does() {
+    let voice = |kind: &str| json!({"voiceActivity": {"type": kind, "audioOffset": "1s"}});
+    let says = || content(json!({"outputTranscription": {"text": "One, two."}}));
+    let cut = || content(json!({"interrupted": true}));
+    let done = || content(json!({"turnComplete": true}));
+    let (starts, stops) = (|| voice("ACTIVITY_START"), || voice("ACTIVITY_END"));
+    let count = |frames: Vec<Value>| {
+        let mut bench = ready();
+        bench.read(frames);
+        let told = bench.told();
+        let started = |event: &&LiveEvent<_>| matches!(event, LiveEvent::PersonStarted { .. });
+        let stopped = |event: &&LiveEvent<_>| matches!(event, LiveEvent::PersonStopped);
+        let (started, stopped) = (
+            told.iter().filter(started).count(),
+            told.iter().filter(stopped).count(),
+        );
+        (started, stopped)
+    };
+    assert_eq!(count(vec![says(), done(), starts(), stops()]), (1, 1));
+    assert_eq!(
+        count(vec![says(), starts(), cut(), done(), stops()]),
+        (1, 1)
+    );
+    // Over the answer to what they asked before.
+    let asked = vec![starts(), stops(), says(), starts(), cut(), done(), stops()];
+    assert_eq!(count(asked), (2, 2));
+    // An older model tells of them only by what it interrupts.
+    assert_eq!(count(vec![says(), cut(), done()]), (1, 0));
+    // What the app wrote interrupts the answer too.
+    assert_eq!(
+        count(vec![starts(), stops(), says(), cut(), done()]),
+        (2, 1)
+    );
+}

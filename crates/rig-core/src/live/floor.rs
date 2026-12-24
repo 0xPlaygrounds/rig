@@ -54,6 +54,11 @@ impl Floor {
         self.0 = None;
     }
 
+    /// Whether the person speaks, or stopped and nothing answers yet.
+    pub(crate) fn is_theirs(&self) -> bool {
+        matches!(self.0, Some(Turn::Spoken(_) | Turn::Asked(_)))
+    }
+
     /// Whether nothing the person said is unanswered.
     pub(crate) fn is_free(&self) -> bool {
         self.0.is_none()
