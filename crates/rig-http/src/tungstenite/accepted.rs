@@ -34,6 +34,11 @@ struct BufferedWrites(usize);
 /// }
 /// ```
 ///
+/// tungstenite does not limit its queued writes by default, so a peer that
+/// pings and never reads grows the server's memory. A server open to untrusted
+/// peers sets `max_write_buffer_size` above its largest outgoing frame, as a
+/// larger frame is refused.
+///
 /// After an HTTP upgrade, wrap the upgraded I/O with
 /// `WebSocketStream::from_raw_socket(io, Role::Server, Some(config))`. The I/O
 /// must implement tokio's [`AsyncRead`] and [`AsyncWrite`]: hyper 1's
