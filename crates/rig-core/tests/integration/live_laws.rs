@@ -238,8 +238,8 @@ fn openai(fake: &Fake) -> OpenAIConfig {
 
 #[tokio::test]
 async fn realtime_keeps_the_laws_when_a_call_goes_wrong() -> Result<()> {
-    let audio = || {
-        json!({"type": "response.output_audio.delta", "response_id": "r", "item_id": "i",
+    let audio = |response: &str| {
+        json!({"type": "response.output_audio.delta", "response_id": response, "item_id": "i",
             "content_index": 0, "delta": sound()})
     };
     let session: Value = json!({"id": "sess_1", "model": "gpt-realtime-mini"});
@@ -252,15 +252,18 @@ async fn realtime_keeps_the_laws_when_a_call_goes_wrong() -> Result<()> {
             .send([
                 json!({"type": "session.updated", "session": session}),
                 json!({"type": "response.created", "response": {"id": "r"}}),
-                audio(),
+                audio("r"),
                 json!({"type": "response.function_call_arguments.done", "response_id": "r",
                     "call_id": "c1", "name": "weather", "arguments": "{}"}),
+                // The text waits for this.
+                json!({"type": "response.done", "response": {"id": "r", "status": "completed"}}),
             ])
             .expect(json!({"type": "conversation.item.create"}))
             .send([
                 json!({"type": "error", "error": {"type": "invalid_request_error",
                     "code": "invalid_value", "message": "no"}}),
-                audio(),
+                json!({"type": "response.created", "response": {"id": "s"}}),
+                audio("s"),
             ]);
         let dial = |fake: &Fake| Ok(openai(fake).realtime_socket("gpt-realtime-mini")?);
         let machine = Realtime::new(setup("gpt-realtime-mini"));
