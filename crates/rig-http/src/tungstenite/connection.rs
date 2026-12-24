@@ -183,7 +183,10 @@ where
         let flushed = ready!(this.shared.flush(1, cx));
         let closed = this.closed.take().map(Ok);
         Poll::Ready(match flushed {
-            Ok(()) | Err(tungstenite::Error::ConnectionClosed) => closed,
+            // A transport that failed after the peer's close loses only the reply.
+            Ok(()) | Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::Io(_)) => {
+                closed
+            }
             Err(error) => Some(Err(super::from_tungstenite(error))),
         })
     }

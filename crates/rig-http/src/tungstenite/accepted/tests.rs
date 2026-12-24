@@ -137,6 +137,19 @@ async fn a_peer_that_drops_after_its_close_still_reports_that_close() {
 }
 
 #[tokio::test]
+async fn a_close_is_read_when_an_unbuffered_io_refuses_the_reply() {
+    let (ours, theirs) = tokio::io::duplex(1024);
+    let socket = WebSocketStream::from_raw_socket(ours, Role::Server, unbuffered()).await;
+    let mut server = accepted(socket).expect("unbuffered");
+    let mut client = WebSocketStream::from_raw_socket(theirs, Role::Client, None).await;
+    client.close(None).await.expect("close");
+    drop(client);
+    let close = within(server.stream.next()).await.expect("a frame");
+    assert_eq!(close.expect("read"), Frame::Close(None));
+    assert!(within(server.stream.next()).await.is_none());
+}
+
+#[tokio::test]
 async fn closing_the_sink_sends_the_close_reply_a_cancelled_read_left() {
     let (mut server, mut client) = waiting_reply().await;
     let closed = async {
