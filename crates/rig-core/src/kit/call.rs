@@ -328,11 +328,17 @@ impl Seen {
     fn wait(&mut self, fact: &Fact) {
         self.owed = match fact {
             Fact::Person(Person::Asked) => Some(self.now),
-            // The answer to a tool is on its way to the model, which now has the turn.
+            // The answer to a tool is on its way to the model, which now has the turn, unless
+            // it still waits for another.
             Fact::Told(LiveEvent::ToolCallEnded {
+                reply,
+                call,
                 end: CallEnd::Queued,
-                ..
-            }) => Some(self.now),
+            }) => {
+                let mut others = self.calls.iter().filter(|((_, of), _)| of != call);
+                let waits = others.any(|((of, _), end)| of == reply && end.is_none());
+                (!waits).then_some(self.now)
+            }
             Fact::Told(LiveEvent::Audio(chunk)) if chunk.data.iter().any(|byte| *byte != 0) => None,
             Fact::Person(Person::Speaks | Person::HangsUp)
             | Fact::Told(LiveEvent::ToolCall { .. }) => None,

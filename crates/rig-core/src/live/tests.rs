@@ -1318,3 +1318,5 @@ fn a_reply_that_answers_nobody_can_leave_the_utterance_open() {
         assert!(!closes(&mut answered), "nothing is open");
     }
 }
+
+mod search;

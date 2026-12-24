@@ -391,6 +391,7 @@ async fn startup_history_groups_adjacent_same_role_turns_with_tool_calls_and_res
     let sockets = Sockets::new(TungsteniteClient::new());
 
     let mut setup = base_setup();
+    setup.model = "gemini-3.8-live".into();
     setup.history = vec![
         HistoryItem::Person("My name is Sam Rivera.".into()),
         HistoryItem::Assistant("Let me save that for you.".into()),

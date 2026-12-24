@@ -1131,6 +1131,57 @@ fn appended_history_asks_for_no_reply() {
     assert_eq!(bench.told().len(), 2);
 }
 
+/// The 2.5 models take turns they did not hear, and answer as if there were none.
+#[test]
+fn a_model_that_forgets_turns_is_told_of_them_in_its_instructions() {
+    let history = vec![
+        HistoryItem::Person("My lucky number is twelve.".into()),
+        HistoryItem::ToolResult {
+            id: "c".into(),
+            name: "save".into(),
+            output: json!({"saved": true}),
+        },
+    ];
+    for (model, forgets) in [
+        ("gemini-2.5-flash-native-audio-latest", true),
+        ("models/gemini-2.5-flash", true),
+        (
+            "projects/p/locations/l/publishers/google/models/gemini-2.5-x",
+            true,
+        ),
+        ("gemini-3.8-live", false),
+    ] {
+        for resumes in [false, true] {
+            let setup = LiveSetup {
+                model: model.into(),
+                history: history.clone(),
+                ..setup()
+            };
+            let mut machine = GeminiLive::new(setup);
+            if resumes {
+                machine = machine.with_resume("handle");
+            }
+            let mut bench = Bench::open(machine);
+            bench.read([json!({"setupComplete": {}})]);
+            let sent = bench.sent();
+            let first = sent.first().expect("a setup");
+            let told = text(first, "/setup/systemInstruction/parts/0/text");
+            assert!(told.starts_with("Be brief."), "{told}");
+            let knows = told.contains("lucky number is twelve") && told.contains("saved");
+            assert_eq!(knows, forgets && !resumes, "{model} {resumes}: {told}");
+            let turns = sent
+                .iter()
+                .any(|frame| frame.get("clientContent").is_some());
+            assert_eq!(turns, !forgets && !resumes, "{model} {resumes}");
+            let more = vec![HistoryItem::Person("hi".into())];
+            bench.told();
+            bench.native(GeminiLiveControl::Append(more));
+            let refused = matches!(bench.told().as_slice(), [LiveEvent::Refused { .. }]);
+            assert_eq!(refused, forgets, "{model} {resumes}");
+        }
+    }
+}
+
 #[test]
 fn turn_events_report_how_a_turn_ended_even_when_it_said_nothing() {
     let end = json!({"generationComplete": true, "turnComplete": true,
@@ -1328,6 +1379,26 @@ fn the_results_of_one_replys_calls_go_together_once_each_is_given() {
         scheduling: None,
     };
     let batch = GeminiLiveControl::ToolResults(vec![result]);
-    bench.control(LiveControl::Native(batch));
+    bench.control(LiveControl::Native(batch.clone()));
     assert_eq!(results(&bench), [["c2"]]);
+
+    // Also where it has to wait for the person.
+    let voice = |kind: &str| json!({"voiceActivity": {"type": kind}});
+    let done = || content(json!({"turnComplete": true}));
+    let mut bench = called();
+    bench.read([done(), voice("ACTIVITY_START")]);
+    bench.control(LiveControl::Native(batch));
+    assert!(results(&bench).is_empty());
+    let says = content(json!({"outputTranscription": {"text": "Paris."}}));
+    bench.read([voice("ACTIVITY_END"), says, done()]);
+    assert_eq!(results(&bench), [["c2"]]);
+
+    // A reply whose calls all have their results does not wait for another reply's.
+    let mut bench = called();
+    bench.control(self::result(1, "c1"));
+    bench.read([done(), tool_call_msg("c3")]);
+    bench.control(self::result(2, "c3"));
+    assert_eq!(results(&bench), [["c3"]]);
+    bench.control(self::result(1, "c2"));
+    assert_eq!(results(&bench), [vec!["c3"], vec!["c1", "c2"]]);
 }

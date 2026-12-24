@@ -359,6 +359,26 @@ impl OpenAIConfig {
     }
 }
 
+/// The items this side gave the conversation to answer, counted. The provider takes
+/// them in order, and a response answers all it holds when it begins.
+#[derive(Default)]
+struct Given {
+    sent: u64,
+    /// The conversation is known to hold this many.
+    held: u64,
+    /// It held this many when the latest response began.
+    answered: u64,
+    /// The latest request for a response was for this many.
+    wanted: u64,
+}
+
+impl Given {
+    /// The conversation took one, or refused it.
+    fn settles(&mut self) {
+        self.held = self.held.saturating_add(1).min(self.sent);
+    }
+}
+
 /// The OpenAI Realtime (and OpenAI-Realtime-compatible) live voice machine.
 ///
 /// [`LiveSetup::input_language`] goes in the startup transcription settings
@@ -410,10 +430,11 @@ pub struct Realtime<W = LiveSocket> {
     truncations: BTreeMap<u64, Vec<(String, u64, Duration)>>,
     /// The response the provider generates, during which it begins no other.
     generating: Option<String>,
-    /// A reply is still to be asked for, and whether the conversation holds what it
-    /// answers: a response that begins after that answers it unasked.
-    owes: Option<bool>,
-    /// A response was asked for, and neither it nor a refusal has come.
+    /// What this side gave the conversation to answer.
+    given: Given,
+    /// A reply is still to be asked for: to this many of the items given.
+    owes: Option<u64>,
+    /// A response was asked for, and neither one nor a refusal has come.
     asked: bool,
     /// How long the provider may send nothing while it owes a reply.
     reply_timeout: Option<Duration>,
@@ -522,6 +543,7 @@ impl<W: LiveWire> Realtime<W> {
             playing: None,
             truncations: BTreeMap::new(),
             generating: None,
+            given: Given::default(),
             owes: None,
             asked: false,
             reply_timeout: None,
@@ -899,28 +921,31 @@ impl<W: LiveWire> Realtime<W> {
                 let event_id = command.map(|command| format!("{prefix}-{command}"));
                 let item = ResponseItem::FunctionCallOutput { call_id, output };
                 let event_id = event_id.as_deref();
+                self.given.sent += 1;
                 send(out, ConversationCreate { event_id, item })
             })?
         {
             if last {
-                self.owes = Some(false);
+                self.owes = Some(self.given.sent);
             }
         }
         self.go_on(out)
     }
 
-    /// Whether another reply may begin: the provider generates none, and owes the
-    /// person none.
+    /// Whether another reply may begin: the provider generates none and is asked for
+    /// none, and owes the person none.
     fn may_go_on(&self) -> bool {
-        self.generating.is_none() && self.floor.is_free()
+        self.generating.is_none() && !self.asked && self.floor.is_free()
     }
 
     /// Ask for the reply that is owed, once the provider generates no other: it
     /// refuses to begin one during another.
     fn go_on(&mut self, out: &mut Tx<W, LiveEvent>) -> Result<(), ProviderError> {
-        if self.may_go_on() && self.owes.take().is_some() {
+        if self.may_go_on()
+            && let Some(items) = self.owes.take()
+        {
             send(out, signal("response.create"))?;
-            self.asked = true;
+            (self.asked, self.given.wanted) = (true, items);
         }
         Ok(())
     }
@@ -1077,6 +1102,7 @@ struct RealtimeItem<'a> {
     #[serde(rename = "type", borrow)]
     kind: OptStr<'a>,
     call_id: OptStr<'a>,
+    content: InlineList<OptObj<RealtimePart<'a>>>,
 }
 
 impl<W: LiveWire> LiveMachine for Realtime<W> {
@@ -1308,8 +1334,11 @@ impl<W: LiveWire> Realtime<W> {
                 let Some(response) = event.response.0 else {
                     return Ok(ControlFlow::Continue(()));
                 };
-                (self.generating, self.asked) = (Some(response.id.as_str().to_owned()), false);
-                self.owes.take_if(|held| *held);
+                self.generating = Some(response.id.as_str().to_owned());
+                self.asked = false;
+                // It answers whatever the conversation holds, asked for or not.
+                self.given.answered = self.given.held;
+                self.owes.take_if(|items| *items <= self.given.answered);
                 self.floor.answers();
                 let text_only = self.text_mode(response.output_modalities.as_ref());
                 if let Some(reply) = self.replies.named(response.id.as_str(), text_only)? {
@@ -1483,13 +1512,22 @@ impl<W: LiveWire> Realtime<W> {
                     self.finish(reply, status, out)?;
                 }
             }
-            "conversation.item.added" | "conversation.item.done" => {
-                if let Some(item) = event.item.0
-                    && item.kind.as_str() == "function_call_output"
+            kind @ ("conversation.item.added" | "conversation.item.done") => {
+                let Some(item) = event.item.0 else {
+                    return Ok(ControlFlow::Continue(()));
+                };
+                // What the person says comes on its own, but where the app ends their turn.
+                let ours = |part: &OptObj<RealtimePart<'_>>| {
+                    let kind = part.0.as_ref().map(|part| part.kind.as_str());
+                    kind == Some("input_text") || self.manual && kind == Some("input_audio")
+                };
+                if kind.ends_with(".added")
+                    && (item.kind.as_str() == "function_call_output"
+                        || item.content.as_slice().iter().any(ours))
                 {
-                    if let Some(held) = &mut self.owes {
-                        *held = true;
-                    }
+                    self.given.settles();
+                }
+                if item.kind.as_str() == "function_call_output" {
                     // Whichever connection gave the result, the call waits for none.
                     self.replies
                         .cancel(item.call_id.as_str(), CallClosed::Withdrawn, out)?;
@@ -1509,7 +1547,10 @@ impl<W: LiveWire> Realtime<W> {
                 // A response of the provider's own crossed the request on the wire.
                 if parsed.code.as_deref() == Some("conversation_already_has_active_response") {
                     // It ends later than this error: asked before that, it refuses again.
-                    self.owes = Some(true);
+                    // One that began with all the request was for answers it itself.
+                    if self.given.wanted > self.given.answered {
+                        self.owes = self.owes.max(Some(self.given.wanted));
+                    }
                     return Ok(ControlFlow::Continue(()));
                 }
                 let command = parsed
@@ -1546,6 +1587,9 @@ impl<W: LiveWire> Realtime<W> {
                         &parsed.message,
                     ),
                 };
+                if let Some((_, true)) = command {
+                    self.given.settles();
+                }
                 let command = command.map(|(command, _)| command);
                 let error = LiveError::Provider {
                     code: parsed.code,
@@ -1558,6 +1602,10 @@ impl<W: LiveWire> Realtime<W> {
                         .close(CallClosed::Session(error.clone()), out)?;
                 }
                 self.pending_language_updates.report(command, error, out)?;
+                if class != ErrorClass::EndsSession {
+                    // What waited for the response that was refused waits no more.
+                    self.answer(out)?;
+                }
             }
             _ => mirror = true,
         }
@@ -1655,13 +1703,15 @@ impl<W: LiveWire> Realtime<W> {
                 };
                 out.send(lane, r#"{"type":"input_audio_buffer.commit"}"#.to_owned())?;
                 out.send(lane, r#"{"type":"response.create"}"#.to_owned())?;
-                self.asked = true;
+                self.given.sent += 1;
+                (self.asked, self.given.wanted) = (true, self.given.sent);
             }
             Control(command, Text(said)) => {
                 let event_id = self.item_id(command, now, None)?;
                 let (event_id, item) = (event_id.as_deref(), ResponseItem::user(said));
                 send(out, ConversationCreate { event_id, item })?;
-                self.owes = Some(false);
+                self.given.sent += 1;
+                self.owes = Some(self.given.sent);
                 self.go_on(out)?;
             }
             Control(_, Cut { reply, played }) => self.cut(reply, Some(played), out)?,
@@ -1699,6 +1749,13 @@ impl<W: LiveWire> Realtime<W> {
                 };
                 let event_id = self.item_id(command, now, result_of)?;
                 let event_id = event_id.as_deref();
+                self.given.sent += u64::from(match &item {
+                    ConversationItem::FunctionCallOutput { .. } => true,
+                    ConversationItem::Message { content, .. } => content
+                        .iter()
+                        .any(|part| matches!(part, MessageContent::InputText { .. })),
+                    ConversationItem::FunctionCall { .. } => false,
+                });
                 send(out, ConversationCreate { event_id, item })?;
             }
             Control(command, Native(RealtimeControl::SetLanguage(tag))) => {

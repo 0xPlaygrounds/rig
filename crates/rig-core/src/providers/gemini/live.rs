@@ -29,6 +29,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Write as _;
 use std::ops::ControlFlow;
 use std::time::Duration;
 
@@ -123,8 +124,8 @@ pub enum GeminiLiveControl {
     /// of them. Either every result is sent or, when one names no waiting
     /// call or names it twice, none is.
     ToolResults(Vec<GeminiToolResult>),
-    /// Add turns to the conversation without asking for a reply. The 2.5 models take
-    /// them and make no use of them, and nothing tells so: give those what they need
+    /// Add turns to the conversation without asking for a reply. Refused on the 2.5
+    /// models, which would take them and make no use of them: give those what they need
     /// to know in the setup, or in a tool's result.
     Append(Vec<HistoryItem>),
 }
@@ -222,6 +223,15 @@ impl SetupPhase {
     }
 }
 
+/// A tool result that waits to be sent.
+struct Held {
+    /// Its reply and call, unless another connection made the call.
+    of: Option<(u64, String)>,
+    /// The app said what it goes with, so it waits for no other call.
+    batch: bool,
+    response: Value,
+}
+
 /// What the app chose, which a reconnect keeps.
 #[derive(Clone, Default)]
 struct Config {
@@ -253,9 +263,8 @@ pub struct GeminiLive {
     last_activity: Option<Duration>,
     /// What the person said, which models from 3.8 on tell of (`voiceActivity`).
     floor: Floor,
-    /// The results that wait to be sent together, each with its reply and call. One for
-    /// a call of another connection has none.
-    held: Vec<(Option<(u64, String)>, Value)>,
+    /// The results that wait to be sent, in the order they were given.
+    held: Vec<Held>,
     /// The model the setup named on the wire, once it was sent.
     model: String,
     replies: Replies,
@@ -543,14 +552,26 @@ impl GeminiLive {
                 "slidingWindow": object! { "targetTokens": c.target_tokens.to_string() },
             }
         });
-        let model = format_gemini_model_name(&setup.model)
-            .map_err(|err| ProviderError::request(err.to_string()))?;
+        let refused = |err: SetupError| ProviderError::request(err.to_string());
+        let model = format_gemini_model_name(&setup.model).map_err(refused)?;
+        let mut instructions = Cow::Borrowed(setup.instructions.as_str());
+        if self.resume.is_none() && forgets_turns(&model) {
+            let turns = history_turns(&setup.history).map_err(refused)?;
+            if !turns.is_empty() {
+                let turns = serde_json::to_string(&turns)
+                    .map_err(|error| ProviderError::request(error.to_string()))?;
+                let _ = write!(
+                    instructions.to_mut(),
+                    "\n\nThe conversation so far:\n{turns}"
+                );
+            }
+        }
         let message = Value::Object(set_fields([
             ("model", Some(Value::String(model))),
             ("generationConfig", Some(Value::Object(generation))),
             (
                 "systemInstruction",
-                Some(json!({"parts": [{"text": setup.instructions}]})),
+                Some(json!({"parts": [{"text": instructions}]})),
             ),
             ("inputAudioTranscription", Some(json!({}))),
             ("outputAudioTranscription", Some(json!({}))),
@@ -569,6 +590,21 @@ impl GeminiLive {
 /// preserves tool calls (`functionCall`) and tool results (`functionResponse`).
 /// This is the only check of what Gemini takes as history.
 fn history_frame(history: &[HistoryItem]) -> Result<Option<ClientFrame<'_>>, SetupError> {
+    let turns = history_turns(history)?;
+    Ok((!turns.is_empty()).then_some(ClientFrame::ClientContent {
+        turns: turns.into(),
+        turn_complete: false,
+    }))
+}
+
+/// Whether `model` is one of 2.5, which take turns they did not hear, make no use of
+/// them and tell nobody. What they need to know goes in their instructions.
+fn forgets_turns(model: &str) -> bool {
+    let name = model.rsplit('/').next().unwrap_or(model);
+    name.trim().starts_with("gemini-2.5")
+}
+
+fn history_turns(history: &[HistoryItem]) -> Result<Vec<ClientTurn<'_>>, SetupError> {
     let invalid = |value, why| Err(SetupError::new("history", value, why));
     let mut turns: Vec<ClientTurn<'_>> = Vec::new();
     let mut push = |role, part| match turns.last_mut() {
@@ -623,10 +659,7 @@ fn history_frame(history: &[HistoryItem]) -> Result<Option<ClientFrame<'_>>, Set
             }
         }
     }
-    Ok((!turns.is_empty()).then_some(ClientFrame::ClientContent {
-        turns: turns.into(),
-        turn_complete: false,
-    }))
+    Ok(turns)
 }
 
 /// Parse a Google protobuf JSON duration (for example `"30s"`, `"1.5s"`,
@@ -1049,35 +1082,38 @@ impl GeminiLive {
     }
 
     /// Send the results that waited, in one message, once nothing the person said is
-    /// unanswered and no reply that made one of the calls waits for another.
+    /// unanswered. One waits on for the other calls of the reply that made its call.
     ///
     /// A model that is told one of two results speaks of both. An app that sends a
-    /// `batch` itself says what goes together.
+    /// batch itself says what goes together.
     fn give(
         &mut self,
-        batch: bool,
         out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
     ) -> Result<(), ProviderError> {
+        if !self.floor.is_free() {
+            return Ok(());
+        }
         let replies = &mut self.replies;
         // The provider withdrew the others meanwhile.
         self.held
-            .retain(|(of, _)| of.as_ref().is_none_or(|(_, call)| replies.given(call)));
-        let mut owners = self.held.iter().filter_map(|(of, _)| of.as_ref());
-        if !self.floor.is_free()
-            || self.held.is_empty()
-            || !batch && owners.any(|(reply, _)| replies.awaits(*reply))
-        {
+            .retain(|held| held.of.as_ref().is_none_or(|(_, call)| replies.given(call)));
+        let (mut due, held): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held)
+            .into_iter()
+            .partition(|held| {
+                let of = held.of.as_ref().filter(|_| !held.batch);
+                of.is_none_or(|(reply, _)| !replies.awaits(*reply))
+            });
+        self.held = held;
+        if due.is_empty() {
             return Ok(());
         }
         // The model takes them for the results of its calls in the order it made them,
         // whatever their ids say.
-        if !batch {
-            let replies = &mut self.replies;
-            self.held
-                .sort_by_key(|(of, _)| of.as_ref().and_then(|(_, call)| replies.place(call)));
+        if !due.iter().any(|held| held.batch) {
+            due.sort_by_key(|held| held.of.as_ref().and_then(|(_, call)| replies.place(call)));
         }
-        let (calls, results): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held).into_iter().unzip();
-        let function_responses = results;
+        let (calls, function_responses): (Vec<_>, Vec<_>) =
+            due.into_iter().map(|held| (held.of, held.response)).unzip();
         send(
             out,
             ClientFrame::ToolResponse(ToolResponse { function_responses }),
@@ -1149,7 +1185,7 @@ impl GeminiLive {
             Input::Tick => {
                 if self.unanswered().is_some_and(|at| now >= at) {
                     self.floor.clear();
-                    self.give(false, out)?;
+                    self.give(out)?;
                 }
                 if let Some(limit) = self.config.silent_timeout
                     && self.stalls().is_some_and(|at| now >= at)
@@ -1216,6 +1252,7 @@ impl GeminiLive {
             if !self.ready() {
                 self.phase = SetupPhase::Accepted;
                 if self.resume.is_none()
+                    && !forgets_turns(&self.setup.model)
                     && let Some(history) = history_frame(&self.setup.history)
                         .map_err(|err| ProviderError::request(err.to_string()))?
                 {
@@ -1289,7 +1326,7 @@ impl GeminiLive {
             recognized = true;
             // The model waits for this side now.
             self.floor.clear();
-            self.give(false, out)?;
+            self.give(out)?;
             // Skip repeats and calls that name no tool before opening a reply
             // or mutating `Replies`: neither can be answered.
             let capacity = self.replies.remaining_call_capacity();
@@ -1357,7 +1394,7 @@ impl GeminiLive {
                     self.replies.cancel(key, CallClosed::Withdrawn, out)?;
                 }
             }
-            self.give(false, out)?;
+            self.give(out)?;
         }
         let Some(content) = event.server_content.0 else {
             if !recognized && self.config.options.raw_events {
@@ -1445,7 +1482,7 @@ impl GeminiLive {
         }
         if content.turn_complete.0 {
             self.floor.said();
-            self.give(false, out)?;
+            self.give(out)?;
         }
         Ok(ControlFlow::Continue(()))
     }
@@ -1510,7 +1547,11 @@ impl GeminiLive {
                 GeminiCall::Waiting { reply, call } => Some((*reply, call.clone())),
                 GeminiCall::Resumed(_) => None,
             };
-            held.push((of, response));
+            held.push(Held {
+                of,
+                batch,
+                response,
+            });
         }
         for result in results {
             if let GeminiCall::Waiting { reply, call } = &result.call {
@@ -1518,7 +1559,7 @@ impl GeminiLive {
             }
         }
         self.held.append(&mut held);
-        Ok(self.give(batch, out)?)
+        Ok(self.give(out)?)
     }
 
     fn ask(
@@ -1580,6 +1621,10 @@ impl GeminiLive {
                 self.answer(&results, true, out)?;
             }
             LiveInput::Control(_, LiveControl::Native(GeminiLiveControl::Append(history))) => {
+                if forgets_turns(&self.setup.model) {
+                    let why = "Gemini 2.5 makes no use of turns added to a session";
+                    return Err(LiveError::Unsupported(why).into());
+                }
                 let Some(history) = history_frame(&history).map_err(LiveError::Invalid)? else {
                     return Err(LiveError::Unsupported("history to append needs a turn").into());
                 };
