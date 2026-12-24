@@ -5,6 +5,8 @@
 //! the commands of any client. `rig-live-drift` plays the same scenes on the real
 //! providers, and tells where a fake here does something else.
 
+use std::time::Duration;
+
 use serde_json::{Value, json};
 
 use crate::script::Step;
@@ -33,6 +35,10 @@ pub enum Scene {
     Interruption,
     /// A tool call named `get_weather`, answered at any later time, then the answer.
     Tool,
+    /// The same, with a second question while the tool runs, whose result comes while
+    /// that question is answered. Gemini 2.5 withdraws the call and makes it again;
+    /// Gemini 3.8 and 4 never tell the result.
+    Meantime,
     /// The commands the provider refuses, in order, then one question. On Realtime
     /// a malformed item and a result for no call; on GPT Live the removal of an
     /// item that is not there, a malformed backend item and commentary on no
@@ -46,10 +52,11 @@ pub enum Scene {
 
 impl Scene {
     /// Every scene.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Turn,
         Self::Interruption,
         Self::Tool,
+        Self::Meantime,
         Self::Refusals,
         Self::Hangup,
         Self::BadModel,
@@ -62,6 +69,7 @@ impl Scene {
             Self::Turn => "turn",
             Self::Interruption => "interruption",
             Self::Tool => "slow-tool",
+            Self::Meantime => "meantime",
             Self::Refusals => "refusals",
             Self::Hangup => "hangup",
             Self::BadModel => "bad-model",
@@ -151,6 +159,7 @@ impl Provider {
 
 const QUESTION: &str = "What is the capital of France?";
 const ANSWER: &str = "The capital of France is Paris.";
+const WEATHER: &str = "It is clear and 18 degrees.";
 
 struct Realtime {
     phases: bool,
@@ -191,7 +200,29 @@ impl Realtime {
                         json!({"type": "conversation.item.truncated", "item_id": "item_a1",
                         "content_index": 0, "audio_end_ms": 600}),
                     ]);
-                self.answers(Self::heard(cut, 2), 2, "item_q2")
+                self.answers(Self::heard(cut, 2, json!("item_a1")), 2, "item_q2")
+            }
+            Scene::Meantime => {
+                let called = Self::calls(Self::asks(ready))
+                    .hear(true)
+                    .send([Self::started(2)]);
+                // It is still speaking when the result is there, and would refuse to go on.
+                let busy = self
+                    .speaks(Self::heard(called, 2, json!("item_call")), 2, "item_q2")
+                    .busy(Duration::from_secs(2))
+                    .send(self.said(2, "completed", "item_q2"));
+                let answered = busy
+                    .expect(json!({"type": "conversation.item.create",
+                        "item": {"type": "function_call_output", "call_id": "call_1"}}))
+                    .expect(json!({"type": "response.create"}))
+                    .send(Self::result("item_a2"))
+                    .send([Self::response(
+                        "response.created",
+                        3,
+                        "in_progress",
+                        &json!([]),
+                    )]);
+                self.answers(answered, 3, "item_r")
             }
             Scene::Tool => {
                 let called = Self::calls(Self::asks(ready));
@@ -199,11 +230,7 @@ impl Realtime {
                     .expect(json!({"type": "conversation.item.create",
                         "item": {"type": "function_call_output", "call_id": "call_1"}}))
                     .expect(json!({"type": "response.create"}))
-                    .send(Self::item(
-                        json!({"id": "item_r", "type": "function_call_output",
-                            "call_id": "call_1", "output": "{}"}),
-                        json!("item_call"),
-                    ))
+                    .send(Self::result("item_call"))
                     .send([Self::response(
                         "response.created",
                         2,
@@ -242,6 +269,13 @@ impl Realtime {
         ended.expect_close(json!({}))
     }
 
+    /// The tool's result in the conversation, behind the item `before`.
+    fn result(before: &str) -> [Value; 2] {
+        let item = json!({"id": "item_r", "type": "function_call_output",
+            "call_id": "call_1", "output": "{}"});
+        Self::item(item, json!(before))
+    }
+
     fn started(turn: u32) -> Value {
         json!({"type": "input_audio_buffer.speech_started", "audio_start_ms": 200,
             "item_id": format!("item_q{turn}")})
@@ -249,16 +283,12 @@ impl Realtime {
 
     /// The person asks the first question, and a response to it begins.
     fn asks(script: Script) -> Script {
-        Self::heard(script.hear(true).send([Self::started(1)]), 1)
+        Self::heard(script.hear(true).send([Self::started(1)]), 1, Value::Null)
     }
 
-    /// The person stops, and a response begins.
-    fn heard(script: Script, turn: u32) -> Script {
+    /// The person stops, `before` being the last item, and a response begins.
+    fn heard(script: Script, turn: u32, before: Value) -> Script {
         let item = format!("item_q{turn}");
-        let before = match turn {
-            1 => Value::Null,
-            turn => json!(format!("item_a{}", turn - 1)),
-        };
         script
             .hear(false)
             .send([
@@ -321,7 +351,8 @@ impl Realtime {
     fn says(turn: u32) -> Value {
         json!({"type": "response.output_audio_transcript.delta",
             "response_id": format!("resp_{turn}"), "item_id": format!("item_a{turn}"),
-            "output_index": 0, "content_index": 0, "delta": ANSWER})
+            "output_index": 0, "content_index": 0,
+            "delta": if turn == 3 { WEATHER } else { ANSWER }})
     }
 
     /// The assistant begins to say its answer to the item `before`.
@@ -482,6 +513,25 @@ fn gpt_live(scene: Scene) -> Script {
                 .audio(quiet());
             answers(cut, 8_400)
         }
+        Scene::Meantime => {
+            let created = json!({"type": "session.delegation.created", "offset_ms": 3_600,
+                "delegation": {"id": "item_1", "type": "delegation", "target": "client"}});
+            let called = asks(ready, 1_600)
+                .send([created, said("output", 3_800, " Let me check.")])
+                .audio(Audio::speech(3));
+            let paris = asks(called, 5_400)
+                .send([said("output", 7_800, ANSWER)])
+                .audio(Audio::speech(3).until(json!({"type": "session.commentary.append"})))
+                .expect(json!({"type": "session.commentary.append", "delegation_id": "item_1"}))
+                .audio(Audio::speech(3));
+            paris
+                .send([
+                    said("output", 9_000, WEATHER),
+                    json!({"type": "session.commentary.appended", "client_event_id": "c-1",
+                        "start_ms": 9_000, "end_ms": 9_200}),
+                ])
+                .audio(Audio::speech(6))
+        }
         Scene::Tool => {
             let called = asks(ready, 1_600)
                 .send([
@@ -610,6 +660,32 @@ fn gemini(scene: Scene, newer: bool) -> Script {
                 .send(complete(false))
                 .send((!newer).then(heard));
             answers(stops(cut))
+        }
+        Scene::Meantime => {
+            let call = |id: &str| {
+                let call = json!({"id": id, "name": "get_weather", "args": {"city": "Paris"}});
+                json!({"toolCall": {"functionCalls": [call]}})
+            };
+            let result = |id: &str| json!({"toolResponse": {"functionResponses": [{"id": id}]}});
+            let called = asks(ready, true).send([call("call_1")]);
+            if newer {
+                // The result and the question are one turn to it, and it answers the question.
+                let asked = called.send(complete(true)).hear(true);
+                let asked = asked.send([activity("ACTIVITY_START")]).hear(false);
+                let given = asked.expect(result("call_1")).send([json!({}), heard()]);
+                answers(given.send([activity("ACTIVITY_END"), content(json!({})), json!({})]))
+            } else {
+                let withdrawn = json!({"toolCallCancellation": {"ids": ["call_1"]}});
+                let again = called
+                    .hear(true)
+                    .send([withdrawn, content(json!({"interrupted": true}))])
+                    .send(complete(false))
+                    .send([heard()]);
+                let told = stops(again).send([call("call_2")]).expect(result("call_2"));
+                told.send([content(json!({"outputTranscription": {"text": WEATHER}}))])
+                    .audio(Audio::speech(12).burst())
+                    .send(complete(true))
+            }
         }
         Scene::Tool => {
             let call = json!({"id": "call_1", "name": "get_weather", "args": {"city": "Paris"}});

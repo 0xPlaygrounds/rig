@@ -38,6 +38,7 @@ pub(crate) enum Step {
     Respond { status: u16, body: Value },
     Audio(Audio),
     Wait(Duration),
+    Busy(Duration),
     Close { code: u16, reason: String },
     Dial(String),
 }
@@ -150,6 +151,12 @@ impl Script {
     /// Waits until the virtual clock has moved on by `duration` from when the step began.
     pub fn wait(self, duration: Duration) -> Self {
         self.step(Step::Wait(duration))
+    }
+
+    /// Waits as [`wait`](Script::wait) does, and fails the script on any client frame that
+    /// comes meanwhile and no `ignore` pattern matches: the provider would refuse it.
+    pub fn busy(self, duration: Duration) -> Self {
+        self.step(Step::Busy(duration))
     }
 
     /// Closes the current connection. On a WebSocket it sends a close frame with the

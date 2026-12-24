@@ -195,3 +195,34 @@ fn a_person_interrupts_what_they_heard_and_not_what_came() {
     assert_eq!(caller.next(ms(1_299)), None);
     assert_eq!(caller.next(ms(1_300)), Some(Act::Close));
 }
+
+#[test]
+fn only_the_words_of_the_result_tell_it() {
+    let words = |reply, text: &str| LiveEvent::Said {
+        reply,
+        item: None,
+        content_index: None,
+        text: text.into(),
+        done: false,
+    };
+    let steps = vec![
+        Step::Say(clip(100)),
+        Step::Called { again: None },
+        Step::Return("18".into()),
+        Step::Told(&["18", "eighteen"]),
+        Step::Close,
+    ];
+    let mut caller = asked(steps);
+    caller.told(ms(500), LiveEvent::ReplyStarted { reply: 1 });
+    caller.told(ms(500), words(1, "Eighteen? Let me check."));
+    caller.told(ms(500), called(1));
+    assert!(matches!(caller.next(ms(500)), Some(Act::Return { .. })));
+    caller.told(ms(600), LiveEvent::ReplyStarted { reply: 2 });
+    caller.told(ms(600), words(2, "The capital is Paris."));
+    caller.told(ms(700), ended(2, ReplyStatus::Completed));
+    assert_eq!(caller.next(ms(700)), None, "that answers something else");
+    caller.told(ms(900), LiveEvent::ReplyStarted { reply: 3 });
+    caller.told(ms(900), words(3, "It is eigh"));
+    caller.told(ms(900), words(3, "teen degrees."));
+    assert_eq!(caller.next(ms(900)), Some(Act::Close));
+}

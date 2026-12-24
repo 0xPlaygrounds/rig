@@ -28,9 +28,9 @@ const ANSWER: Duration = Duration::from_secs(4);
 pub const LONGEST: Duration = Duration::from_secs(45);
 
 /// What the person and the application do in `scene`, where the provider refuses the
-/// commands named `refused`. A call to a model that does not exist only waits for
+/// commands named `refused`, and `tells` a result that comes late. A call to a model that does not exist only waits for
 /// its end.
-fn steps(scene: Scene, once_heard: bool, refused: &[&'static str]) -> Vec<Step> {
+fn steps(scene: Scene, once_heard: bool, tells: bool, refused: &[&'static str]) -> Vec<Step> {
     // "Please tell me a long story about the sea."
     let story = || say(include_bytes!("../clips/story.wav"));
     // "What is the capital of France?"
@@ -52,6 +52,19 @@ fn steps(scene: Scene, once_heard: bool, refused: &[&'static str]) -> Vec<Step> 
             let result = Step::Return(r#"{"celsius":18,"sky":"clear"}"#.to_owned());
             let tool = vec![Step::Called { again: None }, wait, result];
             vec![settled, weather(), tool, end()]
+        }
+        Scene::Meantime => {
+            let wait = |ms| Step::Pause(Duration::from_millis(ms));
+            let result = Step::Return(r#"{"celsius":18,"sky":"clear"}"#.to_owned());
+            let called = vec![Step::Called { again: None }, wait(1_000)];
+            // The result comes while the second question is being answered.
+            let result = vec![wait(2_300), result];
+            let told = match tells {
+                true => Step::Told(&["18", "eighteen"]),
+                false => Step::Answered,
+            };
+            let told = vec![told, Step::Close];
+            vec![settled, weather(), called, capital(), result, told]
         }
         Scene::Refusals => {
             let ask = refused.iter().map(|name| Step::Ask(name));
@@ -113,6 +126,9 @@ pub struct Subject<M: Voice> {
     pub dial: Request<NoBody>,
     /// The provider reports the person's speech, so a cut waits for it.
     pub hears_the_person: bool,
+    /// It tells a tool's result that comes with another question, not only the answer
+    /// to the question.
+    pub tells_a_late_result: bool,
     /// The commands it refuses, by name.
     pub refusals: Vec<(&'static str, LiveControl<M::NativeControl>)>,
 }
@@ -189,7 +205,12 @@ where
     let mut session = LinkSession::open(subject.machine, &sockets, subject.dial)
         .with_observer_options(recorder.clone(), every_frame);
     let refused: Vec<_> = subject.refusals.iter().map(|(name, _)| *name).collect();
-    let steps = steps(scene, subject.hears_the_person, &refused);
+    let steps = steps(
+        scene,
+        subject.hears_the_person,
+        subject.tells_a_late_result,
+        &refused,
+    );
     let steps = steps.into_iter().map(|step| match step {
         Step::Say(clip) => Step::Say(clip.at(rate)),
         step => step,

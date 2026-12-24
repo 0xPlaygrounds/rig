@@ -38,6 +38,7 @@ fn realtime(config: &OpenAIConfig, model: &str) -> Result<Subject<Realtime>> {
         machine: Realtime::new(setup(model)?),
         dial: config.realtime_socket(model)?,
         hears_the_person: true,
+        tells_a_late_result: true,
         refusals: vec![
             (
                 "sends a malformed item",
@@ -70,6 +71,7 @@ fn gpt_live(config: &OpenAIConfig, model: &str) -> Result<Subject<GptLive>> {
         machine: GptLive::new(setup),
         dial: config.live_socket()?,
         hears_the_person: false,
+        tells_a_late_result: true,
         refusals: vec![
             (
                 "removes no item",
@@ -96,6 +98,7 @@ fn gemini(config: &GeminiConfig, model: &str) -> Result<Subject<GeminiLive>> {
         machine: GeminiLive::new(setup(model)?),
         dial: config.live_socket()?,
         hears_the_person: true,
+        tells_a_late_result: model.starts_with("gemini-2"),
         refusals: vec![(
             "answers no call",
             LiveControl::Native(GeminiLiveControl::ToolResults(vec![GeminiToolResult {
@@ -242,16 +245,18 @@ impl Model {
         };
         match self.fake {
             Provider::Realtime { .. } => {
-                play(scene, realtime(&openai(key, base), &name)?, clock).await
+                Box::pin(play(scene, realtime(&openai(key, base), &name)?, clock)).await
             }
-            Provider::GptLive => play(scene, gpt_live(&openai(key, base), &name)?, clock).await,
+            Provider::GptLive => {
+                Box::pin(play(scene, gpt_live(&openai(key, base), &name)?, clock)).await
+            }
             Provider::Gemini25 | Provider::Gemini38 => {
                 let config = GeminiConfig::new(key);
                 let config = match base {
                     Some(base) => config.with_base_url(base),
                     None => config,
                 };
-                play(scene, gemini(&config, &name)?, clock).await
+                Box::pin(play(scene, gemini(&config, &name)?, clock)).await
             }
         }
     }

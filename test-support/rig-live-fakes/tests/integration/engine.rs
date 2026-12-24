@@ -419,3 +419,30 @@ async fn a_script_hears_speech_and_then_silence_on_an_ignored_microphone()
     };
     ensure(failed == Err(expected), format!("{failed:?}"))
 }
+
+#[tokio::test]
+async fn a_busy_script_takes_only_what_it_ignores()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let request = json!({"type": "response.create"});
+    for (ignored, refuses) in [
+        (json!({"type": "response.create"}), false),
+        (json!({"type": "x"}), true),
+    ] {
+        let script = Script::new()
+            .ignore(ignored)
+            .expect_open(json!({"upgrade": "websocket"}))
+            .busy(Duration::from_millis(100));
+        let clock = Clock::new();
+        let fake = Fake::start(Protocol::OpenAiRealtime, script, &clock).await?;
+        let mut ws = connect(&fake.ws_url()).await?;
+        send(&mut ws, request.clone()).await?;
+        within(fake.settled(2)).await??;
+        clock.advance(Duration::from_millis(100));
+        let ended = within(fake.finish()).await?;
+        let actual = request.clone();
+        let refused = ended == Err(ScriptError::Refused { step: 1, actual });
+        ensure(refused == refuses, format!("{ended:?}"))?;
+        ensure(refuses || ended.is_ok(), format!("{ended:?}"))?;
+    }
+    Ok(())
+}

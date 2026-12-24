@@ -70,6 +70,8 @@ pub enum ScriptError {
         expected: Value,
         actual: Value,
     },
+    #[error("step {step}: busy, and got {actual}")]
+    Refused { step: usize, actual: Value },
     #[error("step {step}: listening for {expected}, got {actual}")]
     Unheard {
         step: usize,
@@ -453,6 +455,17 @@ impl Engine {
             Step::Wait(duration) => {
                 let at = self.shared.clock.now().saturating_add(*duration);
                 self.wait_until(step, at, None).await.map(|_| ())
+            }
+            Step::Busy(duration) => {
+                let at = self.shared.clock.now().saturating_add(*duration);
+                self.wait_until(step, at, None).await?;
+                match self.pending.pop_front() {
+                    Some(frame) => Err(ScriptError::Refused {
+                        step,
+                        actual: frame.value,
+                    }),
+                    None => Ok(()),
+                }
             }
             Step::Close { code, reason } => self.close(step, *code, reason).await,
             Step::Dial(url) => {

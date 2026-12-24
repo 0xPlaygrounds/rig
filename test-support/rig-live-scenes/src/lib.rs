@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rig_core::kit::call::{Person, Playback, Timeline};
-use rig_core::live::{LiveControl, LiveEvent, ReplyStatus};
+use rig_core::live::{CallEnd, LiveControl, LiveEvent, ReplyStatus};
 
 /// The microphone's frame.
 pub const FRAME: Duration = Duration::from_millis(100);
@@ -90,6 +90,9 @@ pub enum Step {
     Return(String),
     /// A reply to the latest question or result was said to its end, with sound.
     Answered,
+    /// Any of these words was said in answer to the latest question or result, in lower
+    /// case: a reply to something else is none.
+    Told(&'static [&'static str]),
     /// The application asks for something of its own, by name.
     Ask(&'static str),
     /// The application ends the call.
@@ -145,8 +148,10 @@ impl Act {
 }
 
 /// What came of one reply.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Reply {
+    /// What was said since the latest question or result.
+    words: String,
     came: Duration,
     /// Sound came since the latest question or result.
     answers: bool,
@@ -166,6 +171,9 @@ pub struct Caller {
     /// The provider told that it hears the person.
     heard: bool,
     tool: Option<(u64, String)>,
+    /// The result given, for a call the model makes again where the provider withdrew
+    /// the one it answered.
+    result: Option<String>,
     microphone: VecDeque<Vec<i16>>,
     speaking: bool,
     /// Since when the person has been silent.
@@ -229,8 +237,23 @@ impl Caller {
                     reply.said = *status == ReplyStatus::Completed;
                 }
             }
+            LiveEvent::Said {
+                reply, text, done, ..
+            } => {
+                // A whole transcript repeats its pieces.
+                if let (Some(reply), false) = (self.replies.get_mut(reply), *done) {
+                    reply.words.push_str(&text.to_lowercase());
+                }
+            }
             LiveEvent::PersonStarted { .. } => self.heard = true,
             LiveEvent::ToolCall { reply, call, .. } => self.tool = Some((*reply, call.clone())),
+            LiveEvent::ToolCallEnded {
+                call,
+                end: CallEnd::Closed { .. },
+                ..
+            } => {
+                self.tool.take_if(|(_, waits)| waits == call);
+            }
             _ => {}
         }
     }
@@ -321,10 +344,12 @@ impl Caller {
                 Step::Pause(_) => None,
                 Step::Return(output) => {
                     let (reply, call) = self.tool.take()?;
+                    self.result = Some(output.clone());
                     // The answer may come in any reply, the one that called too.
                     self.before = 0;
                     for reply in self.replies.values_mut() {
                         (reply.answers, reply.said) = (false, false);
+                        reply.words.clear();
                     }
                     Some(Act::Return {
                         reply,
@@ -332,9 +357,22 @@ impl Caller {
                         output,
                     })
                 }
+                Step::Answered | Step::Told(_) if self.tool.is_some() && self.result.is_some() => {
+                    let output = self.result.clone()?;
+                    self.steps.push_front(Step::Return(output));
+                    continue;
+                }
                 Step::Answered => {
                     let mut replies = self.replies.range(self.before + 1..);
                     if !replies.any(|(_, reply)| reply.said && reply.answers) {
+                        return None;
+                    }
+                    None
+                }
+                Step::Told(words) => {
+                    let mut replies = self.replies.range(self.before + 1..);
+                    let told = |reply: &Reply| words.iter().any(|word| reply.words.contains(word));
+                    if !replies.any(|(_, reply)| told(reply)) {
                         return None;
                     }
                     None
