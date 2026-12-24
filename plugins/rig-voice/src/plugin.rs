@@ -210,9 +210,17 @@ struct Live {
     revision: u64,
     /// The push to talk the session was told.
     held: Option<Instant>,
+    /// Whether only push to talk opened the session: its microphone is closed
+    /// while no key is held, and it ends by itself once nothing is said.
+    by_key: bool,
 }
 
 impl Live {
+    /// Whether the microphone hears the person now.
+    fn hears(&self) -> bool {
+        self.phase == Phase::Listening && (!self.by_key || self.held.is_some())
+    }
+
     fn send(&self, down: Down) {
         if let Some(Ok(handle)) = self.session.as_ref().map(|(_, handle)| handle.lock()) {
             handle.send(down);
@@ -222,7 +230,7 @@ impl Live {
     /// Lets the session go; its calls are cancelled by [`publish`].
     fn close(&mut self) {
         (self.session, self.phase) = (None, Phase::Off);
-        (self.speaking, self.held) = (false, None);
+        (self.speaking, self.held, self.by_key) = (false, None, false);
     }
 }
 
@@ -240,6 +248,14 @@ fn background_section(background: &str) -> String {
             tools::head(text, BACKGROUND_MAX)
         ),
     }
+}
+
+/// How long a session only push to talk opened stays for the model's answer.
+const LINGER: Duration = Duration::from_secs(20);
+
+/// When the held key lets go of the microphone, while it is held.
+fn talking(talk: &PushToTalk, now: Instant) -> Option<Instant> {
+    talk.until.filter(|until| *until > now)
 }
 
 const ITEM: StatusItem = StatusItem::new("voice", Side::Left, 90, 9);
@@ -373,10 +389,7 @@ fn steer(
         }
     }
     let now = Instant::now();
-    let until = talk.until.filter(|until| *until > now);
-    if until.is_some() && !wanted.open {
-        wanted.open = true;
-    }
+    let until = talking(&talk, now);
     // One still connecting is told once it listens, if the key is still down.
     if live.held != until && live.phase == Phase::Listening {
         live.held = until;
@@ -401,7 +414,9 @@ fn publish(world: &mut World) {
         Phase::Connecting => VoiceActivity::Connecting,
         Phase::Listening if live.speaking => VoiceActivity::Speaking,
         Phase::Listening if live.pending.len() > lost.len() => VoiceActivity::Working,
-        Phase::Listening => VoiceActivity::Listening,
+        Phase::Listening if live.hears() => VoiceActivity::Listening,
+        // It only waits to be talked to again, or to end.
+        Phase::Listening => VoiceActivity::Off,
     };
     for (key, call) in lost {
         world.resource_mut::<Live>().pending.remove(&key);
@@ -543,6 +558,8 @@ fn api_key(home: &std::path::Path, provider: Provider) -> Result<String, String>
 /// Opens or closes the session as [`VoiceWanted`] says.
 fn reconcile(world: &mut World) {
     let wanted = world.resource::<VoiceWanted>().clone();
+    // The microphone is open while it was opened, or while the key is held.
+    let held = talking(world.resource::<PushToTalk>(), Instant::now()).is_some();
     let settings = world.resource::<VoiceSettings>().clone();
     let settings = world.resource::<VoiceTuning>().over(settings);
     let named = wanted.provider.as_deref().or(settings.provider.as_deref());
@@ -561,11 +578,20 @@ fn reconcile(world: &mut World) {
     let stale = live.revision != world.resource::<VoiceToolRegistry>().revision()
         && live.pending.is_empty()
         && !live.speaking;
-    if running.is_some() && (!wanted.open || stale || running != provider.as_ref().ok().copied()) {
+    // One the key opened outlives the key, deaf, so the model can answer.
+    let kept = wanted.open || held || live.by_key;
+    let by_key = live.by_key;
+    if running.is_some() && (!kept || stale || running != provider.as_ref().ok().copied()) {
         world.resource_mut::<Live>().close();
         return;
     }
-    if !wanted.open || running.is_some() {
+    if running.is_some() && by_key && wanted.open {
+        // Opened for good meanwhile.
+        let mut live = world.resource_mut::<Live>();
+        live.by_key = false;
+        live.send(Down::OpenMic(true));
+    }
+    if !(wanted.open || held) || running.is_some() {
         return;
     }
     let agent = world.resource::<ShownAgent>().0;
@@ -639,7 +665,7 @@ fn reconcile(world: &mut World) {
             gate,
             turn_detection: settings.turn_detection.clone(),
             recover_bursts: true,
-            idle_close: None,
+            idle_close: (!wanted.open).then_some(LINGER),
             trace: trace.clone(),
             record,
         };
@@ -658,6 +684,8 @@ fn reconcile(world: &mut World) {
             let mut live = world.resource_mut::<Live>();
             (live.revision, live.held) = (revision, None);
             live.session = Some((provider, Mutex::new(handle)));
+            live.by_key = !wanted.open;
+            live.send(Down::OpenMic(wanted.open));
             live.phase = Phase::Connecting;
             live.announced = selected;
             live.questions.clear();
@@ -670,6 +698,8 @@ fn reconcile(world: &mut World) {
 /// Leaves the microphone closed and says why.
 fn refuse(world: &mut World, agent: Option<Entity>, why: String) {
     world.resource_mut::<VoiceWanted>().open = false;
+    // A key still held must not try again every frame.
+    world.resource_mut::<PushToTalk>().until = None;
     let notice = Notice::error(agent, format!("Voice: {why}."));
     world.resource_mut::<VoiceLog>().push(Kind::Error, why);
     world.write_message(notice);
@@ -794,6 +824,9 @@ fn pump(world: &mut World) {
                 // Asked to stop, the wish already says so: a provider change reopens.
                 if let Err(why) = ended {
                     world.resource_mut::<VoiceWanted>().open = false;
+                    if let Some(mut talk) = world.get_resource_mut::<PushToTalk>() {
+                        talk.until = None;
+                    }
                     world
                         .resource_mut::<VoiceLog>()
                         .push(Kind::Error, why.clone());
@@ -1014,7 +1047,8 @@ fn show(live: Res<Live>, wanted: Res<VoiceWanted>, mut status: ResMut<AppStatus>
         Phase::Off if wanted.open => ITEM.says("mic …", Tone::Yellow),
         Phase::Off => ITEM.says("", Tone::Plain),
         Phase::Connecting => ITEM.says(format!("mic … {provider}"), Tone::Yellow),
-        Phase::Listening => ITEM.says(format!("● mic {provider}"), Tone::Red),
+        Phase::Listening if live.hears() => ITEM.says(format!("● mic {provider}"), Tone::Red),
+        Phase::Listening => ITEM.says(format!("voice {provider}"), Tone::Plain),
     };
     let current = status.0.iter().find(|shown| shown.name == ITEM.name);
     if current.map_or(!item.text.is_empty(), |shown| shown.text != item.text) {
@@ -1038,10 +1072,11 @@ fn panel_state(
     let title = match live.phase {
         Phase::Off => "voice · mic off".to_owned(),
         Phase::Connecting => format!("voice · connecting {provider}"),
-        Phase::Listening => format!("voice · ● {provider}"),
+        Phase::Listening if live.hears() => format!("voice · ● {provider}"),
+        Phase::Listening => format!("voice · {provider}"),
     };
     let next = PanelState {
-        shown: wanted.panel || (wanted.open && !leased),
+        shown: wanted.panel || ((wanted.open || live.by_key) && !leased),
         width: settings.panel_width.unwrap_or(38),
         title,
     };

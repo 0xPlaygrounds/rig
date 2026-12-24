@@ -107,3 +107,46 @@ fn the_command_prefix_is_one_key_and_a_sequence_is_refused() {
     assert_eq!(prefix(&app), None);
     assert!(said.contains("multiplexer.prefix"), "{said}");
 }
+
+/// The microphone is open while it was opened or the key is held, and a key
+/// never opens it for good.
+#[test]
+fn a_held_key_opens_the_microphone_only_while_it_is_held() {
+    let settings = VoiceSettings {
+        script: Some("missing.jsonl".into()),
+        ..VoiceSettings::default()
+    };
+    let (mut app, _) = started(settings, None);
+    let world = app.world_mut();
+    let hold = |world: &mut World, held: bool| {
+        let until = held.then(|| Instant::now() + Duration::from_secs(60));
+        world.resource_mut::<PushToTalk>().until = until;
+        let mut live = world.resource_mut::<Live>();
+        if live.session.is_some() {
+            live.phase = Phase::Listening;
+        }
+        world.run_system_cached(steer).expect("steer runs");
+        reconcile(world);
+    };
+    let state = |world: &World| {
+        let live = world.resource::<Live>();
+        let open = world.resource::<VoiceWanted>().open;
+        (live.session.is_some(), live.hears(), open)
+    };
+    hold(world, true);
+    hold(world, true);
+    assert_eq!(state(world), (true, true, false));
+    hold(world, false);
+    assert_eq!(state(world), (true, false, false), "it may still answer, deaf");
+    // Opened for good meanwhile, then closed.
+    world.resource_mut::<VoiceWanted>().open = true;
+    reconcile(world);
+    assert_eq!(state(world), (true, true, true));
+    world.resource_mut::<VoiceWanted>().open = false;
+    reconcile(world);
+    assert!(world.resource::<Live>().session.is_none());
+    // A key whose time passed holds nothing.
+    world.resource_mut::<PushToTalk>().until = Some(Instant::now());
+    reconcile(world);
+    assert!(world.resource::<Live>().session.is_none());
+}

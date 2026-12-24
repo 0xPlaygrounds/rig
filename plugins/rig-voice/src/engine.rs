@@ -172,6 +172,9 @@ pub enum Down {
     Note(String),
     /// Discard this note if its question closes before the line goes quiet.
     Reminder { text: String, open: std::sync::Weak<()> },
+    /// Whether the gate may open the microphone by itself. Off, it hears only
+    /// what [`Down::MicUntil`] holds it open for.
+    OpenMic(bool),
     /// Keep the microphone open until then, however quiet it is and whatever
     /// plays; a time that passed lets the gate decide again.
     MicUntil(Instant),
@@ -695,6 +698,7 @@ where
     let mut calls = Calls::default();
     // The reply that may still sound, and how much of its audio came.
     let mut sounding = None::<(u64, Duration)>;
+    let mut open_mic = true;
     let (mut mic_until, mut told_level, mut told_speaking) = (Duration::ZERO, 0_u8, false);
     // The gate: when it was last loud, and the frames from just before it.
     let (mut loud_at, mut recent) = (None::<Duration>, VecDeque::<Vec<u8>>::new());
@@ -750,6 +754,7 @@ where
                     }
                     Ok(Down::Note(note)) => notes.push_back((note, None)),
                     Ok(Down::Reminder { text, open }) => notes.push_back((text, Some(open))),
+                    Ok(Down::OpenMic(open)) => open_mic = open,
                     Ok(Down::MicUntil(until)) => {
                         mic_until = now + until.saturating_duration_since(Instant::now());
                         // The person speaks: nothing talks over them.
@@ -780,7 +785,8 @@ where
                     Err(TryRecvError::Empty) => break,
                 }
             }
-            if config.idle_close.is_some_and(|idle| now > active_at + idle) && !stopping {
+            let idles = calls.is_empty() && !replying;
+            if idles && config.idle_close.is_some_and(|idle| now > active_at + idle) && !stopping {
                 stopping = true;
                 over = Some(Over::Stopped);
                 let _ = session.control(now, LiveControl::Close);
@@ -808,7 +814,12 @@ where
                 }
                 io.deafen();
             }
-            if held_open || (loudness(&samples) >= config.gate && !echo) {
+            // The key is up: the provider gets the silence that ends the turn, and
+            // nothing of the room.
+            if !open_mic && !held_open {
+                samples.fill(0);
+            }
+            if held_open || (open_mic && loudness(&samples) >= config.gate && !echo) {
                 loud_at = Some(now);
             }
             // Semantic VAD can need more silence than HANG. Automatic turns
