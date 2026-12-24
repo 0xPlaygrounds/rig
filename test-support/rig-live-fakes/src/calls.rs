@@ -36,9 +36,10 @@ pub enum Scene {
     /// A tool call named `get_weather`, answered at any later time, then the answer.
     Tool,
     /// The same, with a second question while the tool runs, whose result comes while
-    /// that question is answered. Gemini 2.5 withdraws the call and makes it again;
-    /// Gemini 3.8 and 4 never tell the result.
+    /// that question is answered. Gemini 2.5 withdraws the call and makes it again.
     Meantime,
+    /// The same, whose result comes while the person still asks the second question.
+    Overlap,
     /// The commands the provider refuses, in order, then one question. On Realtime
     /// a malformed item and a result for no call; on GPT Live the removal of an
     /// item that is not there, a malformed backend item and commentary on no
@@ -52,11 +53,12 @@ pub enum Scene {
 
 impl Scene {
     /// Every scene.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Turn,
         Self::Interruption,
         Self::Tool,
         Self::Meantime,
+        Self::Overlap,
         Self::Refusals,
         Self::Hangup,
         Self::BadModel,
@@ -70,6 +72,7 @@ impl Scene {
             Self::Interruption => "interruption",
             Self::Tool => "slow-tool",
             Self::Meantime => "meantime",
+            Self::Overlap => "overlap",
             Self::Refusals => "refusals",
             Self::Hangup => "hangup",
             Self::BadModel => "bad-model",
@@ -202,7 +205,7 @@ impl Realtime {
                     ]);
                 self.answers(Self::heard(cut, 2, json!("item_a1")), 2, "item_q2")
             }
-            Scene::Meantime => {
+            Scene::Meantime | Scene::Overlap => {
                 let called = Self::calls(Self::asks(ready))
                     .hear(true)
                     .send([Self::started(2)]);
@@ -520,7 +523,7 @@ fn gpt_live(scene: Scene) -> Script {
                 .audio(quiet());
             answers(cut, 8_400)
         }
-        Scene::Meantime => {
+        Scene::Meantime | Scene::Overlap => {
             let created = json!({"type": "session.delegation.created", "offset_ms": 3_600,
                 "delegation": {"id": "item_1", "type": "delegation", "target": "client"}});
             let called = asks(ready, 1_600)
@@ -676,7 +679,7 @@ fn gemini(scene: Scene, newer: bool) -> Script {
                 .send((!newer).then(heard));
             answers(stops(cut))
         }
-        Scene::Meantime => {
+        Scene::Meantime | Scene::Overlap => {
             let call = |id: &str| {
                 let call = json!({"id": id, "name": "get_weather", "args": {"city": "Paris"}});
                 json!({"toolCall": {"functionCalls": [call]}})
@@ -684,11 +687,27 @@ fn gemini(scene: Scene, newer: bool) -> Script {
             let result = |id: &str| json!({"toolResponse": {"functionResponses": [{"id": id}]}});
             let called = asks(ready, true).send([call("call_1")]);
             if newer {
-                // The result and the question are one turn to it, and it answers the question.
+                // A result that comes before this answer is lost in the question.
                 let asked = called.send(complete(true)).hear(true);
                 let asked = asked.send([activity("ACTIVITY_START")]).hear(false);
-                let given = asked.expect(result("call_1")).send([json!({}), heard()]);
-                answers(given.send([activity("ACTIVITY_END"), content(json!({})), json!({})]))
+                let stopped = [
+                    heard(),
+                    activity("ACTIVITY_END"),
+                    content(json!({})),
+                    json!({}),
+                ];
+                // It tells that they stopped a second after they did.
+                let answered = asked.busy(Duration::from_millis(1_500)).send(stopped);
+                let given = answers(answered).expect(result("call_1"));
+                given
+                    .send([
+                        json!({}),
+                        content(json!({})),
+                        content(json!({"outputTranscription": {"text": WEATHER}})),
+                    ])
+                    .audio(Audio::speech(12).burst())
+                    .send([json!({})])
+                    .send(complete(true))
             } else {
                 let withdrawn = json!({"toolCallCancellation": {"ids": ["call_1"]}});
                 let again = called

@@ -38,7 +38,6 @@ fn realtime(config: &OpenAIConfig, model: &str, bound: Duration) -> Result<Subje
         machine: Realtime::new(setup(model)?).with_reply_timeout(bound),
         dial: config.realtime_socket(model)?,
         hears_the_person: true,
-        tells_a_late_result: true,
         refusals: vec![
             (
                 "sends a malformed item",
@@ -71,7 +70,6 @@ fn gpt_live(config: &OpenAIConfig, model: &str, bound: Duration) -> Result<Subje
         machine: GptLive::new(setup).with_silent_timeout(bound),
         dial: config.live_socket()?,
         hears_the_person: false,
-        tells_a_late_result: true,
         refusals: vec![
             (
                 "removes no item",
@@ -98,7 +96,6 @@ fn gemini(config: &GeminiConfig, model: &str, bound: Duration) -> Result<Subject
         machine: GeminiLive::new(setup(model)?).with_silent_timeout(bound),
         dial: config.live_socket()?,
         hears_the_person: true,
-        tells_a_late_result: model.starts_with("gemini-2"),
         refusals: vec![(
             "answers no call",
             LiveControl::Native(GeminiLiveControl::ToolResults(vec![GeminiToolResult {
