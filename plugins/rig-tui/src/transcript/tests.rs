@@ -1911,6 +1911,27 @@ fn compact(app: &mut App, agent: Entity, count: usize, text: &str) -> Option<Mes
     Some(summary)
 }
 
+#[test]
+fn sticky_prompt_follows_the_displayed_history_across_compactions() {
+    let (mut app, agent) = crate::tests::view_app_with(|app| {
+        app.add_plugins(crate::sticky::StickyPromptPlugin);
+    });
+    app.insert_resource(crate::TuiTestScreen::new(60, 12));
+    let pinned = |app: &App| screen_rows(app).first().map(|row| row.trim_end().to_owned());
+    say(&mut app, agent, Message::user("keep me"));
+    say(&mut app, agent, Message::assistant("detail\n\n".repeat(30)));
+    assert_eq!(pinned(&app).as_deref(), Some("› keep me"));
+    for summary in ["first summary", "nested summary"] {
+        assert!(compact(&mut app, agent, 1, summary).is_some());
+        assert_eq!(pinned(&app).as_deref(), Some("› keep me"));
+    }
+    app.world_mut()
+        .entity_mut(agent)
+        .insert(crate::Replaced::default());
+    app.update();
+    assert_ne!(pinned(&app).as_deref(), Some("› keep me"));
+}
+
 /// The rows of `agent`'s transcript in the main pane at `width` columns.
 fn rows_at(app: &mut App, agent: Entity, width: u16) -> Vec<String> {
     use crate::pane::{PaneState, lay_out_panes};
