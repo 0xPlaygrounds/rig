@@ -94,6 +94,7 @@ impl<T> Drop for Errand<T> {
 }
 
 /// The accessibility tree on a thread of its own, taking one errand at a time.
+#[allow(clippy::type_complexity)]
 pub struct Worker(Sender<Box<dyn FnOnce(&mut dyn Accessibility) + Send>>);
 
 impl Worker {
