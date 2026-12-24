@@ -185,9 +185,7 @@ impl Model {
                 Some("it refuses no command")
             }
             (Scene::TwoTools, _) if !both => Some("it calls one tool at a time"),
-            (Scene::LateInterruption, Provider::Gemini25) => {
-                Some("it reports nobody who speaks over a reply that ended")
-            }
+            (Scene::Written, Provider::GptLive) => Some("it takes no text"),
             (Scene::LateInterruption, Provider::GptLive) => {
                 Some("it speaks no faster than it is heard")
             }

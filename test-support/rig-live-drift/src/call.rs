@@ -34,11 +34,11 @@ fn steps(scene: Scene, once_heard: bool, refused: &[&'static str]) -> Vec<Step> 
     // "Please tell me a long story about the sea."
     let story = || say(include_bytes!("../clips/story.wav"));
     // "What is the capital of France?"
-    let capital = || say(include_bytes!("../clips/capital.wav"));
+    let capital = || say(CAPITAL);
     // "What is the weather in Paris right now?"
     let weather = || say(include_bytes!("../clips/weather.wav"));
     // "What is seven plus five?"
-    let sum = || say(include_bytes!("../clips/sum.wav"));
+    let sum = || say(SUM);
     let came = || vec![Step::Came(Duration::from_millis(800))];
     let end = || vec![Step::Answered, Step::Close];
     // What a provider says of a new session is not the answer to anything.
@@ -49,13 +49,26 @@ fn steps(scene: Scene, once_heard: bool, refused: &[&'static str]) -> Vec<Step> 
             let cut = vec![Step::Cut { once_heard }];
             vec![settled, story(), came(), capital(), cut, end()]
         }
+        Scene::TwoInterruptions => {
+            let cut = || vec![Step::Cut { once_heard }];
+            let first = [settled, story(), came(), say_now(CAPITAL), cut()].concat();
+            let sound = vec![Step::Came(Duration::from_millis(200))];
+            let told = vec![Step::Told(&["12", "twelve"]), Step::Close];
+            vec![first, sound, say_now(SUM), cut(), told]
+        }
+        Scene::Written => {
+            let written = Step::Write("What is seven plus five? Answer in one word.");
+            let told = vec![Step::Told(&["12", "twelve"]), Step::Close];
+            vec![settled, story(), came(), vec![written], told]
+        }
         Scene::LateInterruption => {
             // "Count slowly from one to twenty."
             let count = say(include_bytes!("../clips/count.wav"));
-            let asks = vec![
-                Step::Answered,
-                Step::Say(Clip::wav(include_bytes!("../clips/sum.wav"), 16_000)),
-            ];
+            let asks = [
+                vec![Step::Heard(Duration::from_millis(1_500))],
+                say_now(SUM),
+            ]
+            .concat();
             let cut = vec![Step::Cut { once_heard }];
             let told = vec![Step::Told(&["12", "twelve"]), Step::Close];
             vec![settled, count, asks, cut, told]
@@ -113,6 +126,14 @@ fn steps(scene: Scene, once_heard: bool, refused: &[&'static str]) -> Vec<Step> 
         Scene::BadModel => Vec::new(),
     };
     parts.concat()
+}
+
+const CAPITAL: &[u8] = include_bytes!("../clips/capital.wav");
+const SUM: &[u8] = include_bytes!("../clips/sum.wav");
+
+/// The clip in `file`, at once.
+fn say_now(file: &[u8]) -> Vec<Step> {
+    vec![Step::Say(Clip::wav(file, 16_000))]
 }
 
 /// Half a second, and then the clip in `file`.
@@ -307,6 +328,7 @@ where
                 }
                 Act::Cut { .. } => ("cuts", next.control()),
                 Act::Return { .. } => ("answers the call", next.control()),
+                Act::Write(_) => ("writes", next.control()),
                 Act::Close => ("closes", next.control()),
             };
             act(name);

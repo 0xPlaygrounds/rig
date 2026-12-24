@@ -33,6 +33,10 @@ pub enum Scene {
     Turn,
     /// A second question over the answer to the first.
     Interruption,
+    /// Two interruptions, the second of the answer to the first.
+    TwoInterruptions,
+    /// A question that is written during a spoken answer.
+    Written,
     /// A second question over an answer that was generated to its end and still plays.
     LateInterruption,
     /// A tool call named `get_weather`, answered at any later time, then the answer.
@@ -58,10 +62,12 @@ pub enum Scene {
 
 impl Scene {
     /// Every scene.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::Turn,
         Self::Interruption,
         Self::LateInterruption,
+        Self::TwoInterruptions,
+        Self::Written,
         Self::Tool,
         Self::Meantime,
         Self::Overlap,
@@ -71,6 +77,15 @@ impl Scene {
         Self::BadModel,
     ];
 
+    /// How long the answers are, in frames of the wire: one that is spoken over late has
+    /// to last.
+    const fn frames(self) -> u32 {
+        match self {
+            Self::LateInterruption => 30,
+            _ => 12,
+        }
+    }
+
     /// Its name, for people.
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -78,6 +93,8 @@ impl Scene {
             Self::Turn => "turn",
             Self::Interruption => "interruption",
             Self::LateInterruption => "late-interruption",
+            Self::TwoInterruptions => "two-interruptions",
+            Self::Written => "written",
             Self::Tool => "slow-tool",
             Self::Meantime => "meantime",
             Self::Overlap => "overlap",
@@ -201,30 +218,41 @@ impl Realtime {
         let ended = match scene {
             Scene::Turn | Scene::BadModel => self.answers(Self::asks(ready), 1, "item_q1"),
             Scene::LateInterruption => {
-                let truncated = json!({"type": "conversation.item.truncated",
-                    "item_id": "item_a1", "content_index": 0, "audio_end_ms": 600});
-                let cut = self
-                    .answers(Self::asks(ready), 1, "item_q1")
-                    .hear(true)
-                    .send([Self::started(2)])
-                    .expect(json!({"type": "conversation.item.truncate", "item_id": "item_a1"}))
-                    .send([truncated]);
+                let spoken = self.answers(Self::asks(ready), 1, "item_q1").hear(true);
+                let cut = Self::truncates(spoken.send([Self::started(2)]), 1);
                 self.answers(Self::heard(cut, 2, json!("item_a1")), 2, "item_q2")
             }
             Scene::Interruption => {
-                let cut = self
-                    .speaks(Self::asks(ready), 1, "item_q1")
-                    .hear(true)
-                    .send([Self::says(1)])
-                    .audio(Audio::speech(3).burst())
-                    .send([Self::started(2)])
-                    .send(self.said(1, "cancelled", "item_q1"))
-                    .expect(json!({"type": "conversation.item.truncate", "item_id": "item_a1"}))
-                    .send([
-                        json!({"type": "conversation.item.truncated", "item_id": "item_a1",
-                        "content_index": 0, "audio_end_ms": 600}),
-                    ]);
+                let cut = self.interrupted(self.speaks(Self::asks(ready), 1, "item_q1"), 1);
                 self.answers(Self::heard(cut, 2, json!("item_a1")), 2, "item_q2")
+            }
+            Scene::TwoInterruptions => {
+                let cut = self.interrupted(self.speaks(Self::asks(ready), 1, "item_q1"), 1);
+                let again = self.speaks(Self::heard(cut, 2, json!("item_a1")), 2, "item_q2");
+                let cut = self.interrupted(again, 2);
+                self.answers(Self::heard(cut, 3, json!("item_a2")), 3, "item_q3")
+            }
+            Scene::Written => {
+                let content = json!([{"type": "input_text", "text": QUESTION}]);
+                let item = json!({"id": "item_w", "type": "message", "role": "user",
+                    "status": "completed", "content": content});
+                // It would refuse to begin another reply during this one.
+                let taken = self
+                    .speaks(Self::asks(ready), 1, "item_q1")
+                    .expect(json!({"type": "conversation.item.create",
+                        "item": {"type": "message", "role": "user"}}))
+                    .send(Self::item(item, json!("item_a1")))
+                    .busy(Duration::from_secs(1))
+                    .audio(Audio::speech(3).burst())
+                    .send(self.said(1, "completed", "item_q1"))
+                    .expect(json!({"type": "response.create"}))
+                    .send([Self::response(
+                        "response.created",
+                        2,
+                        "in_progress",
+                        &json!([]),
+                    )]);
+                self.answers(taken, 2, "item_w")
             }
             Scene::Meantime | Scene::Overlap => {
                 let called = Self::calls(Self::asks(ready), &["Paris"])
@@ -323,6 +351,29 @@ impl Realtime {
         ended.expect_close(json!({}))
     }
 
+    /// The person speaks over the reply of `turn`, which is cancelled, and is truncated to
+    /// what they heard.
+    fn interrupted(&self, script: Script, turn: u32) -> Script {
+        let before = format!("item_q{turn}");
+        let cancelled = script
+            .hear(true)
+            .send([self.says(turn)])
+            .audio(Audio::speech(3).burst())
+            .send([Self::started(turn + 1)])
+            .send(self.said(turn, "cancelled", &before));
+        Self::truncates(cancelled, turn)
+    }
+
+    fn truncates(script: Script, turn: u32) -> Script {
+        let item = format!("item_a{turn}");
+        script
+            .expect(json!({"type": "conversation.item.truncate", "item_id": item}))
+            .send([
+                json!({"type": "conversation.item.truncated", "item_id": item,
+                "content_index": 0, "audio_end_ms": 600}),
+            ])
+    }
+
     /// The result of `call_1` in the conversation, behind the item `before`.
     fn result(before: &str) -> [Value; 2] {
         Self::result_of("call_1", "item_r", before)
@@ -411,11 +462,12 @@ impl Realtime {
         item
     }
 
-    fn says(turn: u32) -> Value {
+    fn says(&self, turn: u32) -> Value {
+        let tool = matches!(self.scene, Scene::Meantime | Scene::Overlap);
         json!({"type": "response.output_audio_transcript.delta",
             "response_id": format!("resp_{turn}"), "item_id": format!("item_a{turn}"),
             "output_index": 0, "content_index": 0,
-            "delta": if turn == 3 { WEATHER } else { ANSWER }})
+            "delta": if tool && turn == 3 { WEATHER } else { ANSWER }})
     }
 
     /// The assistant begins to say its answer to the item `before`.
@@ -431,7 +483,7 @@ impl Realtime {
                 json!({"type": "response.content_part.added", "response_id": response,
                     "item_id": id, "output_index": 0, "content_index": 0,
                     "part": {"type": "audio", "transcript": ""}}),
-                Self::says(turn),
+                self.says(turn),
             ])
             .send((self.phases && before.starts_with("item_q")).then(|| Self::piece(before)))
             .send(
@@ -439,7 +491,7 @@ impl Realtime {
                     .starts_with("item_q")
                     .then(|| Self::transcribed(before)),
             )
-            .audio(Audio::speech(12).burst())
+            .audio(Audio::speech(self.scene.frames()).burst())
     }
 
     /// The end of what [`Self::speaks`] began.
@@ -581,20 +633,32 @@ fn gpt_live(scene: Scene) -> Script {
         .audio(quiet());
     let ended = match scene {
         Scene::Turn | Scene::BadModel | Scene::Hangup => answers(asks(ready, 1_600), 4_200),
-        Scene::Interruption | Scene::LateInterruption => {
-            // It is not told of a cut, and speaks on.
-            let cut = answers(asks(ready, 1_600), 4_200)
-                .hear(true)
-                .audio(Audio::speech(3))
-                .send([
-                    said("output", 5_600, " And more."),
-                    said("input", 6_000, " What is the capital"),
-                ])
-                .hear(false)
-                .audio(quiet())
-                .send([said("input", 7_800, " of France?")])
-                .audio(quiet());
-            answers(cut, 8_400)
+        // It takes no text, and is not told of a cut: it speaks on.
+        Scene::Interruption
+        | Scene::LateInterruption
+        | Scene::TwoInterruptions
+        | Scene::Written => {
+            let interrupted = |script: Script, start: u64| {
+                script
+                    .hear(true)
+                    .audio(Audio::speech(3))
+                    .send([
+                        said("output", start, " And more."),
+                        said("input", start + 400, " What is the capital"),
+                    ])
+                    .hear(false)
+                    .audio(quiet())
+                    .send([said("input", start + 2_200, " of France?")])
+                    .audio(quiet())
+            };
+            let second = answers(
+                interrupted(answers(asks(ready, 1_600), 4_200), 5_600),
+                8_400,
+            );
+            match scene {
+                Scene::TwoInterruptions => answers(interrupted(second, 9_800), 12_600),
+                _ => second,
+            }
         }
         Scene::Meantime | Scene::Overlap => {
             let created = json!({"type": "session.delegation.created", "offset_ms": 3_600,
@@ -728,10 +792,25 @@ fn gemini(scene: Scene, newer: bool) -> Script {
     let speaks = |script: Script| {
         script
             .send([content(json!({"outputTranscription": {"text": ANSWER}}))])
-            .audio(Audio::speech(12).burst())
+            .audio(Audio::speech(scene.frames()).burst())
             .send(only_newer(vec![json!({})]))
     };
     let answers = |script: Script| speaks(script).send(complete(true));
+    // The person speaks over it, and it stops.
+    let interrupted = |script: Script| {
+        script
+            .hear(true)
+            .audio(Audio::speech(3).burst())
+            .send(only_newer(vec![json!({})]))
+            .send([content(
+                json!({"outputTranscription": {"text": " And more."}}),
+            )])
+            .send(only_newer(vec![activity("ACTIVITY_START")]))
+            .send([content(json!({"interrupted": true}))])
+            .send(only_newer(vec![json!({})]))
+            .send(complete(false))
+            .send((!newer).then(heard))
+    };
     let ready = opened
         .send([json!({"setupComplete": {}})])
         .send(only_newer(vec![
@@ -740,27 +819,23 @@ fn gemini(scene: Scene, newer: bool) -> Script {
     let ended = match scene {
         // It has no command to refuse.
         Scene::Turn | Scene::Refusals | Scene::BadModel => answers(asks(ready, false)),
-        Scene::LateInterruption => {
-            // Its turn is over, and there is nothing left to interrupt.
-            let second = answers(asks(ready, true))
-                .hear(true)
-                .send(only_newer(vec![activity("ACTIVITY_START")]));
-            answers(stops(second))
+        // Its turn lasts for as long as it is heard, so it is interrupted then too.
+        Scene::Interruption | Scene::LateInterruption => {
+            answers(stops(interrupted(speaks(asks(ready, true)))))
         }
-        Scene::Interruption => {
-            let cut = speaks(asks(ready, true))
-                .hear(true)
-                .audio(Audio::speech(3).burst())
-                .send(only_newer(vec![json!({})]))
-                .send([content(
-                    json!({"outputTranscription": {"text": " And more."}}),
-                )])
-                .send(only_newer(vec![activity("ACTIVITY_START")]))
+        Scene::TwoInterruptions => {
+            let second = speaks(stops(interrupted(speaks(asks(ready, true)))));
+            answers(stops(interrupted(second)))
+        }
+        Scene::Written => {
+            let written = speaks(asks(ready, true)).expect(json!({"realtimeInput": {}}));
+            let cut = written
+                .audio(Audio::speech(2).burst())
                 .send([content(json!({"interrupted": true}))])
                 .send(only_newer(vec![json!({})]))
                 .send(complete(false))
-                .send((!newer).then(heard));
-            answers(stops(cut))
+                .send(only_newer(vec![json!({}), content(json!({}))]));
+            answers(cut)
         }
         Scene::Meantime | Scene::Overlap => {
             let call = |id: &str| {

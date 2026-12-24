@@ -69,7 +69,9 @@ impl Clip {
 pub enum Step {
     /// The person speaks.
     Say(Clip),
-    /// This much of the latest reply came, however much of it was played.
+    /// The person writes this.
+    Write(&'static str),
+    /// This much of a reply to the latest question came, however much of it was played.
     Came(Duration),
     /// The person heard this much of the latest reply.
     Heard(Duration),
@@ -109,6 +111,8 @@ pub enum Step {
 pub enum Act {
     /// Nothing for the session: the person began to speak.
     Speaks,
+    /// Send what the person wrote.
+    Write(&'static str),
     /// Cut the reply, of which this much was played.
     Cut {
         /// The reply.
@@ -146,6 +150,7 @@ impl Act {
                 call,
                 output,
             }),
+            Self::Write(text) => Some(LiveControl::Text(text.to_owned())),
             Self::Close => Some(LiveControl::Close),
             Self::Speaks | Self::Ask(_) => None,
         }
@@ -328,9 +333,15 @@ impl Caller {
                     self.say(now, &clip);
                     Some(Act::Speaks)
                 }
+                Step::Write(text) => {
+                    self.asks_anew();
+                    self.before = self.replies.keys().next_back().copied().unwrap_or(0);
+                    self.timeline.person(now, Person::Asked);
+                    Some(Act::Write(text))
+                }
                 Step::Came(sound) => {
-                    let latest = self.replies.values().next_back();
-                    if latest.is_none_or(|reply| reply.came < sound) {
+                    let answers = self.replies.range(self.before + 1..).next_back();
+                    if answers.is_none_or(|(_, reply)| reply.came < sound) {
                         return None;
                     }
                     None
