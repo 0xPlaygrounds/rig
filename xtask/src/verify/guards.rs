@@ -155,13 +155,24 @@ pub(super) fn standalone_types(file: &str, source: &str) -> syn::Result<Vec<Stri
     }
     impl<'ast> Visit<'ast> for Aliases<'_> {
         fn visit_ident(&mut self, ident: &'ast syn::Ident) {
-            if ident == "PhysicalFront" && !is_test_file(self.file)
-                && !["crates/rig-harness/", "plugins/rig-tui/", "plugins/rig-companion/",
-                    "plugins/rig-acp/", "test-support/rig-harness-test-support/"]
-                    .iter().any(|root| self.file.starts_with(root))
+            if ident == "PhysicalFront"
+                && !is_test_file(self.file)
+                && ![
+                    "crates/rig-harness/",
+                    "plugins/rig-tui/",
+                    "plugins/rig-companion/",
+                    "plugins/rig-acp/",
+                    "test-support/rig-harness-test-support/",
+                ]
+                .iter()
+                .any(|root| self.file.starts_with(root))
                 && self.file != "plugins/rig-basics/src/print.rs"
             {
-                self.findings.push(format!("@physical-provenance: {}:{}: only input fronts can claim authority", self.file, ident.span().start().line));
+                self.findings.push(format!(
+                    "@physical-provenance: {}:{}: only input fronts can claim authority",
+                    self.file,
+                    ident.span().start().line
+                ));
             }
         }
 

@@ -28,22 +28,34 @@ impl PhysicalFront {
     /// on the same app panics, even if the previous front was dropped.
     pub fn claim(app: &mut App, surface: Surface) -> Self {
         app.init_resource::<Claimed>();
-        assert!(app.world_mut().resource_mut::<Claimed>().0.insert(surface), "duplicate physical front: {surface:?}");
+        assert!(
+            app.world_mut().resource_mut::<Claimed>().0.insert(surface),
+            "duplicate physical front: {surface:?}"
+        );
         Self(surface)
     }
 
-    pub fn surface(&self) -> Surface { self.0 }
+    pub fn surface(&self) -> Surface {
+        self.0
+    }
 
     pub fn attest(&self, ask: Entity) -> Attestation {
-        Attestation { ask, surface: self.0 }
+        Attestation {
+            ask,
+            surface: self.0,
+        }
     }
 
     pub fn answer(&self, commands: &mut Commands, ask: Entity, answer: Answer) {
         let att = self.attest(ask);
         commands.queue(move |world: &mut World| {
             if world.get::<Outcome>(ask).is_none()
-                && world.get::<Ask>(ask).is_some_and(|q| q.check(&answer).is_ok())
-                && world.get_mut::<Decision>(ask).is_some_and(|mut d| d.decide(Decider::Person, answer.outcome()))
+                && world
+                    .get::<Ask>(ask)
+                    .is_some_and(|q| q.check(&answer).is_ok())
+                && world
+                    .get_mut::<Decision>(ask)
+                    .is_some_and(|mut d| d.decide(Decider::Person, answer.outcome()))
             {
                 world.entity_mut(ask).insert(att);
             }
@@ -64,12 +76,20 @@ pub struct Attestation {
 }
 
 impl Attestation {
-    pub fn verifies(&self, ask: Entity) -> bool { self.ask == ask }
-    pub fn surface(&self) -> Surface { self.surface }
+    pub fn verifies(&self, ask: Entity) -> bool {
+        self.ask == ask
+    }
+    pub fn surface(&self) -> Surface {
+        self.surface
+    }
 }
 
 pub fn effective_provenance(explicit: Option<&MinProvenance>, has_hold: bool) -> MinProvenance {
-    explicit.copied().unwrap_or(if has_hold { MinProvenance::Physical } else { MinProvenance::Any })
+    explicit.copied().unwrap_or(if has_hold {
+        MinProvenance::Physical
+    } else {
+        MinProvenance::Any
+    })
 }
 
 /// Attach to the slash command entity. The predicate receives only the
@@ -87,22 +107,34 @@ impl PhysicalOnly {
 }
 
 pub fn requires_physical_command(world: &World, line: &str) -> bool {
-    world.try_query::<(&Name, &PhysicalOnly)>().is_some_and(|mut query| {
-        query.iter(world).any(|(name, rule)| rule.matches(name, line))
-    })
+    world
+        .try_query::<(&Name, &PhysicalOnly)>()
+        .is_some_and(|mut query| {
+            query
+                .iter(world)
+                .any(|(name, rule)| rule.matches(name, line))
+        })
 }
 
 pub(super) fn guard(
     mut asks: Query<
-        (Entity, &mut Outcome, Option<&MinProvenance>, Has<rig_ecs::stage::HoldOf>, Option<&Attestation>),
+        (
+            Entity,
+            &mut Outcome,
+            Option<&MinProvenance>,
+            Has<rig_ecs::stage::HoldOf>,
+            Option<&Attestation>,
+        ),
         (With<Ask>, Without<Settled>),
     >,
 ) {
     for (entity, mut outcome, explicit, held, att) in &mut asks {
-        if outcome.0.is_ok() && effective_provenance(explicit, held) == MinProvenance::Physical
+        if outcome.0.is_ok()
+            && effective_provenance(explicit, held) == MinProvenance::Physical
             && !att.is_some_and(|a| a.verifies(entity))
         {
-            *outcome = Outcome::refused("Physical confirmation is required to answer this question.");
+            *outcome =
+                Outcome::refused("Physical confirmation is required to answer this question.");
         }
     }
 }

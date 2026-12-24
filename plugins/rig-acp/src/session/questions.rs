@@ -206,7 +206,10 @@ pub(super) fn answer_with(commands: &mut Commands, ask: Entity, answer: Option<A
         }
         match answer {
             Some(answer) => {
-                if world.get_mut::<Decision>(ask).is_some_and(|mut d| d.decide(Decider::Person, answer.outcome())) {
+                if world
+                    .get_mut::<Decision>(ask)
+                    .is_some_and(|mut d| d.decide(Decider::Person, answer.outcome()))
+                {
                     let att = world.resource::<Client>().0.attest(ask);
                     world.entity_mut(ask).insert(att);
                 }

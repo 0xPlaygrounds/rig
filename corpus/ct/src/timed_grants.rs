@@ -451,7 +451,9 @@ fn approve_granted(
             grant.agents.contains(id) && grant.cover.covers(tool, touches, base.as_deref())
         });
         if covered {
-            commands.entity(call).insert(Approved::policy("timed-grants"));
+            commands
+                .entity(call)
+                .insert(Approved::policy("timed-grants"));
         }
     }
 }

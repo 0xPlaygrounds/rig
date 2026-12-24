@@ -274,8 +274,14 @@ pub fn log_tool_outputs(
 /// Answers the open question titled `title` with `answer`, as a front
 /// would; `false` when no such question is open.
 pub fn answer_open(world: &mut World, title: &str, answer: &Answer) -> bool {
-    let mut open = world.query_filtered::<(Entity, &Ask, &Decision), (Without<Outcome>, Without<Settled>)>();
-    let Some((entity, ..)) = open.iter(world).find(|(_, ask, decision)| ask.title == title && !decision.is_decided()) else { return false };
+    let mut open =
+        world.query_filtered::<(Entity, &Ask, &Decision), (Without<Outcome>, Without<Settled>)>();
+    let Some((entity, ..)) = open
+        .iter(world)
+        .find(|(_, ask, decision)| ask.title == title && !decision.is_decided())
+    else {
+        return false;
+    };
     if !world.contains_resource::<Client>() {
         let mut app = App::new();
         std::mem::swap(app.world_mut(), world);
@@ -286,7 +292,9 @@ pub fn answer_open(world: &mut World, title: &str, answer: &Answer) -> bool {
         let att = client.0.attest(entity);
         world.entity_mut(entity).insert(att);
     }
-    world.get_mut::<Decision>(entity).is_some_and(|mut decision| decision.decide(Decider::Person, answer.outcome()))
+    world
+        .get_mut::<Decision>(entity)
+        .is_some_and(|mut decision| decision.decide(Decider::Person, answer.outcome()))
 }
 
 #[derive(Resource)]
@@ -535,6 +543,7 @@ pub fn press(app: &mut App, keys: &str) {
         events.push(KeyInput::Event(Event::Key(key)));
     }
     client(app);
-    app.world_mut().resource_scope(|world, front: Mut<Client>| rig_tui::front_keys(world, &front.0, events));
+    app.world_mut()
+        .resource_scope(|world, front: Mut<Client>| rig_tui::front_keys(world, &front.0, events));
     app.update();
 }

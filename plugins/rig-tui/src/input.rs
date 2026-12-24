@@ -32,10 +32,10 @@ use super::view::{ItemRow, TranscriptView, TuiView};
 use rig_ecs::agent::{ActiveTurn, Notice, StopTurn};
 use rig_ecs::inbox::{Deliver, DeliveryMode, Incoming};
 use rig_ecs::prelude::Author;
+use rig_ecs::stage::HoldOf;
 use rig_ecs::stage::{Decision, Effect, ForAgent, Holds, Outcome, Settled, SupersededBy};
 use rig_ecs::tasks::Wake;
 use rig_harness::ask::{Ask, MinProvenance, PhysicalFront, effective_provenance};
-use rig_ecs::stage::HoldOf;
 use rig_harness::main_agent::ShownAgent;
 use rig_harness::pick::{Chosen, Pick, Ticked};
 use rig_harness::prelude::{Exit, ExitReason, Processes, Scratch};
@@ -294,7 +294,11 @@ pub(crate) enum KeyOrigin {
 }
 
 /// A front's keys for a view running without its own terminal reader.
-pub fn front_keys(world: &mut World, _front: &PhysicalFront, keys: impl IntoIterator<Item = KeyInput>) {
+pub fn front_keys(
+    world: &mut World,
+    _front: &PhysicalFront,
+    keys: impl IntoIterator<Item = KeyInput>,
+) {
     world.resource_mut::<TerminalQueue>().0.extend(keys);
 }
 
@@ -433,7 +437,11 @@ pub fn dispatch_input(world: &mut World, batch: InputBatch) -> Result<(), &'stat
     {
         return Err("No terminal view available for input.");
     }
-    if !world.resource::<PendingInput>().0.is_empty() || world.get_resource::<TerminalQueue>().is_some_and(|queue| !queue.0.is_empty()) {
+    if !world.resource::<PendingInput>().0.is_empty()
+        || world
+            .get_resource::<TerminalQueue>()
+            .is_some_and(|queue| !queue.0.is_empty())
+    {
         return Err("Earlier terminal input is still pending.");
     }
     let count = match &batch {
@@ -478,7 +486,9 @@ pub(crate) fn run_keys(world: &mut World) {
         Some(mut events) if !events.0.is_empty() => std::mem::take(&mut events.0),
         _ => Vec::new(),
     };
-    if let Some(mut events) = world.get_resource_mut::<TerminalQueue>() && !events.0.is_empty() {
+    if let Some(mut events) = world.get_resource_mut::<TerminalQueue>()
+        && !events.0.is_empty()
+    {
         let queue = std::mem::take(&mut events.0);
         let _ = run_queue(world, queue.into(), Dispatch::Terminal(&mut synthetic));
     }
@@ -489,20 +499,24 @@ pub(crate) fn run_keys(world: &mut World) {
 
 fn physical_question(world: &World) -> bool {
     world.get_resource::<TuiView>().is_some_and(|view| {
-        view.queue.first().into_iter().chain(view.inline.first()).any(|&ask| {
-            world.get::<Ask>(ask).is_some() && effective_provenance(
-                world.get::<MinProvenance>(ask), world.get::<HoldOf>(ask).is_some(),
-            ) == MinProvenance::Physical
-        })
+        view.queue
+            .first()
+            .into_iter()
+            .chain(view.inline.first())
+            .any(|&ask| {
+                world.get::<Ask>(ask).is_some()
+                    && effective_provenance(
+                        world.get::<MinProvenance>(ask),
+                        world.get::<HoldOf>(ask).is_some(),
+                    ) == MinProvenance::Physical
+            })
     })
 }
 
 /// A replacement injected by an input filter is not the physical key.
 pub(crate) fn check_origin(world: &mut World) {
     let raw = world.resource_mut::<FrameKeys>().physical.take();
-    let terminal = raw.is_some_and(|raw| {
-        world.resource::<PendingInput>().0.as_slice() == [raw]
-    });
+    let terminal = raw.is_some_and(|raw| world.resource::<PendingInput>().0.as_slice() == [raw]);
     if !terminal {
         world.insert_resource(KeyOrigin::Synthetic);
         if physical_question(world) {

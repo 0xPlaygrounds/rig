@@ -1670,14 +1670,35 @@ fn an_overlay_opening_under_the_mouse_breaks_a_click_streak() {
 fn only_terminal_input_moves_and_answers_physical_questions() {
     use rig_harness::ask::{Answer, MinProvenance};
     let (mut app, agent) = view_screen(80, 24);
-    let ask = app.world_mut().spawn((Ask::yes_no("Permit?"), ForAgent(agent), MinProvenance::Physical)).id();
+    let ask = app
+        .world_mut()
+        .spawn((
+            Ask::yes_no("Permit?"),
+            ForAgent(agent),
+            MinProvenance::Physical,
+        ))
+        .id();
     app.update();
     let keys = [KeyCode::Down, KeyCode::Enter];
     let batch = InputBatch::Keys(keys.into_iter().map(KeyPress::key).collect());
     assert!(dispatch_input(app.world_mut(), batch).is_err());
-    assert_eq!(app.world().get::<PickerInput>(ask).map(|p| p.selected), Some(0));
+    assert_eq!(
+        app.world().get::<PickerInput>(ask).map(|p| p.selected),
+        Some(0)
+    );
     assert!(!is_answered(&app, ask));
-    app.world_mut().resource_mut::<super::TerminalQueue>().0.extend(keys.into_iter().map(|k| KeyInput::Event(Event::Key(k.into()))));
+    app.world_mut()
+        .resource_mut::<super::TerminalQueue>()
+        .0
+        .extend(
+            keys.into_iter()
+                .map(|k| KeyInput::Event(Event::Key(k.into()))),
+        );
     app.update();
-    assert!(app.world().get::<Outcome>(ask).and_then(Answer::of).is_some_and(|a| a.is("no")));
+    assert!(
+        app.world()
+            .get::<Outcome>(ask)
+            .and_then(Answer::of)
+            .is_some_and(|a| a.is("no"))
+    );
 }

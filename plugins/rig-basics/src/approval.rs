@@ -68,19 +68,30 @@ impl NeedsApproval {
         Self::request(by, text, MinProvenance::Physical)
     }
 
-    pub fn add_conversational(by: impl Into<String>, text: impl Into<String>) -> impl EntityCommand {
+    pub fn add_conversational(
+        by: impl Into<String>,
+        text: impl Into<String>,
+    ) -> impl EntityCommand {
         Self::request(by, text, MinProvenance::Any)
     }
 
-    fn request(by: impl Into<String>, text: impl Into<String>, provenance: MinProvenance) -> impl EntityCommand {
+    fn request(
+        by: impl Into<String>,
+        text: impl Into<String>,
+        provenance: MinProvenance,
+    ) -> impl EntityCommand {
         let reason = ApprovalReason {
             by: by.into(),
             text: text.into(),
         };
         move |mut entity: EntityWorldMut| match entity.get_mut::<Self>() {
             Some(mut needs) => {
-                if provenance == MinProvenance::Physical { needs.provenance = provenance; }
-                if !needs.reasons.contains(&reason) { needs.reasons.push(reason); }
+                if provenance == MinProvenance::Physical {
+                    needs.provenance = provenance;
+                }
+                if !needs.reasons.contains(&reason) {
+                    needs.reasons.push(reason);
+                }
             }
             None => {
                 entity.insert(Self {
@@ -215,14 +226,25 @@ fn ask(
 /// Carries out each answer: the effect is approved, or refused with the
 /// reason typed, and the question lets go of it.
 fn answered(
-    asks: Query<(Entity, &Outcome, &HoldOf, &MinProvenance, Option<&Attestation>), (With<Approving>, Added<Outcome>)>,
+    asks: Query<
+        (
+            Entity,
+            &Outcome,
+            &HoldOf,
+            &MinProvenance,
+            Option<&Attestation>,
+        ),
+        (With<Approving>, Added<Outcome>),
+    >,
     mut effects: Query<&mut Decision, Without<Ask>>,
     mut commands: Commands,
 ) {
     for (ask, outcome, &HoldOf(effect), provenance, att) in &asks {
-        let approved = att.and_then(|a| Approved::from_attestation(ask, a)).or_else(|| {
-            (*provenance == MinProvenance::Any).then_some(Approved::policy("conversation"))
-        });
+        let approved = att
+            .and_then(|a| Approved::from_attestation(ask, a))
+            .or_else(|| {
+                (*provenance == MinProvenance::Any).then_some(Approved::policy("conversation"))
+            });
         match (Answer::of(outcome), approved) {
             (Some(answer), Some(approved)) if answer.is(ALLOW) => {
                 commands.entity(effect).insert(approved);

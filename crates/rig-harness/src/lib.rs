@@ -47,7 +47,6 @@ mod load;
 pub mod main_agent;
 pub mod per_call;
 pub mod pick;
-pub mod voice;
 pub mod plugin_data;
 pub mod progress;
 pub mod roster;
@@ -57,6 +56,7 @@ pub mod services;
 pub mod settings;
 pub mod successor;
 pub mod timings;
+pub mod voice;
 pub mod watch;
 pub mod workspace;
 
@@ -115,7 +115,6 @@ pub mod prelude {
 
     pub use crate::agent_title::AgentTitle;
     pub use crate::ask::*;
-    pub use crate::voice::*;
     pub use crate::clock::{Due, KeepAwake, WakeAt};
     pub use crate::harness_protocol::end::FailCode;
     pub use crate::harness_protocol::{Home, StartReason};
@@ -146,6 +145,7 @@ pub mod prelude {
     pub use crate::settings::{AppSettingsExt, Settings};
     pub use crate::successor::{resend, resend_on};
     pub use crate::timings::{PluginTimings, SystemTimings};
+    pub use crate::voice::*;
     pub use crate::watch::{FileChanges, FileWatch, WatchEvent};
     pub use crate::workspace::ProjectWorkspace;
     pub use crate::{

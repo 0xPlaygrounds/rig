@@ -341,7 +341,10 @@ impl Plugin for AskPlugin {
             AgentPass,
             AskSystems.in_set(Stage::Gate).after(CommandSystems),
         )
-        .add_systems(AgentPass, provenance::guard.in_set(rig_ecs::stage::ReviewSystems::Guard))
+        .add_systems(
+            AgentPass,
+            provenance::guard.in_set(rig_ecs::stage::ReviewSystems::Guard),
+        )
         .add_systems(AgentPass, answer_with_text.in_set(AskSystems));
     }
 }
@@ -370,7 +373,14 @@ fn request(mut world: DeferredWorld, context: HookContext) {
 fn answer_with_text(
     mut typed: Query<(&Incoming, &ForAgent, &mut Decision), (ReadyToStart, IncomingMessages)>,
     mut asks: Query<
-        (&Ask, &ForAgent, &Effect, Option<&MinProvenance>, Has<rig_ecs::stage::HoldOf>, &mut Decision),
+        (
+            &Ask,
+            &ForAgent,
+            &Effect,
+            Option<&MinProvenance>,
+            Has<rig_ecs::stage::HoldOf>,
+            &mut Decision,
+        ),
         (PluginEffects, Without<Outcome>, Without<Settled>),
     >,
 ) {
@@ -382,7 +392,11 @@ fn answer_with_text(
         let open = asks
             .iter_mut()
             .filter(|(question, to, _, explicit, held, decision)| {
-                effective_provenance(*explicit, *held) == MinProvenance::Any && question.free_text && !question.inline && to.0 == agent && !decision.is_decided()
+                effective_provenance(*explicit, *held) == MinProvenance::Any
+                    && question.free_text
+                    && !question.inline
+                    && to.0 == agent
+                    && !decision.is_decided()
             })
             .min_by_key(|(_, _, effect, ..)| effect.id());
         let Some((.., mut decision)) = open else {

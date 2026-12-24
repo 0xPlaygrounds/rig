@@ -317,7 +317,10 @@ fn person() -> Decider {
 
 impl Pick {
     pub(crate) fn attested(entity: Entity, chosen: Option<Chosen>, att: Attestation) -> Self {
-        Self { attestation: Some(att), ..Self::person(entity, chosen) }
+        Self {
+            attestation: Some(att),
+            ..Self::person(entity, chosen)
+        }
     }
 
     /// What the user chose on `entity` through a front.
@@ -443,8 +446,15 @@ fn pick(
         let items = (items.iter())
             .filter_map(|index| picker.items.get(*index))
             .filter(|item| switched_on(item));
-        if !pick.attestation.as_ref().is_some_and(|a| a.verifies(entity))
-            && items.clone().any(|item| rules.iter().any(|(name, rule)| rule.matches(name, &item.command)))
+        if !pick
+            .attestation
+            .as_ref()
+            .is_some_and(|a| a.verifies(entity))
+            && items.clone().any(|item| {
+                rules
+                    .iter()
+                    .any(|(name, rule)| rule.matches(name, &item.command))
+            })
         {
             return;
         }

@@ -1864,7 +1864,10 @@ fn carry_out(requested: &mut Requested, request: Request) -> Result<Option<Value
             if !decision.decide(Decider::Person, answer.outcome()) {
                 return Err("the question was already answered".to_owned());
             }
-            requested.commands.entity(entity).insert(requested.front.0.attest(entity));
+            requested
+                .commands
+                .entity(entity)
+                .insert(requested.front.0.attest(entity));
         }
         Request::State => return Ok(Some(requested.state())),
     }

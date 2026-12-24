@@ -186,16 +186,31 @@ fn physical_authority_is_question_bound_and_a_person_label_is_not_proof() {
     use super::{MinProvenance, PhysicalFront, Surface};
     let (mut app, agent) = app();
     let front = PhysicalFront::claim(&mut app, Surface::Terminal);
-    let mut spawn = || app.world_mut().spawn((Ask::yes_no("Allow?").free_text(), MinProvenance::Physical, ForAgent(agent))).id();
+    let mut spawn = || {
+        app.world_mut()
+            .spawn((
+                Ask::yes_no("Allow?").free_text(),
+                MinProvenance::Physical,
+                ForAgent(agent),
+            ))
+            .id()
+    };
     let a = spawn();
     let b = spawn();
     app.update();
-    app.world_mut().entity_mut(b).insert((front.attest(a), Answer::choice("yes").outcome()));
+    app.world_mut()
+        .entity_mut(b)
+        .insert((front.attest(a), Answer::choice("yes").outcome()));
     front.answer(&mut app.world_mut().commands(), a, Answer::choice("yes"));
     app.world_mut().flush();
     app.update();
     assert!(app.world().get::<Outcome>(b).is_some_and(|o| o.0.is_err()));
-    assert!(app.world().get::<Outcome>(a).and_then(Answer::of).is_some_and(|a| a.is("yes")));
+    assert!(
+        app.world()
+            .get::<Outcome>(a)
+            .and_then(Answer::of)
+            .is_some_and(|a| a.is("yes"))
+    );
 }
 
 #[test]
@@ -204,8 +219,17 @@ fn a_picker_cannot_bypass_a_physical_command() {
     use crate::pick::Picker;
     let (mut app, agent) = app();
     let world = app.world_mut();
-    world.spawn((Name::new("/companion"), PhysicalOnly(|args| args == "drive")));
-    let picker = world.spawn(Picker::new("mode").for_agent(agent).item("Drive", "companion drive")).id();
+    world.spawn((
+        Name::new("/companion"),
+        PhysicalOnly(|args| args == "drive"),
+    ));
+    let picker = world
+        .spawn(
+            Picker::new("mode")
+                .for_agent(agent)
+                .item("Drive", "companion drive"),
+        )
+        .id();
     world.trigger(Pick::person(picker, Some(Chosen::item(0))));
     world.flush();
     assert!(world.get::<Picker>(picker).is_some());
@@ -214,10 +238,17 @@ fn a_picker_cannot_bypass_a_physical_command() {
 #[test]
 fn a_physical_batch_does_not_consume_an_incoming_line() {
     let (mut app, agent) = app();
-    let ask = Ask::new("Batch approvals").multiple().free_text().choice("1", "one");
-    let batch = app.world_mut().spawn((ask, ForAgent(agent), super::MinProvenance::Physical)).id();
+    let ask = Ask::new("Batch approvals")
+        .multiple()
+        .free_text()
+        .choice("1", "one");
+    let batch = app
+        .world_mut()
+        .spawn((ask, ForAgent(agent), super::MinProvenance::Physical))
+        .id();
     app.update();
-    app.world_mut().trigger(Deliver::new(agent, "approve", DeliveryMode::Queue));
+    app.world_mut()
+        .trigger(Deliver::new(agent, "approve", DeliveryMode::Queue));
     app.update();
     assert!(app.world().get::<Ask>(batch).is_some());
     assert!(app.world().get::<Outcome>(batch).is_none());

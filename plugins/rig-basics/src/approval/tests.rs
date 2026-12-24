@@ -98,7 +98,9 @@ fn two_plugins_reasons_make_one_question_and_allowing_it_with_a_note_starts_the_
     // A note on the choice still allows it.
     let allow = Answer::choice(ALLOW).with_text("just this once").outcome();
     let front = rig_harness::ask::PhysicalFront::claim(&mut app, rig_harness::ask::Surface::Client);
-    app.world_mut().entity_mut(*question).insert((allow, front.attest(*question)));
+    app.world_mut()
+        .entity_mut(*question)
+        .insert((allow, front.attest(*question)));
     app.update();
     let world = app.world();
     assert!(world.entity(effect).contains::<Approved>());
@@ -113,7 +115,9 @@ fn a_typed_line_denies_with_its_reason_and_with_nobody_to_ask_it_is_refused_at_o
     let (question, _) = need!(open.first(), "a question");
     let typed = Answer::text("not on a Friday").outcome();
     let front = rig_harness::ask::PhysicalFront::claim(&mut app, rig_harness::ask::Surface::Client);
-    app.world_mut().entity_mut(*question).insert((typed, front.attest(*question)));
+    app.world_mut()
+        .entity_mut(*question)
+        .insert((typed, front.attest(*question)));
     app.update();
     assert_eq!(
         refusal(&app, effect).as_deref(),
@@ -133,7 +137,9 @@ fn a_bare_allow_is_not_approval() {
     let (mut app, effect) = start(true);
     let open = asks(&mut app);
     let (question, _) = need!(open.first());
-    app.world_mut().entity_mut(*question).insert(Answer::choice(ALLOW).outcome());
+    app.world_mut()
+        .entity_mut(*question)
+        .insert(Answer::choice(ALLOW).outcome());
     app.update();
     assert!(app.world().get::<Approved>(effect).is_none());
     assert!(refusal(&app, effect).is_some());
@@ -144,10 +150,15 @@ fn physical_provenance_wins_even_for_repeated_reasons() {
     use rig_harness::ask::MinProvenance;
     let mut world = World::new();
     let effect = world.spawn_empty().id();
-    world.commands().entity(effect)
+    world
+        .commands()
+        .entity(effect)
         .queue(NeedsApproval::add_conversational("one", "why"))
         .queue(NeedsApproval::add("one", "why"))
         .queue(NeedsApproval::add_conversational("two", "other"));
     world.flush();
-    assert_eq!(world.get::<NeedsApproval>(effect).map(|n| n.provenance), Some(MinProvenance::Physical));
+    assert_eq!(
+        world.get::<NeedsApproval>(effect).map(|n| n.provenance),
+        Some(MinProvenance::Physical)
+    );
 }

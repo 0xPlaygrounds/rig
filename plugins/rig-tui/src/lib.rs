@@ -171,7 +171,8 @@ impl Plugin for TuiViewPlugin {
     fn build(&self, app: &mut App) {
         // What other plugins use is there in any run; without the
         // terminal, no frame is ever due.
-        let front = rig_harness::ask::PhysicalFront::claim(app, rig_harness::ask::Surface::Terminal);
+        let front =
+            rig_harness::ask::PhysicalFront::claim(app, rig_harness::ask::Surface::Terminal);
         app.insert_resource(input::TerminalFront(front))
             .init_resource::<input::TerminalQueue>()
             .init_resource::<input::KeyOrigin>();
@@ -344,7 +345,10 @@ pub fn add_view(app: &mut App) {
                     .after(ForwardInput)
                     .before(InputSystems::Dispatch)
                     .run_if(resource_exists::<input::PasteGuard>),
-                input::check_origin.after(ForwardInput).after(input::protect_paste).before(InputSystems::Dispatch),
+                input::check_origin
+                    .after(ForwardInput)
+                    .after(input::protect_paste)
+                    .before(InputSystems::Dispatch),
                 input::read_input.in_set(InputSystems::Dispatch),
                 // The next key of the frame acts on the list for what this
                 // one typed.
