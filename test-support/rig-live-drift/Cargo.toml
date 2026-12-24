@@ -17,5 +17,6 @@ futures.workspace = true
 rig-core = { path = "../../crates/rig-core", default-features = false, features = ["kit", "reqwest", "rustls", "tungstenite"] }
 rig-http = { path = "../../crates/rig-http", features = ["tungstenite-rustls"] }
 rig-live-fakes = { path = "../rig-live-fakes" }
+rig-live-scenes = { path = "../rig-live-scenes" }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

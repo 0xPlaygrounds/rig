@@ -1,0 +1,333 @@
+//! A voice call from the side of the person and their application, as data.
+//!
+//! A scene is a list of [`Step`]s. A [`Caller`] walks it: it is told each event of
+//! the session, says what to do next, and hands out the microphone's sound. It opens
+//! no socket and reads no clock, so one scene runs on a fake, a recording or the real
+//! provider, and on one socket or on tracks. It knows what the person has heard from
+//! [`Playback`], so a cut says how much of its reply was played and not how much came.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rig_core::kit::call::{Person, Playback, Timeline};
+use rig_core::live::{LiveControl, LiveEvent, ReplyStatus};
+
+/// The microphone's frame.
+pub const FRAME: Duration = Duration::from_millis(100);
+
+/// Something the person says, as synthetic speech.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Clip {
+    samples: Arc<[i16]>,
+    rate: u32,
+}
+
+impl std::fmt::Debug for Clip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Clip({} samples at {} Hz)",
+            self.samples.len(),
+            self.rate
+        )
+    }
+}
+
+impl Clip {
+    /// The samples of a mono PCM16 WAV `file` with a 44-byte header, at `rate`.
+    #[must_use]
+    pub fn wav(file: &[u8], rate: u32) -> Self {
+        let samples = file.get(44..).unwrap_or_default().as_chunks::<2>().0;
+        let samples = samples.iter().map(|pair| i16::from_le_bytes(*pair));
+        Self {
+            samples: samples.collect(),
+            rate,
+        }
+    }
+
+    /// The clip at `rate`, each new sample on the line between its neighbors.
+    #[must_use]
+    pub fn at(&self, rate: u32) -> Self {
+        let (to, of) = (rate as usize, self.rate as usize);
+        let line = |at: usize| {
+            let (index, rest) = (at * of / to, at * of % to);
+            let here = self.samples.get(index).copied().map_or(0, i64::from);
+            let next = self.samples.get(index + 1).copied().map_or(here, i64::from);
+            let between = here + (next - here) * rest as i64 / to as i64;
+            i16::try_from(between).unwrap_or_default()
+        };
+        Self {
+            samples: (0..self.samples.len() * to / of).map(line).collect(),
+            rate,
+        }
+    }
+}
+
+/// What the person or their application does, or waits for, before the next step.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    /// The person speaks.
+    Say(Clip),
+    /// This much of the latest reply came, however much of it was played.
+    Came(Duration),
+    /// The reply the person speaks over is cut: at once, or once the provider told
+    /// that it hears them.
+    Cut {
+        /// Wait for the provider.
+        once_heard: bool,
+    },
+    /// The model called a tool. Where it did not, the person asks again.
+    Called {
+        /// What they say, how long after they fell silent, and how often at most.
+        again: Option<(Clip, Duration, u32)>,
+    },
+    /// Time passes.
+    Pause(Duration),
+    /// The application gives the tool's result.
+    Return(String),
+    /// A reply to the latest question or result was said to its end, with sound.
+    Answered,
+    /// The application asks for something of its own, by name.
+    Ask(&'static str),
+    /// The application ends the call.
+    Close,
+}
+
+/// What a [`Caller`] wants done now.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Act {
+    /// Nothing for the session: the person began to speak.
+    Speaks,
+    /// Cut the reply, of which this much was played.
+    Cut {
+        /// The reply.
+        reply: u64,
+        /// What the person heard of it.
+        played: Duration,
+    },
+    /// Give the tool's result.
+    Return {
+        /// The reply that called.
+        reply: u64,
+        /// The call.
+        call: String,
+        /// The result.
+        output: String,
+    },
+    /// Ask for what [`Step::Ask`] named.
+    Ask(&'static str),
+    /// Close the session.
+    Close,
+}
+
+impl Act {
+    /// The command to send, unless it is none or one only the owner knows.
+    #[must_use]
+    pub fn control<C>(self) -> Option<LiveControl<C>> {
+        match self {
+            Self::Cut { reply, played } => Some(LiveControl::Cut { reply, played }),
+            Self::Return {
+                reply,
+                call,
+                output,
+            } => Some(LiveControl::ToolResult {
+                reply,
+                call,
+                output,
+            }),
+            Self::Close => Some(LiveControl::Close),
+            Self::Speaks | Self::Ask(_) => None,
+        }
+    }
+}
+
+/// What came of one reply.
+#[derive(Clone, Copy, Debug, Default)]
+struct Reply {
+    came: Duration,
+    /// Sound came since the latest question or result.
+    answers: bool,
+    said: bool,
+}
+
+/// The person on the line and their application, walking a scene.
+#[derive(Debug, Default)]
+pub struct Caller {
+    steps: VecDeque<Step>,
+    /// What happened so far, for the laws to judge.
+    pub timeline: Timeline,
+    playback: Playback,
+    replies: BTreeMap<u64, Reply>,
+    /// The latest reply that began before the person last spoke.
+    before: u64,
+    /// The provider told that it hears the person.
+    heard: bool,
+    tool: Option<(u64, String)>,
+    microphone: VecDeque<Vec<i16>>,
+    speaking: bool,
+    /// Since when the person has been silent.
+    silent: Duration,
+    /// How often they asked again.
+    again: u32,
+    /// When the step in progress began.
+    since: Option<Duration>,
+    ready: bool,
+    closing: bool,
+}
+
+impl Caller {
+    /// A caller at the start of the scene `steps`.
+    #[must_use]
+    pub fn new(steps: impl IntoIterator<Item = Step>) -> Self {
+        Self {
+            steps: steps.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+
+    /// The step in progress, or none once the scene was walked to its end.
+    #[must_use]
+    pub fn step(&self) -> Option<&Step> {
+        self.steps.front()
+    }
+
+    /// Whether the microphone runs: from the ready session to the close.
+    #[must_use]
+    pub fn listens(&self) -> bool {
+        self.ready && !self.closing
+    }
+
+    /// The session told `event` at `now`.
+    pub fn told(&mut self, now: Duration, event: LiveEvent<()>) {
+        self.timeline.told(now, event.clone());
+        match event {
+            LiveEvent::Ready { .. } => {
+                self.ready = true;
+                self.silent = now;
+                self.timeline.person(now, Person::Listens);
+            }
+            LiveEvent::ReplyStarted { reply } => {
+                self.replies.insert(reply, Reply::default());
+            }
+            LiveEvent::Audio(chunk) => {
+                let length = chunk.format.duration(chunk.data.len() as u64);
+                self.playback.queue(now, chunk.reply, length);
+                if let Some(reply) = self.replies.get_mut(&chunk.reply) {
+                    (reply.came, reply.answers) = (chunk.at + length, true);
+                }
+            }
+            LiveEvent::ReplyEnded { reply, status, .. } => {
+                if let Some(reply) = self.replies.get_mut(&reply) {
+                    reply.said = status == ReplyStatus::Completed;
+                }
+            }
+            LiveEvent::PersonStarted { .. } => self.heard = true,
+            LiveEvent::ToolCall { reply, call, .. } => self.tool = Some((reply, call)),
+            _ => {}
+        }
+    }
+
+    /// The person's next [`FRAME`] of sound at `now`, or none while they are silent.
+    /// Take one a frame while the caller [`listens`](Self::listens).
+    pub fn microphone(&mut self, now: Duration) -> Option<Vec<i16>> {
+        let frame = self.microphone.pop_front();
+        if frame.is_none() && std::mem::take(&mut self.speaking) {
+            self.silent = now;
+            self.timeline.person(now, Person::Asked);
+        }
+        frame
+    }
+
+    /// Whether the person is in the middle of saying something.
+    #[must_use]
+    pub fn speaks(&self) -> bool {
+        self.speaking
+    }
+
+    fn say(&mut self, now: Duration, clip: &Clip) {
+        let frame = (clip.rate / 10) as usize;
+        self.microphone = clip
+            .samples
+            .chunks(frame.max(1))
+            .map(<[i16]>::to_vec)
+            .collect();
+        (self.speaking, self.heard) = (true, false);
+        self.before = self.replies.keys().next_back().copied().unwrap_or(0);
+        self.timeline.person(now, Person::Speaks);
+    }
+
+    /// What to do at `now`, or none until something more happens. Call it again
+    /// after each act: several can be due at once.
+    pub fn next(&mut self, now: Duration) -> Option<Act> {
+        while self.ready {
+            let since = *self.since.get_or_insert(now);
+            let act = match self.steps.front()?.clone() {
+                Step::Say(clip) => {
+                    self.say(now, &clip);
+                    Some(Act::Speaks)
+                }
+                Step::Came(sound) => {
+                    let latest = self.replies.values().next_back();
+                    if latest.is_none_or(|reply| reply.came < sound) {
+                        return None;
+                    }
+                    None
+                }
+                Step::Cut { once_heard: true } if !self.heard => return None,
+                Step::Cut { .. } => {
+                    let reply = self.before;
+                    let played = self.playback.heard(now, reply);
+                    self.playback.cut(now, reply);
+                    Some(Act::Cut { reply, played })
+                }
+                Step::Called { again } => {
+                    if self.tool.is_none() {
+                        let (clip, after, most) = again?;
+                        let waited = now.saturating_sub(self.silent.max(since));
+                        if self.speaking || waited <= after || self.again == most {
+                            return None;
+                        }
+                        self.again += 1;
+                        self.say(now, &clip);
+                        return Some(Act::Speaks);
+                    }
+                    None
+                }
+                Step::Pause(time) if now < since + time => return None,
+                Step::Pause(_) => None,
+                Step::Return(output) => {
+                    let (reply, call) = self.tool.take()?;
+                    // The answer may come in the reply that called.
+                    self.before = reply.saturating_sub(1);
+                    for reply in self.replies.values_mut() {
+                        (reply.answers, reply.said) = (false, false);
+                    }
+                    Some(Act::Return {
+                        reply,
+                        call,
+                        output,
+                    })
+                }
+                Step::Answered => {
+                    let mut replies = self.replies.range(self.before + 1..);
+                    if !replies.any(|(_, reply)| reply.said && reply.answers) {
+                        return None;
+                    }
+                    None
+                }
+                Step::Ask(name) => Some(Act::Ask(name)),
+                Step::Close => {
+                    self.closing = true;
+                    Some(Act::Close)
+                }
+            };
+            self.steps.pop_front();
+            self.since = None;
+            if act.is_some() {
+                return act;
+            }
+        }
+        None
+    }
+}

@@ -15365,6 +15365,7 @@ dependencies = [
  "rig-core",
  "rig-http",
  "rig-live-fakes",
+ "rig-live-scenes",
  "serde_json",
  "tokio",
 ]
@@ -15380,6 +15381,13 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.29.0",
+]
+
+[[package]]
+name = "rig-live-scenes"
+version = "0.0.0"
+dependencies = [
+ "rig-core",
 ]
 
 [[package]]
