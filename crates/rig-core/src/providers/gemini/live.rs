@@ -42,7 +42,7 @@ use crate::json_utils::Lenient;
 use crate::link::Close;
 use crate::live::{
     Activity, AudioFormat, CallClosed, Caller, CommandId, CommandIds, CutSupport, ErrorClass,
-    HistoryItem, InlineList, LiveCapabilities, LiveControl, LiveError, LiveEvent, LiveInput,
+    Floor, HistoryItem, InlineList, LiveCapabilities, LiveControl, LiveError, LiveEvent, LiveInput,
     LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSocket, OptBool,
     OptObj, OptStr, OptU64, RawFrame, Replies, ReplyStatus, SetupError, Stop, Voice, VoiceId,
     decode, encode_audio_frame, merged, parse_object, readable, send, send_mic_frame, text,
@@ -219,25 +219,6 @@ impl SetupPhase {
     }
 }
 
-/// How long a result waits for the answer to something the person said, once they
-/// stopped: a cough gets none.
-const UNANSWERED: Duration = Duration::from_secs(5);
-
-/// How long it waits for them to stop, in case that is never told.
-const UNSTOPPED: Duration = Duration::from_secs(30);
-
-/// What the person said that the model has not answered yet. Models from 3.8 on tell of
-/// it (`voiceActivity`), and take a tool's result that comes meanwhile for a part of it.
-#[derive(Clone, Copy)]
-enum Question {
-    /// They speak. It is taken to be over at this time.
-    Spoken(Duration),
-    /// They stopped, and nothing answers yet. Nothing will from this time on.
-    Asked(Duration),
-    /// The model answers.
-    Answered,
-}
-
 /// What the app chose, which a reconnect keeps.
 #[derive(Clone, Default)]
 struct Config {
@@ -267,8 +248,9 @@ pub struct GeminiLive {
     last_resumption_handle: Option<String>,
     pre_roll_buf: VecDeque<u8>,
     last_activity: Option<Duration>,
-    question: Option<Question>,
-    /// The results that wait for its answer: the calls of each message, and its text.
+    /// What the person said, which models from 3.8 on tell of (`voiceActivity`).
+    floor: Floor,
+    /// The results that wait for it: the calls of each message, and its text.
     held: Vec<(Vec<String>, String)>,
     /// The model the setup named on the wire, once it was sent.
     model: String,
@@ -290,7 +272,7 @@ impl GeminiLive {
             last_resumption_handle: None,
             pre_roll_buf: VecDeque::new(),
             last_activity: None,
-            question: None,
+            floor: Floor::default(),
             held: Vec::new(),
             model: String::new(),
             replies: Replies::new(AudioFormat::PCM_24K),
@@ -1059,12 +1041,7 @@ impl GeminiLive {
 
     /// When a held result waits for an answer no longer.
     fn unanswered(&self) -> Option<Duration> {
-        match self.question {
-            Some(Question::Spoken(until) | Question::Asked(until)) if !self.held.is_empty() => {
-                Some(until)
-            }
-            _ => None,
-        }
+        self.floor.until().filter(|_| !self.held.is_empty())
     }
 
     /// Nothing the person said is unanswered: send what waited for that.
@@ -1072,7 +1049,7 @@ impl GeminiLive {
         &mut self,
         out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
     ) -> Result<(), ProviderError> {
-        self.question = None;
+        self.floor.clear();
         for (mut calls, frame) in std::mem::take(&mut self.held) {
             // The provider withdrew the others meanwhile.
             let of_this = !calls.is_empty();
@@ -1279,8 +1256,8 @@ impl GeminiLive {
             .as_ref()
             .map(|voice| voice.kind.as_str())
         {
-            Some("ACTIVITY_START") => self.question = Some(Question::Spoken(now + UNSTOPPED)),
-            Some("ACTIVITY_END") => self.question = Some(Question::Asked(now + UNANSWERED)),
+            Some("ACTIVITY_START") => self.floor.speaks(now),
+            Some("ACTIVITY_END") => self.floor.stopped(now),
             _ => {}
         }
 
@@ -1374,8 +1351,8 @@ impl GeminiLive {
             }
         }
         let speaks = content.model_turn.0.is_some() || content.output_transcription.0.is_some();
-        if speaks && matches!(self.question, Some(Question::Asked(_))) {
-            self.question = Some(Question::Answered);
+        if speaks {
+            self.floor.answers();
         }
         if let Some(turn) = content.model_turn.0 {
             for part in turn.parts.as_slice().iter().filter_map(|p| p.0.as_ref()) {
@@ -1440,8 +1417,11 @@ impl GeminiLive {
             };
             self.replies.provider_end(reply, status, false, out)?;
         }
-        if content.turn_complete.0 && matches!(self.question, Some(Question::Answered)) {
-            self.settled(out)?;
+        if content.turn_complete.0 {
+            self.floor.said();
+            if self.floor.is_free() {
+                self.settled(out)?;
+            }
         }
         Ok(ControlFlow::Continue(()))
     }
@@ -1498,7 +1478,7 @@ impl GeminiLive {
             });
         }
         let frame = ClientFrame::ToolResponse(ToolResponse { function_responses });
-        if self.question.is_none() {
+        if self.floor.is_free() {
             send(out, frame)?;
             for call in calls {
                 self.replies.queued(call, out)?;

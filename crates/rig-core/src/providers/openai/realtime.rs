@@ -64,12 +64,12 @@ use crate::error::{EncodeError, ProviderError};
 use crate::http_client::{MultipartForm, NoBody, Request};
 use crate::live::{
     Answer, AudioFormat, AudioRoute, CallClosed, Caller, CommandId, CommandIds, CutSupport,
-    ErrorClass, InlineList, LanguageTag, LiveCapabilities, LiveChannel, LiveControl, LiveError,
-    LiveEvent, LiveInput, LiveLane, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband,
-    LiveSocket, LiveWire, Offer, OptObj, OptStr, OptU64, RawFrame, Receipt, Receipts, Replies,
-    ReplyStatus, SetupError, Stop, Voice, VoiceId, contains_token, decode, encode_audio_frame,
-    extra_overrides, merged, parse_object, readable, repeated_bounded, send, send_mic_frame,
-    validate_extra_object, validate_tools,
+    ErrorClass, Floor, InlineList, LanguageTag, LiveCapabilities, LiveChannel, LiveControl,
+    LiveError, LiveEvent, LiveInput, LiveLane, LiveMachine, LiveMedia, LiveOptions, LiveSetup,
+    LiveSideband, LiveSocket, LiveWire, Offer, OptObj, OptStr, OptU64, RawFrame, Receipt, Receipts,
+    Replies, ReplyStatus, SetupError, Stop, Voice, VoiceId, contains_token, decode,
+    encode_audio_frame, extra_overrides, merged, parse_object, readable, repeated_bounded, send,
+    send_mic_frame, validate_extra_object, validate_tools,
 };
 #[cfg(test)]
 use crate::live::{ReplyEndReason, encode, text};
@@ -394,6 +394,9 @@ pub struct Realtime<W = LiveSocket> {
     updates: VecDeque<String>,
     /// The provider cancels a reply the person speaks over, by the setup as sent.
     interrupts: bool,
+    /// The provider answers the person unasked, by the setup as sent.
+    answers: bool,
+    floor: Floor,
     replies: Replies,
     /// The provider heard the person over the reply in progress, and cancels it itself.
     interrupting: bool,
@@ -511,6 +514,8 @@ impl<W: LiveWire> Realtime<W> {
             item_errors: Receipts::default(),
             updates: VecDeque::new(),
             interrupts: false,
+            answers: false,
+            floor: Floor::default(),
             replies: Replies::new(format),
             interrupting: false,
             starts: VecDeque::new(),
@@ -775,6 +780,8 @@ impl<W: LiveWire> Realtime<W> {
             self.interrupts =
                 !self.manual && detection.get("interrupt_response") != Some(&Value::Bool(false));
             self.interrupting &= self.interrupts;
+            self.answers =
+                !self.manual && detection.get("create_response") != Some(&Value::Bool(false));
         }
         let transcription = input?.get("transcription")?;
         if transcription.is_null() {
@@ -885,7 +892,7 @@ impl<W: LiveWire> Realtime<W> {
     /// reply is asked to go on once none of that reply's calls is left.
     fn answer(&mut self, out: &mut Tx<W, LiveEvent>) -> Result<(), ProviderError> {
         let (asked, prefix) = (&self.item_errors, self.ids.prefix());
-        while self.generating.is_none()
+        while self.may_go_on()
             && let Some(last) = self.replies.send_due(out, |out, call_id, output| {
                 let of = |(_, call): &(_, &Option<String>)| call.as_deref() == Some(call_id);
                 let command = asked.pending().rev().find(of).map(|(command, _)| command);
@@ -902,10 +909,16 @@ impl<W: LiveWire> Realtime<W> {
         self.go_on(out)
     }
 
+    /// Whether another reply may begin: the provider generates none, and owes the
+    /// person none.
+    fn may_go_on(&self) -> bool {
+        self.generating.is_none() && self.floor.is_free()
+    }
+
     /// Ask for the reply that is owed, once the provider generates no other: it
     /// refuses to begin one during another.
     fn go_on(&mut self, out: &mut Tx<W, LiveEvent>) -> Result<(), ProviderError> {
-        if self.generating.is_none() && self.owes.take().is_some() {
+        if self.may_go_on() && self.owes.take().is_some() {
             send(out, signal("response.create"))?;
             self.asked = true;
         }
@@ -1184,7 +1197,8 @@ impl<W: LiveWire> Machine for Realtime<W> {
 
     fn deadline(&self) -> Option<Duration> {
         let updates = self.pending_language_updates.next_deadline();
-        updates.into_iter().chain(self.stalls()).min()
+        let others = self.stalls().into_iter().chain(self.floor.until());
+        updates.into_iter().chain(others).min()
     }
 }
 
@@ -1213,6 +1227,10 @@ impl<W: LiveWire> Realtime<W> {
                     Input::Opened(_) if W::AUDIO == AudioRoute::Elsewhere => self.configure(out)?,
                     Input::Tick => {
                         self.pending_language_updates.expire(now, out)?;
+                        if self.floor.until().is_some_and(|at| now >= at) {
+                            self.floor.clear();
+                            self.answer(out)?;
+                        }
                         if let Some(limit) = self.reply_timeout
                             && self.stalls().is_some_and(|at| now >= at)
                         {
@@ -1260,10 +1278,18 @@ impl<W: LiveWire> Realtime<W> {
                     return Ok(ControlFlow::Continue(()));
                 }
                 self.interrupting = self.interrupts && self.replies.open().is_some();
+                if self.answers {
+                    self.floor.speaks(now);
+                }
                 let item = item.map(str::to_owned);
                 out.emit(LiveEvent::PersonStarted { item })?;
             }
-            "input_audio_buffer.speech_stopped" => out.emit(LiveEvent::PersonStopped)?,
+            "input_audio_buffer.speech_stopped" => {
+                if self.answers {
+                    self.floor.stopped(now);
+                }
+                out.emit(LiveEvent::PersonStopped)?;
+            }
             kind @ ("conversation.item.input_audio_transcription.delta"
             | "conversation.item.input_audio_transcription.completed") => {
                 let done = kind.ends_with(".completed");
@@ -1284,6 +1310,7 @@ impl<W: LiveWire> Realtime<W> {
                 };
                 (self.generating, self.asked) = (Some(response.id.as_str().to_owned()), false);
                 self.owes.take_if(|held| *held);
+                self.floor.answers();
                 let text_only = self.text_mode(response.output_modalities.as_ref());
                 if let Some(reply) = self.replies.named(response.id.as_str(), text_only)? {
                     self.interrupting = false;
@@ -1351,8 +1378,9 @@ impl<W: LiveWire> Realtime<W> {
                     return Ok(ControlFlow::Continue(()));
                 };
                 self.generating.take_if(|id| id == resp.id.as_str());
+                self.floor.said();
                 let Some(reply) = self.replies.of(resp.id.as_str()) else {
-                    self.go_on(out)?;
+                    self.answer(out)?;
                     return Ok(ControlFlow::Continue(()));
                 };
                 let status = match resp.status.as_str() {
@@ -1410,7 +1438,7 @@ impl<W: LiveWire> Realtime<W> {
                     }
                     _ => self.finish(reply, status, out)?,
                 }
-                self.go_on(out)?;
+                self.answer(out)?;
             }
             // A track's frames name no part: the channel names the one they are of.
             "response.content_part.added"

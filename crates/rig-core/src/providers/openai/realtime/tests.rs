@@ -2016,3 +2016,53 @@ fn a_provider_that_falls_silent_on_a_reply_it_owes_ends_the_session() {
     bench.feed("created:a");
     lives(&mut bench, limit * 99);
 }
+
+/// The model does not begin to tell a result over the person, and not before it has
+/// answered them.
+#[test]
+fn a_result_waits_while_the_person_speaks() {
+    let stopped = || json!({"type": "input_audio_buffer.speech_stopped"});
+    let result = ["conversation.item.create", "response.create"];
+    let called = |machine: Realtime| {
+        let mut bench = open_ready(machine);
+        bench.feed("created:a call:a:c1 ok:a speech");
+        bench.answer(1, "c1");
+        bench
+    };
+    let pass = |bench: &mut Bench<Realtime>, time: u64| {
+        bench.clock.advance(Duration::from_secs(time));
+        let _turned = bench.turn();
+    };
+    let mut bench = called(Realtime::new(setup()));
+    bench.assert_kinds(1, &[]);
+    bench.read([stopped()]);
+    bench.feed("created:b");
+    bench.assert_kinds(1, &[]);
+    bench.feed("ok:b");
+    bench.assert_kinds(1, &result);
+
+    // They speak on over the answer.
+    let mut bench = called(Realtime::new(setup()));
+    bench.read([stopped()]);
+    bench.feed("created:b speech cancel:b");
+    bench.assert_kinds(1, &[]);
+    bench.read([stopped()]);
+    bench.feed("created:c ok:c");
+    bench.assert_kinds(1, &result);
+
+    // Nothing answers a cough, and a stop may never be told.
+    let mut bench = called(Realtime::new(setup()));
+    pass(&mut bench, 29);
+    bench.read([stopped()]);
+    pass(&mut bench, 4);
+    bench.assert_kinds(1, &[]);
+    pass(&mut bench, 1);
+    bench.assert_kinds(1, &result);
+    let mut bench = called(Realtime::new(setup()));
+    pass(&mut bench, 30);
+    bench.assert_kinds(1, &result);
+
+    // Where the app asks for each reply itself, nothing else will answer them.
+    let own = json!({"audio": {"input": {"turn_detection": {"create_response": false}}}});
+    called(Realtime::new(setup_extra(own))).assert_kinds(1, &result);
+}

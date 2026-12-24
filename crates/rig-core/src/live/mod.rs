@@ -1015,6 +1015,7 @@ impl<M: LiveMachine> LinkSession<M> {
 
 mod audio;
 mod control;
+mod floor;
 mod json;
 mod observer;
 mod replies;
@@ -1039,6 +1040,7 @@ pub use utterance::{
 };
 
 pub(crate) use control::{CommandIds, Receipts};
+pub(crate) use floor::Floor;
 pub(crate) use json::{InlineList, OptBool, OptObj, OptStr, OptU64, parse_object};
 use observer::LiveTap;
 #[cfg(test)]
