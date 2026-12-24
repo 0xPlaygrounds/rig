@@ -1111,7 +1111,12 @@ impl ModelSpec {
                         return Ok(Some(tier));
                     }
                 }
-                if custom_ttl && self.caching.refusal(&CacheRetention::For(duration)).is_none() {
+                if custom_ttl
+                    && self
+                        .caching
+                        .refusal(&CacheRetention::For(duration))
+                        .is_none()
+                {
                     return Ok(Some(CacheRetention::For(duration)));
                 }
                 Err(unknown())
@@ -1710,17 +1715,12 @@ fn custom_duration_hint(custom_duration: bool) -> &'static str {
 /// Parses a positive duration string (`"90s"`, `"5m"`, `"1h"`, `"1d"`).
 pub(crate) fn parse_cache_duration(text: &str) -> Option<Duration> {
     let text = text.trim();
-    let (digits, unit) = if let Some(digits) = text.strip_suffix('s') {
-        (digits, 1u64)
-    } else if let Some(digits) = text.strip_suffix('m') {
-        (digits, 60u64)
-    } else if let Some(digits) = text.strip_suffix('h') {
-        (digits, 3600u64)
-    } else if let Some(digits) = text.strip_suffix('d') {
-        (digits, 86_400u64)
-    } else {
-        return None;
-    };
+    let (digits, unit) = text
+        .strip_suffix('s')
+        .map(|digits| (digits, 1u64))
+        .or_else(|| text.strip_suffix('m').map(|digits| (digits, 60u64)))
+        .or_else(|| text.strip_suffix('h').map(|digits| (digits, 3600u64)))
+        .or_else(|| text.strip_suffix('d').map(|digits| (digits, 86_400u64)))?;
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }

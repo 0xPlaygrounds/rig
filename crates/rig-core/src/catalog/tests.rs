@@ -2472,15 +2472,43 @@ fn agent_and_subagent_default_cache_and_parsing_follow_model_capabilities() {
     // Anthropic (including Haiku 5.5): root defaults to 1h (Long), subagent to 5m (Short).
     for id in ["claude-sonnet-4-6", "claude-haiku-5-5"] {
         let claude = spec(catalog, "anthropic", id);
-        assert_eq!(claude.agent_default_cache(), Some(CacheRetention::Long), "{id}");
-        assert_eq!(claude.subagent_default_cache(), Some(CacheRetention::Short), "{id}");
-        assert_eq!(claude.cache_ttl_label(CacheRetention::Short), Some("5m"), "{id}");
-        assert_eq!(claude.cache_ttl_label(CacheRetention::Long), Some("1h"), "{id}");
+        assert_eq!(
+            claude.agent_default_cache(),
+            Some(CacheRetention::Long),
+            "{id}"
+        );
+        assert_eq!(
+            claude.subagent_default_cache(),
+            Some(CacheRetention::Short),
+            "{id}"
+        );
+        assert_eq!(
+            claude.cache_ttl_label(CacheRetention::Short),
+            Some("5m"),
+            "{id}"
+        );
+        assert_eq!(
+            claude.cache_ttl_label(CacheRetention::Long),
+            Some("1h"),
+            "{id}"
+        );
         assert_eq!(claude.parse_cache("default"), Ok(None), "{id}");
         assert_eq!(claude.parse_cache("auto"), Ok(None), "{id}");
-        assert_eq!(claude.parse_cache("off"), Ok(Some(CacheRetention::None)), "{id}");
-        assert_eq!(claude.parse_cache("5m"), Ok(Some(CacheRetention::Short)), "{id}");
-        assert_eq!(claude.parse_cache("1h"), Ok(Some(CacheRetention::Long)), "{id}");
+        assert_eq!(
+            claude.parse_cache("off"),
+            Ok(Some(CacheRetention::None)),
+            "{id}"
+        );
+        assert_eq!(
+            claude.parse_cache("5m"),
+            Ok(Some(CacheRetention::Short)),
+            "{id}"
+        );
+        assert_eq!(
+            claude.parse_cache("1h"),
+            Ok(Some(CacheRetention::Long)),
+            "{id}"
+        );
         assert!(claude.parse_cache("30m").is_err(), "{id}");
         assert_eq!(claude.cache_label_of(None), "default (1h)", "{id}");
     }

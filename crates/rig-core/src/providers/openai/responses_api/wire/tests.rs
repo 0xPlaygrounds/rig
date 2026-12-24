@@ -624,13 +624,21 @@ fn gpt_6_2_and_later_keep_system_messages_in_leading_developer_input_items() {
         let wire = OpenAIConfig::with_key(dialect, "key").responses(model);
         let body = prepared_body_of(&wire, conversation());
         assert_eq!(body.get("instructions"), None, "{model}: {body}");
-        assert_eq!(body.pointer("/input/0/role"), Some(&json!("developer")), "{model}: {body}");
+        assert_eq!(
+            body.pointer("/input/0/role"),
+            Some(&json!("developer")),
+            "{model}: {body}"
+        );
         assert_eq!(
             body.pointer("/input/0/content/0/text"),
             Some(&json!("Follow the workspace rules.")),
             "{model}: {body}"
         );
-        assert_eq!(body.pointer("/input/1/role"), Some(&json!("user")), "{model}: {body}");
+        assert_eq!(
+            body.pointer("/input/1/role"),
+            Some(&json!("user")),
+            "{model}: {body}"
+        );
     }
 
     // Explicit non-default wire instructions become a leading developer item.
@@ -660,6 +668,10 @@ fn gpt_6_2_and_later_keep_system_messages_in_leading_developer_input_items() {
                 .is_some_and(|text| text.contains("Follow the workspace rules.")),
             "{model}: {body}"
         );
-        assert_eq!(body.pointer("/input/0/role"), Some(&json!("user")), "{model}: {body}");
+        assert_eq!(
+            body.pointer("/input/0/role"),
+            Some(&json!("user")),
+            "{model}: {body}"
+        );
     }
 }

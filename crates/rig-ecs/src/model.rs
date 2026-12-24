@@ -458,10 +458,7 @@ impl Connection {
     /// says with nothing sent. `None` when it takes it or `cache` is `None`.
     pub(crate) fn refuses_cache(&self, cache: Option<CacheRetention>) -> Option<UnsupportedOption> {
         let cache = cache?;
-        let options = GenerationOptions {
-            cache: Some(cache),
-            ..GenerationOptions::default()
-        };
+        let options = GenerationOptions::default().cache(cache);
         if let Err(refusal) = self.spec.validate(&options) {
             return Some(refusal);
         }
