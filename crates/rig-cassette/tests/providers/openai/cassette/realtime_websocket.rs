@@ -13,7 +13,7 @@ use rig_cassette::http::{CassetteMode, CassetteSpec};
 
 use super::super::support::{REALTIME_SOCKET_RULES, openai_voice, with_openai_voice_cassette};
 use crate::voice::{
-    Told, assert_two_turns_a_cut_and_a_tool, pin_causes_and_needs, setup,
+    HEARD, Told, assert_two_turns_a_cut_and_a_tool, pin_causes_and_needs, setup,
     two_turns_a_cut_and_a_tool, wrong,
 };
 
@@ -23,7 +23,14 @@ const CELL: &str = "realtime_websocket/two_voice_turns_a_cut_and_a_tool_call";
 async fn session(config: OpenAIConfig, links: Links, backend: impl WebSocketClientExt) -> Told {
     let dial = config.realtime_socket(MODEL).expect("a handshake request");
     let machine = Realtime::new(setup(MODEL));
-    two_turns_a_cut_and_a_tool(machine, dial, (&links, backend), false, Realtime::held).await
+    two_turns_a_cut_and_a_tool(
+        machine,
+        dial,
+        (&links, backend),
+        (HEARD, false),
+        Realtime::held,
+    )
+    .await
 }
 
 /// A spoken question, a second one spoken over its answer, the provider's
@@ -38,21 +45,17 @@ async fn two_voice_turns_a_cut_and_a_tool_call() {
             let told = session(config, links.clone(), links.clone()).await;
             assert_two_turns_a_cut_and_a_tool(&told);
             assert!(
-                told.session
-                    .as_deref()
-                    .is_some_and(|id| id.starts_with("sess_")),
+                told.session().is_some_and(|id| id.starts_with("sess_")),
                 "the session has an id"
             );
             assert!(
-                told.person_started >= 2,
+                told.person_started() >= 2,
                 "the provider heard both questions"
             );
-            // The provider cut its record of the reply where the person stopped hearing it.
-            assert!(
-                told.truncated
-                    .is_some_and(|at| at <= std::time::Duration::from_millis(600)),
-                "the reply was truncated where it was heard to"
-            );
+            // The laws hold the cut to what the person had heard, which was some of it.
+            let (reply, played) = told.truncated().expect("where it cut the reply");
+            assert_eq!(reply, 1, "the reply that was cut");
+            assert!(!played.is_zero(), "some of it was played");
         },
     )
     .await;
@@ -72,11 +75,12 @@ async fn a_session_that_skips_a_cause_or_is_early_for_a_need_fails_the_replay() 
         },
     )
     .await;
-    // Every cause and need the wrapper declares is pinned.
+    // A microphone frame went out between the truncation and its confirmation,
+    // so this tape does not show that the one waits for the other.
     let pins = [
         r#"pinned cause /type["session.update"]"#,
         r#"pinned cause /type["input_audio_buffer.append"]"#,
-        r#"pinned cause /type["conversation.item.truncate"]"#,
+        r#"unpinned cause /type["conversation.item.truncate"]"#,
         r#"pinned cause /type["response.create"]"#,
         r#"pinned need /type["session.update"]"#,
         r#"pinned need /type["input_audio_buffer.append"]"#,

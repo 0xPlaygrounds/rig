@@ -287,7 +287,7 @@ async fn cut_on_caption_and_hold_for_backend_and_silence_level() -> Result<()> {
     }));
     backend_frames.extend(audio_frames(15, 0)); // 1.5s silence while delegation waits
 
-    // Without answering delegation, reply stays open (never emits ReplyEnded before close).
+    // Without answering delegation, reply stays open until the session ends.
     let (held_events, _) = run_boundary_script(
         ReplyBoundary {
             hold_for_backend: true,
@@ -298,9 +298,9 @@ async fn cut_on_caption_and_hold_for_backend_and_silence_level() -> Result<()> {
     )
     .await?;
     ensure!(
-        !held_events
-            .iter()
-            .any(|e| matches!(e, LiveEvent::ReplyEnded { .. })),
+        !held_events.iter().any(
+            |e| matches!(e, LiveEvent::ReplyEnded { why, .. } if *why != ReplyEndReason::Session)
+        ),
         "hold_for_backend=true must hold reply open across 1.5s silence: {held_events:?}"
     );
 
@@ -339,9 +339,9 @@ async fn cut_on_caption_and_hold_for_backend_and_silence_level() -> Result<()> {
     )
     .await?;
     ensure!(
-        !resumed_events
-            .iter()
-            .any(|e| matches!(e, LiveEvent::ReplyEnded { .. })),
+        !resumed_events.iter().any(
+            |e| matches!(e, LiveEvent::ReplyEnded { why, .. } if *why != ReplyEndReason::Session)
+        ),
         "resumed sound must clear hold_for_backend so tool result does not end reply mid-speech: {resumed_events:?}"
     );
 

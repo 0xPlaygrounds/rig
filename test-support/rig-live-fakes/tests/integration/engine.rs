@@ -386,3 +386,63 @@ async fn paced_audio_follows_the_clock_while_clients_keep_sending_ignored_frames
         "every frame is recorded, in the order of the clock",
     )
 }
+
+/// It hears frames the script ignores, only from the step on, and nothing but sound.
+#[tokio::test]
+async fn a_script_hears_speech_and_then_silence_on_an_ignored_microphone()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let microphone = |bytes: [u8; 4]| json!({"type": "input_audio_buffer.append", "audio": STANDARD.encode(bytes)});
+    let script = Script::new()
+        .ignore(json!({"type": "input_audio_buffer.append"}))
+        .expect_open(json!({"upgrade": "websocket"}))
+        .hear(true)
+        .send([json!({"type": "started"}), json!({"type": "dropped"})])
+        .hear(false)
+        .send([json!({"type": "stopped"})])
+        .hear(true)
+        .change(|event| event != &json!({"type": "dropped"}));
+    let fake = Fake::start(Protocol::OpenAiRealtime, script, &Clock::new()).await?;
+    let mut ws = connect(&fake.ws_url()).await?;
+    for (sound, told) in [([0, 1, 0, 0], "started"), ([0; 4], "stopped")] {
+        for sound in [[u8::from(told == "stopped"); 4], sound] {
+            send(&mut ws, microphone(sound)).await?;
+        }
+        let (event, _) = next(&mut ws).await?;
+        ensure(at(&event, "/type") == told, format!("{told}: {event}"))?;
+    }
+    send(&mut ws, json!({"type": "response.create"})).await?;
+    let failed = within(fake.finish()).await?;
+    let expected = ScriptError::Unheard {
+        step: 5,
+        expected: "speech",
+        actual: json!({"type": "response.create"}),
+    };
+    ensure(failed == Err(expected), format!("{failed:?}"))
+}
+
+#[tokio::test]
+async fn a_busy_script_takes_only_what_it_ignores()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let request = json!({"type": "response.create"});
+    for (ignored, refuses) in [
+        (json!({"type": "response.create"}), false),
+        (json!({"type": "x"}), true),
+    ] {
+        let script = Script::new()
+            .ignore(ignored)
+            .expect_open(json!({"upgrade": "websocket"}))
+            .busy(Duration::from_millis(100));
+        let clock = Clock::new();
+        let fake = Fake::start(Protocol::OpenAiRealtime, script, &clock).await?;
+        let mut ws = connect(&fake.ws_url()).await?;
+        send(&mut ws, request.clone()).await?;
+        within(fake.settled(2)).await??;
+        clock.advance(Duration::from_millis(100));
+        let ended = within(fake.finish()).await?;
+        let actual = request.clone();
+        let refused = ended == Err(ScriptError::Refused { step: 1, actual });
+        ensure(refused == refuses, format!("{ended:?}"))?;
+        ensure(refuses || ended.is_ok(), format!("{ended:?}"))?;
+    }
+    Ok(())
+}

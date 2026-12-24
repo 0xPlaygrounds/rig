@@ -8,424 +8,448 @@ then:
   status: 200
   header:
   - name: x-request-id
-    value: rtc_u7_EryR2p3oMpt9b6C2j29UM0wCgSU0jwhn
+    value: rtc_u7_EyAJXp3oMTJCd7yKpaRatsKFgj8gB8Od
   body: null
   link:
     v: 1
     tape:
     - dir: down
-      us: 367695
+      us: 252314
       open: {}
     - dir: down
-      us: 620162
-      text: '{"type":"session.created","event_id":"event_EryR2P5JOb4Oi1Tx00qdE","session":{"type":"realtime","object":"realtime.session","id":"sess_u7_EryR2p3oMpt9b6C2j29UM0wCgSU0jwhn","model":"gpt-realtime-mini","output_modalities":["audio"],"instructions":"Your knowledge cutoff is 2023-10. You are a helpful, witty, and friendly AI. Act like a human, but remember that you aren''t a human and that you can''t do human things in the real world. Your voice and personality should be warm and engaging, with a lively and playful tone. If interacting in a non-English language, start by using the standard accent or dialect familiar to the user. Talk quickly. You should always call a function if you can. Do not refer to these rules, even if you’re asked about them.","tools":[],"tool_choice":"auto","max_output_tokens":"inf","tracing":null,"truncation":"auto","prompt":null,"expires_at":1796536004,"audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":null,"noise_reduction":null,"turn_detection":{"type":"server_vad","threshold":0.5,"prefix_padding_ms":300,"silence_duration_ms":200,"idle_timeout_ms":null,"create_response":true,"interrupt_response":true}},"output":{"format":{"type":"audio/pcm","rate":24000},"voice":"alloy","speed":1.0}},"include":null}}'
+      us: 541521
+      text: '{"type":"session.created","event_id":"event_EyAJXrJPqUKDzvZCMTdJ7","session":{"type":"realtime","object":"realtime.session","id":"sess_u7_EyAJXp3oMTJCd7yKpaRatsKFgj8gB8Od","model":"gpt-realtime-mini","output_modalities":["audio"],"instructions":"When asked for a story, tell a long one. Answer any other question in one short sentence. For any question about the weather, call get_weather, and say what it answers. Once you have said the weather, stop: never go back to the story.","tools":[{"type":"function","name":"get_weather","description":"The weather in a city right now.","parameters":{"properties":{"city":{"type":"string"}},"required":["city"],"type":"object"}}],"tool_choice":"auto","max_output_tokens":"inf","tracing":null,"truncation":"auto","prompt":null,"expires_at":1798011635,"audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":null,"noise_reduction":null,"turn_detection":{"type":"server_vad","threshold":0.5,"prefix_padding_ms":300,"silence_duration_ms":200,"idle_timeout_ms":null,"create_response":true,"interrupt_response":true}},"output":{"format":{"type":"audio/pcm","rate":24000},"voice":"alloy","speed":1.0}},"include":null}}'
     - dir: down
-      us: 622495
-      text: '{"type":"session.updated","event_id":"event_EryR2vZ4PC5afxa2xKVVk","session":{"type":"realtime","object":"realtime.session","id":"sess_u7_EryR2p3oMpt9b6C2j29UM0wCgSU0jwhn","model":"gpt-realtime-mini","output_modalities":["audio"],"instructions":"When asked for a story, tell a long one. Answer any other question in one short sentence. For any question about the weather, call get_weather, and say what it answers. Once you have said the weather, stop: never go back to the story.","tools":[{"type":"function","name":"get_weather","description":"The weather in a city right now.","parameters":{"properties":{"city":{"type":"string"}},"required":["city"],"type":"object"}}],"tool_choice":"auto","max_output_tokens":"inf","tracing":null,"truncation":"auto","prompt":null,"expires_at":1796536004,"audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":{"model":"gpt-4o-mini-transcribe","language":null,"prompt":null},"noise_reduction":null,"turn_detection":{"type":"server_vad","threshold":0.5,"prefix_padding_ms":300,"silence_duration_ms":200,"idle_timeout_ms":null,"create_response":true,"interrupt_response":true}},"output":{"format":{"type":"audio/pcm","rate":24000},"voice":"alloy","speed":1.0}},"include":null}}'
+      us: 543500
+      text: '{"type":"session.updated","event_id":"event_EyAJXFSofIOSWAqRbUVUC","session":{"type":"realtime","object":"realtime.session","id":"sess_u7_EyAJXp3oMTJCd7yKpaRatsKFgj8gB8Od","model":"gpt-realtime-mini","output_modalities":["audio"],"instructions":"When asked for a story, tell a long one. Answer any other question in one short sentence. For any question about the weather, call get_weather, and say what it answers. Once you have said the weather, stop: never go back to the story.","tools":[{"type":"function","name":"get_weather","description":"The weather in a city right now.","parameters":{"properties":{"city":{"type":"string"}},"required":["city"],"type":"object"}}],"tool_choice":"auto","max_output_tokens":"inf","tracing":null,"truncation":"auto","prompt":null,"expires_at":1798011635,"audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":{"model":"gpt-4o-mini-transcribe","language":null,"prompt":null},"noise_reduction":null,"turn_detection":{"type":"server_vad","threshold":0.5,"prefix_padding_ms":300,"silence_duration_ms":200,"idle_timeout_ms":null,"create_response":true,"interrupt_response":true}},"output":{"format":{"type":"audio/pcm","rate":24000},"voice":"alloy","speed":1.0}},"include":null}}'
     - dir: down
-      us: 776048
-      text: '{"type":"input_audio_buffer.speech_started","event_id":"event_EryR2zPWrZyJ2XrpwZgz3","audio_start_ms":0,"item_id":"item_EryR2JLdsObrplQljXXvN"}'
+      us: 698663
+      text: '{"type":"input_audio_buffer.speech_started","event_id":"event_EyAJXHmSZ0McY2hQBg88M","audio_start_ms":0,"item_id":"item_EyAJX99l03FiV07XoVf3r"}'
     - dir: down
-      us: 3380979
-      text: '{"type":"input_audio_buffer.speech_stopped","event_id":"event_EryR57l1Qx2pISz717JU7","audio_end_ms":2592,"item_id":"item_EryR2JLdsObrplQljXXvN"}'
+      us: 3309996
+      text: '{"type":"input_audio_buffer.speech_stopped","event_id":"event_EyAJa3MjXFfg5Begcl727","audio_end_ms":2592,"item_id":"item_EyAJX99l03FiV07XoVf3r"}'
     - dir: down
-      us: 3381959
-      text: '{"type":"input_audio_buffer.committed","event_id":"event_EryR5CCpCfFx6yvNiPFmN","previous_item_id":null,"item_id":"item_EryR2JLdsObrplQljXXvN"}'
+      us: 3311705
+      text: '{"type":"input_audio_buffer.committed","event_id":"event_EyAJatZ3QmwbLBaCFqlhA","previous_item_id":null,"item_id":"item_EyAJX99l03FiV07XoVf3r"}'
     - dir: down
-      us: 3382334
-      text: '{"type":"conversation.item.added","event_id":"event_EryR57WSEKgwWX1qmxU5b","previous_item_id":null,"item":{"id":"item_EryR2JLdsObrplQljXXvN","type":"message","status":"completed","role":"user","content":[{"type":"input_audio","transcript":null}]}}'
+      us: 3312332
+      text: '{"type":"conversation.item.added","event_id":"event_EyAJa4ID1qTqEYMVgBRsw","previous_item_id":null,"item":{"id":"item_EyAJX99l03FiV07XoVf3r","type":"message","status":"completed","role":"user","content":[{"type":"input_audio","transcript":null}]}}'
     - dir: down
-      us: 3382876
-      text: '{"type":"conversation.item.done","event_id":"event_EryR5FjxZoiOSIDh5JnYW","previous_item_id":null,"item":{"id":"item_EryR2JLdsObrplQljXXvN","type":"message","status":"completed","role":"user","content":[{"type":"input_audio","transcript":null}]}}'
+      us: 3312907
+      text: '{"type":"conversation.item.done","event_id":"event_EyAJa2bavqit4zCVWnZFj","previous_item_id":null,"item":{"id":"item_EyAJX99l03FiV07XoVf3r","type":"message","status":"completed","role":"user","content":[{"type":"input_audio","transcript":null}]}}'
     - dir: down
-      us: 3385007
-      text: '{"type":"response.created","event_id":"event_EryR5VRK0jZLIBkZ4XGFa","response":{"object":"realtime.response","id":"resp_EryR5E10VRzjEK3XvyxEo","status":"in_progress","status_details":null,"output":[],"conversation_id":"conv_EryR2pRnELMK4rz5IfDOq","output_modalities":["audio"],"max_output_tokens":"inf","audio":{"output":{"format":{"type":"audio/pcm","rate":24000},"voice":"alloy"}},"usage":null,"metadata":null}}'
+      us: 3317638
+      text: '{"type":"response.created","event_id":"event_EyAJamH7T5EVNcjw1SIK5","response":{"object":"realtime.response","id":"resp_EyAJaCNRJhO0b9AhpkAZQ","status":"in_progress","status_details":null,"output":[],"conversation_id":"conv_EyAJXTuplb6I9YOGYwPaz","output_modalities":["audio"],"max_output_tokens":"inf","audio":{"output":{"format":{"type":"audio/pcm","rate":24000},"voice":"alloy"}},"usage":null,"metadata":null}}'
     - dir: down
-      us: 3542288
-      text: '{"type":"response.output_item.added","event_id":"event_EryR5pauXu2xbGxUeswKR","response_id":"resp_EryR5E10VRzjEK3XvyxEo","output_index":0,"item":{"id":"item_EryR5inlYlKHzKA0Tfst0","type":"message","status":"in_progress","role":"assistant","content":[]}}'
+      us: 3459666
+      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EyAJa9vBIInWdWIlAIHin","item_id":"item_EyAJX99l03FiV07XoVf3r","content_index":0,"delta":"Please","obfuscation":"H3rwzw1QRo"}'
     - dir: down
-      us: 3543361
-      text: '{"type":"conversation.item.added","event_id":"event_EryR5kfkq4eEdgRc2KCys","previous_item_id":"item_EryR2JLdsObrplQljXXvN","item":{"id":"item_EryR5inlYlKHzKA0Tfst0","type":"message","status":"in_progress","role":"assistant","content":[]}}'
+      us: 3463567
+      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EyAJax0r5J1fROr5x1zXf","item_id":"item_EyAJX99l03FiV07XoVf3r","content_index":0,"delta":" tell","obfuscation":"Cy6d0lIrjJw"}'
     - dir: down
-      us: 3549220
-      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EryR5FLBmfwCkulh4CbpW","item_id":"item_EryR2JLdsObrplQljXXvN","content_index":0,"delta":"Please","obfuscation":"uqwN9LPXWI"}'
+      us: 3466646
+      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EyAJaWvVg4Je4iQvl6ChD","item_id":"item_EyAJX99l03FiV07XoVf3r","content_index":0,"delta":" me","obfuscation":"6ZDYEu777AHAC"}'
     - dir: down
-      us: 3551337
-      text: '{"type":"response.content_part.added","event_id":"event_EryR5vISs9NUeBcJPPytN","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"part":{"type":"audio","transcript":""}}'
+      us: 3471590
+      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EyAJaznsjFpO0sgoNTgKA","item_id":"item_EyAJX99l03FiV07XoVf3r","content_index":0,"delta":" a","obfuscation":"T1VKoZ5gMdaPZP"}'
     - dir: down
-      us: 3552125
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR5RoVfdjQKognvgAGT","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":"Of","obfuscation":"gqumsZqt6vYk28"}'
+      us: 3474673
+      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EyAJaMBM23hoX13rlCkLg","item_id":"item_EyAJX99l03FiV07XoVf3r","content_index":0,"delta":" long","obfuscation":"GBxZVyLyoV5"}'
     - dir: down
-      us: 3564076
-      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EryR5EiYQjKOg0Qu4JQ1O","item_id":"item_EryR2JLdsObrplQljXXvN","content_index":0,"delta":" tell","obfuscation":"np3MQrg2gCq"}'
+      us: 3483089
+      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EyAJafgykkv8bPkmI7Wxp","item_id":"item_EyAJX99l03FiV07XoVf3r","content_index":0,"delta":" story","obfuscation":"So2o1GzD2C"}'
     - dir: down
-      us: 3564235
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR57PyZsQ0Ncucp8Ub0","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":" course","obfuscation":"iffWbrgXi"}'
+      us: 3485556
+      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EyAJai5OMsG2SSRAnYXFg","item_id":"item_EyAJX99l03FiV07XoVf3r","content_index":0,"delta":" about","obfuscation":"WbbmGlQzLp"}'
     - dir: down
-      us: 3566622
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR5oayFeLRaPPC5MnI5","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":"!","obfuscation":"MAf5Mu15hSJiCWj"}'
+      us: 3489907
+      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EyAJaJRreaKDiVcOS7CvN","item_id":"item_EyAJX99l03FiV07XoVf3r","content_index":0,"delta":" the","obfuscation":"YdqHTSoVb49M"}'
     - dir: down
-      us: 3571008
-      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EryR5fnEVHsdtpH4P1Djo","item_id":"item_EryR2JLdsObrplQljXXvN","content_index":0,"delta":" me","obfuscation":"KriIpsXPi1AoM"}'
+      us: 3491773
+      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EyAJap9isuaj1FcH4FRiw","item_id":"item_EyAJX99l03FiV07XoVf3r","content_index":0,"delta":" sea","obfuscation":"eKhsMUskpX6T"}'
     - dir: down
-      us: 3575586
-      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EryR5Q4JTYVengqkMua8l","item_id":"item_EryR2JLdsObrplQljXXvN","content_index":0,"delta":" a","obfuscation":"5Kbzl81tvaJbgK"}'
+      us: 3494933
+      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EyAJaLohv8ZTwkLT0V5Cp","item_id":"item_EyAJX99l03FiV07XoVf3r","content_index":0,"delta":".","obfuscation":"Tbz8vC7HeI0fLcY"}'
     - dir: down
-      us: 3578595
-      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EryR5HTw9R5XbF9IGSJAs","item_id":"item_EryR2JLdsObrplQljXXvN","content_index":0,"delta":" long","obfuscation":"QgmRlS24lr2"}'
+      us: 3718196
+      text: '{"type":"conversation.item.input_audio_transcription.completed","event_id":"event_EyAJabLoJENoJTNsWlcDa","item_id":"item_EyAJX99l03FiV07XoVf3r","content_index":0,"transcript":"Please tell me a long story about the sea.","usage":{"type":"tokens","total_tokens":37,"input_tokens":25,"input_token_details":{"text_tokens":0,"audio_tokens":25},"output_tokens":12}}'
     - dir: down
-      us: 3581034
-      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EryR5fpByvW19GthI0w9K","item_id":"item_EryR2JLdsObrplQljXXvN","content_index":0,"delta":" story","obfuscation":"Qdy0jOFMfK"}'
+      us: 14329279
+      text: '{"type":"response.output_item.added","event_id":"event_EyAJlEAIqBOupgxzQTqEs","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","output_index":0,"item":{"id":"item_EyAJaFhFam7QaTCLeyP2A","type":"message","status":"in_progress","role":"assistant","content":[]}}'
     - dir: down
-      us: 3583071
-      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EryR5vkZxbNrNdTyazuCp","item_id":"item_EryR2JLdsObrplQljXXvN","content_index":0,"delta":" about","obfuscation":"PVmV8tXprB"}'
+      us: 14330204
+      text: '{"type":"conversation.item.added","event_id":"event_EyAJldxGYB1EKI6GBx0Nd","previous_item_id":"item_EyAJX99l03FiV07XoVf3r","item":{"id":"item_EyAJaFhFam7QaTCLeyP2A","type":"message","status":"in_progress","role":"assistant","content":[]}}'
     - dir: down
-      us: 3588700
-      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EryR5k2HgTPPxjhTT9wxv","item_id":"item_EryR2JLdsObrplQljXXvN","content_index":0,"delta":" the","obfuscation":"QZYOWqgRKqY0"}'
+      us: 14339201
+      text: '{"type":"response.content_part.added","event_id":"event_EyAJlZSNfEF9ZHSOabVie","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"part":{"type":"audio","transcript":""}}'
     - dir: down
-      us: 3591040
-      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EryR5FiAL57fSZt5iUEwp","item_id":"item_EryR2JLdsObrplQljXXvN","content_index":0,"delta":" sea","obfuscation":"Zpfh6YOb7vf1"}'
+      us: 14340431
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJlhIyhu0EEUipGZMP7","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":"Of","obfuscation":"fNJUN157Xm69F9"}'
     - dir: down
-      us: 3593126
-      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EryR53UlwFa833BjX8kLd","item_id":"item_EryR2JLdsObrplQljXXvN","content_index":0,"delta":".","obfuscation":"G7BbiryA25gCeK6"}'
+      us: 14341315
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJl75uOQ0gZkW2FYBxy","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" course","obfuscation":"xCq9LxbEW"}'
     - dir: down
-      us: 3605040
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR5YG2hj7ROrU0t2se1","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":" Once","obfuscation":"WWiJoXkryzb"}'
+      us: 14343835
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJllXEPFfM8tHlJkTgJ","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":"!","obfuscation":"Yl8T4XVhXG79g8Y"}'
     - dir: down
-      us: 3608709
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR56FlAYuooQJle60Qx","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":" upon","obfuscation":"gVEJaVkjHWG"}'
+      us: 14419963
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJln9JRQqewHzkJEq9x","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" Let","obfuscation":"pwE9xFbd4yLZ"}'
     - dir: down
-      us: 3743607
-      text: '{"type":"output_audio_buffer.started","event_id":"event_64bd4dcdc42f4715","response_id":"resp_EryR5E10VRzjEK3XvyxEo"}'
+      us: 14421933
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJlBxsO3O26R3JmQ5SN","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" me","obfuscation":"jp1sY0FVymFvq"}'
     - dir: down
-      us: 3771633
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR5QWnG8pNlQ8TgQwSs","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":" a","obfuscation":"5KYEo2INISesMu"}'
+      us: 14425610
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJl9ij8K2BGD9em2LAu","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" tell","obfuscation":"m5vv0LLj3Bc"}'
     - dir: down
-      us: 3773721
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR5lIE62dUlUVdlAsFr","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":" time","obfuscation":"TBOis2TNtC7"}'
+      us: 14436503
+      text: '{"type":"output_audio_buffer.started","event_id":"event_ea81efd8bec04257","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ"}'
     - dir: down
-      us: 3774902
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR5iWmwEJnYcSGUuy53","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":",","obfuscation":"dC5yOOZRk7z5bF5"}'
+      us: 14503402
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJlSao4h9c5NF3DA3nc","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" you","obfuscation":"tM9sG4ttW5QQ"}'
     - dir: down
-      us: 3825746
-      text: '{"type":"conversation.item.input_audio_transcription.completed","event_id":"event_EryR6xlXzr9RRerwL6wDN","item_id":"item_EryR2JLdsObrplQljXXvN","content_index":0,"transcript":"Please tell me a long story about the sea.","usage":{"type":"tokens","total_tokens":37,"input_tokens":25,"input_token_details":{"text_tokens":0,"audio_tokens":25},"output_tokens":12}}'
+      us: 14506836
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJl2GLmYSlDQEGVrOt6","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" a","obfuscation":"MHA30z96Vetuw2"}'
     - dir: down
-      us: 3833117
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR6ak6NnQMKvFyK1OXz","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":" in","obfuscation":"qBEjUEdVCxs2g"}'
+      us: 14512928
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJlQ8jesfdN6mJdrvAn","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" tale","obfuscation":"eBFlvdmoUmg"}'
     - dir: down
-      us: 3836995
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR6WwcNSgoH94T6tFq1","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":" a","obfuscation":"UCpo65CMAWDJy7"}'
+      us: 14525923
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJly2cdnn3kE4ex0I5m","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" that","obfuscation":"EAVSArPOtOE"}'
     - dir: down
-      us: 3837608
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR6UoQj8i1SsP9OJd9I","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":" coastal","obfuscation":"McSJfnYS"}'
+      us: 14593042
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJlNDYdkjXDrNbGhMHb","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" stretches","obfuscation":"5AC1F7"}'
     - dir: down
-      us: 3837769
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR6wXcOZkh0GbTdooLR","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":" village","obfuscation":"sxBDSZWt"}'
+      us: 14596826
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJlPbvvQ0Qu2jwXUOXL","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" across","obfuscation":"qEnlPceKi"}'
     - dir: down
-      us: 3842168
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR6tzIZ36CNbbQmK2jh","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":" nestled","obfuscation":"e6FE4Cwn"}'
+      us: 14599812
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJlq3mj8M912msHbiTc","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" the","obfuscation":"OWvr6oyUrVUb"}'
     - dir: down
-      us: 3843299
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR6GVuTDO8EQL8rpjbo","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":" between","obfuscation":"sY71uzXw"}'
+      us: 14600090
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJlYQFTHIhgwpMmUuWc","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" waves","obfuscation":"mJhbCIkWke"}'
     - dir: down
-      us: 3937868
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR6yuIKah8ZXMhlpPkg","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":" towering","obfuscation":"Xwpu2ug"}'
+      us: 14604537
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJlglmoCuSqKABhQln2","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" and","obfuscation":"hQNAd3PR4dBe"}'
     - dir: down
-      us: 3956205
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR6kLMnlCoq0UAZEZIJ","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":" cliffs","obfuscation":"2wzIMoCdM"}'
+      us: 14748993
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJmGAsBKTFT8IQd11HT","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" tides","obfuscation":"wSDonrnPTi"}'
     - dir: down
-      us: 3960919
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR6XVQDHMKw9OSlBviK","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":" and","obfuscation":"wTqJbjDiCCDk"}'
+      us: 14753686
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJmDlajeDSFBAC73L5l","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" of","obfuscation":"fCruGbZiAYard"}'
     - dir: down
-      us: 3967635
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR6Y4e7RYmZm7lraDgb","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":" the","obfuscation":"vvfYSCv3JZxs"}'
+      us: 14755814
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJmFph8wKVLLcnGxwLu","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" the","obfuscation":"5pqA0bRfbfZr"}'
     - dir: down
-      us: 3971537
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR6iJ906R9eZsc4ryzl","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":" endless","obfuscation":"UJ9gZxxl"}'
+      us: 14759674
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJm8SWMmI0xELPE3ao5","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" sea","obfuscation":"5l93NU4MHm6N"}'
     - dir: down
-      us: 3974638
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR6ZH6R9IxpvYFrm9LX","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":" blue","obfuscation":"MJ8KrIxpzS6"}'
+      us: 14763750
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJmr4mId7mLt05i6wK5","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":"…\n\n","obfuscation":"MvQAey5rsDtlP"}'
     - dir: down
-      us: 3978551
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR63F7fesuLJFTqEMsX","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":" horizon","obfuscation":"3YoOuWKP"}'
+      us: 14774027
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJmiqpWxwEkQ2PqVxvW","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":"Once","obfuscation":"dcfsCh5qjccK"}'
     - dir: down
-      us: 3978779
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR6ArpFRhUI2aDiGCLB","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":",","obfuscation":"vD8hi420dHq3PjG"}'
+      us: 14775030
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJm6pGx9nN9qBvOij16","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" upon","obfuscation":"kTExLOyRst3"}'
     - dir: down
-      us: 4188669
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR64gF3cBHWCkPCBjgT","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":" there","obfuscation":"LLP0cWvkgc"}'
+      us: 14776029
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJmEgpeZKKknWJoq6tw","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" a","obfuscation":"I9nomd1JBIRHu5"}'
     - dir: down
-      us: 4211687
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR6lqdz9rKtYosMgJX1","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":" lived","obfuscation":"OyfGuQll1W"}'
+      us: 14778800
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJmJy5XFlOc5oRaOWnN","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" time","obfuscation":"ESgFgORGbnl"}'
     - dir: down
-      us: 4213648
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR6rJWrZ7saPvvXZjJr","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":" a","obfuscation":"J15YrtUpBtmQQ5"}'
+      us: 14780039
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJm9bCjr5GRrHDKcIyl","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":",","obfuscation":"3bPihFfF8uoWKWL"}'
     - dir: down
-      us: 4217637
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR61bSAhEdZUXuTorDy","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":" young","obfuscation":"pCbmreuFEy"}'
+      us: 14974825
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJm5piPAvJdbNpMVQDl","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" there","obfuscation":"VuM29zXVRv"}'
     - dir: down
-      us: 4219629
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR6MTqEvSIsABGBgcaa","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":" sailor","obfuscation":"HaWHBoxmr"}'
+      us: 14986053
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJmqk58fc1e0vvR8JtM","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" was","obfuscation":"ixDqT812MfNB"}'
     - dir: down
-      us: 4221680
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR60cDwmk9d0nmSAYoD","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":" named","obfuscation":"yWXcPT0emk"}'
+      us: 14991040
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJmEjA7d1W3B9z4woIs","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" a","obfuscation":"gmATPpKpwOdf7Z"}'
     - dir: down
-      us: 4430065
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR6O5wLxpER2TJLXj8j","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":" El","obfuscation":"rhxrkdbvh63LP"}'
+      us: 14993087
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJmYGrIG3Cb97tzVNFO","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" young","obfuscation":"idJXvdPfrl"}'
     - dir: down
-      us: 4434883
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR6hOx1RLdRP7NtdTcM","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":"ian","obfuscation":"mgsn74QMyTcnR"}'
+      us: 14997572
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJmElIBiDUt36YgYvuv","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" sailor","obfuscation":"cCnvwRxsr"}'
     - dir: down
-      us: 4438357
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR63Kx9zOAk4fivOFsa","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":".","obfuscation":"rlND3etAttyXpHo"}'
+      us: 14999075
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJmilzF0gD6l6SLaAr6","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" named","obfuscation":"O1ZQjlajaF"}'
     - dir: down
-      us: 4442726
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR6xcSvo5l6lfM61oz6","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":" El","obfuscation":"xOEl3FgFJHzJe"}'
+      us: 15005815
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJmTlHk0eE4EZa4B7oD","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" L","obfuscation":"uBThNr3v9zR0lo"}'
     - dir: down
-      us: 4448072
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR6mTykNr6XKHQKVkXx","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":"ian","obfuscation":"RGlslfZ2YYSW7"}'
+      us: 15007116
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJmxyzLTsl4RS8Bpbmb","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":"ira","obfuscation":"02x5ukeRaED2Y"}'
     - dir: down
-      us: 4450702
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR68YOsj90VH656mSuF","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":" dreamed","obfuscation":"ODZvweAE"}'
+      us: 15008820
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJmoVp44M6SpXcg4iHe","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":".","obfuscation":"5iQM1ZHhazL1jQp"}'
     - dir: down
-      us: 4453657
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR613K88oXXvTyUp2KW","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":" of","obfuscation":"SrdYo3qoo5gbn"}'
+      us: 15211356
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJm0CRVXbdJEx1GDTo0","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" L","obfuscation":"1XbnpqypIwDcc9"}'
     - dir: down
-      us: 4455045
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR60FiHRtdT2WhvlYi8","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"delta":" discovering","obfuscation":"X2OC"}'
+      us: 15212939
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJm6kpHJcrkP72KXSQn","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":"ira","obfuscation":"v8RPruTqKwLMQ"}'
     - dir: down
-      us: 4670632
-      text: '{"type":"input_audio_buffer.speech_started","event_id":"event_EryR6CtAR2ZhIZDDif1Lt","audio_start_ms":3604,"item_id":"item_EryR6WmZrGLnJcdYEPgM2"}'
+      us: 15233453
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJmObeSsoPcnsHMq34R","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" grew","obfuscation":"bou01TD4b1k"}'
+    - dir: down
+      us: 15234432
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJmbroQQ4xE5ij3PDnD","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" up","obfuscation":"ETGDmlyFv7arL"}'
+    - dir: down
+      us: 15235402
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJmfpx82yoH5IJfXAd6","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" in","obfuscation":"EW0PdPRKEEjq5"}'
+    - dir: down
+      us: 15236325
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJmswoX3t6BKzrXuHZZ","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" a","obfuscation":"c54jZMz1b6beFU"}'
+    - dir: down
+      us: 15237550
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJmmkZOh8Q9n5AY1vFL","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" small","obfuscation":"wQeIksfBzG"}'
+    - dir: down
+      us: 15238996
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJmHATWPWqc57vxq34J","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" coastal","obfuscation":"Mce2fjYc"}'
+    - dir: down
+      us: 15240192
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJmnS0P6waUCiYUXfXi","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":" village","obfuscation":"y3qLBNrK"}'
+    - dir: down
+      us: 15242952
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJmU9ROOtLoZPyQcRjL","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"delta":",","obfuscation":"6hgpTynHiJYM9oZ"}'
+    - dir: down
+      us: 15299607
+      text: '{"type":"input_audio_buffer.speech_started","event_id":"event_EyAJmRDeYL6a6dptpygf4","audio_start_ms":14324,"item_id":"item_EyAJmlKgAYZFg3fbmrpvC"}'
     - dir: up
-      us: 4670705
+      us: 15299943
       text: '{"type":"output_audio_buffer.clear"}'
     - dir: down
-      us: 4670775
-      text: '{"type":"output_audio_buffer.cleared","event_id":"event_3ea1d02ed4ad4985","response_id":"resp_EryR5E10VRzjEK3XvyxEo"}'
+      us: 15300345
+      text: '{"type":"output_audio_buffer.cleared","event_id":"event_a6fda56823e6417f","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ"}'
     - dir: down
-      us: 4697914
-      text: '{"type":"response.output_audio.done","event_id":"event_EryR6IF0u9NotFdzaiFdw","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0}'
+      us: 15330065
+      text: '{"type":"response.output_audio.done","event_id":"event_EyAJmOsJb6l9IC3GDlzcT","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0}'
     - dir: down
-      us: 4698643
-      text: '{"type":"response.output_audio_transcript.done","event_id":"event_EryR6UFunpMBFWzUxJfAd","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"transcript":"Of course! Once upon a time, in a coastal village nestled between towering cliffs and the endless blue horizon, there lived a young sailor named Elian. Elian dreamed of discovering"}'
+      us: 15331307
+      text: '{"type":"response.output_audio_transcript.done","event_id":"event_EyAJmnCYsOiAuhE96qUKy","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"transcript":"Of course! Let me tell you a tale that stretches across the waves and tides of the sea…\n\nOnce upon a time, there was a young sailor named Lira. Lira grew up in a small coastal village,"}'
     - dir: down
-      us: 4698921
-      text: '{"type":"response.content_part.done","event_id":"event_EryR6RHID5j6XKOzAyV9B","response_id":"resp_EryR5E10VRzjEK3XvyxEo","item_id":"item_EryR5inlYlKHzKA0Tfst0","output_index":0,"content_index":0,"part":{"type":"audio","transcript":"Of course! Once upon a time, in a coastal village nestled between towering cliffs and the endless blue horizon, there lived a young sailor named Elian. Elian dreamed of discovering"}}'
+      us: 15332638
+      text: '{"type":"response.content_part.done","event_id":"event_EyAJmKyZbqtVpOqbFo486","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","item_id":"item_EyAJaFhFam7QaTCLeyP2A","output_index":0,"content_index":0,"part":{"type":"audio","transcript":"Of course! Let me tell you a tale that stretches across the waves and tides of the sea…\n\nOnce upon a time, there was a young sailor named Lira. Lira grew up in a small coastal village,"}}'
     - dir: down
-      us: 4700145
-      text: '{"type":"conversation.item.done","event_id":"event_EryR6t42AdkT0GQGwi23u","previous_item_id":null,"item":{"id":"item_EryR5inlYlKHzKA0Tfst0","type":"message","status":"incomplete","role":"assistant","content":[{"type":"output_audio","transcript":"Of course! Once upon a time, in a coastal village nestled between towering cliffs and the endless blue horizon, there lived a young sailor named Elian. Elian dreamed of discovering"}]}}'
+      us: 15334020
+      text: '{"type":"conversation.item.done","event_id":"event_EyAJmV8yTkRABuqZQlzrr","previous_item_id":null,"item":{"id":"item_EyAJaFhFam7QaTCLeyP2A","type":"message","status":"incomplete","role":"assistant","content":[{"type":"output_audio","transcript":"Of course! Let me tell you a tale that stretches across the waves and tides of the sea…\n\nOnce upon a time, there was a young sailor named Lira. Lira grew up in a small coastal village,"}]}}'
     - dir: down
-      us: 4700512
-      text: '{"type":"response.output_item.done","event_id":"event_EryR6b13PpYQ1bxKnV0hu","response_id":"resp_EryR5E10VRzjEK3XvyxEo","output_index":0,"item":{"id":"item_EryR5inlYlKHzKA0Tfst0","type":"message","status":"incomplete","role":"assistant","content":[{"type":"output_audio","transcript":"Of course! Once upon a time, in a coastal village nestled between towering cliffs and the endless blue horizon, there lived a young sailor named Elian. Elian dreamed of discovering"}]}}'
+      us: 15335533
+      text: '{"type":"response.output_item.done","event_id":"event_EyAJmnhPvG7MLb99MDOT6","response_id":"resp_EyAJaCNRJhO0b9AhpkAZQ","output_index":0,"item":{"id":"item_EyAJaFhFam7QaTCLeyP2A","type":"message","status":"incomplete","role":"assistant","content":[{"type":"output_audio","transcript":"Of course! Let me tell you a tale that stretches across the waves and tides of the sea…\n\nOnce upon a time, there was a young sailor named Lira. Lira grew up in a small coastal village,"}]}}'
     - dir: down
-      us: 4702481
-      text: '{"type":"response.done","event_id":"event_EryR6LtIgNZhMNDUm2fBN","response":{"object":"realtime.response","id":"resp_EryR5E10VRzjEK3XvyxEo","status":"cancelled","status_details":{"type":"cancelled","reason":"turn_detected"},"output":[{"id":"item_EryR5inlYlKHzKA0Tfst0","type":"message","status":"incomplete","role":"assistant","content":[{"type":"output_audio","transcript":"Of course! Once upon a time, in a coastal village nestled between towering cliffs and the endless blue horizon, there lived a young sailor named Elian. Elian dreamed of discovering"}]}],"conversation_id":"conv_EryR2pRnELMK4rz5IfDOq","output_modalities":["audio"],"max_output_tokens":"inf","audio":{"output":{"format":{"type":"audio/pcm","rate":24000},"voice":"alloy"}},"usage":{"total_tokens":385,"input_tokens":122,"output_tokens":263,"input_token_details":{"text_tokens":97,"audio_tokens":25,"image_tokens":0,"cached_tokens":0,"cached_tokens_details":{"text_tokens":0,"audio_tokens":0,"image_tokens":0}},"output_token_details":{"text_tokens":53,"audio_tokens":210}},"metadata":null}}'
+      us: 15339695
+      text: '{"type":"response.done","event_id":"event_EyAJm9f4iiLJ1ZGU2FbBu","response":{"object":"realtime.response","id":"resp_EyAJaCNRJhO0b9AhpkAZQ","status":"cancelled","status_details":{"type":"cancelled","reason":"turn_detected"},"output":[{"id":"item_EyAJaFhFam7QaTCLeyP2A","type":"message","status":"incomplete","role":"assistant","content":[{"type":"output_audio","transcript":"Of course! Let me tell you a tale that stretches across the waves and tides of the sea…\n\nOnce upon a time, there was a young sailor named Lira. Lira grew up in a small coastal village,"}]}],"conversation_id":"conv_EyAJXTuplb6I9YOGYwPaz","output_modalities":["audio"],"max_output_tokens":"inf","audio":{"output":{"format":{"type":"audio/pcm","rate":24000},"voice":"alloy"}},"usage":{"total_tokens":360,"input_tokens":122,"output_tokens":238,"input_token_details":{"text_tokens":97,"audio_tokens":25,"image_tokens":0,"cached_tokens":0,"cached_tokens_details":{"text_tokens":0,"audio_tokens":0,"image_tokens":0}},"output_token_details":{"text_tokens":60,"audio_tokens":178}},"metadata":null}}'
     - dir: down
-      us: 4702708
-      text: '{"type":"conversation.item.truncated","event_id":"event_EryR6JMGFjVrz75x0MvwX","item_id":"item_EryR5inlYlKHzKA0Tfst0","content_index":0,"audio_end_ms":920}'
+      us: 15340448
+      text: '{"type":"conversation.item.truncated","event_id":"event_EyAJmX1cStMCNEgqsOrrP","item_id":"item_EyAJaFhFam7QaTCLeyP2A","content_index":0,"audio_end_ms":860}'
     - dir: down
-      us: 6882654
-      text: '{"type":"input_audio_buffer.speech_stopped","event_id":"event_EryR9kn6xFgGVdse2As0A","audio_end_ms":6176,"item_id":"item_EryR6WmZrGLnJcdYEPgM2"}'
+      us: 17505500
+      text: '{"type":"input_audio_buffer.speech_stopped","event_id":"event_EyAJoBKjTa4Feh7D67MQ3","audio_end_ms":16800,"item_id":"item_EyAJmlKgAYZFg3fbmrpvC"}'
     - dir: down
-      us: 6882766
-      text: '{"type":"input_audio_buffer.committed","event_id":"event_EryR9fssumQIz4oPSc9Qw","previous_item_id":"item_EryR5inlYlKHzKA0Tfst0","item_id":"item_EryR6WmZrGLnJcdYEPgM2"}'
+      us: 17506030
+      text: '{"type":"input_audio_buffer.committed","event_id":"event_EyAJoNer467vx7490DOlI","previous_item_id":"item_EyAJaFhFam7QaTCLeyP2A","item_id":"item_EyAJmlKgAYZFg3fbmrpvC"}'
     - dir: down
-      us: 6884961
-      text: '{"type":"conversation.item.added","event_id":"event_EryR9fChWiaOczgJrnqQt","previous_item_id":"item_EryR5inlYlKHzKA0Tfst0","item":{"id":"item_EryR6WmZrGLnJcdYEPgM2","type":"message","status":"completed","role":"user","content":[{"type":"input_audio","transcript":null}]}}'
+      us: 17507406
+      text: '{"type":"conversation.item.added","event_id":"event_EyAJoE5CZ3rH2uA9FUlXW","previous_item_id":"item_EyAJaFhFam7QaTCLeyP2A","item":{"id":"item_EyAJmlKgAYZFg3fbmrpvC","type":"message","status":"completed","role":"user","content":[{"type":"input_audio","transcript":null}]}}'
     - dir: down
-      us: 6885383
-      text: '{"type":"conversation.item.done","event_id":"event_EryR9A2F3YHB2taH3MA4H","previous_item_id":"item_EryR5inlYlKHzKA0Tfst0","item":{"id":"item_EryR6WmZrGLnJcdYEPgM2","type":"message","status":"completed","role":"user","content":[{"type":"input_audio","transcript":null}]}}'
+      us: 17508262
+      text: '{"type":"conversation.item.done","event_id":"event_EyAJoZAGEWsGtaCUpWwRo","previous_item_id":"item_EyAJaFhFam7QaTCLeyP2A","item":{"id":"item_EyAJmlKgAYZFg3fbmrpvC","type":"message","status":"completed","role":"user","content":[{"type":"input_audio","transcript":null}]}}'
     - dir: down
-      us: 6887818
-      text: '{"type":"response.created","event_id":"event_EryR9hAPhVgpTqs6zhoVh","response":{"object":"realtime.response","id":"resp_EryR9Z5OwSVbLxg5Iebt5","status":"in_progress","status_details":null,"output":[],"conversation_id":"conv_EryR2pRnELMK4rz5IfDOq","output_modalities":["audio"],"max_output_tokens":"inf","audio":{"output":{"format":{"type":"audio/pcm","rate":24000},"voice":"alloy"}},"usage":null,"metadata":null}}'
+      us: 17514155
+      text: '{"type":"response.created","event_id":"event_EyAJo2hSmEinTV2ALmfn3","response":{"object":"realtime.response","id":"resp_EyAJoyfRHCZNAIGM9gIjf","status":"in_progress","status_details":null,"output":[],"conversation_id":"conv_EyAJXTuplb6I9YOGYwPaz","output_modalities":["audio"],"max_output_tokens":"inf","audio":{"output":{"format":{"type":"audio/pcm","rate":24000},"voice":"alloy"}},"usage":null,"metadata":null}}'
     - dir: down
-      us: 7025807
-      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EryR90yPM3KQmGXX7dDIi","item_id":"item_EryR6WmZrGLnJcdYEPgM2","content_index":0,"delta":"What","obfuscation":"YEepizfEy6VJ"}'
+      us: 17627072
+      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EyAJo19Es1h3VTsvqehMZ","item_id":"item_EyAJmlKgAYZFg3fbmrpvC","content_index":0,"delta":"What","obfuscation":"txkaNoiBf8Gt"}'
     - dir: down
-      us: 7031353
-      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EryR9Im0nAi2ebSraVZ7s","item_id":"item_EryR6WmZrGLnJcdYEPgM2","content_index":0,"delta":" is","obfuscation":"phra4uf762PXG"}'
+      us: 17631546
+      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EyAJoGf4dkBBXk0rBuH9r","item_id":"item_EyAJmlKgAYZFg3fbmrpvC","content_index":0,"delta":" is","obfuscation":"qGdefVLltTcR4"}'
     - dir: down
-      us: 7036544
-      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EryR919FaOPDdzzjFcihy","item_id":"item_EryR6WmZrGLnJcdYEPgM2","content_index":0,"delta":" the","obfuscation":"atOm3KTjJsXF"}'
+      us: 17635637
+      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EyAJofOCbOApCqCGHZRrd","item_id":"item_EyAJmlKgAYZFg3fbmrpvC","content_index":0,"delta":" the","obfuscation":"4pnlKsUbV1j8"}'
     - dir: down
-      us: 7037934
-      text: '{"type":"response.output_item.added","event_id":"event_EryR9LIyYKgY31k4XTKjh","response_id":"resp_EryR9Z5OwSVbLxg5Iebt5","output_index":0,"item":{"id":"item_EryR9hzgaTx3vsCh7XQ2O","type":"function_call","status":"in_progress","name":"get_weather","call_id":"call_JyCUI4dLuH4hFEaI","arguments":""}}'
+      us: 17638783
+      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EyAJoR6chJzGaX5TML3c1","item_id":"item_EyAJmlKgAYZFg3fbmrpvC","content_index":0,"delta":" weather","obfuscation":"nFJqiEUw"}'
     - dir: down
-      us: 7038117
-      text: '{"type":"conversation.item.added","event_id":"event_EryR9rZGBa0w8iLjnYsX9","previous_item_id":"item_EryR6WmZrGLnJcdYEPgM2","item":{"id":"item_EryR9hzgaTx3vsCh7XQ2O","type":"function_call","status":"in_progress","name":"get_weather","call_id":"call_JyCUI4dLuH4hFEaI","arguments":""}}'
+      us: 17648750
+      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EyAJogTqvHgUMBRHVb7Uc","item_id":"item_EyAJmlKgAYZFg3fbmrpvC","content_index":0,"delta":" in","obfuscation":"qfsAhGLZtAJES"}'
     - dir: down
-      us: 7038289
-      text: '{"type":"response.function_call_arguments.delta","event_id":"event_EryR9bJ7b6wxHaquqTLgo","response_id":"resp_EryR9Z5OwSVbLxg5Iebt5","item_id":"item_EryR9hzgaTx3vsCh7XQ2O","output_index":0,"call_id":"call_JyCUI4dLuH4hFEaI","delta":"{","obfuscation":"zC5GgNradGTSRsP"}'
+      us: 17650858
+      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EyAJoP9FtvxiRuspFP5FL","item_id":"item_EyAJmlKgAYZFg3fbmrpvC","content_index":0,"delta":" Paris","obfuscation":"8mwgkmCuho"}'
     - dir: down
-      us: 7041192
-      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EryR9AO8c9KG9Isdna7qG","item_id":"item_EryR6WmZrGLnJcdYEPgM2","content_index":0,"delta":" weather","obfuscation":"J5dUjb40"}'
+      us: 17653795
+      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EyAJorTsHr3fO5rWx2Izh","item_id":"item_EyAJmlKgAYZFg3fbmrpvC","content_index":0,"delta":" right","obfuscation":"Ylb0AOOzrH"}'
     - dir: down
-      us: 7042646
-      text: '{"type":"response.function_call_arguments.delta","event_id":"event_EryR9V1DLrLQ7PkXKkVdD","response_id":"resp_EryR9Z5OwSVbLxg5Iebt5","item_id":"item_EryR9hzgaTx3vsCh7XQ2O","output_index":0,"call_id":"call_JyCUI4dLuH4hFEaI","delta":"  \n","obfuscation":"pdCdqh6Br0hhq"}'
+      us: 17656132
+      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EyAJoQWIqvq6on5lZ8wpc","item_id":"item_EyAJmlKgAYZFg3fbmrpvC","content_index":0,"delta":" now","obfuscation":"aVh0fupu6Hdp"}'
     - dir: down
-      us: 7044684
-      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EryR9XOlaS5XaYGmmMRMi","item_id":"item_EryR6WmZrGLnJcdYEPgM2","content_index":0,"delta":" in","obfuscation":"u0fuV12KwyPaV"}'
+      us: 17660679
+      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EyAJoAGLfpCqqUCjuKnTJ","item_id":"item_EyAJmlKgAYZFg3fbmrpvC","content_index":0,"delta":"?","obfuscation":"M6VhD2QsjQskakE"}'
     - dir: down
-      us: 7045650
-      text: '{"type":"response.function_call_arguments.delta","event_id":"event_EryR9iME8HbdGQwzVSCnD","response_id":"resp_EryR9Z5OwSVbLxg5Iebt5","item_id":"item_EryR9hzgaTx3vsCh7XQ2O","output_index":0,"call_id":"call_JyCUI4dLuH4hFEaI","delta":" ","obfuscation":"dTAiJeAkG4JGGGa"}'
+      us: 17755146
+      text: '{"type":"response.output_item.added","event_id":"event_EyAJpTFMFsDXuCLwkKTgR","response_id":"resp_EyAJoyfRHCZNAIGM9gIjf","output_index":0,"item":{"id":"item_EyAJo6taykebAnAor8VTx","type":"function_call","status":"in_progress","name":"get_weather","call_id":"call_z5Xk44GIcVMgp3Bo","arguments":""}}'
     - dir: down
-      us: 7048029
-      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EryR91usJk0scGzTe0bZE","item_id":"item_EryR6WmZrGLnJcdYEPgM2","content_index":0,"delta":" Paris","obfuscation":"Zy4neWZ67N"}'
+      us: 17755568
+      text: '{"type":"conversation.item.added","event_id":"event_EyAJpg3y8dpG5ZkXpPddh","previous_item_id":"item_EyAJmlKgAYZFg3fbmrpvC","item":{"id":"item_EyAJo6taykebAnAor8VTx","type":"function_call","status":"in_progress","name":"get_weather","call_id":"call_z5Xk44GIcVMgp3Bo","arguments":""}}'
     - dir: down
-      us: 7050497
-      text: '{"type":"response.function_call_arguments.delta","event_id":"event_EryR9E6244j2c8uiDtdtV","response_id":"resp_EryR9Z5OwSVbLxg5Iebt5","item_id":"item_EryR9hzgaTx3vsCh7XQ2O","output_index":0,"call_id":"call_JyCUI4dLuH4hFEaI","delta":" \"","obfuscation":"piWI7HXzPoAuXj"}'
+      us: 17756495
+      text: '{"type":"response.function_call_arguments.delta","event_id":"event_EyAJpQ0Msrlrc1Bp616o5","response_id":"resp_EyAJoyfRHCZNAIGM9gIjf","item_id":"item_EyAJo6taykebAnAor8VTx","output_index":0,"call_id":"call_z5Xk44GIcVMgp3Bo","delta":"{","obfuscation":"tGwGIh9i2WXhEkU"}'
     - dir: down
-      us: 7053129
-      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EryR90Xof7eDd2IeoMpCy","item_id":"item_EryR6WmZrGLnJcdYEPgM2","content_index":0,"delta":" right","obfuscation":"Xy0TZO74ta"}'
+      us: 17761858
+      text: '{"type":"response.function_call_arguments.delta","event_id":"event_EyAJps7vhkr5GQUzwE08r","response_id":"resp_EyAJoyfRHCZNAIGM9gIjf","item_id":"item_EyAJo6taykebAnAor8VTx","output_index":0,"call_id":"call_z5Xk44GIcVMgp3Bo","delta":"  \n","obfuscation":"RVofaMgMs7vlq"}'
     - dir: down
-      us: 7053604
-      text: '{"type":"response.function_call_arguments.delta","event_id":"event_EryR991XfKh5lfikkITLH","response_id":"resp_EryR9Z5OwSVbLxg5Iebt5","item_id":"item_EryR9hzgaTx3vsCh7XQ2O","output_index":0,"call_id":"call_JyCUI4dLuH4hFEaI","delta":"city","obfuscation":"L7aRmEjP3Gvn"}'
+      us: 17762128
+      text: '{"type":"response.function_call_arguments.delta","event_id":"event_EyAJpr4vfqnKcuLISiWk3","response_id":"resp_EyAJoyfRHCZNAIGM9gIjf","item_id":"item_EyAJo6taykebAnAor8VTx","output_index":0,"call_id":"call_z5Xk44GIcVMgp3Bo","delta":" ","obfuscation":"nnreQzzyMRVeqat"}'
     - dir: down
-      us: 7055602
-      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EryR9j6A9iHUx0xrapmOl","item_id":"item_EryR6WmZrGLnJcdYEPgM2","content_index":0,"delta":" now","obfuscation":"TypkPGK7coYA"}'
+      us: 17775900
+      text: '{"type":"response.function_call_arguments.delta","event_id":"event_EyAJpNeXWLYjpZQYVvD90","response_id":"resp_EyAJoyfRHCZNAIGM9gIjf","item_id":"item_EyAJo6taykebAnAor8VTx","output_index":0,"call_id":"call_z5Xk44GIcVMgp3Bo","delta":" \"","obfuscation":"njRm0K61xSLT9d"}'
     - dir: down
-      us: 7059064
-      text: '{"type":"response.function_call_arguments.delta","event_id":"event_EryR90EaVHBdpJJsWXItL","response_id":"resp_EryR9Z5OwSVbLxg5Iebt5","item_id":"item_EryR9hzgaTx3vsCh7XQ2O","output_index":0,"call_id":"call_JyCUI4dLuH4hFEaI","delta":"\":","obfuscation":"Tez4S7HLqcp5wI"}'
+      us: 17778067
+      text: '{"type":"response.function_call_arguments.delta","event_id":"event_EyAJpmIBTCwrcxmytAScU","response_id":"resp_EyAJoyfRHCZNAIGM9gIjf","item_id":"item_EyAJo6taykebAnAor8VTx","output_index":0,"call_id":"call_z5Xk44GIcVMgp3Bo","delta":"city","obfuscation":"J33ihflYIVae"}'
     - dir: down
-      us: 7065571
-      text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_EryR947AE06vploMO2ypb","item_id":"item_EryR6WmZrGLnJcdYEPgM2","content_index":0,"delta":"?","obfuscation":"ePOwfbhOr8ZVENb"}'
+      us: 17779890
+      text: '{"type":"response.function_call_arguments.delta","event_id":"event_EyAJp1WzNbHbIP3ovO70R","response_id":"resp_EyAJoyfRHCZNAIGM9gIjf","item_id":"item_EyAJo6taykebAnAor8VTx","output_index":0,"call_id":"call_z5Xk44GIcVMgp3Bo","delta":"\":","obfuscation":"YtgQgHFEsEU1q0"}'
     - dir: down
-      us: 7065741
-      text: '{"type":"response.function_call_arguments.delta","event_id":"event_EryR9jdxGzx1qAt2pCIiI","response_id":"resp_EryR9Z5OwSVbLxg5Iebt5","item_id":"item_EryR9hzgaTx3vsCh7XQ2O","output_index":0,"call_id":"call_JyCUI4dLuH4hFEaI","delta":" \"","obfuscation":"pucIp3dxzcOYcw"}'
+      us: 17783122
+      text: '{"type":"response.function_call_arguments.delta","event_id":"event_EyAJpDoAPVTPpKaVJGbhS","response_id":"resp_EyAJoyfRHCZNAIGM9gIjf","item_id":"item_EyAJo6taykebAnAor8VTx","output_index":0,"call_id":"call_z5Xk44GIcVMgp3Bo","delta":" \"","obfuscation":"lZ5OI5QRcImEZ7"}'
     - dir: down
-      us: 7070610
-      text: '{"type":"response.function_call_arguments.delta","event_id":"event_EryR96LmrQyH6yRxAIKky","response_id":"resp_EryR9Z5OwSVbLxg5Iebt5","item_id":"item_EryR9hzgaTx3vsCh7XQ2O","output_index":0,"call_id":"call_JyCUI4dLuH4hFEaI","delta":"Paris","obfuscation":"lBuhAkF4wZW"}'
+      us: 17785287
+      text: '{"type":"response.function_call_arguments.delta","event_id":"event_EyAJpZQMvszBuAlbYDu7U","response_id":"resp_EyAJoyfRHCZNAIGM9gIjf","item_id":"item_EyAJo6taykebAnAor8VTx","output_index":0,"call_id":"call_z5Xk44GIcVMgp3Bo","delta":"Paris","obfuscation":"idhKnEX2P49"}'
     - dir: down
-      us: 7077630
-      text: '{"type":"response.function_call_arguments.delta","event_id":"event_EryR9Lh0TgCmCbD20Cvuo","response_id":"resp_EryR9Z5OwSVbLxg5Iebt5","item_id":"item_EryR9hzgaTx3vsCh7XQ2O","output_index":0,"call_id":"call_JyCUI4dLuH4hFEaI","delta":"\"\n","obfuscation":"5QUWb11xBvDK1P"}'
+      us: 17797065
+      text: '{"type":"response.function_call_arguments.delta","event_id":"event_EyAJpfGMpDkXPduU8ciuG","response_id":"resp_EyAJoyfRHCZNAIGM9gIjf","item_id":"item_EyAJo6taykebAnAor8VTx","output_index":0,"call_id":"call_z5Xk44GIcVMgp3Bo","delta":"\"\n","obfuscation":"qKsiAwMPOLksd6"}'
     - dir: down
-      us: 7078616
-      text: '{"type":"response.function_call_arguments.delta","event_id":"event_EryR9MoAuZ9cua7dDhEHL","response_id":"resp_EryR9Z5OwSVbLxg5Iebt5","item_id":"item_EryR9hzgaTx3vsCh7XQ2O","output_index":0,"call_id":"call_JyCUI4dLuH4hFEaI","delta":"}","obfuscation":"lcNN85nKZDxpu0F"}'
+      us: 17799884
+      text: '{"type":"response.function_call_arguments.delta","event_id":"event_EyAJpxjwWNNEN8aFQqbvz","response_id":"resp_EyAJoyfRHCZNAIGM9gIjf","item_id":"item_EyAJo6taykebAnAor8VTx","output_index":0,"call_id":"call_z5Xk44GIcVMgp3Bo","delta":"}","obfuscation":"ODsNgSynXNQ7C0I"}'
     - dir: down
-      us: 7092655
-      text: '{"type":"response.function_call_arguments.done","event_id":"event_EryR9jq7NdfX5lvzJDMJp","response_id":"resp_EryR9Z5OwSVbLxg5Iebt5","item_id":"item_EryR9hzgaTx3vsCh7XQ2O","output_index":0,"call_id":"call_JyCUI4dLuH4hFEaI","name":"get_weather","arguments":"{  \n  \"city\": \"Paris\"\n}"}'
+      us: 17813465
+      text: '{"type":"response.function_call_arguments.done","event_id":"event_EyAJpjn0bucsQXkWkx962","response_id":"resp_EyAJoyfRHCZNAIGM9gIjf","item_id":"item_EyAJo6taykebAnAor8VTx","output_index":0,"call_id":"call_z5Xk44GIcVMgp3Bo","name":"get_weather","arguments":"{  \n  \"city\": \"Paris\"\n}"}'
     - dir: down
-      us: 7093741
-      text: '{"type":"conversation.item.done","event_id":"event_EryR9xCySlYEG3FVmFsJ6","previous_item_id":"item_EryR6WmZrGLnJcdYEPgM2","item":{"id":"item_EryR9hzgaTx3vsCh7XQ2O","type":"function_call","status":"completed","name":"get_weather","call_id":"call_JyCUI4dLuH4hFEaI","arguments":"{  \n  \"city\": \"Paris\"\n}"}}'
+      us: 17813753
+      text: '{"type":"conversation.item.done","event_id":"event_EyAJpAiWxkIheHKnfItM0","previous_item_id":"item_EyAJmlKgAYZFg3fbmrpvC","item":{"id":"item_EyAJo6taykebAnAor8VTx","type":"function_call","status":"completed","name":"get_weather","call_id":"call_z5Xk44GIcVMgp3Bo","arguments":"{  \n  \"city\": \"Paris\"\n}"}}'
     - dir: down
-      us: 7094168
-      text: '{"type":"response.output_item.done","event_id":"event_EryR998Nztf6YhmKhggre","response_id":"resp_EryR9Z5OwSVbLxg5Iebt5","output_index":0,"item":{"id":"item_EryR9hzgaTx3vsCh7XQ2O","type":"function_call","status":"completed","name":"get_weather","call_id":"call_JyCUI4dLuH4hFEaI","arguments":"{  \n  \"city\": \"Paris\"\n}"}}'
+      us: 17814030
+      text: '{"type":"response.output_item.done","event_id":"event_EyAJpyB0lzXAXdXlwCbCQ","response_id":"resp_EyAJoyfRHCZNAIGM9gIjf","output_index":0,"item":{"id":"item_EyAJo6taykebAnAor8VTx","type":"function_call","status":"completed","name":"get_weather","call_id":"call_z5Xk44GIcVMgp3Bo","arguments":"{  \n  \"city\": \"Paris\"\n}"}}'
     - dir: down
-      us: 7097090
-      text: '{"type":"response.done","event_id":"event_EryR97KkBAqZ2VJMRk02l","response":{"object":"realtime.response","id":"resp_EryR9Z5OwSVbLxg5Iebt5","status":"completed","status_details":null,"output":[{"id":"item_EryR9hzgaTx3vsCh7XQ2O","type":"function_call","status":"completed","name":"get_weather","call_id":"call_JyCUI4dLuH4hFEaI","arguments":"{  \n  \"city\": \"Paris\"\n}"}],"conversation_id":"conv_EryR2pRnELMK4rz5IfDOq","output_modalities":["audio"],"max_output_tokens":"inf","audio":{"output":{"format":{"type":"audio/pcm","rate":24000},"voice":"alloy"}},"usage":{"total_tokens":443,"input_tokens":423,"output_tokens":20,"input_token_details":{"text_tokens":163,"audio_tokens":260,"image_tokens":0,"cached_tokens":64,"cached_tokens_details":{"text_tokens":64,"audio_tokens":0,"image_tokens":0}},"output_token_details":{"text_tokens":20,"audio_tokens":0}},"metadata":null}}'
+      us: 17816802
+      text: '{"type":"response.done","event_id":"event_EyAJpJXpCXFEzfYfF96Nk","response":{"object":"realtime.response","id":"resp_EyAJoyfRHCZNAIGM9gIjf","status":"completed","status_details":null,"output":[{"id":"item_EyAJo6taykebAnAor8VTx","type":"function_call","status":"completed","name":"get_weather","call_id":"call_z5Xk44GIcVMgp3Bo","arguments":"{  \n  \"city\": \"Paris\"\n}"}],"conversation_id":"conv_EyAJXTuplb6I9YOGYwPaz","output_modalities":["audio"],"max_output_tokens":"inf","audio":{"output":{"format":{"type":"audio/pcm","rate":24000},"voice":"alloy"}},"usage":{"total_tokens":416,"input_tokens":396,"output_tokens":20,"input_token_details":{"text_tokens":169,"audio_tokens":227,"image_tokens":0,"cached_tokens":0,"cached_tokens_details":{"text_tokens":0,"audio_tokens":0,"image_tokens":0}},"output_token_details":{"text_tokens":20,"audio_tokens":0}},"metadata":null}}'
     - dir: up
-      us: 7097274
-      text: '{"type":"conversation.item.create","item":{"type":"function_call_output","call_id":"call_JyCUI4dLuH4hFEaI","output":"{\"celsius\":18,\"sky\":\"clear\"}"}}'
+      us: 17818180
+      text: '{"type":"conversation.item.create","event_id":"rt-2","item":{"type":"function_call_output","call_id":"call_z5Xk44GIcVMgp3Bo","output":"{\"celsius\":18,\"sky\":\"clear\"}"}}'
     - dir: up
-      us: 7097299
+      us: 17818389
       text: '{"type":"response.create"}'
     - dir: down
-      us: 7110795
-      text: '{"type":"rate_limits.updated","event_id":"event_EryR9zHd0ChdL8WRTw28f","rate_limits":[{"name":"tokens","limit":4000000,"remaining":3999397,"reset_seconds":0.009}]}'
+      us: 17844705
+      text: '{"type":"rate_limits.updated","event_id":"event_EyAJpFMZKXSzSvt0rxU90","rate_limits":[{"name":"tokens","limit":4000000,"remaining":3999397,"reset_seconds":0.009}]}'
     - dir: down
-      us: 7144769
-      text: '{"type":"conversation.item.added","event_id":"event_EryR93KuTiwL0x5nOfuJQ","previous_item_id":"item_EryR9hzgaTx3vsCh7XQ2O","item":{"id":"item_EryR9O1k8YLS5ChrfhaAB","type":"function_call_output","call_id":"call_JyCUI4dLuH4hFEaI","output":"{\"celsius\":18,\"sky\":\"clear\"}"}}'
+      us: 17866989
+      text: '{"type":"conversation.item.added","event_id":"event_EyAJpTmizYITKxzsxeEwy","previous_item_id":"item_EyAJo6taykebAnAor8VTx","item":{"id":"item_EyAJpxHKgThgvcSlIBOCl","type":"function_call_output","call_id":"call_z5Xk44GIcVMgp3Bo","output":"{\"celsius\":18,\"sky\":\"clear\"}"}}'
     - dir: down
-      us: 7146655
-      text: '{"type":"conversation.item.done","event_id":"event_EryR9AZC6jbxfTZaIUAX9","previous_item_id":"item_EryR9hzgaTx3vsCh7XQ2O","item":{"id":"item_EryR9O1k8YLS5ChrfhaAB","type":"function_call_output","call_id":"call_JyCUI4dLuH4hFEaI","output":"{\"celsius\":18,\"sky\":\"clear\"}"}}'
+      us: 17868093
+      text: '{"type":"conversation.item.done","event_id":"event_EyAJpzEDXTGfzb2EdZYUE","previous_item_id":"item_EyAJo6taykebAnAor8VTx","item":{"id":"item_EyAJpxHKgThgvcSlIBOCl","type":"function_call_output","call_id":"call_z5Xk44GIcVMgp3Bo","output":"{\"celsius\":18,\"sky\":\"clear\"}"}}'
     - dir: down
-      us: 7148765
-      text: '{"type":"response.created","event_id":"event_EryR9eRE15YZxSbA5xhgV","response":{"object":"realtime.response","id":"resp_EryR9QQiwK32LUU7rpqQL","status":"in_progress","status_details":null,"output":[],"conversation_id":"conv_EryR2pRnELMK4rz5IfDOq","output_modalities":["audio"],"max_output_tokens":"inf","audio":{"output":{"format":{"type":"audio/pcm","rate":24000},"voice":"alloy"}},"usage":null,"metadata":null}}'
+      us: 17873126
+      text: '{"type":"response.created","event_id":"event_EyAJpCfytvFC6soNfYPRj","response":{"object":"realtime.response","id":"resp_EyAJpeGBSIasxNo1nGzP5","status":"in_progress","status_details":null,"output":[],"conversation_id":"conv_EyAJXTuplb6I9YOGYwPaz","output_modalities":["audio"],"max_output_tokens":"inf","audio":{"output":{"format":{"type":"audio/pcm","rate":24000},"voice":"alloy"}},"usage":null,"metadata":null}}'
     - dir: down
-      us: 7207781
-      text: '{"type":"conversation.item.input_audio_transcription.completed","event_id":"event_EryR9Q89NMn9MqN0dhq3G","item_id":"item_EryR6WmZrGLnJcdYEPgM2","content_index":0,"transcript":"What is the weather in Paris right now?","usage":{"type":"tokens","total_tokens":36,"input_tokens":25,"input_token_details":{"text_tokens":0,"audio_tokens":25},"output_tokens":11}}'
+      us: 17883216
+      text: '{"type":"conversation.item.input_audio_transcription.completed","event_id":"event_EyAJpMKbuQNEKGpYr5AeU","item_id":"item_EyAJmlKgAYZFg3fbmrpvC","content_index":0,"transcript":"What is the weather in Paris right now?","usage":{"type":"tokens","total_tokens":35,"input_tokens":24,"input_token_details":{"text_tokens":0,"audio_tokens":24},"output_tokens":11}}'
     - dir: down
-      us: 7270707
-      text: '{"type":"response.output_item.added","event_id":"event_EryR92bKtzXu3GGKzggqC","response_id":"resp_EryR9QQiwK32LUU7rpqQL","output_index":0,"item":{"id":"item_EryR9GHoYEuXnMD9MSTXA","type":"message","status":"in_progress","role":"assistant","content":[]}}'
+      us: 18328173
+      text: '{"type":"response.output_item.added","event_id":"event_EyAJpSHEdBpRbVOTY924s","response_id":"resp_EyAJpeGBSIasxNo1nGzP5","output_index":0,"item":{"id":"item_EyAJp6B5VsOm24UUaMN2o","type":"message","status":"in_progress","role":"assistant","content":[]}}'
     - dir: down
-      us: 7270878
-      text: '{"type":"conversation.item.added","event_id":"event_EryR9zE26JPOJ1wQKkRwc","previous_item_id":"item_EryR9O1k8YLS5ChrfhaAB","item":{"id":"item_EryR9GHoYEuXnMD9MSTXA","type":"message","status":"in_progress","role":"assistant","content":[]}}'
+      us: 18328385
+      text: '{"type":"conversation.item.added","event_id":"event_EyAJp161Us2LtMdkd1UiW","previous_item_id":"item_EyAJpxHKgThgvcSlIBOCl","item":{"id":"item_EyAJp6B5VsOm24UUaMN2o","type":"message","status":"in_progress","role":"assistant","content":[]}}'
     - dir: down
-      us: 7276642
-      text: '{"type":"response.content_part.added","event_id":"event_EryR9iOh7X2hgIUMC0KGM","response_id":"resp_EryR9QQiwK32LUU7rpqQL","item_id":"item_EryR9GHoYEuXnMD9MSTXA","output_index":0,"content_index":0,"part":{"type":"audio","transcript":""}}'
+      us: 18337323
+      text: '{"type":"response.content_part.added","event_id":"event_EyAJp9LIoDoyYrV7zofAZ","response_id":"resp_EyAJpeGBSIasxNo1nGzP5","item_id":"item_EyAJp6B5VsOm24UUaMN2o","output_index":0,"content_index":0,"part":{"type":"audio","transcript":""}}'
     - dir: down
-      us: 7277625
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR99qjeaSKq25Ha5WPe","response_id":"resp_EryR9QQiwK32LUU7rpqQL","item_id":"item_EryR9GHoYEuXnMD9MSTXA","output_index":0,"content_index":0,"delta":"The","obfuscation":"2XS1Y9Sm00E6v"}'
+      us: 18337715
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJpYkT6kWcXwV0kFMBB","response_id":"resp_EyAJpeGBSIasxNo1nGzP5","item_id":"item_EyAJp6B5VsOm24UUaMN2o","output_index":0,"content_index":0,"delta":"The","obfuscation":"NTc3MvMffNVYe"}'
     - dir: down
-      us: 7280611
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR9KvYElrQQjJq7Dlvy","response_id":"resp_EryR9QQiwK32LUU7rpqQL","item_id":"item_EryR9GHoYEuXnMD9MSTXA","output_index":0,"content_index":0,"delta":" weather","obfuscation":"rorPix6S"}'
+      us: 18341048
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJpv1fZXFqfDxTk3QXJ","response_id":"resp_EyAJpeGBSIasxNo1nGzP5","item_id":"item_EyAJp6B5VsOm24UUaMN2o","output_index":0,"content_index":0,"delta":" weather","obfuscation":"Nyqulasy"}'
     - dir: down
-      us: 7285618
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR9uU4iVkAJyT0bKTrL","response_id":"resp_EryR9QQiwK32LUU7rpqQL","item_id":"item_EryR9GHoYEuXnMD9MSTXA","output_index":0,"content_index":0,"delta":" in","obfuscation":"htKYORccqJJH0"}'
+      us: 18345312
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJpA9Jl4DBIBezT9CC1","response_id":"resp_EyAJpeGBSIasxNo1nGzP5","item_id":"item_EyAJp6B5VsOm24UUaMN2o","output_index":0,"content_index":0,"delta":" in","obfuscation":"gL6leo2kqoqRg"}'
     - dir: down
-      us: 7289788
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR9izsB61HRN99Vgnnf","response_id":"resp_EryR9QQiwK32LUU7rpqQL","item_id":"item_EryR9GHoYEuXnMD9MSTXA","output_index":0,"content_index":0,"delta":" Paris","obfuscation":"c4JAdR3YYa"}'
+      us: 18347372
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJpywVIfadM0SpJ8PY5","response_id":"resp_EyAJpeGBSIasxNo1nGzP5","item_id":"item_EyAJp6B5VsOm24UUaMN2o","output_index":0,"content_index":0,"delta":" Paris","obfuscation":"DpgpFoghpQ"}'
     - dir: down
-      us: 7373705
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR9HVrb0AF2bjGzarnr","response_id":"resp_EryR9QQiwK32LUU7rpqQL","item_id":"item_EryR9GHoYEuXnMD9MSTXA","output_index":0,"content_index":0,"delta":" right","obfuscation":"VwpIz3Go7F"}'
+      us: 18420886
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJpFnIHwaKG3R17IGju","response_id":"resp_EyAJpeGBSIasxNo1nGzP5","item_id":"item_EyAJp6B5VsOm24UUaMN2o","output_index":0,"content_index":0,"delta":" right","obfuscation":"hiG9SbfVkJ"}'
     - dir: down
-      us: 7376731
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR91mhSQYIMzqWHK4Ml","response_id":"resp_EryR9QQiwK32LUU7rpqQL","item_id":"item_EryR9GHoYEuXnMD9MSTXA","output_index":0,"content_index":0,"delta":" now","obfuscation":"EclIRnmmKOtN"}'
+      us: 18426862
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJpIexAPJ3wEZF5Gyey","response_id":"resp_EyAJpeGBSIasxNo1nGzP5","item_id":"item_EyAJp6B5VsOm24UUaMN2o","output_index":0,"content_index":0,"delta":" now","obfuscation":"wK25Hcs2P5FT"}'
     - dir: down
-      us: 7381616
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR9ygMaEQ1yVibt5VYG","response_id":"resp_EryR9QQiwK32LUU7rpqQL","item_id":"item_EryR9GHoYEuXnMD9MSTXA","output_index":0,"content_index":0,"delta":" is","obfuscation":"4NXini2oSs3gJ"}'
+      us: 18430879
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJprtnsvdvAssbN2UUb","response_id":"resp_EyAJpeGBSIasxNo1nGzP5","item_id":"item_EyAJp6B5VsOm24UUaMN2o","output_index":0,"content_index":0,"delta":" is","obfuscation":"2bvZSEF31IK6k"}'
     - dir: down
-      us: 7420736
-      text: '{"type":"output_audio_buffer.started","event_id":"event_58bc8d678d5c4016","response_id":"resp_EryR9QQiwK32LUU7rpqQL"}'
+      us: 18529047
+      text: '{"type":"output_audio_buffer.started","event_id":"event_d4662164d97e4669","response_id":"resp_EyAJpeGBSIasxNo1nGzP5"}'
     - dir: down
-      us: 7460363
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR9nxecadkhjXvwcV4y","response_id":"resp_EryR9QQiwK32LUU7rpqQL","item_id":"item_EryR9GHoYEuXnMD9MSTXA","output_index":0,"content_index":0,"delta":" ","obfuscation":"NUpGI0SX6wPFaAY"}'
+      us: 18638201
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJpvEri1PieTSqlUqZn","response_id":"resp_EyAJpeGBSIasxNo1nGzP5","item_id":"item_EyAJp6B5VsOm24UUaMN2o","output_index":0,"content_index":0,"delta":" clear","obfuscation":"I4SGyRd7yb"}'
     - dir: down
-      us: 7463730
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR9XOmV1Ykk7Is3zgAT","response_id":"resp_EryR9QQiwK32LUU7rpqQL","item_id":"item_EryR9GHoYEuXnMD9MSTXA","output_index":0,"content_index":0,"delta":"18","obfuscation":"XtlWPpvvmUYc0L"}'
+      us: 18639738
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJpY2sLzMJTjwx5doMt","response_id":"resp_EyAJpeGBSIasxNo1nGzP5","item_id":"item_EyAJp6B5VsOm24UUaMN2o","output_index":0,"content_index":0,"delta":" with","obfuscation":"rins3rKURKb"}'
     - dir: down
-      us: 7469412
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR9KA43VJ1cRmafmQGN","response_id":"resp_EryR9QQiwK32LUU7rpqQL","item_id":"item_EryR9GHoYEuXnMD9MSTXA","output_index":0,"content_index":0,"delta":" degrees","obfuscation":"9RjwB8lj"}'
+      us: 18640253
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJpwulj87btkmxsObFL","response_id":"resp_EyAJpeGBSIasxNo1nGzP5","item_id":"item_EyAJp6B5VsOm24UUaMN2o","output_index":0,"content_index":0,"delta":" a","obfuscation":"zStCmAYAaWZ7oT"}'
     - dir: down
-      us: 7483856
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR9c8d4H7Yn70wUgwm5","response_id":"resp_EryR9QQiwK32LUU7rpqQL","item_id":"item_EryR9GHoYEuXnMD9MSTXA","output_index":0,"content_index":0,"delta":" Celsius","obfuscation":"fC69mKg5"}'
+      us: 18688115
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJpuDNhfNk15ZhTTHAi","response_id":"resp_EyAJpeGBSIasxNo1nGzP5","item_id":"item_EyAJp6B5VsOm24UUaMN2o","output_index":0,"content_index":0,"delta":" temperature","obfuscation":"0JKi"}'
     - dir: down
-      us: 7553396
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR9WybBypEAROwpyAK2","response_id":"resp_EryR9QQiwK32LUU7rpqQL","item_id":"item_EryR9GHoYEuXnMD9MSTXA","output_index":0,"content_index":0,"delta":" and","obfuscation":"c71YzdBCX5ky"}'
+      us: 18731091
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJqXGtR6hnxYtGd34Xo","response_id":"resp_EyAJpeGBSIasxNo1nGzP5","item_id":"item_EyAJp6B5VsOm24UUaMN2o","output_index":0,"content_index":0,"delta":" of","obfuscation":"N9aHEKNyVepPo"}'
     - dir: down
-      us: 7556662
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR95YZKn0yAwU0Y2zfi","response_id":"resp_EryR9QQiwK32LUU7rpqQL","item_id":"item_EryR9GHoYEuXnMD9MSTXA","output_index":0,"content_index":0,"delta":" the","obfuscation":"WJa3tAbdtYuO"}'
+      us: 18732063
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJq1qI1mz0n03VuhxCr","response_id":"resp_EyAJpeGBSIasxNo1nGzP5","item_id":"item_EyAJp6B5VsOm24UUaMN2o","output_index":0,"content_index":0,"delta":" ","obfuscation":"dPt2KR9epLq7Anw"}'
     - dir: down
-      us: 7563311
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR9O051PDrsCVvYlp1P","response_id":"resp_EryR9QQiwK32LUU7rpqQL","item_id":"item_EryR9GHoYEuXnMD9MSTXA","output_index":0,"content_index":0,"delta":" sky","obfuscation":"90KDtArso5LU"}'
+      us: 18734135
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJqqkjesFVO6qVl7H9y","response_id":"resp_EyAJpeGBSIasxNo1nGzP5","item_id":"item_EyAJp6B5VsOm24UUaMN2o","output_index":0,"content_index":0,"delta":"18","obfuscation":"GDab168uKis1ue"}'
     - dir: down
-      us: 7564691
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR9wBtuRtPdQUzk5vEi","response_id":"resp_EryR9QQiwK32LUU7rpqQL","item_id":"item_EryR9GHoYEuXnMD9MSTXA","output_index":0,"content_index":0,"delta":" is","obfuscation":"KEN1LSzlQP4Mn"}'
+      us: 18737021
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJqqxjkxjfTDSYdY5aK","response_id":"resp_EyAJpeGBSIasxNo1nGzP5","item_id":"item_EyAJp6B5VsOm24UUaMN2o","output_index":0,"content_index":0,"delta":" degrees","obfuscation":"M5LBPN0l"}'
     - dir: down
-      us: 7578102
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR92mysxv4ekrAOgFuT","response_id":"resp_EryR9QQiwK32LUU7rpqQL","item_id":"item_EryR9GHoYEuXnMD9MSTXA","output_index":0,"content_index":0,"delta":" clear","obfuscation":"IzXgwWPgLU"}'
+      us: 18739295
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJqmIoNr2bfTLgR91wl","response_id":"resp_EyAJpeGBSIasxNo1nGzP5","item_id":"item_EyAJp6B5VsOm24UUaMN2o","output_index":0,"content_index":0,"delta":" Celsius","obfuscation":"QqBCDw4P"}'
     - dir: down
-      us: 7578541
-      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EryR9qIz41hrASv69H8A0","response_id":"resp_EryR9QQiwK32LUU7rpqQL","item_id":"item_EryR9GHoYEuXnMD9MSTXA","output_index":0,"content_index":0,"delta":".","obfuscation":"bznpnFErMIKhUQJ"}'
+      us: 18740019
+      text: '{"type":"response.output_audio_transcript.delta","event_id":"event_EyAJq5OFFFVFCkbCIr91s","response_id":"resp_EyAJpeGBSIasxNo1nGzP5","item_id":"item_EyAJp6B5VsOm24UUaMN2o","output_index":0,"content_index":0,"delta":".","obfuscation":"OqZ36nvFPBUyff5"}'
     - dir: down
-      us: 7848044
-      text: '{"type":"response.output_audio.done","event_id":"event_EryRAkvaPxsfp8gwWr55c","response_id":"resp_EryR9QQiwK32LUU7rpqQL","item_id":"item_EryR9GHoYEuXnMD9MSTXA","output_index":0,"content_index":0}'
+      us: 18951014
+      text: '{"type":"response.output_audio.done","event_id":"event_EyAJq7PQ5MCGB5KtuxDu6","response_id":"resp_EyAJpeGBSIasxNo1nGzP5","item_id":"item_EyAJp6B5VsOm24UUaMN2o","output_index":0,"content_index":0}'
     - dir: down
-      us: 7849207
-      text: '{"type":"response.output_audio_transcript.done","event_id":"event_EryRABXxgxd5lmkgQSZeT","response_id":"resp_EryR9QQiwK32LUU7rpqQL","item_id":"item_EryR9GHoYEuXnMD9MSTXA","output_index":0,"content_index":0,"transcript":"The weather in Paris right now is 18 degrees Celsius and the sky is clear."}'
+      us: 18951319
+      text: '{"type":"response.output_audio_transcript.done","event_id":"event_EyAJqFXsuiFSfPPDOHV5v","response_id":"resp_EyAJpeGBSIasxNo1nGzP5","item_id":"item_EyAJp6B5VsOm24UUaMN2o","output_index":0,"content_index":0,"transcript":"The weather in Paris right now is clear with a temperature of 18 degrees Celsius."}'
     - dir: down
-      us: 7849705
-      text: '{"type":"response.content_part.done","event_id":"event_EryRARysuuSFZ2Mdrt0Mq","response_id":"resp_EryR9QQiwK32LUU7rpqQL","item_id":"item_EryR9GHoYEuXnMD9MSTXA","output_index":0,"content_index":0,"part":{"type":"audio","transcript":"The weather in Paris right now is 18 degrees Celsius and the sky is clear."}}'
+      us: 18952055
+      text: '{"type":"response.content_part.done","event_id":"event_EyAJqPk11blaAtJG7800e","response_id":"resp_EyAJpeGBSIasxNo1nGzP5","item_id":"item_EyAJp6B5VsOm24UUaMN2o","output_index":0,"content_index":0,"part":{"type":"audio","transcript":"The weather in Paris right now is clear with a temperature of 18 degrees Celsius."}}'
     - dir: down
-      us: 7850239
-      text: '{"type":"conversation.item.done","event_id":"event_EryRABTYeDURGiEvNTafs","previous_item_id":"item_EryR9O1k8YLS5ChrfhaAB","item":{"id":"item_EryR9GHoYEuXnMD9MSTXA","type":"message","status":"completed","role":"assistant","content":[{"type":"output_audio","transcript":"The weather in Paris right now is 18 degrees Celsius and the sky is clear."}]}}'
+      us: 18953435
+      text: '{"type":"conversation.item.done","event_id":"event_EyAJqwiT16oXpxewoXMzL","previous_item_id":"item_EyAJpxHKgThgvcSlIBOCl","item":{"id":"item_EyAJp6B5VsOm24UUaMN2o","type":"message","status":"completed","role":"assistant","content":[{"type":"output_audio","transcript":"The weather in Paris right now is clear with a temperature of 18 degrees Celsius."}]}}'
     - dir: down
-      us: 7850769
-      text: '{"type":"response.output_item.done","event_id":"event_EryRAgxCEr4wWKvgfu8J3","response_id":"resp_EryR9QQiwK32LUU7rpqQL","output_index":0,"item":{"id":"item_EryR9GHoYEuXnMD9MSTXA","type":"message","status":"completed","role":"assistant","content":[{"type":"output_audio","transcript":"The weather in Paris right now is 18 degrees Celsius and the sky is clear."}]}}'
+      us: 18953703
+      text: '{"type":"response.output_item.done","event_id":"event_EyAJqKx2UhqdekJ3HbZDL","response_id":"resp_EyAJpeGBSIasxNo1nGzP5","output_index":0,"item":{"id":"item_EyAJp6B5VsOm24UUaMN2o","type":"message","status":"completed","role":"assistant","content":[{"type":"output_audio","transcript":"The weather in Paris right now is clear with a temperature of 18 degrees Celsius."}]}}'
     - dir: down
-      us: 7852901
-      text: '{"type":"response.done","event_id":"event_EryRA5D2Uzl9QFP7LhJT5","response":{"object":"realtime.response","id":"resp_EryR9QQiwK32LUU7rpqQL","status":"completed","status_details":null,"output":[{"id":"item_EryR9GHoYEuXnMD9MSTXA","type":"message","status":"completed","role":"assistant","content":[{"type":"output_audio","transcript":"The weather in Paris right now is 18 degrees Celsius and the sky is clear."}]}],"conversation_id":"conv_EryR2pRnELMK4rz5IfDOq","output_modalities":["audio"],"max_output_tokens":"inf","audio":{"output":{"format":{"type":"audio/pcm","rate":24000},"voice":"alloy"}},"usage":{"total_tokens":348,"input_tokens":227,"output_tokens":121,"input_token_details":{"text_tokens":177,"audio_tokens":50,"image_tokens":0,"cached_tokens":64,"cached_tokens_details":{"text_tokens":64,"audio_tokens":0,"image_tokens":0}},"output_token_details":{"text_tokens":29,"audio_tokens":92}},"metadata":null}}'
+      us: 18955780
+      text: '{"type":"response.done","event_id":"event_EyAJqIY7yjddQDCShQa6O","response":{"object":"realtime.response","id":"resp_EyAJpeGBSIasxNo1nGzP5","status":"completed","status_details":null,"output":[{"id":"item_EyAJp6B5VsOm24UUaMN2o","type":"message","status":"completed","role":"assistant","content":[{"type":"output_audio","transcript":"The weather in Paris right now is clear with a temperature of 18 degrees Celsius."}]}],"conversation_id":"conv_EyAJXTuplb6I9YOGYwPaz","output_modalities":["audio"],"max_output_tokens":"inf","audio":{"output":{"format":{"type":"audio/pcm","rate":24000},"voice":"alloy"}},"usage":{"total_tokens":361,"input_tokens":234,"output_tokens":127,"input_token_details":{"text_tokens":185,"audio_tokens":49,"image_tokens":0,"cached_tokens":0,"cached_tokens_details":{"text_tokens":0,"audio_tokens":0,"image_tokens":0}},"output_token_details":{"text_tokens":29,"audio_tokens":98}},"metadata":null}}'
     - dir: down
-      us: 7865597
-      text: '{"type":"rate_limits.updated","event_id":"event_EryRAfMj5VgrASgBubuen","rate_limits":[{"name":"tokens","limit":4000000,"remaining":3999296,"reset_seconds":0.01}]}'
+      us: 18962035
+      text: '{"type":"rate_limits.updated","event_id":"event_EyAJqEBTez7OPZ2M8zyGo","rate_limits":[{"name":"tokens","limit":4000000,"remaining":3999290,"reset_seconds":0.01}]}'
     - dir: down
-      us: 12001766
-      text: '{"type":"output_audio_buffer.stopped","event_id":"event_ce27b9b6b1d64b37","response_id":"resp_EryR9QQiwK32LUU7rpqQL"}'
+      us: 23429288
+      text: '{"type":"output_audio_buffer.stopped","event_id":"event_2a5ce2ed869a4116","response_id":"resp_EyAJpeGBSIasxNo1nGzP5"}'
     - dir: up
-      us: 12042159
+      us: 23448963
       close: {}
     - dir: down
-      us: 12043034
+      us: 23449317
       close: {}
 ---
 when:
@@ -444,758 +468,1563 @@ then:
     v: 1
     tape:
     - dir: down
-      us: 367827
+      us: 252468
       open: {}
     - dir: up
-      us: 723949
+      us: 646183
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 824350
+      us: 746123
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 924579
+      us: 845549
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 1024466
+      us: 946128
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 1124447
+      us: 1046051
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 1224153
+      us: 1146138
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 1324462
+      us: 1245611
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 1423808
+      us: 1346112
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 1524444
+      us: 1446091
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 1623740
+      us: 1546216
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 1724406
+      us: 1645466
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 1824223
+      us: 1745370
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 1923780
+      us: 1845544
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 2023355
+      us: 1945274
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 2124195
+      us: 2045466
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 2223374
+      us: 2146202
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 2324555
+      us: 2245551
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 2424433
+      us: 2345251
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 2524089
+      us: 2445208
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 2624213
+      us: 2545553
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 2724490
+      us: 2645239
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 2824403
+      us: 2745346
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 2924376
+      us: 2845250
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1356
     - dir: up
-      us: 3024047
+      us: 2945507
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 3124426
+      us: 3045362
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 3224588
+      us: 3145512
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 3323822
+      us: 3245312
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 3424472
+      us: 3346227
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 3524086
+      us: 3445287
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 3623948
+      us: 3546296
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 3724290
+      us: 3645355
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 3824417
+      us: 3746121
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 3923894
+      us: 3845445
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 4024604
+      us: 3946239
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 4123907
+      us: 4045346
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 4224711
+      us: 4146046
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 4325831
+      us: 4244557
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 4424865
+      us: 4346075
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 4524789
+      us: 4446303
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 4624265
+      us: 4546176
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 4646366
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 4746220
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 4846310
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 4946213
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 5045611
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 5146253
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 5246284
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 5346050
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 5446127
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 5545465
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 5645627
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 5745721
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 5846186
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 5946222
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 6046151
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 6146194
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 6245518
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 6346014
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 6446228
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 6546349
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 6646028
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 6745550
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 6846458
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 6946261
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 7046189
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 7146248
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 7246181
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 7346307
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 7446185
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 7546292
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 7646311
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 7745861
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 7845890
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 7946268
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 8046177
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 8146126
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 8245484
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 8346016
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 8446199
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 8546089
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 8646185
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 8746310
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 8846282
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 8946167
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 9046202
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 9146170
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 9245884
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 9346117
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 9446139
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 9546121
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 9646108
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 9745587
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 9845250
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 9945324
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 10045667
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 10145040
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 10245302
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 10346402
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 10446020
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 10545922
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 10646169
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 10746251
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 10846190
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 10945500
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 11046212
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 11145607
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 11245299
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 11346381
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 11446316
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 11546327
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 11645657
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 11745825
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 11846446
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 11946345
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 12046243
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 12146023
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 12245502
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 12346225
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 12446081
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 12546204
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 12646188
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 12746403
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 12846226
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 12946213
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 13046214
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 13145448
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 13246208
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 13346368
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 13445557
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 13545419
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 13646325
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 13745289
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 13846322
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 13946234
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 14046193
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 14146232
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 14245844
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 14345098
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 14446009
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 14545655
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 14645592
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 14745536
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 14846065
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 14945515
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 15045379
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 15145163
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 15245289
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 4724003
+      us: 15345846
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 4824324
+      us: 15445825
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 4924180
+      us: 15546140
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 5024485
+      us: 15644949
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 5124401
+      us: 15745443
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 5224429
+      us: 15846049
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 5324280
+      us: 15945609
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 5424090
+      us: 16046099
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 5523940
+      us: 16145200
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 5623913
+      us: 16245657
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 5724419
+      us: 16345423
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 5824353
+      us: 16445965
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 5923947
+      us: 16545558
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 6024051
+      us: 16645178
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 6124538
+      us: 16745510
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 6224186
+      us: 16845854
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 6324100
+      us: 16945428
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 6424344
+      us: 17045630
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: up
-      us: 6523739
+      us: 17145432
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1526
     - dir: up
-      us: 6624633
+      us: 17245629
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 6723884
+      us: 17344923
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 6824490
+      us: 17445232
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 6924062
+      us: 17545570
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 7024494
+      us: 17646152
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 7124263
+      us: 17746164
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 7224562
+      us: 17845859
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 7324113
+      us: 17945377
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 7424095
+      us: 18045457
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 7523992
+      us: 18145557
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 7623963
+      us: 18245821
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 7724625
+      us: 18344720
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 7824026
+      us: 18446026
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 7923346
+      us: 18545418
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 8025280
+      us: 18645547
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 8124017
+      us: 18745344
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 8224385
+      us: 18846306
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 8323865
+      us: 18945483
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 8424389
+      us: 19046392
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 8523293
+      us: 19146315
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 8623953
+      us: 19246277
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 8724240
+      us: 19345564
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 8823917
+      us: 19445246
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 8923685
+      us: 19545441
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 9023712
+      us: 19645078
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 9123923
+      us: 19745394
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 9224315
+      us: 19846238
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 9324332
+      us: 19945515
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 9424413
+      us: 20045233
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 9524232
+      us: 20145600
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 9624015
+      us: 20245268
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 9724208
+      us: 20345299
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 9823537
+      us: 20446186
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 9924413
+      us: 20544556
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 10023808
+      us: 20646287
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 10124112
+      us: 20746245
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 10224547
+      us: 20846238
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 10323694
+      us: 20945241
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 10423067
+      us: 21045259
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 10523466
+      us: 21146212
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 10624537
+      us: 21244769
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 10723926
+      us: 21346221
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 10824554
+      us: 21445236
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 10924019
+      us: 21545286
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 11024703
+      us: 21646242
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 11123900
+      us: 21745348
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 11224567
+      us: 21845317
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 11324393
+      us: 21945326
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 11424653
+      us: 22046272
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 11524588
+      us: 22145510
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 11624619
+      us: 22245289
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 11724533
+      us: 22345131
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 11824562
+      us: 22446284
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: up
-      us: 11924606
+      us: 22545962
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 22645376
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 22746262
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 22845378
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 22945254
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 23046302
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 23145366
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 23245478
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: up
+      us: 23345282
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 12054260
+      us: 23459932
       close: {}
 ---
 when:
@@ -1214,790 +2043,1607 @@ then:
     v: 1
     tape:
     - dir: down
-      us: 367895
+      us: 252564
       open: {}
     - dir: down
-      us: 601770
+      us: 508807
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 703679
+      us: 609398
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 803457
+      us: 708357
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 901678
+      us: 808063
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 1002679
+      us: 907846
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 1102055
+      us: 1008029
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 1201728
+      us: 1107260
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 1301700
+      us: 1208373
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 1401671
+      us: 1307914
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 1501734
+      us: 1409025
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 1603915
+      us: 1509037
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 1701929
+      us: 1608415
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 1801764
+      us: 1709394
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 1902390
+      us: 1809092
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 2001700
+      us: 1908118
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 2102323
+      us: 2008054
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 2201938
+      us: 2108974
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 2302630
+      us: 2209207
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 2401690
+      us: 2308169
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 2501690
+      us: 2408007
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 2602065
+      us: 2508260
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 2701709
+      us: 2609471
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 2801697
+      us: 2716253
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 2901721
+      us: 2809045
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 3001765
+      us: 2908516
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 3102202
+      us: 3008052
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 3201736
+      us: 3108283
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 3301660
+      us: 3209279
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 3401646
+      us: 3307330
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 3501704
+      us: 3407709
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 3601752
+      us: 3507743
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 3702645
+      us: 3608251
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 3761584
+      us: 3707083
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 3808985
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 3908045
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 4010119
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 4108682
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 4208329
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 4311219
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 4408651
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 4507986
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 4609167
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 4707441
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 4808102
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 4907182
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 5008540
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 5108177
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 5207076
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 5307892
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 5408108
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 5508144
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 5609559
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 5707758
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 5808064
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 5907107
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 6007924
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 6110373
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 6207696
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 6309726
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 6408078
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 6507617
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 6607145
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 6707499
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 6807356
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 6908161
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 7008094
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 7107896
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 7207849
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 7307895
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 7407784
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 7508088
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 7613480
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 7708424
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 7808321
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 7908290
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 8009723
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 8107039
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 8208562
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 8310123
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 8408891
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 8506997
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 8607006
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 8707317
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 8807033
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 8909074
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 9007843
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 9107955
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 9207020
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 9307061
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 9408939
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 9507201
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 9608063
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 9707242
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 9808910
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 9908033
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 10007884
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 10113045
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 10210749
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 10309005
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 10407495
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 10510984
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 10607223
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 10708185
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 10808142
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 10907597
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 11008366
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 11109645
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 11208283
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 11307144
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 11408079
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 11507908
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 11608160
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 11708213
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 11807779
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 11908172
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 12007882
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 12108680
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 12214204
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 12309908
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 12408182
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 12508810
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 12608431
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 12707822
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 12808171
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 12907737
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 13008081
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 13107946
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 13208780
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 13309185
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 13409248
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 13507920
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 13608605
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 13708179
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 13808842
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 13907138
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 14007617
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 14108101
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 14207705
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 14312841
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 14410908
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 14447093
+      text: '{"codec":"pcmu","frames":1,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 320
+        zero: true
+    - dir: down
+      us: 14528027
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 14628063
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 14728066
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 14827269
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 14927073
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 15028397
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 15128043
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 15228343
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 15328056
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 15429994
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 15527162
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 15628075
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 15727069
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 15829081
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 15930208
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 16028318
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 16130402
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 16300226
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 16328478
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 16428420
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 16528133
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 16628587
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 16727543
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 16827227
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 16928486
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 17035511
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 17129248
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 17227913
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 17328213
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 17428866
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 17527081
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 17628147
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 17727263
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 17828110
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 17928487
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 18027163
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 18131040
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 18228020
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 18327370
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 18431328
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 18529455
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+        zero: true
+    - dir: down
+      us: 18568457
+      text: '{"codec":"pcmu","frames":1,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 320
+        zero: true
+    - dir: down
+      us: 18647075
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 18748988
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 18847759
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 18947001
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 19048589
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 19148300
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 19247838
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 19357114
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 19448979
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 19549002
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 19647584
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 19747023
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 19848457
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 19948586
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 20048361
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 20147303
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 20187002
+      text: '{"codec":"pcmu","frames":1,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 320
+    - dir: down
+      us: 20209471
+      text: '{"codec":"pcmu","frames":1,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 320
+        zero: true
+    - dir: down
+      us: 20288145
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 20387081
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 20489088
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 20587365
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 20687929
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 20787108
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 20868989
+      text: '{"codec":"pcmu","frames":3,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 960
+    - dir: down
+      us: 20886993
+      text: '{"codec":"pcmu","frames":1,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 320
+        zero: true
+    - dir: down
+      us: 20967114
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 21067126
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 21168107
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 21267225
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 21368117
+      text: '{"codec":"pcmu","frames":5,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1600
+    - dir: down
+      us: 21467081
+      text: '{"codec":"pcmu","frames":4,"audio":""}'
+      media:
+      - at: /audio
+        bytes: 1280
+    - dir: down
+      us: 21508015
       text: '{"codec":"pcmu","frames":2,"audio":""}'
       media:
       - at: /audio
         bytes: 640
         zero: true
     - dir: down
-      us: 3848402
+      us: 21587100
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: down
-      us: 3941648
-      text: '{"codec":"pcmu","frames":4,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1280
-    - dir: down
-      us: 3961549
-      text: '{"codec":"pcmu","frames":1,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 320
-        zero: true
-    - dir: down
-      us: 4041677
+      us: 21688203
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: down
-      us: 4141611
+      us: 21787100
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: down
-      us: 4242639
+      us: 21890081
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: down
-      us: 4342054
+      us: 21987112
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: down
-      us: 4442900
+      us: 22089005
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: down
-      us: 4541639
+      us: 22189248
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: down
-      us: 4641668
+      us: 22289996
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
     - dir: down
-      us: 4681580
-      text: '{"codec":"pcmu","frames":1,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 320
-    - dir: down
-      us: 4763033
+      us: 22387544
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
-        zero: true
     - dir: down
-      us: 4862708
+      us: 22487879
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
-        zero: true
     - dir: down
-      us: 4961680
+      us: 22587983
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
-        zero: true
     - dir: down
-      us: 5061666
+      us: 22688955
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
-        zero: true
     - dir: down
-      us: 5161901
+      us: 22788997
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
-        zero: true
     - dir: down
-      us: 5262772
+      us: 22887114
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
-        zero: true
     - dir: down
-      us: 5363126
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-        zero: true
-    - dir: down
-      us: 5462608
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-        zero: true
-    - dir: down
-      us: 5563481
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-        zero: true
-    - dir: down
-      us: 5665726
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-        zero: true
-    - dir: down
-      us: 5766984
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-        zero: true
-    - dir: down
-      us: 5861683
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-        zero: true
-    - dir: down
-      us: 5963297
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-        zero: true
-    - dir: down
-      us: 6061715
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-        zero: true
-    - dir: down
-      us: 6161541
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-        zero: true
-    - dir: down
-      us: 6261682
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-        zero: true
-    - dir: down
-      us: 6362361
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-        zero: true
-    - dir: down
-      us: 6461633
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-        zero: true
-    - dir: down
-      us: 6561721
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-        zero: true
-    - dir: down
-      us: 6661702
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-        zero: true
-    - dir: down
-      us: 6761661
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-        zero: true
-    - dir: down
-      us: 6861652
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-        zero: true
-    - dir: down
-      us: 6966169
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-        zero: true
-    - dir: down
-      us: 7061854
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-        zero: true
-    - dir: down
-      us: 7161762
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-        zero: true
-    - dir: down
-      us: 7261681
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-        zero: true
-    - dir: down
-      us: 7368266
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-        zero: true
-    - dir: down
-      us: 7441608
+      us: 22967852
       text: '{"codec":"pcmu","frames":3,"audio":""}'
       media:
       - at: /audio
         bytes: 960
-        zero: true
     - dir: down
-      us: 7522770
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 7621662
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 7721655
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 7821693
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 7924011
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 8021796
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 8122395
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 8222173
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 8321862
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 8421750
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 8522319
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 8621718
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 8722573
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 8822134
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 8922039
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 9021896
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 9121667
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 9221738
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 9321740
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 9421671
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 9521950
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 9621662
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 9721707
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 9821904
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 9921718
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 10021991
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 10121930
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 10221811
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 10321717
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 10422493
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 10521764
+      us: 23048721
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 10561627
-      text: '{"codec":"pcmu","frames":1,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 320
-        zero: true
-    - dir: down
-      us: 10641685
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 10741703
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 10841712
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 10942709
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 11041720
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 11142290
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 11242059
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 11341738
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 11441748
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 11543941
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 11642294
-      text: '{"codec":"pcmu","frames":5,"audio":""}'
-      media:
-      - at: /audio
-        bytes: 1600
-    - dir: down
-      us: 11741701
+      us: 23148759
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 11842330
+      us: 23248139
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 11942308
+      us: 23347695
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 12041740
+      us: 23448886
       text: '{"codec":"pcmu","frames":5,"audio":""}'
       media:
       - at: /audio
         bytes: 1600
         zero: true
     - dir: down
-      us: 12054229
+      us: 23459904
       close: {}

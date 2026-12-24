@@ -440,14 +440,17 @@ announces no new tool call of it, and where the provider keeps what was said
 its calls except GPT Live backend tools, which still need a result.
 A cut after the reply's end changes none of
 its calls: those the end left waiting still wait, and those it retired take
-no result. Every end of a turn retires them on Gemini Live, the provider's
-cancelling on Realtime, no end on GPT Live. A transcript that comes for a cut
+no result. Only the provider's cancelling retires them, on Realtime. No end of
+a turn does on Gemini Live or GPT Live. A session that ends in the middle of a
+reply ends the reply too, as `Cut` by `ReplyEndReason::Session`. A transcript that comes for a cut
 reply before its end is still told as `Said`. GPT Live and Gemini Live
 interrupt their own reply and take no cut from the client; the event is
 `NotTruncated`. A reply owns its audio and its tool calls: audio and a tool
 call that come for a reply that was cut or ended are dropped, a tool result
 for a call that does not wait is `LiveError::UnknownCall`, and a session that
-would have to forget a reply in progress or a waiting call fails instead.
+would have to forget a reply in progress fails instead. Of eight replies that all
+wait for a result, the next one closes the oldest one's calls, as
+`CallClosed::Evicted`.
 The same names differ in reach by provider: GPT Live takes text only with a
 Responses backend, names no tool in its call, and reports no start of
 speech; Gemini Live reports the person only when it interrupts a reply. The

@@ -37,7 +37,8 @@ pub enum CallClosed {
     ReplyEnded,
     /// The provider withdrew the call or settled it through another route.
     Withdrawn,
-    /// Local tracking reached its limit.
+    /// Local tracking reached its limit, as where eight replies waited for results when
+    /// the next one began, and this call was of the oldest.
     Evicted,
     /// The app asked to close the session. The call closes at the request,
     /// before the provider confirms the shutdown.
@@ -63,6 +64,9 @@ pub enum ReplyEndReason {
     Provider,
     /// Ended once a held backend delegation settled.
     Backend,
+    /// The session ended in the middle of the reply. Its status is
+    /// [`ReplyStatus::Cut`].
+    Session,
 }
 
 /// Configurable reply boundary rules for continuous-stream live wires (`L14`).
@@ -77,9 +81,11 @@ pub struct ReplyBoundary {
     /// side (default `false`).
     pub cut_on_caption: bool,
     /// How long a cut reply must fall silent before what sounds next is another
-    /// reply (default zero: at once, or as soon as the provider hears the person
-    /// again). A provider that is not told of the cut can pause in the reply
-    /// it goes on speaking.
+    /// reply (default zero: half a second, or as soon as the provider hears the
+    /// person again, not counting late words of the question it answers). A
+    /// provider that is not told of the cut can pause in the reply it goes on
+    /// speaking, and can also answer the person with no silence before it:
+    /// with more than zero, that answer is held back until it pauses.
     pub cut_ends_after: Duration,
     /// Minimum sounded duration for a reply to count as substantive (closing an
     /// open caller utterance when `Utterances::close_on_substantive_reply` is
@@ -124,8 +130,12 @@ enum Owed {
     Waiting(String),
     /// A backend tool round survives playback cuts and native client decisions.
     Backend,
-    /// Given, and not yet sent.
-    Given(String),
+    /// Given, and not yet sent: what goes on the wire for it, as its machine wrote it.
+    Given {
+        payload: String,
+        /// The application said that it waits for no other call of its reply.
+        alone: bool,
+    },
     /// Sent, or never to be: the call was taken back or retired with its reply.
     Done,
 }
@@ -153,7 +163,7 @@ pub struct ReplyUsage {
 }
 
 #[derive(Default)]
-struct Reply {
+pub(crate) struct Reply {
     number: u64,
     /// The provider's name for it, where it gave one.
     key: Option<String>,
@@ -169,6 +179,16 @@ struct Reply {
 impl Reply {
     fn accepts_input(&self) -> bool {
         !self.ended && self.heard.is_none()
+    }
+
+    pub(crate) fn has_ended(&self) -> bool {
+        self.ended
+    }
+
+    /// Whether it made a call whose result this side has not given.
+    pub(crate) fn awaits(&self) -> bool {
+        let mut calls = self.calls.iter();
+        calls.any(|call| matches!(call.answer, Owed::Waiting(_)))
     }
 
     fn pending(&self) -> impl Iterator<Item = &Call> {
@@ -226,8 +246,9 @@ fn too_many(what: &str) -> ProviderError {
 /// Eight replies are kept. The next one takes the place of the oldest that
 /// ended with no call waiting, or else of the oldest that ended with only
 /// backend calls outstanding. Those calls stay tracked under their reply's
-/// number, up to `KEPT * CALLS` of them. Where there is no such reply, or a
-/// reply makes a thirty-third call, the session fails. So does a call whose
+/// number, up to `KEPT * CALLS` of them. Where there is no such reply,
+/// [`Replies::make_room`] closes the calls of the oldest that ended. Where none
+/// ended, or a reply makes a thirty-third call, the session fails. So does a call whose
 /// id an outstanding call of the other kind holds.
 pub(crate) struct Replies {
     pub(crate) format: AudioFormat,
@@ -358,6 +379,7 @@ impl Replies {
         if let Some(reply) = self.open() {
             return Ok(reply);
         }
+        self.make_room(out)?;
         let reply = self.start(None)?;
         out.emit(LiveEvent::ReplyStarted { reply })?;
         Ok(reply)
@@ -546,7 +568,7 @@ impl Replies {
     ) -> Result<Option<LiveEvent<E>>, ProviderError> {
         let clash = match (self.tracked(id), &caller) {
             (Some(Owed::Backend), Caller::Client(_))
-            | (Some(Owed::Waiting(_) | Owed::Given(_)), Caller::Backend(_)) => true,
+            | (Some(Owed::Waiting(_) | Owed::Given { .. }), Caller::Backend(_)) => true,
             (Some(_), _) => return Ok(None),
             (None, _) => false,
         };
@@ -637,33 +659,42 @@ impl Replies {
         Ok(matches!(self.waiting(reply, id)?, Owed::Backend))
     }
 
-    /// Hold the result until the reply ends.
-    pub(crate) fn answer(&mut self, reply: u64, id: &str, output: String) -> Result<(), LiveError> {
-        *self.waiting(reply, id)? = Owed::Given(output);
+    /// Hold the result `payload` until it is [`Self::due`], or `alone` until its machine
+    /// may send anything.
+    pub(crate) fn answer(
+        &mut self,
+        reply: u64,
+        id: &str,
+        payload: String,
+        alone: bool,
+    ) -> Result<(), LiveError> {
+        *self.waiting(reply, id)? = Owed::Given { payload, alone };
         Ok(())
     }
 
-    /// Hand the next result that may go to `send`, and settle its call only
-    /// once that succeeded: a failed send leaves it to the session's terminal
-    /// drain. Returns whether it was the last its reply waited for.
-    pub(crate) fn send_due<W: LiveWire, E>(
-        &mut self,
-        out: &mut Tx<W, LiveEvent<E>>,
-        send: impl FnOnce(&mut Tx<W, LiveEvent<E>>, &str, &str) -> Result<(), ProviderError>,
-    ) -> Result<Option<bool>, ProviderError> {
-        let mut ended = self.kept.iter().filter(|reply| reply.ended);
-        let Some((call, output, last)) = ended.find_map(|reply| {
-            reply.pending().find_map(|call| match &call.answer {
-                Owed::Given(output) => Some((call, output, reply.pending().nth(1).is_none())),
-                _ => None,
-            })
-        }) else {
-            return Ok(None);
-        };
-        send(out, &call.id, output)?;
-        let id = call.id.clone();
-        self.queued(&id, out)?;
-        Ok(Some(last))
+    /// The results that go now, in the order their calls were made: those of the replies
+    /// that `may_go`, and those that wait for no other. Each with its reply and call.
+    /// Settle one with [`Self::queued`] only once it was sent: a failed send leaves it to
+    /// the session's terminal drain.
+    pub(crate) fn due(&self, may_go: impl Fn(&Reply) -> bool) -> Vec<(u64, String, String)> {
+        let mut due = Vec::new();
+        for reply in &self.kept {
+            let all = may_go(reply);
+            for call in &reply.calls {
+                if let Owed::Given { payload, alone } = &call.answer
+                    && (all || *alone)
+                {
+                    due.push((reply.number, call.id.clone(), payload.clone()));
+                }
+            }
+        }
+        due
+    }
+
+    /// Whether a result was given and not sent.
+    pub(crate) fn holds(&self) -> bool {
+        let mut calls = self.kept.iter().flat_map(|reply| &reply.calls);
+        calls.any(|call| matches!(call.answer, Owed::Given { .. }))
     }
 
     /// Only the transition out of an outstanding state emits a terminal event.
@@ -681,7 +712,7 @@ impl Replies {
                 None => CallEnd::Queued,
                 Some(why) => CallEnd::Closed {
                     why: why.clone(),
-                    unsent: matches!(call.answer, Owed::Given(_)),
+                    unsent: matches!(call.answer, Owed::Given { .. }),
                 },
             };
             out.emit(LiveEvent::ToolCallEnded {
@@ -726,19 +757,19 @@ impl Replies {
         )
     }
 
-    /// Settle outstanding calls on a failed step before returning its error.
+    /// Settle calls and replies on a failed step before returning its error.
     pub(crate) fn finish_turn<W: LiveWire, E>(
         &mut self,
         turn: Result<ControlFlow<()>, ProviderError>,
         out: &mut Tx<W, LiveEvent<E>>,
     ) -> Result<ControlFlow<()>, ProviderError> {
         if turn.is_err() {
-            self.close_calls(CallClosed::MachineFailed, out)?;
+            self.close(CallClosed::MachineFailed, out)?;
         }
         turn
     }
 
-    /// Settle outstanding calls before reporting the link's own end.
+    /// Settle calls and replies before reporting the link's own end.
     pub(crate) fn link_end<W: LiveWire, E>(
         &mut self,
         end: Result<Option<Close>, ProviderError>,
@@ -748,7 +779,7 @@ impl Replies {
             Ok(close) => LiveError::from_close(close.as_ref()),
             Err(_) => LiveError::abnormal("link failed"),
         };
-        self.close_calls(CallClosed::Session(why), out)?;
+        self.close(CallClosed::Session(why), out)?;
         super::closed(end?, out)
     }
 
@@ -756,17 +787,44 @@ impl Replies {
         &mut self,
         out: &mut Tx<W, LiveEvent<E>>,
     ) -> Result<(), ProviderError> {
-        self.close_calls(CallClosed::LocalClose, out)?;
+        self.close(CallClosed::LocalClose, out)?;
         out.close(None);
         Ok(())
     }
 
-    pub(crate) fn close_calls<W: LiveWire, E>(
+    /// The session is over: no call is waiting and no reply is open.
+    pub(crate) fn close<W: LiveWire, E>(
         &mut self,
         why: CallClosed,
         out: &mut Tx<W, LiveEvent<E>>,
     ) -> Result<(), ProviderError> {
-        self.finish(|_, _| true, Some(&why), out)
+        self.finish(|_, _| true, Some(&why), out)?;
+        let kept: Vec<u64> = self.kept.iter().map(|reply| reply.number).collect();
+        for reply in kept {
+            if let Some(ended) = self.end(reply, ReplyStatus::Cut, ReplyEndReason::Session) {
+                out.emit(ended)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Where the next reply would find no room, close the calls of the oldest one that
+    /// ended, which the application did not answer.
+    pub(crate) fn make_room<W: LiveWire, E>(
+        &mut self,
+        out: &mut Tx<W, LiveEvent<E>>,
+    ) -> Result<(), ProviderError> {
+        let settled = |reply: &Reply| {
+            let mut calls = reply.pending();
+            reply.ended && calls.all(|call| matches!(call.answer, Owed::Backend))
+        };
+        if self.kept.len() < KEPT || self.kept.iter().any(settled) {
+            return Ok(());
+        }
+        match self.kept.iter().find(|reply| reply.ended) {
+            Some(oldest) => self.retire(oldest.number, CallClosed::Evicted, out),
+            None => Ok(()),
+        }
     }
 
     /// Backend tools and client delegations have independent id spaces.

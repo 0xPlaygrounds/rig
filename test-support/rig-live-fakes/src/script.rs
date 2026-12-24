@@ -33,10 +33,12 @@ pub struct Script {
 #[derive(Clone, Debug)]
 pub(crate) enum Step {
     Expect { kind: FrameKind, pattern: Value },
+    Hear { speech: bool },
     Send(Value),
     Respond { status: u16, body: Value },
     Audio(Audio),
     Wait(Duration),
+    Busy(Duration),
     Close { code: u16, reason: String },
     Dial(String),
 }
@@ -118,6 +120,15 @@ impl Script {
         })
     }
 
+    /// Takes the client's microphone in until a frame of it is speech or, with
+    /// `speech` false, digital silence, as a provider's voice detection does, and fails
+    /// the script on any other client frame an `ignore` pattern does not match. It
+    /// hears the frames that come from this step on, also those an `ignore` pattern
+    /// matches.
+    pub fn hear(self, speech: bool) -> Self {
+        self.step(Step::Hear { speech })
+    }
+
     /// Sends each event on the current connection. On a WebSocket the protocol stamps
     /// and frames it; on an HTTP request it is one server-sent event.
     pub fn send(self, events: impl IntoIterator<Item = Value>) -> Self {
@@ -142,6 +153,12 @@ impl Script {
         self.step(Step::Wait(duration))
     }
 
+    /// Waits as [`wait`](Script::wait) does, and fails the script on any client frame that
+    /// comes meanwhile and no `ignore` pattern matches: the provider would refuse it.
+    pub fn busy(self, duration: Duration) -> Self {
+        self.step(Step::Busy(duration))
+    }
+
     /// Closes the current connection. On a WebSocket it sends a close frame with the
     /// code and reason. On an HTTP response code 1000 ends the body cleanly and any
     /// other code drops the connection mid-body.
@@ -156,6 +173,16 @@ impl Script {
     /// application's media endpoint, and makes it the current connection.
     pub fn dial(self, url: &str) -> Self {
         self.step(Step::Dial(url.to_owned()))
+    }
+
+    /// Changes every event the script sends, and drops those `change` returns false
+    /// for: a fake that is wrong in one way. Streamed audio is left as it is.
+    pub fn change(mut self, mut change: impl FnMut(&mut Value) -> bool) -> Self {
+        self.steps.retain_mut(|step| match step {
+            Step::Send(event) => change(event),
+            _ => true,
+        });
+        self
     }
 
     pub(crate) fn ignores(&self, value: &Value) -> bool {

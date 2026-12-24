@@ -198,7 +198,7 @@ fn a_cut_holds_back_the_rest_of_the_reply_until_the_provider_falls_silent() {
         "the provider takes no cut and no end of speech"
     );
     // The provider talks on for a while after the person spoke over it.
-    bench.read([stream(15, true), stream(1, false), stream(2, true)].concat());
+    bench.read([stream(15, true), stream(5, false), stream(2, true)].concat());
     let told = bench.told();
     assert_eq!(
         audio(&told),
@@ -215,7 +215,7 @@ fn a_cut_holds_back_the_rest_of_the_reply_until_the_provider_falls_silent() {
         status: ReplyStatus::Cut,
         why: ReplyEndReason::Cut,
     }));
-    assert_eq!(bench.session.machine().held(), 16);
+    assert_eq!(bench.session.machine().held(), 20);
 }
 
 #[test]
@@ -619,7 +619,7 @@ fn a_session_begun_with_an_offer_sends_no_start_and_its_replies_are_the_tracks_s
     // What the track still carries of the cut reply is held back until it falls silent.
     hear(
         &mut bench,
-        [track(5, 900), track(1, 0), track(1, 900)].concat(),
+        [track(5, 900), track(25, 0), track(1, 900)].concat(),
     );
     let told = bench.told();
     let ended = |reply, status| LiveEvent::ReplyEnded {
@@ -639,7 +639,7 @@ fn a_session_begun_with_an_offer_sends_no_start_and_its_replies_are_the_tracks_s
         Some(&[(2, 0, 320), (2, 20, 320), (3, 0, 320)][..])
     );
     // The cut reply's from its cut to the silence that ends it: a frame before the session is none.
-    assert_eq!(bench.session.machine().held(), 6);
+    assert_eq!(bench.session.machine().held(), 30);
 }
 
 #[test]
@@ -691,7 +691,7 @@ fn silence_after_a_cut_of_a_reply_that_never_sounded_is_not_counted_as_held_back
         reply: 1,
         played: Duration::ZERO,
     });
-    bench.read(stream(1, false));
+    bench.read(stream(5, false));
     let ended = LiveEvent::ReplyEnded {
         reply: 1,
         status: ReplyStatus::Cut,
@@ -2532,6 +2532,7 @@ fn a_fatal_native_terminal_precedes_call_and_receipt_drain() {
             LiveEvent::PersonSaid { why: crate::live::UtteranceClose::Session, .. },
             LiveEvent::Native(GptLiveEvent::DecisionFailed { delegation, error }),
             LiveEvent::ToolCallEnded { call, end: CallEnd::Closed { why: CallClosed::Session(_), .. }, .. },
+            LiveEvent::ReplyEnded { why: ReplyEndReason::Session, .. },
             LiveEvent::Refused { command: one, .. }, LiveEvent::Refused { command: two, .. },
             LiveEvent::Error(fatal),
         ] if delegation.as_deref() == id && error == fatal && call == "call" && (*one, *two) == (first, second)));
@@ -2584,7 +2585,7 @@ fn strict_provider_failures_drain_once_but_local_decode_errors_stay_local() {
 
 #[test]
 fn a_delayed_ack_cannot_settle_a_reused_command_id() {
-    let mut bench = ready();
+    let mut bench = ready().lawless("it numbers its own commands, and one twice");
     let raw = |bench: &mut Bench<GptLive>, id| {
         let input = LiveInput::Control(id, LiveControl::Native(GptLiveControl::Describe));
         let turn = bench.session.command(Duration::ZERO, input);
@@ -2650,7 +2651,8 @@ fn refusals_preserve_pending_receipts_and_answerable_calls() {
             GptLive::new(setup(true))
                 .with_legacy_wire()
                 .with_receipt_deadline(deadline),
-        );
+        )
+        .lawless("it gives many commands one number");
         // The client delegation is itself a call. The backend delegation owns a distinct call.
         bench.read([
             json!({"type":"session.started","session":{"id":"s"}}),
@@ -3682,7 +3684,7 @@ fn a_backend_call_outlives_a_cut_and_takes_one_result() {
     let mut bench = with_backend_call();
     cut_call(&mut bench, true);
     // Silence ends the cut reply. The backend holds the next one.
-    bench.read(stream(1, false));
+    bench.read(stream(5, false));
     bench.read(stream(1, true));
     bench.read(stream(10, false));
     assert!(bench.told().contains(&LiveEvent::ReplyStarted { reply: 2 }));
@@ -4234,7 +4236,8 @@ fn changing_prefix_cannot_relabel_pending_receipts_or_item_errors() {
     let mut first = ready_with(GptLive::new(setup(false)).with_command_prefix("a"));
     let old = first.native(GptLiveControl::Mute(true));
     let item = first.control(LiveControl::Text("hello".into()));
-    let mut next = Bench::open(first.session.into_machine().with_command_prefix("b"));
+    let next = Bench::open(first.session.into_machine().with_command_prefix("b"));
+    let mut next = next.lawless("another session asked for what it settles");
     let fresh = next.native(GptLiveControl::Mute(true));
     let ack =
         |prefix, id| json!({"type":"session.muted","client_event_id":format!("{prefix}-{id}")});
@@ -4252,7 +4255,8 @@ fn changing_prefix_cannot_relabel_pending_receipts_or_item_errors() {
         matches!(next.told().as_slice(), [Native(Muted(true)), Native(Muted(true)), Error(_), Accepted { command, .. }, Native(Muted(true)), Native(Muted(true))] if *command == fresh)
     );
 
-    let mut restored = Bench::open(next.session.into_machine().with_command_prefix("a"));
+    let restored = Bench::open(next.session.into_machine().with_command_prefix("a"));
+    let mut restored = restored.lawless("another session asked for what it settles");
     restored.read([ack("a", old), error("a")]);
     assert!(
         matches!(restored.told().as_slice(), [Accepted { command, .. }, Native(Muted(true)), Refused { command: rejected, .. }] if *command == old && *rejected == item)
@@ -4331,7 +4335,8 @@ fn recovery_keeps_unread_decisions_even_when_the_machine_suppresses_replays() {
                 model: "gpt-6-luna".into(),
                 questions: vec![question],
             }),
-    );
+    )
+    .lawless("it leaves events in the session it takes apart");
     let frame = predicate_answer("first", Some("a"), "q");
     first.read([
         json!({"type":"session.started"}),
@@ -4574,7 +4579,7 @@ fn closure_caption_does_not_leak_trailing_audio_or_end_the_next_turn() {
             LiveEvent::Heard { .. }
         ]
     ));
-    peer.read([stream(15, true), stream(1, false), stream(2, true)].concat());
+    peer.read([stream(15, true), stream(5, false), stream(2, true)].concat());
     let events = peer.told();
     assert_eq!(audio(&events), [(2, 0, 4800), (2, 100, 4800)]);
     assert!(
@@ -5059,6 +5064,45 @@ fn a_cut_reply_can_pause_without_becoming_the_next_one() {
     }
 }
 
+/// The provider begins to answer over the last word of a question and
+/// transcribes that word later: it is neither a barge-in nor a next question.
+/// The times are of a recorded call.
+#[test]
+fn a_late_word_of_the_question_ends_no_reply() {
+    let heard = |from: u64, word: &str| json!({"type": "session.input_transcript.delta", "start_ms": from, "end_ms": from + 200, "delta": word});
+    let said = |from: u64, word: &str| json!({"type": "session.output_transcript.delta", "start_ms": from, "end_ms": from + 200, "delta": word});
+    for by_caption in [false, true] {
+        let machine = GptLive::new(setup(false)).with_reply_boundary(ReplyBoundary {
+            cut_on_caption: by_caption,
+            ..ReplyBoundary::default()
+        });
+        let mut bench = ready_with(machine);
+        // The reply can sound before its own first word is transcribed.
+        bench.read([heard(3400, " the")]);
+        bench.read(stream(1, true));
+        if !by_caption {
+            let played = Duration::ZERO;
+            bench.control(LiveControl::Cut { reply: 1, played });
+        }
+        bench.read([heard(3800, " sea"), said(3800, " Long")]);
+        // It pauses for a frame, as in the middle of a sentence.
+        bench.read(stream(1, true));
+        bench.read(stream(1, false));
+        bench.read(stream(1, true));
+        let machine = bench.session.machine();
+        assert_eq!(machine.replies.open(), Some(1));
+        assert_eq!(machine.replies.is_cut(1), !by_caption);
+        // These words are the person's next ones, and the answer needs no silence.
+        bench.read([heard(6800, " What's")]);
+        bench.read(stream(1, true));
+        if by_caption {
+            assert!(bench.session.machine().replies.is_cut(1));
+        } else {
+            assert_eq!(bench.session.machine().replies.open(), Some(2));
+        }
+    }
+}
+
 /// Work that is held for the backend must end however its response does.
 #[test]
 fn each_way_a_backend_response_ends_is_an_end() {
@@ -5139,4 +5183,119 @@ fn text_is_refused_here_when_no_backend_can_take_it() {
         }
         assert_eq!(bench.sent().len(), sent);
     }
+}
+
+/// It answers sound with sound, so what it owes is told by what it was sent.
+#[test]
+fn a_provider_that_answers_sound_with_nothing_ends_the_session() {
+    let limit = Duration::from_secs(5);
+    let short = limit - Duration::from_millis(1);
+    let open = |machine: GptLive| {
+        let mut bench = Bench::open(machine);
+        bench.read([json!({"type":"session.started","session":{"id":"s","model":"gpt-live-1"}})]);
+        bench
+    };
+    let sound = || LiveMedia::Audio(vec![0; 4_800].into());
+    let lives = |bench: &mut Bench<GptLive>, wait: Duration| {
+        bench.clock.advance(wait);
+        let turn = bench.turn();
+        assert!(!matches!(turn, std::task::Poll::Ready(Err(_))), "{turn:?}");
+    };
+    let mut bench = open(GptLive::new(setup(false)).with_silent_timeout(limit));
+    lives(&mut bench, limit * 9);
+    bench.media(sound());
+    lives(&mut bench, short);
+    bench.read([json!({"type":"session.output_audio.delta","delta":""})]);
+    lives(&mut bench, limit * 9);
+    bench.media(sound());
+    lives(&mut bench, short);
+    bench.media(sound());
+    bench.clock.advance(Duration::from_millis(1));
+    let turn = bench.turn();
+    let stalled =
+        matches!(&turn, std::task::Poll::Ready(Err(ProviderError::Stalled(at))) if *at == limit);
+    assert!(stalled, "{turn:?}");
+
+    let mut bench = open(GptLive::new(setup(false)));
+    bench.media(sound());
+    lives(&mut bench, limit * 99);
+}
+
+/// The provider drops a result that comes while the person speaks. The app that marks
+/// their speech has it wait for the answer to them.
+#[test]
+fn a_result_waits_for_the_answer_where_the_app_marks_speech() {
+    let delegated =
+        || json!({"type":"session.delegation.created","delegation":{"id":"d1","target":"client"}});
+    let frames = |byte: u8, count: usize| {
+        (0..count).map(move |_| {
+            let sound = encode(&[byte; 4_800]);
+            json!({"type":"session.output_audio.delta","delta":sound})
+        })
+    };
+    let given = |bench: &Bench<GptLive>| {
+        let sent = bench.sent();
+        let of = |frame: &&Value| text(frame, "/type") == "session.commentary.append";
+        sent.iter().filter(of).count()
+    };
+    let pass = |bench: &mut Bench<GptLive>, time: u64| {
+        bench.clock.advance(Duration::from_secs(time));
+        let _turned = bench.turn();
+    };
+    let called = |marks: &[Activity]| {
+        let mut bench = ready();
+        bench.read([delegated()]);
+        for activity in marks {
+            mark(&mut bench, *activity);
+        }
+        bench.control(tool_result(1, "d1", "18"));
+        bench
+    };
+    assert_eq!(given(&called(&[])), 1, "nobody marks anything");
+    let mut bench = called(&[Activity::Started]);
+    let told = bench.told();
+    let ended = |event: &LiveEvent<GptLiveEvent>| matches!(event, LiveEvent::ToolCallEnded { .. });
+    assert!(!told.iter().any(ended), "{told:?}");
+    assert_unknown_result(&mut bench, 1, "d1", "19");
+    // What it still says over them answers nothing.
+    bench.read(frames(1, 2).chain(frames(0, 6)));
+    assert_eq!(given(&bench), 0);
+    mark(&mut bench, Activity::Ended);
+    // It breathes, and then it answers.
+    bench.read(frames(1, 1).chain(frames(0, 9)));
+    assert_eq!(given(&bench), 0, "a breath is no answer");
+    bench.read([json!({"type":"session.output_transcript.delta","delta":"Paris"})]);
+    bench.read(
+        frames(1, 2)
+            .chain(frames(0, 3))
+            .chain(frames(1, 2))
+            .chain(frames(0, 4)),
+    );
+    assert_eq!(given(&bench), 0, "it has not paused for long");
+    bench.read(frames(0, 1));
+    assert_eq!(given(&bench), 1);
+    let told = bench.told();
+    assert_eq!(told.iter().filter(|event| ended(event)).count(), 1);
+    pass(&mut bench, 60);
+    let late = |event: &LiveEvent<GptLiveEvent>| matches!(event, LiveEvent::Refused { .. });
+    assert!(!bench.told().iter().any(late), "its receipt is in no hurry");
+
+    // Nobody spoke since the call: it goes at once, whatever the model goes on to say.
+    let mut bench = ready();
+    mark(&mut bench, Activity::Started);
+    mark(&mut bench, Activity::Ended);
+    bench.read([delegated()]);
+    bench.read(frames(1, 9));
+    bench.control(tool_result(1, "d1", "18"));
+    assert_eq!(given(&bench), 1);
+
+    // Nothing answers a cough, and a detector that died vouches for nothing.
+    let mut bench = called(&[Activity::Started, Activity::Ended]);
+    pass(&mut bench, 4);
+    assert_eq!(given(&bench), 0);
+    pass(&mut bench, 1);
+    assert_eq!(given(&bench), 1);
+    let mut bench = called(&[Activity::Started]);
+    mark(&mut bench, Activity::Stopped);
+    assert_eq!(given(&bench), 1);
 }

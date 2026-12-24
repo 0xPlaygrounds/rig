@@ -43,6 +43,7 @@
 //! # Ok(()) }
 //! ```
 
+pub mod calls;
 mod clock;
 mod engine;
 mod net;

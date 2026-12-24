@@ -32,6 +32,8 @@ mod live_health;
 mod live_input_track;
 #[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
 mod live_language;
+#[cfg(all(feature = "kit", feature = "tungstenite", not(target_family = "wasm")))]
+mod live_laws;
 #[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
 mod live_observer;
 #[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]

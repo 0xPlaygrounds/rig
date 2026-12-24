@@ -379,7 +379,7 @@ fn a_tool_result_names_its_call_and_is_not_held_behind_queued_microphone_audio()
         bench
             .sent()
             .last()
-            .and_then(|m| m.pointer("/clientContent/turns/0/parts/0/text")),
+            .and_then(|m| m.pointer("/realtimeInput/text")),
         Some(&json!("hi"))
     );
 
@@ -399,7 +399,7 @@ fn a_tool_result_names_its_call_and_is_not_held_behind_queued_microphone_audio()
 }
 
 #[test]
-fn a_call_takes_no_result_once_its_turn_was_interrupted_or_complete() {
+fn a_call_takes_one_result_and_also_after_its_turn() {
     let result = |reply, call: &str| LiveControl::ToolResult {
         reply,
         call: call.into(),
@@ -446,7 +446,11 @@ fn a_call_takes_no_result_once_its_turn_was_interrupted_or_complete() {
             _ => None,
         })
         .collect();
-    assert_eq!(unknown, ["c1", "c2", "c3"]);
+    assert_eq!(
+        unknown,
+        ["c2"],
+        "only the second result of a call is refused"
+    );
     let sent = bench.sent();
     let ids: Vec<_> = sent
         .get(before..)
@@ -454,16 +458,15 @@ fn a_call_takes_no_result_once_its_turn_was_interrupted_or_complete() {
         .iter()
         .map(|s| text(s, "/toolResponse/functionResponses/0/id"))
         .collect();
-    assert_eq!(ids, ["c2"]);
+    assert_eq!(ids, ["c1", "c2", "c3"]);
 
     for end in ["turnComplete", "interrupted"] {
         for cuts in 0..4 {
             let mut bench = ready();
             bench.read([tool_call_msg("c1")]);
-            assert!(
-                !bench.owed("c1", vec![content(json!({(end): true}))], cuts),
-                "{end} {cuts}"
-            );
+            // Only a cut of the reply in progress closes its calls.
+            let owed = bench.owed("c1", vec![content(json!({(end): true}))], cuts);
+            assert_eq!(owed, cuts & 1 == 0, "{end} {cuts}");
         }
     }
 }
@@ -582,7 +585,10 @@ fn a_silent_timeout_ends_an_outstanding_call_with_the_session_verdict() {
     );
     assert!(matches!(
         bench.told().as_slice(),
-        [LiveEvent::ToolCallEnded { call, end: CallEnd::Closed { why: CallClosed::Session(LiveError::Closed { code: 1006, reason }), unsent: false }, .. }]
+        [
+            LiveEvent::ToolCallEnded { call, end: CallEnd::Closed { why: CallClosed::Session(LiveError::Closed { code: 1006, reason }), unsent: false }, .. },
+            LiveEvent::ReplyEnded { reply: 1, status: ReplyStatus::Cut, why: ReplyEndReason::Session },
+        ]
             if call == "a" && reason == "silent timeout"
     ));
 }
@@ -859,10 +865,12 @@ fn a_call_without_an_id_can_be_announced_and_answered_without_one() {
     for call in &calls {
         bench.control(result(1, call));
     }
-    let ids: Vec<_> = answers(&bench)
+    let sent = answers(&bench);
+    let rows = sent
         .iter()
-        .map(|answer| answer.pointer("/functionResponses/0/id").cloned())
-        .collect();
+        .flat_map(|answer| answer.pointer("/functionResponses"));
+    let rows = rows.filter_map(Value::as_array).flatten();
+    let ids: Vec<_> = rows.map(|row| row.get("id").cloned()).collect();
     assert_eq!(ids, [Some(json!("unnamed-1")), None, None]);
 }
 
@@ -901,7 +909,8 @@ fn a_call_with_an_id_is_never_taken_for_one_without() {
             let row = |name: &str| {
                 let rows = sent
                     .iter()
-                    .filter_map(|answer| answer.pointer("/functionResponses/0"));
+                    .filter_map(|answer| answer.pointer("/functionResponses")?.as_array())
+                    .flatten();
                 let mut rows = rows.filter(|row| text(row, "/name") == name);
                 rows.next().map(|row| row.get("id").cloned())
             };
@@ -914,7 +923,7 @@ fn a_call_with_an_id_is_never_taken_for_one_without() {
 #[test]
 fn a_kept_call_is_answered_after_its_turn_unless_the_provider_withdraws_it() {
     for end in ["turnComplete", "interrupted"] {
-        let mut bench = Bench::open(GeminiLive::new(setup()).keep_calls_after_turn());
+        let mut bench = Bench::open(GeminiLive::new(setup()));
         bench.read([
             json!({"setupComplete": {}}),
             tool_call_msg("c1"),
@@ -941,12 +950,35 @@ fn a_kept_call_is_answered_after_its_turn_unless_the_provider_withdraws_it() {
         );
         assert_eq!(answers(&bench).len(), 1);
     }
-    // A reconnected machine keeps the choice.
-    let kept = GeminiLive::new(setup()).keep_calls_after_turn();
+    // So it is on a reconnected machine.
+    let kept = GeminiLive::new(setup());
     let mut bench = Bench::open(kept.for_reconnect());
     let turn = [tool_call_msg("c1"), content(json!({"turnComplete": true}))];
     bench.read([json!({"setupComplete": {}})].into_iter().chain(turn));
     bench.control(result(1, "c1"));
+    assert_eq!(answers(&bench).len(), 1);
+}
+
+/// An app may answer no call at all: that costs it the oldest ones only.
+#[test]
+fn calls_nobody_answers_never_end_the_session() {
+    let mut bench = ready();
+    let calls: Vec<_> = (1..=20).map(|n| format!("c{n}")).collect();
+    for call in &calls {
+        bench.read([tool_call_msg(call), content(json!({"turnComplete": true}))]);
+    }
+    let evicted = CallEnd::Closed {
+        why: CallClosed::Evicted,
+        unsent: false,
+    };
+    let told = bench.told();
+    let closed = told.iter().filter_map(|event| match event {
+        LiveEvent::ToolCallEnded { call, end, .. } => Some((call, end)),
+        _ => None,
+    });
+    let oldest = calls.iter().take(12).map(|call| (call, &evicted));
+    assert_eq!(closed.collect::<Vec<_>>(), oldest.collect::<Vec<_>>());
+    bench.control(result(13, "c13"));
     assert_eq!(answers(&bench).len(), 1);
 }
 
@@ -997,7 +1029,8 @@ fn a_reconnected_machine_keeps_every_choice_and_no_call() {
 
 #[test]
 fn one_batch_answers_every_call_or_none() {
-    let mut bench = ready();
+    let mut bench = Bench::open(GeminiLive::new(setup()).with_resume("handle"));
+    bench.read([json!({"setupComplete": {}})]);
     bench.read([tool_call_msg("c1"), tool_call_msg("c2")]);
     let batch = |calls: &[(&str, Option<FunctionResponseScheduling>)]| {
         let results = calls.iter().map(|(call, scheduling)| GeminiToolResult {
@@ -1026,12 +1059,19 @@ fn one_batch_answers_every_call_or_none() {
     assert!(answers(&bench).is_empty());
     bench.native(batch(&[("c2", silent), ("earlier", None), ("c1", None)]));
     let ok = json!({"ok": true});
+    // In the order of the calls: the model takes them so, whatever their ids say.
     let rows = json!([
+        {"id": "c1", "name": "get_weather", "response": ok},
         {"id": "c2", "name": "get_weather", "response": ok, "scheduling": "SILENT"},
         {"name": "lookup", "response": ok},
-        {"id": "c1", "name": "get_weather", "response": ok},
     ]);
     assert_eq!(answers(&bench), [json!({"functionResponses": rows})]);
+
+    // A session that resumed nothing never made the call: the provider would say nothing.
+    let mut fresh = ready();
+    fresh.native(batch(&[("earlier", None)]));
+    assert_eq!(fresh.told().iter().filter(|e| refused(e)).count(), 1);
+    assert!(answers(&fresh).is_empty());
 }
 
 /// A normal end is final. A link that just stopped may be resumed.
@@ -1040,6 +1080,9 @@ fn a_normal_close_is_told_apart_from_a_lost_link() {
     use crate::link::{Close, Recv};
     for (code, ended) in [(Some(1000), true), (Some(1011), false), (None, false)] {
         let mut bench = Bench::open(GeminiLive::new(setup()).with_turn_events());
+        if code.is_none() {
+            bench = bench.lawless("a link that ends with no close frame tells no reason");
+        }
         bench.read([json!({"setupComplete": {}}), tool_call_msg("c1")]);
         let close = code.map(|code| Close {
             code,
@@ -1089,6 +1132,57 @@ fn appended_history_asks_for_no_reply() {
     assert_eq!(bench.told().len(), 2);
 }
 
+/// The 2.5 models take turns they did not hear, and answer as if there were none.
+#[test]
+fn a_model_that_forgets_turns_is_told_of_them_in_its_instructions() {
+    let history = vec![
+        HistoryItem::Person("My lucky number is twelve.".into()),
+        HistoryItem::ToolResult {
+            id: "c".into(),
+            name: "save".into(),
+            output: json!({"saved": true}),
+        },
+    ];
+    for (model, forgets) in [
+        ("gemini-2.5-flash-native-audio-latest", true),
+        ("models/gemini-2.5-flash", true),
+        (
+            "projects/p/locations/l/publishers/google/models/gemini-2.5-x",
+            true,
+        ),
+        ("gemini-3.8-live", false),
+    ] {
+        for resumes in [false, true] {
+            let setup = LiveSetup {
+                model: model.into(),
+                history: history.clone(),
+                ..setup()
+            };
+            let mut machine = GeminiLive::new(setup);
+            if resumes {
+                machine = machine.with_resume("handle");
+            }
+            let mut bench = Bench::open(machine);
+            bench.read([json!({"setupComplete": {}})]);
+            let sent = bench.sent();
+            let first = sent.first().expect("a setup");
+            let told = text(first, "/setup/systemInstruction/parts/0/text");
+            assert!(told.starts_with("Be brief."), "{told}");
+            let knows = told.contains("lucky number is twelve") && told.contains("saved");
+            assert_eq!(knows, forgets, "{model} {resumes}: {told}");
+            let turns = sent
+                .iter()
+                .any(|frame| frame.get("clientContent").is_some());
+            assert_eq!(turns, !forgets && !resumes, "{model} {resumes}");
+            let more = vec![HistoryItem::Person("hi".into())];
+            bench.told();
+            bench.native(GeminiLiveControl::Append(more));
+            let refused = matches!(bench.told().as_slice(), [LiveEvent::Refused { .. }]);
+            assert_eq!(refused, forgets, "{model} {resumes}");
+        }
+    }
+}
+
 #[test]
 fn turn_events_report_how_a_turn_ended_even_when_it_said_nothing() {
     let end = json!({"generationComplete": true, "turnComplete": true,
@@ -1136,4 +1230,176 @@ fn turn_events_report_how_a_turn_ended_even_when_it_said_nothing() {
             },
         ]
     );
+}
+
+/// A result that comes between a question and its answer is taken for part of the
+/// question, and never told.
+#[test]
+fn a_result_waits_for_the_answer_to_what_the_person_asked_meanwhile() {
+    let voice = |kind: &str| json!({"voiceActivity": {"type": kind, "audioOffset": "1s"}});
+    let (starts, stops) = (|| voice("ACTIVITY_START"), || voice("ACTIVITY_END"));
+    let done = || content(json!({"turnComplete": true}));
+    let says = || content(json!({"outputTranscription": {"text": "Paris."}}));
+    let results = |bench: &Bench<GeminiLive>| {
+        let sent = bench.sent();
+        let of = |frame: &&Value| frame.get("toolResponse").is_some();
+        sent.iter().filter(of).count()
+    };
+    let called = || {
+        let mut bench = ready();
+        bench.read([starts(), stops(), tool_call_msg("c1"), done()]);
+        bench
+    };
+    let pass = |bench: &mut Bench<GeminiLive>, time: Duration| {
+        bench.clock.advance(time);
+        let _turned = bench.turn();
+    };
+    let second = Duration::from_secs(1);
+
+    let mut bench = called();
+    bench.control(result(1, "c1"));
+    assert_eq!(results(&bench), 1, "nobody asked anything");
+
+    // Given while they speak, before the answer, and during it.
+    for given in 0..3 {
+        let mut bench = called();
+        for (at, event) in [starts(), stops(), says()].into_iter().enumerate() {
+            bench.read([event]);
+            if at == given {
+                bench.control(result(1, "c1"));
+                let again = bench.control(result(1, "c1"));
+                let told = bench.told();
+                let error = LiveError::UnknownCall("c1".into());
+                let refused = LiveEvent::Refused {
+                    command: again,
+                    error,
+                };
+                assert!(told.contains(&refused), "it is taken once: {told:?}");
+            }
+            assert_eq!(results(&bench), 0, "{given} {at}");
+        }
+        bench.read([done()]);
+        assert_eq!(results(&bench), 1, "{given}");
+        let told = bench.told();
+        let queued = |event: &LiveEvent<GeminiLiveEvent>| {
+            let end = CallEnd::Queued;
+            matches!(event, LiveEvent::ToolCallEnded { end: at, .. } if *at == end)
+        };
+        assert_eq!(told.iter().filter(|event| queued(event)).count(), 1);
+    }
+
+    // The end of the reply they speak over does not answer them.
+    let mut bench = called();
+    bench.read([
+        says(),
+        starts(),
+        content(json!({"interrupted": true})),
+        done(),
+    ]);
+    bench.control(result(1, "c1"));
+    assert_eq!(results(&bench), 0);
+
+    // A cough gets no answer.
+    let mut bench = called();
+    bench.read([starts(), stops()]);
+    bench.control(result(1, "c1"));
+    pass(&mut bench, second * 4);
+    assert_eq!(results(&bench), 0);
+    pass(&mut bench, second);
+    assert_eq!(results(&bench), 1);
+
+    // A model that calls a tool waits for this side.
+    let mut bench = called();
+    bench.read([starts(), stops()]);
+    bench.control(result(1, "c1"));
+    bench.read([tool_call_msg("c2")]);
+    assert_eq!(results(&bench), 1);
+    bench.control(result(2, "c2"));
+    assert_eq!(results(&bench), 2);
+
+    // One the provider withdraws meanwhile is not sent.
+    let mut bench = called();
+    bench.read([starts(), stops()]);
+    bench.control(result(1, "c1"));
+    bench.read([
+        json!({"toolCallCancellation": {"ids": ["c1"]}}),
+        says(),
+        done(),
+    ]);
+    assert_eq!(results(&bench), 0);
+}
+
+/// A model that is told one of two results speaks of both.
+#[test]
+fn the_results_of_one_replys_calls_go_together_once_each_is_given() {
+    let results = |bench: &Bench<GeminiLive>| {
+        let sent = bench.sent().into_iter();
+        let of = |frame: Value| {
+            let of = frame
+                .pointer("/toolResponse/functionResponses")?
+                .as_array()?
+                .clone();
+            Some(
+                of.iter()
+                    .map(|result| text(result, "/id").to_owned())
+                    .collect(),
+            )
+        };
+        sent.filter_map(of).collect::<Vec<Vec<String>>>()
+    };
+    let called = || {
+        let mut bench = ready();
+        bench.read([tool_call_msg("c1"), tool_call_msg("c2")]);
+        bench
+    };
+    let mut bench = called();
+    bench.control(result(1, "c2"));
+    assert!(results(&bench).is_empty());
+    bench.control(result(1, "c1"));
+    assert_eq!(results(&bench), [["c1", "c2"]], "in the order of the calls");
+
+    // One that is withdrawn is not waited for, nor one of another reply.
+    let mut bench = called();
+    bench.control(result(1, "c2"));
+    bench.read([json!({"toolCallCancellation": {"ids": ["c1"]}})]);
+    assert_eq!(results(&bench), [["c2"]]);
+    let mut bench = ready();
+    bench.read([tool_call_msg("c1"), content(json!({"turnComplete": true}))]);
+    bench.read([tool_call_msg("c2")]);
+    bench.control(result(2, "c2"));
+    assert_eq!(results(&bench), [["c2"]]);
+
+    // An app that sends a batch itself says what goes together.
+    let mut bench = called();
+    let result = GeminiToolResult {
+        call: GeminiCall::Waiting {
+            reply: 1,
+            call: "c2".into(),
+        },
+        output: "{}".into(),
+        scheduling: None,
+    };
+    let batch = GeminiLiveControl::ToolResults(vec![result]);
+    bench.control(LiveControl::Native(batch.clone()));
+    assert_eq!(results(&bench), [["c2"]]);
+
+    // Also where it has to wait for the person.
+    let voice = |kind: &str| json!({"voiceActivity": {"type": kind}});
+    let done = || content(json!({"turnComplete": true}));
+    let mut bench = called();
+    bench.read([done(), voice("ACTIVITY_START")]);
+    bench.control(LiveControl::Native(batch));
+    assert!(results(&bench).is_empty());
+    let says = content(json!({"outputTranscription": {"text": "Paris."}}));
+    bench.read([voice("ACTIVITY_END"), says, done()]);
+    assert_eq!(results(&bench), [["c2"]]);
+
+    // A reply whose calls all have their results does not wait for another reply's.
+    let mut bench = called();
+    bench.control(self::result(1, "c1"));
+    bench.read([done(), tool_call_msg("c3")]);
+    bench.control(self::result(2, "c3"));
+    assert_eq!(results(&bench), [["c3"]]);
+    bench.control(self::result(1, "c2"));
+    assert_eq!(results(&bench), [vec!["c3"], vec!["c1", "c2"]]);
 }

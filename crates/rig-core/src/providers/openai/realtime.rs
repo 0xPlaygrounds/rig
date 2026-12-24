@@ -63,13 +63,13 @@ use super::{OpenAIConfig, encode_audio_format};
 use crate::error::{EncodeError, ProviderError};
 use crate::http_client::{MultipartForm, NoBody, Request};
 use crate::live::{
-    Answer, AudioFormat, AudioRoute, CallClosed, Caller, CommandId, CommandIds, CutSupport,
-    ErrorClass, InlineList, LanguageTag, LiveCapabilities, LiveChannel, LiveControl, LiveError,
-    LiveEvent, LiveInput, LiveLane, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband,
-    LiveSocket, LiveWire, Offer, OptObj, OptStr, OptU64, RawFrame, Receipt, Receipts, Replies,
-    ReplyStatus, SetupError, Stop, Voice, VoiceId, decode, encode_audio_frame, extra_overrides,
-    merged, parse_object, readable, repeated_bounded, send, send_mic_frame, validate_extra_object,
-    validate_tools,
+    Activity, Answer, AudioFormat, AudioRoute, CallClosed, Caller, CommandId, CommandIds,
+    CutSupport, ErrorClass, Floor, InlineList, LanguageTag, LiveCapabilities, LiveChannel,
+    LiveControl, LiveError, LiveEvent, LiveInput, LiveLane, LiveMachine, LiveMedia, LiveOptions,
+    LiveSetup, LiveSideband, LiveSocket, LiveWire, Offer, OptObj, OptStr, OptU64, RawFrame,
+    Receipt, Receipts, Replies, Reply, ReplyStatus, SetupError, Stop, Voice, VoiceId,
+    contains_token, decode, encode_audio_frame, extra_overrides, merged, parse_object, readable,
+    repeated_bounded, send, send_mic_frame, validate_extra_object, validate_tools,
 };
 #[cfg(test)]
 use crate::live::{ReplyEndReason, encode, text};
@@ -106,6 +106,9 @@ pub enum RealtimeControl {
     SetLanguage(LanguageTag),
     /// Append context after `Ready`, without asking for a response or
     /// executing historical tool calls. Queue admission is not a receipt.
+    /// OpenAI's refusal of an item, this or of a text or a tool result, is
+    /// told as [`LiveEvent::Refused`] where its error says which item it
+    /// means, and else as [`LiveEvent::Error`].
     /// Use unique historical ids. An id tracked by a live reply is refused.
     /// Use [`LiveControl::ToolResult`] for an outstanding live call instead.
     Append(ConversationItem),
@@ -383,10 +386,17 @@ pub struct Realtime<W = LiveSocket> {
     /// Pending in-place `SetLanguage` commands waiting on a matching
     /// `session.updated` (bounded and deadline-tracked via [`Receipts`]).
     pending_language_updates: Receipts<(LanguageTag, MainHandoff)>,
+    /// Commands that gave the conversation an item, which only an error
+    /// answers, with the call an item is the result of. Kept apart so that
+    /// they evict no update.
+    item_errors: Receipts<Option<String>>,
     /// Server event ids, including the update that made the session ready.
     updates: VecDeque<String>,
     /// The provider cancels a reply the person speaks over, by the setup as sent.
     interrupts: bool,
+    /// The provider answers the person unasked, by the setup as sent.
+    answers: bool,
+    floor: Floor,
     replies: Replies,
     /// The provider heard the person over the reply in progress, and cancels it itself.
     interrupting: bool,
@@ -398,6 +408,20 @@ pub struct Realtime<W = LiveSocket> {
     /// The parts not heard to their end of cut replies the provider still
     /// generates, each with where in it playback stopped.
     truncations: BTreeMap<u64, Vec<(String, u64, Duration)>>,
+    /// The response the provider generates, during which it begins no other.
+    generating: Option<String>,
+    /// The provider refused to begin a reply during one of its own: it is to be asked
+    /// again. A response that begins before that answers what it was for.
+    owes: bool,
+    /// What the person wrote and the provider was not told yet, with the ids it goes
+    /// under.
+    written: Vec<(Option<String>, String)>,
+    /// A response was asked for, and neither it nor a refusal has come.
+    asked: bool,
+    /// How long the provider may send nothing while it owes a reply.
+    reply_timeout: Option<Duration>,
+    /// Since when it has sent nothing of a reply it owes.
+    silent: Option<Duration>,
     wire: PhantomData<fn() -> W>,
 }
 
@@ -410,7 +434,11 @@ impl Realtime {
     }
 
     /// The app ends the person's turns with [`LiveMedia::EndOfSpeech`]:
-    /// the setup asks for no turn detection. On a call the setup's extra
+    /// the setup asks for no turn detection. Mark their speech with
+    /// [`LiveMedia::Activity`] too: a tool's result or a text given meanwhile then waits
+    /// until they are answered, where else the model talks over them. Cut the reply they
+    /// speak over ([`LiveControl::Cut`]): nothing interrupts it here, and the provider
+    /// answers them only once it has made all of it, which can take half a minute. On a call the setup's extra
     /// fields say so. A sideband may set the call's turn detection through
     /// them, and can end no turn itself.
     #[must_use]
@@ -490,13 +518,22 @@ impl<W: LiveWire> Realtime<W> {
             transcription_model: (W::AUDIO != AudioRoute::Elsewhere)
                 .then(|| TRANSCRIPTION_MODEL.to_owned()),
             pending_language_updates: Receipts::default(),
+            item_errors: Receipts::default(),
             updates: VecDeque::new(),
             interrupts: false,
+            answers: false,
+            floor: Floor::default(),
             replies: Replies::new(format),
             interrupting: false,
             starts: VecDeque::new(),
             playing: None,
             truncations: BTreeMap::new(),
+            generating: None,
+            owes: false,
+            written: Vec::new(),
+            asked: false,
+            reply_timeout: None,
+            silent: None,
             wire: PhantomData,
         }
     }
@@ -548,6 +585,17 @@ impl<W: LiveWire> Realtime<W> {
     #[must_use]
     pub fn with_raw_events(mut self, enabled: bool) -> Self {
         self.options.raw_events = enabled;
+        self
+    }
+
+    /// Fail the session with [`ProviderError::Stalled`] if the provider sends nothing
+    /// for `timeout` while it owes a reply: one it was asked for or has begun. A
+    /// session in which nobody speaks owes none, and a person whose speech the
+    /// provider has not answered yet is not told apart from that. Off by default, and
+    /// with `Duration::ZERO`. A healthy provider has been silent for eleven seconds.
+    #[must_use]
+    pub fn with_reply_timeout(mut self, timeout: Duration) -> Self {
+        self.reply_timeout = (!timeout.is_zero()).then_some(timeout);
         self
     }
 
@@ -740,6 +788,8 @@ impl<W: LiveWire> Realtime<W> {
             self.interrupts =
                 !self.manual && detection.get("interrupt_response") != Some(&Value::Bool(false));
             self.interrupting &= self.interrupts;
+            self.answers =
+                !self.manual && detection.get("create_response") != Some(&Value::Bool(false));
         }
         let transcription = input?.get("transcription")?;
         if transcription.is_null() {
@@ -827,16 +877,51 @@ impl<W: LiveWire> Realtime<W> {
         self.answer(out)
     }
 
-    /// Send the results that may go: those of calls whose reply ended. The
-    /// reply is asked to go on once none of that reply's calls is left.
+    /// The id to send with the item `command` gives, by which an error names
+    /// it. xAI is not known to take one.
+    fn item_id(
+        &mut self,
+        command: CommandId,
+        now: Duration,
+        result_of: Option<String>,
+    ) -> Result<Option<String>, LiveError> {
+        if self.dialect != RealtimeDialect::OpenAi {
+            return Ok(None);
+        }
+        let ids = &mut self.ids;
+        let (wire, register) = self.item_errors.prepare(ids, command, now, None)?;
+        register(result_of);
+        Ok(Some(wire))
+    }
+
+    /// Send what the provider has to answer: the results of calls whose reply ended, and
+    /// what the person wrote. It waits until the provider generates no reply and owes the
+    /// person none: what comes during another stands before what that one says, and the
+    /// model then takes it as dealt with. A reply to a result is asked for once none of
+    /// its reply's calls is left.
     fn answer(&mut self, out: &mut Tx<W, LiveEvent>) -> Result<(), ProviderError> {
-        while let Some(last) = self.replies.send_due(out, |out, call_id, output| {
+        // It would refuse a second request too.
+        if self.generating.is_some() || self.asked || !self.floor.is_free() {
+            return Ok(());
+        }
+        for (reply, call, output) in self.replies.due(Reply::has_ended) {
+            let of = |(_, asked): &(_, &Option<String>)| asked.as_deref() == Some(&*call);
+            let command = self.item_errors.pending().rev().find(of);
+            let event_id = command.map(|(command, _)| format!("{}-{command}", self.ids.prefix()));
+            let (event_id, call_id, output) = (event_id.as_deref(), &*call, &*output);
             let item = ResponseItem::FunctionCallOutput { call_id, output };
-            send(out, ConversationCreate { item })
-        })? {
-            if last {
-                send(out, signal("response.create"))?;
-            }
+            send(out, ConversationCreate { event_id, item })?;
+            self.replies.queued(&call, out)?;
+            self.owes |= !self.replies.has_waiting_calls(reply);
+        }
+        for (event_id, said) in self.written.drain(..) {
+            let (event_id, item) = (event_id.as_deref(), ResponseItem::user(said));
+            send(out, ConversationCreate { event_id, item })?;
+            self.owes = true;
+        }
+        if std::mem::take(&mut self.owes) {
+            send(out, signal("response.create"))?;
+            self.asked = true;
         }
         Ok(())
     }
@@ -876,8 +961,17 @@ pub(super) fn signal(kind: &'static str) -> impl Serialize {
 }
 
 #[derive(Serialize)]
+#[serde(tag = "type", rename = "response.cancel")]
+struct ResponseCancel<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_id: Option<&'a str>,
+}
+
+#[derive(Serialize)]
 #[serde(tag = "type", rename = "conversation.item.create")]
-struct ConversationCreate<T> {
+struct ConversationCreate<'a, T> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    event_id: Option<&'a str>,
     item: T,
 }
 
@@ -1096,20 +1190,32 @@ impl<W: LiveWire> Machine for Realtime<W> {
         input: Input<LiveInput<RealtimeControl>, W>,
         out: &mut Tx<W, LiveEvent>,
     ) -> Result<ControlFlow<()>, ProviderError> {
+        let came = matches!(input, Input::Frame(..));
         let turn = self.advance(now, input, out);
+        self.silent = match self.generating.is_some() || self.asked {
+            true => self.silent.filter(|_| !came).or(Some(now)),
+            false => None,
+        };
         self.replies.finish_turn(turn, out)
     }
 
     fn transport_failed(&mut self, out: &mut Tx<W, LiveEvent>) {
-        let _ = self.replies.close_calls(CallClosed::MachineFailed, out);
+        let _ = self.replies.close(CallClosed::MachineFailed, out);
     }
 
     fn deadline(&self) -> Option<Duration> {
-        self.pending_language_updates.next_deadline()
+        let updates = self.pending_language_updates.next_deadline();
+        let others = self.stalls().into_iter().chain(self.floor.until());
+        updates.into_iter().chain(others).min()
     }
 }
 
 impl<W: LiveWire> Realtime<W> {
+    /// When the provider will have been silent for too long.
+    fn stalls(&self) -> Option<Duration> {
+        Some(self.silent?.saturating_add(self.reply_timeout?))
+    }
+
     fn advance(
         &mut self,
         now: Duration,
@@ -1127,7 +1233,20 @@ impl<W: LiveWire> Realtime<W> {
                 match other {
                     // An attached socket is told of no session: its setup opens it.
                     Input::Opened(_) if W::AUDIO == AudioRoute::Elsewhere => self.configure(out)?,
-                    Input::Tick => self.pending_language_updates.expire(now, out)?,
+                    Input::Tick => {
+                        self.pending_language_updates.expire(now, out)?;
+                        if self.floor.until().is_some_and(|at| now >= at) {
+                            self.floor.clear();
+                            self.answer(out)?;
+                        }
+                        if let Some(limit) = self.reply_timeout
+                            && self.stalls().is_some_and(|at| now >= at)
+                        {
+                            let silent = LiveError::abnormal("reply timeout");
+                            self.replies.close(CallClosed::Session(silent), out)?;
+                            return Err(ProviderError::Stalled(limit));
+                        }
+                    }
                     _ => {}
                 }
                 return Ok(ControlFlow::Continue(()));
@@ -1167,10 +1286,18 @@ impl<W: LiveWire> Realtime<W> {
                     return Ok(ControlFlow::Continue(()));
                 }
                 self.interrupting = self.interrupts && self.replies.open().is_some();
+                if self.answers {
+                    self.floor.speaks(now);
+                }
                 let item = item.map(str::to_owned);
                 out.emit(LiveEvent::PersonStarted { item })?;
             }
-            "input_audio_buffer.speech_stopped" => out.emit(LiveEvent::PersonStopped)?,
+            "input_audio_buffer.speech_stopped" => {
+                if self.answers {
+                    self.floor.stopped(now);
+                }
+                out.emit(LiveEvent::PersonStopped)?;
+            }
             kind @ ("conversation.item.input_audio_transcription.delta"
             | "conversation.item.input_audio_transcription.completed") => {
                 let done = kind.ends_with(".completed");
@@ -1189,7 +1316,13 @@ impl<W: LiveWire> Realtime<W> {
                 let Some(response) = event.response.0 else {
                     return Ok(ControlFlow::Continue(()));
                 };
+                (self.generating, self.asked) = (Some(response.id.as_str().to_owned()), false);
+                self.owes = false;
+                self.floor.answers();
                 let text_only = self.text_mode(response.output_modalities.as_ref());
+                if self.replies.of(response.id.as_str()).is_none() {
+                    self.replies.make_room(out)?;
+                }
                 if let Some(reply) = self.replies.named(response.id.as_str(), text_only)? {
                     self.interrupting = false;
                     out.emit(LiveEvent::ReplyStarted { reply })?;
@@ -1255,7 +1388,10 @@ impl<W: LiveWire> Realtime<W> {
                 let Some(resp) = event.response.0 else {
                     return Ok(ControlFlow::Continue(()));
                 };
+                self.generating.take_if(|id| id == resp.id.as_str());
+                self.floor.said();
                 let Some(reply) = self.replies.of(resp.id.as_str()) else {
+                    self.answer(out)?;
                     return Ok(ControlFlow::Continue(()));
                 };
                 let status = match resp.status.as_str() {
@@ -1313,6 +1449,7 @@ impl<W: LiveWire> Realtime<W> {
                     }
                     _ => self.finish(reply, status, out)?,
                 }
+                self.answer(out)?;
             }
             // A track's frames name no part: the channel names the one they are of.
             "response.content_part.added"
@@ -1375,20 +1512,49 @@ impl<W: LiveWire> Realtime<W> {
             }
             "error" => {
                 let parsed = parse_provider_error(event.error);
+                // Whatever it refuses, it is not silent.
+                self.asked = false;
+                // A response of the provider's own crossed the request on the wire.
+                if parsed.code.as_deref() == Some("conversation_already_has_active_response") {
+                    // It ends later than this error: asked before that, it refuses again.
+                    self.owes = true;
+                    return Ok(ControlFlow::Continue(()));
+                }
                 let command = parsed
                     .client_event_id
                     .as_deref()
                     .or(parsed.event_id.as_deref())
                     .and_then(|wire| {
-                        self.pending_language_updates
-                            .take_wire(&self.ids, wire, |(_, frame)| out.handed_over(*frame))
+                        let update = self.pending_language_updates.take_wire(
+                            &self.ids,
+                            wire,
+                            |(_, frame)| out.handed_over(*frame),
+                        );
+                        let update = update.map(|(command, _)| (command, false));
+                        update.or_else(|| {
+                            let item = self.item_errors.take_wire(&self.ids, wire, |_| true);
+                            item.map(|(command, _)| (command, true))
+                        })
                     })
-                    .map(|(command, _)| command);
-                let class = self.options.error_policy.classify(
-                    parsed.code.as_deref(),
-                    parsed.param.as_deref(),
-                    &parsed.message,
-                );
+                    // OpenAI names a call it does not know in the message only.
+                    .or_else(|| {
+                        let unknown = parsed.code.as_deref() == Some("invalid_tool_call_id");
+                        let item = self.item_errors.take(|_, call| {
+                            let call = call.as_deref().filter(|_| unknown);
+                            call.is_some_and(|call| contains_token(&parsed.message, call))
+                        });
+                        item.map(|(command, _)| (command, true))
+                    });
+                // The provider refused one item and keeps the session.
+                let class = match command {
+                    Some((_, true)) => ErrorClass::Survivable,
+                    _ => self.options.error_policy.classify(
+                        parsed.code.as_deref(),
+                        parsed.param.as_deref(),
+                        &parsed.message,
+                    ),
+                };
+                let command = command.map(|(command, _)| command);
                 let error = LiveError::Provider {
                     code: parsed.code,
                     message: parsed.message,
@@ -1397,9 +1563,13 @@ impl<W: LiveWire> Realtime<W> {
                 };
                 if class == ErrorClass::EndsSession {
                     self.replies
-                        .close_calls(CallClosed::Session(error.clone()), out)?;
+                        .close(CallClosed::Session(error.clone()), out)?;
                 }
                 self.pending_language_updates.report(command, error, out)?;
+                if class != ErrorClass::EndsSession {
+                    // What waited for the response that was refused waits no more.
+                    self.answer(out)?;
+                }
             }
             _ => mirror = true,
         }
@@ -1439,7 +1609,10 @@ impl<W: LiveWire> Realtime<W> {
         };
         // A reply the provider is cancelling itself takes no cancel.
         if generating && !self.interrupting {
-            send(out, signal("response.cancel"))?;
+            // By its id: one that began meanwhile is not the one to cancel.
+            let of = self.dialect == RealtimeDialect::OpenAi;
+            let response_id = self.generating.as_deref().filter(|id| of && !id.is_empty());
+            send(out, ResponseCancel { response_id })?;
         }
         // The provider paces a track itself: it drops what it has
         // not sent of the reply it plays, and no other reply's.
@@ -1486,6 +1659,16 @@ impl<W: LiveWire> Realtime<W> {
                 );
                 send_mic_frame(out, now, append)?;
             }
+            // The provider tells nothing of the person's speech where it detects no turns.
+            Media(LiveMedia::Activity(mark)) if self.manual => match mark {
+                Activity::Started => self.floor.speaks(now),
+                Activity::Ended | Activity::EndedAt(_) => self.floor.stopped(now),
+                Activity::Stopped => {
+                    self.floor.clear();
+                    self.answer(out)?;
+                }
+                Activity::Lagging { .. } => {}
+            },
             Media(LiveMedia::Activity(_)) => {}
             // The provider ends the turn itself unless turns are manual.
             Media(LiveMedia::EndOfSpeech) if !self.manual => {}
@@ -1497,26 +1680,30 @@ impl<W: LiveWire> Realtime<W> {
                 };
                 out.send(lane, r#"{"type":"input_audio_buffer.commit"}"#.to_owned())?;
                 out.send(lane, r#"{"type":"response.create"}"#.to_owned())?;
+                self.asked = true;
+                self.floor.stopped(now);
             }
-            Control(_, Text(said)) => {
-                let item = ResponseItem::user(said);
-                send(out, ConversationCreate { item })?;
-                send(out, signal("response.create"))?;
+            Control(command, Text(said)) => {
+                let event_id = self.item_id(command, now, None)?;
+                self.written.push((event_id, said));
+                self.answer(out)?;
             }
             Control(_, Cut { reply, played }) => self.cut(reply, Some(played), out)?,
             Control(_, Native(RealtimeControl::Cancel { reply })) => self.cut(reply, None, out)?,
             Control(
-                _,
+                command,
                 ToolResult {
                     reply,
                     call,
                     output,
                 },
             ) => {
-                self.replies.answer(reply, &call, output)?;
+                self.replies.name(reply, &call)?;
+                self.item_id(command, now, Some(call.clone()))?;
+                self.replies.answer(reply, &call, output, false)?;
                 self.answer(out)?;
             }
-            Control(_, Native(RealtimeControl::Append(item))) => {
+            Control(command, Native(RealtimeControl::Append(item))) => {
                 if self.dialect != RealtimeDialect::OpenAi {
                     return Err(LiveError::Unsupported(
                         "conversation history requires OpenAI Realtime",
@@ -1530,7 +1717,13 @@ impl<W: LiveWire> Realtime<W> {
                 {
                     return Err(LiveError::Unsupported("history reuses a live call id").into());
                 }
-                send(out, ConversationCreate { item })?;
+                let result_of = match &item {
+                    ConversationItem::FunctionCallOutput { call_id, .. } => Some(call_id.clone()),
+                    _ => None,
+                };
+                let event_id = self.item_id(command, now, result_of)?;
+                let event_id = event_id.as_deref();
+                send(out, ConversationCreate { event_id, item })?;
             }
             Control(command, Native(RealtimeControl::SetLanguage(tag))) => {
                 let model = self.transcription_model.as_deref().ok_or(LiveError::Unsupported(

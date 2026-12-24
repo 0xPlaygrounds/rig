@@ -484,7 +484,9 @@ pub enum LiveMedia {
 #[derive(Clone, Debug, PartialEq)]
 pub enum LiveControl<C = Infallible> {
     /// Text from the person. A provider that takes none answers it with
-    /// [`LiveEvent::Error`] or [`LiveEvent::Refused`].
+    /// [`LiveEvent::Error`] or [`LiveEvent::Refused`]. It interrupts a reply on some
+    /// providers, and on OpenAI Realtime is told and answered after it: to have it
+    /// answered now, [`Self::Cut`] that reply first.
     Text(String),
     /// Stop the reply: no more of its audio is emitted and no new tool call
     /// of it is announced. Each machine states which cuts and ends retire
@@ -542,7 +544,7 @@ pub enum ReplyStatus {
     /// end, the machine takes its silence for one.
     Completed,
     /// It was cut before its end: by a [`LiveControl::Cut`], or by the
-    /// provider, as when the person spoke.
+    /// provider, as when the person spoke, or by the end of the session.
     Cut,
     /// Any other end, in the provider's word.
     Other(String),
@@ -641,7 +643,8 @@ pub enum LiveEvent<E = Infallible> {
         /// Whether the result entered the local send queue or the call closed.
         end: CallEnd,
     },
-    /// A reply ended.
+    /// A reply ended. Told once for each [`Self::ReplyStarted`], also where the
+    /// session ends first. Dropping a session tells nothing.
     ReplyEnded {
         /// The reply.
         reply: u64,
@@ -1014,6 +1017,7 @@ impl<M: LiveMachine> LinkSession<M> {
 
 mod audio;
 mod control;
+mod floor;
 mod json;
 mod observer;
 mod replies;
@@ -1038,11 +1042,12 @@ pub use utterance::{
 };
 
 pub(crate) use control::{CommandIds, Receipts};
+pub(crate) use floor::Floor;
 pub(crate) use json::{InlineList, OptBool, OptObj, OptStr, OptU64, parse_object};
 use observer::LiveTap;
 #[cfg(test)]
 use replies::{CALLS, KEPT};
-pub(crate) use replies::{Caller, Replies, contains_token};
+pub(crate) use replies::{Caller, Replies, Reply, contains_token};
 pub(crate) use setup::{
     extra_overrides, valid_voice_id, validate_extra_object, validate_named_voice, validate_tools,
 };

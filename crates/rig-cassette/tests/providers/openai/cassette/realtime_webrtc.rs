@@ -14,7 +14,7 @@ use rig_cassette::http::{CassetteMode, CassetteSpec};
 
 use super::super::support::{REALTIME_CALL_RULES, openai_call, with_openai_call_cassette};
 use crate::voice::{
-    Fault, Told, assert_two_turns_a_cut_and_a_tool, pin_causes_and_needs, refused_on,
+    Fault, Told, assert_two_turns_a_cut_and_a_tool_but, pin_causes_and_needs, refused_on,
     setup_for_a_call, two_turns_a_cut_and_a_tool_on_a_call, wrong,
 };
 
@@ -57,28 +57,26 @@ async fn two_voice_turns_a_cut_and_a_tool_call() {
         exchange,
         |config, links| async move {
             let told = session(config, links.clone(), links.clone()).await;
-            assert_two_turns_a_cut_and_a_tool(&told);
+            // The provider began its first reply 0.4 s after the question, and sent
+            // nothing of it for 11 s.
+            assert_two_turns_a_cut_and_a_tool_but(&told, &["no-dead-air"]);
             assert!(
-                told.session
-                    .as_deref()
-                    .is_some_and(|id| id.starts_with("sess_")),
+                told.session().is_some_and(|id| id.starts_with("sess_")),
                 "the session has an id"
             );
             assert!(
-                told.person_started >= 2,
+                told.person_started() >= 2,
                 "the provider heard both questions"
             );
             assert_eq!(
-                told.placed + told.held,
+                told.placed(None) + told.held,
                 told.handed,
                 "every frame of the track was placed in a reply or held back, once"
             );
             // The provider cut its own record of the reply where it had played it to.
-            assert_eq!(told.truncated_of, Some(1), "the reply that was cut");
-            assert!(
-                told.truncated.is_some_and(|played| !played.is_zero()),
-                "the provider said where it cut the reply"
-            );
+            let (reply, played) = told.truncated().expect("where it cut the reply");
+            assert_eq!(reply, 1, "the reply that was cut");
+            assert!(!played.is_zero(), "some of it was played");
         },
     )
     .await;

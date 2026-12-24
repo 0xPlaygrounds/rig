@@ -27,6 +27,7 @@ mod cassette_safety;
 #[allow(dead_code, reason = "each suite uses a different subset of the corpus")]
 #[path = "corpus/mod.rs"]
 mod corpus;
+// Declared before the recorded voice cells, whose person is one of its scenes.
 #[cfg(all(feature = "http", feature = "agent"))]
 #[allow(
     dead_code,
@@ -45,6 +46,7 @@ mod corpus_matrix;
 #[allow(dead_code, reason = "each provider uses part of the shared driver")]
 #[path = "common/image_inputs.rs"]
 mod image_inputs;
+mod live_calls;
 #[cfg(all(feature = "http", feature = "agent"))]
 #[path = "common/peer.rs"]
 mod peer;

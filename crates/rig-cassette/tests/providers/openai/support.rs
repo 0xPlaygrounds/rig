@@ -399,6 +399,7 @@ fn realtime_layout(dir: Dir, message: &Message<'_>) -> Option<Layout> {
     // An item's content may hold audio: only its text and its transcript are kept.
     let asked = Layout::Fields(&[
         ("/type", Kind::String),
+        ("/event_id", Kind::String),
         ("/item/type", Kind::String),
         ("/item/role", Kind::String),
         ("/item/call_id", Kind::String),
@@ -441,7 +442,7 @@ fn realtime_layout(dir: Dir, message: &Message<'_>) -> Option<Layout> {
 /// and a request to reply cause what follows them. The setup needs the
 /// session, the microphone needs the setup's answer, and a tool result needs
 /// the reply that made the call to have ended. A cause or a need is declared
-/// when a recording pins it.
+/// when a recording pins it; an earlier one pinned the cut.
 pub(super) const REALTIME_SOCKET_RULES: LinkRules = LinkRules {
     before_send: |_| true,
     classify: realtime_layout,

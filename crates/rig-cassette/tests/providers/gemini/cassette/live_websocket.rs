@@ -10,7 +10,7 @@ use rig_cassette::http::{CassetteMode, CassetteSpec};
 
 use super::super::support::{GEMINI_LIVE_SOCKET_RULES, gemini_voice, with_gemini_voice_cassette};
 use crate::voice::{
-    Told, assert_two_turns_a_cut_and_a_tool, pin_causes_and_needs, setup,
+    CAME, Told, assert_two_turns_a_cut_and_a_tool, pin_causes_and_needs, setup,
     two_turns_a_cut_and_a_tool, wrong,
 };
 
@@ -24,7 +24,14 @@ async fn session(config: GeminiConfig, links: Links, backend: impl WebSocketClie
     setup.extra =
         Some(serde_json::json!({"generationConfig": {"thinkingConfig": {"thinkingBudget": 0}}}));
     let machine = GeminiLive::new(setup);
-    two_turns_a_cut_and_a_tool(machine, dial, (&links, backend), false, GeminiLive::held).await
+    two_turns_a_cut_and_a_tool(
+        machine,
+        dial,
+        (&links, backend),
+        (CAME, false),
+        GeminiLive::held,
+    )
+    .await
 }
 
 /// A spoken question, a second one spoken over its answer, the provider's
@@ -38,7 +45,7 @@ async fn two_voice_turns_a_cut_and_a_tool_call() {
             let told = session(config, links.clone(), links.clone()).await;
             assert_two_turns_a_cut_and_a_tool(&told);
             assert!(
-                told.person_started >= 1,
+                told.person_started() >= 1,
                 "the provider reported the interruption"
             );
         },

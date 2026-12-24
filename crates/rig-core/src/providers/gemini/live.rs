@@ -6,8 +6,11 @@
 //! after [`LiveEvent::Ready`] instead of sending [`LiveMedia::EndOfSpeech`].
 //! The provider takes no cut from the client,
 //! so a cut holds the rest of its audio back on this side. A model turn is
-//! one reply, with its tool calls: a call takes no result once its turn
-//! was interrupted, completed or cut, or the provider took it back.
+//! one reply, with its tool calls. A call waits for its result after its turn
+//! completed or was interrupted, since Gemini often completes the turn right
+//! after a call and answers in the next one. It takes none once its reply was
+//! cut or the provider took it back. Of eight replies that all wait for a
+//! result, the next one closes the oldest one's calls.
 //!
 //! ```no_run
 //! use rig_core::link::socket::Sockets;
@@ -26,6 +29,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Write as _;
 use std::ops::ControlFlow;
 use std::time::Duration;
 
@@ -39,7 +43,7 @@ use crate::json_utils::Lenient;
 use crate::link::Close;
 use crate::live::{
     Activity, AudioFormat, CallClosed, Caller, CommandId, CommandIds, CutSupport, ErrorClass,
-    HistoryItem, InlineList, LiveCapabilities, LiveControl, LiveError, LiveEvent, LiveInput,
+    Floor, HistoryItem, InlineList, LiveCapabilities, LiveControl, LiveError, LiveEvent, LiveInput,
     LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSocket, OptBool,
     OptObj, OptStr, OptU64, RawFrame, Replies, ReplyStatus, SetupError, Stop, Voice, VoiceId,
     decode, encode_audio_frame, merged, parse_object, readable, send, send_mic_frame, text,
@@ -120,7 +124,9 @@ pub enum GeminiLiveControl {
     /// of them. Either every result is sent or, when one names no waiting
     /// call or names it twice, none is.
     ToolResults(Vec<GeminiToolResult>),
-    /// Add turns to the conversation without asking for a reply.
+    /// Add turns to the conversation without asking for a reply. Refused on the 2.5
+    /// models, which would take them and make no use of them: give those what they need
+    /// to know in the setup, or in a tool's result.
     Append(Vec<HistoryItem>),
 }
 
@@ -135,7 +141,8 @@ pub enum GeminiCall {
         call: String,
     },
     /// One made on a connection this session resumed, by the tool's name. It
-    /// goes without an id, because this connection issued none.
+    /// goes without an id, because this connection issued none. Refused where this
+    /// session resumed nothing: the provider would ignore it.
     Resumed(String),
 }
 
@@ -222,7 +229,6 @@ struct Config {
     options: LiveOptions,
     resumption: bool,
     invalidate_on_gap: bool,
-    keep_calls: bool,
     unnamed_calls: bool,
     turn_events: bool,
     context_compression: Option<ContextWindowCompression>,
@@ -246,6 +252,11 @@ pub struct GeminiLive {
     last_resumption_handle: Option<String>,
     pre_roll_buf: VecDeque<u8>,
     last_activity: Option<Duration>,
+    /// What the person said, which models from 3.8 on tell of (`voiceActivity`).
+    floor: Floor,
+    /// The results that wait to be sent and are for calls of another connection. Those of
+    /// this one wait in its replies.
+    resumed: Vec<String>,
     /// The model the setup named on the wire, once it was sent.
     model: String,
     replies: Replies,
@@ -266,6 +277,8 @@ impl GeminiLive {
             last_resumption_handle: None,
             pre_roll_buf: VecDeque::new(),
             last_activity: None,
+            floor: Floor::default(),
+            resumed: Vec::new(),
             model: String::new(),
             replies: Replies::new(AudioFormat::PCM_24K),
         }
@@ -341,20 +354,6 @@ impl GeminiLive {
     #[must_use]
     pub fn invalidate_on_gap(mut self) -> Self {
         self.config.invalidate_on_gap = true;
-        self
-    }
-
-    /// Take results for a call after its turn completed or was interrupted.
-    ///
-    /// Gemini often completes the turn right after a call and answers in the
-    /// next one, once it has the result. By default the call ends with its
-    /// turn and such a result is refused. With this, it waits until it is
-    /// answered, the provider withdraws it or the session ends: answer every
-    /// call, because replies with waiting calls are kept and their number is
-    /// bounded.
-    #[must_use]
-    pub fn keep_calls_after_turn(mut self) -> Self {
-        self.config.keep_calls = true;
         self
     }
 
@@ -545,14 +544,27 @@ impl GeminiLive {
                 "slidingWindow": object! { "targetTokens": c.target_tokens.to_string() },
             }
         });
-        let model = format_gemini_model_name(&setup.model)
-            .map_err(|err| ProviderError::request(err.to_string()))?;
+        let refused = |err: SetupError| ProviderError::request(err.to_string());
+        let model = format_gemini_model_name(&setup.model).map_err(refused)?;
+        let mut instructions = Cow::Borrowed(setup.instructions.as_str());
+        // A session that is resumed goes by the instructions it is resumed with.
+        if forgets_turns(&model) {
+            let turns = history_turns(&setup.history).map_err(refused)?;
+            if !turns.is_empty() {
+                let turns = serde_json::to_string(&turns)
+                    .map_err(|error| ProviderError::request(error.to_string()))?;
+                let _ = write!(
+                    instructions.to_mut(),
+                    "\n\nThe conversation so far:\n{turns}"
+                );
+            }
+        }
         let message = Value::Object(set_fields([
             ("model", Some(Value::String(model))),
             ("generationConfig", Some(Value::Object(generation))),
             (
                 "systemInstruction",
-                Some(json!({"parts": [{"text": setup.instructions}]})),
+                Some(json!({"parts": [{"text": instructions}]})),
             ),
             ("inputAudioTranscription", Some(json!({}))),
             ("outputAudioTranscription", Some(json!({}))),
@@ -571,6 +583,21 @@ impl GeminiLive {
 /// preserves tool calls (`functionCall`) and tool results (`functionResponse`).
 /// This is the only check of what Gemini takes as history.
 fn history_frame(history: &[HistoryItem]) -> Result<Option<ClientFrame<'_>>, SetupError> {
+    let turns = history_turns(history)?;
+    Ok((!turns.is_empty()).then_some(ClientFrame::ClientContent {
+        turns: turns.into(),
+        turn_complete: false,
+    }))
+}
+
+/// Whether `model` is one of 2.5, which take turns they did not hear, make no use of
+/// them and tell nobody. What they need to know goes in their instructions.
+fn forgets_turns(model: &str) -> bool {
+    let name = model.rsplit('/').next().unwrap_or(model);
+    name.trim().starts_with("gemini-2.5")
+}
+
+fn history_turns(history: &[HistoryItem]) -> Result<Vec<ClientTurn<'_>>, SetupError> {
     let invalid = |value, why| Err(SetupError::new("history", value, why));
     let mut turns: Vec<ClientTurn<'_>> = Vec::new();
     let mut push = |role, part| match turns.last_mut() {
@@ -625,10 +652,7 @@ fn history_frame(history: &[HistoryItem]) -> Result<Option<ClientFrame<'_>>, Set
             }
         }
     }
-    Ok((!turns.is_empty()).then_some(ClientFrame::ClientContent {
-        turns: turns.into(),
-        turn_complete: false,
-    }))
+    Ok(turns)
 }
 
 /// Parse a Google protobuf JSON duration (for example `"30s"`, `"1.5s"`,
@@ -664,7 +688,15 @@ struct GeminiFrame<'a> {
     usage_metadata: OptObj<GeminiUsage>,
     session_resumption_update: OptObj<GeminiResumptionUpdate<'a>>,
     go_away: OptObj<GeminiGoAway<'a>>,
+    voice_activity: OptObj<GeminiVoiceActivity<'a>>,
     error: OptObj<GeminiError<'a>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct GeminiVoiceActivity<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: OptStr<'a>,
 }
 
 #[derive(Default, Deserialize)]
@@ -783,7 +815,7 @@ enum ClientFrame<'a> {
         turns: Cow<'a, [ClientTurn<'a>]>,
         turn_complete: bool,
     },
-    ToolResponse(ToolResponse<Vec<FunctionResponse<ToolOutput<'a>, Cow<'a, str>>>>),
+    ToolResponse(ToolResponse<Vec<Box<RawValue>>>),
 }
 
 #[derive(Clone, Serialize)]
@@ -1001,12 +1033,11 @@ impl Machine for GeminiLive {
     }
 
     fn transport_failed(&mut self, out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>) {
-        let _ = self.replies.close_calls(CallClosed::MachineFailed, out);
+        let _ = self.replies.close(CallClosed::MachineFailed, out);
     }
 
     fn deadline(&self) -> Option<Duration> {
-        let limit = self.config.silent_timeout?;
-        Some(self.last_activity?.saturating_add(limit))
+        self.stalls().into_iter().chain(self.unanswered()).min()
     }
 }
 
@@ -1028,6 +1059,56 @@ impl GeminiLive {
             self.send_setup(out)?;
         }
         Ok(true)
+    }
+
+    /// When the provider will have been silent for too long.
+    fn stalls(&self) -> Option<Duration> {
+        Some(
+            self.last_activity?
+                .saturating_add(self.config.silent_timeout?),
+        )
+    }
+
+    /// When a held result waits for an answer no longer.
+    fn unanswered(&self) -> Option<Duration> {
+        let holds = self.replies.holds() || !self.resumed.is_empty();
+        self.floor.until().filter(|_| holds)
+    }
+
+    /// Send the results that waited, in one message, once nothing the person said is
+    /// unanswered. One waits on for the other calls of the reply that made its call: a
+    /// model that is told one of two results speaks of both. An app that sends a batch
+    /// itself says what goes together.
+    fn give(
+        &mut self,
+        out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
+    ) -> Result<(), ProviderError> {
+        if !self.floor.is_free() {
+            return Ok(());
+        }
+        // The model takes them for the results of its calls in the order it made them,
+        // whatever their ids say.
+        let due = self.replies.due(|reply| !reply.awaits());
+        let (calls, mut function_responses): (Vec<_>, Vec<_>) = due
+            .into_iter()
+            .map(|(_, call, response)| (call, response))
+            .unzip();
+        function_responses.append(&mut self.resumed);
+        if function_responses.is_empty() {
+            return Ok(());
+        }
+        let responses = function_responses.into_iter().map(RawValue::from_string);
+        let function_responses = responses
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| ProviderError::request(error.to_string()))?;
+        send(
+            out,
+            ClientFrame::ToolResponse(ToolResponse { function_responses }),
+        )?;
+        for call in calls {
+            self.replies.queued(&call, out)?;
+        }
+        Ok(())
     }
 
     fn advance(
@@ -1089,12 +1170,15 @@ impl GeminiLive {
             }
             Input::Failed(error) => return self.replies.link_end(Err(error), out),
             Input::Tick => {
+                if self.unanswered().is_some_and(|at| now >= at) {
+                    self.floor.clear();
+                    self.give(out)?;
+                }
                 if let Some(limit) = self.config.silent_timeout
-                    && Machine::deadline(self).is_some_and(|at| now >= at)
+                    && self.stalls().is_some_and(|at| now >= at)
                 {
                     let timeout_err = LiveError::abnormal("silent timeout");
-                    self.replies
-                        .close_calls(CallClosed::Session(timeout_err), out)?;
+                    self.replies.close(CallClosed::Session(timeout_err), out)?;
                     return Err(ProviderError::Stalled(limit));
                 }
                 return Ok(ControlFlow::Continue(()));
@@ -1141,7 +1225,7 @@ impl GeminiLive {
             };
             if class == ErrorClass::EndsSession {
                 self.replies
-                    .close_calls(CallClosed::Session(live_error.clone()), out)?;
+                    .close(CallClosed::Session(live_error.clone()), out)?;
             }
             out.emit(LiveEvent::Error(live_error))?;
             if class == ErrorClass::EndsSession {
@@ -1155,6 +1239,7 @@ impl GeminiLive {
             if !self.ready() {
                 self.phase = SetupPhase::Accepted;
                 if self.resume.is_none()
+                    && !forgets_turns(&self.setup.model)
                     && let Some(history) = history_frame(&self.setup.history)
                         .map_err(|err| ProviderError::request(err.to_string()))?
                 {
@@ -1212,8 +1297,23 @@ impl GeminiLive {
             out.emit(LiveEvent::Native(GeminiLiveEvent::GoAway { time_left }))?;
         }
 
+        // It is no event of the session, so where they are asked for it is told as raw.
+        match event
+            .voice_activity
+            .0
+            .as_ref()
+            .map(|voice| voice.kind.as_str())
+        {
+            Some("ACTIVITY_START") => self.floor.speaks(now),
+            Some("ACTIVITY_END") => self.floor.stopped(now),
+            _ => {}
+        }
+
         if let Some(tool_call) = event.tool_call.0 {
             recognized = true;
+            // The model waits for this side now.
+            self.floor.clear();
+            self.give(out)?;
             // Skip repeats and calls that name no tool before opening a reply
             // or mutating `Replies`: neither can be answered.
             let capacity = self.replies.remaining_call_capacity();
@@ -1281,6 +1381,7 @@ impl GeminiLive {
                     self.replies.cancel(key, CallClosed::Withdrawn, out)?;
                 }
             }
+            self.give(out)?;
         }
         let Some(content) = event.server_content.0 else {
             if !recognized && self.config.options.raw_events {
@@ -1298,6 +1399,10 @@ impl GeminiLive {
             if heard.finished.0 {
                 self.turn_event(GeminiLiveEvent::HeardFinished, out)?;
             }
+        }
+        let speaks = content.model_turn.0.is_some() || content.output_transcription.0.is_some();
+        if speaks {
+            self.floor.answers();
         }
         if let Some(turn) = content.model_turn.0 {
             for part in turn.parts.as_slice().iter().filter_map(|p| p.0.as_ref()) {
@@ -1360,8 +1465,11 @@ impl GeminiLive {
             } else {
                 ReplyStatus::Completed
             };
-            self.replies
-                .provider_end(reply, status, !self.config.keep_calls, out)?;
+            self.replies.provider_end(reply, status, false, out)?;
+        }
+        if content.turn_complete.0 {
+            self.floor.said();
+            self.give(out)?;
         }
         Ok(ControlFlow::Continue(()))
     }
@@ -1381,16 +1489,21 @@ impl GeminiLive {
     fn answer(
         &mut self,
         results: &[GeminiToolResult],
+        batch: bool,
         out: &mut Tx<LiveSocket, LiveEvent<GeminiLiveEvent>>,
     ) -> Result<(), Stop> {
         if results.is_empty() {
             return Err(LiveError::Unsupported("a batch of tool results needs one").into());
         }
         let mut calls = Vec::new();
-        let mut function_responses = Vec::with_capacity(results.len());
+        let mut responses = Vec::with_capacity(results.len());
         for result in results {
             let (id, name) = match &result.call {
-                GeminiCall::Resumed(name) => (None, name.into()),
+                // The provider ignores a result for a call its session never made.
+                GeminiCall::Resumed(name) if self.resume.is_none() => {
+                    return Err(LiveError::UnknownCall(name.clone()).into());
+                }
+                GeminiCall::Resumed(name) => (None::<Cow<'_, str>>, name.into()),
                 GeminiCall::Waiting { reply, call } => {
                     let name = self.replies.name(*reply, call)?.to_owned();
                     if calls.contains(&call) {
@@ -1401,21 +1514,23 @@ impl GeminiLive {
                     (named.map(|(id, _)| id.into()), name.into())
                 }
             };
-            function_responses.push(FunctionResponse {
+            let response = serde_json::to_string(&FunctionResponse {
                 id,
                 name,
                 response: ToolOutput::of(&result.output),
                 scheduling: result.scheduling,
             });
+            responses.push(response.map_err(|error| ProviderError::request(error.to_string()))?);
         }
-        send(
-            out,
-            ClientFrame::ToolResponse(ToolResponse { function_responses }),
-        )?;
-        for call in calls {
-            self.replies.queued(call, out)?;
+        for (result, response) in results.iter().zip(responses) {
+            match &result.call {
+                GeminiCall::Waiting { reply, call } => {
+                    self.replies.answer(*reply, call, response, batch)?;
+                }
+                GeminiCall::Resumed(_) => self.resumed.push(response),
+            }
         }
-        Ok(())
+        Ok(self.give(out)?)
     }
 
     fn ask(
@@ -1450,17 +1565,10 @@ impl GeminiLive {
                     r#"{"realtimeInput":{"audioStreamEnd":true}}"#.to_owned(),
                 )?;
             }
+            // As a turn of its own (`clientContent`), 2.5 ends the session over it, or says
+            // nothing to it, where it is written while the model speaks.
             LiveInput::Control(_, LiveControl::Text(said)) => {
-                send(
-                    out,
-                    ClientFrame::ClientContent {
-                        turns: Cow::Borrowed(&[ClientTurn {
-                            role: "user",
-                            parts: Cow::Borrowed(&[ClientPart::Text(&said)]),
-                        }]),
-                        turn_complete: true,
-                    },
-                )?;
+                send(out, json!({"realtimeInput": {"text": said}}))?;
             }
             LiveInput::Control(_, LiveControl::Cut { reply, played }) => {
                 self.replies.local_cut(reply, played, out)?
@@ -1478,12 +1586,16 @@ impl GeminiLive {
                     output,
                     scheduling: None,
                 };
-                self.answer(&[result], out)?;
+                self.answer(&[result], false, out)?;
             }
             LiveInput::Control(_, LiveControl::Native(GeminiLiveControl::ToolResults(results))) => {
-                self.answer(&results, out)?;
+                self.answer(&results, true, out)?;
             }
             LiveInput::Control(_, LiveControl::Native(GeminiLiveControl::Append(history))) => {
+                if forgets_turns(&self.setup.model) {
+                    let why = "Gemini 2.5 makes no use of turns added to a session";
+                    return Err(LiveError::Unsupported(why).into());
+                }
                 let Some(history) = history_frame(&history).map_err(LiveError::Invalid)? else {
                     return Err(LiveError::Unsupported("history to append needs a turn").into());
                 };

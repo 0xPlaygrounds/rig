@@ -164,6 +164,25 @@ impl Protocol {
         }
     }
 
+    /// Whether a client frame of microphone audio holds sound, or `None` for any
+    /// other client frame.
+    pub(crate) fn sounds(self, frame: &Value) -> Option<bool> {
+        let of_type = |kind: &str| frame.get("type").and_then(Value::as_str) == Some(kind);
+        let data = match self {
+            Self::OpenAiRealtime if of_type("input_audio_buffer.append") => frame.get("audio"),
+            Self::GptLive if of_type("session.input_audio.append") => frame.get("audio"),
+            Self::GeminiLive => frame.pointer("/realtimeInput/audio/data"),
+            Self::PhoneMedia => frame.pointer("/media/payload"),
+            _ => None,
+        };
+        let bytes = STANDARD.decode(data?.as_str()?).ok()?;
+        let silence = |byte: &u8| match self {
+            Self::PhoneMedia => matches!(byte, 0x7F | 0xFF),
+            _ => *byte == 0,
+        };
+        Some(!bytes.iter().all(silence))
+    }
+
     /// The event of the audio frame numbered `chunk` from 1 on its stream, which
     /// starts `start_ms` after the stream's opening and lasts `frame_ms`, on a socket
     /// opened at `path`.
