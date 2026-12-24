@@ -78,10 +78,10 @@ impl Invoked {
         }
     }
 
-    /// Whether someone sits at the terminal: no `--print` and stdin is a
-    /// terminal. The terminal view runs then, `--print` otherwise.
+    /// Whether input comes from a person, including a window started without a TTY.
     pub fn interactive(&self) -> bool {
-        !self.args.is_headless() && self.terminal
+        !self.args.is_headless()
+            && (self.terminal || self.args.has_flag(rig_harness_protocol::WINDOW_FLAG))
     }
 }
 

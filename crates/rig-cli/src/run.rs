@@ -44,10 +44,11 @@ use std::time::Duration;
 
 use rig_harness_protocol::end::AgentEnd;
 use rig_harness_protocol::fs;
-use rig_harness_protocol::launch::{AbsPath, Agent, Carry, Launch, Purpose};
+use rig_harness_protocol::launch::{AbsPath, Agent, Carry, Display, Launch, Purpose};
 use rig_harness_protocol::{
     AgentDescription, DescribedSecret, Home, Invocation, REFUSED_EXIT_CODE, RunDir,
-    SIGNAL_EXIT_CODE, SessionDir, SessionId, Stamp, StartReason, secret_variable,
+    SIGNAL_EXIT_CODE, SessionDir, SessionId, Stamp, StartReason, TERMINAL_OPTION, WINDOW_FLAG,
+    secret_variable,
 };
 
 use super::build::{self, BuildFailure, BuildOutput, FailedAt, Staging};
@@ -200,7 +201,7 @@ pub fn run(
         .flatten()
         .reduce(|a, b| a + "\n" + &b);
     launch.carry.build_failure = failure.map(|why| why.details());
-    let invocation = match report.invocation(args) {
+    let mut invocation = match report.invocation(args) {
         Ok(invocation) => invocation,
         Err(why) => {
             drop(claimed);
@@ -208,21 +209,211 @@ pub fn run(
             return Ok(ExitCode::from(REFUSED_EXIT_CODE));
         }
     };
+    let seat = Seat {
+        terminal,
+        display: launch.display.is_some(),
+        keeps_terminal: report.keeps_terminal(args),
+    };
+    let window = match window(report, &invocation, seat)
+        .and_then(|choice| reachable(choice, launch.display.as_ref()))
+    {
+        Ok(window) => window,
+        Err(why) => {
+            drop(claimed);
+            return Ok(refused(&why));
+        }
+    };
+    if window == Window::Chosen {
+        invocation.flags.push((WINDOW_FLAG.to_owned(), None));
+    }
     let command = invocation
         .command
         .as_deref()
         .and_then(|command| report.command(command));
-    let headless =
-        invocation.is_headless() || !terminal || command.is_some_and(|command| !command.terminal);
+    // A window is a view with or without a terminal.
+    let headless = window == Window::No
+        && (invocation.is_headless()
+            || !terminal
+            || command.is_some_and(|command| !command.terminal));
     let mut ended = run_agent(launch, run.dir(), invocation, headless, claimed, running)?;
     ended.screen.close(ended.said);
     // The run's own cleanup, before the signal ends the launcher.
     drop(run);
     stop::end_as_heard();
     match ended.reexec {
-        Some(next) => update::reexec(&next),
+        Some(mut next) => {
+            seat.keep_preference(&mut next.args);
+            update::reexec(&next)
+        }
         None => Ok(ended.code),
     }
+}
+
+/// Where the launcher runs, for [`window`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Seat {
+    /// Whether stdin is a terminal.
+    terminal: bool,
+    /// Whether the environment names a graphical display.
+    display: bool,
+    /// Whether the command line holds [`TERMINAL_OPTION`].
+    keeps_terminal: bool,
+}
+
+impl Seat {
+    /// Agent arguments omit launcher options. Restore the explicit opt-out
+    /// on replacement, keeping `--safe` first when present.
+    fn keep_preference(self, args: &mut Vec<OsString>) {
+        if self.keeps_terminal {
+            let safe = args.first().is_some_and(|arg| arg == "--safe");
+            args.insert(usize::from(safe), TERMINAL_OPTION.into());
+        }
+    }
+}
+
+/// Whether a run's view shows in a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Window {
+    /// The run is the terminal's, or has no view.
+    No,
+    /// The command line asks for it with `--window`.
+    Asked,
+    /// The launcher chose it, and adds `--window` for the agent.
+    Chosen,
+}
+
+/// Whether the run of `invocation` on a build reporting `report` shows its
+/// view in a window. `--window` asks for one, with or without a terminal,
+/// and is refused with what a window cannot go with: [`TERMINAL_OPTION`],
+/// `-p`, `--json`, a command, or no display to open on. Without it, the
+/// launcher chooses the window only for a bare `rig` on an interactive
+/// terminal of a graphical desktop whose build has the window view: no
+/// prompt, command or plugin option (one may choose another front, which
+/// the report does not tell), so a pipe, a script and a build without the
+/// view run as they always did.
+///
+/// # Errors
+///
+/// Why `--window` cannot be followed, to refuse the command line with.
+fn window(
+    report: &AgentDescription,
+    invocation: &Invocation,
+    seat: Seat,
+) -> Result<Window, String> {
+    let option = format!("--{WINDOW_FLAG}");
+    if !invocation.has_flag(WINDOW_FLAG) {
+        let bare = invocation.print.is_none()
+            && invocation.command.is_none()
+            && invocation.flags.is_empty();
+        let chosen =
+            bare && !seat.keeps_terminal && seat.terminal && seat.display && report.offers_window();
+        return Ok(if chosen { Window::Chosen } else { Window::No });
+    }
+    let other = if seat.keeps_terminal {
+        Some(TERMINAL_OPTION.to_owned())
+    } else if invocation.print.is_some() {
+        Some("-p".to_owned())
+    } else if invocation.has_flag("json") {
+        Some("--json".to_owned())
+    } else {
+        (invocation.command.as_ref()).map(|command| format!("the command `{command}`"))
+    };
+    if let Some(other) = other {
+        return Err(format!(
+            "{option} opens the view in a window, which {other} does not show; give one"
+        ));
+    }
+    if !seat.display {
+        let way = if seat.terminal {
+            format!("`rig {TERMINAL_OPTION}` runs in this terminal")
+        } else {
+            "start rig from a terminal, or from a graphical session".to_owned()
+        };
+        return Err(format!(
+            "{option} needs a graphical display, and neither WAYLAND_DISPLAY nor DISPLAY is \
+             set; {way}"
+        ));
+    }
+    Ok(Window::Asked)
+}
+
+/// A terminal-only trial can fall back to the TTY without changing the
+/// original invocation that a rollback to the window build needs.
+fn build_args(invocation: &Invocation, report: &AgentDescription, terminal: bool) -> Vec<OsString> {
+    if terminal && invocation.has_flag(WINDOW_FLAG) && !report.offers_window() {
+        let mut fallback = invocation.clone();
+        fallback.flags.retain(|(name, _)| name != WINDOW_FLAG);
+        fallback.to_args()
+    } else {
+        invocation.to_args()
+    }
+}
+
+/// Check a local socket only for a run that would open a window. A stale
+/// desktop environment must not take a bare terminal run down with winit.
+fn reachable(choice: Window, display: Option<&Display>) -> Result<Window, String> {
+    if choice == Window::No || display.is_none_or(display_available) {
+        return Ok(choice);
+    }
+    match choice {
+        Window::Asked => Err("--window cannot reach the graphical display. Check WAYLAND_DISPLAY, XDG_RUNTIME_DIR and DISPLAY, or run `rig --terminal` on a terminal.".into()),
+        _ => Ok(Window::No),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn display_available(display: &Display) -> bool {
+    use socket2::{Domain, SockAddr, Socket, Type};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+
+    let local = |path: &Path| {
+        SockAddr::unix(path)
+            .and_then(|address| {
+                let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+                socket.set_nonblocking(true)?;
+                socket.connect(&address)
+            })
+            .is_ok()
+    };
+    match display {
+        Display::Wayland(path) => path.is_absolute() && local(path),
+        Display::X11(name) => {
+            let Some((host, screen)) = name.rsplit_once(':') else {
+                return false;
+            };
+            let number = screen.split_once('.').map_or(screen, |(number, _)| number);
+            let Ok(number) = number.parse::<u16>() else {
+                return false;
+            };
+            match host {
+                "" | "unix" => {
+                    let path = format!("/tmp/.X11-unix/X{number}");
+                    local(Path::new(&format!("\0{path}"))) || local(Path::new(&path))
+                }
+                "localhost" | "127.0.0.1" | "[::1]" => {
+                    let Some(port) = 6000u16.checked_add(number) else {
+                        return false;
+                    };
+                    let listening = |ip| {
+                        TcpStream::connect_timeout(
+                            &SocketAddr::new(ip, port),
+                            Duration::from_millis(100),
+                        )
+                        .is_ok()
+                    };
+                    (host != "[::1]" && listening(Ipv4Addr::LOCALHOST.into()))
+                        || (host != "127.0.0.1" && listening(Ipv6Addr::LOCALHOST.into()))
+                }
+                // Never make an extra connection to a remote X server.
+                _ => true,
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn display_available(_: &Display) -> bool {
+    false
 }
 
 fn build_output(headless: bool) -> BuildOutput {
@@ -272,6 +463,8 @@ pub fn last_report(home: &Home) -> Option<AgentDescription> {
 /// first start. Each time the agent ends, [`next`] decides the step from
 /// what it left; this function carries the step out. An error after a
 /// front took the terminal's screen puts the terminal back ([`Screen`]).
+/// A window lasts while the build that runs has the window view: on a
+/// terminal, a build without it shows the view there.
 fn run_agent(
     mut launch: Launch,
     run: &RunDir,
@@ -291,9 +484,9 @@ fn run_agent(
         (true, false) => Mode::Prompt,
         (true, true) => Mode::Command,
     };
-    let mut args = invocation.to_args();
     let legacy = super::legacy::warnings(home);
     loop {
+        let args = build_args(&invocation, &running.current.description, launch.terminal);
         // The launch keeps answers across restarts, including a re-exec.
         // A headless command can still have someone at the terminal.
         if launch.terminal {
@@ -462,7 +655,6 @@ fn run_agent(
                         && !prompt.is_empty()
                     {
                         *prompt = String::new();
-                        args = invocation.to_args();
                     }
                     let Running { current, previous } = running;
                     let current = if rejected { previous } else { Some(current) };

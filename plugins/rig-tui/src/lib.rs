@@ -69,7 +69,11 @@ mod theme;
 pub mod title;
 mod transcript;
 mod view;
+#[cfg(feature = "window")]
+mod window;
 pub use rig_markdown::wrap;
+#[cfg(feature = "window")]
+pub use window::WindowPlugin;
 
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
@@ -254,8 +258,21 @@ impl Plugin for TuiViewPlugin {
         if !app.runs_front(FRONT) {
             return;
         }
+        #[cfg(feature = "window")]
+        if app
+            .world()
+            .contains_resource::<rig_harness::describe::WindowRunner>()
+        {
+            app.refuse_run("--window requires rig_harness::run instead of app.run()".into());
+            return;
+        }
         add_view(app);
-        app.add_systems(PreStartup, history::load)
+        app.add_systems(PreStartup, history::load);
+        #[cfg(feature = "window")]
+        if app.world().contains_resource::<window::Selected>() {
+            return;
+        }
+        app
             // A refused run exits after its first frame, its refusal on
             // stderr, which the full screen would hide.
             .add_systems(
@@ -344,6 +361,10 @@ pub fn add_view(app: &mut App) {
                 // The next key of the frame acts on the list for what this
                 // one typed.
                 complete::follow_input.after(InputSystems::Dispatch),
+                // A picker opened by a binding owns the rest of the input burst.
+                input::refresh_input
+                    .after(InputSystems::Dispatch)
+                    .run_if(any_match_filter::<Added<rig_harness::pick::Picker>>),
             ),
         )
         .add_systems(

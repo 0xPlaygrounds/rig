@@ -1,0 +1,55 @@
+name: Native window
+on:
+  pull_request:
+    paths:
+      - .github/workflows/window.yaml
+      - plugins/rig-tui/**
+      - crates/rig-harness/src/host/**
+      - crates/rig-harness-protocol/src/**
+      - crates/rig-cli/src/**
+permissions:
+  contents: read
+jobs:
+  wayland:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/rust-setup
+      - name: Install headless compositor and software graphics
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y sway wtype mesa-vulkan-drivers libwayland-dev libxkbcommon-dev
+      - run: cargo build --locked -p rig-tui --features window --example window_smoke
+      - name: Type into a native window without a TTY
+        timeout-minutes: 2
+        run: |
+          set -eu
+          export XDG_RUNTIME_DIR=$(mktemp -d) RIG_HOME=$(mktemp -d)
+          export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman
+          unset DISPLAY WAYLAND_DISPLAY
+          echo 'xwayland disable' >sway.conf
+          sway -c "$PWD/sway.conf" &
+          compositor=$!
+          trap 'kill "$compositor" || true' EXIT
+          until compgen -G "$XDG_RUNTIME_DIR/sway-ipc.*.sock" >/dev/null &&
+                find "$XDG_RUNTIME_DIR" -type s -name 'wayland-*' | grep -q .; do
+            kill -0 "$compositor"
+            sleep 0.1
+          done
+          export SWAYSOCK=$(echo "$XDG_RUNTIME_DIR"/sway-ipc.*.sock)
+          export WAYLAND_DISPLAY=$(basename "$(find "$XDG_RUNTIME_DIR" -type s -name 'wayland-*' -print -quit)")
+          echo "Starting window on $WAYLAND_DISPLAY"
+          timeout 60s target/debug/examples/window_smoke --window </dev/null >window.log &
+          app=$!
+          until swaymsg -t get_tree | jq -e '.. | objects | select(.focused and .name == "rig")' >/dev/null; do
+            kill -0 "$app"
+            sleep 0.2
+          done
+          # This is the headless seat's first keyboard. Let the client bind
+          # it and receive focus before sending the first key.
+          echo 'Window focused, attaching keyboard'
+          wtype -s 1500 -d 150 hello -s 500
+          echo 'Keys sent, waiting for editor'
+          wait "$app"
+          grep -Fx 'Window editor received hello' window.log

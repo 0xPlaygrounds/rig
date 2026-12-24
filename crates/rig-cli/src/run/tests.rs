@@ -2597,3 +2597,149 @@ fn a_refused_resume_after_a_newer_build_leaves_the_staged_build() {
         (vec![id.clone()], vec![id.clone()], vec![id])
     );
 }
+
+/// A build's report with the window view, or without it.
+fn reporting(window: bool) -> AgentDescription {
+    let flag = |name: &str| rig_harness_protocol::DescribedFlag {
+        name: name.to_owned(),
+        value: None,
+        help: String::new(),
+    };
+    let mut flags = vec![flag("json"), flag("note")];
+    if window {
+        flags.push(flag(WINDOW_FLAG));
+    }
+    AgentDescription {
+        flags,
+        ..AgentDescription::default()
+    }
+}
+
+/// Where the view of the command line `args` shows on `report`'s build.
+fn shown(
+    report: &AgentDescription,
+    args: &[&str],
+    (terminal, display): (bool, bool),
+) -> std::result::Result<Window, String> {
+    let seat = Seat {
+        terminal,
+        display,
+        keeps_terminal: report.keeps_terminal(args),
+    };
+    window(report, &report.invocation(args)?, seat)
+}
+
+/// The launcher sends only a bare `rig` to a window by itself: on a
+/// terminal, with a display, on a build with the window view. A pipe, a
+/// prompt, another option, `--terminal`, and a build without the view run
+/// as they did.
+#[test]
+fn only_a_bare_run_on_a_terminal_with_a_display_opens_a_window_unasked() {
+    let (with, without) = (reporting(true), reporting(false));
+    let desktop = (true, true);
+    assert_eq!(shown(&with, &[], desktop), Ok(Window::Chosen));
+    assert_eq!(shown(&with, &["-m", "a/b"], desktop), Ok(Window::Chosen));
+    assert_eq!(shown(&without, &[], desktop), Ok(Window::No));
+    for seat in [(false, true), (true, false), (false, false)] {
+        assert_eq!(shown(&with, &[], seat), Ok(Window::No), "{seat:?}");
+    }
+    for args in [
+        &["--terminal"][..],
+        &["-p", "hi"],
+        &["-p"],
+        &["--json"],
+        &["--note"],
+        &["-p", "--json", "hi"],
+    ] {
+        assert_eq!(shown(&with, args, desktop), Ok(Window::No), "{args:?}");
+        assert_eq!(shown(&without, args, desktop), Ok(Window::No), "{args:?}");
+    }
+}
+
+/// `--window` opens the window with or without a terminal, and is refused
+/// before anything starts with what shows no view, with `--terminal`, and
+/// without a display, saying which.
+#[test]
+fn an_asked_window_needs_a_display_and_nothing_that_shows_no_view() {
+    let with = reporting(true);
+    for seat in [(true, true), (false, true)] {
+        assert_eq!(
+            shown(&with, &["--window"], seat),
+            Ok(Window::Asked),
+            "{seat:?}"
+        );
+    }
+    for (args, other) in [
+        (&["--window", "-p", "hi"][..], "-p"),
+        (&["-p", "--window"], "-p"),
+        (&["--window", "--json"], "--json"),
+        (&["--terminal", "--window"], "--terminal"),
+    ] {
+        for seat in [(true, true), (false, true), (false, false)] {
+            let refused = shown(&with, args, seat);
+            assert!(
+                refused.as_ref().is_err_and(|why| why.contains(other)),
+                "{args:?} {seat:?}: {refused:?}"
+            );
+        }
+    }
+    for terminal in [true, false] {
+        let refused = shown(&with, &["--window"], (terminal, false));
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|why| why.contains("WAYLAND_DISPLAY")),
+            "{refused:?}"
+        );
+        // Only a launcher on a terminal can be told to stay in it.
+        assert_eq!(
+            refused.is_err_and(|why| why.contains("rig --terminal")),
+            terminal
+        );
+    }
+    // A build without the view does not know the option.
+    assert!(shown(&reporting(false), &["--window"], (true, true)).is_err());
+}
+
+#[test]
+fn a_terminal_only_trial_keeps_the_window_for_rollback() {
+    let (with, without) = (reporting(true), reporting(false));
+    let mut invocation = Invocation::default();
+    invocation.flags.push((WINDOW_FLAG.to_owned(), None));
+    assert!(build_args(&invocation, &without, true).is_empty());
+    assert_eq!(build_args(&invocation, &with, true), ["--window"]);
+    assert_eq!(build_args(&invocation, &without, false), ["--window"]);
+}
+
+#[test]
+fn a_replacement_launcher_keeps_the_terminal_after_safe_mode() {
+    let seat = Seat {
+        terminal: true,
+        display: true,
+        keeps_terminal: true,
+    };
+    for safe in [false, true] {
+        let mut args = vec![OsString::from("--resume"), OsString::from("current")];
+        if safe {
+            args.insert(0, "--safe".into());
+        }
+        seat.keep_preference(&mut args);
+        let words: Vec<_> = args.iter().filter_map(|arg| arg.to_str()).collect();
+        let (kept_safe, words) = safe_flag(words);
+        assert_eq!(kept_safe, safe);
+        assert!(AgentDescription::default().keeps_terminal(&words));
+        assert_eq!(
+            AgentDescription::default().resume(&words).as_deref(),
+            Some("current")
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unreachable_display_keeps_a_bare_run_on_the_terminal() {
+    let missing = Display::Wayland(PathBuf::from("/nonexistent/rig-wayland"));
+    assert_eq!(reachable(Window::Chosen, Some(&missing)), Ok(Window::No));
+    assert_eq!(reachable(Window::No, Some(&missing)), Ok(Window::No));
+    assert!(reachable(Window::Asked, Some(&missing)).is_err_and(|why| why.contains("--terminal")));
+}

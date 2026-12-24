@@ -14,6 +14,16 @@ user message scrolled above the top of a transcript pane over its top row, and
 hides it while that message is visible. An app or test that adds the view
 itself adds `TuiPlugins`, the view with such parts.
 
+On Linux the optional `WindowPlugin` (`window` feature) presents the same
+screen in a native window. Enable it with `rig plugin enable rig_tui::WindowPlugin`,
+then run `rig --window` or `rig --terminal`. The two use the same session
+home, `TuiKeys` schedule, panel layout and frame composition. Bindings and
+panels need no window-specific code. Ctrl+Shift+V or Shift+Insert pastes
+text in the window. Ctrl+V keeps its image binding on both backends.
+`TerminalWrite` sends terminal escape
+sequences only to a terminal. A window started without a terminal cannot
+supply one to an interactive `RunInTerminal` program.
+
 `TerminalTitlePlugin` (`rig_tui::title`, on by default) tells the terminal when
 a turn of an agent nothing spawned runs, as a shell does a command: OSC 133 marks (`C` as it starts, `D;1` as it fails or
 `D;0` as it answers or stops, then `A` and `B`), a state report

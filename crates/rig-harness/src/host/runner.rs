@@ -58,7 +58,7 @@ impl Plugin for RunnerPlugin {
         }));
         app.set_runner(move |mut app: App| {
             finish_plugins(&mut app);
-            let mut due = NextFrame::new(app.world_mut());
+            let mut due = NextFrame::from_world(app.world_mut());
             loop {
                 let started = Instant::now();
                 app.update();
@@ -94,26 +94,28 @@ impl Plugin for RunnerPlugin {
 }
 
 /// What decides when the next frame is due.
-struct NextFrame {
+pub struct NextFrame {
     delayed: QueryState<&'static DelayedCommandQueue>,
     awake: QueryState<&'static KeepAwake>,
     alarms: QueryState<&'static WakeAt, Without<Due>>,
 }
 
-impl NextFrame {
-    fn new(world: &mut World) -> Self {
+impl FromWorld for NextFrame {
+    fn from_world(world: &mut World) -> Self {
         Self {
             delayed: world.query(),
             awake: world.query(),
             alarms: world.query_filtered(),
         }
     }
+}
 
+impl NextFrame {
     /// How long after the start of the frame that just ran the next one is
     /// due. Delayed commands are applied by the end of a frame, so every
     /// queue's deadline is on the clock by then, measured from the frame's
     /// start as Bevy's `Time` is.
-    fn after(&mut self, world: &World) -> Duration {
+    pub fn after(&mut self, world: &World) -> Duration {
         let delayed = world.get_resource::<Time>().and_then(|time| {
             self.delayed
                 .iter(world)

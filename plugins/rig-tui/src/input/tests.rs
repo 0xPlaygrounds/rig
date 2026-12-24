@@ -665,6 +665,32 @@ fn a_filter_turns_the_frames_keys_into_actions_in_their_order() {
     assert_eq!(typed(&app), "x world");
 }
 
+#[test]
+fn a_picker_opened_by_a_filter_takes_the_rest_of_the_burst() {
+    fn open(mut events: ResMut<PendingInput>, mut commands: Commands) {
+        if matches!(events.0.first(), Some(KeyInput::Event(Event::Key(key))) if key.code == KeyCode::F(2))
+        {
+            events.0.clear();
+            commands.spawn(Picker::new("Color").item("cobalt", "").item("red", ""));
+        }
+    }
+    for frames in [&["f2 c o"][..], &["f2", "c o"][..]] {
+        let (mut app, _) = view_app();
+        type_text(&mut app, "draft");
+        app.add_systems(TuiKeys, open.in_set(InputSystems::Filter));
+        for keys in frames {
+            press(&mut app, keys);
+        }
+        let picker = app
+            .world()
+            .resource::<InputContext>()
+            .picking()
+            .and_then(|entity| app.world().get::<PickerInput>(entity));
+        assert_eq!(picker.map(|picker| picker.filter.as_str()), Some("co"));
+        assert_eq!(typed(&app), "draft");
+    }
+}
+
 /// The input as each key a filter saw found it.
 #[derive(Resource, Default)]
 struct Seen(Vec<String>);
