@@ -70,7 +70,10 @@ impl Shown {
                 }
                 Entry::Sent(frame) => {
                     leaves(frame, "", &mut |_, key, value| {
-                        if let (true, Some(id)) = (is_id(key), value.as_str()) {
+                        // One that the provider named first stays its own.
+                        if let (true, Some(id)) = (is_id(key), value.as_str())
+                            && !theirs.contains(id)
+                        {
                             ours.insert(id.to_owned());
                         }
                     });

@@ -243,6 +243,7 @@ impl Realtime {
                 let cut = self
                     .speaks(asked, 1, "item_q1")
                     .expect(json!({"type": "response.cancel", "response_id": "resp_1"}))
+                    .send([self.says(1)])
                     .send(self.said(1, "client_cancelled", "item_q1"));
                 let again = Self::pressed(Self::truncates(cut, 1), 2, json!("item_a1"));
                 self.answers(again.send(Self::begins(2)), 2, "item_q2")
@@ -1010,7 +1011,10 @@ fn gemini(scene: Scene, newer: bool) -> Script {
             answers(asks(ready, false))
         }
         Scene::Pressed => {
-            let over = pressed(speaks(ended(pressed(ready))));
+            // It writes down nothing of what they say until they are done.
+            let over = speaks(ended(pressed(ready)))
+                .expect(json!({"realtimeInput": {"activityStart": {}}}))
+                .send(only_newer(vec![activity("ACTIVITY_START")]));
             let more = json!({"outputTranscription": {"text": " And more."}});
             let cut = over
                 .audio(Audio::speech(3).burst())
