@@ -85,6 +85,20 @@ where
         }
         polled
     }
+
+    /// Flush the socket, then its transport, for the half `me`.
+    fn flush(&self, me: usize, cx: &mut Context<'_>) -> Poll<Result<(), tungstenite::Error>> {
+        self.write(me, cx, |mut socket, cx| {
+            ready!(socket.as_mut().poll_flush(cx))?;
+            // A server's flush of its reply to a close skips the transport's
+            // own flush, and a buffering one such as TLS would keep the reply.
+            // Until the peer's close, the socket's flush reports the
+            // transport's errors. After it, a peer that dropped the transport
+            // loses only the reply, and its close must still be read.
+            let transport = Pin::new(socket.get_mut().get_mut());
+            transport.poll_flush(cx).map(|_| Ok(()))
+        })
+    }
 }
 
 /// The sending half. Its close flushes and sends no frame.
@@ -131,8 +145,7 @@ where
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
-        let flushed = self.0.write(0, cx, |socket, cx| socket.poll_flush(cx));
-        flushed.map_err(super::from_tungstenite)
+        self.0.flush(0, cx).map_err(super::from_tungstenite)
     }
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
@@ -167,7 +180,7 @@ where
             }
         }
         // tungstenite queued the reply when it read the close.
-        let flushed = ready!(this.shared.write(1, cx, |socket, cx| socket.poll_flush(cx)));
+        let flushed = ready!(this.shared.flush(1, cx));
         let closed = this.closed.take().map(Ok);
         Poll::Ready(match flushed {
             Ok(()) | Err(tungstenite::Error::ConnectionClosed) => closed,
