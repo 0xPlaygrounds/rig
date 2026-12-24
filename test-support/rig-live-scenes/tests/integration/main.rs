@@ -92,8 +92,8 @@ fn a_cut_says_what_was_played_and_not_what_came() {
         let cut = |played| Some(Act::Cut { reply: 1, played });
         if once_heard {
             assert_eq!(caller.next(ms(1_300)), None);
-            caller.told(ms(1_700), LiveEvent::PersonStarted { item: None });
-            assert_eq!(caller.next(ms(1_700)), cut(ms(700)));
+            caller.told(ms(1_760), LiveEvent::PersonStarted { item: None });
+            assert_eq!(caller.next(ms(1_760)), cut(ms(700)), "in whole frames");
         } else {
             assert_eq!(caller.next(ms(1_300)), cut(ms(300)));
         }
@@ -177,4 +177,19 @@ fn a_clip_keeps_its_length_at_another_rate() {
     for rate in [8_000, 16_000, 24_000] {
         assert_eq!(frames(clip(1_000).at(rate)), 10, "{rate}");
     }
+}
+
+#[test]
+fn a_person_interrupts_what_they_heard_and_not_what_came() {
+    let mut caller = asked(vec![
+        Step::Say(clip(100)),
+        Step::Heard(ms(300)),
+        Step::Close,
+    ]);
+    caller.told(ms(1_000), LiveEvent::ReplyStarted { reply: 1 });
+    for at in 0..20 {
+        caller.told(ms(1_000), sound(1, at * 100));
+    }
+    assert_eq!(caller.next(ms(1_299)), None);
+    assert_eq!(caller.next(ms(1_300)), Some(Act::Close));
 }

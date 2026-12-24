@@ -14902,6 +14902,7 @@ dependencies = [
  "rig",
  "rig-agent",
  "rig-core",
+ "rig-live-scenes",
  "rig-memory",
  "rig-reqwest",
  "rig-test-support",

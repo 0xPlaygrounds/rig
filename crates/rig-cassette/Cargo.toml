@@ -99,6 +99,7 @@ rig = { path = "../..", default-features = false, features = [
   "websocket",
 ] }
 rig-test-support = { path = "../../test-support/rig-test-support" }
+rig-live-scenes = { path = "../../test-support/rig-live-scenes" }
 rig-core = { path = "../rig-core", features = ["kit", "test-utils"] }
 rig-agent = { path = "../rig-agent", features = ["test-utils"] }
 rig-memory = { path = "../rig-memory", features = ["fs"] }

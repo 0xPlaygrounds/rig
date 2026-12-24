@@ -12,7 +12,7 @@ use rig_cassette::http::{CassetteMode, CassetteSpec};
 
 use super::super::support::{GPT_LIVE_SOCKET_RULES, openai_voice, with_openai_voice_cassette};
 use crate::voice::{
-    Told, assert_two_turns_a_cut_and_a_tool, pin_causes_and_needs, setup,
+    CAME, Told, assert_two_turns_a_cut_and_a_tool, pin_causes_and_needs, setup,
     two_turns_a_cut_and_a_tool, wrong,
 };
 
@@ -38,7 +38,14 @@ async fn session(
         CassetteMode::Replay => machine.with_legacy_wire(),
         CassetteMode::Record => machine,
     };
-    two_turns_a_cut_and_a_tool(machine, dial, (&links, backend), true, GptLive::held).await
+    two_turns_a_cut_and_a_tool(
+        machine,
+        dial,
+        (&links, backend),
+        (CAME, true),
+        GptLive::held,
+    )
+    .await
 }
 
 /// A spoken question, a second one spoken over its answer, a cut that
@@ -59,16 +66,17 @@ async fn two_voice_turns_a_cut_and_a_tool_call() {
             .await;
             assert_two_turns_a_cut_and_a_tool(&told);
             assert!(
-                told.session
-                    .as_deref()
-                    .is_some_and(|id| id.starts_with("live_")),
+                told.session().is_some_and(|id| id.starts_with("live_")),
                 "the session has an id"
             );
             assert!(
                 told.held > 0,
                 "the provider talked on after the cut, and none of it was emitted"
             );
-            assert!(told.ended.is_some(), "the provider said the session ended");
+            assert!(
+                told.ended().is_some(),
+                "the provider said the session ended"
+            );
         },
     )
     .await;

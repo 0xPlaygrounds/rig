@@ -75,10 +75,10 @@ async fn a_call_set_up_and_answered_from_an_attached_socket() {
             // One tool call is counted: the one the attached session answered.
             assert_two_turns_a_cut_and_a_tool(&told);
             assert!(
-                told.person_started >= 2,
+                told.person_started() >= 2,
                 "the provider heard both questions"
             );
-            assert_eq!(told.placed + told.held, told.handed);
+            assert_eq!(told.placed(None) + told.held, told.handed);
         },
     )
     .await;

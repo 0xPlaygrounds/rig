@@ -71,6 +71,8 @@ pub enum Step {
     Say(Clip),
     /// This much of the latest reply came, however much of it was played.
     Came(Duration),
+    /// The person heard this much of the latest reply.
+    Heard(Duration),
     /// The reply the person speaks over is cut: at once, or once the provider told
     /// that it hears them.
     Cut {
@@ -103,7 +105,7 @@ pub enum Act {
     Cut {
         /// The reply.
         reply: u64,
-        /// What the person heard of it.
+        /// What the person heard of it, in whole [`FRAME`]s.
         played: Duration,
     },
     /// Give the tool's result.
@@ -201,14 +203,19 @@ impl Caller {
     /// The session told `event` at `now`.
     pub fn told(&mut self, now: Duration, event: LiveEvent<()>) {
         self.timeline.told(now, event.clone());
+        if matches!(event, LiveEvent::Ready { .. }) {
+            self.timeline.person(now, Person::Listens);
+        }
+        self.learns(now, &event);
+    }
+
+    /// Something told at `now` that is not on this caller's timeline, as where another
+    /// session of the same call is the one that answers its tools.
+    pub fn learns(&mut self, now: Duration, event: &LiveEvent<()>) {
         match event {
-            LiveEvent::Ready { .. } => {
-                self.ready = true;
-                self.silent = now;
-                self.timeline.person(now, Person::Listens);
-            }
+            LiveEvent::Ready { .. } => (self.ready, self.silent) = (true, now),
             LiveEvent::ReplyStarted { reply } => {
-                self.replies.insert(reply, Reply::default());
+                self.replies.insert(*reply, Reply::default());
             }
             LiveEvent::Audio(chunk) => {
                 let length = chunk.format.duration(chunk.data.len() as u64);
@@ -218,12 +225,12 @@ impl Caller {
                 }
             }
             LiveEvent::ReplyEnded { reply, status, .. } => {
-                if let Some(reply) = self.replies.get_mut(&reply) {
-                    reply.said = status == ReplyStatus::Completed;
+                if let Some(reply) = self.replies.get_mut(reply) {
+                    reply.said = *status == ReplyStatus::Completed;
                 }
             }
             LiveEvent::PersonStarted { .. } => self.heard = true,
-            LiveEvent::ToolCall { reply, call, .. } => self.tool = Some((reply, call)),
+            LiveEvent::ToolCall { reply, call, .. } => self.tool = Some((*reply, call.clone())),
             _ => {}
         }
     }
@@ -274,10 +281,20 @@ impl Caller {
                     }
                     None
                 }
+                Step::Heard(sound) => {
+                    let latest = self.replies.keys().next_back().copied()?;
+                    if self.playback.heard(now, latest) < sound {
+                        return None;
+                    }
+                    None
+                }
                 Step::Cut { once_heard: true } if !self.heard => return None,
                 Step::Cut { .. } => {
                     let reply = self.before;
-                    let played = self.playback.heard(now, reply);
+                    // A player knows its place by the frames it has played.
+                    let heard = self.playback.heard(now, reply);
+                    let frames = heard.as_millis() / FRAME.as_millis();
+                    let played = FRAME * u32::try_from(frames).unwrap_or(u32::MAX);
                     self.playback.cut(now, reply);
                     Some(Act::Cut { reply, played })
                 }
@@ -298,8 +315,8 @@ impl Caller {
                 Step::Pause(_) => None,
                 Step::Return(output) => {
                     let (reply, call) = self.tool.take()?;
-                    // The answer may come in the reply that called.
-                    self.before = reply.saturating_sub(1);
+                    // The answer may come in any reply, the one that called too.
+                    self.before = 0;
                     for reply in self.replies.values_mut() {
                         (reply.answers, reply.said) = (false, false);
                     }

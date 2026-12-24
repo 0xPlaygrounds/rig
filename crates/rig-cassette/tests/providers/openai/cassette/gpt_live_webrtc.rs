@@ -86,13 +86,11 @@ async fn two_voice_turns_a_cut_and_a_tool_call() {
             .await;
             assert_two_turns_a_cut_and_a_tool(&told);
             assert!(
-                told.session
-                    .as_deref()
-                    .is_some_and(|id| id.starts_with("live_")),
+                told.session().is_some_and(|id| id.starts_with("live_")),
                 "the session has an id"
             );
             assert_eq!(
-                told.ended.as_deref(),
+                told.ended(),
                 Some("close_requested"),
                 "the provider ended it as asked"
             );

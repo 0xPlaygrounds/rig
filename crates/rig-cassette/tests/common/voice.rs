@@ -3,7 +3,6 @@
 //! its result, the answer to it, and an orderly close. One driver runs it on
 //! any [`Voice`] machine; the microphone is a committed synthetic clip.
 
-use std::collections::VecDeque;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
@@ -16,50 +15,60 @@ use futures::future::{Either, select};
 use futures::{FutureExt, SinkExt, StreamExt};
 use rig::completion::ToolDefinition;
 use rig::http_client::{NoBody, Request};
-use rig::kit::call::{Asked, Timeline};
+use rig::kit::call::{Asked, Fact, Timeline};
 use rig::link::socket::Sockets;
 use rig::link::{Ordered, Protocol};
 use rig::live::{
-    CallClosed, CallEnd, LiveControl, LiveEvent, LiveLane, LiveMachine, LiveMedia, LiveSetup,
-    LiveWire, ReplyStatus, Voice,
+    CallEnd, LiveControl, LiveEvent, LiveLane, LiveMachine, LiveMedia, LiveSetup, LiveWire,
+    ReplyStatus, Voice,
 };
 use rig::session::{Clock, LinkSession};
 use rig::ws_client::{ConnectOptions, Frame, WebSocket, WebSocketClientExt};
 use rig_cassette::http::link::{Like, LinkRules, Links};
 use rig_cassette::http::{CassetteError, LinkFault, ProviderCassette};
+use rig_live_scenes::{Act, Caller, Clip, FRAME, Step};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-/// The microphone's frame: 100 ms.
-const FRAME: Duration = Duration::from_millis(100);
-
-/// How much of the first reply the person is taken to have heard at the cut.
-const HEARD: Duration = Duration::from_millis(600);
-
 /// How much of the first reply has come when the person speaks over it.
-const BARGE: Duration = Duration::from_millis(800);
+pub const CAME: Step = Step::Came(Duration::from_millis(800));
+
+/// How much of it they heard, on a wire that brings sound faster than it plays and is
+/// told where a cut reply was heard to.
+pub const HEARD: Step = Step::Heard(Duration::from_millis(800));
+
+/// The longest the scene lasts.
+const DEADLINE: Duration = Duration::from_secs(90);
 
 fn clips() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/clips")
 }
 
-/// The samples of the clip `name`, at 8 kHz.
-fn clip(name: &str) -> Vec<i16> {
+/// The clip `name`, at 8 kHz.
+fn clip(name: &str) -> Clip {
     let file = std::fs::read(clips().join(format!("{name}.wav"))).expect("the clip");
-    let samples = file.get(44..).expect("a header").chunks_exact(2);
-    samples
-        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
-        .collect()
+    Clip::wav(&file, 8_000)
 }
 
-/// `samples` at `factor` times their rate, each gap filled along a straight line.
-fn upsampled(samples: &[i16], factor: i32) -> Vec<u8> {
-    let next = samples.iter().skip(1).chain(samples.last());
-    let steps = samples.iter().zip(next).flat_map(|(from, to)| {
-        let (from, to) = (i32::from(*from), i32::from(*to));
-        (0..factor).map(move |step| (from + (to - from) * step / factor) as i16)
-    });
-    steps.flat_map(i16::to_le_bytes).collect()
+/// The scene: a question that gets a long answer, a second one spoken over it, the
+/// cut of that answer, a tool call answered at once, the reply to the result, and
+/// the close. The person speaks at `rate`, and asks the second question `again`
+/// where no call comes. They interrupt after the step `barge`.
+fn scene(rate: u32, barge: Step, cut_at_barge: bool, again: bool) -> Caller {
+    let second = clip("paris_weather").at(rate);
+    // Just short of five seconds: the next frame of the microphone is the clip's.
+    let again = again.then(|| (second.clone(), Duration::from_millis(4_850), 2));
+    let once_heard = !cut_at_barge;
+    Caller::new([
+        Step::Say(clip("sea_story").at(rate)),
+        barge,
+        Step::Say(second),
+        Step::Cut { once_heard },
+        Step::Called { again },
+        Step::Return(json!({"celsius": 18, "sky": "clear"}).to_string()),
+        Step::Answered,
+        Step::Close,
+    ])
 }
 
 /// What the cell's session is set up with, on any provider.
@@ -91,105 +100,120 @@ pub fn setup_for_a_call(model: &str) -> LiveSetup {
     setup
 }
 
-// Reply (None for the person), item and content index, in first-seen order.
-/// What the scenario gave.
+/// What the scenario gave: the timeline of each session, and what is on none.
 #[derive(Debug, Default)]
 pub struct Told {
-    pub session: Option<String>,
-    pub model: String,
-    /// What the provider heard the person say.
-    pub heard: String,
-    parts: Vec<((Option<u64>, Option<String>, Option<u64>), String)>,
-    /// Each reply by its number: how it ended, the bytes of audio emitted
-    /// for it, and what it said.
-    pub replies: Vec<(u64, Option<ReplyStatus>, usize, String)>,
-    pub tool_calls: Vec<(String, String)>,
-    answered_calls: Vec<(u64, String)>,
-    queued_calls: Vec<(u64, String)>,
-    /// The provider reported the person speaking.
-    pub person_started: usize,
-    pub truncated: Option<Duration>,
-    /// The reply the provider said it cut.
-    pub truncated_of: Option<u64>,
-    /// On a call: the frames handed to the machine, and the chunks it placed.
+    /// The call's own, and the attached one's.
+    pub calls: Vec<Timeline>,
+    /// On a call: the frames of the track handed to the machine.
     pub handed: u64,
-    pub placed: u64,
     /// Chunks of the cut reply that came after the cut and were held back.
     pub held: u64,
-    /// The reason the provider gave when it ended the session itself.
-    pub ended: Option<String>,
-    /// The timeline of each session: the call's own, and the attached one's.
-    pub calls: Vec<Timeline>,
-    pub errors: Vec<String>,
 }
 
 impl Told {
-    fn reply(&mut self, reply: u64) -> &mut (u64, Option<ReplyStatus>, usize, String) {
-        if !self.replies.iter().any(|(number, ..)| *number == reply) {
-            self.replies.push((reply, None, 0, String::new()));
+    /// What the call's own session told.
+    fn events(&self) -> impl Iterator<Item = &LiveEvent<()>> {
+        let own = self.calls.first().into_iter().flat_map(|call| &call.0);
+        own.filter_map(|(_, fact)| match fact {
+            Fact::Told(event) => Some(event),
+            _ => None,
+        })
+    }
+
+    pub fn session(&self) -> Option<&str> {
+        self.events().find_map(|event| match event {
+            LiveEvent::Ready { session, .. } => session.as_deref(),
+            _ => None,
+        })
+    }
+
+    /// The words of `reply`, or of the person: a piece adds to its item's, and a
+    /// whole transcript replaces them.
+    fn words(&self, of: Option<u64>) -> String {
+        let mut parts: Vec<((&Option<String>, &Option<u64>), String)> = Vec::new();
+        for event in self.events() {
+            let (reply, key, text, done) = match event {
+                LiveEvent::Heard {
+                    item,
+                    content_index,
+                    text,
+                    done,
+                } => (None, (item, content_index), text, *done),
+                LiveEvent::Said {
+                    reply,
+                    item,
+                    content_index,
+                    text,
+                    done,
+                } => (Some(*reply), (item, content_index), text, *done),
+                _ => continue,
+            };
+            if reply != of {
+                continue;
+            }
+            match parts.iter_mut().find(|(at, _)| *at == key) {
+                Some((_, words)) if done => text.clone_into(words),
+                Some((_, words)) => words.push_str(text),
+                None => parts.push((key, text.clone())),
+            }
         }
-        let at = self
-            .replies
-            .iter()
-            .position(|(number, ..)| *number == reply);
-        &mut self.replies[at.expect("just pushed")]
+        parts.into_iter().map(|(_, words)| words).collect()
     }
 
-    /// A piece adds to its item's words; a whole transcript replaces them.
-    fn words(&mut self, key: (Option<u64>, Option<String>, Option<u64>), text: &str, done: bool) {
-        let reply = key.0;
-        match self.parts.iter_mut().find(|(at, _)| *at == key) {
-            Some((_, words)) if done => text.clone_into(words),
-            Some((_, words)) => words.push_str(text),
-            None => self.parts.push((key, text.to_owned())),
-        }
-        let transcript = self
-            .parts
-            .iter()
-            .filter(|(at, _)| at.0 == reply)
-            .map(|(_, words)| words.as_str())
-            .collect();
-        match reply {
-            Some(reply) => self.reply(reply).3 = transcript,
-            None => self.heard = transcript,
-        }
+    /// How each reply ended, in order.
+    fn ends(&self) -> Vec<(u64, ReplyStatus)> {
+        let ends = self.events().filter_map(|event| match event {
+            LiveEvent::ReplyEnded { reply, status, .. } => Some((*reply, status.clone())),
+            _ => None,
+        });
+        ends.collect()
     }
 
-    /// A chunk of `reply`'s audio was emitted.
-    fn audio(&mut self, reply: u64, bytes: usize) {
-        self.placed += 1;
-        self.reply(reply).2 += bytes;
-    }
-
-    /// `reply` began.
-    fn began(&mut self, reply: u64) {
-        let _row = self.reply(reply);
-    }
-
-    /// The reply that answered the tool's result: the last one said to its end.
-    pub fn answer(&self) -> Option<&(u64, Option<ReplyStatus>, usize, String)> {
-        let said = |reply: &&(u64, Option<ReplyStatus>, usize, String)| {
-            reply.1 == Some(ReplyStatus::Completed)
+    /// The chunks of audio told, of one reply or of all.
+    pub fn placed(&self, of: Option<u64>) -> u64 {
+        let chunk = |event: &&LiveEvent<()>| match event {
+            LiveEvent::Audio(chunk) => of.is_none_or(|reply| reply == chunk.reply),
+            _ => false,
         };
-        self.replies.iter().rev().find(said)
+        self.events().filter(chunk).count() as u64
+    }
+
+    /// How often the provider reported the person speaking.
+    pub fn person_started(&self) -> usize {
+        let started = |event: &&LiveEvent<()>| matches!(event, LiveEvent::PersonStarted { .. });
+        self.events().filter(started).count()
+    }
+
+    /// The reply the provider said it cut, and where.
+    pub fn truncated(&self) -> Option<(u64, Duration)> {
+        self.events().find_map(|event| match event {
+            LiveEvent::Truncated { reply, played } => Some((*reply, *played)),
+            _ => None,
+        })
+    }
+
+    /// The reason the provider gave when it ended the session itself.
+    pub fn ended(&self) -> Option<&str> {
+        self.events().find_map(|event| match event {
+            LiveEvent::Ended(reason) => Some(reason.as_str()),
+            _ => None,
+        })
     }
 }
 
-/// Run the scenario on `machine` over the cassette's links, and return what
+/// Run the [`scene`] on `machine` over the cassette's links, and return what
 /// the session told. `held` reads the machine's count of held-back audio.
 ///
-/// The microphone sends one frame every 100 ms from the moment the session
-/// is ready: the first clip, silence, the second clip once 800 ms of the
-/// first reply has come, then silence. The reply is cut when the provider
-/// reports the person, or, with `cut_at_barge`, when the second clip
-/// starts. The tool call is answered at once, and the session is closed when
-/// a reply after the tool's result was said to its end. The session's
-/// sockets are `backend`: the links' own, or ones made wrong on purpose.
+/// The microphone sends one frame every 100 ms from the moment the session is
+/// ready. The person interrupts after `barge`. The first reply is cut when the provider reports the person, or, with
+/// `cut_at_barge`, when the second question starts. The session's sockets are
+/// `backend`: the links' own, or ones made wrong on purpose.
 pub async fn two_turns_a_cut_and_a_tool<M>(
     machine: M,
     dial: <M::Link as Protocol>::Dial,
     (links, backend): (&Links, impl WebSocketClientExt),
-    cut_at_barge: bool,
+    (barge, cut_at_barge): (Step, bool),
     held: fn(&M) -> u64,
 ) -> Told
 where
@@ -204,188 +228,125 @@ where
         >,
 {
     let clock = links.clone();
-    let input_rate = machine.input_format().rate();
-    let factor = i32::try_from(input_rate / 8_000).expect("a small factor");
-    let frame = (input_rate as usize / 10) * 2;
-    let frames = |name: &str| -> VecDeque<Vec<u8>> {
-        let audio = upsampled(&clip(name), factor);
-        audio.chunks(frame).map(<[u8]>::to_vec).collect()
-    };
+    let rate = machine.input_format().rate();
+    let mut caller = scene(rate, barge, cut_at_barge, false);
     let mut session = LinkSession::open(machine, &Sockets::new(backend), dial);
-    let mut call = Timeline::default();
-    let mut told = Told::default();
-    let (mut microphone, mut next_frame) = (VecDeque::new(), None::<Duration>);
-    let (mut barged, mut cut, mut answered, mut closing) = (false, false, false, false);
-    let deadline = Duration::from_secs(90);
+    let mut next_frame = None::<Duration>;
     loop {
         // Turn the session until the microphone's next frame is due, or the
         // deadline is: a turn that never ends is bounded too.
         let turned = {
             let turn = pin!(session.turn(&clock));
-            let tick = pin!(clock.wait_until(next_frame.unwrap_or(deadline)));
+            let tick = pin!(clock.wait_until(next_frame.unwrap_or(DEADLINE)));
             // The frame that is due goes first: a turn that is ready too must not hold it back.
             match select(tick, turn).await {
                 Either::Left(((), _)) => None,
                 Either::Right((turned, _)) => Some(turned),
             }
         };
+        let now = clock.now();
         // A failure names its step only: the record command keeps this output.
-        assert!(clock.now() < deadline, "the scenario did not end");
-        let over = match turned {
-            Some(Ok(over)) => over.is_break(),
-            Some(Err(_)) => panic!("the session failed"),
-            None => {
-                let audio = microphone.pop_front().unwrap_or_else(|| vec![0; frame]);
-                let sent = session.media(clock.now(), LiveMedia::Audio(audio.into()));
-                assert!(sent.is_ok(), "a microphone frame was refused");
-                next_frame = next_frame.map(|at| at + FRAME);
-                false
-            }
-        };
+        assert!(now < DEADLINE, "the scenario did not end");
+        let over = turned.map(|turned| said(turned, "the session failed"));
+        if over.is_none() {
+            let frame = caller.microphone(now);
+            let frame = frame.unwrap_or_else(|| vec![0; rate as usize / 10]);
+            let audio: Vec<u8> = frame.into_iter().flat_map(i16::to_le_bytes).collect();
+            let sent = session.media(now, LiveMedia::Audio(audio.into()));
+            assert!(sent.is_ok(), "a microphone frame was refused");
+            next_frame = next_frame.map(|at| at + FRAME);
+        }
         // What the last turn told is read before the session is left.
         while let Some(event) = session.event() {
-            let (now, event) = (clock.now(), event.into_common());
-            call.told(now, event.clone());
-            let mut ask = |cmd| ask(&mut session, &mut call, now, cmd);
-            match event {
-                LiveEvent::Ready { session, model, .. } => {
-                    (told.session, told.model) = (session, model);
-                    microphone = frames("sea_story");
-                    next_frame = Some(now + FRAME);
+            let event = event.into_common();
+            if matches!(event, LiveEvent::Ready { .. }) {
+                next_frame = Some(now + FRAME);
+            }
+            caller.told(now, event);
+            while let Some(act) = caller.next(now) {
+                if let Some(command) = act.control() {
+                    ask(&mut session, &mut caller.timeline, now, command);
                 }
-                LiveEvent::Audio(chunk) => {
-                    let end = chunk.at + chunk.format.duration(chunk.data.len() as u64);
-                    told.audio(chunk.reply, chunk.data.len());
-                    if chunk.reply == 1 && end >= BARGE && !std::mem::replace(&mut barged, true) {
-                        microphone = frames("paris_weather");
-                        if cut_at_barge && !std::mem::replace(&mut cut, true) {
-                            ask(LiveControl::Cut {
-                                reply: 1,
-                                played: HEARD,
-                            });
-                        }
-                    }
-                }
-                LiveEvent::PersonStarted { .. } => {
-                    told.person_started += 1;
-                    if barged && !std::mem::replace(&mut cut, true) {
-                        ask(LiveControl::Cut {
-                            reply: 1,
-                            played: HEARD,
-                        });
-                    }
-                }
-                LiveEvent::ToolCall {
-                    reply,
-                    call,
-                    name,
-                    arguments,
-                } => {
-                    told.answered_calls.push((reply, call.clone()));
-                    told.tool_calls.push((name, arguments));
-                    let output = json!({"celsius": 18, "sky": "clear"}).to_string();
-                    ask(LiveControl::ToolResult {
-                        reply,
-                        call,
-                        output,
-                    });
-                    answered = true;
-                }
-                LiveEvent::ReplyEnded { reply, status, .. } => {
-                    let said = status == ReplyStatus::Completed && told.reply(reply).2 > 0;
-                    told.reply(reply).1 = Some(status);
-                    if answered && said && !std::mem::replace(&mut closing, true) {
-                        next_frame = None;
-                        ask(LiveControl::Close);
-                    }
-                }
-                LiveEvent::Heard {
-                    item,
-                    content_index,
-                    text,
-                    done,
-                } => told.words((None, item, content_index), &text, done),
-                LiveEvent::Said {
-                    reply,
-                    item,
-                    content_index,
-                    text,
-                    done,
-                } => told.words((Some(reply), item, content_index), &text, done),
-                LiveEvent::Truncated { played, reply } => {
-                    (told.truncated, told.truncated_of) = (Some(played), Some(reply));
-                }
-                LiveEvent::Error(error)
-                | LiveEvent::Refused { error, .. }
-                | LiveEvent::ToolCallEnded {
-                    end:
-                        CallEnd::Closed {
-                            why: CallClosed::Session(error),
-                            ..
-                        },
-                    ..
-                } => told.errors.push(error.to_string()),
-                LiveEvent::ToolCallEnded {
-                    reply,
-                    call,
-                    end: CallEnd::Queued,
-                } => told.queued_calls.push((reply, call)),
-                LiveEvent::ToolCallEnded { .. } => {}
-                LiveEvent::ReplyStarted { reply } => told.began(reply),
-                LiveEvent::Ended(reason) => told.ended = Some(reason),
-                LiveEvent::PersonStopped
-                | LiveEvent::PersonSaid { .. }
-                | LiveEvent::InputBacklog { .. }
-                | LiveEvent::NotTruncated { .. }
-                | LiveEvent::Accepted { .. }
-                | LiveEvent::Usage { .. }
-                | LiveEvent::Native(_)
-                | LiveEvent::Raw(_) => {}
             }
         }
-        if over {
-            call.over(clock.now(), None);
+        next_frame = next_frame.filter(|_| caller.listens());
+        if over == Some(true) {
+            caller.timeline.over(now, None);
             break;
         }
     }
-    told.calls.push(call);
-    told.held = held(session.machine());
-    told
+    Told {
+        calls: vec![caller.timeline],
+        handed: 0,
+        held: held(session.machine()),
+    }
 }
 
-/// What every provider's cell holds of the scenario.
+/// What every provider's cell holds of the scenario, beside the laws of any call.
 pub fn assert_two_turns_a_cut_and_a_tool(told: &Told) {
-    assert!(told.errors.is_empty(), "the provider told an error");
-    for (law, verdict) in told.calls.iter().flat_map(Timeline::judge) {
-        assert!(
-            !verdict.is_broken(),
-            "{}: {}: {verdict:?}",
-            law.id,
-            law.says
-        );
-    }
-    let first = told.replies.first().expect("a first reply");
+    assert_two_turns_a_cut_and_a_tool_but(told, &[]);
+}
+
+/// The same of a call that broke the laws `broken`, and no others. The cell says how
+/// the provider came to break them.
+pub fn assert_two_turns_a_cut_and_a_tool_but(told: &Told, broken: &[&str]) {
+    let judged = told.calls.iter().flat_map(Timeline::judge);
+    let found: Vec<_> = judged.filter(|(_, verdict)| verdict.is_broken()).collect();
+    let laws: Vec<_> = found.iter().map(|(law, _)| law.id).collect();
+    let why: Vec<_> = found.iter().map(|(law, why)| (law.says, why)).collect();
+    assert_eq!(laws, broken, "{why:?}");
+    let facts = || {
+        told.calls
+            .iter()
+            .flat_map(|call| &call.0)
+            .map(|(_, fact)| fact)
+    };
+    let count = |is: fn(&Fact) -> bool| facts().filter(|fact| is(fact)).count();
+    let refused = count(|fact| {
+        matches!(
+            fact,
+            Fact::Told(LiveEvent::Error(_) | LiveEvent::Refused { .. })
+        )
+    });
+    assert_eq!(refused, 0, "the provider told an error");
     assert_eq!(
-        (first.0, &first.1),
-        (1, &Some(ReplyStatus::Cut)),
+        count(|fact| matches!(fact, Fact::Asked(_, Asked::ToolResult(..)))),
+        1,
+        "one tool call was answered"
+    );
+    let queued = |fact: &Fact| {
+        matches!(
+            fact,
+            Fact::Told(LiveEvent::ToolCallEnded {
+                end: CallEnd::Queued,
+                ..
+            })
+        )
+    };
+    assert_eq!(count(queued), 1, "its answer was queued");
+    let ends = told.ends();
+    assert_eq!(
+        ends.first(),
+        Some(&(1, ReplyStatus::Cut)),
         "the first reply was cut"
     );
-    assert!(first.2 > 0, "some of it was heard before the cut");
-    assert_eq!(told.tool_calls.len(), 1, "one tool call");
-    assert_eq!(told.answered_calls.len(), 1);
-    assert_eq!(
-        told.queued_calls, told.answered_calls,
-        "one queued result for the answered call"
+    assert!(told.placed(Some(1)) > 0, "some of it came before the cut");
+    let answer = ends
+        .iter()
+        .rev()
+        .find(|(_, end)| *end == ReplyStatus::Completed);
+    let answer = answer.expect("a reply said to its end").0;
+    assert!(
+        answer > 1 && told.placed(Some(answer)) > 0,
+        "a later reply has audio"
     );
-    let answer = told.answer().expect("a reply said to its end");
-    assert!(answer.0 > 1 && answer.2 > 0, "a later reply has audio");
-    let said = answer.3.to_lowercase();
+    let said = told.words(Some(answer)).to_lowercase();
     assert!(
         said.contains("18") || said.contains("eighteen"),
         "the answer says what the tool gave"
     );
     assert!(
-        told.heard.to_lowercase().contains("paris"),
+        told.words(None).to_lowercase().contains("paris"),
         "the second question was heard"
     );
 }
@@ -683,30 +644,22 @@ where
     use std::task::Poll;
     const SAMPLES: usize = 160;
     let clock = links.clone();
-    let frames = |name: &str| -> VecDeque<Vec<u8>> {
-        let frames = clip(name);
-        let frames = frames.chunks(SAMPLES).map(|frame| Law::Mu.encode(frame));
-        frames.collect()
-    };
+    let mut caller = scene(8_000, CAME, cut_at_barge, true);
     let id = call.id;
     let mut control = LinkSession::new(machine, call.channel);
     let mut mic = LinkSession::new(Microphone, call.publish);
     let mut speaker = LinkSession::new(Speaker::default(), call.subscribe);
     let (mut attach, mut side) = (Some(attach), None::<LinkSession<S>>);
-    let (mut own, mut beside) = (Timeline::default(), Timeline::default());
-    let mut told = Told::default();
-    let (mut microphone, mut next_frame, mut sent) = (VecDeque::new(), None::<Duration>, 0_u64);
-    let (mut barged, mut cut, mut answered, mut closing) = (false, false, false, false);
-    let mut closed = false;
-    // Runs of silence since the second question ran out, and how often it was asked again.
-    let (mut unanswered, mut again) = (0_u32, 0_u32);
+    let (mut beside, mut handed) = (Timeline::default(), 0);
+    let (mut next_frame, mut sent) = (None::<Duration>, 0_u64);
+    // The scene closed the call, and the call's own session was told so.
+    let (mut closing, mut closed) = (false, false);
     // Which sessions are over: the channel's, the two tracks'.
     let mut over = [false; 3];
-    let deadline = Duration::from_secs(90);
     while over != [true; 3] {
         // A sent track that is over takes no frame: only the deadline is waited for then.
         let due = next_frame.filter(|_| !over[1]);
-        let mut tick = pin!(clock.wait_until(due.unwrap_or(deadline)));
+        let mut tick = pin!(clock.wait_until(due.unwrap_or(DEADLINE)));
         // The frame that is due goes first, then every session is polled:
         // while recording, whichever is polled drives the connection.
         let (events, heard) = std::future::poll_fn(|cx| {
@@ -753,19 +706,12 @@ where
         })
         .await;
         let now = clock.now();
-        assert!(now < deadline, "the scenario did not end");
+        assert!(now < DEADLINE, "the scenario did not end");
         if next_frame.is_some_and(|at| now >= at) && !over[1] {
-            unanswered = match barged && !answered && microphone.is_empty() {
-                true => unanswered + 1,
-                false => 0,
-            };
-            if unanswered > 50 && again < 2 {
-                (microphone, unanswered, again) = (frames("paris_weather"), 0, again + 1);
-            }
+            let frame = caller.microphone(now).unwrap_or_default();
+            let mut frames = frame.chunks(SAMPLES);
             for _ in 0..crate::peer::RUN {
-                let frame = microphone
-                    .pop_front()
-                    .unwrap_or_else(|| Law::Mu.encode(&[0; SAMPLES]));
+                let frame = Law::Mu.encode(frames.next().unwrap_or(&[0; SAMPLES]));
                 let asked = mic.command(now, Audio::new(Codec::Pcmu, sent, frame));
                 assert!(asked.is_ok(), "a microphone frame was refused");
                 sent += SAMPLES as u64;
@@ -781,163 +727,93 @@ where
                 .collect();
             let asked = control.media(now, LiveMedia::Track(pcm.into()));
             assert!(asked.is_ok(), "a track frame was refused");
-            told.handed += 1;
+            handed += 1;
         }
         // The attached session ends first, where there is one.
         if closing && side.is_none() && !std::mem::replace(&mut closed, true) {
-            ask(&mut control, &mut own, now, LiveControl::Close);
+            ask(&mut control, &mut caller.timeline, now, LiveControl::Close);
         }
         let placed_now: Vec<_> = std::iter::from_fn(|| control.event())
             .map(|event| (false, event.into_common()))
             .collect();
         for (attached, event) in events.into_iter().chain(placed_now) {
-            match attached {
-                true => beside.told(now, event.clone()),
-                false => own.told(now, event.clone()),
+            // One owner answers the tool: the attached session, once there is one.
+            let tool = matches!(event, LiveEvent::ToolCall { .. });
+            match (attached, tool && side.is_some()) {
+                (true, owns) => {
+                    if owns {
+                        caller.learns(now, &event);
+                    }
+                    beside.told(now, event);
+                }
+                (false, true) => caller.timeline.told(now, event),
+                (false, false) => {
+                    if matches!(event, LiveEvent::Ready { .. }) {
+                        next_frame = Some(now + FRAME);
+                        side = attach.take().and_then(|attach| attach(id.as_deref()));
+                    }
+                    caller.told(now, event);
+                }
             }
-            let mut ask_own = |cmd| ask(&mut control, &mut own, now, cmd);
-            match event {
-                LiveEvent::Ready { .. } if attached => {}
-                LiveEvent::Ready { session, model, .. } => {
-                    (told.session, told.model) = (session, model);
-                    microphone = frames("sea_story");
-                    next_frame = Some(now + FRAME);
-                    side = attach.take().and_then(|attach| attach(id.as_deref()));
-                }
-                LiveEvent::ToolCall {
-                    reply,
-                    call,
-                    name,
-                    arguments,
-                } => {
-                    let output = json!({"celsius": 18, "sky": "clear"}).to_string();
-                    let key = (reply, call.clone());
-                    // One owner answers: the attached session when there is one.
-                    match (&mut side, attached) {
-                        (Some(side), true) => {
-                            let result = LiveControl::ToolResult {
-                                reply,
-                                call,
-                                output,
-                            };
-                            ask(side, &mut beside, now, result);
-                        }
-                        (None, false) => ask_own(LiveControl::ToolResult {
-                            reply,
-                            call,
-                            output,
-                        }),
-                        _ => continue,
+            while let Some(act) = caller.next(now) {
+                closing |= act == Act::Close;
+                match (&mut side, &act) {
+                    (Some(side), Act::Return { .. } | Act::Close) => {
+                        let command = act.control().expect("a command");
+                        ask(side, &mut beside, now, command);
                     }
-                    told.answered_calls.push(key);
-                    told.tool_calls.push((name, arguments));
-                    answered = true;
-                }
-                LiveEvent::Error(error)
-                | LiveEvent::Refused { error, .. }
-                | LiveEvent::ToolCallEnded {
-                    end:
-                        CallEnd::Closed {
-                            why: CallClosed::Session(error),
-                            ..
-                        },
-                    ..
-                } => told.errors.push(error.to_string()),
-                LiveEvent::ToolCallEnded {
-                    reply,
-                    call,
-                    end: CallEnd::Queued,
-                } => told.queued_calls.push((reply, call)),
-                LiveEvent::ToolCallEnded { .. } => {}
-                // The attached session is told what the call's is: it is counted once.
-                _ if attached => {}
-                LiveEvent::Audio(chunk) => {
-                    let end = chunk.at + chunk.format.duration(chunk.data.len() as u64);
-                    told.audio(chunk.reply, chunk.data.len());
-                    if chunk.reply == 1 && end >= BARGE && !std::mem::replace(&mut barged, true) {
-                        microphone = frames("paris_weather");
-                        if cut_at_barge && !std::mem::replace(&mut cut, true) {
-                            ask_own(LiveControl::Cut {
-                                reply: 1,
-                                played: HEARD,
-                            });
+                    // The call's own session is closed above.
+                    (None, Act::Close) => {}
+                    _ => {
+                        if let Some(command) = act.control() {
+                            ask(&mut control, &mut caller.timeline, now, command);
                         }
                     }
                 }
-                LiveEvent::PersonStarted { .. } => {
-                    told.person_started += 1;
-                    if barged && !std::mem::replace(&mut cut, true) {
-                        ask_own(LiveControl::Cut {
-                            reply: 1,
-                            played: HEARD,
-                        });
-                    }
-                }
-                LiveEvent::ReplyEnded { reply, status, .. } => {
-                    let said = status == ReplyStatus::Completed && told.reply(reply).2 > 0;
-                    told.reply(reply).1 = Some(status);
-                    if answered && said && !std::mem::replace(&mut closing, true) {
-                        next_frame = None;
-                        if let Some(side) = &mut side {
-                            ask(side, &mut beside, now, LiveControl::Close);
-                        }
-                    }
-                }
-                LiveEvent::Heard {
-                    item,
-                    content_index,
-                    text,
-                    done,
-                } => told.words((None, item, content_index), &text, done),
-                LiveEvent::Said {
-                    reply,
-                    item,
-                    content_index,
-                    text,
-                    done,
-                } => told.words((Some(reply), item, content_index), &text, done),
-                LiveEvent::Truncated { played, reply } => {
-                    (told.truncated, told.truncated_of) = (Some(played), Some(reply));
-                }
-                LiveEvent::ReplyStarted { reply } => told.began(reply),
-                LiveEvent::Ended(reason) => told.ended = Some(reason),
-                LiveEvent::PersonStopped
-                | LiveEvent::PersonSaid { .. }
-                | LiveEvent::InputBacklog { .. }
-                | LiveEvent::NotTruncated { .. }
-                | LiveEvent::Accepted { .. }
-                | LiveEvent::Usage { .. }
-                | LiveEvent::Native(_)
-                | LiveEvent::Raw(_) => {}
             }
+            next_frame = next_frame.filter(|_| caller.listens());
         }
     }
-    for mut call in [own, beside] {
-        if !call.0.is_empty() {
-            call.over(clock.now(), None);
-            told.calls.push(call);
-        }
+    let mut calls = vec![caller.timeline, beside];
+    calls.retain(|call| !call.0.is_empty());
+    for call in &mut calls {
+        call.over(clock.now(), None);
     }
-    told.held = held(control.machine());
-    told
+    Told {
+        calls,
+        handed,
+        held: held(control.machine()),
+    }
 }
 
+/// Words that come late replace those of their own reply, item and part, and no others.
 #[test]
 fn a_late_final_replaces_only_its_own_reply_item_and_part() {
-    let mut told = Told::default();
-    let item = || Some("a".to_owned());
-    told.words((Some(1), item(), Some(0)), "he", false);
-    told.words((Some(1), item(), Some(0)), "lo", false);
-    told.words((Some(1), item(), Some(1)), "!", false);
-    told.words((Some(1), Some("b".into()), Some(0)), " Bye", false);
-    assert_eq!(told.reply(1).3, "helo! Bye");
-    told.reply(1).1 = Some(ReplyStatus::Completed);
-    told.words((Some(2), item(), Some(0)), "next", false);
+    let mut call = Timeline::default();
+    let mut says = |reply, item: &str, part, text: &str, done| {
+        let event = LiveEvent::Said {
+            reply,
+            item: Some(item.to_owned()),
+            content_index: Some(part),
+            text: text.to_owned(),
+            done,
+        };
+        call.told(Duration::ZERO, event);
+        let calls = vec![call.clone()];
+        let told = Told {
+            calls,
+            ..Told::default()
+        };
+        (told.words(Some(1)), told.words(Some(2)))
+    };
+    says(1, "a", 0, "he", false);
+    says(1, "a", 0, "lo", false);
+    says(1, "a", 1, "!", false);
+    assert_eq!(says(1, "b", 0, " Bye", false).0, "helo! Bye");
+    says(2, "a", 0, "next", false);
     for _ in 0..2 {
-        told.words((Some(1), item(), Some(0)), "hello", true);
-        assert_eq!(told.reply(1).3, "hello! Bye");
+        assert_eq!(says(1, "a", 0, "hello", true).0, "hello! Bye");
     }
-    told.words((Some(1), item(), Some(1)), "", true);
-    assert_eq!(told.reply(1).3, "hello Bye");
-    assert_eq!(told.reply(2).3, "next");
+    let (first, second) = says(1, "a", 1, "", true);
+    assert_eq!((first.as_str(), second.as_str()), ("hello Bye", "next"));
 }
