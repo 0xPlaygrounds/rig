@@ -334,7 +334,7 @@ impl Model {
             };
             // What the call broke says more than which frame the fake missed.
             played.with_context(|| {
-                let broken: Vec<_> = call.broken().collect();
+                let broken: Vec<_> = call.broken.clone();
                 format!("the call broke {broken:?}")
             })?;
             anyhow::Ok(call)

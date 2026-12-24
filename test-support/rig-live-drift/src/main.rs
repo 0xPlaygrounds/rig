@@ -14,11 +14,14 @@ use rig_live_drift::compare::{ALWAYS, Drift, Shown, drift, varied};
 use rig_live_drift::known::known;
 use rig_live_drift::plants::PLANTS;
 use rig_live_drift::providers::{MODELS, Model};
+use rig_live_drift::{show, versions};
 use rig_live_fakes::calls::Scene;
 use tokio::sync::Semaphore;
 
 const USAGE: &str = "\
 usage: cargo run -p rig-live-drift -- [options]
+       cargo run -p rig-live-drift -- show FILE...
+       cargo run -p rig-live-drift -- compare DIR DIR
 
 Plays short calls with the fakes of rig-live-fakes and with the real providers,
 and fails where they differ. It needs OPENAI_API_KEY and GEMINI_API_KEY, and
@@ -32,7 +35,11 @@ costs money.
   --replay DIR    read the calls an earlier run left in DIR, and make none
 
 A run that leaves out a model or a scene never passes: it exits with 2 where it
-finds nothing wrong. Anything wrong exits with 1.";
+finds nothing wrong. Anything wrong exits with 1.
+
+show prints calls as people read them. compare tells whether the calls a second
+version of Rig left in its DIR went better or worse than those of the first, or
+whether that may be luck. Neither makes a call.";
 
 struct Options {
     cap: f64,
@@ -94,6 +101,26 @@ fn options() -> Result<Option<Options>> {
         options.scenes = Scene::ALL.to_vec();
     }
     Ok(Some(options))
+}
+
+/// `show FILE...` and `compare DIR DIR`, which make no calls. `None` is neither.
+fn read_only(args: &[String]) -> Option<Result<String>> {
+    match args {
+        [show, files @ ..] if show == "show" && !files.is_empty() => {
+            let shown = files.iter().map(|file| {
+                let text = std::fs::read_to_string(file).with_context(|| file.clone())?;
+                let call = Call::from_text(&text).with_context(|| file.clone())?;
+                Ok(format!("{file}\n{}", show::show(&call)))
+            });
+            let shown: Result<Vec<_>> = shown.collect();
+            Some(shown.map(|shown| shown.join("\n")))
+        }
+        [compare, a, b] if compare == "compare" => Some((|| {
+            let (a, b) = (versions::read(a.as_ref())?, versions::read(b.as_ref())?);
+            Ok(versions::versions(&a, &b))
+        })()),
+        _ => None,
+    }
 }
 
 /// What the calls may cost and have cost, in US dollars, by the clock and the rate of
@@ -174,7 +201,10 @@ async fn calls(
             std::fs::write(file(run), call.to_text())?;
             call
         };
-        let broken = call.broken().map(|law| format!("call {run} broke {law}"));
+        let broken = call
+            .broken
+            .iter()
+            .map(|law| format!("call {run} broke {law}"));
         calls.wrong.extend(broken);
         match &call.invalid {
             Some(why) => calls.void.push(format!("call {run} tests nothing: {why}")),
@@ -215,7 +245,7 @@ async fn check(
         failed = true;
         write!(text, "\n  the fake tests nothing: {why}")?;
     }
-    for law in fake.broken() {
+    for law in &fake.broken {
         failed = true;
         write!(text, "\n  the fake broke {law}")?;
     }
@@ -324,6 +354,18 @@ async fn run(options: &Options) -> Result<bool> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    match read_only(&args) {
+        Some(Ok(text)) => {
+            println!("{text}");
+            return ExitCode::SUCCESS;
+        }
+        Some(Err(error)) => {
+            eprintln!("error: {error:#}");
+            return ExitCode::FAILURE;
+        }
+        None => {}
+    }
     let options = match options() {
         Ok(Some(options)) => options,
         Ok(None) => {

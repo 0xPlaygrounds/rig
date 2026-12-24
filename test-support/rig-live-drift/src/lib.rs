@@ -8,3 +8,5 @@ pub mod compare;
 pub mod known;
 pub mod plants;
 pub mod providers;
+pub mod show;
+pub mod versions;

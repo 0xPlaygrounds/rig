@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use futures::future::{Either, select};
 use rig_core::http_client::{NoBody, Request};
-use rig_core::kit::call::{Asked, Fact, Timeline};
+use rig_core::kit::call::{Asked, Fact, Timeline, Verdict};
 use rig_core::link::socket::Sockets;
 use rig_core::link::{Ordered, Protocol};
 use rig_core::live::{
@@ -179,8 +179,10 @@ pub enum Entry {
 /// What happened in one call, in order.
 #[derive(Clone, Debug, Default)]
 pub struct Call {
-    pub trace: Vec<Entry>,
+    pub trace: Vec<(Duration, Entry)>,
     pub timeline: Timeline,
+    /// The laws of a live call it broke, with the fact that broke each.
+    pub broken: Vec<String>,
     /// The code the provider closed the socket with.
     pub closed: Option<u64>,
     /// How long it lasted.
@@ -201,13 +203,22 @@ pub struct Subject<M: Voice> {
     pub refusals: Vec<(&'static str, LiveControl<M::NativeControl>)>,
 }
 
+/// The trace so far. An observer has no clock: what it saw gets its time from
+/// [`Recorder::stamp`].
 #[derive(Default)]
-struct Recorder(Mutex<Vec<Entry>>);
+struct Recorder(Mutex<(Vec<(Duration, Entry)>, Vec<Entry>)>);
 
 impl Recorder {
     fn push(&self, entry: Entry) {
         let mut trace = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        trace.push(entry);
+        trace.1.push(entry);
+    }
+
+    /// What came since the last stamp came at `now`.
+    fn stamp(&self, now: Duration) {
+        let mut trace = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (stamped, fresh) = &mut *trace;
+        stamped.extend(fresh.drain(..).map(|entry| (now, entry)));
     }
 }
 
@@ -283,6 +294,7 @@ where
     let mut marks = None::<Activity>;
     act("dials");
     let ended = loop {
+        recorder.stamp(clock.now());
         let turned = {
             let turn = std::pin::pin!(session.turn(clock));
             let tick = std::pin::pin!(clock.wait_until(next_frame.unwrap_or(LONGEST)));
@@ -292,6 +304,7 @@ where
             }
         };
         let now = clock.now();
+        recorder.stamp(now);
         if now >= LONGEST {
             caller.hangs_up(now);
             break Err(format!("nothing ended it, at {:?}", caller.step()));
@@ -360,58 +373,70 @@ where
         next_frame = next_frame.filter(|_| caller.listens());
     };
     call.lasted = clock.now();
-    call.trace = std::mem::take(&mut *recorder.0.lock().unwrap_or_else(PoisonError::into_inner));
+    recorder.stamp(call.lasted);
+    let mut trace = recorder.0.lock().unwrap_or_else(PoisonError::into_inner);
+    call.trace = std::mem::take(&mut trace.0);
     call.invalid = match (ended, caller.step()) {
         (Err(why), _) => Some(why),
         (Ok(()), Some(step)) => Some(format!("the session ended before {step:?}")),
         (Ok(()), None) => None,
     };
+    call.broken = broken(&caller.timeline);
     call.timeline = caller.timeline;
     Ok(call)
 }
 
-impl Call {
-    /// The laws of a live call it broke, with the fact that broke each.
-    pub fn broken(&self) -> impl Iterator<Item = String> + '_ {
-        self.timeline
-            .judge()
-            .filter_map(|(law, verdict)| match verdict {
-                rig_core::kit::call::Verdict::Broken(at, why) => {
-                    let fact: Option<&(Duration, Fact)> = self.timeline.0.get(at);
-                    Some(format!("{}: {why}, at {fact:?}", law.id))
-                }
-                _ => None,
-            })
-    }
+/// The laws of a live call `timeline` breaks, with the fact that broke each.
+fn broken(timeline: &Timeline) -> Vec<String> {
+    let judged = timeline.judge().filter_map(|(law, verdict)| match verdict {
+        Verdict::Broken(at, why) => {
+            let fact: Option<&(Duration, Fact)> = timeline.0.get(at);
+            Some(format!("{}: {why}, at {fact:?}", law.id))
+        }
+        _ => None,
+    });
+    judged.collect()
 }
 
-/// A call as lines of text, one an entry, and back.
+/// A call as lines of text, one an entry after its millisecond, and back.
 impl Call {
     /// The text [`Call::from_text`] reads. Its timeline is left out.
     #[must_use]
     pub fn to_text(&self) -> String {
-        let lines = self.trace.iter().map(|entry| match entry {
-            Entry::Act(act) => format!("# {act}\n"),
-            Entry::Sent(frame) => format!("> {frame}\n"),
-            Entry::Got(frame) => format!("< {frame}\n"),
+        let lines = self.trace.iter().map(|(at, entry)| {
+            let at = at.as_millis();
+            match entry {
+                Entry::Act(act) => format!("{at} # {act}\n"),
+                Entry::Sent(frame) => format!("{at} > {frame}\n"),
+                Entry::Got(frame) => format!("{at} < {frame}\n"),
+            }
         });
+        let broken = self.broken.iter().map(|law| format!("broke {law}\n"));
         let closed = self.closed.map(|code| format!("closed {code}\n"));
         let invalid = self.invalid.as_ref().map(|why| format!("invalid {why}\n"));
-        lines.chain(closed).chain(invalid).collect()
+        lines.chain(closed).chain(broken).chain(invalid).collect()
     }
 
-    /// The call `text` describes.
+    /// The call `text` describes. An entry without a time came with the one before it.
     ///
     /// # Errors
     /// When a line is none that [`Call::to_text`] writes.
     pub fn from_text(text: &str) -> Result<Self> {
-        let mut call = Self::default();
+        let (mut call, mut at) = (Self::default(), Duration::ZERO);
         for line in text.lines() {
-            match line.split_once(' ') {
-                Some(("#", act)) => call.trace.push(Entry::Act(act.to_owned())),
-                Some((">", frame)) => call.trace.push(Entry::Sent(serde_json::from_str(frame)?)),
-                Some(("<", frame)) => call.trace.push(Entry::Got(serde_json::from_str(frame)?)),
+            let timed = line.split_once(' ');
+            let timed = timed.and_then(|(at, rest)| Some((at.parse().ok()?, rest)));
+            let entry = timed.map_or(line, |(ms, rest)| {
+                at = Duration::from_millis(ms);
+                rest
+            });
+            let mut push = |entry| call.trace.push((at, entry));
+            match entry.split_once(' ') {
+                Some(("#", act)) => push(Entry::Act(act.to_owned())),
+                Some((">", frame)) => push(Entry::Sent(serde_json::from_str(frame)?)),
+                Some(("<", frame)) => push(Entry::Got(serde_json::from_str(frame)?)),
                 Some(("closed", code)) => call.closed = Some(code.parse()?),
+                Some(("broke", law)) => call.broken.push(law.to_owned()),
                 Some(("invalid", why)) => call.invalid = Some(why.to_owned()),
                 _ => bail!("a call has no line {line:?}"),
             }

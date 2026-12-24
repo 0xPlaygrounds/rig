@@ -6,8 +6,8 @@ Checks the fakes of [`rig-live-fakes`](../rig-live-fakes) against the real provi
 OPENAI_API_KEY=… GEMINI_API_KEY=… cargo run -p rig-live-drift
 ```
 
-One application plays twelve short calls (`Scene` in `rig-live-fakes/src/calls.rs`: questions, interruptions, tools, refused commands, a hangup
-and a model that does not exist) through Rig's own machines. Its other side is a fake of
+One application plays twelve short calls (`Scene` in `rig-live-fakes/src/calls.rs`: questions, interruptions, tools,
+refused commands, a hangup and a model that does not exist) through Rig's own machines. Its other side is a fake of
 `rig_live_fakes::calls`, and then the provider itself, several times. The check fails where:
 
 - the fake lacks something every real call showed, or shows something none did: a kind of event after an act of
@@ -26,8 +26,16 @@ It makes real calls, so nothing else runs it: `cargo test` and CI only play the 
 can cost, by the clock and a high estimate of each model's rate. `--replay DIR` compares the calls of an
 earlier run again and makes none. `--help` tells the rest.
 
+Two commands read calls and make none:
+
+- `show FILE...` prints a call as people read it: who said what, and what happened when.
+- `compare DIR DIR` puts the calls of two versions of Rig side by side. It gives `k of n` with a 95% interval for
+  each case, what went wrong in each call, and whether the difference is more than luck, however many cases are
+  looked at. Make both sets at the same time, one with each version, and with enough `--runs`: 5 against 5 only
+  shows a difference of all to none, and telling 90% from 80% takes about 200 of each.
+
 When it finds drift, the provider is right. Change `rig-live-fakes/src/calls.rs`, and replay. Where Rig itself does
 the wrong thing on the changed fake, that is a bug in Rig.
 
-`clips/` is synthetic speech (OpenAI `gpt-4o-mini-tts`, voice `cedar`, 16 kHz), of the three questions named in
+`clips/` is synthetic speech (OpenAI `gpt-4o-mini-tts`, voice `cedar`, 16 kHz), of the questions named in
 `src/call.rs`. No recording of a person belongs there.

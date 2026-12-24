@@ -62,7 +62,7 @@ impl Shown {
     pub fn of(call: &Call) -> Self {
         let (mut shown, mut act) = (Self::default(), String::new());
         let (mut ours, mut theirs) = (BTreeSet::new(), BTreeSet::new());
-        for (at, entry) in call.trace.iter().enumerate() {
+        for (at, entry) in call.trace.iter().map(|(_, entry)| entry).enumerate() {
             let frame = match entry {
                 Entry::Act(what) => {
                     act.clone_from(what);
@@ -179,7 +179,7 @@ fn leaves(value: &Value, path: &str, see: &mut impl FnMut(&str, &str, &Value)) {
 }
 
 /// The events of a frame by kind: its `type`, or each part of an untyped frame.
-fn events(frame: &Value) -> Vec<(String, &Value)> {
+pub(crate) fn events(frame: &Value) -> Vec<(String, &Value)> {
     if let Some(kind) = frame.get("type").and_then(Value::as_str) {
         return vec![(kind.to_owned(), frame)];
     }
