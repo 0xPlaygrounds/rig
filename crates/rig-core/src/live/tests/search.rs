@@ -509,6 +509,10 @@ struct GptLivePeer {
     common: Common,
     /// The ticks of silence the client heard since the last sound.
     quiet: u32,
+    /// The model said a word since the person last began or stopped.
+    says: bool,
+    /// Ticks until it draws breath.
+    breath: Option<u8>,
 }
 
 impl Peer for GptLivePeer {
@@ -529,6 +533,7 @@ impl Peer for GptLivePeer {
     }
 
     fn hears(&mut self, speaks: bool, asked: Option<u8>) {
+        self.says = false;
         if speaks {
             if let Some(answer) = self.common.answer.take()
                 && answer.waits > 0
@@ -538,6 +543,7 @@ impl Peer for GptLivePeer {
             self.common.turn = Turn::Speaks;
         } else {
             self.common.turn = Turn::Asked(self.common.now);
+            self.breath = Some(2);
             if let Some(calls) = asked {
                 self.common.asked.push(("the person".into(), calls));
             }
@@ -561,6 +567,10 @@ impl Peer for GptLivePeer {
     fn tick(&mut self) {
         if self.common.answer.is_none() && !self.common.speaks && !self.common.asked.is_empty() {
             self.common.answers();
+            // Long enough for a pause after the breath.
+            if let Some(answer) = &mut self.common.answer {
+                answer.waits = 9;
+            }
         }
         let mut speaks = false;
         if let Some(answer) = &mut self.common.answer {
@@ -569,6 +579,9 @@ impl Peer for GptLivePeer {
             } else if answer.sounds > 0 {
                 answer.sounds -= 1;
                 speaks = true;
+                self.common
+                    .says
+                    .push(json!({"type": "session.output_transcript.delta", "delta": " word"}));
             } else {
                 for _ in 0..answer.calls {
                     let id = self.common.name("call");
@@ -580,7 +593,14 @@ impl Peer for GptLivePeer {
                 self.common.answer = None;
             }
         }
-        let delta = encode(&[u8::from(speaks); 4_800]);
+        let breath = self.breath.as_mut().is_some_and(|ticks| {
+            *ticks = ticks.saturating_sub(1);
+            *ticks == 0
+        });
+        if breath {
+            self.breath = None;
+        }
+        let delta = encode(&[u8::from(speaks || breath); 4_800]);
         self.common
             .says
             .push(json!({"type": "session.output_audio.delta", "delta": delta}));
@@ -590,13 +610,14 @@ impl Peer for GptLivePeer {
         if is(event, "session.delegation.created") && self.common.turn != Turn::Speaks {
             self.common.turn = Turn::Free;
         }
+        self.says |= is(event, "session.output_transcript.delta");
         if !is(event, "session.output_audio.delta") {
             return;
         }
         let speaks = text(event, "/delta") != encode(&[0; 4_800]);
         self.quiet = if speaks { 0 } else { self.quiet + 1 };
         match self.common.turn {
-            Turn::Asked(_) if speaks => self.common.turn = Turn::Answered,
+            Turn::Asked(_) if speaks && self.says => self.common.turn = Turn::Answered,
             Turn::Answered if self.quiet >= 5 => self.common.turn = Turn::Free,
             _ => {}
         }

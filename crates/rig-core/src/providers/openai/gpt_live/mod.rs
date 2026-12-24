@@ -351,6 +351,10 @@ pub struct GptLive<W = LiveSocket> {
     /// What the person said, where the app marks their speech: this wire tells nothing
     /// of it in time.
     floor: Floor,
+    /// Whether the model sounded since they last began or stopped, and whether it said a
+    /// word. It breathes before it answers, and that is no answer.
+    sounds: bool,
+    says: bool,
     /// When the provider's last event is due, once a close was sent.
     closing: Option<Duration>,
     /// How long the provider may send nothing after it was sent sound.
@@ -591,6 +595,8 @@ impl<W: LiveWire> GptLive<W> {
             heard_to_ms: None,
             substantive_fired: false,
             floor: Floor::default(),
+            sounds: false,
+            says: false,
             closing: None,
             silent_timeout: None,
             silent: None,
@@ -1123,6 +1129,10 @@ impl<W: LiveWire> GptLive<W> {
                     return Ok(ControlFlow::Continue(()));
                 }
                 let reply = self.speaking(self.speech.heard, out)?;
+                self.says = true;
+                if self.sounds {
+                    self.floor.answers();
+                }
                 let from = &mut self.speech.said_from_ms;
                 *from = from.or(event.start_ms.0);
                 out.emit(LiveEvent::said_delta(reply, caption.text))?;
@@ -2054,7 +2064,10 @@ impl<W: LiveWire> GptLive<W> {
             }
         };
         if !silent {
-            self.floor.answers();
+            self.sounds = true;
+            if self.says {
+                self.floor.answers();
+            }
         } else if self.replies.format.duration(self.speech.quiet) >= CUT_PAUSE {
             self.floor.said();
             self.give(out)?;
@@ -2232,6 +2245,12 @@ impl<W: LiveWire> GptLive<W> {
                 return Ok(());
             }
             Media(LiveMedia::Activity(activity)) => {
+                if matches!(
+                    activity,
+                    Activity::Started | Activity::Ended | Activity::EndedAt(_)
+                ) {
+                    (self.sounds, self.says) = (false, false);
+                }
                 match activity {
                     Activity::Started => self.floor.speaks(now),
                     Activity::Ended | Activity::EndedAt(_) => self.floor.stopped(now),

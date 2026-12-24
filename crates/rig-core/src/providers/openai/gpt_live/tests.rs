@@ -5261,6 +5261,10 @@ fn a_result_waits_for_the_answer_where_the_app_marks_speech() {
     bench.read(frames(1, 2).chain(frames(0, 6)));
     assert_eq!(given(&bench), 0);
     mark(&mut bench, Activity::Ended);
+    // It breathes, and then it answers.
+    bench.read(frames(1, 1).chain(frames(0, 9)));
+    assert_eq!(given(&bench), 0, "a breath is no answer");
+    bench.read([json!({"type":"session.output_transcript.delta","delta":"Paris"})]);
     bench.read(
         frames(1, 2)
             .chain(frames(0, 3))
