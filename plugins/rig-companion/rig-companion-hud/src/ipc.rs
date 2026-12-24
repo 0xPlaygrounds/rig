@@ -112,14 +112,11 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
     }
 }
 
-/// A sequenced message, or a line we could not use.
-pub type Inbound = Frame<PluginToHud>;
-
 #[derive(Default)]
-struct Inbox(Mutex<VecDeque<Inbound>>);
+struct Inbox(Mutex<VecDeque<Frame<PluginToHud>>>);
 
 impl Inbox {
-    fn push(&self, frame: Inbound) {
+    fn push(&self, frame: Frame<PluginToHud>) {
         let mut q = self.0.lock().unwrap_or_else(|e| e.into_inner());
         // Only these three may be coalesced (contract, section 3).
         if let PluginToHud::State { .. } | PluginToHud::Roster { .. } | PluginToHud::MoveTo { .. } =
@@ -139,7 +136,7 @@ pub struct Link {
 }
 
 impl Link {
-    pub fn drain(&self) -> VecDeque<Inbound> {
+    pub fn drain(&self) -> VecDeque<Frame<PluginToHud>> {
         std::mem::take(&mut *self.inbox.0.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
@@ -203,7 +200,7 @@ fn read_loop(
         if line.trim().is_empty() {
             continue;
         }
-        let frame: Inbound = match serde_json::from_str(&line) {
+        let frame: Frame<PluginToHud> = match serde_json::from_str(&line) {
             Ok(frame) => frame,
             Err(e) => {
                 let seq = serde_json::from_str::<serde_json::Value>(&line)

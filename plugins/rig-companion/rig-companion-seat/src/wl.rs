@@ -129,7 +129,7 @@ impl Raster {
 #[derive(Default)]
 struct Capture {
     /// Whose events these are: an abandoned frame's may still arrive.
-    of: Option<Frame>,
+    of: Option<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1>,
     buffer: Option<(wl_shm::Format, u32, u32, u32)>,
     y_invert: bool,
     done: bool,
@@ -137,17 +137,13 @@ struct Capture {
     failed: bool,
 }
 
-type Frame = zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1;
-type VkbdManager = zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1;
-type VptrManager = zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
-
 #[derive(Default)]
 struct State {
     shm: Option<wl_shm::WlShm>,
     seat: Option<wl_seat::WlSeat>,
     outputs: HashMap<u32, (wl_output::WlOutput, Option<String>)>,
-    vkbd: Option<VkbdManager>,
-    vptr: Option<VptrManager>,
+    vkbd: Option<zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1>,
+    vptr: Option<zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1>,
     screencopy: Option<zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1>,
     shortcuts: Option<hyprland_global_shortcuts_manager_v1::HyprlandGlobalShortcutsManagerV1>,
     pressed: Vec<u64>,
@@ -159,9 +155,9 @@ delegate_noop!(State: ignore wl_shm::WlShm);
 delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(State: ignore wl_buffer::WlBuffer);
 delegate_noop!(State: ignore wl_seat::WlSeat);
-delegate_noop!(State: ignore VkbdManager);
+delegate_noop!(State: ignore zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1);
 delegate_noop!(State: ignore zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1);
-delegate_noop!(State: ignore VptrManager);
+delegate_noop!(State: ignore zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1);
 delegate_noop!(State: ignore zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1);
 delegate_noop!(State: ignore zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1);
 delegate_noop!(State: ignore hyprland_global_shortcuts_manager_v1::HyprlandGlobalShortcutsManagerV1);
@@ -261,7 +257,7 @@ impl Dispatch<hyprland_global_shortcut_v1::HyprlandGlobalShortcutV1, ()> for Sta
 impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, ()> for State {
     fn event(
         state: &mut Self,
-        frame: &Frame,
+        frame: &zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
         event: zwlr_screencopy_frame_v1::Event,
         (): &(),
         _: &Connection,
@@ -292,7 +288,7 @@ impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, ()> for State {
 
 /// A capture on its way. Dropping it gives it up.
 pub struct Copying {
-    frame: Frame,
+    frame: zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
     into: Option<Memory>,
 }
 

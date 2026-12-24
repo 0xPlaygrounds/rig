@@ -93,14 +93,12 @@ impl<T> Drop for Errand<T> {
     }
 }
 
-type Work = Box<dyn FnOnce(&mut dyn Accessibility) + Send>;
-
 /// The accessibility tree on a thread of its own, taking one errand at a time.
-pub struct Worker(Sender<Work>);
+pub struct Worker(Sender<Box<dyn FnOnce(&mut dyn Accessibility) + Send>>);
 
 impl Worker {
     pub fn new(mut a11y: Box<dyn Accessibility>) -> Self {
-        let (work, errands) = channel::<Work>();
+        let (work, errands) = channel::<Box<dyn FnOnce(&mut dyn Accessibility) + Send>>();
         let _ = std::thread::Builder::new()
             .name("accessibility".to_owned())
             .spawn(move || errands.into_iter().for_each(|work| work(&mut *a11y)));
@@ -133,16 +131,13 @@ pub enum FocusField {
     Unseen,
 }
 
-/// A refusal with its reason.
-pub type Refusal = (RefusalCode, String);
-
 /// The accessibility tree, or a stand-in for it.
 pub trait Accessibility: Send {
     /// The interactive elements of `windows`, within `limit`.
     fn elements(&mut self, windows: &[Window], limit: Duration, leash: &Leash) -> Result<Vec<Target>, String>;
     /// Whether the element is still what was observed, then acts on it, unless the leash was
     /// pulled by then.
-    fn act(&mut self, target: &Target, verb: &Verb, leash: &Leash) -> Result<(), Refusal>;
+    fn act(&mut self, target: &Target, verb: &Verb, leash: &Leash) -> Result<(), (RefusalCode, String)>;
     /// What the focused client's focus is on.
     fn focus(&mut self, client: &ClientSnap, leash: &Leash) -> FocusField;
 }
@@ -408,7 +403,7 @@ impl Accessibility for Atspi {
         Ok(targets)
     }
 
-    fn act(&mut self, target: &Target, verb: &Verb, leash: &Leash) -> Result<(), Refusal> {
+    fn act(&mut self, target: &Target, verb: &Verb, leash: &Leash) -> Result<(), (RefusalCode, String)> {
         let gone = |what: String| (RefusalCode::StaleGeneration, what);
         let bus = self.bus().map_err(gone)?;
         let node = Node {
@@ -566,7 +561,7 @@ impl Accessibility for Scripted {
             .collect())
     }
 
-    fn act(&mut self, target: &Target, verb: &Verb, leash: &Leash) -> Result<(), Refusal> {
+    fn act(&mut self, target: &Target, verb: &Verb, leash: &Leash) -> Result<(), (RefusalCode, String)> {
         use std::io::Write as _;
         let text = std::fs::read(&self.0).unwrap_or_default();
         let now: Vec<Element> = serde_json::from_slice(&text).unwrap_or_default();

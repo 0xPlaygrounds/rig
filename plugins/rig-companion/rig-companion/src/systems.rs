@@ -13,7 +13,7 @@ use rig_harness::rig_core::conversation::Conversation as History;
 use rig_harness::rig_core::message::{Message as ChatMessage, ToolResultContent};
 
 use crate::args::{ActArgs, ModeArgs};
-use crate::confirm::{self, Confirm, Questions};
+use crate::confirm::{self, Confirm};
 use crate::host::{CloseOnDrop, Host, HostEvent, Launch, Program, now_ms};
 use crate::mode::{Companion, DriveIdle, SavedMode, named};
 use crate::policy::{Vet, is_stale};
@@ -364,7 +364,10 @@ fn follow(
     turns: Query<(), With<ActiveTurn>>,
     acting: Query<(&ForAgent, &ToolRequest), (ToolCalls, Without<Settled>)>,
     memory: Res<Memory>,
-    mut questions: Questions,
+    mut questions: Query<
+        &mut Decision,
+        (With<HoldOf>, PluginEffects, Without<Outcome>, Without<Settled>),
+    >,
     mut companion: ResMut<Companion>,
     mut saved: ResMut<SavedMode>,
     mut confirm: ResMut<Confirm>,

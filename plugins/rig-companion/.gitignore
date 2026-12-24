@@ -1,4 +1,6 @@
 /target/
 /rig-companion-hud/target/
+/Cargo.lock
+/rig-companion-hud/Cargo.lock
 *.out/
 *.log

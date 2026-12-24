@@ -213,11 +213,13 @@ pub(crate) fn add(app: &mut App) {
     );
 }
 
-/// What a worker leaves for the call.
-type Answered = Result<ToolOutput, String>;
-
 /// Answers `call` with `work`, run on a thread of its own.
-fn answer(commands: &mut Commands, wake: &Wake, call: Entity, work: impl FnOnce() -> Answered + Send + 'static) {
+fn answer(
+    commands: &mut Commands,
+    wake: &Wake,
+    call: Entity,
+    work: impl FnOnce() -> Result<ToolOutput, String> + Send + 'static,
+) {
     let task = async move {
         match blocking(move || work().map_err(ToolExecutionError::other)).await {
             Ok(output) => ToolResult::success(output),
@@ -337,7 +339,7 @@ impl Looker {
         }
     }
 
-    fn output(&self, before: &str, scope: Scope) -> Answered {
+    fn output(&self, before: &str, scope: Scope) -> Result<ToolOutput, String> {
         let most = if scope == Scope::Elements { 400 } else { 80 };
         let (stamp, png, elements) = self.look(scope)?;
         let mut text = String::from(before);
