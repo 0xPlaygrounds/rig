@@ -378,3 +378,11 @@ fn wire_reclaims_only_stale_sockets_and_drops_only_its_own() -> Result<(), Strin
     std::fs::remove_file(&a).map_err(|e| e.to_string())?;
     std::fs::remove_dir(dir).map_err(|e| e.to_string())
 }
+
+#[test]
+fn withdrawn_call_releases_the_note_barrier() {
+    let mut calls = HashMap::from([(7, (12, "wire".to_owned()))]);
+    assert_eq!(end_call(&mut calls, 11, "wire"), None);
+    assert_eq!(end_call(&mut calls, 12, "wire"), Some(7));
+    assert!(calls.is_empty());
+}

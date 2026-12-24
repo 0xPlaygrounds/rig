@@ -127,3 +127,27 @@ fn a_typed_line_denies_with_its_reason_and_with_nobody_to_ask_it_is_refused_at_o
         Some("Needs the user's approval, and nobody can answer: guard wants it. audit wants it.")
     );
 }
+
+#[test]
+fn a_bare_allow_is_not_approval() {
+    let (mut app, effect) = start(true);
+    let open = asks(&mut app);
+    let (question, _) = need!(open.first());
+    app.world_mut().entity_mut(*question).insert(Answer::choice(ALLOW).outcome());
+    app.update();
+    assert!(app.world().get::<Approved>(effect).is_none());
+    assert!(refusal(&app, effect).is_some());
+}
+
+#[test]
+fn physical_provenance_wins_even_for_repeated_reasons() {
+    use rig_harness::ask::MinProvenance;
+    let mut world = World::new();
+    let effect = world.spawn_empty().id();
+    world.commands().entity(effect)
+        .queue(NeedsApproval::add_conversational("one", "why"))
+        .queue(NeedsApproval::add("one", "why"))
+        .queue(NeedsApproval::add_conversational("two", "other"));
+    world.flush();
+    assert_eq!(world.get::<NeedsApproval>(effect).map(|n| n.provenance), Some(MinProvenance::Physical));
+}

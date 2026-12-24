@@ -139,6 +139,7 @@ pub enum Up {
     Connecting,
     Listening,
     MicLevel(u8),
+    Speaking(bool),
     CallCancelled { id: u64 },
     /// What the model heard the person say, whole.
     Heard(String),
@@ -843,6 +844,7 @@ where
                 }
                 LiveEvent::ReplyEnded { reply, status, .. } => {
                     trace.record("reply_ended", json!({"reply": reply, "status": format!("{status:?}")}));
+                    tell(Up::Speaking(false));
                     current_reply = None;
                     (replying, settled_at) = (false, now);
                     flush(&mut said, Up::Said);
@@ -859,6 +861,7 @@ where
                 }
                 LiveEvent::Audio(chunk) => {
                     if !std::mem::replace(&mut sounded, true) {
+                        tell(Up::Speaking(true));
                         trace.record("reply_sounded", json!({}));
                     }
                     active_at = now;

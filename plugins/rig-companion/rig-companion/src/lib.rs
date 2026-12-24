@@ -25,6 +25,7 @@ mod settings;
 mod shared;
 mod systems;
 mod tools;
+mod voice;
 
 #[cfg(test)]
 mod tests;

@@ -90,11 +90,9 @@ pub(super) fn guard_typed(
     if let (Some(mut input), Some(mut guard)) = (active, guard)
         && let Ok((message, mut decision)) = messages.get_mut(added.entity)
         && let Some(line) = message.command()
-        && let Some(why) = rules.iter().any(|(name, rule)| {
-            let line = line.trim().trim_start_matches('/');
-            let (cmd, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-            name.as_str().strip_prefix('/') == Some(cmd) && (rule.0)(args.trim())
-        }).then(|| "Physical confirmation required.".to_owned()).or_else(|| command_refusal(&mut guard, line.trim()))
+        && let Some(why) = rules.iter().any(|(name, rule)| rule.matches(name, line))
+            .then(|| "Physical confirmation required.".to_owned())
+            .or_else(|| command_refusal(&mut guard, line.trim()))
     {
         decision.decide(Decider::plugin("rig-voice"), Outcome::custom("refused"));
         input.0 = Some(why);

@@ -77,20 +77,14 @@ pub(crate) fn turn_ended(
     }
 }
 
-/// Whether rig-voice shows its microphone open. Its state is private; its status item is not.
-#[cfg(feature = "tui")]
-fn listening(world: &World) -> bool {
-    world.get_resource::<rig_tui::AppStatus>().is_some_and(|status| {
-        status
-            .0
-            .iter()
-            .any(|item| item.name == "voice" && item.text.starts_with('●'))
-    })
-}
-
-#[cfg(not(feature = "tui"))]
-fn listening(_: &World) -> bool {
-    false
+pub(crate) fn transcripts(host: Res<Host>, mut heard: MessageReader<VoiceHeard>, mut spoke: MessageReader<VoiceSpoke>) {
+    use rig_companion_proto::hud::Speaker;
+    for message in heard.read() {
+        host.hud().send(PluginToHud::Transcript { speaker: Speaker::User, text: message.text.clone(), is_final: message.is_final });
+    }
+    for message in spoke.read() {
+        host.hud().send(PluginToHud::Transcript { speaker: Speaker::Assistant, text: message.text.clone(), is_final: message.is_final });
+    }
 }
 
 /// Tells the overlay what changed: every agent, numbered as the user numbers them, and what the
@@ -118,6 +112,9 @@ pub(crate) fn project(
     if !host.hud().is_up() {
         return;
     }
+    world.insert_resource(VoiceVisualizer { expires_at: std::time::Instant::now() + Duration::from_secs(2) });
+    let listening = matches!(*world.resource::<VoiceActivity>(), VoiceActivity::Listening | VoiceActivity::Speaking);
+    let mic_level = Some(f32::from(world.resource::<VoiceMicLevel>().0) / 100.0);
     let waiting: Vec<Option<Entity>> = asks.iter(world).map(|of| of.map(|of| of.0)).collect();
     let running: Vec<(Entity, String)> = calls
         .iter(world)
@@ -165,7 +162,7 @@ pub(crate) fn project(
                     agent_id: pip.id.clone(),
                 },
                 (PipState::Working, None, _) => CompanionState::Thinking,
-                _ if listening(world) => CompanionState::Listening { mic_level: None },
+                _ if listening => CompanionState::Listening { mic_level },
                 (_, _, Some(LastTurn::Failed(msg))) => CompanionState::Error { msg: msg.clone() },
                 (_, _, Some(LastTurn::Done(summary))) => CompanionState::Done { summary: summary.clone() },
                 _ => CompanionState::Idle,

@@ -195,7 +195,17 @@ pub(crate) fn present(
 }
 
 /// Answers the question as the person's own front would.
+#[derive(Resource)]
+pub(crate) struct Overlay(PhysicalFront);
+
+pub(crate) fn install(app: &mut App) {
+    let front = PhysicalFront::claim(app, Surface::Overlay);
+    app.insert_resource(Overlay(front));
+}
+
 pub(crate) fn answer(
+    front: &Overlay,
+    commands: &mut Commands,
     asks: &mut Query<
         &mut Decision,
         (With<HoldOf>, PluginEffects, Without<Outcome>, Without<Settled>),
@@ -204,6 +214,8 @@ pub(crate) fn answer(
 ) {
     if let Ok(mut decision) = asks.get_mut(ask) {
         let choice = if allowed { ALLOW } else { DENY };
-        decision.decide(Decider::Person, Answer::choice(choice).outcome());
+        if decision.decide(Decider::Person, Answer::choice(choice).outcome()) {
+            commands.entity(ask).insert(front.0.attest(ask));
+        }
     }
 }

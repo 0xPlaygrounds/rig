@@ -72,6 +72,12 @@ pub(crate) fn build(app: &mut App) {
             ),
         );
     tools::add(app);
+    confirm::install(app);
+    crate::voice::install(app);
+    let world = app.world_mut();
+    if let Some((command, _)) = world.query::<(Entity, &Name)>().iter(world).find(|(_, name)| name.as_str() == "/companion") {
+        world.entity_mut(command).insert(PhysicalOnly(|args| matches!(args.split_whitespace().last(), Some("drive" | "background"))));
+    }
 }
 
 /// Why nothing may start here, if so: only a person sitting at a Wayland desktop has one to
@@ -156,7 +162,7 @@ pub(crate) fn finish(app: &mut App) {
             Update,
             follow.before(rig_harness::rig_ecs::stage::AgentLoop),
         )
-        .add_systems(PostUpdate, (confirm::present, project::project).chain())
+        .add_systems(PostUpdate, (confirm::present, project::transcripts, project::project).chain())
         .add_systems(
             Last,
             (|host: Res<Host>| host.close())
@@ -343,6 +349,7 @@ fn stop_agents(
     acting: &Query<(&ForAgent, &ToolRequest), (ToolCalls, Without<Settled>)>,
     commands: &mut Commands,
 ) {
+    commands.queue(crate::voice::stop);
     let mut agents: Vec<Entity> = shown.into_iter().chain(companion.driver()).collect();
     agents.extend(
         acting
@@ -362,7 +369,8 @@ fn follow(
     host: Res<Host>,
     shown_agent: Option<Res<ShownAgent>>,
     main: MainAgentQuery,
-    turns: Query<(), With<ActiveTurn>>,
+    turns: Query<(), Or<(With<ActiveTurn>, With<VoiceOperator>)>>,
+    front: Res<confirm::Overlay>,
     acting: Query<(&ForAgent, &ToolRequest), (ToolCalls, Without<Settled>)>,
     memory: Res<Memory>,
     mut questions: Query<
@@ -414,7 +422,7 @@ fn follow(
             }
             HostEvent::Hud(HudToPlugin::ConfirmDecision { review_id, nonce, approved, input_at_ms, .. }) => {
                 if let Some(decided) = confirm.decided(&review_id, nonce, approved, input_at_ms) {
-                    confirm::answer(&mut questions, decided);
+                    confirm::answer(&front, &mut commands, &mut questions, decided);
                 }
             }
             HostEvent::Hud(_) => {}
@@ -425,6 +433,9 @@ fn follow(
                 {
                     notices.write(Notice::warn(None, "Drive ended: nothing can hear you take over any more."));
                 }
+            }
+            HostEvent::Seat(SeatEvent::Shortcut { id, pressed, .. }) => {
+                commands.queue(move |world: &mut World| crate::voice::shortcut(id, pressed, world));
             }
             HostEvent::Seat(SeatEvent::PhysicalInput { at_ms, kind }) => {
                 if kind == PhysicalKind::LeftButtonPress {
@@ -472,7 +483,7 @@ fn follow(
     }
     // A press may be reported before or after the click it proves.
     if let Some(decided) = confirm.prove(!host.seat().is_armed()) {
-        confirm::answer(&mut questions, decided);
+        confirm::answer(&front, &mut commands, &mut questions, decided);
     }
 }
 

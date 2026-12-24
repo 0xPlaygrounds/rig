@@ -214,7 +214,7 @@ pub(crate) fn add(app: &mut App) {
 }
 
 /// Answers `call` with `work`, run on a thread of its own.
-fn answer(
+pub(crate) fn answer(
     commands: &mut Commands,
     wake: &Wake,
     call: Entity,
@@ -233,7 +233,7 @@ fn token(cancels: &Query<&CallCancel>, call: Entity) -> CancelToken {
     cancels.get(call).map_or_else(|_| CancelScope::new().token(), CallCancel::token)
 }
 
-fn decide(calls: &mut Query<&mut Decision>, call: Entity, answer: Result<String, String>) {
+pub(crate) fn decide(calls: &mut Query<&mut Decision>, call: Entity, answer: Result<String, String>) {
     if let Ok(mut decision) = calls.get_mut(call) {
         let outcome = match answer {
             Ok(text) => Outcome::from(ToolResult::success(ToolOutput::text(text))),

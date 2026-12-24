@@ -180,3 +180,33 @@ fn a_choice_keeps_its_tick_and_more_through_serde() {
         Some(Choice::new("yes", "Yes"))
     );
 }
+
+#[test]
+fn physical_authority_is_question_bound_and_a_person_label_is_not_proof() {
+    use super::{MinProvenance, PhysicalFront, Surface};
+    let (mut app, agent) = app();
+    let front = PhysicalFront::claim(&mut app, Surface::Terminal);
+    let mut spawn = || app.world_mut().spawn((Ask::yes_no("Allow?").free_text(), MinProvenance::Physical, ForAgent(agent))).id();
+    let a = spawn();
+    let b = spawn();
+    app.update();
+    app.world_mut().entity_mut(b).insert((front.attest(a), Answer::choice("yes").outcome()));
+    front.answer(&mut app.world_mut().commands(), a, Answer::choice("yes"));
+    app.world_mut().flush();
+    app.update();
+    assert!(app.world().get::<Outcome>(b).is_some_and(|o| o.0.is_err()));
+    assert!(app.world().get::<Outcome>(a).and_then(Answer::of).is_some_and(|a| a.is("yes")));
+}
+
+#[test]
+fn a_picker_cannot_bypass_a_physical_command() {
+    use super::PhysicalOnly;
+    use crate::pick::Picker;
+    let (mut app, agent) = app();
+    let world = app.world_mut();
+    world.spawn((Name::new("/companion"), PhysicalOnly(|args| args == "drive")));
+    let picker = world.spawn(Picker::new("mode").for_agent(agent).item("Drive", "companion drive")).id();
+    world.trigger(Pick::person(picker, Some(Chosen::item(0))));
+    world.flush();
+    assert!(world.get::<Picker>(picker).is_some());
+}

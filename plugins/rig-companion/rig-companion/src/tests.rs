@@ -108,6 +108,9 @@ fn desk(settings: &str, takeover: Takeover) -> Desk {
             let mut script = lock(&script);
             script.requests.push(request.clone());
             let answer = match request {
+                SeatRequest::FocusWindow { req, address } if !script.hang => Some(SeatEvent::Focused {
+                    req, address, class: "browser".into(), title: "page".into(),
+                }),
                 SeatRequest::Observe { .. } if script.hang => None,
                 SeatRequest::Observe { req, scope, .. } => Some(observed(&mut script, req, scope == Scope::Elements)),
                 SeatRequest::Act { req, .. } => match script.refuse_act {
@@ -1204,4 +1207,62 @@ fn physical_input_between_actions_stops_active_drive_turn() {
     desk.settle(30);
     assert_eq!(desk.mode(), Mode::Drive, "moving to Confirm card must not abort Drive");
     assert_eq!(desk.asks().len(), 1);
+}
+
+#[test]
+fn emergency_stamp_revokes_an_issued_ticket_without_waiting_for_disarm() {
+    let desk = desk(DRIVE, Takeover::Evdev);
+    let world = desk.app.world();
+    let seat = world.resource::<Host>().seat();
+    let ticket = seat.ticket().unwrap();
+    world.resource::<EmergencyStop>().bump();
+    let answer = seat.act(ticket, Mode::Drive, "o".into(), Action::Move { x: 1., y: 2. }, &rig_core::tool::CancelScope::new().token());
+    assert_eq!(answer, Err(crate::host::NoAnswer::Revoked));
+}
+
+#[test]
+fn voice_driver_yields_on_input_and_interrupts_speech() {
+    let mut desk = desk(DRIVE, Takeover::Evdev);
+    let world = desk.app.world_mut();
+    let operator = world.query_filtered::<Entity, With<VoiceOperator>>().single(world).unwrap();
+    let mut saved = SavedMode::default();
+    world.resource_mut::<Companion>().set(Mode::Drive, Some(operator), DisarmReason::ModeLowered, None, &mut saved);
+    let mut cursor = world.resource::<Messages<VoiceTrigger>>().get_cursor_current();
+    desk.seat_says(SeatEvent::PhysicalInput { at_ms: now_ms(), kind: PhysicalKind::LeftButtonPress });
+    desk.until(|desk| desk.mode() == Mode::Guide);
+    assert!(cursor.read(desk.app.world().resource::<Messages<VoiceTrigger>>()).any(|t| *t == VoiceTrigger::InterruptSpeech));
+}
+
+#[test]
+fn focus_requires_a_successful_seat_ack_while_the_ecs_keeps_running() {
+    let mut desk = desk("", Takeover::Evdev);
+    lock(&desk.seat).hang = true;
+    let old = ActiveOperatorFocus::Rig(WindowRef { address: "0x1".into(), class: "rig".into(), title: "rig".into() });
+    desk.app.insert_resource(old.clone());
+    let request = |desk: &mut Desk, call_id| {
+        let world = desk.app.world_mut();
+        let call = VoiceCall { session_generation: 1, call_id, name: "focus_window".into(), arguments: json!({"address":"0x2"}), stamp: world.resource::<EmergencyStop>().current() };
+        let cancel = CallCancel::new(Some(world.resource::<Wake>()));
+        let entity = world.spawn((call, cancel)).id();
+        desk.app.update();
+        desk.app.world_mut().trigger(VoiceToolCalled { entity });
+        desk.app.world_mut().flush();
+        desk.until(|d| lock(&d.seat).requests.iter().any(|r| matches!(r, SeatRequest::FocusWindow { .. })));
+        let req = lock(&desk.seat).requests.iter().find_map(|r| match r { SeatRequest::FocusWindow { req, .. } => Some(*req), _ => None }).unwrap();
+        lock(&desk.seat).requests.clear();
+        (entity, req)
+    };
+    let (first, req) = request(&mut desk, 1);
+    for _ in 0..3 {
+        desk.app.update();
+        assert!(desk.app.world().get::<Running>(first).is_some());
+        assert_eq!(desk.app.world().resource::<ActiveOperatorFocus>(), &old);
+    }
+    desk.seat_says(SeatEvent::Refused { req, code: RefusalCode::FocusUnknown, why: "gone".into() });
+    desk.until(|d| d.app.world().get::<Settled>(first).is_some());
+    assert_eq!(desk.app.world().resource::<ActiveOperatorFocus>(), &old);
+    let (second, req) = request(&mut desk, 2);
+    desk.seat_says(SeatEvent::Focused { req, address: "0x2".into(), class: "browser".into(), title: "page".into() });
+    desk.until(|d| d.app.world().get::<Settled>(second).is_some());
+    assert!(matches!(desk.app.world().resource::<ActiveOperatorFocus>(), ActiveOperatorFocus::Desktop(w) if w.address == "0x2"));
 }

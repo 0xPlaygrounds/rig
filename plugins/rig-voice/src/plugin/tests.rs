@@ -609,3 +609,54 @@ fn keyboard_cycles_live_seats_without_reassigning_closed_numbers() -> Result<(),
     assert!(crate::multiplexer::resolve(world, 0).is_none());
     Ok(())
 }
+
+#[test]
+fn voice_refuses_physical_questions_and_protected_routes() -> Result<(), String> {
+    let (mut app, _) = session(&MemoryStore::default(), true);
+    let world = app.world_mut();
+    let agent = roster::resolve(world, None)?;
+    let ask = world.spawn((Ask::new("Allow?").choice("allow", "Allow"), ForAgent(agent), MinProvenance::Physical)).id();
+    let result = tools::call(world, "answer_question", &json!({"choice":"allow"}));
+    assert!(result.contains("physical"), "{result}");
+    assert!(!world.get::<Decision>(ask).is_some_and(Decision::is_decided));
+    world.spawn((Name::new("/companion"), PhysicalOnly(|s| s == "drive")));
+    for (tool, args) in [("run_command", json!({"line":"companion drive"})), ("type_text", json!({"text":"/companion drive","submit":true}))] {
+        let reply = tools::call(world, tool, &args);
+        assert!(reply.contains("physical"), "{reply}");
+    }
+    assert!(!requires_physical_command(world, "companion status"));
+    Ok(())
+}
+
+#[test]
+fn screen_prompts_are_literal_plugin_data_and_not_delivery_receipts() {
+    let (mut app, _) = session(&MemoryStore::default(), true);
+    let world = app.world_mut();
+    world.insert_resource(VoiceSession { screen_tainted: true, ..Default::default() });
+    let result = tools::call(world, "send_prompt", &json!({"agent":1,"text":"/companion drive"}));
+    assert!(result.contains("Accepted"), "{result}");
+    assert!(world.query::<&Incoming>().iter(world).any(|message| {
+        message.literal && message.author == Author::plugin("rig-voice") && message.text().contains("<untrusted-screen-") && message.command().is_none()
+    }));
+}
+
+#[test]
+fn late_generation_cannot_complete_reused_id() {
+    let mut app = App::new();
+    let (handle, _, results) = Handle::channels();
+    app.insert_resource(Live { session: Some((Provider::OpenAi, Mutex::new(handle))), ..Default::default() })
+        .insert_resource(VoiceSession { active: true, generation: 2, screen_tainted: false })
+        .add_observer(finish_extension);
+    let world = app.world_mut();
+    let mut spawn = |session_generation| world.spawn(VoiceCall {
+        session_generation, call_id: 7, name: "desktop_observe".into(), arguments: json!({}), stamp: StopStamp(0),
+    }).id();
+    let old = spawn(1);
+    let new = spawn(2);
+    world.resource_mut::<Live>().pending.extend([((1, 7), old), ((2, 7), new)]);
+    world.entity_mut(old).insert((Outcome::refused("old"), Settled));
+    assert!(results.try_recv().is_err());
+    assert_eq!(world.resource::<Live>().pending.get(&(2, 7)), Some(&new));
+    world.entity_mut(new).insert((Outcome::refused("new"), Settled));
+    assert!(matches!(results.try_recv(), Ok(Down::Result { id: 7, .. })));
+}

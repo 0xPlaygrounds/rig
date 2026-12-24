@@ -192,6 +192,7 @@ enum Phase {
 struct Live {
     pending: std::collections::HashMap<(u64, u64), Entity>,
     utterance: u64,
+    speaking: bool,
     session: Option<(Provider, Mutex<Handle>)>,
     phase: Phase,
     /// News already sent, never used for routing.
@@ -485,6 +486,7 @@ fn reconcile(world: &mut World) {
             let mut live = world.resource_mut::<Live>();
             live.session = Some((provider, Mutex::new(handle)));
             live.phase = Phase::Connecting;
+            live.speaking = false;
             live.announced = selected;
             live.questions.clear();
             live.trace = trace;
@@ -524,6 +526,7 @@ fn pump(world: &mut World) {
         match event {
             Up::Connecting => world.resource_mut::<Live>().phase = Phase::Connecting,
             Up::Listening => world.resource_mut::<Live>().phase = Phase::Listening,
+            Up::Speaking(speaking) => world.resource_mut::<Live>().speaking = speaking,
             Up::MicLevel(level) => world.resource_mut::<VoiceMicLevel>().0 = level,
             Up::CallCancelled { id } => {
                 let generation = world.resource::<VoiceSession>().generation;
@@ -995,6 +998,7 @@ fn activity(world: &mut World) {
     let activity = match live.phase {
         Phase::Off => VoiceActivity::Off,
         Phase::Connecting => VoiceActivity::Connecting,
+        Phase::Listening if live.speaking => VoiceActivity::Speaking,
         Phase::Listening if !live.pending.is_empty() => VoiceActivity::Working,
         Phase::Listening => VoiceActivity::Listening,
     };

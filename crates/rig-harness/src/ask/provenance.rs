@@ -71,15 +71,18 @@ pub fn effective_provenance(explicit: Option<&MinProvenance>, has_hold: bool) ->
 #[derive(Component, Clone, Copy, Debug)]
 pub struct PhysicalOnly(pub fn(&str) -> bool);
 
-pub(crate) fn matches_command(name: &Name, rule: &PhysicalOnly, line: &str) -> bool {
-    let line = line.trim().trim_start_matches('/');
-    let (cmd, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-    name.as_str().strip_prefix('/') == Some(cmd) && (rule.0)(args.trim())
+impl PhysicalOnly {
+    /// Match the command name and the same trimmed arguments the command receives.
+    pub fn matches(&self, name: &Name, line: &str) -> bool {
+        let line = line.trim().trim_start_matches('/');
+        let (cmd, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        name.as_str().strip_prefix('/') == Some(cmd) && (self.0)(args.trim())
+    }
 }
 
 pub fn requires_physical_command(world: &World, line: &str) -> bool {
     world.try_query::<(&Name, &PhysicalOnly)>().is_some_and(|mut query| {
-        query.iter(world).any(|(name, rule)| matches_command(name, rule, line))
+        query.iter(world).any(|(name, rule)| rule.matches(name, line))
     })
 }
 

@@ -48,7 +48,7 @@ use rig_ecs::AppPluginExt;
 use rig_ecs::agent::Notice;
 use rig_ecs::stage::{Decision, Outcome, Settled};
 
-use crate::ask::{Answer, Ask, Attestation, PhysicalOnly, matches_command};
+use crate::ask::{Answer, Ask, Attestation, PhysicalOnly};
 use crate::host::cli::Cli;
 use crate::main_agent::{CurrentAgentPlugin, ShownAgent};
 use rig_ecs::commands::{CommandRuns, run_chosen};
@@ -444,7 +444,7 @@ fn pick(
             .filter_map(|index| picker.items.get(*index))
             .filter(|item| switched_on(item));
         if !pick.attestation.as_ref().is_some_and(|a| a.verifies(entity))
-            && items.clone().any(|item| rules.iter().any(|(name, rule)| matches_command(name, rule, &item.command)))
+            && items.clone().any(|item| rules.iter().any(|(name, rule)| rule.matches(name, &item.command)))
         {
             return;
         }

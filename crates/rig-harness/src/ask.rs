@@ -35,7 +35,6 @@
 
 mod provenance;
 pub use provenance::*;
-pub(crate) use provenance::matches_command;
 
 use bevy_app::prelude::*;
 use bevy_ecs::lifecycle::HookContext;
