@@ -19,6 +19,8 @@ pub struct NameTaken {
     pub owner: &'static str,
 }
 
+/// A single provider owns each name. Replacing its definition is a change
+/// even if the name stays the same. Listings are ordered by name.
 #[derive(Resource, Default)]
 pub struct VoiceToolRegistry {
     tools: BTreeMap<String, VoiceTool>,
@@ -58,6 +60,8 @@ pub struct VoiceOperator;
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct StopStamp(pub u64);
 
+/// Clones share one counter. Compare a request's stamp under the seat
+/// lock immediately before authorizing any action.
 #[derive(Resource, Clone, Default, Debug)]
 pub struct EmergencyStop(pub Arc<AtomicU64>);
 
@@ -66,6 +70,8 @@ impl EmergencyStop {
     pub fn bump(&self) -> StopStamp { StopStamp(self.0.fetch_add(1, Ordering::AcqRel) + 1) }
 }
 
+/// An open effect belonging to one provider session. Its spawner supplies
+/// `CallCancel` and routes `VoiceToolCalled` only once Gate lets it start.
 #[derive(Component, Debug, Clone)]
 #[component(on_add = request_voice_call)]
 pub struct VoiceCall {
@@ -78,7 +84,12 @@ pub struct VoiceCall {
 
 fn request_voice_call(mut world: DeferredWorld, context: HookContext) {
     let Some(call) = world.get::<VoiceCall>(context.entity) else { return };
-    let payload = serde_json::json!({"generation":call.session_generation,"id":call.call_id,"name":call.name,"arguments":call.arguments});
+    let payload = serde_json::json!({
+        "generation": call.session_generation,
+        "id": call.call_id,
+        "name": call.name,
+        "arguments": call.arguments,
+    });
     world.commands().entity(context.entity).insert_if_new(EffectRequest {
         kind: EffectKind::Custom { kind: "voice_call".into(), payload },
         handler: None,
@@ -96,7 +107,14 @@ pub struct VoiceSession {
 }
 
 #[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VoiceActivity { #[default] Off, Connecting, Listening, Speaking, Working }
+pub enum VoiceActivity {
+    #[default]
+    Off,
+    Connecting,
+    Listening,
+    Speaking,
+    Working,
+}
 
 #[derive(Resource, Default, Debug, Clone, Copy)]
 pub struct VoiceMicLevel(pub u8);
@@ -107,6 +125,8 @@ pub struct VoiceHeard { pub utterance_id: u64, pub text: String, pub is_final: b
 #[derive(Message, Clone, Debug)]
 pub struct VoiceSpoke { pub utterance_id: u64, pub text: String, pub is_final: bool }
 
+/// While an overlay renews this lease the default terminal panel stays
+/// hidden. An explicitly opened log remains visible.
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct VoiceVisualizer { pub expires_at: Instant }
 impl VoiceVisualizer {

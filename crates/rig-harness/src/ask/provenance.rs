@@ -24,6 +24,8 @@ struct Claimed(HashSet<Surface>);
 pub struct PhysicalFront(Surface);
 
 impl PhysicalFront {
+    /// Claim the input surface for this front's lifetime. A second claim
+    /// on the same app panics, even if the previous front was dropped.
     pub fn claim(app: &mut App, surface: Surface) -> Self {
         app.init_resource::<Claimed>();
         assert!(app.world_mut().resource_mut::<Claimed>().0.insert(surface), "duplicate physical front: {surface:?}");
@@ -53,6 +55,8 @@ impl PhysicalFront {
     }
 }
 
+/// Evidence for one entity, including its generation. A person label on
+/// the decision alone is not evidence of input from a physical front.
 #[derive(Component, Debug)]
 pub struct Attestation {
     ask: Entity,
@@ -68,6 +72,8 @@ pub fn effective_provenance(explicit: Option<&MinProvenance>, has_hold: bool) ->
     explicit.copied().unwrap_or(if has_hold { MinProvenance::Physical } else { MinProvenance::Any })
 }
 
+/// Attach to the slash command entity. The predicate receives only the
+/// trimmed arguments, not the command name.
 #[derive(Component, Clone, Copy, Debug)]
 pub struct PhysicalOnly(pub fn(&str) -> bool);
 
@@ -86,7 +92,12 @@ pub fn requires_physical_command(world: &World, line: &str) -> bool {
     })
 }
 
-pub(super) fn guard(mut asks: Query<(Entity, &mut Outcome, Option<&MinProvenance>, Has<rig_ecs::stage::HoldOf>, Option<&Attestation>), (With<Ask>, Without<Settled>)>) {
+pub(super) fn guard(
+    mut asks: Query<
+        (Entity, &mut Outcome, Option<&MinProvenance>, Has<rig_ecs::stage::HoldOf>, Option<&Attestation>),
+        (With<Ask>, Without<Settled>),
+    >,
+) {
     for (entity, mut outcome, explicit, held, att) in &mut asks {
         if outcome.0.is_ok() && effective_provenance(explicit, held) == MinProvenance::Physical
             && !att.is_some_and(|a| a.verifies(entity))
