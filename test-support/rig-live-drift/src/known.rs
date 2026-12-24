@@ -11,19 +11,27 @@ pub struct Known {
     pub model: &'static str,
     /// The scenes it shows in, or none for all.
     pub scenes: &'static [Scene],
-    /// The start of the line that tells it.
+    /// A part of the line that tells it.
     pub says: &'static str,
     /// Why it stays.
     pub reason: &'static str,
 }
 
 /// The differences that stay.
-pub const KNOWN: &[Known] = &[Known {
-    model: "gpt-realtime",
-    scenes: &[],
-    says: "only the fake: rate_limits.updated",
-    reason: "how often an account is told its limits is its own: always on one, rarely on another",
-}];
+pub const KNOWN: &[Known] = &[
+    Known {
+        model: "gpt-realtime",
+        scenes: &[],
+        says: "only the fake: rate_limits.updated",
+        reason: "how often an account is told its limits is its own: always on one, rarely on another",
+    },
+    Known {
+        model: "gemini-4-live",
+        scenes: &[Scene::Refusals],
+        says: "after \"answers no call\"",
+        reason: "it speaks of a result nobody asked for, calls a tool, or does nothing",
+    },
+];
 
 /// The entry that explains `drift` of the fake of `model` in `scene`.
 #[must_use]
@@ -32,6 +40,6 @@ pub fn known(model: &Model, scene: Scene, drift: &Drift) -> Option<&'static Know
     KNOWN.iter().find(|known| {
         model.name.starts_with(known.model)
             && (known.scenes.is_empty() || known.scenes.contains(&scene))
-            && says.starts_with(known.says)
+            && says.contains(known.says)
     })
 }
