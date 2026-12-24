@@ -607,6 +607,7 @@ fn an_image_goes_only_to_a_model_whose_serving_entry_reads_images() {
 /// prompt-cache reuse across turns. Pre-6.2 models keep lifting them.
 #[test]
 fn gpt_6_2_and_later_keep_system_messages_in_leading_developer_input_items() {
+    use crate::providers::openai::wire::OPENAI;
     use serde_json::json;
     let conversation = || {
         turn(vec![
