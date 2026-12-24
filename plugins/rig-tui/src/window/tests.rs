@@ -411,6 +411,11 @@ fn constrained_surface_beside_bevy_ui_fits_shrinks_and_tracks_ime() {
     );
     step(&mut app, 2);
     assert_eq!(live_ime_position(&mut app), ime_b);
+
+    app.world_mut().despawn(slot_entity);
+    step(&mut app, 4);
+    assert_eq!(live_grid_size(&mut app), Some(full_grid));
+    assert_eq!(live_surface_rect(&mut app), full_rect);
 }
 
 #[test]

@@ -337,6 +337,18 @@ fn window(
     Ok(Window::Asked)
 }
 
+/// A terminal-only trial can fall back to the TTY without changing the
+/// original invocation that a rollback to the window build needs.
+fn build_args(invocation: &Invocation, report: &AgentDescription, terminal: bool) -> Vec<OsString> {
+    if terminal && invocation.has_flag(WINDOW_FLAG) && !report.offers_window() {
+        let mut fallback = invocation.clone();
+        fallback.flags.retain(|(name, _)| name != WINDOW_FLAG);
+        fallback.to_args()
+    } else {
+        invocation.to_args()
+    }
+}
+
 /// Check a local socket only for a run that would open a window. A stale
 /// desktop environment must not take a bare terminal run down with winit.
 fn reachable(choice: Window, display: Option<&Display>) -> Result<Window, String> {
@@ -472,20 +484,9 @@ fn run_agent(
         (true, false) => Mode::Prompt,
         (true, true) => Mode::Command,
     };
-    let mut args = invocation.to_args();
     let legacy = super::legacy::warnings(home);
     loop {
-        // A reload or a rollback may run a build without the window view,
-        // which refuses the option: the view goes back to the terminal the
-        // launcher was started on. Without one the option stays, and that
-        // build says why it cannot run.
-        if launch.terminal
-            && invocation.has_flag(WINDOW_FLAG)
-            && !running.current.description.offers_window()
-        {
-            invocation.flags.retain(|(name, _)| name != WINDOW_FLAG);
-            args = invocation.to_args();
-        }
+        let args = build_args(&invocation, &running.current.description, launch.terminal);
         // The launch keeps answers across restarts, including a re-exec.
         // A headless command can still have someone at the terminal.
         if launch.terminal {
@@ -654,7 +655,6 @@ fn run_agent(
                         && !prompt.is_empty()
                     {
                         *prompt = String::new();
-                        args = invocation.to_args();
                     }
                     let Running { current, previous } = running;
                     let current = if rejected { previous } else { Some(current) };

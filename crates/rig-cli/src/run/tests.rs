@@ -2702,6 +2702,16 @@ fn an_asked_window_needs_a_display_and_nothing_that_shows_no_view() {
 }
 
 #[test]
+fn a_terminal_only_trial_keeps_the_window_for_rollback() {
+    let (with, without) = (reporting(true), reporting(false));
+    let mut invocation = Invocation::default();
+    invocation.flags.push((WINDOW_FLAG.to_owned(), None));
+    assert!(build_args(&invocation, &without, true).is_empty());
+    assert_eq!(build_args(&invocation, &with, true), ["--window"]);
+    assert_eq!(build_args(&invocation, &without, false), ["--window"]);
+}
+
+#[test]
 fn a_replacement_launcher_keeps_the_terminal_after_safe_mode() {
     let seat = Seat {
         terminal: true,

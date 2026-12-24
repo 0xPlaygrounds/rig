@@ -443,6 +443,28 @@ mod integration {
     }
 
     #[test]
+    fn picker_owns_paste_after_a_window_key_burst() {
+        let (_home, listener, mut app, agent) = need_ok!(local("burst", "test", ""));
+        run_command(&mut app, agent, "workspace show test");
+        let mut stream = need_ok!(accept(|| app.update(), &listener));
+        expect_resize(&mut stream, 80, 23);
+        pump_until(&mut app, connected);
+
+        // Winit can deliver both chords, their releases and a paste in one frame.
+        for (ch, mods) in [('b', KeyModifiers::CONTROL), ('w', KeyModifiers::NONE)] {
+            let mut key = KeyEvent::new(KeyCode::Char(ch), mods);
+            push_event(&mut app, Event::Key(key));
+            key.kind = KeyEventKind::Release;
+            push_event(&mut app, Event::Key(key));
+        }
+        paste(&mut app, "tes".into());
+        let world = app.world_mut();
+        let picker = need_ok!(world.query::<&rig_tui::PickerInput>().single(world));
+        assert_eq!(picker.filter, "tes");
+        assert_main_editor(&mut app, "");
+    }
+
+    #[test]
     fn standalone_prefix_binding_receives_its_release() {
         let (_home, _listener, mut app, agent) = need_ok!(local("release", "test", ""));
         #[derive(Resource, Default)]

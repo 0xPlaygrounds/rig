@@ -92,6 +92,10 @@ enum WindowSystems {
 pub(crate) struct Selected;
 
 impl Plugin for WindowPlugin {
+    fn name(&self) -> &str {
+        "rig_tui::WindowPlugin"
+    }
+
     fn build(&self, app: &mut App) {
         app.add_front(
             Front::new(crate::FRONT)
@@ -213,6 +217,10 @@ fn setup_surface(mut commands: Commands) {
         RatatuiTerminal::new(80, 24),
         config,
     ));
+    spawn_view(&mut commands);
+}
+
+fn spawn_view(commands: &mut Commands) {
     commands.spawn((
         TerminalView,
         ImageNode {
@@ -407,6 +415,8 @@ fn attach_surface(
     view: Option<Single<(Entity, Option<&ChildOf>, &mut Node), With<TerminalView>>>,
 ) {
     let Some(view) = view else {
+        // Despawning a slot also removes its children, but not the terminal.
+        spawn_view(&mut commands);
         return;
     };
     let (view_entity, parent, mut node) = view.into_inner();
