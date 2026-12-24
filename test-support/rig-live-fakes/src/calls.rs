@@ -33,6 +33,8 @@ pub enum Scene {
     Turn,
     /// A second question over the answer to the first.
     Interruption,
+    /// A second question over an answer that was generated to its end and still plays.
+    LateInterruption,
     /// A tool call named `get_weather`, answered at any later time, then the answer.
     Tool,
     /// The same, with a second question while the tool runs, whose result comes while
@@ -56,9 +58,10 @@ pub enum Scene {
 
 impl Scene {
     /// Every scene.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Turn,
         Self::Interruption,
+        Self::LateInterruption,
         Self::Tool,
         Self::Meantime,
         Self::Overlap,
@@ -74,6 +77,7 @@ impl Scene {
         match self {
             Self::Turn => "turn",
             Self::Interruption => "interruption",
+            Self::LateInterruption => "late-interruption",
             Self::Tool => "slow-tool",
             Self::Meantime => "meantime",
             Self::Overlap => "overlap",
@@ -196,6 +200,17 @@ impl Realtime {
             .send([json!({"type": "session.updated", "session": session})]);
         let ended = match scene {
             Scene::Turn | Scene::BadModel => self.answers(Self::asks(ready), 1, "item_q1"),
+            Scene::LateInterruption => {
+                let truncated = json!({"type": "conversation.item.truncated",
+                    "item_id": "item_a1", "content_index": 0, "audio_end_ms": 600});
+                let cut = self
+                    .answers(Self::asks(ready), 1, "item_q1")
+                    .hear(true)
+                    .send([Self::started(2)])
+                    .expect(json!({"type": "conversation.item.truncate", "item_id": "item_a1"}))
+                    .send([truncated]);
+                self.answers(Self::heard(cut, 2, json!("item_a1")), 2, "item_q2")
+            }
             Scene::Interruption => {
                 let cut = self
                     .speaks(Self::asks(ready), 1, "item_q1")
@@ -566,7 +581,7 @@ fn gpt_live(scene: Scene) -> Script {
         .audio(quiet());
     let ended = match scene {
         Scene::Turn | Scene::BadModel | Scene::Hangup => answers(asks(ready, 1_600), 4_200),
-        Scene::Interruption => {
+        Scene::Interruption | Scene::LateInterruption => {
             // It is not told of a cut, and speaks on.
             let cut = answers(asks(ready, 1_600), 4_200)
                 .hear(true)
@@ -725,6 +740,13 @@ fn gemini(scene: Scene, newer: bool) -> Script {
     let ended = match scene {
         // It has no command to refuse.
         Scene::Turn | Scene::Refusals | Scene::BadModel => answers(asks(ready, false)),
+        Scene::LateInterruption => {
+            // Its turn is over, and there is nothing left to interrupt.
+            let second = answers(asks(ready, true))
+                .hear(true)
+                .send(only_newer(vec![activity("ACTIVITY_START")]));
+            answers(stops(second))
+        }
         Scene::Interruption => {
             let cut = speaks(asks(ready, true))
                 .hear(true)

@@ -49,6 +49,17 @@ fn steps(scene: Scene, once_heard: bool, refused: &[&'static str]) -> Vec<Step> 
             let cut = vec![Step::Cut { once_heard }];
             vec![settled, story(), came(), capital(), cut, end()]
         }
+        Scene::LateInterruption => {
+            // "Count slowly from one to twenty."
+            let count = say(include_bytes!("../clips/count.wav"));
+            let asks = vec![
+                Step::Answered,
+                Step::Say(Clip::wav(include_bytes!("../clips/sum.wav"), 16_000)),
+            ];
+            let cut = vec![Step::Cut { once_heard }];
+            let told = vec![Step::Told(&["12", "twelve"]), Step::Close];
+            vec![settled, count, asks, cut, told]
+        }
         Scene::Tool => {
             let wait = Step::Pause(Duration::from_secs(6));
             let result = Step::Return(r#"{"celsius":18,"sky":"clear"}"#.to_owned());
