@@ -252,7 +252,8 @@ fn a_call_reads_as_a_conversation() -> Result<()> {
         1020 < {\"type\":\"response.output_audio.delta\",\"delta\":\"\"}\n\
         1100 < {\"type\":\"response.output_audio_transcript.delta\",\"delta\":\" upon\"}\n\
         1500 # cuts\n\
-        1600 < {\"serverContent\":{\"outputTranscription\":{\"text\":\"a time\"},\"interrupted\":true}}\n\
+        1600 < {\"serverContent\":{\"interrupted\":true}}\n\
+        1600 < {\"serverContent\":{\"outputTranscription\":{\"text\":\"a time\"}}}\n\
         broke a law\n";
     let shown = show(&Call::from_text(text)?);
     let lines: Vec<_> = shown.lines().map(str::trim).collect();

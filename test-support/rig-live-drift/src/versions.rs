@@ -98,14 +98,11 @@ pub fn more_than_luck(chances: &[f64]) -> Vec<bool> {
     found
 }
 
-/// The calls of a run by case, `model.scene`, in the order they were made.
-type Cases = BTreeMap<String, Vec<Call>>;
-
-/// The calls a run left in `dir`.
+/// The calls a run left in `dir` by case, `model.scene`, in the order they were made.
 ///
 /// # Errors
 /// When there are none, or one cannot be read.
-pub fn read(dir: &Path) -> Result<Cases> {
+pub fn read(dir: &Path) -> Result<BTreeMap<String, Vec<Call>>> {
     let mut files = BTreeMap::new();
     let entries = std::fs::read_dir(dir).with_context(|| dir.display().to_string())?;
     for entry in entries {
@@ -121,7 +118,7 @@ pub fn read(dir: &Path) -> Result<Cases> {
         files.insert((case.to_owned(), run), call);
     }
     ensure!(!files.is_empty(), "{} holds no calls", dir.display());
-    let mut cases = Cases::new();
+    let mut cases = BTreeMap::<String, Vec<Call>>::new();
     for ((case, _), call) in files {
         cases.entry(case).or_default().push(call);
     }
@@ -130,7 +127,7 @@ pub fn read(dir: &Path) -> Result<Cases> {
 
 /// The report on the calls of version `a` beside those of version `b`.
 #[must_use]
-pub fn versions(a: &Cases, b: &Cases) -> String {
+pub fn versions(a: &BTreeMap<String, Vec<Call>>, b: &BTreeMap<String, Vec<Call>>) -> String {
     let both = a
         .iter()
         .filter_map(|(case, a)| Some((case, a, b.get(case)?)));
