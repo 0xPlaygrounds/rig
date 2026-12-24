@@ -408,6 +408,16 @@ fn what_is_heard_out_or_cut_where_it_played_breaks_no_law() {
     // 100 ms of the 200 were played, and one more frame is the application's to miss.
     call.extend([(600, cut(1, 100)), (600, cut(2, 0))]);
     assert!(broken_at(call).is_empty());
+    // The provider confirms the cut of a reply it had generated to its end.
+    let mut call = answered();
+    let played = Duration::from_millis(100);
+    let truncated = LiveEvent::Truncated { reply: 1, played };
+    call.extend([
+        (500, Fact::Told(ended(1, ReplyStatus::Completed))),
+        (600, cut(1, 100)),
+        (650, Fact::Told(truncated)),
+    ]);
+    assert!(broken_at(call).is_empty());
     // Nobody listens, so nothing can be said of what was heard.
     let mut call = answered();
     call.retain(|(_, fact)| *fact != Fact::Person(Person::Listens));

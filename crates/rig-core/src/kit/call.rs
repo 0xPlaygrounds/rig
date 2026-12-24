@@ -301,13 +301,16 @@ impl Asked {
 }
 
 impl Seen {
-    /// Whether `reply` was said to its end and all of it was played.
+    /// Whether `reply` was said to its end and all of it was played. One that was cut
+    /// was not, though nothing of it is left to play.
     fn heard_out(&self, reply: u64) -> bool {
         let whole = |playback: &Playback| {
             let all = playback.heard(Duration::MAX, reply);
             !all.is_zero() && playback.heard(self.now, reply) == all
         };
-        self.completed.contains(&reply) && self.playback.as_ref().is_some_and(whole)
+        self.completed.contains(&reply)
+            && !self.cut.contains(&reply)
+            && self.playback.as_ref().is_some_and(whole)
     }
 
     /// When the sound of a reply that is still open ran out, if one did and nobody
