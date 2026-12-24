@@ -140,9 +140,7 @@ fn a_typed_line_answers_only_a_conversational_question() {
     let ask = || (Ask::new("Why?").free_text(), ForAgent(agent));
     let explicit = world.spawn((ask(), MinProvenance::Physical)).id();
     let hold = world.spawn((ask(), HoldOf(held))).id();
-    let open = world
-        .spawn((ask(), HoldOf(held), MinProvenance::Any))
-        .id();
+    let open = world.spawn((ask(), HoldOf(held), MinProvenance::Any)).id();
     app.update();
     let line = Deliver::new(agent, "because", DeliveryMode::Steer);
     app.world_mut().trigger(line);

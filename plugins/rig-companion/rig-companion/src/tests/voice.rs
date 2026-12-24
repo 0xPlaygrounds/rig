@@ -1,7 +1,6 @@
 //! The voice operator at the companion, without the voice plugin.
 
 use super::*;
-use rig_harness::roster::RosterPlugin;
 use rig_harness_test_support::answer_unattested;
 
 impl Desk {
@@ -212,7 +211,6 @@ fn the_operators_focus_changes_only_when_the_seat_says_so() {
 #[test]
 fn what_is_delegated_is_a_plugins_framed_text_and_only_accepted() {
     let mut desk = desk("", Takeover::Evdev).with_operator();
-    desk.app.add_plugins(RosterPlugin);
     let (agent, world) = (desk.agent, desk.app.world_mut());
     world.insert_resource(ShownAgent(Some(agent)));
     desk.app.add_systems(

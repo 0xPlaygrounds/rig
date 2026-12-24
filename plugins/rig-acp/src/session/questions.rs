@@ -195,12 +195,7 @@ pub(crate) struct ClientFront(pub(super) PhysicalFront);
 impl ClientFront {
     /// Answers the question on `ask` as the client did, or closes it; a
     /// question that ended meanwhile, as a stopped turn's, is left alone.
-    pub(super) fn answer_with(
-        &self,
-        commands: &mut Commands,
-        ask: Entity,
-        answer: Option<Answer>,
-    ) {
+    pub(super) fn answer_with(&self, commands: &mut Commands, ask: Entity, answer: Option<Answer>) {
         match answer {
             Some(answer) => self.0.answer(commands, ask, answer),
             None => self.0.pick(commands, ask, None),

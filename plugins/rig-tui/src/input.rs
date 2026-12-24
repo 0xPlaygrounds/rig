@@ -32,9 +32,7 @@ use super::view::{ItemRow, TranscriptView, TuiView};
 use rig_ecs::agent::{ActiveTurn, Notice, StopTurn};
 use rig_ecs::inbox::{Deliver, DeliveryMode, Incoming};
 use rig_ecs::prelude::Author;
-use rig_ecs::stage::{
-    Decision, Effect, ForAgent, HoldOf, Holds, Outcome, Settled, SupersededBy,
-};
+use rig_ecs::stage::{Decision, Effect, ForAgent, HoldOf, Holds, Outcome, Settled, SupersededBy};
 use rig_ecs::tasks::Wake;
 use rig_harness::ask::{Ask, MinProvenance, PhysicalFront, Surface, effective_provenance};
 use rig_harness::main_agent::ShownAgent;
@@ -535,11 +533,10 @@ pub fn dispatch_input(world: &mut World, batch: InputBatch) -> Result<(), &'stat
             Dispatch::Paste(Route::current(world).ok_or("No destination for paste.")?)
         }
         InputBatch::Keys(keys) => {
-            queue.extend(
-                keys.into_iter().map(|press| {
+            queue
+                .extend(keys.into_iter().map(|press| {
                     synthetic(Event::Key(KeyEvent::new(press.code, press.modifiers)))
-                }),
-            );
+                }));
             Dispatch::Keys
         }
     };
@@ -637,10 +634,7 @@ fn run_queue(
             let mut frame = world.resource_mut::<FrameKeys>();
             // Only the first item of a replacement can be the one reported.
             frame.reported = None;
-            next = frame
-                .replacement
-                .as_mut()
-                .and_then(Iterator::next);
+            next = frame.replacement.as_mut().and_then(Iterator::next);
         }
         world.resource_mut::<FrameKeys>().replacement = None;
         if immediate && world.resource::<FrameKeys>().withheld {
@@ -1314,7 +1308,9 @@ const ANSWER_FIRST: &str =
 /// The next one is the `main` input's to answer: closed from a panel's
 /// editor, [`pick::queue_choices`] shows it there this frame.
 fn close(ask: Entity, chosen: Option<Chosen>, target: &mut Target, context: &mut Context) {
-    context.trust.pick(&mut context.commands, ask, chosen, target.origin);
+    context
+        .trust
+        .pick(&mut context.commands, ask, chosen, target.origin);
     target.view.queue.retain(|&queued| queued != ask);
     if target.main {
         return pick::show_first(
@@ -1375,7 +1371,9 @@ fn answer_inline(number: usize, target: &mut Target, context: &mut Context) {
     if index < shown.items.len() {
         target.view.inline.remove(0);
         let chosen = Some(Chosen::item(index));
-        context.trust.pick(&mut context.commands, ask, chosen, target.origin);
+        context
+            .trust
+            .pick(&mut context.commands, ask, chosen, target.origin);
     } else if index == shown.items.len() && shown.free_text && context.showing.is_empty() {
         target.view.inline.remove(0);
         target.view.queue.insert(0, ask);

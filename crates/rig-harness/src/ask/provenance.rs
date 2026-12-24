@@ -19,9 +19,7 @@ use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use rig_core::effect::Decider;
 use rig_ecs::commands::SlashCommand;
-use rig_ecs::stage::{
-    AgentPass, AroundReview, Decision, HoldOf, Outcome, PluginEffects, Settled,
-};
+use rig_ecs::stage::{AgentPass, AroundReview, Decision, HoldOf, Outcome, PluginEffects, Settled};
 
 use super::{Answer, Ask};
 use crate::pick::{Chosen, Pick};
@@ -107,9 +105,9 @@ impl PhysicalFront {
                 .is_some_and(|ask| ask.check(&answer).is_ok());
             if open
                 && answers
-                && question.get_mut::<Decision>().is_some_and(|mut decision| {
-                    decision.decide(Decider::Person, answer.outcome())
-                })
+                && question
+                    .get_mut::<Decision>()
+                    .is_some_and(|mut decision| decision.decide(Decider::Person, answer.outcome()))
             {
                 question.insert(attestation);
             }

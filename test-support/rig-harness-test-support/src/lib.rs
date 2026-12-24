@@ -280,8 +280,8 @@ pub fn person_at(surface: Surface) -> PhysicalFront {
 /// Answers the open question titled `title` with `answer`, as the person at
 /// the terminal would; `false` when no such question is open.
 pub fn answer_open(world: &mut World, title: &str, answer: &Answer) -> bool {
-    let mut open =
-        world.query_filtered::<(Entity, &Ask, &mut Decision), (Without<Outcome>, Without<Settled>)>();
+    let mut open = world
+        .query_filtered::<(Entity, &Ask, &mut Decision), (Without<Outcome>, Without<Settled>)>();
     let decided = open
         .iter_mut(world)
         .find(|(_, ask, decision)| ask.title == title && !decision.is_decided())
@@ -532,8 +532,8 @@ pub fn tui_view(app: &mut App) -> &mut App {
 /// that frame.
 #[cfg(feature = "tui")]
 pub fn press(app: &mut App, keys: &str) {
-    use rig_tui::crossterm::event::{Event, KeyEvent};
     use rig_tui::Keys;
+    use rig_tui::crossterm::event::{Event, KeyEvent};
 
     let parsed: Result<Keys, String> = keys.parse();
     assert!(parsed.is_ok(), "{keys}: {parsed:?}");

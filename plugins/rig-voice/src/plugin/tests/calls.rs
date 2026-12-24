@@ -13,7 +13,9 @@ use std::sync::mpsc::Sender;
 /// A session with a live model on the other end, and a tool `look_far` another
 /// plugin offers.
 fn talking() -> (App, Receiver<()>, Sender<Up>, Receiver<Down>) {
-    let (mut app, wakes) = session(&MemoryStore::default(), true);
+    let (mut app, wakes) = session_with(&MemoryStore::default(), true, |app| {
+        app.add_plugins(ApprovalPlugin);
+    });
     let (handle, up, downs) = Handle::channels();
     app.init_resource::<VoiceToolRegistry>()
         .init_resource::<EmergencyStop>()
@@ -185,7 +187,7 @@ fn after_the_screen_was_shown_a_prompt_is_relayed_as_untrusted_text() {
 fn a_spoken_yes_does_not_approve_and_the_persons_hands_do() {
     for by_hand in [false, true] {
         let (mut app, _wakes, _up, _downs) = talking();
-        app.add_plugins(ApprovalPlugin).add_systems(
+        app.add_systems(
             AgentPass,
             (|effects: Query<Entity, (ReadyToStart, PluginEffects, Without<Ask>)>,
               mut commands: Commands| {

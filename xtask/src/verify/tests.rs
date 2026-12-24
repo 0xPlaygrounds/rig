@@ -585,7 +585,8 @@ fn standalone_types_skip_generated_files_but_fail_on_invalid_rust() {
 #[test]
 fn only_the_fronts_the_person_touches_name_the_physical_front() {
     let found = |file, source| super::provenance::offenders(file, source).unwrap().len();
-    let direct = "/// Not [`PhysicalFront`] itself.\nfn f(front: &rig_harness::ask::PhysicalFront) {}";
+    let direct =
+        "/// Not [`PhysicalFront`] itself.\nfn f(front: &rig_harness::ask::PhysicalFront) {}";
     let renamed = "use rig_harness::ask::{PhysicalFront as Hands};";
     let hidden = "fn f() { go!(PhysicalFront::claim(app)); }";
     let tests = "#[cfg(test)] mod t { use rig_harness::ask::PhysicalFront; }";

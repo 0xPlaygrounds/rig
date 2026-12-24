@@ -1674,7 +1674,9 @@ fn a_synthetic_key_leaves_a_physical_question_alone_and_a_terminal_one_answers_i
     use rig_harness::ask::{Answer, Ask, Attestation, MinProvenance};
 
     let (mut app, _) = view_app();
-    let ask = Ask::new("Go?").choice("deny", "Deny").choice("allow", "Allow");
+    let ask = Ask::new("Go?")
+        .choice("deny", "Deny")
+        .choice("allow", "Allow");
     let question = (ask.free_text(), MinProvenance::Physical);
     let question = app.world_mut().spawn(question).id();
     app.update();

@@ -143,7 +143,7 @@ impl EmergencyStop {
 
 /// The live model called a tool a plugin offers. It is an open effect of the
 /// custom kind `voice_call`. Whoever spawns it inserts a
-/// [`CallCancel`](rig_ecs::stage::CallCancel) with it.
+/// [`CallCancel`] with it.
 #[derive(Component, Clone, Debug, PartialEq)]
 #[component(on_add = request_voice_call)]
 #[require(Name = Name::new("voice call"))]
