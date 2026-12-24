@@ -5,11 +5,15 @@ use std::collections::BTreeSet;
 
 use anyhow::{Result, ensure};
 use futures::future::{try_join, try_join_all};
+use rig_core::kit::call::Fact;
 use rig_live_drift::call::{Call, Entry};
 use rig_live_drift::compare::{ALWAYS, APART, Drift, Shown, drift, varied};
 use rig_live_drift::plants::{PLANTS, Plant};
-use rig_live_drift::providers::MODELS;
-use rig_live_fakes::calls::Scene;
+use rig_live_drift::providers::{Lost, MODELS};
+use rig_live_fakes::calls::{Moment, Scene};
+
+/// How long this side may take to notice a socket that is gone.
+const SOON: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn call(text: &str) -> Result<Shown> {
     Ok(Shown::of(&Call::from_text(text)?))
@@ -165,5 +169,43 @@ fn an_order_is_a_rule_for_one_thing_or_after_many_calls() -> Result<()> {
         ensure!(reordered(few) == one, "{second} in few calls");
         ensure!(reordered(&real), "{second} in many calls");
     }
+    Ok(())
+}
+
+/// A provider that is gone in the middle of a call ends it at once, on Rig's side too.
+#[tokio::test]
+async fn a_dropped_link_ends_the_call_whenever_it_comes() -> Result<()> {
+    try_join_all(MODELS.iter().flat_map(|model| {
+        Moment::ALL.map(|moment| async move {
+            let call = model.lost(moment, Lost::Dropped).await?;
+            let (who, broken) = (model.name, call.broken().collect::<Vec<_>>());
+            ensure!(broken.is_empty(), "{who} {moment:?}: {broken:?}");
+            let facts = &call.timeline.0;
+            let (over, before) = (facts.last(), facts.iter().rev().nth(1));
+            let ended = matches!(over, Some((_, Fact::Over(Some(_)))));
+            ensure!(ended, "{who} {moment:?} ended without an error: {over:?}");
+            let late = over.map(|(at, _)| *at) > before.map(|(at, _)| *at + SOON);
+            ensure!(!late, "{who} {moment:?} noticed late: {before:?}, {over:?}");
+            Ok(())
+        })
+    }))
+    .await?;
+    Ok(())
+}
+
+/// Rig tells nothing of a provider that keeps its socket and falls silent, so the
+/// person is left in it: the law has to say so, whatever they heard before.
+#[tokio::test]
+async fn a_stalled_link_is_dead_air_whenever_it_comes() -> Result<()> {
+    try_join_all(MODELS.iter().flat_map(|model| {
+        Moment::ALL.map(|moment| async move {
+            let call = model.lost(moment, Lost::Stalled).await?;
+            let broken: Vec<_> = call.broken().collect();
+            let dead = matches!(broken.as_slice(), [law] if law.starts_with("no-dead-air"));
+            ensure!(dead, "{} {moment:?}: {broken:?}", model.name);
+            Ok(())
+        })
+    }))
+    .await?;
     Ok(())
 }

@@ -377,6 +377,7 @@ fn heard_mistakes() -> Vec<(&'static str, &'static str, Vec<(u64, Fact)>)> {
                 .chain([left(10_001)])
                 .collect(),
         ),
+        ("no-dead-air", "a reply breaks off", and(vec![left(10_701)])),
         ("no-dead-air", "silence after the answer to a tool", {
             let tool = LiveEvent::ToolCall {
                 reply: 1,

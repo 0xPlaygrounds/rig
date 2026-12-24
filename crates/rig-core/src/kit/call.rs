@@ -244,6 +244,8 @@ struct Seen {
     completed: BTreeSet<u64>,
     /// Since when the person has waited for an answer.
     owed: Option<Duration>,
+    /// The person speaks, or has left.
+    speaks: bool,
     ready: bool,
     /// Each reply that began, and whether it is still open.
     replies: BTreeMap<u64, bool>,
@@ -308,6 +310,17 @@ impl Seen {
         self.completed.contains(&reply) && self.playback.as_ref().is_some_and(whole)
     }
 
+    /// When the sound of a reply that is still open ran out, if one did and nobody
+    /// has cut it, answered it or is at work for it.
+    fn broke_off(&self) -> Option<Duration> {
+        let playback = self.playback.as_ref()?;
+        let (reply, open) = self.replies.iter().next_back()?;
+        let works = self.calls.values().any(Option::is_none);
+        let waits = *open && !self.cut.contains(reply) && !works && !self.ending;
+        let heard = !playback.heard(Duration::MAX, *reply).is_zero();
+        (waits && heard && !self.speaks).then(|| playback.ends())
+    }
+
     /// Follows who waits for whom.
     fn wait(&mut self, fact: &Fact) {
         self.owed = match fact {
@@ -329,7 +342,7 @@ impl Seen {
         self.wait(fact);
         match fact {
             Fact::Person(Person::Listens) => self.playback = Some(Playback::default()),
-            Fact::Person(_) => {}
+            Fact::Person(what) => self.speaks = *what != Person::Asked,
             Fact::Told(event) => match event {
                 LiveEvent::Ready { .. } => self.ready = true,
                 LiveEvent::ReplyStarted { reply } => {
@@ -516,8 +529,9 @@ pub const LAWS: &[Law] = &[
     },
     Law {
         id: "no-dead-air",
-        says: "A person who asked hears something, or the session ends, within ten seconds",
-        reads: |seen, fact| match (seen.owed, &seen.playback) {
+        says: "A person who asked, or who hears a reply break off, hears more or the session \
+            ends within ten seconds",
+        reads: |seen, fact| match (seen.owed.or_else(|| seen.broke_off()), &seen.playback) {
             (Some(since), Some(_)) if seen.now.saturating_sub(since) > DEAD_AIR => {
                 Err(format!("silence since {since:?}"))
             }

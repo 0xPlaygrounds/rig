@@ -14,7 +14,7 @@ use rig_core::providers::openai::gpt_live::{ContextChannel, GptLive, GptLiveCont
 use rig_core::providers::openai::realtime::{
     ConversationItem, MessageContent, MessageRole, Realtime, RealtimeControl,
 };
-use rig_live_fakes::calls::{Provider, Scene};
+use rig_live_fakes::calls::{Moment, Provider, Scene};
 use rig_live_fakes::{Clock, Fake, Script};
 use serde_json::json;
 
@@ -173,7 +173,49 @@ impl rig_core::session::Clock for Fast {
     }
 }
 
+/// How a provider is lost in the middle of a call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lost {
+    /// Its socket ends, with no close frame.
+    Dropped,
+    /// Its socket stays open, and nothing comes.
+    Stalled,
+}
+
 impl Model {
+    /// Plays the tool scene with the model's fake, which is `lost` at `moment`.
+    ///
+    /// # Errors
+    /// When this side fails, or the fake was not played up to `moment`.
+    pub async fn lost(&self, moment: Moment, lost: Lost) -> Result<Call> {
+        let clock = Clock::new();
+        let script = self.fake.play_until(moment);
+        let fake = Fake::start(self.fake.protocol(), script, &clock).await?;
+        let (key, base) = ("key".to_owned(), Some(fake.http_url()));
+        let fast = Fast(clock.clone());
+        let time = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                clock.advance(Duration::from_millis(10));
+            }
+        };
+        let leave = async {
+            fake.finish().await?;
+            if lost == Lost::Dropped {
+                drop(fake);
+            } else {
+                // It is kept for as long as the call lasts.
+                std::future::pending::<()>().await;
+            }
+            std::future::pending::<Result<()>>().await
+        };
+        tokio::select! {
+            call = self.call(Scene::Tool, key, base, &fast) => call,
+            () = time => anyhow::bail!("time ended"),
+            left = leave => left.and_then(|()| anyhow::bail!("the fake left the call")),
+        }
+    }
+
     /// The environment variable that holds its provider's key.
     #[must_use]
     pub const fn key(&self) -> &'static str {

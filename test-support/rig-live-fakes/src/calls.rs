@@ -7,6 +7,7 @@
 
 use serde_json::{Value, json};
 
+use crate::script::Step;
 use crate::{Audio, Protocol, Script};
 
 /// A provider whose behavior in a call is known, by the family of its model.
@@ -68,7 +69,65 @@ impl Scene {
     }
 }
 
+/// A moment of [`Scene::Tool`] at which a provider can be lost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moment {
+    /// The session is ready, and nobody has spoken.
+    Ready,
+    /// The model called the tool, and waits.
+    Called,
+    /// The tool's result came, and nothing was said of it.
+    Returned,
+    /// The model is in the middle of its answer to the result.
+    Speaking,
+}
+
+impl Moment {
+    /// Every moment, in order.
+    pub const ALL: [Self; 4] = [Self::Ready, Self::Called, Self::Returned, Self::Speaking];
+}
+
 impl Provider {
+    /// Its side of [`Scene::Tool`] up to `moment`, and no further. A fake that played
+    /// it keeps its socket and sends nothing; one that is dropped then takes the socket
+    /// with it, without a close frame.
+    #[must_use]
+    pub fn play_until(self, moment: Moment) -> Script {
+        let mut script = self.play(Scene::Tool);
+        let kind = |event: &Value| {
+            event
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let called = |event: &Value| {
+            event.get("toolCall").is_some()
+                || kind(event) == "session.delegation.created"
+                || event.pointer("/response/output/0/type") == Some(&json!("function_call"))
+        };
+        let result = |pattern: &Value| {
+            pattern.get("toolResponse").is_some()
+                || ["session.commentary.append", "response.create"]
+                    .contains(&kind(pattern).as_str())
+        };
+        let at = |found: &dyn Fn(&Step) -> bool| script.steps.iter().position(found);
+        let last = match moment {
+            Moment::Ready => at(&|step| {
+                matches!(step, Step::Send(event)
+                if event.get("setupComplete").is_some()
+                    || ["session.updated", "session.started"].contains(&kind(event).as_str()))
+            }),
+            Moment::Called => at(&|step| matches!(step, Step::Send(event) if called(event))),
+            Moment::Returned => {
+                at(&|step| matches!(step, Step::Expect { pattern, .. } if result(pattern)))
+            }
+            Moment::Speaking => at(&|step| matches!(step, Step::Audio(audio) if audio.speech)),
+        };
+        script.steps.truncate(last.map_or(0, |last| last + 1));
+        script
+    }
+
     /// The wire it speaks.
     #[must_use]
     pub const fn protocol(self) -> Protocol {
