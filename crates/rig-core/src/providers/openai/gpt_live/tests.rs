@@ -5298,4 +5298,11 @@ fn a_result_waits_for_the_answer_where_the_app_marks_speech() {
     let mut bench = called(&[Activity::Started]);
     mark(&mut bench, Activity::Stopped);
     assert_eq!(given(&bench), 1);
+
+    // Speech longer than 30 seconds still holds a result; a lost stop still releases it.
+    let mut bench = called(&[Activity::Started]);
+    pass(&mut bench, 45);
+    assert_eq!(given(&bench), 0);
+    pass(&mut bench, 75);
+    assert_eq!(given(&bench), 1);
 }

@@ -73,11 +73,36 @@ pub enum Scene {
     Hangup,
     /// A model that does not exist.
     BadModel,
+    /// Speech longer than 30 seconds while a tool result waits.
+    LongSpeech,
+    /// The person cancels a slow tool by voice and asks another question; the result
+    /// still arrives later.
+    CancelTool,
+    /// "Uh-huh" over a reply in progress.
+    UhHuhReply,
+    /// "Uh-huh" while a tool runs.
+    UhHuhTool,
+    /// "Uh-huh" over a reply, marked as speech by the application's detector.
+    UhHuhReplyMarked,
+    /// "Uh-huh" while a tool runs, marked as speech by the application's detector.
+    UhHuhToolMarked,
+    /// A second person in the room over a reply in progress.
+    BystanderReply,
+    /// A second person in the room while a tool runs.
+    BystanderTool,
+    /// A second person in the room over a reply, marked as speech by the application's detector.
+    BystanderReplyMarked,
+    /// A second person in the room while a tool runs, marked as speech by the application's detector.
+    BystanderToolMarked,
+    /// A quiet continuous television under the person's speech and over a reply.
+    TvReply,
+    /// A quiet continuous television under the person's speech and while a tool runs.
+    TvTool,
 }
 
 impl Scene {
     /// Every scene.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 30] = [
         Self::Turn,
         Self::Interruption,
         Self::TwoInterruptions,
@@ -96,6 +121,18 @@ impl Scene {
         Self::Refusals,
         Self::Hangup,
         Self::BadModel,
+        Self::LongSpeech,
+        Self::CancelTool,
+        Self::UhHuhReply,
+        Self::UhHuhTool,
+        Self::UhHuhReplyMarked,
+        Self::UhHuhToolMarked,
+        Self::BystanderReply,
+        Self::BystanderTool,
+        Self::BystanderReplyMarked,
+        Self::BystanderToolMarked,
+        Self::TvReply,
+        Self::TvTool,
     ];
 
     /// Its name, for people.
@@ -120,6 +157,18 @@ impl Scene {
             Self::Refusals => "refusals",
             Self::Hangup => "hangup",
             Self::BadModel => "bad-model",
+            Self::LongSpeech => "long-speech",
+            Self::CancelTool => "cancel-tool",
+            Self::UhHuhReply => "uh-huh-reply",
+            Self::UhHuhTool => "uh-huh-tool",
+            Self::UhHuhReplyMarked => "uh-huh-reply-marked",
+            Self::UhHuhToolMarked => "uh-huh-tool-marked",
+            Self::BystanderReply => "bystander-reply",
+            Self::BystanderTool => "bystander-tool",
+            Self::BystanderReplyMarked => "bystander-reply-marked",
+            Self::BystanderToolMarked => "bystander-tool-marked",
+            Self::TvReply => "tv-reply",
+            Self::TvTool => "tv-tool",
         }
     }
 }
@@ -328,7 +377,11 @@ impl Realtime {
                     )]);
                 self.answers(taken, 2, "item_w")
             }
-            Scene::Meantime | Scene::Overlap => {
+            Scene::Meantime
+            | Scene::Overlap
+            | Scene::LongSpeech
+            | Scene::UhHuhTool
+            | Scene::BystanderTool => {
                 let called = Self::calls(Self::asks(ready), &["Paris"])
                     .hear(true)
                     .send([Self::started(2)]);
@@ -434,6 +487,41 @@ impl Realtime {
                 self.answers(Self::asks(script), 1, "item_q1")
             }
             Scene::Hangup => self.speaks(Self::asks(ready), 1, "item_q1"),
+            Scene::CancelTool => {
+                let called = Self::calls(Self::asks(ready), &["Paris"])
+                    .hear(true)
+                    .send([Self::started(2)]);
+                let asked = Self::heard(called, 2, json!("item_call"));
+                let answered = self
+                    .answers(asked, 2, "item_q2")
+                    .expect(json!({"type": "conversation.item.create",
+                        "item": {"type": "function_call_output", "call_id": "call_1"}}))
+                    .expect(json!({"type": "response.create"}))
+                    .send(Self::result("item_a2"))
+                    .send([Self::response(
+                        "response.created",
+                        3,
+                        "in_progress",
+                        &json!([]),
+                    )]);
+                self.answers(answered, 3, "item_r")
+            }
+            Scene::UhHuhReply | Scene::BystanderReply => {
+                let cancelled = self
+                    .speaks(Self::asks(ready), 1, "item_q1")
+                    .hear(true)
+                    .send([self.says(1)])
+                    .audio(Audio::speech(3).burst())
+                    .send([Self::started(2)])
+                    .send(self.said(1, "cancelled", "item_q1"));
+                self.answers(Self::heard(cancelled, 2, json!("item_a1")), 2, "item_q2")
+            }
+            Scene::UhHuhReplyMarked
+            | Scene::UhHuhToolMarked
+            | Scene::BystanderReplyMarked
+            | Scene::BystanderToolMarked
+            | Scene::TvReply
+            | Scene::TvTool => self.answers(Self::asks(ready), 1, "item_q1"),
         };
         ended.expect_close(json!({}))
     }
@@ -569,7 +657,7 @@ impl Realtime {
         if let (true, Some(fields)) = (self.phases, item.as_object_mut()) {
             // A story that is spoken over was mostly on its way to an answer.
             let phase = match (self.scene, turn) {
-                (Scene::Interruption, 1) => "commentary",
+                (Scene::Interruption | Scene::UhHuhReply | Scene::BystanderReply, 1) => "commentary",
                 _ => "final_answer",
             };
             fields.insert("phase".into(), json!(phase));
@@ -580,7 +668,13 @@ impl Realtime {
     fn says(&self, turn: u32) -> Value {
         let tool = matches!(
             self.scene,
-            Scene::Meantime | Scene::Overlap | Scene::PressedAtTool
+            Scene::Meantime
+                | Scene::Overlap
+                | Scene::PressedAtTool
+                | Scene::LongSpeech
+                | Scene::CancelTool
+                | Scene::UhHuhTool
+                | Scene::BystanderTool
         );
         let words = match (self.scene, turn) {
             (_, 3) if tool => WEATHER,
@@ -602,7 +696,10 @@ impl Realtime {
         let (response, id) = (format!("resp_{turn}"), format!("item_a{turn}"));
         let item = self.message(turn, "in_progress", json!([]));
         let talks = self.scene == Scene::Talking && turn == 2;
+        let has_q = before.starts_with("item_q");
         script
+            .send((self.phases && has_q).then(|| Self::piece(before)))
+            .send((self.phases && has_q).then(|| Self::transcribed(before)))
             .send([
                 json!({"type": "response.output_item.added", "response_id": response,
                     "output_index": 0, "item": item}),
@@ -616,12 +713,7 @@ impl Realtime {
             .send(talks.then(|| Self::utters(turn, "For that,")))
             .audio(Audio::speech(u32::from(talks)).burst())
             .send([self.says(turn)])
-            .send((self.phases && before.starts_with("item_q")).then(|| Self::piece(before)))
-            .send(
-                before
-                    .starts_with("item_q")
-                    .then(|| Self::transcribed(before)),
-            )
+            .send((!self.phases && has_q).then(|| Self::transcribed(before)))
             .audio(Audio::speech(12).burst())
     }
 
@@ -900,6 +992,195 @@ fn gpt_live(scene: Scene) -> Script {
                 .audio(quiet());
             answers(asked, 16_600)
         }
+        Scene::LongSpeech => {
+            let created = json!({"type": "session.delegation.created", "offset_ms": 3_600,
+                "delegation": {"id": "item_1", "type": "delegation", "target": "client"}});
+            asks(ready, 1_600)
+                .send([created, said("output", 3_800, " Let me check.")])
+                .audio(Audio::speech(3))
+                .hear(true)
+                .audio(Audio::silence(10))
+                .send([said("input", 8_000, " I have been trying to plan")])
+                .audio(Audio::silence(45))
+                .send([
+                    said("input", 13_000, " out the rest of my week"),
+                    usage,
+                ])
+                .audio(quiet())
+                .hear(false)
+                .audio(quiet())
+                .send([
+                    said("input", 46_000, " what is seven plus five?"),
+                    said("output", 47_000, ANSWER),
+                ])
+                .audio(Audio::speech(3))
+                .audio(Audio::silence(600).until(json!({"type": "session.commentary.append"})))
+                .expect(json!({"type": "session.commentary.append", "delegation_id": "item_1"}))
+                .audio(Audio::speech(3))
+                .send([
+                    json!({"type": "session.commentary.appended", "client_event_id": "c-1",
+                        "start_ms": 49_000, "end_ms": 49_200}),
+                    said("output", 49_400, WEATHER),
+                ])
+                .audio(Audio::speech(6))
+        }
+        Scene::CancelTool => {
+            let created = json!({"type": "session.delegation.created", "offset_ms": 3_600,
+                "delegation": {"id": "item_1", "type": "delegation", "target": "client"}});
+            asks(ready, 1_600)
+                .send([created, said("output", 3_800, " Let me check.")])
+                .audio(Audio::speech(3))
+                .hear(true)
+                .audio(Audio::silence(9))
+                .send([said("input", 5_400, " Never mind the weather, what is")])
+                .hear(false)
+                .audio(quiet())
+                .send([
+                    said("input", 7_200, " seven plus five?"),
+                    said("output", 7_800, ANSWER),
+                ])
+                .audio(Audio::speech(3))
+                .audio(Audio::silence(600).until(json!({"type": "session.commentary.append"})))
+                .expect(json!({"type": "session.commentary.append", "delegation_id": "item_1"}))
+                .audio(quiet())
+                .send([
+                    json!({"type": "session.commentary.appended", "client_event_id": "c-1",
+                        "start_ms": 11_000, "end_ms": 11_200}),
+                    usage,
+                ])
+        }
+        Scene::UhHuhReply | Scene::UhHuhReplyMarked => answers(asks(ready, 1_600), 4_200)
+            .hear(true)
+            .send([said("output", 5_600, " And more.")])
+            .audio(Audio::speech(12))
+            .hear(false)
+            .send([said("output", 7_200, " By the sea.")])
+            .audio(Audio::speech(12)),
+        Scene::UhHuhTool | Scene::UhHuhToolMarked => {
+            let created = json!({"type": "session.delegation.created", "offset_ms": 3_600,
+                "delegation": {"id": "item_1", "type": "delegation", "target": "client"}});
+            asks(ready, 1_600)
+                .send([created, said("output", 3_800, " Let me check.")])
+                .audio(Audio::speech(3))
+                .hear(true)
+                .send([said("output", 5_600, " Paris")])
+                .audio(Audio::silence(6))
+                .send([said("output", 6_200, ".")])
+                .audio(quiet())
+                .hear(false)
+                .audio(Audio::silence(600).until(json!({"type": "session.commentary.append"})))
+                .expect(json!({"type": "session.commentary.append", "delegation_id": "item_1"}))
+                .audio(quiet())
+                .send([
+                    json!({"type": "session.commentary.appended", "client_event_id": "c-1",
+                        "start_ms": 12_000, "end_ms": 12_200}),
+                    said("output", 12_400, WEATHER),
+                ])
+                .audio(Audio::speech(6))
+        }
+        Scene::BystanderReply | Scene::BystanderReplyMarked => {
+            answers(interrupted(answers(asks(ready, 1_600), 4_200), 5_600), 8_400).send([usage])
+        }
+        Scene::BystanderToolMarked => {
+            let created = json!({"type": "session.delegation.created", "offset_ms": 3_600,
+                "delegation": {"id": "item_1", "type": "delegation", "target": "client"}});
+            asks(ready, 1_600)
+                .send([created, said("output", 3_800, " Let me check.")])
+                .audio(Audio::speech(3))
+                .hear(true)
+                .audio(quiet())
+                .send([
+                    said("output", 5_600, " now."),
+                    said("input", 6_000, " Hey, I left"),
+                ])
+                .audio(Audio::silence(14))
+                .send([said("input", 7_500, " the groceries")])
+                .audio(quiet())
+                .hear(false)
+                .audio(quiet())
+                .send([
+                    said("input", 10_000, " on the kitchen counter."),
+                    said("output", 10_600, " Got it."),
+                    usage,
+                ])
+                .audio(Audio::speech(3))
+                .audio(Audio::silence(600).until(json!({"type": "session.commentary.append"})))
+                .expect(json!({"type": "session.commentary.append", "delegation_id": "item_1"}))
+                .audio(Audio::speech(3))
+                .send([
+                    json!({"type": "session.commentary.appended", "client_event_id": "c-1",
+                        "start_ms": 15_000, "end_ms": 15_200}),
+                    said("output", 15_400, WEATHER),
+                ])
+                .audio(Audio::speech(6))
+        }
+        Scene::BystanderTool => {
+            let created = json!({"type": "session.delegation.created", "offset_ms": 3_600,
+                "delegation": {"id": "item_1", "type": "delegation", "target": "client"}});
+            let append = json!({"type": "session.commentary.append", "delegation_id": "item_1"});
+            asks(ready, 1_600)
+                .send([created, said("output", 3_800, " Let me check.")])
+                .audio(Audio::speech(3))
+                .hear(true)
+                .audio(quiet())
+                .send([
+                    said("output", 5_600, " now."),
+                    said("input", 6_000, " Hey, I left"),
+                ])
+                .audio(Audio::silence(600).until(append.clone()))
+                .expect(append)
+                .audio(quiet())
+                .send([
+                    said("input", 7_200, " the groceries"),
+                    json!({"type": "session.commentary.appended", "client_event_id": "c-1",
+                        "start_ms": 7_500, "end_ms": 7_700}),
+                ])
+                .hear(false)
+                .audio(quiet())
+                .send([
+                    said("input", 9_000, " on the kitchen counter."),
+                    said("output", 9_600, WEATHER),
+                ])
+                .audio(Audio::speech(6))
+        }
+        Scene::TvReply => ready
+            .wait(Duration::from_secs(2))
+            .audio(quiet())
+            .send([said("input", 1_600, " Please tell me a long story")])
+            .wait(Duration::from_secs(3))
+            .audio(quiet())
+            .send([
+                said("input", 4_400, " about the sea."),
+                said("output", 4_800, " Long ago on a coast by the sea."),
+            ])
+            .audio(Audio::speech(12))
+            .send([usage]),
+        Scene::TvTool => {
+            let created = json!({"type": "session.delegation.created", "offset_ms": 3_600,
+                "delegation": {"id": "item_1", "type": "delegation", "target": "client"}});
+            let append = json!({"type": "session.commentary.append", "delegation_id": "item_1"});
+            ready
+                .wait(Duration::from_secs(2))
+                .audio(quiet())
+                .send([said("input", 1_600, " What is the weather in")])
+                .wait(Duration::from_secs(3))
+                .audio(quiet())
+                .send([
+                    said("input", 4_400, " Paris right now?"),
+                    created,
+                    said("output", 4_800, " Let me check."),
+                ])
+                .audio(Audio::silence(600).until(append.clone()))
+                .expect(append)
+                .audio(quiet())
+                .send([
+                    said("input", 7_800, " Meanwhile"),
+                    json!({"type": "session.commentary.appended", "client_event_id": "c-1",
+                        "start_ms": 8_000, "end_ms": 8_200}),
+                    said("output", 8_400, WEATHER),
+                ])
+                .audio(Audio::speech(6))
+        }
     };
     let closed = json!({"type": "session.closed", "reason": "close_requested",
         "session": session, "usage": {"seconds": 17}});
@@ -1076,7 +1357,9 @@ fn gemini(scene: Scene, newer: bool) -> Script {
             let told = ready.expect(json!({"clientContent": {"turnComplete": false}}));
             answers(asks(told, false).audio(Audio::speech(1).burst()))
         }
-        Scene::Interruption => answers(stops(interrupted(speaks(asks(ready, true))))),
+        Scene::Interruption | Scene::BystanderReply => {
+            answers(stops(interrupted(speaks(asks(ready, true)))))
+        }
         Scene::TwoInterruptions => {
             let second = speaks(stops(interrupted(speaks(asks(ready, true)))));
             answers(stops(interrupted(second)))
@@ -1094,7 +1377,7 @@ fn gemini(scene: Scene, newer: bool) -> Script {
                 });
             answers(cut)
         }
-        Scene::Meantime | Scene::Overlap => {
+        Scene::Meantime | Scene::Overlap | Scene::LongSpeech | Scene::BystanderTool => {
             let call = |id: &str| {
                 let call = json!({"id": id, "name": "get_weather", "args": {"city": "Paris"}});
                 json!({"toolCall": {"functionCalls": [call]}})
@@ -1185,6 +1468,66 @@ fn gemini(scene: Scene, newer: bool) -> Script {
             }
         }
         Scene::Hangup => speaks(asks(ready, true)),
+        Scene::CancelTool => {
+            let call = json!({"id": "call_1", "name": "get_weather", "args": {"city": "Paris"}});
+            let called = asks(ready, true).send([json!({"toolCall": {"functionCalls": [call]}})]);
+            if newer {
+                let asked = called
+                    .send(complete(true))
+                    .hear(true)
+                    .send([activity("ACTIVITY_START")])
+                    .hear(false)
+                    .send([
+                        json!({}),
+                        heard(),
+                        activity("ACTIVITY_END"),
+                        content(json!({})),
+                    ]);
+                let given = answers(asked).expect(
+                    json!({"toolResponse": {"functionResponses": [{"id": "call_1"}]}}),
+                );
+                given
+                    .send([
+                        json!({}),
+                        content(json!({})),
+                        content(json!({"outputTranscription": {"text": WEATHER}})),
+                    ])
+                    .audio(Audio::speech(12).burst())
+                    .send([json!({})])
+                    .send(complete(true))
+            } else {
+                let withdrawn = json!({"toolCallCancellation": {"ids": ["call_1"]}});
+                let cancelled = called
+                    .hear(true)
+                    .send([withdrawn, content(json!({"interrupted": true}))])
+                    .send(complete(false))
+                    .send([heard()]);
+                answers(stops(cancelled))
+            }
+        }
+        Scene::TvReply => ready
+            .send([activity("ACTIVITY_START")])
+            .wait(Duration::from_secs(5))
+            .send([
+                heard(),
+                activity("ACTIVITY_END"),
+                json!({}),
+                content(json!({})),
+                content(json!({"outputTranscription": {"text": "Once upon a time"}})),
+            ])
+            .audio(Audio::speech(12).burst())
+            .send([
+                activity("ACTIVITY_START"),
+                content(json!({"interrupted": true})),
+            ])
+            .send(complete(false)),
+        Scene::UhHuhReply
+        | Scene::UhHuhTool
+        | Scene::UhHuhReplyMarked
+        | Scene::UhHuhToolMarked
+        | Scene::BystanderReplyMarked
+        | Scene::BystanderToolMarked
+        | Scene::TvTool => answers(asks(ready, false)),
     };
     played.expect_close(json!({}))
 }

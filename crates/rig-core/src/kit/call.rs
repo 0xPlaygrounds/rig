@@ -234,8 +234,8 @@ const FRAME: Duration = Duration::from_millis(100);
 const DEAD_AIR: Duration = Duration::from_secs(10);
 
 /// The longest a result that waits for nothing but the person stays here, once nobody
-/// speaks: a machine may wait thirty seconds for the end of speech, and five for an answer.
-const HELD: Duration = Duration::from_secs(40);
+/// speaks: a machine may wait two minutes for the end of speech, and five seconds for an answer.
+const HELD: Duration = Duration::from_secs(130);
 
 /// What came before the fact a law reads.
 #[derive(Default)]
@@ -339,6 +339,9 @@ impl Seen {
 
     /// A result that was given and has not gone, though nothing holds it.
     fn stuck(&self) -> Option<&(u64, String)> {
+        if self.speaks {
+            return None;
+        }
         let open = |call: &(u64, String)| matches!(self.calls.get(call), Some(None));
         let waits = |reply: u64| {
             let mut calls = self.calls.iter().filter(|((of, _), _)| *of == reply);
@@ -368,8 +371,9 @@ impl Seen {
                 self.said = *status == ReplyStatus::Completed && *why == ReplyEndReason::Provider;
             }
             Fact::Person(Person::Asked) => self.asks += 1,
-            // The provider takes a noise for a question.
+            // The provider takes a noise for a question, or splits a long turn in two.
             Fact::Told(LiveEvent::PersonStarted { .. }) if !self.speaks => self.asks += 1,
+            Fact::Told(LiveEvent::PersonStopped) if self.speaks => self.asks += 1,
             _ => {}
         }
         if matches!(

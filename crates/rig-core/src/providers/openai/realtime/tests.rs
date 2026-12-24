@@ -2083,14 +2083,15 @@ fn a_result_waits_while_the_person_speaks() {
 
     // Nothing answers a cough, and a stop may never be told.
     let mut bench = called(Realtime::new(setup()));
-    pass(&mut bench, 29);
+    pass(&mut bench, 45);
+    bench.assert_kinds(1, &[]);
     bench.read([stopped()]);
     pass(&mut bench, 4);
     bench.assert_kinds(1, &[]);
     pass(&mut bench, 1);
     bench.assert_kinds(1, &result);
     let mut bench = called(Realtime::new(setup()));
-    pass(&mut bench, 30);
+    pass(&mut bench, 120);
     bench.assert_kinds(1, &result);
 
     // Where the app ends their turns, it is the one that knows.
