@@ -46,7 +46,7 @@ zbus = { version = "5", default-features = false, features = ["async-io", "block
 # The grader's witness and headless Sway sources are compiled into the tests by path.
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 rig-companion = { path = "../rig-companion", default-features = false }
-rig-harness = "0.48.0-rc.2"
-rig-basics = { version = "0.48.0-rc.2", default-features = false }
-rig-core = { version = "0.48.0-rc.2", features = ["test-utils"] }
+rig-harness = "0.48.0-rc.3"
+rig-basics = { version = "0.48.0-rc.3", default-features = false }
+rig-core = { version = "0.48.0-rc.3", features = ["test-utils"] }
 rig-harness-test-support = { path = "../../../test-support/rig-harness-test-support", default-features = false }
