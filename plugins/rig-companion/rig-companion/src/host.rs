@@ -12,7 +12,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -25,7 +25,6 @@ use rig_companion_proto::hud::{
 use rig_companion_proto::seat::{Action, DisarmReason, Scope, SeatEvent, SeatRequest};
 use rig_companion_proto::{MAX_LINE_BYTES, MAX_SEAT_LINE_BYTES, PROTOCOL_VERSION, read_bounded_line};
 use rig_harness::prelude::{CancelToken, EmergencyStop, StopStamp, Wake};
-use rig_harness::rig_tools::process::Process;
 
 const HANDSHAKE: Duration = Duration::from_secs(5);
 /// How long a frame may take to go out before its reader counts as hung.
@@ -408,7 +407,7 @@ struct Shared {
     seat: SeatLine,
     hud: HudLine,
     events: Mutex<VecDeque<HostEvent>>,
-    children: Mutex<Vec<(&'static str, Process)>>,
+    children: Mutex<Vec<(&'static str, Child)>>,
     /// Each child's last line on stderr.
     last_words: Mutex<HashMap<&'static str, String>>,
     launch: Launch,
@@ -497,16 +496,20 @@ impl Host {
             .spawn(move || work(&host));
     }
 
-    fn spawn(&self, name: &'static str, program: &Program, extra: &[OsString], stdin: Stdio, stdout: Stdio) -> Result<Process, String> {
+    fn spawn(&self, name: &'static str, program: &Program, extra: &[OsString], stdin: Stdio, stdout: Stdio) -> Result<Child, String> {
         let mut command = Command::new(&program.path);
         command.args(&program.args).args(extra).env_clear();
         command.envs(CHILD_ENV.iter().filter_map(|key| Some((*key, std::env::var_os(key)?))));
         command.envs(self.0.launch.env.iter().map(|(key, value)| (key, value)));
-        command.stdin(stdin).stdout(stdout).stderr(Stdio::piped());
-        let mut child = Process::start_with_stdio(command)
+        #[expect(clippy::disallowed_methods, reason = "the seat and HUD outlive tool calls; Host::close reaps them")]
+        let mut child = command
+            .stdin(stdin)
+            .stdout(stdout)
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| format!("{name} did not start ({}): {e}", program.path.display()))?;
         // Kept from the terminal view; its last line explains an early end.
-        if let Some(stderr) = child.take_stderr() {
+        if let Some(stderr) = child.stderr.take() {
             self.thread("companion-stderr", move |host| {
                 for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
                     let line: String = String::from_utf8_lossy(&line).chars().take(300).collect();
@@ -518,10 +521,11 @@ impl Host {
     }
 
     /// Takes ownership of a child, unless the host is closing: then it ends here.
-    fn own(&self, name: &'static str, mut child: Process) -> Result<(), String> {
+    fn own(&self, name: &'static str, mut child: Child) -> Result<(), String> {
         let mut children = lock(&self.0.children);
         if self.0.closing.load(Ordering::Acquire) {
             let _ = child.kill();
+            let _ = child.wait();
             return Err("closing".to_owned());
         }
         children.push((name, child));
@@ -531,7 +535,7 @@ impl Host {
     fn start_seat(&self) -> Result<(), String> {
         let program = self.0.launch.seat.as_ref().ok_or("no rig-companion-seat was found")?;
         let mut child = self.spawn("rig-companion-seat", program, &[], Stdio::piped(), Stdio::piped())?;
-        let (stdin, stdout) = (child.take_stdin(), child.take_stdout());
+        let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
         self.own("seat", child)?;
         if let (Some(stdin), Some(stdout)) = (stdin, stdout) {
             self.serve_seat(stdout, stdin);
@@ -702,9 +706,12 @@ impl Host {
         self.0.seat.close();
         self.0.hud.close();
         let mut children = std::mem::take(&mut *lock(&self.0.children));
-        for (asked, patience) in [(false, 400), (true, 200)] {
-            if asked {
-                children.iter().for_each(|(_, child)| child.group().terminate());
+        for (signal, patience) in [(None, 400), (Some(libc::SIGTERM), 200), (Some(libc::SIGKILL), 1_000)] {
+            if let Some(signal) = signal {
+                for (_, child) in &children {
+                    // SAFETY: an unreaped child of ours still owns its pid.
+                    unsafe { libc::kill(child.id() as libc::pid_t, signal) };
+                }
             }
             let deadline = Instant::now() + Duration::from_millis(patience);
             loop {
@@ -718,8 +725,6 @@ impl Host {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
-        // Kills and reaps what is left, with whatever it started.
-        drop(children);
     }
 }
 

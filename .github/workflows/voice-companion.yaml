@@ -25,41 +25,87 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  voice-and-companion:
-    name: headless / voice + companion + provenance
+  workspace:
+    name: headless / workspace-provenance-guards
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/rust-setup
         with:
-          components: "clippy"
+          components: "clippy,rustfmt"
           nextest: "true"
           alsa: "true"
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
-          key: voice-companion
+          key: voice-companion-workspace
+          cache-on-failure: true
+      - name: fmt
+        run: cargo fmt --all -- --check
       - name: Workspace provenance & corpus tests
+        if: ${{ !cancelled() }}
         run: |
-          cargo nextest run --locked \
+          cargo nextest run --locked --no-fail-fast \
             -p rig-harness -p rig-basics -p rig-tui -p rig-acp \
             -p corpus-ct -p corpus-oc
       - name: xtask source-guards
+        if: ${{ !cancelled() }}
         run: cargo xtask verify --check source-guards
-      - name: rig-voice clippy & headless tests
+  rig-voice:
+    name: headless / rig-voice
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/rust-setup
+        with:
+          components: "clippy,rustfmt"
+          nextest: "true"
+          alsa: "true"
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: voice-companion-rig-voice
+          cache-on-failure: true
+          workspaces: plugins/rig-voice
+      - name: clippy
+        run: cargo clippy --manifest-path plugins/rig-voice/Cargo.toml --all-targets --no-deps -- -D warnings
+      - name: tests
+        if: ${{ !cancelled() }}
+        run: cargo nextest run --no-fail-fast --manifest-path plugins/rig-voice/Cargo.toml
+  rig-companion:
+    name: headless / rig-companion
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/rust-setup
+        with:
+          components: "clippy,rustfmt"
+          nextest: "true"
+          alsa: "true"
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: voice-companion-rig-companion
+          cache-on-failure: true
+          workspaces: plugins/rig-companion
+      - name: clippy
         run: |
-          cargo clippy --manifest-path plugins/rig-voice/Cargo.toml --all-targets --no-deps -- -D warnings
-          cargo nextest run --manifest-path plugins/rig-voice/Cargo.toml
-      - name: rig-companion pure-ECS clippy & tests (no HUD / no GPU)
-        run: |
-          cargo clippy --manifest-path plugins/rig-companion/Cargo.toml \
+          cargo clippy --keep-going --manifest-path plugins/rig-companion/Cargo.toml \
             -p rig-companion-proto -p rig-companion -p rig-companion-seat --lib --bins --no-deps -- -D warnings
-          cargo nextest run --manifest-path plugins/rig-companion/Cargo.toml \
-            -p rig-companion-proto -p rig-companion
-          cargo nextest run --manifest-path plugins/rig-companion/Cargo.toml \
-            -p rig-companion-seat --lib
+      - name: clippy without the terminal view
+        if: ${{ !cancelled() }}
+        run: |
           cargo clippy --manifest-path plugins/rig-companion/Cargo.toml \
             -p rig-companion --no-default-features --no-deps -- -D warnings
-      - name: G1 zero-GPU dependency gate on rig-companion
+      - name: tests
+        if: ${{ !cancelled() }}
         run: |
-          ! cargo tree --manifest-path plugins/rig-companion/Cargo.toml \
-            -p rig-companion -e normal --prefix none | grep -E '^(wgpu|winit|bevy_render|bevy_winit)\b'
+          cargo nextest run --no-fail-fast --manifest-path plugins/rig-companion/Cargo.toml \
+            -p rig-companion-proto -p rig-companion
+      - name: seat tests
+        if: ${{ !cancelled() }}
+        run: |
+          cargo nextest run --no-fail-fast --manifest-path plugins/rig-companion/Cargo.toml \
+            -p rig-companion-seat --lib --bins
+      - name: G1 zero-GPU dependency gate on rig-companion
+        if: ${{ !cancelled() }}
+        run: |
+          tree=$(cargo tree --manifest-path plugins/rig-companion/Cargo.toml -p rig-companion -e normal --prefix none)
+          ! grep -E '^(wgpu|winit|bevy_render|bevy_winit)\b' <<< "$tree"
