@@ -224,11 +224,7 @@ fn steps(scene: Scene, once_heard: bool, refused: &[&'static str]) -> Vec<Step> 
             // cancel.wav is 2.44 s; 5.0 s after it starts is ~2.5 s after it ends.
             let result = Step::ReturnLate(r#"{"celsius":18,"sky":"clear"}"#.to_owned());
             let given = vec![wait(5_000), result];
-            let told = vec![
-                Step::Told(&["12", "twelve"]),
-                wait(4_000),
-                Step::Close,
-            ];
+            let told = vec![Step::Told(&["12", "twelve"]), wait(4_000), Step::Close];
             vec![settled, weather(), called, cancel, given, told]
         }
         Scene::UhHuhReply | Scene::UhHuhReplyMarked => {

@@ -657,7 +657,9 @@ impl Realtime {
         if let (true, Some(fields)) = (self.phases, item.as_object_mut()) {
             // A story that is spoken over was mostly on its way to an answer.
             let phase = match (self.scene, turn) {
-                (Scene::Interruption | Scene::UhHuhReply | Scene::BystanderReply, 1) => "commentary",
+                (Scene::Interruption | Scene::UhHuhReply | Scene::BystanderReply, 1) => {
+                    "commentary"
+                }
                 _ => "final_answer",
             };
             fields.insert("phase".into(), json!(phase));
@@ -1002,10 +1004,7 @@ fn gpt_live(scene: Scene) -> Script {
                 .audio(Audio::silence(10))
                 .send([said("input", 8_000, " I have been trying to plan")])
                 .audio(Audio::silence(45))
-                .send([
-                    said("input", 13_000, " out the rest of my week"),
-                    usage,
-                ])
+                .send([said("input", 13_000, " out the rest of my week"), usage])
                 .audio(quiet())
                 .hear(false)
                 .audio(quiet())
@@ -1078,9 +1077,11 @@ fn gpt_live(scene: Scene) -> Script {
                 ])
                 .audio(Audio::speech(6))
         }
-        Scene::BystanderReply | Scene::BystanderReplyMarked => {
-            answers(interrupted(answers(asks(ready, 1_600), 4_200), 5_600), 8_400).send([usage])
-        }
+        Scene::BystanderReply | Scene::BystanderReplyMarked => answers(
+            interrupted(answers(asks(ready, 1_600), 4_200), 5_600),
+            8_400,
+        )
+        .send([usage]),
         Scene::BystanderToolMarked => {
             let created = json!({"type": "session.delegation.created", "offset_ms": 3_600,
                 "delegation": {"id": "item_1", "type": "delegation", "target": "client"}});
@@ -1483,9 +1484,8 @@ fn gemini(scene: Scene, newer: bool) -> Script {
                         activity("ACTIVITY_END"),
                         content(json!({})),
                     ]);
-                let given = answers(asked).expect(
-                    json!({"toolResponse": {"functionResponses": [{"id": "call_1"}]}}),
-                );
+                let given = answers(asked)
+                    .expect(json!({"toolResponse": {"functionResponses": [{"id": "call_1"}]}}));
                 given
                     .send([
                         json!({}),

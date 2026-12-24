@@ -268,9 +268,7 @@ impl Model {
             (Scene::BystanderTool, Provider::GptLive) if self.name == "gpt-live-1.2" => {
                 Some("without app marks, it drops a tool result sent while another voice speaks")
             }
-            (Scene::TvReply, _)
-                if !["gpt-live-1.2", "gemini-4-live"].contains(&self.name) =>
-            {
+            (Scene::TvReply, _) if !["gpt-live-1.2", "gemini-4-live"].contains(&self.name) => {
                 Some("a continuous television stalls its speech detector")
             }
             (Scene::TvTool, _) if self.name != "gpt-live-1.2" => {
