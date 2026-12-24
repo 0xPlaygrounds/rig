@@ -350,6 +350,10 @@ pub struct GptLive<W = LiveSocket> {
     substantive_fired: bool,
     /// When the provider's last event is due, once a close was sent.
     closing: Option<Duration>,
+    /// How long the provider may send nothing after it was sent sound.
+    silent_timeout: Option<Duration>,
+    /// Since when it has sent nothing for the sound it was sent.
+    silent: Option<Duration>,
     /// The session ended. The link may still be closing.
     over: bool,
     wire: PhantomData<fn() -> W>,
@@ -584,6 +588,8 @@ impl<W: LiveWire> GptLive<W> {
             heard_to_ms: None,
             substantive_fired: false,
             closing: None,
+            silent_timeout: None,
+            silent: None,
             over: false,
             wire: PhantomData,
         }
@@ -744,6 +750,17 @@ impl<W: LiveWire> GptLive<W> {
         self
     }
 
+    /// Fail the session with [`ProviderError::Stalled`] if the provider sends nothing
+    /// for `timeout` after it was sent sound. It answers any sound with sound, silence
+    /// included, so a healthy session never is. Where the audio is on a track, this
+    /// link carries none, and nothing times out. Off by default, and with
+    /// `Duration::ZERO`.
+    #[must_use]
+    pub fn with_silent_timeout(mut self, timeout: Duration) -> Self {
+        self.silent_timeout = (!timeout.is_zero()).then_some(timeout);
+        self
+    }
+
     /// Set how long to wait for the provider's close confirmation after
     /// sending [`LiveControl::Close`] (default 10 s).
     #[must_use]
@@ -881,6 +898,12 @@ impl<W: LiveWire> Machine for GptLive<W> {
         input: Input<LiveInput<GptLiveControl>, W>,
         out: &mut Tx<W, LiveEvent<GptLiveEvent>>,
     ) -> Result<ControlFlow<()>, ProviderError> {
+        let speaks = matches!(input, Input::Command(LiveInput::Media(LiveMedia::Audio(_))));
+        if matches!(input, Input::Frame(..)) {
+            self.silent = None;
+        } else if speaks && self.sends_audio() {
+            self.silent.get_or_insert(now);
+        }
         let turn = self.advance(now, input, out);
         self.replies.finish_turn(turn, out)
     }
@@ -892,6 +915,7 @@ impl<W: LiveWire> Machine for GptLive<W> {
     fn deadline(&self) -> Option<Duration> {
         [
             self.closing,
+            self.stalls(),
             self.receipts.next_deadline(),
             self.input_track.deadline().filter(|_| self.sends_audio()),
             self.utterances
@@ -905,6 +929,12 @@ impl<W: LiveWire> Machine for GptLive<W> {
 }
 
 impl<W: LiveWire> GptLive<W> {
+    /// When the provider will have been silent for too long.
+    fn stalls(&self) -> Option<Duration> {
+        let silent = self.silent.filter(|_| self.sends_audio())?;
+        Some(silent.saturating_add(self.silent_timeout?))
+    }
+
     fn sends_audio(&self) -> bool {
         self.ready && self.closing.is_none() && W::AUDIO == AudioRoute::Events
     }
@@ -980,6 +1010,12 @@ impl<W: LiveWire> GptLive<W> {
                     while let Some((text, why)) = tracker.on_tick(now, self.input_track.sent()) {
                         out.emit(LiveEvent::PersonSaid { text, why })?;
                     }
+                }
+                if let Some(limit) = self.silent_timeout
+                    && self.stalls().is_some_and(|at| now >= at)
+                {
+                    self.shutdown(&LiveError::abnormal("silent timeout"), None, out)?;
+                    return Err(ProviderError::Stalled(limit));
                 }
                 if self.closing.is_some_and(|due| now >= due) {
                     self.shutdown(&LiveError::abnormal("close timed out"), None, out)?;

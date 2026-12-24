@@ -410,6 +410,12 @@ pub struct Realtime<W = LiveSocket> {
     /// A reply is still to be asked for, and whether the conversation holds what it
     /// answers: a response that begins after that answers it unasked.
     owes: Option<bool>,
+    /// A response was asked for, and neither it nor a refusal has come.
+    asked: bool,
+    /// How long the provider may send nothing while it owes a reply.
+    reply_timeout: Option<Duration>,
+    /// Since when it has sent nothing of a reply it owes.
+    silent: Option<Duration>,
     wire: PhantomData<fn() -> W>,
 }
 
@@ -512,6 +518,9 @@ impl<W: LiveWire> Realtime<W> {
             truncations: BTreeMap::new(),
             generating: None,
             owes: None,
+            asked: false,
+            reply_timeout: None,
+            silent: None,
             wire: PhantomData,
         }
     }
@@ -563,6 +572,17 @@ impl<W: LiveWire> Realtime<W> {
     #[must_use]
     pub fn with_raw_events(mut self, enabled: bool) -> Self {
         self.options.raw_events = enabled;
+        self
+    }
+
+    /// Fail the session with [`ProviderError::Stalled`] if the provider sends nothing
+    /// for `timeout` while it owes a reply: one it was asked for or has begun. A
+    /// session in which nobody speaks owes none, and a person whose speech the
+    /// provider has not answered yet is not told apart from that. Off by default, and
+    /// with `Duration::ZERO`. A healthy provider has been silent for eleven seconds.
+    #[must_use]
+    pub fn with_reply_timeout(mut self, timeout: Duration) -> Self {
+        self.reply_timeout = (!timeout.is_zero()).then_some(timeout);
         self
     }
 
@@ -887,6 +907,7 @@ impl<W: LiveWire> Realtime<W> {
     fn go_on(&mut self, out: &mut Tx<W, LiveEvent>) -> Result<(), ProviderError> {
         if self.generating.is_none() && self.owes.take().is_some() {
             send(out, signal("response.create"))?;
+            self.asked = true;
         }
         Ok(())
     }
@@ -1148,7 +1169,12 @@ impl<W: LiveWire> Machine for Realtime<W> {
         input: Input<LiveInput<RealtimeControl>, W>,
         out: &mut Tx<W, LiveEvent>,
     ) -> Result<ControlFlow<()>, ProviderError> {
+        let came = matches!(input, Input::Frame(..));
         let turn = self.advance(now, input, out);
+        self.silent = match self.generating.is_some() || self.asked {
+            true => self.silent.filter(|_| !came).or(Some(now)),
+            false => None,
+        };
         self.replies.finish_turn(turn, out)
     }
 
@@ -1157,11 +1183,17 @@ impl<W: LiveWire> Machine for Realtime<W> {
     }
 
     fn deadline(&self) -> Option<Duration> {
-        self.pending_language_updates.next_deadline()
+        let updates = self.pending_language_updates.next_deadline();
+        updates.into_iter().chain(self.stalls()).min()
     }
 }
 
 impl<W: LiveWire> Realtime<W> {
+    /// When the provider will have been silent for too long.
+    fn stalls(&self) -> Option<Duration> {
+        Some(self.silent?.saturating_add(self.reply_timeout?))
+    }
+
     fn advance(
         &mut self,
         now: Duration,
@@ -1179,7 +1211,16 @@ impl<W: LiveWire> Realtime<W> {
                 match other {
                     // An attached socket is told of no session: its setup opens it.
                     Input::Opened(_) if W::AUDIO == AudioRoute::Elsewhere => self.configure(out)?,
-                    Input::Tick => self.pending_language_updates.expire(now, out)?,
+                    Input::Tick => {
+                        self.pending_language_updates.expire(now, out)?;
+                        if let Some(limit) = self.reply_timeout
+                            && self.stalls().is_some_and(|at| now >= at)
+                        {
+                            let silent = LiveError::abnormal("reply timeout");
+                            self.replies.close(CallClosed::Session(silent), out)?;
+                            return Err(ProviderError::Stalled(limit));
+                        }
+                    }
                     _ => {}
                 }
                 return Ok(ControlFlow::Continue(()));
@@ -1241,7 +1282,7 @@ impl<W: LiveWire> Realtime<W> {
                 let Some(response) = event.response.0 else {
                     return Ok(ControlFlow::Continue(()));
                 };
-                self.generating = Some(response.id.as_str().to_owned());
+                (self.generating, self.asked) = (Some(response.id.as_str().to_owned()), false);
                 self.owes.take_if(|held| *held);
                 let text_only = self.text_mode(response.output_modalities.as_ref());
                 if let Some(reply) = self.replies.named(response.id.as_str(), text_only)? {
@@ -1435,6 +1476,8 @@ impl<W: LiveWire> Realtime<W> {
             }
             "error" => {
                 let parsed = parse_provider_error(event.error);
+                // Whatever it refuses, it is not silent.
+                self.asked = false;
                 // A response of the provider's own crossed the request on the wire.
                 if parsed.code.as_deref() == Some("conversation_already_has_active_response") {
                     // It ends later than this error: asked before that, it refuses again.
@@ -1584,6 +1627,7 @@ impl<W: LiveWire> Realtime<W> {
                 };
                 out.send(lane, r#"{"type":"input_audio_buffer.commit"}"#.to_owned())?;
                 out.send(lane, r#"{"type":"response.create"}"#.to_owned())?;
+                self.asked = true;
             }
             Control(command, Text(said)) => {
                 let event_id = self.item_id(command, now, None)?;

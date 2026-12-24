@@ -5184,3 +5184,39 @@ fn text_is_refused_here_when_no_backend_can_take_it() {
         assert_eq!(bench.sent().len(), sent);
     }
 }
+
+/// It answers sound with sound, so what it owes is told by what it was sent.
+#[test]
+fn a_provider_that_answers_sound_with_nothing_ends_the_session() {
+    let limit = Duration::from_secs(5);
+    let short = limit - Duration::from_millis(1);
+    let open = |machine: GptLive| {
+        let mut bench = Bench::open(machine);
+        bench.read([json!({"type":"session.started","session":{"id":"s","model":"gpt-live-1"}})]);
+        bench
+    };
+    let sound = || LiveMedia::Audio(vec![0; 4_800].into());
+    let lives = |bench: &mut Bench<GptLive>, wait: Duration| {
+        bench.clock.advance(wait);
+        let turn = bench.turn();
+        assert!(!matches!(turn, std::task::Poll::Ready(Err(_))), "{turn:?}");
+    };
+    let mut bench = open(GptLive::new(setup(false)).with_silent_timeout(limit));
+    lives(&mut bench, limit * 9);
+    bench.media(sound());
+    lives(&mut bench, short);
+    bench.read([json!({"type":"session.output_audio.delta","delta":""})]);
+    lives(&mut bench, limit * 9);
+    bench.media(sound());
+    lives(&mut bench, short);
+    bench.media(sound());
+    bench.clock.advance(Duration::from_millis(1));
+    let turn = bench.turn();
+    let stalled =
+        matches!(&turn, std::task::Poll::Ready(Err(ProviderError::Stalled(at))) if *at == limit);
+    assert!(stalled, "{turn:?}");
+
+    let mut bench = open(GptLive::new(setup(false)));
+    bench.media(sound());
+    lives(&mut bench, limit * 99);
+}

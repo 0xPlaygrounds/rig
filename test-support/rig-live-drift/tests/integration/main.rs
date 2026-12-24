@@ -209,3 +209,27 @@ async fn a_stalled_link_is_dead_air_whenever_it_comes() -> Result<()> {
     .await?;
     Ok(())
 }
+
+/// With a bound, the same silence ends the call before anyone has waited in it for long.
+/// Realtime owes nothing to a person whose speech it never reported, and tells nothing.
+#[tokio::test]
+async fn a_stalled_link_ends_a_call_that_bounds_its_silence() -> Result<()> {
+    let bound = std::time::Duration::from_secs(5);
+    try_join_all(MODELS.iter().flat_map(|model| {
+        Moment::ALL.map(|moment| async move {
+            let unseen = moment == Moment::Ready && model.name.starts_with("gpt-realtime");
+            let call = model.lost(moment, Lost::Bounded(bound)).await?;
+            let broken: Vec<_> = call.broken().collect();
+            let over = call.timeline.0.last();
+            let ended = matches!(over, Some((_, Fact::Over(Some(_)))));
+            ensure!(
+                ended != unseen && broken.is_empty() != unseen,
+                "{} {moment:?}: {broken:?}, {over:?}",
+                model.name
+            );
+            Ok(())
+        })
+    }))
+    .await?;
+    Ok(())
+}

@@ -33,9 +33,9 @@ fn setup(model: &str) -> Result<LiveSetup> {
     })
 }
 
-fn realtime(config: &OpenAIConfig, model: &str) -> Result<Subject<Realtime>> {
+fn realtime(config: &OpenAIConfig, model: &str, bound: Duration) -> Result<Subject<Realtime>> {
     Ok(Subject {
-        machine: Realtime::new(setup(model)?),
+        machine: Realtime::new(setup(model)?).with_reply_timeout(bound),
         dial: config.realtime_socket(model)?,
         hears_the_person: true,
         tells_a_late_result: true,
@@ -62,13 +62,13 @@ fn realtime(config: &OpenAIConfig, model: &str) -> Result<Subject<Realtime>> {
     })
 }
 
-fn gpt_live(config: &OpenAIConfig, model: &str) -> Result<Subject<GptLive>> {
+fn gpt_live(config: &OpenAIConfig, model: &str, bound: Duration) -> Result<Subject<GptLive>> {
     let mut setup = setup(model)?;
     setup.instructions = "Speak English. When asked for a story, tell a long one. Answer any other question in one short \
         sentence. For any question about the weather, delegate to the client, and say what it answers. Never go back to a story that was interrupted.".into();
     setup.tools.clear();
     Ok(Subject {
-        machine: GptLive::new(setup),
+        machine: GptLive::new(setup).with_silent_timeout(bound),
         dial: config.live_socket()?,
         hears_the_person: false,
         tells_a_late_result: true,
@@ -93,9 +93,9 @@ fn gpt_live(config: &OpenAIConfig, model: &str) -> Result<Subject<GptLive>> {
     })
 }
 
-fn gemini(config: &GeminiConfig, model: &str) -> Result<Subject<GeminiLive>> {
+fn gemini(config: &GeminiConfig, model: &str, bound: Duration) -> Result<Subject<GeminiLive>> {
     Ok(Subject {
-        machine: GeminiLive::new(setup(model)?),
+        machine: GeminiLive::new(setup(model)?).with_silent_timeout(bound),
         dial: config.live_socket()?,
         hears_the_person: true,
         tells_a_late_result: model.starts_with("gemini-2"),
@@ -183,6 +183,8 @@ pub enum Lost {
     Dropped,
     /// Its socket stays open, and nothing comes.
     Stalled,
+    /// The same, on a session that is told to wait no longer than this for it.
+    Bounded(Duration),
 }
 
 impl Model {
@@ -196,6 +198,10 @@ impl Model {
         let fake = Fake::start(self.fake.protocol(), script, &clock).await?;
         let (key, base) = ("key".to_owned(), Some(fake.http_url()));
         let fast = Fast(clock.clone());
+        let bound = match lost {
+            Lost::Bounded(bound) => bound,
+            Lost::Dropped | Lost::Stalled => Duration::ZERO,
+        };
         let time = async {
             loop {
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -213,7 +219,7 @@ impl Model {
             std::future::pending::<Result<()>>().await
         };
         tokio::select! {
-            call = self.call(Scene::Tool, key, base, &fast) => call,
+            call = self.call(Scene::Tool, key, base, &fast, bound) => call,
             () = time => anyhow::bail!("time ended"),
             left = leave => left.and_then(|()| anyhow::bail!("the fake left the call")),
         }
@@ -228,12 +234,14 @@ impl Model {
         }
     }
 
+    /// A `bound` of zero is none.
     async fn call(
         &self,
         scene: Scene,
         key: String,
         base: Option<String>,
         clock: &impl rig_core::session::Clock,
+        bound: Duration,
     ) -> Result<Call> {
         let name = match scene {
             Scene::BadModel => format!("{}-nobody", self.name),
@@ -245,10 +253,20 @@ impl Model {
         };
         match self.fake {
             Provider::Realtime { .. } => {
-                Box::pin(play(scene, realtime(&openai(key, base), &name)?, clock)).await
+                Box::pin(play(
+                    scene,
+                    realtime(&openai(key, base), &name, bound)?,
+                    clock,
+                ))
+                .await
             }
             Provider::GptLive => {
-                Box::pin(play(scene, gpt_live(&openai(key, base), &name)?, clock)).await
+                Box::pin(play(
+                    scene,
+                    gpt_live(&openai(key, base), &name, bound)?,
+                    clock,
+                ))
+                .await
             }
             Provider::Gemini25 | Provider::Gemini38 => {
                 let config = GeminiConfig::new(key);
@@ -256,7 +274,7 @@ impl Model {
                     Some(base) => config.with_base_url(base),
                     None => config,
                 };
-                Box::pin(play(scene, gemini(&config, &name)?, clock)).await
+                Box::pin(play(scene, gemini(&config, &name, bound)?, clock)).await
             }
         }
     }
@@ -267,7 +285,8 @@ impl Model {
     /// When its key is not set, or the application side fails.
     pub async fn real(&self, scene: Scene) -> Result<Call> {
         let key = std::env::var(self.key()).with_context(|| format!("no {}", self.key()))?;
-        self.call(scene, key, None, &Instant::now()).await
+        self.call(scene, key, None, &Instant::now(), Duration::ZERO)
+            .await
     }
 
     /// Plays `scene` with the model's fake, or with it made `wrong`.
@@ -288,7 +307,7 @@ impl Model {
         let (key, base) = ("key".to_owned(), Some(fake.http_url()));
         let clock = Fast(clock);
         let whole = async {
-            let call = self.call(scene, key, base, &clock).await?;
+            let call = self.call(scene, key, base, &clock, Duration::ZERO).await?;
             let played = tokio::time::timeout(Duration::from_secs(5), fake.finish()).await;
             let played = match played {
                 Ok(played) => played.map(drop).map_err(anyhow::Error::from),

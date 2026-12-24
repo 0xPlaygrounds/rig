@@ -1964,3 +1964,55 @@ fn a_cancel_stops_a_reply_and_erases_none_of_it() {
         }]
     ));
 }
+
+/// The clock runs only while the provider owes a reply: a person may be quiet, and a
+/// tool slow, for as long as they like.
+#[test]
+fn a_provider_that_falls_silent_on_a_reply_it_owes_ends_the_session() {
+    let limit = Duration::from_secs(20);
+    let short = limit - Duration::from_millis(1);
+    let open = || open_ready(Realtime::new(setup()).with_reply_timeout(limit));
+    let lives = |bench: &mut Bench<Realtime>, wait: Duration| {
+        bench.clock.advance(wait);
+        let turn = bench.turn();
+        assert!(!matches!(turn, Poll::Ready(Err(_))), "{turn:?}");
+    };
+    let stalls = |bench: &mut Bench<Realtime>| {
+        bench.clock.advance(Duration::from_millis(1));
+        let turn = bench.turn();
+        let stalled = matches!(&turn, Poll::Ready(Err(ProviderError::Stalled(at))) if *at == limit);
+        assert!(stalled, "{turn:?}");
+    };
+    let mut bench = open();
+    lives(&mut bench, limit * 9);
+    bench.feed("speech created:a call:a:c1");
+    // Each event it sends starts the clock again.
+    lives(&mut bench, short);
+    bench.feed("ok:a");
+    lives(&mut bench, limit * 9);
+    bench.answer(1, "c1");
+    lives(&mut bench, short);
+    bench.feed("created:b delta:b:4800");
+    lives(&mut bench, short);
+    // What this side sends meanwhile does not.
+    bench.frames(1);
+    stalls(&mut bench);
+    let told = bench.told();
+    let ended = |event: &LiveEvent| matches!(event, LiveEvent::ReplyEnded { reply: 2, .. });
+    assert_eq!(count(&told, ended), 1, "{told:?}");
+
+    // Asked for, and never begun. One that was refused is not waited for.
+    let mut bench = open();
+    bench.say("hello");
+    lives(&mut bench, short);
+    stalls(&mut bench);
+    let mut bench = open();
+    bench.say("hello");
+    bench.read([json!({"type": "error", "error": {"code": "invalid_value", "message": "no"}})]);
+    lives(&mut bench, limit * 9);
+
+    // Off by default.
+    let mut bench = ready(false);
+    bench.feed("created:a");
+    lives(&mut bench, limit * 99);
+}
