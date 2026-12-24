@@ -379,7 +379,7 @@ fn a_tool_result_names_its_call_and_is_not_held_behind_queued_microphone_audio()
         bench
             .sent()
             .last()
-            .and_then(|m| m.pointer("/clientContent/turns/0/parts/0/text")),
+            .and_then(|m| m.pointer("/realtimeInput/text")),
         Some(&json!("hi"))
     );
 

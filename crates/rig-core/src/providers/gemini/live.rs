@@ -1551,17 +1551,10 @@ impl GeminiLive {
                     r#"{"realtimeInput":{"audioStreamEnd":true}}"#.to_owned(),
                 )?;
             }
+            // As a turn of its own (`clientContent`), 2.5 ends the session over it, or says
+            // nothing to it, where it is written while the model speaks.
             LiveInput::Control(_, LiveControl::Text(said)) => {
-                send(
-                    out,
-                    ClientFrame::ClientContent {
-                        turns: Cow::Borrowed(&[ClientTurn {
-                            role: "user",
-                            parts: Cow::Borrowed(&[ClientPart::Text(&said)]),
-                        }]),
-                        turn_complete: true,
-                    },
-                )?;
+                send(out, json!({"realtimeInput": {"text": said}}))?;
             }
             LiveInput::Control(_, LiveControl::Cut { reply, played }) => {
                 self.replies.local_cut(reply, played, out)?
