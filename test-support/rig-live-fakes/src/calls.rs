@@ -1006,7 +1006,12 @@ fn gemini(scene: Scene, newer: bool) -> Script {
                 .expect(json!({"toolResponse": {"functionResponses": [{"id": "call_1"}]}}))
                 .send(only_newer(vec![json!({}), content(json!({}))]));
             let told = json!({"outputTranscription": {"text": WEATHER}});
-            answers(called.send((scene == Scene::Talking).then(|| content(told))))
+            if scene == Scene::Talking {
+                let sound = Audio::speech(1).burst();
+                answers(called.audio(sound).send([content(told)]))
+            } else {
+                answers(called)
+            }
         }
         Scene::Hangup => speaks(asks(ready, true)),
     };
