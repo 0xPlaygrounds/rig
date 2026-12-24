@@ -53,6 +53,7 @@ macro_rules! client_protocol {
 client_protocol!(vkbd, "../protocols/virtual-keyboard-unstable-v1.xml");
 client_protocol!(shortcuts, "protocols/hyprland-global-shortcuts-v1.xml");
 
+use rig_companion_proto::seat::ShortcutId;
 use shortcuts::{hyprland_global_shortcut_v1, hyprland_global_shortcuts_manager_v1};
 use vkbd::{zwp_virtual_keyboard_manager_v1, zwp_virtual_keyboard_v1};
 
@@ -146,7 +147,7 @@ struct State {
     vptr: Option<zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1>,
     screencopy: Option<zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1>,
     shortcuts: Option<hyprland_global_shortcuts_manager_v1::HyprlandGlobalShortcutsManagerV1>,
-    pressed: Vec<u64>,
+    pressed: Vec<(ShortcutId, bool, u64)>,
     capture: Capture,
     synced: u32,
 }
@@ -239,18 +240,20 @@ impl Dispatch<wl_callback::WlCallback, u32> for State {
     }
 }
 
-impl Dispatch<hyprland_global_shortcut_v1::HyprlandGlobalShortcutV1, ()> for State {
+impl Dispatch<hyprland_global_shortcut_v1::HyprlandGlobalShortcutV1, ShortcutId> for State {
     fn event(
         state: &mut Self,
         _: &hyprland_global_shortcut_v1::HyprlandGlobalShortcutV1,
         event: hyprland_global_shortcut_v1::Event,
-        (): &(),
+        id: &ShortcutId,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let hyprland_global_shortcut_v1::Event::Pressed { .. } = event {
-            state.pressed.push(crate::now_ms());
-        }
+        let pressed = match event {
+            hyprland_global_shortcut_v1::Event::Pressed { .. } => true,
+            hyprland_global_shortcut_v1::Event::Released { .. } => false,
+        };
+        state.pressed.push((*id, pressed, crate::now_ms()));
     }
 }
 
@@ -384,8 +387,11 @@ impl Engine {
             "Stop the companion (press twice)".to_owned(),
             "Escape".to_owned(),
             &self.qh,
-            (),
+            ShortcutId::Stop,
         );
+        for (name, id) in [("voice-toggle", ShortcutId::VoiceToggle), ("voice-ptt", ShortcutId::VoicePtt), ("voice-interrupt", ShortcutId::VoiceInterrupt)] {
+            manager.register_shortcut(name.into(), "rig-companion".into(), name.into(), String::new(), &self.qh, id);
+        }
         self.conn.flush().is_ok()
     }
 
@@ -400,7 +406,7 @@ impl Engine {
     }
 
     /// Handles what arrived, without waiting; the stop shortcut's presses since.
-    pub fn pump(&mut self) -> Result<Vec<u64>, String> {
+    pub fn pump(&mut self) -> Result<Vec<(ShortcutId, bool, u64)>, String> {
         self.turn(Duration::ZERO)?;
         Ok(std::mem::take(&mut self.state.pressed))
     }

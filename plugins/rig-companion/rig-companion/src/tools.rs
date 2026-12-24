@@ -245,7 +245,7 @@ fn decide(calls: &mut Query<&mut Decision>, call: Entity, answer: Result<String,
 
 fn on_mode(
     called: On<ToolCalled<ModeArgs>>,
-    state: Query<(Has<Approved>, Has<Detached>)>,
+    state: Query<(Option<&Approved>, Has<Detached>)>,
     settings: Res<CompanionSettings>,
     host: Option<Res<Host>>,
     mut companion: ResMut<Companion>,
@@ -256,7 +256,8 @@ fn on_mode(
     let Some(to) = called.args.mode.map(Mode::from) else {
         return decide(&mut calls, called.call, Ok(companion.describe()));
     };
-    let (approved, detached) = state.get(called.call).unwrap_or((false, true));
+    let (approved, detached) = state.get(called.call).unwrap_or((None, true));
+    let approved = approved.is_some_and(Approved::is_physical);
     // Read again: the mode, the setting's reach or the takeover may have changed since Gate.
     let why = match companion.vet(to, called.agent, &settings) {
         Vet::Refuse(why) => Some(why),
@@ -454,7 +455,8 @@ fn on_draw(
 
 fn on_act(
     called: On<ToolCalled<ActArgs>>,
-    state: Query<(Has<Approved>, Has<Detached>)>,
+    voice: Query<&VoiceCall>,
+    state: Query<(Option<&Approved>, Has<Detached>)>,
     desk: Desk,
     privacy: Res<PrivacySettings>,
     host: Option<Res<Host>>,
@@ -463,7 +465,8 @@ fn on_act(
     mut calls: Query<&mut Decision>,
     mut commands: Commands,
 ) {
-    let (approved, detached) = state.get(called.call).unwrap_or((false, true));
+    let (approved, detached) = state.get(called.call).unwrap_or((None, true));
+    let approved = approved.is_some_and(Approved::is_physical);
     // Approving starts a call without Gate, so this is where the rules bind.
     let (vetted, planned) = desk.plan(called.agent, &called.args);
     let refusal = match vetted {
@@ -481,7 +484,11 @@ fn on_act(
         restart_idle(&mut commands, &desk.settings);
     }
     // Issued with the decision: whatever stops the agent from here on spends it.
-    let Some(ticket) = host.seat().ticket() else {
+    let ticket = match voice.get(called.call) {
+        Ok(call) => host.seat().stamped_ticket(call.stamp),
+        Err(_) => host.seat().ticket(),
+    };
+    let Some(ticket) = ticket else {
         return decide(&mut calls, called.call, Err(no_answer(&NoAnswer::Revoked)));
     };
     let looker = Looker {

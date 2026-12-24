@@ -82,6 +82,7 @@ fn command_refusal(guard: &mut Guard, line: &str) -> Option<String> {
 
 pub(super) fn guard_typed(
     added: On<Add<Incoming>>,
+    rules: Query<(&Name, &PhysicalOnly)>,
     active: Option<ResMut<VoiceInput>>,
     guard: Option<ResMut<Guard>>,
     mut messages: Query<(&Incoming, &mut Decision)>,
@@ -89,7 +90,11 @@ pub(super) fn guard_typed(
     if let (Some(mut input), Some(mut guard)) = (active, guard)
         && let Ok((message, mut decision)) = messages.get_mut(added.entity)
         && let Some(line) = message.command()
-        && let Some(why) = command_refusal(&mut guard, line.trim())
+        && let Some(why) = rules.iter().any(|(name, rule)| {
+            let line = line.trim().trim_start_matches('/');
+            let (cmd, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+            name.as_str().strip_prefix('/') == Some(cmd) && (rule.0)(args.trim())
+        }).then(|| "Physical confirmation required.".to_owned()).or_else(|| command_refusal(&mut guard, line.trim()))
     {
         decision.decide(Decider::plugin("rig-voice"), Outcome::custom("refused"));
         input.0 = Some(why);
@@ -414,7 +419,7 @@ pub fn call(world: &mut World, name: &str, arguments: &Value) -> String {
                 } else {
                     world.insert_resource(roster::LastSent(who.clone()));
                     return format!(
-                        "Sent to {who}. {} You will be told when its turn ends.",
+                        "Sent to {who}. {} Accepted for delivery; not yet delivered into a turn. You will be told when its turn ends.",
                         roster::selection(world)
                     );
                 }
@@ -466,6 +471,9 @@ fn act(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> Strin
             let line = text("line").trim().trim_start_matches('/').to_owned();
             if line.is_empty() {
                 return "No command line was given.".to_owned();
+            }
+            if requires_physical_command(world, &line) {
+                return "Not run: physical confirmation required.".to_owned();
             }
             if let Some(why) = command_refusal(&mut world.resource_mut::<Guard>(), &line) {
                 return why;
@@ -544,6 +552,9 @@ fn act(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> Strin
             let submit = arguments.get("submit").and_then(Value::as_bool) == Some(true);
             if value.is_empty() || (submit && value.trim().is_empty()) {
                 return "Nothing typed: no text was given.".to_owned();
+            }
+            if submit && value.trim_start().starts_with('/') && requires_physical_command(world, value) {
+                return "Not typed: physical confirmation required.".to_owned();
             }
             let batch = InputBatch::Paste {
                 text: value.to_owned(),
@@ -649,9 +660,12 @@ fn decide(world: &mut World, entity: Entity, arguments: &Value) -> String {
             labels.join(" | ")
         );
     }
+    if effective_provenance(world.get::<MinProvenance>(entity), world.get::<HoldOf>(entity).is_some()) == MinProvenance::Physical {
+        return "Not answered: physical confirmation is required.".to_owned();
+    }
     let decided = world
         .get_mut::<Decision>(entity)
-        .is_some_and(|mut decision| decision.decide(Decider::Person, answer.outcome()));
+        .is_some_and(|mut decision| decision.decide(Decider::plugin("rig-voice"), answer.outcome()));
     match decided {
         true => "Answered.".to_owned(),
         false => "The question was already answered.".to_owned(),

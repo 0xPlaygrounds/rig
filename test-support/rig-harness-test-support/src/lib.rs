@@ -30,7 +30,7 @@ use rig_core::wasm_compat::WasmCompatSend;
 use rig_ecs::effects::Handler;
 use rig_ecs::prelude::*;
 use rig_ecs::session_log::SessionStore;
-use rig_harness::ask::{Answer, Answerer, Ask, AskSystems};
+use rig_harness::ask::{Answer, Answerer, Ask, AskSystems, PhysicalFront, Surface};
 use rig_harness::clock::WakeAt;
 use rig_harness::harness_protocol::{Home, SessionId};
 use rig_harness::host::session::{SessionPaths, SessionPlugin};
@@ -274,11 +274,29 @@ pub fn log_tool_outputs(
 /// Answers the open question titled `title` with `answer`, as a front
 /// would; `false` when no such question is open.
 pub fn answer_open(world: &mut World, title: &str, answer: &Answer) -> bool {
-    let mut open =
-        world.query_filtered::<(&Ask, &mut Decision), (Without<Outcome>, Without<Settled>)>();
-    open.iter_mut(world)
-        .find(|(ask, decision)| ask.title == title && !decision.is_decided())
-        .is_some_and(|(_, mut decision)| decision.decide(Decider::Person, answer.outcome()))
+    let mut open = world.query_filtered::<(Entity, &Ask, &Decision), (Without<Outcome>, Without<Settled>)>();
+    let Some((entity, ..)) = open.iter(world).find(|(_, ask, decision)| ask.title == title && !decision.is_decided()) else { return false };
+    if !world.contains_resource::<Client>() {
+        let mut app = App::new();
+        std::mem::swap(app.world_mut(), world);
+        client(&mut app);
+        std::mem::swap(app.world_mut(), world);
+    }
+    if let Some(client) = world.get_resource::<Client>() {
+        let att = client.0.attest(entity);
+        world.entity_mut(entity).insert(att);
+    }
+    world.get_mut::<Decision>(entity).is_some_and(|mut decision| decision.decide(Decider::Person, answer.outcome()))
+}
+
+#[derive(Resource)]
+struct Client(PhysicalFront);
+
+fn client(app: &mut App) {
+    if !app.world().contains_resource::<Client>() {
+        let front = PhysicalFront::claim(app, Surface::Client);
+        app.insert_resource(Client(front));
+    }
 }
 
 /// Runs one frame of `app` `by` later on Bevy's clock, which timers and
@@ -453,6 +471,7 @@ pub struct AnswerAsks;
 
 impl Plugin for AnswerAsks {
     fn build(&self, app: &mut App) {
+        client(app);
         app.world_mut().spawn(Answerer::default());
         app.init_resource::<Answers>()
             .add_systems(AgentPass, answer_asks.in_set(Stage::Gate).after(AskSystems));
@@ -460,6 +479,8 @@ impl Plugin for AnswerAsks {
 }
 
 fn answer_asks(
+    client: Res<Client>,
+    mut commands: Commands,
     mut asks: Query<
         (Entity, &Ask, &mut Decision),
         (PluginEffects, Without<Outcome>, Without<Settled>),
@@ -476,6 +497,7 @@ fn answer_asks(
             continue;
         }
         if let Some(answer) = answers.script.pop_front() {
+            commands.entity(entity).insert(client.0.attest(entity));
             decision.decide(Decider::Person, answer.outcome());
         }
     }
@@ -493,6 +515,7 @@ pub fn tui_view(app: &mut App) -> &mut App {
     if !app.is_plugin_added::<rig_tui::status::StatusLinePlugin>() {
         app.add_plugins(rig_tui::status::StatusLinePlugin);
     }
+    client(app);
     rig_tui::add_view(app);
     app
 }
@@ -502,14 +525,16 @@ pub fn tui_view(app: &mut App) -> &mut App {
 #[cfg(feature = "tui")]
 pub fn press(app: &mut App, keys: &str) {
     use rig_tui::crossterm::event::{Event, KeyEvent};
-    use rig_tui::{KeyInput, Keys, PendingInput};
+    use rig_tui::{KeyInput, Keys};
 
     let parsed: Result<Keys, String> = keys.parse();
     assert!(parsed.is_ok(), "{keys}: {parsed:?}");
-    let mut events = app.world_mut().resource_mut::<PendingInput>();
+    let mut events = Vec::new();
     for press in parsed.iter().flat_map(Keys::presses) {
         let key = KeyEvent::new(press.code, press.modifiers);
-        events.0.push(KeyInput::Event(Event::Key(key)));
+        events.push(KeyInput::Event(Event::Key(key)));
     }
+    client(app);
+    app.world_mut().resource_scope(|world, front: Mut<Client>| rig_tui::front_keys(world, &front.0, events));
     app.update();
 }

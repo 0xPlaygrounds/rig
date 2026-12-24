@@ -34,6 +34,8 @@ use rig_ecs::inbox::{Deliver, DeliveryMode, Incoming};
 use rig_ecs::prelude::Author;
 use rig_ecs::stage::{Decision, Effect, ForAgent, Holds, Outcome, Settled, SupersededBy};
 use rig_ecs::tasks::Wake;
+use rig_harness::ask::{Ask, MinProvenance, PhysicalFront, effective_provenance};
+use rig_ecs::stage::HoldOf;
 use rig_harness::main_agent::ShownAgent;
 use rig_harness::pick::{Chosen, Pick, Ticked};
 use rig_harness::prelude::{Exit, ExitReason, Processes, Scratch};
@@ -278,8 +280,26 @@ impl Drop for TerminalInput {
     }
 }
 
+#[derive(Resource, Default)]
+pub(crate) struct TerminalQueue(pub(crate) Vec<KeyInput>);
+
+#[derive(Resource)]
+pub(crate) struct TerminalFront(pub(crate) PhysicalFront);
+
+#[derive(Resource, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyOrigin {
+    Terminal,
+    #[default]
+    Synthetic,
+}
+
+/// A front's keys for a view running without its own terminal reader.
+pub fn front_keys(world: &mut World, _front: &PhysicalFront, keys: impl IntoIterator<Item = KeyInput>) {
+    world.resource_mut::<TerminalQueue>().0.extend(keys);
+}
+
 /// Passes on what the input thread read.
-pub(crate) fn receive_events(input: Res<TerminalInput>, mut events: ResMut<PendingInput>) {
+pub(crate) fn receive_events(input: Res<TerminalInput>, mut events: ResMut<TerminalQueue>) {
     let mut read = input.events.try_iter().peekable();
     if read.peek().is_some() {
         events.0.extend(read.map(KeyInput::Event));
@@ -451,6 +471,10 @@ pub fn dispatch_input(world: &mut World, batch: InputBatch) -> Result<(), &'stat
 /// frame's first item (so the frame copies the drag), the rest waits for the next
 /// frame, which it wakes.
 pub(crate) fn run_keys(world: &mut World) {
+    if let Some(mut events) = world.get_resource_mut::<TerminalQueue>() && !events.0.is_empty() {
+        let queue = std::mem::take(&mut events.0);
+        let _ = run_queue(world, queue.into(), Dispatch::Terminal);
+    }
     if world
         .get_resource::<PendingInput>()
         .is_none_or(|events| events.0.is_empty())
@@ -462,6 +486,7 @@ pub(crate) fn run_keys(world: &mut World) {
 }
 
 enum Dispatch {
+    Terminal,
     Queued,
     Keys,
     Paste(Route),
@@ -472,13 +497,21 @@ fn run_queue(
     mut queue: VecDeque<KeyInput>,
     dispatch: Dispatch,
 ) -> Result<(), &'static str> {
-    let immediate = !matches!(dispatch, Dispatch::Queued);
+    let immediate = !matches!(dispatch, Dispatch::Queued | Dispatch::Terminal);
     let mut main = world.query_filtered::<&Editor, With<MainEditor>>();
     let mut panes = world.query_filtered::<&mut TranscriptView, With<MainPane>>();
     // A burst routed to a panel can leave a large draft untouched. Keep one
     // snapshot until an event actually changes it, never across batches.
     let mut text = None;
     while let Some(item) = queue.pop_front() {
+        let origin = if matches!(dispatch, Dispatch::Terminal) { KeyOrigin::Terminal } else { KeyOrigin::Synthetic };
+        if origin == KeyOrigin::Synthetic && world.get_resource::<TuiView>().is_some_and(|v| {
+            v.queue.first().into_iter().chain(v.inline.first()).any(|&ask| {
+                world.get::<Ask>(ask).is_some() && effective_provenance(world.get::<MinProvenance>(ask), world.get::<HoldOf>(ask).is_some()) == MinProvenance::Physical
+            })
+        }) {
+            return Err("Physical confirmation is required to answer this question.");
+        }
         let done = world.resource::<FrameKeys>().used;
         let view = world.get_resource::<TuiView>();
         let copying = matches!(
@@ -490,7 +523,11 @@ fn run_queue(
                 return Err("Input interrupted by pending copy or frame limit.");
             }
             queue.push_front(item);
-            world.resource_mut::<PendingInput>().0 = queue.into();
+            if matches!(dispatch, Dispatch::Terminal) {
+                world.resource_mut::<TerminalQueue>().0 = queue.into();
+            } else {
+                world.resource_mut::<PendingInput>().0 = queue.into();
+            }
             if let Some(wake) = world.get_resource::<Wake>() {
                 wake.wake();
             }
@@ -511,7 +548,9 @@ fn run_queue(
             if text.is_none() {
                 text = main.single(world).ok().map(|input| input.text().to_owned());
             }
+            world.insert_resource(origin);
             world.run_schedule(TuiKeys);
+            world.insert_resource(KeyOrigin::Synthetic);
             if main.single(world).ok().map(Editor::text) != text.as_deref() {
                 text = None;
                 for mut transcript in panes.iter_mut(world) {
@@ -592,6 +631,8 @@ pub(crate) fn note_input_context(
 /// built-in actions. Commands are applied after dispatch, before the next key.
 #[derive(SystemParam)]
 pub(crate) struct Context<'w, 's> {
+    origin: Res<'w, KeyOrigin>,
+    front: Res<'w, TerminalFront>,
     bindings: Query<'w, 's, (Entity, &'static KeyBinding, Option<&'static InputAction>)>,
     focus: ResMut<'w, KeyFocus>,
     panels: Query<'w, 's, &'static TuiPanel>,
@@ -1128,7 +1169,11 @@ const ANSWER_FIRST: &str =
 /// The next one is the `main` input's to answer: closed from a panel's
 /// editor, [`pick::queue_choices`] shows it there this frame.
 fn close(ask: Entity, chosen: Option<Chosen>, target: &mut Target, context: &mut Context) {
-    context.commands.trigger(Pick::person(ask, chosen));
+    if *context.origin == KeyOrigin::Terminal {
+        context.front.0.pick(&mut context.commands, ask, chosen);
+    } else {
+        context.commands.trigger(Pick::person(ask, chosen));
+    }
     target.view.queue.retain(|&queued| queued != ask);
     if target.main {
         return pick::show_first(
@@ -1185,9 +1230,12 @@ fn answer_inline(number: usize, target: &mut Target, context: &mut Context) {
     };
     if index < shown.items.len() {
         target.view.inline.remove(0);
-        context
-            .commands
-            .trigger(Pick::person(ask, Some(Chosen::item(index))));
+        let chosen = Some(Chosen::item(index));
+        if *context.origin == KeyOrigin::Terminal {
+            context.front.0.pick(&mut context.commands, ask, chosen);
+        } else {
+            context.commands.trigger(Pick::person(ask, chosen));
+        }
     } else if index == shown.items.len() && shown.free_text && context.showing.is_empty() {
         target.view.inline.remove(0);
         target.view.queue.insert(0, ask);

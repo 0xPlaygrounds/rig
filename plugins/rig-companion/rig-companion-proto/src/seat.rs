@@ -4,9 +4,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::hud::{Mode, Rect};
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ShortcutId { Stop, VoiceToggle, VoicePtt, VoiceInterrupt }
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum SeatRequest {
+    FocusWindow { req: u64, address: String },
     Arm {
         epoch: u64,
         mode: Mode,
@@ -36,6 +41,8 @@ pub enum SeatRequest {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum SeatEvent {
+    Shortcut { id: ShortcutId, pressed: bool, at_ms: u64 },
+    Focused { req: u64, address: String, class: String, title: String },
     Ready {
         takeover: Takeover,
         headless_only: bool,

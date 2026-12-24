@@ -138,6 +138,8 @@ pub struct Config {
 pub enum Up {
     Connecting,
     Listening,
+    MicLevel(u8),
+    CallCancelled { id: u64 },
     /// What the model heard the person say, whole.
     Heard(String),
     /// What the model said, whole.
@@ -159,6 +161,8 @@ pub enum Up {
 /// What the holder tells the session.
 #[derive(Clone, Debug)]
 pub enum Down {
+    MicUntil(Instant),
+    Interrupt,
     Result { id: u64, output: String },
     /// Text for the model that the person did not say, such as news of
     /// the agent's turn. The model answers it aloud.
@@ -628,6 +632,9 @@ where
     // The gate as last traced, and the microphone's levels since.
     let (mut traced, mut levels, mut levels_at) = ((false, false), Levels::default(), Duration::ZERO);
     let mut sounded = true;
+    let mut current_reply = None;
+    let mut mic_until = None;
+    let mut last_level = 0;
     let mut next_frame = None::<Duration>;
     // The calls that wait for a result, by the id the holder knows them by.
     let (mut calls, mut next_call) = (HashMap::<u64, (u64, String)>::new(), 0_u64);
@@ -683,6 +690,13 @@ where
                             active_at = now;
                         }
                     }
+                    Ok(Down::MicUntil(until)) => mic_until = Some(until),
+                    Ok(Down::Interrupt) => {
+                        io.hush();
+                        if let Some(reply) = current_reply.take() {
+                            let _ = session.control(now, LiveControl::Cut { reply, played: Duration::ZERO });
+                        }
+                    }
                     Ok(Down::Note(note)) => notes.push_back((note, None)),
                     Ok(Down::Reminder { text, open }) => notes.push_back((text, Some(open))),
                     Ok(Down::Stop) | Err(TryRecvError::Disconnected) => {
@@ -711,7 +725,8 @@ where
             // a moment after the last sample left the queue.
             // Wires never loop playback back into the input, so a peer can
             // answer immediately after the last packet, with no echo tail.
-            let echo = !config.barge_in
+            let push = mic_until.is_some_and(|until| Instant::now() < until);
+            let echo = !push && !config.barge_in
                 && io.echo.is_none()
                 && match &io.wire {
                     Some(_) => playing,
@@ -728,8 +743,13 @@ where
             }
             // Semantic VAD can need more silence than HANG. Automatic turns
             // ignore EndOfSpeech, so keep feeding frames until speech_stopped.
-            let open = !echo && (speaking || loud_at.is_some_and(|at| now < at + HANG));
+            let open = !echo && (push || speaking || loud_at.is_some_and(|at| now < at + HANG));
             let loud = loudness(&samples);
+            let level = (loud / 128).min(100) as u8;
+            if level != last_level {
+                tell(Up::MicLevel(level));
+                last_level = level;
+            }
             levels.note(loud, open);
             if traced != (open, echo) {
                 traced = (open, echo);
@@ -816,12 +836,14 @@ where
                 }
                 LiveEvent::ReplyStarted { reply, .. } => {
                     trace.record("reply_started", json!({"reply": reply}));
+                    current_reply = Some(reply);
                     sounded = false;
                     (replying, settled_at) = (true, now);
                     flush(&mut heard, Up::Heard);
                 }
                 LiveEvent::ReplyEnded { reply, status, .. } => {
                     trace.record("reply_ended", json!({"reply": reply, "status": format!("{status:?}")}));
+                    current_reply = None;
                     (replying, settled_at) = (false, now);
                     flush(&mut said, Up::Said);
                 }
@@ -854,6 +876,12 @@ where
                         name: name.to_string(),
                         arguments: arguments.to_string(),
                     });
+                }
+                LiveEvent::ToolCallEnded { reply, call, .. } => {
+                    if let Some(id) = end_call(&mut calls, reply, &call) {
+                        settled_at = now;
+                        tell(Up::CallCancelled { id });
+                    }
                 }
                 LiveEvent::Usage { usage, .. } => {
                     trace.record("usage", json!({
@@ -895,3 +923,9 @@ where
 
 #[cfg(all(test, unix))]
 mod tests;
+
+fn end_call(calls: &mut HashMap<u64, (u64, String)>, reply: u64, call: &str) -> Option<u64> {
+    let id = calls.iter().find_map(|(&id, (r, c))| (*r == reply && c == call).then_some(id))?;
+    calls.remove(&id);
+    Some(id)
+}

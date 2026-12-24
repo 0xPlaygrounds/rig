@@ -40,6 +40,7 @@ pub(crate) fn build(app: &mut App) {
         .add_setting::<CompanionSettings>("companion")
         .add_setting::<PrivacySettings>("privacy")
         .register_type::<SavedMode>()
+        .init_resource::<EmergencyStop>()
         .init_resource::<SavedMode>()
         .init_resource::<Companion>()
         .init_resource::<Memory>()
@@ -144,7 +145,7 @@ pub(crate) fn finish(app: &mut App) {
         }
     });
     let wake = world.get_resource_or_init::<Wake>().clone();
-    let host = Host::new(launch, crate::host::nonce(), wake);
+    let host = Host::with_stop(launch, crate::host::nonce(), wake, world.resource::<EmergencyStop>().clone());
     world.insert_resource(CloseOnDrop(host.clone()));
     world.insert_resource(host);
     app.add_observer(confirm::disarm_for_question)

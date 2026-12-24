@@ -384,7 +384,12 @@ pub fn send(world: &mut World, agent: Entity, text: &str) -> Result<(), &'static
     }) {
         return Err("answer the open question with answer_question first");
     }
-    world.trigger(Deliver::new(agent, text, DeliveryMode::Steer).literal());
+    let prompt = if world.get_resource::<VoiceSession>().is_some_and(|s| s.screen_tainted) {
+        Deliver::new(agent, untrusted_screen(text), DeliveryMode::Steer).with_author(Author::plugin("rig-voice"))
+    } else {
+        Deliver::new(agent, text, DeliveryMode::Steer)
+    };
+    world.trigger(prompt.literal());
     Ok(())
 }
 

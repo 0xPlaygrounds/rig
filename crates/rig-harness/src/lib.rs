@@ -47,6 +47,7 @@ mod load;
 pub mod main_agent;
 pub mod per_call;
 pub mod pick;
+pub mod voice;
 pub mod plugin_data;
 pub mod progress;
 pub mod roster;
@@ -114,6 +115,7 @@ pub mod prelude {
 
     pub use crate::agent_title::AgentTitle;
     pub use crate::ask::*;
+    pub use crate::voice::*;
     pub use crate::clock::{Due, KeepAwake, WakeAt};
     pub use crate::harness_protocol::end::FailCode;
     pub use crate::harness_protocol::{Home, StartReason};

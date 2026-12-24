@@ -467,11 +467,16 @@ pub struct CallCancel(pub(crate) CancelScope);
 impl CallCancel {
     /// A scope that wakes the loop when its work drops its last cleanup
     /// guard.
-    pub(crate) fn new(wake: Option<&Wake>) -> Self {
+    pub fn new(wake: Option<&Wake>) -> Self {
         match wake.cloned() {
             Some(wake) => Self(CancelScope::notifying(move || wake.wake())),
             None => Self(CancelScope::new()),
         }
+    }
+
+    /// Cancels this call when the request that owns it ends.
+    pub fn cancel(&self) {
+        self.0.cancel(CancelReason::ParentEnded);
     }
 
     /// The token the effect's work observes.

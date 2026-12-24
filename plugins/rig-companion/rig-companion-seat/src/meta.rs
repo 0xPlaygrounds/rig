@@ -166,6 +166,9 @@ pub fn start_time(pid: u32) -> Option<u64> {
 
 /// A source of [`Snapshot`]s.
 pub trait Metadata {
+    fn focus_window(&mut self, _: &str) -> io::Result<(String, String)> {
+        Err(invalid("window focus unsupported"))
+    }
     /// The desktop now. An error means it cannot be known, and nothing may be done.
     fn snapshot(&mut self) -> io::Result<Snapshot>;
     /// Where the pointer is, in global logical pixels, if the compositor tells.
@@ -343,6 +346,24 @@ pub fn parse_hyprland(
 }
 
 impl Metadata for Hyprland {
+    fn focus_window(&mut self, address: &str) -> io::Result<(String, String)> {
+        let Some(hex) = address.strip_prefix("0x") else { return Err(invalid("address")) };
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) || !self.snapshot()?.visible().any(|c| c.address == address) {
+            return Err(invalid("window not visible"));
+        }
+        let mut stream = UnixStream::connect(self.dir.join(".socket.sock"))?;
+        stream.set_read_timeout(Some(ANSWER))?;
+        stream.set_write_timeout(Some(ANSWER))?;
+        stream.write_all(format!("/dispatch focuswindow address:{address}").as_bytes())?;
+        let mut response = String::new();
+        stream.take(512).read_to_string(&mut response)?;
+        let active = self.query("activewindow")?;
+        if response.trim() != "ok" || active.get("address").and_then(Value::as_str) != Some(address) {
+            return Err(invalid("window focus not acknowledged"));
+        }
+        Ok((text(&active, "class").unwrap_or_default(), text(&active, "title").unwrap_or_default()))
+    }
+
     fn snapshot(&mut self) -> io::Result<Snapshot> {
         let [monitors, clients, layers, active] =
             ["monitors", "clients", "layers", "activewindow"].map(|what| self.query(what));

@@ -87,7 +87,7 @@ pub use hints::{AppKeyHintsExt, HintWhen, KeyHint};
 pub use history::{HistorySystems, PromptHistory, Sent};
 pub use input::{
     CommandPrefix, ForwardInput, InputBatch, InputContext, InputSystems, KeyInput, PendingInput,
-    PrepareInput, TuiKeys, cancel_key_sequence, dispatch_input, refresh_input,
+    PrepareInput, TuiKeys, cancel_key_sequence, dispatch_input, front_keys, refresh_input,
 };
 pub use keys::{
     AppKeyBindingsExt, InputAction, KeyBinding, KeyFocus, KeyPress, KeyPressed, KeyScope, Keys,
@@ -171,6 +171,10 @@ impl Plugin for TuiViewPlugin {
     fn build(&self, app: &mut App) {
         // What other plugins use is there in any run; without the
         // terminal, no frame is ever due.
+        let front = rig_harness::ask::PhysicalFront::claim(app, rig_harness::ask::Surface::Terminal);
+        app.insert_resource(input::TerminalFront(front))
+            .init_resource::<input::TerminalQueue>()
+            .init_resource::<input::KeyOrigin>();
         status::add(app);
         app.add_status_part(&input::COPIED, "Copied lines");
         // Spawned in `build`, so a plugin's `finish` may disable one.

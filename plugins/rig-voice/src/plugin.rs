@@ -190,6 +190,8 @@ enum Phase {
 /// The session that runs, if one does.
 #[derive(Resource, Default)]
 struct Live {
+    pending: std::collections::HashMap<(u64, u64), Entity>,
+    utterance: u64,
     session: Option<(Provider, Mutex<Handle>)>,
     phase: Phase,
     /// News already sent, never used for routing.
@@ -221,7 +223,19 @@ const DEFAULT_KEY: &str = "ctrl+t";
 
 impl Plugin for VoicePlugin {
     fn build(&self, app: &mut App) {
-        app.add_setting::<VoiceSettings>("voice")
+        app.init_resource::<VoiceSession>()
+            .init_resource::<VoiceToolRegistry>()
+            .init_resource::<VoiceActivity>()
+            .init_resource::<VoiceMicLevel>()
+            .init_resource::<EmergencyStop>()
+            .init_resource::<PushToTalk>()
+            .init_resource::<Live>()
+            .add_message::<VoiceTrigger>()
+            .add_message::<VoiceHeard>()
+            .add_message::<VoiceSpoke>()
+            .add_observer(start_extension)
+            .add_observer(finish_extension)
+            .add_setting::<VoiceSettings>("voice")
             .register_type::<VoiceWanted>()
             .register_type::<VoiceTuning>()
             .add_observer(tools::guard_typed);
@@ -277,7 +291,7 @@ impl Plugin for VoicePlugin {
             .add_systems(Startup, log::spawn_panel)
             .add_systems(
                 Update,
-                (log::follow_session, reconcile, pump, tell_changes)
+                (log::follow_session, triggers, reconcile, pump, activity, tell_changes)
                     .chain()
                     .after(CurrentAgentSystems)
                     .before(rig_tui::ChoiceSystems),
@@ -440,7 +454,7 @@ fn reconcile(world: &mut World) {
             voice: Some(voice.clone()),
             key,
             instructions,
-            tools: tools::definitions(),
+            tools: tools::definitions().into_iter().chain(world.resource::<VoiceToolRegistry>().definitions()).collect(),
             source: match (&settings.script, &settings.wire, &settings.clip) {
                 (Some(script), _, _) => Source::Script(script.clone()),
                 (_, Some(dir), _) => Source::Wire(dir.join("operator.sock")),
@@ -463,6 +477,10 @@ fn reconcile(world: &mut World) {
     });
     match opened {
         Ok(handle) => {
+            let mut state = world.resource_mut::<VoiceSession>();
+            state.generation += 1;
+            state.active = true;
+            state.screen_tainted = false;
             let selected = roster::selected(world);
             let mut live = world.resource_mut::<Live>();
             live.session = Some((provider, Mutex::new(handle)));
@@ -506,7 +524,16 @@ fn pump(world: &mut World) {
         match event {
             Up::Connecting => world.resource_mut::<Live>().phase = Phase::Connecting,
             Up::Listening => world.resource_mut::<Live>().phase = Phase::Listening,
+            Up::MicLevel(level) => world.resource_mut::<VoiceMicLevel>().0 = level,
+            Up::CallCancelled { id } => {
+                let generation = world.resource::<VoiceSession>().generation;
+                if let Some(entity) = world.resource_mut::<Live>().pending.remove(&(generation, id)) {
+                    cancel_extension(world, entity);
+                }
+            }
             Up::Heard(text) => {
+                let utterance_id = next_utterance(world);
+                world.write_message(VoiceHeard { utterance_id, text: text.clone(), is_final: true });
                 world
                     .resource::<Live>()
                     .trace
@@ -515,6 +542,8 @@ fn pump(world: &mut World) {
                 world.resource_mut::<VoiceLog>().push(Kind::Heard, text);
             }
             Up::Said(text) => {
+                let utterance_id = next_utterance(world);
+                world.write_message(VoiceSpoke { utterance_id, text: text.clone(), is_final: true });
                 world
                     .resource::<Live>()
                     .trace
@@ -544,6 +573,16 @@ fn pump(world: &mut World) {
                 arguments,
             } => {
                 let arguments = serde_json::from_str::<Value>(&arguments).unwrap_or(Value::Null);
+                if world.resource::<VoiceToolRegistry>().owner_of(&name).is_some() {
+                    let session_generation = world.resource::<VoiceSession>().generation;
+                    let stamp = world.resource::<EmergencyStop>().current();
+                    let wake = world.resource::<Wake>().clone();
+                    let call = VoiceCall { session_generation, call_id: id, name, arguments, stamp };
+                    let entity = world.spawn((call, CallCancel::new(Some(&wake)))).id();
+                    world.resource_mut::<Live>().pending.insert((session_generation, id), entity);
+                    wake.wake();
+                    continue;
+                }
                 let given = match arguments.as_object() {
                     Some(fields) if !fields.is_empty() => format!(" {arguments}"),
                     _ => String::new(),
@@ -783,6 +822,7 @@ fn panel_state(
     live: Res<Live>,
     wanted: Res<VoiceWanted>,
     settings: Res<VoiceSettings>,
+    lease: Option<Res<VoiceVisualizer>>,
     mut state: ResMut<PanelState>,
 ) {
     let provider = live
@@ -795,7 +835,7 @@ fn panel_state(
         Phase::Listening => format!("voice · ● {provider}"),
     };
     let next = PanelState {
-        shown: wanted.open || wanted.panel,
+        shown: wanted.panel || (wanted.open && !lease.is_some_and(|l| l.active(std::time::Instant::now()))),
         width: settings.panel_width.unwrap_or(38),
         title,
     };
@@ -925,3 +965,74 @@ fn briefing(world: &mut World) -> String {
 
 #[cfg(test)]
 mod tests;
+
+fn next_utterance(world: &mut World) -> u64 {
+    let mut live = world.resource_mut::<Live>();
+    live.utterance += 1;
+    live.utterance
+}
+
+fn triggers(mut input: MessageReader<VoiceTrigger>, mut wanted: ResMut<VoiceWanted>, live: Res<Live>, push: Res<PushToTalk>) {
+    let send = |down| {
+        if let Some(Ok(handle)) = live.session.as_ref().map(|(_, handle)| handle.lock()) {
+            handle.send(down);
+        }
+    };
+    for trigger in input.read() {
+        match trigger {
+            VoiceTrigger::Toggle => wanted.open = !wanted.open,
+            VoiceTrigger::InterruptSpeech => send(Down::Interrupt),
+        }
+    }
+    if let Some(until) = push.until && until > std::time::Instant::now() {
+        wanted.open = true;
+        send(Down::MicUntil(until));
+    }
+}
+
+fn activity(world: &mut World) {
+    let live = world.resource::<Live>();
+    let activity = match live.phase {
+        Phase::Off => VoiceActivity::Off,
+        Phase::Connecting => VoiceActivity::Connecting,
+        Phase::Listening if !live.pending.is_empty() => VoiceActivity::Working,
+        Phase::Listening => VoiceActivity::Listening,
+    };
+    if activity == VoiceActivity::Off {
+        world.resource_mut::<VoiceSession>().active = false;
+        let pending = std::mem::take(&mut world.resource_mut::<Live>().pending);
+        for entity in pending.into_values() { cancel_extension(world, entity); }
+        world.resource_mut::<VoiceMicLevel>().0 = 0;
+    }
+    world.insert_resource(activity);
+}
+
+fn cancel_extension(world: &mut World, entity: Entity) {
+    if let Some(cancel) = world.get::<CallCancel>(entity) { cancel.cancel(); }
+    if let Some(mut decision) = world.get_mut::<Decision>(entity) {
+        decision.decide(Decider::plugin("rig-voice"), Outcome::refused("Voice request withdrawn"));
+    }
+}
+
+fn start_extension(started: On<Add<Started>>, calls: Query<(), With<VoiceCall>>, mut commands: Commands) {
+    if calls.contains(started.entity) {
+        commands.trigger(VoiceToolCalled { entity: started.entity });
+    }
+}
+
+fn finish_extension(settled: On<Add<Settled>>, calls: Query<(&VoiceCall, &Outcome)>, mut live: ResMut<Live>, mut session: ResMut<VoiceSession>) {
+    use rig_harness::rig_core::message::ToolResultContent;
+    let Ok((call, outcome)) = calls.get(settled.entity) else { return };
+    let key = (call.session_generation, call.call_id);
+    if live.pending.remove(&key) != Some(settled.entity) || !session.active || session.generation != key.0 { return; }
+    let result = outcome.tool_result();
+    if call.name == "desktop_observe" && result.is_success() { session.screen_tainted = true; }
+    let output = result.output().as_content().iter().filter_map(|part| match part {
+        ToolResultContent::Text(text) => Some(text.text.clone()),
+        ToolResultContent::Json { value } => Some(value.to_string()),
+        ToolResultContent::Image(_) => None,
+    }).collect::<Vec<_>>().join("\n");
+    if let Some(Ok(handle)) = live.session.as_ref().map(|(_, handle)| handle.lock()) {
+        handle.send(Down::Result { id: key.1, output });
+    }
+}

@@ -19,7 +19,7 @@ use rig_companion_proto::safety::{
 };
 use rig_companion_proto::seat::{
     Action, ClientSnap, LayerSnap, ObservationStamp, PhysicalKind, RefusalCode, Scope, SeatEvent, SeatRequest,
-    Takeover, TakeoverSource,
+    ShortcutId, Takeover, TakeoverSource,
 };
 use rig_companion_proto::{HOLD_DEFAULT_MS, MAX_SEAT_LINE_BYTES, OBSERVATION_MAX_AGE_MS};
 
@@ -256,8 +256,9 @@ impl Ctl {
         }
         match self.wl.pump() {
             Ok(presses) => {
-                for at_ms in presses {
-                    if self.escape.press(at_ms) {
+                for (id, pressed, at_ms) in presses {
+                    self.out.send(&SeatEvent::Shortcut { id, pressed, at_ms });
+                    if id == ShortcutId::Stop && pressed && self.escape.press(at_ms) {
                         self.stop(at_ms, TakeoverSource::EscapeDouble);
                     }
                 }
@@ -359,7 +360,7 @@ impl Ctl {
                 }
                 let before = self.queue.len();
                 self.queue.retain(|(_, queued)| {
-                    !matches!(queued, SeatRequest::Act { req: r, .. } | SeatRequest::Observe { req: r, .. } if *r == req)
+                    !matches!(queued, SeatRequest::FocusWindow { req: r, .. } | SeatRequest::Act { req: r, .. } | SeatRequest::Observe { req: r, .. } if *r == req)
                 });
                 if self.queue.len() < before {
                     self.refuse(req, RefusalCode::Disarmed, "cancelled".to_owned());
@@ -368,7 +369,7 @@ impl Ctl {
             SeatRequest::Shutdown => {
                 self.quit.get_or_insert(0);
             }
-            SeatRequest::Observe { req, .. } | SeatRequest::Act { req, .. }
+            SeatRequest::FocusWindow { req, .. } | SeatRequest::Observe { req, .. } | SeatRequest::Act { req, .. }
                 if self.queue.len() >= MAX_QUEUE =>
             {
                 self.refuse(req, RefusalCode::Policy, "too many requests wait".to_owned());
@@ -833,6 +834,12 @@ impl Seat {
                 continue;
             };
             match request {
+                SeatRequest::FocusWindow { req, address } => {
+                    match self.meta.focus_window(&address) {
+                        Ok((class, title)) => self.ctl.out.send(&SeatEvent::Focused { req, address, class, title }),
+                        Err(why) => self.ctl.refuse(req, RefusalCode::FocusUnknown, why.to_string()),
+                    }
+                }
                 SeatRequest::Observe {
                     req,
                     scope,
