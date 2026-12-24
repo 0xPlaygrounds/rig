@@ -469,6 +469,7 @@ impl Host {
         command.args(&program.args).args(extra).env_clear();
         command.envs(CHILD_ENV.iter().filter_map(|key| Some((*key, std::env::var_os(key)?))));
         command.envs(self.0.launch.env.iter().map(|(key, value)| (key, value)));
+        #[expect(clippy::disallowed_methods, reason = "the seat and HUD outlive tool calls; Host::close reaps them")]
         let mut child = command
             .stdin(stdin)
             .stdout(stdout)
