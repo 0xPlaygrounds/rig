@@ -50,8 +50,6 @@ pub(crate) struct Confirm {
     presses: VecDeque<u64>,
 }
 
-type OpenAsk = (With<HoldOf>, PluginEffects, Without<Outcome>, Without<Settled>);
-
 impl Confirm {
     pub(crate) fn is_open(&self) -> bool {
         self.open.is_some()
@@ -140,7 +138,10 @@ fn is_approval(ask: &Ask) -> bool {
 
 /// Keeps the oldest open approval on the overlay.
 pub(crate) fn present(
-    asks: Query<(Entity, &Ask, &Effect, &Decision), OpenAsk>,
+    asks: Query<
+        (Entity, &Ask, &Effect, &Decision),
+        (With<HoldOf>, PluginEffects, Without<Outcome>, Without<Settled>),
+    >,
     companion: Res<Companion>,
     host: Option<Res<Host>>,
     mut confirm: ResMut<Confirm>,
@@ -194,12 +195,15 @@ pub(crate) fn present(
 }
 
 /// Answers the question as the person's own front would.
-pub(crate) fn answer(asks: &mut Query<&mut Decision, OpenAsk>, (ask, allowed): (Entity, bool)) {
+pub(crate) fn answer(
+    asks: &mut Query<
+        &mut Decision,
+        (With<HoldOf>, PluginEffects, Without<Outcome>, Without<Settled>),
+    >,
+    (ask, allowed): (Entity, bool),
+) {
     if let Ok(mut decision) = asks.get_mut(ask) {
         let choice = if allowed { ALLOW } else { DENY };
         decision.decide(Decider::Person, Answer::choice(choice).outcome());
     }
 }
-
-/// The questions [`answer`] can answer.
-pub(crate) type Questions<'w, 's> = Query<'w, 's, &'static mut Decision, OpenAsk>;

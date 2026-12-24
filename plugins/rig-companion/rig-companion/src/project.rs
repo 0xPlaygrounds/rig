@@ -93,21 +93,22 @@ fn listening(_: &World) -> bool {
     false
 }
 
-type AgentRow<'a> = (
-    Entity,
-    &'a AgentId,
-    &'a Name,
-    Option<&'a rig_harness::agent_title::AgentTitle>,
-    Option<&'a SpawnedBy>,
-    Has<ActiveTurn>,
-    Option<&'a LastTurn>,
-);
-
 /// Tells the overlay what changed: every agent, numbered as the user numbers them, and what the
 /// one they look at is doing.
 pub(crate) fn project(
     world: &mut World,
-    agents: &mut QueryState<AgentRow<'static>, With<Agent>>,
+    agents: &mut QueryState<
+        (
+            Entity,
+            &'static AgentId,
+            &'static Name,
+            Option<&'static rig_harness::agent_title::AgentTitle>,
+            Option<&'static SpawnedBy>,
+            Has<ActiveTurn>,
+            Option<&'static LastTurn>,
+        ),
+        With<Agent>,
+    >,
     calls: &mut QueryState<(&ForAgent, &ToolRequest, Has<Started>), (ToolCalls, Without<Settled>, Without<Outcome>)>,
     asks: &mut QueryState<Option<&ForAgent>, (With<Ask>, With<HoldOf>, Without<Outcome>)>,
 ) {

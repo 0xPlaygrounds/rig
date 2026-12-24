@@ -9,7 +9,6 @@ use bevy::prelude::{Rect, Vec2};
 use rig_companion_proto::hud::{CompanionState, HitKind, Mode, PipState, Rgba, Shape, Speaker};
 
 use crate::model::{Body, Confirm, Hud, Ink, MIC_BASE};
-use crate::wl::IRect;
 
 /// Primitive kinds; keep in step with `hud.wesl`.
 mod kind {
@@ -156,7 +155,7 @@ pub struct TextSpec {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hit {
     pub kind: HitKind,
-    pub rect: IRect,
+    pub rect: [i32; 4],
 }
 
 #[derive(Default)]

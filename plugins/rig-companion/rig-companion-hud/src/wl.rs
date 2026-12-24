@@ -52,9 +52,6 @@ use crate::ipc::now_ms;
 pub const NAMESPACE: &str = "rig-companion";
 const BTN_LEFT: u32 = 0x110;
 
-/// An axis-aligned box in whole surface-local logical pixels.
-pub type IRect = [i32; 4];
-
 /// Input and lifecycle events, in arrival order, surface-local logical pixels.
 #[derive(Clone, Copy, Debug)]
 pub enum Event {
@@ -392,7 +389,7 @@ impl Wayland {
     }
 
     /// Stage everything the coming swapchain commit must carry with it.
-    pub fn stage_frame(&mut self, frame: u64, region: &[IRect]) {
+    pub fn stage_frame(&mut self, frame: u64, region: &[[i32; 4]]) {
         let qh = self.queue.handle();
         let (w, h) = self.size();
         let scale = self.scale();
