@@ -22,7 +22,7 @@ pub const KNOWN: &[Known] = &[Known {
     model: "gpt-realtime",
     scenes: &[],
     says: "only the fake: rate_limits.updated",
-    reason: "one account is told its limits after every response and another never",
+    reason: "how often an account is told its limits is its own: always on one, rarely on another",
 }];
 
 /// The entry that explains `drift` of the fake of `model` in `scene`.
