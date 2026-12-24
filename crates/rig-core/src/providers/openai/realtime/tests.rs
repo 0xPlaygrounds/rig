@@ -488,6 +488,9 @@ fn a_tool_result_is_sent_only_after_the_reply_that_made_the_call_ended() {
             bench.answer(1, "c2");
             bench.feed("ok:b");
             assert_eq!(bench.sent().len(), 1, "reply still in progress");
+        } else {
+            // The provider begins no reply during another.
+            bench.feed("ok:b");
         }
         bench.feed("ok:a");
         if early == 0 {
@@ -512,6 +515,62 @@ fn a_tool_result_is_sent_only_after_the_reply_that_made_the_call_ended() {
         sent[0].pointer("/item/type"),
         Some(&json!("function_call_output"))
     );
+}
+
+/// The person speaks while a tool runs, and the provider answers them. It refuses to
+/// begin a reply during that one, and a result given during it goes unsaid.
+#[test]
+fn a_result_that_comes_during_another_reply_waits_for_its_end() {
+    let result = ["conversation.item.create", "response.create"];
+    let busy = || {
+        json!({"type": "error", "error": {"type": "invalid_request_error", "event_id": null,
+            "code": "conversation_already_has_active_response", "message": "in progress"}})
+    };
+    let added = || {
+        json!({"type": "conversation.item.added", "item": {"type": "function_call_output",
+            "call_id": "c1"}})
+    };
+    for end in ["ok:b", "cancel:b"] {
+        let mut bench = ready(false);
+        bench.feed("created:a call:a:c1 ok:a created:b");
+        bench.answer(1, "c1");
+        bench.assert_kinds(1, &[]);
+        bench.feed(end);
+        bench.assert_kinds(1, &result);
+        bench.feed("created:c ok:c");
+        bench.assert_kinds(1, &result);
+    }
+
+    // A reply of the provider's own crosses the request on the wire.
+    let crossed = || {
+        let mut bench = ready(false);
+        bench.feed("created:a call:a:c1 ok:a");
+        bench.answer(1, "c1");
+        bench.assert_kinds(1, &result);
+        bench.told();
+        bench.feed("created:b");
+        bench.read([added(), busy()]);
+        let told = bench.told();
+        let failed = |event: &LiveEvent| matches!(event, LiveEvent::Error(_));
+        assert_eq!(count(&told, failed), 0, "it is asked again: {told:?}");
+        assert_eq!(bench.count_sent("response.create"), 1, "not to be refused");
+        bench
+    };
+    let mut bench = crossed();
+    bench.feed("ok:b");
+    assert_eq!(bench.count_sent("response.create"), 2);
+    // The next reply begins with the result in the conversation, and answers it.
+    let mut bench = crossed();
+    bench.feed("created:c ok:b ok:c");
+    assert_eq!(bench.count_sent("response.create"), 1);
+
+    // What the person writes is asked for in the same way.
+    let mut bench = ready(false);
+    bench.feed("created:a");
+    bench.say("hello");
+    assert_eq!(bench.count_sent("response.create"), 0);
+    bench.feed("ok:a");
+    assert_eq!(bench.count_sent("response.create"), 1);
 }
 
 #[test]

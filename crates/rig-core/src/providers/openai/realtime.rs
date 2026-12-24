@@ -405,6 +405,11 @@ pub struct Realtime<W = LiveSocket> {
     /// The parts not heard to their end of cut replies the provider still
     /// generates, each with where in it playback stopped.
     truncations: BTreeMap<u64, Vec<(String, u64, Duration)>>,
+    /// The response the provider generates, during which it begins no other.
+    generating: Option<String>,
+    /// A reply is still to be asked for, and whether the conversation holds what it
+    /// answers: a response that begins after that answers it unasked.
+    owes: Option<bool>,
     wire: PhantomData<fn() -> W>,
 }
 
@@ -505,6 +510,8 @@ impl<W: LiveWire> Realtime<W> {
             starts: VecDeque::new(),
             playing: None,
             truncations: BTreeMap::new(),
+            generating: None,
+            owes: None,
             wire: PhantomData,
         }
     }
@@ -852,21 +859,34 @@ impl<W: LiveWire> Realtime<W> {
         Ok(Some(wire))
     }
 
-    /// Send the results that may go: those of calls whose reply ended. The
+    /// Send the results that may go: those of calls whose reply ended, once the
+    /// provider generates no other. One given during another reply stands before
+    /// what that reply says, and the model then often takes it as dealt with. The
     /// reply is asked to go on once none of that reply's calls is left.
     fn answer(&mut self, out: &mut Tx<W, LiveEvent>) -> Result<(), ProviderError> {
         let (asked, prefix) = (&self.item_errors, self.ids.prefix());
-        while let Some(last) = self.replies.send_due(out, |out, call_id, output| {
-            let of = |(_, call): &(_, &Option<String>)| call.as_deref() == Some(call_id);
-            let command = asked.pending().rev().find(of).map(|(command, _)| command);
-            let event_id = command.map(|command| format!("{prefix}-{command}"));
-            let item = ResponseItem::FunctionCallOutput { call_id, output };
-            let event_id = event_id.as_deref();
-            send(out, ConversationCreate { event_id, item })
-        })? {
+        while self.generating.is_none()
+            && let Some(last) = self.replies.send_due(out, |out, call_id, output| {
+                let of = |(_, call): &(_, &Option<String>)| call.as_deref() == Some(call_id);
+                let command = asked.pending().rev().find(of).map(|(command, _)| command);
+                let event_id = command.map(|command| format!("{prefix}-{command}"));
+                let item = ResponseItem::FunctionCallOutput { call_id, output };
+                let event_id = event_id.as_deref();
+                send(out, ConversationCreate { event_id, item })
+            })?
+        {
             if last {
-                send(out, signal("response.create"))?;
+                self.owes = Some(false);
             }
+        }
+        self.go_on(out)
+    }
+
+    /// Ask for the reply that is owed, once the provider generates no other: it
+    /// refuses to begin one during another.
+    fn go_on(&mut self, out: &mut Tx<W, LiveEvent>) -> Result<(), ProviderError> {
+        if self.generating.is_none() && self.owes.take().is_some() {
+            send(out, signal("response.create"))?;
         }
         Ok(())
     }
@@ -1221,6 +1241,8 @@ impl<W: LiveWire> Realtime<W> {
                 let Some(response) = event.response.0 else {
                     return Ok(ControlFlow::Continue(()));
                 };
+                self.generating = Some(response.id.as_str().to_owned());
+                self.owes.take_if(|held| *held);
                 let text_only = self.text_mode(response.output_modalities.as_ref());
                 if let Some(reply) = self.replies.named(response.id.as_str(), text_only)? {
                     self.interrupting = false;
@@ -1287,7 +1309,9 @@ impl<W: LiveWire> Realtime<W> {
                 let Some(resp) = event.response.0 else {
                     return Ok(ControlFlow::Continue(()));
                 };
+                self.generating.take_if(|id| id == resp.id.as_str());
                 let Some(reply) = self.replies.of(resp.id.as_str()) else {
+                    self.go_on(out)?;
                     return Ok(ControlFlow::Continue(()));
                 };
                 let status = match resp.status.as_str() {
@@ -1345,6 +1369,7 @@ impl<W: LiveWire> Realtime<W> {
                     }
                     _ => self.finish(reply, status, out)?,
                 }
+                self.go_on(out)?;
             }
             // A track's frames name no part: the channel names the one they are of.
             "response.content_part.added"
@@ -1393,6 +1418,9 @@ impl<W: LiveWire> Realtime<W> {
                 if let Some(item) = event.item.0
                     && item.kind.as_str() == "function_call_output"
                 {
+                    if let Some(held) = &mut self.owes {
+                        *held = true;
+                    }
                     // Whichever connection gave the result, the call waits for none.
                     self.replies
                         .cancel(item.call_id.as_str(), CallClosed::Withdrawn, out)?;
@@ -1407,6 +1435,12 @@ impl<W: LiveWire> Realtime<W> {
             }
             "error" => {
                 let parsed = parse_provider_error(event.error);
+                // A response of the provider's own crossed the request on the wire.
+                if parsed.code.as_deref() == Some("conversation_already_has_active_response") {
+                    // It ends later than this error: asked before that, it refuses again.
+                    self.owes = Some(true);
+                    return Ok(ControlFlow::Continue(()));
+                }
                 let command = parsed
                     .client_event_id
                     .as_deref()
@@ -1555,7 +1589,8 @@ impl<W: LiveWire> Realtime<W> {
                 let event_id = self.item_id(command, now, None)?;
                 let (event_id, item) = (event_id.as_deref(), ResponseItem::user(said));
                 send(out, ConversationCreate { event_id, item })?;
-                send(out, signal("response.create"))?;
+                self.owes = Some(false);
+                self.go_on(out)?;
             }
             Control(_, Cut { reply, played }) => self.cut(reply, Some(played), out)?,
             Control(_, Native(RealtimeControl::Cancel { reply })) => self.cut(reply, None, out)?,
