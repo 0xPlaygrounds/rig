@@ -2093,6 +2093,19 @@ fn a_result_waits_while_the_person_speaks() {
     pass(&mut bench, 30);
     bench.assert_kinds(1, &result);
 
+    // Where the app ends their turns, it is the one that knows.
+    let mut bench = ready(true);
+    bench.feed("created:a call:a:c1 ok:a");
+    bench.media(LiveMedia::Activity(Activity::Started));
+    bench.answer(1, "c1");
+    bench.assert_kinds(1, &[]);
+    bench.media(LiveMedia::Activity(Activity::Ended));
+    bench.media(LiveMedia::EndOfSpeech);
+    let turn = ["input_audio_buffer.commit", "response.create"];
+    bench.assert_kinds(1, &turn);
+    bench.feed("created:b ok:b");
+    bench.assert_kinds(3, &result);
+
     // Where the app asks for each reply itself, nothing else will answer them.
     let own = json!({"audio": {"input": {"turn_detection": {"create_response": false}}}});
     called(Realtime::new(setup_extra(own))).assert_kinds(1, &result);

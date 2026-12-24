@@ -63,13 +63,13 @@ use super::{OpenAIConfig, encode_audio_format};
 use crate::error::{EncodeError, ProviderError};
 use crate::http_client::{MultipartForm, NoBody, Request};
 use crate::live::{
-    Answer, AudioFormat, AudioRoute, CallClosed, Caller, CommandId, CommandIds, CutSupport,
-    ErrorClass, Floor, InlineList, LanguageTag, LiveCapabilities, LiveChannel, LiveControl,
-    LiveError, LiveEvent, LiveInput, LiveLane, LiveMachine, LiveMedia, LiveOptions, LiveSetup,
-    LiveSideband, LiveSocket, LiveWire, Offer, OptObj, OptStr, OptU64, RawFrame, Receipt, Receipts,
-    Replies, Reply, ReplyStatus, SetupError, Stop, Voice, VoiceId, contains_token, decode,
-    encode_audio_frame, extra_overrides, merged, parse_object, readable, repeated_bounded, send,
-    send_mic_frame, validate_extra_object, validate_tools,
+    Activity, Answer, AudioFormat, AudioRoute, CallClosed, Caller, CommandId, CommandIds,
+    CutSupport, ErrorClass, Floor, InlineList, LanguageTag, LiveCapabilities, LiveChannel,
+    LiveControl, LiveError, LiveEvent, LiveInput, LiveLane, LiveMachine, LiveMedia, LiveOptions,
+    LiveSetup, LiveSideband, LiveSocket, LiveWire, Offer, OptObj, OptStr, OptU64, RawFrame,
+    Receipt, Receipts, Replies, Reply, ReplyStatus, SetupError, Stop, Voice, VoiceId,
+    contains_token, decode, encode_audio_frame, extra_overrides, merged, parse_object, readable,
+    repeated_bounded, send, send_mic_frame, validate_extra_object, validate_tools,
 };
 #[cfg(test)]
 use crate::live::{ReplyEndReason, encode, text};
@@ -434,7 +434,9 @@ impl Realtime {
     }
 
     /// The app ends the person's turns with [`LiveMedia::EndOfSpeech`]:
-    /// the setup asks for no turn detection. On a call the setup's extra
+    /// the setup asks for no turn detection. Mark their speech with
+    /// [`LiveMedia::Activity`] too: a tool's result or a text given meanwhile then waits
+    /// until they are answered, where else the model talks over them. On a call the setup's extra
     /// fields say so. A sideband may set the call's turn detection through
     /// them, and can end no turn itself.
     #[must_use]
@@ -1645,6 +1647,16 @@ impl<W: LiveWire> Realtime<W> {
                 );
                 send_mic_frame(out, now, append)?;
             }
+            // The provider tells nothing of the person's speech where it detects no turns.
+            Media(LiveMedia::Activity(mark)) if self.manual => match mark {
+                Activity::Started => self.floor.speaks(now),
+                Activity::Ended | Activity::EndedAt(_) => self.floor.stopped(now),
+                Activity::Stopped => {
+                    self.floor.clear();
+                    self.answer(out)?;
+                }
+                Activity::Lagging { .. } => {}
+            },
             Media(LiveMedia::Activity(_)) => {}
             // The provider ends the turn itself unless turns are manual.
             Media(LiveMedia::EndOfSpeech) if !self.manual => {}
@@ -1657,6 +1669,7 @@ impl<W: LiveWire> Realtime<W> {
                 out.send(lane, r#"{"type":"input_audio_buffer.commit"}"#.to_owned())?;
                 out.send(lane, r#"{"type":"response.create"}"#.to_owned())?;
                 self.asked = true;
+                self.floor.stopped(now);
             }
             Control(command, Text(said)) => {
                 let event_id = self.item_id(command, now, None)?;
