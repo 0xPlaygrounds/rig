@@ -39,8 +39,6 @@ pub enum Scene {
     /// that question is answered. Gemini 2.5 withdraws the call and makes it again.
     Meantime,
     /// The same, whose result comes while the person still asks the second question.
-    /// GPT Live tells it, or does not, as it happens to go: its fake plays
-    /// [`Self::Meantime`].
     Overlap,
     /// The commands the provider refuses, in order, then one question. On Realtime
     /// a malformed item and a result for no call; on GPT Live the removal of an
@@ -542,7 +540,8 @@ fn gpt_live(scene: Scene) -> Script {
                 .hear(false)
                 .audio(quiet())
                 .send([said("output", 7_800, ANSWER)])
-                .audio(Audio::speech(3).until(json!({"type": "session.commentary.append"})))
+                .audio(Audio::speech(3))
+                .audio(Audio::silence(60).until(json!({"type": "session.commentary.append"})))
                 .expect(json!({"type": "session.commentary.append", "delegation_id": "item_1"}))
                 .audio(Audio::speech(3));
             paris
@@ -722,11 +721,11 @@ fn gemini(scene: Scene, newer: bool) -> Script {
                     .send(complete(false))
                     .send([heard()]);
                 let told = stops(again).send([call("call_2")]).expect(result("call_2"));
-                told.send([content(
-                    json!({"outputTranscription": {"text": format!("{WEATHER} {ANSWER}")}}),
-                )])
-                .audio(Audio::speech(12).burst())
-                .send(complete(true))
+                let words = json!({"text": format!("{WEATHER} {ANSWER}")});
+                told.audio(Audio::speech(3).burst())
+                    .send([content(json!({"outputTranscription": words}))])
+                    .audio(Audio::speech(9).burst())
+                    .send(complete(true))
             }
         }
         Scene::Tool => {

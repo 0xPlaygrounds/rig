@@ -284,33 +284,22 @@ async fn run(options: &Options) -> Result<bool> {
     };
     let lines = Semaphore::new(8);
     let models = options.models.iter().map(async |model| {
-        let steady = |scene: &&Scene| model.unsteady(**scene).is_none();
-        let scenes: Vec<_> = options.scenes.iter().filter(steady).collect();
-        let made = scenes.iter();
-        let calls = made.map(|scene| calls(model, **scene, options, &budget, &lines));
+        let made = options.scenes.iter();
+        let calls = made.map(|scene| calls(model, *scene, options, &budget, &lines));
         let calls = join_all(calls).await;
         let made = calls.iter().flatten().flat_map(|calls| &calls.valid);
         let every: Vec<_> = made.map(Shown::of).collect();
-        let checks = scenes.into_iter().zip(calls).map(async |(scene, calls)| {
-            let checked = check(model, *scene, options, calls?, &every).await;
-            checked.with_context(|| format!("{} {}", model.name, scene.name()))
-        });
+        let checks = options
+            .scenes
+            .iter()
+            .zip(calls)
+            .map(async |(scene, calls)| {
+                let checked = check(model, *scene, options, calls?, &every).await;
+                checked.with_context(|| format!("{} {}", model.name, scene.name()))
+            });
         join_all(checks).await
     });
     let (mut passed, mut report) = (true, String::new());
-    for model in &options.models {
-        for scene in &options.scenes {
-            if let Some(why) = model.unsteady(*scene) {
-                println!("{} {}: not checked, {why}", model.name, scene.name());
-                writeln!(
-                    report,
-                    "{} {}: not checked, {why}",
-                    model.name,
-                    scene.name()
-                )?;
-            }
-        }
-    }
     for checked in join_all(models).await.into_iter().flatten() {
         let checked = checked.unwrap_or_else(|error| Checked {
             failed: true,

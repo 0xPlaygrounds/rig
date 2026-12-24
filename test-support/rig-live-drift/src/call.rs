@@ -13,8 +13,8 @@ use rig_core::kit::call::{Asked, Fact, Timeline};
 use rig_core::link::socket::Sockets;
 use rig_core::link::{Ordered, Protocol};
 use rig_core::live::{
-    LinkObservation, LinkObserver, LiveControl, LiveError, LiveEvent, LiveLane, LiveMedia,
-    ObserverOptions, Voice,
+    Activity, LinkObservation, LinkObserver, LiveControl, LiveError, LiveEvent, LiveLane,
+    LiveMedia, ObserverOptions, Voice,
 };
 use rig_core::session::{Clock, LinkSession};
 use rig_http::tungstenite::TungsteniteClient;
@@ -224,6 +224,7 @@ where
     });
     let (mut call, mut caller) = (Call::default(), Caller::new(steps));
     let mut next_frame = None::<Duration>;
+    let mut marks = None::<Activity>;
     act("dials");
     let ended = loop {
         let turned = {
@@ -263,6 +264,7 @@ where
                 let frame = sound(caller.microphone(now), rate);
                 if spoke && !caller.speaks() {
                     act("falls silent");
+                    marks = Some(Activity::Ended);
                 }
                 let _ends = session.media(now, LiveMedia::Audio(frame.into()))?;
                 next_frame = next_frame.map(|at| at + FRAME);
@@ -272,6 +274,7 @@ where
             let (name, command) = match next {
                 Act::Speaks => {
                     act("speaks");
+                    marks = Some(Activity::Started);
                     continue;
                 }
                 Act::Ask(name) => {
@@ -290,6 +293,11 @@ where
                 bail!("the session was over before it {name}");
             };
             caller.timeline.asked(now, id, what);
+        }
+        // Where the provider does not tell it, the application's own detector does.
+        if let Some(mark) = marks.take().filter(|_| !subject.hears_the_person) {
+            caller.timeline.marked(now, mark);
+            let _ends = session.media(now, LiveMedia::Activity(mark))?;
         }
         next_frame = next_frame.filter(|_| caller.listens());
     };

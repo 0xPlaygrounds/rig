@@ -26,9 +26,7 @@ fn told(drift: &BTreeSet<Drift>) -> Vec<String> {
 #[tokio::test]
 async fn every_fake_plays_every_scene_and_keeps_the_laws() -> Result<()> {
     let calls = MODELS.iter().flat_map(|model| {
-        let steady = |scene: &Scene| model.unsteady(*scene).is_none();
-        let scenes = Scene::ALL.into_iter().filter(steady);
-        scenes.map(move |scene| async move {
+        Scene::ALL.map(|scene| async move {
             let call = model.faked(scene, |script| script).await?;
             let (who, broken) = (model.name, call.broken().collect::<Vec<_>>());
             ensure!(
