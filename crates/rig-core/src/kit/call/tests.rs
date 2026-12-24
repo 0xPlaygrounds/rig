@@ -70,13 +70,16 @@ fn good() -> Vec<Fact> {
     };
     vec![
         Told(ready),
+        Fact::Person(Person::Listens),
+        Fact::Person(Person::Speaks),
         Marked(Activity::Started),
         Marked(Activity::Ended),
+        Fact::Person(Person::Asked),
         Told(said(UtteranceClose::Quiet)),
         Told(LiveEvent::ReplyStarted { reply: 1 }),
         Told(sound(1, 0)),
         Told(sound(1, 100)),
-        Ask(id(1), Asked::Cut(1)),
+        Ask(id(1), Asked::Cut(1, Duration::ZERO)),
         Told(ended(1, ReplyStatus::Cut)),
         Told(LiveEvent::ReplyStarted { reply: 2 }),
         Told(tool),
@@ -94,12 +97,13 @@ fn good() -> Vec<Fact> {
 }
 
 fn broken(facts: Vec<Fact>) -> Vec<&'static str> {
-    let call = Timeline(
-        facts
-            .into_iter()
-            .map(|fact| (Duration::ZERO, fact))
-            .collect(),
-    );
+    broken_at(facts.into_iter().map(|fact| (0, fact)).collect())
+}
+
+/// The laws a call breaks whose facts happened at these milliseconds.
+fn broken_at(facts: Vec<(u64, Fact)>) -> Vec<&'static str> {
+    let at = |(at, fact)| (Duration::from_millis(at), fact);
+    let call = Timeline(facts.into_iter().map(at).collect());
     let broken = call.judge().filter(|(_, verdict)| verdict.is_broken());
     broken.map(|(law, _)| law.id).collect()
 }
@@ -139,7 +143,7 @@ fn each_law_catches_its_mistake() {
     };
     let ready = at(|fact| matches!(fact, Told(LiveEvent::Ready { .. })));
     let first_sound = at(|fact| matches!(fact, Told(LiveEvent::Audio(_))));
-    let cut = at(|fact| matches!(fact, Ask(_, Asked::Cut(_))));
+    let cut = at(|fact| matches!(fact, Ask(_, Asked::Cut(..))));
     let answered = at(|fact| matches!(fact, Told(LiveEvent::ToolCallEnded { .. })));
     let refusal = at(|fact| matches!(fact, Told(LiveEvent::Refused { .. })));
     let accepted = at(|fact| matches!(fact, Told(LiveEvent::Accepted { .. })));
@@ -154,7 +158,7 @@ fn each_law_catches_its_mistake() {
         command: id(3),
         error: ERROR(ErrorClass::EndsSession),
     };
-    let mistakes = [
+    let mut mistakes = vec![
         (
             "ready-first",
             "it hears before it is ready",
@@ -269,6 +273,22 @@ fn each_law_catches_its_mistake() {
     for (law, mistake, facts) in &mistakes {
         assert_eq!(broken(facts.clone()), [*law], "{mistake}");
     }
+    let heard: Vec<_> = heard_mistakes();
+    for (law, mistake, call) in &heard {
+        assert_eq!(broken_at(call.clone()), [*law], "{mistake}");
+    }
+    let place = LAWS.iter().position(|law| law.id == "cut-is-honest");
+    let after = mistakes
+        .iter()
+        .position(|(law, ..)| *law == "call-ends-once");
+    assert!(
+        place.is_some() && after.is_some(),
+        "the laws of what is heard"
+    );
+    let heard = heard
+        .into_iter()
+        .map(|(law, mistake, _)| (law, mistake, Vec::new()));
+    mistakes.splice(after.unwrap_or(0)..after.unwrap_or(0), heard);
     let mut caught: Vec<_> = mistakes.iter().map(|(law, ..)| *law).collect();
     caught.dedup();
     assert_eq!(caught, LAWS.iter().map(|law| law.id).collect::<Vec<_>>());
@@ -299,4 +319,116 @@ fn sounds_of_one_sample_leave_no_gap() {
         }))
     }));
     assert!(!broken(facts).contains(&"sound-is-whole"));
+}
+
+/// A question, and 200 ms of a reply that came at once, half a second later.
+fn answered() -> Vec<(u64, Fact)> {
+    use Fact::Told;
+    vec![
+        (0, good().swap_remove(0)),
+        (0, Fact::Person(Person::Listens)),
+        (0, Fact::Person(Person::Asked)),
+        (500, Told(LiveEvent::ReplyStarted { reply: 1 })),
+        (500, Told(sound(1, 0))),
+        (500, Told(sound(1, 100))),
+    ]
+}
+
+/// The mistakes that only show in what the person heard, and when.
+fn heard_mistakes() -> Vec<(&'static str, &'static str, Vec<(u64, Fact)>)> {
+    use Fact::{Asked as Ask, Told};
+    let and = |more: Vec<(u64, Fact)>| [answered(), more].concat();
+    let cut = |at, played| (at, Ask(id(1), Asked::Cut(1, Duration::from_millis(played))));
+    let completed = (500, Told(ended(1, ReplyStatus::Completed)));
+    let quiet = |at| (at, Told(LiveEvent::PersonStopped));
+    vec![
+        (
+            "cut-is-honest",
+            "a cut says all that came was heard",
+            and(vec![cut(550, 200), (550, Told(ended(1, ReplyStatus::Cut)))]),
+        ),
+        (
+            "no-false-cut",
+            "a reply is cut after it was heard out",
+            and(vec![completed.clone(), cut(900, 200)]),
+        ),
+        (
+            "no-false-cut",
+            "the provider cuts what was heard out",
+            and(vec![
+                completed.clone(),
+                (
+                    900,
+                    Told(LiveEvent::Truncated {
+                        reply: 1,
+                        played: Duration::from_millis(200),
+                    }),
+                ),
+            ]),
+        ),
+        (
+            "no-dead-air",
+            "nobody answers",
+            answered()
+                .into_iter()
+                .take(3)
+                .chain([quiet(10_001)])
+                .collect(),
+        ),
+        ("no-dead-air", "silence after the answer to a tool", {
+            let tool = LiveEvent::ToolCall {
+                reply: 1,
+                call: "c".into(),
+                name: "weather".into(),
+                arguments: String::new(),
+            };
+            let queued = LiveEvent::ToolCallEnded {
+                reply: 1,
+                call: "c".into(),
+                end: CallEnd::Queued,
+            };
+            // The tool itself may take as long as it likes.
+            and(vec![
+                (500, Told(tool)),
+                completed,
+                (30_000, Told(queued)),
+                quiet(40_001),
+            ])
+        }),
+    ]
+}
+
+#[test]
+fn what_is_heard_out_or_cut_where_it_played_breaks_no_law() {
+    let cut = |at, played| Fact::Asked(id(at), Asked::Cut(1, Duration::from_millis(played)));
+    let mut call = answered();
+    // 100 ms of the 200 were played, and one more frame is the application's to miss.
+    call.extend([(600, cut(1, 100)), (600, cut(2, 0))]);
+    assert!(broken_at(call).is_empty());
+    // Nobody listens, so nothing can be said of what was heard.
+    let mut call = answered();
+    call.retain(|(_, fact)| *fact != Fact::Person(Person::Listens));
+    call.push((550, cut(1, 9_000)));
+    assert!(broken_at(call).is_empty());
+}
+
+#[test]
+fn sound_waits_its_turn_and_a_cut_moves_up_what_is_behind_it() {
+    let ms = Duration::from_millis;
+    let mut playback = Playback::default();
+    playback.queue(ms(0), 1, ms(300));
+    playback.queue(ms(10), 1, ms(300));
+    playback.queue(ms(20), 2, ms(100));
+    assert_eq!(playback.ends(), ms(700));
+    assert_eq!(playback.heard(ms(400), 1), ms(400));
+    assert_eq!(playback.heard(ms(400), 2), ms(0));
+    playback.cut(ms(400), 1);
+    assert_eq!(playback.heard(ms(900), 1), ms(400));
+    assert_eq!(
+        (playback.heard(ms(450), 2), playback.ends()),
+        (ms(50), ms(500))
+    );
+    // Sound that comes after a pause starts when it comes.
+    playback.queue(ms(2_000), 3, ms(100));
+    assert_eq!(playback.heard(ms(2_050), 3), ms(50));
 }

@@ -35,14 +35,25 @@ use crate::live::{
 pub enum Asked {
     /// Text from the person.
     Text,
-    /// Stop a reply.
-    Cut(u64),
+    /// Stop a reply, of which the person heard this much.
+    Cut(u64, Duration),
     /// The result of a tool call: its reply and its id.
     ToolResult(u64, String),
     /// A provider's own control, by its name.
     Native(String),
     /// End the session.
     Close,
+}
+
+/// What the person on the line really did, whatever the provider noticed of it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Person {
+    /// They listen: from here on, what comes is played to them in real time.
+    Listens,
+    /// They began to speak.
+    Speaks,
+    /// They finished something that wants an answer.
+    Asked,
 }
 
 /// One thing that happened in a call.
@@ -54,6 +65,8 @@ pub enum Fact {
     Asked(CommandId, Asked),
     /// The application's speech detector marked the person's track.
     Marked(Activity),
+    /// The person did this.
+    Person(Person),
     /// The session is over, with the error that ended it, if one did.
     Over(Option<String>),
 }
@@ -108,6 +121,11 @@ impl Timeline {
         self.0.push((at, Fact::Marked(activity)));
     }
 
+    /// The person did `what` at `at`.
+    pub fn person(&mut self, at: Duration, what: Person) {
+        self.0.push((at, Fact::Person(what)));
+    }
+
     /// The session ended at `at`, with `error` if one ended it. Only the first
     /// end counts.
     pub fn over(&mut self, at: Duration, error: Option<String>) {
@@ -127,7 +145,8 @@ impl Law {
     #[must_use]
     pub fn judge(&self, call: &Timeline) -> Verdict {
         let (mut seen, mut tested) = (Seen::default(), false);
-        for (index, (_, fact)) in call.0.iter().enumerate() {
+        for (index, (at, fact)) in call.0.iter().enumerate() {
+            seen.now = *at;
             match (self.reads)(&mut seen, fact) {
                 Ok(tests) => tested |= tests,
                 Err(why) => return Verdict::Broken(index, why),
@@ -141,9 +160,87 @@ impl Law {
     }
 }
 
+/// What a person hears of a call: sound waits until what came before it was
+/// played, plays in real time, and stops where its reply is cut.
+///
+/// ```
+/// use std::time::Duration;
+/// use rig_core::kit::call::Playback;
+///
+/// let ms = Duration::from_millis;
+/// let mut playback = Playback::default();
+/// // Two seconds of a reply that came at once.
+/// playback.queue(ms(100), 1, ms(2_000));
+/// assert_eq!(playback.heard(ms(600), 1), ms(500));
+/// playback.cut(ms(600), 1);
+/// assert_eq!(playback.heard(ms(5_000), 1), ms(500));
+/// ```
+#[derive(Clone, Debug, Default)]
+pub struct Playback {
+    /// Each sound's reply, and when it starts and ends, in order.
+    sounds: Vec<(u64, Duration, Duration)>,
+}
+
+impl Playback {
+    /// `length` of sound of `reply` came at `now`.
+    pub fn queue(&mut self, now: Duration, reply: u64, length: Duration) {
+        let start = self.ends().max(now);
+        self.sounds.push((reply, start, start + length));
+    }
+
+    /// `reply` was cut at `now`: what is left of it is not played, and what waits
+    /// behind it moves up.
+    pub fn cut(&mut self, now: Duration, reply: u64) {
+        let mut free = now;
+        self.sounds.retain_mut(|(of, start, end)| {
+            if *end <= now {
+                return true;
+            }
+            if *of == reply {
+                *end = now;
+                return *start < now;
+            }
+            if *start >= now {
+                (*start, *end) = (free, free + (*end - *start));
+            }
+            free = *end;
+            true
+        });
+    }
+
+    /// How much of `reply` was played by `now`.
+    #[must_use]
+    pub fn heard(&self, now: Duration, reply: u64) -> Duration {
+        let of = self.sounds.iter().filter(|(of, ..)| *of == reply);
+        of.map(|(_, start, end)| now.min(*end).saturating_sub(*start))
+            .sum()
+    }
+
+    /// When everything that came was played.
+    #[must_use]
+    pub fn ends(&self) -> Duration {
+        self.sounds.last().map_or(Duration::ZERO, |(.., end)| *end)
+    }
+}
+
+/// How far a position the application names may lie from what was played: it
+/// plays in frames, and learns of each a moment later.
+const FRAME: Duration = Duration::from_millis(100);
+
+/// The longest a person who asked something waits for a sound.
+const DEAD_AIR: Duration = Duration::from_secs(10);
+
 /// What came before the fact a law reads.
 #[derive(Default)]
 struct Seen {
+    /// When the fact that is read happened.
+    now: Duration,
+    /// What the person hears, once they listen.
+    playback: Option<Playback>,
+    /// The replies that were said to their end.
+    completed: BTreeSet<u64>,
+    /// Since when the person has waited for an answer.
+    owed: Option<Duration>,
     ready: bool,
     /// Each reply that began, and whether it is still open.
     replies: BTreeMap<u64, bool>,
@@ -181,7 +278,7 @@ impl Asked {
     pub fn of<C: Debug>(control: &LiveControl<C>) -> Self {
         match control {
             LiveControl::Text(_) => Self::Text,
-            LiveControl::Cut { reply, .. } => Self::Cut(*reply),
+            LiveControl::Cut { reply, played } => Self::Cut(*reply, *played),
             LiveControl::ToolResult { reply, call, .. } => Self::ToolResult(*reply, call.clone()),
             LiveControl::Native(native) => {
                 let name = format!("{native:?}");
@@ -199,8 +296,36 @@ impl Asked {
 }
 
 impl Seen {
+    /// Whether `reply` was said to its end and all of it was played.
+    fn heard_out(&self, reply: u64) -> bool {
+        let whole = |playback: &Playback| {
+            let all = playback.heard(Duration::MAX, reply);
+            !all.is_zero() && playback.heard(self.now, reply) == all
+        };
+        self.completed.contains(&reply) && self.playback.as_ref().is_some_and(whole)
+    }
+
+    /// Follows who waits for whom.
+    fn wait(&mut self, fact: &Fact) {
+        self.owed = match fact {
+            Fact::Person(Person::Asked) => Some(self.now),
+            // The answer to a tool is on its way to the model, which now has the turn.
+            Fact::Told(LiveEvent::ToolCallEnded {
+                end: CallEnd::Queued,
+                ..
+            }) => Some(self.now),
+            Fact::Told(LiveEvent::Audio(chunk)) if chunk.data.iter().any(|byte| *byte != 0) => None,
+            Fact::Person(Person::Speaks) | Fact::Told(LiveEvent::ToolCall { .. }) => None,
+            _ if self.ending || self.ended => None,
+            _ => return,
+        };
+    }
+
     fn take(&mut self, fact: &Fact) {
+        self.wait(fact);
         match fact {
+            Fact::Person(Person::Listens) => self.playback = Some(Playback::default()),
+            Fact::Person(_) => {}
             Fact::Told(event) => match event {
                 LiveEvent::Ready { .. } => self.ready = true,
                 LiveEvent::ReplyStarted { reply } => {
@@ -208,12 +333,22 @@ impl Seen {
                 }
                 LiveEvent::ReplyEnded { reply, status, .. } => {
                     self.replies.insert(*reply, false);
-                    if *status == ReplyStatus::Cut {
-                        self.cut.insert(*reply);
+                    match status {
+                        ReplyStatus::Cut => {
+                            self.cut.insert(*reply);
+                        }
+                        ReplyStatus::Completed => {
+                            self.completed.insert(*reply);
+                        }
+                        _ => {}
                     }
                 }
                 LiveEvent::Audio(chunk) => {
-                    *self.sound.entry(chunk.reply).or_default() += chunk.data.len() as u64;
+                    let length = chunk.data.len() as u64;
+                    *self.sound.entry(chunk.reply).or_default() += length;
+                    if let Some(playback) = &mut self.playback {
+                        playback.queue(self.now, chunk.reply, chunk.format.duration(length));
+                    }
                 }
                 LiveEvent::ToolCall { reply, call, .. } => {
                     self.calls.insert((*reply, call.clone()), None);
@@ -228,7 +363,7 @@ impl Seen {
                     *told = true;
                     if let LiveEvent::Refused { error, .. } = event {
                         // A cut that was refused cut nothing.
-                        if let Asked::Cut(reply) = asked {
+                        if let Asked::Cut(reply, _) = asked {
                             self.cut.remove(reply);
                         }
                         if fatal(error) {
@@ -244,8 +379,11 @@ impl Seen {
                 _ => {}
             },
             Fact::Asked(command, asked) => {
-                if let Asked::Cut(reply) = asked {
+                if let Asked::Cut(reply, _) = asked {
                     self.cut.insert(*reply);
+                    if let Some(playback) = &mut self.playback {
+                        playback.cut(self.now, *reply);
+                    }
                 }
                 self.ending |= asked.closes();
                 self.commands.insert(*command, (asked.clone(), false));
@@ -335,7 +473,51 @@ pub const LAWS: &[Law] = &[
             Fact::Told(LiveEvent::ToolCall { reply, .. }) if seen.cut.contains(reply) => {
                 Err(format!("a tool call of reply {reply}, which was cut"))
             }
-            Fact::Asked(_, Asked::Cut(_)) => Ok(true),
+            Fact::Asked(_, Asked::Cut(..)) => Ok(true),
+            _ => Ok(false),
+        },
+    },
+    Law {
+        id: "cut-is-honest",
+        says: "A cut says how much of its reply was played to the person",
+        reads: |seen, fact| match (fact, &seen.playback) {
+            // A second cut of a reply does nothing.
+            (Fact::Asked(_, Asked::Cut(reply, played)), Some(playback))
+                if !seen.cut.contains(reply) =>
+            {
+                let heard = playback.heard(seen.now, *reply);
+                match heard.abs_diff(*played) <= FRAME {
+                    true => Ok(true),
+                    false => Err(format!("cut at {played:?}, and {heard:?} was heard")),
+                }
+            }
+            _ => Ok(false),
+        },
+    },
+    Law {
+        id: "no-false-cut",
+        says: "No reply that the person heard to its end is told or asked to be cut",
+        reads: |seen, fact| match fact {
+            Fact::Asked(_, Asked::Cut(reply, _))
+            | Fact::Told(LiveEvent::Truncated { reply, .. })
+                if seen.playback.is_some() =>
+            {
+                match seen.heard_out(*reply) {
+                    true => Err(format!("reply {reply} had been heard to its end")),
+                    false => Ok(true),
+                }
+            }
+            _ => Ok(false),
+        },
+    },
+    Law {
+        id: "no-dead-air",
+        says: "A person who asked hears something, or the session ends, within ten seconds",
+        reads: |seen, fact| match (seen.owed, &seen.playback) {
+            (Some(since), Some(_)) if seen.now.saturating_sub(since) > DEAD_AIR => {
+                Err(format!("silence since {since:?}"))
+            }
+            (Some(_), Some(_)) => Ok(matches!(fact, Fact::Told(LiveEvent::Audio(_)))),
             _ => Ok(false),
         },
     },
