@@ -39,6 +39,8 @@ enum Op {
     Withdraw(u8),
     /// As many ticks pass.
     Pass(u8),
+    /// The provider's socket ends, with a close code or without.
+    Drop(bool),
 }
 
 fn ops(seed: u64) -> Vec<Op> {
@@ -58,6 +60,9 @@ fn ops(seed: u64) -> Vec<Op> {
             _ => Op::Pass(1 + byte(40)),
         });
         ops.push(Op::Pass(byte(12)));
+    }
+    if draw(4) == 0 {
+        ops.push(Op::Drop(draw(2) == 0));
     }
     ops
 }
@@ -784,6 +789,9 @@ where
     }
 
     fn does(&mut self, op: Op) {
+        if self.over {
+            return;
+        }
         let now = self.now();
         let pick = |calls: &[Asks], at: u8| {
             let waits = |call: &&Asks| call.given.is_none() && !call.ended;
@@ -849,6 +857,27 @@ where
                 }
             }
             Op::Pass(ticks) => (0..ticks).for_each(|_| self.tick()),
+            Op::Drop(coded) => {
+                self.over = true;
+                if coded {
+                    let close = crate::link::Close::new(1011, "gone");
+                    self.bench
+                        .link
+                        .script()
+                        .inbound
+                        .push_back(Recv::Closed(Some(close)));
+                } else {
+                    self.bench.link.script().cut = true;
+                }
+                let mut turn = self.bench.turn();
+                while matches!(turn, Poll::Ready(Ok(ControlFlow::Continue(())))) {
+                    turn = self.bench.turn();
+                }
+                if turn.is_pending() {
+                    self.faults.push("a dropped link was not noticed".into());
+                }
+                self.collect();
+            }
             Op::Speak(..) | Op::Cough | Op::Write(_) => {}
         }
     }
@@ -856,7 +885,7 @@ where
     /// What went wrong, once nobody does anything more and the call was closed.
     fn ends(mut self) -> Option<String> {
         let mut quiet = 0;
-        for _ in 0..SETTLES {
+        for _ in 0..if self.over { 0 } else { SETTLES } {
             self.tick();
             let idle = self.up.is_empty()
                 && self.speech.is_none()
