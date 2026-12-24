@@ -208,9 +208,9 @@ pub(crate) fn stop(world: &mut World) {
     world.resource::<EmergencyStop>().bump();
     world.resource_mut::<PushToTalk>().until = None;
     world.write_message(VoiceTrigger::InterruptSpeech);
-    let mut calls = world.query_filtered::<(Option<&CallCancel>, &mut Decision), (With<VoiceCall>, Without<Outcome>)>();
-    for (cancel, mut decision) in calls.iter_mut(world) {
-        if let Some(cancel) = cancel { cancel.cancel(); }
-        decision.decide(Decider::plugin(PLUGIN), Outcome::refused("Stopped by operator"));
+    let calls = world.query_filtered::<Entity, (With<VoiceCall>, Without<Settled>)>()
+        .iter(world).collect::<Vec<_>>();
+    for call in calls {
+        VoiceCall::cancel(world, call, PLUGIN, "Stopped by operator");
     }
 }

@@ -20,3 +20,24 @@ fn lease_excludes_deadline() {
     assert!(lease.active(expires_at - std::time::Duration::from_millis(1)));
     assert!(!lease.active(expires_at));
 }
+
+#[test]
+fn cancellation_releases_the_approval_and_notifies_its_worker() {
+    use rig_ecs::stage::HoldOf;
+    let mut world = World::new();
+    let cancel = CallCancel::new(None);
+    let worker = cancel.token();
+    let call = world.spawn((VoiceCall {
+        session_generation: 2,
+        call_id: 1,
+        name: "desktop_act".into(),
+        arguments: serde_json::json!({}),
+        stamp: StopStamp(0),
+    }, cancel)).id();
+    let approval = world.spawn(HoldOf(call)).id();
+    VoiceCall::cancel(&mut world, call, "test", "stopped");
+    world.flush();
+    assert!(worker.is_cancelled());
+    assert!(world.get_entity(approval).is_err());
+    assert!(world.get::<Decision>(call).and_then(Decision::get).is_some_and(|o| o.0.is_err()));
+}

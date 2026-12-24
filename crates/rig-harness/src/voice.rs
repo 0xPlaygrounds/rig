@@ -2,7 +2,7 @@
 
 use bevy_ecs::{lifecycle::HookContext, prelude::*, world::DeferredWorld};
 use rig_core::{completion::ToolDefinition, effect::EffectKind};
-use rig_ecs::stage::EffectRequest;
+use rig_ecs::stage::{CallCancel, Decision, EffectRequest, Holds, Outcome, Settled};
 use std::collections::BTreeMap;
 use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use std::time::Instant;
@@ -80,6 +80,20 @@ pub struct VoiceCall {
     pub name: String,
     pub arguments: serde_json::Value,
     pub stamp: StopStamp,
+}
+
+impl VoiceCall {
+    /// Revoke an open request, including any approval still holding it.
+    /// The regular decision pass records the refusal and settles the call.
+    pub fn cancel(world: &mut World, entity: Entity, by: &'static str, reason: &'static str) {
+        let Ok(mut call) = world.get_entity_mut(entity) else { return };
+        if !call.contains::<Self>() || call.contains::<Settled>() { return; }
+        if let Some(cancel) = call.get::<CallCancel>() { cancel.cancel(); }
+        if let Some(mut decision) = call.get_mut::<Decision>() {
+            decision.decide(rig_core::effect::Decider::plugin(by), Outcome::refused(reason));
+        }
+        call.despawn_related::<Holds>();
+    }
 }
 
 fn request_voice_call(mut world: DeferredWorld, context: HookContext) {

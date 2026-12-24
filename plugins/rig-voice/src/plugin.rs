@@ -1011,10 +1011,7 @@ fn activity(world: &mut World) {
 }
 
 fn cancel_extension(world: &mut World, entity: Entity) {
-    if let Some(cancel) = world.get::<CallCancel>(entity) { cancel.cancel(); }
-    if let Some(mut decision) = world.get_mut::<Decision>(entity) {
-        decision.decide(Decider::plugin("rig-voice"), Outcome::refused("Voice request withdrawn"));
-    }
+    VoiceCall::cancel(world, entity, "rig-voice", "Voice request withdrawn");
 }
 
 fn start_extension(started: On<Add<Started>>, calls: Query<(), With<VoiceCall>>, mut commands: Commands) {
