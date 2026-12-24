@@ -125,6 +125,7 @@ members = [
     "test-support/rig-live-fakes",
     "test-support/rig-live-drift",
     "test-support/rig-live-scenes",
+    "test-support/rig-live-load",
 ]
 # The root manifest is itself the `rig` facade package, so without an
 # explicit `default-members` a bare `cargo nextest run` resolved to the

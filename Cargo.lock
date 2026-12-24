@@ -15385,6 +15385,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rig-live-load"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "futures",
+ "rig-core",
+ "rig-http",
+ "rig-live-fakes",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.29.0",
+]
+
+[[package]]
 name = "rig-live-scenes"
 version = "0.0.0"
 dependencies = [
