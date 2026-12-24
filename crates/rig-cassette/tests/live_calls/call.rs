@@ -6,6 +6,7 @@ use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use super::scenes::{Act, Caller, Clip, FRAME, Step};
 use anyhow::{Context, Result, bail};
 use futures::future::{Either, select};
 use rig_core::http_client::{NoBody, Request};
@@ -14,12 +15,11 @@ use rig_core::link::socket::Sockets;
 use rig_core::link::{Ordered, Protocol};
 use rig_core::live::{
     Activity, LinkObservation, LinkObserver, LiveControl, LiveError, LiveEvent, LiveLane,
-    LiveMedia, ObserverOptions, Voice,
+    LiveMachine, LiveMedia, LiveWire, ObserverOptions, Voice,
 };
 use rig_core::session::{Clock, LinkSession};
 use rig_http::tungstenite::TungsteniteClient;
 use rig_live_fakes::calls::Scene;
-use rig_live_scenes::{Act, Caller, Clip, FRAME, Step};
 use serde_json::Value;
 
 /// How long a refused command waits for its answer.
@@ -32,11 +32,11 @@ pub const LONGEST: Duration = Duration::from_secs(45);
 /// its end.
 fn steps(scene: Scene, once_heard: bool, refused: &[&'static str]) -> Vec<Step> {
     // "Please tell me a long story about the sea."
-    let story = || say(include_bytes!("../clips/story.wav"));
+    let story = || say(include_bytes!("clips/story.wav"));
     // "What is the capital of France?"
     let capital = || say(CAPITAL);
     // "What is the weather in Paris right now?"
-    let weather = || say(include_bytes!("../clips/weather.wav"));
+    let weather = || say(include_bytes!("clips/weather.wav"));
     // "What is seven plus five?"
     let sum = || say(SUM);
     let came = || vec![Step::Came(Duration::from_millis(800))];
@@ -65,7 +65,7 @@ fn steps(scene: Scene, once_heard: bool, refused: &[&'static str]) -> Vec<Step> 
         }
         Scene::Noted => {
             // "What is my lucky number?"
-            let lucky = say(include_bytes!("../clips/lucky.wav"));
+            let lucky = say(include_bytes!("clips/lucky.wav"));
             let noted = vec![Step::Ask(NOTES), Step::Pause(Duration::from_secs(1))];
             let told = vec![Step::Told(&["12", "twelve"]), Step::Close];
             vec![
@@ -80,7 +80,7 @@ fn steps(scene: Scene, once_heard: bool, refused: &[&'static str]) -> Vec<Step> 
         }
         Scene::Remembers => {
             // "What is my lucky number?"
-            let lucky = say(include_bytes!("../clips/lucky.wav"));
+            let lucky = say(include_bytes!("clips/lucky.wav"));
             let told = vec![Step::Told(&["12", "twelve"]), Step::Close];
             vec![settled, lucky, told]
         }
@@ -101,7 +101,7 @@ fn steps(scene: Scene, once_heard: bool, refused: &[&'static str]) -> Vec<Step> 
         }
         Scene::Talking => {
             // "Tell me about the sea while you check the weather in Paris."
-            let both = say(include_bytes!("../clips/while.wav"));
+            let both = say(include_bytes!("clips/while.wav"));
             let wait = Step::Pause(Duration::from_secs(3));
             let result = Step::Return(r#"{"celsius":18,"sky":"clear"}"#.to_owned());
             let called = vec![Step::Called { again: None }, wait, result];
@@ -142,7 +142,7 @@ fn steps(scene: Scene, once_heard: bool, refused: &[&'static str]) -> Vec<Step> 
         }
         Scene::TwoTools => {
             // "Compare the weather in Paris and London."
-            let both = say(include_bytes!("../clips/both.wav"));
+            let both = say(include_bytes!("clips/both.wav"));
             let weather = Step::Give(&[
                 ("Paris", r#"{"celsius":18,"sky":"clear"}"#),
                 ("London", r#"{"celsius":7,"sky":"rain"}"#),
@@ -168,8 +168,8 @@ const NOTES: &str = "notes a fact";
 /// What the application tells the model in the middle of a call.
 pub const NOTE: &str = "My lucky number is twelve.";
 
-const CAPITAL: &[u8] = include_bytes!("../clips/capital.wav");
-const SUM: &[u8] = include_bytes!("../clips/sum.wav");
+const CAPITAL: &[u8] = include_bytes!("clips/capital.wav");
+const SUM: &[u8] = include_bytes!("clips/sum.wav");
 
 /// The clip in `file`, at once.
 fn say_now(file: &[u8]) -> Vec<Step> {
@@ -290,6 +290,142 @@ impl LinkObserver for Recorder {
     }
 }
 
+/// The application around a [`Caller`]: what differs between those that play one.
+pub trait Application<N> {
+    /// It did `what` at `now`.
+    fn did(&mut self, _what: &str) {}
+    /// All that crossed the wire until now did so by `now`.
+    fn at(&mut self, _now: Duration) {}
+    /// The command it asks for under `name`.
+    fn command(&self, _name: &str) -> Option<LiveControl<N>> {
+        None
+    }
+    /// Its own detector marks the person's speech, where the provider does not tell it.
+    fn marks(&self) -> bool {
+        false
+    }
+}
+
+/// Plays the scene of `caller` in `session`, whose microphone takes `rate`, until the
+/// session is over or `longest` passed. Tells whether it was over. How is on the
+/// caller's timeline. An `Err` is a fault of this side.
+pub async fn drive<M>(
+    session: &mut LinkSession<M>,
+    caller: &mut Caller,
+    app: &mut impl Application<M::NativeControl>,
+    clock: &impl Clock,
+    (rate, longest): (u32, Duration),
+) -> Result<bool>
+where
+    M: LiveMachine,
+    M::NativeControl: Debug,
+    M::Link: LiveWire,
+{
+    let mut next_frame = None::<Duration>;
+    let mut marks = None::<Activity>;
+    loop {
+        app.at(clock.now());
+        // Turn the session until the microphone's next frame is due, or the end is: a turn
+        // that never ends is bounded too.
+        let turned = {
+            let turn = std::pin::pin!(session.turn(clock));
+            let tick = std::pin::pin!(clock.wait_until(next_frame.unwrap_or(longest)));
+            // The frame that is due goes first: a turn that is ready must not hold it back.
+            match select(tick, turn).await {
+                Either::Left(((), _)) => None,
+                Either::Right((turned, _)) => Some(turned),
+            }
+        };
+        let now = clock.now();
+        app.at(now);
+        if now >= longest {
+            caller.hangs_up(now);
+            return Ok(false);
+        }
+        if turned.is_none() {
+            let spoke = caller.speaks();
+            let frame = sound(caller.microphone(now), rate);
+            if spoke && !caller.speaks() {
+                app.did("falls silent");
+                marks = Some(Activity::Ended);
+            }
+            let _ends = session.media(now, LiveMedia::Audio(frame.into()))?;
+            next_frame = next_frame.map(|at| at + FRAME);
+        }
+        // What the last turn told is read before the session is left.
+        while let Some(event) = session.event() {
+            let event = event.into_common();
+            if matches!(event, LiveEvent::Ready { .. }) {
+                next_frame = Some(now + FRAME);
+            }
+            caller.told(now, event);
+        }
+        match turned {
+            Some(Ok(ControlFlow::Break(()))) => {
+                caller.timeline.over(now, None);
+                return Ok(true);
+            }
+            Some(Err(error)) => {
+                caller.timeline.over(now, Some(error.to_string()));
+                return Ok(true);
+            }
+            Some(Ok(ControlFlow::Continue(()))) | None => {}
+        }
+        while let Some(next) = caller.next(now) {
+            let (name, command) = match next {
+                Act::Speaks => {
+                    app.did("speaks");
+                    marks = Some(Activity::Started);
+                    continue;
+                }
+                Act::Ask(name) => (name, app.command(name)),
+                Act::Cut { .. } => ("cuts", next.control()),
+                Act::Return { .. } => ("answers the call", next.control()),
+                Act::Write(_) => ("writes", next.control()),
+                Act::Close => ("closes", next.control()),
+            };
+            app.did(name);
+            let command = command.with_context(|| format!("no command for {name}"))?;
+            let what = Asked::of(&command);
+            let ControlFlow::Continue(id) = session.control(now, command)? else {
+                bail!("the session was over before it {name}");
+            };
+            caller.timeline.asked(now, id, what);
+        }
+        if let Some(mark) = marks.take().filter(|_| app.marks()) {
+            caller.timeline.marked(now, mark);
+            let _ends = session.media(now, LiveMedia::Activity(mark))?;
+        }
+        next_frame = next_frame.filter(|_| caller.listens());
+    }
+}
+
+/// The application of the check: it keeps a trace.
+struct Traced<N> {
+    recorder: Arc<Recorder>,
+    commands: Vec<(&'static str, LiveControl<N>)>,
+    marks: bool,
+}
+
+impl<N: Clone> Application<N> for Traced<N> {
+    fn did(&mut self, what: &str) {
+        self.recorder.push(Entry::Act(what.to_owned()));
+    }
+
+    fn at(&mut self, now: Duration) {
+        self.recorder.stamp(now);
+    }
+
+    fn command(&self, name: &str) -> Option<LiveControl<N>> {
+        let found = self.commands.iter().find(|(of, _)| *of == name);
+        found.map(|(_, command)| command.clone())
+    }
+
+    fn marks(&self) -> bool {
+        self.marks
+    }
+}
+
 /// Plays `scene` on `subject`, on `clock`. A provider that fails the call is a
 /// fact of the trace; an `Err` is a fault of this side.
 pub async fn play<M>(scene: Scene, subject: Subject<M>, clock: &impl Clock) -> Result<Call>
@@ -306,7 +442,6 @@ where
 {
     let rate = subject.machine.input_format().rate();
     let recorder = Arc::new(Recorder::default());
-    let act = |what: &str| recorder.push(Entry::Act(what.to_owned()));
     let every_frame = ObserverOptions {
         observe_audio: true,
     };
@@ -315,105 +450,39 @@ where
         .with_observer_options(recorder.clone(), every_frame);
     let refused: Vec<_> = subject.refusals.iter().map(|(name, _)| *name).collect();
     let steps = steps(scene, subject.hears_the_person, &refused);
-    let steps = steps.into_iter().map(|step| match step {
+    let mut caller = Caller::new(steps.into_iter().map(|step| match step {
         Step::Say(clip) => Step::Say(clip.at(rate)),
         step => step,
-    });
-    let (mut call, mut caller) = (Call::default(), Caller::new(steps));
-    let mut next_frame = None::<Duration>;
-    let mut marks = None::<Activity>;
-    act("dials");
-    let ended = loop {
-        recorder.stamp(clock.now());
-        let turned = {
-            let turn = std::pin::pin!(session.turn(clock));
-            let tick = std::pin::pin!(clock.wait_until(next_frame.unwrap_or(LONGEST)));
-            match select(tick, turn).await {
-                Either::Left(((), _)) => None,
-                Either::Right((turned, _)) => Some(turned),
-            }
-        };
-        let now = clock.now();
-        recorder.stamp(now);
-        if now >= LONGEST {
-            caller.hangs_up(now);
-            break Err(format!("nothing ended it, at {:?}", caller.step()));
-        }
-        while let Some(event) = session.event() {
-            let event = event.into_common();
-            match &event {
-                LiveEvent::Ready { .. } => next_frame = Some(now + FRAME),
-                LiveEvent::Error(LiveError::Closed { code, .. }) => call.closed = Some(*code),
-                _ => {}
-            }
-            caller.told(now, event);
-        }
-        match turned {
-            Some(Ok(ControlFlow::Break(()))) => {
-                caller.timeline.over(now, None);
-                break Ok(());
-            }
-            Some(Err(error)) => {
-                caller.timeline.over(now, Some(error.to_string()));
-                break Ok(());
-            }
-            Some(Ok(ControlFlow::Continue(()))) => {}
-            None => {
-                let spoke = caller.speaks();
-                let frame = sound(caller.microphone(now), rate);
-                if spoke && !caller.speaks() {
-                    act("falls silent");
-                    marks = Some(Activity::Ended);
-                }
-                let _ends = session.media(now, LiveMedia::Audio(frame.into()))?;
-                next_frame = next_frame.map(|at| at + FRAME);
-            }
-        }
-        while let Some(next) = caller.next(now) {
-            let (name, command) = match next {
-                Act::Speaks => {
-                    act("speaks");
-                    marks = Some(Activity::Started);
-                    continue;
-                }
-                Act::Ask(name) => {
-                    let notes = (NOTES, subject.note.clone());
-                    let mut commands = subject.refusals.iter().chain([&notes]);
-                    let command = commands.find(|(of, _)| *of == name);
-                    (name, command.map(|(_, command)| command.clone()))
-                }
-                Act::Cut { .. } => ("cuts", next.control()),
-                Act::Return { .. } => ("answers the call", next.control()),
-                Act::Write(_) => ("writes", next.control()),
-                Act::Close => ("closes", next.control()),
-            };
-            act(name);
-            let command = command.with_context(|| format!("no command for {name}"))?;
-            let what = Asked::of(&command);
-            let ControlFlow::Continue(id) = session.control(now, command)? else {
-                bail!("the session was over before it {name}");
-            };
-            caller.timeline.asked(now, id, what);
-        }
-        // Where the provider does not tell it, the application's own detector does.
-        if let Some(mark) = marks.take().filter(|_| !subject.hears_the_person) {
-            caller.timeline.marked(now, mark);
-            let _ends = session.media(now, LiveMedia::Activity(mark))?;
-        }
-        next_frame = next_frame.filter(|_| caller.listens());
+    }));
+    let mut commands = subject.refusals;
+    commands.push((NOTES, subject.note));
+    let mut app = Traced {
+        recorder: recorder.clone(),
+        commands,
+        marks: !subject.hears_the_person,
     };
-    call.lasted = clock.now();
-    recorder.stamp(call.lasted);
+    app.did("dials");
+    let over = drive(&mut session, &mut caller, &mut app, clock, (rate, LONGEST)).await?;
+    let lasted = clock.now();
+    recorder.stamp(lasted);
     let mut trace = recorder.0.lock().unwrap_or_else(PoisonError::into_inner);
-    call.trace = std::mem::take(&mut trace.0);
-    call.invalid = match (ended, caller.step()) {
-        (Err(why), _) => Some(why),
-        (Ok(()), Some(step)) => Some(format!("the session ended before {step:?}")),
-        (Ok(()), None) => None,
+    let closed = caller.timeline.0.iter().find_map(|(_, fact)| match fact {
+        Fact::Told(LiveEvent::Error(LiveError::Closed { code, .. })) => Some(*code),
+        _ => None,
+    });
+    let invalid = match (over, caller.step()) {
+        (false, step) => Some(format!("nothing ended it, at {step:?}")),
+        (true, Some(step)) => Some(format!("the session ended before {step:?}")),
+        (true, None) => None,
     };
-    call.broken = broken(&caller.timeline);
-    call.timeline = caller.timeline;
-    Ok(call)
+    Ok(Call {
+        trace: std::mem::take(&mut trace.0),
+        broken: broken(&caller.timeline),
+        timeline: caller.timeline,
+        closed,
+        lasted,
+        invalid,
+    })
 }
 
 /// The laws of a live call `timeline` breaks, with the fact that broke each.

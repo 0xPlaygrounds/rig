@@ -12,7 +12,7 @@ use std::fmt;
 
 use serde_json::Value;
 
-use crate::call::{Call, Entry};
+use super::call::{Call, Entry};
 
 /// The fewest calls that say a provider always does something.
 pub const ALWAYS: usize = 3;

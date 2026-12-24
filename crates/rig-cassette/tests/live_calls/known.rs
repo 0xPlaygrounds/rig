@@ -2,8 +2,8 @@
 
 use rig_live_fakes::calls::Scene;
 
-use crate::compare::Drift;
-use crate::providers::Model;
+use super::compare::Drift;
+use super::providers::Model;
 
 /// One difference, and why the fake keeps it.
 pub struct Known {

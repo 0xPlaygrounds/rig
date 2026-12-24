@@ -16,7 +16,7 @@ use rig_live_fakes::calls::{Moment, Provider, Scene};
 use rig_live_fakes::{Clock, Fake, Script};
 use serde_json::json;
 
-use crate::call::{Call, NOTE, Subject, play};
+use super::call::{Call, NOTE, Subject, play};
 
 fn setup(model: &str, scene: Scene) -> Result<LiveSetup> {
     let city =

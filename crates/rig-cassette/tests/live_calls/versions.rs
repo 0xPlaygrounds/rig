@@ -5,7 +5,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 
-use crate::call::Call;
+use super::call::Call;
 
 /// How often a difference that is none may pass for one, over the whole comparison.
 const CHANCE: f64 = 0.05;

@@ -1,27 +1,31 @@
-//! `cargo run -p rig-live-drift`: see the README.
+//! The check that makes real calls, and the two commands that read calls. See the README.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::process::ExitCode;
 use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::call::{Call, LONGEST};
+use super::compare::{ALWAYS, Drift, Shown, drift, varied};
+use super::known::known;
+use super::plants::PLANTS;
+use super::providers::{MODELS, Model};
+use super::{show, versions};
 use anyhow::{Context, Result, bail};
 use futures::future::join_all;
-use rig_live_drift::call::{Call, LONGEST};
-use rig_live_drift::compare::{ALWAYS, Drift, Shown, drift, varied};
-use rig_live_drift::known::known;
-use rig_live_drift::plants::PLANTS;
-use rig_live_drift::providers::{MODELS, Model};
-use rig_live_drift::{show, versions};
 use rig_live_fakes::calls::Scene;
 use tokio::sync::Semaphore;
 
+/// Where the options are. Without it, nothing is called.
+const OPTIONS: &str = "RIG_LIVE_CHECK";
+
 const USAGE: &str = "\
-usage: cargo run -p rig-live-drift -- [options]
-       cargo run -p rig-live-drift -- show FILE...
-       cargo run -p rig-live-drift -- compare DIR DIR
+RIG_LIVE_CHECK holds the options, separated by spaces:
+
+       --scene NAME ...
+       show FILE...
+       compare DIR DIR
 
 Plays short calls with the fakes of rig-live-fakes and with the real providers,
 and fails where they differ. It needs OPENAI_API_KEY and GEMINI_API_KEY, and
@@ -31,11 +35,10 @@ costs money.
   --runs N        valid calls of each scene with each model (default 5, least 3)
   --model NAME    check only this model; may be repeated
   --scene NAME    check only this scene; may be repeated
-  --out DIR       where the calls and the report go (default target/live-drift/TIME)
+  --out DIR       where the calls and the report go (default target/live-calls/TIME)
   --replay DIR    read the calls an earlier run left in DIR, and make none
 
-A run that leaves out a model or a scene never passes: it exits with 2 where it
-finds nothing wrong. Anything wrong exits with 1.
+A run that leaves out a model or a scene says PARTIAL, and never PASS.
 
 show prints calls as people read them. compare tells whether the calls a second
 version of Rig left in its DIR went better or worse than those of the first, or
@@ -50,21 +53,18 @@ struct Options {
     replay: bool,
 }
 
-fn options() -> Result<Option<Options>> {
+fn options(args: Vec<String>) -> Result<Options> {
     let time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let mut options = Options {
         cap: 10.0,
         runs: 5,
         models: Vec::new(),
         scenes: Vec::new(),
-        out: PathBuf::from(format!("target/live-drift/{time}")),
+        out: PathBuf::from(format!("../../target/live-calls/{time}")),
         replay: false,
     };
-    let mut args = std::env::args().skip(1);
+    let mut args = args.into_iter();
     while let Some(arg) = args.next() {
-        if arg == "--help" {
-            return Ok(None);
-        }
         let value = args
             .next()
             .with_context(|| format!("{arg} takes a value\n{USAGE}"))?;
@@ -100,7 +100,7 @@ fn options() -> Result<Option<Options>> {
     if options.scenes.is_empty() {
         options.scenes = Scene::ALL.to_vec();
     }
-    Ok(Some(options))
+    Ok(options)
 }
 
 /// `show FILE...` and `compare DIR DIR`, which make no calls. `None` is neither.
@@ -352,55 +352,31 @@ async fn run(options: &Options) -> Result<bool> {
     Ok(passed)
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    match read_only(&args) {
-        Some(Ok(text)) => {
-            println!("{text}");
-            return ExitCode::SUCCESS;
-        }
-        Some(Err(error)) => {
-            eprintln!("error: {error:#}");
-            return ExitCode::FAILURE;
-        }
-        None => {}
+/// Compares the fakes with their providers as `RIG_LIVE_CHECK` says. It fails where
+/// they differ, and where a model or a scene was left out.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "calls OpenAI and Gemini, which costs money: set RIG_LIVE_CHECK, as the README says"]
+async fn the_fakes_do_what_their_providers_do() -> Result<()> {
+    let args = std::env::var(OPTIONS).with_context(|| format!("{OPTIONS} is not set\n{USAGE}"))?;
+    let args: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
+    if args.iter().any(|arg| arg == "--help") {
+        println!("{USAGE}");
+        return Ok(());
     }
-    let options = match options() {
-        Ok(Some(options)) => options,
-        Ok(None) => {
-            println!("{USAGE}");
-            return ExitCode::SUCCESS;
-        }
-        Err(error) => {
-            eprintln!("error: {error:#}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let models = |model: &Model| {
-        options
-            .models
+    if let Some(read) = read_only(&args) {
+        println!("{}", read?);
+        return Ok(());
+    }
+    let options = options(args)?;
+    let chosen = |model: &Model| options.models.iter().any(|of| of.name == model.name);
+    let whole = MODELS.iter().all(chosen)
+        && Scene::ALL
             .iter()
-            .any(|chosen| chosen.name == model.name)
-    };
-    let scenes = |scene| options.scenes.contains(&scene);
-    let whole = MODELS.iter().all(models) && Scene::ALL.into_iter().all(scenes);
-    match run(&options).await {
-        Ok(true) if whole => {
-            println!("PASS: every fake does what its provider does");
-            ExitCode::SUCCESS
-        }
-        Ok(true) => {
-            println!("PARTIAL: nothing wrong, but models or scenes were left out");
-            ExitCode::from(2)
-        }
-        Ok(false) => {
-            println!("FAIL");
-            ExitCode::FAILURE
-        }
-        Err(error) => {
-            eprintln!("error: {error:#}");
-            ExitCode::FAILURE
-        }
+            .all(|scene| options.scenes.contains(scene));
+    match (run(&options).await?, whole) {
+        (true, true) => println!("PASS: every fake does what its provider does"),
+        (true, false) => println!("PARTIAL: nothing wrong, but models or scenes were left out"),
+        (false, _) => bail!("FAIL"),
     }
+    Ok(())
 }

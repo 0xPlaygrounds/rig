@@ -31,8 +31,8 @@ Provider suites have two owners:
   repository root.
 - The scripted live voice servers are `test-support/rig-live-fakes`. After
   changing one, or when a provider changes, compare them with the real
-  providers: `cargo run -p rig-live-drift`, which costs money and which no test
-  or CI job runs. See [its README](../test-support/rig-live-drift/README.md).
+  providers, which costs money and which no test run or CI job does by itself. See
+  [the README of `live_calls`](../crates/rig-cassette/tests/live_calls/README.md).
 - `test-support/service-tests/integrations.rs` runs the vector-store suites from `tests/integrations/` as the unpublished `rig-service-tests` package. The `service-tests` check runs it beside the vector-store crates' own unit tests; the main `tests` run compiles no store. The facade's `integrations` suite (`tests/integration/integrations.rs`) retains the root Bedrock integrations.
 
 Cassette suites require a checkout of this repository: `rig-cassette` excludes

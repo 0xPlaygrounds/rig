@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::call::{Call, Entry};
-use crate::compare::events;
+use super::call::{Call, Entry};
+use super::compare::events;
 
 /// The words a frame of `kind` adds to a transcript, and whose they are.
 fn words<'a>(kind: &str, body: &'a Value) -> Option<(&'static str, &'a str)> {

@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use futures::future::{Either, select};
+use crate::live_calls::call::{Application, drive};
+use crate::live_calls::scenes::{Act, Caller, Clip, FRAME, Step};
 use futures::{FutureExt, SinkExt, StreamExt};
 use rig::completion::ToolDefinition;
 use rig::http_client::{NoBody, Request};
@@ -26,7 +27,6 @@ use rig::session::{Clock, LinkSession};
 use rig::ws_client::{ConnectOptions, Frame, WebSocket, WebSocketClientExt};
 use rig_cassette::http::link::{Like, LinkRules, Links};
 use rig_cassette::http::{CassetteError, LinkFault, ProviderCassette};
-use rig_live_scenes::{Act, Caller, Clip, FRAME, Step};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -231,56 +231,23 @@ where
     let rate = machine.input_format().rate();
     let mut caller = scene(rate, barge, cut_at_barge, false);
     let mut session = LinkSession::open(machine, &Sockets::new(backend), dial);
-    let mut next_frame = None::<Duration>;
-    loop {
-        // Turn the session until the microphone's next frame is due, or the
-        // deadline is: a turn that never ends is bounded too.
-        let turned = {
-            let turn = pin!(session.turn(&clock));
-            let tick = pin!(clock.wait_until(next_frame.unwrap_or(DEADLINE)));
-            // The frame that is due goes first: a turn that is ready too must not hold it back.
-            match select(tick, turn).await {
-                Either::Left(((), _)) => None,
-                Either::Right((turned, _)) => Some(turned),
-            }
-        };
-        let now = clock.now();
-        // A failure names its step only: the record command keeps this output.
-        assert!(now < DEADLINE, "the scenario did not end");
-        let over = turned.map(|turned| said(turned, "the session failed"));
-        if over.is_none() {
-            let frame = caller.microphone(now);
-            let frame = frame.unwrap_or_else(|| vec![0; rate as usize / 10]);
-            let audio: Vec<u8> = frame.into_iter().flat_map(i16::to_le_bytes).collect();
-            let sent = session.media(now, LiveMedia::Audio(audio.into()));
-            assert!(sent.is_ok(), "a microphone frame was refused");
-            next_frame = next_frame.map(|at| at + FRAME);
-        }
-        // What the last turn told is read before the session is left.
-        while let Some(event) = session.event() {
-            let event = event.into_common();
-            if matches!(event, LiveEvent::Ready { .. }) {
-                next_frame = Some(now + FRAME);
-            }
-            caller.told(now, event);
-            while let Some(act) = caller.next(now) {
-                if let Some(command) = act.control() {
-                    ask(&mut session, &mut caller.timeline, now, command);
-                }
-            }
-        }
-        next_frame = next_frame.filter(|_| caller.listens());
-        if over == Some(true) {
-            caller.timeline.over(now, None);
-            break;
-        }
-    }
+    let limits = (rate, DEADLINE);
+    let over = drive(&mut session, &mut caller, &mut Plain, &clock, limits).await;
+    // A failure names its step only: the record command keeps this output.
+    assert!(matches!(over, Ok(true)), "the scenario did not end");
+    let failed = |(_, fact): &(Duration, Fact)| matches!(fact, Fact::Over(Some(_)));
+    assert!(!caller.timeline.0.iter().any(failed), "the session failed");
     Told {
         calls: vec![caller.timeline],
         handed: 0,
         held: held(session.machine()),
     }
 }
+
+/// An application that asks for nothing of its own.
+struct Plain;
+
+impl<N> Application<N> for Plain {}
 
 /// What every provider's cell holds of the scenario, beside the laws of any call.
 pub fn assert_two_turns_a_cut_and_a_tool(told: &Told) {

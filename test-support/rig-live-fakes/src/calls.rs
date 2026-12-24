@@ -2,7 +2,7 @@
 //! waits for a tool, sends something it refuses, or hangs up.
 //!
 //! A [`Provider`] plays one side of a [`Scene`], reacting to the microphone and to
-//! the commands of any client. `rig-live-drift` plays the same scenes on the real
+//! the commands of any client. `rig-cassette`'s `live_calls` tests play the same scenes on the real
 //! providers, and tells where a fake here does something else.
 
 use std::time::Duration;

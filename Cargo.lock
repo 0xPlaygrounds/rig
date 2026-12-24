@@ -14902,7 +14902,8 @@ dependencies = [
  "rig",
  "rig-agent",
  "rig-core",
- "rig-live-scenes",
+ "rig-http",
+ "rig-live-fakes",
  "rig-memory",
  "rig-reqwest",
  "rig-test-support",
@@ -15358,20 +15359,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rig-live-drift"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "futures",
- "rig-core",
- "rig-http",
- "rig-live-fakes",
- "rig-live-scenes",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "rig-live-fakes"
 version = "0.0.0"
 dependencies = [
@@ -15382,28 +15369,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.29.0",
-]
-
-[[package]]
-name = "rig-live-load"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "base64 0.23.1",
- "futures",
- "rig-core",
- "rig-http",
- "rig-live-fakes",
- "serde_json",
- "tokio",
- "tokio-tungstenite 0.29.0",
-]
-
-[[package]]
-name = "rig-live-scenes"
-version = "0.0.0"
-dependencies = [
- "rig-core",
 ]
 
 [[package]]

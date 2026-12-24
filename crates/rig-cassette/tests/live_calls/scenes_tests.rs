@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 
+use super::scenes::{Act, Caller, Clip, FRAME, Step};
 use rig_core::live::{AudioChunk, AudioFormat, LiveEvent, ReplyEndReason, ReplyStatus};
-use rig_live_scenes::{Act, Caller, Clip, FRAME, Step};
 
 const fn ms(ms: u64) -> Duration {
     Duration::from_millis(ms)
