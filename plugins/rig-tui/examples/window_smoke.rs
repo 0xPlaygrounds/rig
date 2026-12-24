@@ -11,9 +11,15 @@ fn main() -> AppExit {
     rig_harness::run(app)
 }
 
-fn received(editors: Query<&Editor, With<MainEditor>>, mut exits: MessageWriter<AppExit>) {
-    if editors.iter().any(|editor| editor.text() == "hello") {
-        println!("Window editor received hello");
-        exits.write(AppExit::Success);
+fn received(
+    editors: Query<&Editor, (With<MainEditor>, Changed<Editor>)>,
+    mut exits: MessageWriter<AppExit>,
+) {
+    for editor in &editors {
+        eprintln!("Window editor: {} bytes", editor.text().len());
+        if editor.text() == "hello" {
+            println!("Window editor received hello");
+            exits.write(AppExit::Success);
+        }
     }
 }

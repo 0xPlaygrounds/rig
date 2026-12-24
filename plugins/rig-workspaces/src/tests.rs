@@ -457,10 +457,10 @@ mod integration {
             key.kind = KeyEventKind::Release;
             push_event(&mut app, Event::Key(key));
         }
-        paste(&mut app, "tes".into());
-        let world = app.world_mut();
-        let picker = need_ok!(world.query::<&rig_tui::PickerInput>().single(world));
-        assert_eq!(picker.filter, "tes");
+        paste(&mut app, "burst-filter".into());
+        assert!(context(&app).picking().is_some());
+        let text = screen_text(&app);
+        assert!(text.contains("burst-filter"), "{text}");
         assert_main_editor(&mut app, "");
     }
 
