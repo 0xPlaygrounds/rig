@@ -59,7 +59,7 @@ pub enum Scene {
     /// The link is lost after an answer, and resumed. Then a question about that one, and
     /// one about what was said before the first session began.
     Resumes,
-    /// The application ends the person's turns itself: a question over an answer that nobody
+    /// The application ends the person's turns itself: a question over an answer, which it
     /// cuts.
     Pressed,
     /// The same, while a tool runs, whose result comes while they speak.
@@ -239,22 +239,13 @@ impl Realtime {
                 self.answers(Self::asks(ready), 1, "item_q1")
             }
             Scene::Pressed => {
-                // It refuses to answer during its answer, and is asked again after it.
                 let asked = Self::pressed(ready, 1, Value::Null).send(Self::begins(1));
-                let speaks = self
+                let cut = self
                     .speaks(asked, 1, "item_q1")
-                    .wait(Duration::from_millis(700))
-                    .send([self.says(1)])
-                    .audio(Audio::speech(3).burst());
-                let over = Self::pressed(speaks, 2, json!("item_a1"));
-                let busy = json!({"type": "invalid_request_error", "param": null, "event_id": null,
-                    "code": "conversation_already_has_active_response",
-                    "message": "The conversation already has an active response."});
-                let refused = over
-                    .send([json!({"type": "error", "error": busy})])
-                    .send(self.said(1, "completed", "item_q1"))
-                    .expect(json!({"type": "response.create"}));
-                self.answers(refused.send(Self::begins(2)), 2, "item_q2")
+                    .expect(json!({"type": "response.cancel"}))
+                    .send(self.said(1, "client_cancelled", "item_q1"));
+                let again = Self::pressed(Self::truncates(cut, 1), 2, json!("item_a1"));
+                self.answers(again.send(Self::begins(2)), 2, "item_q2")
             }
             Scene::PressedAtTool => {
                 let asked = Self::pressed(ready, 1, Value::Null).send(Self::begins(1));
@@ -596,6 +587,10 @@ impl Realtime {
             (Scene::Talking, 2) => WEATHER,
             _ => ANSWER,
         };
+        Self::utters(turn, words)
+    }
+
+    fn utters(turn: u32, words: &str) -> Value {
         json!({"type": "response.output_audio_transcript.delta",
             "response_id": format!("resp_{turn}"), "item_id": format!("item_a{turn}"),
             "output_index": 0, "content_index": 0, "delta": words})
@@ -605,6 +600,7 @@ impl Realtime {
     fn speaks(&self, script: Script, turn: u32, before: &str) -> Script {
         let (response, id) = (format!("resp_{turn}"), format!("item_a{turn}"));
         let item = self.message(turn, "in_progress", json!([]));
+        let talks = self.scene == Scene::Talking && turn == 2;
         script
             .send([
                 json!({"type": "response.output_item.added", "response_id": response,
@@ -614,8 +610,11 @@ impl Realtime {
                 json!({"type": "response.content_part.added", "response_id": response,
                     "item_id": id, "output_index": 0, "content_index": 0,
                     "part": {"type": "audio", "transcript": ""}}),
-                self.says(turn),
             ])
+            // It is heard before it comes to what was asked.
+            .send(talks.then(|| Self::utters(turn, "For that,")))
+            .audio(Audio::speech(u32::from(talks)).burst())
+            .send([self.says(turn)])
             .send((self.phases && before.starts_with("item_q")).then(|| Self::piece(before)))
             .send(
                 before
@@ -797,9 +796,10 @@ fn gpt_live(scene: Scene) -> Script {
                 .expect(append)
                 .audio(Audio::speech(2))
                 .send([
-                    said("output", 10_400, WEATHER),
+                    said("output", 10_400, " For that,"),
                     json!({"type": "session.commentary.appended", "client_event_id": "c-1",
                     "start_ms": 10_000, "end_ms": 10_200}),
+                    said("output", 10_400, WEATHER),
                 ])
                 .audio(Audio::speech(6))
         }
@@ -837,9 +837,10 @@ fn gpt_live(scene: Scene) -> Script {
                 .send([
                     // It transcribes behind what it has understood.
                     said("input", 7_200, " of France?"),
-                    said("output", 9_000, WEATHER),
+                    said("output", 9_000, " For that,"),
                     json!({"type": "session.commentary.appended", "client_event_id": "c-1",
                         "start_ms": 9_000, "end_ms": 9_200}),
+                    said("output", 9_000, WEATHER),
                 ])
                 .audio(Audio::speech(6))
         }
@@ -990,6 +991,7 @@ fn gemini(scene: Scene, newer: bool) -> Script {
     let ended = |script: Script| {
         script
             .expect(json!({"realtimeInput": {"activityEnd": {}}}))
+            .send(only_newer(vec![json!({})]))
             .send([heard()])
             .send(only_newer(vec![
                 activity("ACTIVITY_END"),
@@ -1166,7 +1168,15 @@ fn gemini(scene: Scene, newer: bool) -> Script {
             let sound = Audio::speech(1).burst();
             match (scene, newer) {
                 (Scene::Talking, true) => answers(called.audio(sound).send([content(told)])),
-                (Scene::Talking, false) => answers(called.send([content(told)]).audio(sound)),
+                (Scene::Talking, false) => {
+                    let first = json!({"outputTranscription": {"text": " For that,"}});
+                    answers(
+                        called
+                            .send([content(first)])
+                            .audio(sound)
+                            .send([content(told)]),
+                    )
+                }
                 _ => answers(called),
             }
         }

@@ -436,7 +436,9 @@ impl Realtime {
     /// The app ends the person's turns with [`LiveMedia::EndOfSpeech`]:
     /// the setup asks for no turn detection. Mark their speech with
     /// [`LiveMedia::Activity`] too: a tool's result or a text given meanwhile then waits
-    /// until they are answered, where else the model talks over them. On a call the setup's extra
+    /// until they are answered, where else the model talks over them. Cut the reply they
+    /// speak over ([`LiveControl::Cut`]): nothing interrupts it here, and the provider
+    /// answers them only once it has made all of it, which can take half a minute. On a call the setup's extra
     /// fields say so. A sideband may set the call's turn detection through
     /// them, and can end no turn itself.
     #[must_use]
