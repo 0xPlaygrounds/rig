@@ -206,11 +206,18 @@ impl Realtime {
                 let called = Self::calls(Self::asks(ready))
                     .hear(true)
                     .send([Self::started(2)]);
-                // It is still speaking when the result is there, and would refuse to go on.
-                let busy = self
-                    .speaks(Self::heard(called, 2, json!("item_call")), 2, "item_q2")
-                    .busy(Duration::from_secs(2))
-                    .send(self.said(2, "completed", "item_q2"));
+                // It still answers when the result is there, and would refuse to go on. The
+                // newer models have not begun to speak by then.
+                let asked = Self::heard(called, 2, json!("item_call"));
+                let time = Duration::from_secs(2);
+                let busy = match self.phases {
+                    true => self.speaks(asked.busy(time), 2, "item_q2"),
+                    false => {
+                        let spoken = self.speaks(asked, 2, "item_q2").busy(time);
+                        spoken.audio(Audio::speech(3).burst())
+                    }
+                };
+                let busy = busy.send(self.said(2, "completed", "item_q2"));
                 let answered = busy
                     .expect(json!({"type": "conversation.item.create",
                         "item": {"type": "function_call_output", "call_id": "call_1"}}))
@@ -519,16 +526,24 @@ fn gpt_live(scene: Scene) -> Script {
             let called = asks(ready, 1_600)
                 .send([created, said("output", 3_800, " Let me check.")])
                 .audio(Audio::speech(3));
-            let paris = asks(called, 5_400)
+            let paris = called
+                .hear(true)
+                .send([said("output", 5_200, " One moment.")])
+                .audio(quiet())
+                .send([said("input", 5_400, " What is the capital")])
+                .hear(false)
+                .audio(quiet())
                 .send([said("output", 7_800, ANSWER)])
                 .audio(Audio::speech(3).until(json!({"type": "session.commentary.append"})))
                 .expect(json!({"type": "session.commentary.append", "delegation_id": "item_1"}))
                 .audio(Audio::speech(3));
             paris
                 .send([
-                    said("output", 9_000, WEATHER),
+                    // It transcribes behind what it has understood.
+                    said("input", 7_200, " of France?"),
                     json!({"type": "session.commentary.appended", "client_event_id": "c-1",
                         "start_ms": 9_000, "end_ms": 9_200}),
+                    said("output", 9_000, WEATHER),
                 ])
                 .audio(Audio::speech(6))
         }
