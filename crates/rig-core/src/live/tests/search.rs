@@ -162,6 +162,8 @@ trait Peer: Default {
     /// The provider hears nobody: the application marks their speech.
     const DEAF: bool = false;
     const TEXT: bool = true;
+    /// The application ends the person's turns.
+    const PRESSED: bool = false;
 
     fn machine() -> Self::Machine;
     fn common(&mut self) -> &mut Common;
@@ -198,13 +200,15 @@ fn is(event: &Value, kind: &str) -> bool {
 }
 
 #[derive(Default)]
-struct RealtimePeer {
+struct RealtimePeer<const PRESSED: bool> {
     common: Common,
     /// The client knows of a response in progress.
     generates: bool,
+    /// The client ended the person's turn, and asks for the answer next.
+    ended: bool,
 }
 
-impl RealtimePeer {
+impl<const PRESSED: bool> RealtimePeer<PRESSED> {
     fn respond(&mut self) {
         let id = self.common.answers();
         self.common
@@ -226,11 +230,16 @@ impl RealtimePeer {
     }
 }
 
-impl Peer for RealtimePeer {
+impl<const PRESSED: bool> Peer for RealtimePeer<PRESSED> {
     type Machine = Realtime;
+    const PRESSED: bool = PRESSED;
 
     fn machine() -> Realtime {
-        Realtime::new(setup("gpt-realtime-2.1"))
+        let machine = Realtime::new(setup("gpt-realtime-2.1"));
+        match PRESSED {
+            true => machine.manual_turns(),
+            false => machine,
+        }
     }
 
     fn common(&mut self) -> &mut Common {
@@ -245,6 +254,13 @@ impl Peer for RealtimePeer {
     }
 
     fn hears(&mut self, speaks: bool, asked: Option<u8>) {
+        if PRESSED {
+            self.common.turn = match speaks {
+                true => Turn::Speaks,
+                false => Turn::Asked(self.common.now),
+            };
+            return;
+        }
         if speaks {
             let item = self.common.name("item");
             self.common
@@ -282,6 +298,11 @@ impl Peer for RealtimePeer {
                 let what = text(&item, "/type").to_owned();
                 self.item(&item);
                 self.common.asked.push((what, calls));
+            }
+            "input_audio_buffer.commit" => {
+                self.item(&json!({"type": "message", "role": "user",
+                    "content": [{"type": "input_audio"}]}));
+                self.common.asked.push(("the person".into(), calls));
             }
             "response.cancel" => self.ends("cancelled"),
             "conversation.item.truncate" => {
@@ -336,7 +357,8 @@ impl Peer for RealtimePeer {
         // What is told during a reply, or before what the person says is answered, stands
         // before that answer, and real models then leave it out.
         let result = is(frame, "conversation.item.create");
-        let create = is(frame, "response.create");
+        let ended = std::mem::replace(&mut self.ended, is(frame, "input_audio_buffer.commit"));
+        let create = is(frame, "response.create") && !ended;
         if (result || create) && (self.generates || self.common.turn.swallows(self.common.now)) {
             let what = if result {
                 "a result"
@@ -776,14 +798,19 @@ where
         }
         self.peer.common().speaks = speaks;
         self.peer.hears(speaks, asked);
-        if P::DEAF {
+        if P::DEAF || P::PRESSED {
             let mark = if speaks {
                 Activity::Started
             } else {
                 Activity::Ended
             };
             self.bench.media(LiveMedia::Activity(mark));
+            if let Some(calls) = asked.filter(|_| P::PRESSED) {
+                self.writes = calls;
+                self.bench.media(LiveMedia::EndOfSpeech);
+            }
             self.collect();
+            self.writes = 0;
         }
         self.reads();
     }
@@ -1035,7 +1062,12 @@ where
 
 #[test]
 fn realtime_keeps_every_law_in_calls_nobody_thought_of() {
-    search::<RealtimePeer>();
+    search::<RealtimePeer<false>>();
+}
+
+#[test]
+fn realtime_with_manual_turns_keeps_every_law_in_calls_nobody_thought_of() {
+    search::<RealtimePeer<true>>();
 }
 
 #[test]
@@ -1073,7 +1105,7 @@ fn calls_that_once_failed_keep_every_law() {
         // The app sends one of two results on its own while the person speaks.
         &[Speak(1, 2), Pass(12), Speak(9, 0), Pass(2), Batch(0)],
     ];
-    let realtime = realtime.map(|ops| (ops, play::<RealtimePeer>(ops)));
+    let realtime = realtime.map(|ops| (ops, play::<RealtimePeer<false>>(ops)));
     let gemini = gemini.map(|ops| (ops, play::<GeminiPeer>(ops)));
     let mut report = String::new();
     for (ops, why) in realtime.into_iter().chain(gemini) {
@@ -1090,7 +1122,7 @@ fn calls_that_once_failed_keep_every_law() {
 fn tools_that_never_end_do_not_end_the_call() {
     let ops = [Op::Speak(3, 1), Op::Pass(25)].repeat(12);
     let ended = [
-        ("Realtime", play::<RealtimePeer>(&ops)),
+        ("Realtime", play::<RealtimePeer<false>>(&ops)),
         ("Gemini", play::<GeminiPeer>(&ops)),
         ("GPT Live", play::<GptLivePeer>(&ops)),
     ];
