@@ -40,6 +40,13 @@ jobs:
           key: calibrate-${{ matrix.crate }}
           workspaces: ${{ matrix.workspaces }}
           cache-on-failure: true
+      # A test that fails anyway would seem to catch every fault.
+      - name: unplanted code passes
+        run: |
+          set -- ${{ matrix.ids }}
+          cmd=$(awk -F'\t' -v id="$1" '$1==id{print $5}' scripts/m1_mutants.manifest.tsv)
+          test -n "$cmd"
+          eval "$cmd"
       - name: plant each fault
         run: |
           missed=
