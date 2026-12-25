@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license = "MIT"
+# Installed from a checkout: `rig plugin add --path`.
+publish = false
 readme = "README.md"
 description = "Ask agents in another running Rig for a report over the local link daemon."
 repository = "https://github.com/0xPlaygrounds/rig"

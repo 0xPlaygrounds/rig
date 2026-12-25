@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license = "MIT"
+# Only rig-workspaces and a checkout's `cargo install --path` use it.
+publish = false
 readme = "README.md"
 description = "PTY holder and terminal attach client for Rig remote workspaces."
 repository = "https://github.com/0xPlaygrounds/rig"

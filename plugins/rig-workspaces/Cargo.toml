@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license = "MIT"
+# Installed from a checkout: `rig plugin add --path`.
+publish = false
 readme = "README.md"
 description = "An optional rig-harness plugin: view and drive another Rig process in a terminal pane over local or linked sockets."
 repository = "https://github.com/0xPlaygrounds/rig"
