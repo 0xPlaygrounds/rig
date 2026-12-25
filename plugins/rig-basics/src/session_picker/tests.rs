@@ -128,7 +128,10 @@ fn finding_resume_by_its_help_opens_the_session_picker_and_switches_only_on_pick
     press(&mut app, "tab");
     let world = app.world_mut();
     let mut editor = world.query_filtered::<&Editor, With<MainEditor>>();
-    assert_eq!(editor.single(world).ok().map(Editor::text), Some("/resume "));
+    assert_eq!(
+        editor.single(world).ok().map(Editor::text),
+        Some("/resume ")
+    );
     assert_eq!(open(world), 0);
     assert!(world.resource::<Exits>().0.is_empty());
 

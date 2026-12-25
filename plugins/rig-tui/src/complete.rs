@@ -551,8 +551,8 @@ pub(crate) fn typed(
 /// Opens, updates or closes the completion after the input, the paths or
 /// the sources changed (`renewed`: an open list is listed again). A list
 /// closed with Esc stays closed until the token moves (for a help match,
-/// until the text changes), and a prompt of the
-/// history shown unchanged opens none, so Up and Down walk past it. After a
+/// until the text changes). A recalled prompt opens no list while
+/// unchanged, so Up and Down walk past it. After a
 /// paste no list opens until the text changes, unless the word the paste
 /// ends in already names the selected item, so the next Enter sends what was
 /// pasted and at most closes its quote. A refused command put back in the
@@ -597,7 +597,7 @@ pub(crate) fn update(
         {
             return prev;
         }
-        let pasted = pasted || prev.open_for(input).is_some_and(|list| list.pasted);
+        let pasted = pasted || prev.open_for(input).is_some_and(|c| c.pasted);
         let lower = query.to_lowercase();
         let mut by_help = false;
         let items = match kind {
@@ -665,7 +665,7 @@ pub(crate) fn update(
             items,
             selected,
             by_help,
-            pasted,
+            pasted: pasted && kind == CompletionKind::Command,
             complete,
             open,
             listed_for: Default::default(),
@@ -794,7 +794,7 @@ pub(crate) fn follow_input(
         RemovedComponents<Disabled>,
         RemovedComponents<Name>,
     ),
-    mut room: Local<bool>,
+    mut room: bevy_ecs::system::Local<bool>,
     (wake, mut commands): (Res<Wake>, Commands),
 ) {
     let renewed = !changed.is_empty() || removed.read().count() > 0;
@@ -817,7 +817,9 @@ pub(crate) fn follow_input(
     let room_changed = std::mem::replace(&mut *room, available) != available;
     let registry_changed = gone.read().count() > 0
         || unnamed.read().count() > 0
-        || enabled.read().any(|entity| sources.commands.contains(entity));
+        || enabled
+            .read()
+            .any(|entity| sources.commands.contains(entity));
     let renewed = renewed
         || root_changed
         || (input.text().starts_with('/')

@@ -222,7 +222,12 @@ stop_window() {
 window() {
   start_sway
   start_window lighthouse
-  wtype -s 1500 -d 150 /lighthouse -s 2000 -k Tab -s 2000 -k Return -s 1000
+  wtype -s 1500 -d 150 /lighthouse -s 3500 -k Tab -s 2000 -k Return -s 1000 &
+  keyboard=$!
+  wait_for seen 'menu:lighthouse=>lantern'
+  sleep 0.6
+  grim "$RUNNER_TEMP/help-matches.png"
+  wait "$keyboard"
   wait_for seen 'ran:lantern'
   sleep 1
   seen 'menu:lighthouse=>lantern' || fail "no help match was listed"

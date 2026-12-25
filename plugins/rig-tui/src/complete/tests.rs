@@ -76,9 +76,11 @@ fn record_command(In(args): In<CommandArgs>, mut trace: ResMut<CommandTrace>) {
 fn command_screen(width: u16, height: u16) -> (App, Entity) {
     let (mut app, agent) = view_screen(width, height);
     app.init_resource::<CommandTrace>()
-        .add_observer(|_: On<Add<ModelRequest>>, mut trace: ResMut<CommandTrace>| {
-            trace.requests += 1;
-        })
+        .add_observer(
+            |_: On<Add<ModelRequest>>, mut trace: ResMut<CommandTrace>| {
+                trace.requests += 1;
+            },
+        )
         .add_command("lantern", "Inspect the lighthouse log", record_command);
     (app, agent)
 }
@@ -220,6 +222,29 @@ fn pasted_words_and_absolute_paths_do_not_offer_help() {
     assert!(!open(&app));
     press(&mut app, "enter");
     assert_eq!(app.world().resource::<Delivered>().0, ["/var/log"]);
+}
+
+#[test]
+fn a_help_list_scrolls_on_a_plain_screen_and_escape_only_dismisses_it() {
+    let (mut app, agent) = command_screen(32, 18);
+    app.insert_resource(crate::Theme::default().without_color());
+    for n in 0..10 {
+        let name = format!("tide{n}");
+        app.add_command(&name, "Look up the local tide at CAFÉ 🌊", record_command);
+    }
+    app.world_mut().spawn(TurnOf(agent));
+    type_text(&mut app, "/café");
+    assert_eq!(items(&app).len(), 10);
+    press(&mut app, "down down down down down down down down down");
+    let screen = screen_rows(&app).join("\n");
+    assert!(screen.contains("/tide9  CAFÉ"), "{screen}");
+    press(&mut app, "esc");
+    assert!(!open(&app));
+    assert_eq!(typed_text(&app), "/café");
+    assert!(app.world().get::<ActiveTurn>(agent).is_some());
+    press(&mut app, "ctrl+c / c a f é down tab");
+    assert_eq!(typed_text(&app), "/tide1 ");
+    assert!(app.world().resource::<CommandTrace>().ran.is_empty());
 }
 
 #[test]

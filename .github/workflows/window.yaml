@@ -23,7 +23,7 @@ jobs:
       - name: Install headless compositor and software graphics
         run: |
           sudo apt-get update
-          sudo apt-get install -y sway wtype tmux jq mesa-vulkan-drivers libwayland-dev libxkbcommon-dev
+          sudo apt-get install -y sway wtype tmux jq grim mesa-vulkan-drivers libwayland-dev libxkbcommon-dev
       - run: cargo build --locked -p rig-tui --features window --example window_smoke
       - name: Type into a native window without a TTY
         timeout-minutes: 2
@@ -63,13 +63,20 @@ jobs:
         timeout-minutes: 3
         run: bash plugins/rig-tui/examples/command_search_smoke.sh pty candidate "$RUNNER_TEMP/search-candidate"
       - name: Search commands in a native window
+        if: ${{ !cancelled() && hashFiles('target/debug/examples/window_smoke') != '' }}
         timeout-minutes: 3
         run: bash plugins/rig-tui/examples/command_search_smoke.sh window candidate "$RUNNER_TEMP/search-candidate"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: isolated-command-search
+          path: ${{ runner.temp }}/help-matches.png
+          retention-days: 3
       # TEMPORARY, this branch only: the base has no help search until this
       # merges. Remove both steps, and the depth above, after the first pass.
       # The base's own source path keeps its crates apart from the candidate's.
       - name: Build the same fixture on the base
-        if: github.head_ref == 'feat/command-help-search'
+        if: ${{ !cancelled() && github.head_ref == 'feat/command-help-search' }}
         run: |
           set -euo pipefail
           git rev-parse --verify 'HEAD^2' # A merge commit, so HEAD^1 is the base.
@@ -86,6 +93,6 @@ jobs:
             exit 1
           fi
       - name: Compare with the base in a real terminal
-        if: github.head_ref == 'feat/command-help-search'
+        if: ${{ !cancelled() && github.head_ref == 'feat/command-help-search' }}
         timeout-minutes: 3
         run: bash plugins/rig-tui/examples/command_search_smoke.sh pty base "$RUNNER_TEMP/search-base"
