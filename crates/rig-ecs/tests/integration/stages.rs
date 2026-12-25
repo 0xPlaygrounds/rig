@@ -37,7 +37,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use bevy_ecs::error::FallbackErrorHandler;
@@ -52,7 +52,8 @@ use rig_core::ProviderResponseError;
 use rig_core::catalog::{Catalog, ModelSpec, Transport};
 use rig_core::completion::{FinishReason, ToolAnnotations};
 use rig_core::effect::{
-    Disposition, EffectKind, EffectRecord, FamilyDescriptor, HandlerDescriptor, HandlerKey,
+    Disposition, EffectId, EffectKind, EffectRecord, FamilyDescriptor, HandlerDescriptor,
+    HandlerKey,
 };
 use rig_core::error::ErrorKind;
 use rig_core::message::{Message, StopReason, ToolFunction, ToolName};
@@ -2337,13 +2338,16 @@ fn an_image_to_a_model_that_reads_none_goes_as_its_name() {
 }
 
 /// Says it exited cleanly; only reads, as its annotations say.
-struct Probe;
+struct Probe(Arc<OnceLock<EffectId>>);
 test_tool!(
     Probe,
     name = "probe",
     desc = "Probes.",
     annotations = ToolAnnotations::default().with_read_only(true),
     call(self, context, _) => {
+        if let Some(id) = context.effect_id() {
+            let _ = self.0.set(id);
+        }
         context.insert_result(ExitStatus::Exited(0))?;
         Ok("probed".to_owned())
     }
@@ -2356,7 +2360,9 @@ struct Facts(Vec<ExitStatus>);
 #[test]
 fn a_tools_annotations_give_its_footprint_and_what_it_publishes_lands_on_its_call() {
     let mut app = app();
-    app.add_tool(Probe).init_resource::<Facts>().add_observer(
+    let observed = Arc::new(OnceLock::new());
+    let probe = Probe(observed.clone());
+    app.add_tool(probe).init_resource::<Facts>().add_observer(
         |settled: On<Add<Settled>>, calls: Query<&Published>, mut facts: ResMut<Facts>| {
             let published = calls.get(settled.entity).ok();
             let status = published.and_then(|published| published.0.get::<ExitStatus>().ok());
@@ -2374,11 +2380,10 @@ fn a_tools_annotations_give_its_footprint_and_what_it_publishes_lands_on_its_cal
         .map(|(_, footprint)| footprint.0.clone());
     assert_eq!(footprint, Some(Touches::Reads(Scope::Anything)));
     assert_eq!(app.world().resource::<Facts>().0, [ExitStatus::Exited(0)]);
-    let probe = records(&app).into_iter().find(
-        |record| matches!(&record.kind, EffectKind::ToolCall { name, .. } if name == "probe"),
-    );
+    let probe = need!(tool_record(&app, "probe"));
+    assert_eq!(observed.get(), Some(&probe.id));
     let recorded = probe
-        .and_then(|record| record.published)
+        .published
         .and_then(|output| output.get::<ExitStatus>().ok().flatten());
     assert_eq!(recorded, Some(ExitStatus::Exited(0)));
 }
