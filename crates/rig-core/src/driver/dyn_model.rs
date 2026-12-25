@@ -61,6 +61,7 @@ pub(super) trait ErasedModel<Op: Operation>: WasmCompatSend + WasmCompatSync {
 /// # Ok(())
 /// # }
 /// ```
+#[derive(Clone)]
 pub struct DynModel<Op: Operation> {
     pub(super) inner: Arc<dyn ErasedModel<Op>>,
     pub(super) plan: RequestPlan<Op>,
@@ -89,16 +90,6 @@ where
 {
     fn from(model: Model<W, T>) -> Self {
         model.erase()
-    }
-}
-
-impl<Op: Operation> Clone for DynModel<Op> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: Arc::clone(&self.inner),
-            plan: self.plan.clone(),
-            clock: self.clock.clone(),
-        }
     }
 }
 

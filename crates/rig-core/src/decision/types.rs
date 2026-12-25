@@ -14,6 +14,7 @@ use crate::error::ProviderError;
 use crate::wire::{Call, Fold, Free, Operation, Reply};
 
 /// A batch of independent questions evaluated against one shared input.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Decide;
 
 /// Checks the reply against the request and stamps transport metadata.

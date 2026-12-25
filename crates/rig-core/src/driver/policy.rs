@@ -515,6 +515,7 @@ pub struct FallbackEvent<'a> {
 /// `PermitPool`, and `Fallback` are governed by the outer [`RequestPlan`].
 /// Works across completions, image and audio generation, embeddings,
 /// transcription, reranking, and decisions.
+#[derive(Clone)]
 pub struct Fallback<Op: Operation> {
     /// Ordered fallback models tried once each after the primary.
     pub models: Vec<DynModel<Op>>,
@@ -529,18 +530,6 @@ pub struct Fallback<Op: Operation> {
     on_fallback: Option<Arc<dyn Fn(&FallbackEvent<'_>) + Send + Sync>>,
     #[cfg(target_family = "wasm")]
     on_fallback: Option<Arc<dyn Fn(&FallbackEvent<'_>)>>,
-}
-
-impl<Op: Operation> Clone for Fallback<Op> {
-    fn clone(&self) -> Self {
-        Self {
-            models: self.models.clone(),
-            on: self.on.clone(),
-            on_status: self.on_status.clone(),
-            fit_options: self.fit_options,
-            on_fallback: self.on_fallback.clone(),
-        }
-    }
 }
 
 impl<Op: Operation> fmt::Debug for Fallback<Op> {
@@ -648,6 +637,7 @@ impl Limits {
 }
 
 /// Canonical product of all request layers attached to a [`DynModel`].
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct RequestPlan<Op: Operation> {
     /// Shared concurrency permit pool.
     pub permits: Option<PermitPool>,
@@ -663,60 +653,6 @@ pub struct RequestPlan<Op: Operation> {
     pub fallback: Option<Fallback<Op>>,
     /// Response byte limits.
     pub limits: Limits,
-}
-
-impl<Op: Operation> Default for RequestPlan<Op> {
-    fn default() -> Self {
-        Self {
-            permits: None,
-            deadline: None,
-            retry: None,
-            stall: None,
-            hedge: None,
-            fallback: None,
-            limits: Limits::default(),
-        }
-    }
-}
-
-impl<Op: Operation> Clone for RequestPlan<Op> {
-    fn clone(&self) -> Self {
-        Self {
-            permits: self.permits.clone(),
-            deadline: self.deadline,
-            retry: self.retry.clone(),
-            stall: self.stall,
-            hedge: self.hedge,
-            fallback: self.fallback.clone(),
-            limits: self.limits,
-        }
-    }
-}
-
-impl<Op: Operation> fmt::Debug for RequestPlan<Op> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RequestPlan")
-            .field("permits", &self.permits)
-            .field("deadline", &self.deadline)
-            .field("retry", &self.retry)
-            .field("stall", &self.stall)
-            .field("hedge", &self.hedge)
-            .field("fallback", &self.fallback)
-            .field("limits", &self.limits)
-            .finish()
-    }
-}
-
-impl<Op: Operation> PartialEq for RequestPlan<Op> {
-    fn eq(&self, other: &Self) -> bool {
-        self.permits == other.permits
-            && self.deadline == other.deadline
-            && self.retry == other.retry
-            && self.stall == other.stall
-            && self.hedge == other.hedge
-            && self.fallback == other.fallback
-            && self.limits == other.limits
-    }
 }
 
 impl<Op: Operation> RequestPlan<Op> {

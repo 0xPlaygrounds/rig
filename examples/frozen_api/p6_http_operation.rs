@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 /// A batch of questions about one state, answered in one JSON document.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Evaluation;
 
 #[derive(Debug, Clone, Serialize)]

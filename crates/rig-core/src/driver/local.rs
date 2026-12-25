@@ -22,7 +22,6 @@
 //! let wire = Local::<Completion>::new("scripted");
 //! ```
 
-use std::fmt;
 use std::marker::PhantomData;
 
 use crate::error::{EncodeError, ProviderError};
@@ -38,6 +37,7 @@ use crate::wire::{
 /// takes the request and delivers the reply's [`Step`]s, ending with the
 /// operation's end. A runtime that stops without it leaves the reply
 /// truncated. A failure that ends the reply is the transport's own `Err`.
+#[derive(Clone, Debug)]
 pub struct Local<Op> {
     name: String,
     id: Option<String>,
@@ -77,27 +77,6 @@ impl<Op: Operation<Emit = Free>> Local<Op> {
     pub fn with_id(mut self, id: impl Into<String>) -> Self {
         self.id = Some(id.into());
         self
-    }
-}
-
-impl<Op> Clone for Local<Op> {
-    fn clone(&self) -> Self {
-        Self {
-            name: self.name.clone(),
-            id: self.id.clone(),
-            capabilities: self.capabilities,
-            op: PhantomData,
-        }
-    }
-}
-
-impl<Op> fmt::Debug for Local<Op> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Local")
-            .field("name", &self.name)
-            .field("id", &self.id)
-            .field("capabilities", &self.capabilities)
-            .finish()
     }
 }
 

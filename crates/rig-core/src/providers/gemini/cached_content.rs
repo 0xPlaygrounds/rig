@@ -311,7 +311,7 @@ impl CachedContentReply {
 
 /// Creates, reads, lists, updates expiry, or deletes explicit context caches.
 /// Requests use [`CachedContentRequest`]; a listing reads one page per call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ContextCache;
 
 impl Operation for ContextCache {

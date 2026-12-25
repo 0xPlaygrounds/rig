@@ -222,7 +222,7 @@ pub struct VoiceCloneReply {
 }
 
 /// The voice-cloning operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VoiceCloning;
 
 impl Operation for VoiceCloning {

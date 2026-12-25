@@ -154,7 +154,8 @@ pub enum Mode {
 ///
 /// Implemented once per operation, never per provider, so every provider of
 /// an operation is interchangeable behind a [`DynModel`](crate::DynModel).
-pub trait Operation: Sized + 'static {
+/// It is a unit marker, so what is generic over one derives its own traits.
+pub trait Operation: Copy + std::fmt::Debug + Default + PartialEq + 'static {
     /// The normalized request this operation accepts.
     type Request: WasmCompatSend + 'static;
     /// One decoded step of a reply.
