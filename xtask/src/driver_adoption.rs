@@ -1,20 +1,24 @@
 //! The driver-adoption source guards, run by `verify --check source-guards`.
 //!
-//! The driver's read loop in `rig-core/src/driver.rs` is the only place that
-//! decides what happens to `WireEvent::Unknown` and `WireEvent::Corrupt`
-//! frames. Provider code may classify a frame but never triage it, so a
-//! mention of either variant outside the driver, the classify layers and test
-//! code is a second policy table. The same walk keeps raw serde parsing out
+//! The reply reader in `rig-core/src/wire/document.rs` and the driver's
+//! `triage` are the only places that decide what happens to
+//! `WireEvent::Unknown` and `WireEvent::Corrupt` frames. Provider code may
+//! classify a frame but never triage it, so a mention of either variant
+//! outside them, the classify layers and test code is a second policy table.
+//! The same walk keeps raw serde parsing out
 //! of streaming modules (exceptions live in `serde_policy_allowlist.txt`),
 //! keeps wire payloads out of WARN logs, keeps runtimes from building
 //! assistant turns by hand, and keeps encoders reading provider items only
 //! through `AssistantContent::replay`.
 //!
 //! Every scan reads the shipped portion of each `.rs` file under `crates/`:
-//! `#[cfg(test)]` items are blanked and test-only sibling modules skipped.
-//! The scans are textual tripwires against drift, not security boundaries.
+//! `#[cfg(test)]` items are skipped and test-only sibling modules skipped.
+//! The scans are syntactic tripwires against drift, not security boundaries.
 
+use std::collections::BTreeSet;
 use std::path::Path;
+
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
 
 /// The serde wall's exceptions: `path suffix | line snippet | justification`.
 const SERDE_POLICY_ALLOWLIST: &str = include_str!("driver_adoption/serde_policy_allowlist.txt");
@@ -24,7 +28,8 @@ const SERDE_POLICY_ALLOWLIST_PATH: &str = "xtask/src/driver_adoption/serde_polic
 /// name the triage variants. Matching the full suffix, not the basename,
 /// keeps a foreign `adapter.rs` in scope.
 const ALLOWED_POLICY_HOMES: &[&str] = &[
-    // The driver's read loop and its HTTP framing half.
+    // The reader each reply runs on, the driver and its HTTP framing half.
+    "rig-core/src/wire/document.rs",
     "rig-core/src/driver.rs",
     "rig-core/src/driver/http_transport.rs",
     // The `Decoder` contract and `WireFrame`, which the variants are about.
@@ -57,302 +62,215 @@ fn is_policy_home(path: &str) -> bool {
 /// Directories that hold test harness code rather than shipped policy.
 const SKIPPED_DIRS: &[&str] = &["tests", "test_utils", "fixtures", "target"];
 
-/// Blanks the contents of comments and string and char literals with spaces,
-/// keeping newlines, so line numbers and line count are unchanged.
-///
-/// Structural decisions run on the mask, so a `{` inside a JSON fixture
-/// string or a `#[cfg(test)]` quoted in a block comment cannot steer them.
-fn mask_literals_and_comments(source: &str) -> String {
-    enum State {
-        Code,
-        LineComment,
-        /// Block comments nest; the payload is the open depth.
-        BlockComment(usize),
-        Str,
-        /// `r##"…"##`; the payload is the hash count that closes it.
-        RawStr(usize),
-        Char,
-    }
-
-    let mut masked = String::with_capacity(source.len());
-    let mut state = State::Code;
-    let mut chars = source.chars().peekable();
-    let mut escaped = false;
-
-    let emit = |masked: &mut String, ch: char, keep: bool| {
-        if ch == '\n' || keep {
-            masked.push(ch);
-        } else {
-            masked.push(' ');
-        }
-    };
-
-    while let Some(ch) = chars.next() {
-        match state {
-            State::Code => match ch {
-                '/' if chars.peek() == Some(&'/') => {
-                    state = State::LineComment;
-                    emit(&mut masked, ch, false);
-                }
-                '/' if chars.peek() == Some(&'*') => {
-                    state = State::BlockComment(1);
-                    emit(&mut masked, ch, false);
-                }
-                '"' => {
-                    state = State::Str;
-                    emit(&mut masked, ch, false);
-                }
-                'r' if matches!(chars.peek(), Some('"') | Some('#')) => {
-                    let mut hashes = 0usize;
-                    let mut lookahead = chars.clone();
-                    while lookahead.peek() == Some(&'#') {
-                        let _ = lookahead.next();
-                        hashes += 1;
-                    }
-                    if lookahead.peek() == Some(&'"') {
-                        for _ in 0..=hashes {
-                            if let Some(consumed) = chars.next() {
-                                emit(&mut masked, consumed, false);
-                            }
-                        }
-                        state = State::RawStr(hashes);
-                        emit(&mut masked, ch, false);
-                    } else {
-                        emit(&mut masked, ch, true);
-                    }
-                }
-                '\'' => {
-                    // A lifetime (`'a`) is code; only a char literal has its
-                    // closing quote within the next two characters.
-                    let mut lookahead = chars.clone();
-                    let first = lookahead.next();
-                    let second = lookahead.next();
-                    let is_char_literal = first == Some('\\')
-                        || (first.is_some() && second == Some('\''))
-                        || first == Some('\'');
-                    if is_char_literal {
-                        state = State::Char;
-                        emit(&mut masked, ch, false);
-                    } else {
-                        emit(&mut masked, ch, true);
-                    }
-                }
-                _ => emit(&mut masked, ch, true),
-            },
-            State::LineComment => {
-                if ch == '\n' {
-                    state = State::Code;
-                }
-                emit(&mut masked, ch, false);
-            }
-            State::BlockComment(depth) => {
-                if ch == '/' && chars.peek() == Some(&'*') {
-                    state = State::BlockComment(depth.saturating_add(1));
-                } else if ch == '*' && chars.peek() == Some(&'/') {
-                    if depth <= 1 {
-                        // Consume the `/` so the comment cannot re-open.
-                        if let Some(slash) = chars.next() {
-                            emit(&mut masked, ch, false);
-                            emit(&mut masked, slash, false);
-                            state = State::Code;
-                            continue;
-                        }
-                    }
-                    state = State::BlockComment(depth.saturating_sub(1));
-                }
-                emit(&mut masked, ch, false);
-            }
-            State::Str | State::Char => {
-                let closing = if matches!(state, State::Str) {
-                    '"'
-                } else {
-                    '\''
-                };
-                if escaped {
-                    escaped = false;
-                } else if ch == '\\' {
-                    escaped = true;
-                } else if ch == closing {
-                    state = State::Code;
-                }
-                emit(&mut masked, ch, false);
-            }
-            State::RawStr(hashes) => {
-                if ch == '"' {
-                    let mut lookahead = chars.clone();
-                    let mut seen = 0usize;
-                    while seen < hashes && lookahead.peek() == Some(&'#') {
-                        let _ = lookahead.next();
-                        seen += 1;
-                    }
-                    if seen == hashes {
-                        for _ in 0..hashes {
-                            if let Some(consumed) = chars.next() {
-                                emit(&mut masked, consumed, false);
-                            }
-                        }
-                        state = State::Code;
-                    }
-                }
-                emit(&mut masked, ch, false);
-            }
-        }
-    }
-
-    masked
-}
-
-/// Index one past the last line of the `#[cfg(test)]`-gated item starting at
-/// `start`, given the masked lines of a file.
-///
-/// The item ends when its brace depth returns to zero or, for a brace-less
-/// item (`#[cfg(test)] use foo;`), at the first top-level `;`.
-fn end_of_gated_item(masked_lines: &[&str], start: usize) -> usize {
-    let mut depth: isize = 0;
-    let mut seen_brace = false;
-    let mut index = start;
-    while let Some(line) = masked_lines.get(index) {
-        for ch in line.chars() {
-            match ch {
-                '{' => {
-                    depth += 1;
-                    seen_brace = true;
-                }
-                '}' => depth -= 1,
-                ';' if !seen_brace && depth == 0 => return index + 1,
-                _ => {}
-            }
-        }
-        index += 1;
-        if seen_brace && depth <= 0 {
-            return index;
-        }
-    }
-    masked_lines.len()
-}
-
-/// The shipped portion of a source file: each `#[cfg(test)]`-gated item is
-/// replaced by empty lines, so line numbers still match the file on disk.
-///
-/// Blanking is item-scoped, so shipped code after a gated helper is scanned.
-/// Attribute position and item extent are decided on the mask.
-fn shipped_portion(source: &str) -> String {
-    let masked = mask_literals_and_comments(source);
-    let lines: Vec<&str> = source.split_inclusive('\n').collect();
-    let masked_lines: Vec<&str> = masked.split_inclusive('\n').collect();
-
-    let mut shipped = String::with_capacity(source.len());
-    let mut index = 0usize;
-    while let Some(line) = lines.get(index) {
-        let is_gate = masked_lines
-            .get(index)
-            .is_some_and(|masked| masked.trim_start().starts_with("#[cfg(test)]"));
-        if is_gate {
-            let end = end_of_gated_item(&masked_lines, index);
-            for blanked in index..end {
-                if lines.get(blanked).is_some_and(|l| l.ends_with('\n')) {
-                    shipped.push('\n');
-                }
-            }
-            index = end;
-            continue;
-        }
-        shipped.push_str(line);
-        index += 1;
-    }
-    shipped
-}
-
-/// Whether `text` has a whole-line `mod <name>;` declaration of any
-/// visibility.
-fn declares_module(text: &str, name: &str) -> bool {
-    text.lines().any(|line| {
-        let line = line.trim();
-        let line = line.strip_prefix("pub").map_or(line, |rest| {
-            // `pub(crate)`, `pub(super)`, `pub(in path)`.
-            let rest = rest.trim_start();
-            rest.strip_prefix('(')
-                .and_then(|r| r.split_once(')'))
-                .map_or(rest, |(_, after)| after)
-                .trim_start()
-        });
-        line.strip_prefix("mod ")
-            .and_then(|rest| rest.trim_start().strip_suffix(';'))
-            .is_some_and(|declared| declared.trim() == name)
-    })
-}
-
-/// Whether the file at `path` is reachable only through a `#[cfg(test)]`
-/// `mod <name>;` in its parent module file.
-///
-/// The parent is found as rustc finds it: `dir/mod.rs`, `dir.rs` beside the
-/// directory, or `lib.rs`/`main.rs` when the directory is `src`. A file
-/// whose parent declares it ungated, or has no parent, is shipped.
-fn is_test_only_module(path: &Path) -> bool {
-    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    let Some(dir) = path.parent() else {
-        return false;
-    };
-    // `dir/mod.rs` is declared as `mod <dir>;` by its own parent.
-    let (name, dir) = if stem == "mod" {
-        match (dir.file_name().and_then(|s| s.to_str()), dir.parent()) {
-            (Some(name), Some(parent)) => (name.to_owned(), parent),
-            _ => return false,
-        }
-    } else {
-        (stem.to_owned(), dir)
-    };
-
-    let mut candidates = vec![dir.join("mod.rs"), dir.with_extension("rs")];
-    if dir.file_name().is_some_and(|d| d == "src") {
-        candidates.push(dir.join("lib.rs"));
-        candidates.push(dir.join("main.rs"));
-    }
-    candidates.into_iter().any(|parent| {
-        let Ok(source) = std::fs::read_to_string(&parent) else {
-            return false;
-        };
-        let masked = mask_literals_and_comments(&source);
-        declares_module(&masked, &name) && !declares_module(&shipped_portion(&source), &name)
-    })
-}
-
-/// One shipped source file: its workspace-relative path with `/` separators,
-/// and its text with test-gated items blanked.
 struct Source {
     path: String,
-    shipped: String,
+    text: String,
+    scan: Scan,
 }
 
-/// Every shipped `.rs` file under `workspace/crates`, skipping
-/// [`SKIPPED_DIRS`] and test-only modules.
+/// Keep source coordinates, not rendered tokens, for diagnostics and the allowlist.
+#[derive(Default)]
+struct Scan {
+    wire: bool,
+    policy_home_mentions: usize,
+    triage: BTreeSet<usize>,
+    serde: BTreeSet<usize>,
+    warnings: Vec<String>,
+    builds_turn: bool,
+    reads_item: bool,
+}
+
+impl Source {
+    fn new(path: String, text: String, tokens: TokenStream) -> Self {
+        let mut scan = Scan::default();
+        scan.visit(tokens, &text, false, false);
+        Self { path, text, scan }
+    }
+
+    fn lines<'a>(&'a self, hits: &'a BTreeSet<usize>) -> impl Iterator<Item = (usize, &'a str)> {
+        self.text
+            .lines()
+            .enumerate()
+            .filter_map(move |(i, line)| hits.contains(&(i + 1)).then_some((i + 1, line)))
+    }
+}
+
+/// Match within a delimiter at a time. Groups occupy one slot, so a gated
+/// function's body ends its item regardless of what is inside it.
+impl Scan {
+    fn visit(&mut self, stream: TokenStream, text: &str, mut in_use: bool, mut tracing: bool) {
+        let tokens: Vec<_> = stream.into_iter().collect();
+        let words: Vec<_> = tokens
+            .iter()
+            .map(|token| match token {
+                TokenTree::Group(group) => match group.delimiter() {
+                    Delimiter::Brace => "{}".to_owned(),
+                    Delimiter::Parenthesis => "()".to_owned(),
+                    _ => "[]".to_owned(),
+                },
+                _ => token.to_string(),
+            })
+            .collect();
+        let words: Vec<_> = words.iter().map(String::as_str).collect();
+        let mut where_clause = false;
+        let mut gated = false;
+        let mut angles = 0usize;
+        let mut frame_alias = false;
+        for (i, token) in tokens.iter().enumerate() {
+            let rest = words.get(i..).unwrap_or_default();
+            let before = words.get(..i).unwrap_or_default();
+            if let TokenTree::Group(group) = token {
+                if before.ends_with(&["#"]) && group.delimiter() == Delimiter::Bracket {
+                    match group.stream().to_string().as_str() {
+                        "cfg (test)" => {
+                            gated = true;
+                            angles = 0;
+                            where_clause = false;
+                        }
+                        "serde (other)" | "serde (untagged)" if !gated => {
+                            self.serde.insert(group.span().start().line);
+                        }
+                        _ => {}
+                    }
+                }
+                if !gated {
+                    self.visit(group.stream(), text, in_use, tracing);
+                }
+            }
+            if gated {
+                // A comma ends a field, variant or arm, not a generic argument list.
+                match rest {
+                    ["<", ..] => angles += 1,
+                    [">", ..] => angles = angles.saturating_sub(1),
+                    ["where", ..] => where_clause = true,
+                    [",", ..] if angles == 0 && !where_clause => gated = false,
+                    [";" | "{}", ..] => gated = false,
+                    _ => {}
+                }
+                continue;
+            }
+            let line = token.span().start().line;
+            match rest {
+                ["type", "Frame", "=", ..] => frame_alias = true,
+                [";", ..] => {
+                    frame_alias = false;
+                    in_use = false;
+                    tracing = false;
+                }
+                ["use", ..] => in_use = true,
+                ["tracing", ..] if in_use => tracing = true,
+                ["WireEvent" | "WireFrame", ..] if !frame_alias => self.wire = true,
+                ["triage", "()", ..] => self.wire = true,
+                [
+                    "serde_json",
+                    ":",
+                    ":",
+                    "from_str" | "from_slice" | "from_value",
+                    ..,
+                ] => {
+                    self.serde.insert(line);
+                }
+                ["AssistantMessage", ":", ":", "new", "()", ..] => self.builds_turn = true,
+                ["native_item" | "stale_item", "()", ..] => self.reads_item = true,
+                [".", "native", tail @ ..] if !matches!(tail, ["=", ..] | [":", ":", ..]) => {
+                    self.reads_item = true
+                }
+                [name @ ("warn" | "event"), "as", ..] if tracing => {
+                    self.warnings.push(format!(
+                        "{line}: a `use … {name} as …` alias hides WARN call sites from this scan"
+                    ));
+                }
+                [name @ ("warn" | "event"), "!", ..] => {
+                    if let Some(TokenTree::Group(body)) = tokens.get(i + 2)
+                        && (*name == "warn" || body.stream().to_string().contains("Level :: WARN"))
+                        && debug_capture(body.stream())
+                    {
+                        let range = token.span().byte_range().start..body.span().byte_range().end;
+                        let first = text
+                            .get(range)
+                            .and_then(|s| s.lines().next())
+                            .unwrap_or_default();
+                        self.warnings.push(format!("{line}: {}", first.trim()));
+                    }
+                }
+                _ => {}
+            }
+            if let ["WireEvent", ":", ":", variant, ..] = rest {
+                self.policy_home_mentions += 1;
+                if matches!(*variant, "Unknown" | "Corrupt") {
+                    self.triage.insert(line);
+                }
+            }
+        }
+    }
+}
+
+/// Debug format specs end in `?}`. A `?field` capture may log only the discriminant.
+fn debug_capture(stream: TokenStream) -> bool {
+    let mut tokens = stream.into_iter().peekable();
+    let mut field_start = true;
+    while let Some(token) = tokens.next() {
+        match &token {
+            TokenTree::Literal(literal) if literal.to_string().contains("?}") => return true,
+            TokenTree::Group(group) if debug_capture(group.stream()) => return true,
+            TokenTree::Punct(p)
+                if field_start
+                    && p.as_char() == '?'
+                    && matches!(tokens.peek(), Some(TokenTree::Ident(_))) =>
+            {
+                let capture: TokenStream = tokens
+                    .by_ref()
+                    .take_while(|t| !matches!(t, TokenTree::Punct(p) if p.as_char() == ','))
+                    .collect();
+                if !capture.to_string().contains("std :: mem :: discriminant") {
+                    return true;
+                }
+                field_start = true;
+                continue;
+            }
+            _ => {}
+        }
+        field_start = matches!(token, TokenTree::Punct(p) if matches!(p.as_char(), ',' | '='));
+    }
+    false
+}
+
 fn shipped_sources(workspace: &Path) -> Result<Vec<Source>, String> {
     let crates = workspace.join("crates");
+    let mut parsed = Vec::new();
     let mut sources = Vec::new();
     for path in crate::support::files_under(&crates, Some("rs"))? {
         let relative = path.strip_prefix(&crates).unwrap_or(&path);
-        let skipped = relative.parent().is_some_and(|dir| {
-            dir.components()
-                .any(|part| SKIPPED_DIRS.iter().any(|skip| part.as_os_str() == *skip))
-        });
-        if skipped || is_test_only_module(&path) {
+        if relative
+            .components()
+            .any(|part| SKIPPED_DIRS.iter().any(|skip| part.as_os_str() == *skip))
+        {
             continue;
         }
-        let source = std::fs::read_to_string(&path)
+        let text = std::fs::read_to_string(&path)
             .map_err(|error| format!("could not read {}: {error}", path.display()))?;
-        let path = path
-            .strip_prefix(workspace)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        sources.push(Source {
-            path,
-            shipped: shipped_portion(&source),
-        });
+        let tokens = text
+            .parse::<TokenStream>()
+            .map_err(|error| format!("could not tokenize {}: {error}", path.display()))?;
+        let file = syn::parse2(tokens.clone())
+            .map_err(|error| format!("could not parse {}: {error}", path.display()))?;
+        parsed.push((path.clone(), file));
+        sources.push((path, text, tokens));
     }
-    Ok(sources)
+    let tests = crate::test_layout::test_only_files(&parsed);
+    drop(parsed);
+    Ok(sources
+        .into_iter()
+        .filter(|(path, ..)| !tests.contains(path))
+        .map(|(path, text, tokens)| {
+            let path = path
+                .strip_prefix(workspace)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            Source::new(path, text, tokens)
+        })
+        .collect())
 }
 
 /// Files the walk must find, or it has collapsed (a moved crate, a renamed
@@ -407,17 +325,14 @@ pub(crate) fn check(workspace: &Path) -> Result<(), String> {
 fn every_triage_site_runs_on_the_single_policy_driver(sources: &[Source]) -> Result<(), String> {
     let mut violations = Vec::new();
     let mut policy_home_mentions = 0usize;
-    for Source { path, shipped } in sources {
+    for source in sources {
+        let path = &source.path;
         if is_policy_home(path) {
-            // The driver and classifiers do name the variants, so zero
-            // mentions there means the marker or the mask broke.
-            policy_home_mentions += shipped.matches("WireEvent::").count();
+            policy_home_mentions += source.scan.policy_home_mentions;
             continue;
         }
-        for (index, line) in shipped.lines().enumerate() {
-            if line.contains("WireEvent::Unknown") || line.contains("WireEvent::Corrupt") {
-                violations.push(format!("{path}:{}: {}", index + 1, line.trim()));
-            }
+        for (number, line) in source.lines(&source.scan.triage) {
+            violations.push(format!("{path}:{number}: {}", line.trim()));
         }
     }
     if policy_home_mentions == 0 {
@@ -429,66 +344,40 @@ fn every_triage_site_runs_on_the_single_policy_driver(sources: &[Source]) -> Res
     }
     if !violations.is_empty() {
         return Err(format!(
-            "Unknown/Corrupt triage restated outside the driver (driver.rs) and \
-             classify layer (wire.rs) — route it through the driver's read \
-             loop / `triage` instead:\n{}",
+            "Unknown/Corrupt triage restated outside the reply reader (wire/document.rs), \
+             driver (driver.rs) and classify layer (wire.rs) — route it through \
+             `Reader` / `triage` instead:\n{}",
             violations.join("\n")
         ));
     }
     Ok(())
 }
 
-/// The syntactic markers of raw wire decoding. An untagged fallback variant
-/// decides what happens to frames the classifier never saw, as
-/// `#[serde(other)]` does.
-const RAW_SERDE_MARKERS: &[&str] = &[
-    "serde_json::from_str",
-    "serde_json::from_slice",
-    "serde_json::from_value",
-    "#[serde(other)]",
-    "#[serde(untagged)]",
-];
-
 /// Single-file providers whose streaming code sits in files the basename
 /// pattern misses.
 const SINGLE_FILE_STREAMING_MODULES: &[&str] =
     &["providers/copilot/mod.rs", "providers/chatgpt/mod.rs"];
-
-/// Identifiers a file cannot mention without taking part in wire handling.
-const WIRE_MACHINERY_MARKERS: &[&str] = &["WireEvent", "WireFrame", "triage("];
 
 /// Whether the serde wall scans `path`: its basename says streaming or
 /// websocket, it is in [`SINGLE_FILE_STREAMING_MODULES`], or its shipped
 /// content names the wire machinery, so a new helper is scanned the moment
 /// it touches a frame. [`ALLOWED_POLICY_HOMES`], `rig-agent` (consumer-side)
 /// and `test_utils` are exempt.
-fn is_serde_wall_target(path: &str, shipped: &str) -> bool {
+fn is_serde_wall_target(source: &Source) -> bool {
+    let path = source.path.as_str();
     if path.contains("/rig-agent/") || path.contains("/test_utils/") {
         return false;
     }
     if is_named_policy_home(path) {
         return false;
     }
-    if SINGLE_FILE_STREAMING_MODULES
+    let name = path.rsplit('/').next().unwrap_or(path);
+    SINGLE_FILE_STREAMING_MODULES
         .iter()
         .any(|suffix| path.ends_with(suffix))
-    {
-        return true;
-    }
-    let name = path.rsplit('/').next().unwrap_or(path);
-    if name.contains("streaming") || name.contains("websocket") {
-        return true;
-    }
-    // A wire declaring the frame type its transport delivers names the type
-    // without handling a frame.
-    let machinery: String = shipped
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("type Frame ="))
-        .collect::<Vec<_>>()
-        .join("\n");
-    WIRE_MACHINERY_MARKERS
-        .iter()
-        .any(|marker| machinery.contains(marker))
+        || name.contains("streaming")
+        || name.contains("websocket")
+        || source.scan.wire
 }
 
 /// One allowlist entry: `path suffix | line snippet | justification`.
@@ -523,20 +412,10 @@ fn parse_allowlist(raw: &str) -> Result<Vec<AllowlistEntry>, String> {
 
 /// Scans one shipped source for raw serde markers, marking the allowlist
 /// entries that cover them used. Returns the uncovered violations.
-fn scan_streaming_source(
-    path: &str,
-    shipped: &str,
-    allowlist: &mut [AllowlistEntry],
-) -> Vec<String> {
+fn scan_streaming_source(source: &Source, allowlist: &mut [AllowlistEntry]) -> Vec<String> {
     let mut violations = Vec::new();
-    for (index, line) in shipped.lines().enumerate() {
-        // Comments may discuss the markers; only code counts.
-        if line.trim_start().starts_with("//") {
-            continue;
-        }
-        if !RAW_SERDE_MARKERS.iter().any(|marker| line.contains(marker)) {
-            continue;
-        }
+    let path = &source.path;
+    for (number, line) in source.lines(&source.scan.serde) {
         let mut covered = false;
         for entry in allowlist.iter_mut() {
             if path.ends_with(entry.path_suffix.as_str()) && line.contains(&entry.snippet) {
@@ -545,181 +424,10 @@ fn scan_streaming_source(
             }
         }
         if !covered {
-            violations.push(format!("{path}:{}: {}", index + 1, line.trim()));
+            violations.push(format!("{path}:{number}: {}", line.trim()));
         }
     }
     violations
-}
-
-/// The whole macro invocation starting at `start` (the macro name), through
-/// its matching close paren, with comments elided so a stray `)` or
-/// capture-like prose neither truncates nor pollutes it. When the parens
-/// never balance, the rest of the file is returned, so the scan fails closed.
-fn macro_body(source: &str, start: usize) -> String {
-    let rest = source.get(start..).unwrap_or_default();
-    let Some((head, body)) = rest.find('(').and_then(|open| rest.split_at_checked(open)) else {
-        return rest.to_owned();
-    };
-    let bytes = body.as_bytes();
-    // Comment byte ranges within `body`, elided from the returned text.
-    let mut comments: Vec<(usize, usize)> = Vec::new();
-    let assemble = |end: usize, comments: &[(usize, usize)]| {
-        let mut kept = head.to_owned();
-        let mut cursor = 0usize;
-        for &(from, to) in comments {
-            kept.push_str(body.get(cursor..from.min(end)).unwrap_or_default());
-            cursor = to.min(end);
-        }
-        kept.push_str(body.get(cursor..end).unwrap_or_default());
-        kept
-    };
-    let mut depth = 0usize;
-    let mut index = 0usize;
-    while let Some(&byte) = bytes.get(index) {
-        match byte {
-            // String literals are skipped whole: a stray `"` or `)` inside
-            // would desync the paren tracking and truncate the body.
-            b'"' => {
-                index += 1;
-                while let Some(&inner) = bytes.get(index) {
-                    match inner {
-                        b'\\' => index += 1,
-                        b'"' => break,
-                        _ => {}
-                    }
-                    index += 1;
-                }
-            }
-            b'r' if matches!(bytes.get(index + 1), Some(b'"' | b'#')) => {
-                let mut hashes = 0usize;
-                let mut probe = index + 1;
-                while bytes.get(probe) == Some(&b'#') {
-                    hashes += 1;
-                    probe += 1;
-                }
-                if bytes.get(probe) == Some(&b'"') {
-                    index = probe + 1;
-                    while let Some(&inner) = bytes.get(index) {
-                        if inner == b'"'
-                            && bytes
-                                .get(index + 1..index + 1 + hashes)
-                                .is_some_and(|tail| tail.iter().all(|b| *b == b'#'))
-                        {
-                            index += hashes;
-                            break;
-                        }
-                        index += 1;
-                    }
-                }
-            }
-            // A char literal (`'"'`, `'('`); a lifetime has no closing quote
-            // in the next two bytes and falls through.
-            b'\'' => {
-                if bytes.get(index + 1) == Some(&b'\\') && bytes.get(index + 3) == Some(&b'\'') {
-                    index += 3;
-                } else if bytes.get(index + 2) == Some(&b'\'') {
-                    index += 2;
-                }
-            }
-            b'/' if bytes.get(index + 1) == Some(&b'/') => {
-                let from = index;
-                while let Some(&inner) = bytes.get(index) {
-                    if inner == b'\n' {
-                        break;
-                    }
-                    index += 1;
-                }
-                comments.push((from, index));
-                continue;
-            }
-            b'/' if bytes.get(index + 1) == Some(&b'*') => {
-                let from = index;
-                let mut comment_depth = 1usize;
-                index += 2;
-                while let Some(&inner) = bytes.get(index) {
-                    if inner == b'/' && bytes.get(index + 1) == Some(&b'*') {
-                        comment_depth += 1;
-                        index += 1;
-                    } else if inner == b'*' && bytes.get(index + 1) == Some(&b'/') {
-                        comment_depth = comment_depth.saturating_sub(1);
-                        index += 1;
-                        if comment_depth == 0 {
-                            index += 1;
-                            break;
-                        }
-                    }
-                    index += 1;
-                }
-                comments.push((from, index));
-                continue;
-            }
-            b'(' => depth += 1,
-            b')' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return assemble(index + 1, &comments);
-                }
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    assemble(body.len(), &comments)
-}
-
-/// Whether a warn-macro body Debug-captures a value: a `?ident` field
-/// capture (`warn!(?frame)`, `warn!(payload = ?frame)`) or any Debug format
-/// spec (`{:?}`, `{frame:#?}`, `{frame:x?}`). A capture through
-/// `std::mem::discriminant` prints only the variant and is allowed.
-fn body_debug_captures(body: &str) -> bool {
-    // Every Debug format spec ends `?}`; an escaped `{{x:?}}` can only
-    // over-flag, which fails closed.
-    if body.contains("?}") {
-        return true;
-    }
-    let bytes = body.as_bytes();
-    for (index, _) in body.match_indices('?') {
-        // A capture sigil is `?` directly before an identifier...
-        if !bytes
-            .get(index + 1)
-            .is_some_and(|next| next.is_ascii_alphabetic() || *next == b'_')
-        {
-            continue;
-        }
-        // ...after `(`, `,` or `=`, never a question mark in prose.
-        let preceding = body
-            .get(..index)
-            .unwrap_or_default()
-            .chars()
-            .rev()
-            .find(|ch| !ch.is_whitespace());
-        if !matches!(preceding, Some('(' | ',' | '=')) {
-            continue;
-        }
-        // The capture runs to the next top-level `,` or the closing `)`.
-        let capture = body.get(index..).unwrap_or_default();
-        let mut depth = 0usize;
-        let mut end = capture.len();
-        for (offset, ch) in capture.char_indices() {
-            match ch {
-                '(' => depth += 1,
-                ')' | ',' if depth == 0 => {
-                    end = offset;
-                    break;
-                }
-                ')' => depth -= 1,
-                _ => {}
-            }
-        }
-        if capture
-            .get(..end)
-            .is_some_and(|capture| capture.contains("std::mem::discriminant"))
-        {
-            continue;
-        }
-        return true;
-    }
-    false
 }
 
 /// Shipped streaming code never Debug-prints a wire payload into a WARN log.
@@ -732,60 +440,15 @@ fn streaming_modules_never_debug_print_wire_payloads_in_warn_logs(
 ) -> Result<(), String> {
     let mut violations = Vec::new();
     let mut scanned_targets = 0usize;
-    for Source { path, shipped } in sources {
-        if !is_serde_wall_target(path, shipped) {
-            continue;
-        }
+    for source in sources.iter().filter(|source| is_serde_wall_target(source)) {
         scanned_targets += 1;
-        // A `use` of `tracing` that renames the macro hides its call sites:
-        // an `… as` whose statement (back to the previous `;`) is such a use.
-        for aliased in ["warn as", "event as"] {
-            for (at, _) in shipped.match_indices(aliased) {
-                let before = shipped.get(..at).unwrap_or_default();
-                let statement_start = before.rfind(';').map_or(0, |semi| semi + 1);
-                let statement = before.get(statement_start..).unwrap_or_default();
-                if statement.contains("use") && statement.contains("tracing") {
-                    let line_number = before.matches('\n').count() + 1;
-                    violations.push(format!(
-                        "{path}:{line_number}: a `use … {aliased} …` alias hides WARN call sites from this scan",
-                    ));
-                }
-            }
-        }
-        let warn_sites = shipped
-            .match_indices("warn!")
-            .map(|(start, _)| (start, false));
-        let event_sites = shipped
-            .match_indices("event!")
-            .map(|(start, _)| (start, true));
-        for (start, is_event) in warn_sites.chain(event_sites) {
-            let before = shipped.get(..start).unwrap_or_default();
-            // A mid-identifier match (`it_would_warn!`) is not tracing's.
-            if before
-                .chars()
-                .next_back()
-                .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-            {
-                continue;
-            }
-            let line_number = before.matches('\n').count() + 1;
-            let line = before.rsplit('\n').next().unwrap_or(before);
-            if line.trim_start().starts_with("//") {
-                continue;
-            }
-            let body = macro_body(shipped, start);
-            // Only `event!`'s WARN spelling is in scope: lower levels are
-            // compiled out of release telemetry and ERROR is reviewed by hand.
-            if is_event && !body.contains("Level::WARN") {
-                continue;
-            }
-            if body_debug_captures(&body) {
-                violations.push(format!(
-                    "{path}:{line_number}: {}",
-                    body.lines().next().unwrap_or(&body).trim()
-                ));
-            }
-        }
+        violations.extend(
+            source
+                .scan
+                .warnings
+                .iter()
+                .map(|warning| format!("{}:{warning}", source.path)),
+        );
     }
     if scanned_targets <= 5 {
         return Err(format!(
@@ -822,12 +485,9 @@ fn provider_streaming_modules_never_raw_parse_the_wire(
     let mut allowlist = parse_allowlist(allowlist)?;
     let mut violations = Vec::new();
     let mut scanned_targets = Vec::new();
-    for Source { path, shipped } in sources {
-        if !is_serde_wall_target(path, shipped) {
-            continue;
-        }
-        scanned_targets.push(path.as_str());
-        violations.extend(scan_streaming_source(path, shipped, &mut allowlist));
+    for source in sources.iter().filter(|source| is_serde_wall_target(source)) {
+        scanned_targets.push(source.path.as_str());
+        violations.extend(scan_streaming_source(source, &mut allowlist));
     }
 
     for suffix in SERDE_WALL_FLOOR {
@@ -876,10 +536,7 @@ fn runtime_turns_come_from_folds(sources: &[Source]) -> Result<(), String> {
     }
     let offenders: Vec<&str> = sources
         .iter()
-        .filter(|source| {
-            source.path.contains("/rig-agent/src/")
-                && mask_literals_and_comments(&source.shipped).contains("AssistantMessage::new(")
-        })
+        .filter(|source| source.path.contains("/rig-agent/src/") && source.scan.builds_turn)
         .map(|source| source.path.as_str())
         .collect();
     if !offenders.is_empty() {
@@ -903,21 +560,9 @@ const ENCODER_ROOTS: &[&str] = &[
 /// the core alone decides what a current, edited or foreign item becomes.
 fn encoders_read_provider_items_only_through_replay(sources: &[Source]) -> Result<(), String> {
     let mut offenders = Vec::new();
-    for Source { path, shipped } in sources {
-        if !ENCODER_ROOTS.iter().any(|root| path.contains(root)) {
-            continue;
-        }
-        let masked = mask_literals_and_comments(shipped);
-        let reads = masked.contains("native_item(")
-            || masked.contains("stale_item(")
-            || masked.match_indices(".native").any(|(at, _)| {
-                let rest = masked.get(at + ".native".len()..).unwrap_or_default();
-                !rest.starts_with('_')
-                    && !rest.trim_start().starts_with('=')
-                    && !rest.starts_with("::")
-            });
-        if reads {
-            offenders.push(path.as_str());
+    for source in sources {
+        if source.scan.reads_item && ENCODER_ROOTS.iter().any(|root| source.path.contains(root)) {
+            offenders.push(source.path.as_str());
         }
     }
     if !offenders.is_empty() {
