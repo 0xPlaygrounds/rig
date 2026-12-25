@@ -12,7 +12,7 @@
 //! manifest, the manifest checks).
 use super::{
     Error,
-    checks::Check,
+    checks::{Check, EACH_FEATURE},
     graph::{Features, Graph},
     invalid,
 };
@@ -168,6 +168,10 @@ fn builds(id: &str) -> Option<Vec<(String, Features)>> {
             &["rig-core", "rig-memory", "rig-cassette", "rig-typesafeai"],
             &default,
         ),
+        "guard-each-feature" => {
+            let packages: Vec<&str> = EACH_FEATURE.iter().map(|(package, _)| *package).collect();
+            with(&packages, &all)
+        }
         "guard-middleware-features" => with(&["rig-reqwest"], &all),
         "guard-agent-stepper" => with(&["rig-agent", "rig-core"], &default),
         "guard-macro-hygiene" => with(&["rig-core"], &default),

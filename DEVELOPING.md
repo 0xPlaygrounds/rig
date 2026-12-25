@@ -125,7 +125,10 @@ is deliberate.
   skips the service suites and the trybuild cases (`--ignore-default-filter`
   runs them). The nested-Cargo builds are `guard-*` checks: the facade's
   runs its fixture's `cargo check`s directly, and the others are `#[ignore]`d
-  tests their check runs with `--run-ignored only`.
+  tests their check runs with `--run-ignored only`. `guard-each-feature`
+  builds each feature of the packages in `EACH_FEATURE`
+  (`xtask/src/verify/checks.rs`) alone; list a crate there when its optional
+  parts are features.
 - The dev profile keeps line tables for workspace code and no debuginfo for
   dependencies. For a debugger, add `--config 'profile.dev.debug=true' --config
   'profile.dev.package."*".debug=true'`; `CARGO_PROFILE_DEV_DEBUG` alone does

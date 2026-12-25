@@ -60,6 +60,12 @@ pub(crate) const HARNESS_PACKAGES: &[&str] = &[
 /// None is a default member. CI builds, lints and tests them alongside
 /// the harness packages and workspace plugins.
 pub(crate) const CORPUS_PACKAGES: &str = "corpus-*";
+/// The packages whose optional features must each build alone
+/// (`guard-each-feature`), and for each the sets of features that must also
+/// build together, such as `sqlite,memory`. A crate that merges several
+/// optional parts belongs here: with no default features, publishing it
+/// compiles none of them.
+pub(crate) const EACH_FEATURE: &[(&str, &[&str])] = &[("rig-http", &[])];
 pub(crate) fn harness_clippy(packages: &[&str]) -> [Step; 2] {
     let step = |mode| {
         let mut args = vec!["clippy", "--locked", mode];
@@ -440,6 +446,17 @@ pub(super) fn all() -> Vec<Check> {
                 guard_step("rig", "core::agent_run_stepper::"),
             ],
         ),
+        check(
+            "guard-each-feature",
+            EACH_FEATURE
+                .iter()
+                .map(|(package, sets)| {
+                    let args: Vec<&str> =
+                        [*package].into_iter().chain(sets.iter().copied()).collect();
+                    Step::new("@each-feature", &args)
+                })
+                .collect(),
+        ),
         guard("guard-macro-hygiene", "rig-core", "macro_hygiene::"),
         guard(
             "guard-dependency-rename",
@@ -727,6 +744,7 @@ pub(crate) fn job(id: &str) -> &'static str {
         "kernel-only" => "kernel-only",
         "dependency-floors" => "floors",
         "process-tests" | "holder-process-tests" => "macos",
+        "guard-each-feature" => "features",
         id if id.starts_with("guard-") => "compile-guards",
         _ => "wasm",
     }

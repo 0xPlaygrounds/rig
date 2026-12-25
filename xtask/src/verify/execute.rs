@@ -196,6 +196,13 @@ fn internal(root: &Path, target: &Path, step: &Step) -> Result<(), Error> {
             }
             Ok(())
         }
+        "@each-feature" => {
+            let (package, sets) = step
+                .args
+                .split_first()
+                .ok_or_else(|| invalid("each-feature package missing"))?;
+            each_feature(root, target, package, sets)
+        }
         "@native-only" => {
             // A native-only crate on wasm must fail with exactly its one
             // `compile_error!` sentence; an item outside the `not(wasm)` gate
@@ -242,6 +249,66 @@ fn internal(root: &Path, target: &Path, step: &Step) -> Result<(), Error> {
             step.program
         ))),
     }
+}
+/// `cargo check` of `package`'s library and binaries with no feature, with
+/// each of its features alone and with each of `sets`. Its test targets are
+/// left out, so a dev-dependency cannot supply what a feature forgot.
+/// Every one is tried before the failures are reported.
+fn each_feature(root: &Path, target: &Path, package: &str, sets: &[String]) -> Result<(), Error> {
+    let metadata: Value = serde_json::from_str(&output(
+        root,
+        "cargo",
+        &["metadata", "--locked", "--no-deps", "--format-version", "1"],
+    )?)?;
+    let features = features_of(&metadata, package)?;
+    let mut failed = Vec::new();
+    for features in std::iter::once("").chain(features.iter().chain(sets).map(String::as_str)) {
+        let mut args = vec!["check", "--locked", "-p", package, "--no-default-features"];
+        if !features.is_empty() {
+            args.extend(["--features", features]);
+        }
+        println!("STEP cargo {}", args.join(" "));
+        let start = Instant::now();
+        let passed = command(root, &Step::new("cargo", &args), target)
+            .status()?
+            .success();
+        println!(
+            "FEATURES {package} [{features}] {} {:.1}s",
+            if passed { "ok" } else { "FAILED" },
+            start.elapsed().as_secs_f64()
+        );
+        if !passed {
+            failed.push(format!("[{features}]"));
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "{package} does not build alone with: {}",
+            failed.join(", ")
+        )))
+    }
+}
+
+/// The features `package` declares, but `default`. An unknown package, or
+/// one with none, is an error: its check would prove nothing.
+pub(super) fn features_of(metadata: &Value, package: &str) -> Result<Vec<String>, Error> {
+    let features: Vec<String> = metadata["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|p| p["name"] == package)
+        .and_then(|p| p["features"].as_object())
+        .into_iter()
+        .flat_map(|features| features.keys())
+        .filter(|feature| *feature != "default")
+        .cloned()
+        .collect();
+    if features.is_empty() {
+        return Err(invalid(format!("{package} declares no optional feature")));
+    }
+    Ok(features)
 }
 /// Run `plan` in order. A failed step stops the run, or with `keep_going`
 /// (a CI job) ends only its check, and the run fails at the end naming each

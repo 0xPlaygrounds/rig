@@ -1353,3 +1353,16 @@ fn broad_clippy_uses_warmed_groups_and_narrow_clippy_stays_scoped() {
             .is_some_and(|step| step.args.contains(&"rig-qdrant".to_owned()))
     );
 }
+
+#[test]
+fn a_package_checked_feature_by_feature_declares_some() {
+    let metadata = serde_json::json!({"packages": [
+        {"name": "stores", "features": {"default": [], "one": ["dep:one"], "two": []}},
+        {"name": "plain", "features": {"default": []}},
+    ]});
+    let features = execute::features_of(&metadata, "stores").unwrap();
+    assert_eq!(features, ["one", "two"]);
+    for empty in ["plain", "renamed-away"] {
+        assert!(execute::features_of(&metadata, empty).is_err(), "{empty}");
+    }
+}
