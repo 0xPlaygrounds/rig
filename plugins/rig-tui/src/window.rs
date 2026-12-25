@@ -40,7 +40,7 @@ use rig_harness::{
 };
 use winit::event::{Ime, MouseButton as Button, MouseScrollDelta, WindowEvent};
 
-use crate::{CopyToClipboard, KeyInput, PendingInput, TuiSystems, input};
+use crate::{CopyToClipboard, PendingInput, TuiSystems, input};
 
 /// Presents the shared Rig TUI screen in a direct `bevy_terminal_ratatui`
 /// graphical window.
@@ -1032,19 +1032,23 @@ fn read(
     mut device: Local<Device>,
     mut clipboard: ResMut<bevy::clipboard::Clipboard>,
     pending: Option<ResMut<PendingInput>>,
+    reported: Option<ResMut<input::TerminalQueue>>,
     primary: Option<Single<(Entity, &Window), With<PrimaryWindow>>>,
     screen: Option<Single<(&RatatuiTerminal, &TerminalTexture, &WindowScreen)>>,
     view: Option<Single<TerminalViewLayout, With<TerminalView>>>,
     camera: Query<&Camera, With<Camera2d>>,
 ) {
-    let (Some(mut pending), Some(primary), Some(screen)) = (pending, primary, screen) else {
+    let (Some(mut pending), Some(mut reported)) = (pending, reported) else {
+        return;
+    };
+    let (Some(primary), Some(screen)) = (primary, screen) else {
         return;
     };
     let (id, window) = *primary;
     let (terminal, texture, marker) = *screen;
-    let mut send = |event| {
-        pending.0.push(KeyInput::Event(event));
-    };
+    // The person's hands, as a terminal's report is, so they can answer a
+    // question that only those may.
+    let mut send = |event| reported.push(&mut pending, event);
     let dims = terminal.grid().size();
     device.resize(Size::new(dims.width, dims.height), &mut send);
     let primary_id = WINIT_WINDOWS.with_borrow(|windows| windows.get_window(id).map(|w| w.id()));

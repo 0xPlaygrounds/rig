@@ -20,9 +20,7 @@ name: Lint & Test
 
 on:
   pull_request:
-    # Experiments under exp/ run voice-companion.yaml alone; their result runs
-    # this whole gate on its own PR.
-    branches: ["**", "!exp/**"]
+    branches: ["**"]
   merge_group:
   schedule:
     - cron: "0 6 * * *"

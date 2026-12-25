@@ -221,7 +221,8 @@ impl InputContext {
 /// Whose hands an item of the input came from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum KeyOrigin {
-    /// The person's, at the terminal: as it was read, changed by nobody.
+    /// The person's, at the terminal or in the native window: as it was read,
+    /// changed by nobody.
     Terminal,
     /// Anyone else's: a plugin's, or a voice model's typing.
     #[default]
