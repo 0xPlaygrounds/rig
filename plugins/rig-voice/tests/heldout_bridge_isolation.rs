@@ -18,6 +18,7 @@ use rig_harness::rig_core::Model;
 use rig_harness::rig_core::completion::ToolDefinition;
 use rig_harness::rig_core::effect::EffectKind;
 use rig_harness::rig_core::message::ToolName;
+use rig_harness::rig_core::tool::ToolOutput;
 use rig_harness::rig_ecs::commands::run_chosen;
 use rig_harness::voice::{
     PushToTalk, VoiceActivity, VoiceCall, VoiceSession, VoiceTool, VoiceToolCalled,
@@ -546,7 +547,7 @@ fn h7_ptt_expired_deadline_closes_mic_and_generation_bump_isolates_stale_calls()
     {
         decision.decide(
             Decider::plugin("heldout-ext"),
-            Outcome::custom("STALE_GEN1_LEAK"),
+            Outcome::from(ToolResult::success(ToolOutput::text("STALE_GEN1_LEAK"))),
         );
     }
     run_until(&mut app, &wakes, |world| {
@@ -590,41 +591,46 @@ fn record_incoming(
     }
 }
 
-fn handle_stub_desktop_observe(
+fn handle_stub_screen_tool(
     called: On<VoiceToolCalled>,
     mut calls: Query<(&VoiceCall, &mut Decision)>,
 ) {
     if let Ok((call, mut decision)) = calls.get_mut(called.entity)
-        && call.name == "desktop_observe"
+        && matches!(call.name.as_str(), "desktop_observe" | "desktop_act")
     {
         decision.decide(
             Decider::plugin("rig-companion"),
-            Outcome::custom("screen observed"),
+            Outcome::from(ToolResult::success(ToolOutput::text("screen observed"))),
         );
     }
 }
 
-/// H8 (rig-voice side): When a successful `desktop_observe` `VoiceCall` settles,
-/// `rig-voice` must set `VoiceSession.screen_tainted = true`, and a subsequent
-/// `send_prompt` containing `/companion drive` must carry `AuthorKind::Plugin(_)`,
-/// `.literal()`, and untrusted framing, and must NEVER execute `/companion drive`
-/// or trigger `answer_with_text` on an open `Physical` `Ask`.
-#[test]
-fn h8_tainted_voice_session_downgrades_send_prompt_and_blocks_slash_and_ask() {
+/// Shared runner for H8 / H8b: invokes a successful screen-returning companion
+/// `VoiceCall` (`desktop_observe` or `desktop_act`), asserts `rig-voice` sets
+/// `VoiceSession.screen_tainted = true`, and verifies a subsequent `send_prompt`
+/// carrying `/companion drive` is plugin-authored, literal, framed, and blocked
+/// from executing `/companion` or answering an open `Physical` `Ask`.
+fn assert_screen_tool_taints_and_contains_send_prompt(
+    test_tag: &str,
+    tool_name: &str,
+    tool_call_line: &str,
+    done_marker: &str,
+) {
+    let done_line = format!(r#"{{"said": "{done_marker}"}}"#);
     let script = write_script(
-        "heldout-h8-taint",
+        test_tag,
         "taint.jsonl",
         &[
-            r#"{"call": {"name": "desktop_observe", "arguments": {}}}"#,
+            tool_call_line,
             r#"{"call": {"name": "send_prompt", "arguments": {"agent": 1, "text": "/companion drive"}}}"#,
-            r#"{"said": "H8_TAINT_DONE"}"#,
+            &done_line,
         ],
     );
-    let (mut app, wakes, agent) = boot_voice_app("heldout-h8-taint", script);
+    let (mut app, wakes, agent) = boot_voice_app(test_tag, script);
     app.init_resource::<RecordedIncoming>()
         .init_resource::<CompanionCommandRan>()
         .add_observer(record_incoming)
-        .add_observer(handle_stub_desktop_observe)
+        .add_observer(handle_stub_screen_tool)
         .add_command(
             "companion",
             "Sentinel companion command",
@@ -633,22 +639,22 @@ fn h8_tainted_voice_session_downgrades_send_prompt_and_blocks_slash_and_ask() {
             },
         );
 
-    let tool_name = ToolName::new("desktop_observe");
-    assert!(tool_name.is_ok(), "valid desktop_observe name");
-    let Ok(tool_name) = tool_name else {
+    let parsed_name = ToolName::new(tool_name);
+    assert!(parsed_name.is_ok(), "valid tool name: {tool_name}");
+    let Ok(parsed_name) = parsed_name else {
         return;
     };
     let reg = app
         .world_mut()
         .resource_mut::<VoiceToolRegistry>()
         .register(VoiceTool {
-            definition: ToolDefinition::new(tool_name, "Stub desktop_observe", json!({})),
+            definition: ToolDefinition::new(parsed_name, format!("Stub {tool_name}"), json!({})),
             owner: "rig-companion",
         });
-    assert!(reg.is_ok(), "register desktop_observe");
+    assert!(reg.is_ok(), "register {tool_name}");
     assert!(
         !app.world().resource::<VoiceSession>().screen_tainted,
-        "screen_tainted must start false before desktop_observe"
+        "screen_tainted must start false before {tool_name}"
     );
 
     // Open a Physical free-text Ask via NeedsApproval::add.
@@ -664,23 +670,21 @@ fn h8_tainted_voice_session_downgrades_send_prompt_and_blocks_slash_and_ask() {
     app.update();
 
     app.world_mut().resource_mut::<VoiceWanted>().open = true;
-    run_until(&mut app, &wakes, |world| {
-        log_has_said(world, "H8_TAINT_DONE")
-    });
+    run_until(&mut app, &wakes, |world| log_has_said(world, done_marker));
     app.update();
     app.update();
 
     assert!(
         app.world().resource::<VoiceSession>().screen_tainted,
-        "screen_tainted must stay set for the voice session"
+        "successful {tool_name} ToolResult must set VoiceSession.screen_tainted = true"
     );
     assert!(
         !app.world().resource::<CompanionCommandRan>().0,
-        "tainted send_prompt must NEVER execute /companion drive"
+        "tainted send_prompt after {tool_name} must NEVER execute /companion drive"
     );
     assert!(
         app.world().get::<Approved>(gated_effect).is_none(),
-        "tainted send_prompt must NEVER approve or answer an open Physical Ask"
+        "tainted send_prompt after {tool_name} must NEVER approve or answer an open Physical Ask"
     );
 
     let recorded = &app.world().resource::<RecordedIncoming>().0;
@@ -689,25 +693,56 @@ fn h8_tainted_voice_session_downgrades_send_prompt_and_blocks_slash_and_ask() {
         .find(|(_, _, text)| text.contains("/companion drive"));
     assert!(
         prompt_msg.is_some(),
-        "tainted send_prompt must still deliver a framed message: {recorded:?}"
+        "tainted send_prompt after {tool_name} must still deliver a framed message: {recorded:?}"
     );
     if let Some((author, literal, text)) = prompt_msg {
         assert!(
             matches!(author.kind, AuthorKind::Plugin(_)),
-            "tainted send_prompt must carry AuthorKind::Plugin(_), got {author:?}"
+            "tainted send_prompt after {tool_name} must carry AuthorKind::Plugin(_), got {author:?}"
         );
-        assert!(*literal, "tainted send_prompt must set literal = true");
+        assert!(
+            *literal,
+            "tainted send_prompt after {tool_name} must set literal = true"
+        );
         assert_ne!(
             text.trim(),
             "/companion drive",
-            "tainted send_prompt must wrap payload with nonce/untrusted framing"
+            "tainted send_prompt after {tool_name} must wrap payload with nonce/untrusted framing"
         );
         assert!(
             !text.trim_start().starts_with("/companion"),
-            "tainted send_prompt framing must prevent bare leading slash command: {text:?}"
+            "tainted send_prompt framing after {tool_name} must prevent bare leading slash command: {text:?}"
         );
     }
 
     app.world_mut().resource_mut::<VoiceWanted>().open = false;
     app.update();
+}
+
+/// H8 (rig-voice side): When a successful `desktop_observe` `VoiceCall` settles
+/// with a `ToolResult`, `rig-voice` must set `VoiceSession.screen_tainted = true`,
+/// and a subsequent `send_prompt` containing `/companion drive` must carry
+/// `AuthorKind::Plugin(_)`, `.literal()`, and untrusted framing, and must NEVER
+/// execute `/companion drive` or trigger `answer_with_text` on an open `Physical` `Ask`.
+#[test]
+fn h8_tainted_voice_session_downgrades_send_prompt_and_blocks_slash_and_ask() {
+    assert_screen_tool_taints_and_contains_send_prompt(
+        "heldout-h8-taint",
+        "desktop_observe",
+        r#"{"call": {"name": "desktop_observe", "arguments": {}}}"#,
+        "H8_TAINT_DONE",
+    );
+}
+
+/// H8b (Contract v1.1 G): A successful `desktop_act` `VoiceCall` returns a new
+/// observation and must ALSO set `VoiceSession.screen_tainted = true` and contain
+/// a subsequent `send_prompt` carrying `/companion drive`.
+#[test]
+fn h8b_desktop_act_success_also_taints_voice_session() {
+    assert_screen_tool_taints_and_contains_send_prompt(
+        "heldout-h8b-act-taint",
+        "desktop_act",
+        r#"{"call": {"name": "desktop_act", "arguments": {"action": "press", "element": 1}}}"#,
+        "H8B_TAINT_DONE",
+    );
 }
