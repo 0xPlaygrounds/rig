@@ -552,12 +552,14 @@ websocket-native-tls = ["websocket", "native-tls"]
 # A WebRTC peer connection as links (`rig-webrtc`): a data channel and an
 # audio track each way. Native-only; on wasm it adds nothing.
 webrtc = ["dep:rig-webrtc"]
+# No `rig-lancedb?/..` below: LanceDB's TLS features only turn on rig-core's,
+# which these turn on already, and naming them would put LanceDB in the
+# Cargo.lock of everyone who builds rig.
 rustls = [
   "rig-core/rustls",
   "rig-reqwest?/rustls",
   "rig-fastembed?/hf-hub-rustls-tls",
   "rig-helixdb?/rustls",
-  "rig-lancedb?/rig-rustls",
   "rig-milvus?/rustls",
   "rig-vectorize?/rustls",
 ]
@@ -566,7 +568,6 @@ native-tls = [
   "rig-reqwest?/native-tls",
   "rig-fastembed?/hf-hub-native-tls",
   "rig-helixdb?/native-tls",
-  "rig-lancedb?/rig-native-tls",
   "rig-milvus?/native-tls",
   "rig-vectorize?/native-tls",
 ]
