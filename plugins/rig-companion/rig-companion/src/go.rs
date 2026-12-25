@@ -106,6 +106,10 @@ fn focus(address: &str) -> Result<(), String> {
 }
 
 fn hyprctl(args: &[&str]) -> Result<String, String> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "asks the compositor one question and ends"
+    )]
     let output = Command::new("hyprctl")
         .args(args)
         .stdin(Stdio::null())
@@ -126,6 +130,10 @@ fn dispatch(lua: &str, classic: [&str; 2]) -> Result<(), String> {
 
 /// Starts a program that opens something and outlives this call.
 fn start(program: &str, what: &str) -> Result<(), String> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "what the user asked to open outlives the call, and is reaped below"
+    )]
     let mut child = Command::new(program)
         .arg(what)
         .stdin(Stdio::null())

@@ -629,6 +629,7 @@ fn a_reply_gets_one_act_unless_all_name_elements() {
     let run = |mode: &str, acts: [Value; 2]| {
         let mut desk = desk(DRIVE, Takeover::Evdev);
         lock(&desk.seat).elements = vec![element(1, "Search", false)];
+        lock(&desk.seat).focus = window("firefox", 1);
         desk.command(&format!("companion {mode}"));
         let obs = desk.observe();
         let acts = acts.map(|mut act| {
