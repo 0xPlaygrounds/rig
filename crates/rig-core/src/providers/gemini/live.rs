@@ -45,8 +45,8 @@ use crate::live::{
     Activity, AudioFormat, CallClosed, Caller, CommandId, CommandIds, CutSupport, ErrorClass,
     Floor, HistoryItem, InlineList, LiveCapabilities, LiveControl, LiveError, LiveEvent, LiveInput,
     LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSocket, OptBool,
-    OptObj, OptStr, OptU64, RawFrame, Replies, ReplyStatus, SetupError, Stop, Voice, VoiceId,
-    decode, encode_audio_frame, merged, parse_object, readable, send, send_mic_frame, text,
+    OptObj, OptStr, OptU64, RawFrame, Replies, ReplyStatus, SetupError, Stop, VoiceId, decode,
+    encode_audio_frame, merged, parse_object, readable, send, send_mic_frame, text,
     validate_extra_object, validate_tools,
 };
 #[cfg(test)]
@@ -923,6 +923,14 @@ impl LiveMachine for GeminiLive {
         }
     }
 
+    fn input_format(&self) -> AudioFormat {
+        AudioFormat::PCM_16K
+    }
+
+    fn output_format(&self) -> AudioFormat {
+        AudioFormat::PCM_24K
+    }
+
     fn validate_setup(&self) -> Result<(), SetupError> {
         validate_gemini_live_setup(&self.setup)?;
         if let Some(recovery) = self.phase.pending_recovery() {
@@ -1004,20 +1012,6 @@ fn validate_gemini_live_setup(setup: &LiveSetup) -> Result<(), SetupError> {
         }
     }
     Ok(())
-}
-
-impl Voice for GeminiLive {
-    fn validate(setup: &LiveSetup) -> Result<(), SetupError> {
-        validate_gemini_live_setup(setup)
-    }
-
-    fn input_format(&self) -> AudioFormat {
-        AudioFormat::PCM_16K
-    }
-
-    fn output_format(&self) -> AudioFormat {
-        AudioFormat::PCM_24K
-    }
 }
 
 impl Machine for GeminiLive {

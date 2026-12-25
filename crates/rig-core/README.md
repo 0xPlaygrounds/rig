@@ -376,7 +376,7 @@ text, cuts, tool results, and close via
 `LinkSession::media` / `LinkSession::control`) and reads `LiveEvent` (what was
 heard and said, a reply's audio as `AudioChunk`s placed in their reply, tool
 calls, command receipts, how each reply ended, the provider's errors). Each
-provider is one machine that, on a wire with audio in its events, implements `Voice`:
+provider is one `LiveMachine` (`LiveMachine<Link = LiveSocket>` for event-carried audio):
 `providers::openai::realtime::Realtime`, `providers::openai::gpt_live::GptLive`
 and `providers::gemini::live::GeminiLive`. A `LinkSession` runs a machine on a
 link; `link::socket::Sockets` opens one over a WebSocket backend, and the

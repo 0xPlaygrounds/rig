@@ -1330,7 +1330,11 @@ fn a_startup_language_joins_the_transcription_settings_and_raw_ones_may_not_race
         "input_language",
         "sb",
     );
-    assert_setup_err(GptLive::validate(&typed), "input_language", "gpt");
+    assert_setup_err(
+        GptLive::new(typed).validate_setup(),
+        "input_language",
+        "gpt",
+    );
     assert_setup_err(gem.validate_setup(), "input_language", "gemini");
     for s in [
         r#"{"audio":{"input":{"transcription":{"language":"de"}}}}"#,
@@ -1341,13 +1345,16 @@ fn a_startup_language_joins_the_transcription_settings_and_raw_ones_may_not_race
     ] {
         let extra = parse(s);
         let mut raw = setup_extra(extra.clone());
-        assert!(Realtime::validate(&raw).is_ok(), "{s}");
         if extra.pointer("/audio/input/transcription").is_some() {
             assert!(Realtime::new(raw.clone()).validate_setup().is_ok(), "{s}");
+        } else {
+            assert!(
+                Realtime::sideband(raw.clone()).validate_setup().is_ok(),
+                "{s}"
+            );
         }
         raw.input_language = Some(tag("fr"));
         assert_setup_err(Realtime::new(raw.clone()).validate_setup(), "extra", s);
-        assert_setup_err(Realtime::validate(&raw), "extra", s);
     }
 }
 

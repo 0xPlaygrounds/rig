@@ -1398,7 +1398,7 @@ fn pre_connect_validation_refuses_bad_setups_without_dialing() {
         (bad_voice.clone(), "voice", "marin"),
         (bad_tool, "tools", "bad"),
     ] {
-        assert_setup_err(GptLive::validate(&case), field, Some(val));
+        assert_setup_err(GptLive::new(case).validate_setup(), field, Some(val));
     }
     assert_eq!(
         GptLive::new(setup(false))
@@ -1507,7 +1507,7 @@ fn setup_validation_blocks_fail_open_extra_bypass_and_secret_leaks() {
 
     let mut untyped_tool = setup(false);
     untyped_tool.tools = vec![tool_def("enum_only", "missing type", json!({"enum": [1]}))];
-    assert_setup_err(GptLive::validate(&untyped_tool), "tools", None);
+    assert_setup_err(GptLive::new(untyped_tool).validate_setup(), "tools", None);
 
     for hist in [
         vec![HistoryItem::Backend(Value::Null)],
@@ -1542,7 +1542,8 @@ fn setup_validation_blocks_fail_open_extra_bypass_and_secret_leaks() {
     let secret = "sk-proj-1234567890abcdefghijklmnopqrstuvwxyz123456";
     let mut leaked_voice = setup(false);
     leaked_voice.voice = Some(VoiceId::custom(secret));
-    let rendered = GptLive::validate(&leaked_voice)
+    let rendered = GptLive::new(leaked_voice)
+        .validate_setup()
         .expect_err("voice error")
         .to_string();
     assert!(

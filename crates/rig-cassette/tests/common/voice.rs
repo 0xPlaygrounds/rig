@@ -1,7 +1,7 @@
 //! The voice cell every live provider records: a spoken question that gets a
 //! long answer, a second question spoken over that answer, one tool call,
 //! its result, the answer to it, and an orderly close. One driver runs it on
-//! any [`Voice`] machine; the microphone is a committed synthetic clip.
+//! any [`LiveMachine`] on a [`LiveSocket`]; the microphone is a committed synthetic clip.
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -17,10 +17,9 @@ use rig::completion::ToolDefinition;
 use rig::http_client::{NoBody, Request};
 use rig::kit::call::{Asked, Fact, Timeline};
 use rig::link::socket::Sockets;
-use rig::link::{Ordered, Protocol};
 use rig::live::{
-    CallEnd, LiveControl, LiveEvent, LiveLane, LiveMachine, LiveMedia, LiveSetup, LiveWire,
-    ReplyStatus, Voice,
+    CallEnd, LiveControl, LiveEvent, LiveMachine, LiveMedia, LiveSetup, LiveSocket, LiveWire,
+    ReplyStatus,
 };
 use rig::session::{Clock, LinkSession};
 use rig::ws_client::{ConnectOptions, Frame, WebSocket, WebSocketClientExt};
@@ -210,21 +209,14 @@ impl Told {
 /// `backend`: the links' own, or ones made wrong on purpose.
 pub async fn two_turns_a_cut_and_a_tool<M>(
     machine: M,
-    dial: <M::Link as Protocol>::Dial,
+    dial: Request<NoBody>,
     (links, backend): (&Links, impl WebSocketClientExt),
     (barge, cut_at_barge): (Step, bool),
     held: fn(&M) -> u64,
 ) -> Told
 where
-    M: Voice,
+    M: LiveMachine<Link = LiveSocket>,
     M::NativeControl: std::fmt::Debug,
-    M::Link: Protocol<
-            Dial = rig::http_client::Request<rig::http_client::NoBody>,
-            Up = String,
-            Down = String,
-            Lane = LiveLane,
-            Mode = Ordered,
-        >,
 {
     let clock = links.clone();
     let rate = machine.input_format().rate();

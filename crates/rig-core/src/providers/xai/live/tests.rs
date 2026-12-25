@@ -8,7 +8,7 @@ use super::*;
 use crate::live::tests::{Bench, audio};
 use crate::live::{
     AudioFormat, CutSupport, LanguageTag, LiveControl, LiveEvent, LiveMachine, LiveMedia,
-    LiveSocket, ReplyEndReason, ReplyStatus, Voice, VoiceId, encode,
+    LiveSocket, ReplyEndReason, ReplyStatus, VoiceId, encode,
 };
 use crate::providers::xai;
 

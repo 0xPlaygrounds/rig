@@ -218,7 +218,7 @@ pub struct LiveCapabilities {
     /// The microphone formats this machine on its wire can be configured
     /// with. Together with [`output_formats`](Self::output_formats) it does
     /// not promise that every pair is valid. The format a session uses is
-    /// [`Voice::input_format`](super::Voice::input_format) or the app's own
+    /// [`LiveMachine::input_format`](super::LiveMachine::input_format) or the app's own
     /// track setup.
     pub input_formats: Vec<AudioFormat>,
     /// The reply audio formats this machine on its wire can be configured

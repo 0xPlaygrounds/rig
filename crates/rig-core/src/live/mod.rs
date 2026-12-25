@@ -1,10 +1,9 @@
 //! The vocabulary of a live voice session: what an app asks ([`LiveInput`],
 //! split into high-frequency [`LiveMedia`] and [`LiveControl`] with a
 //! [`CommandId`]) and is told ([`LiveEvent`]), audio as chunks placed in the
-//! reply they belong to, and the setup every provider's machine reads. A
-//! provider's machine on a wire that carries audio in its events is a [`Voice`]:
-//! an app written against these types runs on any of them. This module names no
-//! provider.
+//! reply they belong to, and the setup every provider's machine reads. Each
+//! provider's machine implements [`LiveMachine`]: an app written against these
+//! types runs on any of them. This module names no provider.
 //!
 //! A machine is a pure [`Machine`]: a [`LinkSession`]
 //! runs it on a link. A [`LiveWire`] says where the audio travels:
@@ -722,6 +721,14 @@ pub trait LiveMachine:
     /// Capabilities declared by this machine.
     fn capabilities(&self) -> LiveCapabilities;
 
+    /// The format of the microphone audio this session takes. A machine whose
+    /// audio travels outside its events returns the format it was set up with.
+    fn input_format(&self) -> AudioFormat;
+
+    /// The format of the reply audio this session emits, with the same
+    /// exception as [`Self::input_format`].
+    fn output_format(&self) -> AudioFormat;
+
     /// Validate this machine's initial setup before opening a transport
     /// connection.
     ///
@@ -740,20 +747,6 @@ pub trait LiveMachine:
     /// Whether an outbound control JSON wire object is this machine's initial
     /// startup configuration frame (reported via [`LinkObservation::Startup`]).
     fn is_startup_wire_frame(obj: &serde_json::Map<String, Value>) -> bool;
-}
-
-/// A provider's live machine on a wire with audio in its events: any of
-/// them runs an app written against [`LiveInput`] and [`LiveEvent`].
-pub trait Voice: LiveMachine {
-    /// Validate `setup` for this provider before dialing.
-    ///
-    /// # Errors
-    /// Returns [`SetupError`] naming the offending field and value.
-    fn validate(setup: &LiveSetup) -> Result<(), SetupError>;
-    /// The format of the microphone audio this session takes.
-    fn input_format(&self) -> AudioFormat;
-    /// The format of the reply audio this session emits.
-    fn output_format(&self) -> AudioFormat;
 }
 
 impl<M: LiveMachine> LinkSession<M> {

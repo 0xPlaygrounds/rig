@@ -325,6 +325,14 @@ impl LiveMachine for Unattached {
         match *self {}
     }
 
+    fn input_format(&self) -> rig::live::AudioFormat {
+        match *self {}
+    }
+
+    fn output_format(&self) -> rig::live::AudioFormat {
+        match *self {}
+    }
+
     fn is_audio_wire_frame(_: &serde_json::Map<String, serde_json::Value>) -> bool {
         false
     }
