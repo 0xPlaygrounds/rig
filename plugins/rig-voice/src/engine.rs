@@ -194,7 +194,17 @@ impl Drop for Handle {
 
 /// Open a session on a thread of its own. `wake` is called after each [`Up`].
 pub fn spawn(config: Config, wake: impl Fn() + Send + 'static) -> std::io::Result<Handle> {
-    start(config, wake, None)
+    start(config, None, wake, None)
+}
+
+/// Like [`spawn`], but dials `base_url` in place of the provider's API root,
+/// such as a local fake of the provider in a test.
+pub fn spawn_at(
+    config: Config,
+    base_url: impl Into<String>,
+    wake: impl Fn() + Send + 'static,
+) -> std::io::Result<Handle> {
+    start(config, Some(base_url.into()), wake, None)
 }
 
 /// Like `spawn`, but drop the provider connection and devices at the deadline,
@@ -204,11 +214,12 @@ pub fn spawn_until(
     wake: impl Fn() + Send + 'static,
     deadline: Instant,
 ) -> std::io::Result<Handle> {
-    start(config, wake, Some(deadline))
+    start(config, None, wake, Some(deadline))
 }
 
 fn start(
     config: Config,
+    base_url: Option<String>,
     wake: impl Fn() + Send + 'static,
     deadline: Option<Instant>,
 ) -> std::io::Result<Handle> {
@@ -246,7 +257,7 @@ fn start(
                 }
                 (_, Ok(runtime)) => runtime.block_on(async {
                     let mut io = Io::open(&config)?;
-                    bounded(deadline, dial(&config, &mut io, &downs, &tell)).await
+                    bounded(deadline, dial(&config, base_url, &mut io, &downs, &tell)).await
                 }),
                 (_, Err(error)) => Err(error.to_string()),
             };
@@ -296,6 +307,7 @@ fn session_extra(provider: Provider, detection: Option<&serde_json::Map<String, 
 
 async fn dial(
     config: &Config,
+    base_url: Option<String>,
     io: &mut Io,
     downs: &Receiver<Down>,
     tell: &impl Fn(Up),
@@ -311,17 +323,26 @@ async fn dial(
     let text = |error: &dyn std::fmt::Display| error.to_string();
     match config.provider {
         Provider::OpenAi => {
-            let provider = OpenAIConfig::new(config.key.clone());
+            let mut provider = OpenAIConfig::new(config.key.clone());
+            if let Some(url) = base_url {
+                provider = provider.with_base_url(url);
+            }
             let dial = provider.realtime_socket(&config.model).map_err(|e| text(&e))?;
             converse(Realtime::new(setup), dial, config, io, downs, tell).await
         }
         Provider::Gemini => {
-            let dial = GeminiConfig::new(config.key.clone()).live_socket();
-            let dial = dial.map_err(|e| text(&e))?;
+            let mut provider = GeminiConfig::new(config.key.clone());
+            if let Some(url) = base_url {
+                provider = provider.with_base_url(url);
+            }
+            let dial = provider.live_socket().map_err(|e| text(&e))?;
             converse(GeminiLive::new(setup), dial, config, io, downs, tell).await
         }
         Provider::Xai => {
-            let provider = OpenAIConfig::with_key(&xai::DIALECT, config.key.clone());
+            let mut provider = OpenAIConfig::with_key(&xai::DIALECT, config.key.clone());
+            if let Some(url) = base_url {
+                provider = provider.with_base_url(url);
+            }
             let dial = xai::live::socket(&provider, &config.model).map_err(|e| text(&e))?;
             converse(xai::live::new(setup), dial, config, io, downs, tell).await
         }
