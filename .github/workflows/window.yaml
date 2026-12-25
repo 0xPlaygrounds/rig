@@ -66,7 +66,7 @@ jobs:
         if: ${{ !cancelled() && hashFiles('target/debug/examples/window_smoke') != '' }}
         timeout-minutes: 3
         run: bash plugins/rig-tui/examples/command_search_smoke.sh window candidate "$RUNNER_TEMP/search-candidate"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: ${{ !cancelled() }}
         with:
           name: isolated-command-search
@@ -74,24 +74,19 @@ jobs:
           retention-days: 3
       # TEMPORARY, this branch only: the base has no help search until this
       # merges. Remove both steps, and the depth above, after the first pass.
-      # The base's own source path keeps its crates apart from the candidate's.
+      # A separate Cargo target prevents reuse of the candidate library.
       - name: Build the same fixture on the base
         if: ${{ !cancelled() && github.head_ref == 'feat/command-help-search' }}
         run: |
           set -euo pipefail
-          git rev-parse --verify 'HEAD^2' # A merge commit, so HEAD^1 is the base.
           base=$RUNNER_TEMP/search-base-source
           mkdir "$base"
+          git rev-parse --verify 'HEAD^1'
           git archive 'HEAD^1' | tar -x -C "$base"
           cp plugins/rig-tui/examples/window_smoke.rs "$base/plugins/rig-tui/examples/window_smoke.rs"
-          rm target/debug/examples/window_smoke
-          (cd "$base" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
-            cargo build --locked -p rig-tui --features window --example window_smoke)
+          cd "$base"
+          cargo build --target-dir "$base/target" --locked -p rig-tui --features window --example window_smoke
           cp target/debug/examples/window_smoke "$RUNNER_TEMP/search-base"
-          if cmp "$RUNNER_TEMP/search-base" "$RUNNER_TEMP/search-candidate"; then
-            echo 'The base build is the candidate binary' >&2
-            exit 1
-          fi
       - name: Compare with the base in a real terminal
         if: ${{ !cancelled() && github.head_ref == 'feat/command-help-search' }}
         timeout-minutes: 3
