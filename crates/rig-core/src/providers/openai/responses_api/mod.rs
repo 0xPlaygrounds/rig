@@ -122,6 +122,7 @@ fn input(
         };
     }
     let ids = WireIds::for_target(history, target, model);
+    let responses = &target.provider.dialect.quirks.responses;
     // Leading instructions, if lifted, have no earlier input to mark.
     // When all instructions lift, a later one must be skipped as well.
     let all = placement == SystemInstructionsPlacement::AllInstructions;
