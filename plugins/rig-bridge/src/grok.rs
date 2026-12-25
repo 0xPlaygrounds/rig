@@ -82,6 +82,7 @@ mcpInheritance: none\n\
 const META_TOOLS: &[&str] = &["search_tool", "use_tool"];
 
 /// Grok Build.
+#[derive(Clone, Copy)]
 pub(crate) struct Grok;
 
 /// Where the user's Grok sign-in file lives.
@@ -93,9 +94,8 @@ pub(crate) fn signed_in() -> Option<PathBuf> {
 }
 
 impl Agent for Grok {
-    fn name(&self) -> &'static str {
-        "grok"
-    }
+    const NAME: &'static str = "grok";
+    const LOGIN_HINT: &'static str = "grok login";
 
     fn prepare(&self, command: &mut Command, opening: &Opening) -> Result<(), String> {
         // Where the user's sign-in is, before the home is replaced.
@@ -134,8 +134,8 @@ impl Agent for Grok {
         Ok(())
     }
 
-    fn session_meta(&self, _initialized: &Value, system: &str) -> Option<Value> {
-        Some(json!({ "systemPromptOverride": system }))
+    fn session_meta(&self, system: &str) -> Value {
+        json!({ "systemPromptOverride": system })
     }
 
     fn choose(
@@ -241,11 +241,7 @@ impl Agent for Grok {
             .map(str::to_owned)
     }
 
-    fn login_hint(&self) -> &'static str {
-        "grok login"
-    }
-
-    fn note(&self, project: Option<&Path>) -> String {
+    fn model_note(&self, project: Option<&Path>) -> String {
         let how = ", found with `search_tool` and called with `use_tool`";
         crate::harness::note(&format!("{SERVER}__read"), how, Some(project))
     }

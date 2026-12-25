@@ -1479,7 +1479,7 @@ async fn projecting_a_cold_refusal_does_not_consume_a_warm_session() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cold_opening_respects_harness_opening_prompt_bytes_cap() {
-    let antigravity = crate::acp::Acp(Arc::new(crate::antigravity::Antigravity));
+    let antigravity = crate::antigravity::Antigravity;
     assert_eq!(
         antigravity.opening_prompt_bytes(),
         Some(crate::antigravity::OPENING_PROMPT_BYTES)

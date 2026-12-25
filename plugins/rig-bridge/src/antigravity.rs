@@ -44,6 +44,7 @@ const TOOL_TIMEOUT_SECS: u64 = 86_400;
 pub(crate) const OPENING_PROMPT_BYTES: usize = 160_000;
 
 /// Antigravity.
+#[derive(Clone, Copy)]
 pub(crate) struct Antigravity;
 
 /// The agent definition: the system prompt under a header that turns
@@ -80,9 +81,23 @@ pub(crate) fn signed_in() -> Option<PathBuf> {
 }
 
 impl Agent for Antigravity {
-    fn name(&self) -> &'static str {
-        "antigravity"
-    }
+    const NAME: &'static str = "antigravity";
+    const LOGIN_HINT: &'static str = "agy";
+
+    /// The agent definition names each tool as the program starts.
+    const RELISTS: bool = false;
+
+    /// A session keeps the tools of the agent definition it was made with:
+    /// started again under another, its model reaches a new tool only
+    /// through `call_mcp_tool`, which is not Rig's to allow.
+    const RETOOLS_SAVED: bool = false;
+
+    /// The server is in the settings directory's MCP file, where its tool
+    /// timeout can be set.
+    const SERVES_IN_SESSION: bool = false;
+
+    const INPUT_LEAVES_OUT_CACHE: bool = true;
+    const MAX_OPENING_BYTES: Option<usize> = Some(OPENING_PROMPT_BYTES);
 
     fn prepare(&self, command: &mut Command, opening: &Opening) -> Result<(), String> {
         let settings = settings(opening);
@@ -120,40 +135,18 @@ impl Agent for Antigravity {
         Ok(())
     }
 
-    /// The agent definition is the system prompt.
-    fn session_meta(&self, _: &Value, _: &str) -> Option<Value> {
-        Some(json!({}))
+    /// The agent definition file carries Rig's system prompt.
+    fn session_meta(&self, _: &str) -> Value {
+        json!({})
     }
 
-    fn login_hint(&self) -> &'static str {
-        "agy"
-    }
-
-    fn note(&self, _: Option<&Path>) -> String {
+    fn model_note(&self, _: Option<&Path>) -> String {
         crate::harness::note(&format!("mcp_{SERVER}_read"), "", None)
-    }
-
-    /// The agent definition names each tool as the program starts.
-    fn relists(&self) -> bool {
-        false
-    }
-
-    /// A session keeps the tools of the agent definition it was made with:
-    /// started again under another, its model reaches a new tool only
-    /// through `call_mcp_tool`, which is not Rig's to allow.
-    fn retools_saved(&self) -> bool {
-        false
     }
 
     fn is_rig_tool(&self, tool_call: &Value, _: Option<&str>) -> bool {
         let name = tool_call.get("name").and_then(Value::as_str);
         name.is_some_and(|name| name.starts_with(&format!("mcp_{SERVER}_")))
-    }
-
-    /// The server is in the settings directory's MCP file, where its tool
-    /// timeout can be set.
-    fn serves_in_session(&self) -> bool {
-        false
     }
 
     /// The program runs its default agent, silently, when it cannot load
@@ -166,14 +159,6 @@ impl Agent for Antigravity {
                 "its log, which says which agent it runs, is missing: {why}"
             )),
         }
-    }
-
-    fn input_leaves_out_cache(&self) -> bool {
-        true
-    }
-
-    fn opening_prompt_bytes(&self) -> Option<usize> {
-        Some(OPENING_PROMPT_BYTES)
     }
 
     /// From 1.5.0 the program takes the next prompt while it answers one,

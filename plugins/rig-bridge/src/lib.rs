@@ -75,7 +75,6 @@ mod plugin {
     use tokio::sync::mpsc;
 
     use crate::BridgePlugin;
-    use crate::acp::Acp;
     use crate::commands::{BridgeHandle, HarnessEntry};
     use crate::harness::{Harness, Listed, Vendor, listed_reasoning, run_cli_probe};
     use crate::session::{Bridge, Model};
@@ -222,13 +221,13 @@ mod plugin {
                     prepare(
                         Vendor::GrokBuild,
                         settings.grok,
-                        Arc::new(Acp(Arc::new(crate::grok::Grok))),
+                        Arc::new(crate::grok::Grok),
                         listed(crate::grok::models(&grok_out)),
                     ),
                     prepare(
                         Vendor::Antigravity,
                         settings.antigravity,
-                        Arc::new(Acp(Arc::new(crate::antigravity::Antigravity))),
+                        Arc::new(crate::antigravity::Antigravity),
                         agy_models,
                     ),
                     match crate::codex::Codex::new(&codex_out) {
@@ -246,7 +245,7 @@ mod plugin {
                     prepare(
                         Vendor::Copilot,
                         settings.copilot,
-                        Arc::new(Acp(Arc::new(crate::copilot::Copilot))),
+                        Arc::new(crate::copilot::Copilot),
                         copilot_models,
                     ),
                 ];
