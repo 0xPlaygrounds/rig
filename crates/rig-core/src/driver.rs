@@ -34,10 +34,8 @@ use crate::link::{
 use crate::session::{Clock, Input, Machine, Tx};
 use crate::streaming::{Item, Streamed};
 use crate::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend, WasmCompatSync};
-use crate::wire::document::Reassemble;
-use crate::wire::reply::Note;
 use crate::wire::{
-    Call, Capabilities, Decoder, Descriptor, Flow, Mode, Operation, Out, State, Wire, WireEvent,
+    Call, Capabilities, Descriptor, Flow, Mode, Operation, Out, Reader, State, Wire, WireEvent,
 };
 use std::marker::PhantomData;
 
@@ -582,7 +580,7 @@ impl<F: WasmCompatSend + 'static, U: WasmCompatSend + 'static, L: Lane, M: LinkM
     }
 
     /// The whole reply as one document: the response's `raw`. A reply
-    /// with one is not fed to the wire's reassembler.
+    /// with one is not rebuilt from its events.
     pub fn with_document(mut self, document: serde_json::Value) -> Self {
         self.meta.document = Some(document);
         self
@@ -673,20 +671,13 @@ where
     }
 }
 
-/// One reply's machine: it classifies each frame, decodes it into the
-/// step's writer and ends at the provider's end. When the transport reported
-/// no whole document, the reassembler sees every known event before the
-/// decoder decodes it, and what it rebuilds, unless that is null, is the
-/// reply's `raw` however the reply ends. A call, a relay and frames already in hand all run on it.
-pub(crate) struct Reply<Op: Operation, F, D, R> {
+/// One reply's machine: its reader decodes each frame into the step's writer,
+/// and it ends at the provider's end. What the reader rebuilt of a reply whose
+/// transport reported no whole document, unless that is null, is the reply's
+/// `raw` however the reply ends. A call, a relay and frames already in hand all run on it.
+pub(crate) struct Reply<Op: Operation, F> {
     pub(crate) state: State<Op>,
-    /// Builds them once the link opened, told whether as a whole document: a whole one needs no reassembler.
-    #[cfg(not(target_family = "wasm"))]
-    make: Option<Box<dyn FnOnce(bool) -> (Option<R>, Option<D>) + Send + Sync>>,
-    #[cfg(target_family = "wasm")]
-    make: Option<Box<dyn FnOnce(bool) -> (Option<R>, Option<D>)>>,
-    pub(crate) decoder: Option<D>,
-    pub(crate) reassembler: Option<R>,
+    pub(crate) reader: Option<Reader<Op, F>>,
     /// What the transport reported, for a unary reply's failure: `None` for a stream.
     pub(crate) http: Option<(Option<http::StatusCode>, Option<http::HeaderMap>)>,
     /// How long the reply may send no frame, and when the last one came.
@@ -695,33 +686,24 @@ pub(crate) struct Reply<Op: Operation, F, D, R> {
     /// How long the caller may wait for an item.
     pub(crate) output: Option<Duration>,
     provisional: Option<Arc<Mutex<Option<Box<ProviderError>>>>>,
-    frame: std::marker::PhantomData<fn(F)>,
 }
 
-impl<Op: Operation, F, D, R> Reply<Op, F, D, R> {
-    fn with_state(
-        mut state: State<Op>,
-        decoder: Option<D>,
-        reassembler: Option<R>,
-        started_at: Duration,
-    ) -> Self {
-        state.waiting_since = started_at;
+impl<Op: Operation, F> Reply<Op, F> {
+    /// A streamed reply that begins at the session's zero.
+    pub(crate) fn new(fold: Op::Fold, reader: Reader<Op, F>) -> Self {
         Self {
-            state,
-            make: None,
-            decoder,
-            reassembler,
+            state: State::new(fold),
+            reader: Some(reader),
             http: None,
             idle: None,
-            last_frame: started_at,
+            last_frame: Duration::ZERO,
             output: None,
             provisional: None,
-            frame: std::marker::PhantomData,
         }
     }
 
     /// When each wait of the reply runs out, and how long it is.
-    fn waits(&self) -> impl Iterator<Item = (Duration, Duration)> + use<Op, F, D, R> {
+    fn waits(&self) -> impl Iterator<Item = (Duration, Duration)> + use<Op, F> {
         let waits = [
             (self.last_frame, self.idle),
             (self.state.waiting_since, self.output),
@@ -731,17 +713,10 @@ impl<Op: Operation, F, D, R> Reply<Op, F, D, R> {
     }
 }
 
-impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassemble<D::Event>>
-    Reply<Op, F, D, R>
-{
-    /// A streamed reply with a decoder and a reassembler already built.
-    pub(crate) fn new(fold: Op::Fold, decoder: D, reassembler: Option<R>) -> Self {
-        Self::with_state(State::new(fold), Some(decoder), reassembler, Duration::ZERO)
-    }
-
+impl<Op: Operation, F: WasmCompatSend + 'static> Reply<Op, F> {
     /// Step with `frames` already in hand, then with the link's end, up to
     /// the step that ends the reply, and fold it as a stream does. `raw` is the reply's whole document
-    /// as a transport reports it; `Null` lets the reassembler's stand.
+    /// as a transport reports it; `Null` lets the reader's stand.
     fn feed(
         mut self,
         frames: impl IntoIterator<Item = F>,
@@ -781,9 +756,7 @@ impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassembl
     }
 }
 
-impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassemble<D::Event>> Machine
-    for Reply<Op, F, D, R>
-{
+impl<Op: Operation, F: WasmCompatSend + 'static> Machine for Reply<Op, F> {
     type Link = Downlink<F>;
     type Command = Infallible;
     type Event = Result<Item<Op::Event>, ProviderError>;
@@ -797,48 +770,28 @@ impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassembl
         // The wait that ran out first.
         let overdue = self.waits().filter(|(due, _)| now >= *due).min();
         let (state, items) = (&mut self.state, &mut out.events);
-        // A link sends nothing before it opens, when the decoder is built.
-        let decoder = self.decoder.as_mut().ok_or(ProviderError::Truncated);
+        // A reply that failed has no reader.
+        let reader = self.reader.as_mut().ok_or(ProviderError::Truncated);
         let flow = match input {
             Input::Opened(meta) => {
                 state.request_id = meta.request_id;
                 state.status = meta.status.map(|status| status.as_u16());
                 state.route = meta.route.unwrap_or_default();
-                let whole = meta.document.is_some();
+                // A reply that came whole is its own document.
                 if let Some(document) = meta.document {
                     state.set_whole(document);
                 }
                 self.http = self.http.take().map(|_| (meta.status, meta.headers));
-                if let Some(make) = self.make.take() {
-                    (self.reassembler, self.decoder) = make(whole);
-                }
-                // A reply that came whole is its own document.
-                self.reassembler.take_if(|_| whole);
                 return Ok(ControlFlow::Continue(()));
             }
             Input::Frame(Sole, frame) => {
                 // Only a frame restarts the wait: opening the reply and its first frame share one.
                 self.last_frame = now;
                 self.provisional = None;
-                let decoder = decoder?;
-                match decoder.classify(frame) {
-                    WireEvent::Known(event) => {
-                        if let Some(reassembler) = &mut self.reassembler {
-                            reassembler.absorb(&event);
-                        }
-                        decoder.decode(event, Out::new(state, items))
-                    }
-                    WireEvent::Unknown { event_type, value } => {
-                        let size = crate::json_utils::json_len(&value);
-                        state.notes.push(Note::Unmodeled(event_type, size));
-                        items.push_back(Ok(Item::Unknown(value)));
-                        Ok(Flow::More)
-                    }
-                    WireEvent::Corrupt(error) => Err(error.into()),
-                }
+                reader?.0.read(frame, Out::new(state, items))
             }
             // A decoder that saw the provider's end may end the reply here.
-            Input::Closed(_) => match decoder?.eof(Out::new(state, items)) {
+            Input::Closed(_) => match reader?.0.eof(Out::new(state, items)) {
                 Ok(Flow::More) => Err(ProviderError::Truncated),
                 ended => ended,
             },
@@ -863,12 +816,12 @@ impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassembl
         if matches!(flow, Ok(Flow::More)) {
             return Ok(ControlFlow::Continue(()));
         }
-        // The reassembler's document is the reply's `raw`. Only a failure drops the decoder here.
-        let rebuilt = self.reassembler.take().map(|document| document.finish());
+        // Only a failure drops the reader here.
+        let rebuilt = self.reader.as_mut().and_then(|reader| reader.0.finish());
         if let Some(document) = rebuilt.filter(|document| !document.is_null()) {
             state.record_raw(document);
         }
-        (self.make, self.decoder) = (None, self.decoder.take().filter(|_| flow.is_ok()));
+        self.reader.take_if(|_| flow.is_err());
         // A unary reply's failure carries what the transport reported.
         let (code, head) = self.http.take().unwrap_or_default();
         let ended = flow.map(|_| ControlFlow::Break(()));
@@ -925,7 +878,7 @@ pub(crate) fn settle<Op: Operation>(
 
 /// [`decode_reply`](crate::wire::decode_reply), with `raw` the reply's
 /// whole document as a transport reports it (`Null` for none, so the
-/// reassembler's stands), for tests that state what the transport read.
+/// reader's stands), for tests that state what the transport read.
 pub(crate) fn decode_reply<W: Wire>(
     wire: &W,
     request: &<W::Op as Operation>::Request,
@@ -935,7 +888,7 @@ pub(crate) fn decode_reply<W: Wire>(
 ) -> Result<<W::Op as Operation>::Response, ProviderError> {
     let describe = wire.describe();
     let fold = <W::Op as Operation>::fold(request, &mut Call::new(&describe, mode));
-    let reply = Reply::new(fold, wire.decoder(), Some(wire.reassembler()));
+    let reply = Reply::new(fold, wire.decoder());
     reply.feed(frames, describe.name, raw, None)
 }
 
@@ -957,11 +910,8 @@ where
 
     let describe = wire.describe();
     let fold = crate::operation::ReplyFold::relayed(describe.name);
-    let decoded = Reply::new(fold, wire.decoder(), Some(wire.reassembler())).decode(
-        frames,
-        describe.name,
-        serde_json::Value::Null,
-    );
+    let decoded =
+        Reply::new(fold, wire.decoder()).decode(frames, describe.name, serde_json::Value::Null);
     // An error that ended the reply is already its last item.
     let response = decoded.outcome.ok();
     let origin = response
@@ -1031,25 +981,18 @@ pub(crate) use decode_events;
 
 /// Decode `frames` through `decoder`, classifier included, as one
 /// completion reply from `provider`: what the driver does with frames it
-/// read. A reassembler, when given, sees each known event first and its
-/// document is the reply's `raw`.
+/// read. The reply's `raw` is the document `document` makes, when given.
 #[cfg(test)]
 macro_rules! feed_frames {
-    ($decoder:expr, $provider:expr, $frames:expr) => {
-        $crate::driver::feed_frames!(
-            $decoder,
-            $crate::wire::document::Unreassembled,
-            $provider,
-            $frames
-        )
+    (@ $reader:expr, $provider:expr, $frames:expr) => {
+        $crate::driver::Reply::new($crate::operation::ReplyFold::relayed($provider), $reader)
+            .decode($frames, $provider, serde_json::Value::Null)
     };
-    ($decoder:expr, $reassembler:expr, $provider:expr, $frames:expr) => {
-        $crate::driver::Reply::new(
-            $crate::operation::ReplyFold::relayed($provider),
-            $decoder,
-            Some($reassembler),
-        )
-        .decode($frames, $provider, serde_json::Value::Null)
+    ($decoder:expr, $provider:expr, $frames:expr) => {
+        $crate::driver::feed_frames!(@ $crate::wire::Reader::undocumented($decoder), $provider, $frames)
+    };
+    ($decoder:expr, $document:expr, $provider:expr, $frames:expr) => {
+        $crate::driver::feed_frames!(@ $crate::wire::Reader::new($decoder, $document), $provider, $frames)
     };
 }
 #[cfg(test)]

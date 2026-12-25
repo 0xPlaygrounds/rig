@@ -173,8 +173,6 @@ fn part_into(
     parts.push(part);
 }
 
-impl crate::wire::document::Serves<crate::operation::Completion> for GenerateContentResponse {}
-
 /// Each chunk in REST JSON; the document is `Null` when there were none.
 impl Reassemble<GenerateContentChunk> for GenerateContentResponse {
     fn absorb(&mut self, GenerateContentChunk(chunk): &GenerateContentChunk) {

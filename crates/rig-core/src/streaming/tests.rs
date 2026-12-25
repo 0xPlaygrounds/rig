@@ -3,17 +3,14 @@ use crate::Model;
 use crate::driver::Reply;
 use crate::session::LinkSession;
 use crate::test_utils::MockStreamEvent;
-use crate::wire::{Decoder, document::Reassemble};
 use futures::{FutureExt, StreamExt};
 use web_time::Instant;
 
 // These tests drive a session directly. Production attempts own their policy clock.
-impl<Op, F, D, R> Reading<Op> for (LinkSession<Reply<Op, F, D, R>>, Option<Instant>)
+impl<Op, F> Reading<Op> for (LinkSession<Reply<Op, F>>, Option<Instant>)
 where
     Op: Operation,
     F: WasmCompatSend + 'static,
-    D: Decoder<Op, F> + WasmCompatSend,
-    R: Reassemble<D::Event>,
 {
     fn poll_turn(&mut self, cx: &mut Context<'_>) -> Poll<Result<ControlFlow<()>, ProviderError>> {
         self.0
@@ -34,7 +31,7 @@ where
     fn abort(&mut self) {
         self.0.abort();
         self.0.tx.events.clear();
-        (self.0.machine.decoder, self.0.machine.reassembler) = (None, None);
+        self.0.machine.reader = None;
     }
 
     fn into_state(self: Box<Self>) -> (State<Op>, Option<Duration>) {
@@ -83,11 +80,11 @@ fn items_behind_an_error_are_dropped_with_it() {
     use crate::driver::{Opened, Opening};
     use crate::providers::anthropic::streaming::MessagesDecoder;
     use crate::providers::anthropic::wire::Quirks;
-    use crate::wire::document::Unreassembled;
+    use crate::wire::Reader;
 
     let decoder = MessagesDecoder::new(Quirks::anthropic());
     let fold = ReplyFold::relayed("anthropic");
-    let reply = Reply::new(fold, decoder, None::<Unreassembled>);
+    let reply = Reply::new(fold, Reader::undocumented(decoder));
     let opening = Opening::ready(Opened::new(futures::stream::pending()));
     let mut reading = LinkSession::new(reply, opening);
     reading
@@ -226,7 +223,7 @@ async fn anthropic_partial_usage_reaches_the_relay_before_content() {
     use crate::driver::{Opened, Opening};
     use crate::providers::anthropic::streaming::MessagesDecoder;
     use crate::providers::anthropic::wire::Quirks;
-    use crate::wire::{WireFrame, document::Unreassembled};
+    use crate::wire::{Reader, WireFrame};
 
     let frames = [
         serde_json::json!({"type": "message_start", "message": {
@@ -240,7 +237,7 @@ async fn anthropic_partial_usage_reaches_the_relay_before_content() {
     let frames = futures::stream::iter(frames).chain(futures::stream::pending());
     let decoder = MessagesDecoder::new(Quirks::anthropic());
     let fold = ReplyFold::relayed("anthropic");
-    let reply = Reply::new(fold, decoder, None::<Unreassembled>);
+    let reply = Reply::new(fold, Reader::undocumented(decoder));
     let reading = crate::session::LinkSession::new(reply, Opening::ready(Opened::new(frames)));
     let stream = Streamed::<Completion>::new(
         Box::new((reading, None)),

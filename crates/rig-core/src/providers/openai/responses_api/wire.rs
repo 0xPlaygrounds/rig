@@ -13,7 +13,7 @@ use crate::operation::Completion;
 pub(crate) use crate::providers::openai::wire::ResponsesContract;
 use crate::providers::openai::wire::route::completion_descriptor;
 use crate::providers::openai::wire::{Dialect, OpenAIConfig, Route};
-use crate::wire::{Descriptor, Encoded, Mode, Wire};
+use crate::wire::{Descriptor, Encoded, Mode, Reader, Wire};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -134,8 +134,6 @@ impl Wire for Responses {
     type Op = Completion;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Decoder = ResponsesDecoder;
-    type Reassembler = super::streaming::document::Response;
 
     /// The xAI contract does not compose native structured output with tools.
     fn describe(&self) -> Descriptor<'_> {
@@ -171,8 +169,11 @@ impl Wire for Responses {
         })
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        ResponsesDecoder::new()
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::new(
+            ResponsesDecoder::new(),
+            super::streaming::document::Response::default,
+        )
     }
 }
 

@@ -4,7 +4,8 @@ use rig::driver::Model;
 use rig::error::EncodeError;
 use rig::operation::Whole;
 use rig::wire::{
-    Body, Call, Descriptor, Encoded, Framing, Free, Json, Mode, Operation, Secret, Wire, WireFrame,
+    Body, Call, Descriptor, Encoded, Framing, Free, Json, Mode, Operation, Reader, Secret, Wire,
+    WireFrame,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -69,9 +70,6 @@ impl Wire for Jev {
     type Op = Evaluation;
     type Payload = Encoded;
     type Frame = WireFrame;
-    // One JSON document in, the reply's end out, the document kept as `raw`.
-    type Decoder = Json;
-    type Reassembler = rig::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new("typesafeai")
@@ -90,8 +88,9 @@ impl Wire for Jev {
             .with_request_id_header(Some("x-typesafe-request-id")))
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        Json
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        // One JSON document in, the reply's end out, the document kept as `raw`.
+        Reader::free(Json)
     }
 }
 

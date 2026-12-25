@@ -31,7 +31,9 @@ use crate::providers::internal::wire_ids::WireIds;
 use crate::providers::internal::{object, set_fields};
 use crate::providers::openai::stated;
 use crate::wire::reply::Note;
-use crate::wire::{Decoder, Descriptor, Encoded, Flow, Mode, Out, Wire, WireEvent, WireFrame};
+use crate::wire::{
+    Decoder, Descriptor, Encoded, Flow, Mode, Out, Reader, Wire, WireEvent, WireFrame,
+};
 use finish::{envelope_message, finish_reason, native_finish_reason, provider_error_envelope};
 
 use super::dto::merge_fields;
@@ -690,8 +692,6 @@ impl Wire for Chat {
     type Op = crate::operation::Completion;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Decoder = ChatDecoder;
-    type Reassembler = document::ChatCompletion;
 
     /// Format deferral permits tool composition; dialects without schema
     /// support require the agent's tool-mode enforcement instead.
@@ -748,8 +748,11 @@ impl Wire for Chat {
         self.provider.completion_post(builder, body, mode)
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        ChatDecoder::new(self.provider.dialect.quirks)
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::new(
+            ChatDecoder::new(self.provider.dialect.quirks),
+            document::ChatCompletion::default,
+        )
     }
 }
 
@@ -1118,7 +1121,8 @@ pub struct ChatDecoder {
 }
 
 impl ChatDecoder {
-    fn new(quirks: Quirks) -> Self {
+    /// A decoder for one reply of a dialect with `quirks`.
+    pub fn new(quirks: Quirks) -> Self {
         Self {
             quirks,
             ..Self::default()

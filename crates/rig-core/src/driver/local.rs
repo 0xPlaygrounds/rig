@@ -28,7 +28,7 @@ use std::marker::PhantomData;
 use crate::error::{EncodeError, ProviderError};
 use crate::streaming::UnknownPayload;
 use crate::wire::{
-    Capabilities, Decoder, Descriptor, Flow, Free, Mode, Operation, Out, Wire, WireEvent,
+    Capabilities, Decoder, Descriptor, Flow, Free, Mode, Operation, Out, Reader, Wire, WireEvent,
 };
 
 /// A wire whose payload is the request and whose frames are the reply's
@@ -105,8 +105,6 @@ impl<Op: Operation<Emit = Free>> Wire for Local<Op> {
     type Op = Op;
     type Payload = Op::Request;
     type Frame = Step<Op>;
-    type Decoder = Steps;
-    type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(&self.name)
@@ -118,8 +116,8 @@ impl<Op: Operation<Emit = Free>> Wire for Local<Op> {
         Ok(request)
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        Steps
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(Steps)
     }
 }
 

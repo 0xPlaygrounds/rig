@@ -27,8 +27,8 @@ use crate::operation::Whole;
 use crate::providers::openai::OpenAI;
 use crate::providers::openai::wire::OpenAIConfig;
 use crate::wire::{
-    Body, Call, Decoder, Descriptor, Encoded, Flow, Free, Mode, Operation, Out, Wire, WireEvent,
-    WireFrame,
+    Body, Call, Decoder, Descriptor, Encoded, Flow, Free, Mode, Operation, Out, Reader, Wire,
+    WireEvent, WireFrame,
 };
 
 const FILES_UPLOAD_PATH: &str = "/files/upload";
@@ -254,7 +254,7 @@ impl VoiceClones {
 }
 
 impl Wire for VoiceClones {
-    crate::wire::unreassembled!(VoiceCloning, VoiceClonesDecoder);
+    crate::wire::http_wire!(VoiceCloning);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(self.provider.dialect.name)
@@ -301,8 +301,8 @@ impl Wire for VoiceClones {
         }
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        VoiceClonesDecoder
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(VoiceClonesDecoder)
     }
 }
 

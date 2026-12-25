@@ -32,8 +32,8 @@ use crate::json_utils::Lenient;
 use crate::operation::Whole;
 use crate::providers::internal::wire::{classify_or, classify_untyped_line};
 use crate::wire::{
-    Body, Call, Decoder, Descriptor, Encoded, Flow, Framing, Free, Mode, Operation, Out, Wire,
-    WireEvent, WireFrame,
+    Body, Call, Decoder, Descriptor, Encoded, Flow, Framing, Free, Mode, Operation, Out, Reader,
+    Wire, WireEvent, WireFrame,
 };
 
 /// The `cachedContents` collection path.
@@ -419,7 +419,7 @@ pub fn with_cached_content(
 }
 
 impl Wire for CachedContents {
-    crate::wire::unreassembled!(ContextCache, CachedContentsDecoder);
+    crate::wire::http_wire!(ContextCache);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(super::PROVIDER_NAME)
@@ -458,8 +458,8 @@ impl Wire for CachedContents {
         Ok(Encoded::new(request, Framing::Whole))
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        CachedContentsDecoder
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(CachedContentsDecoder)
     }
 }
 

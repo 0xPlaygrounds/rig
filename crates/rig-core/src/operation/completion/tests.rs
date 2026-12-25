@@ -1500,10 +1500,13 @@ fn native_anthropic_stream_pricing_uses_the_reassembled_cache_split() {
             "claude-opus-5-5",
         );
         let decoder = MessagesDecoder::new(crate::providers::anthropic::wire::Quirks::anthropic());
-        let reassembler = Some(document::Message::default());
+        let reader = crate::wire::Reader::new(decoder, document::Message::default);
         let frames = frames.map(|frame| WireFrame::Text(frame.to_string()));
-        let decoded = crate::driver::Reply::new(ReplyFold::new(origin), decoder, reassembler)
-            .decode(frames, "anthropic", serde_json::Value::Null);
+        let decoded = crate::driver::Reply::new(ReplyFold::new(origin), reader).decode(
+            frames,
+            "anthropic",
+            serde_json::Value::Null,
+        );
         let response = response(decoded);
         assert!(
             response

@@ -28,7 +28,7 @@ use rig_core::providers::gemini::completion as rest;
 use rig_core::providers::gemini::streaming::document::GenerateContentResponse as Document;
 use rig_core::providers::gemini::streaming::{GenerateContentChunk, GenerateContentDecoder};
 use rig_core::telemetry::GenAiOperation;
-use rig_core::wire::{Descriptor, Mode, Wire};
+use rig_core::wire::{Descriptor, Mode, Reader, Wire};
 use serde_json::Value;
 
 use super::GeminiGrpc;
@@ -67,8 +67,6 @@ impl Wire for GenerateContent {
     /// Each reply's REST chunk, transcoded once by the transport
     /// ([`rest_chunk`]) and read by the Gemini API's decoder.
     type Frame = GenerateContentChunk;
-    type Decoder = GenerateContentDecoder;
-    type Reassembler = Document;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME)
@@ -93,8 +91,8 @@ impl Wire for GenerateContent {
         Ok(crate::rest::from_rest(body.into_deserializer())?)
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        GenerateContentDecoder::default()
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::new(GenerateContentDecoder::default(), Document::default)
     }
 }
 

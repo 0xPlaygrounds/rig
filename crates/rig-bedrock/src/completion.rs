@@ -24,7 +24,7 @@ use rig_core::error::{EncodeError, ProviderError};
 use rig_core::json_utils::Lenient;
 use rig_core::message::{Api, Origin, ToolChoice};
 use rig_core::operation::Completion;
-use rig_core::wire::{Descriptor, Mode, Wire};
+use rig_core::wire::{Descriptor, Mode, Reader, Wire};
 use serde_json::Value;
 
 use crate::capture::{self, Capture, Events};
@@ -211,8 +211,6 @@ impl Wire for Converse {
     type Op = Completion;
     type Payload = ConverseRequest;
     type Frame = ConverseFrame;
-    type Decoder = StreamState;
-    type Reassembler = crate::streaming::document::ConverseOutput;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME)
@@ -233,8 +231,11 @@ impl Wire for Converse {
         })
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        StreamState::default()
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::new(
+            StreamState::default(),
+            crate::streaming::document::ConverseOutput::default,
+        )
     }
 }
 

@@ -22,10 +22,9 @@ use rig_core::completion::CompletionRequest;
 use rig_core::driver::{Exchange, Opening, Transport};
 use rig_core::error::EncodeError;
 use rig_core::operation::Completion;
-use rig_core::providers::anthropic::streaming::{MessagesDecoder, MessagesDocument};
 use rig_core::providers::anthropic::{ANTHROPIC, Addressing, AnthropicConfig, Messages, Prepared};
 use rig_core::providers::registry::ProviderId;
-use rig_core::wire::{Descriptor, Encoded, Mode, Secret, Wire, WireFrame};
+use rig_core::wire::{Descriptor, Encoded, Mode, Reader, Secret, Wire, WireFrame};
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
@@ -112,8 +111,6 @@ impl Wire for RawPredict {
     type Op = Completion;
     type Payload = Encoded;
     type Frame = WireFrame;
-    type Decoder = MessagesDecoder;
-    type Reassembler = MessagesDocument;
 
     fn describe(&self) -> Descriptor<'_> {
         self.messages.describe()
@@ -141,12 +138,8 @@ impl Wire for RawPredict {
         })
     }
 
-    fn decoder(&self) -> Self::Decoder {
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
         self.messages.decoder()
-    }
-
-    fn reassembler(&self) -> Self::Reassembler {
-        self.messages.reassembler()
     }
 }
 

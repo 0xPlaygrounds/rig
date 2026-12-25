@@ -159,23 +159,23 @@ fn map_wire_reaches_system_instructions_as_messages_on_the_responses_route_only(
     );
 }
 
-/// The document `frames` rebuild through `wire`'s decoder on `reassembler`.
-fn rebuilt<W: Wire<Frame = WireFrame>>(
-    wire: &W,
-    reassembler: W::Reassembler,
-    frames: &[serde_json::Value],
-) -> serde_json::Value {
-    crate::wire::document::rebuild(
-        &wire.decoder(),
-        reassembler,
-        frames
-            .iter()
-            .map(|frame| WireFrame::Text(frame.to_string())),
-    )
+/// The document `wire`'s reader rebuilds from one frame.
+fn rebuilt(
+    wire: &impl Wire<Op = Completion, Frame = crate::wire::WireFrame>,
+    frame: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let mut state = crate::wire::State::new(crate::operation::ReplyFold::relayed("openai"));
+    let mut items = std::collections::VecDeque::new();
+    let mut reader = wire.decoder();
+    let frame = crate::wire::WireFrame::Text(frame.to_string());
+    let read = reader
+        .0
+        .read(frame, crate::wire::Out::new(&mut state, &mut items));
+    assert!(read.is_ok(), "{read:?}");
+    reader.0.finish()
 }
 
-/// Each route rebuilds a streamed reply with its own wire's reassembler,
-/// and a default one is the chat route's, as the default route is.
+/// Each route rebuilds a streamed reply as its own wire does.
 #[test]
 fn each_route_rebuilds_its_own_document() {
     let chunk = serde_json::json!({
@@ -193,44 +193,14 @@ fn each_route_rebuilds_its_own_document() {
     for (provider, frame) in [(chat(), &chunk), (responses(), &completed)] {
         let wire = OpenAiWire::new(provider, "model");
         let own = match &wire {
-            OpenAiWire::Chat(chat) => {
-                rebuilt(chat, chat.reassembler(), std::slice::from_ref(frame))
-            }
-            OpenAiWire::Responses(responses) => rebuilt(
-                responses,
-                responses.reassembler(),
-                std::slice::from_ref(frame),
-            ),
+            OpenAiWire::Chat(chat) => rebuilt(chat, frame),
+            OpenAiWire::Responses(responses) => rebuilt(responses, frame),
         };
-        let routed = rebuilt(&wire, wire.reassembler(), std::slice::from_ref(frame));
-        assert!(!routed.is_null(), "{routed}");
+        let routed = rebuilt(&wire, frame);
+        assert!(
+            routed.as_ref().is_some_and(|document| document.is_object()),
+            "{routed:?}"
+        );
         assert_eq!(routed, own);
     }
-    assert!(matches!(
-        OpenAiReassembler::default(),
-        OpenAiReassembler::Chat(_)
-    ));
-    let chat = chat().chat("model");
-    assert_eq!(
-        rebuilt(
-            &OpenAiWire::Chat(chat.clone()),
-            OpenAiReassembler::default(),
-            std::slice::from_ref(&chunk)
-        ),
-        rebuilt(&chat, <Chat as Wire>::Reassembler::default(), &[chunk]),
-    );
-}
-
-/// A route's reassembler builds its document from its own route's events:
-/// one from the other route, which the driver never feeds it, changes
-/// nothing.
-#[test]
-fn a_reassembler_ignores_the_other_routes_events() {
-    let mut chat = OpenAiReassembler::default();
-    chat.absorb(&OpenAiEvent::Responses(ResponsesEvent::Frame {
-        kind: "response.created".to_owned(),
-        frame: serde_json::json!({"type": "response.created", "response": {"id": "resp_1"}}),
-        raw: None,
-    }));
-    assert_eq!(chat.finish(), OpenAiReassembler::default().finish());
 }

@@ -29,7 +29,7 @@ use crate::message::{
 use crate::operation::Completion;
 use crate::providers::internal::wire_ids::WireIds;
 use crate::providers::internal::{chat, object, set_fields};
-use crate::wire::{Capabilities, Descriptor, Encoded, Framing, Mode, Wire};
+use crate::wire::{Capabilities, Descriptor, Encoded, Framing, Mode, Reader, Wire};
 
 /// Where the native chat endpoint sits under the API root.
 const CHAT_PATH: &str = "/v2/chat";
@@ -300,8 +300,6 @@ impl Wire for NativeChat {
     type Op = Completion;
     type Payload = Encoded;
     type Frame = crate::wire::WireFrame;
-    type Decoder = ChatDecoder;
-    type Reassembler = super::streaming::document::ChatResponse;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(super::PROVIDER_NAME)
@@ -334,8 +332,11 @@ impl Wire for NativeChat {
         Ok(Encoded::new(request, framing).with_request_id_header(Some(REQUEST_ID_HEADER)))
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        ChatDecoder::default()
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::new(
+            ChatDecoder::default(),
+            super::streaming::document::ChatResponse::default,
+        )
     }
 }
 

@@ -12,7 +12,7 @@ use rig_core::error::{EncodeError, ProviderError};
 use rig_core::http_client::{DynHttpClient, HttpClientExt};
 use rig_core::providers::openrouter::extension::ProviderPreferences;
 use rig_core::wire::{
-    Body, Decoder, Descriptor, Encoded, Flow, Framing, Mode, Out, Secret, Wire, WireEvent,
+    Body, Decoder, Descriptor, Encoded, Flow, Framing, Mode, Out, Reader, Secret, Wire, WireEvent,
     WireFrame,
 };
 use serde::{Deserialize, Serialize};
@@ -168,8 +168,6 @@ impl Wire for JevConfig {
     type Op = Decide;
     type Payload = Encoded;
     type Frame = WireFrame;
-    type Decoder = JevDecoder;
-    type Reassembler = rig_core::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new("typesafeai").model(self.model.as_str())
@@ -235,8 +233,8 @@ impl Wire for JevConfig {
             .with_request_id_header(Some("x-typesafe-request-id")))
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        JevDecoder
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(JevDecoder)
     }
 }
 

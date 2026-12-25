@@ -24,7 +24,8 @@ use crate::test_utils::{
     RecordingHttpClient, SequencedHttpClient, SilentStreamingClient, TraceCapture,
 };
 use crate::wire::{
-    Body, Decoder, Descriptor, Encoded, Flow, Mode, Operation, Out, Wire, WireEvent, WireFrame,
+    Body, Decoder, Descriptor, Encoded, Flow, Mode, Operation, Out, Reader, Wire, WireEvent,
+    WireFrame,
 };
 
 /// Fold one reply of `wire` over `http`.
@@ -274,8 +275,6 @@ impl crate::completion::ReplayTarget for Echo {
 #[derive(Default)]
 struct EchoDocument(Option<serde_json::Map<String, serde_json::Value>>);
 
-impl crate::wire::document::Serves<Completion> for EchoDocument {}
-
 impl crate::wire::document::Reassemble<Frame> for EchoDocument {
     fn absorb(&mut self, frame: &Frame) {
         let document = self.0.get_or_insert_with(|| {
@@ -326,8 +325,6 @@ impl Wire for Echo {
     type Op = Completion;
     type Payload = Encoded;
     type Frame = WireFrame;
-    type Decoder = EchoDecoder;
-    type Reassembler = EchoDocument;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new("echo").model("echo-1").replay(self)
@@ -354,8 +351,8 @@ impl Wire for Echo {
         })
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        EchoDecoder
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::new(EchoDecoder, EchoDocument::default)
     }
 }
 
@@ -1353,8 +1350,6 @@ fn a_stream_the_driver_cannot_send_is_a_request_failure() {
         type Op = Completion;
         type Payload = Encoded;
         type Frame = WireFrame;
-        type Decoder = EchoDecoder;
-        type Reassembler = EchoDocument;
         fn describe(&self) -> Descriptor<'_> {
             Descriptor::new("echo").replay(self)
         }
@@ -1363,8 +1358,8 @@ fn a_stream_the_driver_cannot_send_is_a_request_failure() {
                 .body(Body::Multipart(crate::http_client::MultipartForm::new()))?;
             Ok(Encoded::new(request, Framing::Sse))
         }
-        fn decoder(&self) -> Self::Decoder {
-            EchoDecoder
+        fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+            Reader::new(EchoDecoder, EchoDocument::default)
         }
     }
 

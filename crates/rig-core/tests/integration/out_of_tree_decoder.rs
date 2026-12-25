@@ -14,8 +14,8 @@ use rig_core::driver::{Exchange, Model, Opened, Opening, Transport};
 use rig_core::error::{EncodeError, ProviderError};
 use rig_core::message::{Api, AssistantContent};
 use rig_core::operation::{Block, CallFragment, Completion, Finish};
-use rig_core::wire::document::{Reassemble, Serves};
-use rig_core::wire::{Decoder, Descriptor, Flow, Mode, Out, Wire, WireEvent};
+use rig_core::wire::document::Reassemble;
+use rig_core::wire::{Decoder, Descriptor, Flow, Mode, Out, Reader, Wire, WireEvent};
 use serde_json::{Map, Value, json};
 
 /// One frame of a made-up vendor's reply.
@@ -130,8 +130,6 @@ struct VendorDocument {
     done: bool,
 }
 
-impl Serves<Completion> for VendorDocument {}
-
 impl Reassemble<Frame> for VendorDocument {
     fn absorb(&mut self, frame: &Frame) {
         match frame {
@@ -182,8 +180,6 @@ impl Wire for Vendor {
     type Op = Completion;
     type Payload = CompletionRequest;
     type Frame = Frame;
-    type Decoder = VendorDecoder;
-    type Reassembler = VendorDocument;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new("vendor").replay(self)
@@ -197,8 +193,8 @@ impl Wire for Vendor {
         Ok(request)
     }
 
-    fn decoder(&self) -> VendorDecoder {
-        VendorDecoder
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::new(VendorDecoder, VendorDocument::default)
     }
 }
 

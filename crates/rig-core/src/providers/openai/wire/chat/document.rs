@@ -119,8 +119,6 @@ impl Choice {
     }
 }
 
-impl crate::wire::document::Serves<crate::operation::Completion> for ChatCompletion {}
-
 impl Reassemble<ChatEvent> for ChatCompletion {
     fn absorb(&mut self, event: &ChatEvent) {
         match event {

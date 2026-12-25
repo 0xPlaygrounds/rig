@@ -23,7 +23,7 @@ use rig_core::message::AssistantContent;
 #[cfg(test)]
 use rig_core::message::{Message, UserContent};
 use rig_core::operation::{Block, Completion, Finish};
-use rig_core::wire::{Flow, Mode, Out, WireEvent};
+use rig_core::wire::{Flow, Mode, Out, Reader, WireEvent};
 #[cfg(test)]
 use tokenizers::Tokenizer;
 
@@ -314,8 +314,6 @@ impl rig_core::wire::Wire for Generation {
     type Op = rig_core::operation::Completion;
     type Payload = CandleRequest;
     type Frame = CandleFrame;
-    type Decoder = CandleAdapter;
-    type Reassembler = CandleDocument;
 
     fn describe(&self) -> rig_core::wire::Descriptor<'_> {
         rig_core::wire::Descriptor::new(crate::types::PROVIDER_NAME)
@@ -350,8 +348,8 @@ impl rig_core::wire::Wire for Generation {
         Ok(CandleRequest { request, params })
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        CandleAdapter
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::new(CandleAdapter, CandleDocument::default)
     }
 }
 
@@ -437,8 +435,6 @@ impl rig_core::completion::ReplayTarget for Generation {
 /// unary reply's is.
 #[derive(Debug, Default)]
 pub struct CandleDocument(Option<serde_json::Value>);
-
-impl rig_core::wire::document::Serves<rig_core::operation::Completion> for CandleDocument {}
 
 impl rig_core::wire::document::Reassemble<CandleFrame> for CandleDocument {
     fn absorb(&mut self, frame: &CandleFrame) {

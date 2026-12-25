@@ -317,7 +317,7 @@ async fn in_band_error_envelopes_fail_log_on_take_and_classify_status_codes() {
     let _logged = tracing::subscriber::set_default(capture.subscriber());
     let envelope = serde_json::json!({"error": {"message": "rate limited"}, "choices": []});
     assert!(matches!(
-        wire().decoder().classify(frame(&envelope)),
+        ChatDecoder::new(wire().provider.dialect.quirks).classify(frame(&envelope)),
         WireEvent::Known(ChatEvent::Failure(_))
     ));
     assert!(capture.warnings().is_empty());
@@ -987,7 +987,7 @@ fn usage_counts_audio_tokens_reported_beside_the_prompt_as_input() {
 
 #[test]
 fn only_an_error_envelope_overrides_corrupt_chat_discriminators() {
-    let decoder = wire().decoder();
+    let decoder = ChatDecoder::new(wire().provider.dialect.quirks);
     let classify = |data: &str| decoder.classify(WireFrame::Text(data.to_owned()));
     for data in [
         r#"{ "error":"oops" }"#,

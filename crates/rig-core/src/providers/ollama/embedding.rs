@@ -8,7 +8,9 @@
 
 use crate::error::EncodeError;
 use crate::operation::Embedding;
-use crate::wire::{Body, Capabilities, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire};
+use crate::wire::{
+    Body, Capabilities, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Reader, Wire,
+};
 use serde::{Deserialize, Serialize};
 
 use super::{OllamaConfig, PROVIDER_NAME};
@@ -76,7 +78,7 @@ pub struct Embeddings {
 }
 
 impl Wire for Embeddings {
-    crate::wire::unreassembled!(Embedding, document: EmbeddingResponse);
+    crate::wire::http_wire!(Embedding);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME)
@@ -95,12 +97,12 @@ impl Wire for Embeddings {
     }
 
     /// Decodes one `/api/embed` reply.
-    fn decoder(&self) -> Self::Decoder {
-        DocumentDecoder::new(
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(DocumentDecoder::new(
             |body| {
                 crate::providers::internal::wire::classify_marker_keyed_frame(body, &["embeddings"])
             },
-            |reply| {
+            |reply: EmbeddingResponse| {
                 // Ollama counts the prompt it embedded and nothing else: every token
                 // of an embedding is input.
                 let usage = crate::completion::Usage::new()
@@ -112,7 +114,7 @@ impl Wire for Embeddings {
                     ..crate::embeddings::EmbeddingResponse::from_vectors(reply.embeddings)
                 })
             },
-        )
+        ))
     }
 }
 

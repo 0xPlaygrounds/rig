@@ -29,6 +29,7 @@ pub mod document;
 pub(crate) mod secret;
 
 pub use citation::{SpanUnit, WireCitation, WireSpan};
+pub use document::Reader;
 pub use secret::Secret;
 
 /// The request a wire sends, and how its reply is framed.
@@ -332,7 +333,7 @@ pub struct Reply {
     /// The provider descriptor name, for the response's `provider` field.
     pub provider: String,
     /// The reply's provider document (a completion's `raw`): the whole body
-    /// when it is one JSON document, else what the wire's reassembler
+    /// when it is one JSON document, else what the reply's reader
     /// rebuilt or a free-event decoder recorded, else `Null`.
     pub raw: serde_json::Value,
     /// The provider's transport request id from the reply headers.
@@ -370,7 +371,7 @@ pub(crate) mod reply {
         /// has forwarded yet.
         pub(crate) usage: Option<crate::completion::Usage>,
         raw: Option<serde_json::Value>,
-        whole: bool,
+        pub(crate) whole: bool,
         /// A response already folded by the unary attempt or relay origin.
         pub(crate) response: Option<Op::Response>,
         /// The transport's request id, HTTP status and request path.
@@ -543,7 +544,7 @@ pub(crate) mod reply {
     }
 
     /// The reply from `provider` whose document is `raw`: a whole body, or
-    /// what the wire's reassembler rebuilt of a stream, or what the decoder
+    /// what the reply's reader rebuilt of a stream, or what the decoder
     /// of an operation with free events recorded.
     fn reply(provider: &str, raw: Option<serde_json::Value>, request_id: Option<String>) -> Reply {
         Reply {
@@ -815,7 +816,7 @@ impl<Op: Operation<Emit = Free>> Out<'_, Op> {
     ///
     /// Only an operation whose decoders build their own events has this. A
     /// completion's `raw` is what its wire's
-    /// [`Reassembler`](Wire::Reassembler) rebuilds, never what a decoder
+    /// [`Reader`] rebuilds, never what a decoder
     /// writes:
     ///
     /// ```compile_fail,E0599
@@ -910,20 +911,6 @@ pub trait Wire: Clone + WasmCompatSend + WasmCompatSync + 'static {
     type Payload: WasmCompatSend + 'static;
     /// One unit of a reply, as the transport delivers it.
     type Frame: WasmCompatSend + 'static;
-    /// The decoder for one reply. Its [`Decoder::Event`] is the classified
-    /// event the reassembler reads. Each step lends it a writer for that step.
-    type Decoder: Decoder<Self::Op, Self::Frame, Event: WasmCompatSend + 'static>
-        + WasmCompatSend
-        + 'static;
-    /// What rebuilds a reply's provider document from its events when the
-    /// transport reports no whole document, as for a stream. The driver
-    /// hands it every known event before the decoder decodes it, and
-    /// records what it finishes with as `raw`. A wire whose operation's
-    /// decoders record `raw` themselves names [`document::Unreassembled`];
-    /// a completion wire cannot, because it does not
-    /// [`Serve`](document::Serves) completions.
-    type Reassembler: document::Reassemble<<Self::Decoder as Decoder<Self::Op, Self::Frame>>::Event>
-        + document::Serves<Self::Op>;
 
     /// What the wire says about itself.
     fn describe(&self) -> Descriptor<'_>;
@@ -946,37 +933,27 @@ pub trait Wire: Clone + WasmCompatSend + WasmCompatSync + 'static {
         mode: Mode,
     ) -> Result<Self::Payload, EncodeError>;
 
-    /// A fresh decoder for one reply.
-    fn decoder(&self) -> Self::Decoder;
-
-    /// A fresh reassembler for one reply. A wire that picks its API per
-    /// reply builds the matching one.
-    fn reassembler(&self) -> Self::Reassembler {
-        Self::Reassembler::default()
-    }
+    /// A fresh reader of one reply: its decoder, and the document its events
+    /// rebuild.
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame>;
 }
 
-// HTTP wires whose decoders record `raw` themselves. `Serves` rules out completion wires.
-macro_rules! unreassembled {
-    ($op:ty, document: $event:ty $(,)?) => {
-        $crate::wire::unreassembled!($op, $crate::wire::DocumentDecoder<$op, $event>);
-    };
-    ($op:ty, $decoder:ty $(,)?) => {
+// The associated types of a wire sent and read over HTTP.
+macro_rules! http_wire {
+    ($op:ty) => {
         type Op = $op;
         type Payload = $crate::wire::Encoded;
         type Frame = $crate::wire::WireFrame;
-        type Decoder = $decoder;
-        type Reassembler = $crate::wire::document::Unreassembled;
     };
 }
-pub(crate) use unreassembled;
+pub(crate) use http_wire;
 
 /// One reply of `wire` to `request`, decoded from frames already in hand as
-/// a live call in `mode` would decode them: through the wire's decoder,
-/// reassembler and fold, with no transport. A reply that arrives some other
+/// a live call in `mode` would decode them: through the wire's reader
+/// and the operation's fold, with no transport. A reply that arrives some other
 /// way, such as a batch result's body ([`WireFrame::Bytes`], unary) or a
-/// recorded stream, becomes an ordinary response. `raw` is what the wire's
-/// reassembler rebuilds from the frames, and the request is the one sent,
+/// recorded stream, becomes an ordinary response. `raw` is what the
+/// reader rebuilds from the frames, and the request is the one sent,
 /// as [`Wire::encode`] took it.
 ///
 /// ```

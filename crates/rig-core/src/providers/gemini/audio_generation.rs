@@ -39,7 +39,7 @@ use crate::json_utils::Lenient;
 use crate::operation::AudioGeneration;
 use crate::providers::internal::wire::classify_marker_keyed_frame;
 use crate::providers::internal::{chat, set_fields};
-use crate::wire::{Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire, WireFrame};
+use crate::wire::{Descriptor, DocumentDecoder, Encoded, Framing, Mode, Reader, Wire, WireFrame};
 
 /// `gemini-3.8-flash-tts`: the most expressive speech model.
 pub const GEMINI_3_8_FLASH_TTS: &str = "gemini-3.8-flash-tts";
@@ -336,8 +336,6 @@ impl Wire for Speech {
     type Op = AudioGeneration;
     type Payload = Encoded;
     type Frame = WireFrame;
-    type Decoder = DocumentDecoder<AudioGeneration, Value>;
-    type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(super::PROVIDER_NAME).model(super::bare_model(&self.model))
@@ -364,11 +362,11 @@ impl Wire for Speech {
 
     /// The last audio item of an interaction, with its usage and identity.
     /// An interaction with no inline audio is a response error.
-    fn decoder(&self) -> Self::Decoder {
-        DocumentDecoder::new(
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(DocumentDecoder::new(
             |body| classify_marker_keyed_frame(body, &["steps", "status", "usage", "id"]),
             speech_of,
-        )
+        ))
     }
 }
 

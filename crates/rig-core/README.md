@@ -233,9 +233,9 @@ A crate outside Rig adds an operation and serves it with its own wire and
 decoder over HTTP, or with `driver::Local` and a transport of its own for an
 in-process runtime.
 
-Each wire encodes requests without transport access and creates a fresh decoder
-for each reply. The decoder names its classified event type, and the wire's
-reassembler consumes that same type. Buffered and streaming replies use the
+Each wire encodes requests without transport access and creates a fresh `Reader`
+for each reply: its decoder, and the document that decoder's classified events
+rebuild. Buffered and streaming replies use the
 same classifier and event mapping. A buffered response with a distinct shape
 is another classified event, not a separate normalization path. The driver owns framing and asynchronous I/O;
 decoders can be exercised directly with frames without opening a connection.

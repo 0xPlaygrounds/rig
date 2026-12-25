@@ -9,7 +9,7 @@ use crate::driver::{Exchange, Model, Opened, Opening, Transport};
 use crate::error::{EncodeError, ProviderError};
 use crate::lock;
 use crate::operation::Completion;
-use crate::wire::{Capabilities, Descriptor, Mode, Wire};
+use crate::wire::{Capabilities, Descriptor, Mode, Reader, Wire};
 use crate::{
     completion::{AssistantContent, CompletionRequest, CompletionResponse, Usage},
     message::{ToolCall, ToolFunction},
@@ -361,8 +361,6 @@ impl Wire for MockScript {
     type Op = Completion;
     type Payload = CompletionRequest;
     type Frame = MockFrame;
-    type Decoder = MockDecoder;
-    type Reassembler = MockDocument;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(&self.name)
@@ -382,8 +380,8 @@ impl Wire for MockScript {
         Ok(request)
     }
 
-    fn decoder(&self) -> MockDecoder {
-        MockDecoder::default()
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::new(MockDecoder::default(), MockDocument::default)
     }
 }
 

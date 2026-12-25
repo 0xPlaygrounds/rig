@@ -27,10 +27,7 @@ use crate::session::{Clock, LinkSession};
 use crate::streaming::{Item, Reading, Streamed, Taken};
 use crate::telemetry::{ProviderRequestSpan, RequestTelemetry, ResponseTelemetry};
 use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend, WasmCompatSync};
-use crate::wire::{
-    Call, Decoder, Descriptor, Mode, Operation, State, Wire, document::Reassemble,
-    reply::Disposition,
-};
+use crate::wire::{Call, Descriptor, Mode, Operation, State, Wire, reply::Disposition};
 
 /// Shared concurrency permit pool usable across completions, Decisions, and
 /// any other [`Model`](super::Model) operation on both native and WASM targets.
@@ -847,12 +844,10 @@ trait Session<Op: Operation>: WasmCompatSend {
     fn into_state(self: Box<Self>) -> State<Op>;
 }
 
-impl<Op, F, D, R> Session<Op> for LinkSession<Reply<Op, F, D, R>>
+impl<Op, F> Session<Op> for LinkSession<Reply<Op, F>>
 where
     Op: Operation,
     F: WasmCompatSend + 'static,
-    D: Decoder<Op, F> + WasmCompatSend + 'static,
-    R: Reassemble<D::Event> + WasmCompatSend + 'static,
 {
     fn poll_turn(
         &mut self,
@@ -900,15 +895,8 @@ fn start_encoded<W: Wire, T: Transport<W>>(
         }
         transport.send(payload, ctx.exchange)
     };
-    let mut reply = Reply::<W::Op, W::Frame, W::Decoder, W::Reassembler>::with_state(
-        State::new(fold),
-        None,
-        None,
-        ctx.now,
-    );
-    reply.make = Some(Box::new(move |whole| {
-        ((!whole).then(|| wire.reassembler()), Some(wire.decoder()))
-    }));
+    let mut reply = Reply::new(fold, wire.decoder());
+    (reply.last_frame, reply.state.waiting_since) = (ctx.now, ctx.now);
     reply.provisional = provisional;
     (reply.idle, reply.output) = (ctx.idle, ctx.output);
     reply.http = unary.then(Default::default);

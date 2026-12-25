@@ -17,7 +17,7 @@ use rig_core::driver::{Exchange, Opened, Opening, Transport};
 use rig_core::error::{EncodeError, ProviderError};
 use rig_core::image_generation::ImageGenerationRequest;
 use rig_core::operation::ImageGeneration;
-use rig_core::wire::{Decoder, Descriptor, Flow, Mode, Out, Wire, WireEvent};
+use rig_core::wire::{Decoder, Descriptor, Flow, Mode, Out, Reader, Wire, WireEvent};
 use serde::Serialize;
 
 /// `amazon.nova-canvas-v1:0`
@@ -82,8 +82,6 @@ impl Wire for Images {
     type Op = ImageGeneration;
     type Payload = InvokeModel;
     type Frame = Vec<u8>;
-    type Decoder = ImagesDecoder;
-    type Reassembler = rig_core::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME).model(self.model.as_str())
@@ -117,8 +115,8 @@ impl Wire for Images {
         })
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        ImagesDecoder
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(ImagesDecoder)
     }
 }
 

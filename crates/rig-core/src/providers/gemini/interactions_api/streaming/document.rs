@@ -107,8 +107,6 @@ impl Interaction {
     }
 }
 
-impl crate::wire::document::Serves<crate::operation::Completion> for Interaction {}
-
 impl Reassemble<InteractionsEvent> for Interaction {
     fn absorb(&mut self, event: &InteractionsEvent) {
         let SseEvent { event_type, fields } = match event {

@@ -30,7 +30,7 @@ use rig_core::embeddings::EmbeddingResponse;
 use rig_core::error::EncodeError;
 use rig_core::operation::Embedding;
 use rig_core::wire::{
-    Capabilities, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire, WireFrame,
+    Capabilities, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Reader, Wire, WireFrame,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -245,8 +245,6 @@ impl Wire for PredictEmbedding {
     type Op = Embedding;
     type Payload = Encoded;
     type Frame = WireFrame;
-    type Decoder = DocumentDecoder<Embedding, PredictResponse>;
-    type Reassembler = rig_core::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
         let model = rig_core::providers::gemini::bare_model(&self.model);
@@ -330,8 +328,8 @@ impl Wire for PredictEmbedding {
         )
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        DocumentDecoder::json(|reply| {
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(DocumentDecoder::json(|reply: PredictResponse| {
             let mut total_tokens: Option<u64> = None;
             let mut vectors = Vec::with_capacity(reply.predictions.len());
             for entry in reply.predictions {
@@ -350,7 +348,7 @@ impl Wire for PredictEmbedding {
                     .total_tokens(total_tokens),
                 ..EmbeddingResponse::from_vectors(vectors)
             })
-        })
+        }))
     }
 }
 

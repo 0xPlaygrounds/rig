@@ -57,8 +57,6 @@ fn listed<T: Into<Value>>(slots: BTreeMap<u64, T>) -> Option<Value> {
     chat::nonempty(slots.into_values().map(Into::into).collect())
 }
 
-impl crate::wire::document::Serves<crate::operation::Completion> for ChatResponse {}
-
 impl Reassemble<ChatEvent> for ChatResponse {
     fn absorb(&mut self, event: &ChatEvent) {
         let fields = &event.fields;

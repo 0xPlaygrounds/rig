@@ -5,7 +5,7 @@ use crate::{
     model::{ModelInfo, ModelList, listing},
     operation::{ModelListing, Verify, VerifyDecoder},
     providers::internal::{chat, wire::classify_marker_keyed_frame},
-    wire::{Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire},
+    wire::{Descriptor, DocumentDecoder, Encoded, Framing, Mode, Reader, Wire},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -76,7 +76,7 @@ pub struct Models {
 }
 
 impl Wire for Models {
-    crate::wire::unreassembled!(ModelListing, document: Result<ModelList, ProviderError>);
+    crate::wire::http_wire!(ModelListing);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(super::PROVIDER_NAME)
@@ -89,8 +89,8 @@ impl Wire for Models {
         Ok(Encoded::new(request, Framing::Whole))
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        models_decoder()
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(models_decoder())
     }
 }
 
@@ -113,7 +113,7 @@ pub struct VerifyKey {
 }
 
 impl Wire for VerifyKey {
-    crate::wire::unreassembled!(Verify, VerifyDecoder);
+    crate::wire::http_wire!(Verify);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(super::PROVIDER_NAME)
@@ -124,7 +124,7 @@ impl Wire for VerifyKey {
         Ok(Encoded::new(request, Framing::Whole))
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        VerifyDecoder
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(VerifyDecoder)
     }
 }

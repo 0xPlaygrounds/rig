@@ -23,7 +23,7 @@ use crate::message::{
 use crate::providers::internal::wire_ids::WireIds;
 use crate::providers::internal::{chat, object, set_fields};
 use crate::telemetry::GenAiOperation;
-use crate::wire::{Descriptor, Mode};
+use crate::wire::{Descriptor, Mode, Reader};
 
 /// Streaming helpers for the Interactions API.
 pub mod streaming;
@@ -204,8 +204,6 @@ impl crate::wire::Wire for Interactions {
     type Op = crate::operation::Completion;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Decoder = streaming::InteractionsDecoder;
-    type Reassembler = streaming::document::Interaction;
 
     fn describe(&self) -> Descriptor<'_> {
         interactions_descriptor(&self.facts, self).model(super::bare_model(&self.model))
@@ -230,8 +228,11 @@ impl crate::wire::Wire for Interactions {
         Ok(crate::wire::Encoded::new(request, framing))
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        streaming::InteractionsDecoder::default()
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::new(
+            streaming::InteractionsDecoder::default(),
+            streaming::document::Interaction::default,
+        )
     }
 }
 
@@ -327,8 +328,6 @@ impl crate::wire::Wire for InteractionResume {
     type Op = crate::operation::Completion;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Decoder = streaming::InteractionsDecoder;
-    type Reassembler = streaming::document::Interaction;
 
     /// The interaction names its own model; this wire addresses no model id.
     /// The decoder reports the model the interaction names, which the turn's
@@ -397,8 +396,11 @@ impl crate::wire::Wire for InteractionResume {
         Ok(crate::wire::Encoded::new(request, framing))
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        streaming::InteractionsDecoder::resuming(self.interaction_id.as_str())
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::new(
+            streaming::InteractionsDecoder::resuming(self.interaction_id.as_str()),
+            streaming::document::Interaction::default,
+        )
     }
 }
 

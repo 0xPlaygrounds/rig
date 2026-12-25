@@ -39,7 +39,7 @@ use crate::json_utils::{Lenient, remove_preserving_order};
 use crate::providers::internal::wire::decode_known;
 use crate::providers::internal::{object, set_fields};
 use crate::wire::{
-    Body, Decoder, Descriptor, Encoded, Flow, Mode, Out, Wire, WireEvent, WireFrame,
+    Body, Decoder, Descriptor, Encoded, Flow, Mode, Out, Reader, Wire, WireEvent, WireFrame,
 };
 
 pub(super) use self::distribution::Members;
@@ -152,7 +152,7 @@ impl Decoder<Decide> for DecisionsDecoder {
 }
 
 impl Wire for Decisions {
-    crate::wire::unreassembled!(Decide, DecisionsDecoder);
+    crate::wire::http_wire!(Decide);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(self.provider.dialect.name).model(self.model.as_str())
@@ -193,8 +193,8 @@ impl Wire for Decisions {
         Ok(out.with_scrubbed_error_body())
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        DecisionsDecoder
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(DecisionsDecoder)
     }
 }
 

@@ -19,7 +19,7 @@ use crate::error::EncodeError;
 use crate::model::{ModelInfo, ModelList};
 pub use crate::operation::VerifyDecoder;
 use crate::operation::{ModelListing, Verify as VerifyOp};
-use crate::wire::{Body, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire};
+use crate::wire::{Body, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Reader, Wire};
 
 impl AnthropicConfig {
     /// One `GET /v1/models` page's request, after `cursor` when the previous
@@ -47,7 +47,7 @@ pub struct Models {
 }
 
 impl Wire for Models {
-    crate::wire::unreassembled!(ModelListing, document: ModelsPage);
+    crate::wire::http_wire!(ModelListing);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(self.provider.dialect.name)
@@ -60,10 +60,10 @@ impl Wire for Models {
         ))
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        DocumentDecoder::new(
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(DocumentDecoder::new(
             |body| crate::providers::internal::wire::classify_marker_keyed_frame(body, &["data"]),
-            |page| {
+            |page: ModelsPage| {
                 // Missing or empty cursors would repeatedly fetch page one, even with has_more.
                 let next = page
                     .last_id
@@ -73,7 +73,7 @@ impl Wire for Models {
                     next,
                 })
             },
-        )
+        ))
     }
 }
 
@@ -114,7 +114,7 @@ pub struct Verify {
 }
 
 impl Wire for Verify {
-    crate::wire::unreassembled!(VerifyOp, VerifyDecoder);
+    crate::wire::http_wire!(VerifyOp);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(self.provider.dialect.name)
@@ -127,8 +127,8 @@ impl Wire for Verify {
         ))
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        VerifyDecoder
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(VerifyDecoder)
     }
 }
 

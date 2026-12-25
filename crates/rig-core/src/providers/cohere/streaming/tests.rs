@@ -18,7 +18,7 @@ fn native_wire(model: &str) -> super::super::NativeChat {
 fn fed(frames: &[Value]) -> Decoded<Completion> {
     feed_frames!(
         ChatDecoder::default(),
-        document::ChatResponse::default(),
+        document::ChatResponse::default,
         "cohere",
         text_frames(frames)
     )

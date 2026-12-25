@@ -11,7 +11,7 @@
 use rig_core::driver::{Exchange, Opened, Opening, Transport};
 use rig_core::embeddings;
 use rig_core::error::{EncodeError, ProviderError};
-use rig_core::wire::{Capabilities, Decoder, Descriptor, Flow, Mode, Out, Wire, WireEvent};
+use rig_core::wire::{Capabilities, Decoder, Descriptor, Flow, Mode, Out, Reader, Wire, WireEvent};
 use serde::{Deserialize, Serialize};
 
 use crate::client::BedrockRuntime;
@@ -81,8 +81,6 @@ impl Wire for Embeddings {
     type Op = rig_core::operation::Embedding;
     type Payload = EmbeddingBatch;
     type Frame = Vec<EmbeddingResponse>;
-    type Decoder = EmbeddingsDecoder;
-    type Reassembler = rig_core::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME)
@@ -111,8 +109,8 @@ impl Wire for Embeddings {
         })
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        EmbeddingsDecoder
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(EmbeddingsDecoder)
     }
 }
 
