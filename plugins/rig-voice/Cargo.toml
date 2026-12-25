@@ -25,6 +25,7 @@ futures = "0.3"
 
 [dev-dependencies]
 rig-basics = { version = "0.48.0-rc.3", default-features = false }
+rig-live-fakes = { path = "../../test-support/rig-live-fakes" }
 rig-workspaces = { path = "../rig-workspaces" }
 rig-harness-test-support = { path = "../../test-support/rig-harness-test-support", default-features = false }
 
