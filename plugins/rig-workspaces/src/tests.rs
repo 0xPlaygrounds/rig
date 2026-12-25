@@ -28,6 +28,7 @@ mod integration {
     use crate::protocol::{
         TAG_DATA, TAG_EXIT, TAG_RESIZE, WorkspaceTarget, control_socket_path, services_dir,
     };
+    use crate::transport::{DISCOVERY_TIMEOUT, DiscoveryUpdate, discover};
     use crate::{
         ActiveWorkspace, DiscoveryState, WorkspacePane, WorkspacesPlugin, is_workspace_shown,
     };
@@ -1099,26 +1100,41 @@ mod integration {
     }
 
     #[test]
-    fn one_shot_discovery_returns_only_the_complete_sorted_list() {
-        let home = TempHome::new("sorted");
+    fn discovery_streams_each_peer_as_it_answers_and_stops_when_dropped() {
+        let home = TempHome::new("stream");
         let control = need_ok!(UnixListener::bind(control_socket_path(home.path())));
-        let rx = crate::transport::discover_remote_async(home.path().into(), Wake::default());
+        let rx = discover(home.path().into(), Wake::default());
         let mut slow = need_ok!(partial_scan(&control));
+        let wait_until = |ready: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + TIMEOUT;
+            while !ready() {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+        };
+        let next_alias = || match rx.try_recv() {
+            Ok(DiscoveryUpdate::Peer(entry)) => Some(entry.peer.alias),
+            _ => None,
+        };
+        wait_until(&|| !rx.is_empty());
+        assert_eq!(next_alias().as_deref(), Some("box2"));
+        assert!(rx.is_empty() && !rx.is_closed());
         need_ok!(slow.write_all(b"{\"services\":[],\"id\":\"p0\",\"direct\":false}\n"));
-        let deadline = Instant::now() + TIMEOUT;
-        while !rx.is_closed() {
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
-        }
-        let result = need_ok!(rx.try_recv());
-        let names: Vec<_> = result.peers.into_iter().map(|p| p.peer.alias).collect();
-        assert_eq!(names, ["aaa", "box2"]);
+        wait_until(&|| rx.is_closed());
+        assert_eq!(next_alias().as_deref(), Some("aaa"));
+        assert!(matches!(rx.try_recv(), Ok(DiscoveryUpdate::Done(None))));
         assert!(rx.is_empty());
 
-        let rx = crate::transport::discover_remote_async(home.path().into(), Wake::default());
+        let rx = discover(home.path().into(), Wake::default());
         let mut pending = need_ok!(partial_scan(&control));
+        // With the fast peer taken, only the drop can end the scan early: no
+        // update is left to fail to send.
+        wait_until(&|| !rx.is_empty());
+        assert!(matches!(rx.try_recv(), Ok(DiscoveryUpdate::Peer(_))));
         drop(rx);
+        let dropped = Instant::now();
         assert_eq!(need_ok!(pending.read(&mut [0])), 0);
+        assert!(dropped.elapsed() < DISCOVERY_TIMEOUT / 2);
     }
 
     #[test]

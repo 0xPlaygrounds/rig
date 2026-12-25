@@ -3,6 +3,7 @@ mod unix_tests {
     use std::io::{self, Read, Write};
     use std::net::Shutdown;
     use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::Arc;
     use std::thread;
     use std::time::Instant;
 
@@ -16,7 +17,7 @@ mod unix_tests {
     };
     use crate::tests::socket::{TIMEOUT, TempHome, accept, need_ok, request};
     use crate::transport::{
-        CHANNEL_CAPACITY, INPUT_BYTES, SessionEvent, WorkspaceSession, discover_remote_async,
+        CHANNEL_CAPACITY, DiscoveryUpdate, INPUT_BYTES, SessionEvent, WorkspaceSession, discover,
         list_local_workspaces,
     };
 
@@ -32,6 +33,7 @@ mod unix_tests {
             90,
             30,
             Wake::default(),
+            Arc::default(),
         );
         let mut stream = need_ok!(accept(thread::yield_now, &listener));
         let mut first = [0; 5];
@@ -69,7 +71,7 @@ mod unix_tests {
         ));
         assert_eq!(list_local_workspaces(home.path()), ["alpha"]);
 
-        let rx = discover_remote_async(home.path().to_owned(), Wake::default());
+        let rx = discover(home.path().to_owned(), Wake::default());
         let reply = |expected, bytes: &[u8]| {
             request(thread::yield_now, &listener, expected)?.write_all(bytes)
         };
@@ -78,17 +80,18 @@ mod unix_tests {
             json!({"services":{"peer":{"alias":"box2","id":"p1"}}}),
             b"{\"services\":[\"term-main\",\"agents\",\"term-alpha\",\"term-main\"],\"id\":\"p1\",\"direct\":true}\n"
         ));
-        wait_until(|| !rx.is_empty() || rx.is_closed());
-        let discovery = need_ok!(rx.try_recv());
-        assert_eq!(discovery.error, None);
-        assert_eq!(discovery.peers.len(), 1);
-        for peer in discovery.peers {
+        wait_until(|| rx.is_closed());
+        let update = need_ok!(rx.try_recv());
+        assert!(matches!(&update, DiscoveryUpdate::Peer(_)));
+        if let DiscoveryUpdate::Peer(peer) = update {
             assert_eq!(peer.peer.alias, "box2");
             assert_eq!(peer.peer.id, "p1");
             assert!(peer.peer.connected && peer.peer.direct);
             assert_eq!(peer.error, None);
             assert_eq!(peer.names, ["alpha", "main"]);
         }
+        assert!(matches!(rx.try_recv(), Ok(DiscoveryUpdate::Done(None))));
+        assert!(rx.is_empty());
 
         let session = WorkspaceSession::connect(
             home.path().to_owned(),
@@ -96,6 +99,7 @@ mod unix_tests {
             80,
             24,
             Wake::default(),
+            Arc::default(),
         );
         need_ok!(reply(
             json!({"open":{"peer":"box2", "service":"term-missing"}}),
@@ -118,8 +122,14 @@ mod unix_tests {
             .local_socket_path(home.path())
             .unwrap_or_else(|| control_socket_path(home.path()));
         let listener = UnixListener::bind(path)?;
-        let session =
-            WorkspaceSession::connect(home.path().to_owned(), target, 80, 24, Wake::default());
+        let session = WorkspaceSession::connect(
+            home.path().to_owned(),
+            target,
+            80,
+            24,
+            Wake::default(),
+            Arc::default(),
+        );
         let stream = if remote {
             request(
                 thread::yield_now,
@@ -161,8 +171,14 @@ mod unix_tests {
             WorkspaceTarget::remote("a:b", "demo"),
         ] {
             assert!(target.local_socket_path(home.path()).is_none());
-            let session =
-                WorkspaceSession::connect(home.path().to_owned(), target, 80, 24, Wake::default());
+            let session = WorkspaceSession::connect(
+                home.path().to_owned(),
+                target,
+                80,
+                24,
+                Wake::default(),
+                Arc::default(),
+            );
             assert!(matches!(
                 collect(&session, 1).as_slice(),
                 [SessionEvent::OpenError(_)]

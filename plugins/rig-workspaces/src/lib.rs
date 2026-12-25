@@ -327,11 +327,7 @@ impl DiscoveryState {
             return None;
         }
         Some(self.in_flight.get_or_insert_with(|| Scan {
-            updates: transport::discover(
-                rig_home.to_path_buf(),
-                wake.cloned().unwrap_or_default(),
-                Some,
-            ),
+            updates: transport::discover(rig_home.to_path_buf(), wake.cloned().unwrap_or_default()),
             arrivals: Vec::new(),
             notices: Vec::new(),
         }))
@@ -1058,7 +1054,7 @@ fn draw_workspace_panel(
 
     if let Link::Opening { status, .. } = &mut pane.link {
         pane.terminal = TerminalEmulator::new(area.width, area.height);
-        let session = WorkspaceSession::connect_bound(
+        let session = WorkspaceSession::connect(
             rig_home_root(home.as_deref()),
             pane.target.clone(),
             area.width,
