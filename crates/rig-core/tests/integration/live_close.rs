@@ -30,13 +30,13 @@ impl SessionClock for FakeClock {
         self.clock.now()
     }
 
-    fn wait_until(&self, at: Duration) -> impl std::future::Future<Output = ()> + Send + 'static {
+    fn wait_until(&self, at: Duration) -> rig_core::wasm_compat::WasmBoxedFuture<'static, ()> {
         let clock = self.clock.clone();
         let armed = Arc::clone(&self.deadline_armed);
-        async move {
+        Box::pin(async move {
             armed.notify_one();
             clock.reach(at).await;
-        }
+        })
     }
 }
 

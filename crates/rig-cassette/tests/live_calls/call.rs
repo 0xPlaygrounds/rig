@@ -487,7 +487,7 @@ where
         // that never ends is bounded too.
         let turned = {
             let turn = std::pin::pin!(session.turn(clock));
-            let tick = std::pin::pin!(clock.wait_until(next_frame.unwrap_or(longest)));
+            let tick = clock.wait_until(next_frame.unwrap_or(longest));
             // The frame that is due goes first: a turn that is ready must not hold it back.
             match select(tick, turn).await {
                 Either::Left(((), _)) => None,

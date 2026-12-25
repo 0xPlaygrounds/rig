@@ -31,7 +31,7 @@ use crate::link::{
     Boxed, DatagramLink, Downlink, Folded, Lane, Link, LinkMode, Ordered, Outgoing, Protocol, Recv,
     Sole,
 };
-use crate::session::{Input, Machine, Tx};
+use crate::session::{Clock, Input, Machine, Tx};
 use crate::streaming::{Item, Streamed};
 use crate::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend, WasmCompatSync};
 use crate::wire::document::Reassemble;
@@ -53,7 +53,7 @@ use dyn_model::ErasedModel;
 pub use local::{Local, Step};
 pub use policy::{
     AcquirePermit, Backoff, Deadline, Fallback, FallbackEvent, Hedge, Limits, Permit, PermitPool,
-    PolicyClock, RequestLayer, RequestPlan, RetryPolicy, StallPolicy, WallClock,
+    RequestLayer, RequestPlan, RetryPolicy, StallPolicy,
 };
 
 /// An endpoint of one provider: a wire bound to a transport.
@@ -624,10 +624,10 @@ where
         self.erase().with_limits(limits)
     }
 
-    /// Replace the [`PolicyClock`] used by request layers and stream stall
+    /// Replace the [`Clock`] used by request layers and stream stall
     /// timers (for example with a deterministic test clock).
     #[must_use]
-    pub fn with_clock(self, clock: std::sync::Arc<dyn PolicyClock>) -> DynModel<W::Op> {
+    pub fn with_clock(self, clock: std::sync::Arc<dyn Clock>) -> DynModel<W::Op> {
         self.erase().with_clock(clock)
     }
 

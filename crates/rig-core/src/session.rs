@@ -34,7 +34,9 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use crate::driver::{Exchange, Frames, LinkMeta, Opened, Opening, Transport};
+use crate::driver::{
+    Exchange, Frames, LONGEST_TIMER, LinkMeta, Opened, Opening, RetryPolicy, Transport,
+};
 use crate::error::{LinkError, ProviderError};
 use crate::link::{Boxed, Close, Datagrams, End, Lane, LaneEvent, Protocol, Recv};
 
@@ -44,7 +46,7 @@ mod lanes;
 mod units;
 use self::close::{Closing, Settled};
 use self::core::{Act, Core, Dialed, Edge, Open, Phase, Reader, Resume, Stage, Ticks, Wire};
-use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend};
+use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend, WasmCompatSync};
 use lanes::Lanes;
 use units::At;
 
@@ -589,16 +591,23 @@ pub trait Machine {
     }
 }
 
-/// Where a session reads the time. "Since the session began" means since
-/// this clock's zero: the session has no other, and the owner gives
-/// [`LinkSession::command`] a time on the same clock. A test's clock moves only
-/// when the test moves it.
-pub trait Clock {
-    /// The time since the session began.
+/// Where a session, a request layer and a stall timer read the time. "Since
+/// the session began" means since this clock's zero: the session has no other,
+/// and the owner gives [`LinkSession::command`] a time on the same clock. A
+/// test's clock moves only when the test moves it.
+pub trait Clock: WasmCompatSend + WasmCompatSync {
+    /// The time since this clock's zero.
     fn now(&self) -> Duration;
 
     /// A timer that completes once [`Self::now`] reaches `at`.
-    fn wait_until(&self, at: Duration) -> impl Future<Output = ()> + WasmCompatSend + 'static;
+    fn wait_until(&self, at: Duration) -> WasmBoxedFuture<'static, ()>;
+
+    /// Wall time at a retry decision, which an HTTP date is compared with.
+    /// Override this as well as [`Self::now`] to simulate absolute retry dates.
+    /// The default reads the system clock.
+    fn system_time(&self) -> std::time::SystemTime {
+        RetryPolicy::wall_system_time()
+    }
 }
 
 /// The wall clock, counted from this instant.
@@ -607,8 +616,14 @@ impl Clock for web_time::Instant {
         self.elapsed()
     }
 
-    fn wait_until(&self, at: Duration) -> impl Future<Output = ()> + WasmCompatSend + 'static {
-        crate::wasm_compat::sleep(at.saturating_sub(self.now()))
+    fn wait_until(&self, at: Duration) -> WasmBoxedFuture<'static, ()> {
+        let zero = *self;
+        Box::pin(async move {
+            while let Some(left) = at.checked_sub(zero.elapsed()).filter(|d| !d.is_zero()) {
+                // A longer timer overflows native `Instant` or fires at once in a browser.
+                crate::wasm_compat::sleep(left.min(LONGEST_TIMER)).await;
+            }
+        })
     }
 }
 
@@ -768,7 +783,7 @@ impl HealthTracker {
         &mut self,
         link: &mut Boxed<P::Down, P::Up, P::Lane>,
         cx: &mut Context<'_>,
-        clock: &impl Clock,
+        clock: &(impl Clock + ?Sized),
         tx: &Tx<P, E>,
         tap: Option<&mut TapCell<P, E>>,
     ) -> Result<bool, ProviderError> {
@@ -826,9 +841,7 @@ impl HealthTracker {
             return Ok(true);
         }
 
-        let sleep = hb
-            .timer
-            .get_or_insert_with(|| Box::pin(clock.wait_until(due)));
+        let sleep = hb.timer.get_or_insert_with(|| clock.wait_until(due));
         if sleep.as_mut().poll(cx).is_ready() {
             hb.timer = None;
             cx.waker().wake_by_ref();
@@ -1093,7 +1106,7 @@ impl<P: Protocol, M: Machine<Link = P>> LinkSession<M> {
     fn drive(
         &mut self,
         cx: &mut Context<'_>,
-        clock: &impl Clock,
+        clock: &(impl Clock + ?Sized),
         mut resume: Resume<P, Real<M>>,
     ) -> Done {
         let is_turn = matches!(resume, Resume::Turn);
@@ -1243,10 +1256,7 @@ impl<P: Protocol, M: Machine<Link = P>> LinkSession<M> {
                 Act::Shut(link, status, then) => {
                     Resume::Shut(then, link.link().poll_close(cx, status))
                 }
-                Act::Arm(at, then) => {
-                    let sleep: WasmBoxedFuture<'static, ()> = Box::pin(clock.wait_until(at.get()));
-                    Resume::Armed(then, sleep)
-                }
+                Act::Arm(at, then) => Resume::Armed(then, clock.wait_until(at.get())),
                 Act::Sleep(sleep, then) => Resume::Slept(then, sleep.as_mut().poll(cx)),
                 Act::Now(then) => Resume::Now(then),
                 Act::Wake(then) => {
@@ -1298,7 +1308,7 @@ impl<P: Protocol, M: Machine<Link = P>> LinkSession<M> {
     pub fn poll_turn(
         &mut self,
         cx: &mut Context<'_>,
-        clock: &impl Clock,
+        clock: &(impl Clock + ?Sized),
     ) -> Poll<Result<ControlFlow<()>, ProviderError>> {
         match self.drive(cx, clock, Resume::Turn) {
             Done::Turn(turn) => turn,
@@ -1310,7 +1320,7 @@ impl<P: Protocol, M: Machine<Link = P>> LinkSession<M> {
     /// [`Self::poll_turn`] as a future. Dropping it loses nothing.
     pub fn turn(
         &mut self,
-        clock: &impl Clock,
+        clock: &(impl Clock + ?Sized),
     ) -> impl Future<Output = Result<ControlFlow<()>, ProviderError>> {
         std::future::poll_fn(move |cx| self.poll_turn(cx, clock))
     }
@@ -1324,7 +1334,7 @@ impl<P: Protocol, M: Machine<Link = P>> LinkSession<M> {
     /// turn, and at least once. Dropping the future loses nothing.
     pub fn turn_until(
         &mut self,
-        clock: &impl Clock,
+        clock: &(impl Clock + ?Sized),
         mut enough: impl FnMut(&Self) -> bool,
     ) -> impl Future<Output = Option<Result<ControlFlow<()>, ProviderError>>> {
         std::future::poll_fn(move |cx| match self.poll_turn(cx, clock) {
@@ -1466,7 +1476,7 @@ impl<P: Protocol, M: Machine<Link = P>> LinkSession<M> {
     /// let closing = session.close(&clock);
     /// let _ = session.command(Duration::ZERO, ());
     /// ```
-    pub async fn close(mut self, clock: &impl Clock) -> Result<M, ProviderError> {
+    pub async fn close(mut self, clock: &(impl Clock + ?Sized)) -> Result<M, ProviderError> {
         let settled = std::future::poll_fn(|cx| match self.drive(cx, clock, Resume::Close) {
             Done::Closed(closed) => closed,
             // A close's poll is given a close's answer: the core returns a turn's

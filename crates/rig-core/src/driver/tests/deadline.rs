@@ -2,11 +2,12 @@
 
 use super::*;
 use crate::driver::{
-    Backoff, Deadline, Exchange, Fallback, Hedge, Opened, Opening, PermitPool, PolicyClock,
-    RetryPolicy, StallPolicy,
+    Backoff, Deadline, Exchange, Fallback, Hedge, Opened, Opening, PermitPool, RetryPolicy,
+    StallPolicy,
 };
 use crate::error::FailureClass;
 use crate::observer::AttemptMeta;
+use crate::session::Clock;
 use crate::wasm_compat::WasmBoxedFuture;
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
@@ -41,12 +42,12 @@ impl Case {
     }
 }
 
-impl PolicyClock for Case {
+impl Clock for Case {
     fn now(&self) -> Duration {
         self.state().now
     }
 
-    fn sleep_until(&self, at: Duration) -> WasmBoxedFuture<'static, ()> {
+    fn wait_until(&self, at: Duration) -> WasmBoxedFuture<'static, ()> {
         let case = self.clone();
         Box::pin(futures::future::poll_fn(move |_| {
             let mut state = case.state();

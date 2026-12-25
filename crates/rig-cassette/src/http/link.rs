@@ -779,11 +779,14 @@ impl rig_core::session::Clock for Links {
         }
     }
 
-    fn wait_until(&self, at: Duration) -> impl Future<Output = ()> + Send + 'static {
-        let timer: BoxFuture<'static, ()> = match &self.0.mode {
+    fn wait_until(&self, at: Duration) -> BoxFuture<'static, ()> {
+        match &self.0.mode {
             Mode::Record { .. } => Box::pin(tokio::time::sleep(at.saturating_sub(self.now()))),
             Mode::Replay { deck, .. } => {
-                let at = u64::try_from(at.as_nanos().div_ceil(1_000)).unwrap_or(u64::MAX);
+                // A time the virtual clock cannot reach never comes.
+                let Ok(at) = u64::try_from(at.as_nanos().div_ceil(1_000)) else {
+                    return Box::pin(std::future::pending());
+                };
                 let mut held = lock(deck);
                 held.registered += 1;
                 let key = (at, held.registered);
@@ -791,8 +794,7 @@ impl rig_core::session::Clock for Links {
                 let deck = deck.clone();
                 Box::pin(Timer { deck, key })
             }
-        };
-        timer
+        }
     }
 }
 
@@ -946,7 +948,7 @@ async fn replay(
     let Some(within) = options.timeout else {
         return dialled.await;
     };
-    let late = std::pin::pin!(links.wait_until(links.now().saturating_add(within)));
+    let late = links.wait_until(links.now().saturating_add(within));
     match futures::future::select(std::pin::pin!(dialled), late).await {
         Either::Left((dialled, _)) => dialled,
         Either::Right(_) => {

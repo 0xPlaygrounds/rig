@@ -297,7 +297,7 @@ async fn main() -> Result<()> {
         let wake_at = next_frame.unwrap_or(deadline).min(deadline);
         let turned = {
             let turn = pin!(session.turn(&clock));
-            let tick = pin!(clock.wait_until(wake_at));
+            let tick = clock.wait_until(wake_at);
             match select(tick, turn).await {
                 Either::Left(((), _)) => None,
                 Either::Right((flow, _)) => Some(flow?),

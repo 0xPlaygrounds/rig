@@ -657,7 +657,7 @@ where
     loop {
         let turned = {
             let turn = pin!(session.turn(&clock));
-            let tick = pin!(clock.wait_until(next_frame.unwrap_or(connect_by)));
+            let tick = clock.wait_until(next_frame.unwrap_or(connect_by));
             match select(tick, turn).await {
                 Either::Left(((), _)) => None,
                 Either::Right((turned, _)) => Some(turned.map_err(|e| failed(&e))?),

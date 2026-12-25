@@ -129,7 +129,7 @@ where
         // deadline is: a turn that never ends is bounded too.
         let turned = {
             let turn = pin!(session.turn(&clock));
-            let tick = pin!(clock.wait_until(next_frame.unwrap_or(deadline)));
+            let tick = clock.wait_until(next_frame.unwrap_or(deadline));
             // The frame that is due goes first: a turn that is ready too must not hold it back.
             match select(tick, turn).await {
                 Either::Left(((), _)) => None,

@@ -8,7 +8,7 @@
 //! in a reply.
 
 use std::convert::Infallible;
-use std::future::{Future, poll_fn};
+use std::future::poll_fn;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::task::Poll;
@@ -115,7 +115,7 @@ where
     let mut closed = false;
     let deadline = Duration::from_secs(90);
     loop {
-        let mut tick = std::pin::pin!(clock.wait_until(next_frame.unwrap_or(deadline)));
+        let mut tick = clock.wait_until(next_frame.unwrap_or(deadline));
         // Whichever session is polled drives the connection. They are polled in this order,
         // up to the first that has something.
         let (woke, turned) = poll_fn(|cx| {

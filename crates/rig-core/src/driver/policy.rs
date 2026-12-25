@@ -23,7 +23,7 @@ use super::http_transport::MaxResponseBytes;
 use super::{Exchange, LONGEST_TIMER, Model, Reply, Transport};
 use crate::error::{FailureClass, ProviderError};
 use crate::observer::{AttemptMeta, CallId};
-use crate::session::{Clock as SessionClock, LinkSession};
+use crate::session::{Clock, LinkSession};
 use crate::streaming::{Item, Reading, Streamed, Taken};
 use crate::telemetry::{ProviderRequestSpan, RequestTelemetry, ResponseTelemetry};
 use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend, WasmCompatSync};
@@ -31,87 +31,6 @@ use crate::wire::{
     Call, Decoder, Descriptor, Mode, Operation, State, Wire, document::Reassemble,
     reply::Disposition,
 };
-
-/// Monotonic time source driving [`Deadline`], [`RetryPolicy`] backoff, [`Hedge`],
-/// and [`StallPolicy`] timers on native and WASM targets.
-pub trait PolicyClock: WasmCompatSend + WasmCompatSync + 'static {
-    /// Elapsed duration since this clock's epoch.
-    fn now(&self) -> Duration;
-
-    /// Future completing once [`Self::now`] reaches `at`.
-    fn sleep_until(&self, at: Duration) -> WasmBoxedFuture<'static, ()>;
-
-    /// Wall time at the retry decision, including for scrubbed HTTP dates.
-    /// Override this as well as [`Self::now`] to simulate absolute retry dates.
-    /// The default reads the system clock.
-    fn system_time(&self) -> std::time::SystemTime {
-        RetryPolicy::wall_system_time()
-    }
-}
-
-/// Default wall-clock [`PolicyClock`] backed by `web_time::Instant` and
-/// `rig_http::wasm_compat::sleep`.
-#[derive(Clone, Debug)]
-pub struct WallClock {
-    origin: Instant,
-}
-
-impl Default for WallClock {
-    fn default() -> Self {
-        Self {
-            origin: Instant::now(),
-        }
-    }
-}
-
-impl PolicyClock for WallClock {
-    fn now(&self) -> Duration {
-        self.origin.elapsed()
-    }
-
-    fn sleep_until(&self, at: Duration) -> WasmBoxedFuture<'static, ()> {
-        let origin = self.origin;
-        Box::pin(async move {
-            while let Some(remaining) = at.checked_sub(origin.elapsed()).filter(|d| !d.is_zero()) {
-                // Cap each native/WASM timer slice to `LONGEST_TIMER` so huge
-                // deadlines or server-supplied `Retry-After` values never
-                // overflow `Instant + dur` on native or fire early on WASM.
-                crate::wasm_compat::sleep(remaining.min(LONGEST_TIMER)).await;
-            }
-        })
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct SharedClock(pub(crate) Arc<dyn PolicyClock>);
-
-impl Default for SharedClock {
-    fn default() -> Self {
-        Self(Arc::new(WallClock::default()))
-    }
-}
-
-impl PartialEq for SharedClock {
-    fn eq(&self, _: &Self) -> bool {
-        true
-    }
-}
-
-impl fmt::Debug for SharedClock {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("SharedClock")
-    }
-}
-
-impl SessionClock for SharedClock {
-    fn now(&self) -> Duration {
-        self.0.now()
-    }
-
-    fn wait_until(&self, at: Duration) -> impl Future<Output = ()> + WasmCompatSend + 'static {
-        self.0.sleep_until(at)
-    }
-}
 
 /// Shared concurrency permit pool usable across completions, Decisions, and
 /// any other [`Model`](super::Model) operation on both native and WASM targets.
@@ -368,7 +287,7 @@ impl Backoff {
 /// automatic layers never switch attempts because published output cannot be
 /// retracted. Callers that need a stricter domain-level commit boundary (for
 /// example, retrying until the first visible answer text) should run an outer
-/// loop using [`Self::allows`], [`Self::delay_for`], and a [`PolicyClock`]
+/// loop using [`Self::allows`], [`Self::delay_for`], and a [`Clock`]
 /// with a fresh stream and owned request, never retrying after forwarding any
 /// external side effect.
 #[derive(Clone, Debug, PartialEq)]
@@ -459,14 +378,13 @@ impl RetryPolicy {
             .min(LONGEST_TIMER)
     }
 
-    /// Sleep for `duration` using the same bounded timer slicing as
-    /// [`WallClock`] so large waits never overflow native `Instant` or fire
-    /// early on WASM.
+    /// Sleep for `duration` on the wall [`Clock`], which slices timers so large
+    /// waits never overflow native `Instant` or fire early on WASM.
     pub async fn sleep_bounded(duration: Duration) {
         if duration.is_zero() {
             return;
         }
-        WallClock::default().sleep_until(duration).await;
+        Instant::now().wait_until(duration).await;
     }
 
     /// Wall-clock `SystemTime` usable on both native and WASM targets.
@@ -852,7 +770,7 @@ request_layers! {
 pub(super) struct AttemptSpanGuard {
     telemetry: ProviderRequestSpan,
     started_at: Duration,
-    clock: SharedClock,
+    clock: Arc<dyn Clock>,
 }
 
 impl AttemptSpanGuard {
@@ -880,7 +798,7 @@ impl AttemptSpanGuard {
 impl Drop for AttemptSpanGuard {
     fn drop(&mut self) {
         self.finish(
-            self.clock.0.now(),
+            self.clock.now(),
             None,
             &ResponseTelemetry::default(),
             Ok(FailureClass::Cancelled.as_str()),
@@ -902,7 +820,7 @@ struct StartContext {
     output: Option<Duration>,
     deadline: Option<(Duration, Duration)>,
     telemetry: ProviderRequestSpan,
-    clock: SharedClock,
+    clock: Arc<dyn Clock>,
 }
 
 pub(super) struct PreparedCall<Op: Operation> {
@@ -917,7 +835,7 @@ trait Session<Op: Operation>: WasmCompatSend {
     fn poll_turn(
         &mut self,
         cx: &mut Context<'_>,
-        clock: &SharedClock,
+        clock: &Arc<dyn Clock>,
     ) -> Poll<Result<ControlFlow<()>, ProviderError>>;
     fn parts_mut(
         &mut self,
@@ -939,9 +857,9 @@ where
     fn poll_turn(
         &mut self,
         cx: &mut Context<'_>,
-        clock: &SharedClock,
+        clock: &Arc<dyn Clock>,
     ) -> Poll<Result<ControlFlow<()>, ProviderError>> {
-        LinkSession::poll_turn(self, cx, clock)
+        LinkSession::poll_turn(self, cx, &**clock)
     }
 
     fn parts_mut(
@@ -976,7 +894,7 @@ fn start_encoded<W: Wire, T: Transport<W>>(
         let _entered = ctx.telemetry.span().enter();
         // Even entering the span can run synchronous subscriber code.
         if let Some((due, total)) = ctx.deadline
-            && ctx.clock.0.now() >= due
+            && ctx.clock.now() >= due
         {
             return Err(ProviderError::TimedOut(total));
         }
@@ -1104,15 +1022,15 @@ struct Timer {
 }
 
 impl Timer {
-    fn after(clock: &SharedClock, now: Duration, delay: Duration) -> Self {
+    fn after(clock: &Arc<dyn Clock>, now: Duration, delay: Duration) -> Self {
         let due = now.saturating_add(delay);
         Self {
             due,
-            sleep: clock.0.sleep_until(due),
+            sleep: clock.wait_until(due),
         }
     }
 
-    fn poll(&mut self, cx: &mut Context<'_>, clock: &SharedClock) -> Poll<()> {
+    fn poll(&mut self, cx: &mut Context<'_>, clock: &Arc<dyn Clock>) -> Poll<()> {
         if clock.now() >= self.due {
             return Poll::Ready(());
         }
@@ -1124,7 +1042,7 @@ impl Timer {
             if now >= self.due {
                 return Poll::Ready(());
             }
-            self.sleep = clock.0.sleep_until(self.due);
+            self.sleep = clock.wait_until(self.due);
             if previous == Some(now) {
                 break;
             }
@@ -1173,7 +1091,7 @@ struct PlannedReading<Op: Operation> {
 struct Dispatch<Op: Operation> {
     primary: Arc<dyn ErasedModel<Op>>,
     plan: RequestPlan<Op>,
-    clock: SharedClock,
+    clock: Arc<dyn Clock>,
     exchange: Exchange,
     call_span: tracing::Span,
     next: AttemptMeta,
@@ -1255,7 +1173,7 @@ impl<W: Wire, T: Transport<W>> ErasedModel<W::Op> for Model<W, T> {
 pub(super) fn open_planned<Op: Operation>(
     primary: Arc<dyn ErasedModel<Op>>,
     plan: &RequestPlan<Op>,
-    clock: &SharedClock,
+    clock: &Arc<dyn Clock>,
     request: Op::Request,
     exchange: Exchange,
 ) -> Result<Streamed<Op>, ProviderError> {
@@ -1343,7 +1261,7 @@ impl<Op: Operation> Dispatch<Op> {
 
     fn expired(&self) -> Option<ProviderError> {
         let (due, total) = self.deadline_pair()?;
-        (self.clock.0.now() >= due).then_some(ProviderError::TimedOut(total))
+        (self.clock.now() >= due).then_some(ProviderError::TimedOut(total))
     }
 
     fn advance_fallback(&mut self, error: &ProviderError) -> bool {
@@ -1603,7 +1521,7 @@ impl<Op: Operation> Dispatch<Op> {
                 && self.retries_used < retry.retries
                 && retry.allows(error.failure_class())
             {
-                let wait = retry.delay_for(error, self.retries_used, self.clock.0.system_time());
+                let wait = retry.delay_for(error, self.retries_used, self.clock.system_time());
                 self.retries_used += 1;
                 if self
                     .deadline

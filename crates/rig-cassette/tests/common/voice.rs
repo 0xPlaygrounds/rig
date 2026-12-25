@@ -6,7 +6,6 @@
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
-use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -626,7 +625,7 @@ where
     while over != [true; 3] {
         // A sent track that is over takes no frame: only the deadline is waited for then.
         let due = next_frame.filter(|_| !over[1]);
-        let mut tick = pin!(clock.wait_until(due.unwrap_or(DEADLINE)));
+        let mut tick = clock.wait_until(due.unwrap_or(DEADLINE));
         // The frame that is due goes first, then every session is polled:
         // while recording, whichever is polled drives the connection.
         let (events, heard) = std::future::poll_fn(|cx| {

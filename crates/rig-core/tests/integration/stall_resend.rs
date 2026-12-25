@@ -14,9 +14,10 @@ use futures::StreamExt as _;
 use http::{Request, Response, StatusCode};
 use rig_core::ProviderError;
 use rig_core::completion::CompletionRequest;
-use rig_core::driver::{PolicyClock, STREAM_IDLE_TIMEOUT, StallPolicy};
+use rig_core::driver::{STREAM_IDLE_TIMEOUT, StallPolicy};
 use rig_core::http_client::{DynHttpClient, Error, HttpClientExt, RequestBody, ResponseBody};
 use rig_core::providers::openai::OpenAIConfig;
+use rig_core::session::Clock;
 use rig_core::wasm_compat::{WasmBoxedFuture, WasmCompatSend};
 
 #[derive(Clone, Default)]
@@ -56,7 +57,7 @@ impl ManualClock {
     }
 }
 
-impl PolicyClock for ManualClock {
+impl Clock for ManualClock {
     fn system_time(&self) -> std::time::SystemTime {
         std::time::UNIX_EPOCH + self.now()
     }
@@ -65,7 +66,7 @@ impl PolicyClock for ManualClock {
         self.inner.lock().map(|st| st.now).unwrap_or_default()
     }
 
-    fn sleep_until(&self, at: Duration) -> WasmBoxedFuture<'static, ()> {
+    fn wait_until(&self, at: Duration) -> WasmBoxedFuture<'static, ()> {
         let inner = Arc::clone(&self.inner);
         Box::pin(std::future::poll_fn(move |cx| {
             let Ok(mut st) = inner.lock() else {
@@ -161,7 +162,7 @@ impl HttpClientExt for SseHttp {
             let body = match script {
                 SseScript::Headless => return std::future::pending().await,
                 SseScript::DelayedAnswer(delay) => {
-                    clock.sleep_until(start + delay).await;
+                    clock.wait_until(start + delay).await;
                     ResponseBody::Complete(sse_delta("winner", Some("stop")))
                 }
                 SseScript::Complete429(text) => {
@@ -191,7 +192,7 @@ impl HttpClientExt for SseHttp {
                     ResponseBody::stream(async_stream::stream! {
                         for step in 1_u64..=10 {
                             let due = start.saturating_add(Duration::from_secs(step));
-                            clk.sleep_until(due).await;
+                            clk.wait_until(due).await;
                             yield Ok(Bytes::from_static(b": keepalive comment\n\n"));
                         }
                         std::future::pending::<()>().await;
