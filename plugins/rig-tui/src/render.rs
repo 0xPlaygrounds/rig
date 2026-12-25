@@ -1174,20 +1174,38 @@ fn draw_completion(
         .items
         .iter()
         .map(|item| {
-            let mut spans = vec![Span::from(format!("{marker}{}", item.text))];
-            if !item.detail.is_empty() {
-                spans.push(Span::from(format!("  {}", item.detail)).dim());
+            let name = format!("{marker}{}", item.text);
+            let mut detail = item.detail.as_str();
+            if completion.by_help && name.width() + detail.width() + 4 > usize::from(area.width) {
+                let query = completion.query.to_lowercase();
+                if let Some(word) = detail
+                    .split_whitespace()
+                    .find(|word| word.to_lowercase().contains(&query))
+                {
+                    detail = word;
+                }
+            }
+            let mut spans = vec![Span::from(name)];
+            if !detail.is_empty() {
+                spans.push(Span::from(format!("  {detail}")).dim());
             }
             Line::from(spans)
         })
         .collect();
+    let (title, keys) = if completion.by_help {
+        let keys = if area.width >= 54 {
+            "Tab completes · Enter submits as typed · Esc closes"
+        } else {
+            "Tab completes"
+        };
+        ("Help matches", keys)
+    } else {
+        ("", "Tab or Enter completes · Esc closes")
+    };
     let mut state = ListState::default().with_selected(Some(completion.selected));
     frame.render_stateful_widget(
         List::new(items)
-            .block(with_keys(
-                theme.raised(""),
-                "Tab or Enter completes · Esc closes",
-            ))
+            .block(with_keys(theme.raised(title), keys))
             .highlight_style(theme.selection()),
         area,
         &mut state,

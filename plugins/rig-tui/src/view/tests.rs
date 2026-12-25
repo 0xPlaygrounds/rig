@@ -377,7 +377,7 @@ fn switching_agents_preserves_after_paste_and_dismissed_completion() {
             .open()
             .is_some()
     };
-    // Pasting `/comp` enters `AfterPaste`; switching agents must not clear it.
+    // Switching agents must not open the list suppressed by pasting `/comp`.
     push(&mut app, KeyInput::Event(Event::Paste("/comp".to_owned())));
     app.update();
     assert!(!completion_open(&app));

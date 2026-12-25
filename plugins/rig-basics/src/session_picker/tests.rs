@@ -83,6 +83,71 @@ fn until(app: &mut App, done: impl Fn(&mut World) -> bool) -> bool {
     false
 }
 
+#[cfg(feature = "tui")]
+#[test]
+fn finding_resume_by_its_help_opens_the_session_picker_and_switches_only_on_pick() {
+    use crate::sessions::SessionsPlugin;
+    use rig_ecs::spawn::spawn_root;
+    use rig_harness::ask::AskPlugin;
+    use rig_harness::prelude::{Exit, ExitReason, Invoked};
+    use rig_harness_test_support::{MemoryStore, app_on, press, tui_view};
+    use rig_tui::{Editor, MainEditor, ShowAgent, TuiTestScreen};
+
+    #[derive(Resource, Default)]
+    struct Exits(Vec<ExitReason>);
+
+    let home = scratch_home("rig-resume-by-help");
+    let earlier = saved(&home, 1, &[]);
+    let running = saved(&home, 2, &[]);
+    let (mut app, _wakes) = app_on(&MemoryStore::default());
+    app.insert_resource(RigHome(home.clone()))
+        .insert_resource(SessionPaths(home.session(&running)))
+        .insert_resource(Invoked::default())
+        .insert_resource(TuiTestScreen::new(100, 30))
+        .add_plugins((AgentPlugin, AskPlugin, PickPlugin));
+    tui_view(&mut app);
+    app.add_plugins(SessionsPlugin)
+        .init_resource::<Exits>()
+        .add_observer(|exit: On<Exit>, mut exits: ResMut<Exits>| exits.0.push(exit.0.clone()));
+    let agent = spawn_root(app.world_mut(), ()).id();
+    app.finish();
+    app.cleanup();
+    app.update();
+    app.world_mut().trigger(ShowAgent { entity: agent });
+
+    let search = "/ e a r l i e r";
+    let open = |world: &mut World| world.query::<&SessionPicker>().iter(world).count();
+    let listed = |world: &mut World| {
+        world
+            .resource::<TuiTestScreen>()
+            .rows()
+            .iter()
+            .any(|row| row.contains("session 1"))
+    };
+    press(&mut app, search);
+    press(&mut app, "tab");
+    let world = app.world_mut();
+    let mut editor = world.query_filtered::<&Editor, With<MainEditor>>();
+    assert_eq!(editor.single(world).ok().map(Editor::text), Some("/resume "));
+    assert_eq!(open(world), 0);
+    assert!(world.resource::<Exits>().0.is_empty());
+
+    press(&mut app, "enter");
+    assert!(until(&mut app, listed));
+    press(&mut app, "esc");
+    assert_eq!(open(app.world_mut()), 0);
+    assert!(app.world().resource::<Exits>().0.is_empty());
+
+    press(&mut app, search);
+    press(&mut app, "tab");
+    press(&mut app, "enter");
+    assert!(until(&mut app, listed));
+    press(&mut app, "enter");
+    let exits = &app.world().resource::<Exits>().0;
+    assert_eq!(exits, &[ExitReason::Switch(Some(earlier))]);
+    fs::remove_dir_all(home.root()).ok();
+}
+
 /// A session picker over a home of more sessions than one task reads fills
 /// its picker newest first, without the running session; previews the
 /// highlighted session's line; shows and filters on a plugin's listed

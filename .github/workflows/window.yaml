@@ -12,14 +12,18 @@ permissions:
 jobs:
   wayland:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
+      # TEMPORARY depth: the merge commit and its base, for the control below.
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+          persist-credentials: false
       - uses: ./.github/actions/rust-setup
       - name: Install headless compositor and software graphics
         run: |
           sudo apt-get update
-          sudo apt-get install -y sway wtype mesa-vulkan-drivers libwayland-dev libxkbcommon-dev
+          sudo apt-get install -y sway wtype tmux jq mesa-vulkan-drivers libwayland-dev libxkbcommon-dev
       - run: cargo build --locked -p rig-tui --features window --example window_smoke
       - name: Type into a native window without a TTY
         timeout-minutes: 2
@@ -53,3 +57,35 @@ jobs:
           echo 'Keys sent, waiting for editor'
           wait "$app"
           grep -Fx 'Window editor received hello' window.log
+      - name: Keep the candidate binary
+        run: cp target/debug/examples/window_smoke "$RUNNER_TEMP/search-candidate"
+      - name: Search commands in a real terminal
+        timeout-minutes: 3
+        run: bash plugins/rig-tui/examples/command_search_smoke.sh pty candidate "$RUNNER_TEMP/search-candidate"
+      - name: Search commands in a native window
+        timeout-minutes: 3
+        run: bash plugins/rig-tui/examples/command_search_smoke.sh window candidate "$RUNNER_TEMP/search-candidate"
+      # TEMPORARY, this branch only: the base has no help search until this
+      # merges. Remove both steps, and the depth above, after the first pass.
+      # The base's own source path keeps its crates apart from the candidate's.
+      - name: Build the same fixture on the base
+        if: github.head_ref == 'feat/command-help-search'
+        run: |
+          set -euo pipefail
+          git rev-parse --verify 'HEAD^2' # A merge commit, so HEAD^1 is the base.
+          base=$RUNNER_TEMP/search-base-source
+          mkdir "$base"
+          git archive 'HEAD^1' | tar -x -C "$base"
+          cp plugins/rig-tui/examples/window_smoke.rs "$base/plugins/rig-tui/examples/window_smoke.rs"
+          rm target/debug/examples/window_smoke
+          (cd "$base" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
+            cargo build --locked -p rig-tui --features window --example window_smoke)
+          cp target/debug/examples/window_smoke "$RUNNER_TEMP/search-base"
+          if cmp "$RUNNER_TEMP/search-base" "$RUNNER_TEMP/search-candidate"; then
+            echo 'The base build is the candidate binary' >&2
+            exit 1
+          fi
+      - name: Compare with the base in a real terminal
+        if: github.head_ref == 'feat/command-help-search'
+        timeout-minutes: 3
+        run: bash plugins/rig-tui/examples/command_search_smoke.sh pty base "$RUNNER_TEMP/search-base"
