@@ -3,7 +3,7 @@
 //! change touches. CI's plan job prints the plan and each CI job runs its
 //! group's selected checks; `--affected` runs the same plan locally. Every
 //! selected check executes; nothing is reused or certified across runs.
-mod checks;
+pub(crate) mod checks;
 mod execute;
 mod extras;
 mod graph;

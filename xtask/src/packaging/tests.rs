@@ -4,7 +4,7 @@ use serde_json::json;
 
 use super::{
     Dependency, derives_into, docs_rs_gaps, indent, metadata, names,
-    one_package_owns_the_rig_binary,
+    one_package_owns_the_rig_binary, unused_by,
 };
 
 #[test]
@@ -139,4 +139,13 @@ fn the_workspace_has_one_rig_binary_in_the_root_package() {
         one_package_owns_the_rig_binary(&workspace),
         Vec::<String>::new()
     );
+}
+
+#[test]
+fn a_feature_turns_on_only_what_its_module_uses() {
+    let turns_on: Vec<String> = ["dep:rig-core", "dep:toml", "tokio/net", "other"]
+        .map(str::to_owned)
+        .into();
+    let sources = ["use rig_core::Model;\nuse toml_edit::Item;".to_owned()];
+    assert_eq!(unused_by(&turns_on, &sources), ["toml"]);
 }

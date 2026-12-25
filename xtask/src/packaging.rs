@@ -2,7 +2,8 @@
 //!
 //! Checks properties no build catches: that the facade tarball ships only its
 //! own source and registry documents rather than the workspace root, that every
-//! declared dependency is actually used, that the facade feature guard lists
+//! declared dependency is actually used, by the feature that turns it on in a
+//! merged crate, that the facade feature guard lists
 //! every facade feature, that docs.rs documents every facade feature not
 //! excluded here with a reason, and that the root package alone has a `rig`
 //! binary.
@@ -18,6 +19,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde_json::Value;
+
+use crate::verify::checks::EACH_FEATURE;
 
 /// Reads a field, treating a missing one as null, since indexing would panic.
 fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
@@ -110,6 +113,7 @@ pub(crate) fn check(workspace: &Path) -> Result<(), String> {
     failures.extend(facade_ships_only_its_source(workspace)?);
     failures.extend(packages_stay_under_the_ceiling(workspace, &packages)?);
     failures.extend(dependencies_are_used(&packages)?);
+    failures.extend(features_name_their_own_dependencies(&packages)?);
     failures.extend(facade_guard_covers_every_feature(workspace, &packages)?);
     failures.extend(docs_rs_documents_every_feature(&metadata, &packages)?);
     failures.extend(one_package_owns_the_rig_binary(&metadata));
@@ -252,6 +256,53 @@ fn dependencies_are_used(packages: &BTreeMap<String, Package>) -> Result<Vec<Str
     Ok(failures)
 }
 
+/// 3b. A feature of a merged crate ([`EACH_FEATURE`]) that has a module of its
+///     name turns on only dependencies that module names, target-conditional
+///     ones included. Check 3 reads the whole crate, so it cannot see a
+///     dependency given to the wrong feature, and `guard-each-feature` fails
+///     only on a missing one.
+fn features_name_their_own_dependencies(
+    packages: &BTreeMap<String, Package>,
+) -> Result<Vec<String>, String> {
+    let mut failures = Vec::new();
+    for (name, package) in packages {
+        if !EACH_FEATURE.iter().any(|(merged, _)| merged == name) {
+            continue;
+        }
+        for (feature, turns_on) in &package.features {
+            let sources = package.module_sources(feature)?;
+            if sources.is_empty() {
+                continue;
+            }
+            let unused = unused_by(turns_on, &sources);
+            if !unused.is_empty() {
+                failures.push(format!(
+                    "  {name}: the feature `{feature}` turns on {} crate(s) its module does not \
+                     use; take them out of the feature:\n{}",
+                    unused.len(),
+                    indent(&unused)
+                ));
+            }
+        }
+    }
+    Ok(failures)
+}
+
+/// The dependencies a feature's items name with `dep:` that no source of
+/// `sources` uses.
+fn unused_by<'a>(turns_on: &'a [String], sources: &[String]) -> Vec<&'a str> {
+    turns_on
+        .iter()
+        .filter_map(|item| item.strip_prefix("dep:"))
+        .filter(|dependency| {
+            let identifier = dependency.replace('-', "_");
+            !sources
+                .iter()
+                .any(|source| names(source, &identifier) || derives_into(source, &identifier))
+        })
+        .collect()
+}
+
 /// 4. The facade additivity fixture enables every root feature.
 fn facade_guard_covers_every_feature(
     workspace: &Path,
@@ -286,7 +337,7 @@ fn facade_guard_covers_every_feature(
     let exempt = ["default"];
     let missing: Vec<&str> = facade
         .features
-        .iter()
+        .keys()
         .map(String::as_str)
         .filter(|feature| !exempt.contains(feature) && !guard.contains(*feature))
         .collect();
@@ -326,7 +377,7 @@ fn docs_rs_documents_every_feature(
         .map(str::to_owned)
         .collect();
     let all_features = field(docs_rs, "all-features").as_bool().unwrap_or(false);
-    let features: BTreeSet<&str> = facade.features.iter().map(String::as_str).collect();
+    let features: BTreeSet<&str> = facade.features.keys().map(String::as_str).collect();
     let excluded: BTreeSet<&str> = DOCS_RS_EXCLUDED.iter().map(|(name, _)| *name).collect();
     Ok(docs_rs_gaps(
         &features,
@@ -474,7 +525,8 @@ fn package_listing(workspace: &Path, name: &str) -> Result<Vec<String>, String> 
 struct Package {
     root: std::path::PathBuf,
     dependencies: Vec<Dependency>,
-    features: BTreeSet<String>,
+    /// Each feature and what it turns on.
+    features: BTreeMap<String, Vec<String>>,
 }
 
 struct Dependency {
@@ -506,6 +558,29 @@ impl Package {
             }
         }
         Ok(sources)
+    }
+
+    /// The sources of the module named after `feature` (`-` as `_`), without
+    /// its tests; none when it has no module.
+    fn module_sources(&self, feature: &str) -> Result<Vec<String>, String> {
+        let module = self.root.join("src").join(feature.replace('-', "_"));
+        let mut files = Vec::new();
+        if module.is_dir() {
+            files = crate::support::files_under(&module, Some("rs"))?;
+        }
+        files.push(module.with_extension("rs"));
+        files
+            .iter()
+            .filter(|file| file.is_file())
+            .filter(|file| {
+                let inside = file.strip_prefix(&self.root).unwrap_or(file);
+                !(inside.components()).any(|part| {
+                    let part = part.as_os_str();
+                    part == "tests" || part == "tests.rs"
+                })
+            })
+            .map(|file| read(file))
+            .collect()
     }
 }
 
@@ -555,8 +630,14 @@ fn packages(metadata: &Value) -> Result<BTreeMap<String, Package>, String> {
             .collect();
         let features = field(package, "features")
             .as_object()
-            .map(|features| features.keys().cloned().collect())
-            .unwrap_or_default();
+            .into_iter()
+            .flatten()
+            .map(|(feature, turns_on)| {
+                let items = turns_on.as_array().into_iter().flatten();
+                let items = items.filter_map(Value::as_str).map(str::to_owned);
+                (feature.clone(), items.collect())
+            })
+            .collect();
         packages.insert(
             name,
             Package {
