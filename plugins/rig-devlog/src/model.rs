@@ -34,32 +34,6 @@ pub enum TaskError {
     UnknownTask(String),
 }
 
-/// Execution state of one task in [`DevlogState`].
-#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskStatus {
-    /// Not started yet.
-    #[default]
-    Pending,
-    /// Currently in progress.
-    InProgress,
-    /// Completed.
-    Completed,
-    /// Dropped or no longer applicable.
-    Canceled,
-}
-
-impl From<TaskStatus> for PlanStatus {
-    fn from(status: TaskStatus) -> Self {
-        match status {
-            TaskStatus::Pending => Self::Pending,
-            TaskStatus::InProgress => Self::InProgress,
-            TaskStatus::Completed => Self::Completed,
-            TaskStatus::Canceled => Self::Canceled,
-        }
-    }
-}
-
 /// Input specification used when defining or adding a task.
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
 pub struct TaskSpec {
@@ -67,9 +41,10 @@ pub struct TaskSpec {
     pub id: String,
     /// Concise task description.
     pub title: String,
-    /// Initial or updated status; defaults to [`TaskStatus::Pending`].
+    /// Initial or updated status; defaults to [`PlanStatus::Pending`].
+    #[schemars(description = "Initial or updated status; defaults to [`TaskStatus::Pending`].")]
     #[serde(default)]
-    pub status: Option<TaskStatus>,
+    pub status: Option<PlanStatus>,
     /// Optional context or implementation notes.
     #[serde(default)]
     pub notes: Option<String>,
@@ -84,7 +59,7 @@ pub struct Task {
     pub title: String,
     /// Current lifecycle state.
     #[serde(default)]
-    pub status: TaskStatus,
+    pub status: PlanStatus,
     /// Optional freeform implementation notes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
@@ -285,7 +260,7 @@ impl DevlogState {
         &mut self,
         id: &str,
         title: Option<String>,
-        status: Option<TaskStatus>,
+        status: Option<PlanStatus>,
         notes: Option<String>,
     ) -> Result<(), TaskError> {
         let target_id = id.trim();
@@ -325,7 +300,7 @@ impl DevlogState {
     pub fn to_plan_items(&self) -> Vec<PlanItem> {
         self.tasks
             .iter()
-            .map(|task| PlanItem::new(format!("{}: {}", task.id, task.title), task.status.into()))
+            .map(|task| PlanItem::new(format!("{}: {}", task.id, task.title), task.status))
             .collect()
     }
 
