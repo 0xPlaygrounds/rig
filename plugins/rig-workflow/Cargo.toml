@@ -1,0 +1,77 @@
+[package]
+name = "rig-workflow"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+readme = "README.md"
+description = "Optional Rig plugins for cross-session devlogs and Linear agent sessions."
+repository = "https://github.com/0xPlaygrounds/rig"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+devlog = [
+    "dep:bevy_ecs",
+    "dep:bevy_log",
+    "dep:chrono",
+    "dep:rig-basics",
+    "dep:rig-core",
+    "dep:rig-harness",
+    "dep:rig-tools",
+    "dep:schemars",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:thiserror",
+]
+linear = [
+    "dep:async-channel",
+    "dep:axum",
+    "dep:bevy_ecs",
+    "dep:bevy_log",
+    "dep:bevy_reflect",
+    "dep:hmac",
+    "dep:rig-basics",
+    "dep:rig-core",
+    "dep:rig-harness",
+    "dep:rig-reqwest",
+    "dep:schemars",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:sha2",
+    "dep:thiserror",
+    "dep:tokio",
+    "dep:toml",
+    "dep:url",
+]
+
+[dependencies]
+async-channel = { workspace = true, optional = true }
+axum = { workspace = true, optional = true }
+bevy_ecs = { workspace = true, optional = true }
+bevy_log = { workspace = true, optional = true }
+bevy_reflect = { workspace = true, optional = true }
+chrono = { workspace = true, features = ["clock"], optional = true }
+hmac = { workspace = true, optional = true }
+rig-basics = { path = "../rig-basics", version = "0.48.0-rc.3", default-features = false, optional = true }
+rig-core = { workspace = true, optional = true }
+rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.3", optional = true }
+rig-reqwest = { workspace = true, optional = true }
+rig-tools = { path = "../../crates/rig-tools", version = "0.48.0-rc.3", optional = true }
+schemars = { workspace = true, optional = true }
+serde = { workspace = true, features = ["derive"], optional = true }
+serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["macros", "net", "rt", "time"], optional = true }
+toml = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+
+[dev-dependencies]
+rig-core = { workspace = true, features = ["test-utils"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }
