@@ -807,6 +807,8 @@ struct Cached {
 /// ([`drawn`](Self::drawn)).
 #[derive(Default)]
 pub(crate) struct Wrapped {
+    /// The user's prompt, independent of selectable marks cleared by compaction.
+    prompt: Option<Arc<Message>>,
     rows: Vec<Line<'static>>,
     continues: Vec<Option<RowWrap>>,
     marks: Vec<(TranscriptItem, Range<usize>)>,
@@ -933,6 +935,8 @@ impl Part {
 
 /// The rows of the transcript on screen, and where it is.
 pub(crate) struct Visible {
+    /// The last prompt above the viewport, unless a prompt overlaps its top.
+    pub(crate) prompt: Option<Arc<Message>>,
     /// The rows shown.
     pub(crate) rows: Vec<Line<'static>>,
     /// What is below them.
@@ -1151,9 +1155,16 @@ impl Transcript {
         }
         let rows = below.text_rows(height);
         let mut shown = Vec::with_capacity(rows);
+        let mut prompt = None;
         for (range, part) in self.positioned() {
             if range.start >= top + rows {
                 break;
+            }
+            if range.start <= top
+                && !range.is_empty()
+                && let Some(message) = &part.prompt
+            {
+                prompt = (range.end <= top).then_some(message);
             }
             if range.end > top {
                 let from = top.saturating_sub(range.start);
@@ -1170,6 +1181,7 @@ impl Transcript {
             Some((item.clone(), row))
         });
         Visible {
+            prompt: prompt.cloned(),
             rows: shown,
             below,
             first: top,
@@ -1341,6 +1353,7 @@ fn wrap_marked(
         *lines = row(lines.start)..row(lines.end);
     }
     Wrapped {
+        prompt: None,
         rows,
         continues,
         marks,
@@ -1518,6 +1531,7 @@ fn message_rows(
     let mut lines = Vec::new();
     let mut marks = Vec::new();
     let (message, id, author) = (&**entry.message, entry.id, entry.author);
+    let mut prompt = None;
     // The note a stop leaves for the model; the stop is drawn under the
     // turn it cut off.
     let note = entry.stop;
@@ -1560,6 +1574,13 @@ fn message_rows(
             let results = message.results().next().is_some();
             let delivered =
                 author.filter(|author| author.kind != AuthorKind::User || author.title.is_some());
+            let visible = |item: &UserContent| match item {
+                UserContent::Text(text) => unattached(&text.text).is_none(),
+                _ => true,
+            };
+            if !results && delivered.is_none() && content.iter().any(visible) {
+                prompt = Some(entry.message.clone());
+            }
             for (item_at, item) in content.iter().enumerate() {
                 inside_before(item_at, &mut lines, &mut marks);
                 let block: &dyn Fn() -> RenderContent = match item {
@@ -1696,7 +1717,9 @@ fn message_rows(
     } else if let Some(id) = id {
         marks.insert(0, (TranscriptItem::Message(id), 0..lines.len()));
     }
-    wrap_marked(lines, marks, look.width)
+    let mut wrapped = wrap_marked(lines, marks, look.width);
+    wrapped.prompt = prompt;
+    wrapped
 }
 
 /// Text an agent or a plugin sent, without the header the model reads:

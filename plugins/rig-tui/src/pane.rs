@@ -151,6 +151,8 @@ pub(crate) struct PaneState {
     pub(crate) scroll: Scroll,
     /// The rows to draw this frame, and what is below them.
     pub(crate) rows: Vec<Line<'static>>,
+    /// The off-screen user message for the sticky prompt bar.
+    pub(crate) prompt: Option<std::sync::Arc<rig_core::completion::Message>>,
     /// The rows of the whole transcript on screen this frame.
     pub(crate) on_screen: std::ops::Range<usize>,
     pub(crate) below: Below,
@@ -302,6 +304,7 @@ pub(crate) fn lay_out_panes(
             .as_ref()
             .and_then(|item| state.transcript.rows_of(item));
         state.rows = decorate(visible.rows, visible.first, selected, &theme);
+        state.prompt = visible.prompt;
         state.on_screen = on_screen;
         state.below = visible.below;
         state.area = area;
