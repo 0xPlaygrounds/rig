@@ -9,6 +9,6 @@
 //! ```
 
 pub(crate) mod errors;
-/// Bedrock's text-to-image request and response wire types; the image
-/// generation reply decodes from [`TextToImageResponse`](text_to_image::TextToImageResponse).
+/// Bedrock's text-to-image response wire type; the image generation reply
+/// decodes from [`TextToImageResponse`](text_to_image::TextToImageResponse).
 pub mod text_to_image;
