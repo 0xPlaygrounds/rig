@@ -2462,3 +2462,84 @@ fn audio_cost_for_applies_long_context_and_matches_for_input_tokens() {
             .is_some_and(|c| (c.total - (20_000.0 * 30.0) / 1e6).abs() < 1e-12)
     );
 }
+
+#[test]
+fn agent_and_subagent_default_cache_and_parsing_follow_model_capabilities() {
+    let catalog = Catalog::builtin();
+
+    // Anthropic (including Haiku 5.5): root defaults to 1h (Long), subagent to 5m (Short).
+    for id in ["claude-sonnet-4-6", "claude-haiku-5-5"] {
+        let claude = spec(catalog, "anthropic", id);
+        assert_eq!(
+            claude.agent_cache(false),
+            Some(CacheRetention::Long),
+            "{id}"
+        );
+        assert_eq!(
+            claude.agent_cache(true),
+            Some(CacheRetention::Short),
+            "{id}"
+        );
+        assert_eq!(
+            claude.cache_ttl_label(CacheRetention::Short),
+            Some("5m"),
+            "{id}"
+        );
+        assert_eq!(
+            claude.cache_ttl_label(CacheRetention::Long),
+            Some("1h"),
+            "{id}"
+        );
+        assert_eq!(claude.parse_cache("default"), Ok(None), "{id}");
+        assert_eq!(claude.parse_cache("auto"), Ok(None), "{id}");
+        assert_eq!(
+            claude.parse_cache("off"),
+            Ok(Some(CacheRetention::None)),
+            "{id}"
+        );
+        assert_eq!(
+            claude.parse_cache("5m"),
+            Ok(Some(CacheRetention::Short)),
+            "{id}"
+        );
+        assert_eq!(
+            claude.parse_cache("1h"),
+            Ok(Some(CacheRetention::Long)),
+            "{id}"
+        );
+        assert!(claude.parse_cache("30m").is_err(), "{id}");
+        assert_eq!(claude.cache_label_of(None, false), "default (1h)", "{id}");
+        assert_eq!(claude.cache_label_of(None, true), "default (5m)", "{id}");
+    }
+
+    // OpenAI GPT-5.6+ / GPT-6.x: root and subagent default to 30m (Short); discrete 30m/12h only.
+    let gpt6 = spec(catalog, "openai", "gpt-6.2-sol");
+    assert_eq!(gpt6.agent_cache(false), Some(CacheRetention::Short));
+    assert_eq!(gpt6.agent_cache(true), Some(CacheRetention::Short));
+    assert_eq!(gpt6.cache_ttl_label(CacheRetention::Short), Some("30m"));
+    assert_eq!(gpt6.cache_ttl_label(CacheRetention::Long), Some("12h"));
+    assert_eq!(gpt6.parse_cache("30m"), Ok(Some(CacheRetention::Short)));
+    assert_eq!(gpt6.parse_cache("12h"), Ok(Some(CacheRetention::Long)));
+    assert!(gpt6.parse_cache("2h").is_err());
+    assert_eq!(gpt6.cache_label_of(None, false), "default (30m)");
+
+    // Pre-5.6 OpenAI: root defaults to 24h (Long), subagent to Short.
+    let gpt52 = spec(catalog, "openai", "gpt-5.2");
+    assert_eq!(gpt52.agent_cache(false), Some(CacheRetention::Long));
+    assert_eq!(gpt52.agent_cache(true), Some(CacheRetention::Short));
+    assert_eq!(gpt52.parse_cache("24h"), Ok(Some(CacheRetention::Long)));
+
+    // ChatGPT: Long-only (24h) for both root and subagent.
+    let chatgpt = spec(catalog, "chatgpt", "gpt-6-astra");
+    assert_eq!(chatgpt.agent_cache(false), Some(CacheRetention::Long));
+    assert_eq!(chatgpt.agent_cache(true), Some(CacheRetention::Long));
+    assert_eq!(chatgpt.cache_ttl_label(CacheRetention::Long), Some("24h"));
+    assert_eq!(chatgpt.parse_cache("24h"), Ok(Some(CacheRetention::Long)));
+    assert!(chatgpt.parse_cache("30m").is_err());
+
+    assert!(CacheSupport::reads("default"));
+    assert!(CacheSupport::reads("1h"));
+    assert!(CacheSupport::reads("30m"));
+    assert!(!CacheSupport::reads("0m"));
+    assert!(!CacheSupport::reads("forever"));
+}

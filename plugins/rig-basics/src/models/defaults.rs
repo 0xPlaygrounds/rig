@@ -14,12 +14,15 @@
 //! [model]
 //! default = "openai/gpt-5.5"
 //! effort = "high"   # default, off, a level, or "1024 tokens"
+//! cache = "long"    # default, off, short, long, or a duration like "1h"
 //! ```
+
+use std::marker::PhantomData;
 
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use bevy_log::warn;
-use rig_core::catalog::ReasoningSupport;
+use rig_core::catalog::{CacheSupport, ModelSpec, ReasoningSupport};
 use rig_harness::harness_protocol::Home;
 use rig_harness::harness_protocol::config::{Error, SettingsFile, edit, set_text, table};
 use rig_harness::host::launcher::Invoked;
@@ -28,11 +31,14 @@ use rig_harness::settings::AppSettingsExt;
 use serde::Deserialize;
 
 use rig_ecs::agent::{Agent, Notice, SpawnedBy, TurnOutcome};
-use rig_ecs::model::{ChoiceKind, ChoiceTaken, Connection, ModelChoice, ReasoningSetting};
+use rig_ecs::model::{
+    CacheSetting, ChoiceKind, ChoiceTaken, Connection, ModelChoice, ReasoningSetting,
+};
 use rig_ecs::stage::{ForAgent, Settled};
 
-/// Remembers the model and reasoning setting the user last chose, once
-/// they answered, and gives them to an agent that starts without a model.
+/// Remembers the model, reasoning and prompt-cache settings the user last
+/// chose, once they answered, and gives them to an agent that starts without
+/// a model.
 #[derive(Default)]
 pub struct DefaultsPlugin;
 
@@ -42,21 +48,25 @@ impl Plugin for DefaultsPlugin {
             .add_systems(PostStartup, apply_defaults)
             .add_observer(hold)
             .add_observer(remember)
-            .add_observer(resolve)
-            .add_observer(forget);
+            .add_observer(resolve::<ReasoningSetting>)
+            .add_observer(forget::<ReasoningSetting>)
+            .add_observer(resolve::<CacheSetting>)
+            .add_observer(forget::<CacheSetting>);
     }
 }
 
-/// `[model]` in `settings.toml`: the model's id and the text of its
-/// reasoning setting. Read as a setting at start-up, so a table that does
-/// not read, such as an `effort` no setting is named, refuses the run;
-/// [`ModelTable::read`] reads the file again later, unvalidated.
+/// `[model]` in `settings.toml`: the model's id, reasoning setting and
+/// prompt-cache setting. Read as a setting at start-up, so a table that does
+/// not read, such as an `effort` or `cache` no setting is named, refuses the
+/// run; [`ModelTable::read`] reads the file again later, unvalidated.
 #[derive(Resource, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 struct ModelTable {
     default: Option<String>,
     #[serde(deserialize_with = "effort_word")]
     effort: Option<String>,
+    #[serde(deserialize_with = "cache_word")]
+    cache: Option<String>,
 }
 
 /// An `effort` that could name a reasoning setting on some model.
@@ -66,6 +76,17 @@ fn effort_word<'de, D: serde::Deserializer<'de>>(words: D) -> Result<Option<Stri
         true => Ok(Some(word)),
         false => Err(serde::de::Error::custom(format!(
             "`{word}` is not `default`, `off`, a level or `<n> tokens`"
+        ))),
+    }
+}
+
+/// A `cache` that could name a prompt-cache setting on some model.
+fn cache_word<'de, D: serde::Deserializer<'de>>(words: D) -> Result<Option<String>, D::Error> {
+    let word = String::deserialize(words)?;
+    match CacheSupport::reads(&word) {
+        true => Ok(Some(word)),
+        false => Err(serde::de::Error::custom(format!(
+            "`{word}` is not `default`, `off`, `short`, `long` or a duration such as `1h`"
         ))),
     }
 }
@@ -82,12 +103,13 @@ impl ModelTable {
         Self {
             default: text("default"),
             effort: text("effort"),
+            cache: text("cache"),
         }
     }
 
     /// Writes them into `[model]` of `home`'s `settings.toml`, keeping the
     /// rest of the file and the comments beside them.
-    fn write(home: &Home, model: &str, effort: &str) {
+    fn write(home: &Home, model: &str, effort: &str, cache: Option<&str>) {
         let path = home.settings();
         let written = edit(&path, |file| {
             let Some(table) = table(&mut file.document, "model") else {
@@ -97,7 +119,10 @@ impl ModelTable {
                     problem: "not a table".to_owned(),
                 });
             };
-            let changed = set_text(table, "default", model) | set_text(table, "effort", effort);
+            let mut changed = set_text(table, "default", model) | set_text(table, "effort", effort);
+            if let Some(cache) = cache {
+                changed |= set_text(table, "cache", cache);
+            }
             Ok((changed, ()))
         });
         if let Err(failure) = written {
@@ -117,14 +142,45 @@ struct Unsaved {
     model: Option<ModelChoice>,
 }
 
-/// On an agent given the remembered reasoning setting: its text, read once
-/// the agent's model connects ([`resolve`]).
+/// On an agent given a remembered setting: its text, read once the agent's
+/// model connects ([`resolve`]).
 #[derive(Component, Debug)]
-struct SavedEffort(String);
+struct Saved<S>(String, PhantomData<fn() -> S>);
+
+impl<S> Saved<S> {
+    fn new(text: String) -> Self {
+        Self(text, PhantomData)
+    }
+}
+
+/// A model-dependent setting remembered in `[model]` of `settings.toml`.
+trait SavedSetting: Component<Mutability = bevy_ecs::component::Immutable> + Sized {
+    const LABEL: &'static str;
+    fn parse(spec: &ModelSpec, text: &str) -> Result<Self, String>;
+}
+
+impl SavedSetting for ReasoningSetting {
+    const LABEL: &'static str = "Reasoning";
+    fn parse(spec: &ModelSpec, text: &str) -> Result<Self, String> {
+        spec.reasoning
+            .parse(text)
+            .map(Self)
+            .map_err(|why| why.to_string())
+    }
+}
+
+impl SavedSetting for CacheSetting {
+    const LABEL: &'static str = "Cache";
+    fn parse(spec: &ModelSpec, text: &str) -> Result<Self, String> {
+        spec.parse_cache(text)
+            .map(Self)
+            .map_err(|why| why.to_string())
+    }
+}
 
 /// Gives each agent the user talks to that has no model yet, such as the
-/// first agent of a new session, the remembered model and reasoning; only
-/// the reasoning when `--model` names the model.
+/// first agent of a new session, the remembered model, reasoning and cache;
+/// only reasoning and cache when `--model` names the model.
 fn apply_defaults(
     agents: Query<Entity, (With<Agent>, Without<ModelChoice>, Without<SpawnedBy>)>,
     invoked: Option<Res<Invoked>>,
@@ -142,7 +198,11 @@ fn apply_defaults(
         // The file is read again here, unvalidated: skip a text no model reads.
         let effort = defaults.effort.as_ref();
         if let Some(effort) = effort.filter(|effort| ReasoningSupport::reads(effort)) {
-            agent.insert(SavedEffort(effort.clone()));
+            agent.insert(Saved::<ReasoningSetting>::new(effort.clone()));
+        }
+        let cache = defaults.cache.as_ref();
+        if let Some(cache) = cache.filter(|cache| CacheSupport::reads(cache)) {
+            agent.insert(Saved::<CacheSetting>::new(cache.clone()));
         }
         if let Some(model) = &model {
             agent.insert(model.clone());
@@ -150,42 +210,43 @@ fn apply_defaults(
     }
 }
 
-/// Gives an agent the remembered reasoning setting as its connected model
-/// reads the text, whichever of the two came last; a text that model does
-/// not take leaves the provider default, with a warning naming the ones it
-/// does.
-fn resolve(
-    inserted: On<Insert<(Connection, SavedEffort)>>,
-    agents: Query<(&Connection, &SavedEffort)>,
+/// Gives an agent its remembered setting `S` as its connected model reads the
+/// text, whichever of the two came last; a text that model does not take
+/// leaves the default, with a warning naming the ones it does.
+fn resolve<S: SavedSetting>(
+    inserted: On<Insert<(Connection, Saved<S>)>>,
+    agents: Query<(&Connection, &Saved<S>)>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
     let agent = inserted.entity;
-    let Ok((connection, SavedEffort(text))) = agents.get(agent) else {
+    let Ok((connection, Saved(text, _))) = agents.get(agent) else {
         return;
     };
     let mut entity = commands.entity(agent);
-    entity.remove::<SavedEffort>();
-    match connection.spec.reasoning.parse(text) {
-        Ok(reasoning) => {
-            entity.insert(ReasoningSetting(reasoning));
+    entity.remove::<Saved<S>>();
+    match S::parse(&connection.spec, text) {
+        Ok(setting) => {
+            entity.insert(setting);
         }
         Err(why) => {
-            let why = format!("Reasoning reset to default: {why}.");
-            notices.write(Notice::warn(agent, why));
+            notices.write(Notice::warn(
+                agent,
+                format!("{} reset to default: {why}.", S::LABEL),
+            ));
         }
     }
 }
 
-/// Drops the remembered reasoning setting of an agent given another one
-/// before its model connected, such as by restoring a session.
-fn forget(
-    inserted: On<Insert<ReasoningSetting>>,
-    saved: Query<(), With<SavedEffort>>,
+/// Drops the remembered setting `S` of an agent given another one before its
+/// model connected, such as by restoring a session.
+fn forget<S: SavedSetting>(
+    inserted: On<Insert<S>>,
+    saved: Query<(), With<Saved<S>>>,
     mut commands: Commands,
 ) {
     if saved.contains(inserted.entity) {
-        commands.entity(inserted.entity).remove::<SavedEffort>();
+        commands.entity(inserted.entity).remove::<Saved<S>>();
     }
 }
 
@@ -219,14 +280,20 @@ fn hold(
 fn remember(
     settled: On<Add<Settled>>,
     turns: Query<(&TurnOutcome, &ForAgent)>,
-    agents: Query<(&Unsaved, &ModelChoice, &ReasoningSetting, &Connection)>,
+    agents: Query<(
+        &Unsaved,
+        &ModelChoice,
+        &ReasoningSetting,
+        &CacheSetting,
+        &Connection,
+    )>,
     home: Res<RigHome>,
     mut commands: Commands,
 ) {
     let Ok((TurnOutcome::Answered(_), &ForAgent(agent))) = turns.get(settled.entity) else {
         return;
     };
-    let Ok((unsaved, model, effort, connection)) = agents.get(agent) else {
+    let Ok((unsaved, model, effort, cache, connection)) = agents.get(agent) else {
         return;
     };
     commands.entity(agent).remove::<Unsaved>();
@@ -236,7 +303,13 @@ fn remember(
         return;
     }
     let effort = connection.spec.reasoning.name_of(effort.0);
-    if kept.default.as_ref() != Some(&model.0) || kept.effort.as_ref() != Some(&effort) {
-        ModelTable::write(&home.0, &model.0, &effort);
+    let cache = connection.spec.cache_name_of(cache.0);
+    let write_cache = (cache != "default" || kept.cache.is_some()).then_some(cache.as_str());
+    let cache_changed = write_cache.is_some_and(|next| kept.cache.as_deref() != Some(next));
+    if kept.default.as_ref() != Some(&model.0)
+        || kept.effort.as_ref() != Some(&effort)
+        || cache_changed
+    {
+        ModelTable::write(&home.0, &model.0, &effort, write_cache);
     }
 }

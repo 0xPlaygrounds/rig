@@ -4736,6 +4736,123 @@ fn a_call_routed_to_another_model_asks_for_that_models_caching() {
     assert_eq!(own.request_count(), 0);
 }
 
+#[test]
+fn root_agent_and_subagent_pick_their_default_cache_retention_and_honour_overrides() {
+    use rig_core::catalog::{CacheSupport, Compat};
+    use rig_core::completion::{CacheRetention, CompletionRequest};
+    use rig_ecs::spawn::{AgentSpec, Origin};
+
+    // 1. Root agent on a 5m/1h model defaults to Long; subagent defaults to Short.
+    let mut app = app();
+    let model = Model::from_stream_turns([answer("root"), answer("child"), answer("off")]);
+    let root = connected(&mut app, &model);
+    let long_capable = connection_caching(
+        &model,
+        vec![
+            CacheRetention::None,
+            CacheRetention::Short,
+            CacheRetention::Long,
+        ],
+    );
+    if let Some(conn) = long_capable.clone() {
+        app.world_mut().entity_mut(root).insert(conn);
+    }
+    steer(&mut app, root, "go");
+    assert_ended(&mut app);
+
+    let child = rig_ecs::spawn::spawn(
+        app.world_mut(),
+        Origin::ChildOf(root),
+        AgentSpec {
+            name: "helper".into(),
+            ..AgentSpec::default()
+        },
+    )
+    .ok();
+    assert!(child.is_some());
+    if let Some(child) = child {
+        if let Some(conn) = long_capable {
+            app.world_mut().entity_mut(child).insert(conn);
+        }
+        steer(&mut app, child, "help");
+        assert!(run_until(&mut app, |_| model.request_count() == 2));
+    }
+
+    // Explicit SetCache overrides the root agent's default.
+    app.world_mut().trigger(SetCache {
+        entity: root,
+        cache: CacheSetting(Some(CacheRetention::None)),
+        kind: ChoiceKind::ByUser,
+    });
+    app.update();
+    steer(&mut app, root, "again");
+    assert!(run_until(&mut app, |_| model.request_count() == 3));
+
+    let retentions: Vec<_> = model
+        .requests()
+        .iter()
+        .map(|request| request.options.cache)
+        .collect();
+    assert_eq!(
+        retentions,
+        [
+            Some(CacheRetention::Long),
+            Some(CacheRetention::Short),
+            Some(CacheRetention::None),
+        ]
+    );
+
+    // 2. Root agent on a prompt_cache_options (30m short / 12h long) model defaults to Short.
+    let mut second = self::app();
+    let gpt6 = Model::from_stream_turns([answer("ok")]);
+    let root = connected(&mut second, &gpt6);
+    if let Some(mut conn) = connection(&gpt6) {
+        let mut compat = Compat::default();
+        compat.prompt_cache_options = true;
+        let spec = (*conn.spec)
+            .clone()
+            .with_compat(compat)
+            .with_caching(CacheSupport::new([
+                CacheRetention::None,
+                CacheRetention::Short,
+                CacheRetention::Long,
+            ]));
+        conn.spec = Arc::new(spec);
+        second.world_mut().entity_mut(root).insert(conn);
+    }
+    steer(&mut second, root, "go");
+    assert_ended(&mut second);
+    let retentions: Vec<_> = gpt6
+        .requests()
+        .iter()
+        .map(|request| request.options.cache)
+        .collect();
+    assert_eq!(retentions, [Some(CacheRetention::Short)]);
+
+    // 3. Rerouting an explicit CacheRetention::None (e.g. compaction) to a model
+    //    that refuses `None` drops it rather than turning it into `Long`.
+    let mut third = self::app();
+    let own = Model::from_stream_turns([answer("unused")]);
+    let target = Model::from_stream_turns([answer("compacted")]);
+    let agent = connected(&mut third, &own);
+    let summary = CompletionRequest::new("summarize").cache(CacheRetention::None);
+    let tiers = vec![CacheRetention::Short, CacheRetention::Long];
+    if let Some(to) = connection_caching(&target, tiers) {
+        third.world_mut().spawn((
+            ModelRequest::new(summary).on(to),
+            Effect::default(),
+            ForAgent(agent),
+        ));
+    }
+    assert!(run_until(&mut third, |_| target.request_count() == 1));
+    let retentions: Vec<_> = target
+        .requests()
+        .iter()
+        .map(|request| request.options.cache)
+        .collect();
+    assert_eq!(retentions, [None]);
+}
+
 /// The layers of the handler each settled model call went to.
 #[derive(Resource, Default)]
 struct SentLayers(Vec<Vec<String>>);

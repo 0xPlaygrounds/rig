@@ -77,8 +77,8 @@ pub mod prelude {
         MessageRecord, Recalled, Unsent,
     };
     pub use crate::model::{
-        ChoiceKind, ChoiceTaken, ConnectWording, Connection, ModelChoice, ModelRefused, Models,
-        ReasoningSetting, SetModel, SetReasoning,
+        CacheSetting, ChoiceKind, ChoiceTaken, ConnectWording, Connection, ModelChoice,
+        ModelRefused, Models, ReasoningSetting, SetCache, SetModel, SetReasoning,
     };
     pub use crate::nudge::{Foreground, Nudge, NudgePlugin};
     pub use crate::prompt::{AgentSections, PromptSection, SectionOf};
@@ -302,7 +302,9 @@ impl Plugin for AgentPlugin {
             .add_observer(model::connect)
             .add_observer(model::restore_window)
             .add_observer(model::check_effort)
-            .add_observer(model::on_set_reasoning);
+            .add_observer(model::on_set_reasoning)
+            .add_observer(model::check_cache)
+            .add_observer(model::on_set_cache);
         stage::build(app);
     }
 }

@@ -180,37 +180,53 @@ pub(super) static GATEWAY: OptionPolicy<Messages> = OptionPolicy(|_, _, fields| 
     )
 });
 
-/// OpenCode's gateways: a gateway's, but for the effort levels the catalog
-/// lists for a model there.
+/// OpenCode's gateways: a gateway's, plus the effort levels and prompt-cache
+/// retentions the catalog lists for a model there.
 pub(super) static OPENCODE: OptionPolicy<Messages> = OptionPolicy(|wire, request, fields| {
-    (GATEWAY.0)(wire, request, fields).with_listed_effort(wire, fields, |spec, effort| {
-        claude_reasoning(Some(spec), &effort.into(), None)
-    })
+    let mut map =
+        (GATEWAY.0)(wire, request, fields).with_listed_effort(wire, fields, |spec, effort| {
+            claude_reasoning(Some(spec), &effort.into(), None)
+        });
+    if wire
+        .facts
+        .for_model(wire.provider.dialect.name, &wire.model)
+        .is_some_and(|spec| !spec.caching.retention.is_empty())
+    {
+        map.cache = claude_cache(wire, fields.cache);
+    }
+    map
 });
+
+/// Anthropic's prompt-cache option mapping (five-minute and one-hour tiers).
+fn claude_cache(wire: &Messages, cache: Option<&CacheRetention>) -> Mapping {
+    let places = wire.prompt_caching || wire.static_prefix_cache_ttl.is_some();
+    let five_m = Some(std::time::Duration::from_secs(300));
+    let one_h = std::time::Duration::from_secs(3600);
+    Mapping::of(cache, |cache| match cache.tiered(five_m, one_h) {
+        CacheRetention::None if places => Mapping::unsupported(
+            "the wire places cache markers (`with_prompt_caching` or \
+             `with_static_prefix_cache_ttl`)",
+        ),
+        CacheRetention::None => Mapping::Omit("no cache marker is sent"),
+        CacheRetention::Short => Mapping::Send(json!({"cache_control": {"type": "ephemeral"}})),
+        CacheRetention::Long => {
+            Mapping::Send(json!({"cache_control": {"type": "ephemeral", "ttl": "1h"}}))
+        }
+        CacheRetention::For(_) => Mapping::unsupported(
+            "Anthropic takes only the five-minute and one-hour cache retentions",
+        ),
+    })
+}
 
 /// Anthropic's own API (section 2.1 of `TYPED_OPTIONS.md`).
 fn anthropic(wire: &Messages, request: &CompletionRequest, fields: OptionFields<'_>) -> OptionMap {
     let model = &wire.model;
     let spec = std::cell::LazyCell::new(|| super::completion::spec(&wire.facts, model));
-    let places = wire.prompt_caching || wire.static_prefix_cache_ttl.is_some();
     OptionMap {
         reasoning: Mapping::of(fields.reasoning, |reasoning| {
             claude_reasoning(*spec, reasoning, wire.max_tokens(request, model))
         }),
-        cache: Mapping::of(fields.cache, |cache| match cache {
-            CacheRetention::None if places => Mapping::unsupported(
-                "the wire places cache markers (`with_prompt_caching` or \
-                 `with_static_prefix_cache_ttl`)",
-            ),
-            CacheRetention::None => Mapping::Omit("no cache marker is sent"),
-            CacheRetention::Short => Mapping::Send(json!({"cache_control": {"type": "ephemeral"}})),
-            CacheRetention::Long => {
-                Mapping::Send(json!({"cache_control": {"type": "ephemeral", "ttl": "1h"}}))
-            }
-            CacheRetention::For(_) => Mapping::unsupported(
-                "Anthropic takes only the five-minute and one-hour cache retentions",
-            ),
-        }),
+        cache: claude_cache(wire, fields.cache),
         cache_mode: Mapping::no_cache_mode(fields.cache_mode),
         service_tier: Mapping::of(fields.service_tier, |tier| match tier {
             ServiceTier::Auto => Mapping::Send(json!({"service_tier": "auto"})),

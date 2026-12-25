@@ -600,3 +600,113 @@ fn an_image_goes_only_to_a_model_whose_serving_entry_reads_images() {
         assert_eq!(omitted, !sent, "{model}: {body}");
     }
 }
+
+/// From GPT-6.2 on, OpenAI Responses and ChatGPT Codex keep system messages
+/// in leading `developer` input items and omit top-level `instructions`,
+/// because top-level `instructions` are appended after `input` and break
+/// prompt-cache reuse across turns. Pre-6.2 models keep lifting them.
+#[test]
+fn gpt_6_2_and_later_keep_system_messages_in_leading_developer_input_items() {
+    use crate::providers::openai::wire::OPENAI;
+    use serde_json::json;
+    let conversation = || {
+        turn(vec![
+            Message::system("Follow the workspace rules."),
+            Message::user("hi"),
+        ])
+    };
+
+    for (dialect, model) in [
+        (&OPENAI, "gpt-6.2-sol"),
+        (&OPENAI, "gpt-6.3-astra"),
+        (&CHATGPT, "gpt-6.2-sol"),
+        (&CHATGPT, "gpt-6.3-astra"),
+    ] {
+        let wire = OpenAIConfig::with_key(dialect, "key").responses(model);
+        let body = prepared_body_of(&wire, conversation());
+        assert_eq!(body.get("instructions"), None, "{model}: {body}");
+        assert_eq!(
+            body.pointer("/input/0/role"),
+            Some(&json!("developer")),
+            "{model}: {body}"
+        );
+        assert_eq!(
+            body.pointer("/input/0/content/0/text"),
+            Some(&json!("Follow the workspace rules.")),
+            "{model}: {body}"
+        );
+        assert_eq!(
+            body.pointer("/input/1/role"),
+            Some(&json!("user")),
+            "{model}: {body}"
+        );
+    }
+
+    // Explicit non-default wire instructions become a leading developer item.
+    let custom = OpenAIConfig::with_key(&CHATGPT, "key")
+        .with_instructions("Gateway preamble.")
+        .responses("gpt-6.2-sol");
+    let body = prepared_body_of(&custom, conversation());
+    assert_eq!(body.get("instructions"), None, "{body}");
+    assert_eq!(body.pointer("/input/0/role"), Some(&json!("developer")));
+    assert_eq!(
+        body.pointer("/input/0/content/0/text"),
+        Some(&json!("Gateway preamble."))
+    );
+    assert_eq!(body.pointer("/input/1/role"), Some(&json!("developer")));
+    assert_eq!(
+        body.pointer("/input/1/content/0/text"),
+        Some(&json!("Follow the workspace rules."))
+    );
+
+    // Raw caller input follows the leading developer prompt on GPT-6.2+, and blank
+    // system messages are skipped.
+    let raw = OpenAIConfig::with_key(&OPENAI, "key").responses("gpt-6.2-sol");
+    let prior = json!({
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "prior"}],
+    });
+    let body = prepared_body_of(
+        &raw,
+        turn(vec![
+            Message::system("   "),
+            Message::system("Leading rule."),
+            Message::user("hi"),
+        ])
+        .opt(crate::providers::openai::extension::INPUT, vec![prior]),
+    );
+    assert_eq!(body.get("instructions"), None, "{body}");
+    assert_eq!(
+        body.pointer("/input/0/role"),
+        Some(&json!("developer")),
+        "{body}"
+    );
+    assert_eq!(
+        body.pointer("/input/0/content/0/text"),
+        Some(&json!("Leading rule.")),
+        "{body}"
+    );
+    assert_eq!(
+        body.pointer("/input/1/content/0/text"),
+        Some(&json!("prior")),
+        "{body}"
+    );
+
+    // Pre-6.2 models continue to lift system messages into top-level instructions.
+    for (dialect, model) in [(&OPENAI, "gpt-5.4"), (&CHATGPT, "gpt-5.4")] {
+        let wire = OpenAIConfig::with_key(dialect, "key").responses(model);
+        let body = prepared_body_of(&wire, conversation());
+        assert!(
+            body.get("instructions")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains("Follow the workspace rules.")),
+            "{model}: {body}"
+        );
+        assert_eq!(
+            body.pointer("/input/0/role"),
+            Some(&json!("user")),
+            "{model}: {body}"
+        );
+    }
+}

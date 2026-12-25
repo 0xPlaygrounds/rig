@@ -1,5 +1,5 @@
-//! The terminal view's part: `/model`'s completions, and each agent's model
-//! and reasoning setting in its status line.
+//! The terminal view's part: `/model` and `/cache` completions, and each
+//! agent's model, reasoning and cache retention settings in its status line.
 
 use rig_harness::prelude::*;
 use rig_tui::{
@@ -14,17 +14,24 @@ use super::{ModelItem, ModelLabel, effort_name};
 const MODEL: StatusItem = StatusItem::new("model", Side::Left, 30, u8::MAX);
 /// Where the reasoning setting is.
 const REASONING: StatusItem = StatusItem::new("reasoning", Side::Left, 40, 12);
+/// Where the prompt-cache retention setting is.
+const CACHE_RETENTION: StatusItem = StatusItem::new("cache_retention", Side::Left, 45, 11);
 
 pub(super) fn add(app: &mut App) {
     app.add_systems(PostUpdate, show.in_set(StatusSystems::Show))
-        .add_systems(Update, complete_models)
+        .add_systems(Update, (complete_models, complete_cache))
         .add_status_part(&MODEL, "Model")
-        .add_status_part(&REASONING, "Reasoning effort");
+        .add_status_part(&REASONING, "Reasoning effort")
+        .add_status_part(&CACHE_RETENTION, "Cache retention");
 }
 
 /// On the entity of `/model`'s completions.
 #[derive(Component)]
 struct ModelCompletions;
+
+/// On the entity of `/cache`'s completions.
+#[derive(Component)]
+struct CacheCompletions;
 
 /// Offers the [`ModelItem`]s' names and the catalog's usable models as
 /// `/model`'s argument, each with its line: built once the input is a
@@ -70,13 +77,66 @@ fn complete_models(
     }
 }
 
-/// Each agent's model, its [`ModelLabel`] or else its choice, and its
-/// reasoning setting, when one of them changed.
+/// Offers the main agent's connected model's prompt-cache choices as `/cache`'s
+/// argument, updating whenever the main agent or its model changes.
+fn complete_cache(
+    agents: MainAgentQuery,
+    connections: Query<(&Connection, Has<SpawnedBy>)>,
+    input: Option<Single<&Editor, With<MainEditor>>>,
+    completions: Query<Entity, With<CacheCompletions>>,
+    mut last: Local<Option<(String, String, bool)>>,
+    mut commands: Commands,
+) {
+    let typed = input.is_some_and(|input| {
+        let command = input.text().strip_prefix('/');
+        command.and_then(|line| line.split_whitespace().next()) == Some("cache")
+    });
+    if !typed {
+        return;
+    }
+    let active = main_agent(&agents).and_then(|agent| connections.get(agent).ok());
+    let key = active.map(|(conn, subagent)| {
+        (
+            conn.spec.provider.vendor().to_owned(),
+            conn.spec.id.clone(),
+            subagent,
+        )
+    });
+    if *last == key && !completions.is_empty() {
+        return;
+    }
+    *last = key;
+    let mut completion = CompletionSource::arg("cache");
+    if let Some((connection, subagent)) = active {
+        let spec = &connection.spec;
+        for choice in spec.cache_choices() {
+            let name = spec.cache_name_of(choice);
+            let detail = choice
+                .or_else(|| spec.agent_cache(subagent))
+                .and_then(|retention| spec.cache_ttl_label(retention))
+                .unwrap_or_default();
+            completion = completion.candidate(name, detail);
+        }
+    }
+    match completions.iter().next() {
+        Some(entity) => {
+            commands.entity(entity).insert(completion);
+        }
+        None => {
+            commands.spawn((Name::new("completions:cache"), CacheCompletions, completion));
+        }
+    }
+}
+
+/// Each agent's model, its [`ModelLabel`] or else its choice, its reasoning
+/// setting and its prompt-cache retention, when one of them changed.
 fn show(
     mut agents: Query<(
         Option<&ModelChoice>,
         Option<&ModelLabel>,
         &ReasoningSetting,
+        &CacheSetting,
+        Has<SpawnedBy>,
         Option<&Connection>,
         &mut StatusItems,
     )>,
@@ -85,6 +145,7 @@ fn show(
         Or<(
             Changed<ModelChoice>,
             Changed<ReasoningSetting>,
+            Changed<CacheSetting>,
             Changed<ModelLabel>,
             Changed<Connection>,
         )>,
@@ -93,7 +154,9 @@ fn show(
     sign_in: Option<Res<super::CanSignIn>>,
 ) {
     for agent in changed.iter().chain(unlabeled.read()) {
-        let Ok((model, label, &effort, connection, mut items)) = agents.get_mut(agent) else {
+        let Ok((model, label, &effort, &cache, subagent, connection, mut items)) =
+            agents.get_mut(agent)
+        else {
             continue;
         };
         let model = match (label, model) {
@@ -104,5 +167,14 @@ fn show(
         items.show(MODEL.says(model, Tone::Bold));
         let effort = effort_name(connection, effort);
         items.show(REASONING.says(format!("reasoning {effort}"), Tone::Dim));
+        let cache_text = connection.and_then(|connection| {
+            let spec = &connection.spec;
+            let resolved = cache.0.or_else(|| spec.agent_cache(subagent))?;
+            let ttl = spec
+                .cache_ttl_label(resolved)
+                .map_or_else(|| spec.cache_name_of(Some(resolved)), str::to_owned);
+            Some(format!("cache {ttl}"))
+        });
+        items.show(CACHE_RETENTION.says(cache_text.unwrap_or_default(), Tone::Dim));
     }
 }

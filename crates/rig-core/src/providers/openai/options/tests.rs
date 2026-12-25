@@ -1826,3 +1826,62 @@ fn a_minimax_model_takes_the_efforts_its_entry_lists() {
         );
     }
 }
+
+#[test]
+fn exact_duration_cache_retention_maps_to_provider_tiers() {
+    // Pre-5.6 OpenAI and Venice map 24h to `prompt_cache_retention: "24h"`.
+    assert_sent(
+        &responses(&OPENAI, "gpt-5.2"),
+        opts().cache(CacheRetention::For(Duration::from_secs(86_400))),
+        &[("prompt_cache_retention", json!("24h"))],
+        &[],
+        "openai 24h",
+    );
+    assert_refused(
+        sent(
+            &responses(&OPENAI, "gpt-5.2"),
+            opts().cache(CacheRetention::For(Duration::from_secs(3600))),
+        ),
+        "cache",
+        "openai 1h rejected on pre-5.6",
+    );
+    assert_sent(
+        &chat(&VENICE, "gpt-5.2"),
+        opts().cache(CacheRetention::For(Duration::from_secs(86_400))),
+        &[("prompt_cache_retention", json!("24h"))],
+        &[],
+        "venice 24h",
+    );
+
+    // OpenRouter (Anthropic upstream) and Moonshot accept 5m and 1h durations.
+    assert_sent(
+        &chat(&OPENROUTER, "anthropic/claude-sonnet-4.6"),
+        opts().cache(CacheRetention::For(Duration::from_secs(300))),
+        &[("cache_control", json!({"type": "ephemeral"}))],
+        &[],
+        "openrouter 5m",
+    );
+    assert_sent(
+        &chat(&OPENROUTER, "anthropic/claude-sonnet-4.6"),
+        opts().cache(CacheRetention::For(Duration::from_secs(3600))),
+        &[("cache_control", json!({"type": "ephemeral", "ttl": "1h"}))],
+        &[],
+        "openrouter 1h",
+    );
+    assert_refused(
+        sent(
+            &chat(&OPENROUTER, "anthropic/claude-sonnet-4.6"),
+            opts().cache(CacheRetention::For(Duration::from_secs(600))),
+        ),
+        "cache",
+        "openrouter 10m rejected",
+    );
+    let moonshot_1h = json!({"mode": "implicit", "ttl": "1h"});
+    assert_sent(
+        &chat(&MOONSHOT, "kimi-k2.5"),
+        opts().cache(CacheRetention::For(Duration::from_secs(3600))),
+        &[("prompt_cache_options", moonshot_1h)],
+        &[],
+        "moonshot 1h",
+    );
+}

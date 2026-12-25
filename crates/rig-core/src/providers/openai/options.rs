@@ -4,6 +4,8 @@
 //! Responses share, which the catalog holds: whether a model reasons, the
 //! effort levels it takes, its sampling rule and its prompt cache.
 
+use std::time::Duration;
+
 use serde_json::{Map, Value, json};
 
 use crate::catalog::{ChatTools, ModelFacts, ModelSpec, Sampling};
@@ -22,6 +24,24 @@ use crate::providers::minimax::{Family as MiniMaxFamily, family as minimax_famil
 use self::Compatible::*;
 use super::wire::{Chat, Route, Route::Responses};
 
+const FIVE_MINUTES: Duration = Duration::from_secs(300);
+const ONE_HOUR: Duration = Duration::from_secs(3600);
+const TWENTY_FOUR_HOURS: Duration = Duration::from_secs(86_400);
+
+/// Parsed `(major, minor)` version of an OpenAI `gpt-<major>[.<minor>]` model id.
+pub(crate) fn gpt_version(model: &str) -> Option<(u32, u32)> {
+    let name = model.rsplit('/').next().unwrap_or(model);
+    let rest = name.strip_prefix("gpt-")?;
+    let separator = |c: char| !c.is_ascii_digit();
+    let major = rest.split(separator).next()?;
+    let minor = rest
+        .strip_prefix(major)?
+        .strip_prefix('.')
+        .and_then(|s| s.split(separator).next()?.parse().ok())
+        .unwrap_or(0);
+    Some((major.parse().ok()?, minor))
+}
+
 /// The catalog and the name resolve independently per field. In particular,
 /// a listed model without a sampling rule still uses its name for sampling.
 #[derive(Clone, Copy)]
@@ -36,16 +56,7 @@ impl<'a> OpenAiModel<'a> {
     fn new(facts: &'a ModelFacts, model: &'a str) -> Self {
         let name = model.rsplit('/').next().unwrap_or(model);
         let gpt = name.strip_prefix("gpt-");
-        let version = gpt.and_then(|rest| {
-            let separator = |c: char| !c.is_ascii_digit();
-            let major = rest.split(separator).next()?;
-            let minor = rest
-                .strip_prefix(major)?
-                .strip_prefix('.')
-                .and_then(|s| s.split(separator).next()?.parse().ok())
-                .unwrap_or(0);
-            Some((major.parse().ok()?, minor))
-        });
+        let version = gpt_version(name);
         // Only a single-digit GPT major followed by a separator or end of name reasons.
         let reasons_by_name = match gpt {
             Some(rest) => version.map(|_| {
@@ -171,26 +182,15 @@ pub(crate) fn caches_by_options(facts: &ModelFacts, model: &str) -> bool {
     OpenAiModel::new(facts, model).caches_by_options()
 }
 
-/// Format a positive whole-second duration as an OpenAI `prompt_cache_options.ttl`
-/// string (`"30m"`, `"12h"`, `"90s"`).
-fn format_openai_ttl(duration: std::time::Duration) -> Result<String, &'static str> {
-    if duration.is_zero() || duration.subsec_nanos() != 0 {
-        return Err("prompt cache retention duration must be a positive whole number of seconds");
-    }
-    let secs = duration.as_secs();
-    if secs.is_multiple_of(3600) {
-        Ok(format!("{}h", secs / 3600))
-    } else if secs.is_multiple_of(60) {
-        Ok(format!("{}m", secs / 60))
-    } else {
-        Ok(format!("{secs}s"))
-    }
-}
-
 /// OpenAI's prompt cache retention for `model`, from its catalog entry or
 /// parsed GPT generation.
 fn openai_cache(model: OpenAiModel<'_>, cache: &CacheRetention, endpoint: Route) -> Mapping {
     let options = model.caches_by_options();
+    let cache = if options {
+        *cache
+    } else {
+        cache.tiered(None, TWENTY_FOUR_HOURS)
+    };
     let honours = |retention: CacheRetention| match model.spec.map(|spec| &spec.caching.retention) {
         Some(listed) if !listed.is_empty() => listed.contains(&retention),
         Some(_) => retention == CacheRetention::Short,
@@ -225,7 +225,7 @@ fn openai_cache(model: OpenAiModel<'_>, cache: &CacheRetention, endpoint: Route)
         }
         CacheRetention::Long => Mapping::unsupported("this model has no extended cache retention"),
         CacheRetention::For(duration) if options && endpoint == Responses => {
-            match format_openai_ttl(*duration) {
+            match CacheRetention::format_ttl(duration) {
                 Ok(ttl) => Mapping::Send(json!({"prompt_cache_options": {"ttl": ttl}})),
                 Err(reason) => Mapping::unsupported(reason),
             }
@@ -587,6 +587,11 @@ fn openrouter_cache(model: &str, cache: &CacheRetention) -> Mapping {
     let automatic = AUTOMATIC_UPSTREAMS
         .iter()
         .any(|prefix| model.starts_with(prefix));
+    let cache = if automatic {
+        *cache
+    } else {
+        cache.tiered(Some(FIVE_MINUTES), ONE_HOUR)
+    };
     match (cache, automatic) {
         (CacheRetention::None, true) => {
             Mapping::unsupported("this upstream caches automatically and cannot be stopped")
@@ -689,7 +694,7 @@ fn xai_tier(tier: &ServiceTier) -> Mapping {
 
 /// Moonshot's `prompt_cache_options` on either route.
 fn moonshot_cache(cache: &CacheRetention) -> Mapping {
-    match cache {
+    match cache.tiered(Some(FIVE_MINUTES), ONE_HOUR) {
         CacheRetention::None => {
             Mapping::unsupported("Moonshot caching cannot be turned off per request")
         }
@@ -1012,7 +1017,7 @@ impl Compatible<'_> {
                 "prompt caching is automatic",
                 "prompt caching is automatic, with no retention setting",
             ),
-            Venice => match cache {
+            Venice => match cache.tiered(None, TWENTY_FOUR_HOURS) {
                 CacheRetention::None => {
                     Mapping::unsupported("Venice caching cannot be turned off per request")
                 }
@@ -1040,7 +1045,7 @@ impl Compatible<'_> {
             ),
             MiMo => passive_cache(cache, "MiMo caches prompts implicitly", NO_MIMO),
             Doubleword => Mapping::unsupported(NO_DOUBLEWORD),
-            Codex => match cache {
+            Codex => match cache.tiered(None, TWENTY_FOUR_HOURS) {
                 CacheRetention::Long => Mapping::Omit("the backend keeps prompts for 24 hours"),
                 CacheRetention::None | CacheRetention::Short | CacheRetention::For(_) => {
                     Mapping::unsupported("the ChatGPT backend keeps prompts for 24 hours")
