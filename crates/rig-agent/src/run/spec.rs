@@ -8,7 +8,7 @@
 //! ```
 
 use rig_core::completion::{
-    Document, GenerationOptions, OutputSchema, ProviderOptions, ProviderToolDefinition,
+    Document, GenerationOptions, OutputSchema, ProviderOptions, ProviderToolDefinition, Strictness,
 };
 use rig_core::message::ToolChoice;
 use serde::{Deserialize, Serialize};
@@ -72,6 +72,12 @@ pub struct RunSpec {
     pub output_tool_name: Option<String>,
     /// Description of that synthetic tool.
     pub output_tool_description: Option<String>,
+    /// Strictness override for the synthetic output tool when a turn resolves
+    /// to [`OutputMode::Tool`]. `None` defers to the provider wire default,
+    /// whereas `Some(Strictness::ProviderDefault)` omits the wire flag even on
+    /// strict wires.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tool_strict: Option<Strictness>,
     /// Whether the driver may augment the preamble with structured-output
     /// instructions.
     pub augment_output_preamble: bool,
@@ -126,6 +132,7 @@ impl RunSpec {
             output_mode: OutputMode::default(),
             output_tool_name: None,
             output_tool_description: None,
+            output_tool_strict: None,
             augment_output_preamble: true,
             unhandled_invalid_tool_call: UnhandledInvalidToolCall::default(),
             accept_unknown_finish_reasons: false,

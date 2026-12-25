@@ -253,3 +253,45 @@ fn non_object_additional_params_with_provider_tools_fail() {
         );
     }
 }
+
+/// `RunSpec::output_tool_strict` applies only to the synthetic output tool,
+/// leaving sibling executable tools untouched.
+#[test]
+fn output_tool_strict_applies_only_to_the_synthetic_output_tool() -> anyhow::Result<()> {
+    let spec = RunSpec {
+        output_schema: Some(rig_core::schemars::json_schema!({"type": "object"}).into()),
+        output_mode: OutputMode::Tool,
+        output_tool_strict: Some(rig_core::completion::Strictness::On),
+        ..RunSpec::new()
+    };
+    let regular = Arc::new(ToolDefinition::new(
+        ToolName::new("read_lines")?,
+        "read lines",
+        serde_json::json!({"type": "object"}),
+    ));
+    let prepared = prepare_request(
+        &spec,
+        &ProviderCapabilities::default(),
+        "go",
+        &[],
+        vec![regular],
+        None,
+        None,
+    )?;
+    anyhow::ensure!(prepared.output_mode == OutputMode::Tool);
+    anyhow::ensure!(prepared.request.tools.len() == 2);
+    anyhow::ensure!(
+        prepared
+            .request
+            .tools
+            .first()
+            .is_some_and(|tool| tool.strict.is_none()),
+        "regular tool must keep strict = None"
+    );
+    anyhow::ensure!(
+        prepared.request.tools.get(1).and_then(|tool| tool.strict)
+            == Some(rig_core::completion::Strictness::On),
+        "synthetic output tool must carry spec.output_tool_strict"
+    );
+    Ok(())
+}

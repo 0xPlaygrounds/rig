@@ -70,3 +70,27 @@ fn run_requests_stay_unwind_safe() {
     unwind_safe::<crate::run::PreparedRequest>();
     unwind_safe::<crate::agent::hook::DispatchAction>();
 }
+
+/// `output_tool_strict` defaults to `None` (omitted in JSON) and round-trips
+/// every explicit `Strictness` variant.
+#[test]
+fn output_tool_strict_defaults_to_none_and_round_trips() -> anyhow::Result<()> {
+    let default_json = serde_json::to_value(RunSpec::new())?;
+    anyhow::ensure!(
+        default_json.get("output_tool_strict").is_none(),
+        "default output_tool_strict must be omitted from JSON: {default_json}"
+    );
+    let empty: RunSpec = serde_json::from_str("{}")?;
+    anyhow::ensure!(empty.output_tool_strict.is_none());
+
+    for mode in [Strictness::ProviderDefault, Strictness::On, Strictness::Off] {
+        let spec = RunSpec {
+            output_tool_strict: Some(mode),
+            ..RunSpec::new()
+        };
+        let encoded = serde_json::to_string(&spec)?;
+        let decoded: RunSpec = serde_json::from_str(&encoded)?;
+        anyhow::ensure!(decoded.output_tool_strict == Some(mode));
+    }
+    Ok(())
+}

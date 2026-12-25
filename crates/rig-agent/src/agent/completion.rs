@@ -536,9 +536,10 @@ impl Agent {
 
     /// Run `prompt` and deserialize the accepted structured response as `T`.
     ///
-    /// The JSON schema for `T` is generated and sent to the provider as the
-    /// run's structured-output schema. Providers that support native structured
-    /// outputs constrain the model's response to match it.
+    /// Derives the run's structured-output schema from `T`. Honors an explicit
+    /// [`OutputMode`](crate::run::OutputMode) configured on the agent, while
+    /// [`OutputMode::Auto`](crate::run::OutputMode::Auto) uses native
+    /// structured output.
     ///
     /// ```no_run
     /// # async fn example(agent: rig_agent::Agent) -> Result<(), Box<dyn std::error::Error>> {
@@ -559,7 +560,7 @@ impl Agent {
     where
         T: JsonSchema + DeserializeOwned + WasmCompatSend,
     {
-        AgentBuilder::<Running<TypedOutput<T>>>::native(self, prompt)
+        AgentBuilder::<Running<TypedOutput<T>>>::typed(self, prompt)
     }
 }
 

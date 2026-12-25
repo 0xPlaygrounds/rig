@@ -22,7 +22,6 @@ use tracing_futures::Instrument;
 use super::{Agent, AgentBuilder, Running, engine::Accept};
 use crate::{
     completion::{Message, StructuredOutputError, Usage},
-    run::OutputMode,
     run::response::{CompletionCall, PromptResponse},
 };
 
@@ -76,12 +75,14 @@ impl<T> TypedPromptResponse<T> {
     }
 }
 
-/// How a typed run recovers `T` from the final [`PromptResponse`].
+/// How a typed run recovers `T` when the final [`PromptResponse`] holds no
+/// synthetic output-tool call. Both variants decode output-tool arguments
+/// first when a synthetic output-tool call is present.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputSource {
-    /// Parse the model's final text; tolerate prose or fences around the JSON.
+    /// Tolerate surrounding prose or Markdown fences when extracting JSON text.
     Native,
-    /// Prefer output-tool arguments, accepting whole JSON text as a fallback.
+    /// Require whole-response JSON text when the output tool was skipped.
     OutputTool,
 }
 
@@ -118,14 +119,18 @@ impl<T> AgentBuilder<Running<TypedOutput<T>>>
 where
     T: JsonSchema + DeserializeOwned + WasmCompatSend,
 {
-    /// A native-mode typed run: the schema for `T` is the run's structured
-    /// output schema and the model's final text is parsed as `T`.
-    pub(crate) fn native(agent: &Agent, prompt: impl Into<Message>) -> Self {
+    /// A typed run using `T`'s JSON schema. Explicit
+    /// [`OutputMode::Tool`](crate::run::OutputMode::Tool) and
+    /// [`OutputMode::Prompted`](crate::run::OutputMode::Prompted) settings on
+    /// `agent` are preserved; [`OutputMode::Auto`](crate::run::OutputMode::Auto)
+    /// resolves to [`OutputMode::Native`](crate::run::OutputMode::Native).
+    pub(crate) fn typed(agent: &Agent, prompt: impl Into<Message>) -> Self {
         let mut runner = agent.prompt(prompt);
-        runner.config.spec_mut().output_schema =
-            Some(rig_core::completion::OutputSchema::new(schema_for!(T)));
-        // Native typed prompting parses final text rather than requiring an output call.
-        runner.config.spec_mut().output_mode = OutputMode::Native;
+        let spec = runner.config.spec_mut();
+        spec.output_schema = Some(rig_core::completion::OutputSchema::new(schema_for!(T)));
+        if matches!(spec.output_mode, crate::run::OutputMode::Auto) {
+            spec.output_mode = crate::run::OutputMode::Native;
+        }
         Self::from_runner(runner, OutputSource::Native)
     }
 
@@ -206,17 +211,19 @@ fn recover_output<T: DeserializeOwned>(
 ) -> Result<T, StructuredOutputError> {
     let output = response.output();
     match (source, response.output_tool_calls()) {
-        (OutputSource::Native, _) => return decode_native(output),
+        (OutputSource::Native, 0) => return decode_native(output),
         // A provider that rejects forced tool choice may answer with whole JSON instead.
-        (OutputSource::OutputTool, 0) => return serde_json::from_str(output.trim()).map_err(|_| {
-            tracing::warn!(
-                "The submit tool was not called. If this happens more than once, please ensure the model you are using is powerful enough to reliably call tools."
-            );
-            StructuredOutputError::EmptyResponse
-        }),
-        (OutputSource::OutputTool, 1) => {}
-        (OutputSource::OutputTool, _) => tracing::warn!(
-            "Multiple submit calls detected, using the first one. Providers / agents should only ensure one submit call."
+        (OutputSource::OutputTool, 0) => {
+            return serde_json::from_str(output.trim()).map_err(|_| {
+                tracing::warn!(
+                    "The submit tool was not called. If this happens more than once, please ensure the model you are using is powerful enough to reliably call tools."
+                );
+                StructuredOutputError::EmptyResponse
+            });
+        }
+        (_, 1) => {}
+        (_, _) => tracing::warn!(
+            "Multiple output-tool calls detected, using the first one. Providers / agents should only ensure one output-tool call."
         ),
     }
     serde_json::from_str(&output)

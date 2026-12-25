@@ -46,9 +46,11 @@ pub struct Chat {
     pub provider: OpenAIConfig,
     /// The model this wire addresses.
     pub model: String,
-    /// Whether tool schemas are sanitized for OpenAI's strict mode:
-    /// `additionalProperties: false` on every object, every property
-    /// required, and `strict: true` on each function definition.
+    /// Default strictness for tools whose [`ToolDefinition::strict`] is unset.
+    /// Strict tools have their schemas sanitized (`additionalProperties: false`
+    /// on every object, every property required) and carry `strict: true`.
+    ///
+    /// [`ToolDefinition::strict`]: crate::completion::ToolDefinition::strict
     pub strict_tools: bool,
     /// Whether tool-result messages serialize their content as arrays.
     pub tool_result_array_content: bool,
@@ -170,10 +172,12 @@ impl Chat {
     }
 
     /// Sanitize tool schemas for the dialect's strict mode
-    /// ([`Quirks::strict_schema`]), so the provider can guarantee a tool
-    /// call matches its schema exactly. A dialect that
-    /// serves strict mode under a path prefix of its own
-    /// ([`Quirks::strict_tools_prefix`]) is sent there.
+    /// ([`Quirks::strict_schema`]) by default, so the provider can guarantee
+    /// each tool call matches its schema. Per-tool [`ToolDefinition::strict`]
+    /// overrides this default. When any encoded tool carries `strict: true`, a
+    /// dialect with [`Quirks::strict_tools_prefix`] routes the request there.
+    ///
+    /// [`ToolDefinition::strict`]: crate::completion::ToolDefinition::strict
     pub fn with_strict_tools(mut self) -> Self {
         self.strict_tools = true;
         self
@@ -701,20 +705,6 @@ impl Wire for Chat {
 
     fn encode(&self, request: CompletionRequest, mode: Mode) -> Result<Encoded, EncodeError> {
         let quirks = &self.provider.dialect.quirks;
-        let base = self.provider.base_url.trim_end_matches('/');
-        let prefix = quirks
-            .strict_tools_prefix
-            .filter(|prefix| self.strict_tools && !base.ends_with(prefix))
-            .unwrap_or_default();
-        let path = format!("{prefix}{}", quirks.completion_path);
-        // Azure's deployment URL remains pinned to the handle, not a request override.
-        let uri = self
-            .provider
-            .uri(&path, self.provider.deployment(&self.model));
-        let builder = self.provider.completion_headers(
-            &request,
-            http::Request::post(uri).header("Content-Type", "application/json"),
-        );
         let mut rewrites = Vec::new();
         if quirks.output_cap == OutputCap::OpenAiReasoningFamilies {
             rewrites.push(Rewrite::OutputCapRename);
@@ -745,6 +735,30 @@ impl Wire for Chat {
             raw_at,
             &rewrites,
         )?;
+        let base = self.provider.base_url.trim_end_matches('/');
+        let prefix = quirks
+            .strict_tools_prefix
+            .filter(|prefix| {
+                !base.ends_with(prefix)
+                    && body
+                        .get("tools")
+                        .and_then(Value::as_array)
+                        .is_some_and(|tools| {
+                            tools.iter().any(|tool| {
+                                tool.pointer("/function/strict") == Some(&Value::Bool(true))
+                            })
+                        })
+            })
+            .unwrap_or_default();
+        let path = format!("{prefix}{}", quirks.completion_path);
+        // Azure's deployment URL remains pinned to the handle, not a request override.
+        let uri = self
+            .provider
+            .uri(&path, self.provider.deployment(&self.model));
+        let builder = self.provider.completion_headers(
+            &request,
+            http::Request::post(uri).header("Content-Type", "application/json"),
+        );
         self.provider.completion_post(builder, body, mode)
     }
 

@@ -244,7 +244,7 @@ pub(crate) fn prepare_agent_request(
                 .to_string(),
             parameters: schema.as_value().clone(),
             annotations: Default::default(),
-            strict: None,
+            strict: spec.output_tool_strict,
             provenance: None,
         }));
     }

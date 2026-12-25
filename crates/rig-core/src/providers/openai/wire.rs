@@ -327,10 +327,10 @@ pub struct Quirks {
     pub audio_generation_path: &'static str,
     /// Whether `tools`/`tool_choice` reach the provider at all.
     pub supports_tools: bool,
-    /// The prefix a wire with [`strict_tools`](Chat::strict_tools) puts
-    /// before [`completion_path`](Self::completion_path), for a dialect that
-    /// serves strict function calling apart. A base URL that already ends
-    /// with it gets no second one.
+    /// The prefix placed before [`completion_path`](Self::completion_path)
+    /// when an encoded request carries any tool with `strict: true`, for a
+    /// dialect that serves strict function calling apart. A base URL that
+    /// already ends with it gets no second one.
     pub strict_tools_prefix: Option<&'static str>,
     /// The tool schema the dialect's strict function calling takes.
     pub strict_schema: StrictSchema,

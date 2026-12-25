@@ -379,3 +379,136 @@ fn base64_pdf_is_data_and_document_text_is_text() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// Per-tool `ToolDefinition::strict` sanitizes and flags only the tool that
+/// opts in, and DeepSeek's `/beta` prefix activates if and only if at least one
+/// encoded tool carries `strict: true`.
+///
+/// Not a cassette test: the contract is the outbound JSON body and request URI
+/// assembled before any HTTP call.
+#[test]
+fn per_tool_strictness_sanitizes_only_that_tool_and_routes_strict_prefix() -> anyhow::Result<()> {
+    let regular = tool("read_lines");
+    let strict_output = ToolDefinition::new(
+        name("final_result"),
+        "submit answer",
+        json!({
+            "type": "object",
+            "properties": {
+                "value": {"oneOf": [{"type": "string"}, {"type": "null"}]}
+            }
+        }),
+    )
+    .with_strict(crate::completion::Strictness::On);
+
+    let sent =
+        body(CompletionRequest::new("go").tools(vec![regular.clone(), strict_output.clone()]));
+    let tools = sent
+        .get("tools")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow::anyhow!("missing tools array: {sent}"))?;
+    anyhow::ensure!(tools.len() == 2, "expected 2 tools: {sent}");
+    anyhow::ensure!(
+        tools
+            .first()
+            .and_then(|t| t.pointer("/function/strict"))
+            .is_none(),
+        "regular tool must stay non-strict: {sent}"
+    );
+    anyhow::ensure!(
+        tools
+            .first()
+            .and_then(|t| t.pointer("/function/parameters"))
+            == Some(&regular.parameters),
+        "regular tool parameters must remain untouched: {sent}"
+    );
+    anyhow::ensure!(
+        tools.get(1).and_then(|t| t.pointer("/function/strict")) == Some(&json!(true)),
+        "strict output tool must send strict=true: {sent}"
+    );
+    anyhow::ensure!(
+        tools
+            .get(1)
+            .and_then(|t| t.pointer("/function/parameters/additionalProperties"))
+            == Some(&json!(false)),
+        "strict output tool schema must be sanitized: {sent}"
+    );
+    anyhow::ensure!(
+        tools
+            .get(1)
+            .and_then(|t| t.pointer("/function/parameters/properties/value/oneOf"))
+            .is_none()
+            && tools
+                .get(1)
+                .and_then(|t| t.pointer("/function/parameters/properties/value/anyOf"))
+                == Some(&json!([{"type": "string"}, {"type": "null"}])),
+        "strict output tool schema must rewrite oneOf to exact anyOf: {sent}"
+    );
+
+    // DeepSeek serves strict tools under `/beta`; per-tool strictness must route there too.
+    let deepseek = OpenAIConfig::with_key(&crate::providers::openai::wire::DEEPSEEK, "key")
+        .chat("deepseek-chat");
+    let request = CompletionRequest::new("go").tools(vec![regular.clone(), strict_output]);
+    let prepared = crate::operation::Completion::prepare(request, &deepseek.describe())?;
+    let encoded = deepseek.encode(prepared, Mode::Unary)?;
+    anyhow::ensure!(
+        encoded.request.uri().path().starts_with("/beta/"),
+        "per-tool strictness should route DeepSeek through /beta: {}",
+        encoded.request.uri()
+    );
+
+    // Explicit `Strictness::Off` and `Strictness::ProviderDefault` on a strict
+    // wire skip sanitization and stay off `/beta`.
+    let strict_deepseek = deepseek.with_strict_tools();
+    for (override_mode, expected_flag) in [
+        (crate::completion::Strictness::Off, Some(json!(false))),
+        (crate::completion::Strictness::ProviderDefault, None),
+    ] {
+        let overridden = regular.clone().with_strict(override_mode);
+        let prepared_override = crate::operation::Completion::prepare(
+            CompletionRequest::new("go").tools(vec![overridden]),
+            &strict_deepseek.describe(),
+        )?;
+        let encoded_override = strict_deepseek.encode(prepared_override, Mode::Unary)?;
+        anyhow::ensure!(
+            !encoded_override.request.uri().path().starts_with("/beta/"),
+            "{override_mode:?} tool should not route DeepSeek through /beta: {}",
+            encoded_override.request.uri()
+        );
+        let override_body = json_body(&encoded_override.request);
+        let first_tool = override_body
+            .pointer("/tools/0/function")
+            .ok_or_else(|| anyhow::anyhow!("missing encoded tool: {override_body}"))?;
+        anyhow::ensure!(
+            first_tool.get("strict").cloned() == expected_flag,
+            "unexpected strict flag for {override_mode:?}: {first_tool}"
+        );
+        anyhow::ensure!(
+            first_tool.get("parameters") == Some(&regular.parameters),
+            "{override_mode:?} must not sanitize parameters: {first_tool}"
+        );
+    }
+
+    // When a strict wire's sole tool cannot be expressed in DeepSeek strict
+    // mode, `strict` degrades to `None` and `/beta` is not used.
+    let unstrictable = ToolDefinition::new(
+        name("ambiguous"),
+        "unstrictable combinator",
+        json!({
+            "type": "object",
+            "oneOf": [{"type": "object"}],
+            "anyOf": [{"type": "object"}]
+        }),
+    );
+    let prepared_degraded = crate::operation::Completion::prepare(
+        CompletionRequest::new("go").tools(vec![unstrictable]),
+        &strict_deepseek.describe(),
+    )?;
+    let encoded_degraded = strict_deepseek.encode(prepared_degraded, Mode::Unary)?;
+    anyhow::ensure!(
+        !encoded_degraded.request.uri().path().starts_with("/beta/"),
+        "degraded non-strict tool must not route DeepSeek through /beta: {}",
+        encoded_degraded.request.uri()
+    );
+    Ok(())
+}

@@ -936,3 +936,148 @@ async fn invalid_tool_call_context_reports_the_patched_tool_choice() -> anyhow::
     anyhow::ensure!(seen == [Some(ToolChoice::Required)], "{seen:?}");
     Ok(())
 }
+
+#[tokio::test]
+async fn prompt_typed_honors_output_mode_tool_and_output_tool_strict() -> anyhow::Result<()> {
+    let model = Model::from_turns([
+        MockTurn::tool_call("c1", "add", json!({"x": 2, "y": 3})),
+        MockTurn::tool_call("c2", "final_result", json!({"value": "five"})),
+    ]);
+    let recorded = model.clone();
+    let agent = AgentBuilder::new(model)
+        .tool(MockAddTool)
+        .output_mode(crate::run::OutputMode::Tool)
+        .output_tool_strict(rig_core::completion::Strictness::On)
+        .build();
+
+    let response = agent
+        .prompt_typed::<TypedAnswer>("add 2 and 3")
+        .max_turns(4)
+        .await?;
+
+    anyhow::ensure!(
+        response.output
+            == TypedAnswer {
+                value: "five".into()
+            }
+    );
+    let requests = recorded.requests();
+    anyhow::ensure!(
+        requests.len() == 2,
+        "expected 2 turns, got {}",
+        requests.len()
+    );
+    for req in &requests {
+        anyhow::ensure!(
+            req.output_schema.is_none(),
+            "Tool mode must not send native output_schema"
+        );
+        let add_tool = req.tools.iter().find(|t| t.name.as_str() == "add");
+        let output_tool = req.tools.iter().find(|t| t.name.as_str() == "final_result");
+        anyhow::ensure!(
+            add_tool.is_some_and(|t| t.strict.is_none()),
+            "regular tool must stay present and non-strict"
+        );
+        anyhow::ensure!(
+            output_tool.and_then(|t| t.strict) == Some(rig_core::completion::Strictness::On),
+            "final_result must carry strict = On"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn prompt_typed_keeps_native_under_default_auto_and_honors_prompted() -> anyhow::Result<()> {
+    // Under default OutputMode::Auto, prompt_typed preserves Native mode even
+    // when tools are present on a non-composing provider.
+    let auto_model = Model::from_turns([
+        MockTurn::tool_call("c1", "add", json!({"x": 1, "y": 1})),
+        MockTurn::text(r#"{"value":"two"}"#),
+    ]);
+    let auto_recorded = auto_model.clone();
+    let auto_agent = AgentBuilder::new(auto_model).tool(MockAddTool).build();
+
+    let auto_resp = auto_agent
+        .prompt_typed::<TypedAnswer>("add 1 and 1")
+        .max_turns(4)
+        .await?;
+    anyhow::ensure!(
+        auto_resp.output
+            == TypedAnswer {
+                value: "two".into()
+            }
+    );
+    let auto_first = auto_recorded
+        .requests()
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("missing Auto request"))?;
+    anyhow::ensure!(
+        auto_first.output_schema.is_some()
+            && !auto_first
+                .tools
+                .iter()
+                .any(|t| t.name.as_str() == "final_result"),
+        "default Auto in prompt_typed must stay Native"
+    );
+
+    // Explicit OutputMode::Prompted embeds schema instructions in the preamble
+    // without native output_schema or a synthetic output tool.
+    let prompted_model =
+        Model::from_turns([MockTurn::text("Result:\n```json\n{\"value\":\"ok\"}\n```")]);
+    let prompted_recorded = prompted_model.clone();
+    let prompted_agent = AgentBuilder::new(prompted_model)
+        .output_mode(crate::run::OutputMode::Prompted)
+        .build();
+    let prompted_resp = prompted_agent.prompt_typed::<TypedAnswer>("say ok").await?;
+    anyhow::ensure!(prompted_resp.output == TypedAnswer { value: "ok".into() });
+    let prompted_first = prompted_recorded
+        .requests()
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("missing Prompted request"))?;
+    anyhow::ensure!(
+        prompted_first.output_schema.is_none() && prompted_first.tools.is_empty(),
+        "Prompted mode must omit native output_schema and output tool"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn prompt_typed_derives_schema_from_requested_type_over_agent_schema() -> anyhow::Result<()> {
+    let unrelated_schema: rig_core::schemars::Schema = serde_json::from_value(json!({
+        "title": "UnrelatedSchema",
+        "type": "object",
+        "properties": {"other": {"type": "integer"}},
+        "required": ["other"]
+    }))?;
+    let model = Model::from_turns([MockTurn::text(r#"{"value":"typed"}"#)]);
+    let recorded = model.clone();
+    let agent = AgentBuilder::new(model)
+        .output_schema_raw(unrelated_schema)
+        .build();
+
+    let response = agent.prompt_typed::<TypedAnswer>("say typed").await?;
+
+    anyhow::ensure!(
+        response.output
+            == TypedAnswer {
+                value: "typed".into()
+            }
+    );
+    let first = recorded
+        .requests()
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("missing request"))?;
+    anyhow::ensure!(
+        first
+            .output_schema
+            .as_ref()
+            .and_then(|s| s.as_value().get("title"))
+            == Some(&json!("TypedAnswer")),
+        "prompt_typed must own the schema derived from T: {:?}",
+        first.output_schema
+    );
+    Ok(())
+}

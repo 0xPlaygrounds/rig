@@ -244,6 +244,18 @@ impl AgentBuilder {
         self
     }
 
+    /// Set per-tool strictness on the synthetic structured-output tool
+    /// advertised when a turn resolves to [`OutputMode::Tool`].
+    ///
+    /// `Strictness::On` normalizes the output tool schema for the provider's
+    /// strict mode even when
+    /// [`OutputSchema::with_sanitize`](rig_core::completion::OutputSchema::with_sanitize)
+    /// is `false`. Providers without per-tool strictness ignore this setting.
+    pub fn output_tool_strict(mut self, strict: rig_core::completion::Strictness) -> Self {
+        self.config.spec_mut().output_tool_strict = Some(strict);
+        self
+    }
+
     /// Register another model the run can select by label
     /// (`HookAction::select(label)`, `using_model(label)`).
     pub fn model_route(
