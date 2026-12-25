@@ -3,7 +3,7 @@ fn query_blob(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 use super::*;
-use rig_core::vector_store::VectorStoreIndex;
+use rig_core::vector_store::{VectorSearchIdResult, VectorSearchResult, VectorStoreIndex};
 use rusqlite::ffi::{sqlite3, sqlite3_api_routines, sqlite3_auto_extension};
 use sqlite_vec::sqlite3_vec_init;
 use std::cmp::Ordering;

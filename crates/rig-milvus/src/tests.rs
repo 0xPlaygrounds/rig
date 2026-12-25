@@ -1,10 +1,10 @@
-use super::{SearchResultData, SearchResultDataOnlyId, check_status, decode_rows};
-use rig_core::vector_store::VectorStoreError;
+use super::{check_status, decode_rows};
+use rig_core::vector_store::{VectorSearchIdResult, VectorSearchResult, VectorStoreError};
 
 #[test]
 fn application_errors_in_http_200_bodies_are_errors() {
     let empty_rows = r#"{"code": 1100, "message": "collection not found", "data": []}"#;
-    let search = decode_rows::<SearchResultDataOnlyId>(empty_rows);
+    let search = decode_rows::<VectorSearchIdResult>(empty_rows);
     assert!(
         matches!(&search, Err(VectorStoreError::ExternalAPIError(_, message))
             if message.contains("1100") && message.contains("collection not found")),
@@ -22,11 +22,14 @@ fn application_errors_in_http_200_bodies_are_errors() {
 #[test]
 fn both_success_codes_decode_their_data() {
     for code in [0, 200] {
-        let rows = decode_rows::<SearchResultDataOnlyId>(&format!(
+        let rows = decode_rows::<VectorSearchIdResult>(&format!(
             r#"{{"code": {code}, "data": [{{"id": 7, "distance": 0.5}}]}}"#
         ));
-        let ids = rows.map(|rows| rows.iter().map(|row| row.id).collect::<Vec<_>>());
-        assert!(matches!(ids.as_deref(), Ok([7])), "{code}: {ids:?}");
+        let ids = rows.map(|rows| rows.into_iter().map(|row| row.id).collect::<Vec<_>>());
+        assert!(
+            matches!(ids.as_deref(), Ok([id]) if id == "7"),
+            "{code}: {ids:?}"
+        );
 
         let insert = check_status(&format!(
             r#"{{"code": {code}, "data": {{"insertCount": 1}}}}"#
@@ -37,14 +40,44 @@ fn both_success_codes_decode_their_data() {
 
 #[test]
 fn wide_integer_documents_decode_exactly() {
-    let rows = decode_rows::<SearchResultData<u128>>(
+    let rows = decode_rows::<VectorSearchResult<u128>>(
         r#"{"code": 0, "data": [{"id": 1, "distance": 0.5, "document": 18446744073709551616}]}"#,
     );
-    let documents = rows.map(|rows| rows.iter().map(|row| row.document).collect::<Vec<_>>());
+    let documents = rows.map(|rows| rows.into_iter().map(|row| row.document).collect::<Vec<_>>());
     assert!(
         matches!(documents.as_deref(), Ok([18_446_744_073_709_551_616])),
         "{documents:?}"
     );
+}
+
+#[test]
+fn absent_and_null_documents_follow_projection() {
+    let absent = r#"{"code": 0, "data": [{"id": 1, "distance": 0.5}]}"#;
+    assert!(decode_rows::<VectorSearchIdResult>(absent).is_ok());
+    assert!(matches!(
+        decode_rows::<VectorSearchResult<serde_json::Value>>(absent),
+        Err(VectorStoreError::JsonError(_))
+    ));
+
+    let null_doc = r#"{"code": 0, "data": [{"id": 1, "distance": 0.5, "document": null}]}"#;
+    let null_value = decode_rows::<VectorSearchResult<serde_json::Value>>(null_doc);
+    assert!(
+        matches!(null_value.as_deref(), Ok([row]) if row.document == serde_json::Value::Null),
+        "{null_value:?}"
+    );
+    let null_option = decode_rows::<VectorSearchResult<Option<String>>>(null_doc);
+    assert!(
+        matches!(null_option.as_deref(), Ok([row]) if row.document.is_none()),
+        "{null_option:?}"
+    );
+    assert!(matches!(
+        decode_rows::<VectorSearchResult<String>>(null_doc),
+        Err(VectorStoreError::JsonError(_))
+    ));
+
+    let present_object =
+        r#"{"code": 0, "data": [{"id": 1, "distance": 0.5, "document": {"title": "a"}}]}"#;
+    assert!(decode_rows::<VectorSearchIdResult>(present_object).is_ok());
 }
 
 #[test]
@@ -72,7 +105,7 @@ fn missing_data_succeeds_on_insert_and_fails_on_search() {
         let insert = check_status(body);
         assert!(insert.is_ok(), "{body}: {insert:?}");
 
-        let search = decode_rows::<SearchResultDataOnlyId>(body);
+        let search = decode_rows::<VectorSearchIdResult>(body);
         assert!(
             matches!(&search, Err(VectorStoreError::JsonError(_))),
             "{body}: {search:?}"

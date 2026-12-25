@@ -16,10 +16,7 @@ use rig_core::embeddings::Embedding;
 use rig_core::vector_store::request::{
     FilterError, SearchFilter, SqlCondition, VectorSearchRequest,
 };
-use rig_core::vector_store::{
-    Columns, InsertDocuments, ProjectedIndex, SearchProjection, VectorSearchIdResult,
-    VectorSearchResult, VectorStoreError,
-};
+use rig_core::vector_store::{InsertDocuments, ProjectedIndex, SearchProjection, VectorStoreError};
 use rig_core::wasm_compat::{WasmCompatSend, WasmCompatSync};
 use rusqlite::OptionalExtension;
 use rusqlite::types::{Type, Value, ValueRef};
@@ -1461,19 +1458,35 @@ where
 
     /// Runs the shared candidate search for `top_n`/`top_n_ids`.
     ///
-    /// `outer_select_cols` is the outer `SELECT` list (aliases `d` for the
-    /// document table and `scored` for the ranked candidates); `map_row` maps
-    /// each result row, which ends with `scored.__rig_score`.
-    async fn search_rows<R, F>(
+    /// When `with_document` is false, only `d.id` and the score are selected.
+    async fn search_rows(
         &self,
         req: &VectorSearchRequest<SqliteSearchFilter>,
-        outer_select_cols: String,
-        map_row: F,
-    ) -> Result<Vec<R>, VectorStoreError>
-    where
-        R: Send + 'static,
-        F: Fn(&rusqlite::Row<'_>) -> rusqlite::Result<R> + Send + 'static,
-    {
+        with_document: bool,
+    ) -> Result<Vec<SearchRow>, VectorStoreError> {
+        let (outer_select_cols, document_columns) = if with_document {
+            let columns: Vec<DecodedColumn> = T::schema()
+                .into_iter()
+                .map(DecodedColumn::from_column)
+                .collect();
+            let id_column_index = columns
+                .iter()
+                .position(|decoded| decoded.column.name == "id")
+                .ok_or_else(|| {
+                    VectorStoreError::datastore(SqliteInternalError::MissingIdColumn(
+                        T::name().to_string(),
+                    ))
+                })?;
+            let select = columns
+                .iter()
+                .map(|decoded| format!("d.{} AS {}", decoded.column.name, decoded.column.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            (select, Some((columns, id_column_index)))
+        } else {
+            ("d.id".to_string(), None)
+        };
+
         let embedding = self.embedding_model.embed_text(req.query()).await?;
         let query_vec: Vec<u8> = serialize_embedding(&embedding);
         let table_name = T::name();
@@ -1549,7 +1562,31 @@ where
 
                 let mut stmt = snapshot.prepare_cached(&sql)?;
                 let rows = stmt
-                    .query_map(rusqlite::params_from_iter(params), |row| map_row(row))?
+                    .query_map(
+                        rusqlite::params_from_iter(params),
+                        |row| match &document_columns {
+                            Some((columns, id_column_index)) => {
+                                let mut map = serde_json::Map::with_capacity(columns.len());
+                                for (i, decoded) in columns.iter().enumerate() {
+                                    let value = decoded.decode(i, row.get_ref(i)?)?;
+                                    map.insert(decoded.column.name.to_string(), value);
+                                }
+                                Ok(SearchRow {
+                                    score: row.get(columns.len())?,
+                                    id: sqlite_id_value_to_string(
+                                        *id_column_index,
+                                        row.get_ref(*id_column_index)?,
+                                    )?,
+                                    document: serde_json::Value::Object(map),
+                                })
+                            }
+                            None => Ok(SearchRow {
+                                score: row.get(1)?,
+                                id: sqlite_id_value_to_string(0, row.get_ref(0)?)?,
+                                document: serde_json::Value::Null,
+                            }),
+                        },
+                    )?
                     .collect::<Result<Vec<_>, _>>()?;
                 drop(stmt);
                 snapshot.commit()?;
@@ -1866,6 +1903,12 @@ fn sqlite_id_value_to_string(index: usize, value: ValueRef<'_>) -> rusqlite::Res
     }
 }
 
+struct SearchRow {
+    score: f64,
+    id: String,
+    document: serde_json::Value,
+}
+
 impl<T: SqliteVectorStoreTable> ProjectedIndex for SqliteVectorIndex<T> {
     type Filter = SqliteSearchFilter;
 
@@ -1877,69 +1920,20 @@ impl<T: SqliteVectorStoreTable> ProjectedIndex for SqliteVectorIndex<T> {
         if req.samples() == 0 {
             return Ok(Vec::new());
         }
-        let documents = match P::COLUMNS {
-            Columns::Ids(ids) => {
-                let rows = self
-                    .search_rows(&req, "d.id".to_string(), |row| {
-                        Ok(VectorSearchIdResult::new(
-                            row.get(1)?,
-                            sqlite_id_value_to_string(0, row.get_ref(0)?)?,
-                        ))
-                    })
-                    .await?;
-                debug!("Found {} matching document IDs", rows.len());
-                return Ok(ids(rows));
-            }
-            Columns::Documents(documents) => documents,
-        };
 
-        let columns: Vec<DecodedColumn> = T::schema()
-            .into_iter()
-            .map(DecodedColumn::from_column)
-            .collect();
-        let id_column_index = columns
-            .iter()
-            .position(|decoded| decoded.column.name == "id")
-            .ok_or_else(|| {
-                VectorStoreError::datastore(SqliteInternalError::MissingIdColumn(
-                    T::name().to_string(),
-                ))
-            })?;
-
-        let outer_select_cols = columns
-            .iter()
-            .map(|decoded| format!("d.{} AS {}", decoded.column.name, decoded.column.name))
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        let rows = self
-            .search_rows(&req, outer_select_cols, move |row| {
-                let mut map = serde_json::Map::with_capacity(columns.len());
-                for (i, decoded) in columns.iter().enumerate() {
-                    let value = decoded.decode(i, row.get_ref(i)?)?;
-                    map.insert(decoded.column.name.to_string(), value);
-                }
-                let score: f64 = row.get(columns.len())?;
-                let id = sqlite_id_value_to_string(id_column_index, row.get_ref(id_column_index)?)?;
-
-                Ok((id, serde_json::Value::Object(map), score))
-            })
-            .await?;
-
+        let rows = self.search_rows(&req, P::WITH_DOCUMENT).await?;
         debug!("Found {} potential matches", rows.len());
-        let mut top_n = Vec::with_capacity(rows.len());
-        for (id, doc_value, score) in rows {
-            match rig_core::json_utils::from_value(&doc_value) {
-                Ok(doc) => top_n.push(VectorSearchResult::new(score, id, doc)),
-                Err(e) => {
-                    debug!("Failed to deserialize document {}: {}", id, e);
-                    continue;
-                }
+        let mut results = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id = row.id;
+            match P::project_json(row.score, id.clone(), || Ok(row.document)) {
+                Ok(hit) => results.push(hit),
+                Err(e) => debug!("Failed to deserialize document {}: {}", id, e),
             }
         }
 
-        debug!("Returning {} matches", top_n.len());
-        Ok(documents(top_n))
+        debug!("Returning {} matches", results.len());
+        Ok(results)
     }
 }
 

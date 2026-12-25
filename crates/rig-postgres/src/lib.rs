@@ -13,13 +13,12 @@ use rig_core::{
     Embed,
     embeddings::Embedding,
     vector_store::{
-        Columns, InsertDocuments, ProjectedIndex, SearchProjection, VectorSearchIdResult,
-        VectorSearchResult, VectorStoreError,
+        InsertDocuments, ProjectedIndex, SearchProjection, VectorStoreError,
         request::{InfixFilter, SearchFilter, SqlCondition, VectorSearchRequest},
     },
     wasm_compat::WasmCompatSend,
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, postgres::PgArguments, query::QueryAs};
 use uuid::Uuid;
@@ -146,10 +145,10 @@ impl PgSearchFilter {
     }
 }
 
-fn bind_value<S>(
-    builder: QueryAs<'_, Postgres, S, PgArguments>,
+fn bind_value(
+    builder: QueryAs<'_, Postgres, SearchResult, PgArguments>,
     value: Value,
-) -> QueryAs<'_, Postgres, S, PgArguments> {
+) -> QueryAs<'_, Postgres, SearchResult, PgArguments> {
     match value {
         Value::Null => builder.bind(Option::<String>::None),
         Value::Bool(b) => builder.bind(b),
@@ -179,25 +178,12 @@ fn bind_value<S>(
     }
 }
 
-#[derive(Debug, Deserialize, sqlx::FromRow)]
-pub struct SearchResult {
+#[derive(sqlx::FromRow)]
+struct SearchResult {
     id: Uuid,
+    #[sqlx(default)]
     document: Value,
     distance: f64,
-}
-
-#[derive(Debug, Deserialize, sqlx::FromRow)]
-pub struct SearchResultOnlyId {
-    id: Uuid,
-    distance: f64,
-}
-
-impl SearchResult {
-    pub fn into_result<T: DeserializeOwned>(
-        self,
-    ) -> Result<VectorSearchResult<T>, VectorStoreError> {
-        VectorSearchResult::project_json(self.distance, self.id.to_string(), || Ok(self.document))
-    }
 }
 
 impl PostgresVectorStore {
@@ -220,41 +206,6 @@ impl PostgresVectorStore {
         pg_pool: PgPool,
     ) -> Self {
         Self::new(model, pg_pool, None, PgVectorDistanceFunction::Cosine)
-    }
-
-    /// Embeds the query and runs the search, returning one row per result.
-    /// Errors when the requested sample count exceeds `i64::MAX`.
-    async fn run_search<R>(
-        &self,
-        req: VectorSearchRequest<PgSearchFilter>,
-        with_document: bool,
-    ) -> Result<Vec<R>, VectorStoreError>
-    where
-        R: for<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin,
-    {
-        let limit =
-            i64::try_from(req.samples()).map_err(|_| VectorStoreError::SamplesOutOfRange {
-                requested: req.samples(),
-                max: i64::MAX as u64,
-            })?;
-        let embedded_query = pgvector::Vector::from(req.embed_f32(&self.model).await?);
-
-        let (search_query, params) = render_search_query(
-            &self.distance_function,
-            &self.documents_table,
-            with_document,
-            req,
-        );
-        let builder = sqlx::query_as(sqlx::AssertSqlSafe(search_query))
-            .bind(embedded_query)
-            .bind(limit);
-
-        let builder = params.into_iter().fold(builder, bind_value);
-
-        builder
-            .fetch_all(&self.pg_pool)
-            .await
-            .map_err(VectorStoreError::datastore)
     }
 }
 
@@ -339,29 +290,39 @@ impl ProjectedIndex for PostgresVectorStore {
     type Filter = PgSearchFilter;
 
     /// Returns up to `samples` documents scored by distance, ordered by
-    /// ascending distance. A row whose document fails to deserialize fails the
-    /// search with [`VectorStoreError::JsonError`].
+    /// ascending distance. Errors when `samples` exceeds `i64::MAX`, or with
+    /// [`VectorStoreError::JsonError`] when a row's document fails to
+    /// deserialize.
     async fn search<P: SearchProjection>(
         &self,
         req: VectorSearchRequest<Self::Filter>,
     ) -> Result<Vec<P>, VectorStoreError> {
-        Ok(match P::COLUMNS {
-            Columns::Ids(ids) => {
-                let rows: Vec<SearchResultOnlyId> = self.run_search(req, false).await?;
-                ids(rows
-                    .into_iter()
-                    .map(|row| VectorSearchIdResult::new(row.distance, row.id.to_string()))
-                    .collect())
-            }
-            Columns::Documents(documents) => {
-                let rows: Vec<SearchResult> = self.run_search(req, true).await?;
-                documents(
-                    rows.into_iter()
-                        .map(SearchResult::into_result)
-                        .collect::<Result<_, _>>()?,
-                )
-            }
-        })
+        let limit =
+            i64::try_from(req.samples()).map_err(|_| VectorStoreError::SamplesOutOfRange {
+                requested: req.samples(),
+                max: i64::MAX as u64,
+            })?;
+        let embedded_query = pgvector::Vector::from(req.embed_f32(&self.model).await?);
+
+        let (search_query, params) = render_search_query(
+            &self.distance_function,
+            &self.documents_table,
+            P::WITH_DOCUMENT,
+            req,
+        );
+        let builder = sqlx::query_as::<_, SearchResult>(sqlx::AssertSqlSafe(search_query))
+            .bind(embedded_query)
+            .bind(limit);
+        let rows = params
+            .into_iter()
+            .fold(builder, bind_value)
+            .fetch_all(&self.pg_pool)
+            .await
+            .map_err(VectorStoreError::datastore)?;
+
+        rows.into_iter()
+            .map(|row| P::project_json(row.distance, row.id.to_string(), || Ok(row.document)))
+            .collect()
     }
 }
 

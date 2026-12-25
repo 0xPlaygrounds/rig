@@ -156,10 +156,8 @@ and call `store.index(query_model)`.
 Backends that can share a query between full and ID-only searches can implement
 `ProjectedIndex`. Select fields with `SearchProjection::WITH_DOCUMENT` and pass
 the document decoder to `SearchProjection::project`. ID searches skip it.
-When wire rows differ, match `SearchProjection::COLUMNS` to select the row
-and return the corresponding result vector without copying it. Implement
-`VectorStoreIndex` directly if decoded documents must survive across awaits.
-`ProjectedIndex` accepts even non-`Send` documents on native targets.
+Implement `VectorStoreIndex` directly if decoded documents must survive across
+awaits. `ProjectedIndex` accepts even non-`Send` documents on native targets.
 
 Pass `VectorSearchRequest::new("guide", 5)` to `top_n` or `top_n_ids`.
 For several queries with the same filter, keep a

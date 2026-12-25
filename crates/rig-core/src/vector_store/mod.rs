@@ -204,8 +204,7 @@ impl VectorSearchIdResult {
 
 /// An index that implements both [`VectorStoreIndex`] searches with one query.
 /// Select columns using [`SearchProjection::WITH_DOCUMENT`] and pass each
-/// result's document decoder to [`SearchProjection::project`]. For different
-/// wire rows, match [`SearchProjection::COLUMNS`] to return a typed batch.
+/// result's document decoder to [`SearchProjection::project`].
 pub trait ProjectedIndex: WasmCompatSend + WasmCompatSync {
     /// The backend's search filter.
     type Filter: SearchFilter + WasmCompatSend + WasmCompatSync;
@@ -223,24 +222,13 @@ mod sealed {
     impl Projection for super::VectorSearchIdResult {}
 }
 
-/// Identifies which typed batch a backend should return. Each variant carries
-/// an identity function that gives the chosen batch the generic result type.
-pub enum Columns<P: SearchProjection> {
-    /// Only IDs and scores are needed.
-    Ids(fn(Vec<VectorSearchIdResult>) -> Vec<P>),
-    /// The backend also needs to decode each document.
-    Documents(fn(Vec<VectorSearchResult<P::Document>>) -> Vec<P>),
-}
-
 /// The fields needed by a vector search result. Only [`VectorSearchResult`]
 /// and [`VectorSearchIdResult`] select a projection.
 pub trait SearchProjection: sealed::Projection + Sized {
     /// The type to decode when a document is requested.
     type Document: DeserializeOwned;
-    /// The requested batch shape for backends with different wire rows.
-    const COLUMNS: Columns<Self>;
     /// Whether to request the document from the backend.
-    const WITH_DOCUMENT: bool = matches!(Self::COLUMNS, Columns::Documents(_));
+    const WITH_DOCUMENT: bool;
 
     /// Builds one hit. Only document projections invoke `decode`.
     fn project(
@@ -264,7 +252,7 @@ pub trait SearchProjection: sealed::Projection + Sized {
 
 impl<T: DeserializeOwned> SearchProjection for VectorSearchResult<T> {
     type Document = T;
-    const COLUMNS: Columns<Self> = Columns::Documents(std::convert::identity);
+    const WITH_DOCUMENT: bool = true;
 
     fn project(
         score: f64,
@@ -277,7 +265,7 @@ impl<T: DeserializeOwned> SearchProjection for VectorSearchResult<T> {
 
 impl SearchProjection for VectorSearchIdResult {
     type Document = ();
-    const COLUMNS: Columns<Self> = Columns::Ids(std::convert::identity);
+    const WITH_DOCUMENT: bool = false;
 
     fn project(
         score: f64,

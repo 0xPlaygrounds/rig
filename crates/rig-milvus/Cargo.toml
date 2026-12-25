@@ -18,7 +18,7 @@ rig-core = { path = "../rig-core", version = "0.48.0-rc.3", default-features = f
 # own `rustls`/`native-tls` features make.
 rig-reqwest = { path = "../rig-reqwest", version = "0.48.0-rc.3", default-features = false }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 
 [dev-dependencies]
 rig-core = { path = "../rig-core", version = "0.48.0-rc.3", features = ["reqwest"] }
