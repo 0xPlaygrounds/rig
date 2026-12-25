@@ -3,10 +3,9 @@
 
 use std::collections::BTreeSet;
 use std::io;
-use std::sync::Arc;
 
 use rig_core::completion::Message;
-use rig_core::conversation::{Aside, Author, Change, Conversation, Lineage, ResultFacts};
+use rig_core::conversation::{Aside, Author, Change, Lineage, ResultFacts};
 use rig_core::json_utils::from_value;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -454,8 +453,20 @@ fn map_record(
         }
         Body::Change(mut recorded) => {
             let by = recorded.by.as_ref();
-            if !map_change(&mut recorded.change, &place(by), with)? {
+            let at = place(by);
+            if !recorded.change.edit_stored(
+                |message| Ok::<_, String>(with.message(&at, message)),
+                |facts| Ok(with.facts(&at, facts)),
+                |aside| Ok(with.aside(&at, aside)),
+            )? {
                 return Ok(false);
+            }
+            // A reset stores the checked value. Reading back drops, for
+            // instance, citations whose spans no longer fit edited text.
+            if let Change::Reset { state } = &mut recorded.change {
+                *state = serde_json::to_value(&*state)
+                    .and_then(|value| from_value(&value))
+                    .map_err(|failure| failure.to_string())?;
             }
             let stored = store_change(&recorded.change, &mut |name, bytes| {
                 put_blob(blobs, &name, &bytes)
@@ -467,67 +478,6 @@ fn map_record(
     }
     .map_err(|failure| failure.to_string())?;
     Ok(true)
-}
-
-/// Maps the messages, facts and asides of `change` through `with`;
-/// whether any changed.
-fn map_change(change: &mut Change, at: &Place<'_>, with: &dyn Rewrite) -> Result<bool, String> {
-    Ok(match change {
-        Change::Push { entries } | Change::Splice { with: entries, .. } => {
-            entries.iter_mut().fold(false, |changed, entry| {
-                let message = with.message(at, Arc::make_mut(&mut entry.message));
-                message | with.facts(at, &mut entry.facts) | changed
-            })
-        }
-        Change::Aside {
-            aside: Some(aside), ..
-        } => with.aside(at, aside),
-        Change::Reset { state } => {
-            map_state(state, at, with).map_err(|failure| failure.to_string())?
-        }
-        Change::Aside { aside: None, .. } | Change::Halt { .. } => false,
-    })
-}
-
-/// Maps the messages, facts and saved asides of a reset's `state` through
-/// `with`, by its serde form; whether any changed.
-fn map_state(
-    state: &mut Conversation,
-    at: &Place<'_>,
-    with: &dyn Rewrite,
-) -> serde_json::Result<bool> {
-    fn edit<T: DeserializeOwned + Serialize>(
-        value: &mut Value,
-        map: impl FnOnce(&mut T) -> bool,
-    ) -> serde_json::Result<bool> {
-        let mut typed = from_value(value)?;
-        let changed = map(&mut typed);
-        if changed {
-            *value = serde_json::to_value(&typed)?;
-        }
-        Ok(changed)
-    }
-    let mut value = serde_json::to_value(&*state)?;
-    let mut changed = false;
-    if let Some(Value::Array(messages)) = value.get_mut("messages") {
-        for message in messages {
-            changed |= edit(message, |typed| with.message(at, typed))?;
-        }
-    }
-    if let Some(Value::Array(metas)) = value.get_mut("meta") {
-        for facts in metas.iter_mut().filter_map(|meta| meta.get_mut("facts")) {
-            changed |= edit(facts, |typed| with.facts(at, typed))?;
-        }
-    }
-    if let Some(Value::Array(asides)) = value.get_mut("asides") {
-        for aside in asides.iter_mut().filter_map(|pair| pair.get_mut(1)) {
-            changed |= edit(aside, |typed| with.aside(at, typed))?;
-        }
-    }
-    if changed {
-        *state = from_value(&value)?;
-    }
-    Ok(changed)
 }
 
 /// Rewrites the session in `store` through `with`, as done by `by`, in
