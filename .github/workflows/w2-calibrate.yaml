@@ -1,0 +1,52 @@
+# Plants the twelve faults one at a time and requires the tests to catch each.
+name: Calibrate grader
+
+on:
+  pull_request:
+    branches: ["exp/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  plant:
+    name: plant / ${{ matrix.crate }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - crate: workspace
+            ids: M1 M2 M3 M4 M9 M10
+            workspaces: "."
+          - crate: rig-voice
+            ids: M5 M7 M8
+            workspaces: plugins/rig-voice
+          - crate: rig-companion
+            ids: M6 M11 M12
+            workspaces: plugins/rig-companion
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/rust-setup
+        with:
+          nextest: "true"
+          alsa: "true"
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: calibrate-${{ matrix.crate }}
+          workspaces: ${{ matrix.workspaces }}
+          cache-on-failure: true
+      - name: plant each fault
+        run: |
+          missed=
+          for id in ${{ matrix.ids }}; do
+            scripts/calibrate_m1_mutants.sh --only "$id" --keep-logs "logs/$id" || missed="$missed $id"
+            echo "CAUGHT-BY $id:"
+            cat logs/"$id"/* | sed -E 's/\x1b\[[0-9;]*m//g' | grep -E '^ +(FAIL|TIMEOUT) ' | sed -E 's/^.*\) +//' | sort -u || true
+          done
+          echo "MISSED:$missed"
+          test -z "$missed"
