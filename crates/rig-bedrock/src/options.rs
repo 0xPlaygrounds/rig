@@ -5,7 +5,7 @@
 //! Converse fields or checkpoints the base builder places.
 
 use rig_core::catalog::{ModelSpec, Sampling};
-use rig_core::completion::options::{Mapping, OptionFields, OptionMap};
+use rig_core::completion::options::{Mapping, SetOption};
 use rig_core::completion::{CacheRetention, CompletionRequest, Effort, Reasoning, ServiceTier};
 use serde_json::json;
 
@@ -124,26 +124,14 @@ fn nova_reasoning(request: &CompletionRequest, reasoning: &Reasoning) -> Mapping
     }
 }
 
-/// How Converse answers `fields` for `request` to `model`, of `family`.
+/// How Converse answers `option` for `request` to `model`, of `family`.
 pub(crate) fn converse(
     wire: &crate::completion::Converse,
     family: Family,
     model: &str,
     request: &CompletionRequest,
-    fields: OptionFields<'_>,
-) -> OptionMap {
-    let OptionFields {
-        reasoning,
-        cache,
-        cache_mode,
-        service_tier,
-        verbosity,
-        parallel_tool_calls,
-        top_p,
-        seed,
-        stop,
-        cache_key,
-    } = fields;
+    option: SetOption<'_>,
+) -> Mapping {
     let spec = (family == Family::Claude)
         .then(|| wire.spec(model))
         .flatten();
@@ -152,16 +140,16 @@ pub(crate) fn converse(
     let short_ttl_only = ["claude-3-7", "claude-3-5-sonnet-20241022-v2"]
         .iter()
         .any(|id| model.contains(id));
-    OptionMap {
-        reasoning: Mapping::of(reasoning, |reasoning| match family {
+    match option {
+        SetOption::Reasoning(reasoning) => match family {
             Family::Claude => claude_reasoning(spec, reasoning, request.max_tokens),
             Family::Nova if nova_2(model) => nova_reasoning(request, reasoning),
             _ if always_reasons => {
                 Mapping::unsupported("this model always reasons and takes no setting")
             }
             _ => Mapping::does_not_reason(reasoning),
-        }),
-        cache: Mapping::of(cache, |cache| {
+        },
+        SetOption::Cache(cache) => {
             let five_m = Some(std::time::Duration::from_secs(300));
             let one_h = std::time::Duration::from_secs(3600);
             match cache.tiered(five_m, one_h) {
@@ -173,34 +161,28 @@ pub(crate) fn converse(
                 CacheRetention::Short | CacheRetention::Long => Mapping::Place,
                 _ => Mapping::unsupported(NO_FORM),
             }
-        }),
-        cache_mode: Mapping::no_cache_mode(cache_mode),
-        service_tier: Mapping::of(service_tier, |tier| match tier {
+        }
+        SetOption::CacheMode(_) => Mapping::no_cache_mode(),
+        SetOption::ServiceTier(tier) => match tier {
             ServiceTier::Auto => Mapping::Omit("Bedrock picks the tier unless one is named"),
             ServiceTier::Default => Mapping::Send(json!({"serviceTier": {"type": "default"}})),
             ServiceTier::Flex => Mapping::Send(json!({"serviceTier": {"type": "flex"}})),
             ServiceTier::Priority => Mapping::Send(json!({"serviceTier": {"type": "priority"}})),
             _ => Mapping::unsupported(NO_FORM),
-        }),
-        verbosity: Mapping::of(verbosity, |_| {
-            Mapping::unsupported("Converse has no verbosity setting")
-        }),
-        parallel_tool_calls: Mapping::of(parallel_tool_calls, |_| {
+        },
+        SetOption::Verbosity(_) => Mapping::unsupported("Converse has no verbosity setting"),
+        SetOption::ParallelToolCalls(_) => {
             Mapping::unsupported("Converse's `toolConfig` has no parallel tool call switch")
-        }),
-        top_p: Mapping::of(top_p, |top_p| match spec.and_then(|spec| spec.sampling) {
+        }
+        SetOption::TopP(top_p) => match spec.and_then(|spec| spec.sampling) {
             Some(Sampling::Never) => {
                 Mapping::unsupported("this Claude model does not take `top_p`")
             }
             _ => Mapping::Send(json!({"inferenceConfig": {"topP": top_p}})),
-        }),
-        seed: Mapping::of(seed, |_| {
-            Mapping::unsupported("Converse's `inferenceConfig` has no seed")
-        }),
-        stop: Mapping::of_stop(stop, |stop| {
-            Mapping::Send(json!({"inferenceConfig": {"stopSequences": stop}}))
-        }),
-        cache_key: Mapping::unrouted(cache_key),
+        },
+        SetOption::Seed(_) => Mapping::unsupported("Converse's `inferenceConfig` has no seed"),
+        SetOption::Stop(stop) => Mapping::Send(json!({"inferenceConfig": {"stopSequences": stop}})),
+        SetOption::CacheKey(_) => Mapping::unrouted(),
     }
 }
 

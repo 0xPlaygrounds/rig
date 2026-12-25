@@ -320,14 +320,16 @@ impl crate::completion::ReplayTarget for MockScript {
 
     /// A script takes every option and sends nothing for it, so a test
     /// reads the options it set on the request the script records.
-    fn map_options(
+    fn map_option(
         &self,
         _request: &crate::completion::CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        each_set(fields, || {
-            crate::completion::options::Mapping::Omit("a scripted reply ignores options")
-        })
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        use crate::completion::options::{Mapping, SetOption};
+        if matches!(option, SetOption::CacheKey(_)) {
+            return Mapping::unrouted();
+        }
+        Mapping::Omit("a scripted reply ignores options")
     }
 
     // Scripts state a finish reason only when a test is about one.
@@ -520,35 +522,9 @@ impl Transport<MockScript> for MockRuntime {
 #[cfg(test)]
 mod tests;
 
-/// Every set option refused, for a test target that takes none.
+/// `option` refused, for a test target that takes none.
 pub fn refuse_options(
-    fields: crate::completion::options::OptionFields<'_>,
-) -> crate::completion::options::OptionMap {
-    each_set(fields, || {
-        crate::completion::options::Mapping::unsupported("the test target takes no options")
-    })
-}
-
-/// `answer` for every set option but the cache key, which is unrouted.
-fn each_set(
-    fields: crate::completion::options::OptionFields<'_>,
-    answer: impl Fn() -> crate::completion::options::Mapping,
-) -> crate::completion::options::OptionMap {
-    use crate::completion::options::{Mapping, OptionMap, OptionName};
-    let each = |option| match fields.is_set(option) {
-        true => answer(),
-        false => Mapping::Nothing,
-    };
-    OptionMap {
-        reasoning: each(OptionName::Reasoning),
-        cache: each(OptionName::Cache),
-        cache_mode: each(OptionName::CacheMode),
-        service_tier: each(OptionName::ServiceTier),
-        verbosity: each(OptionName::Verbosity),
-        parallel_tool_calls: each(OptionName::ParallelToolCalls),
-        top_p: each(OptionName::TopP),
-        seed: each(OptionName::Seed),
-        stop: each(OptionName::Stop),
-        cache_key: Mapping::unrouted(fields.cache_key),
-    }
+    option: crate::completion::options::SetOption<'_>,
+) -> crate::completion::options::Mapping {
+    crate::providers::internal::refuse_all(option, "the test target takes no options")
 }

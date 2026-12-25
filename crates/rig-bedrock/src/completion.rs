@@ -305,12 +305,12 @@ fn unrevised(id: &str) -> Option<&str> {
 impl ReplayTarget for Converse {
     /// Section 6.5 of the typed-options design: reasoning in the model's
     /// own request fields, by family and Claude class.
-    fn map_options(
+    fn map_option(
         &self,
         request: &CompletionRequest,
-        fields: rig_core::completion::options::OptionFields<'_>,
-    ) -> rig_core::completion::options::OptionMap {
-        crate::options::converse(self, self.family(&self.model), &self.model, request, fields)
+        option: rig_core::completion::options::SetOption<'_>,
+    ) -> rig_core::completion::options::Mapping {
+        crate::options::converse(self, self.family(&self.model), &self.model, request, option)
     }
 
     fn facts(&self) -> Option<&ModelFacts> {

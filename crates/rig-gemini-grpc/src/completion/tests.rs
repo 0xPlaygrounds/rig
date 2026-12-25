@@ -390,7 +390,8 @@ fn a_part_with_its_own_media_resolution_is_refused() {
 fn options_take_the_cells_the_proto_declares() {
     use rig_core::completion::ReplayTarget as _;
     use rig_core::completion::{
-        CompletionRequest, GenerationOptions, ServiceTier, options::Mapping,
+        CompletionRequest, ServiceTier,
+        options::{Mapping, SetOption},
     };
     use rig_core::wire::{Mode, Wire as _};
 
@@ -409,12 +410,9 @@ fn options_take_the_cells_the_proto_declares() {
     assert_eq!(config.seed, Some(7));
     assert_eq!(config.stop_sequences, vec!["END".to_owned()]);
 
-    let answers = |options: GenerationOptions| {
-        let request = CompletionRequest::new("hi").options(options);
-        wire.map_options(&request, request.options.fields())
-    };
+    let request = CompletionRequest::new("hi").service_tier(ServiceTier::Default);
     assert!(matches!(
-        answers(GenerationOptions::default().service_tier(ServiceTier::Default)).service_tier,
+        wire.map_option(&request, SetOption::ServiceTier(&ServiceTier::Default)),
         Mapping::Unsupported(_)
     ));
 }
@@ -454,18 +452,19 @@ fn a_gemini_3_effort_reaches_the_thinking_level() {
 fn gemini_4_xhigh_is_refused_over_grpc() {
     use rig_core::catalog::{Catalog, ModelFacts};
     use rig_core::completion::ReplayTarget as _;
-    use rig_core::completion::{CompletionRequest, Effort, GenerationOptions, options::Mapping};
+    use rig_core::completion::{
+        CompletionRequest, Effort,
+        options::{Mapping, SetOption},
+    };
 
     let resolved = Catalog::builtin()
         .resolve("gemini-grpc/gemini-4-hydrogen")
         .expect("the catalog lists the model over gRPC");
     let wire =
         GenerateContent::new("gemini-4-hydrogen").with_facts(ModelFacts::new(resolved.shared()));
-    let request =
-        CompletionRequest::new("hi").options(GenerationOptions::default().reasoning(Effort::XHigh));
+    let request = CompletionRequest::new("hi").reasoning(Effort::XHigh);
     assert!(matches!(
-        wire.map_options(&request, request.options.fields())
-            .reasoning,
+        wire.map_option(&request, SetOption::Reasoning(&Effort::XHigh.into())),
         Mapping::Unsupported(_)
     ));
 }

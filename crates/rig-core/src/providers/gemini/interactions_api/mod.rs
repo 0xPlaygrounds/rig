@@ -237,13 +237,13 @@ impl crate::wire::Wire for Interactions {
 
 impl ReplayTarget for Interactions {
     /// Section 6.4 of the typed-options design, for Interactions.
-    fn map_options(
+    fn map_option(
         &self,
         _request: &CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
         let model = super::bare_model(&self.model);
-        super::options::Api::Interactions.options(&self.facts, model, fields)
+        super::options::Api::Interactions.option(&self.facts, model, option)
     }
 
     interactions_replay_common!();
@@ -338,9 +338,9 @@ impl crate::wire::Wire for InteractionResume {
     }
 
     /// Reads an existing interaction, so the request carries no body: what
-    /// to read is the wire's own data. A request that sets options,
-    /// provider options or `additional_params` is refused, since nothing
-    /// would send them.
+    /// to read is the wire's own data. A request that sets provider options,
+    /// `additional_params` or any option but `cache_key` is refused, since
+    /// nothing would send them.
     fn encode(
         &self,
         request: CompletionRequest,
@@ -404,14 +404,14 @@ impl crate::wire::Wire for InteractionResume {
 
 impl ReplayTarget for InteractionResume {
     /// A resumed interaction is read, not created, so every set option is
-    /// refused.
-    fn map_options(
+    /// refused but `cache_key`, a routing hint, which is omitted.
+    fn map_option(
         &self,
         _request: &CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
         crate::providers::internal::refuse_all(
-            fields,
+            option,
             "a resumed interaction is read, not created; its options were fixed when it was \
              created",
         )

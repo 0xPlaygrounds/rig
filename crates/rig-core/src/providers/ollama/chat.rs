@@ -309,16 +309,16 @@ impl ReplayTarget for Chat {
     }
 
     /// Section 6.5 of the typed-options design, for `/api/chat`.
-    fn map_options(
+    fn map_option(
         &self,
         _request: &CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        use crate::completion::options::{Mapping, OptionMap};
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        use crate::completion::options::{Mapping, SetOption};
         use crate::completion::{CacheRetention, Effort, Reasoning};
         const NO_FIELD: &str = "Ollama's `/api/chat` has no such field";
-        OptionMap {
-            reasoning: Mapping::of(fields.reasoning, |reasoning| match reasoning {
+        match option {
+            SetOption::Reasoning(reasoning) => match reasoning {
                 Reasoning::Off => Mapping::Send(json!({"think": false})),
                 Reasoning::Effort(
                     effort @ (Effort::Low | Effort::Medium | Effort::High | Effort::Max),
@@ -330,29 +330,23 @@ impl ReplayTarget for Chat {
                 Reasoning::Budget { .. } => {
                     Mapping::unsupported("Ollama takes a thinking level, not a budget")
                 }
-            }),
-            cache: Mapping::of(fields.cache, |cache| match cache {
+            },
+            SetOption::Cache(cache) => match cache {
                 CacheRetention::None => Mapping::Omit("Ollama keeps no prompt cache to stop"),
                 CacheRetention::Short | CacheRetention::Long | CacheRetention::For(_) => {
                     Mapping::unsupported(
                         "Ollama has no prompt cache retention; `keep_alive` keeps the model loaded",
                     )
                 }
-            }),
-            cache_mode: Mapping::no_cache_mode(fields.cache_mode),
-            service_tier: Mapping::refuse(fields.service_tier, NO_FIELD),
-            verbosity: Mapping::refuse(fields.verbosity, NO_FIELD),
-            parallel_tool_calls: Mapping::refuse(fields.parallel_tool_calls, NO_FIELD),
-            top_p: Mapping::of(fields.top_p, |top_p| {
-                Mapping::Send(json!({"options": {"top_p": top_p}}))
-            }),
-            seed: Mapping::of(fields.seed, |seed| {
-                Mapping::Send(json!({"options": {"seed": seed}}))
-            }),
-            stop: Mapping::of_stop(fields.stop, |stop| {
-                Mapping::Send(json!({"options": {"stop": stop}}))
-            }),
-            cache_key: Mapping::unrouted(fields.cache_key),
+            },
+            SetOption::CacheMode(_) => Mapping::no_cache_mode(),
+            SetOption::ServiceTier(_)
+            | SetOption::Verbosity(_)
+            | SetOption::ParallelToolCalls(_) => Mapping::unsupported(NO_FIELD),
+            SetOption::TopP(top_p) => Mapping::Send(json!({"options": {"top_p": top_p}})),
+            SetOption::Seed(seed) => Mapping::Send(json!({"options": {"seed": seed}})),
+            SetOption::Stop(stop) => Mapping::Send(json!({"options": {"stop": stop}})),
+            SetOption::CacheKey(_) => Mapping::unrouted(),
         }
     }
 

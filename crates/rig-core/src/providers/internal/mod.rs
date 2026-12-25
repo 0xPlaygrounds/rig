@@ -38,27 +38,23 @@ pub(crate) fn set_fields<const N: usize>(
         .collect()
 }
 
-/// Every option refused for `reason`.
+/// `option` refused for `reason`, but for a cache key, which is unrouted.
 pub(crate) fn refuse_all(
-    fields: crate::completion::options::OptionFields<'_>,
+    option: crate::completion::options::SetOption<'_>,
     reason: &str,
-) -> crate::completion::options::OptionMap {
-    use crate::completion::options::{Mapping, OptionMap};
-    let refuse = |set: bool| match set {
-        true => Mapping::unsupported(reason),
-        false => Mapping::Nothing,
-    };
-    OptionMap {
-        reasoning: refuse(fields.reasoning.is_some()),
-        cache: refuse(fields.cache.is_some()),
-        cache_mode: refuse(fields.cache_mode.is_some()),
-        service_tier: refuse(fields.service_tier.is_some()),
-        verbosity: refuse(fields.verbosity.is_some()),
-        parallel_tool_calls: refuse(fields.parallel_tool_calls.is_some()),
-        top_p: refuse(fields.top_p.is_some()),
-        seed: refuse(fields.seed.is_some()),
-        stop: refuse(!fields.stop.is_empty()),
-        cache_key: Mapping::unrouted(fields.cache_key),
+) -> crate::completion::options::Mapping {
+    use crate::completion::options::{Mapping, SetOption};
+    match option {
+        SetOption::Reasoning(_)
+        | SetOption::Cache(_)
+        | SetOption::CacheMode(_)
+        | SetOption::ServiceTier(_)
+        | SetOption::Verbosity(_)
+        | SetOption::ParallelToolCalls(_)
+        | SetOption::TopP(_)
+        | SetOption::Seed(_)
+        | SetOption::Stop(_) => Mapping::unsupported(reason),
+        SetOption::CacheKey(_) => Mapping::unrouted(),
     }
 }
 

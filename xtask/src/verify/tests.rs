@@ -590,38 +590,74 @@ fn guarded(source: &str) -> Vec<String> {
 }
 
 #[test]
-fn an_option_fields_pattern_must_name_every_field() {
+fn a_match_on_a_set_option_takes_no_catch_all_arm() {
     for source in [
-        "use crate::completion::options::OptionFields;
-         fn map(fields: OptionFields<'_>) { let OptionFields { reasoning, .. } = fields; }",
-        "use crate::completion::options::{OptionFields as F};
-         fn map(fields: F<'_>) { let F { reasoning, .. } = fields; }",
-        "use crate::completion::options::OptionFields;
-         fn map(fields: OptionFields<'_>) { let OptionFields { stop: _stop, reasoning } = fields; }",
-        "use crate::completion::options::OptionFields;
-         fn map(fields: OptionFields<'_>) { let OptionFields { stop: _, reasoning } = fields; }",
+        "use crate::completion::options::SetOption;
+         fn map(option: SetOption<'_>) { match option { SetOption::Seed(seed) => send(seed), _ => no() } }",
+        "use crate::completion::options::{SetOption as O};
+         fn map(option: O<'_>) { match option { O::Seed(seed) => send(seed), other => no(other) } }",
+        "use crate::completion::options::SetOption::*;
+         fn map(option: Any) { match option { TopP(_) | (Seed(_) | _) => no() } }",
+        "fn map(option: Any) { match option { options::SetOption::Seed(_) => no(), all @ _ => no() } }",
     ] {
         let findings = guarded(source);
         assert_eq!(findings.len(), 1, "{source}: {findings:?}");
-        assert!(findings[0].starts_with("options-mapping: "), "{findings:?}");
+        assert!(findings[0].contains("catch-all"), "{findings:?}");
     }
-    assert!(
-        guarded(
-            "use crate::completion::options::OptionFields;
-             fn map(fields: OptionFields<'_>) { let OptionFields { reasoning, stop } = fields; }"
-        )
-        .is_empty()
-    );
+    for source in [
+        "use crate::completion::options::SetOption;
+         fn map(option: SetOption<'_>) {
+             match option { SetOption::Seed(_) | SetOption::Stop(_) => no(), set @ SetOption::TopP(_) => send(set) }
+         }",
+        "fn map(tier: Tier) { match tier { Tier::Auto => send(), _ => no() } }",
+    ] {
+        assert!(guarded(source).is_empty(), "{source}");
+    }
 }
 
+/// A mapping may read the typed options its answer depends on.
 #[test]
-fn an_option_map_literal_takes_no_base() {
-    let findings = guarded(
-        "use crate::completion::options::OptionMap as Answers;
-         fn map(base: Answers) -> Answers { Answers { seed: Mapping::Nothing, ..base } }",
+fn a_mapping_reads_the_requests_other_options() {
+    let read = "request.options.reasoning.is_some()";
+    let mapping = format!(
+        "fn map(request: &CompletionRequest, option: SetOption<'_>) -> Mapping {{ {read} }}"
     );
-    assert_eq!(findings.len(), 1, "{findings:?}");
-    assert!(findings[0].contains("'..'"), "{findings:?}");
+    assert!(guarded(&mapping).is_empty());
+    // Naming `SetOption` alone makes no mapping.
+    for source in [
+        "fn encode(request: &CompletionRequest) -> bool { request.options.reasoning.is_some() }",
+        "fn encode(mut request: CompletionRequest) { let _ = request.options.seed.take().map(SetOption::Seed); }",
+        "fn encode(request: &CompletionRequest, option: SetOption<'_>) -> Body { send(request.options.seed) }",
+        "fn encode(request: &CompletionRequest) -> Mapping { SetOption::Seed(request.options.seed) }",
+        "use crate::completion::options::SetOption::*;
+         fn encode(request: &CompletionRequest) -> Mapping { Seed(request.options.seed) }",
+    ] {
+        let findings = guarded(source);
+        assert_eq!(findings.len(), 1, "{source}: {findings:?}");
+        assert!(
+            findings[0].contains("reads a request's options"),
+            "{findings:?}"
+        );
+    }
+}
+
+/// A helper file outside the wire list is held to the arm check alone.
+#[test]
+fn a_shared_refusal_takes_no_catch_all_arm() {
+    let findings = |arm: &str| {
+        super::guards::catch_all_arms(
+            "crates/rig-core/src/providers/internal/mod.rs",
+            &format!(
+                "fn refuse_all(option: SetOption<'_>) -> Mapping {{
+                     match option {{ SetOption::CacheKey(_) => unrouted(), {arm} => no() }}
+                 }}
+                 fn session(request: &CompletionRequest) -> bool {{ request.options.cache_key.is_some() }}"
+            ),
+        )
+        .unwrap_or_else(|error| panic!("the source parses: {error}"))
+    };
+    assert_eq!(findings("_").len(), 1);
+    assert!(findings("SetOption::Seed(_)").is_empty());
 }
 
 #[test]
@@ -646,27 +682,27 @@ fn a_wire_neither_builds_nor_rewrites_a_requests_options() {
 #[test]
 fn a_mapping_cannot_defer_to_a_raw_key() {
     let findings = guarded(
-        "use crate::completion::options::{self, OptionFields};
-         fn map(request: &CompletionRequest, fields: OptionFields<'_>) {
-             let OptionFields { reasoning, stop } = fields;
+        "use crate::completion::options::{self, SetOption};
+         fn map(request: &CompletionRequest, option: SetOption<'_>) {
+             let SetOption::Seed(seed) = option else { return };
              let raw = options::param(self, request, \"thinking\");
          }",
     );
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(findings[0].contains("options::param"), "{findings:?}");
     let findings = guarded(
-        "use crate::completion::options::{self, OptionFields, OptionPolicy};
-         static POLICY: Policy = OptionPolicy(|wire, request, fields| {
-             let OptionFields { reasoning, stop } = fields;
+        "use crate::completion::options::{self, OptionPolicy, SetOption};
+         static POLICY: Policy = OptionPolicy(|wire, request, option| {
+             let SetOption::Seed(seed) = option else { return };
              let raw = options::param(wire, request, \"thinking\");
          });",
     );
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(findings[0].contains("options::param"), "{findings:?}");
     let findings = guarded(
-        "use crate::completion::options::{any_param as has, OptionFields};
-         fn map(request: &CompletionRequest, fields: OptionFields<'_>) {
-             let OptionFields { reasoning, stop } = fields;
+        "use crate::completion::options::{any_param as has, SetOption};
+         fn map(request: &CompletionRequest, option: SetOption<'_>) {
+             let SetOption::Seed(seed) = option else { return };
              let raw = has(self, request, [\"input\"]);
          }",
     );

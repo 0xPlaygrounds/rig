@@ -10,8 +10,7 @@ use serde_json::{Map, Value, json};
 
 use crate::catalog::{ChatTools, ModelFacts, ModelSpec, Sampling};
 use crate::completion::options::{
-    BaseInput, FinalBody, Mapping, OptionFields, OptionMap, OptionPolicy, RawAt, Rewrite,
-    request_params,
+    BaseInput, FinalBody, Mapping, OptionPolicy, RawAt, Rewrite, SetOption, request_params,
 };
 use crate::completion::{
     CacheMode, CacheRetention, CompletionRequest, Effort, Reasoning, ReplayTarget, ServiceTier,
@@ -122,7 +121,7 @@ pub(crate) fn reasons(facts: &ModelFacts, model: &str) -> Option<bool> {
 /// `top_p` on OpenAI's Chat Completions and Responses: the catalog's
 /// sampling rule, or a model id's generation rule when the catalog has no
 /// rule for it.
-fn openai_top_p(model: OpenAiModel<'_>, top_p: f64, reasoning: Option<&Reasoning>) -> Mapping {
+fn openai_top_p(model: OpenAiModel<'_>, top_p: f64, reasoning: Option<Reasoning>) -> Mapping {
     let sampling = match model.spec.and_then(|spec| spec.sampling) {
         Some(Sampling::ReasoningOff) if !model.spec.is_some_and(ModelSpec::reasons_by_default) => {
             Sampling::Any
@@ -242,7 +241,7 @@ fn openai_cache(model: OpenAiModel<'_>, cache: &CacheRetention, endpoint: Route)
 /// OpenAI's prompt cache mode (`prompt_cache_options.mode`) for GPT-5.6+.
 fn openai_cache_mode(
     model: OpenAiModel<'_>,
-    cache: Option<&CacheRetention>,
+    cache: Option<CacheRetention>,
     mode: CacheMode,
     endpoint: Route,
 ) -> Mapping {
@@ -290,19 +289,6 @@ impl Route {
 enum OpenAiRoute {
     Native(Route),
     Azure { dated: bool },
-}
-
-impl OpenAiRoute {
-    /// Only fields introduced after the default Azure API version need this check.
-    fn modern<T>(self, value: Option<T>, map: impl FnOnce(T) -> Mapping) -> Mapping {
-        Mapping::of(value, |v| match self {
-            Self::Azure { dated: true } => Mapping::unsupported(format!(
-                "unverified on Azure `api-version` {}; set a later one",
-                super::wire::AZURE_DEFAULT_API_VERSION
-            )),
-            Self::Native(_) | Self::Azure { dated: false } => map(v),
-        })
-    }
 }
 
 impl Route {
@@ -401,8 +387,8 @@ fn effort_refusal(spec: Option<&ModelSpec>, effort: &Effort) -> Option<Mapping> 
 
 /// `cache_key` as `prompt_cache_key`, the key the provider routes cached
 /// prompts by.
-fn prompt_cache_key(cache_key: Option<&str>) -> Mapping {
-    Mapping::of(cache_key, |key| send("prompt_cache_key", key))
+fn prompt_cache_key(key: &str) -> Mapping {
+    send("prompt_cache_key", key)
 }
 
 /// A `stop` list, refused past `limit` sequences.
@@ -463,8 +449,8 @@ fn passive_cache(cache: &CacheRetention, omit: &'static str, unsupported: &str) 
 // Each dialect's Chat Completions option policy (section 2.2 of
 // `TYPED_OPTIONS.md`), which its `Quirks::option_policy` names.
 pub(crate) static OPENAI: OptionPolicy<Chat> =
-    OptionPolicy(|c, _, f| openai(&c.facts, &c.model, f, OpenAiRoute::Native(Route::Chat)));
-pub(crate) static AZURE: OptionPolicy<Chat> = OptionPolicy(|chat, _, fields| {
+    OptionPolicy(|c, r, o| openai(&c.facts, &c.model, r, o, OpenAiRoute::Native(Route::Chat)));
+pub(crate) static AZURE: OptionPolicy<Chat> = OptionPolicy(|chat, request, option| {
     let dated = chat
         .provider
         .api_version
@@ -473,68 +459,83 @@ pub(crate) static AZURE: OptionPolicy<Chat> = OptionPolicy(|chat, _, fields| {
     openai(
         &chat.facts,
         &chat.model,
-        fields,
+        request,
+        option,
         OpenAiRoute::Azure { dated },
     )
 });
 
 pub(crate) static OPENROUTER: OptionPolicy<Chat> =
-    OptionPolicy(|c, r, f| OpenRouter(Route::Chat).chat(c, r, f));
-pub(crate) static DEEPSEEK: OptionPolicy<Chat> = OptionPolicy(|c, r, f| DeepSeek.chat(c, r, f));
-pub(crate) static MISTRAL: OptionPolicy<Chat> = OptionPolicy(|c, r, f| Mistral.chat(c, r, f));
+    OptionPolicy(|c, r, o| OpenRouter(Route::Chat).chat(c, r, o));
+pub(crate) static DEEPSEEK: OptionPolicy<Chat> = OptionPolicy(|c, r, o| DeepSeek.chat(c, r, o));
+pub(crate) static MISTRAL: OptionPolicy<Chat> = OptionPolicy(|c, r, o| Mistral.chat(c, r, o));
 pub(crate) static GROQ: OptionPolicy<Chat> =
-    OptionPolicy(|c, r, f| Groq(Route::Chat).chat(c, r, f));
+    OptionPolicy(|c, r, o| Groq(Route::Chat).chat(c, r, o));
 pub(crate) static XAI: OptionPolicy<Chat> =
-    OptionPolicy(|c, r, f| Xai(Route::Chat, xai_spec(&c.facts, &c.model)).chat(c, r, f));
-pub(crate) static TOGETHER: OptionPolicy<Chat> = OptionPolicy(|c, r, f| Together.chat(c, r, f));
-pub(crate) static VENICE: OptionPolicy<Chat> = OptionPolicy(|c, r, f| Venice.chat(c, r, f));
+    OptionPolicy(|c, r, o| Xai(Route::Chat, xai_spec(&c.facts, &c.model)).chat(c, r, o));
+pub(crate) static TOGETHER: OptionPolicy<Chat> = OptionPolicy(|c, r, o| Together.chat(c, r, o));
+pub(crate) static VENICE: OptionPolicy<Chat> = OptionPolicy(|c, r, o| Venice.chat(c, r, o));
 pub(crate) static MOONSHOT: OptionPolicy<Chat> =
-    OptionPolicy(|c, r, f| Moonshot(Route::Chat).chat(c, r, f));
-pub(crate) static ZAI: OptionPolicy<Chat> = OptionPolicy(|c, r, f| Zai.chat(c, r, f));
-pub(crate) static LLAMACPP: OptionPolicy<Chat> = OptionPolicy(|c, r, f| LlamaCpp.chat(c, r, f));
-pub(crate) static OLLAMA: OptionPolicy<Chat> = OptionPolicy(|c, r, f| Ollama.chat(c, r, f));
-pub(crate) static COHERE: OptionPolicy<Chat> = OptionPolicy(|c, r, f| Cohere.chat(c, r, f));
-pub(crate) static PERPLEXITY: OptionPolicy<Chat> = OptionPolicy(|c, r, f| Perplexity.chat(c, r, f));
+    OptionPolicy(|c, r, o| Moonshot(Route::Chat).chat(c, r, o));
+pub(crate) static ZAI: OptionPolicy<Chat> = OptionPolicy(|c, r, o| Zai.chat(c, r, o));
+pub(crate) static LLAMACPP: OptionPolicy<Chat> = OptionPolicy(|c, r, o| LlamaCpp.chat(c, r, o));
+pub(crate) static OLLAMA: OptionPolicy<Chat> = OptionPolicy(|c, r, o| Ollama.chat(c, r, o));
+pub(crate) static COHERE: OptionPolicy<Chat> = OptionPolicy(|c, r, o| Cohere.chat(c, r, o));
+pub(crate) static PERPLEXITY: OptionPolicy<Chat> = OptionPolicy(|c, r, o| Perplexity.chat(c, r, o));
 pub(crate) static MINIMAX: OptionPolicy<Chat> =
-    OptionPolicy(|c, r, f| MiniMax(Route::Chat, minimax_family(&c.model)).chat(c, r, f));
-pub(crate) static XIAOMIMIMO: OptionPolicy<Chat> = OptionPolicy(|c, r, f| MiMo.chat(c, r, f));
+    OptionPolicy(|c, r, o| MiniMax(Route::Chat, minimax_family(&c.model)).chat(c, r, o));
+pub(crate) static XIAOMIMIMO: OptionPolicy<Chat> = OptionPolicy(|c, r, o| MiMo.chat(c, r, o));
 pub(crate) static MIRA: OptionPolicy<Chat> =
-    OptionPolicy(|_, _, fields| refuse_all(fields, "Mira rejects every pass-through parameter"));
+    OptionPolicy(|_, _, option| refuse_all(option, "Mira rejects every pass-through parameter"));
 pub(crate) static UNVERIFIED: OptionPolicy<Chat> =
-    OptionPolicy(|_, _, fields| refuse_all(fields, "unverified for this provider"));
+    OptionPolicy(|_, _, option| refuse_all(option, "unverified for this provider"));
 pub(crate) static COPILOT: OptionPolicy<Chat> =
-    OptionPolicy(|_, _, fields| refuse_all(fields, "unverified for copilot"));
+    OptionPolicy(|_, _, option| refuse_all(option, "unverified for copilot"));
 /// A gateway's: no option mapping is known, so every option set but
 /// `cache_key` is refused, and `cache_key` is omitted from the request body.
-pub(crate) static GATEWAY: OptionPolicy<Chat> = OptionPolicy(|_, _, fields| {
+pub(crate) static GATEWAY: OptionPolicy<Chat> = OptionPolicy(|_, _, option| {
     refuse_all(
-        fields,
+        option,
         "no option mapping is known for this gateway; send it through `additional_params`",
     )
 });
 
 /// OpenCode's gateways, on Chat and Responses: a gateway's, but for the
 /// effort levels the catalog lists for a model there.
-pub(crate) static OPENCODE: OptionPolicy<Chat> = OptionPolicy(|chat, request, fields| {
-    (GATEWAY.0)(chat, request, fields).with_listed_effort(chat, fields, |_, effort| {
+pub(crate) static OPENCODE: OptionPolicy<Chat> = OptionPolicy(|chat, request, option| {
+    Mapping::listed_effort(chat, option, |_, effort| {
         Route::Chat.effort(effort.as_str())
     })
+    .unwrap_or_else(|| (GATEWAY.0)(chat, request, option))
 });
 
 /// OpenAI's Chat Completions, Azure Chat Completions, and Responses routes.
 fn openai(
     facts: &ModelFacts,
     model: &str,
-    fields: OptionFields<'_>,
+    request: &CompletionRequest,
+    option: SetOption<'_>,
     route: OpenAiRoute,
-) -> OptionMap {
+) -> Mapping {
     let endpoint = match route {
         OpenAiRoute::Native(endpoint) => endpoint,
         OpenAiRoute::Azure { .. } => Route::Chat,
     };
-    let model = std::cell::LazyCell::new(|| OpenAiModel::new(facts, model));
-    OptionMap {
-        reasoning: route.modern(fields.reasoning, |reasoning| match reasoning {
+    let model = OpenAiModel::new(facts, model);
+    match option {
+        // Only fields introduced after the default Azure API version.
+        SetOption::Reasoning(_)
+        | SetOption::Cache(_)
+        | SetOption::CacheMode(_)
+        | SetOption::Verbosity(_)
+            if matches!(route, OpenAiRoute::Azure { dated: true }) =>
+        {
+            Mapping::unsupported(format!(
+                "unverified on Azure `api-version` {}; set a later one",
+                super::wire::AZURE_DEFAULT_API_VERSION
+            ))
+        }
+        SetOption::Reasoning(reasoning) => match reasoning {
             Reasoning::Budget { .. } => Mapping::unsupported(match endpoint {
                 Responses => "Responses takes an effort level, not a budget",
                 Route::Chat => "Chat Completions takes an effort level, not a budget",
@@ -542,37 +543,29 @@ fn openai(
             Reasoning::Off | Reasoning::Effort(_) if model.reasons() == Some(false) => {
                 Mapping::does_not_reason(reasoning)
             }
-            Reasoning::Off => off_refusal(*model).unwrap_or_else(|| endpoint.effort("none")),
+            Reasoning::Off => off_refusal(model).unwrap_or_else(|| endpoint.effort("none")),
             Reasoning::Effort(Effort::Max) if matches!(route, OpenAiRoute::Azure { .. }) => {
                 Mapping::unsupported("Azure takes `max` effort only on Responses")
             }
             Reasoning::Effort(effort) => effort_refusal(model.spec, effort)
                 .unwrap_or_else(|| endpoint.effort(effort.as_str())),
-        }),
-        cache: route.modern(fields.cache, |cache| openai_cache(*model, cache, endpoint)),
-        cache_mode: route.modern(fields.cache_mode, |mode| {
-            openai_cache_mode(*model, fields.cache, mode, endpoint)
-        }),
-        service_tier: match route {
-            OpenAiRoute::Azure { .. } => {
-                Mapping::refuse(fields.service_tier, "unverified for azure.openai")
-            }
-            OpenAiRoute::Native(_) => Mapping::of(fields.service_tier, openai_tier),
         },
-        verbosity: route.modern(fields.verbosity, |verbosity| {
-            openai_verbosity(model.reasons(), verbosity, endpoint)
-        }),
-        parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, send_parallel),
-        top_p: Mapping::of(fields.top_p, |top_p| {
-            openai_top_p(*model, top_p, fields.reasoning)
-        }),
-        seed: Mapping::of(fields.seed, |seed| endpoint.seed(seed)),
-        stop: Mapping::of_stop(fields.stop, |stop| {
-            endpoint.stop(|| openai_stop(model.reasons(), stop))
-        }),
-        cache_key: match route {
-            OpenAiRoute::Azure { .. } => Mapping::unrouted(fields.cache_key),
-            OpenAiRoute::Native(_) => prompt_cache_key(fields.cache_key),
+        SetOption::Cache(cache) => openai_cache(model, cache, endpoint),
+        SetOption::CacheMode(mode) => {
+            openai_cache_mode(model, request.options.cache, mode, endpoint)
+        }
+        SetOption::ServiceTier(tier) => match route {
+            OpenAiRoute::Azure { .. } => Mapping::unsupported("unverified for azure.openai"),
+            OpenAiRoute::Native(_) => openai_tier(tier),
+        },
+        SetOption::Verbosity(verbosity) => openai_verbosity(model.reasons(), verbosity, endpoint),
+        SetOption::ParallelToolCalls(parallel) => send_parallel(parallel),
+        SetOption::TopP(top_p) => openai_top_p(model, top_p, request.options.reasoning),
+        SetOption::Seed(seed) => endpoint.seed(seed),
+        SetOption::Stop(stop) => endpoint.stop(|| openai_stop(model.reasons(), stop)),
+        SetOption::CacheKey(key) => match route {
+            OpenAiRoute::Azure { .. } => Mapping::unrouted(),
+            OpenAiRoute::Native(_) => prompt_cache_key(key),
         },
     }
 }
@@ -712,14 +705,14 @@ fn moonshot_cache(cache: &CacheRetention) -> Mapping {
     }
 }
 
-/// How the Responses wire answers `fields` for `request`, by dialect
+/// How the Responses wire answers `option` for `request`, by dialect
 /// (section 2.3 of `TYPED_OPTIONS.md`). Responses has no `seed` and no
 /// `stop`.
-pub(crate) fn responses_options(
+pub(crate) fn responses_option(
     responses: &super::responses_api::wire::Responses,
-    _request: &CompletionRequest,
-    fields: OptionFields<'_>,
-) -> OptionMap {
+    request: &CompletionRequest,
+    option: SetOption<'_>,
+) -> Mapping {
     use super::responses_api::wire::ResponsesContract;
     use super::wire::{DOUBLEWORD, GROQ, MINIMAX, MOONSHOT, OPENAI, OPENROUTER};
 
@@ -732,7 +725,13 @@ pub(crate) fn responses_options(
         ResponsesContract::Codex => Codex,
         ResponsesContract::Xai => Xai(Responses, xai_spec(facts, model)),
         ResponsesContract::OpenAi if is(&OPENAI) => {
-            return openai(facts, model, fields, OpenAiRoute::Native(Responses));
+            return openai(
+                facts,
+                model,
+                request,
+                option,
+                OpenAiRoute::Native(Responses),
+            );
         }
         ResponsesContract::OpenAi if is(&OPENROUTER) => OpenRouter(Responses),
         ResponsesContract::OpenAi if is(&GROQ) => Groq(Responses),
@@ -741,21 +740,24 @@ pub(crate) fn responses_options(
         ResponsesContract::OpenAi if is(&DOUBLEWORD) => Doubleword,
         ResponsesContract::OpenAi if is(&crate::providers::copilot::wire::DIALECT) => Copilot,
         ResponsesContract::OpenAi => {
-            let refused = refuse_all(
-                fields,
-                "no Responses option mapping is known for this provider; send it through \
-                 `additional_params`",
-            );
+            let refused = || {
+                refuse_all(
+                    option,
+                    "no Responses option mapping is known for this provider; send it through \
+                     `additional_params`",
+                )
+            };
             // By policy, not by name: a caller's gateway may be called so too.
             if dialect.quirks.option_policy != &OPENCODE {
-                return refused;
+                return refused();
             }
-            return refused.with_listed_effort(responses, fields, |_, effort| {
+            return Mapping::listed_effort(responses, option, |_, effort| {
                 Responses.effort(effort.as_str())
-            });
+            })
+            .unwrap_or_else(refused);
         }
     };
-    policy.map(facts, model, fields)
+    policy.map(facts, model, request, option)
 }
 
 /// Option policies of OpenAI-compatible wires. Each column matches every
@@ -813,13 +815,8 @@ impl Route {
 }
 
 impl Compatible<'_> {
-    fn chat(
-        self,
-        chat: &Chat,
-        _request: &CompletionRequest,
-        fields: OptionFields<'_>,
-    ) -> OptionMap {
-        self.map(&chat.facts, &chat.model, fields)
+    fn chat(self, chat: &Chat, request: &CompletionRequest, option: SetOption<'_>) -> Mapping {
+        self.map(&chat.facts, &chat.model, request, option)
     }
 
     fn default_refusal(self) -> &'static str {
@@ -862,25 +859,19 @@ impl Compatible<'_> {
         }
     }
 
-    fn map(self, facts: &ModelFacts, model: &str, fields: OptionFields<'_>) -> OptionMap {
-        let OptionFields {
-            reasoning,
-            cache,
-            cache_mode,
-            service_tier,
-            verbosity,
-            parallel_tool_calls,
-            top_p,
-            seed,
-            stop,
-            cache_key,
-        } = fields;
-        OptionMap {
-            reasoning: Mapping::of(reasoning, |r| self.reasoning(facts, model, r)),
-            cache: Mapping::of(cache, |c| self.cache(facts, model, c)),
-            cache_mode: Mapping::no_cache_mode(cache_mode),
-            service_tier: Mapping::of(service_tier, |tier| self.tier(tier)),
-            verbosity: Mapping::of(verbosity, |level| match self {
+    fn map(
+        self,
+        facts: &ModelFacts,
+        model: &str,
+        request: &CompletionRequest,
+        option: SetOption<'_>,
+    ) -> Mapping {
+        match option {
+            SetOption::Reasoning(r) => self.reasoning(facts, model, r),
+            SetOption::Cache(c) => self.cache(facts, model, c),
+            SetOption::CacheMode(_) => Mapping::no_cache_mode(),
+            SetOption::ServiceTier(tier) => self.tier(tier),
+            SetOption::Verbosity(level) => match self {
                 OpenRouter(endpoint) => endpoint.verbosity(level),
                 Codex => Responses.verbosity(level),
                 Mistral | Groq(_) | Xai(Route::Chat, _) | Together | Venice | LlamaCpp => {
@@ -897,8 +888,8 @@ impl Compatible<'_> {
                 | MiMo
                 | Doubleword
                 | Copilot => self.unsupported(),
-            }),
-            parallel_tool_calls: Mapping::of(parallel_tool_calls, |parallel| match self {
+            },
+            SetOption::ParallelToolCalls(parallel) => match self {
                 OpenRouter(_) | Mistral | Groq(_) | Xai(..) | Venice | LlamaCpp | Codex
                 | Copilot => send_parallel(parallel),
                 Together => Mapping::unsupported("unverified for together"),
@@ -910,13 +901,13 @@ impl Compatible<'_> {
                 DeepSeek | Moonshot(_) | Zai | Ollama | Cohere | Perplexity | Doubleword => {
                     self.unsupported()
                 }
-            }),
-            top_p: Mapping::of(top_p, |p| match self {
+            },
+            SetOption::TopP(p) => match self {
                 Moonshot(_) | Codex => self.unsupported(),
                 Zai if !(0.01..=1.0).contains(&p) => {
                     Mapping::unsupported("Z.AI takes `top_p` from 0.01 to 1.0")
                 }
-                MiMo if !matches!(reasoning, Some(Reasoning::Off)) => {
+                MiMo if !matches!(request.options.reasoning, Some(Reasoning::Off)) => {
                     Mapping::unsupported("MiMo fixes `top_p` at 0.95 while thinking")
                 }
                 MiniMax(Responses, _) => {
@@ -938,8 +929,8 @@ impl Compatible<'_> {
                 | MiMo
                 | Doubleword
                 | Copilot => send("top_p", p),
-            }),
-            seed: Mapping::of(seed, |seed| match self {
+            },
+            SetOption::Seed(seed) => match self {
                 OpenRouter(endpoint) | Groq(endpoint) => endpoint.seed(seed),
                 Together | Venice | LlamaCpp | Ollama | Cohere => send("seed", seed),
                 Mistral => send("random_seed", seed),
@@ -953,8 +944,8 @@ impl Compatible<'_> {
                 DeepSeek | Xai(Responses, _) | Moonshot(Route::Chat) | Zai | Doubleword | Codex => {
                     self.unsupported()
                 }
-            }),
-            stop: Mapping::of_stop(stop, |stop| match self {
+            },
+            SetOption::Stop(stop) => match self {
                 OpenRouter(endpoint) | Groq(endpoint) => endpoint.stop(|| stop_list(stop, 4)),
                 Venice | Zai | MiMo => stop_list(stop, 4),
                 DeepSeek => stop_list(stop, 16),
@@ -975,10 +966,10 @@ impl Compatible<'_> {
                 Moonshot(endpoint) => endpoint.stop(|| stop_list(stop, 5)),
                 Copilot => Mapping::unsupported(NO_STOP),
                 Xai(Responses, _) | Doubleword | Codex => self.unsupported(),
-            }),
-            cache_key: match self {
+            },
+            SetOption::CacheKey(key) => match self {
                 Mistral | Xai(..) | Venice | Moonshot(_) | MiniMax(Responses, _) | Codex => {
-                    prompt_cache_key(cache_key)
+                    prompt_cache_key(key)
                 }
                 OpenRouter(_)
                 | DeepSeek
@@ -992,7 +983,7 @@ impl Compatible<'_> {
                 | MiniMax(Route::Chat, _)
                 | MiMo
                 | Doubleword
-                | Copilot => Mapping::unrouted(cache_key),
+                | Copilot => Mapping::unrouted(),
             },
         }
     }

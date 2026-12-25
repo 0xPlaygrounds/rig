@@ -226,12 +226,12 @@ impl EchoDecoder {
 }
 
 impl crate::completion::ReplayTarget for Echo {
-    fn map_options(
+    fn map_option(
         &self,
         _request: &crate::completion::CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        crate::test_utils::refuse_options(fields)
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        crate::test_utils::refuse_options(option)
     }
 
     /// `alpha` and `omega`, in the order `fields` lists them.
@@ -1322,12 +1322,12 @@ fn a_stream_the_driver_cannot_send_is_a_request_failure() {
     #[derive(Clone, Debug)]
     struct Multipart;
     impl crate::completion::ReplayTarget for Multipart {
-        fn map_options(
+        fn map_option(
             &self,
             _request: &crate::completion::CompletionRequest,
-            fields: crate::completion::options::OptionFields<'_>,
-        ) -> crate::completion::options::OptionMap {
-            crate::test_utils::refuse_options(fields)
+            option: crate::completion::options::SetOption<'_>,
+        ) -> crate::completion::options::Mapping {
+            crate::test_utils::refuse_options(option)
         }
 
         fn api(&self) -> crate::message::Api {

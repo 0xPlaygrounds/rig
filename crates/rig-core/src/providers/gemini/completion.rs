@@ -348,13 +348,13 @@ impl<W: GenerateContentWire> ReplayTarget for W {
     }
 
     /// Section 6.4 of the typed-options design, for the route's tiers.
-    fn map_options(
+    fn map_option(
         &self,
         _request: &CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
         let model = self.wire_model();
-        Api::GenerateContent(W::ROUTE).options(self.wire_facts(), model, fields)
+        Api::GenerateContent(W::ROUTE).option(self.wire_facts(), model, option)
     }
 }
 

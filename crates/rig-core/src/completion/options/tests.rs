@@ -107,7 +107,7 @@ fn an_unsupported_option_names_the_field_provider_and_model() {
 
 /// A target whose answer for each option is the function it holds.
 #[derive(Debug)]
-struct Fake(fn(OptionFields<'_>) -> OptionMap);
+struct Fake(fn(SetOption<'_>) -> Mapping);
 
 impl crate::completion::ReplayTarget for Fake {
     fn api(&self) -> crate::message::Api {
@@ -126,43 +126,29 @@ impl crate::completion::ReplayTarget for Fake {
         crate::completion::Accepts::ALL
     }
 
-    fn map_options(
+    fn map_option(
         &self,
         _request: &crate::completion::CompletionRequest,
-        fields: OptionFields<'_>,
-    ) -> OptionMap {
-        (self.0)(fields)
+        option: SetOption<'_>,
+    ) -> Mapping {
+        (self.0)(option)
     }
 }
 
 /// `top_p` and `seed` sent, `stop` refused, `cache` placed, everything else
 /// omitted.
-fn answers(fields: OptionFields<'_>) -> OptionMap {
-    let OptionFields {
-        reasoning,
-        cache,
-        cache_mode,
-        service_tier,
-        verbosity,
-        parallel_tool_calls,
-        top_p,
-        seed,
-        stop,
-        cache_key,
-    } = fields;
-    OptionMap {
-        reasoning: Mapping::of(reasoning, |_| {
-            Mapping::Send(json!({"thinking": {"type": "enabled"}}))
-        }),
-        cache: Mapping::of(cache, |_| Mapping::Place),
-        cache_mode: Mapping::no_cache_mode(cache_mode),
-        service_tier: Mapping::of(service_tier, |_| Mapping::Omit("the default")),
-        verbosity: Mapping::of(verbosity, |_| Mapping::Omit("the default")),
-        parallel_tool_calls: Mapping::of(parallel_tool_calls, |_| Mapping::Omit("the default")),
-        top_p: Mapping::of(top_p, |p| Mapping::Send(json!({"sampling": {"top_p": p}}))),
-        seed: Mapping::of(seed, |n| Mapping::Send(json!({"sampling": {"seed": n}}))),
-        stop: Mapping::of_stop(stop, |_| Mapping::unsupported("no stop sequences")),
-        cache_key: Mapping::unrouted(cache_key),
+fn answers(option: SetOption<'_>) -> Mapping {
+    match option {
+        SetOption::Reasoning(_) => Mapping::Send(json!({"thinking": {"type": "enabled"}})),
+        SetOption::Cache(_) => Mapping::Place,
+        SetOption::CacheMode(_) => Mapping::no_cache_mode(),
+        SetOption::ServiceTier(_) | SetOption::Verbosity(_) | SetOption::ParallelToolCalls(_) => {
+            Mapping::Omit("the default")
+        }
+        SetOption::TopP(p) => Mapping::Send(json!({"sampling": {"top_p": p}})),
+        SetOption::Seed(n) => Mapping::Send(json!({"sampling": {"seed": n}})),
+        SetOption::Stop(_) => Mapping::unsupported("no stop sequences"),
+        SetOption::CacheKey(_) => Mapping::unrouted(),
     }
 }
 
@@ -265,24 +251,41 @@ fn a_refused_option_is_an_error_or_a_warning_and_cleared() {
     assert!(warnings[0].contains("provider=fake"), "{warnings:?}");
 }
 
+/// Only the options set are asked about, in field order, and an empty stop
+/// list is unset.
 #[test]
-fn a_set_option_answered_with_nothing_fails() {
-    fn silent(fields: OptionFields<'_>) -> OptionMap {
-        OptionMap {
-            seed: Mapping::Nothing,
-            ..answers(fields)
-        }
-    }
-    let error = request_params(
-        &Fake(silent),
-        &request(GenerationOptions::default().seed(1)),
-        base,
-        RawAt::Top,
-        &[],
-    )
-    .expect_err("a set option is never dropped");
-    assert!(error.unsupported_option().is_none());
-    assert!(error.to_string().contains("seed"), "{error}");
+fn only_set_options_are_mapped() {
+    let unset = GenerationOptions::default()
+        .stop(Vec::<String>::new())
+        .on_unsupported(OnUnsupported::Ignore);
+    assert_eq!(unset.iter().count(), 0);
+    let options = GenerationOptions::default()
+        .cache_key("chat")
+        .stop(["END"])
+        .seed(0)
+        .top_p(0.5)
+        .parallel_tool_calls(false)
+        .verbosity(Verbosity::Low)
+        .service_tier(ServiceTier::Flex)
+        .cache_mode(CacheMode::Implicit)
+        .cache(CacheRetention::None)
+        .reasoning(Reasoning::Off);
+    let set: Vec<_> = options.iter().collect();
+    assert_eq!(
+        set,
+        [
+            SetOption::Reasoning(&Reasoning::Off),
+            SetOption::Cache(&CacheRetention::None),
+            SetOption::CacheMode(CacheMode::Implicit),
+            SetOption::ServiceTier(&ServiceTier::Flex),
+            SetOption::Verbosity(&Verbosity::Low),
+            SetOption::ParallelToolCalls(false),
+            SetOption::TopP(0.5),
+            SetOption::Seed(0),
+            SetOption::Stop(&["END".to_owned()]),
+            SetOption::CacheKey("chat"),
+        ]
+    );
 }
 
 #[test]
@@ -376,53 +379,27 @@ fn overlay_keeps_what_the_top_layer_leaves_unset() {
     assert_eq!(agent.clone().overlay(&GenerationOptions::default()), agent);
 }
 
-/// Every option answered with a bare value, set or not.
-fn unconditional(_fields: OptionFields<'_>) -> OptionMap {
-    OptionMap {
-        reasoning: Mapping::Nothing,
-        cache: Mapping::Nothing,
-        cache_mode: Mapping::Nothing,
-        service_tier: Mapping::Nothing,
-        verbosity: Mapping::Nothing,
-        parallel_tool_calls: Mapping::Nothing,
-        top_p: Mapping::Send(json!(0.5)),
-        seed: Mapping::unsupported("no such field"),
-        stop: Mapping::Nothing,
-        cache_key: Mapping::Nothing,
-    }
-}
-
-/// A wire that answers the options against the contract fails with a
-/// sentence naming the provider, the option and the fix.
+/// A wire that answers an option against the contract fails with a sentence
+/// naming the provider and the option.
 #[test]
 fn a_wire_that_breaks_the_mapping_contract_names_the_option() {
-    let failure = |answer: fn(OptionFields<'_>) -> OptionMap, options: GenerationOptions| {
-        request_params(&Fake(answer), &request(options), base, RawAt::Top, &[])
+    let failure = |answer: fn(SetOption<'_>) -> Mapping| {
+        let request = request(GenerationOptions::default().top_p(0.5));
+        request_params(&Fake(answer), &request, base, RawAt::Top, &[])
             .expect_err("the answers break the contract")
             .to_string()
     };
-    let unset = failure(unconditional, GenerationOptions::default());
-    assert!(
-        unset.contains(
-            "fake answered the option `top_p`, which the request does not set; an unset option \
-             answers `Mapping::Nothing` (see `Mapping::of`)"
-        ),
-        "{unset}"
-    );
-    let not_object = failure(unconditional, GenerationOptions::default().top_p(0.5));
+    let not_object = failure(|_| Mapping::Send(json!(0.5)));
     assert!(
         not_object.contains("fake sent a value that is not a JSON object for the option `top_p`"),
         "{not_object}"
     );
-    let nothing = failure(
-        unconditional,
-        GenerationOptions::default().reasoning(Effort::High),
-    );
+    let placed = failure(|_| Mapping::Place);
     assert!(
-        nothing.contains(
-            "fake answered `Mapping::Nothing` for the option `reasoning`, which the request sets"
+        placed.contains(
+            "fake answered `Mapping::Place` for the option `top_p`; only `cache` places markers"
         ),
-        "{nothing}"
+        "{placed}"
     );
 }
 

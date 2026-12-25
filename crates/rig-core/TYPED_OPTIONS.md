@@ -24,7 +24,7 @@ mechanism is listed in section 1.1.
 
 | # | guarantee | mechanism (type-level core where there is one) | backed by |
 |---|---|---|---|
-| 1 | No wire can silently drop an option. | Every completion wire's `ReplayTarget` must implement `fn map_options(&self, request: &CompletionRequest, fields: OptionFields<'_>) -> OptionMap`, which has no default, so a missing one is E0046. `Completion::prepare`, which the driver runs before every completion encode and which already refuses a wire that names no replay target, calls it on the routed target and reports each `Unsupported` slot through `on_unsupported` and fails a set option whose slot is `Nothing`, before `encode` runs. This holds for every wire, SDK-backed and local ones included, whatever its `encode` does. `map_options` destructures `OptionFields` with no `..` and returns an `OptionMap` struct literal with one `Mapping` per option. `GenerationOptions::fields` destructures `GenerationOptions` with no `..` inside rig-core. A new option breaks `fields` (E0027), then every wire's pattern (E0027) and every wire's `OptionMap` literal (E0063). The result is typed per field, so a wire cannot answer for one option in another option's slot. | The `options-mapping` guard rejects `..`, `_` and `_`-prefixed bindings in an `OptionFields` pattern, and a `..base` in an `OptionMap` literal. The `option_matrix` golden checks each slot against its section 2 cell and the body the wire sends, so `Omit` passes only where the cell says "omit", and a `Send` the wire never writes into its request fails. |
+| 1 | No wire can silently drop an option. | Every completion wire's `ReplayTarget` must implement `fn map_option(&self, request: &CompletionRequest, option: SetOption<'_>) -> Mapping`, which has no default, so a missing one is E0046. `Completion::prepare`, which the driver runs before every completion encode and which already refuses a wire that names no replay target, calls it on the routed target once for each option the request sets and reports each `Unsupported` through `on_unsupported`, before `encode` runs. This holds for every wire, SDK-backed and local ones included, whatever its `encode` does. `map_option` matches `SetOption`, an exhaustive public enum with one variant per option, with no catch-all arm. `GenerationOptions::iter` destructures `GenerationOptions` with no `..` inside rig-core. A new option breaks `iter` (E0027), and its `SetOption` variant then breaks every wire's match (E0004). A wire is never asked about an unset option, so it cannot answer for one. | The `options-mapping` guard rejects a `_` or binding catch-all arm in a `match` on `SetOption` in any provider file, and a read of `request.options` in a completion-wire file outside a function from a `SetOption` to a `Mapping`. The `option_matrix` golden checks each answer against its section 2 cell and the body the wire sends, so `Omit` passes only where the cell says "omit", and a `Send` the wire never writes into its request fails. |
 | 2 | Precedence lives in one place. | `options::request_params` is the one merge: base body, mapped options, provider options and `additional_params`, in that order. It returns a `FinalBody`, whose field is private to `completion::options`, so no wire can construct one. `FinalBody` has no `&mut` access, and `FinalBody::into_body` is how a completion wire gets its request bytes. | The `options-precedence` guard, over the completion-wire files, rejects reading `additional_params` as a field or through a struct pattern, any path to `Body::Bytes` or `Body::Multipart` (an expression or a pattern), an `impl` on `Body` (whose `Self::Bytes` it cannot resolve), a qualified `<Body>::..` path, `Body` itself in a macro's tokens, a `.body_mut()` call, any `.body(..)` call whose argument is not `FinalBody::into_body()` or `Body::empty()`, `FinalBody::deserialize` turbofished to `Value` or `Map`, and `serde_json::to_value`, `to_vec` or `to_string` of a function parameter typed `CompletionRequest`. It sees only the listed files and names, not types, so it does not stop every copy of a `FinalBody` or of the request into JSON, nor a `Body` built by a helper or macro in an unlisted file (section 1.1). |
 | 3 | The decoding path cannot depend on typed views. | Each provider's request and reply keys live in `providers::<p>::extension`, a module no other provider module names. Rust has no visibility that hides a module from its siblings while keeping it public, so the prompt makes a source guard this guarantee's mechanism. | The `extras-off-decode-path` guard parses each file with `syn` and resolves every `use` tree (grouped, aliased, glob, `self`, `super`) before matching. Outside an `extension` module, no non-test file under rig-core's `providers` tree or a companion provider crate's `src` may name a path through an `extension` module, or `ProviderExtension`. A `pub use` or `pub type` of an extension item is rejected everywhere. The guard's own tests cover each import form. |
 | 4 | Every public model constant has a catalog entry. | The catalog is data, and the constants are `pub const`. No type links them, so this guarantee is a guard test, as the prompt specifies. | A guard test walks every public string model constant in rig-core's provider modules and the companion provider crates (a `pub const` or `pub static`, a `pub` associated `const`, any `const` in a trait impl, a `pub` trait's default `const`, and a `pub use` of any of these, named or glob, a glob followed through its target module's own `pub use` items, filed under the re-exporting module's vendor, with `rig_core::` paths resolved in rig-core) and looks it up in `Catalog::builtin()`. An item is a string constant when its type is a reference to `str` by any path or a `type` alias of one, or when its value is a string literal or resolves to a string constant, whatever its type is spelled as. An item-level macro call the guard has not read fails it. A `pub use` whose target the guard cannot resolve to a constant (an external crate's item) is read as no constant. |
@@ -48,8 +48,13 @@ listed with what covers it.
   first guarantee 2 bullet below). The `option_matrix` golden catches both for every wire and
   dialect in its table, because it compares the encoded request with the
   cell.
+- **Guarantee 1.** The exhaustive `match` is what a new option breaks. The
+  guard sees `match` arms on `SetOption` alone, so a `map_option` that
+  answers without one, or with `if let` and one answer for the rest,
+  compiles and answers a new option the same way. What it answers
+  `Unsupported` is still reported.
 - **Guarantee 1.** `Descriptor::replay` is an `Option`, so a completion wire
-  that names no replay target compiles without `map_options`. It cannot send
+  that names no replay target compiles without `map_option`. It cannot send
   anything: `Completion::prepare` refuses every request it is given.
 - **Guarantee 1.** In-crate code can still build a `CompletionRequest`, so a
   wire could encode a copy of the request with default options. The
@@ -59,7 +64,7 @@ listed with what covers it.
   covered.
 - **Guarantee 2.** Nothing forces an SDK-backed completion wire (Bedrock
   Converse, Vertex, Gemini gRPC) or Candle to call `request_params`. They
-  must still implement `map_options`, and `prepare` still reports their
+  must still implement `map_option`, and `prepare` still reports their
   refusals (guarantee 1). An HTTP wire is held to `request_params` because
   the `options-precedence` guard lets its listed files build request bytes
   from `FinalBody::into_body` alone; these wires build an SDK or local
@@ -702,22 +707,22 @@ Model data (with models.dev `reasoning_options`):
 **Resume** (`InteractionResume`, `"gcp.gemini"`, `gemini.interactions`,
 `crates/rig-core/src/providers/gemini/interactions_api/mod.rs`) is a
 completion wire with no request body: it reads a stored interaction by id, and
-its `encode` takes `_request: CompletionRequest` and uses none of it. Every
-`GenerationOptions` field on it is `UnsupportedOption`, reason "a resumed
+its `encode` sends nothing of the request. Every set `GenerationOptions`
+field on it but `cache_key` is `UnsupportedOption`, reason "a resumed
 interaction is read, not created; its options were fixed when it was
-created". `additional_params` (its `tools` and provider tools included,
+created". A set `cache_key` is a routing hint, so it is accepted and omitted. `additional_params` (its `tools` and provider tools included,
 which its base refuses because `request_params` hands them to the base) or
 provider options on it are not options, so they are an `EncodeError` under
-either policy. Its `map_options`
-destructures `OptionFields` with no `..` and answers `Unsupported` for each
-set field, so `prepare` refuses a set option before `encode` runs. Its
+either policy. Its `map_option`
+matches every `SetOption` and answers `Unsupported` for each option but the
+cache key, so `prepare` refuses each of those before `encode` runs. Its
 `encode` still calls `request_params` with an empty base and reads the
 result: a non-empty
 `FinalBody` (raw or provider keys) is that `EncodeError`. It sends
 `Body::empty()`, the one body the `options-precedence` guard accepts besides
 `FinalBody::into_body()`, so a `GET` never carries `{}`. So guarantee 1 holds
-for it as for any wire: a new field fails to compile there too, and a set
-option is an error under `Error` and a warning under `Ignore`, never dropped.
+for it as for any wire: a new field fails to compile there too, and a
+refused option is an error under `Error` and a warning under `Ignore`.
 
 Raw `additionalParams.generationConfig` and `generation_config` keys win
 over typed fields, as `request_params` merges them last. gRPC checks

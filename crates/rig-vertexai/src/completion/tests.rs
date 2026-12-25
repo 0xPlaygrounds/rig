@@ -154,7 +154,10 @@ fn a_tool_result_of_several_images_names_each_in_order() {
 #[test]
 fn options_take_the_generate_content_cells_with_vertex_tiers() {
     use rig_core::completion::ReplayTarget as _;
-    use rig_core::completion::{CompletionRequest, Effort, ServiceTier, options::Mapping};
+    use rig_core::completion::{
+        CompletionRequest, Effort, ServiceTier,
+        options::{Mapping, SetOption},
+    };
     use rig_core::wire::{Mode, Wire as _};
 
     let wire = GenerateContent::new("gemini-3-flash-preview");
@@ -177,8 +180,7 @@ fn options_take_the_generate_content_cells_with_vertex_tiers() {
 
     let tier = |tier| {
         let request = CompletionRequest::new("hi").service_tier(tier);
-        wire.map_options(&request, request.options.fields())
-            .service_tier
+        wire.map_option(&request, SetOption::ServiceTier(&tier))
     };
     assert!(matches!(tier(ServiceTier::Default), Mapping::Omit(_)));
     assert!(matches!(tier(ServiceTier::Flex), Mapping::Unsupported(_)));

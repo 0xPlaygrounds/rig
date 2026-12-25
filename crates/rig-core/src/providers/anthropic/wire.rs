@@ -759,12 +759,12 @@ impl crate::completion::ReplayTarget for Messages {
     }
 
     /// The dialect's [`Quirks::option_policy`].
-    fn map_options(
+    fn map_option(
         &self,
         request: &CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        (self.provider.dialect.quirks.option_policy.0)(self, request, fields)
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        (self.provider.dialect.quirks.option_policy.0)(self, request, option)
     }
 
     /// Anthropic's and Ollama's own rules, each for its dialect only:

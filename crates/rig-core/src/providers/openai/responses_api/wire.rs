@@ -184,12 +184,12 @@ impl crate::completion::ReplayTarget for Responses {
     }
 
     /// Section 6.3 of the typed-options design, by dialect.
-    fn map_options(
+    fn map_option(
         &self,
         request: &crate::completion::CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        crate::providers::openai::options::responses_options(self, request, fields)
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        crate::providers::openai::options::responses_option(self, request, option)
     }
 
     fn facts(&self) -> Option<&ModelFacts> {
