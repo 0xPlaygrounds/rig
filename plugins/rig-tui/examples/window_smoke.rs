@@ -18,7 +18,7 @@ fn main() -> std::io::Result<AppExit> {
     if let Some(path) = std::env::var_os("COMMAND_SEARCH_LOG") {
         app.insert_resource(Events(File::create(path)?))
             .add_command("lantern", "Inspect the lighthouse log", lantern)
-            .add_command("compact", "Summarize older messages to free context", compact)
+            .add_command("compact", "Summarize to free context", compact)
             .add_systems(Last, note_events);
     }
     Ok(rig_harness::run(app))
