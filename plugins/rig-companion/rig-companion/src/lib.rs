@@ -19,6 +19,7 @@ mod args;
 mod confirm;
 mod host;
 mod mode;
+mod operator;
 pub mod policy;
 mod project;
 mod settings;
@@ -32,6 +33,7 @@ mod tests;
 pub use args::{ActArgs, DrawArgs, ModeArgs, ObserveArgs};
 pub use host::{Host, Launch, Program};
 pub use mode::{Companion, SavedMode};
+pub use operator::DesktopSettings;
 pub use settings::{CompanionSettings, PrivacySettings};
 pub use systems::{
     CompanionElideSystems, CompanionGateSystems, CompanionGuardSystems, elide_screenshots,
@@ -50,7 +52,8 @@ pub const DRAW_TOOL: &str = "overlay_draw";
 /// Acts on the desktop.
 pub const ACT_TOOL: &str = "desktop_act";
 
-/// The companion: `[companion]` and `[privacy]` in `settings.toml`, `/companion`, and the
+/// The companion: `[companion]`, `[desktop]` and `[privacy]` in `settings.toml`, `/companion`,
+/// `/desktop`, and the
 /// `companion_mode`, `screen_observe`, `overlay_draw` and `desktop_act` tools.
 #[derive(Default)]
 pub struct CompanionPlugin;

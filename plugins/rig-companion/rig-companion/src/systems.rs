@@ -71,6 +71,7 @@ pub(crate) fn build(app: &mut App) {
             ),
         );
     tools::add(app);
+    crate::operator::add(app);
 }
 
 /// Why nothing may start here, if so: only a person sitting at a Wayland desktop has one to

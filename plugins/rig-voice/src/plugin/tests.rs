@@ -1,5 +1,6 @@
 mod close;
 mod config;
+mod desktop;
 mod navigate;
 mod ordering;
 mod rename;

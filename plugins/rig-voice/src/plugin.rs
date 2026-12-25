@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use rig_harness::desktop::DesktopOperator;
 use rig_harness::prelude::*;
 use rig_harness::rig_ecs::session_log::ReflectSaved;
 use rig_tui::{
@@ -440,7 +441,7 @@ fn reconcile(world: &mut World) {
             voice: Some(voice.clone()),
             key,
             instructions,
-            tools: tools::definitions(),
+            tools: tools::offered(world),
             source: match (&settings.script, &settings.wire, &settings.clip) {
                 (Some(script), _, _) => Source::Script(script.clone()),
                 (_, Some(dir), _) => Source::Wire(dir.join("operator.sock")),
@@ -608,7 +609,7 @@ fn tell_turn_end(
     settled: On<Add<Settled>>,
     turns: Query<(&TurnOutcome, &ForAgent)>,
     (background, parents): (rig_harness::rig_ecs::turn::BackgroundWork, Query<&SpawnedBy>),
-    agents: Query<(&AgentId, &Name), With<Agent>>,
+    agents: Query<(&AgentId, &Name, Has<DesktopOperator>), With<Agent>>,
     live: Res<Live>,
     seats: Res<Seats>,
     mut log: ResMut<VoiceLog>,
@@ -616,22 +617,22 @@ fn tell_turn_end(
     let Ok((outcome, &ForAgent(agent))) = turns.get(settled.entity) else {
         return;
     };
-    if parents.contains(agent) {
-        return;
-    }
-    let Ok((id, name)) = agents.get(agent) else {
+    let Ok((id, name, desktop)) = agents.get(agent) else {
         return;
     };
-    let Some(number) = seats.number(id) else {
-        return;
+    let number = seats.number(id).filter(|_| !parents.contains(agent));
+    let who = match number {
+        Some(number) => format!("Agent {number} ({name})"),
+        None if desktop => "The desktop operator".to_owned(),
+        None => return,
     };
-    let who = format!("Agent {number} ({name})");
     let (shown, told) = match outcome {
         TurnOutcome::Answered(message) => {
             let answer = message.final_answer().unwrap_or_default();
             let (start, total) = tools::part(&answer, 0, 1200);
             // A cut answer says so, and where the rest is read.
-            let rest = if start.chars().count() < total {
+            let cut = number.filter(|_| start.chars().count() < total);
+            let rest = if let Some(number) = cut {
                 format!(
                     "…\n(The first 1200 of {total} characters. It is the agent's latest \
                      message: read_conversation with agent: {number}, last: 1 gives its \
@@ -829,6 +830,8 @@ fn instructions(more: Option<&str>, briefing: &str) -> String {
         - “Quiet”, “hush”, “shut up”, “never mind”, “hold on” or “wait” to you: stop talking, \
         no tools. Only stop an agent's work with stop_turn on a clear request like “stop him”, \
         “cancel that” or “stop agent two”. Never quit to stop work.\n\
+        - What they want done on their screen, in a browser or any other app, goes to desktop: \
+        it works at once and you are told how it went. An agent is for coding and long work.\n\
         - Use run_command for Rig slash commands; list_commands if unsure. Quit, new session, \
         resume, update or logout ONLY if explicitly requested about Rig itself. Goodbyes, \
         “checking out” and “I'm done” are not requests. If Rig asks for spoken confirmation, \

@@ -42,6 +42,7 @@ pub mod agent_title;
 pub mod ask;
 pub mod clock;
 pub mod describe;
+pub mod desktop;
 pub mod host;
 mod load;
 pub mod main_agent;

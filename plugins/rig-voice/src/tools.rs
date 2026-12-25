@@ -74,7 +74,30 @@ impl Guard {
 #[derive(Resource, Default)]
 pub(super) struct VoiceInput(Option<String>);
 
+/// What a call is told that only the person's own hands may do. A yes the
+/// microphone heard is not one: the room or a web page may have said it.
+const HANDS: &str = "Not done: this needs the person's own hands. Ask them to do it on screen.";
+
+/// Whether the question `ask` guards something, so a yes lets it happen.
+fn guards(world: &World, ask: Entity) -> bool {
+    let allows = |ask: &Ask| ask.choices.iter().any(|choice| choice.id.starts_with("allow"));
+    world.get::<HoldOf>(ask).is_some() && world.get::<Ask>(ask).is_some_and(allows)
+}
+
+/// Whether a command gives leave that a guarded question would ask for.
+fn gives_leave(line: &str) -> bool {
+    let mut words = line.split_whitespace();
+    match (words.next(), words.next()) {
+        (Some("grant" | "mcp-approve"), _) | (Some("mcp"), Some("approve")) => true,
+        (Some("companion"), Some("background" | "drive" | "mode")) => true,
+        _ => false,
+    }
+}
+
 fn command_refusal(guard: &mut Guard, line: &str) -> Option<String> {
+    if gives_leave(line) {
+        return Some(HANDS.to_owned());
+    }
     let command = line.split_whitespace().next()?;
     let (_, words) = GUARDED.iter().find(|(name, _)| *name == command)?;
     (!guard.allows(&format!("/{line}"), words)).then(|| refusal(&format!("/{command}")))
@@ -97,6 +120,9 @@ pub(super) fn guard_typed(
 }
 
 fn screen_input(world: &mut World, batch: InputBatch) -> Result<(), String> {
+    if roster::questions(world).iter().any(|q| guards(world, q.entity)) {
+        return Err(HANDS.to_owned());
+    }
     world.insert_resource(VoiceInput::default());
     let result = dispatch_input(world, batch);
     if let Some(VoiceInput(Some(why))) = world.remove_resource::<VoiceInput>() {
@@ -144,6 +170,14 @@ pub fn definitions() -> Vec<ToolDefinition> {
             "Send work to the intended agent. Reports the recipient and the selection separately.",
             json!({"agent": agent, "text": text("The message.")}),
             &["agent", "text"],
+        ),
+        tool(
+            "desktop",
+            "Do something on the person's screen, outside Rig: look at it, click, type, open or find things in any \
+             app. Give the whole task in their words. While it works, call again to correct it, or with `stop`. You are \
+             told when it is done. Not for coding work, which goes to an agent.",
+            json!({"task": text("What to do, or `stop`.")}),
+            &["task"],
         ),
         tool(
             "run_command",
@@ -209,6 +243,15 @@ pub fn definitions() -> Vec<ToolDefinition> {
     .into_iter()
     .flatten()
     .collect()
+}
+
+/// The tools this session has: `desktop` only beside a plugin that has the command.
+pub fn offered(world: &mut World) -> Vec<ToolDefinition> {
+    let mut commands = world.query_filtered::<&Name, With<SlashCommand>>();
+    let desktop = commands.iter(world).any(|name| name.as_str() == "/desktop");
+    let mut tools = definitions();
+    tools.retain(|tool| desktop || tool.name.as_str() != "desktop");
+    tools
 }
 
 /// `text`, its start kept, in at most `limit` characters.
@@ -462,6 +505,10 @@ fn act(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> Strin
             world.trigger(StopTurn::new(agent));
             "Stopped the agent's work. Rig is still open.".to_owned()
         }
+        "desktop" => {
+            let line = format!("desktop {}", text("task").trim());
+            act(world, agent, "run_command", &json!({"line": line}))
+        }
         "run_command" => {
             let line = text("line").trim().trim_start_matches('/').to_owned();
             if line.is_empty() {
@@ -648,6 +695,9 @@ fn decide(world: &mut World, entity: Entity, arguments: &Value) -> String {
             "That does not answer it: {why}. Its choices: {}.",
             labels.join(" | ")
         );
+    }
+    if guards(world, entity) && answer.choices.iter().any(|id| id.starts_with("allow")) {
+        return HANDS.to_owned();
     }
     let decided = world
         .get_mut::<Decision>(entity)

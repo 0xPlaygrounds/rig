@@ -1205,3 +1205,43 @@ fn physical_input_between_actions_stops_active_drive_turn() {
     assert_eq!(desk.mode(), Mode::Drive, "moving to Confirm card must not abort Drive");
     assert_eq!(desk.asks().len(), 1);
 }
+
+/// `/desktop` makes one operator on its own model with the desktop's tools and no others, and the
+/// next task goes to the same one.
+#[test]
+fn the_desktop_operator_has_a_fast_model_and_only_the_desktops_tools() {
+    use rig_harness::desktop::DesktopOperator;
+    use rig_harness_test_support::scripted_models;
+
+    let mut desk = desk("[desktop]\nmodel = \"test/fast\"", Takeover::Evdev);
+    let model = rig_harness::rig_core::Model::from_stream_turns([reply("Opened it."), reply("Closed it.")]);
+    desk.app.insert_resource(scripted_models([("test/fast", &model)]));
+    let agent = desk.agent;
+    let ask = |desk: &mut Desk, task: &str| {
+        let line = format!("desktop {task}");
+        desk.app.world_mut().trigger(RunCommand::new(agent, line));
+    };
+    let operators = |desk: &mut Desk| {
+        let world = desk.app.world_mut();
+        let mut found = world.query_filtered::<Entity, With<DesktopOperator>>();
+        found.iter(world).collect::<Vec<_>>()
+    };
+    let said = |desk: &Desk, text: &str| desk.app.world().resource::<Ended>().0.iter().any(|end| format!("{end:?}").contains(text));
+
+    ask(&mut desk, "");
+    desk.frames(2);
+    assert_eq!(operators(&mut desk), []);
+
+    ask(&mut desk, "open the downloads folder");
+    desk.until(|desk| said(desk, "Opened it."));
+    let made = operators(&mut desk);
+    let [operator] = made[..] else { panic!("{made:?}") };
+    let world = desk.app.world();
+    assert_eq!(world.get::<ToolAccess>(operator), Some(&ToolAccess::only([OBSERVE_TOOL, ACT_TOOL, DRAW_TOOL, MODE_TOOL])));
+    assert_eq!(world.get::<ModelChoice>(operator), Some(&ModelChoice("test/fast".into())));
+    assert_eq!(world.get::<SpawnedBy>(operator).map(SpawnedBy::parent), Some(agent));
+
+    ask(&mut desk, "close it");
+    desk.until(|desk| said(desk, "Closed it."));
+    assert_eq!(operators(&mut desk), made);
+}
