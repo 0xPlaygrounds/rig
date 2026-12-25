@@ -103,7 +103,7 @@ pub fn sweep(home: &Home) {
             continue;
         };
         if !session.is_deleting() {
-            session.discard_unsaved_locked(lock).ok();
+            lock.discard_unsaved().ok();
         }
     }
 }
