@@ -109,3 +109,28 @@ jobs:
         run: |
           tree=$(cargo tree --manifest-path plugins/rig-companion/Cargo.toml -p rig-companion -e normal --prefix none)
           ! grep -E '^(wgpu|winit|bevy_render|bevy_winit)\b' <<< "$tree"
+  rig-companion-seat:
+    name: headless / rig-companion-seat
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/rust-setup
+        with:
+          nextest: "true"
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: voice-companion-seat
+          workspaces: plugins/rig-companion
+          cache-on-failure: true
+      - name: Install a headless compositor
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            sway dbus libglib2.0-bin at-spi2-core zenity python3
+      # The real seat on a private desktop: what it captures, presses and
+      # refuses, excluded applications included.
+      - name: seat and plugin on a headless desktop
+        run: |
+          cargo nextest run --no-fail-fast --manifest-path plugins/rig-companion/Cargo.toml \
+            -p rig-companion-seat --features test-replay --test headless --test plugin_e2e
