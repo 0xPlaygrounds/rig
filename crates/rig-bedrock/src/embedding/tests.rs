@@ -37,7 +37,7 @@ async fn a_failed_text_fails_the_batch_with_its_own_error() {
 /// One frame of native replies pairs with input documents, sums tokens, and
 /// records the raw reply array.
 #[tokio::test]
-async fn batch_replies_pair_documents_sum_usage_and_preserve_raw() -> Result<(), ProviderError> {
+async fn batch_replies_pair_documents_sum_usage_and_preserve_raw() {
     #[derive(Clone)]
     struct Scripted(Vec<EmbeddingResponse>);
 
@@ -67,7 +67,8 @@ async fn batch_replies_pair_documents_sum_usage_and_preserve_raw() -> Result<(),
     );
     let response = model
         .call(vec!["first".to_owned(), "second".to_owned()])
-        .await?;
+        .await
+        .expect("batch decodes");
     let paired: Vec<(&str, &[f64])> = response
         .embeddings
         .iter()
@@ -77,7 +78,7 @@ async fn batch_replies_pair_documents_sum_usage_and_preserve_raw() -> Result<(),
         paired,
         vec![
             ("first", [1.0, 2.0].as_slice()),
-            ("second", [3.0, 4.0].as_slice())
+            ("second", [3.0, 4.0].as_slice()),
         ]
     );
     assert_eq!(response.usage.input_tokens, Some(8));
@@ -89,5 +90,4 @@ async fn batch_replies_pair_documents_sum_usage_and_preserve_raw() -> Result<(),
             {"embedding": [3.0, 4.0], "inputTextTokenCount": 5},
         ])
     );
-    Ok(())
 }
