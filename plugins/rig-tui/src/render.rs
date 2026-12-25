@@ -1170,24 +1170,40 @@ fn draw_completion(
         .marker()
         .map(String::from)
         .unwrap_or_default();
+    let needle = completion.by_help.then(|| completion.query.to_lowercase());
     let items: Vec<Line<'static>> = completion
         .items
         .iter()
         .map(|item| {
-            let mut spans = vec![Span::from(format!("{marker}{}", item.text))];
-            if !item.detail.is_empty() {
-                spans.push(Span::from(format!("  {}", item.detail)).dim());
+            let name = format!("{marker}{}", item.text);
+            let mut detail = item.detail.as_str();
+            if let Some(query) = &needle
+                && name.width() + detail.width() + 4 > usize::from(area.width)
+            {
+                detail = detail
+                    .split_whitespace()
+                    .find(|word| word.to_lowercase().contains(query))
+                    .unwrap_or(detail);
+            }
+            let mut spans = vec![Span::from(name)];
+            if !detail.is_empty() {
+                spans.push(Span::from(format!("  {detail}")).dim());
             }
             Line::from(spans)
         })
         .collect();
+    let (title, keys) = match (completion.by_help, area.width) {
+        (false, _) => ("", "Tab or Enter completes · Esc closes"),
+        (true, ..54) => ("Help matches", "Tab completes"),
+        _ => (
+            "Help matches",
+            "Tab completes · Enter submits as typed · Esc closes",
+        ),
+    };
     let mut state = ListState::default().with_selected(Some(completion.selected));
     frame.render_stateful_widget(
         List::new(items)
-            .block(with_keys(
-                theme.raised(""),
-                "Tab or Enter completes · Esc closes",
-            ))
+            .block(with_keys(theme.raised(title), keys))
             .highlight_style(theme.selection()),
         area,
         &mut state,

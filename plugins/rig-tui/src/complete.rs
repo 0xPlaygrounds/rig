@@ -12,6 +12,7 @@ use bevy_tasks::{IoTaskPool, TaskPool};
 
 use super::editor::{Editor, MainEditor};
 use super::keys::InputAction;
+use super::panel::PanelCanvas;
 use super::view::TuiView;
 use rig_ecs::commands::SlashCommand;
 use rig_ecs::tasks::{Running, Wake};
@@ -170,8 +171,10 @@ pub struct Completion {
     pub query: String,
     /// What it lists, best first.
     pub items: Vec<Candidate>,
-    /// The position of the item Tab and Enter put in, among `items`.
+    /// The item Tab inserts. Enter submits the original line on a help match.
     pub selected: usize,
+    /// No command name matched. Only Tab accepts a suggestion from help.
+    pub(crate) by_help: bool,
     /// Whether the items came from a finished walk.
     complete: bool,
     /// Whether the token is a quoted path not closed yet, which Enter
@@ -186,8 +189,18 @@ impl Completion {
     /// marker, the item, and a space unless it is a directory. A path is
     /// written as a [`Reference`] reads it back, a directory's left open
     /// for the path below it.
-    fn chosen(&self) -> Option<String> {
+    fn chosen(&self, sources: &Sources) -> Option<String> {
         let item = self.items.get(self.selected)?;
+        // A plugin can disappear before Tab. Don't substitute the next row
+        // or let Tab fall through to queue a message instead.
+        if self.kind == CompletionKind::Command
+            && !sources.commands().any(|(name, help)| {
+                name == item.text
+                    && (!self.by_help || match_at(&self.query.to_lowercase(), help).is_some())
+            })
+        {
+            return None;
+        }
         if self.kind == CompletionKind::Path {
             let reference = Reference::format(&item.text);
             return Some(match item.text.ends_with('/') {
@@ -241,14 +254,15 @@ pub(crate) enum CompletionState {
     /// Shared with the filter snapshot until navigation changes the selection.
     Open(Arc<Completion>),
     DismissedAt(usize),
-    AfterPaste(String),
+    /// No list until the text changes after a paste or a dismissed help match.
+    Suppressed(String),
 }
 
 impl CompletionState {
     pub(crate) fn open(&self) -> Option<&Arc<Completion>> {
         match self {
             Self::Open(c) => Some(c),
-            Self::Idle | Self::DismissedAt(_) | Self::AfterPaste(_) => None,
+            Self::Idle | Self::DismissedAt(_) | Self::Suppressed(_) => None,
         }
     }
 
@@ -260,12 +274,17 @@ impl CompletionState {
     }
 
     /// Handles the main editor's action before it reaches a question or
-    /// the editor itself. Enter on an exact match passes through.
-    pub(crate) fn handle(&mut self, action: InputAction, input: &mut Editor) -> bool {
+    /// the editor itself. Exact names and help matches pass Enter through.
+    pub(crate) fn handle(
+        &mut self,
+        action: InputAction,
+        input: &mut Editor,
+        sources: &Sources,
+    ) -> bool {
         let Self::Open(list) = self else {
             return false;
         };
-        if !list.applies(input) {
+        if !list.applies(input) || (list.by_help && !sources.room_for_help()) {
             return false;
         }
         match action {
@@ -277,13 +296,16 @@ impl CompletionState {
                     Arc::make_mut(list).selected = selected;
                 }
             }
+            InputAction::Stop if list.by_help => *self = Self::Suppressed(input.text().to_owned()),
             InputAction::Stop => *self = Self::DismissedAt(list.start),
-            InputAction::Send if list.is_exact() => return false,
+            InputAction::Send if list.by_help || list.is_exact() => return false,
             InputAction::Tab | InputAction::Send => {
-                if let Some(text) = list.chosen() {
+                if let Some(text) = list.chosen(sources) {
                     input.replace_before_cursor(list.start, &text);
+                    *self = Self::Idle;
+                } else {
+                    *self = Self::Suppressed(input.text().to_owned());
                 }
-                *self = Self::Idle;
             }
             _ => return false,
         }
@@ -472,7 +494,8 @@ fn token<'a>(
 /// add ([`CompletionSource`]).
 #[derive(SystemParam)]
 pub(crate) struct Sources<'w, 's> {
-    commands: Query<'w, 's, (&'static Name, &'static SlashCommand)>,
+    commands: Query<'w, 's, (Entity, Ref<'static, Name>, Ref<'static, SlashCommand>)>,
+    editor: Query<'w, 's, &'static PanelCanvas, With<MainEditor>>,
     added: Query<'w, 's, &'static CompletionSource>,
     workspace: Option<Res<'w, ProjectWorkspace>>,
     root: Option<Res<'w, ProjectRoot>>,
@@ -481,6 +504,20 @@ pub(crate) struct Sources<'w, 's> {
 }
 
 impl Sources<'_, '_> {
+    fn commands(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.commands.iter().map(|(_, name, cmd)| {
+            let name = name.into_inner().as_str().trim_start_matches('/');
+            (name, cmd.into_inner().help.as_str())
+        })
+    }
+
+    fn room_for_help(&self) -> bool {
+        self.editor.single().is_ok_and(|canvas| {
+            let area = canvas.area();
+            area.y >= 3 && area.width >= 16 && area.height > 0
+        })
+    }
+
     /// Where the shown agent's references resolve from: its [`WorkDir`],
     /// else the project's root, else the working directory.
     fn project_root(&self) -> &Path {
@@ -515,8 +552,9 @@ pub(crate) fn typed(
 
 /// Opens, updates or closes the completion after the input, the paths or
 /// the sources changed (`renewed`: an open list is listed again). A list
-/// closed with Esc stays closed until the token moves, and a prompt of the
-/// history shown unchanged opens none, so Up and Down walk past it. After a
+/// closed with Esc stays closed until the token moves (for a help match,
+/// until the text changes). A recalled prompt opens no list while
+/// unchanged, so Up and Down walk past it. After a
 /// paste no list opens until the text changes, unless the word the paste
 /// ends in already names the selected item, so the next Enter sends what was
 /// pasted and at most closes its quote. A refused command put back in the
@@ -533,7 +571,7 @@ pub(crate) fn update(
     let pasted = std::mem::take(&mut view.pasted);
     let prev = std::mem::take(&mut view.completion);
     view.completion = (|| {
-        if let CompletionState::AfterPaste(ref text) = prev
+        if let CompletionState::Suppressed(ref text) = prev
             && text == input.text()
         {
             return prev;
@@ -553,7 +591,8 @@ pub(crate) fn update(
         // Only the list for this very input is kept: the same word after
         // another command or an opened quote lists other items, and a
         // paste is still to be judged.
-        if let Some(current) = prev.open_for(input)
+        let current = prev.open_for(input);
+        if let Some(current) = current
             && (kind != CompletionKind::Path || current.complete == complete)
             && !pasted
             && !renewed
@@ -561,23 +600,37 @@ pub(crate) fn update(
         {
             return prev;
         }
+        // An unedited exact command must not turn into a different command
+        // when the registry changes, whether typed or pasted.
+        let exact = kind == CompletionKind::Command && current.is_some_and(|c| c.is_exact());
         let lower = query.to_lowercase();
+        let mut by_help = false;
         let items = match kind {
             CompletionKind::Command => {
-                let mut ranked: Vec<_> = sources
-                    .commands
-                    .iter()
-                    .filter_map(|(name, cmd)| {
-                        let name = name.as_str().trim_start_matches('/');
-                        Some((match_at(&lower, name)?, name, &cmd.help))
+                let lower = lower.as_str();
+                let matches = |help: bool| {
+                    sources.commands().filter_map(move |(name, detail)| {
+                        let field = if help { detail } else { name };
+                        Some((match_at(lower, field)?, name, detail))
                     })
-                    .collect();
-                ranked.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+                };
+                let mut ranked: Vec<_> = matches(false).collect();
+                if ranked.is_empty()
+                    && sources.room_for_help()
+                    && !query.contains('/')
+                    && input.cursor() == input.text().len()
+                    && input.answering().is_none()
+                    && !pasted
+                {
+                    by_help = true;
+                    ranked.extend(matches(true));
+                }
+                ranked.sort_unstable();
                 ranked
                     .into_iter()
                     .map(|(_, text, detail)| Candidate {
-                        text: text.to_owned(),
-                        detail: detail.clone(),
+                        text: text.into(),
+                        detail: detail.into(),
                     })
                     .collect()
             }
@@ -597,9 +650,14 @@ pub(crate) fn update(
         // A list listed again keeps the item selected, where it still is.
         let selected = prev
             .open()
-            .filter(|open| open.kind == kind && open.start == start)
+            .filter(|open| open.kind == kind && open.start == start && open.by_help == by_help)
             .and_then(|open| open.items.get(open.selected))
-            .and_then(|was| items.iter().position(|item| item == was))
+            .and_then(|was| {
+                items.iter().position(|item| match kind {
+                    CompletionKind::Command => item.text == was.text,
+                    _ => item == was,
+                })
+            })
             .unwrap_or(0);
         let completion = (!items.is_empty()).then(|| Completion {
             kind,
@@ -607,6 +665,7 @@ pub(crate) fn update(
             query: query.into_owned(),
             items,
             selected,
+            by_help,
             complete,
             open,
             listed_for: Default::default(),
@@ -617,8 +676,8 @@ pub(crate) fn update(
                 || (list.open
                     && (list.items.get(list.selected)).is_some_and(|item| item.text == list.query))
         };
-        if pasted && !completion.as_ref().is_some_and(kept) {
-            return CompletionState::AfterPaste(input.text().to_owned());
+        if (pasted || exact) && !completion.as_ref().is_some_and(kept) {
+            return CompletionState::Suppressed(input.text().to_owned());
         }
         completion.map_or(CompletionState::Idle, |mut list| {
             list.listed_for = (input.text().to_owned(), input.cursor());
@@ -740,7 +799,22 @@ pub(crate) fn follow_input(
     if root_changed {
         index.refresh(&wake, sources.project(), &mut commands);
     }
-    let renewed = renewed || root_changed;
+    let mut renewed = renewed || root_changed;
+    if input.text().starts_with('/') {
+        let versions = || {
+            sources
+                .commands
+                .iter()
+                .map(|(id, name, cmd)| (id, name.last_changed(), cmd.last_changed()))
+        };
+        let room = sources.room_for_help();
+        if room != view.help_fits || versions().ne(view.command_versions.iter().copied()) {
+            view.command_versions.clear();
+            view.command_versions.extend(versions());
+            view.help_fits = room;
+            renewed = true;
+        }
+    }
     if input.is_changed() || renewed {
         update(
             &mut view,

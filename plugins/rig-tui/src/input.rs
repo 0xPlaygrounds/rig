@@ -592,6 +592,7 @@ pub(crate) fn note_input_context(
 /// built-in actions. Commands are applied after dispatch, before the next key.
 #[derive(SystemParam)]
 pub(crate) struct Context<'w, 's> {
+    sources: Sources<'w, 's>,
     bindings: Query<'w, 's, (Entity, &'static KeyBinding, Option<&'static InputAction>)>,
     focus: ResMut<'w, KeyFocus>,
     panels: Query<'w, 's, &'static TuiPanel>,
@@ -659,7 +660,7 @@ pub(crate) fn read_input(
         ),
     >,
     (mut screen, mut focus, clock): (ResMut<TerminalSize>, ResMut<TerminalFocus>, Res<ClickClock>),
-    (mut index, sources): (ResMut<FileIndex>, Sources),
+    mut index: ResMut<FileIndex>,
 ) {
     // Taking the resources mutably marks them changed, and a frame with no
     // input must leave them as they are, or the view redraws every frame.
@@ -691,7 +692,7 @@ pub(crate) fn read_input(
         if done > 0
             && let Some((_, input, _)) = main_editor
         {
-            let renewed = (&sources, false);
+            let renewed = (&context.sources, false);
             complete::update(
                 &mut view,
                 input,
@@ -989,7 +990,7 @@ fn act(action: InputAction, target: &mut Target, context: &mut Context) {
         waiting,
         pane,
     } = target;
-    if *main && view.completion.handle(action, input) {
+    if *main && view.completion.handle(action, input, &context.sources) {
         return;
     }
     // A question answered in the input: Enter answers it, Esc refuses it,

@@ -49,6 +49,13 @@ A leading `/` completes command names. `@` completes the paths of the shown
 agent's working directory, skipping what `.gitignore` leaves out. Tab or
 Enter takes the selected one.
 
+Can't remember a command name? Type `/` and a word from its description.
+When no name matches, **Help matches** lists commands whose help contains
+that text, ignoring case. For example, type `/earlier`, select `/resume`
+with the arrow keys, then press Tab to put `/resume ` in the editor. Press
+Enter to open the session picker. In a help list, **only Tab completes**:
+Enter submits what you typed, and Esc closes the list without changing it.
+
 - A paste opens no list on its last word unless that word already names the
   selected item, so Enter sends it as pasted, or only closes its quote.
 - A path that a space or trailing punctuation would cut is inserted quoted,

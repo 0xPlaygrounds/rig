@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+use bevy_ecs::change_detection::Tick;
 use bevy_ecs::message::MessageCursor;
 use bevy_ecs::prelude::*;
 use bevy_log::warn;
@@ -59,6 +60,10 @@ pub struct ShowAgent {
 pub(crate) struct TuiView {
     /// Completion popup or dismissal state for the main editor.
     pub(crate) completion: CompletionState,
+    /// The same list is refreshed between keys and during layout. Track only
+    /// visible commands, not every named entity added or removed in the world.
+    pub(crate) command_versions: Vec<(Entity, Tick, Tick)>,
+    pub(crate) help_fits: bool,
     /// Text was pasted into the main input since the completion last
     /// followed it: the word the paste ends in opens no list.
     pub(crate) pasted: bool,

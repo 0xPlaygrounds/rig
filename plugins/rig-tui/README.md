@@ -14,6 +14,10 @@ user message scrolled above the top of a transcript pane over its top row, and
 hides it while that message is visible. An app or test that adds the view
 itself adds `TuiPlugins`, the view with such parts.
 
+When no command name matches a leading slash and a word, the editor looks
+in the help text registered with `add_command`. Tab inserts the selected
+command. Enter in a help list still submits the original line.
+
 On Linux the optional `WindowPlugin` (`window` feature) presents the same
 screen in a native window. Enable it with `rig plugin enable rig_tui::WindowPlugin`,
 then run `rig --window` or `rig --terminal`. The two use the same session
