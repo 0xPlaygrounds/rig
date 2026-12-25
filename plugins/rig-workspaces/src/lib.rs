@@ -948,7 +948,7 @@ fn poll_workspace(
 /// Spawns or despawns the [`Placement::Cover`] panel and coordinates [`KeyFocus`].
 fn place_workspace_panel(
     mut active: ResMut<ActiveWorkspace>,
-    questions: Query<&rig_tui::PickerInput>,
+    editors: Query<&rig_tui::Editor>,
     lists: Query<(Entity, &WorkspaceList)>,
     panels: Query<(Entity, &WorkspacePane, &PanelCanvas, Option<&WakeAt>)>,
     others: Query<&TuiPanel, Without<WorkspacePane>>,
@@ -961,7 +961,7 @@ fn place_workspace_panel(
         _ => false,
     };
     // Inline questions own the main editor, which a Cover would hide.
-    if questions.iter().any(rig_tui::PickerInput::in_input) {
+    if editors.iter().any(|editor| editor.answering().is_some()) {
         active.show_local();
     } else if active.is_shown()
         && let Some(panel) = focus.0.and_then(|entity| others.get(entity).ok())

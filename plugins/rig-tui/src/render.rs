@@ -259,7 +259,7 @@ pub(crate) fn layout(
     >,
     (view, previewed): (
         Res<TuiView>,
-        Query<(Entity, &PickerInput), With<PickPreview>>,
+        Query<Entity, (With<PickerInput>, With<PickPreview>)>,
     ),
     mut frame: ResMut<FrameLayout>,
     mut panels: Query<(
@@ -294,12 +294,12 @@ pub(crate) fn layout(
         });
     // A picker with a preview takes the screen; what is laid out within it
     // stays above its keys row.
-    let previewed = previewed.iter().find(|(_, state)| !state.in_input());
+    let previewed = previewed.iter().next();
     let above_keys = Rect {
         height: screen.height.saturating_sub(1),
         ..screen
     };
-    let within = previewed.map(|(entity, _)| (entity, above_keys));
+    let within = previewed.map(|entity| (entity, above_keys));
     panel::lay_out(panels, screen, within.as_slice());
     *frame = FrameLayout {
         due: true,
@@ -904,10 +904,7 @@ pub(crate) fn render(
         return Ok(());
     }
     let repaint: Vec<Rect> = repaints.read().map(|repaint| repaint.0).collect();
-    let picker = showing
-        .iter()
-        .find(|(_, c, _)| !c.in_input())
-        .map(|(e, ..)| e);
+    let picker = showing.iter().next().map(|(e, ..)| e);
     let layer = |panel: &TuiPanel| panel.placement.layer(picker);
     let keyed = state
         .editor()

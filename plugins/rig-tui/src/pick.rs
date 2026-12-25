@@ -72,15 +72,16 @@ pub enum ChoiceAction {
     Close,
 }
 
-/// What the user did in the [`Picker`] or [`Ask`] the view shows, on its
-/// entity while shown: the filter or answer typed, the row selected and
-/// what is ticked. The view shows every agent's and plugin's, one at a
-/// time, in the order they came. A new `Picker` on the entity refills the
-/// list and keeps all three (the selected row found again by its command,
-/// else its label). A question superseded by another (`SupersededBy`)
-/// hands them to its successor, by choice id. The item highlighted is
-/// [`Highlighted`] on the entity, and a [`PickPreview`] there is drawn
-/// beside the list.
+/// What the user did in the [`Picker`] or [`Ask`] shown over the transcript,
+/// on its entity while shown: the filter or answer typed, the row selected
+/// and what is ticked. Questions answered in an [`Editor`] do not carry
+/// `PickerInput`; the editor holds them ([`Editor::answering`]). The view
+/// shows every agent's and plugin's, one at a time, in the order they came.
+/// A new `Picker` on the entity refills the list and keeps all three (the
+/// selected row found again by its command, else its label). A question
+/// superseded by another (`SupersededBy`) hands them to its successor, by
+/// choice id. The item highlighted is [`Highlighted`] on the entity, and a
+/// [`PickPreview`] there is drawn beside the list.
 ///
 /// Keys:
 /// - **Tab** ticks the selected row in one that takes several (or the
@@ -112,9 +113,6 @@ pub struct PickerInput {
     pub(crate) ticked: Vec<usize>,
     /// The body's first row shown, which drawing keeps within the body.
     pub(crate) scroll: usize,
-    /// Whether this question is answered in the input rather than over the
-    /// transcript.
-    pub(crate) in_input: bool,
     /// Whether what the selected choice says beyond its label is shown in
     /// place of the body.
     pub(crate) more: bool,
@@ -129,14 +127,6 @@ pub struct PickerInput {
     /// Each item's id and label as listed last, by which a picker filled
     /// again finds the ticked items and the open branches.
     pub(crate) listed: Vec<(String, String)>,
-}
-
-impl PickerInput {
-    /// Whether it is a question answered in the input rather than over the
-    /// transcript.
-    pub fn in_input(&self) -> bool {
-        self.in_input
-    }
 }
 
 /// A picker or a question, as the view lists it.
@@ -540,14 +530,6 @@ pub(crate) fn queue_choices(
     choices: Choices,
     mut commands: Commands,
 ) {
-    // A question taken away while in the input, never closed, takes its
-    // answer with it and gives back the draft, as one refused does.
-    for (mut editor, _) in &mut editors {
-        let shown = |ask| showing.get(ask).is_ok_and(|(_, shown)| shown.in_input());
-        if editor.answering().is_some_and(|ask| !shown(ask)) {
-            editor.drop_question();
-        }
-    }
     let state = view.bypass_change_detection();
     // A changed question takes its place in the queue, and in front.
     let successor = |entity: &Entity| superseded.get(*entity).ok().map(|(_, by)| by.0);
@@ -557,33 +539,6 @@ pub(crate) fn queue_choices(
     if state.queue.len() > 1 {
         let mut seen = std::collections::HashSet::new();
         state.queue.retain(|entity| seen.insert(*entity));
-    }
-    // The one shown, and whether it is answered in the input.
-    let mut before = None;
-    for (entity, shown) in &showing {
-        before = Some((entity, shown.in_input()));
-        if let Ok((old, by)) = superseded.get(entity)
-            && let Ok(new) = every_ask.get(by.0)
-            && let Some(listed) = choices.shown(by.0)
-        {
-            let next = by.0;
-            // A successor answered elsewhere than the one shown, in the
-            // input or over the transcript, is shown from the start, below,
-            // which gives the draft back or takes the input.
-            if shown.in_input() != listed.edit.is_some() {
-                continue;
-            }
-            take_down(entity, &mut commands);
-            commands
-                .entity(next)
-                .try_insert(carried(shown.clone(), old, new));
-            for (mut editor, _) in &mut editors {
-                if editor.answering() == Some(entity) {
-                    editor.answer_instead(next);
-                }
-            }
-            before = Some((next, shown.in_input()));
-        }
     }
     let inline_before = state.inline.clone();
     // A background Ask stays open without taking the keyboard. Reconsider it
@@ -623,16 +578,39 @@ pub(crate) fn queue_choices(
         view.set_changed();
     }
     let front = view.queue.first().copied();
-    if front == before.map(|(shown, _)| shown) {
-        // A question in the input whose editor is gone, such as a closed
-        // panel's, goes to the main one, which keeps its draft.
-        if let Some((ask, true)) = before
-            && !(editors.iter()).any(|(editor, _)| editor.answering() == Some(ask))
-            && let Some(initial) = choices.shown(ask).and_then(|shown| shown.edit)
-            && let Some((mut main, _)) = editors.iter_mut().find(|(_, main)| *main)
+    let mut before = None;
+    for (entity, shown) in &showing {
+        before = Some(entity);
+        if let Ok((old, by)) = superseded.get(entity)
+            && Some(by.0) == front
+            && let Ok(new) = every_ask.get(by.0)
+            && choices
+                .shown(by.0)
+                .is_some_and(|listed| listed.edit.is_none())
         {
-            main.answer(ask, initial);
+            take_down(entity, &mut commands);
+            commands
+                .entity(by.0)
+                .try_insert(carried(shown.clone(), old, new));
+            before = Some(by.0);
         }
+    }
+    for (mut editor, _) in &mut editors {
+        let Some(entity) = editor.answering() else {
+            continue;
+        };
+        before = Some(entity);
+        if let Ok((_, by)) = superseded.get(entity)
+            && Some(by.0) == front
+            && choices
+                .shown(by.0)
+                .is_some_and(|listed| listed.edit.is_some())
+        {
+            editor.answer_instead(by.0);
+            before = Some(by.0);
+        }
+    }
+    if front == before {
         if let Some(front) = front.filter(|front| filled.contains(*front))
             && let Ok((_, mut state)) = showing.get_mut(front)
             && let Some(listing) = choices.shown(front)
@@ -643,7 +621,7 @@ pub(crate) fn queue_choices(
     }
     // No editor keeps the answer to one taken down, a panel's neither.
     for (mut editor, _) in &mut editors {
-        if editor.answering().is_some_and(|ask| showing.contains(ask)) {
+        if editor.answering().is_some() {
             editor.drop_question();
         }
     }
@@ -745,57 +723,50 @@ pub(crate) fn show_first(
     (showing, input): (&Query<(Entity, &mut PickerInput)>, &mut Editor),
     commands: &mut Commands,
 ) {
-    for (entity, shown) in showing {
-        if shown.in_input() {
-            input.drop_question();
-        }
+    for (entity, _) in showing {
         take_down(entity, commands);
     }
-    let first = view.queue.iter().find_map(|&entity| {
-        let shown = choices.shown(entity)?;
-        let in_input = shown.edit.is_some();
-        if let Some(initial) = shown.edit {
-            input.answer(entity, initial);
-        }
-        let items = shown.items.iter().enumerate();
-        let ticked: Vec<usize> = items
-            .filter(|(_, item)| shown.multiple && item.checked)
-            .map(|(index, _)| index)
-            .collect();
-        let selected = shown.selected.min(shown.items.len().saturating_sub(1));
-        // Noted at once, so a picker filled again before its first frame
-        // finds the item it opened on, not the row at that index.
-        let picked = if in_input {
-            None
-        } else {
-            shown.picked(selected)
-        };
-        let mut state = PickerInput {
-            selected,
-            touched: !ticked.is_empty(),
-            ticked,
-            in_input,
-            picked,
-            // The branches above the item selected at first are open.
-            open: if shown.open_all {
-                (0..shown.items.len())
-                    .filter(|&index| shown.is_branch(index))
-                    .collect()
-            } else {
-                shown.branches(selected).collect()
-            },
-            listed: listed(&shown),
-            ..Default::default()
-        };
-        let rows = shown.rows(&state);
-        if let Some(row) = rows.iter().position(|row| *row == Row::Item(selected)) {
-            state.selected = row;
-        }
-        Some((entity, state))
-    });
-    if let Some((entity, state)) = first {
-        commands.entity(entity).try_insert(state);
+    input.drop_question();
+    let Some((entity, shown)) = view
+        .queue
+        .iter()
+        .find_map(|&entity| Some((entity, choices.shown(entity)?)))
+    else {
+        return;
+    };
+    if let Some(initial) = shown.edit {
+        input.answer(entity, initial);
+        return;
     }
+    let items = shown.items.iter().enumerate();
+    let ticked: Vec<usize> = items
+        .filter(|(_, item)| shown.multiple && item.checked)
+        .map(|(index, _)| index)
+        .collect();
+    let selected = shown.selected.min(shown.items.len().saturating_sub(1));
+    // Noted at once, so a picker filled again before its first frame
+    // finds the item it opened on, not the row at that index.
+    let mut state = PickerInput {
+        selected,
+        touched: !ticked.is_empty(),
+        ticked,
+        picked: shown.picked(selected),
+        // The branches above the item selected at first are open.
+        open: if shown.open_all {
+            (0..shown.items.len())
+                .filter(|&index| shown.is_branch(index))
+                .collect()
+        } else {
+            shown.branches(selected).collect()
+        },
+        listed: listed(&shown),
+        ..Default::default()
+    };
+    let rows = shown.rows(&state);
+    if let Some(row) = rows.iter().position(|row| *row == Row::Item(selected)) {
+        state.selected = row;
+    }
+    commands.entity(entity).try_insert(state);
 }
 
 /// Keeps [`Highlighted`] on the picker or question shown over the
@@ -815,7 +786,7 @@ pub(crate) fn mark_highlighted(
     mut commands: Commands,
 ) {
     for (entity, mut state, highlighted, ticked) in &mut showing {
-        let Some(shown) = choices.shown(entity).filter(|_| !state.in_input()) else {
+        let Some(shown) = choices.shown(entity) else {
             continue;
         };
         if shown.multiple && ticked.is_none_or(|ticked| ticked.0 != state.ticked) {
@@ -994,26 +965,24 @@ pub(crate) struct PreviewPane;
 /// its keys, scrolled to its entry, and none once the picker is closed or
 /// previews something else.
 pub(crate) fn follow_previews(
-    showing: Query<(Entity, &PickerInput, Ref<PickPreview>)>,
+    showing: Query<(Entity, Ref<PickPreview>), With<PickerInput>>,
     panes: Query<(Entity, &ChildOf), With<PreviewPane>>,
     mut commands: Commands,
 ) {
-    let previewing = |picker: Entity| {
-        let shown = showing.get(picker).ok();
-        let shown = shown.filter(|(_, state, _)| !state.in_input());
-        shown.filter(|(.., preview)| matches!(**preview, PickPreview::Conversation { .. }))
-    };
     for (pane, of) in &panes {
-        if previewing(of.parent()).is_none() {
+        if !showing
+            .get(of.parent())
+            .is_ok_and(|(_, preview)| matches!(*preview, PickPreview::Conversation { .. }))
+        {
             commands.entity(pane).despawn();
         }
     }
-    for (picker, _, preview) in &showing {
+    for (picker, preview) in &showing {
         let PickPreview::Conversation { conversation, at } = &*preview else {
             continue;
         };
         let pane = panes.iter().find(|(_, of)| of.parent() == picker);
-        if previewing(picker).is_none() || pane.is_some() && !preview.is_changed() {
+        if pane.is_some() && !preview.is_changed() {
             continue;
         }
         let source = TranscriptSource::Value(window(conversation, *at));

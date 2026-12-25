@@ -1336,6 +1336,29 @@ fn a_panels_send_waits_for_the_shown_agents_question_in_the_main_input() {
     assert!(is_answered(&app, ask));
 }
 
+#[test]
+fn a_panels_send_still_waits_when_the_main_editor_is_missing() {
+    let (mut app, agent) = view_app();
+    note_told(&mut app);
+    app.world_mut().spawn(TurnOf(agent));
+    let search = search_panel(&mut app);
+    let ask = spawn_ask(
+        &mut app,
+        agent,
+        Ask::new("PR title").initial("Fix the parser"),
+    );
+    set_focus(&mut app, Some(search));
+    let world = app.world_mut();
+    let main = world
+        .query_filtered::<Entity, With<crate::MainEditor>>()
+        .single(world)
+        .ok();
+    let main = need!(main);
+    app.world_mut().despawn(main);
+    app.update();
+    refused_from_the_panel(&mut app, search, ask, "flaky");
+}
+
 /// A question shown beside the work that the user chose to answer in the
 /// main input holds a panel's send too, and one that ends in `\` is
 /// refused as typed, not given a new line.
@@ -1690,4 +1713,63 @@ fn an_overlay_opening_under_the_mouse_breaks_a_click_streak() {
         app.world().resource::<TuiView>().selection,
         Some(Selection::Dragging(drag)) if drag.unit == SelectUnit::Char
     ));
+}
+
+#[test]
+fn enter_and_esc_on_a_stale_in_input_question_never_send_or_stop() {
+    use crate::PromptHistory;
+    use rig_ecs::agent::StopTurn;
+    use rig_ecs::stage::SupersededBy;
+
+    #[derive(Resource, Default)]
+    struct Stopped(usize);
+
+    for (key, supersede) in [
+        ("enter", false),
+        ("enter", true),
+        ("esc", false),
+        ("esc", true),
+    ] {
+        let (mut app, agent) = view_app();
+        app.init_resource::<Stopped>()
+            .add_observer(|_: On<StopTurn>, mut stopped: ResMut<Stopped>| stopped.0 += 1);
+        type_text(&mut app, "my draft");
+        let old = spawn_ask(
+            &mut app,
+            agent,
+            Ask::new("Title?").initial("Fix the parser"),
+        );
+        assert_eq!(typed(&app), "Fix the parser");
+        if supersede {
+            let next = app
+                .world_mut()
+                .spawn((Ask::new("Title?").initial("Updated"), ForAgent(agent)))
+                .id();
+            app.world_mut().entity_mut(old).insert(SupersededBy(next));
+        } else {
+            app.world_mut()
+                .entity_mut(old)
+                .insert(Outcome::custom("answered elsewhere"));
+        }
+        press(&mut app, key);
+        assert!(
+            accepted(&app).is_empty(),
+            "{key}, supersede={supersede}: {:?}",
+            accepted(&app)
+        );
+        assert!(
+            app.world().resource::<PromptHistory>().entries.is_empty(),
+            "{key}, supersede={supersede}"
+        );
+        assert_eq!(
+            app.world().resource::<Stopped>().0,
+            0,
+            "{key}, supersede={supersede}"
+        );
+        if supersede {
+            assert_eq!(typed(&app), "Updated", "{key}");
+        } else {
+            assert_eq!(typed(&app), "my draft", "{key}");
+        }
+    }
 }
