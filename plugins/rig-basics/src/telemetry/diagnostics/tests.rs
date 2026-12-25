@@ -67,3 +67,16 @@ fn warnings_and_errors_are_kept_tagged_and_bounded() {
     let oldest = kept.front().map(|logged| logged.message.as_str());
     assert_eq!((kept.len(), oldest), (MAX_DIAGNOSTICS, Some("warning 2")));
 }
+
+#[test]
+fn bundled_plugins_keep_their_own_log_targets() {
+    assert_eq!(owner_target("rig_plugins::watch"), "rig_watch::");
+    assert_eq!(
+        owner_target("rig_mcp_client::acp::session"),
+        "rig_acp::session::"
+    );
+    assert_eq!(
+        owner_target("rig_mcp_client::approval"),
+        "rig_mcp_client::approval::"
+    );
+}

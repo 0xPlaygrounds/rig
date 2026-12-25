@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 
+use rig_harness::harness_protocol::config::BUILT_IN;
 use rig_harness::prelude::*;
 
 /// How many warnings and errors [`Diagnostics`] keeps.
@@ -27,13 +28,30 @@ impl Plugin for DiagnosticsPlugin {
 #[reflect(Resource, Debug)]
 pub struct Diagnostics(pub VecDeque<Logged>);
 
+/// Match log targets in the same namespace as the running plugins. In
+/// particular, an ACP log must not be attributed to the MCP plugin.
+fn owner_target(module: &str) -> String {
+    let target = format!("{module}::");
+    for plugin in BUILT_IN.iter().filter(|it| it.rust_path != it.plugin) {
+        if let Some((path, _)) = plugin.rust_path.rsplit_once("::")
+            && let Some(rest) = target
+                .strip_prefix(path)
+                .filter(|rest| rest.starts_with("::"))
+            && let Some((name, _)) = plugin.plugin.rsplit_once("::")
+        {
+            return format!("{name}{rest}");
+        }
+    }
+    target
+}
+
 fn collect(
     events: Res<LoggedQueue>,
     plugins: Query<&Name, With<PluginSource>>,
     mut diagnostics: ResMut<Diagnostics>,
 ) {
     for mut logged in events.0.try_iter() {
-        let target = format!("{}::", logged.target);
+        let target = owner_target(&logged.target);
         let mut owners = plugins.iter().filter(|name| {
             let module = name.rsplit_once("::").map_or("", |(module, _)| module);
             target.starts_with(&format!("{module}::"))

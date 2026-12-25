@@ -11,6 +11,7 @@ use std::cmp::Reverse;
 
 use bevy_ecs::system::SystemParam;
 use glob::Pattern;
+use rig_harness::harness_protocol::config::built_in;
 use rig_harness::prelude::*;
 use rig_harness::rig_core::completion::{Section, ToolDefinition};
 use rig_harness::rig_core::effect::Answered;
@@ -36,7 +37,7 @@ const TOP: usize = 5;
 pub struct DeferredTools {
     /// Name globs, such as `jira_*` or `*`; an invalid one matches nothing.
     pub tools: Vec<String>,
-    /// Plugin crates every tool of which is deferred, such as an MCP
+    /// Plugin branches every tool of which is deferred, such as an MCP
     /// client's: its tools' [`ProvidedBy`] names it.
     pub plugins: Vec<String>,
 }
@@ -112,7 +113,7 @@ struct Search {
 struct Registry<'w, 's> {
     config: Res<'w, DeferredTools>,
     tools: Query<'w, 's, (&'static ToolDef, Option<&'static ProvidedBy>)>,
-    plugins: Query<'w, 's, &'static PluginSource>,
+    plugins: Query<'w, 's, (&'static PluginSource, Option<&'static Name>)>,
 }
 
 impl Registry<'_, '_> {
@@ -122,9 +123,14 @@ impl Registry<'_, '_> {
         if name == TOOL_SEARCH {
             return false;
         }
-        let from_plugin = by
-            .and_then(|by| self.plugins.get(by.0).ok())
-            .is_some_and(|source| self.config.plugins.contains(&source.package));
+        let from_plugin =
+            by.and_then(|by| self.plugins.get(by.0).ok())
+                .is_some_and(|(source, name)| {
+                    let branch = name
+                        .and_then(|name| built_in(name.as_str()))
+                        .map_or(source.package.as_str(), |it| it.krate);
+                    self.config.plugins.iter().any(|plugin| plugin == branch)
+                });
         let glob = |glob: &String| Pattern::new(glob).is_ok_and(|glob| glob.matches(name));
         from_plugin || self.config.tools.iter().any(glob)
     }

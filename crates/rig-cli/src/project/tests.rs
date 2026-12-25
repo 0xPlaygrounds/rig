@@ -43,11 +43,11 @@ fn added(plugin: &str) -> String {
 
 #[test]
 fn the_core_crates_are_rig_harness_and_its_rig_dependencies() {
-    let mut core: BTreeSet<String> = dependencies(&checkout().join("crates/rig-harness"))
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|name| name == "rig" || name.starts_with("rig-"))
-        .collect();
+    let mut core: BTreeSet<String> =
+        dependencies(&checkout().join("crates/rig-harness"), BTreeSet::new())
+            .unwrap_or_default()
+            .into_keys()
+            .collect();
     core.insert("rig-harness".to_owned());
     assert_eq!(core, CORE_CRATES.map(str::to_owned).into());
 }
@@ -61,7 +61,7 @@ fn a_home_without_plugins_builds_exactly_rigs_defaults() {
     let main = main_rs(&home, &plugins, &source);
     for built_in in BUILT_IN {
         assert_eq!(
-            main.contains(&added(built_in.plugin)),
+            main.contains(&added(built_in.rust_path)),
             built_in.on,
             "{}: {main}",
             built_in.plugin
@@ -70,7 +70,13 @@ fn a_home_without_plugins_builds_exactly_rigs_defaults() {
     assert!(main.contains("rig_harness::PluginGroupBuilder::start::<Self>()"));
     let (manifest, used) = manifest(&home, &plugins, &source).unwrap_or_default();
     assert!(manifest.contains("\nrig-tui = "), "{manifest}");
-    assert!(!manifest.contains("\nrig-fold = "), "off: {manifest}");
+    assert!(
+        manifest
+            .lines()
+            .any(|line| line.starts_with("rig-plugins = ")
+                && line.ends_with(r#"features = ["traffic"] }"#)),
+        "{manifest}"
+    );
     assert!(
         manifest.contains("default-features = false, features = [\"tui\"] }\n"),
         "{manifest}"
@@ -78,7 +84,7 @@ fn a_home_without_plugins_builds_exactly_rigs_defaults() {
     for name in ["rig-memory", "rig-reqwest", "rig-tui", "rig-basics"] {
         assert!(used.contains(name), "{name} is used");
     }
-    assert!(!used.contains("rig-fold") && !used.contains("rig-agent"));
+    assert!(!used.contains("rig-workflow") && !used.contains("rig-agent"));
     // No SQL driver in the default agent: the session stores come only
     // with rig-db-sessions.
     for sql in ["rig-db-sessions", "rig-sqlite", "rig-postgres"] {
@@ -134,10 +140,16 @@ fn enable_and_disable_change_the_programs_plugin_group() {
     assert!(plugins.is_ok(), "{plugins:?}");
     let plugins = plugins.unwrap_or_default();
     let main = main_rs(&home, &plugins, &source);
-    assert!(main.contains(&added(FOLD)), "{main}");
+    assert!(
+        main.contains(&added("rig_plugins::fold::FoldPlugin")),
+        "{main}"
+    );
     assert!(!main.contains(&added(SKILLS)), "{main}");
     let (manifest, _) = manifest(&home, &plugins, &source).unwrap_or_default();
-    assert!(manifest.contains("\nrig-fold = "), "{manifest}");
+    assert!(
+        manifest.contains(r#"features = ["fold", "traffic"]"#),
+        "{manifest}"
+    );
     // Without the terminal view, nothing builds rig-tui, though its parts,
     // such as Key hints and the terminal title, stay on.
     let headless = home_with(&format!("[plugins]\ndisable = [\"{TUI}\"]\n")).unwrap_or_default();
@@ -160,6 +172,71 @@ fn enable_and_disable_change_the_programs_plugin_group() {
         refused.contains("rig_basics::nope::NopePlugin"),
         "{refused}"
     );
+}
+
+#[test]
+fn independent_settings_branches_share_a_dependency_but_not_registrations() {
+    let home = Home::at("/home/rig");
+    let plugins = home_with(
+        r#"[plugins]
+enable = ["rig_acp::AcpPlugin", "rig_watch::WatchPlugin", "rig_fold::FoldPlugin", "rig_linear::LinearPlugin", "rig_devlog::DevlogPlugin"]
+off = ["rig-mcp-client", "rig-tui", "rig-traffic"]"#,
+    );
+    assert!(plugins.is_ok(), "{plugins:?}");
+    let plugins = plugins.unwrap_or_default();
+    for source in [RigSource::Registry, RigSource::Local(checkout())] {
+        let main = main_rs(&home, &plugins, &source);
+        assert!(
+            main.contains(&added("rig_mcp_client::acp::AcpPlugin")),
+            "{main}"
+        );
+        assert!(!main.contains("::McpPlugin") && !main.contains("::McpApprovalPlugin"));
+        assert!(!main.contains("rig_tui::") && !main.contains("::TrafficPlugin"));
+        let (manifest, _) = manifest(&home, &plugins, &source).unwrap_or_default();
+        let deps = manifest
+            .split("[patch.crates-io]")
+            .next()
+            .unwrap_or_default();
+        for (package, features) in [
+            ("rig-plugins", r#"["fold", "watch"]"#),
+            ("rig-workflow", r#"["devlog", "linear"]"#),
+            ("rig-mcp-client", r#"["acp"]"#),
+        ] {
+            let mut lines = deps
+                .lines()
+                .filter(|line| line.starts_with(&format!("{package} = ")));
+            assert!(
+                lines.next().is_some_and(|line| line.contains(features)),
+                "{manifest}"
+            );
+            assert!(lines.next().is_none(), "{manifest}");
+        }
+        assert!(!deps.contains("rig-tui") && !deps.contains("\"tui\""));
+    }
+}
+
+#[test]
+fn the_checkout_patches_only_the_rig_dependencies_of_active_features() {
+    let source = RigSource::Local(checkout());
+    let home = Home::at("/home/rig");
+    for (name, expected, absent) in [
+        ("rig_traffic::TrafficPlugin", "rig-cassette", "rig-tui"),
+        ("rig_fold::FoldPlugin", "rig-tui", "rig-cassette"),
+        ("rig_watch::WatchPlugin", "rig-plugins", "rig-tui"),
+        ("rig_acp::AcpPlugin", "rig-basics", "rig-tui"),
+        ("rig_linear::LinearPlugin", "rig-reqwest", "rig-tui"),
+    ] {
+        let plugins = Plugins {
+            on: vec![name.to_owned()],
+            ..Plugins::default()
+        };
+        let (text, used) = manifest(&home, &plugins, &source).unwrap_or_default();
+        assert!(
+            used.contains(expected) && !used.contains(absent),
+            "{name}: {used:?}"
+        );
+        assert!(text.contains(&format!("[profile.dev.package.{expected}]")));
+    }
 }
 
 #[test]
@@ -231,8 +308,8 @@ fn a_crate_of_another_rig_checkout_by_path_is_refused() {
     let checkout = checkout();
     let acp = extra(
         "rig_acp::AcpPlugin",
-        "rig-acp",
-        checkout.join("plugins/rig-acp"),
+        "rig-mcp-client",
+        checkout.join("plugins/rig-mcp-client"),
     );
     assert_eq!(
         foreign_rig_crate(&acp, &RigSource::Local(checkout.clone())),
@@ -244,7 +321,7 @@ fn a_crate_of_another_rig_checkout_by_path_is_refused() {
         "{problem}"
     );
     // A crate rig does not ship has no plain entry to point at.
-    let renamed = extra("x::X", "acp", checkout.join("plugins/rig-acp"));
+    let renamed = extra("x::X", "acp", checkout.join("plugins/rig-mcp-client"));
     let problem = foreign_rig_crate(&renamed, &RigSource::Registry).unwrap_or_default();
     assert!(
         problem.contains("rig ships no crate of that name") && !problem.contains("enable"),
@@ -260,7 +337,11 @@ fn a_crate_of_another_rig_checkout_by_path_is_refused() {
         .is_err()
     );
     // An alias of the same directory is the same crate.
-    let alias = extra("x::X", "rig-acp", checkout.join("plugins/rig-acp/src/.."));
+    let alias = extra(
+        "x::X",
+        "rig-mcp-client",
+        checkout.join("plugins/rig-mcp-client/src/.."),
+    );
     assert!(foreign_rig_crate(&alias, &RigSource::Registry).is_some());
     assert_eq!(
         foreign_rig_crate(&alias, &RigSource::Local(checkout.join("crates/.."))),

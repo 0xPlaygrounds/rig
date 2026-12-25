@@ -16,6 +16,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use rig_harness::clock::ClockPlugin;
+use rig_harness::harness_protocol::config::built_in;
 use rig_harness::prelude::*;
 use rig_harness::rig_core::completion::CompletionRequest;
 use rig_harness::rig_core::error::{ErrorKind, ErrorReport};
@@ -86,7 +87,7 @@ pub struct JudgeConfig {
     /// Tools whose call is judged when its `path` lies outside the
     /// agent's directory.
     pub outside_project: Vec<String>,
-    /// Plugins, by crate or plugin name, whose tools are all judged.
+    /// Plugins, by branch or plugin name, whose tools are all judged.
     pub external_plugins: Vec<String>,
     /// What the judge is told to allow and deny, in plain language.
     pub policy: String,
@@ -281,7 +282,11 @@ fn send_to_judge(
                 .and_then(|by| plugins.get(by.0).ok());
             plugin.map_or_else(Vec::new, |(name, source)| {
                 let mut names = vec![name.as_str().to_owned()];
-                names.extend(source.map(|source| source.package.clone()));
+                names.extend(source.map(|source| {
+                    built_in(name.as_str())
+                        .map_or(source.package.as_str(), |it| it.krate)
+                        .to_owned()
+                }));
                 names
             })
         };
