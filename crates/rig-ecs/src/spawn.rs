@@ -210,10 +210,10 @@ impl Spawner<'_, '_> {
         if let Some(under) = under {
             agent.insert(EffectParent(under));
         }
-        let cache = match origin {
-            Origin::Like(_) => from.map(|from| *from.cache).unwrap_or_default(),
-            Origin::Root | Origin::ChildOf(_) => CacheSetting::default(),
-        };
+        let cache = from
+            .filter(|_| matches!(origin, Origin::Like(_)))
+            .map(|from| *from.cache)
+            .unwrap_or_default();
         agent.insert((Agent::new(), Name::new(name), prompt, access, effort, cache));
         let entity = agent.id();
         // Once the agent has its id, the world holds it.

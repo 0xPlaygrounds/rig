@@ -182,26 +182,15 @@ pub(crate) fn caches_by_options(facts: &ModelFacts, model: &str) -> bool {
     OpenAiModel::new(facts, model).caches_by_options()
 }
 
-/// Format a positive whole-second duration as an OpenAI `prompt_cache_options.ttl`
-/// string (`"30m"`, `"12h"`, `"90s"`).
-fn format_openai_ttl(duration: std::time::Duration) -> Result<String, &'static str> {
-    if duration.is_zero() || duration.subsec_nanos() != 0 {
-        return Err("prompt cache retention duration must be a positive whole number of seconds");
-    }
-    let secs = duration.as_secs();
-    if secs.is_multiple_of(3600) {
-        Ok(format!("{}h", secs / 3600))
-    } else if secs.is_multiple_of(60) {
-        Ok(format!("{}m", secs / 60))
-    } else {
-        Ok(format!("{secs}s"))
-    }
-}
-
 /// OpenAI's prompt cache retention for `model`, from its catalog entry or
 /// parsed GPT generation.
 fn openai_cache(model: OpenAiModel<'_>, cache: &CacheRetention, endpoint: Route) -> Mapping {
     let options = model.caches_by_options();
+    let cache = if options {
+        *cache
+    } else {
+        cache.tiered(None, TWENTY_FOUR_HOURS)
+    };
     let honours = |retention: CacheRetention| match model.spec.map(|spec| &spec.caching.retention) {
         Some(listed) if !listed.is_empty() => listed.contains(&retention),
         Some(_) => retention == CacheRetention::Short,
@@ -236,7 +225,7 @@ fn openai_cache(model: OpenAiModel<'_>, cache: &CacheRetention, endpoint: Route)
         }
         CacheRetention::Long => Mapping::unsupported("this model has no extended cache retention"),
         CacheRetention::For(duration) if options && endpoint == Responses => {
-            match format_openai_ttl(*duration) {
+            match CacheRetention::format_ttl(duration) {
                 Ok(ttl) => Mapping::Send(json!({"prompt_cache_options": {"ttl": ttl}})),
                 Err(reason) => Mapping::unsupported(reason),
             }
@@ -244,13 +233,6 @@ fn openai_cache(model: OpenAiModel<'_>, cache: &CacheRetention, endpoint: Route)
         CacheRetention::For(_) if options => Mapping::unsupported(
             "custom prompt cache retention durations are supported on Responses only",
         ),
-        CacheRetention::For(duration) if !options && *duration == TWENTY_FOUR_HOURS => {
-            if honours(CacheRetention::Long) {
-                Mapping::Send(json!({"prompt_cache_retention": "24h"}))
-            } else {
-                Mapping::unsupported("this model has no extended cache retention")
-            }
-        }
         CacheRetention::For(_) => {
             Mapping::unsupported("custom prompt cache retention durations require GPT-5.6 or later")
         }
@@ -605,6 +587,11 @@ fn openrouter_cache(model: &str, cache: &CacheRetention) -> Mapping {
     let automatic = AUTOMATIC_UPSTREAMS
         .iter()
         .any(|prefix| model.starts_with(prefix));
+    let cache = if automatic {
+        *cache
+    } else {
+        cache.tiered(Some(FIVE_MINUTES), ONE_HOUR)
+    };
     match (cache, automatic) {
         (CacheRetention::None, true) => {
             Mapping::unsupported("this upstream caches automatically and cannot be stopped")
@@ -612,16 +599,10 @@ fn openrouter_cache(model: &str, cache: &CacheRetention) -> Mapping {
         (CacheRetention::None, false) => Mapping::Omit("no cache marker is sent"),
         (CacheRetention::Short, true) => Mapping::Omit("this upstream caches automatically"),
         (CacheRetention::Short, false) => send("cache_control", json!({"type": "ephemeral"})),
-        (CacheRetention::For(duration), false) if *duration == FIVE_MINUTES => {
-            send("cache_control", json!({"type": "ephemeral"}))
-        }
         (CacheRetention::Long, true) => {
             Mapping::unsupported("this upstream has no one-hour cache retention")
         }
         (CacheRetention::Long, false) => {
-            send("cache_control", json!({"type": "ephemeral", "ttl": "1h"}))
-        }
-        (CacheRetention::For(duration), false) if *duration == ONE_HOUR => {
             send("cache_control", json!({"type": "ephemeral", "ttl": "1h"}))
         }
         (CacheRetention::For(_), _) => {
@@ -713,7 +694,7 @@ fn xai_tier(tier: &ServiceTier) -> Mapping {
 
 /// Moonshot's `prompt_cache_options` on either route.
 fn moonshot_cache(cache: &CacheRetention) -> Mapping {
-    match cache {
+    match cache.tiered(Some(FIVE_MINUTES), ONE_HOUR) {
         CacheRetention::None => {
             Mapping::unsupported("Moonshot caching cannot be turned off per request")
         }
@@ -721,15 +702,7 @@ fn moonshot_cache(cache: &CacheRetention) -> Mapping {
             "prompt_cache_options",
             json!({"mode": "implicit", "ttl": "5m"}),
         ),
-        CacheRetention::For(duration) if *duration == FIVE_MINUTES => send(
-            "prompt_cache_options",
-            json!({"mode": "implicit", "ttl": "5m"}),
-        ),
         CacheRetention::Long => send(
-            "prompt_cache_options",
-            json!({"mode": "implicit", "ttl": "1h"}),
-        ),
-        CacheRetention::For(duration) if *duration == ONE_HOUR => send(
             "prompt_cache_options",
             json!({"mode": "implicit", "ttl": "1h"}),
         ),
@@ -1044,15 +1017,12 @@ impl Compatible<'_> {
                 "prompt caching is automatic",
                 "prompt caching is automatic, with no retention setting",
             ),
-            Venice => match cache {
+            Venice => match cache.tiered(None, TWENTY_FOUR_HOURS) {
                 CacheRetention::None => {
                     Mapping::unsupported("Venice caching cannot be turned off per request")
                 }
                 CacheRetention::Short => send("prompt_cache_retention", "default"),
                 CacheRetention::Long => send("prompt_cache_retention", "24h"),
-                CacheRetention::For(duration) if *duration == TWENTY_FOUR_HOURS => {
-                    send("prompt_cache_retention", "24h")
-                }
                 CacheRetention::For(_) => {
                     Mapping::unsupported("Venice does not take custom cache retention durations")
                 }
@@ -1075,11 +1045,8 @@ impl Compatible<'_> {
             ),
             MiMo => passive_cache(cache, "MiMo caches prompts implicitly", NO_MIMO),
             Doubleword => Mapping::unsupported(NO_DOUBLEWORD),
-            Codex => match cache {
+            Codex => match cache.tiered(None, TWENTY_FOUR_HOURS) {
                 CacheRetention::Long => Mapping::Omit("the backend keeps prompts for 24 hours"),
-                CacheRetention::For(duration) if *duration == TWENTY_FOUR_HOURS => {
-                    Mapping::Omit("the backend keeps prompts for 24 hours")
-                }
                 CacheRetention::None | CacheRetention::Short | CacheRetention::For(_) => {
                     Mapping::unsupported("the ChatGPT backend keeps prompts for 24 hours")
                 }

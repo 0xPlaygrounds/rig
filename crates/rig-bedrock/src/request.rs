@@ -52,11 +52,9 @@ pub(crate) fn body(
 
 /// A cache checkpoint with the TTL `cache` asks for.
 fn checkpoint(cache: CacheRetention) -> Value {
-    match cache {
+    let one_h = std::time::Duration::from_secs(3600);
+    match cache.tiered(None, one_h) {
         CacheRetention::Long => json!({ "cachePoint": { "type": "default", "ttl": "1h" } }),
-        CacheRetention::For(duration) if duration == std::time::Duration::from_secs(3600) => {
-            json!({ "cachePoint": { "type": "default", "ttl": "1h" } })
-        }
         _ => json!({ "cachePoint": { "type": "default" } }),
     }
 }

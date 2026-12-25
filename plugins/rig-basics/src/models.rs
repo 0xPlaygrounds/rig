@@ -461,12 +461,12 @@ fn effort(
 /// [`ModelSpec::parse_cache`]: rig_harness::rig_core::catalog::ModelSpec::parse_cache
 fn cache(
     In(args): In<CommandArgs>,
-    agents: Query<&Connection>,
+    agents: Query<(&Connection, Has<SpawnedBy>)>,
     typed: Res<TypedChoices>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
-    let Ok(Connection { spec, .. }) = agents.get(args.agent) else {
+    let Ok((Connection { spec, .. }, subagent)) = agents.get(args.agent) else {
         notices.write(Notice::error(
             args.agent,
             "Pick a model first: /model <vendor/model>.",
@@ -474,7 +474,7 @@ fn cache(
         return;
     };
     if args.args.is_empty() {
-        pick::pick_cache(args.agent, spec, &mut commands);
+        pick::pick_cache(args.agent, spec, subagent, &mut commands);
         return;
     }
     match spec.parse_cache(&args.args) {

@@ -161,25 +161,18 @@ pub(crate) fn converse(
             }
             _ => Mapping::does_not_reason(reasoning),
         }),
-        cache: Mapping::of(cache, |cache| match cache {
-            CacheRetention::None => Mapping::Omit("no cache checkpoint is placed"),
-            _ if !caches => Mapping::unsupported("this model has no explicit prompt caching"),
-            CacheRetention::Long if short_ttl_only => {
-                Mapping::unsupported("this model takes five minute checkpoints only")
+        cache: Mapping::of(cache, |cache| {
+            let five_m = Some(std::time::Duration::from_secs(300));
+            let one_h = std::time::Duration::from_secs(3600);
+            match cache.tiered(five_m, one_h) {
+                CacheRetention::None => Mapping::Omit("no cache checkpoint is placed"),
+                _ if !caches => Mapping::unsupported("this model has no explicit prompt caching"),
+                CacheRetention::Long if short_ttl_only => {
+                    Mapping::unsupported("this model takes five minute checkpoints only")
+                }
+                CacheRetention::Short | CacheRetention::Long => Mapping::Place,
+                _ => Mapping::unsupported(NO_FORM),
             }
-            CacheRetention::For(duration)
-                if *duration == std::time::Duration::from_secs(3600) && short_ttl_only =>
-            {
-                Mapping::unsupported("this model takes five minute checkpoints only")
-            }
-            CacheRetention::Short | CacheRetention::Long => Mapping::Place,
-            CacheRetention::For(duration)
-                if *duration == std::time::Duration::from_secs(300)
-                    || *duration == std::time::Duration::from_secs(3600) =>
-            {
-                Mapping::Place
-            }
-            _ => Mapping::unsupported(NO_FORM),
         }),
         cache_mode: Mapping::no_cache_mode(cache_mode),
         service_tier: Mapping::of(service_tier, |tier| match tier {

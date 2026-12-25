@@ -78,35 +78,44 @@ fn complete_models(
 }
 
 /// Offers the main agent's connected model's prompt-cache choices as `/cache`'s
-/// argument whenever the model changes or `/cache` is typed.
+/// argument, updating whenever the main agent or its model changes.
 fn complete_cache(
     agents: MainAgentQuery,
-    connections: Query<&Connection>,
-    changed: Query<(), Changed<Connection>>,
+    connections: Query<(&Connection, Has<SpawnedBy>)>,
     input: Option<Single<&Editor, With<MainEditor>>>,
     completions: Query<Entity, With<CacheCompletions>>,
-    mut current: Local<bool>,
+    mut last: Local<Option<(String, String, bool)>>,
     mut commands: Commands,
 ) {
-    if !changed.is_empty() {
-        *current = false;
-    }
     let typed = input.is_some_and(|input| {
         let command = input.text().strip_prefix('/');
         command.and_then(|line| line.split_whitespace().next()) == Some("cache")
     });
-    if *current || !typed {
+    if !typed {
         return;
     }
-    *current = true;
+    let active = main_agent(&agents).and_then(|agent| connections.get(agent).ok());
+    let key = active.map(|(conn, subagent)| {
+        (
+            conn.spec.provider.vendor().to_owned(),
+            conn.spec.id.clone(),
+            subagent,
+        )
+    });
+    if *last == key && !completions.is_empty() {
+        return;
+    }
+    *last = key;
     let mut completion = CompletionSource::arg("cache");
-    if let Some(spec) = main_agent(&agents)
-        .and_then(|agent| connections.get(agent).ok())
-        .map(|connection| &connection.spec)
-    {
+    if let Some((connection, subagent)) = active {
+        let spec = &connection.spec;
         for choice in spec.cache_choices() {
-            let detail = choice.detail.unwrap_or_default();
-            completion = completion.candidate(choice.name, detail);
+            let name = spec.cache_name_of(choice);
+            let detail = choice
+                .or_else(|| spec.agent_cache(subagent))
+                .and_then(|retention| spec.cache_ttl_label(retention))
+                .unwrap_or_default();
+            completion = completion.candidate(name, detail);
         }
     }
     match completions.iter().next() {
@@ -160,22 +169,10 @@ fn show(
         items.show(REASONING.says(format!("reasoning {effort}"), Tone::Dim));
         let cache_text = connection.and_then(|connection| {
             let spec = &connection.spec;
-            let ttl = match cache.0 {
-                None => {
-                    let default = if subagent {
-                        spec.subagent_default_cache()
-                    } else {
-                        spec.agent_default_cache()
-                    };
-                    default
-                        .and_then(|retention| spec.cache_ttl_label(retention))
-                        .map(str::to_owned)
-                }
-                Some(retention) => Some(
-                    spec.cache_ttl_label(retention)
-                        .map_or_else(|| spec.cache_name_of(Some(retention)), str::to_owned),
-                ),
-            }?;
+            let resolved = cache.0.or_else(|| spec.agent_cache(subagent))?;
+            let ttl = spec
+                .cache_ttl_label(resolved)
+                .map_or_else(|| spec.cache_name_of(Some(resolved)), str::to_owned);
             Some(format!("cache {ttl}"))
         });
         items.show(CACHE_RETENTION.says(cache_text.unwrap_or_default(), Tone::Dim));

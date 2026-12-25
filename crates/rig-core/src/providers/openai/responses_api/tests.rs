@@ -60,7 +60,7 @@ fn input_items(message: Message) -> Result<Vec<Value>, EncodeError> {
         "gpt-5",
         &mut custom,
         false,
-        false,
+        (SystemInstructionsPlacement::Instructions, "system"),
         &[],
     )
 }

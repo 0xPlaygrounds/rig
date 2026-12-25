@@ -1410,14 +1410,26 @@ pub(crate) fn route_calls(
                 model.request_mut().options.reasoning = fitted;
             }
         }
-        if let Some(cache) = model.request.options.cache
-            && rerouted
-            && connection.refuses_cache(Some(cache)).is_some()
-        {
-            model.request_mut().options.cache = None;
-        }
-        if subagent && model.request.options.cache.is_none() {
-            model.request_mut().options.cache = connection.spec.subagent_default_cache();
+        let default = || {
+            connection
+                .spec
+                .agent_cache(subagent)
+                .filter(|&tier| connection.refuses_cache(Some(tier)).is_none())
+        };
+        match model.request.options.cache {
+            Some(CacheRetention::None) => {
+                // Keep explicit off (compaction or `/cache off`) rather than
+                // turning it into a default; `spec.fit` drops it if refused.
+            }
+            Some(cache) if rerouted && connection.refuses_cache(Some(cache)).is_some() => {
+                model.request_mut().options.cache = default();
+            }
+            None => {
+                if let Some(tier) = default() {
+                    model.request_mut().options.cache = Some(tier);
+                }
+            }
+            Some(_) => {}
         }
         commands.entity(call).try_insert(Adapted(connection));
     }
@@ -1474,11 +1486,6 @@ impl Adapted {
         let spec = &self.0.spec;
         if !spec.tools {
             request.tools.clear();
-        }
-        // An option the request leaves unset takes the final routed model's
-        // coding-agent default, whoever built or rerouted the request.
-        if request.options.cache.is_none() {
-            request.options.cache = spec.agent_default_cache();
         }
         let dropped = spec.fit(request);
         if let Some(history) = history {

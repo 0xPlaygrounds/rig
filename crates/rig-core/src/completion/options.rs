@@ -298,6 +298,35 @@ pub enum CacheRetention {
     For(Duration),
 }
 
+impl CacheRetention {
+    /// Maps an exact [`Self::For`] duration that equals a provider's `short` or
+    /// `long` tier back to [`Self::Short`] or [`Self::Long`], leaving all other
+    /// values unchanged.
+    #[must_use]
+    pub fn tiered(self, short: Option<Duration>, long: Duration) -> Self {
+        match self {
+            Self::For(d) if short == Some(d) => Self::Short,
+            Self::For(d) if d == long => Self::Long,
+            other => other,
+        }
+    }
+
+    /// Formats a positive whole-second duration compactly (`"5m"`, `"1h"`, `"90s"`).
+    pub(crate) fn format_ttl(duration: Duration) -> Result<String, &'static str> {
+        if duration.is_zero() || duration.subsec_nanos() != 0 {
+            return Err("prompt cache retention duration must be a positive whole number of seconds");
+        }
+        let secs = duration.as_secs();
+        Ok(if secs.is_multiple_of(3600) {
+            format!("{}h", secs / 3600)
+        } else if secs.is_multiple_of(60) {
+            format!("{}m", secs / 60)
+        } else {
+            format!("{secs}s")
+        })
+    }
+}
+
 /// Whether the provider manages prompt cache breakpoints automatically or
 /// only at explicit breakpoints.
 #[non_exhaustive]

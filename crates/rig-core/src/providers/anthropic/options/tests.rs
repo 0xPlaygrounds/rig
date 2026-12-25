@@ -702,4 +702,12 @@ fn cache_retention_accepts_exact_five_minute_and_one_hour_durations() {
         )),
         "cache"
     );
+
+    // OpenCode gateways map cache control for Claude models that list caching.
+    let opencode = gateway(&crate::providers::anthropic::wire::OPENCODE, "claude-haiku-5-5");
+    let oc_1h = unary_ok(&opencode, request(opts().cache(CacheRetention::Long)));
+    assert_eq!(
+        oc_1h.get("cache_control"),
+        Some(&json!({"type": "ephemeral", "ttl": "1h"}))
+    );
 }

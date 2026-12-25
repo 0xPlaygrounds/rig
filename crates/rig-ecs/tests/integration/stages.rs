@@ -4739,7 +4739,7 @@ fn a_call_routed_to_another_model_asks_for_that_models_caching() {
 #[test]
 fn root_agent_and_subagent_pick_their_default_cache_retention_and_honour_overrides() {
     use rig_core::catalog::{CacheSupport, Compat};
-    use rig_core::completion::CacheRetention;
+    use rig_core::completion::{CacheRetention, CompletionRequest};
     use rig_ecs::spawn::{AgentSpec, Origin};
 
     // 1. Root agent on a 5m/1h model defaults to Long; subagent defaults to Short.
@@ -4828,6 +4828,29 @@ fn root_agent_and_subagent_pick_their_default_cache_retention_and_honour_overrid
         .map(|request| request.options.cache)
         .collect();
     assert_eq!(retentions, [Some(CacheRetention::Short)]);
+
+    // 3. Rerouting an explicit CacheRetention::None (e.g. compaction) to a model
+    //    that refuses `None` drops it rather than turning it into `Long`.
+    let mut third = self::app();
+    let own = Model::from_stream_turns([answer("unused")]);
+    let target = Model::from_stream_turns([answer("compacted")]);
+    let agent = connected(&mut third, &own);
+    let summary = CompletionRequest::new("summarize").cache(CacheRetention::None);
+    let tiers = vec![CacheRetention::Short, CacheRetention::Long];
+    if let Some(to) = connection_caching(&target, tiers) {
+        third.world_mut().spawn((
+            ModelRequest::new(summary).on(to),
+            Effect::default(),
+            ForAgent(agent),
+        ));
+    }
+    assert!(run_until(&mut third, |_| target.request_count() == 1));
+    let retentions: Vec<_> = target
+        .requests()
+        .iter()
+        .map(|request| request.options.cache)
+        .collect();
+    assert_eq!(retentions, [None]);
 }
 
 /// The layers of the handler each settled model call went to.

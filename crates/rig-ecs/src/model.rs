@@ -16,7 +16,7 @@ use rig_core::providers::registry::ConnectError;
 use rig_core::serve::Serve;
 use serde::{Deserialize, Serialize};
 
-use super::agent::{ActiveTurn, Agent, Notice};
+use super::agent::{ActiveTurn, Agent, Notice, SpawnedBy};
 use super::effects::Handler;
 use super::session_log::ReflectSaved;
 
@@ -435,11 +435,10 @@ impl Connection {
         .remove::<ModelRefused>();
     }
 
-    /// Why this model cannot take `effort`: its catalog entry refuses it
-    /// ([`ModelSpec::validate`]), or its route does, as the handler's check
-    /// says with nothing sent. `None` when it takes it.
-    pub(crate) fn refuses(&self, effort: Option<Reasoning>) -> Option<UnsupportedOption> {
-        let options = self.spec.default_options(effort);
+    /// Why this model cannot take `options` for `option`: its catalog entry
+    /// refuses it ([`ModelSpec::validate`]), or its route does, as the
+    /// handler's check says with nothing sent.
+    fn refusal(&self, options: GenerationOptions, option: &str) -> Option<UnsupportedOption> {
         if let Err(refusal) = self.spec.validate(&options) {
             return Some(refusal);
         }
@@ -447,29 +446,25 @@ impl Connection {
             request: CompletionRequest::new("").options(options).into(),
             stream: true,
         };
-        let refused = self.handler.0.check(&kind);
-        refused
+        self.handler
+            .0
+            .check(&kind)
             .into_iter()
-            .find(|refusal| refusal.option == "reasoning")
+            .find(|refusal| refusal.option == option)
+    }
+
+    /// Why this model cannot take `effort`: its catalog entry refuses it
+    /// ([`ModelSpec::validate`]), or its route does, as the handler's check
+    /// says with nothing sent. `None` when it takes it.
+    pub(crate) fn refuses(&self, effort: Option<Reasoning>) -> Option<UnsupportedOption> {
+        self.refusal(self.spec.default_options(effort), "reasoning")
     }
 
     /// Why this model cannot take `cache`: its catalog entry refuses it
     /// ([`ModelSpec::validate`]), or its route does, as the handler's check
     /// says with nothing sent. `None` when it takes it or `cache` is `None`.
     pub(crate) fn refuses_cache(&self, cache: Option<CacheRetention>) -> Option<UnsupportedOption> {
-        let cache = cache?;
-        let options = GenerationOptions::default().cache(cache);
-        if let Err(refusal) = self.spec.validate(&options) {
-            return Some(refusal);
-        }
-        let kind = EffectKind::Completion {
-            request: CompletionRequest::new("").options(options).into(),
-            stream: true,
-        };
-        let refused = self.handler.0.check(&kind);
-        refused
-            .into_iter()
-            .find(|refusal| refusal.option == "cache")
+        self.refusal(GenerationOptions::default().cache(cache?), "cache")
     }
 }
 
@@ -585,11 +580,11 @@ pub(crate) fn check_cache(
 /// and says it was [`ChoiceTaken`].
 pub(crate) fn on_set_cache(
     set: On<SetCache>,
-    agents: Query<(Option<&Connection>, Has<ActiveTurn>), With<Agent>>,
+    agents: Query<(Option<&Connection>, Has<ActiveTurn>, Has<SpawnedBy>), With<Agent>>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
-    let Ok((connection, busy)) = agents.get(set.entity) else {
+    let Ok((connection, busy, subagent)) = agents.get(set.entity) else {
         return;
     };
     if busy {
@@ -610,7 +605,10 @@ pub(crate) fn on_set_cache(
             });
             notices.write(Notice::info(
                 set.entity,
-                format!("Cache: {}.", connection.spec.cache_label_of(set.cache.0)),
+                format!(
+                    "Cache: {}.",
+                    connection.spec.cache_label_of(set.cache.0, subagent)
+                ),
             ));
         }
         Some(refusal) => {

@@ -963,164 +963,112 @@ impl ModelSpec {
         }
     }
 
+    /// The `(short, long)` prompt-cache tier descriptions for this model:
+    /// each carries a human label and optional exact [`Duration`] alias.
+    fn cache_tiers(&self) -> (CacheTier, CacheTier) {
+        const FIVE_M: Option<Duration> = Some(Duration::from_secs(300));
+        const THIRTY_M: Option<Duration> = Some(Duration::from_secs(1800));
+        const ONE_H: Option<Duration> = Some(Duration::from_secs(3600));
+        const TWELVE_H: Option<Duration> = Some(Duration::from_secs(43_200));
+        const ONE_D: Option<Duration> = Some(Duration::from_secs(86_400));
+
+        let vendor = self.provider.vendor();
+        if vendor == "chatgpt" {
+            return (None, Some((ONE_D, "24h")));
+        }
+        if self.compat.prompt_cache_options {
+            return (Some((THIRTY_M, "30m")), Some((TWELVE_H, "12h")));
+        }
+        match vendor {
+            "anthropic" | "aws_bedrock" | "vertexai" | "opencode" | "opencode-go"
+            | "openrouter" | "moonshot" => (Some((FIVE_M, "5m")), Some((ONE_H, "1h"))),
+            "openai" | "azure.openai" => (Some((None, "in_memory")), Some((ONE_D, "24h"))),
+            "venice" | "copilot" => (None, Some((ONE_D, "24h"))),
+            "minimax" => (Some((FIVE_M, "5m")), None),
+            _ => (None, None),
+        }
+    }
+
     /// The human-readable prompt-cache lifetime for `retention` on this model,
     /// such as `"5m"`, `"30m"`, `"1h"`, `"12h"` or `"24h"`, when known.
     pub fn cache_ttl_label(&self, retention: CacheRetention) -> Option<&'static str> {
-        let vendor = self.provider.vendor();
-        if self.compat.prompt_cache_options {
-            return match (vendor, retention) {
-                ("chatgpt", CacheRetention::Long) => Some("24h"),
-                ("chatgpt", _) => None,
-                (_, CacheRetention::Short) => Some("30m"),
-                (_, CacheRetention::Long) => Some("12h"),
-                _ => None,
-            };
-        }
-        match (vendor, retention) {
-            (
-                "anthropic" | "aws_bedrock" | "vertexai" | "opencode" | "opencode-go"
-                | "openrouter" | "moonshot",
-                CacheRetention::Short,
-            ) => Some("5m"),
-            (
-                "anthropic" | "aws_bedrock" | "vertexai" | "opencode" | "opencode-go"
-                | "openrouter" | "moonshot",
-                CacheRetention::Long,
-            ) => Some("1h"),
-            ("openai" | "azure.openai", CacheRetention::Short) => Some("in_memory"),
-            ("openai" | "venice" | "chatgpt" | "copilot", CacheRetention::Long) => Some("24h"),
-            ("minimax", CacheRetention::Short) => Some("5m"),
+        let (short, long) = self.cache_tiers();
+        match retention {
+            CacheRetention::Short => short.map(|(_, label)| label),
+            CacheRetention::Long => long.map(|(_, label)| label),
             _ => None,
         }
     }
 
     /// The prompt-cache retention a coding agent picks by default for this
-    /// model: `Short` when the short tier already lasts 30 minutes or more
-    /// (GPT-5.6 and later), else `Long` when supported (1 hour on Anthropic,
-    /// Bedrock, Vertex, OpenRouter and Moonshot; 24 hours on pre-5.6 OpenAI,
-    /// Venice and ChatGPT), else `Short`, else `None`.
-    pub fn agent_default_cache(&self) -> Option<CacheRetention> {
-        if self.caching.retention.is_empty() {
-            return None;
-        }
-        if self.compat.prompt_cache_options
-            && self.provider.vendor() != "chatgpt"
-            && self.caching.retention.contains(&CacheRetention::Short)
-        {
-            return Some(CacheRetention::Short);
-        }
-        if self.caching.retention.contains(&CacheRetention::Long) {
-            return Some(CacheRetention::Long);
-        }
-        if self.caching.retention.contains(&CacheRetention::Short) {
-            return Some(CacheRetention::Short);
-        }
-        None
-    }
-
-    /// The prompt-cache retention a short-lived subagent picks by default for
-    /// this model: `Short` when supported, else `Long` when that is the only
-    /// supported tier, else `None`.
-    pub fn subagent_default_cache(&self) -> Option<CacheRetention> {
-        if self.caching.retention.contains(&CacheRetention::Short) {
-            Some(CacheRetention::Short)
-        } else if self.caching.retention.contains(&CacheRetention::Long) {
-            Some(CacheRetention::Long)
+    /// model. When `brief` is false (a root agent), prefers `Short` when the
+    /// short tier already lasts 30 minutes or more (`prompt_cache_options`,
+    /// GPT-5.6 and later), else `Long` when supported, else `Short`. When
+    /// `brief` is true (a short-lived subagent), prefers `Short` over `Long`.
+    pub fn agent_cache(&self, brief: bool) -> Option<CacheRetention> {
+        let order = if brief || self.compat.prompt_cache_options {
+            [CacheRetention::Short, CacheRetention::Long]
         } else {
-            None
-        }
+            [CacheRetention::Long, CacheRetention::Short]
+        };
+        order
+            .into_iter()
+            .find(|tier| self.caching.retention.contains(tier))
     }
 
-    /// The prompt-cache settings this model takes, for a picker: `default`
-    /// first (showing the resolved default lifetime when known), then each
-    /// supported retention in `off`, `short`, `long` order.
-    pub fn cache_choices(&self) -> Vec<CacheChoice> {
-        let default_detail = self
-            .agent_default_cache()
-            .and_then(|retention| self.cache_ttl_label(retention));
-        let mut choices = vec![CacheChoice {
-            name: "default",
-            detail: default_detail,
-            cache: None,
-        }];
-        let mut push = |name: &'static str, retention: CacheRetention| {
-            if self.caching.retention.contains(&retention) {
-                choices.push(CacheChoice {
-                    name,
-                    detail: self.cache_ttl_label(retention),
-                    cache: Some(retention),
-                });
+    /// The prompt-cache settings this model takes, for a picker: `None`
+    /// (`default`) first, then each supported retention in `off`, `short`,
+    /// `long` order.
+    pub fn cache_choices(&self) -> Vec<Option<CacheRetention>> {
+        let mut choices = vec![None];
+        for tier in [
+            CacheRetention::None,
+            CacheRetention::Short,
+            CacheRetention::Long,
+        ] {
+            if self.caching.retention.contains(&tier) {
+                choices.push(Some(tier));
             }
-        };
-        push("off", CacheRetention::None);
-        push("short", CacheRetention::Short);
-        push("long", CacheRetention::Long);
+        }
         choices
     }
 
     /// The prompt-cache setting `text` names for this model (`None` for the
-    /// agent default): `default`/`auto`, `off`/`none`, `short`, `long`, or a
-    /// duration such as `5m`, `30m`, `1h`, `12h` or `24h`. A duration matching
-    /// this model's `short` or `long` tier resolves to that tier.
+    /// agent default): `default`/`auto`, `off`/`none`, `short`, `long`, or an
+    /// exact duration matching this model's `short` or `long` tier (such as
+    /// `5m`, `30m`, `1h`, `12h` or `24h`).
     ///
     /// # Errors
     ///
     /// [`UnknownCache`] with the settings this model takes when `text` is not
     /// one of them.
     pub fn parse_cache(&self, text: &str) -> Result<Option<CacheRetention>, UnknownCache> {
-        let word = text.trim().to_ascii_lowercase();
-        let choices = self.cache_choices();
-        let custom_ttl = self.compat.prompt_cache_options && self.provider.vendor() != "chatgpt";
         let unknown = || UnknownCache {
             name: text.trim().to_owned(),
-            choices: choices.iter().map(CacheChoice::label).collect(),
-            custom_duration: custom_ttl,
+            choices: self
+                .cache_choices()
+                .into_iter()
+                .map(|choice| self.cache_label_of(choice, false))
+                .collect(),
         };
-        match word.as_str() {
-            "default" | "auto" => Ok(None),
-            "off" | "none" => {
-                if self.caching.refusal(&CacheRetention::None).is_none() {
-                    Ok(Some(CacheRetention::None))
+        let (short, long) = self.cache_tiers();
+        let parsed = match parse_cache_word(text).ok_or_else(unknown)? {
+            None => return Ok(None),
+            Some(CacheRetention::For(duration)) => {
+                if short.is_some_and(|(d, _)| d == Some(duration)) {
+                    CacheRetention::Short
+                } else if long.is_some_and(|(d, _)| d == Some(duration)) {
+                    CacheRetention::Long
                 } else {
-                    Err(unknown())
-                }
-            }
-            "short" => {
-                if self.caching.refusal(&CacheRetention::Short).is_none() {
-                    Ok(Some(CacheRetention::Short))
-                } else {
-                    Err(unknown())
-                }
-            }
-            "long" => {
-                if self.caching.refusal(&CacheRetention::Long).is_none() {
-                    Ok(Some(CacheRetention::Long))
-                } else {
-                    Err(unknown())
-                }
-            }
-            _ => {
-                let Some(duration) = parse_cache_duration(&word) else {
                     return Err(unknown());
-                };
-                let formatted = format_cache_duration(duration);
-                for tier in [CacheRetention::Short, CacheRetention::Long] {
-                    if self.cache_ttl_label(tier) == Some(formatted.as_str())
-                        && self.caching.refusal(&tier).is_none()
-                    {
-                        return Ok(Some(tier));
-                    }
                 }
-                if custom_ttl
-                    && self
-                        .caching
-                        .refusal(&CacheRetention::For(duration))
-                        .is_none()
-                {
-                    return Ok(Some(CacheRetention::For(duration)));
-                }
-                Err(unknown())
             }
+            Some(tier) => tier,
+        };
+        if self.caching.refusal(&parsed).is_none() {
+            Ok(Some(parsed))
+        } else {
+            Err(unknown())
         }
     }
 
@@ -1131,21 +1079,18 @@ impl ModelSpec {
             Some(CacheRetention::None) => "off".to_owned(),
             Some(CacheRetention::Short) => "short".to_owned(),
             Some(CacheRetention::Long) => "long".to_owned(),
-            Some(CacheRetention::For(duration)) => format_cache_duration(duration),
+            Some(CacheRetention::For(duration)) => CacheRetention::format_ttl(duration)
+                .unwrap_or_else(|_| format!("{}s", duration.as_secs())),
         }
     }
 
     /// Human-readable display label for `setting` on this model, including the
     /// resolved lifetime when known (such as `"default (1h)"` or `"long (1h)"`).
-    pub fn cache_label_of(&self, setting: Option<CacheRetention>) -> String {
+    /// Pass `brief = true` for short-lived subagents.
+    pub fn cache_label_of(&self, setting: Option<CacheRetention>, brief: bool) -> String {
         let name = self.cache_name_of(setting);
-        let detail = match setting {
-            None => self
-                .agent_default_cache()
-                .and_then(|retention| self.cache_ttl_label(retention)),
-            Some(retention) => self.cache_ttl_label(retention),
-        };
-        match detail {
+        let resolved = setting.or_else(|| self.agent_cache(brief));
+        match resolved.and_then(|retention| self.cache_ttl_label(retention)) {
             Some(ttl) => format!("{name} ({ttl})"),
             None => name,
         }
@@ -1666,78 +1611,41 @@ fn read(text: &str) -> Option<Option<Reasoning>> {
     Some(Some(reasoning))
 }
 
-/// A prompt-cache setting a model takes, by the name a picker shows:
-/// `default` (the agent's default policy), `off`, `short`, or `long`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CacheChoice {
-    /// `default`, `off`, `short`, or `long`.
-    pub name: &'static str,
-    /// Human-readable lifetime hint, such as `"5m"`, `"30m"`, `"1h"`, `"12h"` or `"24h"`.
-    pub detail: Option<&'static str>,
-    /// The setting a request carries; `None` for the agent default.
-    pub cache: Option<CacheRetention>,
-}
-
-impl CacheChoice {
-    /// The name, with its lifetime hint when known.
-    pub fn label(&self) -> String {
-        match self.detail {
-            Some(detail) => format!("{} ({detail})", self.name),
-            None => self.name.to_owned(),
-        }
-    }
-}
+/// A prompt-cache tier's optional exact [`Duration`] alias and display label.
+type CacheTier = Option<(Option<Duration>, &'static str)>;
 
 /// A prompt-cache setting a model does not take, and the ones it does.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error(
-    "the cache settings are {}{}, not `{name}`",
-    choices.join(", "),
-    custom_duration_hint(*custom_duration)
-)]
+#[error("the cache settings are {}, not `{name}`", choices.join(", "))]
 pub struct UnknownCache {
     /// The text asked for.
     pub name: String,
     /// The labels of the model's [`ModelSpec::cache_choices`].
     pub choices: Vec<String>,
-    /// Whether the model also takes arbitrary duration strings.
-    pub custom_duration: bool,
 }
 
-fn custom_duration_hint(custom_duration: bool) -> &'static str {
-    if custom_duration {
-        ", or a duration such as `1h`"
-    } else {
-        ""
-    }
-}
-
-/// Parses a positive duration string (`"90s"`, `"5m"`, `"1h"`, `"1d"`).
-pub(crate) fn parse_cache_duration(text: &str) -> Option<Duration> {
-    let text = text.trim();
-    let (digits, unit) = text
-        .strip_suffix('s')
-        .map(|digits| (digits, 1u64))
-        .or_else(|| text.strip_suffix('m').map(|digits| (digits, 60u64)))
-        .or_else(|| text.strip_suffix('h').map(|digits| (digits, 3600u64)))
-        .or_else(|| text.strip_suffix('d').map(|digits| (digits, 86_400u64)))?;
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let count: u64 = digits.parse().ok()?;
-    let secs = count.checked_mul(unit)?;
-    (secs > 0).then(|| Duration::from_secs(secs))
-}
-
-/// Formats a positive whole-second duration compactly (`"5m"`, `"1h"`, `"90s"`).
-pub(crate) fn format_cache_duration(duration: Duration) -> String {
-    let secs = duration.as_secs();
-    if secs > 0 && secs.is_multiple_of(3600) {
-        format!("{}h", secs / 3600)
-    } else if secs > 0 && secs.is_multiple_of(60) {
-        format!("{}m", secs / 60)
-    } else {
-        format!("{secs}s")
+/// Parses a model-independent cache word (`default`/`auto`, `off`/`none`,
+/// `short`, `long`, or a positive duration such as `"5m"`, `"1h"`, `"1d"`).
+fn parse_cache_word(text: &str) -> Option<Option<CacheRetention>> {
+    let word = text.trim().to_ascii_lowercase();
+    match word.as_str() {
+        "default" | "auto" => Some(None),
+        "off" | "none" => Some(Some(CacheRetention::None)),
+        "short" => Some(Some(CacheRetention::Short)),
+        "long" => Some(Some(CacheRetention::Long)),
+        _ => {
+            let (digits, unit) = word
+                .strip_suffix('s')
+                .map(|digits| (digits, 1u64))
+                .or_else(|| word.strip_suffix('m').map(|digits| (digits, 60u64)))
+                .or_else(|| word.strip_suffix('h').map(|digits| (digits, 3600u64)))
+                .or_else(|| word.strip_suffix('d').map(|digits| (digits, 86_400u64)))?;
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let secs = digits.parse::<u64>().ok()?.checked_mul(unit)?;
+            (secs > 0).then(|| Some(CacheRetention::For(Duration::from_secs(secs))))
+        }
     }
 }
 
@@ -1746,21 +1654,14 @@ impl CacheSupport {
     /// `auto`, `off`, `none`, `short`, `long`, or a positive duration such as
     /// `5m` or `1h`.
     pub fn reads(text: &str) -> bool {
-        let word = text.trim().to_ascii_lowercase();
-        matches!(
-            word.as_str(),
-            "default" | "auto" | "off" | "none" | "short" | "long"
-        ) || parse_cache_duration(&word).is_some()
+        parse_cache_word(text).is_some()
     }
 
     /// Why the model cannot honour `cache`, or `None` when it can or the
     /// catalog does not know.
     pub fn refusal(&self, cache: &CacheRetention) -> Option<String> {
         let supported = match cache {
-            CacheRetention::For(_) => {
-                self.retention.contains(&CacheRetention::Long)
-                    || self.retention.contains(&CacheRetention::Short)
-            }
+            CacheRetention::For(_) => self.retention.contains(&CacheRetention::Long),
             _ => self.retention.contains(cache),
         };
         (!self.retention.is_empty() && !supported).then(|| {
