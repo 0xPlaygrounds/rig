@@ -1417,7 +1417,7 @@ pub(crate) fn route_calls(
                 .filter(|&tier| connection.refuses_cache(Some(tier)).is_none())
         };
         match model.request.options.cache {
-            Some(CacheRetention::None) => {
+            Some(completion::CacheRetention::None) => {
                 // Keep explicit off (compaction or `/cache off`) rather than
                 // turning it into a default; `spec.fit` drops it if refused.
             }
