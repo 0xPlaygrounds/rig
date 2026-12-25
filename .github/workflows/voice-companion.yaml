@@ -1,0 +1,108 @@
+# The two plugins outside the workspace, which ci.yaml does not build.
+name: Voice & Companion
+
+on:
+  pull_request:
+    paths:
+      - "crates/rig-harness/**"
+      - "crates/rig-ecs/**"
+      - "plugins/rig-basics/**"
+      - "plugins/rig-tui/**"
+      - "plugins/rig-voice/**"
+      - "plugins/rig-companion/**"
+      - "test-support/rig-harness-test-support/**"
+      - ".github/workflows/voice-companion.yaml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  rig-voice:
+    name: rig-voice
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/rust-setup
+        with:
+          components: clippy
+          nextest: "true"
+          alsa: "true"
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: voice-companion-rig-voice
+          cache-on-failure: true
+          workspaces: plugins/rig-voice
+      - name: clippy
+        run: cargo clippy --manifest-path plugins/rig-voice/Cargo.toml --all-targets --no-deps -- -D warnings
+      - name: tests
+        if: ${{ !cancelled() }}
+        run: cargo nextest run --no-fail-fast --manifest-path plugins/rig-voice/Cargo.toml
+  rig-companion:
+    name: rig-companion
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/rust-setup
+        with:
+          components: clippy
+          nextest: "true"
+          alsa: "true"
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: voice-companion-rig-companion
+          cache-on-failure: true
+          workspaces: plugins/rig-companion
+      - name: clippy
+        run: |
+          cargo clippy --keep-going --manifest-path plugins/rig-companion/Cargo.toml \
+            -p rig-companion-proto -p rig-companion -p rig-companion-seat --lib --bins --no-deps -- -D warnings
+      - name: clippy without the terminal view
+        if: ${{ !cancelled() }}
+        run: |
+          cargo clippy --manifest-path plugins/rig-companion/Cargo.toml \
+            -p rig-companion --no-default-features --no-deps -- -D warnings
+      - name: tests
+        if: ${{ !cancelled() }}
+        run: |
+          cargo nextest run --no-fail-fast --manifest-path plugins/rig-companion/Cargo.toml \
+            -p rig-companion-proto -p rig-companion
+      - name: seat tests
+        if: ${{ !cancelled() }}
+        run: |
+          cargo nextest run --no-fail-fast --manifest-path plugins/rig-companion/Cargo.toml \
+            -p rig-companion-seat --lib --bins
+      - name: G1 zero-GPU dependency gate on rig-companion
+        if: ${{ !cancelled() }}
+        run: |
+          tree=$(cargo tree --manifest-path plugins/rig-companion/Cargo.toml -p rig-companion -e normal --prefix none)
+          ! grep -E '^(wgpu|winit|bevy_render|bevy_winit)\b' <<< "$tree"
+  rig-companion-seat:
+    name: rig-companion-seat
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/rust-setup
+        with:
+          nextest: "true"
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: voice-companion-seat
+          workspaces: plugins/rig-companion
+          cache-on-failure: true
+      - name: Install a headless compositor
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            sway dbus libglib2.0-bin at-spi2-core zenity python3
+      # The real seat on a private desktop: what it captures, presses and
+      # refuses, excluded applications included.
+      - name: seat and plugin on a headless desktop
+        run: |
+          cargo nextest run --no-fail-fast --manifest-path plugins/rig-companion/Cargo.toml \
+            -p rig-companion-seat --features test-replay --test headless --test plugin_e2e

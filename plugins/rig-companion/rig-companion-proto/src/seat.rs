@@ -35,6 +35,7 @@ pub enum SeatRequest {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "t", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant, reason = "events are read one at a time, never stored in bulk")]
 pub enum SeatEvent {
     Ready {
         takeover: Takeover,

@@ -12,9 +12,9 @@ tui = ["dep:rig-tui", "rig-basics/tui"]
 
 [dependencies]
 rig-companion-proto = { path = "../rig-companion-proto" }
-rig-harness = "0.48.0-rc.2"
-rig-basics = { version = "0.48.0-rc.2", default-features = false }
-rig-tui = { version = "0.48.0-rc.2", optional = true }
+rig-harness = "0.48.0-rc.3"
+rig-basics = { version = "0.48.0-rc.3", default-features = false }
+rig-tui = { version = "0.48.0-rc.3", optional = true }
 bevy_ecs = { version = "0.20", default-features = false }
 bevy_reflect = { version = "0.20", default-features = false }
 bevy_tasks = { version = "0.20", default-features = false }
@@ -24,5 +24,5 @@ serde_json = "1"
 libc = "0.2"
 
 [dev-dependencies]
-rig-core = { version = "0.48.0-rc.2", features = ["test-utils"] }
+rig-core = { version = "0.48.0-rc.3", features = ["test-utils"] }
 rig-harness-test-support = { path = "../../../test-support/rig-harness-test-support", default-features = false }
