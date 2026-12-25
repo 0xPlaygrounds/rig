@@ -103,6 +103,23 @@ fn a_yes_without_the_persons_hands_does_not_raise_the_mode() {
     assert_eq!(desk.mode(), Mode::Guide);
 }
 
+/// Without the fix the card went on asking the person to allow what they had just stopped, and
+/// the voice model never heard that it was.
+#[test]
+fn stopping_a_call_that_waits_for_approval_takes_its_card_off_the_overlay() {
+    let mut desk = desk(DRIVE, Takeover::Evdev).with_operator();
+    let call = desk.voice(MODE_TOOL, json!({"mode": "drive"}));
+    let (card, ..) = desk.confirm();
+    desk.hud_says(HudToPlugin::UserStop { input_at_ms: now_ms() });
+    assert!(desk.hear(call).contains("stopped"));
+    desk.until(|desk| desk.asks().is_empty());
+    desk.until(move |desk| {
+        let told = lock(&desk.hud);
+        told.iter().any(|m| matches!(m, PluginToHud::CancelConfirm { review_id } if *review_id == card))
+    });
+    assert_eq!(desk.mode(), Mode::Guide);
+}
+
 /// M3 at the companion: which lines are for the person's hands.
 #[test]
 fn raising_the_mode_by_command_is_for_the_persons_hands() {

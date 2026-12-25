@@ -125,8 +125,8 @@ fn a_held_key_opens_the_microphone_only_while_it_is_held() {
         if live.session.is_some() {
             live.phase = Phase::Listening;
         }
-        world.run_system_cached(steer).expect("steer runs");
         reconcile(world);
+        world.run_system_cached(hold_mic).expect("hold_mic runs");
     };
     let state = |world: &World| {
         let live = world.resource::<Live>();

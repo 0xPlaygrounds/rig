@@ -308,6 +308,7 @@ impl Plugin for VoicePlugin {
             );
         }
         offer_tools(app.world_mut());
+        run_session(app);
         app.world_mut()
             .spawn((Name::new("voice operator"), VoiceOperator));
         app.init_resource::<VoiceWanted>()
@@ -329,20 +330,6 @@ impl Plugin for VoicePlugin {
                 voice_config,
             )
             .add_systems(Startup, log::spawn_panel)
-            .add_systems(
-                Update,
-                (
-                    log::follow_session,
-                    steer,
-                    reconcile,
-                    pump,
-                    tell_changes,
-                    publish,
-                )
-                    .chain()
-                    .after(CurrentAgentSystems)
-                    .before(rig_tui::ChoiceSystems),
-            )
             .add_systems(PostUpdate, show.in_set(StatusSystems::Show))
             .add_systems(
                 PostUpdate,
@@ -362,6 +349,27 @@ impl Plugin for VoicePlugin {
     }
 }
 
+/// The systems that open, steer and hear the session, in their order.
+fn run_session(app: &mut App) {
+    app.add_systems(
+        Update,
+        (
+            log::follow_session,
+            steer,
+            reconcile,
+            pump,
+            // After `pump`, so a key held since before the session listened
+            // opens the microphone in the frame it does.
+            hold_mic,
+            tell_changes,
+            publish,
+        )
+            .chain()
+            .after(CurrentAgentSystems)
+            .before(rig_tui::ChoiceSystems),
+    );
+}
+
 /// Offers this plugin's own tools beside the others', so no other takes one of
 /// their names unseen.
 fn offer_tools(world: &mut World) {
@@ -374,12 +382,10 @@ fn offer_tools(world: &mut World) {
     }
 }
 
-/// Carries out what the person asked of the session from outside: a
-/// [`VoiceTrigger`], or [`PushToTalk`].
+/// Carries out each [`VoiceTrigger`].
 fn steer(
     mut triggers: MessageReader<VoiceTrigger>,
-    talk: Res<PushToTalk>,
-    mut live: ResMut<Live>,
+    live: Res<Live>,
     mut wanted: ResMut<VoiceWanted>,
 ) {
     for trigger in triggers.read() {
@@ -388,13 +394,28 @@ fn steer(
             VoiceTrigger::InterruptSpeech => live.send(Down::Interrupt),
         }
     }
+}
+
+/// Holds the session's microphone open while [`PushToTalk`] says so, and wakes
+/// the app when a key whose release is never heard lets go of it.
+fn hold_mic(
+    talk: Res<PushToTalk>,
+    mut live: ResMut<Live>,
+    mut alarm: Local<Option<Entity>>,
+    mut commands: Commands,
+) {
     let now = Instant::now();
     let until = talking(&talk, now);
     // One still connecting is told once it listens, if the key is still down.
-    if live.held != until && live.phase == Phase::Listening {
-        live.held = until;
-        live.send(Down::MicUntil(until.unwrap_or(now)));
+    if live.held == until || live.phase != Phase::Listening {
+        return;
     }
+    live.held = until;
+    live.send(Down::MicUntil(until.unwrap_or(now)));
+    if let Some(old) = alarm.take() {
+        commands.entity(old).try_despawn();
+    }
+    *alarm = until.map(|until| commands.spawn(WakeAt::after(until - now)).id());
 }
 
 /// Says what the session does, and cancels the calls no session waits for.
@@ -443,7 +464,7 @@ fn call_started(
     }
 }
 
-/// The tools whose answers hold what is on the screen.
+/// The tools whose answers hold what is on the screen, also as text.
 const SCREEN_TOOLS: [&str; 2] = ["desktop_observe", "desktop_act"];
 
 /// Gives the model the answer of a call it still waits for: this session's,
@@ -466,15 +487,17 @@ fn call_settled(
         return;
     }
     let result = outcome.tool_result();
-    // Before the model can act on it.
+    let content = result.output().as_content();
+    let image = |part: &ToolResultContent| matches!(part, ToolResultContent::Image(_));
+    // Before the model can act on it. An image may be of the screen, whoever took it.
     if outcome.0.is_ok()
         && result.is_success()
-        && SCREEN_TOOLS.contains(&call.name.as_str())
+        && (SCREEN_TOOLS.contains(&call.name.as_str()) || content.iter().any(image))
         && !session.screen_tainted
     {
         session.screen_tainted = true;
     }
-    let output = spoken(result.output().as_content());
+    let output = spoken(content);
     live.send(Down::Result {
         id: call.call_id,
         output,

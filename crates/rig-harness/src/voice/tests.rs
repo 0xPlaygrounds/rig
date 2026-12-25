@@ -2,9 +2,11 @@ use std::time::Duration;
 
 use rig_ecs::prelude::{AgentPlugin, App, Started};
 use rig_ecs::session_log::SessionStore;
+use rig_ecs::stage::HoldOf;
 use rig_memory::MemoryStore;
 
 use super::*;
+use crate::ask::{Ask, AskPlugin};
 
 fn tool(name: &str, owner: &'static str, description: &str) -> Option<VoiceTool> {
     let schema = serde_json::json!({ "type": "object", "properties": {} });
@@ -55,10 +57,10 @@ fn a_stop_revokes_what_was_stamped_before_it_in_every_clone() {
     assert_ne!(stamp, stop.current());
 }
 
-#[test]
-fn a_call_is_an_open_effect_until_its_owner_answers() {
+/// An app with a call of the tool `lights`, which no frame saw yet.
+fn calling() -> (App, Entity) {
     let mut app = App::new();
-    app.add_plugins((bevy_app::TaskPoolPlugin::default(), AgentPlugin))
+    app.add_plugins((bevy_app::TaskPoolPlugin::default(), AgentPlugin, AskPlugin))
         .insert_resource(SessionStore::new(MemoryStore::default()));
     app.update();
     let call = VoiceCall {
@@ -69,6 +71,28 @@ fn a_call_is_an_open_effect_until_its_owner_answers() {
         stamp: StopStamp::default(),
     };
     let call = app.world_mut().spawn((call, CallCancel::new(None))).id();
+    (app, call)
+}
+
+/// Without the fix the person was still asked to allow what nobody waited for
+/// any more, on every screen, and the call never ended.
+#[test]
+fn a_call_cancelled_while_its_question_is_open_ends_and_takes_the_question_with_it() {
+    let (mut app, call) = calling();
+    let question = (Ask::yes_no("Allow it?"), HoldOf(call));
+    let question = app.world_mut().spawn(question).id();
+    app.update();
+    let world = app.world_mut();
+    assert!(world.get::<Started>(call).is_none(), "it is held");
+    cancel_voice_call(world, call, "Taken back.");
+    assert!(world.get_entity(question).is_err());
+    app.update();
+    assert!(app.world().get::<Settled>(call).is_some());
+}
+
+#[test]
+fn a_call_is_an_open_effect_until_its_owner_answers() {
+    let (mut app, call) = calling();
     app.update();
     let world = app.world_mut();
     let kind = world

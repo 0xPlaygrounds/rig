@@ -1,16 +1,16 @@
 use super::*;
 use std::path::Path;
 
-fn endpoint(input: &Path, output: &Path) -> Result<Io, String> {
-    let io = Io::open(&Config {
+fn config(source: Source, wire_out: Option<PathBuf>) -> Config {
+    Config {
         provider: Provider::OpenAi,
         model: String::new(),
         voice: None,
         key: String::new(),
         instructions: String::new(),
         tools: Vec::new(),
-        source: Source::Wire(input.into()),
-        wire_out: Some(output.into()),
+        source,
+        wire_out,
         speaker: false,
         barge_in: false,
         echo_cancel: false,
@@ -20,7 +20,11 @@ fn endpoint(input: &Path, output: &Path) -> Result<Io, String> {
         idle_close: None,
         trace: Trace::default(),
         record: None,
-    })?;
+    }
+}
+
+fn endpoint(input: &Path, output: &Path) -> Result<Io, String> {
+    let io = Io::open(&config(Source::Wire(input.into()), Some(output.into())))?;
     assert!(io.microphone.is_none() && io.speaker.is_none());
     Ok(io)
 }
@@ -403,4 +407,78 @@ fn a_level_rises_in_steps_and_never_overflows() {
     assert_eq!(level(100), 0, "a quiet room");
     assert!(level(1_000) < level(4_000));
     assert_eq!(level(u32::MAX), 255);
+}
+
+/// Without the zeroing the provider went on hearing the room after the key was
+/// up, in the silence it is sent to end the turn. The room here is never quiet,
+/// and the real loop talks to a local fake of the provider.
+#[test]
+fn once_the_key_is_up_the_provider_gets_only_silence() -> Result<(), String> {
+    use rig_live_fakes::{Clock, Fake, Protocol, Script};
+
+    let dir = rig_harness_test_support::scratch_dir("closed-mic");
+    let room = dir.join("room.wav");
+    let samples = [8_000_i16; 24_000].map(i16::to_le_bytes);
+    let mut clip = WavWriter::create(&room, 24_000).map_err(|e| e.to_string())?;
+    for _ in 0..60 {
+        clip.write(samples.as_flattened());
+    }
+    drop(clip);
+    let script = Script::new()
+        .ignore(json!({"type": "input_audio_buffer.append"}))
+        .expect_open(json!({"path": "/v1/realtime"}))
+        .send([json!({"type": "session.created", "session": {}})])
+        .expect(json!({"type": "session.update"}))
+        .send([json!({"type": "session.updated", "session": {}})])
+        // Nothing sends it: the script records until the session is dropped.
+        .expect(json!({"type": "the end"}));
+    let config = Config {
+        model: "gpt-realtime".to_owned(),
+        key: "test".to_owned(),
+        ..config(Source::Clip(room), None)
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    runtime.block_on(async {
+        let clock = Clock::new();
+        let fake = Fake::start(Protocol::OpenAiRealtime, script, &clock)
+            .await
+            .map_err(|e| e.to_string())?;
+        // For each frame of the microphone, whether it holds any sound.
+        let sent = || -> Vec<bool> {
+            let sound = |audio: &str| audio.bytes().any(|byte| !matches!(byte, b'A' | b'='));
+            let frames = fake.frames();
+            let audio = frames.iter().filter_map(|frame| frame.value.get("audio")?.as_str());
+            audio.map(sound).collect()
+        };
+        let until = async |done: &dyn Fn(&[bool]) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let sent = sent();
+                if done(&sent) {
+                    return Ok(sent);
+                }
+                if Instant::now() > deadline {
+                    return Err(format!("waited in vain: {sent:?}, {:?}", fake.settled(0).await));
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let handle = spawn_at(config, format!("{}/v1", fake.http_url()), || {})
+            .map_err(|e| e.to_string())?;
+        handle.send(Down::OpenMic(false));
+        handle.send(Down::MicUntil(Instant::now() + Duration::from_secs(60)));
+        // The control: while the key is held the room is heard.
+        let held = until(&|sent| sent.iter().filter(|sound| **sound).count() >= 5).await?;
+        assert!(held.ends_with(&[true]));
+        handle.send(Down::MicUntil(Instant::now()));
+        let released = until(&|sent| sent.ends_with(&[false; 20])).await?;
+        let heard = released.iter().skip_while(|sound| !**sound);
+        let mut after = heard.skip_while(|sound| **sound);
+        assert!(after.all(|sound| !sound), "{released:?}");
+        Ok::<(), String>(())
+    })?;
+    std::fs::remove_dir_all(dir).map_err(|e| e.to_string())
 }

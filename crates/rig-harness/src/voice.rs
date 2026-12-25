@@ -37,7 +37,7 @@ use rig_core::conversation::StopCause;
 use rig_core::effect::{Decider, EffectKind};
 use rig_core::tool::CancelReason;
 use rig_ecs::agent::AgentId;
-use rig_ecs::stage::{CallCancel, Decision, EffectRequest, Outcome, Settled};
+use rig_ecs::stage::{CallCancel, Decision, EffectRequest, Holds, Outcome, Settled};
 
 /// A tool a plugin offers the live model.
 #[derive(Clone, Debug, PartialEq)]
@@ -185,7 +185,8 @@ fn request_voice_call(mut world: DeferredWorld, context: HookContext) {
 }
 
 /// Stops the open call `call` and answers it with `why`, for a stop by the
-/// person or a call the live model takes back.
+/// person or a call the live model takes back. What held it goes, such as the
+/// question whether to allow it.
 pub fn cancel_voice_call(world: &mut World, call: Entity, why: &str) {
     let Ok(mut call) = world.get_entity_mut(call) else {
         return;
@@ -200,6 +201,7 @@ pub fn cancel_voice_call(world: &mut World, call: Entity, why: &str) {
     if let Some(mut decision) = call.get_mut::<Decision>() {
         decision.decide(Decider::Person, Outcome::refused(why));
     }
+    call.despawn_related::<Holds>();
 }
 
 /// Stops every open [`VoiceCall`], each answered with `why`.

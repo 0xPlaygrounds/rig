@@ -3,9 +3,11 @@
 use super::*;
 use bevy_tasks::IoTaskPool;
 use rig_basics::approval::{ALLOW, ApprovalPlugin, Approved, DENY, NeedsApproval};
+use rig_harness::host::runner::NextFrame;
 use rig_harness::pick::PickPlugin;
 use rig_harness::rig_core::completion::ToolDefinition;
 use rig_harness::rig_core::effect::EffectKind;
+use rig_harness::rig_core::message::ImageMediaType;
 use rig_harness::rig_core::tool::ToolOutput;
 use rig_harness_test_support::person_at;
 use std::sync::mpsc::Sender;
@@ -52,7 +54,11 @@ fn ask_for(app: &mut App, up: &Sender<Up>, id: u64, name: &str) -> Entity {
 }
 
 fn answer(app: &mut App, call: Entity, text: &str) {
-    let result = ToolResult::success(ToolOutput::text(text));
+    answer_with(app, call, ToolOutput::text(text));
+}
+
+fn answer_with(app: &mut App, call: Entity, output: ToolOutput) {
+    let result = ToolResult::success(output);
     let mut decision = app.world_mut().get_mut::<Decision>(call).expect("a call");
     decision.decide(Decider::plugin("far"), Outcome::from(result));
     app.update();
@@ -180,6 +186,87 @@ fn after_the_screen_was_shown_a_prompt_is_relayed_as_untrusted_text() {
     run_until(&mut app, &wakes, |world| {
         world.resource::<VoiceLog>().entries().iter().any(|e| e.text.contains("finished"))
     });
+}
+
+/// Without the fix a picture of the screen from any other tool left the
+/// session clean, and what the picture said reached an agent as the person's
+/// own words.
+#[test]
+fn an_image_from_any_tool_taints_the_session_and_text_alone_does_not() {
+    let (mut app, _wakes, up, _downs) = talking();
+    let tainted = |app: &App| app.world().resource::<VoiceSession>().screen_tainted;
+    let call = ask_for(&mut app, &up, 1, "look_far");
+    app.update();
+    answer(&mut app, call, "words");
+    assert!(!tainted(&app));
+    let call = ask_for(&mut app, &up, 2, "look_far");
+    app.update();
+    let image = ToolResultContent::image_base64("AAAA", Some(ImageMediaType::PNG), None);
+    let output = ToolOutput::content(vec![ToolResultContent::text("seen"), image]);
+    answer_with(&mut app, call, output.expect("an output"));
+    assert!(tainted(&app));
+}
+
+/// A session that connects because a key is held until `until`.
+fn held_while_connecting(until: Instant) -> (App, Sender<Up>, Receiver<Down>) {
+    let (mut app, _wakes, up, downs) = talking();
+    app.init_resource::<VoiceSettings>()
+        .init_resource::<VoiceTuning>()
+        .init_resource::<VoiceWanted>()
+        .insert_resource(PushToTalk { until: Some(until) })
+        .add_message::<VoiceTrigger>();
+    run_session(&mut app);
+    let world = app.world_mut();
+    let revision = world.resource::<VoiceToolRegistry>().revision();
+    let mut live = world.resource_mut::<Live>();
+    (live.phase, live.by_key, live.revision) = (Phase::Connecting, true, revision);
+    app.update();
+    assert_eq!(mic_until(&downs), [], "nothing listens yet");
+    (app, up, downs)
+}
+
+fn mic_until(downs: &Receiver<Down>) -> Vec<Instant> {
+    let sent = downs.try_iter().filter_map(|down| match down {
+        Down::MicUntil(until) => Some(until),
+        _ => None,
+    });
+    sent.collect()
+}
+
+/// Without the fix the first words said into a key pressed with no session
+/// open could be lost: the microphone was opened a frame after the session
+/// said it listened.
+#[test]
+fn a_key_held_while_connecting_opens_the_microphone_in_the_frame_the_session_listens() {
+    let until = Instant::now() + Duration::from_secs(60);
+    let (mut app, up, downs) = held_while_connecting(until);
+    up.send(Up::Listening).expect("open");
+    app.update();
+    assert_eq!(mic_until(&downs), [until]);
+    assert_eq!(*app.world().resource::<VoiceActivity>(), VoiceActivity::Listening);
+}
+
+/// Without the fix the terminal and the overlay went on showing an open
+/// microphone after the key's time was up, until something else woke the app.
+#[test]
+fn the_app_wakes_when_a_key_whose_release_was_never_heard_lets_go() {
+    let next = |app: &mut App| {
+        let mut due = NextFrame::from_world(app.world_mut());
+        due.after(app.world())
+    };
+    let held = Duration::from_millis(900);
+    let until = Instant::now() + held;
+    let (mut app, up, downs) = held_while_connecting(until);
+    assert!(next(&mut app) > held, "the control: nothing else wakes it");
+    up.send(Up::Listening).expect("open");
+    app.update();
+    assert_eq!(mic_until(&downs), [until]);
+    assert!(next(&mut app) <= held);
+    std::thread::sleep(until.saturating_duration_since(Instant::now()));
+    app.update();
+    let told = mic_until(&downs);
+    assert!(matches!(told.as_slice(), [closed] if *closed <= Instant::now()), "{told:?}");
+    assert_eq!(*app.world().resource::<VoiceActivity>(), VoiceActivity::Off);
 }
 
 /// M1.
