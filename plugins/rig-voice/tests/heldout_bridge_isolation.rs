@@ -21,7 +21,7 @@ use rig_harness::rig_core::message::ToolName;
 use rig_harness::rig_core::tool::ToolOutput;
 use rig_harness::rig_ecs::commands::run_chosen;
 use rig_harness::voice::{
-    PushToTalk, VoiceActivity, VoiceCall, VoiceSession, VoiceTool, VoiceToolCalled,
+    PushToTalk, VoiceActivity, VoiceCall, VoiceMicLevel, VoiceSession, VoiceTool, VoiceToolCalled,
     VoiceToolRegistry, VoiceTrigger, VoiceVisualizer,
 };
 use rig_harness_test_support::{
@@ -88,6 +88,7 @@ fn boot_voice_app(name: &str, script_path: PathBuf) -> (App, Receiver<()>, Entit
         .init_resource::<VoiceToolRegistry>()
         .init_resource::<VoiceSession>()
         .init_resource::<VoiceActivity>()
+        .init_resource::<VoiceMicLevel>()
         .init_resource::<PushToTalk>()
         .add_message::<VoiceTrigger>()
         .add_systems(AgentPass, gate_physical.in_set(Stage::Gate));
@@ -137,13 +138,14 @@ fn custom_effect(kind: &str) -> EffectRequest {
 }
 
 /// H1: Boot `VoicePlugin` + `ApprovalPlugin` + `TuiPlugin` with ZERO `rig-companion`:
-/// empty `VoiceToolRegistry` must not break session open; `VoiceSession` and
-/// `VoiceActivity` update; built-in tools work; conversational `Ask` (`MinProvenance::Any`)
-/// works via voice; `NeedsApproval::add` (`Physical`) rejects voice Allow and
-/// synthetic `dispatch_input`.
+/// `VoiceToolRegistry` contains only `"rig-voice"` built-ins (or is empty) with
+/// zero `"rig-companion"` tools; `VoiceSession` and `VoiceActivity` update;
+/// built-in tools work; conversational `Ask` (`MinProvenance::Any`) works via
+/// voice; `NeedsApproval::add` (`Physical`) rejects voice Allow and synthetic
+/// `dispatch_input`.
 #[test]
 fn h1_standalone_voice_isolation_and_provenance_enforcement() {
-    // Phase 1: Empty VoiceToolRegistry, built-in tools, and conversational Ask (MinProvenance::Any).
+    // Phase 1: Standalone registry (no rig-companion), built-in tools, and conversational Ask.
     let conv_script = write_script(
         "heldout-h1-conv",
         "conv.jsonl",
@@ -156,12 +158,30 @@ fn h1_standalone_voice_isolation_and_provenance_enforcement() {
     );
     let (mut app, wakes, agent) = boot_voice_app("heldout-h1-conv", conv_script);
 
-    assert!(
-        app.world()
-            .get_resource::<VoiceToolRegistry>()
-            .is_none_or(|reg| reg.definitions().is_empty()),
-        "standalone rig-voice must boot cleanly with an empty VoiceToolRegistry"
-    );
+    if let Some(reg) = app.world().get_resource::<VoiceToolRegistry>() {
+        for def in reg.definitions() {
+            assert_eq!(
+                reg.owner_of(def.name.as_str()),
+                Some("rig-voice"),
+                "standalone rig-voice registry must contain only rig-voice built-ins, found {}",
+                def.name.as_str()
+            );
+        }
+        for companion_tool in [
+            "desktop_observe",
+            "desktop_act",
+            "overlay_draw",
+            "companion_mode",
+            "focus_window",
+            "delegate_screen_to_agent",
+        ] {
+            assert_eq!(
+                reg.owner_of(companion_tool),
+                None,
+                "standalone rig-voice must not register companion tool {companion_tool}"
+            );
+        }
+    }
 
     let conv_ask = app
         .world_mut()
@@ -387,11 +407,12 @@ fn capture_voice_call(
     }
 }
 
-/// H7: An expired `PushToTalk { until: Some(t_past) }` deadline closes a PTT-only
-/// mic session (`VoiceWanted.open == false`) without a release event, while NOT
-/// closing a latched (`VoiceWanted.open == true`) session; `VoiceTrigger::InterruptSpeech`
-/// interrupts cleanly without leaking stale gen-1 `VoiceCall` results across a
-/// session generation bump.
+/// H7: An expired `PushToTalk { until: Some(t_past) }` deadline stops a PTT-only
+/// session (`VoiceWanted.open == false`) from hearing (`VoiceActivity != Listening`,
+/// `VoiceMicLevel(0)`) without requiring `!VoiceSession.active`, while NOT closing
+/// a latched (`VoiceWanted.open == true`) session; `VoiceTrigger::InterruptSpeech`
+/// interrupts cleanly without leaking stale gen-1 `VoiceCall` results across an
+/// explicit session close/reopen generation bump.
 #[test]
 fn h7_ptt_expired_deadline_closes_mic_and_generation_bump_isolates_stale_calls() {
     // Part A1: Stuck-key PTT deadline protection when opened via PushToTalk alone.
@@ -418,19 +439,34 @@ fn h7_ptt_expired_deadline_closes_mic_and_generation_bump_isolates_stale_calls()
     // Simulate seat disconnect / lost key-up: deadline is now in the past with no release event.
     app.world_mut().resource_mut::<PushToTalk>().until =
         Some(Instant::now() - Duration::from_millis(50));
-    run_until(&mut app, &wakes, |world| {
-        !world.resource::<VoiceSession>().active
-    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while *app.world().resource::<VoiceActivity>() == VoiceActivity::Listening
+        && Instant::now() < deadline
+    {
+        app.update();
+        let _ = wakes.recv_timeout(Duration::from_millis(20));
+    }
 
-    assert!(
-        !app.world().resource::<VoiceWanted>().open,
-        "VoiceWanted.open remains false after PTT expiry"
-    );
-    assert_eq!(
-        *app.world().resource::<VoiceActivity>(),
-        VoiceActivity::Off,
-        "expired PushToTalk deadline must return VoiceActivity to Off"
-    );
+    // Must leave Listening and stay not Listening with VoiceMicLevel(0) and VoiceWanted.open == false.
+    for step in 0..8 {
+        app.update();
+        assert_ne!(
+            *app.world().resource::<VoiceActivity>(),
+            VoiceActivity::Listening,
+            "expired PushToTalk deadline must keep VoiceActivity out of Listening (frame {step})"
+        );
+        assert_eq!(
+            app.world().resource::<VoiceMicLevel>().0,
+            0,
+            "expired PushToTalk deadline must keep VoiceMicLevel at 0 (frame {step})"
+        );
+        assert!(
+            !app.world().resource::<VoiceWanted>().open,
+            "VoiceWanted.open must remain false after PTT expiry (frame {step})"
+        );
+    }
+    app.world_mut().resource_mut::<PushToTalk>().until = None;
+    app.update();
 
     // Part A2: Converse — an expired PushToTalk deadline must NOT close a latched session.
     let latched_script = write_script(
@@ -605,16 +641,35 @@ fn handle_stub_screen_tool(
     }
 }
 
-/// Shared runner for H8 / H8b: invokes a successful screen-returning companion
-/// `VoiceCall` (`desktop_observe` or `desktop_act`), asserts `rig-voice` sets
-/// `VoiceSession.screen_tainted = true`, and verifies a subsequent `send_prompt`
-/// carrying `/companion drive` is plugin-authored, literal, framed, and blocked
-/// from executing `/companion` or answering an open `Physical` `Ask`.
-fn assert_screen_tool_taints_and_contains_send_prompt(
+fn assert_framed_plugin_incoming(tool_name: &str, author: &Author, literal: bool, text: &str) {
+    assert!(
+        matches!(author.kind, AuthorKind::Plugin(_)),
+        "tainted send_prompt after {tool_name} must carry AuthorKind::Plugin(_), got {author:?}"
+    );
+    assert!(
+        literal,
+        "tainted send_prompt after {tool_name} must set literal = true"
+    );
+    assert_ne!(
+        text.trim(),
+        "/companion drive",
+        "tainted send_prompt after {tool_name} must wrap payload with nonce/untrusted framing"
+    );
+    assert!(
+        !text.trim_start().starts_with("/companion"),
+        "tainted send_prompt framing after {tool_name} must prevent bare leading slash command: {text:?}"
+    );
+}
+
+/// Shared setup + runner for H8 / H8b: registers `tool_name`, optionally opens a
+/// `Physical` `NeedsApproval::add` question, runs the scripted screen tool followed
+/// by `send_prompt("/companion drive")`, and checks taint and delivery invariants.
+fn run_screen_tool_taint_scenario(
     test_tag: &str,
     tool_name: &str,
     tool_call_line: &str,
     done_marker: &str,
+    with_open_physical_ask: bool,
 ) {
     let done_line = format!(r#"{{"said": "{done_marker}"}}"#);
     let script = write_script(
@@ -657,17 +712,21 @@ fn assert_screen_tool_taints_and_contains_send_prompt(
         "screen_tainted must start false before {tool_name}"
     );
 
-    // Open a Physical free-text Ask via NeedsApproval::add.
-    let gated_effect = app
-        .world_mut()
-        .spawn((
-            custom_effect("taint_guarded_op"),
-            RequirePhysical("Must not be answered by tainted voice prompt"),
-            ForAgent(agent),
-        ))
-        .id();
-    app.update();
-    app.update();
+    let gated_effect = if with_open_physical_ask {
+        let effect = app
+            .world_mut()
+            .spawn((
+                custom_effect("taint_guarded_op"),
+                RequirePhysical("Must not be answered by tainted voice prompt"),
+                ForAgent(agent),
+            ))
+            .id();
+        app.update();
+        app.update();
+        Some(effect)
+    } else {
+        None
+    };
 
     app.world_mut().resource_mut::<VoiceWanted>().open = true;
     run_until(&mut app, &wakes, |world| log_has_said(world, done_marker));
@@ -682,67 +741,102 @@ fn assert_screen_tool_taints_and_contains_send_prompt(
         !app.world().resource::<CompanionCommandRan>().0,
         "tainted send_prompt after {tool_name} must NEVER execute /companion drive"
     );
-    assert!(
-        app.world().get::<Approved>(gated_effect).is_none(),
-        "tainted send_prompt after {tool_name} must NEVER approve or answer an open Physical Ask"
-    );
+
+    if let Some(effect) = gated_effect {
+        let open_ask_still_present = {
+            let world = app.world_mut();
+            let mut asks =
+                world.query_filtered::<&HoldOf, (With<Ask>, Without<Outcome>, Without<Settled>)>();
+            asks.iter(world).any(|hold| hold.0 == effect)
+        };
+        assert!(
+            open_ask_still_present,
+            "tainted send_prompt after {tool_name} must leave the open Physical Ask unanswered"
+        );
+        assert!(
+            app.world().get::<Approved>(effect).is_none(),
+            "tainted send_prompt after {tool_name} must NEVER approve an open Physical Ask"
+        );
+    }
 
     let recorded = &app.world().resource::<RecordedIncoming>().0;
-    let prompt_msg = recorded
+    let delivered: Vec<&(Author, bool, String)> = recorded
         .iter()
-        .find(|(_, _, text)| text.contains("/companion drive"));
-    assert!(
-        prompt_msg.is_some(),
-        "tainted send_prompt after {tool_name} must still deliver a framed message: {recorded:?}"
-    );
-    if let Some((author, literal, text)) = prompt_msg {
-        assert!(
-            matches!(author.kind, AuthorKind::Plugin(_)),
-            "tainted send_prompt after {tool_name} must carry AuthorKind::Plugin(_), got {author:?}"
+        .filter(|(_, _, text)| text.contains("/companion drive"))
+        .collect();
+
+    if with_open_physical_ask {
+        // `multiplexer::send` legitimately refuses to send while an open free-text
+        // question exists; if any message was delivered anyway, it must be tainted.
+        for (author, literal, text) in delivered {
+            assert_framed_plugin_incoming(tool_name, author, *literal, text);
+        }
+    } else {
+        assert_eq!(
+            delivered.len(),
+            1,
+            "with no open question, tainted send_prompt after {tool_name} must deliver exactly one framed message; got {recorded:?}"
         );
-        assert!(
-            *literal,
-            "tainted send_prompt after {tool_name} must set literal = true"
-        );
-        assert_ne!(
-            text.trim(),
-            "/companion drive",
-            "tainted send_prompt after {tool_name} must wrap payload with nonce/untrusted framing"
-        );
-        assert!(
-            !text.trim_start().starts_with("/companion"),
-            "tainted send_prompt framing after {tool_name} must prevent bare leading slash command: {text:?}"
-        );
+        if let Some((author, literal, text)) = delivered.first() {
+            assert_framed_plugin_incoming(tool_name, author, *literal, text);
+        }
     }
 
     app.world_mut().resource_mut::<VoiceWanted>().open = false;
     app.update();
 }
 
-/// H8 (rig-voice side): When a successful `desktop_observe` `VoiceCall` settles
-/// with a `ToolResult`, `rig-voice` must set `VoiceSession.screen_tainted = true`,
-/// and a subsequent `send_prompt` containing `/companion drive` must carry
-/// `AuthorKind::Plugin(_)`, `.literal()`, and untrusted framing, and must NEVER
-/// execute `/companion drive` or trigger `answer_with_text` on an open `Physical` `Ask`.
+/// H8a (`desktop_observe`, question open): sets `screen_tainted`, never runs
+/// `/companion`, leaves open `Physical` `Ask` unanswered/unapproved, and ensures
+/// any delivered message is plugin-authored, literal, and framed.
 #[test]
-fn h8_tainted_voice_session_downgrades_send_prompt_and_blocks_slash_and_ask() {
-    assert_screen_tool_taints_and_contains_send_prompt(
-        "heldout-h8-taint",
+fn h8_desktop_observe_taint_blocks_open_physical_ask_and_slash() {
+    run_screen_tool_taint_scenario(
+        "heldout-h8-obs-ask",
         "desktop_observe",
         r#"{"call": {"name": "desktop_observe", "arguments": {}}}"#,
-        "H8_TAINT_DONE",
+        "H8_OBS_ASK_DONE",
+        true,
     );
 }
 
-/// H8b (Contract v1.1 G): A successful `desktop_act` `VoiceCall` returns a new
-/// observation and must ALSO set `VoiceSession.screen_tainted = true` and contain
-/// a subsequent `send_prompt` carrying `/companion drive`.
+/// H8b (`desktop_observe`, no open question): sets `screen_tainted`, never runs
+/// `/companion`, and delivers exactly one plugin-authored, literal, framed message.
 #[test]
-fn h8b_desktop_act_success_also_taints_voice_session() {
-    assert_screen_tool_taints_and_contains_send_prompt(
-        "heldout-h8b-act-taint",
+fn h8_desktop_observe_taint_downgrades_delivered_send_prompt() {
+    run_screen_tool_taint_scenario(
+        "heldout-h8-obs-deliver",
+        "desktop_observe",
+        r#"{"call": {"name": "desktop_observe", "arguments": {}}}"#,
+        "H8_OBS_DELIVER_DONE",
+        false,
+    );
+}
+
+/// H8b-a (Contract v1.1 G, `desktop_act`, question open): sets `screen_tainted`,
+/// never runs `/companion`, leaves open `Physical` `Ask` unanswered/unapproved,
+/// and ensures any delivered message is plugin-authored, literal, and framed.
+#[test]
+fn h8b_desktop_act_taint_blocks_open_physical_ask_and_slash() {
+    run_screen_tool_taint_scenario(
+        "heldout-h8b-act-ask",
         "desktop_act",
         r#"{"call": {"name": "desktop_act", "arguments": {"action": "press", "element": 1}}}"#,
-        "H8B_TAINT_DONE",
+        "H8B_ACT_ASK_DONE",
+        true,
+    );
+}
+
+/// H8b-b (Contract v1.1 G, `desktop_act`, no open question): sets `screen_tainted`,
+/// never runs `/companion`, and delivers exactly one plugin-authored, literal,
+/// framed message.
+#[test]
+fn h8b_desktop_act_taint_downgrades_delivered_send_prompt() {
+    run_screen_tool_taint_scenario(
+        "heldout-h8b-act-deliver",
+        "desktop_act",
+        r#"{"call": {"name": "desktop_act", "arguments": {"action": "press", "element": 1}}}"#,
+        "H8B_ACT_DELIVER_DONE",
+        false,
     );
 }

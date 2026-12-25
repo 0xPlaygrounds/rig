@@ -126,27 +126,22 @@ fn h9_withdrawn_call_reaches_the_holder_and_frees_the_note() {
         let wait_deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < wait_deadline {
             let mut drained = false;
-            loop {
-                match handle.up.try_recv() {
-                    Ok(event) => {
-                        drained = true;
-                        match &event {
-                            Up::Call { id, name, .. } if name == "desktop_observe" => {
-                                call_id = Some(*id);
-                            }
-                            Up::CallCancelled { id } => {
-                                cancelled_id = Some(*id);
-                            }
-                            Up::Ended(_) => {
-                                seen.push(event);
-                                break;
-                            }
-                            _ => {}
-                        }
-                        seen.push(event);
+            while let Ok(event) = handle.up.try_recv() {
+                drained = true;
+                match &event {
+                    Up::Call { id, name, .. } if name == "desktop_observe" => {
+                        call_id = Some(*id);
                     }
-                    Err(_) => break,
+                    Up::CallCancelled { id } => {
+                        cancelled_id = Some(*id);
+                    }
+                    Up::Ended(_) => {
+                        seen.push(event);
+                        break;
+                    }
+                    _ => {}
                 }
+                seen.push(event);
             }
             if call_id.is_some() && cancelled_id.is_some() {
                 break;
