@@ -4,7 +4,11 @@
 
 use bevy_ecs::prelude::*;
 
-/// On the agent that works on the user's desktop. `/desktop <task>` gives it
+/// The command that gives the user's desktop operator work: `/operate <task>`.
+/// `/desktop` is the hidden desktops' own.
+pub const OPERATE: &str = "operate";
+
+/// On the agent that works on the user's desktop. `/operate <task>` gives it
 /// work. It has no number: the user speaks of the desktop, not of an agent.
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct DesktopOperator;

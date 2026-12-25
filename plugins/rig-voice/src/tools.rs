@@ -1,6 +1,7 @@
 //! The live model's tools: what each is, and what it does in rig.
 
 use crate::roster;
+use rig_harness::desktop::OPERATE;
 use rig_harness::pick::Picker;
 use rig_harness::prelude::*;
 use rig_harness::rig_core::completion::ToolDefinition;
@@ -249,7 +250,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
 /// The tools this session has: `desktop` only beside a plugin that has the command.
 pub fn offered(world: &mut World) -> Vec<ToolDefinition> {
     let mut commands = world.query_filtered::<&Name, With<SlashCommand>>();
-    let desktop = commands.iter(world).any(|name| name.as_str() == "/desktop");
+    let desktop = commands.iter(world).any(|name| name.as_str().strip_prefix('/') == Some(OPERATE));
     let mut tools = definitions();
     tools.retain(|tool| desktop || tool.name.as_str() != "desktop");
     tools
@@ -507,7 +508,7 @@ fn act(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> Strin
             "Stopped the agent's work. Rig is still open.".to_owned()
         }
         "desktop" => {
-            let line = format!("desktop {}", text("task").trim());
+            let line = format!("{OPERATE} {}", text("task").trim());
             act(world, agent, "run_command", &json!({"line": line}))
         }
         "run_command" => {

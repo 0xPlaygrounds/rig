@@ -1216,19 +1216,19 @@ fn physical_input_between_actions_stops_active_drive_turn() {
     assert_eq!(desk.asks().len(), 1);
 }
 
-/// `/desktop` makes one operator on its own model with the desktop's tools and no others, and the
+/// `/operate` makes one operator on its own model with the desktop's tools and no others, and the
 /// next task goes to the same one.
 #[test]
 fn the_desktop_operator_has_a_fast_model_and_only_the_desktops_tools() {
     use rig_harness::desktop::DesktopOperator;
     use rig_harness_test_support::scripted_models;
 
-    let mut desk = desk("[desktop]\nmodel = \"test/fast\"", Takeover::Evdev);
+    let mut desk = desk("[operator]\nmodel = \"test/fast\"", Takeover::Evdev);
     let model = rig_harness::rig_core::Model::from_stream_turns([reply("Opened it."), reply("Closed it.")]);
     desk.app.insert_resource(scripted_models([("test/fast", &model)]));
     let agent = desk.agent;
     let ask = |desk: &mut Desk, task: &str| {
-        let line = format!("desktop {task}");
+        let line = format!("operate {task}");
         desk.app.world_mut().trigger(RunCommand::new(agent, line));
     };
     let operators = |desk: &mut Desk| {
@@ -1263,13 +1263,13 @@ fn the_operator_drives_on_the_persons_task_when_the_settings_say_so() {
     use rig_harness::desktop::DesktopOperator;
     use rig_harness_test_support::scripted_models;
 
-    let mut desk = desk("[companion]\nmode = \"drive\"\n[desktop]\nmodel = \"test/fast\"", Takeover::ShortcutOnly);
+    let mut desk = desk("[companion]\nmode = \"drive\"\n[operator]\nmodel = \"test/fast\"", Takeover::ShortcutOnly);
     let model = Model::from_stream_turns([reply("One."), reply("Two.")]);
     desk.app.insert_resource(scripted_models([("test/fast", &model)]));
     let agent = desk.agent;
     assert_eq!(desk.mode(), Mode::Background);
     for _ in 0..2 {
-        desk.app.world_mut().trigger(RunCommand::new(agent, "desktop scroll down"));
+        desk.app.world_mut().trigger(RunCommand::new(agent, "operate scroll down"));
         desk.until(|desk| desk.mode() == Mode::Drive);
         let world = desk.app.world_mut();
         let operator = world.query_filtered::<Entity, With<DesktopOperator>>().single(world).unwrap();

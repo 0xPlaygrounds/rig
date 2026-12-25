@@ -55,7 +55,7 @@ fn a_desktop_task_goes_to_the_operator_and_its_end_is_told() -> Result<(), Strin
     };
     assert!(!offered(&mut app));
     app.init_resource::<Tasks>().add_command(
-        "desktop",
+        rig_harness::desktop::OPERATE,
         "for the test",
         |In(args): In<CommandArgs>, mut tasks: ResMut<Tasks>| tasks.0.push(args.args),
     );

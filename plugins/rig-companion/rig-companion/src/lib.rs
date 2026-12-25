@@ -35,7 +35,7 @@ pub use args::{ActArgs, DrawArgs, ModeArgs, ObserveArgs};
 pub use go::{GoArgs, Place};
 pub use host::{Host, Launch, Program};
 pub use mode::{Companion, SavedMode};
-pub use operator::DesktopSettings;
+pub use operator::OperatorSettings;
 pub use settings::{CompanionSettings, PrivacySettings};
 pub use systems::{
     CompanionElideSystems, CompanionGateSystems, CompanionGuardSystems, elide_screenshots,
@@ -56,8 +56,8 @@ pub const ACT_TOOL: &str = "desktop_act";
 /// Goes to a workspace, an application, a link or a folder.
 pub const GO_TOOL: &str = "desktop_go";
 
-/// The companion: `[companion]`, `[desktop]` and `[privacy]` in `settings.toml`, `/companion`,
-/// `/desktop`, and the `companion_mode`, `screen_observe`, `overlay_draw`, `desktop_act` and
+/// The companion: `[companion]`, `[operator]` and `[privacy]` in `settings.toml`, `/companion`,
+/// `/operate`, and the `companion_mode`, `screen_observe`, `overlay_draw`, `desktop_act` and
 /// `desktop_go` tools.
 #[derive(Default)]
 pub struct CompanionPlugin;

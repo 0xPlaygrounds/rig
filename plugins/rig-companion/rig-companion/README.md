@@ -44,12 +44,12 @@ open the agent draws, says and moves nothing on the overlay.
 
 ## Speaking to it
 
-`/desktop <task>` has the desktop operator do something on your screen: an agent of its own, on a
+`/operate <task>` has the desktop operator do something on your screen: an agent of its own, on a
 fast model, with the desktop's tools and no others. The next task goes to the same one, a task given
-while it works corrects it, and `/desktop stop` ends it.
+while it works corrects it, and `/operate stop` ends it.
 
 ```toml
-[desktop]
+[operator]
 model = "chatgpt/gpt-6.2-sol"  # left out, the main agent's
 effort = "low"
 ```
