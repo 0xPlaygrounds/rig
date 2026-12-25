@@ -14,39 +14,37 @@ use crate::test_support::{
     prompt_text, prompt_with_effort, reply_for, sent,
 };
 
-struct Plain {
+#[derive(Clone, Copy, Default)]
+struct Plain<const CUMULATIVE: bool = false> {
     dynamic_effort: bool,
-    cumulative_usage: bool,
     steers: Option<bool>,
 }
 
 impl Plain {
-    const fn basic() -> Self {
-        Self {
-            dynamic_effort: false,
-            cumulative_usage: false,
-            steers: None,
-        }
+    fn basic() -> Self {
+        Self::default()
+    }
+
+    fn cumulative() -> Plain<true> {
+        Plain::default()
     }
 }
 
-impl Agent for Plain {
-    fn name(&self) -> &'static str {
-        "plain"
-    }
+impl<const CUMULATIVE: bool> Agent for Plain<CUMULATIVE> {
+    const NAME: &'static str = "plain";
+    const LOGIN_HINT: &'static str = "plain login";
+    const CUMULATIVE_USAGE: bool = CUMULATIVE;
+
     fn prepare(&self, _: &mut Command, _: &Opening) -> Result<(), String> {
         Ok(())
     }
-    fn session_meta(&self, _: &Value, _: &str) -> Option<Value> {
-        None
+    fn session_meta(&self, system: &str) -> Value {
+        json!({ "system": system })
     }
     fn sign_in(&self, _: &Value) -> Option<String> {
         Some("cached".to_owned())
     }
-    fn login_hint(&self) -> &'static str {
-        "plain login"
-    }
-    fn note(&self, _: Option<&std::path::Path>) -> String {
+    fn model_note(&self, _: Option<&std::path::Path>) -> String {
         String::new()
     }
     fn is_rig_tool(&self, tool_call: &Value, _: Option<&str>) -> bool {
@@ -54,9 +52,6 @@ impl Agent for Plain {
     }
     fn effort_value(&self, effort: Effort) -> Option<&'static str> {
         self.dynamic_effort.then(|| effort.as_str())
-    }
-    fn cumulative_usage(&self) -> bool {
-        self.cumulative_usage
     }
     fn steer(&self, _: &Value, session: &str, _: &[Part]) -> Option<Steering> {
         Some(match self.steers? {
@@ -106,7 +101,7 @@ fn usage_events(events: &[Event]) -> Vec<Usage> {
 /// Runs `prompts` against a scripted ACP duplex responder. Returning `None`
 /// falls back to default ACP responses (`session/new` -> `s1`, requests -> `{}`).
 async fn run_acp(
-    agent: Arc<dyn Agent>,
+    agent: impl Agent,
     system: &str,
     prompts: Vec<Prompt>,
     responder: impl FnMut(Option<&str>, &Value) -> Option<Vec<Value>> + Send + 'static,
@@ -124,7 +119,7 @@ async fn run_acp(
 }
 
 async fn run_acp_on(
-    agent: Arc<dyn Agent>,
+    agent: impl Agent,
     system: &str,
     resume: Option<&str>,
     prompts: Vec<Prompt>,
@@ -180,7 +175,7 @@ async fn conversation() -> (Vec<Event>, Vec<Value>) {
     let mut signed_in = false;
     let mut asked = 100u64;
     run_acp(
-        Arc::new(Plain::basic()),
+        Plain::basic(),
         "Be brief.",
         vec![prompt_text("one"), prompt_text("two")],
         move |method, id| match method {
@@ -274,10 +269,14 @@ async fn the_session_opens_signed_in_with_rig_s_server_and_the_model() {
     );
     assert_eq!(
         first_ptr(&received, "session/new", "/params"),
-        Some(&json!({ "cwd": "/work", "mcpServers": [{
-            "type": "http", "name": "rig", "url": "http://127.0.0.1:1/mcp",
-            "headers": [{ "name": "Authorization", "value": "Bearer secret" }],
-        }] })),
+        Some(&json!({
+            "cwd": "/work",
+            "mcpServers": [{
+                "type": "http", "name": "rig", "url": "http://127.0.0.1:1/mcp",
+                "headers": [{ "name": "Authorization", "value": "Bearer secret" }],
+            }],
+            "_meta": { "system": "Be brief." },
+        })),
     );
     assert_eq!(
         first_ptr(&received, "initialize", "/params/clientCapabilities"),
@@ -293,7 +292,7 @@ async fn the_session_opens_signed_in_with_rig_s_server_and_the_model() {
 
 #[tokio::test]
 async fn a_request_sharing_the_open_id_is_not_the_answer() {
-    let (events, received) = run_acp(Arc::new(Plain::basic()), "", Vec::new(), |method, id| {
+    let (events, received) = run_acp(Plain::basic(), "", Vec::new(), |method, id| {
         (method == Some("session/new")).then(|| {
             vec![
                 json!({ "id": id, "method": "fs/read_text_file" }),
@@ -312,10 +311,27 @@ async fn a_request_sharing_the_open_id_is_not_the_answer() {
     assert_eq!(refusal.and_then(|msg| msg.get("id")), open_id);
 }
 
+#[test]
+fn only_grok_overrides_the_system_prompt_in_session_metadata() {
+    assert_eq!(
+        crate::grok::Grok.session_meta("Be brief."),
+        json!({ "systemPromptOverride": "Be brief." })
+    );
+    assert_eq!(
+        crate::antigravity::Antigravity.session_meta("Be brief."),
+        json!({})
+    );
+    assert_eq!(crate::copilot::Copilot.session_meta("Be brief."), json!({}));
+}
+
 #[tokio::test]
-async fn the_system_prompt_opens_the_first_prompt_only() {
+async fn the_system_prompt_goes_in_session_metadata_not_in_user_messages() {
     let (_, received) = conversation().await;
 
+    assert_eq!(
+        first_ptr(&received, "session/new", "/params/_meta/system"),
+        Some(&json!("Be brief."))
+    );
     let prompts: Vec<Value> = sent(&received, "session/prompt")
         .into_iter()
         .filter_map(|prompt| prompt.pointer("/params/prompt").cloned())
@@ -323,10 +339,7 @@ async fn the_system_prompt_opens_the_first_prompt_only() {
     assert_eq!(
         prompts,
         vec![
-            json!([
-                { "type": "text", "text": "<instructions>\nBe brief.\n</instructions>\n" },
-                { "type": "text", "text": "one" },
-            ]),
+            json!([{ "type": "text", "text": "one" }]),
             json!([{ "type": "text", "text": "two" }]),
         ],
     );
@@ -359,7 +372,7 @@ async fn usage_update_session_window_and_max_tokens_are_emitted_cleanly() {
         )
     };
     let (events, _) = run_acp(
-        Arc::new(Plain::basic()),
+        Plain::basic(),
         "",
         vec![prompt_text("go")],
         move |method, id| match method {
@@ -417,10 +430,10 @@ async fn usage_update_session_window_and_max_tokens_are_emitted_cleanly() {
 #[tokio::test]
 async fn acp_updates_reasoning_effort_mid_session_and_restores_default() {
     let (_, received) = run_acp(
-        Arc::new(Plain {
+        Plain {
             dynamic_effort: true,
             ..Plain::basic()
-        }),
+        },
         "",
         vec![
             prompt_with_effort("first", None),
@@ -457,10 +470,7 @@ async fn cumulative_usage_agent_emits_per_turn_deltas_and_handles_resets() {
         json!({ "inputTokens": 22139, "outputTokens": 76, "cachedReadTokens": 17982, "cachedWriteTokens": 4145 }),
     ];
     let (events, _) = run_acp(
-        Arc::new(Plain {
-            cumulative_usage: true,
-            ..Plain::basic()
-        }),
+        Plain::cumulative(),
         "",
         vec![prompt_text("one"), prompt_text("two"), prompt_text("three")],
         move |method, id| {
@@ -503,10 +513,10 @@ async fn steered(takes_over: bool) -> (Vec<Event>, Vec<Value>, Option<Result<(),
         end_turn(id, Some(json!({ "inputTokens": input, "outputTokens": 1 })))
     };
     let (events, received) = run_acp_on(
-        Arc::new(Plain {
+        Plain {
             steers: Some(takes_over),
             ..Plain::basic()
-        }),
+        },
         "",
         None,
         vec![prompt_text("one")],
@@ -582,7 +592,7 @@ async fn a_saved_session_is_resumed_or_loaded_and_what_it_reports_again_is_no_an
         ),
     ] {
         let (events, received) = run_acp_on(
-            Arc::new(Plain::basic()),
+            Plain::basic(),
             "Be brief.",
             Some("s9"),
             vec![prompt_text("two")],
@@ -619,6 +629,11 @@ async fn a_saved_session_is_resumed_or_loaded_and_what_it_reports_again_is_no_an
             Some(&json!("s9")),
             "{opens}"
         );
+        assert_eq!(
+            first_ptr(&received, opens, "/params/_meta/system"),
+            Some(&json!("Be brief.")),
+            "{opens}"
+        );
         assert!(sent(&received, "session/new").is_empty());
         assert_eq!(
             first_ptr(&received, "session/prompt", "/params/prompt"),
@@ -631,7 +646,7 @@ async fn run_stopped(prompts: &[&str], stop_ids: &'static [u64]) -> (Vec<Event>,
     let (stops, stopped) = mpsc::unbounded_channel();
     let mut first = Value::Null;
     run_acp_on(
-        Arc::new(Plain::basic()),
+        Plain::basic(),
         "",
         None,
         prompts.iter().copied().map(prompt_text).collect(),
@@ -684,10 +699,7 @@ async fn a_cumulative_counter_left_out_of_one_result_keeps_its_total() {
         json!({ "inputTokens": 1000, "outputTokens": 200, "cachedReadTokens": 800 }),
     ];
     let (events, _) = run_acp(
-        Arc::new(Plain {
-            cumulative_usage: true,
-            ..Plain::basic()
-        }),
+        Plain::cumulative(),
         "",
         vec![prompt_text("one"), prompt_text("two"), prompt_text("three")],
         move |method, id| {
@@ -769,7 +781,7 @@ fn an_error_response_is_rejected_credentials_only_when_it_asks_for_a_sign_in() {
 
 async fn assert_signed_out(init: Value, allow_auth: bool) {
     let (events, _) = run_acp(
-        Arc::new(Plain::basic()),
+        Plain::basic(),
         "",
         vec![prompt_text("one")],
         move |method, id| match method {

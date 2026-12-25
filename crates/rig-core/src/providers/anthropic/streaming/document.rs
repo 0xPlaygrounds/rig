@@ -114,8 +114,6 @@ impl Message {
     }
 }
 
-impl crate::wire::document::Serves<crate::operation::Completion> for Message {}
-
 impl Reassemble<MessagesEvent> for Message {
     fn absorb(&mut self, event: &MessagesEvent) {
         match event.kind() {

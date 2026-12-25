@@ -4,14 +4,15 @@ use std::task::Waker;
 use std::time::Duration;
 
 use rig_core::kit::Manual;
+use rig_core::session::Clock;
 use rig_core::wasm_compat::WasmBoxedFuture;
 
 use super::*;
-use crate::native::peer::{Peer, Time};
+use crate::native::peer::Peer;
 use crate::native::stack::tests::answered;
 
 /// The read track of a connection that answered an offer, on `time`.
-fn track(time: impl Time + 'static) -> Subscribe {
+fn track(time: impl Clock + 'static) -> Subscribe {
     let (stack, ..) = answered();
     Subscribe::new(Shared::new(Peer::new(Box::new(time), |_| stack)))
 }
@@ -21,7 +22,7 @@ fn track(time: impl Time + 'static) -> Subscribe {
 #[derive(Clone, Default)]
 struct Last(Arc<AtomicBool>);
 
-impl Time for Last {
+impl Clock for Last {
     fn now(&self) -> Duration {
         match self.0.load(Relaxed) {
             true => Duration::MAX,
@@ -29,7 +30,7 @@ impl Time for Last {
         }
     }
 
-    fn wait(&self, _: Duration) -> WasmBoxedFuture<'static, ()> {
+    fn wait_until(&self, _: Duration) -> WasmBoxedFuture<'static, ()> {
         Box::pin(std::future::pending())
     }
 }

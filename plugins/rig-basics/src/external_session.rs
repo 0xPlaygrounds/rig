@@ -54,17 +54,17 @@ impl SessionLink {
 }
 
 /// Where a step of [`SessionPlan`] stands.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanStatus {
     /// Not started yet.
     #[default]
     Pending,
-    /// Currently being worked on.
+    /// Currently in progress.
     InProgress,
-    /// Finished.
+    /// Completed.
     Completed,
-    /// Dropped or stopped before finishing.
+    /// Dropped or no longer applicable.
     Canceled,
 }
 

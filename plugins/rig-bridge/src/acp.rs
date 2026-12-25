@@ -8,7 +8,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 
 use rig_harness::rig_core::completion::{Effort, Usage};
 use rig_harness::rig_core::error::ErrorReport;
@@ -34,17 +33,43 @@ pub(crate) const SERVER: &str = "rig";
 const AUTH_REQUIRED: i64 = -32000;
 
 /// What one ACP agent needs that the protocol does not say.
-pub(crate) trait Agent: Send + Sync + 'static {
+pub(crate) trait Agent: Copy + Send + Sync + 'static {
     /// The agent's name, for messages.
-    fn name(&self) -> &'static str;
+    const NAME: &'static str;
+
+    /// What a person runs to sign in.
+    const LOGIN_HINT: &'static str;
+
+    /// Whether the agent offers its model a tool added while it runs.
+    const RELISTS: bool = true;
+
+    /// Whether a session the agent saved offers its model the tools a new
+    /// process is given, as [`Harness::retools_saved`] says.
+    const RETOOLS_SAVED: bool = true;
+
+    /// Whether `session/new` names Rig's MCP server. An agent that is told
+    /// of it another way, in [`prepare`](Self::prepare), says no.
+    const SERVES_IN_SESSION: bool = true;
+
+    /// Whether a prompt result's input counter leaves out the tokens read
+    /// from and written to the cache.
+    const INPUT_LEAVES_OUT_CACHE: bool = false;
+
+    /// Whether `session/prompt`'s `result.usage` is cumulative across the
+    /// whole session instead of reset for each prompt turn.
+    const CUMULATIVE_USAGE: bool = false;
+
+    /// Maximum byte size of the first prompt sent to open a new session, when
+    /// the agent silently truncates single prompts past a ceiling below the
+    /// model's context window.
+    const MAX_OPENING_BYTES: Option<usize> = None;
 
     /// Adds the arguments, environment and files that start the program as
     /// an ACP agent with nothing of its own turned on.
     fn prepare(&self, command: &mut Command, opening: &Opening) -> Result<(), String>;
 
-    /// The `_meta` of `session/new`, where an agent takes a system prompt.
-    /// `None` when it takes none there: the first prompt then opens with it.
-    fn session_meta(&self, initialized: &Value, system: &str) -> Option<Value>;
+    /// Session metadata, empty when the program takes the system prompt by file.
+    fn session_meta(&self, system: &str) -> Value;
 
     /// The requests that choose the model and effort once the session is
     /// open, as method and parameters. `opened` is the `session/new` result.
@@ -64,27 +89,13 @@ pub(crate) trait Agent: Send + Sync + 'static {
     }
 
     /// What the model is told about the agent, after Rig's system prompt.
-    fn note(&self, project: Option<&Path>) -> String;
-
-    /// Whether the agent offers its model a tool added while it runs.
-    fn relists(&self) -> bool {
-        true
-    }
-
-    /// Whether a session the agent saved offers its model the tools a new
-    /// process is given, as [`Harness::retools_saved`] says.
-    fn retools_saved(&self) -> bool {
-        true
-    }
+    fn model_note(&self, project: Option<&Path>) -> String;
 
     /// Wire value for ACP `session/set_config_option` (`reasoning_effort`)
     /// when this agent supports live in-session effort updates.
     fn effort_value(&self, _effort: Effort) -> Option<&'static str> {
         None
     }
-
-    /// What a person runs to sign in.
-    fn login_hint(&self) -> &'static str;
 
     /// Whether the tool call a permission request describes is a call of
     /// one of Rig's tools, given any `title` previously announced for the
@@ -98,28 +109,10 @@ pub(crate) trait Agent: Send + Sync + 'static {
         true
     }
 
-    /// Whether `session/new` names Rig's MCP server. An agent that is told
-    /// of it another way, in [`prepare`](Self::prepare), says no.
-    fn serves_in_session(&self) -> bool {
-        true
-    }
-
     /// Checks, once the session is open, that the agent runs as
     /// [`prepare`](Self::prepare) set it up.
     fn opened(&self, _opening: &Opening) -> Result<(), String> {
         Ok(())
-    }
-
-    /// Whether a prompt result's input counter leaves out the tokens read
-    /// from and written to the cache.
-    fn input_leaves_out_cache(&self) -> bool {
-        false
-    }
-
-    /// Whether `session/prompt`'s `result.usage` is cumulative across the
-    /// whole session instead of reset for each prompt turn.
-    fn cumulative_usage(&self) -> bool {
-        false
     }
 
     /// The `_meta` of `initialize`, for an agent that reads one.
@@ -159,13 +152,6 @@ pub(crate) trait Agent: Send + Sync + 'static {
     fn steered(&self, _result: &Value) -> bool {
         true
     }
-
-    /// Maximum byte size of the first prompt sent to open a new session, when
-    /// the agent silently truncates single prompts past a ceiling below the
-    /// model's context window.
-    fn opening_prompt_bytes(&self) -> Option<usize> {
-        None
-    }
 }
 
 /// How an agent takes a user message for the prompt it is answering.
@@ -178,24 +164,21 @@ pub(crate) enum Steering {
     Prompt,
 }
 
-/// An [`Agent`] as a harness.
-pub(crate) struct Acp<A>(pub Arc<A>);
-
-impl<A: Agent> Harness for Acp<A> {
+impl<A: Agent> Harness for A {
     fn note(&self, project: Option<&Path>) -> String {
-        self.0.note(project)
+        self.model_note(project)
     }
 
     fn retools_saved(&self) -> bool {
-        self.0.retools_saved()
+        A::RETOOLS_SAVED
     }
 
     fn changes_effort(&self) -> bool {
-        self.0.effort_value(Effort::High).is_some()
+        self.effort_value(Effort::High).is_some()
     }
 
     fn opening_prompt_bytes(&self) -> Option<usize> {
-        self.0.opening_prompt_bytes()
+        A::MAX_OPENING_BYTES
     }
 
     fn start(&self, launch: Launch<'_>) -> Result<Running, String> {
@@ -217,10 +200,10 @@ impl<A: Agent> Harness for Acp<A> {
                 .collect(),
         };
         command.current_dir(dir);
-        self.0.prepare(&mut command, &opening)?;
-        let agent = self.0.clone();
-        let tools = ToolChannel::mcp(entry, calls, agent.relists());
-        spawn_driver(Some(agent.name()), command, tools, |ends| async move {
+        self.prepare(&mut command, &opening)?;
+        let agent = *self;
+        let tools = ToolChannel::mcp(entry, calls, A::RELISTS);
+        spawn_driver(Some(A::NAME), command, tools, |ends| async move {
             let mut wire = Wire::new(ends.stdout, ends.stdin, ends.events, Peer::new(agent));
             converse(&mut wire, opening, ends.controls).await
         })
@@ -264,8 +247,8 @@ impl Opening {
 }
 
 /// The ACP session state needed to interpret requests and notifications.
-pub(crate) struct Peer {
-    agent: Arc<dyn Agent>,
+struct Peer<A> {
+    agent: A,
     /// The client's name for the prompt being answered.
     prompt: Option<String>,
     /// Whether the agent reported an inference's counters since the last
@@ -284,8 +267,8 @@ pub(crate) struct Peer {
     totals: Usage,
 }
 
-impl Peer {
-    fn new(agent: Arc<dyn Agent>) -> Self {
+impl<A: Agent> Peer<A> {
+    fn new(agent: A) -> Self {
         Self {
             agent,
             prompt: None,
@@ -298,7 +281,7 @@ impl Peer {
     }
 }
 
-impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Wire<R, W, Peer> {
+impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin, A: Agent> Wire<R, W, Peer<A>> {
     /// Sends `asked` as the session's next prompt and waits for its answer,
     /// handling steers alongside it. A preemptive stop still sends the prompt.
     async fn prompted(
@@ -335,7 +318,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Wire<R, W, Peer> {
                         Some(Steering::Request(method, params)) => (method, params, false),
                         Some(Steering::Prompt) => ("session/prompt", json!({ "sessionId": session, "prompt": steer.parts }), true),
                         None => {
-                            let _ = steer.taken.send(Err(format!("{} takes none", self.codec.agent.name())));
+                            let _ = steer.taken.send(Err(format!("{} takes none", A::NAME)));
                             continue;
                         }
                     };
@@ -372,10 +355,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Wire<R, W, Peer> {
                 } else if let Some(steer) = steering.take_if(|steer| steer.id == answer) {
                     let _ = steer.taken.send(match parse_response(message) {
                         Ok(result) if steer.prompt || self.codec.agent.steered(&result) => Ok(()),
-                        Ok(_) => Err(format!(
-                            "{} did not take the message",
-                            self.codec.agent.name()
-                        )),
+                        Ok(_) => Err(format!("{} did not take the message", A::NAME)),
                         Err(refused) => Err(refused.to_string()),
                     });
                 }
@@ -389,22 +369,21 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Wire<R, W, Peer> {
         if std::mem::take(&mut self.codec.counted) {
             return;
         }
-        let cache_apart = self.codec.agent.input_leaves_out_cache();
         let Some(mut usage) = result
             .get("usage")
             .or_else(|| result.pointer("/_meta/usage"))
-            .and_then(|counts| parse_usage(counts, cache_apart))
+            .and_then(|counts| parse_usage(counts, A::INPUT_LEAVES_OUT_CACHE))
         else {
             return;
         };
-        if self.codec.agent.cumulative_usage() {
+        if A::CUMULATIVE_USAGE {
             (self.codec.totals, usage) = step_cumulative(self.codec.totals, usage);
         }
         let _ = self.events.send(Event::Usage(usage));
     }
 }
 
-impl RpcCodec for Peer {
+impl<A: Agent> RpcCodec for Peer<A> {
     const VERSIONED: bool = true;
     const STRICT_RESPONSE: bool = true;
     type Events = Option<Event>;
@@ -440,7 +419,7 @@ impl RpcCodec for Peer {
     }
 }
 
-impl Peer {
+impl<A: Agent> Peer<A> {
     /// The event a `session/update` stands for, if any.
     fn update(&mut self, update: &Value) -> Option<Event> {
         let text = || {
@@ -523,8 +502,8 @@ enum EffortConfig {
 /// Opens the session, a new one or the saved one, then answers each prompt
 /// until the prompts end. A steer goes into the prompt being answered, and
 /// a stop cancels it.
-pub(crate) async fn converse<R, W>(
-    peer: &mut Wire<R, W, Peer>,
+async fn converse<R, W, A: Agent>(
+    peer: &mut Wire<R, W, Peer<A>>,
     opening: Opening,
     mut controls: Controls,
 ) -> Result<(), ErrorReport>
@@ -532,11 +511,10 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let agent = peer.codec.agent.clone();
+    let agent = peer.codec.agent;
     let mut current_effort = opening.effort;
-    let (session, needs_system, effort_config) = startup(handshake(peer, &opening)).await?;
-    let mut system = needs_system.then_some(opening.system);
-    while let Some((mut prompt, cancelled)) = peer
+    let (session, effort_config) = startup(handshake(peer, &opening)).await?;
+    while let Some((prompt, cancelled)) = peer
         .prompt(&mut controls, "no prompt is being answered")
         .await?
     {
@@ -556,10 +534,6 @@ where
                     continue;
                 }
             }
-        }
-        if let Some(system) = system.take().filter(|system| !system.is_empty()) {
-            let text = format!("<instructions>\n{system}\n</instructions>\n");
-            prompt.parts.insert(0, Part::Text { text });
         }
         let named = uuid::Uuid::new_v4().to_string();
         let mut asked = json!({ "sessionId": session, "prompt": prompt.parts });
@@ -606,10 +580,10 @@ fn rpc_failure(why: RpcError) -> ErrorReport {
 
 /// Runs the ACP startup handshake (`initialize`, `session/new`, optional auth,
 /// and model/effort selection).
-async fn handshake<R, W>(
-    peer: &mut Wire<R, W, Peer>,
+async fn handshake<R, W, A: Agent>(
+    peer: &mut Wire<R, W, Peer<A>>,
     opening: &Opening,
-) -> Result<(String, bool, EffortConfig), ErrorReport>
+) -> Result<(String, EffortConfig), ErrorReport>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -618,7 +592,7 @@ where
         let what = what.to_owned();
         move |why: RpcError| failure(format!("{what}: {why}"))
     };
-    let agent = peer.codec.agent.clone();
+    let agent = peer.codec.agent;
     let mut hello = json!({
         "protocolVersion": 1,
         "clientCapabilities": {
@@ -634,10 +608,7 @@ where
         .request("initialize", hello)
         .await
         .map_err(failed("it did not start"))?;
-    let meta = agent.session_meta(&initialized, &opening.system);
-    // A saved session has the system prompt its first prompt opened with.
-    let needs_system = meta.is_none() && opening.resume.is_none();
-    let servers = if agent.serves_in_session() {
+    let servers = if A::SERVES_IN_SESSION {
         json!([{
             "type": "http",
             "name": SERVER,
@@ -647,10 +618,11 @@ where
     } else {
         json!([])
     };
-    let mut new = json!({ "cwd": opening.dir.to_string_lossy(), "mcpServers": servers });
-    if let (Some(meta), Some(new)) = (meta, new.as_object_mut()) {
-        new.insert("_meta".to_owned(), meta);
-    }
+    let mut new = json!({
+        "cwd": opening.dir.to_string_lossy(),
+        "mcpServers": servers,
+        "_meta": agent.session_meta(&opening.system),
+    });
     // A saved session is resumed where the agent can, and else loaded: the
     // agent then reports the whole conversation again before it answers.
     let open = match (&opening.resume, new.as_object_mut()) {
@@ -676,7 +648,7 @@ where
             ..
         }) => {
             let not_signed_in =
-                || signed_out(format!("it is not signed in: run `{}`", agent.login_hint()));
+                || signed_out(format!("it is not signed in: run `{}`", A::LOGIN_HINT));
             let method = agent.sign_in(&initialized).ok_or_else(not_signed_in)?;
             peer.request("authenticate", json!({ "methodId": method }))
                 .await
@@ -724,7 +696,7 @@ where
             .map_err(failed(&format!("it refused the model `{}`", opening.model)))?;
     }
     let effort_config = session_effort_config(&opened, metadata);
-    Ok((session, needs_system, effort_config))
+    Ok((session, effort_config))
 }
 
 /// An absent list leaves effort available but unadvertised. A list with

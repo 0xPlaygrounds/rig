@@ -172,7 +172,7 @@ async fn main() -> Result<()> {
 
     let live_observer = Arc::new(CountingLiveObserver::default());
     let sockets = Sockets::new(TungsteniteClient::new());
-    let mut session = LinkSession::open(machine, &sockets, config.live_socket()?)
+    let mut session = LinkSession::open_validated(machine, &sockets, config.live_socket()?)?
         .with_observer(Arc::clone(&live_observer) as Arc<dyn LinkObserver>);
     let clock = Instant::now();
     let deadline = Duration::from_secs(90);
@@ -297,7 +297,7 @@ async fn main() -> Result<()> {
         let wake_at = next_frame.unwrap_or(deadline).min(deadline);
         let turned = {
             let turn = pin!(session.turn(&clock));
-            let tick = pin!(clock.wait_until(wake_at));
+            let tick = clock.wait_until(wake_at);
             match select(tick, turn).await {
                 Either::Left(((), _)) => None,
                 Either::Right((flow, _)) => Some(flow?),

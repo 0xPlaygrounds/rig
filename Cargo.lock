@@ -21634,6 +21634,7 @@ checksum = "66fee0b777b0f5ac1c69bb06d361268faafa61cd4682ae064a171c16c433e9e4"
 name = "xtask"
 version = "0.48.0-rc.3"
 dependencies = [
+ "base64 0.23.1",
  "proc-macro2",
  "quote",
  "rig-core",

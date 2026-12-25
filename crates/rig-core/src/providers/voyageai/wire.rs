@@ -13,7 +13,7 @@ use crate::operation::{Embedding, Rerank as RerankOp, RerankRequest};
 use crate::providers::internal::{credential_header, set_fields};
 use crate::rerank::{RerankResponse, RerankResult};
 use crate::wire::{
-    Body, Capabilities, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Secret, Wire,
+    Body, Capabilities, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Reader, Secret, Wire,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -159,7 +159,7 @@ impl Embeddings {
 }
 
 impl Wire for Embeddings {
-    crate::wire::unreassembled!(Embedding, document: VoyageEmbeddingResponse);
+    crate::wire::http_wire!(Embedding);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME)
@@ -179,10 +179,10 @@ impl Wire for Embeddings {
     }
 
     /// Decodes one `/embeddings` reply.
-    fn decoder(&self) -> Self::Decoder {
-        DocumentDecoder::new(
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(DocumentDecoder::new(
             |body| crate::providers::internal::wire::classify_marker_keyed_frame(body, &["data"]),
-            |reply| {
+            |reply: VoyageEmbeddingResponse| {
                 let usage = input_usage(reply.usage.total_tokens);
                 let vectors = reply.data.into_iter().map(|embedding| embedding.embedding);
                 Ok(crate::embeddings::EmbeddingResponse {
@@ -191,7 +191,7 @@ impl Wire for Embeddings {
                     ..crate::embeddings::EmbeddingResponse::from_vectors(vectors)
                 })
             },
-        )
+        ))
     }
 }
 
@@ -221,7 +221,7 @@ impl Rerank {
 }
 
 impl Wire for Rerank {
-    crate::wire::unreassembled!(RerankOp, document: Result<RerankApiResponse, String>);
+    crate::wire::http_wire!(RerankOp);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME)
@@ -243,12 +243,12 @@ impl Wire for Rerank {
 
     /// Decodes one `/rerank` reply.
     /// The ordering, or the error envelope Voyage can answer a **200** with.
-    fn decoder(&self) -> Self::Decoder {
-        DocumentDecoder::new(
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(DocumentDecoder::new(
             |body| {
                 crate::providers::internal::wire::classify_reply_or_message_envelope(body, "data")
             },
-            |reply| {
+            |reply: Result<RerankApiResponse, String>| {
                 let reply = reply.map_err(ProviderError::from_provider_body)?;
                 let usage = input_usage(reply.usage.total_tokens);
                 let results = reply
@@ -266,7 +266,7 @@ impl Wire for Rerank {
                     ..RerankResponse::new(results)
                 })
             },
-        )
+        ))
     }
 }
 

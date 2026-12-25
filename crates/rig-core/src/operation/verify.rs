@@ -15,7 +15,7 @@ use crate::wire::{Call, Decoder, Flow, Free, Operation, Out, Wire, WireEvent, Wi
 
 /// Checks credentials using response status. HTTP 401/403 indicate invalid
 /// authentication; status-only decoders do not interpret the response body.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Verify;
 
 impl Operation for Verify {

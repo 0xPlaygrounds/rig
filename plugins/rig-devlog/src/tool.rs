@@ -1,12 +1,13 @@
 //! Main-agent `devlog` open tool for structured checklist and handoff updates.
 
+use rig_basics::external_session::PlanStatus;
 use rig_core::tool::{ToolExecutionError, ToolOutput, ToolResult};
 use rig_harness::prelude::*;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use thiserror::Error;
 
-use crate::model::{TaskError, TaskSpec, TaskStatus};
+use crate::model::{TaskError, TaskSpec};
 use crate::{DevlogRuntime, sync_session_plan};
 
 /// Tool name exposed to the main agent when devlog persistence is active.
@@ -58,7 +59,7 @@ pub struct DevlogToolArgs {
     pub title: Option<String>,
     /// Task status for `add_task` or `update_task`.
     #[serde(default)]
-    pub status: Option<TaskStatus>,
+    pub status: Option<PlanStatus>,
     /// Implementation notes for `add_task` or `update_task`.
     #[serde(default)]
     pub notes: Option<String>,

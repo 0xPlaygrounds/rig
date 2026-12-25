@@ -513,16 +513,17 @@ fn setup_recovery_close_promotion_validation_and_fatal_call_draining() {
         "contextWindowCompression",
     ] {
         assert!(
-            GeminiLive::validate(&LiveSetup {
+            GeminiLive::new(LiveSetup {
                 extra: Some(json!({ (key): {} })),
                 ..setup()
             })
+            .validate_setup()
             .is_err(),
             "extra.{key}"
         );
     }
     assert!(
-        GeminiLive::validate(&LiveSetup {
+        GeminiLive::new(LiveSetup {
             history: vec![HistoryItem::ToolCall {
                 id: "c1".into(),
                 name: "fn".into(),
@@ -530,13 +531,15 @@ fn setup_recovery_close_promotion_validation_and_fatal_call_draining() {
             }],
             ..setup()
         })
+        .validate_setup()
         .is_err()
     );
     assert!(
-        GeminiLive::validate(&LiveSetup {
+        GeminiLive::new(LiveSetup {
             history: vec![HistoryItem::Backend(json!({"role": "user", "parts": []}))],
             ..setup()
         })
+        .validate_setup()
         .is_err()
     );
     assert_eq!(
@@ -648,11 +651,11 @@ fn ready_manual_activity_brackets_audio_on_the_same_lane() {
 #[test]
 fn closure_developer_context_is_not_person_speech() {
     let mut config = setup();
-    assert!(GeminiLive::validate(&config).is_ok());
+    assert!(GeminiLive::new(config.clone()).validate_setup().is_ok());
     config
         .history
         .push(HistoryItem::Developer("synthetic".into()));
-    assert!(GeminiLive::validate(&config).is_err());
+    assert!(GeminiLive::new(config).validate_setup().is_err());
 }
 
 #[test]

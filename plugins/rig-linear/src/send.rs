@@ -7,6 +7,7 @@
 //! every failure is a warning.
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
@@ -16,12 +17,12 @@ use rig_harness::rig_ecs::tasks::Wake;
 use serde_json::Value;
 use tokio::time::Instant;
 
-use crate::SessionLink;
 use crate::activity::{Activity, Redactor, head};
 use crate::api::{
     Api, ApiError, Credentials, Mutation, Seen, Session, Started, Team, Workflow, authorization,
 };
 use crate::webhook::Prompted;
+use crate::{LinearSettings, SessionLink};
 
 #[cfg(test)]
 mod tests;
@@ -157,8 +158,8 @@ pub(crate) enum PlanUpdate {
 /// Who to send to and how.
 #[derive(Clone, Debug)]
 pub(crate) struct Config {
-    /// The GraphQL endpoint.
-    pub(crate) api_url: String,
+    /// Resolved `[linear]` settings shared with the app.
+    pub(crate) settings: Arc<LinearSettings>,
     /// How the requests are signed.
     pub(crate) credentials: Credentials,
     /// The session to create or attach to.
@@ -178,18 +179,8 @@ pub(crate) struct Config {
     pub(crate) startup_timeout: Duration,
     /// The port that hears of the session's new prompts; `None` for none.
     pub(crate) listen: Option<Listen>,
-    /// Whether to pre-fetch full issue context at startup.
-    pub(crate) prefetch_issue: bool,
     /// Whether the issue is delegated to the app and moved to started.
     pub(crate) claim: bool,
-    /// Workflow state name to transition into on claim or resume (e.g. `"In Progress"`).
-    pub(crate) started_state: Option<String>,
-    /// Workflow state name to transition into when reporting `needs_input`
-    /// (e.g. `"Needs Input"`).
-    pub(crate) needs_input_state: Option<String>,
-    /// Workflow state names that automated claim, resume, or outcome
-    /// transitions must never overwrite (case-insensitive).
-    pub(crate) protected_states: Vec<String>,
 }
 
 /// Where the webhooks of the session's prompts come in.
@@ -431,21 +422,22 @@ async fn start<'a>(
         last: None,
         deadline: Some(Instant::now() + config.startup_timeout),
     };
+    let cfg = &config.settings;
     let (token, exchanged_token) = match &config.credentials {
         Credentials::Token(token) => (token.clone(), None),
         Credentials::Client { id, secret, scope } => {
-            let token_url = crate::api::token_url(&config.api_url);
+            let token_url = crate::api::token_url(&cfg.api_url);
             let token = pacer
                 .request(|| Api::exchange(http, &token_url, id, secret, scope))
                 .await?;
             (token.clone(), Some(token))
         }
     };
-    let api = Api::new(http.clone(), config.api_url.clone(), authorization(&token));
+    let api = Api::new(http.clone(), cfg.api_url.clone(), authorization(&token));
     let mut session = match &config.target {
         Target::Issue(issue) => {
             let details = pacer
-                .request(|| api.issue(issue, config.prefetch_issue))
+                .request(|| api.issue(issue, cfg.prefetch_issue))
                 .await?;
             let issue_id = details.id.as_deref().unwrap_or_default();
             let mut created = pacer
@@ -456,7 +448,7 @@ async fn start<'a>(
         }
         Target::Session(id) | Target::Saved(id) => {
             pacer
-                .request(|| api.session(id, config.prefetch_issue))
+                .request(|| api.session(id, cfg.prefetch_issue))
                 .await?
         }
     };
@@ -465,7 +457,7 @@ async fn start<'a>(
     pacer.deadline = None;
     let catch_up = matches!(config.target, Target::Session(_));
     let (inbox, unanswered) = Inbox::attach(&mut session, catch_up, config.skip_creation_prompt);
-    let (mut started, issue_id, team) = session.open(config.prefetch_issue, &redactor);
+    let (mut started, issue_id, team) = session.open(cfg.prefetch_issue, &redactor);
     started.exchanged_token = exchanged_token;
     let connected = Connected {
         api,
@@ -664,8 +656,8 @@ impl Connected<'_> {
             .workflow(&self.api, issue, &mut self.team)
             .await?;
         let Some(input) = workflow.claim_input(
-            self.config.started_state.as_deref(),
-            &self.config.protected_states,
+            self.config.settings.started_state.as_deref(),
+            &self.config.settings.protected_states,
         ) else {
             return Ok(());
         };
@@ -676,7 +668,8 @@ impl Connected<'_> {
 
     /// Refreshes the issue and changes its state if the target and guards allow it.
     async fn transition_issue_state(&mut self, target: StateTarget<'_>) {
-        let waiting = self.config.needs_input_state.as_deref().map(str::trim);
+        let settings = &self.config.settings;
+        let waiting = settings.needs_input_state.as_deref().map(str::trim);
         if matches!(target, StateTarget::Resume) && waiting.is_none() {
             return;
         }
@@ -697,7 +690,7 @@ impl Connected<'_> {
                 return;
             }
         };
-        if details.delegated_elsewhere() || details.protected(&self.config.protected_states) {
+        if details.delegated_elsewhere() || details.protected(&settings.protected_states) {
             return;
         }
         let matched = match target {
@@ -714,8 +707,8 @@ impl Connected<'_> {
                 };
                 details
                     .started_state_id(
-                        self.config.started_state.as_deref(),
-                        &self.config.protected_states,
+                        settings.started_state.as_deref(),
+                        &settings.protected_states,
                         Some(waiting),
                     )
                     .and_then(|id| details.team_states.iter().find(|state| state.id == id))

@@ -1,31 +1,160 @@
-//! The reply document a reply's events rebuild. Every [`Wire`](super::Wire)
-//! names one [`Reassemble`] type. The driver hands it each event its decoder
-//! classifies as known, of a reply whose transport reported no whole
-//! document, before the decoder decodes the event, and records what it
-//! finishes with as the reply's `raw`. A
-//! completion decoder cannot write `raw` itself, so a streamed reply's
-//! `raw` has one owner per wire. A wire names a reassembler only for an
-//! operation it [`Serves`], and [`Unreassembled`], which records nothing,
-//! serves no completion.
+//! What reads one reply: a [`Reader`] pairs a wire's decoder with the
+//! document its events rebuild. Every known event of a reply whose
+//! transport reported no whole document reaches the document before the
+//! decoder decodes it, and what the document finishes with is the reply's
+//! `raw`. A completion decoder cannot write `raw` itself, so a streamed
+//! reply's `raw` has one owner per wire.
 //!
 //! ```
-//! use rig_core::wire::document::{Reassemble, Unreassembled};
+//! use rig_core::operation::Embedding;
+//! use rig_core::wire::{Json, Reader, WireFrame};
 //!
-//! let mut document = Unreassembled;
-//! Reassemble::<String>::absorb(&mut document, &"event".to_owned());
-//! assert!(Reassemble::<String>::finish(document).is_null());
+//! // An embedding reply that is one JSON document, which `Json` records.
+//! fn reader() -> Reader<Embedding, WireFrame> {
+//!     Reader::free(Json)
+//! }
 //! ```
 
-use crate::wasm_compat::WasmCompatSend;
-use crate::wire::{Free, Operation};
+use crate::error::ProviderError;
+use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
+use crate::wire::reply::Note;
+use crate::wire::{Decoder, Flow, Free, Operation, Out, WireEvent, WireFrame};
+
+/// One reply's decoder and the document its events rebuild, which
+/// [`Wire::decoder`](super::Wire::decoder) makes afresh for each reply.
+pub struct Reader<Op: Operation, Frame = WireFrame>(pub(crate) Box<dyn Read<Op, Frame>>);
+
+impl<Op: Operation, Frame> Reader<Op, Frame> {
+    /// Read with `decoder`, and record as `raw` what `document` rebuilds.
+    /// The document is made at the reply's first known event, and never for
+    /// a reply the transport reported whole.
+    pub fn new<D, R>(decoder: D, document: fn() -> R) -> Self
+    where
+        D: Decoder<Op, Frame> + WasmCompatSend + WasmCompatSync + 'static,
+        R: Reassemble<D::Event>,
+    {
+        Self::paired(decoder, Some(document))
+    }
+
+    /// Read with a `decoder` that records `raw` itself, which only an
+    /// operation with [`Free`] events lets it. A completion wire must name
+    /// the document that rebuilds its reply:
+    ///
+    /// ```compile_fail,E0271
+    /// use rig_core::operation::Completion;
+    /// use rig_core::providers::openai::responses_api::streaming::ResponsesDecoder;
+    /// use rig_core::wire::Reader;
+    ///
+    /// let _ = Reader::<Completion>::free(ResponsesDecoder::new());
+    /// ```
+    pub fn free<D>(decoder: D) -> Self
+    where
+        Op: Operation<Emit = Free>,
+        D: Decoder<Op, Frame> + WasmCompatSend + WasmCompatSync + 'static,
+    {
+        Self::paired(decoder, None::<fn() -> Unrecorded>)
+    }
+
+    /// Read a completion without its document, for a decoder's own tests.
+    #[cfg(test)]
+    pub(crate) fn undocumented<D>(decoder: D) -> Self
+    where
+        D: Decoder<Op, Frame> + WasmCompatSend + WasmCompatSync + 'static,
+    {
+        Self::paired(decoder, None::<fn() -> Unrecorded>)
+    }
+
+    fn paired<D, R>(decoder: D, make: Option<fn() -> R>) -> Self
+    where
+        D: Decoder<Op, Frame> + WasmCompatSend + WasmCompatSync + 'static,
+        R: Reassemble<D::Event>,
+    {
+        Self(Box::new(Paired {
+            decoder,
+            make,
+            document: None,
+        }))
+    }
+}
+
+/// A [`Reader`] with its decoder and document erased.
+pub(crate) trait Read<Op: Operation, Frame>: WasmCompatSend + WasmCompatSync {
+    /// Classify and decode one frame.
+    fn read(&mut self, frame: Frame, out: Out<'_, Op>) -> Result<Flow, ProviderError>;
+
+    /// [`Decoder::eof`].
+    fn eof(&mut self, out: Out<'_, Op>) -> Result<Flow, ProviderError>;
+
+    /// The document so far, once: a frame read after it rebuilds nothing.
+    fn finish(&mut self) -> Option<serde_json::Value>;
+}
+
+struct Paired<D, R> {
+    decoder: D,
+    make: Option<fn() -> R>,
+    document: Option<R>,
+}
+
+impl<Op, Frame, D, R> Read<Op, Frame> for Paired<D, R>
+where
+    Op: Operation,
+    D: Decoder<Op, Frame> + WasmCompatSend + WasmCompatSync,
+    R: Reassemble<D::Event>,
+{
+    fn read(&mut self, frame: Frame, mut out: Out<'_, Op>) -> Result<Flow, ProviderError> {
+        match self.decoder.classify(frame) {
+            WireEvent::Known(event) => {
+                if !out.state.whole {
+                    if let Some(make) = self.make.take() {
+                        self.document = Some(make());
+                    }
+                    if let Some(document) = &mut self.document {
+                        document.absorb(&event);
+                    }
+                }
+                self.decoder.decode(event, out)
+            }
+            WireEvent::Unknown { event_type, value } => {
+                let size = crate::json_utils::json_len(&value);
+                out.note(Note::Unmodeled(event_type, size));
+                out.unknown(value);
+                Ok(Flow::More)
+            }
+            WireEvent::Corrupt(error) => Err(error.into()),
+        }
+    }
+
+    fn eof(&mut self, out: Out<'_, Op>) -> Result<Flow, ProviderError> {
+        self.decoder.eof(out)
+    }
+
+    fn finish(&mut self) -> Option<serde_json::Value> {
+        self.make = None;
+        self.document.take().map(R::finish)
+    }
+}
+
+/// The document of a reader that has none.
+enum Unrecorded {}
+
+impl<Event> Reassemble<Event> for Unrecorded {
+    fn absorb(&mut self, _event: &Event) {
+        match *self {}
+    }
+
+    fn finish(self) -> serde_json::Value {
+        match self {}
+    }
+}
 
 /// Rebuilds one reply's provider document from its decoder's events.
 ///
 /// A fresh value per reply. `absorb` sees every known event of the reply,
 /// in arrival order, before the decoder decodes it; unknown and corrupt
 /// frames never reach it. `finish` runs once, when the reply ends, fails or
-/// is cut short; a reply that did not end yields the document so far.
-pub trait Reassemble<Event>: Default + WasmCompatSend + 'static {
+/// is cut short; a reply that did not end yields the document so far, and
+/// one with no known event has none.
+pub trait Reassemble<Event>: WasmCompatSend + WasmCompatSync + 'static {
     /// Absorb one known event of the reply.
     fn absorb(&mut self, event: &Event);
 
@@ -94,38 +223,6 @@ pub(crate) fn list<'a>(
 ) -> Option<&'a mut Vec<serde_json::Value>> {
     slot(item.as_object_mut()?, key, serde_json::Value::Array)?.as_array_mut()
 }
-
-/// The reassembler of a wire whose decoders record `raw` themselves, which
-/// only an operation with [`Free`] events can: it records
-/// nothing.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Unreassembled;
-
-impl<Event> Reassemble<Event> for Unreassembled {
-    fn absorb(&mut self, _event: &Event) {}
-
-    fn finish(self) -> serde_json::Value {
-        serde_json::Value::Null
-    }
-}
-
-/// The operations whose wires may name a reassembler: a wire's
-/// [`Reassembler`](super::Wire::Reassembler) must serve its operation.
-///
-/// [`Unreassembled`] serves only an operation whose decoders record `raw`
-/// themselves ([`Free`] events), so a completion wire cannot name it and
-/// must name a reassembler that rebuilds its document:
-///
-/// ```compile_fail,E0271
-/// use rig_core::operation::Completion;
-/// use rig_core::wire::document::{Serves, Unreassembled};
-///
-/// fn completion_reassembler<R: Serves<Completion>>() {}
-/// completion_reassembler::<Unreassembled>();
-/// ```
-pub trait Serves<Op: Operation> {}
-
-impl<Op: Operation<Emit = Free>> Serves<Op> for Unreassembled {}
 
 /// The document `frames` rebuild: each frame `decoder` classifies as known
 /// is handed to `reassembler`, as the driver hands it.

@@ -13,14 +13,14 @@ use rig_core::{
     Embed,
     embeddings::Embedding,
     vector_store::{
-        Columns, InsertDocuments, ProjectedIndex, SearchProjection, VectorSearchIdResult,
-        VectorSearchResult, VectorStoreError,
+        InsertDocuments, ProjectedIndex, SearchProjection, VectorStoreError,
         request::{SearchFilter, VectorSearchRequest},
     },
     wasm_compat::WasmCompatSend,
 };
 use rig_reqwest::from_reqwest;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
 /// Vector store backed by a [Milvus](https://milvus.io/) collection.
 ///
@@ -77,8 +77,8 @@ struct Status {
 
 /// Rows of a search response envelope.
 #[derive(Debug, Deserialize)]
-struct SearchData<T> {
-    data: Vec<T>,
+struct SearchData {
+    data: Vec<SearchResultData>,
 }
 
 /// Checks the status of an HTTP 200 body, ignoring its data. A failing Milvus
@@ -96,28 +96,38 @@ fn check_status(body: &str) -> Result<(), VectorStoreError> {
     Err(VectorStoreError::ExternalAPIError(StatusCode::OK, message))
 }
 
+fn deserialize_present_raw<'de, D>(deserializer: D) -> Result<Option<Box<RawValue>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Box::<RawValue>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchResultData {
+    id: i64,
+    distance: f64,
+    #[serde(default, deserialize_with = "deserialize_present_raw")]
+    document: Option<Box<RawValue>>,
+}
+
 /// Decodes the rows of an HTTP 200 search body after checking its status.
 /// Missing or null data is an error.
-fn decode_rows<T: DeserializeOwned>(body: &str) -> Result<Vec<T>, VectorStoreError> {
+fn decode_rows<P: SearchProjection>(body: &str) -> Result<Vec<P>, VectorStoreError> {
     check_status(body)?;
 
-    Ok(serde_json::from_str::<SearchData<T>>(body)?.data)
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SearchResultData<T> {
-    id: i64,
-    distance: f64,
-    document: T,
-}
-
-/// Row shape for the id-only search path.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SearchResultDataOnlyId {
-    id: i64,
-    distance: f64,
+    serde_json::from_str::<SearchData>(body)?
+        .data
+        .into_iter()
+        .map(|row| {
+            P::project(row.distance, row.id.to_string(), || {
+                let document = row.document.ok_or_else(|| {
+                    VectorStoreError::JsonError(serde::de::Error::missing_field("document"))
+                })?;
+                Ok(serde_json::from_str(document.get())?)
+            })
+        })
+        .collect()
 }
 
 impl MilvusVectorStore {
@@ -228,20 +238,7 @@ impl ProjectedIndex for MilvusVectorStore {
         };
 
         let response = self.post_entity("search", &body).await?;
-        Ok(match P::COLUMNS {
-            Columns::Ids(ids) => ids(decode_rows::<SearchResultDataOnlyId>(&response)?
-                .into_iter()
-                .map(|row| VectorSearchIdResult::new(row.distance, row.id.to_string()))
-                .collect()),
-            Columns::Documents(documents) => documents(
-                decode_rows::<SearchResultData<P::Document>>(&response)?
-                    .into_iter()
-                    .map(|row| {
-                        VectorSearchResult::new(row.distance, row.id.to_string(), row.document)
-                    })
-                    .collect(),
-            ),
-        })
+        decode_rows(&response)
     }
 }
 

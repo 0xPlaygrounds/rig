@@ -15,25 +15,20 @@ use serde_json::Value;
 use crate::catalog::ModelFacts;
 use crate::completion::options::FinalBody;
 use crate::completion::{CompletionRequest, ProviderCapabilities, ReplayTarget, Strictness};
-use crate::error::{EncodeError, ProviderError};
+use crate::error::EncodeError;
 use crate::message::{
     Attachment, DocumentContent, DocumentSourceKind as Source, Image, ImageDetail, MediaLink,
     ToolChoice, ToolResultContent,
 };
 use crate::operation::Completion;
 use crate::providers::internal::object;
-use crate::providers::openai::responses_api::streaming::{ResponsesDecoder, ResponsesEvent};
 use crate::providers::openai::responses_api::wire::Responses;
 use crate::providers::openai::responses_api::{
     ResponsesToolDefinition, SystemInstructionsPlacement,
 };
-use crate::wire::document::Reassemble;
-use crate::wire::{
-    Capabilities, Decoder, Descriptor, Encoded, Flow, Framing, Mode, Out, Wire, WireEvent,
-    WireFrame,
-};
+use crate::wire::{Capabilities, Descriptor, Encoded, Framing, Mode, Reader, Wire};
 
-use super::chat::{Chat, ChatDecoder, ChatEvent};
+use super::chat::Chat;
 use super::{BodyRewrite, Dialect, OpenAIConfig, ResponsesContract, dialects};
 
 /// Dispatch a shared expression to the selected route.
@@ -418,8 +413,6 @@ impl Wire for OpenAiWire {
     type Op = Completion;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Decoder = OpenAiDecoder;
-    type Reassembler = OpenAiReassembler;
 
     fn describe(&self) -> Descriptor<'_> {
         on_route!(self, wire => wire.describe())
@@ -429,96 +422,8 @@ impl Wire for OpenAiWire {
         on_route!(self, wire => wire.encode(request, mode))
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        match self {
-            Self::Chat(wire) => OpenAiDecoder::Chat(wire.decoder()),
-            Self::Responses(wire) => OpenAiDecoder::Responses(wire.decoder()),
-        }
-    }
-
-    fn reassembler(&self) -> Self::Reassembler {
-        match self {
-            Self::Chat(wire) => OpenAiReassembler::Chat(wire.reassembler()),
-            Self::Responses(wire) => OpenAiReassembler::Responses(wire.reassembler()),
-        }
-    }
-}
-
-/// The chosen route's reassembler.
-pub enum OpenAiReassembler {
-    /// The chat-completions reply document.
-    Chat(<Chat as Wire>::Reassembler),
-    /// The Responses reply document.
-    Responses(<Responses as Wire>::Reassembler),
-}
-
-/// The chat route's, as [`OpenAiWire`]'s default route is.
-impl Default for OpenAiReassembler {
-    fn default() -> Self {
-        Self::Chat(Default::default())
-    }
-}
-
-impl crate::wire::document::Serves<crate::operation::Completion> for OpenAiReassembler {}
-
-impl Reassemble<OpenAiEvent> for OpenAiReassembler {
-    fn absorb(&mut self, event: &OpenAiEvent) {
-        match (self, event) {
-            (Self::Chat(document), OpenAiEvent::Chat(event)) => document.absorb(event),
-            (Self::Responses(document), OpenAiEvent::Responses(event)) => document.absorb(event),
-            // The route's decoder classifies only its own events.
-            _ => {}
-        }
-    }
-
-    fn finish(self) -> serde_json::Value {
-        on_route!(self, document => document.finish())
-    }
-}
-
-/// One classified frame of whichever route is answering.
-pub enum OpenAiEvent {
-    /// A chat-completions frame.
-    Chat(ChatEvent),
-    /// A Responses frame.
-    Responses(ResponsesEvent),
-}
-
-/// The chosen route's decoder.
-pub enum OpenAiDecoder {
-    /// The chat-completions state machine.
-    Chat(ChatDecoder),
-    /// The Responses state machine.
-    Responses(ResponsesDecoder),
-}
-
-impl Decoder<Completion> for OpenAiDecoder {
-    type Event = OpenAiEvent;
-
-    fn classify(&self, frame: WireFrame) -> WireEvent<OpenAiEvent> {
-        match self {
-            Self::Chat(decoder) => decoder.classify(frame).map(OpenAiEvent::Chat),
-            Self::Responses(decoder) => decoder.classify(frame).map(OpenAiEvent::Responses),
-        }
-    }
-
-    fn decode(
-        &mut self,
-        event: OpenAiEvent,
-        out: Out<'_, Completion>,
-    ) -> Result<Flow, ProviderError> {
-        match (self, event) {
-            (Self::Chat(decoder), OpenAiEvent::Chat(event)) => decoder.decode(event, out),
-            (Self::Responses(decoder), OpenAiEvent::Responses(event)) => decoder.decode(event, out),
-            // The driver feeds each decoder only events from its own
-            // classifier.
-            (Self::Chat(_), OpenAiEvent::Responses(_))
-            | (Self::Responses(_), OpenAiEvent::Chat(_)) => Ok(Flow::More),
-        }
-    }
-
-    fn eof(&mut self, out: Out<'_, Completion>) -> Result<Flow, ProviderError> {
-        on_route!(self, decoder => decoder.eof(out))
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        on_route!(self, wire => wire.decoder())
     }
 }
 

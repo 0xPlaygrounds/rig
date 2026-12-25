@@ -407,7 +407,7 @@ async fn signed_transport_replaces_auth_keeps_observer_blind_and_speech_fails_cl
 #[tokio::test]
 async fn separate_openai_configs_route_voice_and_helper_requests_to_distinct_bases() -> Result<()> {
     use rig_core::decision::{DecisionInput, DecisionRequest, Question};
-    use rig_core::providers::openai::live_api::{decode_ack_reply, send_empty_once};
+    use rig_core::providers::openai::live_api::send_once;
     use rig_live_fakes::{Clock, Fake, Protocol, Script};
 
     let voice_script = Script::new()
@@ -436,8 +436,7 @@ async fn separate_openai_configs_route_voice_and_helper_requests_to_distinct_bas
         OpenAIConfig::new("sk-helper").with_base_url(format!("{}/v1", helper_fake.http_url()));
     let http = rig_reqwest::shared();
 
-    let (status, _) = send_empty_once(&http, voice_cfg.live_hangup("live_v")?).await?;
-    decode_ack_reply(status)?;
+    send_once(&http, voice_cfg.live_hangup("live_v")?).await?;
 
     let dec_model = helper_cfg
         .connect(DynHttpClient::new(http))

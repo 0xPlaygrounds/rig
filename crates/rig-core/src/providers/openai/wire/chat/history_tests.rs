@@ -5,7 +5,7 @@
 
 use serde_json::{Value, json};
 
-use super::Chat;
+use super::{Chat, ChatDecoder, document};
 use crate::completion::{CompletionRequest, FinishReason, Message};
 use crate::message::{
     AssistantContent, AssistantMessage, CallId, DocumentSourceKind, Image, ImageMediaType, Origin,
@@ -920,10 +920,13 @@ fn litellm_thinking_blocks_are_kept_and_go_back() {
     .collect();
     frames.push(chunk(json!({}), Some("tool_calls")));
     frames.push(WireFrame::Text("[DONE]".to_owned()));
-    let document =
-        crate::wire::document::rebuild(&wire.decoder(), wire.reassembler(), frames.clone());
+    let rebuilt = crate::wire::document::rebuild(
+        &ChatDecoder::new(wire.provider.dialect.quirks),
+        document::ChatCompletion::default(),
+        frames.clone(),
+    );
     assert_eq!(
-        document.pointer("/choices/0/message/thinking_blocks"),
+        rebuilt.pointer("/choices/0/message/thinking_blocks"),
         Some(&blocks)
     );
     let replies = [

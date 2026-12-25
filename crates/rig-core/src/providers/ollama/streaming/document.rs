@@ -56,8 +56,6 @@ fn fold<'a>(
     }
 }
 
-impl crate::wire::document::Serves<crate::operation::Completion> for ChatResponse {}
-
 impl Reassemble<ChatRecord> for ChatResponse {
     fn absorb(&mut self, ChatRecord(fields): &ChatRecord) {
         if let Some(Value::Object(message)) = fields.get("message") {

@@ -319,7 +319,7 @@ fn report(
     })
 }
 
-/// `target`'s answer for every option of `request`, with each refusal
+/// `target`'s answer for every option `request` sets, with each refusal
 /// reported under the request's policy.
 fn settle(
     target: &dyn ReplayTarget,
@@ -330,39 +330,25 @@ fn settle(
     if let Some(error) = request.provider_options.failure() {
         return Err(EncodeError::request(error.clone()));
     }
-    let fields = request.options.fields();
-    let map = target.map_options(request, fields);
     let provider = target.provider();
     let mut cache = None;
-    for (option, mapping) in map.into_slots() {
-        let set = fields.is_set(option);
+    for set in request.options.iter() {
+        let option = set.name();
         let name = option.as_str();
         let fail = |what: String| Err(EncodeError::request(format!("{provider} {what}")));
-        match (mapping, set) {
-            (Mapping::Nothing, false) => {}
-            (Mapping::Nothing, true) => {
-                return fail(format!(
-                    "answered `Mapping::Nothing` for the option `{name}`, which the request sets"
-                ));
-            }
-            (_, false) => {
-                return fail(format!(
-                    "answered the option `{name}`, which the request does not set; \
-                     an unset option answers `Mapping::Nothing` (see `Mapping::of`)"
-                ));
-            }
-            (Mapping::Send(value), true) => {
-                let Value::Object(send) = value else {
-                    return fail(format!(
-                        "sent a value that is not a JSON object for the option `{name}`"
-                    ));
-                };
+        match target.map_option(request, set) {
+            Mapping::Send(Value::Object(send)) => {
                 emit(send);
                 if option == OptionName::Cache {
                     cache = request.options.cache;
                 }
             }
-            (Mapping::Omit(reason), true) => {
+            Mapping::Send(_) => {
+                return fail(format!(
+                    "sent a value that is not a JSON object for the option `{name}`"
+                ));
+            }
+            Mapping::Omit(reason) => {
                 tracing::debug!(
                     option = name,
                     provider,
@@ -370,13 +356,13 @@ fn settle(
                     "option honoured by sending nothing"
                 );
             }
-            (Mapping::Place, true) if option == OptionName::Cache => cache = request.options.cache,
-            (Mapping::Place, true) => {
+            Mapping::Place if option == OptionName::Cache => cache = request.options.cache,
+            Mapping::Place => {
                 return fail(format!(
                     "answered `Mapping::Place` for the option `{name}`; only `cache` places markers"
                 ));
             }
-            (Mapping::Unsupported(reason), true) => {
+            Mapping::Unsupported(reason) => {
                 report(target, request, name, reason, SKIPPED)?;
                 ignore(option);
             }
@@ -388,8 +374,7 @@ fn settle(
 /// Report each option `target` cannot honour for `request` under its
 /// policy: an error under [`OnUnsupported::Error`]; under
 /// [`OnUnsupported::Ignore`] a warning, and the option is cleared on
-/// `request`, so it is reported once. A set option the wire answers
-/// [`Mapping::Nothing`] is an error. `Completion::prepare` calls it on the
+/// `request`, so it is reported once. `Completion::prepare` calls it on the
 /// routed target before every completion encode.
 ///
 /// # Errors
@@ -639,19 +624,17 @@ fn overlay(layers: impl Iterator<Item = Map<String, Value>>) -> Map<String, Valu
 }
 
 /// Read-only layers before encoding. A refused option contributes nothing.
-/// `map_options` and `refused_fields` cannot query these layers recursively.
+/// `map_option` and `refused_fields` cannot query these layers recursively.
 fn param_layers<'a>(
     target: &dyn ReplayTarget,
     request: &'a CompletionRequest,
 ) -> impl Iterator<Item = Cow<'a, Map<String, Value>>> {
-    let map = target.map_options(request, request.options.fields());
-    let sends = map
-        .into_slots()
-        .into_iter()
-        .filter_map(|(_, mapping)| match mapping {
+    let sends = (request.options.iter()).filter_map(move |option| {
+        match target.map_option(request, option) {
             Mapping::Send(Value::Object(send)) => Some(Cow::Owned(send)),
             _ => None,
-        });
+        }
+    });
     let (provider, _) = provider_layer(target, request, &[]);
     let raw = request
         .additional_params
@@ -685,7 +668,7 @@ pub(crate) fn any_param<const N: usize>(
 /// them, with no base. For a reader that runs before encoding and must
 /// agree with the body. Read only, so it cannot rank anything, and it
 /// reports nothing: a refused option adds nothing here. A wire's
-/// `map_options` must not call it, since it calls `map_options`.
+/// `map_option` must not call it, since it calls `map_option`.
 pub fn param(target: &dyn ReplayTarget, request: &CompletionRequest, key: &str) -> Option<Value> {
     param_layers(target, request)
         .filter_map(|layer| match layer {

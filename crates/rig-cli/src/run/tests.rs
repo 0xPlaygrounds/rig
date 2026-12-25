@@ -128,7 +128,7 @@ fn read_home(home: &Home, name: &str) -> String {
 fn saved_in(home: &Home, dir: &Path) -> Result<(SessionId, SessionDir), Box<dyn Error>> {
     let (id, session) = home.new_session()?;
     session.mark_saved()?;
-    session.set_working_directory(dir)?;
+    fs::write(session.directory(), dir.to_string_lossy().as_bytes())?;
     Ok((id, session))
 }
 
@@ -615,7 +615,10 @@ fn a_resumed_session_whose_directory_is_gone_says_where_it_runs() {
     let _run = need_ok!(locks::hold_run(&home));
     let (id, session) = need_ok!(home.new_session());
     need_ok!(session.mark_saved());
-    need_ok!(session.set_working_directory(&gone));
+    need_ok!(fs::write(
+        session.directory(),
+        gone.to_string_lossy().as_bytes()
+    ));
     need_ok!(fs::create_dir_all(&here));
     let (claimed, _) = need_ok!(claim(&home, Start::Resume(id), Some(&here)));
     let moved = format!(
@@ -871,7 +874,7 @@ fn reloaded(test: &str, reload: Reload) -> Option<(Ended, PathBuf, SessionId, Se
         };
         let (current, other) = (session(!reload.unsaved)?, session(true)?);
         let _busy = if reload.busy {
-            home.session(&other).hold()?
+            home.session(&other).hold_existing()?
         } else {
             None
         };
@@ -2401,7 +2404,8 @@ fn a_resumed_session_its_agent_removed_is_not_recreated() {
     need_ok!(fs::remove_dir_all(session.path()));
     need_ok!(claimed.commit_working_directory());
     assert!(!session.path().exists());
-    let other = need!(need_ok!(session.hold()), "held elsewhere");
+    need_ok!(fs::create_dir_all(session.path()));
+    let other = need!(need_ok!(session.hold_existing()), "held elsewhere");
     claimed.pending_directory = pending.0;
     need_ok!(claimed.commit_working_directory());
     let unwritten = need_ok!(session.saved_directory()).is_none();

@@ -41,24 +41,50 @@ pub fn cassette_path(provider: &str, scenario: &str) -> PathBuf {
     rig_cassette::http::cassette_path(&cassette_root(), provider, scenario)
 }
 
+/// Read every recorded exchange of a workspace scenario in wire order.
+pub fn recorded_exchanges(provider: &str, scenario: &str) -> Vec<RecordedExchange> {
+    rig_cassette::http::recorded_exchanges(&cassette_root(), provider, scenario)
+}
+
+fn first_exchange(provider: &str, scenario: &str) -> RecordedExchange {
+    recorded_exchanges(provider, scenario)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("cassette {provider}/{scenario} should contain an interaction"))
+}
+
+fn json_body(body: &str, provider: &str, scenario: &str, what: &str) -> serde_json::Value {
+    serde_json::from_str(body).unwrap_or_else(|error| {
+        panic!("cassette {provider}/{scenario} {what} should be JSON: {error}")
+    })
+}
+
 /// Read recorded request/response bodies in wire order; panic on invalid fixtures.
 pub fn recorded_interaction_bodies(provider: &str, scenario: &str) -> Vec<(String, String)> {
-    rig_cassette::http::recorded_interaction_bodies(&cassette_root(), provider, scenario)
+    recorded_exchanges(provider, scenario)
+        .into_iter()
+        .map(|exchange| (exchange.request_body, exchange.response_body))
+        .collect()
 }
 
 /// Parse the first recorded request as JSON; panic on a missing or invalid fixture.
 pub fn recorded_json_request(provider: &str, scenario: &str) -> serde_json::Value {
-    rig_cassette::http::recorded_json_request(&cassette_root(), provider, scenario)
+    let exchange = first_exchange(provider, scenario);
+    json_body(&exchange.request_body, provider, scenario, "request")
 }
 
 /// Parse the first recorded response as JSON; panic on a missing or invalid fixture.
 pub fn recorded_json_response(provider: &str, scenario: &str) -> serde_json::Value {
-    rig_cassette::http::recorded_json_response(&cassette_root(), provider, scenario)
+    let exchange = first_exchange(provider, scenario);
+    json_body(&exchange.response_body, provider, scenario, "response")
 }
 
 /// Read recorded lowercase request-header pairs in wire order.
 pub fn recorded_request_header_pairs(provider: &str, scenario: &str) -> Vec<Vec<(String, String)>> {
-    rig_cassette::http::recorded_request_header_pairs(&cassette_root(), provider, scenario)
+    recorded_exchanges(provider, scenario)
+        .into_iter()
+        .map(|exchange| exchange.request_headers)
+        .collect()
 }
 
 /// Read recorded lowercase response-header pairs in wire order.
@@ -66,7 +92,10 @@ pub fn recorded_response_header_pairs(
     provider: &str,
     scenario: &str,
 ) -> Vec<Vec<(String, String)>> {
-    rig_cassette::http::recorded_response_header_pairs(&cassette_root(), provider, scenario)
+    recorded_exchanges(provider, scenario)
+        .into_iter()
+        .map(|exchange| exchange.response_headers)
+        .collect()
 }
 
 /// The recorded value of one response header of one interaction, if it was
@@ -92,7 +121,15 @@ pub fn recorded_json_turns(
     provider: &str,
     scenario: &str,
 ) -> Vec<(serde_json::Value, serde_json::Value)> {
-    rig_cassette::http::recorded_json_turns(&cassette_root(), provider, scenario)
+    recorded_exchanges(provider, scenario)
+        .into_iter()
+        .map(|exchange| {
+            (
+                json_body(&exchange.request_body, provider, scenario, "request"),
+                json_body(&exchange.response_body, provider, scenario, "response"),
+            )
+        })
+        .collect()
 }
 
 /// Parse the single recorded turn of a single-turn scenario as JSON.
@@ -100,27 +137,50 @@ pub fn recorded_json_turn(
     provider: &str,
     scenario: &str,
 ) -> (serde_json::Value, serde_json::Value) {
-    rig_cassette::http::recorded_json_turn(&cassette_root(), provider, scenario)
+    let mut turns = recorded_json_turns(provider, scenario);
+    assert_eq!(
+        turns.len(),
+        1,
+        "cassette {provider}/{scenario} should hold a single completion turn"
+    );
+    turns.remove(0)
 }
 
 /// Read each recorded request's query parameters in wire order.
 pub fn recorded_request_query_pairs(provider: &str, scenario: &str) -> Vec<Vec<(String, String)>> {
-    rig_cassette::http::recorded_request_query_pairs(&cassette_root(), provider, scenario)
+    recorded_exchanges(provider, scenario)
+        .into_iter()
+        .map(|exchange| exchange.query)
+        .collect()
 }
 
 /// Read recorded request paths in wire order.
 pub fn recorded_request_paths(provider: &str, scenario: &str) -> Vec<String> {
-    rig_cassette::http::recorded_request_paths(&cassette_root(), provider, scenario)
+    recorded_exchanges(provider, scenario)
+        .into_iter()
+        .map(|exchange| exchange.path)
+        .collect()
 }
 
 /// Read recorded response statuses and bodies in wire order.
 pub fn recorded_statuses_and_bodies(provider: &str, scenario: &str) -> Vec<(u16, String)> {
-    rig_cassette::http::recorded_statuses_and_bodies(&cassette_root(), provider, scenario)
+    recorded_exchanges(provider, scenario)
+        .into_iter()
+        .map(|exchange| (exchange.status, exchange.response_body))
+        .collect()
 }
 
 /// Parse JSON data frames from the first recorded SSE response.
 pub fn recorded_sse_json_frames(provider: &str, scenario: &str) -> Vec<serde_json::Value> {
-    rig_cassette::http::recorded_sse_json_frames(&cassette_root(), provider, scenario)
+    let exchange = first_exchange(provider, scenario);
+    let frames =
+        rig_core::http_client::framing::Framing::Sse.split(exchange.response_body.as_bytes());
+    frames
+        .iter()
+        .map(|frame| frame.as_str())
+        .filter(|payload| payload != "[DONE]")
+        .map(|payload| json_body(&payload, provider, scenario, "SSE frame"))
+        .collect()
 }
 
 /// Save completed matrix exchanges before a failing body unwinds.

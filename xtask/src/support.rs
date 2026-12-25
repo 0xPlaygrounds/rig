@@ -3,6 +3,17 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// 64-bit FNV-1a of `text`, as 16 hex digits: stable across platforms and
+/// releases, unlike the standard library's hasher.
+pub(crate) fn hash(text: &str) -> String {
+    let mut state: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.bytes() {
+        state ^= u64::from(byte);
+        state = state.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{state:016x}")
+}
+
 /// Every file under `dir`, recursively and in path order, keeping only files
 /// with `extension` when one is given. An unreadable directory or entry is an
 /// error, so a check never passes over files it could not see.

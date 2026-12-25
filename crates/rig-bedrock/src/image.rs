@@ -10,14 +10,15 @@
 
 use crate::client::BedrockRuntime;
 use crate::completion::PROVIDER_NAME;
-use crate::types::text_to_image::{TextToImageGeneration, TextToImageResponse};
+use crate::types::text_to_image::TextToImageResponse;
 use aws_sdk_bedrockruntime::operation::RequestId;
 use rig_core::Model;
 use rig_core::driver::{Exchange, Opened, Opening, Transport};
 use rig_core::error::{EncodeError, ProviderError};
 use rig_core::image_generation::ImageGenerationRequest;
 use rig_core::operation::ImageGeneration;
-use rig_core::wire::{Decoder, Descriptor, Flow, Mode, Out, Wire, WireEvent};
+use rig_core::wire::{Decoder, Descriptor, Flow, Mode, Out, Reader, Wire, WireEvent};
+use serde::Serialize;
 
 /// `amazon.nova-canvas-v1:0`
 pub const AMAZON_NOVA_CANVAS: &str = "amazon.nova-canvas-v1:0";
@@ -49,6 +50,28 @@ impl Images {
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TextToImageRequest<'a> {
+    task_type: &'static str,
+    text_to_image_params: TextToImageParams<'a>,
+    image_generation_config: ImageGenerationConfig,
+}
+
+#[derive(Serialize)]
+struct TextToImageParams<'a> {
+    text: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageGenerationConfig {
+    quality: &'static str,
+    number_of_images: u32,
+    height: u32,
+    width: u32,
+}
+
 /// One `InvokeModel` request: the model and its JSON body.
 pub struct InvokeModel {
     model: String,
@@ -59,8 +82,6 @@ impl Wire for Images {
     type Op = ImageGeneration;
     type Payload = InvokeModel;
     type Frame = Vec<u8>;
-    type Decoder = ImagesDecoder;
-    type Reassembler = rig_core::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME).model(self.model.as_str())
@@ -76,17 +97,26 @@ impl Wire for Images {
                 "Bedrock text-to-image takes no reference images",
             ));
         }
-        let request = TextToImageGeneration::new(request.prompt)
-            .width(request.width)
-            .height(request.height);
+        let body = TextToImageRequest {
+            task_type: "TEXT_IMAGE",
+            text_to_image_params: TextToImageParams {
+                text: &request.prompt,
+            },
+            image_generation_config: ImageGenerationConfig {
+                quality: "standard",
+                number_of_images: 1,
+                height: request.height,
+                width: request.width,
+            },
+        };
         Ok(InvokeModel {
             model: self.model.clone(),
-            body: serde_json::to_string(&request)?,
+            body: serde_json::to_string(&body)?,
         })
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        ImagesDecoder
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(ImagesDecoder)
     }
 }
 
@@ -130,3 +160,6 @@ impl Decoder<ImageGeneration, Vec<u8>> for ImagesDecoder {
         Ok(out.end(response.normalize()?))
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -327,11 +327,7 @@ impl DiscoveryState {
             return None;
         }
         Some(self.in_flight.get_or_insert_with(|| Scan {
-            updates: transport::discover(
-                rig_home.to_path_buf(),
-                wake.cloned().unwrap_or_default(),
-                Some,
-            ),
+            updates: transport::discover(rig_home.to_path_buf(), wake.cloned().unwrap_or_default()),
             arrivals: Vec::new(),
             notices: Vec::new(),
         }))
@@ -952,7 +948,7 @@ fn poll_workspace(
 /// Spawns or despawns the [`Placement::Cover`] panel and coordinates [`KeyFocus`].
 fn place_workspace_panel(
     mut active: ResMut<ActiveWorkspace>,
-    questions: Query<&rig_tui::PickerInput>,
+    editors: Query<&rig_tui::Editor>,
     lists: Query<(Entity, &WorkspaceList)>,
     panels: Query<(Entity, &WorkspacePane, &PanelCanvas, Option<&WakeAt>)>,
     others: Query<&TuiPanel, Without<WorkspacePane>>,
@@ -965,7 +961,7 @@ fn place_workspace_panel(
         _ => false,
     };
     // Inline questions own the main editor, which a Cover would hide.
-    if questions.iter().any(rig_tui::PickerInput::in_input) {
+    if editors.iter().any(|editor| editor.answering().is_some()) {
         active.show_local();
     } else if active.is_shown()
         && let Some(panel) = focus.0.and_then(|entity| others.get(entity).ok())
@@ -1058,7 +1054,7 @@ fn draw_workspace_panel(
 
     if let Link::Opening { status, .. } = &mut pane.link {
         pane.terminal = TerminalEmulator::new(area.width, area.height);
-        let session = WorkspaceSession::connect_bound(
+        let session = WorkspaceSession::connect(
             rig_home_root(home.as_deref()),
             pane.target.clone(),
             area.width,

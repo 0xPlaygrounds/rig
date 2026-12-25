@@ -13,10 +13,9 @@ use futures::future::{Either, select};
 use rig_core::http_client::{NoBody, Request};
 use rig_core::kit::call::{Asked, Fact, Timeline, Verdict};
 use rig_core::link::socket::Sockets;
-use rig_core::link::{Ordered, Protocol};
 use rig_core::live::{
-    Activity, LinkObservation, LinkObserver, LiveControl, LiveError, LiveEvent, LiveLane,
-    LiveMachine, LiveMedia, LiveWire, ObserverOptions, Voice,
+    Activity, LinkObservation, LinkObserver, LiveControl, LiveError, LiveEvent, LiveMachine,
+    LiveMedia, LiveSocket, LiveWire, ObserverOptions,
 };
 use rig_core::session::{Clock, LinkSession};
 use rig_http::tungstenite::TungsteniteClient;
@@ -373,7 +372,7 @@ pub struct Call {
 }
 
 /// What a provider's machine is driven with.
-pub struct Subject<M: Voice> {
+pub struct Subject<M: LiveMachine<Link = LiveSocket>> {
     pub machine: M,
     pub dial: Request<NoBody>,
     /// The machine that takes the session of another one up, where one can.
@@ -487,7 +486,7 @@ where
         // that never ends is bounded too.
         let turned = {
             let turn = std::pin::pin!(session.turn(clock));
-            let tick = std::pin::pin!(clock.wait_until(next_frame.unwrap_or(longest)));
+            let tick = clock.wait_until(next_frame.unwrap_or(longest));
             // The frame that is due goes first: a turn that is ready must not hold it back.
             match select(tick, turn).await {
                 Either::Left(((), _)) => None,
@@ -617,15 +616,8 @@ impl<N: Clone> Application<N> for Traced<N> {
 /// fact of the trace; an `Err` is a fault of this side.
 pub async fn play<M>(scene: Scene, subject: Subject<M>, clock: &impl Clock) -> Result<Call>
 where
-    M: Voice,
+    M: LiveMachine<Link = LiveSocket>,
     M::NativeControl: Debug + Clone,
-    M::Link: Protocol<
-            Dial = Request<NoBody>,
-            Up = String,
-            Down = String,
-            Lane = LiveLane,
-            Mode = Ordered,
-        >,
 {
     let rate = subject.machine.input_format().rate();
     let recorder = Arc::new(Recorder::default());

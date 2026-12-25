@@ -81,13 +81,16 @@ unsafe {
 
 ## Storing JSON Metadata
 
-Declare JSON metadata columns with `Column::new("metadata", "JSON")` and store
-the value as `serde_json::Value`. Rig writes the value as JSON text and parses
-it back as structured JSON when documents are returned from vector searches.
+Use `.bind()` to supply a column from each document, or `.unbound()` to let
+SQLite fill a generated column or apply a default on every insert.
+The `id` must not be NULL or a blob.
+Indexed columns must be bound to non-NULL values of the declared type.
+Bind JSON with `.to_string()` and declare the column as `JSON` so searches
+return structured JSON.
 
 ```rust
 use rig_core::Embed;
-use rig_sqlite::{Column, ColumnValue, SqliteVectorStoreTable};
+use rig_sqlite::{Binding, Column, SqliteVectorStoreTable};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, Embed, Serialize)]
@@ -103,23 +106,11 @@ impl SqliteVectorStoreTable for Document {
         "documents"
     }
 
-    fn schema() -> Vec<Column> {
+    fn schema() -> Vec<Binding<Self>> {
         vec![
-            Column::new("id", "TEXT PRIMARY KEY"),
-            Column::new("text", "TEXT"),
-            Column::new("metadata", "JSON"),
-        ]
-    }
-
-    fn id(&self) -> String {
-        self.id.clone()
-    }
-
-    fn column_values(&self) -> Vec<(&'static str, Box<dyn ColumnValue>)> {
-        vec![
-            ("id", Box::new(self.id.clone())),
-            ("text", Box::new(self.text.clone())),
-            ("metadata", Box::new(self.metadata.clone())),
+            Column::new("id", "TEXT PRIMARY KEY").bind(|row: &Self| row.id.clone()),
+            Column::new("text", "TEXT").bind(|row: &Self| row.text.clone()),
+            Column::new("metadata", "JSON").bind(|row: &Self| row.metadata.to_string()),
         ]
     }
 }

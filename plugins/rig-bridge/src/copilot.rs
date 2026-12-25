@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::acp::{Agent, Opening, SERVER, effort_option, set_effort_request};
 use crate::harness::{Listed, effort_wire, listed_reasoning, parse_reasoning_levels};
 use crate::rpc;
-use crate::session::Dir;
+use crate::saved::SessionDir;
 
 #[cfg(test)]
 mod tests;
@@ -27,6 +27,7 @@ mod tests;
 const AGENT: &str = "rig";
 
 /// GitHub Copilot CLI.
+#[derive(Clone, Copy)]
 pub(crate) struct Copilot;
 
 /// Renders `rig.agent.md` with Rig's system prompt as its body.
@@ -65,9 +66,9 @@ fn configure_command(command: &mut Command, copilot_home: &Path) {
 }
 
 impl Agent for Copilot {
-    fn name(&self) -> &'static str {
-        "copilot"
-    }
+    const NAME: &'static str = "copilot";
+    const LOGIN_HINT: &'static str = "copilot login";
+    const CUMULATIVE_USAGE: bool = true;
 
     fn prepare(&self, command: &mut Command, opening: &Opening) -> Result<(), String> {
         let copilot_home = opening.dir.join("copilot");
@@ -90,11 +91,6 @@ impl Agent for Copilot {
             &opening.model,
         ]);
         Ok(())
-    }
-
-    /// The custom agent file carries Rig's system prompt.
-    fn session_meta(&self, _: &Value, _: &str) -> Option<Value> {
-        Some(json!({}))
     }
 
     fn choose(
@@ -122,15 +118,12 @@ impl Agent for Copilot {
         Some(effort_wire(effort, true))
     }
 
-    fn cumulative_usage(&self) -> bool {
-        true
+    /// The agent definition file carries Rig's system prompt.
+    fn session_meta(&self, _: &str) -> Value {
+        json!({})
     }
 
-    fn login_hint(&self) -> &'static str {
-        "copilot login"
-    }
-
-    fn note(&self, project: Option<&Path>) -> String {
+    fn model_note(&self, project: Option<&Path>) -> String {
         crate::harness::note(&format!("{SERVER}-read"), "", Some(project))
     }
 
@@ -206,7 +199,7 @@ pub(crate) fn discover_models(
     scratch_root: &Path,
     timeout: Duration,
 ) -> Vec<Listed> {
-    let Ok(dir) = Dir::create(scratch_root) else {
+    let Ok(dir) = SessionDir::create(scratch_root) else {
         return Vec::new();
     };
     let copilot_home = dir.path().join("copilot");

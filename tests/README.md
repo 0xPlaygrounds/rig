@@ -232,7 +232,7 @@ base64 string no layout declared refuses the recording. Its microphone is a
 clip from `crates/rig-cassette/fixtures/clips`, made from text by the recipe
 in that folder's `README.md` and listed in `clips.toml`; never record a
 person. `voice::two_turns_a_cut_and_a_tool` (`tests/common/voice.rs`) is the
-shared scenario: one driver for any `rig::live::Voice` machine. Record one
+shared scenario: one driver for any `rig::live::LiveMachine<Link = LiveSocket>` machine. Record one
 as any link cell, with the provider's key in the environment:
 
 ```bash

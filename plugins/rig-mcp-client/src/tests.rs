@@ -420,7 +420,10 @@ fn stub_tools_come_and_go_with_its_server() {
                     .any(|call| call.call.function.name.as_str() == "stub__hang")
             })
     });
-    let pid = status(app.world_mut(), "stub").and_then(|status| status.pid);
+    let pid = match status(app.world_mut(), "stub") {
+        Some(McpStatus::Connected { pid, .. }) => pid,
+        _ => None,
+    };
     assert!(pid.is_some(), "the stub's process is not known");
     let Some(pid) = pid else { return };
     let killed = std::process::Command::new("kill")
@@ -438,8 +441,10 @@ fn stub_tools_come_and_go_with_its_server() {
     run_until(&mut app, &wakes, |_| model.request_count() == 5);
     assert_eq!(model.request_count(), 5);
     assert!(!offered(4));
-    let error = status(app.world_mut(), "stub").and_then(|status| status.last_error);
-    assert_eq!(error.as_deref(), Some("server `stub` disconnected"));
+    assert_eq!(
+        status(app.world_mut(), "stub"),
+        Some(McpStatus::Retrying("server `stub` disconnected".to_owned()))
+    );
     std::fs::remove_dir_all(project).ok();
 }
 
@@ -492,8 +497,7 @@ fn with_approval_a_project_server_waits_for_approve_and_a_changed_one_is_asked_a
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(!marker.exists(), "an unapproved server started");
-    let state = status(app.world_mut(), "stub").map(|status| status.state);
-    assert_eq!(state, Some(McpState::Held));
+    assert_eq!(status(app.world_mut(), "stub"), Some(McpStatus::Held));
     let told = notices(app.world());
     assert!(told.iter().any(|text| text.contains(&whole)), "{told:?}");
     mcp(&mut app, agent, "");
@@ -504,8 +508,7 @@ fn with_approval_a_project_server_waits_for_approve_and_a_changed_one_is_asked_a
     // A word after the name is refused, the line coming back as typed, and
     // nothing is approved.
     mcp(&mut app, agent, "approve stub --user");
-    let state = status(app.world_mut(), "stub").map(|status| status.state);
-    assert_eq!(state, Some(McpState::Held));
+    assert_eq!(status(app.world_mut(), "stub"), Some(McpStatus::Held));
     let refused = &app.world().resource::<Collected<Recalled>>().0;
     let lines: Vec<_> = refused
         .iter()
@@ -521,8 +524,7 @@ fn with_approval_a_project_server_waits_for_approve_and_a_changed_one_is_asked_a
     // Denied, it stops.
     mcp(&mut app, agent, "deny stub");
     run_until(&mut app, &wakes, |world| !has(world, "stub__add"));
-    let state = status(app.world_mut(), "stub").map(|status| status.state);
-    assert_eq!(state, Some(McpState::Held));
+    assert_eq!(status(app.world_mut(), "stub"), Some(McpStatus::Held));
     mcp(&mut app, agent, "approve stub");
     drop(app);
 
@@ -533,8 +535,7 @@ fn with_approval_a_project_server_waits_for_approve_and_a_changed_one_is_asked_a
     let changed = stub_server(json!({ MARKER: marker, "MORE": "1" }));
     write_servers(&project.join(".rig/mcp.json"), json!({ "stub": changed }));
     let (mut app, _) = asking_app(&project);
-    let state = status(app.world_mut(), "stub").map(|status| status.state);
-    assert_eq!(state, Some(McpState::Held));
+    assert_eq!(status(app.world_mut(), "stub"), Some(McpStatus::Held));
     std::fs::remove_dir_all(project).ok();
 }
 
@@ -564,8 +565,7 @@ fn approval_added_before_mcp_servers_holds_an_unapproved_project_server() {
         .iter(world)
         .any(|name| name.as_str() == "/mcp-approve");
     assert!(approve, "/mcp-approve is a command");
-    let state = status(world, "stub").map(|status| status.state);
-    assert_eq!(state, Some(McpState::Held));
+    assert_eq!(status(world, "stub"), Some(McpStatus::Held));
     std::fs::remove_dir_all(project).ok();
 }
 
@@ -618,8 +618,7 @@ fn a_hold_that_comes_as_the_tools_register_takes_them_all_away() {
             .is_some_and(|mut held| held.iter(world).next().is_some())
     });
     assert!(!has(app.world(), "stub__add") && !has(app.world(), "stub__hang"));
-    let state = status(app.world_mut(), "stub").map(|status| status.state);
-    assert_eq!(state, Some(McpState::Held));
+    assert_eq!(status(app.world_mut(), "stub"), Some(McpStatus::Held));
     std::fs::remove_dir_all(project).ok();
 }
 
@@ -1060,7 +1059,7 @@ fn a_server_that_offers_no_tools_connects_with_none() {
             .is_some_and(|mut servers| {
                 servers
                     .iter(world)
-                    .any(|(_, status)| status.state == McpState::Connected)
+                    .any(|(_, status)| matches!(status, McpStatus::Connected { .. }))
             })
     };
     run_until(&mut app, &wakes, connected);
@@ -1367,7 +1366,7 @@ fn a_client_server_that_fails_or_is_refused_still_keeps_the_users_from_its_name(
             let servers = world.try_query::<(&McpServer, &McpStatus)>();
             servers.is_some_and(|mut servers| {
                 servers.iter(world).any(|(server, status)| {
-                    let failed = matches!(status.state, McpState::Retrying | McpState::Invalid);
+                    let failed = matches!(status, McpStatus::Retrying(_) | McpStatus::Invalid(_));
                     server.name == "files" && failed
                 })
             })
@@ -1672,8 +1671,13 @@ fn a_streamable_http_server_connects_lists_answers_and_changes_its_tools() {
         assert!(said.is_ok(), "{said:?}");
     }
     run_until(&mut app, &wakes, |world| has(world, "web__mul"));
-    let state = status(app.world_mut(), "web").map(|status| (status.state, status.tools));
-    assert_eq!(state, Some((McpState::Connected, 2)));
+    assert_eq!(
+        status(app.world_mut(), "web"),
+        Some(McpStatus::Connected {
+            pid: None,
+            tools: 2
+        })
+    );
     // Every request carried the header.
     assert_eq!(refused.load(Ordering::SeqCst), 0);
     drop(app);

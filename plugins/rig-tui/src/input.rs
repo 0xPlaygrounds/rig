@@ -346,26 +346,26 @@ struct Route {
     focus: Option<Entity>,
     editor: Entity,
     answering: Option<Entity>,
-    picker: Option<(Entity, bool)>,
+    picker: Option<Entity>,
+    editing: Option<Entity>,
 }
 
 impl Route {
     fn current(world: &mut World) -> Option<Self> {
         let agent = world.get_resource::<ShownAgent>()?.0?;
         world.get::<rig_ecs::agent::Agent>(agent)?;
-        let mut showing = world.query::<(Entity, &PickerInput)>();
+        let mut showing = world.query_filtered::<Entity, With<PickerInput>>();
         let mut choices = showing.iter(world);
-        let picker = choices
-            .next()
-            .map(|(entity, state)| (entity, state.in_input()));
+        let picker = choices.next();
         if choices.next().is_some() {
             return None;
         }
         let focus = world.get_resource::<KeyFocus>()?.0;
         let mut editors = world.query::<(Entity, &Editor, Has<MainEditor>)>();
+        let editing = editors.iter(world).find_map(|(_, ed, _)| ed.answering());
         let (editor, input, _) = match focus {
             Some(panel) if editors.get(world, panel).is_ok() => editors.get(world, panel).ok()?,
-            Some(_) if !matches!(picker, Some((_, false))) => return None,
+            Some(_) if picker.is_none() => return None,
             _ => editors.iter(world).find(|(.., main)| *main)?,
         };
         Some(Self {
@@ -374,6 +374,7 @@ impl Route {
             editor,
             answering: input.answering(),
             picker,
+            editing,
         })
     }
 }
@@ -562,15 +563,11 @@ pub(crate) fn note_input_context(
         _ if main.iter().any(|view| view.selected.is_some()) => KeyScope::Transcript,
         _ => KeyScope::Input,
     };
-    let choosing = showing.iter().next();
     // The list and the question are the keys' only in the editor that has
     // them: the list is the main editor's, the question its answer's.
     let keyed = editor.and_then(|keyed| editors.get(keyed).ok());
-    let held = keyed.and_then(|(_, input, _)| input.answering());
-    let answering = choosing
-        .filter(|(ask, c)| c.in_input() && held == Some(*ask))
-        .map(|(e, _)| e);
-    let picker = choosing.filter(|(_, c)| !c.in_input());
+    let answering = keyed.and_then(|(_, input, _)| input.answering());
+    let picker = showing.iter().next();
     let picking = picker.map(|(e, _)| e);
     let selection =
         picker.and_then(|(entity, choosing)| choices.shown(entity)?.selection(choosing));
@@ -637,6 +634,8 @@ pub(crate) struct Target<'a, 'w> {
     editor: Option<Entity>,
     /// Whether `input` is the main editor (not a panel's).
     main: bool,
+    /// Open question answered in an editor, even if its editor is missing.
+    editing: Option<Entity>,
     /// Waiting user messages of the shown busy agent, oldest first, so Up on
     /// an empty main editor pops the newest back into the input.
     waiting: &'a mut Vec<(&'w Effect, Entity, &'w str)>,
@@ -708,6 +707,13 @@ pub(crate) fn read_input(
             .filter(|e| editors.contains(*e))
             .or(main_editor.map(|(e, ..)| e));
         let in_panel = editor.is_some() && editor == context.focus.0;
+        let editing = editors
+            .iter()
+            .find_map(|(_, ed, _)| ed.answering())
+            .or_else(|| {
+                let &ask = view.queue.first()?;
+                context.choices.shown(ask)?.edit.map(|_| ask)
+            });
         let mut found = editor.and_then(|editor| editors.get_mut(editor).ok());
         let (input, main): (&mut Editor, bool) = match &mut found {
             Some((_, editor, main)) => (editor, *main),
@@ -729,6 +735,7 @@ pub(crate) fn read_input(
             input,
             editor,
             main,
+            editing,
             waiting: &mut recallable,
             pane,
         };
@@ -759,7 +766,7 @@ pub(crate) fn read_input(
                 let listed = context.focus.0.is_none()
                     && main
                     && target.view.completion.open_for(target.input).is_some();
-                if wheel && (listed || context.showing.iter().any(|(_, c)| !c.in_input())) {
+                if wheel && (listed || !context.showing.is_empty()) {
                     let code = if mouse.kind == ScrollUp {
                         KeyCode::Up
                     } else {
@@ -785,8 +792,7 @@ pub(crate) fn read_input(
         clear_mouse(target.view);
         // A picker takes both keys and pastes, ending any pending sequence.
         // Questions answered in the input leave both to the editor.
-        let picker = context.showing.iter_mut().find(|(_, c)| !c.in_input());
-        if let Some((entity, mut choosing)) = picker {
+        if let Some((entity, mut choosing)) = context.showing.iter_mut().next() {
             target.view.pending.clear();
             let shown = context.choices.shown(entity);
             if let Event::Paste(text) = event {
@@ -987,6 +993,7 @@ fn act(action: InputAction, target: &mut Target, context: &mut Context) {
         input,
         editor,
         main,
+        editing,
         waiting,
         pane,
     } = target;
@@ -996,12 +1003,8 @@ fn act(action: InputAction, target: &mut Target, context: &mut Context) {
     // A question answered in the input: Enter answers it, Esc refuses it,
     // in the editor that holds its answer.
     let agent = context.shown.0;
-    let editing = context
-        .showing
-        .iter()
-        .find(|(_, choosing)| choosing.in_input())
-        .map(|(entity, _)| entity);
-    let answering = editing.filter(|ask| input.answering() == Some(*ask));
+    let editing = *editing;
+    let answering = input.answering();
     if let Some(ask) = answering
         && matches!(action, Do::Send | Do::Stop)
     {
@@ -1189,7 +1192,11 @@ fn answer_inline(number: usize, target: &mut Target, context: &mut Context) {
         context
             .commands
             .trigger(Pick::person(ask, Some(Chosen::item(index))));
-    } else if index == shown.items.len() && shown.free_text && context.showing.is_empty() {
+    } else if index == shown.items.len()
+        && shown.free_text
+        && context.showing.is_empty()
+        && target.editing.is_none()
+    {
         target.view.inline.remove(0);
         target.view.queue.insert(0, ask);
         // From a panel's editor, the main input takes it this frame.

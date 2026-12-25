@@ -62,7 +62,7 @@ fn patched_args(action: &DispatchAction) -> Option<Value> {
 /// Asserts `action` skips the tool call with `reason`.
 fn assert_skipped(action: &DispatchAction, reason: &str) {
     match action {
-        DispatchAction::Deny(report) => {
+        DispatchAction::Deny(DispatchDenial { report, .. }) => {
             assert_eq!(report.kind, ErrorKind::Other);
             assert_eq!(report.message, reason);
         }
@@ -447,19 +447,26 @@ async fn outer_rewrite_threads_into_nested_stack() {
     );
 }
 
-fn salvaged_args(context: &HookContext, id: EffectId) -> Option<Value> {
-    context.take_salvaged_patch(id).and_then(|kind| match kind {
-        EffectKind::ToolCall { args, .. } => serde_json::from_str(&args).ok(),
+fn denied_args(action: &DispatchAction) -> Option<Value> {
+    match action {
+        DispatchAction::Deny(DispatchDenial {
+            patch: Some((_, EffectKind::ToolCall { args, .. })),
+            ..
+        }) => serde_json::from_str(args).ok(),
         _ => None,
-    })
+    }
 }
 
 #[tokio::test]
-async fn delegated_stack_skip_preserves_inner_rewrite() {
-    struct Delegate(HookStack);
-    impl AgentHook for Delegate {
+async fn delegated_stack_skip_preserves_inner_rewrite_only_for_its_dispatch() {
+    struct Memo(HookStack, std::sync::OnceLock<DispatchAction>);
+    impl AgentHook for Memo {
         async fn on_dispatch(&self, ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
-            self.0.on_dispatch(ctx, event).await
+            if let Some(action) = self.1.get() {
+                return action.clone();
+            }
+            let action = self.0.on_dispatch(ctx, event).await;
+            self.1.get_or_init(|| action).clone()
         }
     }
     let mut inner = HookStack::new();
@@ -467,12 +474,25 @@ async fn delegated_stack_skip_preserves_inner_rewrite() {
     inner.push(skip_hook());
     let mut outer = HookStack::new();
     outer.push(rewrite_hook(json!({"x": 1})));
-    outer.push(Delegate(inner));
+    outer.push(Memo(inner, Default::default()));
     let context = ctx();
     let kind = tool_call_kind();
     let event = dispatch_event(&kind);
-    assert_skipped(&outer.on_dispatch(&context, event).await, "denied");
-    assert_eq!(salvaged_args(&context, event.id), Some(json!({"x": 2})));
+    let action = outer.on_dispatch(&context, event).await;
+    assert_skipped(&action, "denied");
+    assert_eq!(denied_args(&action), Some(json!({"x": 2})));
+
+    // A different dispatch, or the same effect id in a different run.
+    let next = DispatchEvent {
+        id: EffectId::from_raw(2),
+        ..event
+    };
+    let other_run = ctx();
+    for (context, event) in [(&context, next), (&other_run, event)] {
+        let action = outer.on_dispatch(context, event).await;
+        assert_skipped(&action, "denied");
+        assert_eq!(denied_args(&action), Some(json!({"x": 1})));
+    }
 }
 
 #[tokio::test]
@@ -496,10 +516,10 @@ async fn nested_wrong_family_patch_preserves_valid_tool_and_stops_later_hooks() 
     let event = dispatch_event(&kind);
     let action = outer.on_dispatch(&context, event).await;
     assert!(
-        matches!(action, DispatchAction::Deny(ref report) if report.kind == ErrorKind::Internal)
+        matches!(action, DispatchAction::Deny(ref denial) if denial.report.kind == ErrorKind::Internal)
     );
     assert_eq!(calls.load(Ordering::Relaxed), 0);
-    assert_eq!(salvaged_args(&context, event.id), Some(json!({"x": 3})));
+    assert_eq!(denied_args(&action), Some(json!({"x": 3})));
 }
 
 /// Counts its run-start, run-settled and delta calls, and observes none of them.

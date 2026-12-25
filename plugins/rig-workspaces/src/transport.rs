@@ -40,7 +40,7 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const DISCOVERY_WINDOW: usize = 8;
 
 /// Timeout for listing discovery queries on `control.sock`.
-const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Maximum bytes read from the socket in one `read()` call.
 const READ_CHUNK: usize = 8192;
@@ -121,17 +121,9 @@ pub struct WorkspaceSession {
 
 impl WorkspaceSession {
     /// Starts connecting without blocking, sending the initial resize first.
+    /// The first successful remote open pins the peer's ID in `binding`; a set
+    /// `binding` refuses any other peer.
     pub fn connect(
-        rig_home: PathBuf,
-        target: WorkspaceTarget,
-        cols: u16,
-        rows: u16,
-        wake: Wake,
-    ) -> Self {
-        Self::connect_bound(rig_home, target, cols, rows, wake, Arc::default())
-    }
-
-    pub(super) fn connect_bound(
         rig_home: PathBuf,
         target: WorkspaceTarget,
         cols: u16,
@@ -228,15 +220,6 @@ pub struct RemotePeerWorkspaces {
     pub error: Option<String>,
 }
 
-/// Result of a background remote-discovery pass over `control.sock`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RemoteDiscovery {
-    /// Peers and their `term-*` services.
-    pub peers: Vec<RemotePeerWorkspaces>,
-    /// Error reaching `control.sock` or decoding `peers`, if any.
-    pub error: Option<String>,
-}
-
 /// Lists locally held terminals in `$RIG_HOME/link/services/term-*.sock`, sorted.
 pub fn list_local_workspaces(rig_home: &Path) -> Vec<String> {
     let dir = services_dir(rig_home);
@@ -264,57 +247,33 @@ pub fn list_local_workspaces(rig_home: &Path) -> Vec<String> {
     names
 }
 
-/// Starts an off-thread query of `$RIG_HOME/link/control.sock` for peers and
-/// their `term-*` services, waking the app once with the sorted result.
-pub fn discover_remote_async(rig_home: PathBuf, wake: Wake) -> Receiver<RemoteDiscovery> {
-    let mut peers = Vec::new();
-    discover(rig_home, wake, move |update| match update {
-        DiscoveryUpdate::Peer(peer) => {
-            peers.push(peer);
-            None
-        }
-        DiscoveryUpdate::Done(error) => {
-            peers.sort_by(|a, b| a.peer.alias.cmp(&b.peer.alias));
-            Some(RemoteDiscovery {
-                peers: std::mem::take(&mut peers),
-                error,
-            })
-        }
-    })
-}
-
+/// One step of a remote discovery pass.
 pub(super) enum DiscoveryUpdate {
+    /// A peer that answered or failed, in arrival order.
     Peer(RemotePeerWorkspaces),
+    /// The end of the pass, with the error that stopped it.
     Done(Option<String>),
 }
 
-// Pickers consume peer arrivals. The public one-shot API collects the same
-// stream without allocating a second queue or waking once per peer.
-pub(super) fn discover<T: Send + 'static>(
-    home: PathBuf,
-    wake: Wake,
-    mut emit: impl FnMut(DiscoveryUpdate) -> Option<T> + Send + 'static,
-) -> Receiver<T> {
+/// Queries `control.sock` under `home` off-thread for peers and their `term-*`
+/// services, waking the app on each update. Dropping the receiver cancels it.
+pub(super) fn discover(home: PathBuf, wake: Wake) -> Receiver<DiscoveryUpdate> {
     let (tx, rx) = bounded(DISCOVERY_WINDOW);
     match rig_http::runtime::handle() {
         Ok(handle) => {
             handle.spawn(async move {
                 tokio::select! {
                     _ = tx.closed() => (),
-                    result = discover_remote(&home, &tx, &wake, &mut emit) => {
-                        if let Some(value) = emit(DiscoveryUpdate::Done(result.err())) {
-                            let _ = tx.send(value).await;
-                            wake.wake();
-                        }
+                    result = discover_remote(&home, &tx, &wake) => {
+                        let _ = tx.send(DiscoveryUpdate::Done(result.err())).await;
+                        wake.wake();
                     }
                 }
             });
         }
         Err(error) => {
-            if let Some(value) = emit(DiscoveryUpdate::Done(Some(error.to_string()))) {
-                let _ = tx.try_send(value);
-                wake.wake();
-            }
+            let _ = tx.try_send(DiscoveryUpdate::Done(Some(error.to_string())));
+            wake.wake();
         }
     }
     rx
@@ -523,11 +482,10 @@ async fn control_roundtrip(path: &Path, request: &str) -> Result<String, String>
 }
 
 #[cfg(unix)]
-async fn discover_remote<T>(
+async fn discover_remote(
     rig_home: &Path,
-    tx: &Sender<T>,
+    tx: &Sender<DiscoveryUpdate>,
     wake: &Wake,
-    emit: &mut impl FnMut(DiscoveryUpdate) -> Option<T>,
 ) -> Result<(), String> {
     let control = control_socket_path(rig_home);
     if !control.exists() {
@@ -541,12 +499,10 @@ async fn discover_remote<T>(
         .map(|peer| discover_peer(&control, peer))
         .buffer_unordered(DISCOVERY_WINDOW);
     while let Some(peer) = replies.next().await {
-        if let Some(value) = emit(DiscoveryUpdate::Peer(peer)) {
-            if tx.send(value).await.is_err() {
-                break;
-            }
-            wake.wake();
+        if tx.send(DiscoveryUpdate::Peer(peer)).await.is_err() {
+            break;
         }
+        wake.wake();
     }
     Ok(())
 }
@@ -578,11 +534,6 @@ async fn discover_peer(control: &Path, mut peer: PeerInfo) -> RemotePeerWorkspac
 }
 
 #[cfg(not(unix))]
-async fn discover_remote<T>(
-    _: &Path,
-    _: &Sender<T>,
-    _: &Wake,
-    _: &mut impl FnMut(DiscoveryUpdate) -> Option<T>,
-) -> Result<(), String> {
+async fn discover_remote(_: &Path, _: &Sender<DiscoveryUpdate>, _: &Wake) -> Result<(), String> {
     Ok(())
 }

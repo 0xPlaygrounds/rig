@@ -2554,11 +2554,12 @@ fn hold_exits(
 fn a_signal_before_the_run_ends_gives_the_exit_its_code() {
     let model = answering(&["hello"]);
     let (app, lines) = one_shot("hi", Some(MODEL), &model, true, |app| {
-        app.add_systems(Update, hold_exits).add_observer(
-            |_: On<Add<TurnOf>>, mut commands: Commands| {
+        // At Gate, as the loop that starts the turn may settle its exit in
+        // the same frame.
+        app.add_systems(AgentPass, hold_exits.in_set(Stage::Gate))
+            .add_observer(|_: On<Add<TurnOf>>, mut commands: Commands| {
                 commands.trigger(Exit(ExitReason::Signal));
-            },
-        );
+            });
     });
     // The run answered, then exited as the signal asked first.
     let ends = &app.world().resource::<Ends>().0;

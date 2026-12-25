@@ -13,9 +13,9 @@ use futures::future::{Either, select};
 use rig_harness::rig_core::completion::ToolDefinition;
 use rig_harness::rig_core::http_client::{NoBody, Request};
 use rig_harness::rig_core::link::socket::Sockets;
-use rig_harness::rig_core::link::{Ordered, Protocol};
 use rig_harness::rig_core::live::{
-    LiveControl, LiveEvent, LiveLane, LiveMedia, LiveSetup, ReplyStatus, Voice, VoiceId,
+    LiveControl, LiveEvent, LiveMachine, LiveMedia, LiveSetup, LiveSocket, ReplyStatus,
+    VoiceId,
 };
 use rig_harness::rig_core::providers::gemini::{GeminiConfig, live::GeminiLive};
 use rig_harness::rig_core::providers::openai::{OpenAIConfig, realtime::Realtime};
@@ -611,14 +611,13 @@ async fn converse<M>(
     tell: &impl Fn(Up),
 ) -> Result<Over, String>
 where
-    M: Voice,
-    M::Link: Protocol<Dial = Request<NoBody>, Up = String, Down = String, Lane = LiveLane, Mode = Ordered>,
+    M: LiveMachine<Link = LiveSocket>,
 {
     let failed = |error: &dyn std::fmt::Display| error.to_string();
     let (input_rate, output_rate) = (machine.input_format().rate(), machine.output_format().rate());
     let frame_len = (u64::from(input_rate) * FRAME_MS / 1000) as usize;
     let clock = Instant::now();
-    let mut session = LinkSession::open(machine, &Sockets::new(TungsteniteClient::new()), dial);
+    let mut session = LinkSession::open_validated(machine, &Sockets::new(TungsteniteClient::new()), dial).map_err(|e| failed(&e))?;
     let trace = &config.trace;
     if trace.on() {
         session = session.with_observer(Arc::new(trace.clone()));
@@ -657,7 +656,7 @@ where
     loop {
         let turned = {
             let turn = pin!(session.turn(&clock));
-            let tick = pin!(clock.wait_until(next_frame.unwrap_or(connect_by)));
+            let tick = clock.wait_until(next_frame.unwrap_or(connect_by));
             match select(tick, turn).await {
                 Either::Left(((), _)) => None,
                 Either::Right((turned, _)) => Some(turned.map_err(|e| failed(&e))?),

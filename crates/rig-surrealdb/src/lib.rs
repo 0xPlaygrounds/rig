@@ -11,8 +11,7 @@ use rig_core::{
     Embed,
     embeddings::Embedding,
     vector_store::{
-        Columns, InsertDocuments, ProjectedIndex, SearchProjection, VectorSearchIdResult,
-        VectorSearchResult, VectorStoreError,
+        InsertDocuments, ProjectedIndex, SearchProjection, VectorStoreError,
         request::{
             DynamicSearchFilter, Filter, FilterError, InfixFilter, SearchFilter,
             VectorSearchRequest,
@@ -20,7 +19,7 @@ use rig_core::{
     },
     wasm_compat::WasmCompatSend,
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use surrealdb::{
     Connection, Surreal,
     types::{RecordId, RecordIdKey, SurrealValue, ToSql, Value},
@@ -67,10 +66,10 @@ impl Display for SurrealDistanceFunction {
     }
 }
 
-#[derive(Debug, Deserialize, SurrealValue)]
+#[derive(Debug, SurrealValue)]
 struct SearchResult {
     id: RecordId,
-    document: String,
+    document: Option<String>,
     distance: f64,
 }
 
@@ -81,24 +80,6 @@ pub struct CreateRecord {
     document: String,
     embedded_text: String,
     embedding: Vec<f64>,
-}
-
-#[derive(Debug, Deserialize, SurrealValue)]
-pub struct SearchResultOnlyId {
-    id: RecordId,
-    distance: f64,
-}
-
-impl SearchResult {
-    pub fn into_result<T: DeserializeOwned>(
-        self,
-    ) -> Result<VectorSearchResult<T>, VectorStoreError> {
-        Ok(VectorSearchResult::new(
-            self.distance,
-            record_key_to_string(self.id.key),
-            serde_json::from_str(&self.document)?,
-        ))
-    }
 }
 
 fn record_key_to_string(key: RecordIdKey) -> String {
@@ -310,27 +291,19 @@ where
             .bind(("limit", limit))
             .await
             .map_err(VectorStoreError::datastore)?;
-        Ok(match P::COLUMNS {
-            Columns::Ids(ids) => {
-                let rows: Vec<SearchResultOnlyId> =
-                    response.take(0).map_err(VectorStoreError::datastore)?;
-                ids(rows
-                    .into_iter()
-                    .map(|row| {
-                        VectorSearchIdResult::new(row.distance, record_key_to_string(row.id.key))
-                    })
-                    .collect())
-            }
-            Columns::Documents(documents) => {
-                let rows: Vec<SearchResult> =
-                    response.take(0).map_err(VectorStoreError::datastore)?;
-                documents(
-                    rows.into_iter()
-                        .map(SearchResult::into_result)
-                        .collect::<Result<_, _>>()?,
-                )
-            }
-        })
+        let rows: Vec<SearchResult> = response.take(0).map_err(VectorStoreError::datastore)?;
+        rows.into_iter()
+            .map(|row| {
+                P::project(row.distance, record_key_to_string(row.id.key), || {
+                    let document = row.document.ok_or_else(|| {
+                        VectorStoreError::DatastoreError(
+                            "SurrealDB search result missing document".into(),
+                        )
+                    })?;
+                    Ok(serde_json::from_str(&document)?)
+                })
+            })
+            .collect()
     }
 }
 

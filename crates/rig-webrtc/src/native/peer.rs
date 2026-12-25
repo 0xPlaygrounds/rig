@@ -7,7 +7,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Wake, Waker};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use rig_core::ProviderError;
 use rig_core::session::Clock;
@@ -28,22 +28,6 @@ const LOW: usize = 64 * 1024;
 pub(crate) const BUFFER: usize = 1024 * 1024;
 /// How many packets and ticks one poll gives the stack before it yields.
 const BUDGET: usize = 64;
-
-/// A clock behind a pointer: [`Clock`] itself cannot be one.
-pub(crate) trait Time: Send {
-    fn now(&self) -> Duration;
-    fn wait(&self, at: Duration) -> WasmBoxedFuture<'static, ()>;
-}
-
-impl<C: Clock + Send> Time for C {
-    fn now(&self) -> Duration {
-        Clock::now(self)
-    }
-
-    fn wait(&self, at: Duration) -> WasmBoxedFuture<'static, ()> {
-        Box::pin(self.wait_until(at))
-    }
-}
 
 /// The wakers of every link polled since the last wake. A peer connection has
 /// at most three links (data channel, publish, subscribe), so four inline
@@ -100,7 +84,7 @@ impl Wake for Fan {
 /// One connection and what drives it.
 pub(crate) struct Peer {
     pub(crate) stack: Stack,
-    time: Box<dyn Time>,
+    time: Box<dyn Clock>,
     /// The stack's instant at the clock's zero, and the latest it was told.
     base: Instant,
     latest: Instant,
@@ -115,7 +99,7 @@ pub(crate) struct Peer {
 
 impl Peer {
     /// A peer whose stack `stack` makes, given the stack's time now.
-    pub(crate) fn new(time: Box<dyn Time>, stack: impl FnOnce(Instant) -> Stack) -> Self {
+    pub(crate) fn new(time: Box<dyn Clock>, stack: impl FnOnce(Instant) -> Stack) -> Self {
         let base = Instant::now();
         let latest = base.checked_add(time.now()).unwrap_or(base);
         let fan = Arc::new(Fan::default());
@@ -168,7 +152,7 @@ impl Peer {
             let deadline = self.stack.deadline();
             if self.timer.as_ref().is_none_or(|(at, _)| *at != deadline) {
                 let at = deadline.saturating_duration_since(self.base);
-                self.timer = Some((deadline, self.time.wait(at)));
+                self.timer = Some((deadline, self.time.wait_until(at)));
             }
             let fired = self
                 .timer

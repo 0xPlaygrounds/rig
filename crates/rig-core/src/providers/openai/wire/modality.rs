@@ -29,7 +29,7 @@ use crate::providers::openai::transcription::TranscriptionResponse;
 use crate::transcription::{AUDIO_CONTAINERS, TranscriptionRequest};
 use crate::wire::{
     Body, Capabilities, Decoder, Descriptor, DocumentDecoder, Encoded, Flow, Framing, Mode, Out,
-    Wire, WireEvent, WireFrame,
+    Reader, Wire, WireEvent, WireFrame,
 };
 
 use super::OpenAIConfig;
@@ -577,7 +577,7 @@ impl Decoder<Embedding> for EmbeddingsDecoder {
 }
 
 impl Wire for Embeddings {
-    crate::wire::unreassembled!(Embedding, EmbeddingsDecoder);
+    crate::wire::http_wire!(Embedding);
 
     /// Only an explicit nonzero declaration permits reply-width mismatch checks.
     fn describe(&self) -> Descriptor<'_> {
@@ -615,12 +615,12 @@ impl Wire for Embeddings {
         )
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        EmbeddingsDecoder {
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(EmbeddingsDecoder {
             requires_usage: self.provider.dialect.quirks.embedding.requires_usage,
             provider: self.provider.dialect.name,
             model: self.model.clone(),
-        }
+        })
     }
 }
 
@@ -770,7 +770,7 @@ fn audio_format(content_type: Option<&str>, filename: &str) -> &'static str {
 }
 
 impl Wire for Transcriptions {
-    crate::wire::unreassembled!(Transcription, document: TranscriptionResponse);
+    crate::wire::http_wire!(Transcription);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(self.provider.dialect.name).model(self.model.as_str())
@@ -797,8 +797,8 @@ impl Wire for Transcriptions {
         }
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        DocumentDecoder::json(TranscriptionResponse::normalize)
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(DocumentDecoder::json(TranscriptionResponse::normalize))
     }
 }
 
@@ -940,7 +940,7 @@ impl Decoder<ImageGeneration> for ImagesDecoder {
 }
 
 impl Wire for Images {
-    crate::wire::unreassembled!(ImageGeneration, ImagesDecoder);
+    crate::wire::http_wire!(ImageGeneration);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(self.provider.dialect.name).model(self.model.as_str())
@@ -1009,10 +1009,10 @@ impl Wire for Images {
         json_post_to(&self.provider, uri, &body)
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        ImagesDecoder {
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(ImagesDecoder {
             body: self.provider.dialect.quirks.image_body,
-        }
+        })
     }
 }
 
@@ -1095,7 +1095,7 @@ impl Decoder<AudioGeneration> for SpeechDecoder {
 }
 
 impl Wire for Speech {
-    crate::wire::unreassembled!(AudioGeneration, SpeechDecoder);
+    crate::wire::http_wire!(AudioGeneration);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(self.provider.dialect.name).model(self.model.as_str())
@@ -1176,10 +1176,10 @@ impl Wire for Speech {
         Ok(encoded)
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        SpeechDecoder {
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(SpeechDecoder {
             body: self.provider.dialect.quirks.speech_body,
-        }
+        })
     }
 }
 
@@ -1321,7 +1321,7 @@ impl Decoder<ModelListing> for ModelsDecoder {
 }
 
 impl Wire for Models {
-    crate::wire::unreassembled!(ModelListing, ModelsDecoder);
+    crate::wire::http_wire!(ModelListing);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(self.provider.dialect.name)
@@ -1332,14 +1332,14 @@ impl Wire for Models {
         get(&self.provider, self.provider.dialect.quirks.models_path)
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        ModelsDecoder(
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(ModelsDecoder(
             self.provider
                 .dialect
                 .quirks
                 .hooks
                 .and_then(|hooks| hooks.model_listing),
-        )
+        ))
     }
 }
 
@@ -1412,7 +1412,7 @@ pub struct RerankReply {
 }
 
 impl Wire for Rerank {
-    crate::wire::unreassembled!(RerankOp, document: RerankReply);
+    crate::wire::http_wire!(RerankOp);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(self.provider.dialect.name)
@@ -1453,8 +1453,8 @@ impl Wire for Rerank {
         )
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        DocumentDecoder::json(|event| {
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(DocumentDecoder::json(|event: RerankReply| {
             let mut usage = crate::completion::Usage::new();
             if let Some(counts) = event.usage {
                 usage = usage
@@ -1475,7 +1475,7 @@ impl Wire for Rerank {
                 usage,
                 ..crate::rerank::RerankResponse::new(results)
             })
-        })
+        }))
     }
 }
 
@@ -1496,7 +1496,7 @@ impl Verify {
 pub use crate::operation::VerifyDecoder;
 
 impl Wire for Verify {
-    crate::wire::unreassembled!(VerifyOp, VerifyDecoder);
+    crate::wire::http_wire!(VerifyOp);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(self.provider.dialect.name)
@@ -1513,8 +1513,8 @@ impl Wire for Verify {
         get(&self.provider, path)
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        VerifyDecoder
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(VerifyDecoder)
     }
 }
 

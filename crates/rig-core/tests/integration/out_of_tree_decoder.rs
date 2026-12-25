@@ -14,8 +14,8 @@ use rig_core::driver::{Exchange, Model, Opened, Opening, Transport};
 use rig_core::error::{EncodeError, ProviderError};
 use rig_core::message::{Api, AssistantContent};
 use rig_core::operation::{Block, CallFragment, Completion, Finish};
-use rig_core::wire::document::{Reassemble, Serves};
-use rig_core::wire::{Decoder, Descriptor, Flow, Mode, Out, Wire, WireEvent};
+use rig_core::wire::document::Reassemble;
+use rig_core::wire::{Decoder, Descriptor, Flow, Mode, Out, Reader, Wire, WireEvent};
 use serde_json::{Map, Value, json};
 
 /// One frame of a made-up vendor's reply.
@@ -98,39 +98,23 @@ impl ReplayTarget for Vendor {
     }
 
     /// The vendor takes no option, so each set one is refused.
-    fn map_options(
+    fn map_option(
         &self,
         _request: &CompletionRequest,
-        fields: rig_core::completion::options::OptionFields<'_>,
-    ) -> rig_core::completion::options::OptionMap {
-        use rig_core::completion::options::{Mapping, OptionFields, OptionMap};
-        let OptionFields {
-            reasoning,
-            cache,
-            cache_mode,
-            service_tier,
-            verbosity,
-            parallel_tool_calls,
-            top_p,
-            seed,
-            stop,
-            cache_key,
-        } = fields;
-        let refused = |set: bool| match set {
-            true => Mapping::unsupported("the vendor takes no options"),
-            false => Mapping::Nothing,
-        };
-        OptionMap {
-            reasoning: refused(reasoning.is_some()),
-            cache: refused(cache.is_some()),
-            cache_mode: refused(cache_mode.is_some()),
-            service_tier: refused(service_tier.is_some()),
-            verbosity: refused(verbosity.is_some()),
-            parallel_tool_calls: refused(parallel_tool_calls.is_some()),
-            top_p: refused(top_p.is_some()),
-            seed: refused(seed.is_some()),
-            stop: refused(!stop.is_empty()),
-            cache_key: Mapping::unrouted(cache_key),
+        option: rig_core::completion::options::SetOption<'_>,
+    ) -> rig_core::completion::options::Mapping {
+        use rig_core::completion::options::{Mapping, SetOption};
+        match option {
+            SetOption::Reasoning(_)
+            | SetOption::Cache(_)
+            | SetOption::CacheMode(_)
+            | SetOption::ServiceTier(_)
+            | SetOption::Verbosity(_)
+            | SetOption::ParallelToolCalls(_)
+            | SetOption::TopP(_)
+            | SetOption::Seed(_)
+            | SetOption::Stop(_) => Mapping::unsupported("the vendor takes no options"),
+            SetOption::CacheKey(_) => Mapping::unrouted(),
         }
     }
 }
@@ -145,8 +129,6 @@ struct VendorDocument {
     calls: Vec<(u32, Map<String, Value>)>,
     done: bool,
 }
-
-impl Serves<Completion> for VendorDocument {}
 
 impl Reassemble<Frame> for VendorDocument {
     fn absorb(&mut self, frame: &Frame) {
@@ -198,8 +180,6 @@ impl Wire for Vendor {
     type Op = Completion;
     type Payload = CompletionRequest;
     type Frame = Frame;
-    type Decoder = VendorDecoder;
-    type Reassembler = VendorDocument;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new("vendor").replay(self)
@@ -213,8 +193,8 @@ impl Wire for Vendor {
         Ok(request)
     }
 
-    fn decoder(&self) -> VendorDecoder {
-        VendorDecoder
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::new(VendorDecoder, VendorDocument::default)
     }
 }
 

@@ -172,7 +172,7 @@ fn lists_filters_and_resumes_recent_sessions_without_writing() {
     assert!(dir.mark_saved().is_ok());
     // A rig runs the third newest of ours.
     let busy = ours.get(7).cloned().unwrap_or_else(SessionId::generate);
-    let _lock = home.session(&busy).hold();
+    let _lock = home.session(&busy).hold_existing();
     let all: Vec<SessionId> = ours
         .iter()
         .chain(&theirs)

@@ -9,10 +9,12 @@
 use divan::{AllocProfiler, Bencher, black_box};
 use rig_core::http_client::framing::{Framing, NdjsonFramer, SseFramer, WireFrame};
 use rig_core::providers::anthropic::AnthropicConfig;
+use rig_core::providers::anthropic::streaming::MessagesDecoder;
 use rig_core::providers::gemini::streaming::GenerateContentDecoder;
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::providers::openai::responses_api::streaming::ResponsesDecoder;
-use rig_core::wire::{Decoder, Wire, WireEvent};
+use rig_core::providers::openai::wire::ChatDecoder;
+use rig_core::wire::{Decoder, WireEvent};
 
 #[global_allocator]
 static ALLOC: AllocProfiler = AllocProfiler::system();
@@ -135,7 +137,7 @@ fn ndjson_framer_200_lines_4kb_chunks(bencher: Bencher) {
 #[divan::bench]
 fn classify_openai_chat_200_chunks(bencher: Bencher) {
     let frames = openai_chat_frames();
-    let decoder = OpenAIConfig::new("k").chat("gpt-5.4").decoder();
+    let decoder = ChatDecoder::new(OpenAIConfig::new("k").dialect.quirks);
     bencher.bench_local(|| {
         let mut count = 0usize;
         for frame in &frames {
@@ -152,9 +154,7 @@ fn classify_openai_chat_200_chunks(bencher: Bencher) {
 #[divan::bench]
 fn classify_anthropic_200_chunks(bencher: Bencher) {
     let frames = anthropic_frames();
-    let decoder = AnthropicConfig::new("k")
-        .completion("claude-sonnet-4-6")
-        .decoder();
+    let decoder = MessagesDecoder::new(AnthropicConfig::new("k").dialect.quirks);
     bencher.bench_local(|| {
         let mut count = 0usize;
         for frame in &frames {

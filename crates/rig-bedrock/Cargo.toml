@@ -20,7 +20,6 @@ aws-smithy-runtime-api = { workspace = true, features = ["client"] }
 aws-smithy-types = { workspace = true, features = ["http-body-1-x"] }
 base64 = { workspace = true }
 bytes = { workspace = true }
-futures = { workspace = true }
 http-body = { workspace = true }
 rig-core = { path = "../rig-core", version = "0.48.0-rc.3", default-features = false }
 schemars = { workspace = true }
@@ -33,6 +32,7 @@ sha2 = { workspace = true }
 [dev-dependencies]
 rig-history-conformance = { path = "../../test-support/rig-history-conformance" }
 anyhow = { workspace = true }
+futures = { workspace = true }
 # Harness signal: rig-core's sequence laws panic (not just log) in this
 # crate's own tests.
 rig-derive = { path = "../rig-derive", version = "0.48.0-rc.3" }

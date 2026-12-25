@@ -7,9 +7,10 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::policy::{PreparedCall, SharedClock, open_planned};
-use super::{Exchange, Fallback, Limits, Model, PolicyClock, RequestLayer, RequestPlan, Transport};
+use super::policy::{PreparedCall, open_planned};
+use super::{Exchange, Fallback, Limits, Model, RequestLayer, RequestPlan, Transport};
 use crate::error::ProviderError;
+use crate::session::Clock;
 use crate::streaming::Streamed;
 use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
 use crate::wire::{Capabilities, Descriptor, Mode, Operation, Wire};
@@ -60,10 +61,11 @@ pub(super) trait ErasedModel<Op: Operation>: WasmCompatSend + WasmCompatSync {
 /// # Ok(())
 /// # }
 /// ```
+#[derive(Clone)]
 pub struct DynModel<Op: Operation> {
     pub(super) inner: Arc<dyn ErasedModel<Op>>,
     pub(super) plan: RequestPlan<Op>,
-    pub(super) clock: SharedClock,
+    pub(super) clock: Arc<dyn Clock>,
 }
 
 impl<W, T> Model<W, T>
@@ -76,7 +78,7 @@ where
         DynModel {
             inner: Arc::new(self),
             plan: RequestPlan::default(),
-            clock: SharedClock::default(),
+            clock: Arc::new(web_time::Instant::now()),
         }
     }
 }
@@ -88,16 +90,6 @@ where
 {
     fn from(model: Model<W, T>) -> Self {
         model.erase()
-    }
-}
-
-impl<Op: Operation> Clone for DynModel<Op> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: Arc::clone(&self.inner),
-            plan: self.plan.clone(),
-            clock: self.clock.clone(),
-        }
     }
 }
 
@@ -133,11 +125,11 @@ impl<Op: Operation> DynModel<Op> {
         self.layer(limits)
     }
 
-    /// Replace the [`PolicyClock`] used by request layers and stream stall
+    /// Replace the [`Clock`] used by request layers and stream stall
     /// timers (for example with a deterministic test clock).
     #[must_use]
-    pub fn with_clock(mut self, clock: Arc<dyn PolicyClock>) -> Self {
-        self.clock = SharedClock(clock);
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
         self
     }
 

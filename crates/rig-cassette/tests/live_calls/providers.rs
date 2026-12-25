@@ -208,9 +208,9 @@ impl rig_core::session::Clock for Fast {
         self.0.now()
     }
 
-    fn wait_until(&self, at: Duration) -> impl Future<Output = ()> + Send + 'static {
+    fn wait_until(&self, at: Duration) -> rig_core::wasm_compat::WasmBoxedFuture<'static, ()> {
         let clock = self.0.clone();
-        async move { clock.reach(at).await }
+        Box::pin(async move { clock.reach(at).await })
     }
 }
 

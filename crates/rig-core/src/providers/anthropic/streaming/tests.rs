@@ -449,7 +449,7 @@ fn cache_usage_from_message_start_survives_output_only_terminal_delta() {
     ];
     let decoded = crate::driver::feed_frames!(
         adapter(),
-        document::Message::default(),
+        document::Message::default,
         "anthropic",
         text_frames(&frames)
     );
@@ -1079,8 +1079,7 @@ fn cost_with(
     }
     let decoded = crate::driver::Reply::new(
         fold,
-        MessagesDecoder::new(quirks),
-        Some(document::Message::default()),
+        crate::wire::Reader::new(MessagesDecoder::new(quirks), document::Message::default),
     )
     .decode(text_frames(frames), "anthropic", Value::Null);
     decoded.outcome.expect("the reply ends").usage.cost

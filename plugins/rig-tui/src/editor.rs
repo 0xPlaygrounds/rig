@@ -199,8 +199,8 @@ impl Editor {
         self.mode = Mode::Answering { ask, draft };
     }
 
-    /// The question whose answer it holds, if any.
-    pub(crate) fn answering(&self) -> Option<Entity> {
+    /// The question whose answer this editor holds, if any.
+    pub fn answering(&self) -> Option<Entity> {
         match self.mode {
             Mode::Answering { ask, .. } => Some(ask),
             Mode::Composing | Mode::Browsing(..) => None,

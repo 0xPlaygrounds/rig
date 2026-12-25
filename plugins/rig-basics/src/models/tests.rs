@@ -388,9 +388,9 @@ fn a_choice_the_next_model_for_this_run_replaces_is_not_remembered() {
     run(&mut app, agent, "model corpus-test/chosen");
     // `/effort off` on the model just picked.
     let effort = ReasoningSetting(Some(Reasoning::Off));
-    app.world_mut().trigger(SetReasoning {
+    app.world_mut().trigger(SetSetting {
         entity: agent,
-        effort,
+        setting: effort,
         kind: ChoiceKind::ByUser,
     });
     app.update();
@@ -449,9 +449,9 @@ fn an_effort_picked_is_remembered_with_the_users_model_only() {
         app.world_mut()
             .entity_mut(agent)
             .insert((connected, choice));
-        app.world_mut().trigger(SetReasoning {
+        app.world_mut().trigger(SetSetting {
             entity: agent,
-            effort,
+            setting: effort,
             kind: ChoiceKind::ByUser,
         });
         app.update();

@@ -23,8 +23,9 @@ use futures::future::{Either, select};
 use rig::completion::ToolDefinition;
 use rig::http_client::{NoBody, Request};
 use rig::link::socket::Sockets;
-use rig::link::{Ordered, Protocol};
-use rig::live::{LiveControl, LiveEvent, LiveLane, LiveMedia, LiveSetup, ReplyStatus, Voice};
+use rig::live::{
+    LiveControl, LiveEvent, LiveMachine, LiveMedia, LiveSetup, LiveSocket, ReplyStatus,
+};
 use rig::session::{Clock, LinkSession};
 use rig::tungstenite::TungsteniteClient;
 use serde_json::json;
@@ -81,7 +82,7 @@ pub(crate) fn mark(done: bool) -> &'static str {
 }
 
 /// Send a control command to a session that goes on.
-fn control<M: Voice>(
+fn control<M: LiveMachine>(
     session: &mut LinkSession<M>,
     now: Duration,
     cmd: LiveControl<M::NativeControl>,
@@ -93,7 +94,11 @@ fn control<M: Voice>(
 }
 
 /// Send media input to a session that goes on.
-fn media<M: Voice>(session: &mut LinkSession<M>, now: Duration, input: LiveMedia) -> Result<()> {
+fn media<M: LiveMachine>(
+    session: &mut LinkSession<M>,
+    now: Duration,
+    input: LiveMedia,
+) -> Result<()> {
     match session.media(now, input)? {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(()) => bail!("the session is over"),
@@ -104,14 +109,7 @@ fn media<M: Voice>(session: &mut LinkSession<M>, now: Duration, input: LiveMedia
 /// the audio of its replies to `out`.
 pub async fn converse<M>(machine: M, dial: Request<NoBody>, clip: &Path, out: &Path) -> Result<()>
 where
-    M: Voice,
-    M::Link: Protocol<
-            Dial = Request<NoBody>,
-            Up = String,
-            Down = String,
-            Lane = LiveLane,
-            Mode = Ordered,
-        >,
+    M: LiveMachine<Link = LiveSocket>,
 {
     let (input_format, output_format) = (machine.input_format(), machine.output_format());
     let (input_rate, output_rate) = (input_format.rate(), output_format.rate());
@@ -119,7 +117,8 @@ where
     let mut speaker = audio::Sink::open(out, output_rate)?;
 
     let clock = Instant::now();
-    let mut session = LinkSession::open(machine, &Sockets::new(TungsteniteClient::new()), dial);
+    let mut session =
+        LinkSession::open_validated(machine, &Sockets::new(TungsteniteClient::new()), dial)?;
     let mut next_frame = None::<Duration>;
     // Whether the reply in progress has sounded, and when a spoken reply last ended with none after it.
     let (mut spoke, mut quiet_since) = (false, None::<Duration>);
@@ -129,7 +128,7 @@ where
         // deadline is: a turn that never ends is bounded too.
         let turned = {
             let turn = pin!(session.turn(&clock));
-            let tick = pin!(clock.wait_until(next_frame.unwrap_or(deadline)));
+            let tick = clock.wait_until(next_frame.unwrap_or(deadline));
             // The frame that is due goes first: a turn that is ready too must not hold it back.
             match select(tick, turn).await {
                 Either::Left(((), _)) => None,

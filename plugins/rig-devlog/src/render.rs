@@ -2,8 +2,10 @@
 
 use std::fmt::Write as _;
 
+use rig_basics::external_session::PlanStatus;
+
 use crate::git::RestoreStatus;
-use crate::model::{DevlogState, RunEntry, RunOutcome, Task, TaskStatus};
+use crate::model::{DevlogState, RunEntry, RunOutcome, Task};
 
 /// Maximum approximate byte budget for `<devlog>` prompt injection (~1,000 to 1,200 tokens).
 const MAX_PROMPT_BYTES: usize = 4_800;
@@ -210,10 +212,10 @@ fn write_restore_status(out: &mut String, restore_status: &RestoreStatus) {
 
 fn write_task_line(out: &mut String, task: &Task, verbose: bool) {
     let checkbox = match task.status {
-        TaskStatus::Pending => "[ ]",
-        TaskStatus::InProgress => "[~]",
-        TaskStatus::Completed => "[x]",
-        TaskStatus::Canceled => "[-]",
+        PlanStatus::Pending => "[ ]",
+        PlanStatus::InProgress => "[~]",
+        PlanStatus::Completed => "[x]",
+        PlanStatus::Canceled => "[-]",
     };
     let _ = writeln!(out, "- {checkbox} **{}**: {}", task.id, task.title);
     if let Some(notes) = &task.notes {

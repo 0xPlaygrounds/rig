@@ -41,9 +41,9 @@ impl DispatchScope {
         match runner.config.hooks.on_dispatch(ctx, event).await {
             DispatchAction::Proceed => Ok(Self { id, kind }),
             DispatchAction::Patch(kind) => Ok(Self { id, kind }),
-            DispatchAction::Deny(report) => {
-                let kind = ctx.take_salvaged_patch(id).unwrap_or(kind);
-                Err((Self { id, kind }, report))
+            DispatchAction::Deny(denial) => {
+                let kind = denial.patch.map_or(kind, |(_, patch)| patch);
+                Err((Self { id, kind }, denial.report))
             }
         }
     }
@@ -132,15 +132,20 @@ impl CompletionScope {
             );
         }
         let handlers = &runner.config.handlers;
-        let (id, key, kind) = (scope.id, model.key().clone(), scope.kind.clone());
-        let reply = if streams {
+        let (id, key) = (scope.id, model.key().clone());
+        let reply = if let EffectKind::Completion {
+            request,
+            stream: true,
+        } = &scope.kind
+        {
             chat_span.in_scope(|| {
-                let events = handlers.serve_stream(id, key, kind, None);
+                let events = handlers.serve_stream(id, key, request.clone());
                 let stream = Streamed::<Completion>::relay(model.label().to_string(), events);
                 CompletionReply::Streaming(stream)
             })
         } else {
-            let call = chat_span.in_scope(|| handlers.serve(id, key, kind, Beside::default()));
+            let call = chat_span
+                .in_scope(|| handlers.serve(id, key, scope.kind.clone(), Beside::default()));
             CompletionReply::Unary(call.await)
         };
         let attempt = Self {

@@ -4778,10 +4778,10 @@ fn root_agent_and_subagent_pick_their_default_cache_retention_and_honour_overrid
         assert!(run_until(&mut app, |_| model.request_count() == 2));
     }
 
-    // Explicit SetCache overrides the root agent's default.
-    app.world_mut().trigger(SetCache {
+    // An explicit CacheSetting overrides the root agent's default.
+    app.world_mut().trigger(SetSetting {
         entity: root,
-        cache: CacheSetting(Some(CacheRetention::None)),
+        setting: CacheSetting(Some(CacheRetention::None)),
         kind: ChoiceKind::ByUser,
     });
     app.update();

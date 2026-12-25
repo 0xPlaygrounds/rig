@@ -103,7 +103,7 @@ native-only and intentionally opts into both JSON features listed above.
 
 
 Pass a fixture root containing provider directories to `ProviderCassette::start`,
-`start_via(RecordVia::Direct, ..)`, `cassette_path` and every `recorded_*` reader:
+`start_via(RecordVia::Direct, ..)`, `cassette_path` and `recorded_exchanges`:
 
 ```text
 <fixture-root>/anthropic/completion.yaml

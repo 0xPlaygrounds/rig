@@ -928,9 +928,12 @@ fn a_claimed_new_session_is_locked() {
     let root = std::env::temp_dir().join(format!("rig-claim-new-{}", std::process::id()));
     std::fs::remove_dir_all(&root).ok();
     let claimed = Home::at(&root).claim_new_session();
-    let held = claimed
-        .as_ref()
-        .map(|(_, dir, lock)| (lock.is_some(), dir.runs_elsewhere()));
+    let held = claimed.as_ref().map(|(id, lock)| {
+        (
+            lock.dir().id().as_ref() == Some(id),
+            lock.dir().runs_elsewhere(),
+        )
+    });
     std::fs::remove_dir_all(&root).ok();
     assert!(matches!(held, Ok((true, true))), "{held:?}");
 }
@@ -967,28 +970,36 @@ fn a_working_directory_written_under_a_lock_never_recreates_the_session() {
     let root = std::env::temp_dir().join(format!("rig-cwd-locked-{}", std::process::id()));
     std::fs::remove_dir_all(&root).ok();
     let made = Home::at(&root).claim_new_session();
-    let Ok((_, dir, Some(lock))) = made else {
-        return assert!(matches!(made, Ok((_, _, Some(_)))), "{made:?}");
+    let Ok((_, lock)) = made else {
+        return assert!(made.is_ok(), "{made:?}");
     };
+    let dir = lock.dir().clone();
     let here = root.join("here");
-    let written = dir.set_working_directory_locked(&lock, &here).ok();
+    let written = lock.set_working_directory(&here).map_err(|why| why.kind());
     let read = dir.saved_directory().ok().flatten();
     std::fs::remove_dir_all(dir.path()).ok();
-    let removed = dir.set_working_directory_locked(&lock, &here).ok();
+    let removed = lock.set_working_directory(&here).map_err(|why| why.kind());
     let recreated = dir.path().exists();
     // Another program's session at that path, with a lock of its own.
-    let other = dir.hold().ok().flatten();
-    let replaced = dir.set_working_directory_locked(&lock, &here).ok();
+    std::fs::create_dir_all(dir.path()).ok();
+    let other = dir.hold_existing().ok().flatten();
+    let replaced = lock.set_working_directory(&here).map_err(|why| why.kind());
     let untouched = dir.saved_directory().ok().flatten();
-    let discarded = dir.discard_unsaved_locked(lock).ok();
+    let discarded = lock.discard_unsaved().ok();
     let survives = dir.launcher_lock().exists() && dir.runs_elsewhere();
     // The session's own lock still removes it.
-    let own = other.and_then(|other| dir.discard_unsaved_locked(other).ok());
+    let own = other.and_then(|other| other.discard_unsaved().ok());
     let gone = !dir.path().exists();
     std::fs::remove_dir_all(&root).ok();
-    assert_eq!((written, read), (Some(true), Some(here)));
-    assert_eq!((removed, recreated), (Some(false), false));
-    assert_eq!((replaced, untouched), (Some(false), None));
+    assert_eq!((written, read), (Ok(()), Some(here)));
+    assert_eq!(
+        (removed, recreated),
+        (Err(std::io::ErrorKind::NotFound), false)
+    );
+    assert_eq!(
+        (replaced, untouched),
+        (Err(std::io::ErrorKind::NotFound), None)
+    );
     assert_eq!((discarded, survives), (Some(false), true));
     // Only unix always renames a directory that holds an open lock file.
     // Elsewhere the detach may be refused, which leaves the directory.
@@ -996,4 +1007,25 @@ fn a_working_directory_written_under_a_lock_never_recreates_the_session() {
     assert_eq!((own, gone), (Some(true), true));
     #[cfg(not(unix))]
     assert_eq!(own == Some(true), gone);
+}
+
+/// A lock detaches only the directory it was taken in: a session made
+/// again at its path, which another program runs, stays there.
+#[test]
+fn a_lock_never_detaches_the_session_made_again_at_its_path() {
+    let root = std::env::temp_dir().join(format!("rig-detach-again-{}", std::process::id()));
+    std::fs::remove_dir_all(&root).ok();
+    let made = Home::at(&root).claim_new_session();
+    let Ok((_, lock)) = made else {
+        return assert!(made.is_ok(), "{made:?}");
+    };
+    let dir = lock.dir().clone();
+    std::fs::remove_dir_all(dir.path()).ok();
+    std::fs::create_dir_all(dir.path()).ok();
+    let other = dir.hold_existing().ok().flatten();
+    let detached = lock.detach().map_err(|why| why.kind());
+    let stays = other.is_some() && dir.runs_elsewhere();
+    std::fs::remove_dir_all(&root).ok();
+    assert_eq!(detached, Err(std::io::ErrorKind::NotFound));
+    assert!(stays);
 }

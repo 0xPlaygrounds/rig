@@ -137,17 +137,13 @@ impl Transport<Local<Embedding>> for Fastembed {
         let embedder = Arc::clone(&self.embedder);
         Opening::new(async move {
             let embedded = embedder
-                .embed(texts.iter().map(String::as_str).collect(), None)
+                .embed(texts, None)
                 .map(|vectors| {
-                    let embeddings = texts
-                        .into_iter()
-                        .zip(vectors)
-                        .map(|(document, vector)| embeddings::Embedding {
-                            document,
-                            vec: vector.into_iter().map(f64::from).collect(),
-                        })
-                        .collect();
-                    embeddings::EmbeddingResponse::new(embeddings)
+                    embeddings::EmbeddingResponse::from_vectors(
+                        vectors
+                            .into_iter()
+                            .map(|vector| vector.into_iter().map(f64::from).collect()),
+                    )
                 })
                 .map_err(|err| ProviderError::Provider(err.to_string()));
             // A failed embed fails the reply, as a transport failure does.

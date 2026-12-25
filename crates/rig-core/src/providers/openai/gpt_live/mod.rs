@@ -67,8 +67,8 @@ use crate::live::{
     LiveInput, LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSideband,
     LiveSocket, LiveWire, Offer, RawFrame, Receipt, Receipts, Replies, ReplyBoundary,
     ReplyEndReason, ReplyStatus, SetupError, SilenceLevel, Stop, TrackAt, TranscriptFilter,
-    UtteranceTracker, Utterances, Voice, closed, contains_token, decode, encode_audio_frame,
-    parse_object, readable, remember_bounded, send, send_mic_frame_until, text,
+    UtteranceTracker, Utterances, closed, contains_token, decode, encode_audio_frame, parse_object,
+    readable, remember_bounded, send, send_mic_frame_until, text,
 };
 use crate::providers::internal::object;
 use crate::session::{Input, Machine, Tx};
@@ -374,18 +374,6 @@ impl GptLive {
         AudioFormat::G711Mu,
         AudioFormat::G711A,
     ];
-
-    /// Validate `setup` against OpenAI GPT Live's default pre-connect rules
-    /// (with default delegation, permissions, and `store` settings). Callers
-    /// configuring GPT Live options via builders such as
-    /// [`GptLive::with_delegation`] should validate the configured machine
-    /// with [`LiveMachine::validate_setup`].
-    ///
-    /// # Errors
-    /// Returns [`SetupError`] naming the offending field and a scrubbed value.
-    pub fn validate(setup: &LiveSetup) -> Result<(), SetupError> {
-        startup_session::<LiveChannel>(setup, &GptConfig::default(), DEFAULT_FORMAT).map(drop)
-    }
 
     fn primary() -> Self {
         Self::on_wire(
@@ -846,6 +834,14 @@ impl<W: LiveWire> LiveMachine for GptLive<W> {
         }
     }
 
+    fn input_format(&self) -> AudioFormat {
+        self.input_track.format()
+    }
+
+    fn output_format(&self) -> AudioFormat {
+        self.replies.format
+    }
+
     fn validate_setup(&self) -> Result<(), SetupError> {
         if let Some(setup) = &self.setup {
             startup_session::<W>(setup, &self.config, self.input_track.format())?;
@@ -880,20 +876,6 @@ impl<W: LiveWire> LiveMachine for GptLive<W> {
 
     fn is_startup_wire_frame(obj: &serde_json::Map<String, Value>) -> bool {
         obj.get("type").and_then(Value::as_str) == Some("session.start")
-    }
-}
-
-impl Voice for GptLive {
-    fn validate(setup: &LiveSetup) -> Result<(), SetupError> {
-        GptLive::validate(setup)
-    }
-
-    fn input_format(&self) -> AudioFormat {
-        self.input_track.format()
-    }
-
-    fn output_format(&self) -> AudioFormat {
-        self.replies.format
     }
 }
 

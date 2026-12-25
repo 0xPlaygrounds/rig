@@ -11,7 +11,7 @@ use crate::json_utils::Lenient;
 use crate::operation::Transcription;
 use crate::providers::internal::object;
 use crate::transcription;
-use crate::wire::{Body, Descriptor, DocumentDecoder, Encoded, Mode, Wire};
+use crate::wire::{Body, Descriptor, DocumentDecoder, Encoded, Mode, Reader, Wire};
 
 const TRANSCRIPTION_PREAMBLE: &str =
     "Transcribe the provided audio exactly. Do not add additional information.";
@@ -75,7 +75,7 @@ pub struct Transcriptions {
 }
 
 impl Wire for Transcriptions {
-    crate::wire::unreassembled!(Transcription, document: Value);
+    crate::wire::http_wire!(Transcription);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(super::PROVIDER_NAME).model(super::bare_model(&self.model))
@@ -92,10 +92,11 @@ impl Wire for Transcriptions {
 
     /// The first candidate's visible text; missing candidates or text are
     /// response errors.
-    fn decoder(&self) -> Self::Decoder {
-        DocumentDecoder::new(super::completion::classify_reply, |reply| {
-            transcript_of(&reply)
-        })
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(DocumentDecoder::new(
+            super::completion::classify_reply,
+            |reply| transcript_of(&reply),
+        ))
     }
 }
 

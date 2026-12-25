@@ -481,18 +481,16 @@ fn config_precedence_for_target_credentials_and_claim() {
         (CLIENT_ID_SECRET, "client"),
         (CLIENT_SECRET_SECRET, "client_secret_val"),
     ]);
-    let setup = configure(issue(), true, Some(&both), None, &no_env);
-    assert!(setup.is_some());
-    if let Some(setup) = setup {
+    let configured = configure(issue(), true, Some(&both), None, &no_env);
+    assert!(configured.is_some());
+    if let Some((config, redactor)) = configured {
         assert_eq!(
-            setup.config.credentials,
+            config.credentials,
             Credentials::Token("lin_api_token_val".to_owned())
         );
-        assert!(setup.config.claim && setup.config.listen.is_none());
+        assert!(config.claim && config.listen.is_none());
         assert_eq!(
-            setup
-                .redactor
-                .text("tok=lin_api_token_val sec=client_secret_val"),
+            redactor.text("tok=lin_api_token_val sec=client_secret_val"),
             "tok=[REDACTED] sec=[REDACTED]"
         );
     }
@@ -503,7 +501,7 @@ fn config_precedence_for_target_credentials_and_claim() {
     };
     let listen_env = env_of(&[(LISTEN_ENV, "0.0.0.0:2")]);
     let listen = |secrets: &Secrets, e: &dyn Fn(&str) -> Option<String>| {
-        configure(issue(), false, Some(secrets), Some(&listening), e).and_then(|s| s.config.listen)
+        configure(issue(), false, Some(secrets), Some(&listening), e).and_then(|(c, _)| c.listen)
     };
     assert_eq!(listen(&both, &listen_env), None);
     let signed = Secrets::from_iter([
@@ -523,7 +521,7 @@ fn config_precedence_for_target_credentials_and_claim() {
     );
     assert_eq!(
         configure(issue(), false, Some(&signed), None, &no_env)
-            .map(|s| s.redactor.text("hook=webhook_secret_val")),
+            .map(|(_, r)| r.text("hook=webhook_secret_val")),
         Some("hook=[REDACTED]".to_owned())
     );
 
@@ -533,16 +531,17 @@ fn config_precedence_for_target_credentials_and_claim() {
     ]);
     let wf = configure(issue(), false, Some(&signed), None, &wf_env);
     assert_eq!(
-        wf.as_ref().map(|s| &s.config.protected_states),
+        wf.as_ref().map(|(c, _)| &c.settings.protected_states),
         Some(&vec!["In Review".to_owned(), "Ready For Merge".to_owned()])
     );
     assert_eq!(
-        wf.as_ref().and_then(|s| s.config.started_state.as_deref()),
+        wf.as_ref()
+            .and_then(|(c, _)| c.settings.started_state.as_deref()),
         Some("In Progress")
     );
     assert_eq!(
         wf.as_ref()
-            .and_then(|s| s.config.needs_input_state.as_deref()),
+            .and_then(|(c, _)| c.settings.needs_input_state.as_deref()),
         None
     );
 
@@ -556,7 +555,7 @@ fn config_precedence_for_target_credentials_and_claim() {
     };
     assert_eq!(
         configure(issue(), false, Some(&client), Some(&settings), &no_env)
-            .map(|setup| setup.config.credentials),
+            .map(|(config, _)| config.credentials),
         Some(Credentials::Client {
             id: "client".to_owned(),
             secret: "secret".to_owned(),
@@ -605,7 +604,7 @@ fn the_plan_file_replaces_the_settings_plan_and_a_bad_one_does_not() {
             Some(&settings),
             &env,
         )
-        .map(|setup| setup.plan)
+        .map(|(config, _)| config.settings.plan.clone())
     };
     assert_eq!(
         plan(&good),

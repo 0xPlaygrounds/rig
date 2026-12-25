@@ -29,7 +29,7 @@ use crate::message::{
 use crate::operation::Completion;
 use crate::providers::internal::wire_ids::WireIds;
 use crate::providers::internal::{chat, object, set_fields};
-use crate::wire::{Capabilities, Descriptor, Encoded, Framing, Mode, Wire};
+use crate::wire::{Capabilities, Descriptor, Encoded, Framing, Mode, Reader, Wire};
 
 /// Where the native chat endpoint sits under the API root.
 const CHAT_PATH: &str = "/v2/chat";
@@ -300,8 +300,6 @@ impl Wire for NativeChat {
     type Op = Completion;
     type Payload = Encoded;
     type Frame = crate::wire::WireFrame;
-    type Decoder = ChatDecoder;
-    type Reassembler = super::streaming::document::ChatResponse;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(super::PROVIDER_NAME)
@@ -334,8 +332,11 @@ impl Wire for NativeChat {
         Ok(Encoded::new(request, framing).with_request_id_header(Some(REQUEST_ID_HEADER)))
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        ChatDecoder::default()
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::new(
+            ChatDecoder::default(),
+            super::streaming::document::ChatResponse::default,
+        )
     }
 }
 
@@ -344,12 +345,12 @@ const REQUEST_ID_HEADER: &str = "x-debug-trace-id";
 
 impl crate::completion::ReplayTarget for NativeChat {
     /// Section 6.5 of the typed-options design, for the native API.
-    fn map_options(
+    fn map_option(
         &self,
         _request: &CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        use crate::completion::options::{Mapping, OptionMap};
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        use crate::completion::options::{Mapping, SetOption};
         use crate::completion::{CacheRetention, Effort, Reasoning};
         let model = &self.model;
         // A model that thinks does so by default. An id the catalog does
@@ -357,8 +358,8 @@ impl crate::completion::ReplayTarget for NativeChat {
         let thinks = super::thinks(&self.facts, model);
         let reasons = thinks.unwrap_or_else(|| model.contains("reasoning"));
         const NO_FIELD: &str = "Cohere's chat API has no such field";
-        OptionMap {
-            reasoning: Mapping::of(fields.reasoning, |reasoning| match reasoning {
+        match option {
+            SetOption::Reasoning(reasoning) => match reasoning {
                 Reasoning::Off if reasons => {
                     Mapping::Send(json!({"thinking": {"type": "disabled"}}))
                 }
@@ -376,33 +377,33 @@ impl crate::completion::ReplayTarget for NativeChat {
                 Reasoning::Budget { tokens } => Mapping::Send(json!({
                     "thinking": {"type": "enabled", "token_budget": tokens},
                 })),
-            }),
-            cache: Mapping::of(fields.cache, |cache| match cache {
+            },
+            SetOption::Cache(cache) => match cache {
                 CacheRetention::None => Mapping::Omit("Cohere does not cache prompts"),
                 CacheRetention::Short | CacheRetention::Long | CacheRetention::For(_) => {
                     Mapping::unsupported("Cohere has no prompt cache")
                 }
-            }),
-            cache_mode: Mapping::no_cache_mode(fields.cache_mode),
-            service_tier: Mapping::refuse(
-                fields.service_tier,
-                "Cohere's `priority` is a queue position, not a tier",
-            ),
-            verbosity: Mapping::refuse(fields.verbosity, NO_FIELD),
-            parallel_tool_calls: Mapping::refuse(fields.parallel_tool_calls, NO_FIELD),
-            top_p: Mapping::of(fields.top_p, |top_p| {
+            },
+            SetOption::CacheMode(_) => Mapping::no_cache_mode(),
+            SetOption::ServiceTier(_) => {
+                Mapping::unsupported("Cohere's `priority` is a queue position, not a tier")
+            }
+            SetOption::Verbosity(_) | SetOption::ParallelToolCalls(_) => {
+                Mapping::unsupported(NO_FIELD)
+            }
+            SetOption::TopP(top_p) => {
                 if (0.01..=0.99).contains(&top_p) {
                     Mapping::Send(json!({ "p": top_p }))
                 } else {
                     Mapping::unsupported("Cohere takes `p` from 0.01 to 0.99")
                 }
-            }),
-            seed: Mapping::of(fields.seed, |seed| Mapping::Send(json!({ "seed": seed }))),
-            stop: Mapping::of_stop(fields.stop, |stop| match stop.len() {
+            }
+            SetOption::Seed(seed) => Mapping::Send(json!({ "seed": seed })),
+            SetOption::Stop(stop) => match stop.len() {
                 0..=5 => Mapping::Send(json!({ "stop_sequences": stop })),
                 _ => Mapping::unsupported("Cohere takes at most 5 stop sequences"),
-            }),
-            cache_key: Mapping::unrouted(fields.cache_key),
+            },
+            SetOption::CacheKey(_) => Mapping::unrouted(),
         }
     }
 

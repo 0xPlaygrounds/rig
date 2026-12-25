@@ -40,7 +40,7 @@ async fn main() -> Result<()> {
         let dial = config.realtime_sideband(call)?;
         let sideband = Realtime::sideband(live_voice::setup(&model)?);
         let sockets = Sockets::new(TungsteniteClient::new());
-        Ok(Some(LinkSession::open(sideband, &sockets, dial)))
+        Ok(Some(LinkSession::open_validated(sideband, &sockets, dial)?))
     };
     call(
         machine,

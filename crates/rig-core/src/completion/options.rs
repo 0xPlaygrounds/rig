@@ -23,7 +23,7 @@ mod mapping;
 mod merge;
 
 pub(crate) use mapping::OptionName;
-pub use mapping::{Mapping, OptionFields, OptionMap, OptionPolicy};
+pub use mapping::{Mapping, OptionPolicy, SetOption};
 pub use merge::{BaseInput, FinalBody, RawAt, Rewrite, check, param, request_params};
 pub(crate) use merge::{CatalogRefusal, any_param, collect_refusals};
 
@@ -162,10 +162,9 @@ impl GenerationOptions {
         self
     }
 
-    /// Every option but the policy, borrowed, as a wire maps it.
-    /// Destructures `self` with no `..`, so a new field fails to compile
-    /// here first.
-    pub fn fields(&self) -> OptionFields<'_> {
+    /// Each option set, in field order, without the policy. Destructures
+    /// `self` with no `..`, so a new field fails to compile here first.
+    pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = SetOption<'_>> {
         let Self {
             reasoning,
             cache,
@@ -179,18 +178,20 @@ impl GenerationOptions {
             cache_key,
             on_unsupported: _,
         } = self;
-        OptionFields {
-            reasoning: reasoning.as_ref(),
-            cache: cache.as_ref(),
-            cache_mode: *cache_mode,
-            service_tier: service_tier.as_ref(),
-            verbosity: verbosity.as_ref(),
-            parallel_tool_calls: *parallel_tool_calls,
-            top_p: *top_p,
-            seed: *seed,
-            stop,
-            cache_key: cache_key.as_deref(),
-        }
+        [
+            reasoning.as_ref().map(SetOption::Reasoning),
+            cache.as_ref().map(SetOption::Cache),
+            cache_mode.map(SetOption::CacheMode),
+            service_tier.as_ref().map(SetOption::ServiceTier),
+            verbosity.as_ref().map(SetOption::Verbosity),
+            parallel_tool_calls.map(SetOption::ParallelToolCalls),
+            top_p.map(SetOption::TopP),
+            seed.map(SetOption::Seed),
+            (!stop.is_empty()).then_some(SetOption::Stop(stop)),
+            cache_key.as_deref().map(SetOption::CacheKey),
+        ]
+        .into_iter()
+        .flatten()
     }
 
     /// `self` with every field `over` sets put on top: a `Some` option, a

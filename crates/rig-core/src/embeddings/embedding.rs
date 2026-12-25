@@ -83,7 +83,7 @@ impl EmbeddingResponse {
     /// A response carrying bare `vectors` in input order. The operation's
     /// fold pairs each with the input it belongs to, since a reply is not
     /// trusted to echo its inputs back.
-    pub(crate) fn from_vectors(vectors: impl IntoIterator<Item = Vec<f64>>) -> Self {
+    pub fn from_vectors(vectors: impl IntoIterator<Item = Vec<f64>>) -> Self {
         Self::new(
             vectors
                 .into_iter()

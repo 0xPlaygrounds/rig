@@ -72,7 +72,14 @@ fn kinds(queue: &VecDeque<Job>) -> Vec<String> {
 /// A config for the stand-in at `url`, sending as soon as it may.
 fn config(url: &str, credentials: Credentials, target: Target) -> Config {
     Config {
-        api_url: url.to_owned(),
+        settings: Arc::new(LinearSettings {
+            api_url: url.to_owned(),
+            prefetch_issue: true,
+            started_state: Some("In Progress".to_owned()),
+            needs_input_state: Some("Waiting for Input".to_owned()),
+            protected_states: vec!["In Review".to_owned(), "Ready For Merge".to_owned()],
+            ..LinearSettings::default()
+        }),
         credentials,
         target,
         plan: None,
@@ -82,11 +89,7 @@ fn config(url: &str, credentials: Credentials, target: Target) -> Config {
         spacing: Duration::from_millis(5),
         startup_timeout: STARTUP_TIMEOUT,
         listen: None,
-        prefetch_issue: true,
         claim: false,
-        started_state: Some("In Progress".to_owned()),
-        needs_input_state: Some("Waiting for Input".to_owned()),
-        protected_states: vec!["In Review".to_owned(), "Ready For Merge".to_owned()],
     }
 }
 
@@ -1022,7 +1025,7 @@ fn skip_creation_prompt_omits_delegation_prompt_at_creation_but_keeps_follow_ups
 fn prefetch_false_uses_compact_issue_state_fields() {
     let linear = StandIn::start();
     let mut cfg = issue_config(&linear.url);
-    cfg.prefetch_issue = false;
+    Arc::make_mut(&mut cfg.settings).prefetch_issue = false;
     run_with(cfg, vec![note("Compact.")]);
     assert_eq!(
         linear.bodies().first(),
@@ -1126,7 +1129,7 @@ fn waiting_for_input_moves_back_to_in_progress_on_resume_and_live_reply() {
     let linear_live =
         session_with_state(Some(APP_USER), "state-progress", "In Progress", "started");
     let mut cfg_live = session_config(&linear_live.url);
-    cfg_live.started_state = Some("in progress".to_owned());
+    Arc::make_mut(&mut cfg_live.settings).started_state = Some("in progress".to_owned());
     let addr = stand_in::free_addr();
     cfg_live.listen = Some(Listen {
         addr: addr.clone(),
@@ -1227,7 +1230,7 @@ fn cold_reply_resumes_to_a_different_started_state_even_when_claiming() {
         let linear = waiting_session(states.clone(), None);
         let mut cfg = session_config(&linear.url);
         cfg.claim = claim;
-        cfg.started_state = None;
+        Arc::make_mut(&mut cfg.settings).started_state = None;
         run_with(cfg, Vec::new());
         let mut expected = Vec::new();
         if claim {
@@ -1242,7 +1245,7 @@ fn cold_reply_resumes_to_a_different_started_state_even_when_claiming() {
 fn cold_reply_without_needs_input_state_leaves_the_issue_untouched() {
     let linear = waiting_session(stand_in::team_states(), None);
     let mut cfg = session_config(&linear.url);
-    cfg.needs_input_state = None;
+    Arc::make_mut(&mut cfg.settings).needs_input_state = None;
     run_with(cfg, Vec::new());
     assert!(updates(&linear).is_empty());
 }
@@ -1263,7 +1266,7 @@ fn claim_and_cold_resume_respect_state_and_delegate_changes_after_attach() {
             let linear = waiting_session(stand_in::team_states(), Some(issue.clone()));
             let mut cfg = session_config(&linear.url);
             cfg.claim = claim;
-            cfg.protected_states = vec!["In Review".to_owned()];
+            Arc::make_mut(&mut cfg.settings).protected_states = vec!["In Review".to_owned()];
             run_with(cfg, Vec::new());
             assert!(
                 updates(&linear).is_empty(),

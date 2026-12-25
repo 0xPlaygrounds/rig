@@ -1409,8 +1409,7 @@ fn a_choice_question_taking_the_place_of_one_in_the_input_is_picked() {
         assert_eq!(typed(&app), "Fix the parser");
         let title = new.title.clone();
         let new = supersede(&mut app, agent, old, new);
-        let state = app.world().get::<PickerInput>(new);
-        assert_eq!(state.map(PickerInput::in_input), Some(false), "{title}");
+        assert!(app.world().get::<PickerInput>(new).is_some(), "{title}");
         assert_eq!(input(&app).answering(), None, "{title}");
         assert_eq!(typed(&app), "my draft", "{title}");
         press(&mut app, "enter");
@@ -1435,8 +1434,7 @@ fn a_question_in_the_input_taking_the_place_of_a_choice_question_takes_the_input
         old,
         Ask::new("Title?").initial("Fix the parser"),
     );
-    let state = app.world().get::<PickerInput>(new);
-    assert_eq!(state.map(PickerInput::in_input), Some(true));
+    assert!(app.world().get::<PickerInput>(new).is_none());
     assert_eq!(input(&app).answering(), Some(new));
     assert_eq!(typed(&app), "Fix the parser");
     press(&mut app, "enter");
@@ -1532,4 +1530,32 @@ fn background_question_waits_for_its_workspace_without_taking_typing() {
     app.world_mut().trigger(crate::ShowAgent { entity: first });
     app.update();
     assert_eq!(input(&app).text(), "not an answer");
+}
+
+#[test]
+fn superseding_an_overlay_while_switching_workspaces_does_not_leak_picker_input() {
+    let (mut app, first) = pick_app();
+    let other = rig_harness::rig_ecs::spawn::spawn_root(app.world_mut(), ()).id();
+    app.init_resource::<crate::AgentPositions>()
+        .insert_resource(ShownAgent(Some(first)));
+    app.update();
+    let a = spawn_ask(&mut app, first, Ask::yes_no("First?"));
+    let c = app
+        .world_mut()
+        .spawn((Ask::new("Second?").initial("draft"), ForAgent(other)))
+        .id();
+    app.update();
+    let b = app
+        .world_mut()
+        .spawn((Ask::yes_no("Updated?"), ForAgent(first)))
+        .id();
+    app.world_mut().entity_mut(a).insert(SupersededBy(b));
+    app.world_mut().trigger(crate::ShowAgent { entity: other });
+    app.update();
+    assert!(app.world().get::<PickerInput>(a).is_none());
+    assert!(app.world().get::<PickerInput>(b).is_none());
+    assert_eq!(input(&app).answering(), Some(c));
+    assert_eq!(typed(&app), "draft");
+    type_text(&mut app, "!");
+    assert_eq!(typed(&app), "draft!");
 }

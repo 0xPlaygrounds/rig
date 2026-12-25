@@ -27,7 +27,7 @@ use futures::{FutureExt, StreamExt};
 use rig_basics::session_picker::SessionEntry;
 use rig_harness::harness_protocol::launch::{self, AbsPath, Carry, Launch};
 use rig_harness::harness_protocol::{
-    Home, RunDir, SessionId, StartReason, lock_file, long_version,
+    Home, RunDir, SessionId, SessionLock, StartReason, lock_file, long_version,
 };
 use rig_harness::host::pipes::{self, Stream, Writer};
 use rig_harness::host::session::StoreOpener;
@@ -129,9 +129,8 @@ fn remove_session(sessions: &Mutex<HashMap<String, SessionSlot>>, key: &str, run
 
 /// Removes an unsaved session directory while holding its launcher lock,
 /// reporting unexpected non-`NotFound` I/O errors through `writer`.
-fn cleanup_unsaved_locked(home: &Home, id: &SessionId, lock: File, writer: &Writer) {
-    let session = home.session(id);
-    if let Err(error) = session.discard_unsaved_locked(lock)
+fn cleanup_unsaved_locked(id: &str, lock: SessionLock, writer: &Writer) {
+    if let Err(error) = lock.discard_unsaved()
         && error.kind() != std::io::ErrorKind::NotFound
     {
         let said = format!("rig acp: could not remove unsaved session {id}: {error}\n");
@@ -150,7 +149,7 @@ impl Drop for UnsavedSessionGuard<'_> {
         let Some(id) = self.id else { return };
         let Router { home, writer, .. } = self.router;
         match home.session(id).hold_existing() {
-            Ok(Some(lock)) => cleanup_unsaved_locked(home, id, lock, writer),
+            Ok(Some(lock)) => cleanup_unsaved_locked(id.as_str(), lock, writer),
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                 let said =
                     format!("rig acp: could not lock unsaved session {id} for cleanup: {error}\n");
@@ -267,7 +266,7 @@ impl Router {
         id: &SessionId,
         cwd: &Path,
         reason: StartReason,
-        lock: File,
+        lock: SessionLock,
         client: ConnectionTo<Client>,
         warnings: Vec<String>,
     ) -> Result<Arc<Child>, Error> {
@@ -307,7 +306,7 @@ impl Router {
         let output = tokio::process::ChildStdout::from_std(output).map_err(internal)?;
         let (ready, connected) = oneshot::channel();
         let (stop, stopping) = watch::channel(false);
-        let (router, key, session_id) = (self.clone(), id.as_str().to_owned(), id.clone());
+        let (router, key) = (self.clone(), id.as_str().to_owned());
         let cleanup_unsaved = reason == StartReason::New;
         let pending = watch::Sender::new(());
         let (transport, input) = lines(input, output, self.writer.clone(), self.limit);
@@ -347,7 +346,7 @@ impl Router {
             std::fs::remove_dir_all(run.path()).ok();
             drop(run_lock);
             if cleanup_unsaved {
-                cleanup_unsaved_locked(&router.home, &session_id, lock, &router.writer);
+                cleanup_unsaved_locked(&key, lock, &router.writer);
             } else {
                 drop(lock);
             }
@@ -392,13 +391,10 @@ impl Router {
     }
 
     /// A new session in `cwd`, locked, with its directory written.
-    fn new_session(&self, cwd: &Path) -> Result<(SessionId, File), Error> {
-        let (id, dir, lock) = self.home.claim_new_session().map_err(internal)?;
-        let Some(lock) = lock else {
-            return Err(internal(format!("session {id} is already running")));
-        };
-        if let Err(error) = dir.set_working_directory(cwd) {
-            cleanup_unsaved_locked(&self.home, &id, lock, &self.writer);
+    fn new_session(&self, cwd: &Path) -> Result<(SessionId, SessionLock), Error> {
+        let (id, lock) = self.home.claim_new_session().map_err(internal)?;
+        if let Err(error) = lock.set_working_directory(cwd) {
+            cleanup_unsaved_locked(id.as_str(), lock, &self.writer);
             return Err(internal(error));
         }
         Ok((id, lock))
@@ -406,7 +402,7 @@ impl Router {
 
     /// The saved session `id`, locked for this router, if it runs in `cwd`.
     /// One another rig has open is refused: that process owns its log.
-    fn saved(&self, id: &acp::SessionId, cwd: &Path) -> Result<(SessionId, File), Error> {
+    fn saved(&self, id: &acp::SessionId, cwd: &Path) -> Result<(SessionId, SessionLock), Error> {
         let id = SessionId::from_str(&id.0).map_err(invalid)?;
         if locked(&self.sessions).contains_key(id.as_str()) {
             return Err(invalid(format!("session {id} is already open")));
@@ -428,7 +424,7 @@ impl Router {
         }
         match dir.working_directory().map_err(internal)? {
             Some(directory) => runs_in(&id, &directory, cwd)?,
-            None => dir.set_working_directory(cwd).map_err(internal)?,
+            None => lock.set_working_directory(cwd).map_err(internal)?,
         }
         Ok((id, lock))
     }

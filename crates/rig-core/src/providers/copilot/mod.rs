@@ -104,7 +104,7 @@ pub(crate) fn default_headers(
         ("user-agent", USER_AGENT.to_string()),
         ("openai-intent", "conversation-panel".to_string()),
         ("x-github-api-version", API_VERSION.to_string()),
-        ("x-request-id", crate::id::generate()),
+        ("x-request-id", super::internal::session_id(None)),
         (
             "x-vscode-user-agent-library-version",
             "electron-fetch".to_string(),

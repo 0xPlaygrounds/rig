@@ -2,7 +2,7 @@ use std::sync::mpsc::Receiver;
 
 use super::{on, shown};
 use crate::agent_picker::{AgentPickerPlugin, Evidence, TeamFact, TeamLabel};
-use crate::subagents::{Awaiting, Awaits, Lifecycle, Request};
+use crate::subagents::{Awaiting, Awaits, Lifecycle, ReportBody, Request};
 use crate::test_support::{need, need_ok};
 use rig_core::Model;
 use rig_core::completion::Message;
@@ -513,7 +513,10 @@ fn the_overview_frames_nested_work_and_folds_idle_branches_without_exposing_repo
         "{dense}"
     );
     assert!(!dense.contains("private location"));
-    rig.insert(parent, Lifecycle::Finished("private report".into()));
+    rig.insert(
+        parent,
+        Lifecycle::Finished(ReportBody::Reply("private report".into())),
+    );
     rig.update();
     let finished = rig.screen();
     assert!(!finished.contains("private report"));

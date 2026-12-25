@@ -40,6 +40,7 @@ pub use verify::{Verify, VerifyDecoder};
 /// use rig_core::operation::Whole;
 /// use rig_core::wire::{Call, Free, Operation};
 ///
+/// #[derive(Clone, Copy, Debug, Default, PartialEq)]
 /// struct Echo;
 ///
 /// impl Operation for Echo {

@@ -166,7 +166,8 @@ impl Recorder for EffectLogRecorder {
         state
             .0
             .signature
-            .insert_if_absent(key.clone(), kind.family());
+            .entry(key.clone())
+            .or_insert(kind.family());
         *state.1.entry(key.clone()).or_insert(0) += 1;
         drop(state);
         self.records.begin(id, key, kind, origin);

@@ -14,7 +14,7 @@
 //! use rig_devlog::DevlogPlugin;
 //!
 //! let mut app = App::new();
-//! app.add_plugins(DevlogPlugin::default());
+//! app.add_plugins(DevlogPlugin);
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -22,7 +22,8 @@ use std::path::{Path, PathBuf};
 use bevy_log::{info, warn};
 use chrono::Utc;
 use rig_basics::external_session::{
-    ExternalSession, OutcomeKind, ReportedOutcome, SessionCloseSystems, SessionLink, SessionPlan,
+    ExternalSession, OutcomeKind, PlanStatus, ReportedOutcome, SessionCloseSystems, SessionLink,
+    SessionPlan,
 };
 use rig_basics::redact::{RecordRedactSystems, RedactPlugin};
 use rig_core::completion::AssistantContent;
@@ -74,8 +75,8 @@ pub const REPO_ENV: &str = "RIG_DEVLOG_REPO";
 /// Variable naming the Git remote override (`""` disables push/fetch).
 pub const REMOTE_ENV: &str = "RIG_DEVLOG_REMOTE";
 
-/// Settings loaded from `[devlog]` in `settings.toml` or supplied to
-/// [`DevlogPlugin::with_settings`].
+/// Settings loaded from `[devlog]` in `settings.toml`. A resource inserted
+/// before [`DevlogPlugin`] overrides them.
 #[derive(Resource, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct DevlogSettings {
@@ -96,24 +97,7 @@ pub struct DevlogSettings {
 
 /// Bevy plugin providing cross-session devlog persistence and the `devlog` tool.
 #[derive(Default)]
-pub struct DevlogPlugin {
-    settings: Option<DevlogSettings>,
-}
-
-impl DevlogPlugin {
-    /// Creates a plugin reading `[devlog]` from `settings.toml` and `RIG_DEVLOG_*` environment
-    /// variables.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Creates a plugin with explicit [`DevlogSettings`] overrides.
-    pub fn with_settings(settings: DevlogSettings) -> Self {
-        Self {
-            settings: Some(settings),
-        }
-    }
-}
+pub struct DevlogPlugin;
 
 /// System set in `Last` that saves `devlog.md`/`state.json`, manages out-of-band WIP commits,
 /// and spawns [`SessionLink`] before [`SessionCloseSystems`].
@@ -164,10 +148,7 @@ struct DevlogStarting;
 
 impl Plugin for DevlogPlugin {
     fn build(&self, app: &mut App) {
-        let override_settings = self
-            .settings
-            .clone()
-            .or_else(|| app.world().get_resource::<DevlogSettings>().cloned());
+        let override_settings = app.world().get_resource::<DevlogSettings>().cloned();
         app.add_setting::<DevlogSettings>("devlog");
         if let Some(settings) = override_settings {
             app.insert_resource(settings);
@@ -703,7 +684,7 @@ fn fallback_summary(runtime: &DevlogRuntime, outcome: RunOutcome) -> String {
         .state
         .tasks
         .iter()
-        .filter(|task| task.status == model::TaskStatus::Completed)
+        .filter(|task| task.status == PlanStatus::Completed)
         .count();
     let total = runtime.state.tasks.len();
     let modified = runtime.files_modified.len();

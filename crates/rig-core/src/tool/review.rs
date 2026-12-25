@@ -101,7 +101,7 @@ impl<D, C: Clock> Drop for Waiter<D, C> {
 impl<D, C> Review<D, C>
 where
     D: WasmCompatSend + WasmCompatSync + 'static,
-    C: Clock + WasmCompatSend + WasmCompatSync + 'static,
+    C: Clock + 'static,
 {
     /// Return a decision handle and its sole waiter. `deadline` is absolute on
     /// `clock`. Its `now` runs under the decision lock and must be fast, must
@@ -135,7 +135,7 @@ where
             }
             let inner = &guard.review.0;
             let mut cancel = std::pin::pin!(inner.cancel.cancelled());
-            let mut timer = std::pin::pin!(inner.clock.wait_until(deadline));
+            let mut timer = inner.clock.wait_until(deadline);
             std::future::poll_fn(|cx| {
                 // Register all wake sources before checking the shared outcome.
                 inner.waiter.register(cx.waker());

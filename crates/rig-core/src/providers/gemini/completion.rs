@@ -48,7 +48,7 @@ use crate::operation::Completion;
 use crate::providers::internal::wire_ids::WireIds;
 use crate::providers::internal::{chat, object, set_fields};
 use crate::telemetry::GenAiOperation;
-use crate::wire::{Descriptor, Encoded, Framing, Mode, Wire};
+use crate::wire::{Descriptor, Encoded, Framing, Mode, Reader, Wire};
 
 /// Provider name used in normalized responses, streams, and telemetry.
 pub const PROVIDER_NAME: &str = "gcp.gemini";
@@ -165,8 +165,6 @@ impl Wire for GenerateContent {
     type Op = Completion;
     type Payload = Encoded;
     type Frame = crate::wire::WireFrame;
-    type Decoder = super::streaming::GenerateContentDecoder;
-    type Reassembler = super::streaming::document::GenerateContentResponse;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME)
@@ -194,8 +192,11 @@ impl Wire for GenerateContent {
         generate_content(&self.provider, model, mode, body.into_body())
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        super::streaming::GenerateContentDecoder::default()
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::new(
+            super::streaming::GenerateContentDecoder::default(),
+            super::streaming::document::GenerateContentResponse::default,
+        )
     }
 }
 
@@ -348,13 +349,13 @@ impl<W: GenerateContentWire> ReplayTarget for W {
     }
 
     /// Section 6.4 of the typed-options design, for the route's tiers.
-    fn map_options(
+    fn map_option(
         &self,
         _request: &CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
         let model = self.wire_model();
-        Api::GenerateContent(W::ROUTE).options(self.wire_facts(), model, fields)
+        Api::GenerateContent(W::ROUTE).option(self.wire_facts(), model, option)
     }
 }
 

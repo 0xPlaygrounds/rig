@@ -25,7 +25,7 @@ use rig_tools::process::{Launcher, Process, Spawn};
 use serde_json::{Value, json};
 
 use crate::git::{GitStore, RestoreStatus, parse_github_slug, ref_for_issue, wip_ref_for};
-use crate::model::{DevlogState, RunOutcome, TaskSpec, TaskStatus};
+use crate::model::{DevlogState, RunOutcome, TaskSpec};
 use crate::tool::DevlogToolArgs;
 use crate::{
     DevlogPlugin, DevlogRuntime, DevlogSettings, ENABLED_ENV, ISSUE_ENV, PROMPT_TAG, REF_ENV,
@@ -186,7 +186,7 @@ fn build_app(settings: DevlogSettings, secrets: Option<Secrets>) -> (App, Entity
     if let Some(secrets) = secrets {
         app.insert_resource(secrets);
     }
-    app.add_plugins(DevlogPlugin::with_settings(settings));
+    app.insert_resource(settings).add_plugins(DevlogPlugin);
     app.finish();
     app.update();
     let world = app.world_mut();
@@ -288,6 +288,32 @@ fn devlog_tool_schema_has_object_root() {
     assert_eq!(value.get("type").and_then(Value::as_str), Some("object"));
     assert!(value.get("oneOf").is_none());
     assert!(value.get("anyOf").is_none());
+
+    let status = |description: &str| {
+        json!({
+            "description": description,
+            "oneOf": [
+                { "type": "string", "const": "pending", "description": "Not started yet." },
+                { "type": "string", "const": "in_progress", "description": "Currently in progress." },
+                { "type": "string", "const": "completed", "description": "Completed." },
+                {
+                    "type": "string",
+                    "const": "canceled",
+                    "description": "Dropped or no longer applicable.",
+                },
+            ],
+        })
+    };
+    assert_eq!(
+        value.pointer("/properties/status"),
+        Some(&status("Task status for `add_task` or `update_task`."))
+    );
+    assert_eq!(
+        value.pointer("/properties/tasks/items/properties/status"),
+        Some(&status(
+            "Initial or updated status; defaults to [`TaskStatus::Pending`]."
+        ))
+    );
 }
 
 #[test]
@@ -366,7 +392,7 @@ fn settings_toml_populates_devlog_settings_and_custom_ref_prefix() {
         "[devlog]\nenabled = true\nrepo = {:?}\nissue = \"ENG-77\"\nref_prefix = \"refs/custom/devlog\"\n",
         clone
     )))
-    .add_plugins(DevlogPlugin::new());
+    .add_plugins(DevlogPlugin);
     app.finish();
     app.update();
     let world = app.world_mut();
@@ -814,7 +840,7 @@ fn multi_run_pause_and_resume_restores_branch_wip_commit_plan_and_devlog_link() 
     assert_eq!(final_loaded.runs.len(), 2);
     assert_eq!(
         final_loaded.tasks.get(1).map(|t| t.status),
-        Some(TaskStatus::Completed)
+        Some(PlanStatus::Completed)
     );
     assert!(
         final_loaded
@@ -1389,7 +1415,7 @@ fn deferred_session_issue_loads_once_external_session_populates_issue() {
     let planned = seed_state.set_plan(vec![TaskSpec {
         id: "T1".into(),
         title: "Seeded step".into(),
-        status: Some(TaskStatus::Completed),
+        status: Some(PlanStatus::Completed),
         notes: None,
     }]);
     assert!(planned.is_ok(), "valid plan: {planned:?}");
@@ -1410,11 +1436,12 @@ fn deferred_session_issue_loads_once_external_session_populates_issue() {
         url: None,
         issue: None,
     })
-    .add_plugins(DevlogPlugin::with_settings(DevlogSettings {
+    .insert_resource(DevlogSettings {
         repo: Some(clone2),
         remote: Some("origin".into()),
         ..Default::default()
-    }));
+    })
+    .add_plugins(DevlogPlugin);
     app.finish();
     let agent = spawn_root(app.world_mut(), AgentId("main".into())).id();
     app.update();
@@ -1485,7 +1512,7 @@ fn await_external_issue_gates_run_start_and_restores_before_turn_one() {
         issue: None,
     })
     .add_message::<EffectRecorded>()
-    .add_plugins((AgentPlugin, DevlogPlugin::default()));
+    .add_plugins((AgentPlugin, DevlogPlugin));
     {
         use rig_harness::run::AppRunExt;
         app.run_after_start();
@@ -1569,14 +1596,15 @@ fn hide_devlog_from_subagents_strips_tool_from_subagent_requests_and_refuses_dir
         ToolOptions::default(),
         |_: On<ToolCalled<Value>>| {},
     )
-    .add_plugins(DevlogPlugin::with_settings(DevlogSettings {
+    .insert_resource(DevlogSettings {
         enabled: Some(true),
         repo: Some(clone.clone()),
         ref_name: Some(ref_name.clone()),
         issue: Some("ENG-8000".into()),
         remote: Some("origin".into()),
         ..Default::default()
-    }))
+    })
+    .add_plugins(DevlogPlugin)
     .add_systems(
         AgentPass,
         record_prepared_tools.in_set(PrepareSystems::Adapt),

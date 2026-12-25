@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::completion::options::{
-    BaseInput, Mapping, OptionFields, OptionMap, RawAt, check, param, request_params,
+    BaseInput, Mapping, RawAt, SetOption, check, param, request_params,
 };
 use crate::completion::{
     CompletionRequest, CompletionResponse, OnUnsupported, ReplayTarget, Usage, message::Origin,
@@ -123,30 +123,18 @@ impl ReplayTarget for Wire {
         }
     }
 
-    fn map_options(&self, _request: &CompletionRequest, fields: OptionFields<'_>) -> OptionMap {
-        let OptionFields {
-            reasoning,
-            cache,
-            cache_mode,
-            service_tier,
-            verbosity,
-            parallel_tool_calls,
-            top_p,
-            seed,
-            stop,
-            cache_key,
-        } = fields;
-        OptionMap {
-            reasoning: Mapping::of(reasoning, |_| no()),
-            cache: Mapping::of(cache, |_| no()),
-            cache_mode: Mapping::of(cache_mode, |_| no()),
-            service_tier: Mapping::of(service_tier, |_| no()),
-            verbosity: Mapping::of(verbosity, |_| no()),
-            parallel_tool_calls: Mapping::of(parallel_tool_calls, |_| no()),
-            top_p: Mapping::of(top_p, |p| Mapping::Send(json!({"sampling": {"top_p": p}}))),
-            seed: Mapping::of(seed, |_| no()),
-            stop: Mapping::of_stop(stop, |_| no()),
-            cache_key: Mapping::unrouted(cache_key),
+    fn map_option(&self, _request: &CompletionRequest, option: SetOption<'_>) -> Mapping {
+        match option {
+            SetOption::Reasoning(_)
+            | SetOption::Cache(_)
+            | SetOption::CacheMode(_)
+            | SetOption::ServiceTier(_)
+            | SetOption::Verbosity(_)
+            | SetOption::ParallelToolCalls(_)
+            | SetOption::Seed(_)
+            | SetOption::Stop(_) => no(),
+            SetOption::TopP(p) => Mapping::Send(json!({"sampling": {"top_p": p}})),
+            SetOption::CacheKey(_) => Mapping::unrouted(),
         }
     }
 }

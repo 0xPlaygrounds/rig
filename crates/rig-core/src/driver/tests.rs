@@ -24,7 +24,8 @@ use crate::test_utils::{
     RecordingHttpClient, SequencedHttpClient, SilentStreamingClient, TraceCapture,
 };
 use crate::wire::{
-    Body, Decoder, Descriptor, Encoded, Flow, Mode, Operation, Out, Wire, WireEvent, WireFrame,
+    Body, Decoder, Descriptor, Encoded, Flow, Mode, Operation, Out, Reader, Wire, WireEvent,
+    WireFrame,
 };
 
 /// Fold one reply of `wire` over `http`.
@@ -158,9 +159,20 @@ impl Decoder<Completion> for EchoDecoder {
     type Event = Frame;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<Self::Event> {
-        crate::providers::internal::wire::classify_tagged_frame(&frame.as_str(), "type", |kind| {
-            matches!(kind, "message" | "delta" | "stop" | "tool" | "error")
-        })
+        use crate::providers::internal::wire::classify_tagged_value;
+        match classify_tagged_value(
+            &frame.as_str(),
+            "type",
+            |kind| matches!(kind, "message" | "delta" | "stop" | "tool" | "error"),
+            4,
+        ) {
+            WireEvent::Known(value) => match serde_json::from_value(value) {
+                Ok(event) => WireEvent::Known(event),
+                Err(error) => WireEvent::Corrupt(error),
+            },
+            WireEvent::Unknown { event_type, value } => WireEvent::Unknown { event_type, value },
+            WireEvent::Corrupt(error) => WireEvent::Corrupt(error),
+        }
     }
 
     fn decode(
@@ -226,12 +238,12 @@ impl EchoDecoder {
 }
 
 impl crate::completion::ReplayTarget for Echo {
-    fn map_options(
+    fn map_option(
         &self,
         _request: &crate::completion::CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        crate::test_utils::refuse_options(fields)
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        crate::test_utils::refuse_options(option)
     }
 
     /// `alpha` and `omega`, in the order `fields` lists them.
@@ -268,8 +280,6 @@ impl crate::completion::ReplayTarget for Echo {
 /// texts append, a stop gives the usage, a whole message or call is kept.
 #[derive(Default)]
 struct EchoDocument(Option<serde_json::Map<String, serde_json::Value>>);
-
-impl crate::wire::document::Serves<Completion> for EchoDocument {}
 
 impl crate::wire::document::Reassemble<Frame> for EchoDocument {
     fn absorb(&mut self, frame: &Frame) {
@@ -321,8 +331,6 @@ impl Wire for Echo {
     type Op = Completion;
     type Payload = Encoded;
     type Frame = WireFrame;
-    type Decoder = EchoDecoder;
-    type Reassembler = EchoDocument;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new("echo").model("echo-1").replay(self)
@@ -349,8 +357,8 @@ impl Wire for Echo {
         })
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        EchoDecoder
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::new(EchoDecoder, EchoDocument::default)
     }
 }
 
@@ -1322,12 +1330,12 @@ fn a_stream_the_driver_cannot_send_is_a_request_failure() {
     #[derive(Clone, Debug)]
     struct Multipart;
     impl crate::completion::ReplayTarget for Multipart {
-        fn map_options(
+        fn map_option(
             &self,
             _request: &crate::completion::CompletionRequest,
-            fields: crate::completion::options::OptionFields<'_>,
-        ) -> crate::completion::options::OptionMap {
-            crate::test_utils::refuse_options(fields)
+            option: crate::completion::options::SetOption<'_>,
+        ) -> crate::completion::options::Mapping {
+            crate::test_utils::refuse_options(option)
         }
 
         fn api(&self) -> crate::message::Api {
@@ -1348,8 +1356,6 @@ fn a_stream_the_driver_cannot_send_is_a_request_failure() {
         type Op = Completion;
         type Payload = Encoded;
         type Frame = WireFrame;
-        type Decoder = EchoDecoder;
-        type Reassembler = EchoDocument;
         fn describe(&self) -> Descriptor<'_> {
             Descriptor::new("echo").replay(self)
         }
@@ -1358,8 +1364,8 @@ fn a_stream_the_driver_cannot_send_is_a_request_failure() {
                 .body(Body::Multipart(crate::http_client::MultipartForm::new()))?;
             Ok(Encoded::new(request, Framing::Sse))
         }
-        fn decoder(&self) -> Self::Decoder {
-            EchoDecoder
+        fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+            Reader::new(EchoDecoder, EchoDocument::default)
         }
     }
 

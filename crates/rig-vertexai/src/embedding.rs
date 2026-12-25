@@ -13,7 +13,7 @@
 //!     client
 //!         .predict_embedding(GEMINI_EMBEDDING_001)
 //!         .with_dimensions(1536)
-//!         .with_task_type(VertexEmbeddingTaskType::RetrievalDocument)
+//!         .with_task_type(VertexEmbeddingTaskType::RETRIEVAL_DOCUMENT)
 //!         .with_auto_truncate(true),
 //! );
 //! let reply = model.call(vec!["Hello world".into()]).await?;
@@ -22,13 +22,15 @@
 //! # }
 //! ```
 
+use std::borrow::Cow;
+
 use rig_core::completion::Usage;
 use rig_core::driver::{Exchange, Opening, Transport};
-use rig_core::embeddings::{Embedding as Vector, EmbeddingResponse};
+use rig_core::embeddings::EmbeddingResponse;
 use rig_core::error::EncodeError;
 use rig_core::operation::Embedding;
 use rig_core::wire::{
-    Capabilities, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire, WireFrame,
+    Capabilities, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Reader, Wire, WireFrame,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -53,74 +55,50 @@ pub const MAX_DOCUMENTS_PER_CALL: usize = 250;
 pub const GEMINI_EMBEDDING_MAX_DOCUMENTS: usize = 1;
 
 /// Task type hint sent per instance to Vertex AI `:predict` embeddings.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum VertexEmbeddingTaskType {
-    /// Query text used for retrieval search.
-    RetrievalQuery,
-    /// Document text indexed for retrieval search.
-    RetrievalDocument,
-    /// Semantic similarity scoring.
-    SemanticSimilarity,
-    /// Classification tasks.
-    Classification,
-    /// Clustering tasks.
-    Clustering,
-    /// Question answering.
-    QuestionAnswering,
-    /// Fact verification.
-    FactVerification,
-    /// Code retrieval query.
-    CodeRetrievalQuery,
-    /// Any other task type string accepted by Vertex AI.
-    Other(String),
-}
-
-impl Serialize for VertexEmbeddingTaskType {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for VertexEmbeddingTaskType {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let name = String::deserialize(deserializer)?;
-        Ok([
-            Self::RetrievalQuery,
-            Self::RetrievalDocument,
-            Self::SemanticSimilarity,
-            Self::Classification,
-            Self::Clustering,
-            Self::QuestionAnswering,
-            Self::FactVerification,
-            Self::CodeRetrievalQuery,
-        ]
-        .into_iter()
-        .find(|task| task.as_str() == name)
-        .unwrap_or(Self::Other(name)))
-    }
-}
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct VertexEmbeddingTaskType(Cow<'static, str>);
 
 impl VertexEmbeddingTaskType {
+    /// Query text used for retrieval search.
+    pub const RETRIEVAL_QUERY: Self = Self::from_static("RETRIEVAL_QUERY");
+    /// Document text indexed for retrieval search.
+    pub const RETRIEVAL_DOCUMENT: Self = Self::from_static("RETRIEVAL_DOCUMENT");
+    /// Semantic similarity scoring.
+    pub const SEMANTIC_SIMILARITY: Self = Self::from_static("SEMANTIC_SIMILARITY");
+    /// Classification tasks.
+    pub const CLASSIFICATION: Self = Self::from_static("CLASSIFICATION");
+    /// Clustering tasks.
+    pub const CLUSTERING: Self = Self::from_static("CLUSTERING");
+    /// Question answering.
+    pub const QUESTION_ANSWERING: Self = Self::from_static("QUESTION_ANSWERING");
+    /// Fact verification.
+    pub const FACT_VERIFICATION: Self = Self::from_static("FACT_VERIFICATION");
+    /// Code retrieval query.
+    pub const CODE_RETRIEVAL_QUERY: Self = Self::from_static("CODE_RETRIEVAL_QUERY");
+
+    /// A task type named `name`, in a const context.
+    #[must_use]
+    pub const fn from_static(name: &'static str) -> Self {
+        Self(Cow::Borrowed(name))
+    }
+
     /// Wire string representation sent in each instance's `task_type` field.
     #[must_use]
     pub fn as_str(&self) -> &str {
-        match self {
-            Self::RetrievalQuery => "RETRIEVAL_QUERY",
-            Self::RetrievalDocument => "RETRIEVAL_DOCUMENT",
-            Self::SemanticSimilarity => "SEMANTIC_SIMILARITY",
-            Self::Classification => "CLASSIFICATION",
-            Self::Clustering => "CLUSTERING",
-            Self::QuestionAnswering => "QUESTION_ANSWERING",
-            Self::FactVerification => "FACT_VERIFICATION",
-            Self::CodeRetrievalQuery => "CODE_RETRIEVAL_QUERY",
-            Self::Other(other) => other.as_str(),
-        }
+        &self.0
+    }
+}
+
+impl From<&'static str> for VertexEmbeddingTaskType {
+    fn from(name: &'static str) -> Self {
+        Self::from_static(name)
+    }
+}
+
+impl From<String> for VertexEmbeddingTaskType {
+    fn from(name: String) -> Self {
+        Self(Cow::Owned(name))
     }
 }
 
@@ -196,8 +174,8 @@ impl PredictEmbedding {
 
     /// Set `task_type` on every instance.
     #[must_use]
-    pub fn with_task_type(mut self, task_type: VertexEmbeddingTaskType) -> Self {
-        self.task_type = Some(task_type);
+    pub fn with_task_type(mut self, task_type: impl Into<VertexEmbeddingTaskType>) -> Self {
+        self.task_type = Some(task_type.into());
         self
     }
 
@@ -267,8 +245,6 @@ impl Wire for PredictEmbedding {
     type Op = Embedding;
     type Payload = Encoded;
     type Frame = WireFrame;
-    type Decoder = DocumentDecoder<Embedding, PredictResponse>;
-    type Reassembler = rig_core::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
         let model = rig_core::providers::gemini::bare_model(&self.model);
@@ -352,8 +328,8 @@ impl Wire for PredictEmbedding {
         )
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        DocumentDecoder::json(|reply| {
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(DocumentDecoder::json(|reply: PredictResponse| {
             let mut total_tokens: Option<u64> = None;
             let mut vectors = Vec::with_capacity(reply.predictions.len());
             for entry in reply.predictions {
@@ -364,18 +340,15 @@ impl Wire for PredictEmbedding {
                 {
                     total_tokens = Some(total_tokens.unwrap_or(0).saturating_add(count));
                 }
-                vectors.push(Vector {
-                    document: String::new(),
-                    vec: entry.embeddings.values,
-                });
+                vectors.push(entry.embeddings.values);
             }
             Ok(EmbeddingResponse {
                 usage: Usage::new()
                     .input_tokens(total_tokens)
                     .total_tokens(total_tokens),
-                ..EmbeddingResponse::new(vectors)
+                ..EmbeddingResponse::from_vectors(vectors)
             })
-        })
+        }))
     }
 }
 
@@ -384,3 +357,6 @@ impl Transport<PredictEmbedding> for VertexAi {
         self.send_signed_http::<PredictEmbedding>(payload, exchange)
     }
 }
+
+#[cfg(test)]
+mod tests;

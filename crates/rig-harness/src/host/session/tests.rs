@@ -1285,10 +1285,11 @@ fn detached_deleting_trash_is_recovered_and_live_name_cannot_be_relocked() {
     fs::create_dir_all(live_dir.path()).ok();
     assert!(live_dir.mark_saved().is_ok());
     let live_lock = live_dir.hold_existing().ok().flatten();
-    assert!(live_lock.is_some());
-    let detached = live_dir.detach_for_delete();
+    let Some(live_lock) = live_lock else {
+        return assert!(live_lock.is_some());
+    };
+    let detached = live_lock.detach();
     assert!(detached.is_ok(), "{detached:?}");
-    drop(live_lock);
     let relock = live_dir.hold_existing();
     assert!(
         relock

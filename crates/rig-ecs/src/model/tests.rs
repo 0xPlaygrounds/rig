@@ -1,11 +1,14 @@
+use std::any::TypeId;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use bevy_ecs::reflect::{AppTypeRegistry, ReflectEvent};
 use rig_core::Model;
 use rig_core::catalog::{Catalog, Transport};
+use rig_core::effect::HandlerDescriptor;
 use rig_core::operation::Completion;
 use rig_core::providers::registry::ProviderId;
-use rig_core::serve::ErasedHandler;
 use rig_core::serve::adapters::ModelAdapter;
+use rig_core::serve::{Dispatch, ErasedHandler, Reply};
 
 use super::*;
 use crate::spawn::spawn_root;
@@ -54,4 +57,60 @@ fn choosing_a_model_for_an_unconnected_agent_connects_it_once() {
     let connected = world.get::<Connection>(agent).map(|c| c.spec.reference());
     assert_eq!(connected.as_deref(), Some("test/one"));
     assert!(world.get::<ModelRefused>(agent).is_none());
+}
+
+#[test]
+fn each_settings_event_can_be_triggered_by_reflection() {
+    let mut app = bevy_app::App::new();
+    app.add_plugins(crate::AgentPlugin);
+    let registry = app.world().resource::<AppTypeRegistry>().read();
+    let events = [
+        TypeId::of::<SetSetting<ReasoningSetting>>(),
+        TypeId::of::<SetSetting<CacheSetting>>(),
+    ];
+    for event in events {
+        assert!(registry.get_type_data::<ReflectEvent>(event).is_some());
+    }
+}
+
+/// A model's handler whose route refuses every reasoning setting.
+struct RefusesReasoning(ErasedHandler);
+
+impl Serve for RefusesReasoning {
+    fn descriptor(&self) -> HandlerDescriptor {
+        self.0.descriptor()
+    }
+
+    async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
+        self.0.serve(kind, dispatch).await
+    }
+
+    fn check(&self, _: &EffectKind) -> Vec<UnsupportedOption> {
+        let why = "wire refuses reasoning";
+        vec![UnsupportedOption::new("reasoning", "test", "one", why)]
+    }
+}
+
+#[test]
+fn a_refused_default_setting_stays_without_a_notice() {
+    let connection = counted(&Arc::default()).and_then(|models| models.connect("test/one").ok());
+    assert!(connection.is_some(), "test/one connects");
+    let Some(mut connection) = connection else {
+        return;
+    };
+    connection.handler = Handler(ErasedHandler::new(RefusesReasoning(connection.handler.0)));
+    let default = ReasoningSetting::default();
+    assert!(default.refusal(&connection).is_some(), "refused");
+
+    let mut app = bevy_app::App::new();
+    app.add_plugins(crate::AgentPlugin);
+    let agent = spawn_root(app.world_mut(), (connection, default)).id();
+    app.update();
+    assert_eq!(app.world().get::<ReasoningSetting>(agent), Some(&default));
+    let notices = app.world().resource::<Messages<Notice>>();
+    let mut cursor = notices.get_cursor();
+    let texts: Vec<_> = (cursor.read(notices))
+        .map(|notice| notice.text.as_str())
+        .collect();
+    assert!(texts.is_empty(), "{texts:?}");
 }

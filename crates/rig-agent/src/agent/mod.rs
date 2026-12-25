@@ -45,7 +45,7 @@ pub use hook::{
     ReasoningDelta, RequestPatch, RetryRequest, RunId, RunSettled, RunStart, Scratchpad,
     SettledOutcome, StepEventKind, TextDelta, ToolCallDelta,
 };
-pub use hook::{DispatchAction, DispatchEvent, OutcomeAction, OutcomeEvent};
+pub use hook::{DispatchAction, DispatchDenial, DispatchEvent, OutcomeAction, OutcomeEvent};
 pub use rig_core::completion::ModelRef;
 /// Provider-neutral identity shared by core responses, stream terminals,
 /// completion calls, and hook events.

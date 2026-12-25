@@ -171,6 +171,44 @@ fn a_reset_replaces_the_value_and_the_fold_numbers_as_the_live_one() {
     assert!(serde_json::from_value::<Conversation>(saved).is_err());
 }
 
+#[test]
+fn stored_edits_stop_at_the_first_error_without_recording_a_splice() {
+    let mut original = Conversation::from_messages([Message::user("a"), Message::user("b")]);
+    assert!(original.halt(Halt::Kept));
+    original.add_aside(Aside::new("note", Author::rig(), serde_json::Value::Null));
+    let mut change = Change::Reset {
+        state: Box::new(original.view()),
+    };
+    let result = change.edit_stored(
+        |message| {
+            if *message == Message::user("b") {
+                return Err("second");
+            }
+            *message = Message::user("edited");
+            Ok(true)
+        },
+        |_| Err("empty facts"),
+        |_| Err("aside"),
+    );
+    assert_eq!(result, Err("second"));
+    let Change::Reset { state } = change else {
+        panic!("the reset changed kind");
+    };
+    assert_eq!(
+        state.messages().first().map(Arc::as_ref),
+        Some(&Message::user("edited"))
+    );
+    assert_eq!(
+        original.messages().first().map(Arc::as_ref),
+        Some(&Message::user("a"))
+    );
+    assert_eq!(ids(&state), ids(&original));
+    assert_eq!(state.halted(), original.halted());
+    assert_eq!(state.revision(), original.revision());
+    assert_eq!(state.lineage(), original.lineage());
+    assert!(state.unsaved().is_empty());
+}
+
 /// A view is the same value with nothing to save, and editing it leaves
 /// the original alone.
 #[test]

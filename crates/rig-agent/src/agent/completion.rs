@@ -20,9 +20,10 @@ use crate::{
     tool::{ToolCatalog, server::ToolServerHandle},
 };
 use rig_core::completion::ModelRef;
-use rig_core::effect::{HandlerDescriptor, HandlerKey, Key, RetrieveQuery};
+use rig_core::effect::{EffectFamily, HandlerDescriptor, HandlerKey, Key, RetrieveQuery};
 use rig_core::error::{ErrorReport, ProviderError};
 use rig_core::wasm_compat::WasmCompatSend;
+use std::collections::BTreeMap;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -388,9 +389,8 @@ impl Agent {
     /// the registry serves and its retrieval indexes,
     /// each with the family it needs, from the registry rather than what a
     /// run happened to dispatch.
-    pub fn required_row(&self) -> rig_core::effect::EffectRow {
-        use rig_core::effect::EffectFamily;
-        let mut row = rig_core::effect::EffectRow::new();
+    pub fn required_row(&self) -> BTreeMap<HandlerKey, EffectFamily> {
+        let mut row = BTreeMap::new();
         for model in std::iter::once(&self.config.model_key).chain(&self.config.route_keys) {
             row.insert(model.raw().clone(), EffectFamily::Completion);
         }

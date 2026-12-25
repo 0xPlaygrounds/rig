@@ -1,9 +1,9 @@
 //! Matrix S: the header's new types.
 //!
-//! The header carries `required: EffectRow`, `signature: EffectRow` and handler descriptors.
+//! The header carries `required` and `signature` maps and handler descriptors.
 //! Three readers check them before the first dispatch: the agent (`check_replayable`), the
 //! replayer (`check_header`, `for_key`) and a host checking a row against the bus it runs
-//! (`EffectRow::is_subset_of` over `Dispatcher::descriptors()`). Every cell edits one header
+//! (`check_row` over `Dispatcher::descriptors()`). Every cell edits one header
 //! field of an existing golden in memory and pins the text of the refusal or of an accepted
 //! compatibility case, so the matrix needs no new recordings.
 //!
@@ -17,7 +17,7 @@ use rig_cassette::agent::AgentReplayExt;
 
 use corpus::Program;
 use rig_cassette::effect_log::{EffectLog, EffectLogReplayer};
-use rig_core::effect::{EffectFamily, EffectRow, FamilyDescriptor, HandlerKey};
+use rig_core::effect::{EffectFamily, FamilyDescriptor, HandlerKey, check_row};
 
 const TOOLS_PREAMBLE: &str = "You are a calculator here to help the user perform arithmetic operations. Use the tools provided to answer the user's question.";
 const ADD_PROMPT: &str = "Use the add tool to add 17 and 25, then reply with just the number.";
@@ -251,24 +251,15 @@ async fn a_host_checks_its_row_against_the_bus_it_built() {
     let server = replay.tool_server_for(&TOOLS);
     server.attach(&replay.handlers);
     let served = replay.handlers.descriptors();
-    replay
-        .log
-        .header
-        .required
-        .is_subset_of(&served)
-        .expect("the bus serves the golden's row");
+    check_row(&replay.log.header.required, &served).expect("the bus serves the golden's row");
     let mut wider = replay.log.header.required.clone();
     wider.insert(HandlerKey::from(GHOST), EffectFamily::Tool);
-    let gap = wider
-        .is_subset_of(&served)
-        .expect_err("a key the bus does not serve");
+    let gap = check_row(&wider, &served).expect_err("a key the bus does not serve");
     assert_eq!(gap.key().as_str(), GHOST);
     assert_eq!(gap.to_string(), format!("`{GHOST}` (tool_call) is missing"));
-    let mut wrong: EffectRow = replay.log.header.required.clone();
+    let mut wrong = replay.log.header.required.clone();
     wrong.insert(HandlerKey::from(MODEL), EffectFamily::Tool);
-    let gap = wrong
-        .is_subset_of(&served)
-        .expect_err("a family the bus serves otherwise");
+    let gap = check_row(&wrong, &served).expect_err("a family the bus serves otherwise");
     assert_eq!(
         gap.to_string(),
         format!("`{MODEL}` is tool_call here and completion there")

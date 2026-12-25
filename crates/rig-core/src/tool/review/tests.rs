@@ -2,6 +2,7 @@ use super::*;
 use crate::conversation::StopCause;
 use crate::kit::Manual;
 use crate::tool::CancelScope;
+use crate::wasm_compat::WasmBoxedFuture;
 use futures::FutureExt;
 
 const AT: Duration = Duration::from_secs(1);
@@ -74,13 +75,13 @@ fn timer_alone_settles_a_pending_review() {
             self.clock.now()
         }
 
-        fn wait_until(&self, at: Duration) -> impl Future<Output = ()> + WasmCompatSend + 'static {
-            let mut timer = Box::pin(self.clock.wait_until(at));
+        fn wait_until(&self, at: Duration) -> WasmBoxedFuture<'static, ()> {
+            let mut timer = self.clock.wait_until(at);
             let waker = self.waker.clone();
-            std::future::poll_fn(move |cx| {
+            Box::pin(std::future::poll_fn(move |cx| {
                 waker.register(cx.waker());
                 timer.as_mut().poll(cx)
-            })
+            }))
         }
     }
 
