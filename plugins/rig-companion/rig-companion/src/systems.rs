@@ -63,12 +63,16 @@ pub(crate) fn build(app: &mut App) {
         .add_systems(
             AgentPass,
             (
-                guard.in_set(CompanionGuardSystems),
+                // These two decide only this plugin's own calls, so they commute with other plugins'.
+                guard
+                    .in_set(CompanionGuardSystems)
+                    .ambiguous_with(PrepareSystems::Compose),
                 // Touches only this plugin's own images, so it commutes with other edits.
                 elide
                     .in_set(CompanionElideSystems)
                     .ambiguous_with(PrepareSystems::Edit),
-                gate.in_set(CompanionGateSystems),
+                gate.in_set(CompanionGateSystems)
+                    .ambiguous_with(Stage::Gate),
             ),
         );
     tools::add(app);
