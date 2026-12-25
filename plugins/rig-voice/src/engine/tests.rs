@@ -386,3 +386,25 @@ fn withdrawn_call_releases_the_note_barrier() {
     assert_eq!(end_call(&mut calls, 12, "wire"), Some(7));
     assert!(calls.is_empty());
 }
+
+#[test]
+fn expired_press_discards_room_audio_but_not_an_outstanding_reply_or_tool() {
+    let now = Instant::now();
+    let until = Some(now);
+    assert_eq!(Hearing::at(until, now - Duration::from_millis(1)), Hearing::Pressed);
+    let hearing = Hearing::at(until, now);
+    assert_eq!(hearing, Hearing::Deaf);
+    let mut frame = [i16::MAX, i16::MIN];
+    let mut recent = VecDeque::from([vec![1, 2]]);
+    hearing.filter(&mut frame, &mut recent);
+    assert_eq!(frame, [0, 0]);
+    assert!(recent.is_empty());
+    assert!(!hearing.timed_out(Duration::from_secs(19), None, false));
+    assert!(!hearing.timed_out(Duration::from_secs(60), None, true));
+    assert!(hearing.timed_out(Duration::from_secs(20), None, false));
+    let latched = Hearing::at(None, now);
+    let mut live = [1, 2];
+    latched.filter(&mut live, &mut recent);
+    assert_eq!(live, [1, 2]);
+    assert!(!latched.timed_out(Duration::from_secs(60), None, false));
+}

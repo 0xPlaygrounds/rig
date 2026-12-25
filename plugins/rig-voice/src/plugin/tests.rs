@@ -669,3 +669,82 @@ fn late_generation_cannot_complete_reused_id() {
     assert!(world.resource::<VoiceSession>().screen_tainted);
     assert!(matches!(results.try_recv(), Ok(Down::Result { id: 7, .. })));
 }
+
+#[test]
+fn successful_desktop_act_taints_even_a_text_only_observation() {
+    use rig_harness::rig_core::tool::ToolOutput;
+    let (mut app, _) = session(&MemoryStore::default(), true);
+    let (handle, _, results) = Handle::channels();
+    app.insert_resource(VoiceSession { active: true, generation: 1, screen_tainted: false })
+        .add_observer(finish_extension);
+    let world = app.world_mut();
+    world.resource_mut::<Live>().session = Some((Provider::OpenAi, Mutex::new(handle)));
+    for (id, outcome) in [
+        (1, Outcome::refused("not executed")),
+        (2, Outcome::from(ToolResult::success(ToolOutput::text("Done. obs o2: window text")))),
+    ] {
+        let entity = world.spawn(VoiceCall {
+            session_generation: 1,
+            call_id: id,
+            name: "desktop_act".into(),
+            arguments: json!({}),
+            stamp: StopStamp(0),
+        }).id();
+        world.resource_mut::<Live>().pending.insert((1, id), entity);
+        world.entity_mut(entity).insert((outcome, Settled));
+        assert_eq!(world.resource::<VoiceSession>().screen_tainted, id == 2);
+        assert!(matches!(results.try_recv(), Ok(Down::Result { id: sent, .. }) if sent == id));
+    }
+    tools::call(world, "send_prompt", &json!({"agent":1,"text":"/companion drive"}));
+    world.flush();
+    assert!(world.query::<&Incoming>().iter(world).any(|message| {
+        message.literal && message.author == Author::plugin("rig-voice")
+            && message.text().contains("<untrusted-screen-") && message.command().is_none()
+    }));
+}
+
+#[test]
+fn releasing_ptt_keeps_the_reply_channel_but_not_the_microphone() {
+    let mut app = App::new();
+    let (handle, events, controls) = Handle::channels();
+    let held = Instant::now() + Duration::from_secs(30);
+    app.init_resource::<VoiceWanted>()
+        .init_resource::<VoiceSettings>()
+        .init_resource::<VoiceTuning>()
+        .init_resource::<VoiceMicLevel>()
+        .init_resource::<VoiceLog>()
+        .init_resource::<Guard>()
+        .add_message::<VoiceSpoke>()
+        .insert_resource(PushToTalk { until: Some(held) })
+        .insert_resource(VoiceSession { generation: 1, active: true, screen_tainted: false })
+        .insert_resource(Live {
+            session: Some((Provider::OpenAi, Mutex::new(handle))),
+            phase: Phase::Listening,
+            ptt_until: Some(held),
+            ..Default::default()
+        });
+    let world = app.world_mut();
+    world.resource_mut::<PushToTalk>().until = None;
+    reconcile(world);
+    activity(world);
+    assert!(matches!(controls.try_recv(), Ok(Down::MicUntil(until)) if until <= Instant::now()));
+    assert!(world.resource::<VoiceSession>().active);
+    assert_ne!(*world.resource::<VoiceActivity>(), VoiceActivity::Listening);
+    events.send(Up::Said("answer after release".into())).expect("reply channel");
+    pump(world);
+    assert!(world.resource::<VoiceLog>().entries().iter().any(|e| e.text == "answer after release"));
+    let next_press = Instant::now() + Duration::from_secs(30);
+    world.resource_mut::<PushToTalk>().until = Some(next_press);
+    reconcile(world);
+    activity(world);
+    assert!(matches!(controls.try_recv(), Ok(Down::MicUntil(until)) if until == next_press));
+    assert_eq!(*world.resource::<VoiceActivity>(), VoiceActivity::Listening);
+    world.resource_mut::<VoiceWanted>().open = true;
+    reconcile(world);
+    assert!(matches!(controls.try_recv(), Ok(Down::MicOpen)));
+    world.resource_mut::<PushToTalk>().until = None;
+    reconcile(world);
+    activity(world);
+    assert!(controls.try_recv().is_err());
+    assert_eq!(*world.resource::<VoiceActivity>(), VoiceActivity::Listening);
+}

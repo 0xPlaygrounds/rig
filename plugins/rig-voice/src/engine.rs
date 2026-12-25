@@ -162,7 +162,10 @@ pub enum Up {
 /// What the holder tells the session.
 #[derive(Clone, Debug)]
 pub enum Down {
+    /// Use push-to-talk: after the deadline keep the connection, not the room audio.
     MicUntil(Instant),
+    /// Promote a push-to-talk session to a latched microphone.
+    MicOpen,
     Interrupt,
     Result { id: u64, output: String },
     /// Text for the model that the person did not say, such as news of
@@ -199,7 +202,15 @@ impl Drop for Handle {
 
 /// Open a session on a thread of its own. `wake` is called after each [`Up`].
 pub fn spawn(config: Config, wake: impl Fn() + Send + 'static) -> std::io::Result<Handle> {
-    start(config, None, wake, None)
+    spawn_with_mic(config, wake, None)
+}
+
+pub(crate) fn spawn_with_mic(
+    config: Config,
+    wake: impl Fn() + Send + 'static,
+    until: Option<Instant>,
+) -> std::io::Result<Handle> {
+    start(config, None, wake, None, until)
 }
 
 /// Like [`spawn`], but dials `base_url` in place of the provider's API root,
@@ -209,7 +220,7 @@ pub fn spawn_at(
     base_url: impl Into<String>,
     wake: impl Fn() + Send + 'static,
 ) -> std::io::Result<Handle> {
-    start(config, Some(base_url.into()), wake, None)
+    start(config, Some(base_url.into()), wake, None, None)
 }
 
 /// Like `spawn`, but drop the provider connection and devices at the deadline,
@@ -219,7 +230,7 @@ pub fn spawn_until(
     wake: impl Fn() + Send + 'static,
     deadline: Instant,
 ) -> std::io::Result<Handle> {
-    start(config, None, wake, Some(deadline))
+    start(config, None, wake, Some(deadline), None)
 }
 
 fn start(
@@ -227,8 +238,13 @@ fn start(
     base_url: Option<String>,
     wake: impl Fn() + Send + 'static,
     deadline: Option<Instant>,
+    mic_until: Option<Instant>,
 ) -> std::io::Result<Handle> {
     let (handle, up, downs) = Handle::channels();
+    // The first tick must see the deadline even if connecting outlasts the press.
+    if let Some(until) = mic_until {
+        handle.send(Down::MicUntil(until));
+    }
     std::thread::Builder::new()
         .name("rig-voice".to_owned())
         .spawn(move || {
@@ -366,6 +382,41 @@ const ECHO_TAIL: Duration = Duration::from_millis(700);
 const NOTE_AFTER: Duration = Duration::from_millis(1200);
 /// How much is sent of what came just before the gate opened.
 const PRE_ROLL: usize = 10;
+
+/// A deadline limits hearing, not playback or tool execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hearing {
+    Latched,
+    Pressed,
+    Deaf,
+}
+
+impl Hearing {
+    fn at(until: Option<Instant>, now: Instant) -> Self {
+        match until {
+            None => Self::Latched,
+            Some(deadline) if now < deadline => Self::Pressed,
+            Some(_) => Self::Deaf,
+        }
+    }
+
+    fn filter(self, samples: &mut [i16], recent: &mut VecDeque<Vec<u8>>) {
+        if self == Self::Deaf {
+            // Providers with automatic turn detection still need the silence
+            // after speech. Never send, record or retain room audio for it.
+            samples.fill(0);
+            recent.clear();
+        }
+    }
+
+    fn timed_out(self, idle: Duration, limit: Option<Duration>, busy: bool) -> bool {
+        match self {
+            Self::Latched => limit.is_some_and(|max| idle > max),
+            Self::Pressed => false,
+            Self::Deaf => !busy && idle >= limit.unwrap_or(Duration::from_secs(20)),
+        }
+    }
+}
 
 /// The devices, kept across sessions.
 struct Io {
@@ -712,7 +763,19 @@ where
                             active_at = now;
                         }
                     }
-                    Ok(Down::MicUntil(until)) => mic_until = Some(until),
+                    Ok(Down::MicUntil(until)) => {
+                        let at = Instant::now();
+                        if Hearing::at(mic_until, at) == Hearing::Deaf && until > at {
+                            io.deafen();
+                        }
+                        mic_until = Some(until);
+                    }
+                    Ok(Down::MicOpen) => {
+                        if Hearing::at(mic_until, Instant::now()) == Hearing::Deaf {
+                            io.deafen();
+                        }
+                        mic_until = None;
+                    }
                     Ok(Down::Interrupt) => {
                         io.hush();
                         if let Some(reply) = current_reply.take() {
@@ -733,13 +796,22 @@ where
                     Err(TryRecvError::Empty) => break,
                 }
             }
-            if config.idle_close.is_some_and(|idle| now > active_at + idle) && !stopping {
+            let playing = io.playing();
+            let mut samples = io.frame(input_rate, frame_len)?;
+            let hearing = Hearing::at(mic_until, Instant::now());
+            let busy = replying || !calls.is_empty() || playing;
+            if hearing == Hearing::Deaf && busy {
+                active_at = now;
+            }
+            if hearing.timed_out(now.saturating_sub(active_at), config.idle_close, busy) && !stopping {
                 stopping = true;
                 over = Some(Over::Stopped);
                 let _ = session.control(now, LiveControl::Close);
             }
-            let playing = io.playing();
-            let mut samples = io.frame(input_rate, frame_len)?;
+            hearing.filter(&mut samples, &mut recent);
+            if hearing == Hearing::Deaf {
+                io.deafen();
+            }
             if playing {
                 played_at = Some(now);
             }
@@ -747,7 +819,7 @@ where
             // a moment after the last sample left the queue.
             // Wires never loop playback back into the input, so a peer can
             // answer immediately after the last packet, with no echo tail.
-            let push = mic_until.is_some_and(|until| Instant::now() < until);
+            let push = hearing == Hearing::Pressed;
             let echo = !push && !config.barge_in
                 && io.echo.is_none()
                 && match &io.wire {
@@ -760,7 +832,7 @@ where
                 }
                 io.deafen();
             }
-            if loudness(&samples) >= config.gate && !echo {
+            if push || (hearing == Hearing::Latched && loudness(&samples) >= config.gate && !echo) {
                 loud_at = Some(now);
             }
             // Semantic VAD can need more silence than HANG. Automatic turns
@@ -805,7 +877,9 @@ where
             }
             if stopping {
             } else if open {
-                active_at = now;
+                if hearing != Hearing::Deaf {
+                    active_at = now;
+                }
                 for audio in recent.drain(..).chain([bytes]) {
                     let media = LiveMedia::Audio(audio.into());
                     if session.media(now, media).map_err(|e| failed(&e))?.is_break() {
@@ -816,9 +890,10 @@ where
                 if loud_at.take().is_some() {
                     let _ = session.media(now, LiveMedia::EndOfSpeech);
                 }
-                recent.push_back(bytes);
-                if echo {
+                if echo || hearing == Hearing::Deaf {
                     recent.clear();
+                } else {
+                    recent.push_back(bytes);
                 }
                 while recent.len() > PRE_ROLL {
                     recent.pop_front();
@@ -868,6 +943,7 @@ where
                     tell(Up::Speaking(false));
                     current_reply = None;
                     (replying, settled_at) = (false, now);
+                    active_at = now;
                     flush(&mut said, Up::Said);
                 }
                 LiveEvent::PersonStarted { .. } => {
@@ -903,6 +979,7 @@ where
                 }
                 LiveEvent::ToolCallEnded { reply, call, .. } => {
                     if let Some(id) = end_call(&mut calls, reply, &call) {
+                        active_at = now;
                         settled_at = now;
                         tell(Up::CallCancelled { id });
                     }
