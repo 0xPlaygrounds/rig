@@ -1,0 +1,25 @@
+{
+  "name": "rig-agent-marketplace",
+  "description": "Agent skills marketplace for Rig, the Rust library for LLM applications",
+  "owner": {
+    "name": "0xPlaygrounds",
+    "url": "https://github.com/0xPlaygrounds"
+  },
+  "plugins": [
+    {
+      "name": "rig",
+      "source": "./",
+      "description": "Build Rust LLM apps with Rig: agents, providers, tools, RAG, extractors, and MCP client usage.",
+      "category": "development",
+      "keywords": [
+        "rig",
+        "rust",
+        "llm",
+        "agents",
+        "rag",
+        "mcp",
+        "agent-skills"
+      ]
+    }
+  ]
+}

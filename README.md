@@ -152,6 +152,33 @@ with rustls. `websocket-native-tls` adds native TLS alongside rustls. For
 websockets without reqwest or with native TLS alone, use
 [rig-http](crates/rig-http#native-websockets) directly.
 
+## Agent skills
+
+This repo ships an agent-agnostic skills marketplace for coding agents that
+read [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json).
+It lists one plugin, `rig`, with skills for library usage (agents, providers,
+tools, RAG, extractors), MCP client wiring, and writing Bevy plugins for the
+`rig` coding agent.
+
+```sh
+# Point your agent at this checkout or clone, add the marketplace, then install
+# rig@rig-agent-marketplace
+```
+
+Codex and Claude Code manifests are included for those agents
+(`.codex-plugin/`, `.claude-plugin/`). From the root of a checkout containing the marketplace files:
+
+```sh
+codex plugin marketplace add ./
+codex plugin add rig@rig-agent-marketplace
+
+claude plugin marketplace add ./
+claude plugin install rig@rig-agent-marketplace
+```
+
+Manual: copy the folders under [`skills/`](skills/) into your agent's skills
+directory.
+
 ## Community
 
 Ask questions on [Discord](https://discord.gg/playgrounds).

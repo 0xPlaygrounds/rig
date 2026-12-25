@@ -1,0 +1,43 @@
+{
+  "name": "rig",
+  "version": "0.47.1",
+  "description": "Build Rust LLM applications with Rig: agents, providers, tools, RAG/vector stores, extractors, and MCP client tools.",
+  "author": {
+    "name": "0xPlaygrounds",
+    "url": "https://github.com/0xPlaygrounds"
+  },
+  "homepage": "https://rig.rs",
+  "repository": "https://github.com/0xPlaygrounds/rig",
+  "license": "MIT",
+  "keywords": [
+    "rig",
+    "rust",
+    "llm",
+    "agents",
+    "rag",
+    "mcp",
+    "vector-store",
+    "agent-skills"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Rig",
+    "shortDescription": "Build Rust LLM apps with Rig",
+    "longDescription": "Teach an agent to install and use Rig in Rust: AgentBuilder workflows, providers, tools, RAG with vector stores, typed extractors, and the rig-rmcp MCP client. Also covers the rig terminal coding agent and writing Bevy plugins for it.",
+    "developerName": "0xPlaygrounds",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://rig.rs",
+    "defaultPrompt": [
+      "Add a Rig agent with OpenAI that answers one prompt.",
+      "Build a RAG agent over an in-memory vector store with Rig.",
+      "Connect a Rig agent to an MCP server with the rmcp feature."
+    ],
+    "brandColor": "#11c8f4",
+    "composerIcon": "./assets/logo.png",
+    "logo": "./assets/logo.png"
+  }
+}
