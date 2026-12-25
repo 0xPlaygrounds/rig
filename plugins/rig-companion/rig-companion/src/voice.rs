@@ -194,11 +194,17 @@ pub(crate) fn shortcut(id: ShortcutId, pressed: bool, world: &mut World) {
         ShortcutId::VoiceToggle if pressed => { world.write_message(VoiceTrigger::Toggle); }
         ShortcutId::VoiceInterrupt if pressed => { world.write_message(VoiceTrigger::InterruptSpeech); }
         ShortcutId::VoicePtt => {
-            let duration = if pressed { Duration::from_secs(30) } else { Duration::from_millis(250) };
-            world.resource_mut::<PushToTalk>().until = Some(Instant::now() + duration);
-            world.spawn(WakeAt::after(duration)).observe(|due: On<Add<Due>>, mut commands: Commands| {
-                commands.entity(due.entity).despawn();
-            });
+            let limit = Duration::from_secs(30);
+            world.resource_mut::<PushToTalk>().until = pressed.then(|| Instant::now() + limit);
+            if pressed {
+                world.spawn(WakeAt::after(limit)).observe(|due: On<Add<Due>>, mut commands: Commands| {
+                    commands.entity(due.entity).despawn();
+                });
+            }
+            // The voice system may already have run in this frame.
+            if let Some(wake) = world.get_resource::<Wake>() {
+                wake.wake();
+            }
         }
         _ => {}
     }

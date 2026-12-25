@@ -178,7 +178,7 @@ impl<F: Fn(Up)> Runner<'_, F> {
         let deadline = Instant::now() + Duration::from_millis(ms);
         loop {
             match self.recv_until(deadline) {
-                Ok(Down::MicUntil(_) | Down::Interrupt) => continue,
+                Ok(Down::MicUntil(_) | Down::MicOpen | Down::Interrupt) => continue,
                 Ok(Down::Stop) | Err(RecvTimeoutError::Disconnected) => return Err(Flow::Stop),
                 Ok(Down::Note(text) | Down::Reminder { text, .. }) => {
                     if wanted(&text) {
@@ -263,7 +263,7 @@ impl<F: Fn(Up)> Runner<'_, F> {
         let deadline = Instant::now() + Duration::from_millis(call.timeout_ms);
         let output = loop {
             match self.recv_until(deadline) {
-                Ok(Down::MicUntil(_) | Down::Interrupt) => continue,
+                Ok(Down::MicUntil(_) | Down::MicOpen | Down::Interrupt) => continue,
                 Ok(Down::Stop) | Err(RecvTimeoutError::Disconnected) => return Flow::Stop,
                 Ok(Down::Note(text) | Down::Reminder { text, .. }) => self.queue_note(text),
                 Ok(Down::Result { id, output }) if id == call_id => break output,
@@ -449,7 +449,7 @@ impl<F: Fn(Up)> Runner<'_, F> {
     fn wait_for_stop(&self) {
         while let Ok(down) = self.downs.recv() {
             match down {
-                Down::MicUntil(_) | Down::Interrupt => continue,
+                Down::MicUntil(_) | Down::MicOpen | Down::Interrupt => continue,
                 Down::Stop => break,
                 Down::Note(text) | Down::Reminder { text, .. } => {
                     self.trace

@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use rig_harness::prelude::*;
 use rig_harness::rig_ecs::session_log::ReflectSaved;
@@ -193,6 +193,9 @@ struct Live {
     pending: std::collections::HashMap<(u64, u64), Entity>,
     utterance: u64,
     speaking: bool,
+    /// Only a key-opened session has a deadline. Expiry mutes the input,
+    /// but the engine owns playback and knows when it is safe to disconnect.
+    ptt_until: Option<Instant>,
     session: Option<(Provider, Mutex<Handle>)>,
     phase: Phase,
     /// News already sent, never used for routing.
@@ -201,6 +204,22 @@ struct Live {
     question_wake: Option<Entity>,
     /// The running session's debug trace.
     trace: Trace,
+}
+
+impl Live {
+    fn deaf(&self) -> bool {
+        self.ptt_until.is_some_and(|until| Instant::now() >= until)
+    }
+
+    fn update_mic(&mut self, until: Option<Instant>) {
+        if self.ptt_until == until {
+            return;
+        }
+        if let Some(Ok(handle)) = self.session.as_ref().map(|(_, handle)| handle.lock()) {
+            handle.send(until.map_or(Down::MicOpen, Down::MicUntil));
+        }
+        self.ptt_until = until;
+    }
 }
 
 /// The background file within `RIG_HOME`.
@@ -378,8 +397,8 @@ fn api_key(home: &std::path::Path, provider: Provider) -> Result<String, String>
 /// Opens or closes the session as [`VoiceWanted`] says.
 fn reconcile(world: &mut World) {
     let wanted = world.resource::<VoiceWanted>().clone();
-    let pushed = world.resource::<PushToTalk>().until.is_some_and(|until| std::time::Instant::now() < until);
-    let open = wanted.open || pushed;
+    let now = Instant::now();
+    let pressed = world.resource::<PushToTalk>().until.filter(|&until| !wanted.open && now < until);
     let settings = world.resource::<VoiceSettings>().clone();
     let settings = world.resource::<VoiceTuning>().over(settings);
     let named = wanted.provider.as_deref().or(settings.provider.as_deref());
@@ -392,12 +411,22 @@ fn reconcile(world: &mut World) {
         .session
         .as_ref()
         .map(|(provider, _)| *provider);
-    if running.is_some() && (!open || running != provider.as_ref().ok().copied()) {
+    if running.is_some() {
         let mut live = world.resource_mut::<Live>();
+        if running == provider.as_ref().ok().copied() {
+            if wanted.open {
+                live.update_mic(None);
+                return;
+            }
+            if let Some(until) = pressed.or_else(|| live.ptt_until.map(|previous| previous.min(now))) {
+                live.update_mic(Some(until));
+                return;
+            }
+        }
         (live.session, live.phase) = (None, Phase::Off);
         return;
     }
-    if !open || running.is_some() {
+    if !wanted.open && pressed.is_none() {
         return;
     }
     let agent = world.resource::<ShownAgent>().0;
@@ -476,7 +505,7 @@ fn reconcile(world: &mut World) {
             record,
         };
         let wake = world.resource::<Wake>().clone();
-        engine::spawn(config, move || wake.wake()).map_err(|error| error.to_string())
+        engine::spawn_with_mic(config, move || wake.wake(), pressed).map_err(|error| error.to_string())
     });
     match opened {
         Ok(handle) => {
@@ -488,6 +517,7 @@ fn reconcile(world: &mut World) {
             let mut live = world.resource_mut::<Live>();
             live.session = Some((provider, Mutex::new(handle)));
             live.phase = Phase::Connecting;
+            live.ptt_until = pressed;
             live.speaking = false;
             live.announced = selected;
             live.questions.clear();
@@ -816,6 +846,7 @@ fn show(live: Res<Live>, wanted: Res<VoiceWanted>, mut status: ResMut<AppStatus>
         Phase::Off if wanted.open => ITEM.says("mic …", Tone::Yellow),
         Phase::Off => ITEM.says("", Tone::Plain),
         Phase::Connecting => ITEM.says(format!("mic … {provider}"), Tone::Yellow),
+        Phase::Listening if live.deaf() => ITEM.says(format!("mic off {provider}"), Tone::Plain),
         Phase::Listening => ITEM.says(format!("● mic {provider}"), Tone::Red),
     };
     let current = status.0.iter().find(|shown| shown.name == ITEM.name);
@@ -838,6 +869,7 @@ fn panel_state(
     let title = match live.phase {
         Phase::Off => "voice · mic off".to_owned(),
         Phase::Connecting => format!("voice · connecting {provider}"),
+        Phase::Listening if live.deaf() => format!("voice · mic off {provider}"),
         Phase::Listening => format!("voice · ● {provider}"),
     };
     let next = PanelState {
@@ -975,7 +1007,7 @@ fn next_utterance(world: &mut World) -> u64 {
     live.utterance
 }
 
-fn triggers(mut input: MessageReader<VoiceTrigger>, mut wanted: ResMut<VoiceWanted>, live: Res<Live>, push: Res<PushToTalk>) {
+fn triggers(mut input: MessageReader<VoiceTrigger>, mut wanted: ResMut<VoiceWanted>, live: Res<Live>) {
     let send = |down| {
         if let Some(Ok(handle)) = live.session.as_ref().map(|(_, handle)| handle.lock()) {
             handle.send(down);
@@ -987,9 +1019,6 @@ fn triggers(mut input: MessageReader<VoiceTrigger>, mut wanted: ResMut<VoiceWant
             VoiceTrigger::InterruptSpeech => send(Down::Interrupt),
         }
     }
-    if let Some(until) = push.until && until > std::time::Instant::now() {
-        send(Down::MicUntil(until));
-    }
 }
 
 fn activity(world: &mut World) {
@@ -998,9 +1027,12 @@ fn activity(world: &mut World) {
         Phase::Off => VoiceActivity::Off,
         Phase::Connecting => VoiceActivity::Connecting,
         Phase::Listening if live.speaking => VoiceActivity::Speaking,
-        Phase::Listening if !live.pending.is_empty() => VoiceActivity::Working,
+        Phase::Listening if live.deaf() || !live.pending.is_empty() => VoiceActivity::Working,
         Phase::Listening => VoiceActivity::Listening,
     };
+    if live.deaf() {
+        world.resource_mut::<VoiceMicLevel>().0 = 0;
+    }
     if activity == VoiceActivity::Off {
         world.resource_mut::<VoiceSession>().active = false;
         let pending = std::mem::take(&mut world.resource_mut::<Live>().pending);
@@ -1026,7 +1058,13 @@ fn finish_extension(settled: On<Add<Settled>>, calls: Query<(&VoiceCall, &Outcom
     let key = (call.session_generation, call.call_id);
     if live.pending.remove(&key) != Some(settled.entity) || !session.active || session.generation != key.0 { return; }
     let result = outcome.tool_result();
-    if call.name == "desktop_observe" && result.is_success() { session.screen_tainted = true; }
+    // An act returns a fresh observation, sometimes as elements without
+    // an image. Mark the session before the model can react to the result.
+    let screen = matches!(call.name.as_str(), "desktop_observe" | "desktop_act" | "screen_observe")
+        || result.output().as_content().iter().any(|part| matches!(part, ToolResultContent::Image(_)));
+    if screen && result.is_success() {
+        session.screen_tainted = true;
+    }
     let output = result.output().as_content().iter().filter_map(|part| match part {
         ToolResultContent::Text(text) => Some(text.text.clone()),
         ToolResultContent::Json { value } => Some(value.to_string()),
