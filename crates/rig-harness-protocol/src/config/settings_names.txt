@@ -1,0 +1,52 @@
+# The plugin names settings.toml took on 2026-12-25, in order: default, name, branch, label, targets.
+# People have them in their files. List a new plugin at its place; never change or remove a line.
+on	rig_basics::prompt::DefaultPromptPlugin	rig-basics	System prompt
+on	rig_basics::agents_md::AgentsMdPlugin	rig-basics	AGENTS.md files
+on	rig_basics::skills::SkillsPlugin	rig-basics	Skills
+on	rig_basics::models::ModelsPlugin	rig-basics	Model picker
+on	rig_basics::login::LoginPlugin	rig-basics	Sign-in
+on	rig_basics::models::defaults::DefaultsPlugin	rig-basics	Model defaults
+on	rig_basics::sessions::SessionsPlugin	rig-basics	Sessions
+off	rig_basics::agent_picker::AgentPickerPlugin	rig-basics	Agent picker
+off	rig_basics::sessions::forks::ForksPlugin	rig-basics	Forks and rewind
+on	rig_basics::compaction::CompactionPlugin	rig-basics	Compaction
+on	rig_basics::telemetry::usage::UsagePlugin	rig-basics	Usage
+on	rig_traffic::TrafficPlugin	rig-traffic	Traffic log
+on	rig_basics::activity::ActivityPlugin	rig-basics	Activity
+on	rig_basics::activity::animation::WorkingAnimationPlugin	rig-basics	Working animation
+on	rig_basics::coding_tools::ReadTool	rig-basics	Read tool
+on	rig_basics::coding_tools::EditTool	rig-basics	Edit tool
+on	rig_basics::coding_tools::WriteTool	rig-basics	Write tool
+on	rig_basics::coding_tools::ShellTool	rig-basics	Shell tool
+on	rig_basics::coding_tools::AttachPlugin	rig-basics	@file attachments
+off	rig_basics::redact::RedactPlugin	rig-basics	Secret redaction
+on	rig_basics::coding_tools::remote::RemoteHostsPlugin	rig-basics	Remote hosts
+off	rig_basics::approval::ApprovalPlugin	rig-basics	Approvals
+off	rig_basics::preview::PreviewPlugin	rig-basics	Change preview
+on	rig_basics::reload::ReloadPlugin	rig-basics	Reload
+on	rig_basics::reload::update::UpdatePlugin	rig-basics	Update
+on	rig_basics::reload::plugins::PluginsPlugin	rig-basics	Plugins picker
+on	rig_basics::BasicCommandsPlugin	rig-basics	Help and quit
+on	rig_basics::welcome::WelcomePlugin	rig-basics	Welcome
+off	rig_inspect::InspectPlugin	rig-inspect	Inspect tool
+on	rig_basics::print::PrintPlugin	rig-basics	Print mode
+on	rig_tui::TuiPlugin	rig-tui	Terminal view
+off	rig_tui::WindowPlugin	rig-tui	Window view	linux
+on	rig_tui::status::StatusLinePlugin	rig-tui	Status line
+on	rig_tui::hints::KeyHintsPlugin	rig-tui	Key hints
+on	rig_tui::title::TerminalTitlePlugin	rig-tui	Terminal title
+on	rig_tui::sticky::StickyPromptPlugin	rig-tui	Sticky prompt
+off	rig_fold::FoldPlugin	rig-fold	Folded output
+off	rig_basics::budget::BudgetPlugin	rig-basics	Budget
+off	rig_basics::subagents::SubagentsPlugin	rig-basics	Subagents
+off	rig_basics::telemetry::effect_log::EffectLogPlugin	rig-basics	Effect log
+off	rig_basics::telemetry::diagnostics::DiagnosticsPlugin	rig-basics	Diagnostics
+off	rig_mcp_client::McpPlugin	rig-mcp-client	MCP servers
+off	rig_mcp_client::approval::McpApprovalPlugin	rig-mcp-client	MCP approval
+off	rig_acp::AcpPlugin	rig-acp	Editor protocol (ACP)
+off	rig_linear::LinearPlugin	rig-linear	Linear agent session
+off	rig_devlog::DevlogPlugin	rig-devlog	Cross-session devlog
+off	rig_bridge::BridgePlugin	rig-bridge	rig-bridge	linux,macos
+off	rig_watch::WatchPlugin	rig-watch	rig-watch
+off	rig_db_sessions::DbSessionsPlugin	rig-db-sessions	Database sessions
+off	rig_hidden_desktop_wayland::HiddenDesktopWaylandPlugin	rig-hidden-desktop-wayland	rig-hidden-desktop-wayland	linux
