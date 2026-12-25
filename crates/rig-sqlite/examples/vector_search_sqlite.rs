@@ -7,7 +7,7 @@ use rig_core::{
     vector_store::{InsertDocuments, VectorStoreIndex},
 };
 use rig_sqlite::{
-    Column, ColumnValue, SqliteDistanceMetric, SqliteVectorStore, SqliteVectorStoreTable,
+    Binding, Column, SqliteDistanceMetric, SqliteVectorStore, SqliteVectorStoreTable,
 };
 use rusqlite::ffi::{sqlite3, sqlite3_api_routines, sqlite3_auto_extension};
 use serde::{Deserialize, Serialize};
@@ -27,21 +27,10 @@ impl SqliteVectorStoreTable for Document {
         "documents"
     }
 
-    fn schema() -> Vec<Column> {
+    fn schema() -> Vec<Binding<Self>> {
         vec![
-            Column::new("id", "TEXT PRIMARY KEY"),
-            Column::new("content", "TEXT"),
-        ]
-    }
-
-    fn id(&self) -> String {
-        self.id.clone()
-    }
-
-    fn column_values(&self) -> Vec<(&'static str, Box<dyn ColumnValue>)> {
-        vec![
-            ("id", Box::new(self.id.clone())),
-            ("content", Box::new(self.content.clone())),
+            Column::new("id", "TEXT PRIMARY KEY").bind(|row: &Self| row.id.clone()),
+            Column::new("content", "TEXT").bind(|row: &Self| row.content.clone()),
         ]
     }
 }

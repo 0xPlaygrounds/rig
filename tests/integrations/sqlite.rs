@@ -2,9 +2,7 @@ use crate::common::{WORD_DEFINITIONS, mock_embeddings, openai_client};
 use rig::vector_store::request::{SearchFilter, VectorSearchRequest};
 use serde_json::json;
 
-use rig::sqlite::{
-    Column, ColumnValue, SqliteSearchFilter, SqliteVectorStore, SqliteVectorStoreTable,
-};
+use rig::sqlite::{Binding, Column, SqliteSearchFilter, SqliteVectorStore, SqliteVectorStoreTable};
 use rig::vector_store::{InsertDocuments, VectorStoreIndex};
 use rig::{
     DynModel, Embed,
@@ -28,21 +26,12 @@ impl SqliteVectorStoreTable for Word {
         "documents"
     }
 
-    fn schema() -> Vec<Column> {
+    fn schema() -> Vec<Binding<Self>> {
         vec![
-            Column::new("id", "TEXT PRIMARY KEY").indexed(),
-            Column::new("definition", "TEXT"),
-        ]
-    }
-
-    fn id(&self) -> String {
-        self.id.clone()
-    }
-
-    fn column_values(&self) -> Vec<(&'static str, Box<dyn ColumnValue>)> {
-        vec![
-            ("id", Box::new(self.id.clone())),
-            ("definition", Box::new(self.definition.clone())),
+            Column::new("id", "TEXT PRIMARY KEY")
+                .indexed()
+                .bind(|row: &Self| row.id.clone()),
+            Column::new("definition", "TEXT").bind(|row: &Self| row.definition.clone()),
         ]
     }
 }

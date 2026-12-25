@@ -99,25 +99,26 @@ fn json_column_invalid_text_returns_conversion_error() -> anyhow::Result<()> {
 }
 
 #[test]
-fn serde_json_value_column_value_round_trips_json_column() -> anyhow::Result<()> {
+fn json_binding_round_trips_json_column() -> anyhow::Result<()> {
     let value = serde_json::json!({
         "knowledge_doc_id": 361,
         "knowledge_id": 1,
         "user_id": 1
     });
-    anyhow::ensure!(
-        value.column_type() == "JSON",
-        "serde_json::Value should declare JSON column type"
-    );
-
-    let text = match value.to_sql_value() {
+    let binding =
+        Column::new("metadata", "JSON").bind(|value: &serde_json::Value| value.to_string());
+    anyhow::ensure!(binding.column.col_type == "JSON");
+    let encode = binding
+        .value
+        .ok_or_else(|| anyhow::anyhow!("missing JSON encoder"))?;
+    let text = match encode(&value) {
         Value::Text(text) => text,
         value => {
             anyhow::bail!("serde_json::Value should serialize as JSON text, got {value:?}")
         }
     };
 
-    let column = DecodedColumn::from_column(Column::new("metadata", "JSON"));
+    let column = DecodedColumn::from_column(binding.column);
     let round_trip = column.decode(0, ValueRef::Text(text.as_bytes()))?;
     anyhow::ensure!(
         round_trip == value,
@@ -2554,23 +2555,13 @@ impl SqliteVectorStoreTable for TestDocument {
         "live_test_documents"
     }
 
-    fn schema() -> Vec<Column> {
+    fn schema() -> Vec<Binding<Self>> {
         vec![
-            Column::new("id", "TEXT PRIMARY KEY"),
-            Column::new("category", "TEXT").indexed(),
-            Column::new("title", "TEXT"),
-        ]
-    }
-
-    fn id(&self) -> String {
-        self.id.clone()
-    }
-
-    fn column_values(&self) -> Vec<(&'static str, Box<dyn ColumnValue>)> {
-        vec![
-            ("id", Box::new(self.id.clone())),
-            ("category", Box::new(self.category.clone())),
-            ("title", Box::new(self.title.clone())),
+            Column::new("id", "TEXT PRIMARY KEY").bind(|row: &Self| row.id.clone()),
+            Column::new("category", "TEXT")
+                .indexed()
+                .bind(|row: &Self| row.category.clone()),
+            Column::new("title", "TEXT").bind(|row: &Self| row.title.clone()),
         ]
     }
 }
@@ -2587,23 +2578,13 @@ impl SqliteVectorStoreTable for ReorderedIdDocument {
         "live_reordered_id_test_documents"
     }
 
-    fn schema() -> Vec<Column> {
+    fn schema() -> Vec<Binding<Self>> {
         vec![
-            Column::new("title", "TEXT"),
-            Column::new("id", "TEXT PRIMARY KEY"),
-            Column::new("category", "TEXT").indexed(),
-        ]
-    }
-
-    fn id(&self) -> String {
-        self.id.clone()
-    }
-
-    fn column_values(&self) -> Vec<(&'static str, Box<dyn ColumnValue>)> {
-        vec![
-            ("title", Box::new(self.title.clone())),
-            ("id", Box::new(self.id.clone())),
-            ("category", Box::new(self.category.clone())),
+            Column::new("title", "TEXT").bind(|row: &Self| row.title.clone()),
+            Column::new("id", "TEXT PRIMARY KEY").bind(|row: &Self| row.id.clone()),
+            Column::new("category", "TEXT")
+                .indexed()
+                .bind(|row: &Self| row.category.clone()),
         ]
     }
 }
@@ -2623,25 +2604,12 @@ impl SqliteVectorStoreTable for InternalAliasDocument {
         "live_internal_alias_test_documents"
     }
 
-    fn schema() -> Vec<Column> {
+    fn schema() -> Vec<Binding<Self>> {
         vec![
-            Column::new("id", "TEXT PRIMARY KEY"),
-            Column::new("__rig_score", "TEXT"),
-            Column::new("__rig_rank", "TEXT"),
-            Column::new("title", "TEXT"),
-        ]
-    }
-
-    fn id(&self) -> String {
-        self.id.clone()
-    }
-
-    fn column_values(&self) -> Vec<(&'static str, Box<dyn ColumnValue>)> {
-        vec![
-            ("id", Box::new(self.id.clone())),
-            ("__rig_score", Box::new(self.rig_score.clone())),
-            ("__rig_rank", Box::new(self.rig_rank.clone())),
-            ("title", Box::new(self.title.clone())),
+            Column::new("id", "TEXT PRIMARY KEY").bind(|row: &Self| row.id.clone()),
+            Column::new("__rig_score", "TEXT").bind(|row: &Self| row.rig_score.clone()),
+            Column::new("__rig_rank", "TEXT").bind(|row: &Self| row.rig_rank.clone()),
+            Column::new("title", "TEXT").bind(|row: &Self| row.title.clone()),
         ]
     }
 }
@@ -2659,25 +2627,14 @@ impl SqliteVectorStoreTable for CommonTypeDocument {
         "live_common_type_test_documents"
     }
 
-    fn schema() -> Vec<Column> {
+    fn schema() -> Vec<Binding<Self>> {
         vec![
-            Column::new("id", "TEXT PRIMARY KEY"),
-            Column::new("name", "VARCHAR(255)").indexed(),
-            Column::new("notes", "CLOB"),
-            Column::new("rank", "NUMERIC"),
-        ]
-    }
-
-    fn id(&self) -> String {
-        self.id.clone()
-    }
-
-    fn column_values(&self) -> Vec<(&'static str, Box<dyn ColumnValue>)> {
-        vec![
-            ("id", Box::new(self.id.clone())),
-            ("name", Box::new(self.name.clone())),
-            ("notes", Box::new(self.notes.clone())),
-            ("rank", Box::new(self.rank)),
+            Column::new("id", "TEXT PRIMARY KEY").bind(|row: &Self| row.id.clone()),
+            Column::new("name", "VARCHAR(255)")
+                .indexed()
+                .bind(|row: &Self| row.name.clone()),
+            Column::new("notes", "CLOB").bind(|row: &Self| row.notes.clone()),
+            Column::new("rank", "NUMERIC").bind(|row: &Self| row.rank),
         ]
     }
 }
@@ -2695,25 +2652,14 @@ impl SqliteVectorStoreTable for JsonMetadataDocument {
         "live_json_metadata_test_documents"
     }
 
-    fn schema() -> Vec<Column> {
+    fn schema() -> Vec<Binding<Self>> {
         vec![
-            Column::new("id", "TEXT PRIMARY KEY"),
-            Column::new("category", "TEXT").indexed(),
-            Column::new("metadata", "TEXT"),
-            Column::new("title", "TEXT"),
-        ]
-    }
-
-    fn id(&self) -> String {
-        self.id.clone()
-    }
-
-    fn column_values(&self) -> Vec<(&'static str, Box<dyn ColumnValue>)> {
-        vec![
-            ("id", Box::new(self.id.clone())),
-            ("category", Box::new(self.category.clone())),
-            ("metadata", Box::new(self.metadata.clone())),
-            ("title", Box::new(self.title.clone())),
+            Column::new("id", "TEXT PRIMARY KEY").bind(|row: &Self| row.id.clone()),
+            Column::new("category", "TEXT")
+                .indexed()
+                .bind(|row: &Self| row.category.clone()),
+            Column::new("metadata", "TEXT").bind(|row: &Self| row.metadata.clone()),
+            Column::new("title", "TEXT").bind(|row: &Self| row.title.clone()),
         ]
     }
 }
@@ -2737,30 +2683,12 @@ impl SqliteVectorStoreTable for StructuredJsonMetadataDocument {
         "live_structured_json_metadata_test_documents"
     }
 
-    fn schema() -> Vec<Column> {
+    fn schema() -> Vec<Binding<Self>> {
         vec![
-            Column::new("id", "TEXT PRIMARY KEY"),
-            Column::new("metadata", "JSON"),
-            Column::new("title", "TEXT"),
-        ]
-    }
-
-    fn id(&self) -> String {
-        self.id.clone()
-    }
-
-    fn column_values(&self) -> Vec<(&'static str, Box<dyn ColumnValue>)> {
-        vec![
-            ("id", Box::new(self.id.clone())),
-            (
-                "metadata",
-                Box::new(serde_json::json!({
-                    "user_id": self.metadata.user_id,
-                    "knowledge_id": self.metadata.knowledge_id,
-                    "knowledge_doc_id": self.metadata.knowledge_doc_id,
-                })),
-            ),
-            ("title", Box::new(self.title.clone())),
+            Column::new("id", "TEXT PRIMARY KEY").bind(|row: &Self| row.id.clone()),
+            Column::new("metadata", "JSON")
+                .bind(|row: &Self| serde_json::json!(&row.metadata).to_string()),
+            Column::new("title", "TEXT").bind(|row: &Self| row.title.clone()),
         ]
     }
 }
@@ -2780,29 +2708,22 @@ impl SqliteVectorStoreTable for TypedTestDocument {
         "live_typed_test_documents"
     }
 
-    fn schema() -> Vec<Column> {
+    fn schema() -> Vec<Binding<Self>> {
         vec![
-            Column::new("id", "INTEGER PRIMARY KEY"),
-            Column::new("category", "TEXT").indexed(),
-            Column::new("priority", "INTEGER").indexed(),
-            Column::new("rating", "FLOAT").indexed(),
-            Column::new("published", "BOOLEAN").indexed(),
-            Column::new("title", "TEXT"),
-        ]
-    }
-
-    fn id(&self) -> String {
-        self.id.to_string()
-    }
-
-    fn column_values(&self) -> Vec<(&'static str, Box<dyn ColumnValue>)> {
-        vec![
-            ("id", Box::new(self.id)),
-            ("category", Box::new(self.category.clone())),
-            ("priority", Box::new(self.priority)),
-            ("rating", Box::new(self.rating)),
-            ("published", Box::new(self.published)),
-            ("title", Box::new(self.title.clone())),
+            Column::new("id", "INTEGER PRIMARY KEY").bind(|row: &Self| row.id),
+            Column::new("category", "TEXT")
+                .indexed()
+                .bind(|row: &Self| row.category.clone()),
+            Column::new("priority", "INTEGER")
+                .indexed()
+                .bind(|row: &Self| row.priority),
+            Column::new("rating", "FLOAT")
+                .indexed()
+                .bind(|row: &Self| row.rating),
+            Column::new("published", "BOOLEAN")
+                .indexed()
+                .bind(|row: &Self| i64::from(row.published)),
+            Column::new("title", "TEXT").bind(|row: &Self| row.title.clone()),
         ]
     }
 }
@@ -2860,25 +2781,19 @@ impl<const S: u8> SqliteVectorStoreTable for SchemaDocument<S> {
         "schema_documents"
     }
 
-    fn schema() -> Vec<Column> {
+    fn schema() -> Vec<Binding<Self>> {
         let (id, category) = match S {
             NOCASE_CATEGORY => ("TEXT PRIMARY KEY", "TEXT COLLATE\"NOCASE\""),
             UNIQUE_CATEGORY => ("TEXT PRIMARY KEY", "TEXT UNIQUE"),
             _ => ("INTEGER PRIMARY KEY", "TEXT UNIQUE"),
         };
         vec![
-            Column::new("id", id),
-            Column::new("category", category).indexed(),
-            Column::new("title", "TEXT"),
+            Column::new("id", id).bind(|row: &Self| row.0.id.clone()),
+            Column::new("category", category)
+                .indexed()
+                .bind(|row: &Self| row.0.category.clone()),
+            Column::new("title", "TEXT").bind(|row: &Self| row.0.title.clone()),
         ]
-    }
-
-    fn id(&self) -> String {
-        self.0.id.clone()
-    }
-
-    fn column_values(&self) -> Vec<(&'static str, Box<dyn ColumnValue>)> {
-        self.0.column_values()
     }
 }
 
@@ -3054,6 +2969,139 @@ async fn live_replacement_follows_the_unique_keys_collation() -> anyhow::Result<
     anyhow::ensure!(
         counts == [2, 2, 2],
         "BINARY primary key: a surviving document lost its vectors: {counts:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn generated_and_default_columns_are_read_but_not_inserted() -> anyhow::Result<()> {
+    #[derive(Clone)]
+    struct Article(String);
+
+    impl SqliteVectorStoreTable for Article {
+        fn name() -> &'static str {
+            "articles"
+        }
+
+        fn schema() -> Vec<Binding<Self>> {
+            vec![
+                Column::new("kind", "TEXT DEFAULT 'note'").unbound(),
+                Column::new("ID", "TEXT PRIMARY KEY").bind(|row: &Self| row.0.clone()),
+                Column::new("label", "TEXT GENERATED ALWAYS AS (kind || ':' || ID)").unbound(),
+                Column::new("category", "TEXT")
+                    .indexed()
+                    .bind(|_: &Self| String::from("docs")),
+            ]
+        }
+    }
+
+    let index = live_index(
+        "generated_columns",
+        vec![embedded("text".into(), Article("a".into()), vec![1.0, 0.0])],
+        SqliteDistanceMetric::Cosine,
+    )
+    .await?;
+    let req = VectorSearchRequest::<SqliteSearchFilter>::new("needle", 1).with_filter(
+        SqliteSearchFilter::eq("category", serde_json::json!("docs")),
+    );
+    let results = index.top_n::<serde_json::Value>(req).await?;
+    let Some(result) = results.first() else {
+        anyhow::bail!("missing article")
+    };
+    anyhow::ensure!(result.id == "a");
+    anyhow::ensure!(
+        result.document
+            == serde_json::json!({"ID":"a", "kind":"note", "label":"note:a", "category":"docs"})
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn database_supplied_ids_keep_only_surviving_vectors() -> anyhow::Result<()> {
+    #[derive(Clone)]
+    struct GeneratedId<const AUTO: bool>;
+
+    impl<const AUTO: bool> SqliteVectorStoreTable for GeneratedId<AUTO> {
+        fn name() -> &'static str {
+            "generated_ids"
+        }
+
+        fn schema() -> Vec<Binding<Self>> {
+            let ty = if AUTO {
+                "INTEGER PRIMARY KEY"
+            } else {
+                "TEXT PRIMARY KEY DEFAULT 'same'"
+            };
+            vec![Column::new("id", ty).unbound()]
+        }
+    }
+
+    register_sqlite_vec_extension();
+    async fn insert_twice<const AUTO: bool>() -> anyhow::Result<[i64; 3]> {
+        let conn = Connection::open_in_memory().await?;
+        let store = SqliteVectorStore::new(conn.clone(), 2).await?;
+        store
+            .add_rows(vec![
+                embedded("first".into(), GeneratedId::<AUTO>, vec![1.0, 0.0]),
+                embedded("second".into(), GeneratedId::<AUTO>, vec![0.0, 1.0]),
+            ])
+            .await?;
+        stored_counts(&conn, GeneratedId::<AUTO>::name()).await
+    }
+    anyhow::ensure!(insert_twice::<true>().await? == [2, 2, 2]);
+    anyhow::ensure!(insert_twice::<false>().await? == [1, 1, 1]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unbound_index_is_refused_at_open() -> anyhow::Result<()> {
+    #[derive(Clone)]
+    struct UnboundIndex;
+    impl SqliteVectorStoreTable for UnboundIndex {
+        fn name() -> &'static str {
+            "unbound_index"
+        }
+        fn schema() -> Vec<Binding<Self>> {
+            vec![Column::new("id", "INTEGER PRIMARY KEY").indexed().unbound()]
+        }
+    }
+    let conn = Connection::open_in_memory().await?;
+    let Err(error) = SqliteVectorStore::<UnboundIndex>::new(conn, 2).await else {
+        anyhow::bail!("an unbound indexed column opened");
+    };
+    anyhow::ensure!(
+        error
+            .to_string()
+            .contains("indexed column `id` must be bound"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_schema_without_an_id_is_refused_at_open() -> anyhow::Result<()> {
+    #[derive(Clone)]
+    struct NoId(String);
+
+    impl SqliteVectorStoreTable for NoId {
+        fn name() -> &'static str {
+            "no_id"
+        }
+
+        fn schema() -> Vec<Binding<Self>> {
+            vec![Column::new("title", "TEXT").bind(|row: &Self| row.0.clone())]
+        }
+    }
+
+    let conn = Connection::open_in_memory().await?;
+    let Err(error) = SqliteVectorStore::<NoId>::new(conn, 2).await else {
+        anyhow::bail!("a table without an id opened");
+    };
+    anyhow::ensure!(
+        error
+            .to_string()
+            .contains("`no_id` is missing an `id` column"),
+        "{error}"
     );
     Ok(())
 }

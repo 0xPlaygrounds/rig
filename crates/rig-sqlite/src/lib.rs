@@ -19,11 +19,12 @@ use rig_core::vector_store::request::{
 use rig_core::vector_store::{InsertDocuments, ProjectedIndex, SearchProjection, VectorStoreError};
 use rig_core::wasm_compat::{WasmCompatSend, WasmCompatSync};
 use rusqlite::OptionalExtension;
-use rusqlite::types::{Type, Value, ValueRef};
+pub use rusqlite::types::Value;
+use rusqlite::types::{Type, ValueRef};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::marker::PhantomData;
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 use tokio_rusqlite::Connection;
 use tracing::{debug, info};
 
@@ -41,18 +42,13 @@ pub use memory::SqliteSessionStore;
 /// exact result, no `k` cap).
 const SQLITE_VEC_MAX_K: u64 = 4096;
 
-/// Value that can be stored in a SQLite vector store document column.
-///
-/// Use [`serde_json::Value`] for columns declared as `JSON`.
-pub trait ColumnValue: Send + Sync {
-    /// Converts this value to a typed SQLite value.
-    fn to_sql_value(&self) -> Value;
-
-    /// Returns the SQLite type name for this value.
-    fn column_type(&self) -> &'static str;
+/// A document column whose value comes from the document or SQLite.
+pub struct Binding<T> {
+    column: Column,
+    value: Option<Box<dyn Fn(&T) -> Value + Send + Sync>>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Column {
     name: &'static str,
     col_type: &'static str,
@@ -68,7 +64,7 @@ impl Column {
         }
     }
 
-    /// Marks this column as filterable.
+    /// Marks this column as filterable. Bind a non-NULL value of the declared type.
     ///
     /// Filterable columns are indexed on the document table and stored as
     /// sqlite-vec metadata columns so supported filters can be applied during
@@ -81,6 +77,25 @@ impl Column {
         self.indexed = true;
         self
     }
+
+    /// Supply this column's value for every row. Bind JSON with `.to_string()`.
+    pub fn bind<T, V: Into<Value>>(
+        self,
+        value: impl Fn(&T) -> V + Send + Sync + 'static,
+    ) -> Binding<T> {
+        Binding {
+            column: self,
+            value: Some(Box::new(move |row| value(row).into())),
+        }
+    }
+
+    /// Let SQLite generate or default this column on every insert. Not valid for indexed columns.
+    pub fn unbound<T>(self) -> Binding<T> {
+        Binding {
+            column: self,
+            value: None,
+        }
+    }
 }
 
 /// Document type backed by a SQLite table.
@@ -88,7 +103,7 @@ impl Column {
 /// ```rust
 /// use rig_core::Embed;
 /// use serde::{Deserialize, Serialize};
-/// use rig_sqlite::{Column, ColumnValue, SqliteVectorStoreTable};
+/// use rig_sqlite::{Binding, Column, SqliteVectorStoreTable};
 ///
 /// #[derive(Embed, Clone, Debug, Deserialize, Serialize)]
 /// struct Document {
@@ -102,30 +117,19 @@ impl Column {
 ///         "documents"
 ///     }
 ///
-///     fn schema() -> Vec<Column> {
+///     fn schema() -> Vec<Binding<Self>> {
 ///         vec![
-///             Column::new("id", "TEXT PRIMARY KEY"),
-///             Column::new("content", "TEXT"),
-///         ]
-///     }
-///
-///     fn id(&self) -> String {
-///         self.id.clone()
-///     }
-///
-///     fn column_values(&self) -> Vec<(&'static str, Box<dyn ColumnValue>)> {
-///         vec![
-///             ("id", Box::new(self.id.clone())),
-///             ("content", Box::new(self.content.clone())),
+///             Column::new("id", "TEXT PRIMARY KEY").bind(|row: &Self| row.id.clone()),
+///             Column::new("content", "TEXT").bind(|row: &Self| row.content.clone()),
 ///         ]
 ///     }
 /// }
 /// ```
 pub trait SqliteVectorStoreTable: Send + Sync + Clone {
     fn name() -> &'static str;
-    fn schema() -> Vec<Column>;
-    fn id(&self) -> String;
-    fn column_values(&self) -> Vec<(&'static str, Box<dyn ColumnValue>)>;
+
+    /// All columns, including `id` at any position. The id must not be NULL or a blob.
+    fn schema() -> Vec<Binding<Self>>;
 }
 
 /// Distance metric used by SQLite vector searches.
@@ -211,6 +215,8 @@ enum SqliteInternalError {
     },
     #[error("SQLite vector store table `{0}` is missing an `id` column")]
     MissingIdColumn(String),
+    #[error("SQLite indexed column `{0}` must be bound")]
+    UnboundIndex(&'static str),
     #[error(
         "could not convert SQLite column `{column_name}` with declared type `{column_type}`: {message}"
     )]
@@ -347,6 +353,9 @@ fn metadata_value<'a>(
 }
 
 fn sqlite_insert(verb: &str, table: &str, columns: &[&str]) -> String {
+    if columns.is_empty() {
+        return format!("{verb} INTO {table} DEFAULT VALUES");
+    }
     let placeholders = (1..=columns.len())
         .map(|i| format!("?{i}"))
         .collect::<Vec<_>>();
@@ -355,13 +364,6 @@ fn sqlite_insert(verb: &str, table: &str, columns: &[&str]) -> String {
         columns.join(", "),
         placeholders.join(", ")
     )
-}
-
-struct CachedInsert<'txn> {
-    columns: Vec<&'static str>,
-    id_index: Option<usize>,
-    metadata_indices: Vec<Option<usize>>,
-    stmt: rusqlite::CachedStatement<'txn>,
 }
 
 struct CandidatePlan {
@@ -379,7 +381,8 @@ pub struct SqliteVectorStore<T> {
     conn: Connection,
     distance_metric: SqliteDistanceMetric,
     metadata_columns: Vec<SqliteMetadataColumn>,
-    _phantom: PhantomData<T>,
+    bindings: Arc<[Binding<T>]>,
+    id_index: usize,
 }
 
 impl<T> SqliteVectorStore<T>
@@ -460,7 +463,23 @@ where
     ) -> Result<Self, VectorStoreError> {
         let table_name = T::name();
         let embeddings_table_name = format!("{table_name}_embeddings");
-        let schema = T::schema();
+        let bindings = T::schema();
+        let schema: Vec<_> = bindings.iter().map(|binding| binding.column).collect();
+        let id_index = schema
+            .iter()
+            .position(|column| column.name.eq_ignore_ascii_case("id"))
+            .ok_or_else(|| {
+                VectorStoreError::datastore(SqliteInternalError::MissingIdColumn(
+                    table_name.to_owned(),
+                ))
+            })?;
+        for binding in &bindings {
+            if binding.column.indexed && binding.value.is_none() {
+                return Err(VectorStoreError::datastore(
+                    SqliteInternalError::UnboundIndex(binding.column.name),
+                ));
+            }
+        }
         let metadata_columns = sqlite_metadata_columns(&schema)?;
         let distance_metric_name = distance_metric.vec0_name();
         let mut embeddings_columns =
@@ -557,7 +576,8 @@ where
             conn,
             distance_metric,
             metadata_columns,
-            _phantom: PhantomData,
+            bindings: bindings.into(),
+            id_index,
         })
     }
 
@@ -594,10 +614,15 @@ where
         let mut insert_embedding_map_stmt = txn.prepare_cached(&insert_embedding_map_sql)?;
         let mut embeddings_stmt = txn.prepare_cached(&embeddings_sql)?;
 
-        // Read each batch, so unique indexes added after the store opened count.
-        let displaced = sqlite_displaced_rows(txn, table_name)?;
+        let bound = self
+            .bindings
+            .iter()
+            .filter_map(|b| b.value.as_ref().map(|value| (b.column, value)));
+        let columns: Vec<_> = bound.clone().map(|(column, _)| column.name).collect();
+        // Check unique indexes each batch, including those added after open.
+        let displaced = sqlite_displaced_rows(txn, table_name, &columns)?;
         let mut displaced_stmt = match &displaced {
-            Displaced::ById(collations) if !collations.is_empty() => {
+            Displaced::ById(index, collations) if !collations.is_empty() => {
                 let sql = collations
                     .iter()
                     .map(|collation| {
@@ -608,13 +633,14 @@ where
                     })
                     .collect::<Vec<_>>()
                     .join(" UNION ");
-                Some(txn.prepare_cached(&sql)?)
+                Some((*index, txn.prepare_cached(&sql)?))
             }
-            Displaced::ById(_) | Displaced::Sweep => None,
+            Displaced::ById(..) | Displaced::Sweep => None,
         };
 
-        let mut insert_cache: Option<CachedInsert<'_>> = None;
-        let mut row_values: Vec<Value> = Vec::new();
+        let sql = sqlite_insert("INSERT OR REPLACE", table_name, &columns);
+        let mut insert = txn.prepare_cached(&sql)?;
+        let mut row_values = Vec::with_capacity(columns.len());
         let mut stale_rowids: Vec<i64> = Vec::new();
         let mut embedding_rowids: Vec<i64> = Vec::new();
         // Finish the DELETE ... RETURNING before changing the vector table.
@@ -632,64 +658,22 @@ where
         let mut embed_buf: Vec<u8> = Vec::new();
 
         for (doc, embeddings) in documents {
-            debug!("Storing document with id {}", doc.id());
-
-            let values = doc.column_values();
-            let cache_hit = insert_cache.as_ref().is_some_and(|cached| {
-                cached.columns.len() == values.len()
-                    && cached
-                        .columns
-                        .iter()
-                        .eq(values.iter().map(|(name, _)| name))
-            });
-            if !cache_hit {
-                let columns: Vec<&'static str> = values.iter().map(|(col, _)| *col).collect();
-                let id_index = columns.iter().position(|col| *col == "id");
-                let metadata_indices = self
-                    .metadata_columns
-                    .iter()
-                    .map(|meta| columns.iter().position(|col| *col == meta.name))
-                    .collect();
-                let insert_sql = sqlite_insert("INSERT OR REPLACE", table_name, &columns);
-                // Return any previously cached statement to the connection cache
-                // before preparing another.
-                drop(insert_cache.take());
-                let stmt = txn.prepare_cached(&insert_sql)?;
-                insert_cache = Some(CachedInsert {
-                    columns,
-                    id_index,
-                    metadata_indices,
-                    stmt,
-                });
-            }
-
-            let Some(cached) = insert_cache.as_mut() else {
-                continue;
-            };
-
             row_values.clear();
-            row_values.extend(values.iter().map(|(_, val)| val.to_sql_value()));
+            row_values.extend(bound.clone().map(|(_, value)| value(doc)));
+            debug!("Storing document");
 
             stale_rowids.clear();
-            if let Some(stmt) = displaced_stmt.as_mut() {
-                let fallback_id;
-                let id_ref = match cached.id_index.and_then(|idx| row_values.get(idx)) {
-                    Some(value) => value,
-                    None => {
-                        fallback_id = Value::Text(doc.id());
-                        &fallback_id
-                    }
-                };
-                let mut rows = stmt.query([id_ref])?;
+            if let Some((index, stmt)) = displaced_stmt.as_mut() {
+                let id = row_values
+                    .get(*index)
+                    .ok_or_else(|| rusqlite::Error::InvalidParameterName("id".to_owned()))?;
+                let mut rows = stmt.query([id])?;
                 while let Some(row) = rows.next()? {
                     stale_rowids.push(row.get::<_, i64>(0)?);
                 }
             }
 
-            for (idx, value) in row_values.iter().enumerate() {
-                cached.stmt.raw_bind_parameter(idx + 1, value)?;
-            }
-            cached.stmt.raw_execute()?;
+            insert.execute(rusqlite::params_from_iter(&row_values))?;
             last_id = txn.last_insert_rowid();
 
             // The new row can take a replaced row's rowid, so its old map rows
@@ -703,15 +687,11 @@ where
 
             // SQLite retains raw bindings across resets. Only rowid and the
             // vector vary between embeddings of the same document.
-            for (i, (index, column)) in cached
-                .metadata_indices
-                .iter()
-                .zip(&self.metadata_columns)
-                .enumerate()
-            {
-                let value = index.and_then(|idx| row_values.get(idx)).ok_or_else(|| {
-                    rusqlite::Error::InvalidParameterName(column.name.to_string())
-                })?;
+            let indexed = bound
+                .clone()
+                .zip(&row_values)
+                .filter_map(|((column, _), value)| column.indexed.then_some(value));
+            for (i, (value, column)) in indexed.zip(&self.metadata_columns).enumerate() {
                 let value = metadata_value(value, column)?;
                 if !embeddings.is_empty() {
                     embeddings_stmt.raw_bind_parameter(3 + i, value.as_ref())?;
@@ -1184,15 +1164,22 @@ fn sqlite_native_metadata_column<'a>(
 enum Displaced {
     /// Every unique index is on `id` alone, with these collations. An
     /// `INTEGER PRIMARY KEY` id is the rowid and has no index.
-    ById(Vec<String>),
-    /// Another unique key exists: remove orphaned vectors after the batch.
+    ById(usize, Vec<String>),
+    /// Another unique key exists or SQLite supplies the id. Sweep after the batch.
     Sweep,
 }
 
 fn sqlite_displaced_rows(
     txn: &rusqlite::Transaction<'_>,
     table_name: &str,
+    columns: &[&str],
 ) -> rusqlite::Result<Displaced> {
+    let Some(id_index) = columns
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case("id"))
+    else {
+        return Ok(Displaced::Sweep);
+    };
     let keys = txn
         .prepare(
             "SELECT i.name, i.partial, k.name, k.coll
@@ -1211,14 +1198,17 @@ fn sqlite_displaced_rows(
     let mut collations = Vec::new();
     for (index, partial, column, collation) in &keys {
         let single_key = keys.iter().filter(|key| key.0 == *index).count() == 1;
-        if *partial || !single_key || column.as_deref() != Some("id") {
+        let is_id = column
+            .as_ref()
+            .is_some_and(|name| name.eq_ignore_ascii_case("id"));
+        if *partial || !single_key || !is_id {
             return Ok(Displaced::Sweep);
         }
         collations.push(collation.clone());
     }
     collations.sort();
     collations.dedup();
-    Ok(Displaced::ById(collations))
+    Ok(Displaced::ById(id_index, collations))
 }
 
 /// The text following the initial ASCII identifier, if any.
@@ -1356,7 +1346,7 @@ fn sqlite_document_key_kind(expr: &str) -> Option<SqliteDocumentKeyKind<'_>> {
 ///     Embed,
 /// };
 /// use rig_sqlite::{
-///     Column, ColumnValue, SqliteDistanceMetric, SqliteVectorStore, SqliteVectorStoreTable,
+///     Binding, Column, SqliteDistanceMetric, SqliteVectorStore, SqliteVectorStoreTable,
 /// };
 /// use rig_core::vector_store::request::VectorSearchRequest;
 /// use serde::{Deserialize, Serialize};
@@ -1375,21 +1365,10 @@ fn sqlite_document_key_kind(expr: &str) -> Option<SqliteDocumentKeyKind<'_>> {
 ///         "documents"
 ///     }
 ///
-///     fn schema() -> Vec<Column> {
+///     fn schema() -> Vec<Binding<Self>> {
 ///         vec![
-///             Column::new("id", "TEXT PRIMARY KEY"),
-///             Column::new("content", "TEXT"),
-///         ]
-///     }
-///
-///     fn id(&self) -> String {
-///         self.id.clone()
-///     }
-///
-///     fn column_values(&self) -> Vec<(&'static str, Box<dyn ColumnValue>)> {
-///         vec![
-///             ("id", Box::new(self.id.clone())),
-///             ("content", Box::new(self.content.clone())),
+///             Column::new("id", "TEXT PRIMARY KEY").bind(|row: &Self| row.id.clone()),
+///             Column::new("content", "TEXT").bind(|row: &Self| row.content.clone()),
 ///         ]
 ///     }
 /// }
@@ -1465,24 +1444,18 @@ where
         with_document: bool,
     ) -> Result<Vec<SearchRow>, VectorStoreError> {
         let (outer_select_cols, document_columns) = if with_document {
-            let columns: Vec<DecodedColumn> = T::schema()
-                .into_iter()
-                .map(DecodedColumn::from_column)
-                .collect();
-            let id_column_index = columns
+            let columns: Vec<_> = self
+                .store
+                .bindings
                 .iter()
-                .position(|decoded| decoded.column.name == "id")
-                .ok_or_else(|| {
-                    VectorStoreError::datastore(SqliteInternalError::MissingIdColumn(
-                        T::name().to_string(),
-                    ))
-                })?;
+                .map(|binding| DecodedColumn::from_column(binding.column))
+                .collect();
             let select = columns
                 .iter()
                 .map(|decoded| format!("d.{} AS {}", decoded.column.name, decoded.column.name))
                 .collect::<Vec<_>>()
                 .join(", ");
-            (select, Some((columns, id_column_index)))
+            (select, Some((columns, self.store.id_index)))
         } else {
             ("d.id".to_string(), None)
         };
@@ -1954,31 +1927,6 @@ fn serialize_embedding(embedding: &Embedding) -> Vec<u8> {
     let mut out = Vec::with_capacity(embedding.vec.len() * std::mem::size_of::<f32>());
     serialize_embedding_into(embedding, &mut out);
     out
-}
-
-macro_rules! impl_column_value {
-    ($($ty:ty => $col_type:literal, |$value:ident| $to_sql:expr;)*) => {$(
-        impl ColumnValue for $ty {
-            fn to_sql_value(&self) -> Value {
-                let $value = self;
-                $to_sql
-            }
-
-            fn column_type(&self) -> &'static str {
-                $col_type
-            }
-        }
-    )*};
-}
-
-impl_column_value! {
-    String => "TEXT", |value| Value::Text(value.clone());
-    i64 => "INTEGER", |value| Value::Integer(*value);
-    i32 => "INTEGER", |value| Value::Integer(i64::from(*value));
-    f64 => "FLOAT", |value| Value::Real(*value);
-    f32 => "FLOAT", |value| Value::Real(f64::from(*value));
-    bool => "BOOLEAN", |value| Value::Integer(if *value { 1 } else { 0 });
-    serde_json::Value => "JSON", |value| Value::Text(value.to_string());
 }
 
 #[cfg(test)]
