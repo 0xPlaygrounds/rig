@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
-use super::{Arguments, InteractionsEvent, SseEvent, extends_text};
+use super::{Arguments, InteractionsEvent, extends_text};
 use crate::json_utils::Lenient;
 use crate::operation::completion::merge;
 use crate::wire::document::{Reassemble, list};
@@ -51,7 +51,7 @@ pub struct Interaction {
     steps: BTreeMap<usize, Value>,
     /// The argument JSON each call step streamed so far.
     arguments: BTreeMap<usize, Arguments>,
-    whole: Option<Map<String, Value>>,
+    whole: Option<Value>,
 }
 
 impl Interaction {
@@ -109,12 +109,12 @@ impl Interaction {
 
 impl Reassemble<InteractionsEvent> for Interaction {
     fn absorb(&mut self, event: &InteractionsEvent) {
-        let SseEvent { event_type, fields } = match event {
-            InteractionsEvent::Whole(interaction) => {
-                self.whole = Some(interaction.clone());
-                return;
-            }
-            InteractionsEvent::Sse(event) => event,
+        let Some(fields) = event.0.as_object() else {
+            return;
+        };
+        let Some(event_type) = fields.get("event_type").and_then(Value::as_str) else {
+            self.whole = Some(event.0.clone());
+            return;
         };
         let index = fields
             .get("index")
@@ -125,7 +125,7 @@ impl Reassemble<InteractionsEvent> for Interaction {
                 self.document.insert(key.to_owned(), value.clone());
             }
         };
-        match (event_type.as_str(), index) {
+        match (event_type, index) {
             ("interaction.created" | "interaction.completed", _) => {
                 if let Some(Value::Object(interaction)) = fields.get("interaction") {
                     for (key, value) in interaction {
@@ -164,7 +164,7 @@ impl Reassemble<InteractionsEvent> for Interaction {
 
     fn finish(mut self) -> Value {
         if let Some(whole) = self.whole {
-            return Value::Object(whole);
+            return whole;
         }
         if !self.steps.is_empty() && !self.document.contains_key("steps") {
             let steps = self.steps.into_values().collect();

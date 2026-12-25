@@ -305,7 +305,10 @@ fn every_content_kind_decodes() {
 fn a_tagged_frame_never_passes_for_a_whole_interaction() {
     let raw = r#"{"event_type":"step.stop","status":"completed"}"#;
     let event = InteractionsDecoder::default().classify(WireFrame::Text(raw.to_owned()));
-    assert!(matches!(event, WireEvent::Known(InteractionsEvent::Sse(_))));
+    assert!(matches!(
+        event,
+        WireEvent::Known(InteractionsEvent(ref value)) if value.str("event_type") == Some("step.stop")
+    ));
     assert!(
         decode(
             &wire(),
@@ -316,6 +319,49 @@ fn a_tagged_frame_never_passes_for_a_whole_interaction() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn classify_covers_corrupt_unknown_and_non_object_frames() {
+    let classify =
+        |raw: &str| InteractionsDecoder::default().classify(WireFrame::Text(raw.to_owned()));
+    assert!(matches!(
+        classify(r#"{"event_type":"something.future","x":1}"#),
+        WireEvent::Unknown { ref event_type, .. } if event_type == "something.future"
+    ));
+    for non_object in ["null", "[]", "42", r#""[DONE]""#] {
+        assert!(
+            matches!(classify(non_object), WireEvent::Unknown { .. }),
+            "non-object {non_object} must be Unknown"
+        );
+    }
+    for non_string in [
+        r#"{"event_type":null}"#,
+        r#"{"event_type":42,"status":"completed"}"#,
+    ] {
+        assert!(
+            matches!(
+                classify(non_string),
+                WireEvent::Corrupt(ref err) if err.to_string().contains("`event_type` is not a string")
+            ),
+            "non-string {non_string} must say event_type is not a string"
+        );
+    }
+    assert!(matches!(
+        classify(r#"{"other":1}"#),
+        WireEvent::Corrupt(ref err) if err.to_string().contains("the payload names no `event_type`")
+    ));
+    for corrupt in [
+        r#"{"event_type":"step.stop","event_type":"ping"}"#,
+        r#"{"event_type":"step.delta","note":"\ud800"}"#,
+        r#"{"event_type":"something.future","note":"\ud800"}"#,
+        "{bad",
+    ] {
+        assert!(
+            matches!(classify(corrupt), WireEvent::Corrupt(_)),
+            "corrupt {corrupt} must be Corrupt"
+        );
+    }
 }
 
 #[test]

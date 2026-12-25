@@ -1,18 +1,7 @@
 use super::{
     Key, Scan, WireEvent, classify_chat_completions_value, classify_marker_keyed_frame,
-    classify_marker_keyed_map, classify_or_untagged, classify_tagged_or_markers_value,
-    classify_tagged_value,
+    classify_marker_keyed_map, classify_tagged_or_markers_value, classify_tagged_value,
 };
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(tag = "type")]
-enum TestEvent {
-    #[serde(rename = "text.delta")]
-    TextDelta {
-        #[allow(dead_code)]
-        delta: String,
-    },
-}
 
 fn known(event_type: &str) -> bool {
     event_type == "text.delta"
@@ -63,26 +52,19 @@ fn a_repeated_marker_key_is_recognized() {
     assert!(matches!(event, WireEvent::Known(_)), "{event:?}");
 }
 
-/// Only a frame without the tag falls back: a tagged frame that fails its
-/// typed decode stays corrupt rather than passing for the fallback's shape.
+/// Only a frame without the tag falls back: a non-string tag never passes
+/// for the fallback's shape even when it carries a fallback marker key.
 #[test]
 fn only_an_untagged_frame_falls_back() {
     let classify = |frame: &str| {
-        classify_or_untagged(
-            frame,
-            "type",
-            known,
-            |event: TestEvent| event,
-            |_| {
-                WireEvent::Known(TestEvent::TextDelta {
-                    delta: "fallback".to_owned(),
-                })
-            },
-        )
+        classify_tagged_or_markers_value(frame, "event_type", known, &["status"], true, 4)
     };
-    let event = classify(r#"{"type":"text.delta","delta":5}"#);
-    assert!(matches!(event, WireEvent::Corrupt(_)), "{event:?}");
-    let event = classify(r#"{"delta":"hi"}"#);
+    let event = classify(r#"{"event_type":5,"status":"completed"}"#);
+    assert!(
+        matches!(event, WireEvent::Corrupt(ref err) if err.to_string().contains("event_type")),
+        "{event:?}"
+    );
+    let event = classify(r#"{"status":"completed"}"#);
     assert!(matches!(event, WireEvent::Known(_)), "{event:?}");
 }
 

@@ -9,13 +9,10 @@
 //! assert!(matches!(event, WireEvent::Known(_)));
 //! ```
 
-use std::borrow::Cow;
-
 use serde::de::{DeserializeOwned, DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
-use crate::json_utils::JsonText;
 use crate::wire::WireEvent;
 
 /// Visit an object through either the borrowed discriminator scan or the
@@ -116,8 +113,8 @@ pub(crate) fn classify_marker_keyed_map(
     })
 }
 
-/// Single-pass [`classify_or_untagged`] into a [`Value`]: tagged frames check
-/// `is_known_event_type`; untagged objects fall back to `fallback_markers`.
+/// Classify a JSON object by its string `tag`, falling back to
+/// `fallback_markers` for untagged objects.
 pub(crate) fn classify_tagged_or_markers_value(
     data: &str,
     tag: &str,
@@ -135,9 +132,16 @@ pub(crate) fn classify_tagged_or_markers_value(
                 };
             }
             Some(Value::String(_)) => {}
+            Some(_) if require_string_tag => {
+                return WireEvent::Corrupt(serde::de::Error::custom(format!(
+                    "`{tag}` is not a string"
+                )));
+            }
             None if fallback_markers.iter().any(|key| map.contains_key(*key)) => {}
-            _ if require_string_tag => {
-                return WireEvent::Corrupt(serde::de::Error::custom("the payload names no `type`"));
+            None if require_string_tag => {
+                return WireEvent::Corrupt(serde::de::Error::custom(format!(
+                    "the payload names no `{tag}`"
+                )));
             }
             _ => {}
         }
@@ -236,41 +240,6 @@ pub fn classify_reply_or_message_envelope<T: DeserializeOwned>(
                 .map(|_| Err(data.to_owned()))
         },
     )
-}
-
-/// Classify events carrying `tag`, mapped by
-/// `tagged`, falling back to `untagged` for an object without the tag (a
-/// unary body), which is never parsed as an event first. A tagged frame that
-/// fails its typed decode stays corrupt rather than passing for the
-/// fallback's shape; an untagged object the fallback does not recognize
-/// takes the typed decode, so its error is the event's.
-pub fn classify_or_untagged<T: DeserializeOwned, E>(
-    data: &str,
-    tag: &str,
-    is_known_event_type: impl Fn(&str) -> bool,
-    tagged: impl Fn(T) -> E,
-    untagged: impl Fn(&str) -> WireEvent<E>,
-) -> WireEvent<E> {
-    classify_object(data, Scan(&[tag]), true, |found| {
-        let tag = found.first().copied().flatten();
-        if tag.is_none() {
-            let fallback = untagged(data);
-            if !matches!(fallback, WireEvent::Unknown { .. }) {
-                return fallback;
-            }
-        } else if let Some(event_type) = text(tag)
-            && !is_known_event_type(&event_type)
-        {
-            return unknown(data, |_| event_type.into_owned());
-        }
-        classify_untyped_line(data.as_bytes()).map(tagged)
-    })
-}
-
-/// `value` when it is a JSON string.
-fn text(value: Option<&RawValue>) -> Option<Cow<'_, str>> {
-    let JsonText(text) = serde_json::from_str(value?.get()).ok()?;
-    Some(text)
 }
 
 /// Borrow fields in key order without materializing the rest of the object.
