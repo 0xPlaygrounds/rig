@@ -1170,20 +1170,20 @@ fn draw_completion(
         .marker()
         .map(String::from)
         .unwrap_or_default();
+    let needle = completion.by_help.then(|| completion.query.to_lowercase());
     let items: Vec<Line<'static>> = completion
         .items
         .iter()
         .map(|item| {
             let name = format!("{marker}{}", item.text);
             let mut detail = item.detail.as_str();
-            if completion.by_help && name.width() + detail.width() + 4 > usize::from(area.width) {
-                let query = completion.query.to_lowercase();
-                if let Some(word) = detail
+            if let Some(query) = &needle
+                && name.width() + detail.width() + 4 > usize::from(area.width)
+            {
+                detail = detail
                     .split_whitespace()
-                    .find(|word| word.to_lowercase().contains(&query))
-                {
-                    detail = word;
-                }
+                    .find(|word| word.to_lowercase().contains(query))
+                    .unwrap_or(detail);
             }
             let mut spans = vec![Span::from(name)];
             if !detail.is_empty() {
@@ -1192,15 +1192,13 @@ fn draw_completion(
             Line::from(spans)
         })
         .collect();
-    let (title, keys) = if completion.by_help {
-        let keys = if area.width >= 54 {
-            "Tab completes · Enter submits as typed · Esc closes"
-        } else {
-            "Tab completes"
-        };
-        ("Help matches", keys)
-    } else {
-        ("", "Tab or Enter completes · Esc closes")
+    let (title, keys) = match (completion.by_help, area.width) {
+        (false, _) => ("", "Tab or Enter completes · Esc closes"),
+        (true, ..54) => ("Help matches", "Tab completes"),
+        _ => (
+            "Help matches",
+            "Tab completes · Enter submits as typed · Esc closes",
+        ),
     };
     let mut state = ListState::default().with_selected(Some(completion.selected));
     frame.render_stateful_widget(

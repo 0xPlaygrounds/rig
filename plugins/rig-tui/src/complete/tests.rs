@@ -73,14 +73,14 @@ fn record_command(In(args): In<CommandArgs>, mut trace: ResMut<CommandTrace>) {
     trace.ran.push(args.agent);
 }
 
+fn count_request(_: On<Add<ModelRequest>>, mut trace: ResMut<CommandTrace>) {
+    trace.requests += 1;
+}
+
 fn command_screen(width: u16, height: u16) -> (App, Entity) {
     let (mut app, agent) = view_screen(width, height);
     app.init_resource::<CommandTrace>()
-        .add_observer(
-            |_: On<Add<ModelRequest>>, mut trace: ResMut<CommandTrace>| {
-                trace.requests += 1;
-            },
-        )
+        .add_observer(count_request)
         .add_command("lantern", "Inspect the lighthouse log", record_command);
     (app, agent)
 }
@@ -110,16 +110,14 @@ fn help_shows_what_tab_inserts_and_only_enter_runs_it() {
 
 #[test]
 fn enter_on_help_refuses_the_typed_word_then_sends_it_literally() {
-    for burst in [false, true] {
+    for keys in ["enter", "/ r e a s o n i n g enter"] {
         let (mut app, _) = command_screen(80, 20);
         app.add_command("effort", "Pick the reasoning setting", record_command);
-        if burst {
-            press(&mut app, "/ r e a s o n i n g enter");
-        } else {
+        if keys == "enter" {
             type_text(&mut app, "/reasoning");
             assert_eq!(items(&app), ["effort"]);
-            press(&mut app, "enter");
         }
+        press(&mut app, keys);
         assert_eq!(typed_text(&app), "/reasoning");
         assert!(!open(&app));
         let screen = screen_rows(&app).join("\n");
@@ -164,48 +162,62 @@ fn help_tracks_visible_commands_without_another_key() {
     app.update();
     assert_eq!(items(&app), ["lantern"]);
     app.world_mut().despawn(lantern);
+    app.add_command("beacon", "Other", record_command);
     app.update();
     assert!(!open(&app));
 }
 
 #[test]
 fn changing_a_description_keeps_the_selected_command() {
-    for search in ["/moon", "/"] {
+    for search in ["/moon", "/", "/ebb"] {
         let (mut app, _) = view_screen(80, 20);
         app.add_command("ebb", "Moon tide in 9 min", record_command)
-            .add_command("flood", "Moon tide in 4 min", record_command);
-        type_text(&mut app, search);
+            .add_command("ebbing", "Moon tide in 4 min", record_command);
+        if search == "/ebb" {
+            paste(&mut app, search);
+        } else {
+            type_text(&mut app, search);
+        }
         press(&mut app, "down");
         let world = app.world_mut();
         for (name, mut command) in world.query::<(&Name, &mut SlashCommand)>().iter_mut(world) {
-            if name.as_str() == "/flood" {
+            if name.as_str() == "/ebbing" {
                 command.help = "Moon tide in 3 min".into();
             }
         }
         app.update();
+        assert!(screen_rows(&app).join("\n").contains("Moon tide in 3 min"));
         press(&mut app, "tab");
-        assert_eq!(typed_text(&app), "/flood ");
+        assert_eq!(typed_text(&app), "/ebbing ");
     }
 }
 
 #[test]
 fn losing_a_command_cannot_redirect_tab_or_an_exact_paste() {
-    for text in ["/lighthouse", "/lantern"] {
+    for (text, pasted, key) in [
+        ("/lighthouse", false, "tab"),
+        ("/house", false, "tab"),
+        ("/lantern", false, "enter"),
+        ("/lantern", true, "enter"),
+    ] {
         let (mut app, _) = command_screen(80, 20);
         let world = app.world_mut();
         let mut commands = world.query_filtered::<Entity, With<SlashCommand>>();
         let lantern = crate::tests::need_ok!(commands.single(world));
         app.add_command("lanterns", "Other", record_command);
-        if text == "/lantern" {
+        if pasted {
             paste(&mut app, text);
-            app.world_mut().despawn(lantern);
-            app.update();
-            press(&mut app, "enter");
         } else {
             type_text(&mut app, text);
-            app.world_mut().despawn(lantern);
-            press(&mut app, "tab");
         }
+        app.world_mut().despawn(lantern);
+        if text == "/house" {
+            app.add_command("lantern", "A different plugin", record_command);
+        }
+        if key == "enter" {
+            app.update();
+        }
+        press(&mut app, key);
         assert_eq!(typed_text(&app), text);
         assert!(app.world().resource::<CommandTrace>().ran.is_empty());
     }
@@ -215,21 +227,17 @@ fn losing_a_command_cannot_redirect_tab_or_an_exact_paste() {
 fn pasted_words_and_absolute_paths_do_not_offer_help() {
     let (mut app, _) = command_screen(80, 20);
     app.add_command("logs", "Read /var/log and //x", record_command);
-    for draft in [
-        "/ lighthouse",
-        "//x",
-        "/logs lighthouse",
-        "/lighthouse\nline",
-    ] {
-        crate::tests::edit(&mut app, |editor| {
-            editor.set(draft);
-            if let Some(end) = draft.find('\n') {
-                editor.set_cursor(end);
-            }
-        });
+    for draft in ["/ lighthouse", "//x", "/logs lighthouse"] {
+        crate::tests::edit(&mut app, |editor| editor.set(draft));
         app.update();
         assert!(!open(&app), "{draft}");
     }
+    crate::tests::edit(&mut app, |editor| {
+        editor.set("/lighthouse\nline");
+        editor.set_cursor("/lighthouse".len());
+    });
+    app.update();
+    assert!(!open(&app));
     press(&mut app, "ctrl+c");
     paste(&mut app, "/lighthouse");
     assert!(!open(&app));
@@ -290,16 +298,19 @@ fn a_help_list_scrolls_on_a_plain_screen_and_escape_only_dismisses_it() {
 
 #[test]
 fn help_on_a_narrow_screen_and_no_invisible_tab_on_a_short_one() {
-    let (mut app, _) = command_screen(24, 12);
+    let (mut app, _) = command_screen(80, 20);
     type_text(&mut app, "/lighthouse");
+    let resize = |app: &mut App, height| {
+        app.world_mut()
+            .resource_mut::<crate::TuiTestScreen>()
+            .resize(24, height);
+        app.update();
+    };
+    resize(&mut app, 12);
     let screen = screen_rows(&app).join("\n");
     assert!(screen.contains("Help"), "{screen}");
-    assert!(screen.contains("/lantern"), "{screen}");
-
-    app.world_mut()
-        .resource_mut::<crate::TuiTestScreen>()
-        .resize(24, 3);
-    app.update();
+    assert!(screen.contains("/lantern  lighthouse"), "{screen}");
+    resize(&mut app, 3);
     assert!(!screen_rows(&app).join("\n").contains("/lantern"));
     press(&mut app, "tab");
     assert_eq!(typed_text(&app), "/lighthouse");

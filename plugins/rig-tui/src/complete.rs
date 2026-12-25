@@ -5,9 +5,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use bevy_ecs::entity_disabling::Disabled;
 use bevy_ecs::prelude::*;
-use bevy_ecs::query::Allow;
 use bevy_ecs::system::SystemParam;
 use bevy_log::warn;
 use bevy_tasks::{IoTaskPool, TaskPool};
@@ -177,8 +175,6 @@ pub struct Completion {
     pub selected: usize,
     /// No command name matched. Only Tab accepts a suggestion from help.
     pub(crate) by_help: bool,
-    /// A registry change must not turn an exact paste into a partial match.
-    pasted: bool,
     /// Whether the items came from a finished walk.
     complete: bool,
     /// Whether the token is a quoted path not closed yet, which Enter
@@ -198,9 +194,9 @@ impl Completion {
         // A plugin can disappear before Tab. Don't substitute the next row
         // or let Tab fall through to queue a message instead.
         if self.kind == CompletionKind::Command
-            && !sources.commands.iter().any(|(name, cmd)| {
-                name.as_str().strip_prefix('/') == Some(item.text.as_str())
-                    && cmd.help == item.detail
+            && !sources.commands().any(|(name, help)| {
+                name == item.text
+                    && (!self.by_help || match_at(&self.query.to_lowercase(), help).is_some())
             })
         {
             return None;
@@ -498,7 +494,7 @@ fn token<'a>(
 /// add ([`CompletionSource`]).
 #[derive(SystemParam)]
 pub(crate) struct Sources<'w, 's> {
-    commands: Query<'w, 's, (&'static Name, &'static SlashCommand)>,
+    commands: Query<'w, 's, (Entity, Ref<'static, Name>, Ref<'static, SlashCommand>)>,
     editor: Query<'w, 's, &'static PanelCanvas, With<MainEditor>>,
     added: Query<'w, 's, &'static CompletionSource>,
     workspace: Option<Res<'w, ProjectWorkspace>>,
@@ -508,7 +504,13 @@ pub(crate) struct Sources<'w, 's> {
 }
 
 impl Sources<'_, '_> {
-    /// Room for the help title, at least one choice and the Tab hint.
+    fn commands(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.commands.iter().map(|(_, name, cmd)| {
+            let name = name.into_inner().as_str().trim_start_matches('/');
+            (name, cmd.into_inner().help.as_str())
+        })
+    }
+
     fn room_for_help(&self) -> bool {
         self.editor.single().is_ok_and(|canvas| {
             let area = canvas.area();
@@ -589,7 +591,8 @@ pub(crate) fn update(
         // Only the list for this very input is kept: the same word after
         // another command or an opened quote lists other items, and a
         // paste is still to be judged.
-        if let Some(current) = prev.open_for(input)
+        let current = prev.open_for(input);
+        if let Some(current) = current
             && (kind != CompletionKind::Path || current.complete == complete)
             && !pasted
             && !renewed
@@ -597,39 +600,37 @@ pub(crate) fn update(
         {
             return prev;
         }
-        let pasted = pasted || prev.open_for(input).is_some_and(|c| c.pasted);
+        // An unedited exact command must not turn into a different command
+        // when the registry changes, whether typed or pasted.
+        let exact = kind == CompletionKind::Command && current.is_some_and(|c| c.is_exact());
         let lower = query.to_lowercase();
         let mut by_help = false;
         let items = match kind {
             CompletionKind::Command => {
-                let mut ranked: Vec<_> = sources
-                    .commands
-                    .iter()
-                    .filter_map(|(name, cmd)| {
-                        let name = name.as_str().trim_start_matches('/');
-                        Some((match_at(&lower, name)?, name, &cmd.help))
+                let lower = lower.as_str();
+                let matches = |help: bool| {
+                    sources.commands().filter_map(move |(name, detail)| {
+                        let field = if help { detail } else { name };
+                        Some((match_at(lower, field)?, name, detail))
                     })
-                    .collect();
+                };
+                let mut ranked: Vec<_> = matches(false).collect();
                 if ranked.is_empty()
-                    && !query.is_empty()
+                    && sources.room_for_help()
                     && !query.contains('/')
                     && input.cursor() == input.text().len()
                     && input.answering().is_none()
                     && !pasted
-                    && sources.room_for_help()
                 {
                     by_help = true;
-                    ranked.extend(sources.commands.iter().filter_map(|(name, cmd)| {
-                        let name = name.as_str().trim_start_matches('/');
-                        Some((match_at(&lower, &cmd.help)?, name, &cmd.help))
-                    }));
+                    ranked.extend(matches(true));
                 }
-                ranked.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+                ranked.sort_unstable();
                 ranked
                     .into_iter()
                     .map(|(_, text, detail)| Candidate {
-                        text: text.to_owned(),
-                        detail: detail.clone(),
+                        text: text.into(),
+                        detail: detail.into(),
                     })
                     .collect()
             }
@@ -665,7 +666,6 @@ pub(crate) fn update(
             items,
             selected,
             by_help,
-            pasted: pasted && kind == CompletionKind::Command,
             complete,
             open,
             listed_for: Default::default(),
@@ -676,7 +676,7 @@ pub(crate) fn update(
                 || (list.open
                     && (list.items.get(list.selected)).is_some_and(|item| item.text == list.query))
         };
-        if pasted && !completion.as_ref().is_some_and(kept) {
+        if (pasted || exact) && !completion.as_ref().is_some_and(kept) {
             return CompletionState::Suppressed(input.text().to_owned());
         }
         completion.map_or(CompletionState::Idle, |mut list| {
@@ -781,20 +781,6 @@ pub(crate) fn follow_input(
         Query<(), Changed<CompletionSource>>,
         RemovedComponents<CompletionSource>,
     ),
-    (commands_changed, mut gone, mut enabled, mut unnamed): (
-        Query<
-            (),
-            (
-                With<SlashCommand>,
-                Allow<Disabled>,
-                Or<(Changed<SlashCommand>, Changed<Name>, Added<Disabled>)>,
-            ),
-        >,
-        RemovedComponents<SlashCommand>,
-        RemovedComponents<Disabled>,
-        RemovedComponents<Name>,
-    ),
-    mut room: bevy_ecs::system::Local<bool>,
     (wake, mut commands): (Res<Wake>, Commands),
 ) {
     let renewed = !changed.is_empty() || removed.read().count() > 0;
@@ -813,17 +799,22 @@ pub(crate) fn follow_input(
     if root_changed {
         index.refresh(&wake, sources.project(), &mut commands);
     }
-    let available = sources.room_for_help();
-    let room_changed = std::mem::replace(&mut *room, available) != available;
-    let registry_changed = gone.read().count() > 0
-        || unnamed.read().count() > 0
-        || enabled
-            .read()
-            .any(|entity| sources.commands.contains(entity));
-    let renewed = renewed
-        || root_changed
-        || (input.text().starts_with('/')
-            && (room_changed || registry_changed || !commands_changed.is_empty()));
+    let mut renewed = renewed || root_changed;
+    if input.text().starts_with('/') {
+        let versions = || {
+            sources
+                .commands
+                .iter()
+                .map(|(id, name, cmd)| (id, name.last_changed(), cmd.last_changed()))
+        };
+        let room = sources.room_for_help();
+        if room != view.help_fits || versions().ne(view.command_versions.iter().copied()) {
+            view.command_versions.clear();
+            view.command_versions.extend(versions());
+            view.help_fits = room;
+            renewed = true;
+        }
+    }
     if input.is_changed() || renewed {
         update(
             &mut view,
