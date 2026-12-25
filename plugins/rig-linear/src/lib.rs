@@ -18,6 +18,7 @@
 //! ```
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
@@ -258,17 +259,6 @@ struct OutcomeArgs {
     options: Vec<String>,
 }
 
-/// What the plugin needs to start, once it has a token and a target.
-#[derive(Debug)]
-struct Setup {
-    config: Config,
-    plan: Vec<PlanStep>,
-    redactor: Redactor,
-    require_outcome: bool,
-    done_state: Option<String>,
-    pull_request_state: Option<String>,
-}
-
 /// The Linear agent session id saved with this rig session, so a reload
 /// reattaches to the same Linear session instead of opening a second one.
 #[derive(Resource, Reflect, Default, Clone, Debug, PartialEq, Eq)]
@@ -288,6 +278,8 @@ struct Linear {
     told: Receiver<Told>,
     /// What [`start`] hands the task.
     pending: Option<(Config, Receiver<Job>, Sender<Told>)>,
+    /// Resolved `[linear]` settings shared with the sending task.
+    settings: Arc<LinearSettings>,
     /// Scrubs the plugin's own credentials before any truncation.
     redactor: Redactor,
     plan: Plan,
@@ -316,14 +308,6 @@ struct Linear {
     halted: bool,
     /// The main agent's model last shown on Linear, to avoid duplicates.
     announced_model: Option<String>,
-    /// Whether exiting without `report_outcome` posts `Activity::Error`.
-    require_outcome: bool,
-    /// Workflow state name on `needs_input`.
-    needs_input_state: Option<String>,
-    /// Workflow state name on `done`.
-    done_state: Option<String>,
-    /// Workflow state name on `done` once the run opened a pull request.
-    pull_request_state: Option<String>,
     /// Whether a `gh pr create` in the run succeeded, printed a pull request
     /// and did not open it as a draft.
     opened_pull_request: bool,
@@ -337,18 +321,21 @@ struct Linear {
 }
 
 impl Linear {
-    fn new(setup: Setup) -> Self {
+    fn new(config: Config, redactor: Redactor) -> Self {
         let (jobs, queued) = async_channel::unbounded();
         let (tell, told) = async_channel::unbounded();
-        let (issue, static_plan) = match &setup.config.target {
-            Target::Issue(issue) => (Some(issue.clone()), setup.plan),
-            Target::Session(_) => (None, setup.plan),
+        let settings = Arc::clone(&config.settings);
+        let (issue, static_plan) = match &config.target {
+            Target::Issue(issue) => (Some(issue.clone()), settings.plan.clone()),
+            Target::Session(_) => (None, settings.plan.clone()),
             Target::Saved(_) => (None, Vec::new()),
         };
         Self {
             jobs,
             told,
-            redactor: setup.redactor,
+            pending: Some((config, queued, tell)),
+            settings,
+            redactor,
             plan: Plan::new(static_plan),
             last_external_plan: None,
             target_issue: issue.clone(),
@@ -361,11 +348,6 @@ impl Linear {
             closed: false,
             halted: false,
             announced_model: None,
-            require_outcome: setup.require_outcome,
-            needs_input_state: setup.config.needs_input_state.clone(),
-            pending: Some((setup.config, queued, tell)),
-            done_state: setup.done_state,
-            pull_request_state: setup.pull_request_state,
             opened_pull_request: false,
             reported_done: false,
             issue_section: None,
@@ -507,7 +489,7 @@ impl Plugin for LinearPlugin {
         };
         let world = app.world();
         let claims = claims(world.get_resource::<Invoked>(), &env);
-        let Some(setup) = configure(
+        let Some((config, redactor)) = configure(
             target,
             claims,
             world.get_resource::<Secrets>(),
@@ -521,22 +503,22 @@ impl Plugin for LinearPlugin {
         rig_harness::load::<RedactPlugin>(app, "rig-basics", "");
         let initial_session = ExternalSession {
             provider: ORIGIN.to_owned(),
-            session_id: match &setup.config.target {
+            session_id: match &config.target {
                 Target::Session(id) | Target::Saved(id) => Some(id.clone()),
                 Target::Issue(_) => None,
             },
             url: None,
-            issue: match &setup.config.target {
+            issue: match &config.target {
                 Target::Issue(issue) => Some(issue.clone()),
                 Target::Session(_) | Target::Saved(_) => None,
             },
         };
-        if setup.config.prefetch_issue {
+        if config.settings.prefetch_issue {
             app.run_after_start();
             app.world_mut()
                 .spawn((Name::new("linear"), LinearStarting, Starting));
         }
-        app.insert_resource(Linear::new(setup))
+        app.insert_resource(Linear::new(config, redactor))
             .insert_resource(initial_session)
             .add_open_tool(
                 OUTCOME_TOOL,
@@ -637,12 +619,10 @@ fn configure(
     secrets: Option<&Secrets>,
     settings: Option<&LinearSettings>,
     env: &dyn Fn(&str) -> Option<String>,
-) -> Option<Setup> {
+) -> Option<(Config, Redactor)> {
     let secret = |name| given(secrets.and_then(|secrets| secrets.get(name).map(str::to_owned)));
-    let defaults = LinearSettings::default();
-    let settings = settings.unwrap_or(&defaults);
+    let mut settings = settings.cloned().unwrap_or_default();
     let token = secret(TOKEN_SECRET);
-    let client_id = secret(CLIENT_ID_SECRET);
     let client_secret = secret(CLIENT_SECRET_SECRET);
     let webhook_secret = secret(WEBHOOK_SECRET_SECRET);
     let redactor =
@@ -650,25 +630,32 @@ fn configure(
     let credentials = match token {
         Some(token) => Credentials::Token(token),
         None => Credentials::Client {
-            id: client_id?,
+            id: secret(CLIENT_ID_SECRET)?,
             secret: client_secret?,
             scope: settings.scope.clone(),
         },
     };
-    let plan = match given(env(PLAN_ENV)) {
-        Some(path) => match read_plan(&path) {
-            Ok(plan) => plan,
-            Err(why) => {
-                warn!("Linear: the plan file {path} was not read: {why}");
-                settings.plan.clone()
-            }
-        },
-        None => settings.plan.clone(),
-    };
-    let listen = match (
-        given(env(LISTEN_ENV)).or_else(|| given(settings.listen.clone())),
-        webhook_secret,
-    ) {
+    if let Some(path) = given(env(PLAN_ENV)) {
+        match read_plan(&path) {
+            Ok(plan) => settings.plan = plan,
+            Err(why) => warn!("Linear: the plan file {path} was not read: {why}"),
+        }
+    }
+    for (name, field) in [
+        (LISTEN_ENV, &mut settings.listen),
+        (STARTED_STATE_ENV, &mut settings.started_state),
+        (NEEDS_INPUT_STATE_ENV, &mut settings.needs_input_state),
+        (DONE_STATE_ENV, &mut settings.done_state),
+        (PULL_REQUEST_STATE_ENV, &mut settings.pull_request_state),
+    ] {
+        *field = given(env(name)).or_else(|| given(field.take()));
+    }
+    settings.prefetch_issue = bool_env(PREFETCH_ENV, env).unwrap_or(settings.prefetch_issue);
+    settings.require_outcome =
+        bool_env(REQUIRE_OUTCOME_ENV, env).unwrap_or(settings.require_outcome);
+    settings.protected_states =
+        csv_env_or_setting(PROTECTED_STATES_ENV, env, &settings.protected_states);
+    let listen = match (settings.listen.clone(), webhook_secret) {
         (Some(addr), Some(secret)) => Some(Listen { addr, secret }),
         (Some(addr), None) => {
             warn!(
@@ -679,41 +666,23 @@ fn configure(
         }
         (None, _) => None,
     };
-    let prefetch_issue = bool_env(PREFETCH_ENV, env).unwrap_or(settings.prefetch_issue);
-    let require_outcome = bool_env(REQUIRE_OUTCOME_ENV, env).unwrap_or(settings.require_outcome);
-    let started_state =
-        given(env(STARTED_STATE_ENV)).or_else(|| given(settings.started_state.clone()));
-    let needs_input_state =
-        given(env(NEEDS_INPUT_STATE_ENV)).or_else(|| given(settings.needs_input_state.clone()));
-    let done_state = given(env(DONE_STATE_ENV)).or_else(|| given(settings.done_state.clone()));
-    let pull_request_state =
-        given(env(PULL_REQUEST_STATE_ENV)).or_else(|| given(settings.pull_request_state.clone()));
-    let protected_states =
-        csv_env_or_setting(PROTECTED_STATES_ENV, env, &settings.protected_states);
-    Some(Setup {
-        config: Config {
-            api_url: settings.api_url.clone(),
+    let heartbeat = Duration::from_secs(settings.heartbeat_minutes.max(1) * 60);
+    Some((
+        Config {
+            settings: Arc::new(settings),
             credentials,
             target,
             plan: None,
             skip_creation_prompt: false,
             model: None,
-            heartbeat: Duration::from_secs(settings.heartbeat_minutes.max(1) * 60),
+            heartbeat,
             spacing: SPACING,
             startup_timeout: send::STARTUP_TIMEOUT,
             listen,
             claim,
-            prefetch_issue,
-            started_state,
-            needs_input_state,
-            protected_states,
         },
-        plan,
         redactor,
-        require_outcome,
-        done_state,
-        pull_request_state,
-    })
+    ))
 }
 
 /// Parses a comma-separated list setting, preferring a non-blank env var over
@@ -1128,10 +1097,10 @@ fn read_records(
     }
     if std::mem::take(&mut linear.reported_done) {
         let state = match linear.opened_pull_request {
-            true => linear.pull_request_state.clone(),
+            true => linear.settings.pull_request_state.clone(),
             false => None,
         };
-        if let Some(state) = state.or_else(|| linear.done_state.clone()) {
+        if let Some(state) = state.or_else(|| linear.settings.done_state.clone()) {
             linear.queue(Job::TransitionState(state));
         }
     }
@@ -1171,7 +1140,7 @@ fn report_outcome(
         // Transition to needs_input_state before posting the elicitation so a
         // fast human reply between the two writes sees it and resumes cleanly.
         if matches!(called.args.status, OutcomeKind::NeedsInput)
-            && let Some(state) = linear.needs_input_state.clone()
+            && let Some(state) = linear.settings.needs_input_state.clone()
         {
             linear.queue(Job::TransitionState(state));
         }
@@ -1290,7 +1259,7 @@ fn close(
             effective_reason,
             linear.last_error.as_deref(),
             linear.last_reply.as_deref(),
-            linear.require_outcome && can_report,
+            linear.settings.require_outcome && can_report,
         );
         linear.end(activity);
     }
