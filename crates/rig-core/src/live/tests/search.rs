@@ -12,6 +12,7 @@ use crate::providers::gemini::live::{GeminiCall, GeminiLive, GeminiLiveControl, 
 use crate::providers::openai::{gpt_live::GptLive, realtime::Realtime};
 use serde_json::json;
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 
 /// Both a step of the clock and the time a frame takes to reach the provider.
 const TICK: Duration = Duration::from_millis(100);
@@ -201,8 +202,14 @@ fn setup(model: &str) -> LiveSetup {
     }
 }
 
-fn sound() -> String {
-    encode(&[1; 4_800])
+fn sound() -> &'static str {
+    static SOUND: OnceLock<String> = OnceLock::new();
+    SOUND.get_or_init(|| encode(&[1; 4_800]))
+}
+
+fn silence() -> &'static str {
+    static SILENCE: OnceLock<String> = OnceLock::new();
+    SILENCE.get_or_init(|| encode(&[0; 4_800]))
 }
 
 fn is(event: &Value, kind: &str) -> bool {
@@ -216,10 +223,16 @@ struct RealtimePeer<const PRESSED: bool> {
     generates: bool,
     /// The client ended the person's turn, and asks for the answer next.
     ended: bool,
+    /// Sound has gone out for the current response.
+    sounded: bool,
+    /// An un-sounded reply interrupted before audio went out, to answer once quiet.
+    interrupted: Option<u8>,
 }
 
 impl<const PRESSED: bool> RealtimePeer<PRESSED> {
     fn respond(&mut self) {
+        self.sounded = false;
+        self.interrupted = None;
         let id = self.common.answers();
         self.common
             .says
@@ -227,6 +240,7 @@ impl<const PRESSED: bool> RealtimePeer<PRESSED> {
     }
 
     fn ends(&mut self, status: &str) {
+        self.sounded = false;
         if let Some(answer) = self.common.answer.take() {
             self.common.says.push(json!({"type": "response.done",
                 "response": {"id": answer.id, "status": status}}));
@@ -276,16 +290,27 @@ impl<const PRESSED: bool> Peer for RealtimePeer<PRESSED> {
             self.common
                 .says
                 .push(json!({"type": "input_audio_buffer.speech_started", "item_id": item}));
+            if let Some(answer) = &self.common.answer
+                && !self.sounded
+            {
+                self.interrupted = Some(answer.calls);
+            }
             self.ends("cancelled");
             return;
         }
         self.common
             .says
             .push(json!({"type": "input_audio_buffer.speech_stopped"}));
+        let resumed = self.interrupted.take();
         if let Some(calls) = asked {
             self.item(&json!({"type": "message", "role": "user",
                 "content": [{"type": "input_audio"}]}));
             self.common.asked.push(("the person".into(), calls));
+            self.respond();
+        } else if let Some(calls) = resumed
+            && self.common.answer.is_none()
+        {
+            self.common.asked.push(("a question".into(), calls));
             self.respond();
         }
     }
@@ -342,6 +367,7 @@ impl<const PRESSED: bool> Peer for RealtimePeer<PRESSED> {
             answer.waits -= 1;
         } else if answer.sounds > 0 {
             answer.sounds -= 1;
+            self.sounded = true;
             // It speaks faster than it is heard.
             for _ in 0..3 {
                 self.common.says.push(
@@ -646,7 +672,7 @@ impl Peer for GptLivePeer {
         if breath {
             self.breath = None;
         }
-        let delta = encode(&[u8::from(speaks || breath); 4_800]);
+        let delta = if speaks || breath { sound() } else { silence() };
         self.common
             .says
             .push(json!({"type": "session.output_audio.delta", "delta": delta}));
@@ -660,7 +686,7 @@ impl Peer for GptLivePeer {
         if !is(event, "session.output_audio.delta") {
             return;
         }
-        let speaks = text(event, "/delta") != encode(&[0; 4_800]);
+        let speaks = text(event, "/delta") != silence();
         self.quiet = if speaks { 0 } else { self.quiet + 1 };
         match self.common.turn {
             Turn::Asked(_) if speaks && self.says => self.common.turn = Turn::Answered,
