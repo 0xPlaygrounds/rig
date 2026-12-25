@@ -859,13 +859,7 @@ pub(super) fn provenance(review: &Rows, unsourced: &str) -> Result<(), String> {
 /// A review row's fingerprint: FNV-1a (64 bits) of its JSON, keys in the
 /// order the review writes them, as 16 hex digits.
 pub(super) fn fingerprint(row: &Map<String, Value>) -> String {
-    let hash = Value::Object(row.clone())
-        .to_string()
-        .bytes()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        });
-    format!("{hash:016x}")
+    crate::support::hash(&Value::Object(row.clone()).to_string())
 }
 
 /// `count` rows, spelled for a message.
