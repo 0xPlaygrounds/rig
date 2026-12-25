@@ -172,6 +172,14 @@ pub trait Metadata {
     fn pointer(&mut self) -> Option<[f32; 2]> {
         None
     }
+    /// Asks the compositor to focus the window at `address`, one a snapshot named.
+    fn focus(&mut self, _address: &str) -> io::Result<()> {
+        Err(io::Error::new(ErrorKind::Unsupported, "this compositor cannot be asked to"))
+    }
+    /// The title of the window at `address`, if the compositor tells.
+    fn title(&mut self, _address: &str) -> Option<String> {
+        None
+    }
 }
 
 fn text(value: &Value, key: &str) -> Option<String> {
@@ -244,13 +252,18 @@ impl Hyprland {
 
     /// One `hyprctl -j` query.
     pub fn query(&self, what: &str) -> io::Result<Value> {
+        let answer = self.ask(&format!("j/{what}"))?;
+        serde_json::from_slice(&answer).map_err(|_| invalid(what))
+    }
+
+    fn ask(&self, what: &str) -> io::Result<Vec<u8>> {
         let mut stream = UnixStream::connect(self.dir.join(".socket.sock"))?;
         stream.set_read_timeout(Some(ANSWER))?;
         stream.set_write_timeout(Some(ANSWER))?;
-        stream.write_all(format!("j/{what}").as_bytes())?;
+        stream.write_all(what.as_bytes())?;
         let mut answer = Vec::new();
         stream.take(8 << 20).read_to_end(&mut answer)?;
-        serde_json::from_slice(&answer).map_err(|_| invalid(what))
+        Ok(answer)
     }
 
     fn count(&mut self) -> io::Result<()> {
@@ -358,6 +371,20 @@ impl Metadata for Hyprland {
         let at = self.query("cursorpos").ok()?;
         let axis = |key: &str| at.get(key).and_then(Value::as_f64).map(|v| v as f32);
         Some([axis("x")?, axis("y")?])
+    }
+
+    fn focus(&mut self, address: &str) -> io::Result<()> {
+        let answer = self.ask(&format!("dispatch focuswindow address:{address}"))?;
+        match answer.trim_ascii() {
+            b"ok" => Ok(()),
+            other => Err(io::Error::other(String::from_utf8_lossy(other).into_owned())),
+        }
+    }
+
+    fn title(&mut self, address: &str) -> Option<String> {
+        let clients = self.query("clients").ok()?;
+        let found = clients.as_array()?.iter().find(|c| text(c, "address").as_deref() == Some(address))?;
+        text(found, "title")
     }
 }
 

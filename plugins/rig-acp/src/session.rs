@@ -375,6 +375,8 @@ pub(crate) fn install(app: &mut App) {
     // The editor sets the model of every session, so none typed here is
     // the user's default.
     app.insert_resource(TypedChoices(ChoiceKind::ForThisRun));
+    // The person at the editor answers what it shows them.
+    let front = PhysicalFront::claim(app, Surface::Client);
     app.insert_resource(Session {
         id,
         client,
@@ -395,6 +397,7 @@ pub(crate) fn install(app: &mut App) {
         done: Some(done),
         served: Some(served),
     })
+    .insert_resource(questions::ClientFront(front))
     // The agent's work waits while the router is behind reading it.
     .configure_sets(Update, AgentLoop.run_if(has_room))
     .add_systems(PreStartup, move |mut commands: Commands| {
@@ -644,6 +647,7 @@ struct Requested<'w, 's> {
     session: ResMut<'w, Session>,
     primary: MainAgentQuery<'w, 's>,
     agents: Query<'w, 's, (Has<Connection>, Option<&'static ModelRefused>)>,
+    front: Res<'w, questions::ClientFront>,
     commands: Commands<'w, 's>,
 }
 
@@ -666,7 +670,9 @@ fn requests_in(mut requested: Requested, mut options: options::Options) {
                 Err(why) => reply.send(Err(why)),
             },
             Request::Answered(ask, answer) => {
-                questions::answer_with(&mut requested.commands, ask, answer);
+                requested
+                    .front
+                    .answer_with(&mut requested.commands, ask, answer);
             }
             Request::Ended => requested.commands.trigger(Exit(ExitReason::Quit)),
             Request::Open(servers, opening) => requested.reopen(&servers, opening),

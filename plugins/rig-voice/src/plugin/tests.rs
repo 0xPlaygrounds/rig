@@ -1,3 +1,4 @@
+mod calls;
 mod close;
 mod config;
 mod navigate;
@@ -16,6 +17,11 @@ use serde_json::json;
 use std::sync::mpsc::Receiver;
 
 fn session(store: &MemoryStore, fresh: bool) -> (App, Receiver<()>) {
+    session_with(store, fresh, |_| {})
+}
+
+/// [`session`] with the plugins `more` adds before the app is finished.
+fn session_with(store: &MemoryStore, fresh: bool, more: impl FnOnce(&mut App)) -> (App, Receiver<()>) {
     let (mut app, wakes) = app_on(store);
     let model = Model::from_stream_turns([reply("compiled cleanly")]);
     app.insert_resource(scripted_models([
@@ -36,6 +42,7 @@ fn session(store: &MemoryStore, fresh: bool) -> (App, Receiver<()>) {
     .add_systems(Update, tell_changes.after(CurrentAgentSystems));
     roster::install(&mut app);
     crate::multiplexer::install(&mut app);
+    more(&mut app);
     if fresh {
         spawn_root(
             app.world_mut(),

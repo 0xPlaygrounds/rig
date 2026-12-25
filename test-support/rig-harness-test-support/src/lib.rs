@@ -30,7 +30,7 @@ use rig_core::wasm_compat::WasmCompatSend;
 use rig_ecs::effects::Handler;
 use rig_ecs::prelude::*;
 use rig_ecs::session_log::SessionStore;
-use rig_harness::ask::{Answer, Answerer, Ask, AskSystems};
+use rig_harness::ask::{Answer, Answerer, Ask, AskSystems, PhysicalFront, Surface};
 use rig_harness::clock::WakeAt;
 use rig_harness::harness_protocol::{Home, SessionId};
 use rig_harness::host::session::{SessionPaths, SessionPlugin};
@@ -271,9 +271,36 @@ pub fn log_tool_outputs(
     }
 }
 
-/// Answers the open question titled `title` with `answer`, as a front
-/// would; `false` when no such question is open.
+/// The person at `surface`, for a test that plays them. It is claimed in an
+/// app of its own, so the front the test runs can claim the same surface.
+pub fn person_at(surface: Surface) -> PhysicalFront {
+    PhysicalFront::claim(&mut App::empty(), surface)
+}
+
+/// Answers the open question titled `title` with `answer`, as the person at
+/// the terminal would; `false` when no such question is open.
 pub fn answer_open(world: &mut World, title: &str, answer: &Answer) -> bool {
+    let mut open = world
+        .query_filtered::<(Entity, &Ask, &mut Decision), (Without<Outcome>, Without<Settled>)>();
+    let decided = open
+        .iter_mut(world)
+        .find(|(_, ask, decision)| ask.title == title && !decision.is_decided())
+        .and_then(|(entity, _, mut decision)| {
+            decision
+                .decide(Decider::Person, answer.outcome())
+                .then_some(entity)
+        });
+    if let Some(ask) = decided {
+        let proof = person_at(Surface::Terminal).attest(ask);
+        world.entity_mut(ask).insert(proof);
+    }
+    decided.is_some()
+}
+
+/// Answers the open question titled `title` with `answer` for the person
+/// without their hands, as a plugin or a voice model might; `false` when no
+/// such question is open. One that needs their hands refuses it.
+pub fn answer_unattested(world: &mut World, title: &str, answer: &Answer) -> bool {
     let mut open =
         world.query_filtered::<(&Ask, &mut Decision), (Without<Outcome>, Without<Settled>)>();
     open.iter_mut(world)
@@ -466,6 +493,7 @@ fn answer_asks(
     >,
     mut seen: Local<HashSet<Entity>>,
     mut answers: ResMut<Answers>,
+    mut commands: Commands,
 ) {
     for (entity, ask, mut decision) in &mut asks {
         if !seen.insert(entity) {
@@ -477,6 +505,8 @@ fn answer_asks(
         }
         if let Some(answer) = answers.script.pop_front() {
             decision.decide(Decider::Person, answer.outcome());
+            let proof = person_at(Surface::Terminal).attest(entity);
+            commands.entity(entity).insert(proof);
         }
     }
 }
@@ -498,18 +528,21 @@ pub fn tui_view(app: &mut App) -> &mut App {
 }
 
 /// Presses `keys`, such as `esc 0 d w` or `ctrl+x ctrl+e`, in one frame of
-/// the terminal view ([`tui_view`]), then runs that frame.
+/// the terminal view ([`tui_view`]) as the person at the terminal, then runs
+/// that frame.
 #[cfg(feature = "tui")]
 pub fn press(app: &mut App, keys: &str) {
+    use rig_tui::Keys;
     use rig_tui::crossterm::event::{Event, KeyEvent};
-    use rig_tui::{KeyInput, Keys, PendingInput};
 
     let parsed: Result<Keys, String> = keys.parse();
     assert!(parsed.is_ok(), "{keys}: {parsed:?}");
-    let mut events = app.world_mut().resource_mut::<PendingInput>();
-    for press in parsed.iter().flat_map(Keys::presses) {
-        let key = KeyEvent::new(press.code, press.modifiers);
-        events.0.push(KeyInput::Event(Event::Key(key)));
-    }
+    let presses = parsed.iter().flat_map(Keys::presses);
+    let events: Vec<Event> = presses
+        .map(|press| Event::Key(KeyEvent::new(press.code, press.modifiers)))
+        .collect();
+    let person = person_at(Surface::Terminal);
+    let reported = rig_tui::report_events(app.world_mut(), &person, events);
+    assert!(reported.is_ok(), "{keys}: {reported:?}");
     app.update();
 }

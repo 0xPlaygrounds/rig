@@ -124,11 +124,7 @@ fn a_questions_record_names_who_answered_it() {
     app.update();
     let world = app.world_mut();
     world.trigger(Pick::person(asked, Some(Chosen::item(0))));
-    world.trigger(Pick {
-        entity: auto,
-        chosen: Some(Chosen::item(1)),
-        by: Decider::plugin("auto-approve"),
-    });
+    world.trigger(Pick::plugin(auto, Some(Chosen::item(1)), "auto-approve"));
     app.update();
     let records = &app.world().resource::<Records>().0;
     let answered_by = |title: &str| {

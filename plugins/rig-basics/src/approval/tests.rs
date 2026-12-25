@@ -11,7 +11,9 @@ use rig_memory::MemoryStore;
 
 use super::{ALLOW, ApprovalPlugin, Approved, NeedsApproval};
 use crate::test_support::need;
-use rig_harness::ask::{Answer, Answerer, Ask, AskPlugin};
+use rig_harness::ask::{
+    Answer, Answerer, Ask, AskPlugin, MinProvenance, PHYSICAL_REQUIRED, PhysicalFront, Surface,
+};
 
 /// A Gate system of the plugin `by`, which wants every plugin effect
 /// approved.
@@ -96,11 +98,14 @@ fn two_plugins_reasons_make_one_question_and_allowing_it_with_a_note_starts_the_
     );
     assert!(!app.world().entity(effect).contains::<Started>(), "held");
     // A note on the choice still allows it.
-    let allow = Answer::choice(ALLOW).with_text("just this once").outcome();
-    app.world_mut().entity_mut(*question).insert(allow);
+    let allow = Answer::choice(ALLOW).with_text("just this once");
+    let front = PhysicalFront::claim(&mut app, Surface::Terminal);
+    front.answer(&mut app.world_mut().commands(), *question, allow);
+    app.world_mut().flush();
     app.update();
     let world = app.world();
-    assert!(world.entity(effect).contains::<Approved>());
+    let approved = world.get::<Approved>(effect);
+    assert!(approved.is_some_and(Approved::is_physical));
     assert!(world.entity(effect).contains::<Started>());
     assert!(asks(&mut app).is_empty(), "not asked again");
 }
@@ -110,8 +115,10 @@ fn a_typed_line_denies_with_its_reason_and_with_nobody_to_ask_it_is_refused_at_o
     let (mut app, effect) = start(true);
     let open = asks(&mut app);
     let (question, _) = need!(open.first(), "a question");
-    let typed = Answer::text("not on a Friday").outcome();
-    app.world_mut().entity_mut(*question).insert(typed);
+    let typed = Answer::text("not on a Friday");
+    let front = PhysicalFront::claim(&mut app, Surface::Terminal);
+    front.answer(&mut app.world_mut().commands(), *question, typed);
+    app.world_mut().flush();
     app.update();
     assert_eq!(
         refusal(&app, effect).as_deref(),
@@ -124,4 +131,56 @@ fn a_typed_line_denies_with_its_reason_and_with_nobody_to_ask_it_is_refused_at_o
         refusal(&app, effect).as_deref(),
         Some("Needs the user's approval, and nobody can answer: guard wants it. audit wants it.")
     );
+}
+
+/// M1 and M4 at the approval: an unattested Allow, or one attested for
+/// another question, refuses the effect.
+#[test]
+fn allowing_without_the_persons_hands_refuses_the_effect() {
+    for swapped in [false, true] {
+        let (mut app, effect) = start(true);
+        let open = asks(&mut app);
+        let (question, _) = need!(open.first(), "a question");
+        let world = app.world_mut();
+        assert_eq!(
+            world.get::<MinProvenance>(*question),
+            Some(&MinProvenance::Physical)
+        );
+        if swapped {
+            let other = world.spawn(Ask::yes_no("Another?")).id();
+            let front = PhysicalFront::claim(&mut app, Surface::Terminal);
+            let proof = front.attest(other);
+            app.world_mut().entity_mut(*question).insert(proof);
+        }
+        let allow = Answer::choice(ALLOW).outcome();
+        app.world_mut().entity_mut(*question).insert(allow);
+        app.update();
+        assert!(!app.world().entity(effect).contains::<Approved>());
+        assert_eq!(refusal(&app, effect).as_deref(), Some(PHYSICAL_REQUIRED));
+    }
+}
+
+/// A conversational reason takes any answer, until a physical one joins it.
+#[test]
+fn the_strictest_reason_says_who_may_approve() {
+    let mut world = World::new();
+    let effect = world.spawn_empty().id();
+    let needs = |world: &World| {
+        world
+            .get::<NeedsApproval>(effect)
+            .map(NeedsApproval::min_provenance)
+    };
+    let mut commands = world.commands();
+    commands
+        .entity(effect)
+        .queue(NeedsApproval::add_conversational("chat", "It asks."));
+    world.flush();
+    assert_eq!(needs(&world), Some(MinProvenance::Any));
+    let mut commands = world.commands();
+    commands
+        .entity(effect)
+        .queue(NeedsApproval::add("guard", "It asks."))
+        .queue(NeedsApproval::add_conversational("late", "It asks."));
+    world.flush();
+    assert_eq!(needs(&world), Some(MinProvenance::Physical));
 }

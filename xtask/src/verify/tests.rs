@@ -582,6 +582,27 @@ fn standalone_types_skip_generated_files_but_fail_on_invalid_rust() {
     assert!(guards::standalone_types("lib.rs", "type Broken = ;").is_err());
 }
 
+#[test]
+fn only_the_fronts_the_person_touches_name_the_physical_front() {
+    let found = |file, source| super::provenance::offenders(file, source).unwrap().len();
+    let direct =
+        "/// Not [`PhysicalFront`] itself.\nfn f(front: &rig_harness::ask::PhysicalFront) {}";
+    let renamed = "use rig_harness::ask::{PhysicalFront as Hands};";
+    let hidden = "fn f() { go!(PhysicalFront::claim(app)); }";
+    let tests = "#[cfg(test)] mod t { use rig_harness::ask::PhysicalFront; }";
+    let comment = "// PhysicalFront\nfn f() {}";
+    for source in [direct, renamed, hidden] {
+        assert_eq!(found("plugins/rig-voice/src/tools.rs", source), 1);
+        assert_eq!(found("plugins/rig-basics/src/approval.rs", source), 1);
+        assert_eq!(found("plugins/rig-basics/src/print.rs", source), 0);
+        assert_eq!(found("plugins/rig-tui/src/input.rs", source), 0);
+        assert_eq!(found("plugins/rig-voice/src/tools/tests.rs", source), 0);
+    }
+    for source in [tests, comment] {
+        assert_eq!(found("plugins/rig-voice/src/tools.rs", source), 0);
+    }
+}
+
 /// The findings of the typed-options guards in `source`, as a listed
 /// completion-wire file.
 fn guarded(source: &str) -> Vec<String> {

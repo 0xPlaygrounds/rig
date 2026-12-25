@@ -194,6 +194,11 @@ terminal keeps its existing shared editor.
   file, `RIG_HOME/voice/background.md` (or `[voice] background`), is told to the model whole at each connect:
   who the person is, how they work, the names it will hear.
 - `answer_question` with `question` (an id like `q7`), `choice` and/or `text`.
+  One that needs your own hands, such as an approval, it can only deny.
+- What other plugins offer in the harness's `VoiceToolRegistry`. Those run
+  beside the loop, and a stop cancels them.
+- Once it was shown the screen, what it sends to an agent is marked as not
+  your own words, and is no command.
   Only a lone question can be answered without its id. `type_text` and
   `press_keys` operate on the screen at execution, not on a numbered root.
   A voice paste and its optional Enter go through the regular key filters

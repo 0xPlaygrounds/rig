@@ -25,6 +25,7 @@ mod settings;
 mod shared;
 mod systems;
 mod tools;
+mod voice;
 
 #[cfg(test)]
 mod tests;
@@ -49,6 +50,13 @@ pub const OBSERVE_TOOL: &str = "screen_observe";
 pub const DRAW_TOOL: &str = "overlay_draw";
 /// Acts on the desktop.
 pub const ACT_TOOL: &str = "desktop_act";
+
+/// Looks at the screen, for the voice operator.
+pub const VOICE_OBSERVE_TOOL: &str = "desktop_observe";
+/// Focuses a window, for the voice operator.
+pub const FOCUS_TOOL: &str = "focus_window";
+/// Passes on to an agent what the voice operator saw or was asked about it.
+pub const DELEGATE_TOOL: &str = "delegate_screen_to_agent";
 
 /// The companion: `[companion]` and `[privacy]` in `settings.toml`, `/companion`, and the
 /// `companion_mode`, `screen_observe`, `overlay_draw` and `desktop_act` tools.

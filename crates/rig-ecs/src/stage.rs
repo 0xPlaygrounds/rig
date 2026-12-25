@@ -205,6 +205,18 @@ pub enum ReviewSystems {
     Act,
 }
 
+/// The positions around [`Stage::Review`], outside its phases: a rule about
+/// answers that no reviewer may see broken, nor break. A system goes in both,
+/// so whatever reads an [`Outcome`] in [`Stage::Review`], in a phase or in
+/// none, reads one that keeps the rule, and so does [`Stage::Commit`].
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AroundReview {
+    /// Before every reviewer.
+    Before,
+    /// After every reviewer.
+    After,
+}
+
 /// The positions around [`Stage::Gate`], in this order: `FromRecord`,
 /// every gate (`in_set(Stage::Gate)`), `After`, then `Fallback`. A system
 /// that fails in `FromRecord` or `After` closes Gate for the pass, as a
@@ -466,8 +478,9 @@ pub struct CallCancel(pub(crate) CancelScope);
 
 impl CallCancel {
     /// A scope that wakes the loop when its work drops its last cleanup
-    /// guard.
-    pub(crate) fn new(wake: Option<&Wake>) -> Self {
+    /// guard. The kernel inserts one on what it runs; whoever spawns an open
+    /// effect whose work can be cancelled inserts it with the effect.
+    pub fn new(wake: Option<&Wake>) -> Self {
         match wake.cloned() {
             Some(wake) => Self(CancelScope::notifying(move || wake.wake())),
             None => Self(CancelScope::new()),
@@ -477,6 +490,12 @@ impl CallCancel {
     /// The token the effect's work observes.
     pub fn token(&self) -> CancelToken {
         self.0.token()
+    }
+
+    /// Cancels the effect's work for `reason`, for the owner of an open
+    /// effect, who then answers it too.
+    pub fn cancel(&self, reason: CancelReason) {
+        self.0.cancel(reason);
     }
 }
 
@@ -842,7 +861,9 @@ pub(crate) fn build(app: &mut App) {
                 Enter(Stage::Arrive),
                 Stage::Arrive,
                 Enter(Stage::Review),
+                AroundReview::Before,
                 Stage::Review,
+                AroundReview::After,
                 Enter(Stage::Commit),
                 Stage::Commit,
                 Enter(Stage::Admit),
@@ -892,7 +913,9 @@ pub(crate) fn build(app: &mut App) {
         .configure_sets(
             AgentPass,
             (
+                AroundReview::Before,
                 Stage::Review,
+                AroundReview::After,
                 Stage::Commit,
                 Stage::Admit,
                 Stage::Prepare,
@@ -979,6 +1002,7 @@ pub(crate) fn build(app: &mut App) {
             None => app.add_systems(AgentPass, save),
         };
         after = Some(match stage {
+            Stage::Review => AroundReview::After.intern(),
             Stage::Gate => GateSystems::Fallback.intern(),
             stage => stage.intern(),
         });

@@ -6,7 +6,6 @@
 use agent_client_protocol::schema::v1 as acp;
 use bevy_ecs::system::SystemParam;
 use rig_basics::approval::{ALLOW, DENY, NeedsApproval};
-use rig_harness::pick::Pick;
 use rig_harness::prelude::*;
 use rig_harness::services::WorkDir;
 
@@ -189,22 +188,17 @@ fn answer(ask: &Ask, action: acp::ElicitationAction) -> Option<Answer> {
     (answered && ask.check(&answer).is_ok()).then_some(answer)
 }
 
-/// Answers the question on `ask` as the client did, or closes it; a
-/// question that ended meanwhile, as a stopped turn's, is left alone.
-pub(super) fn answer_with(commands: &mut Commands, ask: Entity, answer: Option<Answer>) {
-    commands.queue(move |world: &mut World| {
-        if world.get::<Settled>(ask).is_some() || world.get::<Ask>(ask).is_none() {
-            return;
-        }
+/// The right to answer for the person at the client.
+#[derive(Resource)]
+pub(crate) struct ClientFront(pub(super) PhysicalFront);
+
+impl ClientFront {
+    /// Answers the question on `ask` as the client did, or closes it; a
+    /// question that ended meanwhile, as a stopped turn's, is left alone.
+    pub(super) fn answer_with(&self, commands: &mut Commands, ask: Entity, answer: Option<Answer>) {
         match answer {
-            Some(answer) => {
-                if let Some(mut decision) = world.get_mut::<Decision>(ask) {
-                    decision.decide(Decider::Person, answer.outcome());
-                }
-            }
-            None => {
-                world.trigger(Pick::person(ask, None));
-            }
+            Some(answer) => self.0.answer(commands, ask, answer),
+            None => self.0.pick(commands, ask, None),
         }
-    });
+    }
 }

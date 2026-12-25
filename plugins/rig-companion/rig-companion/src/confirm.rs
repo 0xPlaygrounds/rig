@@ -194,16 +194,16 @@ pub(crate) fn present(
     }
 }
 
-/// Answers the question as the person's own front would.
+/// The right to say that the person answered on the overlay.
+#[derive(Resource)]
+pub(crate) struct Overlay(pub(crate) PhysicalFront);
+
+/// Answers the question for the person whose press was proven, or who denied it.
 pub(crate) fn answer(
-    asks: &mut Query<
-        &mut Decision,
-        (With<HoldOf>, PluginEffects, Without<Outcome>, Without<Settled>),
-    >,
+    overlay: &Overlay,
+    commands: &mut Commands,
     (ask, allowed): (Entity, bool),
 ) {
-    if let Ok(mut decision) = asks.get_mut(ask) {
-        let choice = if allowed { ALLOW } else { DENY };
-        decision.decide(Decider::Person, Answer::choice(choice).outcome());
-    }
+    let choice = if allowed { ALLOW } else { DENY };
+    overlay.0.answer(commands, ask, Answer::choice(choice));
 }

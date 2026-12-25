@@ -10,6 +10,7 @@ mod graph;
 pub(crate) mod guards;
 mod plan;
 mod preflight;
+mod provenance;
 mod selection;
 #[cfg(test)]
 mod tests;

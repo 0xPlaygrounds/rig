@@ -24,7 +24,7 @@ use rig_companion_proto::hud::{
 };
 use rig_companion_proto::seat::{Action, DisarmReason, Scope, SeatEvent, SeatRequest};
 use rig_companion_proto::{MAX_LINE_BYTES, MAX_SEAT_LINE_BYTES, PROTOCOL_VERSION, read_bounded_line};
-use rig_harness::prelude::{CancelToken, Wake};
+use rig_harness::prelude::{CancelToken, EmergencyStop, StopStamp, Wake};
 
 const HANDSHAKE: Duration = Duration::from_secs(5);
 /// How long a frame may take to go out before its reader counts as hung.
@@ -73,9 +73,13 @@ pub(crate) enum HostEvent {
     SeatGone(String),
 }
 
-/// Permission to arm once, spent by any disarm since it was issued.
+/// Permission to arm once, spent by any disarm since it was issued, and by any emergency stop
+/// since what it is for was asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Ticket(u64);
+pub(crate) struct Ticket {
+    disarms: u64,
+    stamp: StopStamp,
+}
 
 /// Why a request to the seat brought no answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,6 +122,8 @@ impl SeatOut {
 #[derive(Default)]
 pub(crate) struct SeatLine {
     inner: Mutex<SeatOut>,
+    /// The app's emergency stops.
+    emergency: EmergencyStop,
     waiting: Mutex<HashMap<u64, Sender<SeatEvent>>>,
 }
 
@@ -129,14 +135,21 @@ impl SeatLine {
     /// A permission to arm that any later disarm spends. There is none while a stop waits to be
     /// taken in: the caller is deciding by a world in which the person has not stopped it yet.
     pub(crate) fn ticket(&self) -> Option<Ticket> {
+        self.ticket_for(self.emergency.current())
+    }
+
+    /// Like [`ticket`](Self::ticket), for what was asked when the emergency stops stood at
+    /// `stamp`.
+    pub(crate) fn ticket_for(&self, stamp: StopStamp) -> Option<Ticket> {
         let seat = lock(&self.inner);
-        (seat.unheard == 0).then_some(Ticket(seat.disarms))
+        (seat.unheard == 0).then_some(Ticket { disarms: seat.disarms, stamp })
     }
 
     /// The person stopped, or lost the means to: a [`disarm`](Self::disarm) that also withholds
     /// tickets until the app calls [`heard_stop`](Self::heard_stop).
     pub(crate) fn stop(&self, why: DisarmReason) {
         lock(&self.inner).unheard += 1;
+        self.emergency.bump();
         self.disarm(why);
     }
 
@@ -210,19 +223,35 @@ impl SeatLine {
             Action::Type { text } | Action::ElementType { text, .. } => text.chars().count() as u64,
             _ => 0,
         };
+        let limit = Duration::from_secs(8) + Duration::from_millis(20 * chars);
+        self.leased(ticket, mode, limit, cancel, |req, epoch| SeatRequest::Act { req, epoch, obs, action })
+    }
+
+    /// Focuses the window of this address or class, under a lease of its own.
+    pub(crate) fn focus(&self, ticket: Ticket, mode: Mode, window: String, excluded_apps: Vec<String>, cancel: &CancelToken) -> Result<SeatEvent, NoAnswer> {
+        self.leased(ticket, mode, Duration::from_secs(4), cancel, |req, epoch| SeatRequest::Focus {
+            req,
+            epoch,
+            window,
+            excluded_apps,
+        })
+    }
+
+    fn leased(&self, ticket: Ticket, mode: Mode, limit: Duration, cancel: &CancelToken, request: impl FnOnce(u64, u64) -> SeatRequest) -> Result<SeatEvent, NoAnswer> {
         let (epoch, posted) = {
             let mut seat = lock(&self.inner);
-            if seat.disarms != ticket.0 || cancel.is_cancelled() {
+            // Read under the lock, so a stop is either before this or finds the seat armed.
+            let stopped = seat.disarms != ticket.disarms || self.emergency.current() != ticket.stamp;
+            if stopped || cancel.is_cancelled() {
                 return Err(NoAnswer::Revoked);
             }
             seat.epoch += 1;
             let epoch = seat.epoch;
             seat.armed = true;
             seat.write(&SeatRequest::Arm { epoch, mode });
-            let posted = self.post(&mut seat, |req| SeatRequest::Act { req, epoch, obs, action });
+            let posted = self.post(&mut seat, |req| request(req, epoch));
             (epoch, posted)
         };
-        let limit = Duration::from_secs(8) + Duration::from_millis(20 * chars);
         let answer = posted
             .ok_or(NoAnswer::Gone)
             .and_then(|(req, rx)| self.answer(req, &rx, limit, cancel));
@@ -236,7 +265,10 @@ impl SeatLine {
 
     /// Hands an answer to whoever waits for it; anything else comes back.
     fn route(&self, event: SeatEvent) -> Option<SeatEvent> {
-        let (SeatEvent::Observed { req, .. } | SeatEvent::Acted { req, .. } | SeatEvent::Refused { req, .. }) = &event
+        let (SeatEvent::Observed { req, .. }
+        | SeatEvent::Acted { req, .. }
+        | SeatEvent::Focused { req, .. }
+        | SeatEvent::Refused { req, .. }) = &event
         else {
             return Some(event);
         };
@@ -389,10 +421,10 @@ struct Shared {
 pub struct Host(Arc<Shared>);
 
 impl Host {
-    /// A host with nothing started.
-    pub fn new(launch: Launch, session: String, wake: Wake) -> Self {
+    /// A host with nothing started, whose stops count in `emergency`.
+    pub fn new(launch: Launch, session: String, wake: Wake, emergency: EmergencyStop) -> Self {
         Self(Arc::new(Shared {
-            seat: SeatLine::default(),
+            seat: SeatLine { emergency, ..SeatLine::default() },
             hud: HudLine::default(),
             events: Mutex::default(),
             children: Mutex::default(),

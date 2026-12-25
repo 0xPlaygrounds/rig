@@ -368,8 +368,19 @@ pub fn close(world: &mut World, number: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Send literal work without changing the view or interpreting slash commands.
+/// Send the user's literal work without changing the view or interpreting
+/// slash commands.
 pub fn send(world: &mut World, agent: Entity, text: &str) -> Result<(), &'static str> {
+    send_as(world, agent, text, None)
+}
+
+/// Like [`send`], or by `author`, for text the user did not vouch for.
+pub(crate) fn send_as(
+    world: &mut World,
+    agent: Entity,
+    text: &str,
+    author: Option<Author>,
+) -> Result<(), &'static str> {
     if root(world, agent) != Some(agent) {
         return Err("not a top-level agent");
     }
@@ -384,7 +395,11 @@ pub fn send(world: &mut World, agent: Entity, text: &str) -> Result<(), &'static
     }) {
         return Err("answer the open question with answer_question first");
     }
-    world.trigger(Deliver::new(agent, text, DeliveryMode::Steer).literal());
+    let message = Deliver::new(agent, text, DeliveryMode::Steer).literal();
+    world.trigger(match author {
+        Some(author) => message.with_author(author),
+        None => message,
+    });
     Ok(())
 }
 

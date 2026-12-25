@@ -168,6 +168,12 @@ A question is an `Ask` effect: a title, a body, choices and whether text
 answers it. A plugin that waits on the answer spawns the `Ask` as a hold on
 what it asks about. A tool call the user should approve gets
 `NeedsApproval`, which `rig_basics::approval` turns into one question. A
+question that is a hold takes only the person's own answer, given at the
+terminal, the overlay or the client that drives the run: any other accepted
+answer is refused. Put `MinProvenance::Any` on an `Ask`, or use
+`NeedsApproval::add_conversational`, for one a voice model or a chat bridge
+may answer for them. `PhysicalOnly` on a command's entity keeps its lines out
+of such hands too. A
 choice from a list is a `Picker`. An item's `PickItem::parent` makes the list
 a tree, shown folded. In a picker of several answered with its ticks, an
 unticked branch switches its items off, and none of their commands runs; an
