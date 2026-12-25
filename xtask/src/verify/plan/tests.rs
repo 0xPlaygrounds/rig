@@ -539,7 +539,7 @@ fn a_facade_or_cassette_test_run_is_split_in_three_shards() {
     assert_eq!(Shards::of(&tests_of("rig-cassette")), Shards::Three);
     assert_eq!(Shards::of(&full(&checks::all())), Shards::Three);
     assert_eq!(Shards::of(&BTreeMap::new()), Shards::One);
-    let plugin = planned(&["plugins/rig-linear/src/lib.rs"]);
+    let plugin = planned(&["plugins/rig-plugins/src/linear.rs"]);
     assert!(plugin.contains_key("tests"), "{plugin:?}");
     assert_eq!(Shards::of(&plugin), Shards::One);
     assert_eq!(Shards::Three.names(), ["1/3", "2/3", "3/3"]);

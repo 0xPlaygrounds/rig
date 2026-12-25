@@ -29,7 +29,7 @@ use rig_harness_test_support::connect;
 /// The plugin a child process leaves out.
 const LEAVE_OUT: &str = "RIG_TEST_LEAVE_OUT";
 
-/// The `(path, how the agent adds it)` pairs of the plugins
+/// The `(settings name, how the agent adds it)` pairs of the plugins
 /// [`built_in_plugins!`](rig_harness::harness_protocol::built_in_plugins)
 /// lists as `off` except for the database sessions plugin, which builds the
 /// SQL stores this crate's test run leaves out.
@@ -39,14 +39,22 @@ macro_rules! off_by_default {
         [$($os:literal),*], $essential:expr, $about:literal; $($more:tt)*) => {
         off_by_default!(@keep [$($kept)*] $($more)*)
     };
-    (@keep [$($kept:tt)*] off $first:ident $(:: $rest:ident)*, $krate:literal, $name:literal,
+    (@keep [$($kept:tt)*] off $first:ident $(:: $rest:ident)*
+        $(= $root:ident $(:: $inner:ident)* in $package:literal [$($feature:literal),*])?,
+        $krate:literal, $name:literal,
         [$($os:literal),*], $essential:expr, $about:literal; $($more:tt)*) => {
         off_by_default!(@keep [$($kept)* (
             concat!(stringify!($first) $(, "::", stringify!($rest))*),
-            |app: &mut App| load::<$first $(:: $rest)*>(app, $krate, ""),
+            |app: &mut App| load::<
+                rig_harness::harness_protocol::built_in_type!(
+                    [$($root $(:: $inner)*)?] $first $(:: $rest)*
+                ),
+            >(app, $krate, ""),
         ),] $($more)*)
     };
-    (@keep [$($kept:tt)*] on $first:ident $(:: $rest:ident)*, $krate:literal, $name:literal,
+    (@keep [$($kept:tt)*] on $first:ident $(:: $rest:ident)*
+        $(= $root:ident $(:: $inner:ident)* in $package:literal [$($feature:literal),*])?,
+        $krate:literal, $name:literal,
         [$($os:literal),*], $essential:expr, $about:literal; $($more:tt)*) => {
         off_by_default!(@keep [$($kept)*] $($more)*)
     };

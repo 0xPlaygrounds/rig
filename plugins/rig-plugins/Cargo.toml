@@ -1,0 +1,198 @@
+[package]
+name = "rig-plugins"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+readme = "README.md"
+description = "Optional rig-harness plugins, one per feature: MCP servers, an ACP front, other agents' CLIs as models, Linear, a devlog, an inspect tool and a hidden Wayland desktop."
+repository = "https://github.com/0xPlaygrounds/rig"
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+# One feature per plugin, named after its module, and none by default: a
+# plugin that is off adds no dependency. Every dependency is optional, and
+# each feature names all its plugin uses; CI builds each alone.
+[features]
+default = []
+acp = [
+    "mcp-client",
+    "dep:agent-client-protocol",
+    "dep:base64",
+    "dep:chrono",
+    "dep:futures",
+    "dep:rig-basics",
+    "dep:thiserror",
+    "tokio/io-util",
+    "tokio/macros",
+    "tokio/sync",
+]
+bridge = [
+    "dep:axum",
+    "dep:base64",
+    "dep:bevy_ecs",
+    "dep:futures",
+    "dep:rig-harness",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:tokio",
+    "dep:uuid",
+    "tokio/io-util",
+    "tokio/macros",
+    "tokio/net",
+    "tokio/process",
+    "tokio/rt",
+    "tokio/sync",
+    "tokio/time",
+]
+devlog = [
+    "dep:bevy_ecs",
+    "dep:bevy_log",
+    "dep:chrono",
+    "dep:rig-basics",
+    "dep:rig-core",
+    "dep:rig-harness",
+    "dep:rig-tools",
+    "dep:schemars",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:thiserror",
+    "chrono/clock",
+]
+hidden-desktop-wayland = [
+    "dep:base64",
+    "dep:bevy_ecs",
+    "dep:bevy_tasks",
+    "dep:libc",
+    "dep:png",
+    "dep:rig-basics",
+    "dep:rig-harness",
+    "dep:schemars",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:thiserror",
+    "dep:uuid",
+    "dep:wayland-client",
+    "dep:wayland-protocols-wlr",
+    "dep:wayland-scanner",
+]
+inspect = [
+    "dep:async-channel",
+    "dep:bevy_ecs",
+    "dep:bevy_reflect",
+    "dep:bevy_remote",
+    "dep:bevy_tasks",
+    "dep:rig-harness",
+    "dep:schemars",
+    "dep:serde",
+    "dep:serde_json",
+]
+linear = [
+    "dep:async-channel",
+    "dep:axum",
+    "dep:bevy_ecs",
+    "dep:bevy_log",
+    "dep:bevy_reflect",
+    "dep:hmac",
+    "dep:rig-basics",
+    "dep:rig-core",
+    "dep:rig-harness",
+    "dep:rig-reqwest",
+    "dep:schemars",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:sha2",
+    "dep:thiserror",
+    "dep:tokio",
+    "dep:toml",
+    "dep:url",
+    "tokio/macros",
+    "tokio/net",
+    "tokio/rt",
+    "tokio/time",
+]
+# `preserve_order`: an mcp.json keeps its keys' order when /mcp writes it.
+mcp-client = [
+    "dep:async-channel",
+    "dep:bevy_ecs",
+    "dep:bevy_reflect",
+    "dep:bevy_tasks",
+    "dep:http",
+    "dep:rig-core",
+    "dep:rig-harness",
+    "dep:rig-rmcp",
+    "dep:rmcp",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:serde_path_to_error",
+    "dep:tokio",
+    "serde_json/preserve_order",
+    "tokio/process",
+    "tokio/rt",
+    "tokio/time",
+]
+
+# The agent is a native program, so nothing here builds on wasm.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+agent-client-protocol = { version = "3.6", features = ["stdio"], optional = true }
+async-channel = { workspace = true, optional = true }
+# The loopback MCP server of the bridge, and Linear's webhook port.
+axum = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+# Named by Bevy's derives, as `bevy_reflect` is.
+bevy_ecs = { workspace = true, optional = true }
+bevy_log = { workspace = true, optional = true }
+bevy_reflect = { workspace = true, optional = true }
+# Bevy Remote requests answered in process; no transport, no port.
+bevy_remote = { workspace = true, optional = true }
+bevy_tasks = { workspace = true, optional = true }
+chrono = { workspace = true, features = ["std"], optional = true }
+futures = { workspace = true, optional = true }
+# The webhook's signature.
+hmac = { workspace = true, optional = true }
+# A streamable HTTP server's headers.
+http = { workspace = true, optional = true }
+rig-basics = { path = "../rig-basics", version = "0.48.0-rc.3", default-features = false, features = ["basics"], optional = true }
+rig-core = { workspace = true, optional = true }
+# The plugin API of the agent these are loaded into.
+rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.3", optional = true }
+# The process-wide HTTP client.
+rig-reqwest = { workspace = true, optional = true }
+rig-rmcp = { workspace = true, optional = true }
+rig-tools = { path = "../../crates/rig-tools", version = "0.48.0-rc.3", optional = true }
+rmcp = { workspace = true, features = ["client", "transport-async-rw", "transport-streamable-http-client-reqwest", "reqwest"], optional = true }
+schemars = { workspace = true, optional = true }
+serde = { workspace = true, features = ["derive"], optional = true }
+serde_json = { workspace = true, optional = true }
+# Which field of a server object does not read.
+serde_path_to_error = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+# The plan file.
+toml = { workspace = true, optional = true }
+# The client credentials form.
+url = { workspace = true, optional = true }
+uuid = { workspace = true, features = ["v4"], optional = true }
+
+# The hidden desktop's; elsewhere its plugin adds nothing.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true, optional = true }
+png = { version = "0.18", optional = true }
+wayland-client = { version = "0.31", optional = true }
+wayland-protocols-wlr = { version = "0.3", features = ["client"], optional = true }
+wayland-scanner = { version = "0.31.2", optional = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+# The streamable HTTP server the MCP loopback test serves.
+axum = { workspace = true }
+bevy_tasks = { workspace = true }
+rig-basics = { path = "../rig-basics", default-features = false, features = ["basics"] }
+rig-core = { workspace = true, features = ["test-utils"] }
+rig-harness-test-support = { path = "../../test-support/rig-harness-test-support", default-features = false }
+rmcp = { workspace = true, features = ["server", "transport-streamable-http-server"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }

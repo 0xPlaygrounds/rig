@@ -10,19 +10,27 @@ use rig_harness::prelude::*;
 #[doc(hidden)]
 pub use rig_harness as __rig_harness;
 
-/// The `(path, how the agent adds it)` pairs of the plugins
+/// The `(settings name, how the agent adds it)` pairs of the plugins
 /// [`built_in_plugins!`](rig_harness::harness_protocol::built_in_plugins)
 /// lists as `on`, from its entries.
 macro_rules! on_by_default {
     (@keep [$($kept:tt)*]) => { &[$($kept)*] };
-    (@keep [$($kept:tt)*] on $first:ident $(:: $rest:ident)*, $krate:literal, $name:literal,
+    (@keep [$($kept:tt)*] on $first:ident $(:: $rest:ident)*
+        $(= $root:ident $(:: $inner:ident)* in $package:literal [$($feature:literal),*])?,
+        $krate:literal, $name:literal,
         [$($os:literal),*], $essential:expr, $about:literal; $($more:tt)*) => {
         on_by_default!(@keep [$($kept)* (
             concat!(stringify!($first) $(, "::", stringify!($rest))*),
-            |app: &mut App| rig_harness::load::<$first $(:: $rest)*>(app, $krate, ""),
+            |app: &mut App| rig_harness::load::<
+                rig_harness::harness_protocol::built_in_type!(
+                    [$($root $(:: $inner)*)?] $first $(:: $rest)*
+                ),
+            >(app, $krate, ""),
         ),] $($more)*)
     };
-    (@keep [$($kept:tt)*] off $first:ident $(:: $rest:ident)*, $krate:literal, $name:literal,
+    (@keep [$($kept:tt)*] off $first:ident $(:: $rest:ident)*
+        $(= $root:ident $(:: $inner:ident)* in $package:literal [$($feature:literal),*])?,
+        $krate:literal, $name:literal,
         [$($os:literal),*], $essential:expr, $about:literal; $($more:tt)*) => {
         on_by_default!(@keep [$($kept)*] $($more)*)
     };
@@ -30,7 +38,7 @@ macro_rules! on_by_default {
 }
 
 /// The built-in plugins on by default, in the order the agent adds them:
-/// each one's path, and how the agent adds it.
+/// each one's settings name, and how the agent adds it.
 pub const DEFAULTS: &[(&str, fn(&mut App))] =
     rig_harness::harness_protocol::built_in_plugins!(on_by_default);
 

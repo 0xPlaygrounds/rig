@@ -179,8 +179,8 @@ fn internal(root: &Path, target: &Path, step: &Step) -> Result<(), Error> {
                         && !CALLERS.iter().any(|caller| p.starts_with(caller))
                         && !matches!(
                             p.as_str(),
-                            "plugins/rig-devlog/src/model.rs"
-                                | "plugins/rig-linear/src/activity.rs"
+                            "plugins/rig-plugins/src/devlog/model.rs"
+                                | "plugins/rig-plugins/src/linear/activity.rs"
                         )
                 })
             {
@@ -215,18 +215,16 @@ fn internal(root: &Path, target: &Path, step: &Step) -> Result<(), Error> {
                 .args
                 .get(1)
                 .ok_or_else(|| invalid("native-only diagnostic missing"))?;
-            let cargo = Step::new(
-                "cargo",
-                &[
-                    "check",
-                    "--locked",
-                    "--package",
-                    package,
-                    "--target",
-                    "wasm32-unknown-unknown",
-                ],
-            )
-            .env("CARGO_TERM_COLOR", "never");
+            let mut args = vec![
+                "check",
+                "--locked",
+                "--package",
+                package,
+                "--target",
+                "wasm32-unknown-unknown",
+            ];
+            args.extend(step.args.iter().skip(2).map(String::as_str));
+            let cargo = Step::new("cargo", &args).env("CARGO_TERM_COLOR", "never");
             let result = command(root, &cargo, target).output()?;
             let stderr = String::from_utf8_lossy(&result.stderr);
             let count = stderr

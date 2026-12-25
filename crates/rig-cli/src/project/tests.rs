@@ -9,6 +9,8 @@ use rig_harness_protocol::config::SettingsFile;
 
 use super::*;
 
+const WINDOW: &str = "rig_tui::WindowPlugin";
+
 fn checkout() -> PathBuf {
     std::path::absolute(CHECKOUT).unwrap_or_default()
 }
@@ -36,18 +38,33 @@ fn home_with(text: &str) -> std::result::Result<Plugins, rig_harness_protocol::c
     rig_harness_protocol::config::plugins(&file)
 }
 
-/// How the generated program adds `plugin`.
+/// How the generated program adds the plugin of rig's named `plugin`.
 fn added(plugin: &str) -> String {
-    format!(".add(rig_harness::Loaded::<{plugin}>::new(")
+    let path = built_in(plugin).map_or(plugin, |it| it.path);
+    format!(".add(rig_harness::Loaded::<{path}>::new(")
+}
+
+/// The line of `manifest` that depends on `package`.
+fn line<'a>(manifest: &'a str, package: &str) -> &'a str {
+    let key = format!("{package} = ");
+    (manifest.lines())
+        .find(|line| line.starts_with(&key))
+        .unwrap_or_default()
+}
+
+/// The rig dependencies of the crate in `directory` with its default features.
+fn named(directory: &Path) -> BTreeSet<String> {
+    dependencies(directory, &[DEFAULT.to_owned()].into())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|it| it.name)
+        .filter(|name| name == "rig" || name.starts_with("rig-"))
+        .collect()
 }
 
 #[test]
 fn the_core_crates_are_rig_harness_and_its_rig_dependencies() {
-    let mut core: BTreeSet<String> = dependencies(&checkout().join("crates/rig-harness"))
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|name| name == "rig" || name.starts_with("rig-"))
-        .collect();
+    let mut core = named(&checkout().join("crates/rig-harness"));
     core.insert("rig-harness".to_owned());
     assert_eq!(core, CORE_CRATES.map(str::to_owned).into());
 }
@@ -70,15 +87,16 @@ fn a_home_without_plugins_builds_exactly_rigs_defaults() {
     assert!(main.contains("rig_harness::PluginGroupBuilder::start::<Self>()"));
     let (manifest, used) = manifest(&home, &plugins, &source).unwrap_or_default();
     assert!(manifest.contains("\nrig-tui = "), "{manifest}");
-    assert!(!manifest.contains("\nrig-fold = "), "off: {manifest}");
+    assert_eq!(line(&manifest, "rig-plugins"), "", "off: {manifest}");
     assert!(
-        manifest.contains("default-features = false, features = [\"tui\"] }\n"),
+        line(&manifest, "rig-basics")
+            .ends_with("default-features = false, features = [\"basics\", \"traffic\", \"tui\"] }"),
         "{manifest}"
     );
     for name in ["rig-memory", "rig-reqwest", "rig-tui", "rig-basics"] {
         assert!(used.contains(name), "{name} is used");
     }
-    assert!(!used.contains("rig-fold") && !used.contains("rig-agent"));
+    assert!(!used.contains("rig-plugins") && !used.contains("rig-agent"));
     // No SQL driver in the default agent: the session stores come only
     // with rig-db-sessions.
     for sql in ["rig-db-sessions", "rig-sqlite", "rig-postgres"] {
@@ -137,7 +155,12 @@ fn enable_and_disable_change_the_programs_plugin_group() {
     assert!(main.contains(&added(FOLD)), "{main}");
     assert!(!main.contains(&added(SKILLS)), "{main}");
     let (manifest, _) = manifest(&home, &plugins, &source).unwrap_or_default();
-    assert!(manifest.contains("\nrig-fold = "), "{manifest}");
+    assert!(line(&manifest, "rig-tui").ends_with("default-features = false }"));
+    // Its settings name and branch are what it is reported as.
+    assert!(
+        main.contains("Loaded::<rig_tui::fold::FoldPlugin>::new(\"rig-fold\", "),
+        "{main}"
+    );
     // Without the terminal view, nothing builds rig-tui, though its parts,
     // such as Key hints and the terminal title, stay on.
     let headless = home_with(&format!("[plugins]\ndisable = [\"{TUI}\"]\n")).unwrap_or_default();
@@ -149,7 +172,7 @@ fn enable_and_disable_change_the_programs_plugin_group() {
         "{manifest}"
     );
     assert!(
-        manifest.contains("default-features = false }\n"),
+        line(&manifest, "rig-basics").ends_with("features = [\"basics\", \"traffic\"] }"),
         "{manifest}"
     );
     let refused = home_with("[plugins]\nenable = [\"rig_basics::nope::NopePlugin\"]\n")
@@ -229,22 +252,22 @@ fn a_path_plugins_own_path_dependencies_keep_line_tables() {
 #[test]
 fn a_crate_of_another_rig_checkout_by_path_is_refused() {
     let checkout = checkout();
-    let acp = extra(
-        "rig_acp::AcpPlugin",
-        "rig-acp",
-        checkout.join("plugins/rig-acp"),
+    let own = extra(
+        "rig_plugins::x::X",
+        "rig-plugins",
+        checkout.join("plugins/rig-plugins"),
     );
     assert_eq!(
-        foreign_rig_crate(&acp, &RigSource::Local(checkout.clone())),
+        foreign_rig_crate(&own, &RigSource::Local(checkout.clone())),
         None
     );
-    let problem = foreign_rig_crate(&acp, &RigSource::Registry).unwrap_or_default();
+    let problem = foreign_rig_crate(&own, &RigSource::Registry).unwrap_or_default();
     assert!(
         problem.contains("name them in `[plugins] enable` instead"),
         "{problem}"
     );
     // A crate rig does not ship has no plain entry to point at.
-    let renamed = extra("x::X", "acp", checkout.join("plugins/rig-acp"));
+    let renamed = extra("x::X", "mine", checkout.join("plugins/rig-plugins"));
     let problem = foreign_rig_crate(&renamed, &RigSource::Registry).unwrap_or_default();
     assert!(
         problem.contains("rig ships no crate of that name") && !problem.contains("enable"),
@@ -254,13 +277,17 @@ fn a_crate_of_another_rig_checkout_by_path_is_refused() {
     assert!(
         manifest(
             &home,
-            &only(std::slice::from_ref(&acp)),
+            &only(std::slice::from_ref(&own)),
             &RigSource::Registry
         )
         .is_err()
     );
     // An alias of the same directory is the same crate.
-    let alias = extra("x::X", "rig-acp", checkout.join("plugins/rig-acp/src/.."));
+    let alias = extra(
+        "x::X",
+        "rig-plugins",
+        checkout.join("plugins/rig-plugins/src/.."),
+    );
     assert!(foreign_rig_crate(&alias, &RigSource::Registry).is_some());
     assert_eq!(
         foreign_rig_crate(&alias, &RigSource::Local(checkout.join("crates/.."))),
@@ -458,7 +485,162 @@ fn the_generated_program_leaves_out_a_branch_turned_off() {
     );
     // The generated program is the same list of plugins, without the branch.
     let main = main_rs(&home, &off, &source);
-    assert!(!main.contains("rig_basics::"), "{main}");
+    let left: Vec<&str> = main
+        .lines()
+        .filter(|it| it.contains("rig_basics::"))
+        .collect();
+    // The traffic log has a branch of its own.
+    assert!(
+        matches!(left.as_slice(), [one] if one.contains(&added("rig_traffic::TrafficPlugin"))),
+        "{main}"
+    );
+    // Without the view too, only the log's own dependencies are left.
+    let off = home_with("[plugins]\noff = [\"rig-basics\", \"rig-tui\"]\n").unwrap_or_default();
+    let (manifest, used) = manifest(&home, &off, &source).unwrap_or_default();
+    assert!(
+        line(&manifest, "rig-basics")
+            .ends_with("default-features = false, features = [\"traffic\"] }"),
+        "{manifest}"
+    );
+    assert!(!used.contains("rig-markdown"), "{used:?}");
+}
+
+/// Every plugin of rig's is built from a package of the checkout that
+/// declares each feature it needs, and registered under its settings branch.
+#[test]
+fn every_built_in_plugin_names_a_package_and_its_features() {
+    let source = RigSource::Local(checkout());
+    let home = Home::at("/home/rig");
+    for it in BUILT_IN {
+        let package = crate_dir(&checkout(), it.package)
+            .and_then(|directory| Manifest::read(&directory).ok());
+        assert!(package.is_some(), "{} is in {}", it.plugin, it.package);
+        for feature in it.features {
+            let declared = (package.as_ref()).and_then(|it| it.item(&["features", feature]));
+            assert!(declared.is_some(), "{}: {feature}", it.plugin);
+        }
+        assert_eq!(
+            it.path
+                .split("::")
+                .next()
+                .map(|name| name.replace('_', "-")),
+            Some(it.package.to_owned())
+        );
+        // On alone, with the terminal view when it is a part of it.
+        let mut on = vec![it.plugin.to_owned()];
+        if it.krate == "rig-tui" && it.plugin != TUI {
+            on.insert(0, TUI.to_owned());
+        }
+        let plugins = Plugins {
+            on,
+            ..Plugins::default()
+        };
+        let main = main_rs(&home, &plugins, &source);
+        let origin = quoted_debug(&crate_dir(&checkout(), it.package).unwrap_or_default());
+        let entry = format!("{}{:?}, {origin})", added(it.plugin), it.krate);
+        assert!(main.contains(&entry), "{entry}: {main}");
+        let (manifest, _) = manifest(&home, &plugins, &source).unwrap_or_default();
+        let line = line(&manifest, it.package);
+        for feature in it.features {
+            assert!(line.contains(&format!("\"{feature}\"")), "{line}");
+        }
+    }
+}
+
+/// How the generated program names the package directory `directory`.
+fn quoted_debug(directory: &Path) -> String {
+    format!("{:?}", format!("path {}", directory.display()))
+}
+
+/// Plugins of one package are one dependency with the features of those on.
+/// The rig crates an optional dependency of theirs brings are patched only
+/// when a feature turns it on.
+#[test]
+fn a_merged_package_is_built_with_the_features_of_the_plugins_on() {
+    let source = RigSource::Local(checkout());
+    let home = Home::at("/home/rig");
+    let of = |names: &[&str]| {
+        let names: Vec<String> = names.iter().map(|name| format!("{name:?}")).collect();
+        let text = format!("[plugins]\nenable = [{}]\n", names.join(", "));
+        manifest(&home, &home_with(&text).unwrap_or_default(), &source).unwrap_or_default()
+    };
+    let (both, used) = of(&["rig_mcp_client::McpPlugin", "rig_inspect::InspectPlugin"]);
+    assert_eq!(both.matches("\nrig-plugins = ").count(), 1, "{both}");
+    assert!(
+        line(&both, "rig-plugins").ends_with("features = [\"inspect\", \"mcp-client\"] }"),
+        "{both}"
+    );
+    assert!(used.contains("rig-rmcp") && used.contains("rig-plugins"));
+    assert!(both.contains("\n[profile.dev.package.rig-rmcp]\n"));
+    let (inspect, used) = of(&["rig_inspect::InspectPlugin"]);
+    assert!(!used.contains("rig-rmcp"), "{used:?}");
+    assert!(!inspect.contains("rig-rmcp"), "{inspect}");
+    let (watch, used) = of(&["rig_watch::WatchPlugin"]);
+    assert!(!used.contains("rig-plugins"), "{used:?}");
+    assert!(
+        line(&watch, "rig-basics")
+            .ends_with("features = [\"basics\", \"traffic\", \"tui\", \"watch\"] }"),
+        "{watch}"
+    );
+    // Folding alone, with the terminal view off, builds rig-tui without its
+    // window or rig-basics' part in the view.
+    let fold = home_with(&format!(
+        "[plugins]\nenable = [\"rig_fold::FoldPlugin\"]\ndisable = [\"{TUI}\"]\n"
+    ))
+    .unwrap_or_default();
+    let (folds, _) = manifest(&home, &fold, &source).unwrap_or_default();
+    assert!(line(&folds, "rig-tui").ends_with("default-features = false }"));
+    assert!(!line(&folds, "rig-basics").contains("tui\""), "{folds}");
+}
+
+/// A crate's dependencies follow its features: `dep:`, the `name/feature`
+/// forms and a feature that turns on another.
+#[test]
+fn an_optional_dependency_counts_when_a_feature_turns_it_on() {
+    let root = TempDir::new("rig-features", "deps");
+    manifest_at(
+        &root,
+        "[package]\nname = \"x\"\n[features]\ndefault = [\"a\"]\na = [\"dep:one\", \"b\"]\n\
+         b = [\"two/fast\", \"three?/fast\"]\n[dependencies]\nplain = \"1\"\n\
+         one = { version = \"1\", optional = true, default-features = false }\n\
+         two = { version = \"1\", optional = true }\n\
+         three = { version = \"1\", optional = true }\n",
+    );
+    let of = |features: &[&str]| {
+        let features = features.iter().map(|&it| it.to_owned()).collect();
+        let mut found: Vec<String> = dependencies(&root, &features)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|it| {
+                let features: Vec<String> = it.features.into_iter().collect();
+                format!("{}: {}", it.name, features.join(" "))
+            })
+            .collect();
+        found.sort();
+        found
+    };
+    assert_eq!(of(&[]), ["plain: default"]);
+    assert_eq!(
+        of(&["default"]),
+        ["one: ", "plain: default", "two: default fast"]
+    );
+    assert_eq!(
+        of(&["b", "three"]),
+        ["plain: default", "three: default fast", "two: default fast"]
+    );
+}
+
+/// A user's crate named as one of rig's that is on cannot be told from it.
+#[test]
+fn an_extra_crate_named_as_a_built_one_is_refused() {
+    let text = "[plugins]\nenable = [\"rig_inspect::InspectPlugin\"]\n[[plugins.extra]]\n\
+                crate = \"rig-plugins\"\npath = \"/mine\"\nplugin = \"rig_plugins::Mine\"\n";
+    let plugins = home_with(text).unwrap_or_default();
+    let refused = manifest(&Home::at("/home/rig"), &plugins, &RigSource::Registry)
+        .err()
+        .map(|why| why.to_string())
+        .unwrap_or_default();
+    assert!(refused.contains("needs another name"), "{refused}");
 }
 
 /// Only a build with the window view on, and the terminal view it shows,
@@ -469,7 +651,7 @@ fn the_generated_program_leaves_out_a_branch_turned_off() {
 fn only_the_window_view_builds_rig_tuis_window_feature() {
     let source = RigSource::Local(checkout());
     let home = Home::at("/home/rig");
-    let feature = "features = [\"window\"]";
+    let feature = "\"window\"";
     let manifest_of = |text: &str| {
         let plugins = home_with(text);
         assert!(plugins.is_ok(), "{plugins:?}");

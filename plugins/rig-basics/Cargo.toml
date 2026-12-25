@@ -13,10 +13,27 @@ workspace = true
 
 [features]
 default = ["tui"]
+# Every plugin of this crate but `traffic` and `watch`, which have features
+# and settings branches of their own and may run without the rest.
+basics = [
+    "dep:crossterm",
+    "dep:ratatui-core",
+    "dep:rig-cassette",
+    "dep:rig-markdown",
+    "dep:serde_yaml",
+    "rig-cassette/jsonl",
+]
 # The plugins' parts in the terminal view: status line items, how pickers
-# and tool calls are drawn. An app without the terminal view leaves them out
+# and tool calls are drawn. An app without the terminal view names `basics`
 # with `default-features = false`.
-tui = ["dep:rig-tui"]
+tui = ["basics", "dep:rig-tui"]
+# The provider HTTP log. Its serde_json features reach the whole build.
+traffic = ["dep:rig-cassette", "rig-cassette/traffic", "rig-memory/fs"]
+# The `watch` tool.
+watch = ["dep:chrono"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [dependencies]
 # The request lines of a `--json` run and offered-model lookups, as streams.
@@ -31,9 +48,11 @@ bevy_tasks = { workspace = true }
 # A rebuild's output and a sign-in's result, forwarded to the app.
 crossbeam-channel = { workspace = true }
 # Styled lines of `-p`'s answer on a terminal.
-ratatui-core = { workspace = true }
-# The effect log, as JSON lines.
-rig-cassette = { workspace = true, features = ["jsonl"] }
+ratatui-core = { workspace = true, optional = true }
+# The local time at the top of a wake.
+chrono = { workspace = true, features = ["clock"], optional = true }
+# The effect log, as JSON lines, and the traffic recorder.
+rig-cassette = { workspace = true, optional = true }
 rig-core = { workspace = true }
 rig-ecs = { path = "../../crates/rig-ecs", version = "0.48.0-rc.3" }
 # The plugin API of the agent it is loaded into.
@@ -45,14 +64,14 @@ rig-reqwest = { workspace = true }
 # The coding tools, the rebuild's process group and the defaults file.
 rig-tools = { path = "../../crates/rig-tools", version = "0.48.0-rc.3" }
 # `-p`'s answer drawn from its markdown and wrapped on a terminal.
-rig-markdown = { path = "../../crates/rig-markdown", version = "0.48.0-rc.3" }
+rig-markdown = { path = "../../crates/rig-markdown", version = "0.48.0-rc.3", optional = true }
 rig-tui = { path = "../rig-tui", version = "0.48.0-rc.3", optional = true }
 # The tools' parameters, derived from their arguments types.
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 # A skill's frontmatter.
-serde_yaml = { workspace = true }
+serde_yaml = { workspace = true, optional = true }
 # The width of a command's name in `/help`.
 unicode-width = { workspace = true }
 
@@ -70,4 +89,4 @@ libc = { workspace = true }
 
 [target.'cfg(all(not(unix), not(target_family = "wasm")))'.dependencies]
 # The terminal's width for `-p`'s answer; the browser is not unix either.
-crossterm = { workspace = true }
+crossterm = { workspace = true, optional = true }

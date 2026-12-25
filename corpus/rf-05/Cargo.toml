@@ -25,5 +25,5 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 # The default plugins the stage check orders the plugin against.
-rig-basics = { path = "../../plugins/rig-basics", default-features = false }
+rig-basics = { path = "../../plugins/rig-basics", default-features = false, features = ["basics"] }
 rig-core = { workspace = true, features = ["test-utils"] }

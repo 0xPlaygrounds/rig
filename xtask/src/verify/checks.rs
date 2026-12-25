@@ -65,7 +65,14 @@ pub(crate) const CORPUS_PACKAGES: &str = "corpus-*";
 /// build together, such as `sqlite,memory`. A crate that merges several
 /// optional parts belongs here: with no default features, publishing it
 /// compiles none of them.
-pub(crate) const EACH_FEATURE: &[(&str, &[&str])] = &[("rig-http", &[])];
+pub(crate) const EACH_FEATURE: &[(&str, &[&str])] = &[
+    ("rig-http", &[]),
+    ("rig-basics", &["basics,traffic,watch"]),
+    (
+        "rig-plugins",
+        &["bridge,hidden-desktop-wayland", "devlog,linear"],
+    ),
+];
 pub(crate) fn harness_clippy(packages: &[&str]) -> [Step; 2] {
     let step = |mode| {
         let mut args = vec!["clippy", "--locked", mode];
@@ -713,18 +720,23 @@ pub(super) fn all() -> Vec<Check> {
             ]),
         ],
     ));
-    for (package, message) in [
-        ("rig-rmcp", "the `rmcp` feature is native-only"),
-        ("rig-webrtc", "rig-webrtc is a native WebRTC edge"),
-        ("vad_marks", "vad_marks uses the native ONNX runtime"),
+    for (package, message, features) in [
+        ("rig-rmcp", "the `rmcp` feature is native-only", None),
+        ("rig-webrtc", "rig-webrtc is a native WebRTC edge", None),
+        ("vad_marks", "vad_marks uses the native ONNX runtime", None),
+        // Every plugin at once: a dependency outside the native gate shows
+        // as a second error.
         (
-            "rig-acp",
-            "rig-acp runs sessions as processes: it needs a native target",
+            "rig-plugins",
+            "rig-plugins are parts of the rig agent, a program: they need a native target",
+            Some("--all-features"),
         ),
     ] {
+        let mut args = vec![package, message];
+        args.extend(features);
         checks.push(check(
             &format!("native-only-{package}"),
-            vec![Step::new("@native-only", &[package, message])],
+            vec![Step::new("@native-only", &args)],
         ));
     }
     checks

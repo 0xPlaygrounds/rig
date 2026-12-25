@@ -3,7 +3,9 @@
 The default plugins of the [rig coding agent](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-harness), and
 the services only some plugins add. One crate, one module per area, all on
 rig-harness's public API. Each plugin is its own name in `[plugins]` of
-`settings.toml`, so each can be turned off alone.
+`settings.toml`, so each can be turned off alone. The feature `basics`, which
+the default `tui` turns on, builds them all; `traffic` and `watch` are
+features and settings branches of their own, and build without the rest.
 
 - the root: `BasicCommandsPlugin` (`/help`, `/quit`);
 - `prompt`: rig's fixed system prompt for an agent without one

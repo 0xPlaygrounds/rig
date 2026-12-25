@@ -358,7 +358,7 @@ something happens; copy what you need from it.
 
 [plugin corpus]: https://github.com/0xPlaygrounds/rig/tree/main/corpus
 [`rig-basics`]: https://github.com/0xPlaygrounds/rig/tree/main/plugins/rig-basics
-[`rig-inspect`]: https://github.com/0xPlaygrounds/rig/tree/main/plugins/rig-inspect
+[`rig-inspect`]: https://github.com/0xPlaygrounds/rig/tree/main/plugins/rig-plugins/src/inspect
 [plugins page]: https://github.com/0xPlaygrounds/rig/blob/main/docs/agent/plugins.md
 [what Enter does]: https://github.com/0xPlaygrounds/rig/blob/main/docs/agent/plugins.md#what-enter-does
 [builds page]: https://github.com/0xPlaygrounds/rig/blob/main/docs/agent/builds.md

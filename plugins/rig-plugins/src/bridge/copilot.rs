@@ -1,0 +1,239 @@
+//! GitHub Copilot CLI (`copilot`) as a model, over `copilot --acp --stdio`.
+//! The program runs with a private `COPILOT_HOME` holding one agent
+//! (`rig.agent.md`) whose body carries Rig's system prompt, `--available-tools
+//! rig` to turn off all built-in tools while keeping Rig's MCP server, and
+//! built-in MCPs, custom instructions, auto-update, ask-user, and telemetry
+//! disabled.
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+use rig_harness::prelude::Processes;
+use rig_harness::rig_core::catalog::ReasoningSupport;
+use rig_harness::rig_core::completion::Effort;
+use serde_json::{Value, json};
+
+use crate::bridge::acp::{Agent, Opening, SERVER, effort_option, set_effort_request};
+use crate::bridge::harness::{Listed, effort_wire, listed_reasoning, parse_reasoning_levels};
+use crate::bridge::rpc;
+use crate::bridge::saved::SessionDir;
+
+#[cfg(test)]
+mod tests;
+
+/// The custom agent name written into `COPILOT_HOME/agents/`.
+const AGENT: &str = "rig";
+
+/// GitHub Copilot CLI.
+#[derive(Clone, Copy)]
+pub(crate) struct Copilot;
+
+/// Renders `rig.agent.md` with Rig's system prompt as its body.
+fn agent_definition(system: &str) -> String {
+    let mut text =
+        format!("---\nname: {AGENT}\ndescription: A model for Rig, with Rig's tools.\n---\n");
+    if !system.is_empty() {
+        text.push_str(system);
+        if !system.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    text
+}
+
+/// Applies the isolation flags and environment shared by Copilot sessions and
+/// model-discovery probes.
+fn configure_command(command: &mut Command, copilot_home: &Path) {
+    command
+        .args([
+            "--acp",
+            "--stdio",
+            "--disable-builtin-mcps",
+            "--no-custom-instructions",
+            "--no-auto-update",
+            "--no-ask-user",
+            "--no-bash-env",
+            "--disable-client-telemetry",
+        ])
+        .env("COPILOT_HOME", copilot_home)
+        .env("COPILOT_AUTO_UPDATE", "false")
+        .env("COPILOT_PLUGIN_DIR_ONLY", "true")
+        .env("COPILOT_MCP_TOOL_CACHE", "false")
+        .env("COPILOT_DISABLE_DESKTOP_NOTIFICATIONS", "1")
+        .env("COPILOT_DISABLE_LOGIN_SHELL_ENV", "1");
+}
+
+impl Agent for Copilot {
+    const NAME: &'static str = "copilot";
+    const LOGIN_HINT: &'static str = "copilot login";
+    const CUMULATIVE_USAGE: bool = true;
+
+    fn prepare(&self, command: &mut Command, opening: &Opening) -> Result<(), String> {
+        let copilot_home = opening.dir.join("copilot");
+        let agents_dir = copilot_home.join("agents");
+        std::fs::create_dir_all(&agents_dir)
+            .and_then(|()| {
+                std::fs::write(
+                    agents_dir.join(format!("{AGENT}.agent.md")),
+                    agent_definition(&opening.system),
+                )
+            })
+            .map_err(|why| format!("could not write the session's files: {why}"))?;
+        configure_command(command, &copilot_home);
+        command.args([
+            "--available-tools",
+            SERVER,
+            "--agent",
+            AGENT,
+            "--model",
+            &opening.model,
+        ]);
+        Ok(())
+    }
+
+    fn choose(
+        &self,
+        session: &str,
+        opened: &Value,
+        opening: &Opening,
+    ) -> Vec<(&'static str, Value)> {
+        let mut requests = Vec::new();
+        if !opening.current(opened) {
+            requests.push(opening.select(session));
+        }
+        // Apply startup effort via ACP config option (rather than CLI flag) so
+        // `session/new` reports the model's unmodified default effort and models
+        // without `reasoning_effort` skip it cleanly.
+        if let Some(effort) = opening.effort
+            && effort_option(opened).is_some()
+        {
+            requests.push(set_effort_request(session, effort_wire(effort, true)));
+        }
+        requests
+    }
+
+    fn effort_value(&self, effort: Effort) -> Option<&'static str> {
+        Some(effort_wire(effort, true))
+    }
+
+    /// The agent definition file carries Rig's system prompt.
+    fn session_meta(&self, _: &str) -> Value {
+        json!({})
+    }
+
+    fn model_note(&self, project: Option<&Path>) -> String {
+        crate::bridge::harness::note(&format!("{SERVER}-read"), "", Some(project))
+    }
+
+    fn keep_text(&self, text: &str) -> bool {
+        let trimmed = text.trim_start();
+        !trimmed.starts_with("Info: Disabled tools:")
+            && !trimmed.starts_with("Info: Unknown tool name in the tool allowlist:")
+    }
+
+    fn is_rig_tool(&self, tool_call: &Value, recorded_title: Option<&str>) -> bool {
+        recorded_title.is_some_and(is_rig_title)
+            || tool_call
+                .get("title")
+                .and_then(Value::as_str)
+                .is_some_and(is_rig_title)
+    }
+}
+
+fn is_rig_title(title: &str) -> bool {
+    title
+        .strip_prefix(SERVER)
+        .is_some_and(|rest| rest.starts_with('-') || rest.starts_with("__"))
+}
+
+/// Extracts reasoning effort levels advertised in `session/new` `configOptions`.
+fn session_reasoning(result: &Value) -> ReasoningSupport {
+    let option = effort_option(result).unwrap_or_default();
+    parse_reasoning_levels(option.levels, "value", option.current)
+}
+
+/// Extracts deduplicated models from a Copilot `session/new` response.
+pub(crate) fn models_from_session(result: &Value) -> Vec<Listed> {
+    let Some(entries) = result
+        .pointer("/models/availableModels")
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let base_reasoning = session_reasoning(result);
+    let mut seen = HashSet::new();
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let id = entry.get("modelId")?.as_str()?;
+            if id.is_empty() || !seen.insert(id) {
+                return None;
+            }
+            let name = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(id)
+                .to_owned();
+            let reasoning = if id == "auto" {
+                listed_reasoning(Vec::new(), None)
+            } else {
+                base_reasoning.clone()
+            };
+            Some(Listed {
+                name: Some(name),
+                reasoning,
+                ..Listed::id(id.to_owned())
+            })
+        })
+        .collect()
+}
+
+/// Discovers Copilot models via a short-lived `copilot --acp --stdio` probe
+/// (`initialize` + `session/new`) inside `scratch_root`.
+pub(crate) fn discover_models(
+    processes: &Processes,
+    program: &Path,
+    scratch_root: &Path,
+    timeout: Duration,
+) -> Vec<Listed> {
+    let Ok(dir) = SessionDir::create(scratch_root) else {
+        return Vec::new();
+    };
+    let copilot_home = dir.path().join("copilot");
+    if std::fs::create_dir_all(&copilot_home).is_err() {
+        return Vec::new();
+    }
+    let mut command = processes.launcher().command(program);
+    command.current_dir(dir.path());
+    configure_command(&mut command, &copilot_home);
+    let requests = vec![
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "fs": { "readTextFile": false, "writeTextFile": false },
+                    "terminal": false,
+                },
+                "clientInfo": { "name": "rig", "version": env!("CARGO_PKG_VERSION") },
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": { "cwd": dir.path().to_string_lossy(), "mcpServers": [] },
+        }),
+    ];
+    rpc::probe(command, requests, timeout, |msg| {
+        msg.get("id").and_then(Value::as_u64) == Some(2)
+    })
+    .ok()
+    .and_then(|msg| msg.get("result").map(models_from_session))
+    .unwrap_or_default()
+}

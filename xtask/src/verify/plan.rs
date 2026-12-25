@@ -180,7 +180,7 @@ fn builds(id: &str) -> Option<Vec<(String, Features)>> {
             let package = id
                 .strip_prefix("wasm-")
                 .or_else(|| id.strip_prefix("native-only-"))?;
-            let features = if ["rig-core", "rig-http"].contains(&package) {
+            let features = if ["rig-core", "rig-http", "rig-plugins"].contains(&package) {
                 all
             } else {
                 default

@@ -27,7 +27,9 @@ describes using it.
   on public API, exactly as a third-party plugin is: the compiler holds them
   to it. Most are in [`rig-basics`](https://github.com/0xPlaygrounds/rig/tree/main/plugins/rig-basics), one module
   per area, with the services only some plugins use: approvals, the preview
-  of tool calls, and the session picker. The launcher's
+  of tool calls, and the session picker. Optional ones with dependencies of
+  their own are in [`rig-plugins`](https://github.com/0xPlaygrounds/rig/tree/main/plugins/rig-plugins), one
+  feature each. The launcher's
   generated `main.rs` adds the plugins the settings turn on as one
   `PluginGroup`, each wrapped in `Loaded`, which records it as an entity
   (`PluginSource`) and marks what it adds (`ProvidedBy`). Any of them can be
@@ -35,9 +37,11 @@ describes using it.
 
 rig's built-in plugins are listed, in the order the agent adds them, by
 `built_in_plugins!` in `rig-harness-protocol`'s `config` module; `rig plugin
-list` prints them with what each adds and whether it is on. Most are in
-[`rig-basics`](https://github.com/0xPlaygrounds/rig/tree/main/plugins/rig-basics),
-whose README lists its modules.
+list` prints them with what each adds and whether it is on. An entry's name
+and branch are what `settings.toml` holds, so they stay for good; where the
+type now is, its package and the features it needs come after them.
+[`rig-plugins`](https://github.com/0xPlaygrounds/rig/tree/main/plugins/rig-plugins)'
+README says how to add one.
 
 The agent builds rig's own crates from crates.io at the launcher's version, or
 from the rig checkout it is built from (`RIG_SOURCE`); a crate that is not

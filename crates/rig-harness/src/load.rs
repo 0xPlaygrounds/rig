@@ -47,7 +47,9 @@ use rig_ecs::stage::AgentPass;
 #[derive(Component, Reflect, Clone, Debug)]
 #[reflect(Component, Clone, Debug)]
 pub struct PluginSource {
-    /// Its package, such as `rig-harness`.
+    /// Its package, such as `rig-harness`. For one of rig's own plugins, its
+    /// branch in `settings.toml`, such as `rig-mcp-client`, which stays when
+    /// the plugin moves to another package.
     pub package: String,
     /// Where the package is built from, as the launcher names it, such
     /// as `path /home/me/.rig/plugins/viz` or `version 0.3`; empty for a
