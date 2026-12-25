@@ -1279,6 +1279,6 @@ fn the_overlay_shows_the_voice_and_steers_it() {
     assert!(!shows(&desk, &bubble(Speaker::Assistant, "Press approve now")));
 
     assert!(!asked(&desk, VoiceAsk::Hush));
-    desk.hud_says(HudToPlugin::UserStop { at_ms: now_ms() });
+    desk.hud_says(HudToPlugin::UserStop { input_at_ms: now_ms() });
     desk.until(|desk| asked(desk, VoiceAsk::Hush));
 }
