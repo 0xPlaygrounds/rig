@@ -1,9 +1,11 @@
-//! Non-cryptographic random identifiers and process-local run counters. Do
-//! not use generated IDs as secrets.
+//! Process-local run counters.
 //!
 //! ```
-//! let id = rig_core::id::generate();
-//! assert_eq!(id.len(), 21);
+//! use rig_core::id::RunId;
+//!
+//! let a = RunId::new();
+//! let b = RunId::new();
+//! assert_ne!(a, b);
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -12,23 +14,6 @@ use std::{
     num::NonZeroU64,
     sync::atomic::{AtomicU64, Ordering},
 };
-
-/// URL-safe ASCII alphabet for random identifiers.
-const ALPHABET: &[u8; 64] = b"_-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-
-/// Number of characters returned by [`generate`].
-const DEFAULT_LEN: usize = 21;
-
-/// Generate a 21-character URL-safe random identifier. Not cryptographically
-/// secure; collisions are possible.
-pub fn generate() -> String {
-    std::iter::repeat_with(|| {
-        let idx = fastrand::usize(..ALPHABET.len());
-        ALPHABET.get(idx).copied().unwrap_or(b'_') as char
-    })
-    .take(DEFAULT_LEN)
-    .collect()
-}
 
 /// Process-local run identifier shared by that run's hook events, a nonzero
 /// counter serialized as its number. Not secret; add a host or session scope

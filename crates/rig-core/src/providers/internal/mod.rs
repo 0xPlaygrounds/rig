@@ -58,10 +58,24 @@ pub(crate) fn refuse_all(
     }
 }
 
-/// The session id a dialect's session header carries: the request's cache
-/// key, so one conversation's requests share it, or a fresh id without one.
-pub(crate) fn session_id(cache_key: Option<&str>) -> String {
-    cache_key.map_or_else(crate::id::generate, str::to_owned)
+/// Generate a 21-character URL-safe random identifier for transport headers.
+/// Not cryptographically secure; collisions are possible.
+fn transport_id() -> String {
+    const ALPHABET: &[u8; 64] = b"_-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const LEN: usize = 21;
+    std::iter::repeat_with(|| {
+        let idx = fastrand::usize(..ALPHABET.len());
+        ALPHABET.get(idx).copied().unwrap_or(b'_') as char
+    })
+    .take(LEN)
+    .collect()
+}
+
+/// The id a transport header carries: the request's cache key, so one
+/// conversation's requests share it, or a fresh id without one. The only way
+/// to a random id, which must never reach a request body or a record.
+pub(in crate::providers) fn session_id(cache_key: Option<&str>) -> String {
+    cache_key.map_or_else(transport_id, str::to_owned)
 }
 
 /// `builder` with the credential header `name: value`, marked sensitive so
@@ -80,7 +94,9 @@ pub(crate) fn credential_header(
 
 /// [`session_id`] for `request`. The cache key is a routing hint, which a
 /// header carries outside the option mapping.
-pub(crate) fn request_session_id(request: &crate::completion::CompletionRequest) -> String {
+pub(in crate::providers) fn request_session_id(
+    request: &crate::completion::CompletionRequest,
+) -> String {
     session_id(request.options.cache_key.as_deref())
 }
 
@@ -131,3 +147,6 @@ pub(crate) fn with_query_pairs(path: &str, pairs: &[(&str, &str)]) -> String {
         .finish();
     format!("{path}?{query}")
 }
+
+#[cfg(test)]
+mod tests;
