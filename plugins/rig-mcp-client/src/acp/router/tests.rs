@@ -52,7 +52,7 @@ fn test_router(name: &str, program: PathBuf) -> Option<(PathBuf, Arc<Router>)> {
         tasks: watch::Sender::new(()),
         stopping: AtomicBool::new(false),
         writer: Writer::inline(std::io::sink(), std::io::sink()),
-        limit: crate::LINE_LIMIT,
+        limit: crate::acp::LINE_LIMIT,
         grace: Duration::from_millis(200),
         launch,
         warnings: Mutex::new(Vec::new()),
@@ -83,7 +83,7 @@ fn failed_open_on_new_session_removes_unsaved_session_dir() {
                     .on_receive_request(
                         async move |request: acp::InitializeRequest, responder, _| {
                             *locked(&init.client) = Some(request);
-                            responder.respond(crate::initialized())
+                            responder.respond(crate::acp::initialized())
                         },
                         agent_client_protocol::on_receive_request!(),
                     )

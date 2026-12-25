@@ -1,5 +1,5 @@
 //! `rig acp`: an ACP v1 agent on stdin and stdout that keeps each session
-//! in a rig process of its own (`rig acp-session`, [`crate::session`]),
+//! in a rig process of its own (`rig acp-session`, [`super::session`]),
 //! started in the session's directory, and forwards that session's
 //! requests to it and its updates and questions back. rig runs one session
 //! per process, with the process's directory as the project.
@@ -38,7 +38,7 @@ use rig_harness::run::TOOLS;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{oneshot, watch};
 
-use crate::{Reply, session};
+use super::{Reply, session};
 
 /// How long a session process may take to end once asked, before it is
 /// killed.
@@ -79,7 +79,7 @@ struct Router {
     /// The writer of stdout: a session's output is read only while it
     /// keeps up.
     writer: Writer,
-    /// The most bytes of a line it reads ([`crate::LINE_LIMIT`]).
+    /// The most bytes of a line it reads ([`super::LINE_LIMIT`]).
     limit: usize,
     grace: Duration,
     /// How the router was started, which each session's process starts
@@ -192,7 +192,7 @@ fn canonical(path: &Path) -> PathBuf {
 
 /// An error the client gets for a request it made wrong.
 fn invalid(why: impl ToString) -> Error {
-    crate::error(Error::invalid_params(), why)
+    super::error(Error::invalid_params(), why)
 }
 
 /// Waits until `process` ended, checking every few milliseconds.
@@ -246,7 +246,7 @@ impl Drop for Unshown<'_> {
 
 /// An error the client gets for one of the router's own failures.
 fn internal(why: impl ToString) -> Error {
-    crate::error(Error::internal_error(), why)
+    super::error(Error::internal_error(), why)
 }
 
 impl Router {
@@ -585,7 +585,7 @@ impl Input {
 }
 
 /// A session process's stdin and stdout as ACP lines, and its stdin to
-/// close. Its stdout is read at most `limit` ([`crate::LINE_LIMIT`]) a
+/// close. Its stdout is read at most `limit` ([`super::LINE_LIMIT`]) a
 /// line, and only while the client's `writer` keeps up, so a client that
 /// stopped reading holds the session back. A line it writes that is not a
 /// JSON object, such as a plugin's stray print, goes to stderr instead, so
@@ -616,7 +616,7 @@ pub(crate) fn lines(
     let stream = futures::stream::unfold((read, writer), async |(mut read, writer)| {
         loop {
             writer.room().await;
-            let line = match crate::stdio::accepted(read.next().await?) {
+            let line = match super::stdio::accepted(read.next().await?) {
                 Ok(line) => line,
                 Err(why) => {
                     let said = format!("rig acp: a session wrote {why}; its output ends\n");
@@ -648,7 +648,7 @@ async fn serve(router: Arc<Router>, stopped: oneshot::Receiver<()>) -> Result<()
         .on_receive_request(
             async |request: acp::InitializeRequest, responder, _| {
                 *locked(&router.client) = Some(request);
-                responder.respond(crate::initialized())
+                responder.respond(super::initialized())
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -730,7 +730,7 @@ async fn serve(router: Arc<Router>, stopped: oneshot::Receiver<()>) -> Result<()
             agent_client_protocol::on_receive_request!(),
         )
         .connect_with(
-            crate::stdio::stdio(
+            super::stdio::stdio(
                 std::io::stdin(),
                 router.writer.clone(),
                 router.limit,
@@ -829,7 +829,7 @@ where
             };
             let Some(initialize) = locked(&router.client).clone() else {
                 drop(lock);
-                return Err(crate::error(Error::invalid_request(), "initialize first"));
+                return Err(super::error(Error::invalid_request(), "initialize first"));
             };
             let warnings = Unshown::take(&router.warnings);
             let child = router
@@ -963,7 +963,7 @@ pub(crate) fn install(app: &mut App) {
         tasks: watch::Sender::new(()),
         stopping: AtomicBool::new(false),
         writer: writer.clone(),
-        limit: crate::LineLimit::of(app.world()),
+        limit: super::LineLimit::of(app.world()),
         #[cfg(test)]
         grace: app.world().get_resource::<Grace>().map_or(GRACE, |g| g.0),
         #[cfg(not(test))]

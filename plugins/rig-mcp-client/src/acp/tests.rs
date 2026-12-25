@@ -30,12 +30,23 @@ use rig_harness::rig_core::providers::registry::ProviderId;
 use rig_harness_test_support::{calls, reply, scripted_models};
 use serde_json::{Value, json};
 
-use crate::AcpPlugin;
-use crate::router::{SessionCommand, lines};
+use super::AcpPlugin;
+use super::router::{SessionCommand, lines};
 
 mod flows;
 #[cfg(target_os = "linux")]
 mod lifecycle;
+
+#[test]
+fn acp_keeps_its_settings_name_and_adds_only_the_mcp_core() {
+    assert_eq!(AcpPlugin.name(), "rig_acp::AcpPlugin");
+    let mut app = App::new();
+    app.insert_resource(Settings::from_toml(""))
+        .add_plugins(AcpPlugin);
+    assert!(app.is_plugin_added::<crate::McpCorePlugin>());
+    assert!(!app.is_plugin_added::<crate::McpPlugin>());
+    assert!(!app.is_plugin_added::<crate::approval::McpApprovalPlugin>());
+}
 
 /// A model the test agent's catalog has and no key reaches.
 const UNREACHABLE: &str = "acp-unreachable/model";
@@ -124,9 +135,9 @@ fn agent() {
     }
     // libtest left its line about this test open on stdout.
     println!();
-    let session = std::env::args().any(|arg| arg == crate::session::FRONT);
+    let session = std::env::args().any(|arg| arg == super::session::FRONT);
     let command = match session {
-        true => crate::session::FRONT,
+        true => super::session::FRONT,
         false => "acp",
     };
     let script = |turns: Vec<Vec<_>>| Model::from_stream_turns(turns);
@@ -278,11 +289,11 @@ fn agent() {
     );
     let limit = std::env::var(LINE_LIMIT_BYTES).ok();
     if let Some(limit) = limit.and_then(|limit| limit.parse().ok()) {
-        app.insert_resource(crate::LineLimit(limit));
+        app.insert_resource(super::LineLimit(limit));
     }
     let grace = std::env::var(GRACE_MS).ok();
     if let Some(ms) = grace.and_then(|ms| ms.parse().ok()) {
-        app.insert_resource(crate::router::Grace(Duration::from_millis(ms)));
+        app.insert_resource(super::router::Grace(Duration::from_millis(ms)));
     }
     if !session {
         let program = std::env::current_exe().unwrap_or_default();
@@ -1196,7 +1207,7 @@ fn drive(
                     input,
                     output,
                     Writer::inline(std::io::sink(), std::io::sink()),
-                    crate::LINE_LIMIT,
+                    super::LINE_LIMIT,
                 )
                 .0,
                 async move |cx| {
@@ -1295,7 +1306,7 @@ fn an_option_after_acp_is_refused() {
         args,
         terminal: false,
     });
-    crate::router::install(&mut app);
+    super::router::install(&mut app);
     let refused = app
         .world()
         .get_resource::<rig_harness::host::launcher::Refused>();

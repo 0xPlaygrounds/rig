@@ -6,6 +6,10 @@ server's descriptions, schemas and annotations. They stay in sync with the
 server's list and go away when the server does. A server that is lost is
 connected again, waiting 1 s, then twice as long each time, up to a minute.
 
+The optional [`acp` feature](ACP.md) provides `rig_mcp_client::acp::AcpPlugin`
+for editors. Both protocols require a native target. The ACP and MCP plugins
+are enabled independently.
+
 ## Turning it on
 
 It is off by default. Turn it on with:
@@ -136,9 +140,8 @@ the approval plugin's `/mcp-approve`.
 
 ## Servers a client names
 
-A front for a client of rig's, such as `rig acp` for an editor
-([rig-acp](https://github.com/0xPlaygrounds/rig/tree/main/plugins/rig-acp)), hands rig the MCP servers the client names for the
-session, in code:
+A front for a client of rig's, such as [`rig acp`](ACP.md) for an editor,
+hands rig the MCP servers the client names for the session, in code:
 
 ```rust
 use rig_harness::prelude::*;

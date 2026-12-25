@@ -33,12 +33,12 @@ use rig_harness::rig_ecs::{Persist, StopTurnsOnExit, WriteLogs};
 use rig_harness::rig_memory::summarized_in_log;
 use rig_harness::run::RunStartSystems;
 use rig_harness::services::WorkDir;
-use rig_mcp_client::{AddMcpServer, ServerSpec};
 
 use rig_harness::rig_core::completion::message::{Message as Said, StopReason as Stop};
 
-use crate::router::GRACE;
-use crate::{Reply, translate};
+use super::router::GRACE;
+use super::{Reply, translate};
+use crate::{AddMcpServer, ServerSpec};
 
 #[cfg(test)]
 mod tests;
@@ -331,7 +331,7 @@ pub(crate) fn install(app: &mut App) {
         interrupted,
     );
     let (done, finished) = tokio::sync::oneshot::channel();
-    let limit = crate::LineLimit::of(app.world());
+    let limit = super::LineLimit::of(app.world());
     let served = runtime.spawn(serve(
         sender.clone(),
         wake.clone(),
@@ -555,7 +555,7 @@ async fn serve(
                     notes: (!notices).then(Vec::new),
                 };
                 post(Request::Init(client)).await?;
-                responder.respond(crate::initialized())
+                responder.respond(super::initialized())
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -607,7 +607,7 @@ async fn serve(
             agent_client_protocol::on_receive_request!(),
         )
         .connect_with(
-            crate::stdio::stdio(std::io::stdin(), writer.clone(), limit, "rig acp-session"),
+            super::stdio::stdio(std::io::stdin(), writer.clone(), limit, "rig acp-session"),
             async |cx: ConnectionTo<Client>| {
                 // The router left: it closed stdin, or stopped reading.
                 let mut done = done;
@@ -680,16 +680,16 @@ impl Requested<'_, '_> {
     fn prompt(&mut self, prompt: acp::PromptRequest, reply: Reply<acp::PromptResponse>) {
         if self.session.opening.is_some() || self.session.prompt.is_some() {
             let why = "the session is busy: one prompt runs at a time";
-            return reply.send(Err(crate::error(Error::invalid_request(), why)));
+            return reply.send(Err(super::error(Error::invalid_request(), why)));
         }
         let parts = match translate::prompt(&prompt.prompt) {
             Ok(parts) => parts,
             Err(why) => {
-                return reply.send(Err(crate::error(Error::invalid_params(), why.to_string())));
+                return reply.send(Err(super::error(Error::invalid_params(), why.to_string())));
             }
         };
         let Some(agent) = main_agent(&self.primary) else {
-            return reply.send(Err(crate::error(
+            return reply.send(Err(super::error(
                 Error::internal_error(),
                 "the session has no agent",
             )));
@@ -700,7 +700,7 @@ impl Requested<'_, '_> {
         let command = message.command().map(|line| line.split_whitespace().next());
         if command == Some(Some("quit")) {
             let why = "an editor's session ends when the editor closes it, not with /quit";
-            return reply.send(Err(crate::error(Error::invalid_request(), why)));
+            return reply.send(Err(super::error(Error::invalid_request(), why)));
         }
         let (connected, refused) = self.agents.get(agent).unwrap_or((false, None));
         if command.is_none() && !connected {
@@ -709,7 +709,7 @@ impl Requested<'_, '_> {
                  new session here",
                 |ModelRefused(why)| why.as_str(),
             );
-            return reply.send(Err(crate::error(Error::auth_required(), why.to_owned())));
+            return reply.send(Err(super::error(Error::auth_required(), why.to_owned())));
         }
         self.commands.spawn((message, ForAgent(agent), Prompted));
         self.session.prompt = Some(Pending {
@@ -748,7 +748,7 @@ impl Requested<'_, '_> {
         match refused {
             Some(why) => opening.answer(
                 &mut self.session,
-                Err(crate::error(Error::invalid_params(), why)),
+                Err(super::error(Error::invalid_params(), why)),
             ),
             None => self.session.opening = Some(opening),
         }
@@ -810,7 +810,7 @@ fn open(mut opened: Opened) {
         if let Some(opening) = opened.session.opening.take() {
             opening.answer(
                 &mut opened.session,
-                Err(crate::error(Error::invalid_params(), &why)),
+                Err(super::error(Error::invalid_params(), &why)),
             );
         }
         opened.commands.trigger(Exit(ExitReason::Refused(why)));
@@ -932,7 +932,7 @@ fn ended(
 fn stop_reason(ended: &TurnOutcome) -> Result<acp::StopReason, Error> {
     match ended {
         TurnOutcome::Stopped(stop) => Ok(stopped(stop.cause())),
-        TurnOutcome::Failed(why) => Err(crate::error(Error::internal_error(), why)),
+        TurnOutcome::Failed(why) => Err(super::error(Error::internal_error(), why)),
         TurnOutcome::Answered(Said::Assistant(reply)) if reply.stop == Some(Stop::Length) => {
             Ok(acp::StopReason::MaxTokens)
         }

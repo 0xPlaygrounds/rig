@@ -6,7 +6,7 @@ use futures::StreamExt;
 use rig_harness::host::pipes::{self, Stream, Writer};
 
 /// ACP lines read from `read`, this process's stdin, at most `limit` a line
-/// ([`crate::LINE_LIMIT`]), and written by `writer`, its stdout, which never
+/// ([`super::LINE_LIMIT`]), and written by `writer`, its stdout, which never
 /// waits. Lines are read whatever the writer's backlog, so a cancel or the
 /// end of the input always comes through; a peer that asks and never reads
 /// is gone once the backlog passes its limit ([`Writer::gone`]). A line past

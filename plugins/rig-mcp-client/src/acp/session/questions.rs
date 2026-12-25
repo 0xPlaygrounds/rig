@@ -12,7 +12,7 @@ use rig_harness::services::WorkDir;
 
 use super::output::Out;
 use super::{Request, Session};
-use crate::translate;
+use crate::acp::translate;
 
 #[cfg(test)]
 mod tests;

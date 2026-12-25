@@ -89,7 +89,7 @@ impl Options<'_, '_> {
         &mut self,
         change: &acp::SetSessionConfigOptionRequest,
     ) -> Result<Asked, Error> {
-        let invalid = |why: String| crate::error(Error::invalid_params(), why);
+        let invalid = |why: String| crate::acp::error(Error::invalid_params(), why);
         let agent = main_agent(&self.primary).ok_or_else(|| invalid("no agent".to_owned()))?;
         let (chosen, _, busy) = self
             .agents
@@ -204,10 +204,10 @@ pub(super) fn changed(
         };
         // A change not taken says its own refusal over an older one.
         let answer = match (took, refusals.get(agent), said) {
-            (false, _, Some(why)) => Err(crate::error(Error::invalid_params(), why)),
-            (_, Ok(ModelRefused(why)), _) => Err(crate::error(Error::invalid_params(), why)),
+            (false, _, Some(why)) => Err(crate::acp::error(Error::invalid_params(), why)),
+            (_, Ok(ModelRefused(why)), _) => Err(crate::acp::error(Error::invalid_params(), why)),
             (true, Err(_), _) => Ok(acp::SetSessionConfigOptionResponse::new(current.clone())),
-            (false, Err(_), None) => Err(crate::error(
+            (false, Err(_), None) => Err(crate::acp::error(
                 Error::invalid_params(),
                 "rig did not change it",
             )),

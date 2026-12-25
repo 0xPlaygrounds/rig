@@ -7,36 +7,24 @@
 //! ```no_run
 //! use rig_harness::prelude::*;
 //!
-//! App::new().add_plugins(rig_acp::AcpPlugin);
+//! App::new().add_plugins(rig_mcp_client::acp::AcpPlugin);
 //! ```
 
-#[cfg(target_family = "wasm")]
-compile_error!("rig-acp runs sessions as processes: it needs a native target");
-
-#[cfg(not(target_family = "wasm"))]
 mod reply;
-#[cfg(not(target_family = "wasm"))]
 mod router;
-#[cfg(not(target_family = "wasm"))]
 mod session;
-#[cfg(not(target_family = "wasm"))]
 mod stdio;
-#[cfg(not(target_family = "wasm"))]
 mod translate;
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(test)]
 mod tests;
 
-#[cfg(not(target_family = "wasm"))]
 use reply::{Reply, error, initialized};
-#[cfg(not(target_family = "wasm"))]
 use rig_basics::models::FirstPickPlugin;
-#[cfg(not(target_family = "wasm"))]
 use rig_harness::prelude::*;
-#[cfg(not(target_family = "wasm"))]
 use rig_harness::run::RunPlugin;
-#[cfg(not(target_family = "wasm"))]
-use rig_mcp_client::McpCorePlugin;
+
+use crate::McpCorePlugin;
 
 /// The most bytes of one ACP line, read by the router from the client and
 /// from each session's process, and by a session's process from the
@@ -46,11 +34,9 @@ pub const LINE_LIMIT: usize = 64 * 1024 * 1024;
 
 /// The line limit the router and a session read with, [`LINE_LIMIT`]
 /// unless the app inserted another, as the tests do.
-#[cfg(not(target_family = "wasm"))]
 #[derive(Resource, Clone, Copy, Debug)]
 pub(crate) struct LineLimit(pub(crate) usize);
 
-#[cfg(not(target_family = "wasm"))]
 impl LineLimit {
     /// The app's line limit.
     fn of(world: &World) -> usize {
@@ -60,14 +46,16 @@ impl LineLimit {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// `rig acp`: ACP v1 on stdin and stdout, each session in a process of
 /// its own (`rig acp-session`).
 #[derive(Default)]
 pub struct AcpPlugin;
 
-#[cfg(not(target_family = "wasm"))]
 impl Plugin for AcpPlugin {
+    fn name(&self) -> &str {
+        "rig_acp::AcpPlugin"
+    }
+
     fn build(&self, app: &mut App) {
         app.ensure_plugin(McpCorePlugin);
         app.ensure_plugin(RunPlugin);
@@ -77,8 +65,8 @@ impl Plugin for AcpPlugin {
             "",
             "Serve the Agent Client Protocol (ACP) on stdin and stdout, for an editor",
         ))
-        .add_front(Front::new(crate::session::FRONT).on_command(
-            crate::session::FRONT,
+        .add_front(Front::new(session::FRONT).on_command(
+            session::FRONT,
             "",
             "Run one ACP session; rig acp starts it",
         ));
@@ -86,9 +74,9 @@ impl Plugin for AcpPlugin {
 
     fn finish(&self, app: &mut App) {
         if app.runs_front("acp") {
-            crate::router::install(app);
-        } else if app.runs_front(crate::session::FRONT) {
-            crate::session::install(app);
+            router::install(app);
+        } else if app.runs_front(session::FRONT) {
+            session::install(app);
         }
     }
 }

@@ -8,7 +8,7 @@ use rig_harness::prelude::*;
 use rig_harness::services::WorkDir;
 
 use super::{Session, questions};
-use crate::translate;
+use crate::acp::translate;
 
 /// Where reading the streamed deltas got to.
 #[derive(Resource, Default)]

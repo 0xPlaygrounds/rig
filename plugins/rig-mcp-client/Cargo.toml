@@ -5,21 +5,44 @@ edition.workspace = true
 rust-version.workspace = true
 license = "MIT"
 readme = "README.md"
-description = "MCP servers' tools for the Rig coding agent: stdio and streamable HTTP servers from mcp.json, project servers only once approved, and /mcp."
+description = "MCP server tools over stdio and streamable HTTP for the Rig coding agent, with optional ACP support for editors."
 repository = "https://github.com/0xPlaygrounds/rig"
 
 [lints]
 workspace = true
 
-[dependencies]
+[package.metadata.docs.rs]
+features = ["acp"]
+
+[features]
+default = []
+acp = [
+    "dep:agent-client-protocol",
+    "dep:base64",
+    "dep:chrono",
+    "dep:futures",
+    "dep:rig-basics",
+    "dep:thiserror",
+    "tokio/io-util",
+    "tokio/macros",
+    "tokio/sync",
+]
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+agent-client-protocol = { version = "3.6", features = ["stdio"], optional = true }
 # A server's events, as a stream its entity reads.
 async-channel = { workspace = true }
+base64 = { workspace = true, optional = true }
 bevy_ecs = { workspace = true }
 # Named by Bevy's derives.
 bevy_reflect = { workspace = true }
 bevy_tasks = { workspace = true }
+# A session's `updatedAt`, as RFC 3339.
+chrono = { workspace = true, features = ["std"], optional = true }
+futures = { workspace = true, optional = true }
 # A streamable HTTP server's headers.
 http = { workspace = true }
+rig-basics = { path = "../rig-basics", version = "0.48.0-rc.3", default-features = false, optional = true }
 rig-core = { workspace = true }
 rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.3" }
 rig-rmcp = { workspace = true }
@@ -29,9 +52,10 @@ serde = { workspace = true, features = ["derive"] }
 serde_path_to_error = { workspace = true }
 # `preserve_order`: an mcp.json keeps its keys' order when /mcp writes it.
 serde_json = { workspace = true, features = ["preserve_order"] }
+thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "process", "time"] }
 
-[dev-dependencies]
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 # The streamable HTTP server the loopback test serves.
 axum = { workspace = true }
 # The headless run its tests drive.

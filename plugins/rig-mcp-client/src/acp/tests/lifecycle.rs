@@ -460,7 +460,7 @@ fn startup_signal_exits_with_signal_code() {
     let exe = std::env::current_exe().unwrap_or_default();
     let mut args = libtest("agent");
     args.push("--".into());
-    args.push(crate::session::FRONT.into());
+    args.push(crate::acp::session::FRONT.into());
     let session = rig_harness::harness_protocol::SessionId::generate();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -489,7 +489,7 @@ fn startup_signal_exits_with_signal_code() {
             stdin,
             stdout,
             Writer::inline(std::io::sink(), std::io::sink()),
-            crate::LINE_LIMIT,
+            crate::acp::LINE_LIMIT,
         );
         let status = Arc::new(Mutex::new(None));
         let recorded = status.clone();

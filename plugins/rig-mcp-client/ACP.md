@@ -1,13 +1,17 @@
-# rig-acp
+# Rig for editors
 
-`rig_acp::AcpPlugin` adds `rig acp`, which serves the
+`rig acp` serves the
 [Agent Client Protocol](https://agentclientprotocol.com) (ACP) on stdin and
 stdout. An ACP client, such as an editor, then uses rig: its models with
 your sign-in, its tools and plugins, its sessions and its slash commands.
 
 ## Turning it on
 
-It is off by default. Turn it on, and the next start builds it:
+In Rust, enable the `acp` feature of `rig-mcp-client` and add
+`rig_mcp_client::acp::AcpPlugin`. It requires a native target.
+
+In rig settings, the plugin name is `rig_acp::AcpPlugin`. It is off by
+default. Turn it on, and the next start builds it:
 
 ```sh
 rig plugin enable rig_acp::AcpPlugin
@@ -23,7 +27,7 @@ the client does not wait.
 A client starts the agent as a command: the absolute path of `rig`
 (`which rig`) with the argument `acp`. Add `RIG_HOME=/path/to/home` to its
 environment to use another rig home. The clients rig was run with are in
-[INTEROP.md](../rig-mcp-client/INTEROP.md).
+[INTEROP.md](INTEROP.md).
 
 ## What it does
 
@@ -71,8 +75,8 @@ to use a new one.
   session instead of `/quit`), and `/fork` and `/agents`, which switch the
   session to another agent; typed anyway, they work when their plugin is
   on, and the editor follows the top-level agent of the one shown. With
-  rig-acp on, `/mcp` is in every rig run,
-  the terminal view's too, as rig-acp brings rig-mcp-client's core: it lists
+  ACP on, `/mcp` is in every rig run, the terminal view's too, as ACP
+  adds [`McpCorePlugin`](README.md#servers-a-client-names): it lists
   an editor's servers, and the files' ones only with `McpPlugin` on.
 - **MCP servers:** those the editor names for a session (stdio, and
   streamable HTTP with its headers) connect through rig-mcp-client for that
