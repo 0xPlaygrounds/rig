@@ -27,7 +27,8 @@ use tokio::sync::mpsc;
 
 use crate::harness::{Vendor, run_cli_probe};
 use crate::rpc;
-use crate::session::{Bridge, Dir, VendorStats};
+use crate::saved::SessionDir;
+use crate::session::{Bridge, VendorStats};
 
 #[cfg(test)]
 mod tests;
@@ -477,7 +478,7 @@ pub(crate) fn parse_claude_usage(msg: &Value) -> String {
 
 /// Queries Codex's official `codex app-server` `account/rateLimits/read` RPC.
 fn probe_codex_usage(processes: &Processes, program: &Path, scratch_root: &Path) -> String {
-    let Ok(dir) = Dir::create(scratch_root) else {
+    let Ok(dir) = SessionDir::create(scratch_root) else {
         return "unavailable (could not create probe dir)".to_owned();
     };
     let _ = crate::harness::link_auth(crate::codex::signed_in(), &dir.path().join("auth.json"));

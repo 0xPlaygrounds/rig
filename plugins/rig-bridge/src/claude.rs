@@ -94,7 +94,7 @@ pub(crate) fn discover_models(
     scratch_root: &Path,
     timeout: Duration,
 ) -> Vec<Listed> {
-    let Ok(dir) = crate::session::Dir::create(scratch_root) else {
+    let Ok(dir) = crate::saved::SessionDir::create(scratch_root) else {
         return Vec::new();
     };
     let mut command = processes.launcher().command(program);

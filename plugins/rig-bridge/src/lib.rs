@@ -78,7 +78,7 @@ mod plugin {
     use crate::acp::Acp;
     use crate::commands::{BridgeHandle, HarnessEntry};
     use crate::harness::{Harness, Listed, Vendor, listed_reasoning, run_cli_probe};
-    use crate::session::{Bridge, Model, reap_stale_dirs};
+    use crate::session::{Bridge, Model};
 
     /// How long a program has to list its models as the agent starts.
     const LISTING: Duration = Duration::from_secs(5);
@@ -139,7 +139,7 @@ mod plugin {
                     .map(|root| root.0.clone());
                 let home = RigHome::of(world);
                 let scratch_root = home.root().join("run").join("bridge");
-                reap_stale_dirs(&scratch_root);
+                crate::saved::reap(&scratch_root);
                 let _ = std::fs::create_dir_all(&scratch_root);
                 // Where each conversation's directory is kept.
                 let kept_root = home.root().join("bridge");

@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::acp::{Agent, Opening, SERVER, effort_option, set_effort_request};
 use crate::harness::{Listed, effort_wire, listed_reasoning, parse_reasoning_levels};
 use crate::rpc;
-use crate::session::Dir;
+use crate::saved::SessionDir;
 
 #[cfg(test)]
 mod tests;
@@ -206,7 +206,7 @@ pub(crate) fn discover_models(
     scratch_root: &Path,
     timeout: Duration,
 ) -> Vec<Listed> {
-    let Ok(dir) = Dir::create(scratch_root) else {
+    let Ok(dir) = SessionDir::create(scratch_root) else {
         return Vec::new();
     };
     let copilot_home = dir.path().join("copilot");
