@@ -87,11 +87,12 @@ fn guards(world: &World, ask: Entity) -> bool {
 /// Whether a command gives leave that a guarded question would ask for.
 fn gives_leave(line: &str) -> bool {
     let mut words = line.split_whitespace();
-    match (words.next(), words.next()) {
-        (Some("grant" | "mcp-approve"), _) | (Some("mcp"), Some("approve")) => true,
-        (Some("companion"), Some("background" | "drive" | "mode")) => true,
-        _ => false,
-    }
+    matches!(
+        (words.next(), words.next()),
+        (Some("grant" | "mcp-approve"), _)
+            | (Some("mcp"), Some("approve"))
+            | (Some("companion"), Some("background" | "drive" | "mode"))
+    )
 }
 
 fn command_refusal(guard: &mut Guard, line: &str) -> Option<String> {

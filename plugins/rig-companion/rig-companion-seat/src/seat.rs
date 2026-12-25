@@ -267,6 +267,9 @@ impl Ctl {
                 self.quit.get_or_insert(1);
             }
         }
+        if self.wl.take_talk() {
+            self.out.send(&SeatEvent::Talk);
+        }
     }
 
     /// A person touched the machine: only Drive competes with them for it.
@@ -758,7 +761,7 @@ impl Seat {
             let instance = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").unwrap_or_default();
             match Hyprland::connect(&config.runtime, &instance) {
                 Ok(hyprland) => {
-                    shortcut = wl.register_stop() && stop_is_bound(&hyprland);
+                    shortcut = wl.register_shortcuts() && stop_is_bound(&hyprland);
                     if !shortcut {
                         eprintln!(
                             "rig-companion-seat: nothing presses the stop shortcut; add a \

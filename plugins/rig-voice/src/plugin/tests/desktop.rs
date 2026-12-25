@@ -84,3 +84,29 @@ fn a_desktop_task_goes_to_the_operator_and_its_end_is_told() -> Result<(), Strin
     run_until(&mut app, &wakes, told);
     Ok(())
 }
+
+/// The shortcut outside the terminal opens and closes the microphone, and others are told whether
+/// it is open and how loud the person is.
+#[test]
+fn the_microphone_is_opened_from_outside_and_its_state_is_told() {
+    let (mut app, _wakes) = session(&MemoryStore::default(), true);
+    app.init_resource::<VoiceWanted>()
+        .init_resource::<Voice>()
+        .add_message::<VoiceAsk>()
+        .add_systems(Update, (asked, state).chain());
+    for open in [true, false] {
+        app.world_mut().write_message(VoiceAsk::Toggle);
+        app.update();
+        assert_eq!(app.world().resource::<VoiceWanted>().open, open);
+    }
+    app.world_mut().resource_mut::<Voice>().level = 3;
+    app.update();
+    let heard = Voice {
+        open: true,
+        level: 3,
+    };
+    assert_eq!(*app.world().resource::<Voice>(), heard);
+    app.world_mut().resource_mut::<Live>().phase = Phase::Off;
+    app.update();
+    assert_eq!(*app.world().resource::<Voice>(), Voice::default());
+}

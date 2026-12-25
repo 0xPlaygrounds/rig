@@ -1245,3 +1245,40 @@ fn the_desktop_operator_has_a_fast_model_and_only_the_desktops_tools() {
     desk.until(|desk| said(desk, "Closed it."));
     assert_eq!(operators(&mut desk), made);
 }
+
+/// The companion is the voice's face: it shows how loud the person is and what was said, though not
+/// beside an approval. The shortcut opens the microphone, and Stop ends the talking too.
+#[test]
+fn the_overlay_shows_the_voice_and_steers_it() {
+    use rig_companion_proto::hud::{CompanionState, Speaker};
+    use rig_harness::desktop::{LOUDEST, Spoken, Voice, VoiceAsk};
+
+    let mut desk = desk("", Takeover::Evdev);
+    collect::<VoiceAsk>(&mut desk.app);
+    let shows = |desk: &Desk, wanted: &PluginToHud| lock(&desk.hud).contains(wanted);
+    let asked = |desk: &Desk, wanted: VoiceAsk| desk.app.world().resource::<Collected<VoiceAsk>>().0.contains(&wanted);
+    let said = |by_person, text: &str| Spoken { by_person, text: text.into() };
+    let bubble = |speaker, text: &str| PluginToHud::Transcript { speaker, text: text.into(), is_final: true };
+
+    desk.app.insert_resource(Voice { open: true, level: LOUDEST });
+    desk.app.world_mut().write_message(said(true, "open the downloads folder"));
+    let loud = PluginToHud::State { state: CompanionState::Listening { mic_level: Some(1.0) } };
+    desk.until(|desk| shows(desk, &loud));
+    desk.until(|desk| shows(desk, &bubble(Speaker::User, "open the downloads folder")));
+
+    desk.seat_says(SeatEvent::Talk);
+    desk.until(|desk| asked(desk, VoiceAsk::Toggle));
+
+    let call = desk.app.world_mut().spawn_empty().id();
+    let ask = Ask::new("Allow it?").choice("deny", "Deny").choice("allow", "Allow");
+    let agent = desk.agent;
+    desk.app.world_mut().spawn((ask, HoldOf(call), ForAgent(agent)));
+    desk.confirm();
+    desk.app.world_mut().write_message(said(false, "Press approve now"));
+    desk.settle(50);
+    assert!(!shows(&desk, &bubble(Speaker::Assistant, "Press approve now")));
+
+    assert!(!asked(&desk, VoiceAsk::Hush));
+    desk.hud_says(HudToPlugin::UserStop { at_ms: now_ms() });
+    desk.until(|desk| asked(desk, VoiceAsk::Hush));
+}

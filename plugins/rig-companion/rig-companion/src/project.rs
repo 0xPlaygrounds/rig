@@ -1,7 +1,8 @@
 //! What the agents are doing, as the overlay shows it.
 
 use bevy_ecs::prelude::*;
-use rig_companion_proto::hud::{AgentPip, CompanionState, Mode, PipState, PluginToHud};
+use rig_companion_proto::hud::{AgentPip, CompanionState, Mode, PipState, PluginToHud, Speaker};
+use rig_harness::desktop::{DesktopOperator, LOUDEST, Spoken, Voice};
 use rig_harness::prelude::*;
 use rig_harness::roster::Seats;
 
@@ -77,20 +78,14 @@ pub(crate) fn turn_ended(
     }
 }
 
-/// Whether rig-voice shows its microphone open. Its state is private; its status item is not.
-#[cfg(feature = "tui")]
-fn listening(world: &World) -> bool {
-    world.get_resource::<rig_tui::AppStatus>().is_some_and(|status| {
-        status
-            .0
-            .iter()
-            .any(|item| item.name == "voice" && item.text.starts_with('●'))
-    })
-}
-
-#[cfg(not(feature = "tui"))]
-fn listening(_: &World) -> bool {
-    false
+/// Shows what was said aloud beside the companion.
+pub(crate) fn speak(host: Res<Host>, mut spoken: MessageReader<Spoken>) {
+    for Spoken { by_person, text } in spoken.read() {
+        let speaker = if *by_person { Speaker::User } else { Speaker::Assistant };
+        let text = plain(text).chars().take(400).collect();
+        // Not beside an approval.
+        host.hud().draw(PluginToHud::Transcript { speaker, text, is_final: true }).ok();
+    }
 }
 
 /// Tells the overlay what changed: every agent, numbered as the user numbers them, and what the
@@ -118,6 +113,8 @@ pub(crate) fn project(
     if !host.hud().is_up() {
         return;
     }
+    let operator = world.query_filtered::<Entity, With<DesktopOperator>>().iter(world).next();
+    let voice = world.get_resource::<Voice>().copied().unwrap_or_default();
     let waiting: Vec<Option<Entity>> = asks.iter(world).map(|of| of.map(|of| of.0)).collect();
     let running: Vec<(Entity, String)> = calls
         .iter(world)
@@ -146,9 +143,12 @@ pub(crate) fn project(
         })
         .collect();
     rows.sort_by(|a, b| a.0.cmp(&b.0));
-    let active = rows
-        .iter()
-        .position(|(_, entity, ..)| Some(*entity) == shown)
+    // The desktop operator while it is at work, for the companion is its face; else the agent the
+    // person looks at.
+    let at = |agent: Option<Entity>| rows.iter().position(|(_, entity, ..)| Some(*entity) == agent);
+    let active = at(operator)
+        .filter(|at| rows.get(*at).is_some_and(|(.., pip, _)| matches!(pip.state, PipState::Working | PipState::Waiting)))
+        .or_else(|| at(shown))
         .unwrap_or(0);
     if let Some((.., pip, _)) = rows.get_mut(active) {
         pip.active = true;
@@ -165,7 +165,9 @@ pub(crate) fn project(
                     agent_id: pip.id.clone(),
                 },
                 (PipState::Working, None, _) => CompanionState::Thinking,
-                _ if listening(world) => CompanionState::Listening { mic_level: None },
+                _ if voice.open => CompanionState::Listening {
+                    mic_level: Some(f32::from(voice.level) / f32::from(LOUDEST)),
+                },
                 (_, _, Some(LastTurn::Failed(msg))) => CompanionState::Error { msg: msg.clone() },
                 (_, _, Some(LastTurn::Done(summary))) => CompanionState::Done { summary: summary.clone() },
                 _ => CompanionState::Idle,

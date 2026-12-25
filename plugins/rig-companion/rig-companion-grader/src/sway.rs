@@ -25,7 +25,19 @@ pub struct HeadlessSway {
 }
 
 impl HeadlessSway {
+    /// Starts one, again if it crashed before it was up: that says nothing of what is tested.
     pub fn start(tag: &str) -> Result<Self, String> {
+        let mut tried = Self::start_once(tag);
+        for _ in 0..2 {
+            if !tried.as_ref().is_err_and(|why| why.contains("exited early")) {
+                break;
+            }
+            tried = Self::start_once(tag);
+        }
+        tried
+    }
+
+    fn start_once(tag: &str) -> Result<Self, String> {
         let pid = std::process::id();
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

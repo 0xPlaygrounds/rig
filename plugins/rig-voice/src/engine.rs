@@ -10,6 +10,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use futures::future::{Either, select};
+use rig_harness::desktop::LOUDEST;
 use rig_harness::rig_core::completion::ToolDefinition;
 use rig_harness::rig_core::http_client::{NoBody, Request};
 use rig_harness::rig_core::link::socket::Sockets;
@@ -145,6 +146,8 @@ pub enum Up {
     /// Check an unsupported spoken action against the current roster.
     ClaimCheck(String),
     Call { id: u64, name: String, arguments: String },
+    /// How loud the person is now, in steps, told when it changes.
+    Level(u8),
     /// Cumulative usage, as the provider reports it.
     Usage(String),
     /// The provider refused something; the session goes on.
@@ -165,6 +168,8 @@ pub enum Down {
     Note(String),
     /// Discard this note if its question closes before the line goes quiet.
     Reminder { text: String, open: std::sync::Weak<()> },
+    /// Stop playing what is being said.
+    Hush,
     Stop,
 }
 
@@ -484,6 +489,13 @@ fn loudness(frame: &[i16]) -> u32 {
     (sum / frame.len().max(1) as f64).sqrt() as u32
 }
 
+/// A loudness as a level to show, from 0 to [`LOUDEST`]: each step is
+/// twice as loud.
+fn step(loudness: u32) -> u8 {
+    let doublings = loudness.max(1).ilog2().saturating_sub(7);
+    u8::try_from(doublings).unwrap_or(u8::MAX).min(LOUDEST)
+}
+
 /// Only direct, first-person or subjectless confirmations, not recaps or status.
 fn claims_action(text: &str) -> bool {
     static CLAIM: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
@@ -653,6 +665,7 @@ where
     let (mut notes, mut replying, mut settled_at) = (VecDeque::new(), false, Duration::ZERO);
     let mut burst = Burst::default();
     let mut speaking = false;
+    let mut told_level = (0, Duration::ZERO);
     let connect_by = Duration::from_secs(20);
     loop {
         let turned = {
@@ -685,6 +698,7 @@ where
                     }
                     Ok(Down::Note(note)) => notes.push_back((note, None)),
                     Ok(Down::Reminder { text, open }) => notes.push_back((text, Some(open))),
+                    Ok(Down::Hush) => io.hush(),
                     Ok(Down::Stop) | Err(TryRecvError::Disconnected) => {
                         if !stopping {
                             stopping = true;
@@ -731,6 +745,12 @@ where
             let open = !echo && (speaking || loud_at.is_some_and(|at| now < at + HANG));
             let loud = loudness(&samples);
             levels.note(loud, open);
+            // Each wakes the app, so few of them.
+            let level = if open { step(loud) } else { 0 };
+            if level != told_level.0 && now >= told_level.1 + Duration::from_millis(200) {
+                told_level = (level, now);
+                tell(Up::Level(level));
+            }
             if traced != (open, echo) {
                 traced = (open, echo);
                 trace.record("gate", json!({"open": open, "echo": echo, "loudness": loud, "gate": config.gate}));

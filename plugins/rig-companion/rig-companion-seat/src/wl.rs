@@ -147,6 +147,7 @@ struct State {
     screencopy: Option<zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1>,
     shortcuts: Option<hyprland_global_shortcuts_manager_v1::HyprlandGlobalShortcutsManagerV1>,
     pressed: Vec<u64>,
+    talk: bool,
     capture: Capture,
     synced: u32,
 }
@@ -239,17 +240,21 @@ impl Dispatch<wl_callback::WlCallback, u32> for State {
     }
 }
 
-impl Dispatch<hyprland_global_shortcut_v1::HyprlandGlobalShortcutV1, ()> for State {
+/// The data of a shortcut says whether it is the one to talk; the other stops.
+impl Dispatch<hyprland_global_shortcut_v1::HyprlandGlobalShortcutV1, bool> for State {
     fn event(
         state: &mut Self,
         _: &hyprland_global_shortcut_v1::HyprlandGlobalShortcutV1,
         event: hyprland_global_shortcut_v1::Event,
-        (): &(),
+        talk: &bool,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let hyprland_global_shortcut_v1::Event::Pressed { .. } = event {
-            state.pressed.push(crate::now_ms());
+            match talk {
+                true => state.talk = true,
+                false => state.pressed.push(crate::now_ms()),
+            }
         }
     }
 }
@@ -373,8 +378,8 @@ impl Engine {
         .find_map(|(missing, name)| missing.then_some(name))
     }
 
-    /// Registers the stop shortcut; whether the compositor offers them.
-    pub fn register_stop(&mut self) -> bool {
+    /// Registers the shortcuts; whether the compositor offers them.
+    pub fn register_shortcuts(&mut self) -> bool {
         let Some(manager) = &self.state.shortcuts else {
             return false;
         };
@@ -384,7 +389,15 @@ impl Engine {
             "Stop the companion (press twice)".to_owned(),
             "Escape".to_owned(),
             &self.qh,
-            (),
+            false,
+        );
+        manager.register_shortcut(
+            "talk".to_owned(),
+            "rig-companion".to_owned(),
+            "Open or close the microphone".to_owned(),
+            "Super+Space".to_owned(),
+            &self.qh,
+            true,
         );
         self.conn.flush().is_ok()
     }
@@ -394,9 +407,14 @@ impl Engine {
         self.conn.as_fd().as_raw_fd()
     }
 
-    /// Whether [`pump`](Self::pump) has stop presses to report already.
+    /// Whether the shortcut to talk was pressed since this was last asked.
+    pub fn take_talk(&mut self) -> bool {
+        std::mem::take(&mut self.state.talk)
+    }
+
+    /// Whether presses arrived that nobody took yet.
     pub fn has_presses(&self) -> bool {
-        !self.state.pressed.is_empty()
+        self.state.talk || !self.state.pressed.is_empty()
     }
 
     /// Handles what arrived, without waiting; the stop shortcut's presses since.

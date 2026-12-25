@@ -65,6 +65,8 @@ pub enum SeatEvent {
         source: TakeoverSource,
     },
     HeldUnknown,
+    /// The person pressed the shortcut that opens or closes the microphone.
+    Talk,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

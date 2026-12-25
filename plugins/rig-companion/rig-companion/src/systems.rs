@@ -8,6 +8,7 @@ use bevy_ecs::prelude::*;
 use rig_basics::approval::{ApprovalPlugin, Approved, NeedsApproval};
 use rig_companion_proto::hud::{DecisionSource, HudToPlugin, Mode};
 use rig_companion_proto::seat::{DisarmReason, PhysicalKind, SeatEvent, Takeover, TakeoverSource};
+use rig_harness::desktop::{DesktopOperator, Spoken, VoiceAsk};
 use rig_harness::prelude::*;
 use rig_harness::rig_core::conversation::Conversation as History;
 use rig_harness::rig_core::message::{Message as ChatMessage, ToolResultContent};
@@ -148,7 +149,9 @@ pub(crate) fn finish(app: &mut App) {
     let host = Host::new(launch, crate::host::nonce(), wake);
     world.insert_resource(CloseOnDrop(host.clone()));
     world.insert_resource(host);
-    app.add_observer(confirm::disarm_for_question)
+    app.add_message::<Spoken>()
+        .add_message::<VoiceAsk>()
+        .add_observer(confirm::disarm_for_question)
         .add_observer(project::turn_ended)
         .add_observer(idle)
         .add_systems(Startup, (restore_mode, |host: Res<Host>| host.start()))
@@ -156,7 +159,7 @@ pub(crate) fn finish(app: &mut App) {
             Update,
             follow.before(rig_harness::rig_ecs::stage::AgentLoop),
         )
-        .add_systems(PostUpdate, (confirm::present, project::project).chain())
+        .add_systems(PostUpdate, (confirm::present, project::project, project::speak).chain())
         .add_systems(
             Last,
             (|host: Res<Host>| host.close())
@@ -336,14 +339,17 @@ pub fn elide_screenshots(history: &mut History, keep: usize) {
     }
 }
 
-/// Stops the agent `shown`, the one that drives and any that acts on the desktop.
+/// Stops the agent `shown` and with it the desktop operator, the one that drives and any that acts
+/// on the desktop.
 fn stop_agents(
     companion: &Companion,
     shown: Option<Entity>,
+    operators: &Query<Entity, With<DesktopOperator>>,
     acting: &Query<(&ForAgent, &ToolRequest), (ToolCalls, Without<Settled>)>,
     commands: &mut Commands,
 ) {
     let mut agents: Vec<Entity> = shown.into_iter().chain(companion.driver()).collect();
+    agents.extend(operators.iter().filter(|_| shown.is_some()));
     agents.extend(
         acting
             .iter()
@@ -363,6 +369,7 @@ fn follow(
     shown_agent: Option<Res<ShownAgent>>,
     main: MainAgentQuery,
     turns: Query<(), With<ActiveTurn>>,
+    operators: Query<Entity, With<DesktopOperator>>,
     acting: Query<(&ForAgent, &ToolRequest), (ToolCalls, Without<Settled>)>,
     memory: Res<Memory>,
     mut questions: Query<
@@ -373,7 +380,7 @@ fn follow(
     mut saved: ResMut<SavedMode>,
     mut confirm: ResMut<Confirm>,
     mut shown: ResMut<Shown>,
-    mut notices: MessageWriter<Notice>,
+    (mut notices, mut voice): (MessageWriter<Notice>, MessageWriter<VoiceAsk>),
     mut commands: Commands,
 ) {
     let looked_at = shown_agent
@@ -397,7 +404,8 @@ fn follow(
             }
             HostEvent::Hud(HudToPlugin::UserStop { .. }) => {
                 host.seat().heard_stop();
-                stop_agents(&companion, looked_at, &acting, &mut commands);
+                stop_agents(&companion, looked_at, &operators, &acting, &mut commands);
+                voice.write(VoiceAsk::Hush);
                 companion.stop(DisarmReason::UserStop, Some(&host), &mut saved);
             }
             HostEvent::Hud(HudToPlugin::UserTogglePause { .. }) => {
@@ -436,7 +444,7 @@ fn follow(
                 let driving_turn = companion.driver().is_some_and(|agent| turns.contains(agent));
                 if companion.mode() == Mode::Drive && driving_turn && !confirm.is_open() {
                     host.seat().heard_stop();
-                    stop_agents(&companion, None, &acting, &mut commands);
+                    stop_agents(&companion, None, &operators, &acting, &mut commands);
                     if companion.stop(DisarmReason::Takeover, Some(&host), &mut saved) {
                         notices.write(Notice::warn(
                             None,
@@ -450,7 +458,10 @@ fn follow(
                 // Touching the machine stops whoever acts on it; Escape twice is a Stop, and
                 // stops the agent the person looks at too.
                 let looked_at = looked_at.filter(|_| source == TakeoverSource::EscapeDouble);
-                stop_agents(&companion, looked_at, &acting, &mut commands);
+                stop_agents(&companion, looked_at, &operators, &acting, &mut commands);
+                if source == TakeoverSource::EscapeDouble {
+                    voice.write(VoiceAsk::Hush);
+                }
                 if companion.stop(DisarmReason::Takeover, Some(&host), &mut saved) {
                     notices.write(Notice::warn(None, "You took over: the companion is back in guide mode."));
                 }
@@ -460,6 +471,9 @@ fn follow(
                     None,
                     "The desktop seat lost track of a key or button it held and ended. Tap Shift, Ctrl, Alt and Super if input behaves oddly.",
                 ));
+            }
+            HostEvent::Seat(SeatEvent::Talk) => {
+                voice.write(VoiceAsk::Toggle);
             }
             HostEvent::Seat(_) => {}
             HostEvent::SeatGone(why) => {
@@ -501,6 +515,7 @@ fn command(
     In(args): In<CommandArgs>,
     host: Option<Res<Host>>,
     settings: Res<CompanionSettings>,
+    operators: Query<Entity, With<DesktopOperator>>,
     acting: Query<(&ForAgent, &ToolRequest), (ToolCalls, Without<Settled>)>,
     mut companion: ResMut<Companion>,
     mut saved: ResMut<SavedMode>,
@@ -522,7 +537,7 @@ fn command(
             if let Some(host) = host {
                 host.seat().disarm(DisarmReason::UserStop);
             }
-            stop_agents(&companion, Some(agent), &acting, &mut commands);
+            stop_agents(&companion, Some(agent), &operators, &acting, &mut commands);
             companion.stop(DisarmReason::UserStop, host, &mut saved);
             Notice::info(agent, companion.describe())
         }

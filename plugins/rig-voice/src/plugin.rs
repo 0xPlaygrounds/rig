@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use rig_harness::desktop::DesktopOperator;
+use rig_harness::desktop::{DesktopOperator, Spoken, Voice, VoiceAsk};
 use rig_harness::prelude::*;
 use rig_harness::rig_ecs::session_log::ReflectSaved;
 use rig_tui::{
@@ -275,10 +275,13 @@ impl Plugin for VoicePlugin {
                 "Voice settings for this session: alone it lists them; NAME VALUE sets one (echo_cancel, barge_in, mute, gate)",
                 voice_config,
             )
+            .init_resource::<Voice>()
+            .add_message::<Spoken>()
+            .add_message::<VoiceAsk>()
             .add_systems(Startup, log::spawn_panel)
             .add_systems(
                 Update,
-                (log::follow_session, reconcile, pump, tell_changes)
+                (log::follow_session, asked, reconcile, pump, state, tell_changes)
                     .chain()
                     .after(CurrentAgentSystems)
                     .before(rig_tui::ChoiceSystems),
@@ -484,6 +487,24 @@ fn refuse(world: &mut World, agent: Option<Entity>, why: String) {
     world.write_message(notice);
 }
 
+/// Does what the person asked of the voice from outside the terminal.
+fn asked(mut asks: MessageReader<VoiceAsk>, mut wanted: ResMut<VoiceWanted>, live: Res<Live>) {
+    for ask in asks.read() {
+        match (ask, live.session.as_ref().map(|(_, handle)| handle.lock())) {
+            (VoiceAsk::Toggle, _) => wanted.open = !wanted.open,
+            (VoiceAsk::Hush, Some(Ok(handle))) => handle.send(Down::Hush),
+            (VoiceAsk::Hush, _) => {}
+        }
+    }
+}
+
+/// Says for others whether the microphone is open.
+fn state(live: Res<Live>, mut voice: ResMut<Voice>) {
+    let open = live.phase == Phase::Listening;
+    let level = if open { voice.level } else { 0 };
+    voice.set_if_neq(Voice { open, level });
+}
+
 /// Takes what the session tells: logs what was heard and said, and does
 /// the model's tool calls.
 fn pump(world: &mut World) {
@@ -513,6 +534,7 @@ fn pump(world: &mut World) {
                     .trace
                     .record("heard", serde_json::json!({"text": text}));
                 world.resource_mut::<Guard>().heard();
+                world.write_message(Spoken { by_person: true, text: text.clone() });
                 world.resource_mut::<VoiceLog>().push(Kind::Heard, text);
             }
             Up::Said(text) => {
@@ -521,6 +543,7 @@ fn pump(world: &mut World) {
                     .trace
                     .record("said", serde_json::json!({"text": text}));
                 world.resource_mut::<Guard>().said(&text);
+                world.write_message(Spoken { by_person: false, text: text.clone() });
                 world.resource_mut::<VoiceLog>().push(Kind::Said, text);
             }
             Up::ClaimCheck(text) => {
@@ -538,6 +561,11 @@ fn pump(world: &mut World) {
                 }
             }
             Up::Usage(_) => {}
+            Up::Level(level) => {
+                if let Some(mut voice) = world.get_resource_mut::<Voice>() {
+                    voice.level = level;
+                }
+            }
             Up::Problem(why) => world.resource_mut::<VoiceLog>().push(Kind::Error, why),
             Up::Call {
                 id,

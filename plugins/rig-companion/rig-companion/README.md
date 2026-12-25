@@ -41,6 +41,27 @@ An approval on the overlay that nobody answers in two minutes leaves the overlay
 the terminal. So does one too long to show whole: it is approved in the terminal only. While one is
 open the agent draws, says and moves nothing on the overlay.
 
+## Speaking to it
+
+`/desktop <task>` has the desktop operator do something on your screen: an agent of its own, on a
+fast model, with the desktop's tools and no others. The next task goes to the same one, a task given
+while it works corrects it, and `/desktop stop` ends it.
+
+```toml
+[desktop]
+model = "chatgpt/gpt-6.2-sol"  # left out, the main agent's
+effort = "low"
+```
+
+With rig-voice on, say it instead: the companion shows how loud you are and what was said, and Stop
+ends the talking too. To open the microphone from anywhere, bind the seat's other shortcut:
+
+```
+bind = SUPER, space, global, rig-companion:talk
+```
+
+A yes by voice never answers an approval; a no does.
+
 ## Taking over
 
 If the seat can read every physical keyboard and pointer in `/dev/input` (the `input` group),
