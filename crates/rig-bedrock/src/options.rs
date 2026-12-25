@@ -7,6 +7,7 @@
 use rig_core::catalog::{ModelSpec, Sampling};
 use rig_core::completion::options::{Mapping, SetOption};
 use rig_core::completion::{CacheRetention, CompletionRequest, Effort, Reasoning, ServiceTier};
+use rig_core::providers::anthropic;
 use serde_json::json;
 
 use crate::completion::Family;
@@ -29,34 +30,15 @@ fn claude_reasoning(
     reasoning: &Reasoning,
     max_tokens: Option<u64>,
 ) -> Mapping {
-    if spec.is_some_and(|spec| !spec.reasoning.supported()) {
-        return Mapping::does_not_reason(reasoning);
-    }
-    match reasoning {
-        Reasoning::Off => match spec {
-            Some(spec) if spec.reasoning.can_disable() == Some(false) => {
-                Mapping::unsupported("thinking cannot be disabled on this model")
-            }
-            Some(spec) if !spec.compat.adaptive_thinking => {
-                Mapping::Omit("thinking is off unless the request asks for it")
-            }
-            // A model the catalog does not list may think by default: it
-            // gets the newest models' shape.
-            _ => {
-                let off = spec
-                    .and_then(|spec| spec.compat.thinking_off.as_deref())
-                    .unwrap_or("disabled");
-                model_fields(json!({"thinking": {"type": off}}))
-            }
-        },
+    let mapping = match reasoning {
+        _ if spec.is_some_and(|spec| !spec.reasoning.supported()) => {
+            return Mapping::does_not_reason(reasoning);
+        }
+        // Any nonempty list enables all three verified levels on Converse.
         Reasoning::Effort(effort @ (Effort::Low | Effort::Medium | Effort::High)) => match spec {
-            Some(spec) if takes_effort(spec) && !spec.compat.adaptive_thinking => {
-                model_fields(json!({"output_config": {"effort": effort.as_str()}}))
+            Some(spec) if matches!(spec.reasoning.levels(), Some([_, ..])) => {
+                anthropic::claude_effort(Some(spec), *effort)
             }
-            Some(spec) if takes_effort(spec) => model_fields(json!({
-                "thinking": {"type": "adaptive"},
-                "output_config": {"effort": effort.as_str()},
-            })),
             _ => Mapping::unsupported("this model takes a thinking budget, not an effort level"),
         },
         Reasoning::Effort(Effort::Minimal) => {
@@ -66,33 +48,21 @@ fn claude_reasoning(
             "unverified for aws_bedrock: which Claude models take `{}` on Bedrock",
             effort.as_str()
         )),
-        Reasoning::Budget { tokens } => match spec {
-            // Known levels with no budget: the catalog says it takes none.
-            Some(spec)
-                if spec.reasoning.levels().is_some() && spec.reasoning.budget().is_none() =>
-            {
-                Mapping::unsupported("this model takes an effort level, not a thinking budget")
-            }
-            _ if *tokens < 1024 => {
-                Mapping::unsupported("a thinking budget must be at least 1024 tokens")
-            }
-            _ if max_tokens.is_some_and(|cap| u64::from(*tokens) >= cap) => {
-                Mapping::unsupported("a thinking budget must be below `max_tokens`")
-            }
-            _ => model_fields(json!({
-                "thinking": {"type": "enabled", "budget_tokens": tokens},
-            })),
-        },
+        Reasoning::Off | Reasoning::Budget { .. } => {
+            anthropic::claude_reasoning(spec, reasoning, max_tokens)
+        }
         _ => Mapping::unsupported(NO_FORM),
+    };
+    match mapping {
+        Mapping::Send(_)
+            if matches!(reasoning, Reasoning::Off)
+                && spec.is_some_and(|spec| !spec.compat.adaptive_thinking) =>
+        {
+            Mapping::Omit("thinking is off unless the request asks for it")
+        }
+        Mapping::Send(fields) => model_fields(fields),
+        other => other,
     }
-}
-
-/// Whether the model `spec` describes lists effort levels. A model whose
-/// levels the catalog does not know is answered as one it does not list.
-fn takes_effort(spec: &ModelSpec) -> bool {
-    spec.reasoning
-        .levels()
-        .is_some_and(|levels| !levels.is_empty())
 }
 
 /// The answer for a setting a later rig adds that this crate has no form

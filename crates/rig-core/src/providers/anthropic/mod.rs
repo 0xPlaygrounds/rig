@@ -31,6 +31,8 @@ pub use completion::{
     CLAUDE_SONNET_5, CLAUDE_SONNET_5_5,
 };
 pub use modality::{Models, Verify};
+#[doc(hidden)]
+pub use options::{claude_effort, claude_reasoning};
 pub use wire::{
     ANTHROPIC, Addressing, AnthropicConfig, Dialect, MaxTokens, Messages, Prepared, Quirks,
     ToolInputStreaming, compatible,

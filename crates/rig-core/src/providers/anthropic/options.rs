@@ -56,7 +56,9 @@ pub(super) fn ollama_refused_fields(fields: &Map<String, Value>) -> Vec<(&'stati
 /// `reasoning` on the model `spec` describes (`None`: a model the catalog
 /// does not list, which gets the newest models' shapes), with `max_tokens`
 /// the request's output cap.
-fn claude_reasoning(
+///
+/// For rig's own crates; not covered by semver.
+pub fn claude_reasoning(
     spec: Option<&ModelSpec>,
     reasoning: &Reasoning,
     max_tokens: Option<u64>,
@@ -88,13 +90,7 @@ fn claude_reasoning(
                 "this model has no `{}` effort level",
                 effort.as_str()
             )),
-            _ if spec.is_some_and(|spec| !spec.compat.adaptive_thinking) => {
-                Mapping::Send(json!({"output_config": {"effort": effort.as_str()}}))
-            }
-            _ => Mapping::Send(json!({
-                "thinking": {"type": "adaptive"},
-                "output_config": {"effort": effort.as_str()},
-            })),
+            _ => claude_effort(spec, *effort),
         },
         Reasoning::Budget { tokens } => match support {
             // Known levels with no budget: the catalog says it takes none.
@@ -112,6 +108,21 @@ fn claude_reasoning(
             })),
         },
     }
+}
+
+/// The Messages fields for an effort the endpoint has already accepted.
+/// Adaptive models, and one the catalog does not list (`None`), also need
+/// `thinking` enabled.
+///
+/// For rig's own crates; not covered by semver.
+pub fn claude_effort(spec: Option<&ModelSpec>, effort: Effort) -> Mapping {
+    if spec.is_some_and(|spec| !spec.compat.adaptive_thinking) {
+        return Mapping::Send(json!({"output_config": {"effort": effort.as_str()}}));
+    }
+    Mapping::Send(json!({
+        "thinking": {"type": "adaptive"},
+        "output_config": {"effort": effort.as_str()},
+    }))
 }
 
 /// `top_p` on the model `spec` describes: refused by its catalog entry's
