@@ -215,7 +215,12 @@ fn losing_a_command_cannot_redirect_tab_or_an_exact_paste() {
 fn pasted_words_and_absolute_paths_do_not_offer_help() {
     let (mut app, _) = command_screen(80, 20);
     app.add_command("logs", "Read /var/log and //x", record_command);
-    for draft in ["/ lighthouse", "//x", "/logs lighthouse", "/lighthouse\nline"] {
+    for draft in [
+        "/ lighthouse",
+        "//x",
+        "/logs lighthouse",
+        "/lighthouse\nline",
+    ] {
         crate::tests::edit(&mut app, |editor| {
             editor.set(draft);
             if let Some(end) = draft.find('\n') {
