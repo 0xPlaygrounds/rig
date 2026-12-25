@@ -68,12 +68,12 @@ impl Plugin for ModelsPlugin {
         .add_command(
             "effort",
             "Pick the reasoning setting, or set it with /effort <level> or /effort <n> tokens",
-            effort,
+            set::<ReasoningSetting>,
         )
         .add_command(
             "cache",
             "Pick the prompt-cache retention, or set it with /cache <default|off|short|long|duration>",
-            cache,
+            set::<CacheSetting>,
         )
         .init_resource::<TypedChoices>()
         .add_systems(First, choose_invoked_model);
@@ -416,50 +416,10 @@ fn model(
     });
 }
 
-/// `/effort <setting>` sets the agent's reasoning setting, as its model
-/// reads the text ([`ReasoningSupport::parse`]); without arguments, a
+/// `/effort <setting>` or `/cache <setting>` sets the agent's setting `S`, as
+/// its model reads the text ([`ModelSetting::parse`]); without arguments, a
 /// picker lets the user pick one. Refused without a model.
-///
-/// [`ReasoningSupport::parse`]: rig_harness::rig_core::catalog::ReasoningSupport::parse
-fn effort(
-    In(args): In<CommandArgs>,
-    agents: Query<&Connection>,
-    typed: Res<TypedChoices>,
-    mut commands: Commands,
-    mut notices: MessageWriter<Notice>,
-) {
-    let Ok(Connection { spec, .. }) = agents.get(args.agent) else {
-        notices.write(Notice::error(
-            args.agent,
-            "Pick a model first: /model <vendor/model>.",
-        ));
-        return;
-    };
-    if args.args.is_empty() {
-        pick::pick_effort(args.agent, spec, &mut commands);
-        return;
-    }
-    match spec.reasoning.parse(&args.args) {
-        Ok(reasoning) => {
-            commands.trigger(SetReasoning {
-                entity: args.agent,
-                effort: ReasoningSetting(reasoning),
-                kind: typed.0,
-            });
-        }
-        Err(why) => {
-            let why = format!("{}: {why}.", spec.display_name);
-            notices.write(Notice::error(args.agent, why));
-        }
-    }
-}
-
-/// `/cache <setting>` sets the agent's prompt-cache retention, as its model
-/// reads the text ([`ModelSpec::parse_cache`]); without arguments, a picker
-/// lets the user pick one. Refused without a model.
-///
-/// [`ModelSpec::parse_cache`]: rig_harness::rig_core::catalog::ModelSpec::parse_cache
-fn cache(
+fn set<S: pick::PickSetting>(
     In(args): In<CommandArgs>,
     agents: Query<(&Connection, Has<SpawnedBy>)>,
     typed: Res<TypedChoices>,
@@ -474,17 +434,15 @@ fn cache(
         return;
     };
     if args.args.is_empty() {
-        pick::pick_cache(args.agent, spec, subagent, &mut commands);
+        commands.spawn(S::picker(spec, subagent).for_agent(args.agent));
         return;
     }
-    match spec.parse_cache(&args.args) {
-        Ok(cache) => {
-            commands.trigger(SetCache {
-                entity: args.agent,
-                cache: CacheSetting(cache),
-                kind: typed.0,
-            });
-        }
+    match S::parse(spec, &args.args) {
+        Ok(setting) => commands.trigger(SetSetting {
+            entity: args.agent,
+            setting,
+            kind: typed.0,
+        }),
         Err(why) => {
             let why = format!("{}: {why}.", spec.display_name);
             notices.write(Notice::error(args.agent, why));

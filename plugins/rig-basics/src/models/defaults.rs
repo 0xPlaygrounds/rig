@@ -22,7 +22,7 @@ use std::marker::PhantomData;
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use bevy_log::warn;
-use rig_core::catalog::{CacheSupport, ModelSpec, ReasoningSupport};
+use rig_core::catalog::{CacheSupport, ReasoningSupport};
 use rig_harness::harness_protocol::Home;
 use rig_harness::harness_protocol::config::{Error, SettingsFile, edit, set_text, table};
 use rig_harness::host::launcher::Invoked;
@@ -32,7 +32,7 @@ use serde::Deserialize;
 
 use rig_ecs::agent::{Agent, Notice, SpawnedBy, TurnOutcome};
 use rig_ecs::model::{
-    CacheSetting, ChoiceKind, ChoiceTaken, Connection, ModelChoice, ReasoningSetting,
+    CacheSetting, ChoiceKind, ChoiceTaken, Connection, ModelChoice, ModelSetting, ReasoningSetting,
 };
 use rig_ecs::stage::{ForAgent, Settled};
 
@@ -153,31 +153,6 @@ impl<S> Saved<S> {
     }
 }
 
-/// A model-dependent setting remembered in `[model]` of `settings.toml`.
-trait SavedSetting: Component<Mutability = bevy_ecs::component::Immutable> + Sized {
-    const LABEL: &'static str;
-    fn parse(spec: &ModelSpec, text: &str) -> Result<Self, String>;
-}
-
-impl SavedSetting for ReasoningSetting {
-    const LABEL: &'static str = "Reasoning";
-    fn parse(spec: &ModelSpec, text: &str) -> Result<Self, String> {
-        spec.reasoning
-            .parse(text)
-            .map(Self)
-            .map_err(|why| why.to_string())
-    }
-}
-
-impl SavedSetting for CacheSetting {
-    const LABEL: &'static str = "Cache";
-    fn parse(spec: &ModelSpec, text: &str) -> Result<Self, String> {
-        spec.parse_cache(text)
-            .map(Self)
-            .map_err(|why| why.to_string())
-    }
-}
-
 /// Gives each agent the user talks to that has no model yet, such as the
 /// first agent of a new session, the remembered model, reasoning and cache;
 /// only reasoning and cache when `--model` names the model.
@@ -213,7 +188,7 @@ fn apply_defaults(
 /// Gives an agent its remembered setting `S` as its connected model reads the
 /// text, whichever of the two came last; a text that model does not take
 /// leaves the default, with a warning naming the ones it does.
-fn resolve<S: SavedSetting>(
+fn resolve<S: ModelSetting>(
     inserted: On<Insert<(Connection, Saved<S>)>>,
     agents: Query<(&Connection, &Saved<S>)>,
     mut commands: Commands,
@@ -240,7 +215,7 @@ fn resolve<S: SavedSetting>(
 
 /// Drops the remembered setting `S` of an agent given another one before its
 /// model connected, such as by restoring a session.
-fn forget<S: SavedSetting>(
+fn forget<S: ModelSetting>(
     inserted: On<Insert<S>>,
     saved: Query<(), With<Saved<S>>>,
     mut commands: Commands,

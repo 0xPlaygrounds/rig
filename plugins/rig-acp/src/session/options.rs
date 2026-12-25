@@ -123,15 +123,11 @@ impl Options<'_, '_> {
                 let found = catalog
                     .resolve(&model.0)
                     .map_err(|why| invalid(why.to_string()))?;
-                let reasoning = found
-                    .spec
-                    .reasoning
-                    .parse(&value)
+                let effort = ReasoningSetting::parse(found.spec, &value)
                     .map_err(|why| invalid(why.to_string()))?;
-                let effort = ReasoningSetting(reasoning);
-                self.commands.trigger(SetReasoning {
+                self.commands.trigger(SetSetting {
                     entity: agent,
-                    effort,
+                    setting: effort,
                     kind: ChoiceKind::ForThisRun,
                 });
                 Ok(Asked::Reasoning(effort))
