@@ -310,7 +310,12 @@ pub(crate) fn plan(
         let features = if readers.contains(&p) {
             Some(Features::All)
         } else {
-            graph.observing(p, &changed, &dependents)
+            // A feature of a merged crate need bring in no workspace
+            // package, so `observing` cannot tell which ones see the change.
+            graph.observing(p, &changed, &dependents).map(|features| {
+                let merged = EACH_FEATURE.iter().any(|(name, _)| *name == graph.name(p));
+                if merged { Features::All } else { features }
+            })
         };
         if let Some(features) = features {
             tests.insert(graph.name(p).to_owned(), features);
