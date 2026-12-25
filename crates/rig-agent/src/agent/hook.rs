@@ -144,12 +144,6 @@ pub struct HookContext {
     turn: AtomicUsize,
     is_streaming: bool,
     scratchpad: Scratchpad,
-    /// A patch a stack accumulated before one of its hooks denied the
-    /// dispatch, keyed by the effect's id. `DispatchAction::Deny` carries only
-    /// the report, so the engine reads the effective effect (the arguments a
-    /// skipped tool result reports) from here; a nested stack records into
-    /// the same slot, so the salvage survives any nesting depth.
-    salvaged_patches: std::sync::Mutex<HashMap<EffectId, EffectKind>>,
     /// The current turn's output tool in Tool output mode, whose parameters
     /// a dispatch patch must keep.
     output_tool: std::sync::Mutex<Option<String>>,
@@ -165,26 +159,9 @@ impl HookContext {
             turn: AtomicUsize::new(0),
             is_streaming,
             scratchpad: Scratchpad::default(),
-            salvaged_patches: std::sync::Mutex::new(HashMap::new()),
             output_tool: std::sync::Mutex::new(None),
             entries: Default::default(),
         }
-    }
-
-    /// Record the patch a stack had accumulated when one of its hooks denied
-    /// the dispatch `id`. The innermost stack records first and wins: an
-    /// enclosing stack's earlier patch was already threaded into what the
-    /// inner stack saw, so the inner accumulation is the last rewrite before
-    /// the terminal action.
-    fn salvage_patch(&self, id: EffectId, kind: EffectKind) {
-        crate::lock(&self.salvaged_patches)
-            .entry(id)
-            .or_insert(kind);
-    }
-
-    /// The effect as patched before the dispatch `id` was denied, if any.
-    pub(crate) fn take_salvaged_patch(&self, id: EffectId) -> Option<EffectKind> {
-        crate::lock(&self.salvaged_patches).remove(&id)
     }
 
     /// Seed the entries a resumed run carried; called by the driver at run
@@ -513,7 +490,15 @@ pub enum DispatchAction {
     /// `Cancelled` cancels the run, one of kind `Denied` becomes a refused
     /// result and any other kind the skipped result the model sees. For a
     /// completion any report fails the turn.
-    Deny(ErrorReport),
+    Deny(DispatchDenial),
+}
+
+/// A denial from [`DispatchAction::deny`] and any rewrite validated by the stack.
+#[derive(Debug, Clone)]
+pub struct DispatchDenial {
+    /// Why the effect was not dispatched.
+    pub report: ErrorReport,
+    pub(super) patch: Option<((RunId, EffectId), EffectKind)>,
 }
 
 /// What a turn's policy and output check fixed when the request was prepared,
@@ -558,7 +543,7 @@ impl DispatchAction {
         };
         match (current, next) {
             (ToolCall { name: a, .. }, ToolCall { name: b, .. }) if a != b => {
-                Self::Deny(ErrorReport::new(
+                Self::deny(ErrorReport::new(
                     ErrorKind::Other,
                     "a dispatch patch cannot change the tool target",
                 ))
@@ -568,13 +553,13 @@ impl DispatchAction {
                 if prepared_policy(a, output.as_deref()) == prepared_policy(b, output.as_deref()) {
                     return self;
                 }
-                Self::Deny(ErrorReport::new(
+                Self::deny(ErrorReport::new(
                     ErrorKind::Other,
                     "a completion dispatch patch cannot change the tool choice, the tools or the \
                      output schema; change the tools in on_completion_call with a RequestPatch",
                 ))
             }
-            _ if current.family() != next.family() => Self::Deny(ErrorReport::new(
+            _ if current.family() != next.family() => Self::deny(ErrorReport::new(
                 ErrorKind::Internal,
                 format!(
                     "a hook patched a {} dispatch into a `{}` effect",
@@ -598,17 +583,20 @@ impl DispatchAction {
 
     /// Deny with a report.
     pub fn deny(report: ErrorReport) -> Self {
-        Self::Deny(report)
+        Self::Deny(DispatchDenial {
+            report,
+            patch: None,
+        })
     }
 
     /// Deny a tool call so the model sees it as skipped with `reason`.
     pub fn skip(reason: impl Into<String>) -> Self {
-        Self::Deny(ErrorReport::new(ErrorKind::Other, reason))
+        Self::deny(ErrorReport::new(ErrorKind::Other, reason))
     }
 
     /// Deny and cancel the run with `reason`.
     pub fn stop(reason: impl Into<String>) -> Self {
-        Self::Deny(ErrorReport::new(ErrorKind::Cancelled, reason))
+        Self::deny(ErrorReport::new(ErrorKind::Cancelled, reason))
     }
 
     /// Patch a tool call's arguments, keeping its name and context.
@@ -1259,12 +1247,13 @@ impl AgentHook for HookStack {
             match action.checked(ctx, current.kind) {
                 DispatchAction::Proceed => {}
                 DispatchAction::Patch(next) => patched = Some(next),
-                denied @ DispatchAction::Deny(_) => {
-                    // A skipped or refused result reports the last valid rewrite.
-                    if let Some(kind) = patched {
-                        ctx.salvage_patch(event.id, kind);
+                DispatchAction::Deny(mut denial) => {
+                    // A nested stack's patch is newer only for this dispatch.
+                    let dispatch = (ctx.run_id(), event.id);
+                    if !matches!(denial.patch, Some((id, _)) if id == dispatch) {
+                        denial.patch = patched.map(|kind| (dispatch, kind));
                     }
-                    return denied;
+                    return DispatchAction::Deny(denial);
                 }
             }
         }

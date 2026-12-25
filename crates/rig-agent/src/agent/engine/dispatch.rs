@@ -41,9 +41,9 @@ impl DispatchScope {
         match runner.config.hooks.on_dispatch(ctx, event).await {
             DispatchAction::Proceed => Ok(Self { id, kind }),
             DispatchAction::Patch(kind) => Ok(Self { id, kind }),
-            DispatchAction::Deny(report) => {
-                let kind = ctx.take_salvaged_patch(id).unwrap_or(kind);
-                Err((Self { id, kind }, report))
+            DispatchAction::Deny(denial) => {
+                let kind = denial.patch.map_or(kind, |(_, patch)| patch);
+                Err((Self { id, kind }, denial.report))
             }
         }
     }
