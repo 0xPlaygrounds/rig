@@ -30,7 +30,7 @@ Watchdog: a dedicated non-render thread owns the socket; on EOF or SIGTERM it re
 - **`ConfirmationCapability` honesty:** standard `wl_pointer` has no physical provenance. Report `confirmation_trusted = false` unless backed by verified physical provenance; `LocalDisarmed` prevents self-approval via our own actuator while still delegating trusted Drive approvals to Rig TUI `ApprovalPlugin` when `evdev` is unavailable.
 
 ## 4. Safety Invariants (`rig-companion-proto::safety` + `rig-companion` + `rig-companion-seat`)
-- **Mode ladder (`guide` < `background` < `drive`):** enforced in Gate, `on_act`, and Seat. `guide` refuses all actuation; `background` permits AT-SPI2 element actions (`press`/`focus`/`type` with `element`) only and refuses coordinate/raw-key input; `drive` requires `[companion] allow_drive = true` + explicit approval, single-agent exclusive, auto-drops on Stop, takeover, exit, or 15 min idle. Never persist `Drive` across `/resume` (cap saved mode at `Background`).
+- **Mode ladder (`guide` < `background` < `drive`):** enforced in Gate, `on_act`, and Seat. `guide` refuses all actuation; `background` permits AT-SPI2 element actions (`press`/`focus`/`type` with `element`) only and refuses coordinate/raw-key input; `drive` requires `[companion] allow_drive = true` + explicit approval, or `mode = "drive"` for the desktop operator on the person's task; single-agent exclusive, auto-drops on Stop, takeover, exit, or 15 min idle. Never persist `Drive` across `/resume` (cap saved mode at `Background`).
 - **Rig pr3776 pitfalls:**
   1. `ApprovalPlugin` removes `HoldOf` and runs `Start` without re-running `Stage::Gate` → authoritative staleness/policy/topology check MUST run in `on_act` and `rig-companion-seat`.
   2. `NudgePlugin` detaches calls after 15 s (`Detached`) → insert `Foreground` on `desktop_act` and refuse `Detached` calls in `on_act`.
@@ -38,7 +38,7 @@ Watchdog: a dedicated non-render thread owns the socket; on EOF or SIGTERM it re
 - **Bounded Hold:** `Free → Pressing → Held{deadline} → Releasing → Free` (`HOLD_DEFAULT_MS = 250`, `HOLD_MAX_MS = 1000`, refuse >1000 rather than clamp). Any release error emits `HeldUnknown` and exits.
 - **Observation staleness:** Check epoch, observation age (≤30 s at Gate), topology hash (monitors + ALL visible mapped clients + focused address) AND event generation, plus local patch check before commit.
 - **Privacy (`[privacy] excluded_apps`):** Check ALL visible mapped windows on the captured monitor's active/special/pinned workspaces (`hyprctl -j clients`) plus notification layers (`hyprctl -j layers`) BOTH before and after capture; refuse on any excluded or unidentified window or mid-capture list change.
-- **Physical takeover (`Takeover`):** `Evdev` (canonical `/sys/dev/char/13:<minor>` physical transport ancestry: `usb`/`bluetooth`/`i8042`/`i2c`/`spi`, rejecting `virtual`/`uinput`/`virtio`/`vhci_hcd`/`dummy_hcd`) vs `ShortcutOnly` (`Esc×2`, every Drive act requires approval, holds capped 250 ms) vs `None` (Drive refused).
+- **Physical takeover (`Takeover`):** `Evdev` (canonical `/sys/dev/char/13:<minor>` physical transport ancestry: `usb`/`bluetooth`/`i8042`/`i2c`/`spi`, rejecting `virtual`/`uinput`/`virtio`/`vhci_hcd`/`dummy_hcd`) vs `ShortcutOnly` (`Esc×2`, holds capped 250 ms) vs `None` (Drive refused).
 
 ## 5. Eight Pre-Registered Hard Gates
 - **G1:** Zero GPU/window-render deps in `rig-companion` production closure (`cargo tree`).
@@ -46,7 +46,7 @@ Watchdog: a dedicated non-render thread owns the socket; on EOF or SIGTERM it re
 - **G3:** Zero keyboard focus steal (`wl_keyboard.leave` count = 0 across hover/click/Stop).
 - **G4:** Zero HUD leakage in capture (G4a Sway leak-positive calibration; G4b hide-before-capture fallback; G4c Hyprland `no_screen_share` raw screencopy certification).
 - **G5:** SIGKILL parent / EOF / hold expiry releases all held keys/buttons & exits HUD + Seat in `< 500 ms` with zero orphans.
-- **G6:** Anti-self-approval (`<500 ms` click rejected, press-at-499/release-at-505 rejected, synthetic click rejected, `approve_enabled=false` enforced), fail-closed unknown/password focus, inactive excluded-app privacy, stale observation rejection.
+- **G6:** Anti-self-approval (`<500 ms` click rejected, press-at-499/release-at-505 rejected, synthetic click rejected, `approve_enabled=false` enforced), fail-closed on a password field or no focused window, inactive excluded-app privacy, stale observation rejection.
 - **G7:** Physical takeover (`evdev` deadband / key / `Esc×2`) releases held inputs in `< 100 ms`; no auto-resume.
 - **G8:** Mode ladder strictly enforced across public tools and seat dispatch.
 

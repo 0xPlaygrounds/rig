@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use bevy_ecs::prelude::*;
 use rig_basics::approval::{ApprovalPlugin, Approved, NeedsApproval};
 use rig_companion_proto::hud::{DecisionSource, HudToPlugin, Mode};
-use rig_companion_proto::seat::{DisarmReason, PhysicalKind, SeatEvent, Takeover, TakeoverSource};
+use rig_companion_proto::seat::{Action, DisarmReason, PhysicalKind, SeatEvent, Takeover, TakeoverSource};
 use rig_harness::desktop::{DesktopOperator, Spoken, VoiceAsk};
 use rig_harness::prelude::*;
 use rig_harness::rig_core::conversation::Conversation as History;
@@ -21,9 +21,9 @@ use crate::policy::{Vet, is_stale};
 use crate::project::{self, Shown};
 use crate::settings::{CompanionSettings, PrivacySettings};
 use crate::tools::{self, Ancestors, Desk, Memory, args_of};
-use crate::{ACT_TOOL, DRAW_TOOL, MODE_TOOL, OBSERVE_TOOL, PLUGIN};
+use crate::{ACT_TOOL, DRAW_TOOL, GO_TOOL, MODE_TOOL, OBSERVE_TOOL, PLUGIN};
 
-/// One pointer or key action a reply, and no detaching: in [`PrepareSystems::Compose`].
+/// One pointer action a reply, and no detaching: in [`PrepareSystems::Compose`].
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CompanionGuardSystems;
 
@@ -118,7 +118,7 @@ pub(crate) fn finish(app: &mut App) {
             .query::<(Entity, &ToolDef)>()
             .iter(world)
             .filter(|(_, def)| {
-                [MODE_TOOL, OBSERVE_TOOL, DRAW_TOOL, ACT_TOOL].contains(&def.0.name.as_str())
+                [MODE_TOOL, OBSERVE_TOOL, DRAW_TOOL, ACT_TOOL, GO_TOOL].contains(&def.0.name.as_str())
             })
             .map(|(entity, _)| entity)
             .collect();
@@ -186,8 +186,8 @@ fn restore_mode(
     companion.set(mode, None, DisarmReason::ModeLowered, Some(&host), &mut saved);
 }
 
-/// Refuses every `desktop_act` of a reply but its first, unless all of them only name
-/// elements, and keeps approvals from being detached from the reply that asked.
+/// Refuses every `desktop_act` of a reply but its first, unless none of them points at a place in
+/// an image, and keeps approvals from being detached from the reply that asked.
 fn guard(
     all: Query<(&ForAgent, &InReply, &ToolRequest, Has<Started>), ToolCalls>,
     mut new: Query<
@@ -197,13 +197,14 @@ fn guard(
     mut commands: Commands,
 ) {
     let is = |request: &ToolRequest, tool: &str| request.call.function.name.as_str() == tool;
-    let on_element = |request: &ToolRequest| {
+    // Elements are looked up again and keys follow the focus, which the seat checks each time.
+    let pointless = |request: &ToolRequest| {
         args_of::<ActArgs>(request)
             .and_then(|args| args.action().ok())
-            .is_some_and(|action| action.is_element_only())
+            .is_some_and(|action| action.is_element_only() || matches!(action, Action::Type { .. } | Action::Key { .. }))
     };
-    // Per reply: its first act, a started one before others in its slot, and whether all of
-    // them name elements.
+    // Per reply: its first act, a started one before others in its slot, and whether none
+    // of them points.
     let mut replies = HashMap::new();
     for (agent, place, request, started) in &all {
         if is(request, ACT_TOOL) {
@@ -213,7 +214,7 @@ fn guard(
                 .entry((agent.0, at.reply))
                 .or_insert((candidate, true));
             reply.0 = reply.0.min(candidate);
-            reply.1 &= on_element(request);
+            reply.1 &= pointless(request);
         }
     }
     for (call, agent, place, request, mut decision) in &mut new {
@@ -225,14 +226,14 @@ fn guard(
             continue;
         };
         let at = place.at();
-        if let Some(&(first, elements)) = replies.get(&(agent.0, at.reply))
-            && !elements
+        if let Some(&(first, pointless)) = replies.get(&(agent.0, at.reply))
+            && !pointless
             && first != (at.index, true)
         {
             decision.decide(
                 Decider::plugin(PLUGIN),
                 Outcome::refused(
-                    "only one `desktop_act` is allowed per reply unless all name elements: read its \
+                    "only one `desktop_act` is allowed per reply unless all name elements or send keys: read its \
                      answer first, then act on the new observation",
                 ),
             );
@@ -295,8 +296,8 @@ fn elide(
     }
 }
 
-/// Replaces all but the newest `keep` images of `screen_observe` and `desktop_act` with a line
-/// of text. Entries keep their ids and order; other tools' images stay.
+/// Replaces all but the newest `keep` images of the desktop with a line of text.
+/// Entries keep their ids and order; other tools' images stay.
 pub fn elide_screenshots(history: &mut History, keep: usize) {
     let mut entries: Option<Vec<Entry>> = None;
     let mut left = keep;
@@ -308,7 +309,7 @@ pub fn elide_screenshots(history: &mut History, keep: usize) {
             let UserContent::ToolResult(result) = item else {
                 continue;
             };
-            if ![OBSERVE_TOOL, ACT_TOOL].contains(&result.name.as_str()) {
+            if ![OBSERVE_TOOL, ACT_TOOL, GO_TOOL].contains(&result.name.as_str()) {
                 continue;
             }
             for (at, part) in result.content.iter().enumerate().rev() {

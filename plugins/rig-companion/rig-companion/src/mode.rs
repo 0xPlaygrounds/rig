@@ -82,7 +82,7 @@ impl Companion {
             return Vet::Refuse(format!("the companion is off: {why}"));
         }
         if to == Mode::Drive {
-            if !settings.allow_drive {
+            if !settings.drives() {
                 return Vet::Refuse(
                     "drive is off; the user turns it on with `allow_drive = true` under [companion] in settings.toml"
                         .to_owned(),
@@ -145,7 +145,7 @@ impl Companion {
         }
         let takeover = match self.takeover {
             Takeover::Evdev => "touching the mouse or keyboard takes over",
-            Takeover::ShortcutOnly => "pressing Escape twice takes over, and every drive action asks",
+            Takeover::ShortcutOnly => "pressing Escape twice takes over",
             Takeover::None => "drive is unavailable: nothing can hear you take over",
         };
         let paused = if self.paused { ", paused" } else { "" };

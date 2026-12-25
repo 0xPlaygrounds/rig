@@ -513,9 +513,9 @@ fn waiting_act() -> (Desk, Entity) {
     let mut desk = desk(DRIVE, Takeover::ShortcutOnly);
     desk.command("companion drive");
     let obs = desk.observe();
-    let call = desk.call(ACT_TOOL, json!({"action": "click", "at": [10, 10], "obs": obs}));
+    let call = desk.call(ACT_TOOL, json!({"action": "click", "at": [10, 10], "target": "Send", "obs": obs}));
     desk.until(|desk| desk.asks().len() == 1);
-    assert!(desk.asks()[0].contains("every drive action asks"));
+    assert!(desk.asks()[0].contains("Click “Send”"));
     (desk, call)
 }
 
@@ -553,7 +553,7 @@ fn acts_are_foreground_and_a_detached_one_never_starts() {
     let mut desk = desk(DRIVE, Takeover::ShortcutOnly);
     desk.command("companion drive");
     let obs = desk.observe();
-    let act = json!({"action": "click", "at": [10, 10], "obs": obs});
+    let act = json!({"action": "click", "at": [10, 10], "target": "Send", "obs": obs});
     let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("a1", ACT_TOOL, act),
@@ -608,6 +608,7 @@ fn a_stop_reaches_the_seat_before_the_apps_next_frame_and_spends_the_act() {
         Mode::Drive,
         "o1".into(),
         Action::Move { x: 1.0, y: 1.0 },
+        false,
         &rig_core::tool::CancelScope::new().token(),
     );
     assert_eq!(late, Err(crate::host::NoAnswer::Revoked));
@@ -654,6 +655,9 @@ fn a_reply_gets_one_act_unless_all_name_elements() {
     let [first, second] = run("drive", [click(), press()]);
     assert!(first.starts_with("Done."), "{first}");
     assert!(second.contains("only one `desktop_act`"), "{second}");
+    let keys = [json!({"action": "key", "keys": "ctrl+l"}), json!({"action": "type", "text": "example.org"})];
+    let [first, second] = run("drive", keys);
+    assert!(first.starts_with("Done.") && second.starts_with("Done."), "{first}\n{second}");
     let [first, second] = run("background", [press(), press()]);
     assert!(first.starts_with("Done.") && second.starts_with("Done."), "{first}\n{second}");
 }
@@ -1110,6 +1114,12 @@ fn holds_drags_and_nameless_elements_are_judged_as_clicks_are() {
         (drag(search, delete), "to “Delete account”"),
         (drag(delete, search), "Drag “Delete account”"),
         (drag(search, nothing), "to something it cannot name"),
+        // What no element names, the agent does; and it cannot talk a risky one away.
+        (json!({"action": "click", "at": nothing, "target": "Next page"}), "Done."),
+        (json!({"action": "click", "at": nothing, "target": "Send"}), "Click “Send”"),
+        (json!({"action": "click", "at": search, "target": "Send"}), "asked"),
+        (json!({"action": "click", "at": delete, "target": "Search"}), "Click “Delete account”"),
+        (json!({"action": "click", "at": nothing}), "Click something it cannot name"),
         (drag(nameless, search), "Drag something it cannot name"),
         (json!({"action": "move", "at": delete}), "Done."),
         (hold(), "on “Delete account”"),
@@ -1237,13 +1247,42 @@ fn the_desktop_operator_has_a_fast_model_and_only_the_desktops_tools() {
     let made = operators(&mut desk);
     let [operator] = made[..] else { panic!("{made:?}") };
     let world = desk.app.world();
-    assert_eq!(world.get::<ToolAccess>(operator), Some(&ToolAccess::only([OBSERVE_TOOL, ACT_TOOL, DRAW_TOOL, MODE_TOOL])));
+    assert_eq!(world.get::<ToolAccess>(operator), Some(&ToolAccess::only([OBSERVE_TOOL, ACT_TOOL, GO_TOOL, DRAW_TOOL, MODE_TOOL])));
     assert_eq!(world.get::<ModelChoice>(operator), Some(&ModelChoice("test/fast".into())));
     assert_eq!(world.get::<SpawnedBy>(operator).map(SpawnedBy::parent), Some(agent));
 
     ask(&mut desk, "close it");
     desk.until(|desk| said(desk, "Closed it."));
     assert_eq!(operators(&mut desk), made);
+}
+
+/// `mode = "drive"` is the person's standing leave: with each task the operator drives, also after a
+/// stop, and nobody else does.
+#[test]
+fn the_operator_drives_on_the_persons_task_when_the_settings_say_so() {
+    use rig_harness::desktop::DesktopOperator;
+    use rig_harness_test_support::scripted_models;
+
+    let mut desk = desk("[companion]\nmode = \"drive\"\n[desktop]\nmodel = \"test/fast\"", Takeover::ShortcutOnly);
+    let model = Model::from_stream_turns([reply("One."), reply("Two.")]);
+    desk.app.insert_resource(scripted_models([("test/fast", &model)]));
+    let agent = desk.agent;
+    assert_eq!(desk.mode(), Mode::Background);
+    for _ in 0..2 {
+        desk.app.world_mut().trigger(RunCommand::new(agent, "desktop scroll down"));
+        desk.until(|desk| desk.mode() == Mode::Drive);
+        let world = desk.app.world_mut();
+        let operator = world.query_filtered::<Entity, With<DesktopOperator>>().single(world).unwrap();
+        assert_eq!(world.resource::<Companion>().driver(), Some(operator));
+        let refused = desk.run(MODE_TOOL, json!({"mode": "drive"}));
+        assert!(refused.contains("another agent is driving"), "{refused}");
+        let refused = desk.run(GO_TOOL, json!({"to": "workspace", "name": "3"}));
+        assert!(refused.contains("another agent is driving"), "{refused}");
+        desk.command("companion stop");
+        assert_eq!(desk.mode(), Mode::Guide);
+        let refused = desk.run(GO_TOOL, json!({"to": "workspace", "name": "3"}));
+        assert!(refused.contains("guide mode"), "{refused}");
+    }
 }
 
 /// The companion is the voice's face: it shows how loud the person is and what was said, though not

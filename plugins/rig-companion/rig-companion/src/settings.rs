@@ -12,11 +12,12 @@ use serde::Deserialize;
 pub struct CompanionSettings {
     /// Run at all. Off, no tool is offered and nothing starts.
     pub enabled: bool,
-    /// The mode a new session starts in; `drive` starts in `background`.
+    /// The mode a new session starts in; `drive` starts in `background`, and lets the desktop
+    /// operator drive on every task the person gives it.
     pub mode: Mode,
     /// Let `drive` be asked for.
     pub allow_drive: bool,
-    /// Ask before a click on something no accessible name identifies.
+    /// Ask before a click on something neither an accessible name nor the agent identifies.
     pub confirm_unknown_click: bool,
     /// Newest screenshots kept in what the model is sent.
     pub keep_screenshots: usize,
@@ -26,6 +27,13 @@ pub struct CompanionSettings {
     pub hud_bin: Option<PathBuf>,
     /// The seat's binary, likewise.
     pub seat_bin: Option<PathBuf>,
+}
+
+impl CompanionSettings {
+    /// Whether an agent may drive at all.
+    pub(crate) fn drives(&self) -> bool {
+        self.allow_drive || self.mode == Mode::Drive
+    }
 }
 
 impl Default for CompanionSettings {

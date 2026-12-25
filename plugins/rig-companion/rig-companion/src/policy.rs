@@ -29,6 +29,8 @@ pub struct Case<'a> {
     pub confirming: bool,
     /// With positions already global.
     pub action: &'a Action,
+    /// What the agent says it presses, for where no element does.
+    pub target: Option<&'a str>,
     pub seen: &'a Seen,
     /// What was typed into the focused terminal since its last Return.
     pub typed: &'a str,
@@ -124,13 +126,15 @@ pub fn vet(case: &Case<'_>) -> Vet {
         Action::Hold { keys, button, .. } => button.is_none() || !keys.is_empty(),
         _ => false,
     };
-    // The name of whatever the action presses, at each place where it presses.
-    let at = |at| name_at(case.seen, at);
+    // The name of whatever the action presses, at each place where it presses: the element's, or
+    // else what the agent calls it.
+    let target = case.target.filter(|name| !name.trim().is_empty()).map(str::to_owned);
+    let at = |at| name_at(case.seen, at).or_else(|| target.clone());
     let pressed = match *case.action {
         Action::ElementPress { .. } => vec![element.and_then(named)],
         Action::Click { x, y, .. } => vec![at([x, y])],
         Action::Drag { from, to, .. } => vec![at(from), at(to)],
-        Action::Hold { button: Some(_), .. } => vec![case.pointer.and_then(at)],
+        Action::Hold { button: Some(_), .. } => vec![case.pointer.map_or_else(|| target.clone(), at)],
         _ => Vec::new(),
     };
     let label = pressed.first().cloned().unwrap_or_else(|| element.and_then(named));
@@ -149,7 +153,9 @@ pub fn vet(case: &Case<'_>) -> Vet {
     let config = PolicyConfig {
         require_confirm_unknown_click: case.confirm_unknown_click,
     };
-    let verdict = judge(case.action, &facts, &pressed, &config);
+    // Where both name it, both are judged.
+    let judged: Vec<_> = pressed.iter().cloned().chain(target.clone().map(Some)).collect();
+    let verdict = judge(case.action, &facts, &judged, &config);
     if verdict == Verdict::Deny {
         return refuse(if facts.is_own_terminal {
             "that is the terminal this agent runs in"
@@ -170,15 +176,7 @@ pub fn vet(case: &Case<'_>) -> Vet {
         // Whole: a cut here would hide from the person what they approve.
         what.push_str(&format!(" It runs “{}”.", plain(case.typed)));
     }
-    if verdict == Verdict::Confirm {
-        return Vet::Ask(what);
-    }
-    if case.mode == Mode::Drive && case.takeover == Takeover::ShortcutOnly {
-        return Vet::Ask(format!(
-            "{what} Physical input cannot be heard, so every drive action asks."
-        ));
-    }
-    Vet::Go
+    if verdict == Verdict::Confirm { Vet::Ask(what) } else { Vet::Go }
 }
 
 /// Whether the observation is too old to gate on.

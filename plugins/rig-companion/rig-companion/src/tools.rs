@@ -1,4 +1,4 @@
-//! The four tools. Each observer decides again what Gate decided, then hands the waiting to a
+//! The five tools. Each observer decides again what Gate decided, then hands the waiting to a
 //! worker thread.
 
 use std::collections::{HashMap, VecDeque};
@@ -15,12 +15,13 @@ use rig_harness::rig_core::tool::{CancelScope, ToolOutput};
 use serde::de::DeserializeOwned;
 
 use crate::args::{ActArgs, DrawArgs, ModeArgs, ObserveArgs, globalize};
+use crate::go::{self, GoArgs};
 use crate::host::{Host, NoAnswer, lock};
 use crate::mode::{Companion, DriveIdle, SavedMode, name};
 use crate::policy::{Case, Seen, Vet, is_terminal, plain, vet};
 use crate::settings::{CompanionSettings, PrivacySettings};
 use crate::shared::{Own, is_return};
-use crate::{ACT_TOOL, DRAW_TOOL, MODE_TOOL, OBSERVE_TOOL, PLUGIN};
+use crate::{ACT_TOOL, DRAW_TOOL, GO_TOOL, MODE_TOOL, OBSERVE_TOOL, PLUGIN};
 
 /// Observations an agent may still name.
 const REMEMBERED: usize = 12;
@@ -156,6 +157,7 @@ impl Desk<'_, '_> {
             paused: self.companion.paused,
             confirming: self.is_confirming(),
             action: &action,
+            target: args.target.as_deref(),
             seen: &seen,
             typed: &self.memory.typed(&seen),
             own_terminal: own,
@@ -177,9 +179,9 @@ pub(crate) fn add(app: &mut App) {
     app.add_open_tool(
         MODE_TOOL,
         "Read or change what the desktop companion may do on the user's own desktop. `guide` (the default) \
-         only looks and points. `background` also presses, focuses and types into interface elements by \
-         number, without moving the user's pointer. `drive` also moves the pointer and types anywhere, one \
-         action per reply. Raising the mode asks the user; ask for the lowest one the task needs, and lower \
+         only looks and points. `background` also goes places, and presses, focuses and types into interface \
+         elements by number, without moving the user's pointer. `drive` also moves the pointer and types \
+         anywhere. Raising the mode asks the user; ask for the lowest one the task needs, and lower \
          it when you are done.",
         options(Touches::Writes(rig_harness::prelude::Scope::Anything)),
         on_mode,
@@ -205,11 +207,19 @@ pub(crate) fn add(app: &mut App) {
         ACT_TOOL,
         "Act on the user's desktop, based on the observation `obs`. In `background` mode: `press`, `focus` \
          or `type` with an `element` number. In `drive` mode also `move`, `click`, `drag`, `scroll`, `key`, \
-         `hold` and `type` without an element. One action per reply, unless all name elements. Every answer \
+         `hold` and `type` without an element. One action per reply, unless all name elements or send keys. Every answer \
          carries a new observation: use it for the next action. An action whose observation no longer \
          matches the desktop is refused; look again. Never type passwords.",
         options(Touches::Writes(rig_harness::prelude::Scope::Anything)),
         on_act,
+    )
+    .add_open_tool(
+        GO_TOOL,
+        "Go straight to a workspace, an application (its open window, or it is started), a link or a folder \
+         on the user's desktop. Needs `background` or `drive`. The answer carries a new observation; what was \
+         just started may need another look.",
+        options(Touches::Writes(rig_harness::prelude::Scope::Anything)),
+        on_go,
     );
 }
 
@@ -383,6 +393,14 @@ impl Looker {
         }
         ToolOutput::content(content).map_err(|e| e.to_string())
     }
+
+    /// What is there after something was done. It is done either way; a private window now on
+    /// screen only hides the result.
+    fn after(&self, scope: Scope) -> Result<ToolOutput, String> {
+        self.output("Done. ", scope).or_else(|why| {
+            Ok(ToolOutput::text(format!("Done, but the desktop could not be observed after it: {why}")))
+        })
+    }
 }
 
 fn on_observe(
@@ -495,7 +513,10 @@ fn on_act(
     answer(&mut commands, &wake, called.call, move || {
         let seat = looker.host.seat();
         let obs = seen.stamp.obs.clone();
-        let answered = seat.act(ticket, mode, obs, action.clone(), &looker.cancel);
+        if approved && let Some(focus) = &seen.stamp.focus {
+            go::back(&focus.address);
+        }
+        let answered = seat.act(ticket, mode, obs, action.clone(), approved, &looker.cancel);
         looker.memory.point(&action, matches!(answered, Ok(SeatEvent::Acted { .. })));
         match answered.map_err(|why| no_answer(&why))? {
             SeatEvent::Acted { .. } => {}
@@ -515,9 +536,55 @@ fn on_act(
         } else {
             Scope::Monitor { monitor: Some(seen.stamp.monitor.clone()), region: None }
         };
-        // The act is done either way; a private window now on screen only hides the result.
-        looker.output("Done. ", scope).or_else(|why| {
-            Ok(ToolOutput::text(format!("Done, but the desktop could not be observed after it: {why}")))
-        })
+        looker.after(scope)
+    });
+}
+
+fn on_go(
+    called: On<ToolCalled<GoArgs>>,
+    detached: Query<(), With<Detached>>,
+    desk: Desk,
+    privacy: Res<PrivacySettings>,
+    host: Option<Res<Host>>,
+    cancels: Query<&CallCancel>,
+    wake: Res<Wake>,
+    mut calls: Query<&mut Decision>,
+    mut commands: Commands,
+) {
+    let mode = desk.companion.mode();
+    let refusal = if let Some(why) = desk.companion.disabled() {
+        Some(format!("the companion is off: {why}"))
+    } else if detached.contains(called.call) {
+        Some("the conversation moved on while this waited".to_owned())
+    } else if desk.companion.paused {
+        Some("the user paused the companion; wait until they resume it".to_owned())
+    } else if desk.is_confirming() {
+        Some("an approval is waiting for the user; nothing acts beside it".to_owned())
+    } else if mode == Mode::Guide {
+        Some("guide mode only looks and points; ask for a higher mode with `companion_mode`".to_owned())
+    } else if desk.companion.driver().is_some_and(|driver| driver != called.agent) {
+        Some("another agent is driving".to_owned())
+    } else {
+        None
+    };
+    let (Some(host), None) = (host, refusal.clone()) else {
+        let why = refusal.unwrap_or_else(|| "the companion is not running".to_owned());
+        return decide(&mut calls, called.call, Err(why));
+    };
+    if mode == Mode::Drive {
+        restart_idle(&mut commands, &desk.settings);
+    }
+    let looker = Looker {
+        host: host.clone(),
+        memory: desk.memory.clone(),
+        privacy: privacy.clone(),
+        agent: called.agent,
+        mode,
+        cancel: token(&cancels, called.call),
+    };
+    let args = called.args.clone();
+    answer(&mut commands, &wake, called.call, move || {
+        go::go(&args)?;
+        looker.after(Scope::Monitor { monitor: None, region: None })
     });
 }

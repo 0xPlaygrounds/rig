@@ -858,10 +858,11 @@ impl Seat {
                     epoch,
                     obs,
                     action,
+                    approved,
                 } => {
                     self.ctl.job = Some(Job { req, lease: Some((epoch, fence)) });
                     self.ctl.cancelled = false;
-                    let done = self.act(&obs, &action);
+                    let done = self.act(&obs, &action, approved);
                     self.ctl.job = None;
                     self.ctl.cancelled = false;
                     let clear = self.actuator.as_ref().is_none_or(|(_, a)| a.is_clear());
@@ -1058,7 +1059,7 @@ impl Seat {
         })
     }
 
-    fn act(&mut self, obs: &str, action: &Action) -> Result<(), Fail> {
+    fn act(&mut self, obs: &str, action: &Action, approved: bool) -> Result<(), Fail> {
         self.ctl.revoked()?;
         let mode = self.ctl.armed.map_or(Mode::Guide, |(_, mode)| mode);
         check_mode_action(mode, action).or_else(|code| {
@@ -1116,6 +1117,15 @@ impl Seat {
                 format!("observation `{obs}` is not among the latest; observe again"),
             );
         };
+        // To approve it the person went to the terminal and came back. The windows must be as they
+        // were, and the pixels under a press still are compared.
+        if approved
+            && let Some(Observation { stamp, .. }) = self.observations.get_mut(seen)
+            && stamp.topology == now.topology()
+        {
+            stamp.generation = now.generation;
+            stamp.captured_at_ms = now_ms();
+        }
         self.check_fresh(seen, &now)?;
         let typing = self.judge(seen, &now, action, chord.as_ref(), pointer)?;
 
@@ -1213,16 +1223,14 @@ impl Seat {
             facts.target_label = Some(element.name.clone());
         }
         if let Some(client) = focused.cloned() {
-            let plain = terminal(&client) || self.ctl.headless;
             let errand = self.a11y.send(move |a11y, leash| a11y.focus(&client, leash));
             let field = self.ctl.attend(&errand, Duration::from_millis(1_500));
             self.ctl.revoked()?;
             match field.unwrap_or(FocusField::Unseen) {
                 FocusField::Password => facts.is_password_field = true,
-                FocusField::Plain => {}
-                // A terminal is known by its class. Anything else that hides its focus may be
-                // showing a password prompt, which nobody can on a headless output.
-                FocusField::Unseen => facts.focus_known = plain,
+                // Most applications say nothing unless the person turned accessibility on, and
+                // an agent that may drive knows no password to type.
+                FocusField::Plain | FocusField::Unseen => {}
             }
         }
         // Keys that type are judged as the text they type.

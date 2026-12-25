@@ -26,6 +26,9 @@ pub enum SeatRequest {
         epoch: u64,
         obs: String,
         action: Action,
+        /// The person approved this very act, which took them away from the desktop it is for.
+        #[serde(default)]
+        approved: bool,
     },
     Cancel {
         req: u64,

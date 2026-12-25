@@ -7,19 +7,19 @@ or act, and decides what the model may ask of them.
 | Mode | The agent may |
 |---|---|
 | `guide` (default) | look at the screen and draw on the overlay |
-| `background` | also press, focus and type into numbered interface elements (AT-SPI2) |
+| `background` | also go to a workspace, application, link or folder, and press, focus and type into numbered interface elements (AT-SPI2) |
 | `drive` | also move the pointer, click, drag, scroll and type anywhere |
 
 `/companion [status | stop | pause | guide | background | drive]`. The agent may ask for a higher
-mode with `companion_mode`; you approve it. Drive also needs `allow_drive` and the overlay on
-screen, with its Stop, and belongs to one agent. It ends in `guide` on a stop, a takeover, 15 idle
+mode with `companion_mode`; you approve it. Drive also needs `allow_drive` or `mode = "drive"`, and
+the overlay on screen, with its Stop, and belongs to one agent. It ends in `guide` on a stop, a takeover, 15 idle
 minutes, when the overlay or the seat dies, or on a restart.
 
 ```toml
 [companion]
 mode = "guide"
 allow_drive = false
-confirm_unknown_click = true   # ask before pressing what no accessible name identifies
+confirm_unknown_click = true   # ask before pressing what neither an accessible name nor the agent identifies
 idle_minutes = 15
 # hud_bin = "/path/to/rig-companion-hud"
 # seat_bin = "/path/to/rig-companion-seat"
@@ -33,7 +33,8 @@ Without both binaries on `PATH`, beside rig or named above, the tools say so. Ov
 terminal or without a Wayland display, nothing starts and no tool is offered.
 
 A click, a drag's two ends, a held button and a pressed element are all judged by the name of what
-they land on. In a terminal, `Return`, `Ctrl+J`, `Ctrl+M` and `Ctrl+O` ask, and show the line they
+they land on: the accessible one, and what the agent says it is. What sends, deletes, pays and the
+like asks first. In a terminal, `Return`, `Ctrl+J`, `Ctrl+M` and `Ctrl+O` ask, and show the line they
 run. The terminal that shows the agent is off limits, also through tmux, screen or zellij; when it
 cannot be told apart, every terminal is.
 
@@ -52,6 +53,13 @@ while it works corrects it, and `/desktop stop` ends it.
 model = "chatgpt/gpt-6.2-sol"  # left out, the main agent's
 effort = "low"
 ```
+
+With `mode = "drive"` under `[companion]`, it has the pointer and the keyboard for every task you
+give it, without asking for the mode each time; Stop takes them away until the next one.
+
+Applications share their elements only with accessibility on
+(`gsettings set org.gnome.desktop.interface toolkit-accessibility true`, then restart them). Without
+it the agent works from the picture alone, and a password field cannot be told from another.
 
 With rig-voice on, say it instead: the companion shows how loud you are and what was said, and Stop
 ends the talking too. To open the microphone from anywhere, bind the seat's other shortcut:
@@ -73,9 +81,8 @@ Otherwise bind Escape to the seat's global shortcut, without consuming it:
 bindn = , escape, global, rig-companion:stop
 ```
 
-Then Escape twice stops everything, every Drive action asks in the terminal, and holds are capped
-at 250 ms. With neither, Drive is refused.
+Then Escape twice stops everything, but touching the mouse or keyboard does not, and holds are
+capped at 250 ms. With neither, Drive is refused.
 
-A question in the terminal takes the keyboard focus to the terminal, and an observation made
-before that is then stale. So with only the shortcut, clicks work when the terminal was focused as
-the agent looked, and typing into another window is refused.
+After you approve an act in the terminal, the companion returns to the window it was for. The act
+happens only if the windows, and what is under the pointer, are as they were.

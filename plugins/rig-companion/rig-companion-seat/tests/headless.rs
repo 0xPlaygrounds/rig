@@ -116,7 +116,7 @@ impl Seat {
 
     fn post(&mut self, epoch: u64, obs: &str, action: Action) -> u64 {
         self.req += 1;
-        self.send(&SeatRequest::Act { req: self.req, epoch, obs: obs.to_owned(), action });
+        self.send(&SeatRequest::Act { req: self.req, epoch, obs: obs.to_owned(), action, approved: false });
         self.req
     }
 
@@ -631,6 +631,11 @@ fn g6_what_changed_since_the_observation_is_never_acted_on() {
     assert_eq!(back.topology, single.topology);
     assert!(back.generation > single.generation);
     assert_eq!(seat.act(1, &single.obs, click(300.0, 300.0)), Err(RefusalCode::StaleGeneration));
+    // Unless the person approved it, for that takes them away and back.
+    seat.req += 1;
+    let (req, obs, action) = (seat.req, single.obs.clone(), click(300.0, 300.0));
+    seat.send(&SeatRequest::Act { req, epoch: 1, obs, action, approved: true });
+    assert_eq!(seat.answer(req), Ok(()));
 
     // Pixels: an overlay, which no window list shows, covers the target.
     let obs = seat.screen();

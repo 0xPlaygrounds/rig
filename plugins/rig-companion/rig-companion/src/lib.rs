@@ -17,6 +17,7 @@
 
 mod args;
 mod confirm;
+mod go;
 mod host;
 mod mode;
 mod operator;
@@ -31,6 +32,7 @@ mod tools;
 mod tests;
 
 pub use args::{ActArgs, DrawArgs, ModeArgs, ObserveArgs};
+pub use go::{GoArgs, Place};
 pub use host::{Host, Launch, Program};
 pub use mode::{Companion, SavedMode};
 pub use operator::DesktopSettings;
@@ -51,10 +53,12 @@ pub const OBSERVE_TOOL: &str = "screen_observe";
 pub const DRAW_TOOL: &str = "overlay_draw";
 /// Acts on the desktop.
 pub const ACT_TOOL: &str = "desktop_act";
+/// Goes to a workspace, an application, a link or a folder.
+pub const GO_TOOL: &str = "desktop_go";
 
 /// The companion: `[companion]`, `[desktop]` and `[privacy]` in `settings.toml`, `/companion`,
-/// `/desktop`, and the
-/// `companion_mode`, `screen_observe`, `overlay_draw` and `desktop_act` tools.
+/// `/desktop`, and the `companion_mode`, `screen_observe`, `overlay_draw`, `desktop_act` and
+/// `desktop_go` tools.
 #[derive(Default)]
 pub struct CompanionPlugin;
 

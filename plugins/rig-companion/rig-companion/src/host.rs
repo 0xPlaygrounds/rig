@@ -205,7 +205,17 @@ impl SeatLine {
     /// Arms for exactly this act, runs it, and takes the authority back. The seat is armed
     /// only while an act runs, so a person using their own machine in between takes nothing
     /// over and finds nothing armed.
-    pub(crate) fn act(&self, ticket: Ticket, mode: Mode, obs: String, action: Action, cancel: &CancelToken) -> Result<SeatEvent, NoAnswer> {
+    ///
+    /// `approved` by the person, it may be older than the desktop's last change.
+    pub(crate) fn act(
+        &self,
+        ticket: Ticket,
+        mode: Mode,
+        obs: String,
+        action: Action,
+        approved: bool,
+        cancel: &CancelToken,
+    ) -> Result<SeatEvent, NoAnswer> {
         let chars = match &action {
             Action::Type { text } | Action::ElementType { text, .. } => text.chars().count() as u64,
             _ => 0,
@@ -219,7 +229,7 @@ impl SeatLine {
             let epoch = seat.epoch;
             seat.armed = true;
             seat.write(&SeatRequest::Arm { epoch, mode });
-            let posted = self.post(&mut seat, |req| SeatRequest::Act { req, epoch, obs, action });
+            let posted = self.post(&mut seat, |req| SeatRequest::Act { req, epoch, obs, action, approved });
             (epoch, posted)
         };
         let limit = Duration::from_secs(8) + Duration::from_millis(20 * chars);

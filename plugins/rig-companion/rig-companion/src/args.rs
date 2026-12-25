@@ -179,6 +179,9 @@ pub struct ActArgs {
     pub at: Option<[f32; 2]>,
     /// For `drag`: where it ends, in the same pixels.
     pub to: Option<[f32; 2]>,
+    /// For `click`, `drag` and `hold`: what is there, as it reads on screen, such as `Send`.
+    /// Without it the user may be asked first.
+    pub target: Option<String>,
     /// For `click`, `drag` and `hold` (default `left` for the first two).
     pub button: Option<ButtonName>,
     /// For `click`: 1 to 3 (default 1).
@@ -237,6 +240,7 @@ impl ActArgs {
             ("element", self.element.is_some(), on_element),
             ("at", self.at.is_some(), matches!(verb, V::Move | V::Click | V::Drag | V::Scroll)),
             ("to", self.to.is_some(), verb == V::Drag),
+            ("target", self.target.is_some(), matches!(verb, V::Click | V::Drag | V::Hold)),
             ("button", self.button.is_some(), matches!(verb, V::Click | V::Drag | V::Hold)),
             ("clicks", self.clicks.is_some(), verb == V::Click),
             ("direction", self.direction.is_some(), verb == V::Scroll),
