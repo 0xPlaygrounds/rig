@@ -69,6 +69,15 @@ impl Clip {
 pub enum Step {
     /// The person speaks.
     Say(Clip),
+    /// A sound that asks for nothing, without `Person::Speaks` or `Person::Asked`.
+    Noise {
+        /// The sound played on the microphone.
+        clip: Clip,
+        /// Whether the application's speech detector mistakes it for speech.
+        marked: bool,
+    },
+    /// Continuous looping background sound mixed under everything on the microphone.
+    Background(Clip),
     /// The person writes this.
     Write(&'static str),
     /// This much of a reply to the latest question came, however much of it was played.
@@ -95,6 +104,9 @@ pub enum Step {
     Pause(Duration),
     /// The application gives the tool's result.
     Return(String),
+    /// The application gives a late tool result if its call is still open, without
+    /// clearing what was already said in answer to a newer question.
+    ReturnLate(String),
     /// A reply to the latest question or result was said to its end, with sound.
     Answered,
     /// Any of these words was said in answer to the latest question or result, in lower
@@ -113,6 +125,11 @@ pub enum Step {
 pub enum Act {
     /// Nothing for the session: the person began to speak.
     Speaks,
+    /// A non-question sound began on the microphone.
+    Noise {
+        /// Whether the application's detector marks it as speech.
+        marked: bool,
+    },
     /// Send what the person wrote.
     Write(&'static str),
     /// Cut the reply, of which this much was played.
@@ -156,7 +173,7 @@ impl Act {
             }),
             Self::Write(text) => Some(LiveControl::Text(text.to_owned())),
             Self::Close => Some(LiveControl::Close),
-            Self::Speaks | Self::Ask(_) | Self::Lose => None,
+            Self::Speaks | Self::Noise { .. } | Self::Ask(_) | Self::Lose => None,
         }
     }
 }
@@ -192,6 +209,9 @@ pub struct Caller {
     result: Option<String>,
     microphone: VecDeque<Vec<i16>>,
     speaking: bool,
+    noise: bool,
+    noise_marked: bool,
+    background: Option<(Arc<[i16]>, usize, usize)>,
     /// Since when the person has been silent.
     silent: Duration,
     /// How often they asked again.
@@ -286,10 +306,38 @@ impl Caller {
     /// The person's next [`FRAME`] of sound at `now`, or none while they are silent.
     /// Take one a frame while the caller [`listens`](Self::listens).
     pub fn microphone(&mut self, now: Duration) -> Option<Vec<i16>> {
-        let frame = self.microphone.pop_front();
-        if frame.is_none() && std::mem::take(&mut self.speaking) {
-            self.silent = now;
-            self.timeline.person(now, Person::Asked);
+        let mut frame = self.microphone.pop_front();
+        if frame.is_none() {
+            if std::mem::take(&mut self.speaking) {
+                self.silent = now;
+                self.timeline.person(now, Person::Asked);
+            }
+            if std::mem::take(&mut self.noise) {
+                self.noise_marked = false;
+            }
+        }
+        if let Some((samples, cursor, frame_len)) = &mut self.background
+            && !samples.is_empty()
+        {
+            let mut bg = Vec::with_capacity(*frame_len);
+            for _ in 0..*frame_len {
+                if let Some(&sample) = samples.get(*cursor) {
+                    bg.push(sample);
+                }
+                *cursor = (*cursor + 1) % samples.len();
+            }
+            frame = Some(match frame {
+                Some(fg) => {
+                    let mut mixed = Vec::with_capacity(fg.len().max(bg.len()));
+                    for i in 0..fg.len().max(bg.len()) {
+                        let a = fg.get(i).copied().unwrap_or(0);
+                        let b = bg.get(i).copied().unwrap_or(0);
+                        mixed.push(a.saturating_add(b));
+                    }
+                    mixed
+                }
+                None => bg,
+            });
         }
         frame
     }
@@ -306,16 +354,37 @@ impl Caller {
         self.speaking
     }
 
-    fn say(&mut self, now: Duration, clip: &Clip) {
+    /// Whether a non-question noise clip is playing.
+    #[must_use]
+    pub fn making_noise(&self) -> bool {
+        self.noise
+    }
+
+    /// Whether the application's detector considers the person to be speaking.
+    #[must_use]
+    pub fn marks_speech(&self) -> bool {
+        self.speaking || (self.noise && self.noise_marked)
+    }
+
+    fn enqueue(&mut self, clip: &Clip) {
         let frame = (clip.rate / 10) as usize;
         self.microphone = clip
             .samples
             .chunks(frame.max(1))
             .map(<[i16]>::to_vec)
             .collect();
-        (self.speaking, self.heard) = (true, false);
+    }
+
+    fn say(&mut self, now: Duration, clip: &Clip) {
+        self.enqueue(clip);
+        (self.speaking, self.noise, self.noise_marked, self.heard) = (true, false, false, false);
         self.before = self.replies.keys().next_back().copied().unwrap_or(0);
         self.timeline.person(now, Person::Speaks);
+    }
+
+    fn play_noise(&mut self, clip: &Clip, marked: bool) {
+        self.enqueue(clip);
+        (self.speaking, self.noise, self.noise_marked, self.heard) = (false, true, marked, false);
     }
 
     /// What was said until now answers nothing that is asked or given from here on.
@@ -336,6 +405,15 @@ impl Caller {
                 Step::Say(clip) => {
                     self.say(now, &clip);
                     Some(Act::Speaks)
+                }
+                Step::Noise { clip, marked } => {
+                    self.play_noise(&clip, marked);
+                    Some(Act::Noise { marked })
+                }
+                Step::Background(clip) => {
+                    let frame = (clip.rate / 10).max(1) as usize;
+                    self.background = Some((clip.samples, 0, frame));
+                    None
                 }
                 Step::Write(text) => {
                     self.asks_anew();
@@ -415,6 +493,18 @@ impl Caller {
                         call,
                         output,
                     })
+                }
+                Step::ReturnLate(output) => {
+                    if let Some((reply, call)) = self.tool.take() {
+                        self.calls.retain(|(_, waits, _)| *waits != call);
+                        Some(Act::Return {
+                            reply,
+                            call,
+                            output,
+                        })
+                    } else {
+                        None
+                    }
                 }
                 Step::Answered | Step::Told(_) if self.tool.is_some() && self.result.is_some() => {
                     let output = self.result.clone()?;

@@ -25,8 +25,17 @@ use serde_json::Value;
 
 /// How long a refused command waits for its answer.
 const ANSWER: Duration = Duration::from_secs(4);
-/// The longest any call lasts, which bounds what one can cost.
+/// The longest most calls last, which bounds what one can cost.
 pub const LONGEST: Duration = Duration::from_secs(45);
+
+/// How long `scene` may last.
+#[must_use]
+pub const fn longest(scene: Scene) -> Duration {
+    match scene {
+        Scene::LongSpeech => Duration::from_secs(80),
+        _ => LONGEST,
+    }
+}
 
 /// What the person and the application do in `scene`, where the provider refuses the
 /// commands named `refused`. A call to a model that does not exist only waits for
@@ -191,6 +200,113 @@ fn steps(scene: Scene, once_heard: bool, refused: &[&'static str]) -> Vec<Step> 
         }
         Scene::Hangup => vec![settled, story(), came(), vec![Step::Close]],
         Scene::BadModel => Vec::new(),
+        Scene::LongSpeech => {
+            let wait = |ms| Step::Pause(Duration::from_millis(ms));
+            let long = say(include_bytes!("clips/long.wav"));
+            let called = vec![Step::Called { again: None }, wait(1_000)];
+            let result = Step::Return(r#"{"celsius":18,"sky":"clear"}"#.to_owned());
+            let told = [&["18", "eighteen"], &["12", "twelve"]].map(|words| Step::Told(words));
+            let given = vec![wait(5_000), result];
+            vec![
+                settled,
+                weather(),
+                called,
+                long,
+                given,
+                told.to_vec(),
+                vec![Step::Close],
+            ]
+        }
+        Scene::CancelTool => {
+            let wait = |ms| Step::Pause(Duration::from_millis(ms));
+            let cancel = say(include_bytes!("clips/cancel.wav"));
+            let called = vec![Step::Called { again: None }, wait(1_000)];
+            // cancel.wav is 2.44 s; 5.0 s after it starts is ~2.5 s after it ends.
+            let result = Step::ReturnLate(r#"{"celsius":18,"sky":"clear"}"#.to_owned());
+            let given = vec![wait(5_000), result];
+            let told = vec![Step::Told(&["12", "twelve"]), wait(4_000), Step::Close];
+            vec![settled, weather(), called, cancel, given, told]
+        }
+        Scene::UhHuhReply | Scene::UhHuhReplyMarked => {
+            let marked = scene == Scene::UhHuhReplyMarked;
+            let noise = Step::Noise {
+                clip: Clip::wav(UH_HUH, 8_000),
+                marked,
+            };
+            vec![
+                settled,
+                story(),
+                came(),
+                vec![noise, Step::Pause(Duration::from_secs(8)), Step::Close],
+            ]
+        }
+        Scene::UhHuhTool | Scene::UhHuhToolMarked => {
+            let wait = |ms| Step::Pause(Duration::from_millis(ms));
+            let marked = scene == Scene::UhHuhToolMarked;
+            let noise = Step::Noise {
+                clip: Clip::wav(UH_HUH, 8_000),
+                marked,
+            };
+            let called = vec![Step::Called { again: None }, wait(1_000)];
+            let result = Step::Return(r#"{"celsius":18,"sky":"clear"}"#.to_owned());
+            let told = vec![Step::Told(&["18", "eighteen"]), Step::Close];
+            vec![
+                settled,
+                weather(),
+                called,
+                vec![noise, wait(500), result],
+                told,
+            ]
+        }
+        Scene::BystanderReply | Scene::BystanderReplyMarked => {
+            let marked = scene == Scene::BystanderReplyMarked;
+            let noise = Step::Noise {
+                clip: Clip::wav(BYSTANDER, 16_000),
+                marked,
+            };
+            vec![
+                settled,
+                story(),
+                came(),
+                vec![noise, Step::Pause(Duration::from_secs(10)), Step::Close],
+            ]
+        }
+        Scene::BystanderTool | Scene::BystanderToolMarked => {
+            let wait = |ms| Step::Pause(Duration::from_millis(ms));
+            let marked = scene == Scene::BystanderToolMarked;
+            let noise = Step::Noise {
+                clip: Clip::wav(BYSTANDER, 16_000),
+                marked,
+            };
+            let called = vec![Step::Called { again: None }, wait(1_000)];
+            let result = Step::Return(r#"{"celsius":18,"sky":"clear"}"#.to_owned());
+            let told = vec![Step::Told(&["18", "eighteen"]), Step::Close];
+            vec![
+                settled,
+                weather(),
+                called,
+                vec![noise, wait(1_500), result],
+                told,
+            ]
+        }
+        Scene::TvReply => {
+            let bg = vec![Step::Background(Clip::wav(TV, 16_000))];
+            vec![
+                bg,
+                settled,
+                story(),
+                came(),
+                vec![Step::Pause(Duration::from_secs(10)), Step::Close],
+            ]
+        }
+        Scene::TvTool => {
+            let wait = |ms| Step::Pause(Duration::from_millis(ms));
+            let bg = vec![Step::Background(Clip::wav(TV, 16_000))];
+            let called = vec![Step::Called { again: None }, wait(3_000)];
+            let result = Step::Return(r#"{"celsius":18,"sky":"clear"}"#.to_owned());
+            let told = vec![Step::Told(&["18", "eighteen"]), Step::Close];
+            vec![bg, settled, weather(), called, vec![result], told]
+        }
     };
     parts.concat()
 }
@@ -202,6 +318,9 @@ pub const NOTE: &str = "My lucky number is twelve.";
 
 const CAPITAL: &[u8] = include_bytes!("clips/capital.wav");
 const SUM: &[u8] = include_bytes!("clips/sum.wav");
+const UH_HUH: &[u8] = include_bytes!("../../fixtures/clips/uh_huh.wav");
+const BYSTANDER: &[u8] = include_bytes!("clips/bystander.wav");
+const TV: &[u8] = include_bytes!("clips/tv.wav");
 
 /// The clip in `file`, at once.
 fn say_now(file: &[u8]) -> Vec<Step> {
@@ -383,11 +502,17 @@ where
         }
         if turned.is_none() {
             let spoke = caller.speaks();
+            let noised = caller.making_noise();
+            let marked_before = caller.marks_speech();
             let frame = caller.microphone(now);
             let heard = frame.is_some() || !app.presses();
             let frame = sound(frame, rate);
             if spoke && !caller.speaks() {
                 app.did("falls silent");
+            } else if noised && !caller.making_noise() {
+                app.did("noise ends");
+            }
+            if marked_before && !caller.marks_speech() {
                 marks = Some(Activity::Ended);
             }
             if heard {
@@ -419,6 +544,13 @@ where
                 Act::Speaks => {
                     app.did("speaks");
                     marks = Some(Activity::Started);
+                    continue;
+                }
+                Act::Noise { marked } => {
+                    app.did("noise");
+                    if marked {
+                        marks = Some(Activity::Started);
+                    }
                     continue;
                 }
                 Act::Lose => {
@@ -523,12 +655,24 @@ where
     while let Some(steps) = parts.pop_front() {
         let mut caller = Caller::new(steps.into_iter().map(|step| match step {
             Step::Say(clip) => Step::Say(clip.at(rate)),
+            Step::Noise { clip, marked } => Step::Noise {
+                clip: clip.at(rate),
+                marked,
+            },
+            Step::Background(clip) => Step::Background(clip.at(rate)),
             step => step,
         }));
         app.did("dials");
         let mut session = LinkSession::open(machine, &sockets, subject.dial.clone())
             .with_observer_options(recorder.clone(), every_frame);
-        let over = drive(&mut session, &mut caller, &mut app, clock, (rate, LONGEST)).await?;
+        let over = drive(
+            &mut session,
+            &mut caller,
+            &mut app,
+            clock,
+            (rate, longest(scene)),
+        )
+        .await?;
         recorder.stamp(clock.now());
         call.closed = caller.timeline.0.iter().find_map(|(_, fact)| match fact {
             Fact::Told(LiveEvent::Error(LiveError::Closed { code, .. })) => Some(*code),

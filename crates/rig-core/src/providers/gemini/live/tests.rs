@@ -1403,3 +1403,72 @@ fn the_results_of_one_replys_calls_go_together_once_each_is_given() {
     bench.control(self::result(1, "c2"));
     assert_eq!(results(&bench), [vec!["c3"], vec!["c1", "c2"]]);
 }
+
+/// Speech longer than 30 seconds still holds a waiting tool result until the
+/// person stops and is answered, while a never-ended turn still releases it.
+#[test]
+fn long_speech_holds_tool_result_past_thirty_seconds() {
+    let voice = |kind: &str| json!({"voiceActivity": {"type": kind}});
+    let done = || content(json!({"turnComplete": true}));
+    let says = || content(json!({"outputTranscription": {"text": "Twelve."}}));
+    let results = |bench: &Bench<GeminiLive>| {
+        bench
+            .sent()
+            .iter()
+            .filter(|frame| frame.get("toolResponse").is_some())
+            .count()
+    };
+    let mut bench = ready();
+    bench.read([tool_call_msg("c1"), done(), voice("ACTIVITY_START")]);
+    bench.control(result(1, "c1"));
+    bench.clock.advance(Duration::from_secs(45));
+    let _turned = bench.turn();
+    assert_eq!(results(&bench), 0, "still speaking at 45s");
+    bench.read([voice("ACTIVITY_END"), says(), done()]);
+    assert_eq!(results(&bench), 1);
+
+    // If the end is never told, the result still goes after the bound.
+    let mut bench = ready();
+    bench.read([tool_call_msg("c1"), done(), voice("ACTIVITY_START")]);
+    bench.control(result(1, "c1"));
+    bench.clock.advance(Duration::from_secs(120));
+    let _turned = bench.turn();
+    assert_eq!(results(&bench), 1);
+}
+
+/// `voiceActivity` tells the application when the provider hears speech, even
+/// when no reply is being interrupted, without duplicating `interrupted`.
+#[test]
+fn voice_activity_emits_person_started_and_stopped() {
+    let voice = |kind: &str| json!({"voiceActivity": {"type": kind}});
+    let done = || content(json!({"turnComplete": true}));
+    let says = || content(json!({"outputTranscription": {"text": "Got it."}}));
+    let mut bench = ready();
+    bench.read([tool_call_msg("c1"), done()]);
+    let _ = bench.told();
+    bench.read([voice("ACTIVITY_START")]);
+    assert!(
+        bench
+            .told()
+            .contains(&LiveEvent::PersonStarted { item: None })
+    );
+    bench.read([voice("ACTIVITY_END")]);
+    assert!(bench.told().contains(&LiveEvent::PersonStopped));
+
+    // When `interrupted` arrives during an already-reported `ACTIVITY_START`,
+    // `PersonStarted` is not emitted twice.
+    bench.read([says(), voice("ACTIVITY_START")]);
+    let started = bench
+        .told()
+        .into_iter()
+        .filter(|event| matches!(event, LiveEvent::PersonStarted { .. }))
+        .count();
+    assert_eq!(started, 1);
+    bench.read([content(json!({"interrupted": true})), done()]);
+    let dup = bench
+        .told()
+        .into_iter()
+        .filter(|event| matches!(event, LiveEvent::PersonStarted { .. }))
+        .count();
+    assert_eq!(dup, 0);
+}

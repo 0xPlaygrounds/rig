@@ -249,6 +249,31 @@ impl Model {
                 Some("it hears all the time")
             }
             (Scene::Remembers, Provider::Realtime { .. }) => Some("it starts with no history"),
+            (Scene::LongSpeech, Provider::Gemini25) => {
+                Some("it withdraws the tool on speech and stalls after long speech")
+            }
+            (Scene::UhHuhReply | Scene::UhHuhTool, Provider::Gemini25 | Provider::Gemini38) => {
+                Some("it ignores the uh-huh clip")
+            }
+            (Scene::UhHuhReply | Scene::UhHuhTool, Provider::GptLive) => {
+                Some("it ignores the uh-huh clip without app marks")
+            }
+            (
+                Scene::UhHuhReplyMarked
+                | Scene::UhHuhToolMarked
+                | Scene::BystanderReplyMarked
+                | Scene::BystanderToolMarked,
+                Provider::Realtime { .. } | Provider::Gemini25 | Provider::Gemini38,
+            ) => Some("the provider detects speech itself"),
+            (Scene::BystanderTool, Provider::GptLive) if self.name == "gpt-live-1.2" => {
+                Some("without app marks, it drops a tool result sent while another voice speaks")
+            }
+            (Scene::TvReply, _) if !["gpt-live-1.2", "gemini-4-live"].contains(&self.name) => {
+                Some("a continuous television stalls its speech detector")
+            }
+            (Scene::TvTool, _) if self.name != "gpt-live-1.2" => {
+                Some("a continuous television keeps its speech detector open")
+            }
             _ => None,
         }
     }

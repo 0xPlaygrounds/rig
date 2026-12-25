@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::call::{Call, LONGEST};
+use super::call::{Call, longest};
 use super::compare::{ALWAYS, Drift, Shown, drift, varied};
 use super::known::known;
 use super::plants::PLANTS;
@@ -188,15 +188,16 @@ async fn calls(
                 break;
             }
             let _line = lines.acquire().await?;
-            let most = model.per_minute * LONGEST.as_secs_f64() / 60.0;
+            let max_duration = longest(scene);
+            let most = model.per_minute * max_duration.as_secs_f64() / 60.0;
             if !budget.hold(most) {
                 let why = format!("the cap of ${} stopped it", options.cap);
                 calls.wrong.push(why);
                 break;
             }
             let call = model.real(scene).await;
-            let lasted = call.as_ref().map_or(LONGEST, |call| call.lasted);
-            budget.add(model.per_minute * lasted.min(LONGEST).as_secs_f64() / 60.0 - most);
+            let lasted = call.as_ref().map_or(max_duration, |call| call.lasted);
+            budget.add(model.per_minute * lasted.min(max_duration).as_secs_f64() / 60.0 - most);
             let call = call?;
             std::fs::write(file(run), call.to_text())?;
             call

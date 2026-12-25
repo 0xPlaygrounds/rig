@@ -43,6 +43,12 @@ pub const KNOWN: &[Known] = &[
         says: "the fake lacks: generationComplete after \"speaks\"",
         reason: "it has often made all of a short answer before the person speaks over it",
     },
+    Known {
+        model: "gpt-live-1.2",
+        scenes: &[Scene::LongSpeech],
+        says: "the fake lacks: session.output_transcript.delta after \"answers the call\"",
+        reason: "1.2 backchannels during long speech (5 of 5), where 1.1 listens silently (0 of 5)",
+    },
 ];
 
 /// The entry that explains `drift` of the fake of `model` in `scene`.

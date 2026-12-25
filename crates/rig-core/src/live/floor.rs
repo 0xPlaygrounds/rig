@@ -7,7 +7,7 @@ use std::time::Duration;
 const UNANSWERED: Duration = Duration::from_secs(5);
 
 /// How long they may speak, in case their stop is never told.
-const UNSTOPPED: Duration = Duration::from_secs(30);
+const UNSTOPPED: Duration = Duration::from_secs(120);
 
 /// What the person said that the model has not answered yet.
 ///
