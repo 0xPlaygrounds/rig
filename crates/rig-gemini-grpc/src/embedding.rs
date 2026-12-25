@@ -51,7 +51,7 @@ impl Embeddings {
 impl Wire for Embeddings {
     type Op = Embedding;
     type Payload = Vec<EmbedContentRequest>;
-    type Frame = proto::EmbedContentResponse;
+    type Frame = Vec<proto::EmbedContentResponse>;
     type Decoder = EmbeddingsDecoder;
     type Reassembler = rig_core::wire::document::Unreassembled;
 
@@ -95,7 +95,7 @@ impl Wire for Embeddings {
     }
 
     fn decoder(&self) -> Self::Decoder {
-        EmbeddingsDecoder::default()
+        EmbeddingsDecoder
     }
 }
 
@@ -104,72 +104,56 @@ impl Transport<Embeddings> for GeminiGrpc {
         &self,
         requests: Vec<EmbedContentRequest>,
         _exchange: Exchange,
-    ) -> Opening<proto::EmbedContentResponse> {
+    ) -> Opening<Vec<proto::EmbedContentResponse>> {
         let mut client = self.grpc_client();
         // Sequential calls, each completed inside the send so they run under
         // the attempt's span; the first RPC error ends the batch.
         Opening::new(async move {
-            let mut frames = Vec::with_capacity(requests.len());
+            let mut responses = Vec::with_capacity(requests.len());
             for request in requests {
                 match client.embed_content(request).await {
-                    Ok(response) => frames.push(Ok(response.into_inner())),
+                    Ok(response) => responses.push(response.into_inner()),
                     Err(status) => {
-                        frames.push(Err(super::completion::rpc_error(&status)));
-                        break;
+                        return Ok(Opened::failed(super::completion::rpc_error(&status)));
                     }
                 }
             }
-            Ok(Opened::new(futures::stream::iter(frames)))
+            Ok(Opened::once(Ok(responses)))
         })
     }
 }
 
-/// Collects every text's vector into one response.
+/// Decodes one batch's gRPC replies into an embedding response.
 #[derive(Default)]
-pub struct EmbeddingsDecoder {
-    embeddings: Vec<embeddings::Embedding>,
-    missing: bool,
-}
+pub struct EmbeddingsDecoder;
 
-impl Decoder<Embedding, proto::EmbedContentResponse> for EmbeddingsDecoder {
-    type Event = proto::EmbedContentResponse;
+impl Decoder<Embedding, Vec<proto::EmbedContentResponse>> for EmbeddingsDecoder {
+    type Event = Vec<proto::EmbedContentResponse>;
 
     fn classify(
         &self,
-        frame: proto::EmbedContentResponse,
-    ) -> WireEvent<proto::EmbedContentResponse> {
-        WireEvent::Known(frame)
+        responses: Vec<proto::EmbedContentResponse>,
+    ) -> WireEvent<Vec<proto::EmbedContentResponse>> {
+        WireEvent::Known(responses)
     }
 
     fn decode(
         &mut self,
-        response: Self::Event,
-        _out: Out<'_, Embedding>,
+        responses: Self::Event,
+        out: Out<'_, Embedding>,
     ) -> Result<Flow, ProviderError> {
-        match response.embedding {
-            Some(embedding) => self.embeddings.push(embeddings::Embedding {
-                // The operation fold owns and pairs the input documents.
-                document: String::new(),
-                vec: embedding.values.into_iter().map(f64::from).collect(),
-            }),
-            None => self.missing = true,
-        }
-        Ok(Flow::More)
-    }
-
-    /// The transport sends every text before its frames end, so the batch
-    /// ends there.
-    fn eof(&mut self, out: Out<'_, Embedding>) -> Result<Flow, ProviderError> {
-        if std::mem::take(&mut self.missing) {
-            return Err(ProviderError::Response(
-                "No embedding in response".to_owned(),
-            ));
-        }
+        let vectors = responses
+            .into_iter()
+            .map(|response| {
+                let embedding = response.embedding.ok_or_else(|| {
+                    ProviderError::Response("No embedding in response".to_owned())
+                })?;
+                Ok(embedding.values.into_iter().map(f64::from).collect())
+            })
+            .collect::<Result<Vec<_>, ProviderError>>()?;
         // gRPC: the native answers are prost messages, not JSON, and
         // `EmbedContent` reports no usage or response id; `raw` stays `Null`.
-        Ok(out.end(embeddings::EmbeddingResponse::new(std::mem::take(
-            &mut self.embeddings,
-        ))))
+        Ok(out.end(embeddings::EmbeddingResponse::from_vectors(vectors)))
     }
 }
 

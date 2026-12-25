@@ -18,19 +18,18 @@ impl Transport<Embeddings> for Recording {
         &self,
         requests: Vec<EmbedContentRequest>,
         _exchange: Exchange,
-    ) -> Opening<proto::EmbedContentResponse> {
+    ) -> Opening<Vec<proto::EmbedContentResponse>> {
         let mut sent = self.0.lock().expect("record lock");
-        let frames = requests
+        let responses = requests
             .into_iter()
             .map(|request| {
                 sent.push(request);
-                let response = proto::EmbedContentResponse {
+                proto::EmbedContentResponse {
                     embedding: Some(proto::ContentEmbedding { values: vec![1.0] }),
-                };
-                Ok(response)
+                }
             })
-            .collect::<Vec<_>>();
-        Opening::ready(Opened::new(futures::stream::iter(frames)))
+            .collect();
+        Opening::ready(Opened::once(Ok(responses)))
     }
 }
 

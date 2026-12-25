@@ -24,7 +24,7 @@
 
 use rig_core::completion::Usage;
 use rig_core::driver::{Exchange, Opening, Transport};
-use rig_core::embeddings::{Embedding as Vector, EmbeddingResponse};
+use rig_core::embeddings::EmbeddingResponse;
 use rig_core::error::EncodeError;
 use rig_core::operation::Embedding;
 use rig_core::wire::{
@@ -364,16 +364,13 @@ impl Wire for PredictEmbedding {
                 {
                     total_tokens = Some(total_tokens.unwrap_or(0).saturating_add(count));
                 }
-                vectors.push(Vector {
-                    document: String::new(),
-                    vec: entry.embeddings.values,
-                });
+                vectors.push(entry.embeddings.values);
             }
             Ok(EmbeddingResponse {
                 usage: Usage::new()
                     .input_tokens(total_tokens)
                     .total_tokens(total_tokens),
-                ..EmbeddingResponse::new(vectors)
+                ..EmbeddingResponse::from_vectors(vectors)
             })
         })
     }

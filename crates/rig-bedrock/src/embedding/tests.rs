@@ -5,9 +5,9 @@ use super::*;
 struct Failing(ProviderError);
 
 impl Transport<Embeddings> for Failing {
-    fn send(&self, _batch: EmbeddingBatch, _exchange: Exchange) -> Opening<EmbeddingFrame> {
-        let frame = EmbeddingFrame::Failed(self.0.clone());
-        Opening::new(async move { Ok(Opened::new(futures::stream::iter([Ok(frame)]))) })
+    fn send(&self, _batch: EmbeddingBatch, _exchange: Exchange) -> Opening<Vec<EmbeddingResponse>> {
+        let error = self.0.clone();
+        Opening::new(async move { Ok(Opened::once(Err(error))) })
     }
 }
 
@@ -32,4 +32,62 @@ async fn a_failed_text_fails_the_batch_with_its_own_error() {
         assert_eq!(error.is_retryable(), retryable, "{error}");
         assert_eq!(error.report(), failure.report());
     }
+}
+
+/// One frame of native replies pairs with input documents, sums tokens, and
+/// records the raw reply array.
+#[tokio::test]
+async fn batch_replies_pair_documents_sum_usage_and_preserve_raw() -> Result<(), ProviderError> {
+    #[derive(Clone)]
+    struct Scripted(Vec<EmbeddingResponse>);
+
+    impl Transport<Embeddings> for Scripted {
+        fn send(
+            &self,
+            _batch: EmbeddingBatch,
+            _exchange: Exchange,
+        ) -> Opening<Vec<EmbeddingResponse>> {
+            Opening::ready(Opened::once(Ok(self.0.clone())))
+        }
+    }
+
+    let replies = vec![
+        EmbeddingResponse {
+            embedding: vec![1.0, 2.0],
+            input_text_token_count: 3,
+        },
+        EmbeddingResponse {
+            embedding: vec![3.0, 4.0],
+            input_text_token_count: 5,
+        },
+    ];
+    let model = Model::new(
+        Embeddings::new(AMAZON_TITAN_EMBED_TEXT_V2_0, Some(2)),
+        Scripted(replies),
+    );
+    let response = model
+        .call(vec!["first".to_owned(), "second".to_owned()])
+        .await?;
+    let paired: Vec<(&str, &[f64])> = response
+        .embeddings
+        .iter()
+        .map(|embedding| (embedding.document.as_str(), embedding.vec.as_slice()))
+        .collect();
+    assert_eq!(
+        paired,
+        vec![
+            ("first", [1.0, 2.0].as_slice()),
+            ("second", [3.0, 4.0].as_slice())
+        ]
+    );
+    assert_eq!(response.usage.input_tokens, Some(8));
+    assert_eq!(response.usage.total_tokens, Some(8));
+    assert_eq!(
+        response.raw,
+        serde_json::json!([
+            {"embedding": [1.0, 2.0], "inputTextTokenCount": 3},
+            {"embedding": [3.0, 4.0], "inputTextTokenCount": 5},
+        ])
+    );
+    Ok(())
 }
