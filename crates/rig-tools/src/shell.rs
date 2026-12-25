@@ -128,31 +128,6 @@ impl Shell {
         self.execute(args).await.map(|(ran, _)| ran)
     }
 
-    /// Runs an executable directly in the launcher's working directory. Arguments
-    /// are literal. Uses the same output handling and cancellation as [`Self::run`].
-    /// A nonzero exit is reported in the status. Launch and I/O errors fail the call.
-    pub async fn run_program(
-        &self,
-        program: OsString,
-        args: Vec<OsString>,
-        stdin: Option<Vec<u8>>,
-        timeout: Option<Duration>,
-    ) -> Result<ShellRun, ToolExecutionError> {
-        self.run_with(timeout, Hints::Native, move |shell| {
-            shell.start(
-                None,
-                &program,
-                &args,
-                Spawn {
-                    stdin,
-                    ..Spawn::default()
-                },
-            )
-        })
-        .await
-        .map(|(ran, _)| ran)
-    }
-
     /// [`run`](Self::run), and how its output was cut.
     async fn execute(
         &self,
@@ -164,30 +139,8 @@ impl Shell {
             ));
         }
         let timeout = args.timeout_secs.map(Duration::from_secs);
-        self.run_with(timeout, Hints::Shell, move |shell| {
-            let line = [OsString::from("-c"), args.command.into()];
-            shell.start(
-                args.cwd.as_deref(),
-                OsStr::new("sh"),
-                &line,
-                Spawn::default(),
-            )
-        })
-        .await
-    }
-
-    async fn run_with(
-        &self,
-        timeout: Option<Duration>,
-        hints: Hints,
-        start: impl FnOnce(&Self) -> Result<Process, ToolExecutionError> + Send + 'static,
-    ) -> Result<(ShellRun, Option<OutputCut>), ToolExecutionError> {
         let shell = self.clone();
-        blocking(move || {
-            let process = start(&shell)?;
-            shell.finish(process, timeout, hints)
-        })
-        .await
+        blocking(move || shell.run_blocking(args, timeout)).await
     }
 }
 
@@ -234,65 +187,39 @@ impl Tool for Shell {
 }
 
 impl Shell {
-    fn start(
-        &self,
-        cwd: Option<&str>,
-        program: &OsStr,
-        args: &[OsString],
-        how: Spawn,
-    ) -> Result<Process, ToolExecutionError> {
+    /// Starts the command in the workspace with separate output pipes and
+    /// waits at most `timeout`, keeping the output as the cut says.
+    fn run_blocking(
+        self,
+        args: ShellArgs,
+        timeout: Option<Duration>,
+    ) -> Result<(ShellRun, Option<OutputCut>), ToolExecutionError> {
         let base = self.launcher.cwd.as_deref();
         if self.confine
-            && let Some(dir) = cwd
+            && let Some(dir) = &args.cwd
         {
             self.workspace.place(base, true, dir)?;
         }
-        let joined = cwd.map(|dir| {
+        let joined = args.cwd.as_deref().map(|dir| {
             self.workspace
                 .join(base.unwrap_or(Path::new("")), Path::new(dir))
         });
         let dir = joined.as_deref().or(base);
-        self.workspace
-            .spawn(&self.launcher, dir, program, args, how)
-            .map_err(|error| {
-                ToolExecutionError::other(format!(
-                    "could not run {}: {error}",
-                    program.to_string_lossy()
-                ))
-            })
-    }
-
-    /// Collect local process output with this shell's filtering, live reporting,
-    /// output limits and spill policy. Feed one line or line fragment at a time.
-    pub fn capture<T>(&self, work: impl FnOnce(&mut dyn FnMut(OutputLine)) -> T) -> (T, String) {
-        let mut kept = self.clone().collector(Hints::Native);
-        let result = work(&mut |piece| kept.push(piece));
-        (result, kept.text().0)
-    }
-
-    fn collector(self, hints: Hints) -> Kept {
-        Kept {
+        let line = [OsString::from("-c"), OsString::from(args.command)];
+        let how = Spawn::default();
+        let mut process = self
+            .workspace
+            .spawn(&self.launcher, dir, OsStr::new("sh"), &line, how)
+            .map_err(|error| ToolExecutionError::other(format!("could not run sh: {error}")))?;
+        drop(line);
+        let mut kept = Kept {
             spill: self.spill,
             cut: self.cut,
             live: self.live,
             filter: self.filter,
-            hints,
+            local: process.remote().is_none(),
             ..Kept::default()
-        }
-    }
-
-    /// Waits for `process` to end, at most `timeout`, keeping its output as
-    /// the cut says.
-    fn finish(
-        self,
-        mut process: Process,
-        timeout: Option<Duration>,
-        hints: Hints,
-    ) -> Result<(ShellRun, Option<OutputCut>), ToolExecutionError> {
-        let mut kept = self.collector(match (hints, process.remote()) {
-            (Hints::Shell, Some(_)) => Hints::RemoteShell,
-            _ => hints,
-        });
+        };
         let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         let end = process
             .run(deadline, |line| {
@@ -305,10 +232,7 @@ impl Shell {
         let silent = !kept.written;
         let (mut output, cut) = kept.text();
         if matches!(end, Ended::EndedJobs(_)) {
-            output.push_str(match hints {
-                Hints::Native => "A background process kept the output open and was stopped.",
-                _ => JOBS_ENDED,
-            });
+            output.push_str(JOBS_ENDED);
             output.push('\n');
         }
         let status = match end {
@@ -318,7 +242,7 @@ impl Shell {
                     ExitStatus::Exited(code)
                 }
                 None => {
-                    output.push_str(&killed(status, process.remote(), hints));
+                    output.push_str(&killed(status, process.remote()));
                     ExitStatus::Signaled
                 }
             },
@@ -329,10 +253,7 @@ impl Shell {
                     there(&process)
                 ));
                 if silent {
-                    output.push_str(match hints {
-                        Hints::Native => ". No output was received before the timeout",
-                        _ => SILENT,
-                    });
+                    output.push_str(SILENT);
                 }
                 output.push(']');
                 ExitStatus::TimedOut
@@ -384,7 +305,7 @@ const STATUS_STARTS: [&str; 3] = [EXIT_PREFIX, KILLED_PREFIX, TIMEOUT_PREFIX];
 /// send (its timeout says so itself): which signal,
 /// what likely sent it, and what to do. With `remote`, the process was the
 /// transport to that machine, and its end there stopped the command.
-fn killed(status: std::process::ExitStatus, remote: Option<&str>, hints: Hints) -> String {
+fn killed(status: std::process::ExitStatus, remote: Option<&str>) -> String {
     #[cfg(unix)]
     if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
         let (name, why) = sent(signal);
@@ -392,11 +313,6 @@ fn killed(status: std::process::ExitStatus, remote: Option<&str>, hints: Hints) 
             return format!(
                 "{KILLED_PREFIX}{name} (signal {signal}), which this tool did not send: {why}. It \
                  was the connection to {host}, and the command there was stopped with it]"
-            );
-        }
-        if matches!(hints, Hints::Native) {
-            return format!(
-                "{KILLED_PREFIX}{name} (signal {signal}), which this tool did not send: {why}]"
             );
         }
         return format!(
@@ -408,7 +324,7 @@ fn killed(status: std::process::ExitStatus, remote: Option<&str>, hints: Hints) 
         );
     }
     #[cfg(not(unix))]
-    let _ = (status, remote, hints);
+    let _ = (status, remote);
     format!("{KILLED_PREFIX}a signal]")
 }
 
@@ -615,15 +531,6 @@ impl OutputLimit {
     }
 }
 
-/// Only a local shell can run the suggested commands on a spill file.
-#[derive(Clone, Copy, Default)]
-enum Hints {
-    #[default]
-    Native,
-    Shell,
-    RemoteShell,
-}
-
 /// What [`Shell`] keeps of a command's output while it runs, line by line:
 /// all of it while it fits the [`OutputLimit`]; past it, the first lines
 /// (half of the limit), the lines that [`matter`](matters) from the
@@ -667,7 +574,8 @@ struct Kept {
     live: Option<Live>,
     /// What each line goes through first.
     filter: Option<LineFilter>,
-    hints: Hints,
+    /// Whether the command runs on this machine, where the spill file is.
+    local: bool,
 }
 
 impl Kept {
@@ -826,7 +734,7 @@ impl Kept {
     /// when the commands run here too.
     fn spill_path(&self) -> Option<String> {
         let (path, _) = self.spilled.as_ref()?.as_ref().ok()?;
-        shell_path(&path.to_string_lossy()).filter(|_| matches!(self.hints, Hints::Shell))
+        shell_path(&path.to_string_lossy()).filter(|_| self.local)
     }
 
     /// The kept output: after a cut, a line saying how much was cut and
@@ -865,10 +773,6 @@ impl Kept {
             let what = what.join(", and ");
             let mut spill = None;
             match &self.spilled {
-                Some(Ok((path, _))) if matches!(self.hints, Hints::Native) => {
-                    spill = Some(path.to_string_lossy().into_owned());
-                    text.push_str(&format!("[{what}; full output: {}]\n", path.display()));
-                }
                 Some(Ok((path, _))) => {
                     // The first line cut, from 1, and how many follow it.
                     let (first, gap) = kept

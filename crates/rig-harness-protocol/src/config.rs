@@ -1016,22 +1016,6 @@ pub fn edit<T, E: From<Error>>(
     path: &Path,
     change: impl FnOnce(&mut SettingsFile) -> Result<(bool, T), E>,
 ) -> Result<(bool, T), E> {
-    edit_with_lock(path, true, change)
-}
-
-/// Like [`edit`], but fails immediately if another edit holds the lock.
-pub fn try_edit<T, E: From<Error>>(
-    path: &Path,
-    change: impl FnOnce(&mut SettingsFile) -> Result<(bool, T), E>,
-) -> Result<(bool, T), E> {
-    edit_with_lock(path, false, change)
-}
-
-fn edit_with_lock<T, E: From<Error>>(
-    path: &Path,
-    wait: bool,
-    change: impl FnOnce(&mut SettingsFile) -> Result<(bool, T), E>,
-) -> Result<(bool, T), E> {
     let target = linked(path)?;
     let (directory, name) = match (target.parent(), target.file_name()) {
         (Some(directory), Some(name)) => (directory, name.to_string_lossy()),
@@ -1045,13 +1029,8 @@ fn edit_with_lock<T, E: From<Error>>(
     }
     let lock_path = directory.join(format!(".{name}.lock"));
     let lock = crate::lock_file(&lock_path, true).map_err(Error::io)?;
-    if wait {
-        lock.lock()
-            .map_err(|failure| Error::Io(format!("lock {}: {failure}", lock_path.display())))?;
-    } else {
-        lock.try_lock()
-            .map_err(|failure| Error::Io(format!("lock {}: {failure}", lock_path.display())))?;
-    }
+    lock.lock()
+        .map_err(|failure| Error::Io(format!("lock {}: {failure}", lock_path.display())))?;
     let mut file = SettingsFile::read(&target)?;
     file.path = path.to_path_buf();
     let (changed, value) = change(&mut file)?;
