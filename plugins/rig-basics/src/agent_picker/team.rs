@@ -1,19 +1,4 @@
 //! `/team` shows the live organization. `/team inspect` opens detailed pickers.
-//!
-//! ```
-//! use rig_basics::agent_picker::{Evidence, TeamFact, TeamLabel};
-//! use rig_harness::prelude::*;
-//!
-//! fn publish(mut commands: Commands, agents: Query<Entity, Added<Agent>>) {
-//!     let group = commands.spawn(TeamLabel("review".into())).id();
-//!     for agent in &agents {
-//!         commands.spawn(TeamFact {
-//!             from: group, relation: "assigned".into(), to: agent,
-//!             source: "panel".into(), evidence: Evidence::Declared,
-//!         });
-//!     }
-//! }
-//! ```
 
 #[cfg(feature = "tui")]
 mod overview;
@@ -30,49 +15,6 @@ use rig_harness::prelude::CurrentAgentSystems;
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
-
-/// Public name of a group, artifact or other endpoint in `/team`.
-/// Do not include private text. Without one the view uses the entity id.
-#[derive(Component, Clone, Debug)]
-pub struct TeamLabel(pub String);
-
-/// How the publisher knows a relation in [`TeamFact`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Evidence {
-    /// The plan, not confirmation that it ran.
-    Declared,
-    /// The publisher witnessed it.
-    Observed,
-    /// A deduction, not a direct observation.
-    Inferred,
-    /// Public existence only. Keep private endpoints out of the fact too.
-    Withheld,
-    /// No longer known to be current.
-    Stale,
-    /// No observation available.
-    Unavailable,
-}
-
-/// One public directed relation for `/team`, on its own entity. Use only
-/// public endpoints and text. This grants no authority. The publisher
-/// updates or removes the fact, and recreates it after restore if known.
-#[derive(Component, Clone, Debug)]
-pub struct TeamFact {
-    /// Subject, optionally named by [`TeamLabel`].
-    pub from: Entity,
-    /// Verb, such as `reviewed`.
-    pub relation: String,
-    /// Object, optionally named by [`TeamLabel`].
-    pub to: Entity,
-    /// Publisher and evidence location, such as a program line.
-    pub source: String,
-    /// The publisher's claim, not verified by the view.
-    pub evidence: Evidence,
-}
-
-impl TeamFact {
-    pub(crate) const DECLARED_INPUT: &str = "declared input";
-}
 
 pub(super) fn add(app: &mut App) {
     app.add_command(
@@ -135,8 +77,7 @@ impl WorkItem<'_, '_> {
 struct Sources<'w, 's> {
     agents: Query<'w, 's, Participant, With<Agent>>,
     work: Query<'w, 's, Work, Without<Settled>>,
-    facts: Query<'w, 's, (Entity, &'static TeamFact)>,
-    entities: Query<'w, 's, Option<&'static TeamLabel>>,
+    entities: Query<'w, 's, ()>,
 }
 
 #[derive(Default)]
@@ -320,22 +261,11 @@ impl Sources<'_, '_> {
                 },
             );
         }
-        for (entity, fact) in &self.facts {
-            graph.link(
-                fact.from,
-                fact.to,
-                format!("plugin {:?} · {}", fact.evidence, fact.relation),
-                format!("TeamFact {entity} · {}", fact.source),
-            );
-        }
         for edge in &graph.edges {
             for endpoint in [edge.from, edge.to] {
-                if let Ok(name) = self.entities.get(endpoint) {
+                if self.entities.contains(endpoint) {
                     let node = graph.nodes.entry(endpoint).or_insert_with(|| Node {
-                        label: name.map_or_else(
-                            || endpoint.to_string(),
-                            |n| format!("{} · {endpoint}", n.0),
-                        ),
+                        label: endpoint.to_string(),
                         evidence: format!("Entity {endpoint}"),
                         agent: None,
                         degree: 0,

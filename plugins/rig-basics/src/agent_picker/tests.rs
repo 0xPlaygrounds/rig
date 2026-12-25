@@ -227,26 +227,21 @@ fn choose(world: &mut World, label: &str) {
 fn team_follows_public_edges_and_distinguishes_open_requests_from_waits() {
     use crate::subagents::{Awaiting, Awaits, Request};
     use rig_core::completion::Message;
-    use rig_ecs::prelude::{Author, Conversation, Effect, Entry, ForAgent, RequestId};
+    use rig_ecs::prelude::{Author, Conversation, Effect, Entry, ForAgent, HoldOf, RequestId};
     let mut app = picker_app(true);
     let world = app.world_mut();
     let root = spawn_root(world, AgentId("root".into())).id();
     let id = AgentId("peer".into());
     let peer = spawn_root(world, (Name::new("private-title"), id.clone())).id();
-    let group = world.spawn(TeamLabel("jury".into())).id();
-    world.spawn(TeamFact {
-        from: group,
-        relation: "assigned".into(),
-        to: peer,
-        source: "panel:6".into(),
-        evidence: Evidence::Declared,
-    });
     let request = RequestId("root:m2/1".into());
     world.entity_mut(root).insert(Awaiting(vec![Request {
         id: request.clone(),
         to: id,
     }]));
-    world.spawn((Effect::default(), ForAgent(root), Awaits(peer)));
+    let wait = world
+        .spawn((Effect::default(), ForAgent(root), Awaits(peer)))
+        .id();
+    let hold = world.spawn(HoldOf(wait)).id();
     if let Some(mut conversation) = world.get_mut::<Conversation>(peer) {
         conversation.push(
             Entry::new(Message::user("private-text")).by(Author::agent("root", Some(request))),
@@ -256,13 +251,14 @@ fn team_follows_public_edges_and_distinguishes_open_requests_from_waits() {
     choose(world, "Links");
     let links = format!("{:?}", world.query::<&Picker>().iter(world).next());
     assert!(
-        links.contains("→ plugin Declared · assigned → peer")
-            && links.contains("→ pending root:m2/1 → peer"),
+        links.contains("→ wait call → peer")
+            && links.contains("→ pending root:m2/1 → peer")
+            && links.contains(&format!("→ held by → {hold}")),
         "{links}"
     );
     choose(world, "Back");
-    choose(world, "jury");
-    choose(world, "plugin Declared · assigned");
+    choose(world, "root");
+    choose(world, "pending root:m2/1");
     let mut pickers = world.query::<&Picker>();
     let text = |world: &mut World| format!("{:?}", world.query::<&Picker>().iter(world).next());
     let edges = text(world);
@@ -334,24 +330,19 @@ fn an_ambiguous_agent_prefix_keeps_focus_but_an_exact_id_wins() {
 
 #[test]
 fn withdrawing_a_link_invalidates_even_a_delayed_pick_on_a_live_endpoint() {
+    use crate::subagents::Awaits;
+    use rig_ecs::prelude::{Effect, ForAgent};
     let mut app = picker_app(true);
     let world = app.world_mut();
     let root = spawn_root(world, AgentId("root".into())).id();
     let worker = spawn_root(world, AgentId("worker".into())).id();
-    let artifact = world.spawn(TeamLabel("review".into())).id();
-    let fact = world
-        .spawn(TeamFact {
-            from: artifact,
-            to: worker,
-            relation: "assigned".into(),
-            source: "fixture".into(),
-            evidence: Evidence::Declared,
-        })
+    let wait = world
+        .spawn((Effect::default(), ForAgent(root), Awaits(worker)))
         .id();
     run_cmd(world, root, "team");
-    choose(world, "review");
-    world.despawn(fact);
-    choose(world, "assigned");
+    choose(world, "root");
+    world.despawn(wait);
+    choose(world, "wait call");
     assert!(!picker_labels(world).iter().any(|l| l.contains("Open live")));
 }
 

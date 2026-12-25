@@ -1,7 +1,7 @@
 use std::sync::mpsc::Receiver;
 
 use super::{on, shown};
-use crate::agent_picker::{AgentPickerPlugin, Evidence, TeamFact, TeamLabel};
+use crate::agent_picker::AgentPickerPlugin;
 use crate::subagents::{Awaiting, Awaits, Lifecycle, Request};
 use crate::test_support::{need, need_ok};
 use rig_core::Model;
@@ -77,16 +77,6 @@ impl TeamRig {
             .world_mut()
             .spawn((Effect::default(), ForAgent(from), Awaits(to)))
             .id()
-    }
-
-    fn fact(&mut self, from: Entity, to: Entity, relation: &str, source: &str, evidence: Evidence) {
-        self.app.world_mut().spawn(TeamFact {
-            from,
-            to,
-            relation: relation.into(),
-            source: source.into(),
-            evidence,
-        });
     }
 
     fn resize(&mut self, width: u16, height: u16) {
@@ -243,25 +233,6 @@ fn a_dense_overview_reserves_the_live_wait_path_before_unrelated_traffic() {
         before.contains("review waits for solver · message") && before.contains("more agents"),
         "{before}"
     );
-    rig.fact(
-        reviewer,
-        other,
-        TeamFact::DECLARED_INPUT,
-        "test",
-        Evidence::Declared,
-    );
-    rig.update();
-    assert!(rig.screen().contains("review declared input from viewer"));
-    for i in 0..12 {
-        let source = rig
-            .app
-            .world_mut()
-            .spawn(TeamLabel(format!("archive{i}")))
-            .id();
-        rig.fact(source, lead, "references", "test", Evidence::Declared);
-    }
-    rig.update();
-    assert!(rig.screen().contains("review declared input from viewer"));
     rig.app.world_mut().despawn(wait);
     rig.update();
     let after = rig.screen();
@@ -385,24 +356,6 @@ fn signal_view_disambiguates_wait_endpoints_with_matching_prefixes() {
 }
 
 #[test]
-fn signal_view_preserves_public_claim_and_direction_before_long_titles() {
-    let (mut rig, [reader, source]) = TeamRig::new(["reader", "source"]);
-    rig.insert(reader, AgentTitle("Long title ".repeat(25)));
-    rig.resize(72, 16);
-    rig.fact(
-        reader,
-        source,
-        TeamFact::DECLARED_INPUT,
-        "not part of overview",
-        Evidence::Declared,
-    );
-    rig.open_team();
-    let view = rig.screen();
-    assert!(view.contains("reader declared input from source"), "{view}");
-    assert!(!view.contains("not part of overview"));
-}
-
-#[test]
 fn a_busy_target_stays_in_a_crowded_wait_band() {
     let (mut rig, [lead]) = TeamRig::new(["lead"]);
     let mut targets: Vec<_> = (0..12).map(|i| rig.agent(&format!("peer{i}"))).collect();
@@ -494,14 +447,6 @@ fn the_overview_frames_nested_work_and_folds_idle_branches_without_exposing_repo
         view.contains("Review") && view.contains("Verify") && view.contains("2 running"),
         "{view}"
     );
-    let group = rig.app.world_mut().spawn(TeamLabel("panel".into())).id();
-    rig.fact(
-        group,
-        parent,
-        "assigned",
-        "private location",
-        Evidence::Declared,
-    );
     for i in 0..40 {
         rig.agent(&format!("idle-{i}"));
     }
@@ -509,10 +454,9 @@ fn the_overview_frames_nested_work_and_folds_idle_branches_without_exposing_repo
     rig.update();
     let dense = rig.screen();
     assert!(
-        dense.contains("more agents") && dense.contains("Verify") && dense.contains("assigned"),
+        dense.contains("more agents") && dense.contains("Verify"),
         "{dense}"
     );
-    assert!(!dense.contains("private location"));
     rig.insert(parent, Lifecycle::Finished("private report".into()));
     rig.update();
     let finished = rig.screen();
@@ -559,21 +503,17 @@ fn a_wait_appears_and_clears_without_closing_the_request_or_the_view() {
 }
 
 #[test]
-fn follow_an_artifact_check_history_and_send_only_to_its_auditor() {
+fn follow_a_link_check_history_and_send_only_to_its_auditor() {
     let model = Model::from_stream_turns([reply("private finding"), reply("rechecked")]);
     let store = MemoryStore::default();
     let (mut rig, [lead, auditor]) =
-        TeamRig::with_setup(&store, &model, ["lead", "auditor"], |app, [_, auditor]| {
-            app.add_plugins(move |app: &mut App| {
-                let draft = app.world_mut().spawn(TeamLabel("blueprint".into())).id();
-                app.world_mut().spawn(TeamFact {
-                    from: draft,
-                    to: auditor,
-                    relation: "audited by".into(),
-                    source: "registry:27".into(),
-                    evidence: Evidence::Observed,
-                });
-            });
+        TeamRig::with_setup(&store, &model, ["lead", "auditor"], |app, [lead, _]| {
+            app.world_mut()
+                .entity_mut(lead)
+                .insert(Awaiting(vec![Request {
+                    id: RequestId("lead:m7/1".into()),
+                    to: AgentId("auditor".into()),
+                }]));
         });
     deliver(
         &mut rig.app,
@@ -582,14 +522,11 @@ fn follow_an_artifact_check_history_and_send_only_to_its_auditor() {
             .with_author(Author::agent("lead", Some(RequestId("lead:m7/1".into())))),
     );
 
-    rig.enter("/ t e a m space i n s p e c t", "blueprint");
-    rig.enter("b l u e p r i n t", "registry:27");
+    rig.enter("/ t e a m space i n s p e c t", "lead");
+    rig.enter("l e a d", "pending lead:m7/1");
     let view = rig.screen();
-    assert!(
-        view.contains("→ plugin Observed · audited by · auditor"),
-        "{view}"
-    );
-    rig.enter("a u d i t e d", "auditor");
+    assert!(view.contains("→ pending lead:m7/1 · auditor"), "{view}");
+    rig.enter("p e n d i n g", "auditor");
     rig.enter("h i s t o r y", "lead:m7/1");
     let check_history = |rig: &TeamRig| {
         let view = rig.screen();
@@ -634,7 +571,6 @@ fn follow_an_artifact_check_history_and_send_only_to_its_auditor() {
 
     let (mut restored, _) = TeamRig::with_setup(&store, &model, [], |_, _| {});
     restored.enter("/ t e a m space i n s p e c t", "History");
-    assert!(!restored.screen().contains("blueprint"));
     restored.enter("h i s t o r y", "lead:m7/1");
     check_history(&restored);
 }

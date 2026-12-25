@@ -5,8 +5,7 @@
 //! current one (the harness's `CurrentAgent`), which a resumed session
 //! shows again. [`AgentPickerPlugin`] is off by default; the plugins that
 //! make more than one agent add it. `/team` shows a live overview in the
-//! terminal. `/team inspect` follows dependencies, retained message metadata
-//! and the [`TeamFact`]s other plugins publish.
+//! terminal. `/team inspect` follows dependencies and retained message metadata.
 //!
 //! ```
 //! use rig_basics::agent_picker::{AgentColumn, ColumnOf};
@@ -41,7 +40,6 @@ use bevy_ecs::prelude::*;
 use bevy_reflect::prelude::*;
 
 mod team;
-pub use team::{Evidence, TeamFact, TeamLabel};
 
 /// `/agents` and `/team`.
 #[derive(Default)]

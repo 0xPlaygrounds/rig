@@ -227,42 +227,6 @@ fn refresh(
             }
         }
     }
-    let endpoint = |id| {
-        if let Some(member) = next.members.get(&id) {
-            return member.short.clone();
-        }
-        sources
-            .entities
-            .get(id)
-            .ok()
-            .flatten()
-            .map_or_else(|| id.to_string(), |name| clean(&name.0))
-    };
-    let mut facts: Vec<_> = sources
-        .facts
-        .iter()
-        .map(|(_, fact)| {
-            let outgoing = next.path.contains(&fact.from);
-            let incoming = next.path.contains(&fact.to);
-            let relation = match fact.relation.as_str() {
-                super::TeamFact::DECLARED_INPUT => "declared input from",
-                other => other,
-            };
-            let text = format!(
-                "{:?} · {} {} {}",
-                fact.evidence,
-                endpoint(fact.from),
-                clean(relation),
-                endpoint(fact.to)
-            );
-            (!outgoing, !incoming, text)
-        })
-        .collect();
-    facts.sort_unstable();
-    let related = facts.partition_point(|(outside, away, _)| !outside || !away);
-    let mut facts = facts.into_iter().map(|(_, _, text)| text);
-    next.relations.splice(0..0, facts.by_ref().take(related));
-    next.relations.extend(facts);
     next.relations.extend(pending);
     if open.snapshot != next {
         open.change = next.change_since(&open.snapshot);
