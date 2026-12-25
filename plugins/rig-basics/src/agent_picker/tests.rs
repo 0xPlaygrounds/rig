@@ -19,6 +19,7 @@ use rig_harness_test_support::{
 use rig_tui::{ShowAgent, TuiTestScreen};
 
 use super::*;
+use crate::subagents::ReportBody;
 use crate::test_support::{need, need_ok, run_cmd};
 
 fn picker_app(with_pick: bool) -> App {
@@ -81,9 +82,10 @@ fn open_picker_tracks_a_workers_tools_directory_and_report() {
             .any(|label| label.contains(state) && label.contains("worker-a"))
     };
     assert!(shows(&mut app, "shell"));
-    app.world_mut()
-        .entity_mut(agent)
-        .insert((Activity::default(), Lifecycle::Finished("done".into())));
+    app.world_mut().entity_mut(agent).insert((
+        Activity::default(),
+        Lifecycle::Finished(ReportBody::Reply("done".into())),
+    ));
     app.update();
     assert!(shows(&mut app, "finished"));
     assert!(!shows(&mut app, "shell"));
@@ -380,7 +382,7 @@ fn inactive_history_does_not_stand_between_orchestrators() {
         if n % 2 == 0 {
             world
                 .entity_mut(child)
-                .insert(Lifecycle::Finished("done".into()));
+                .insert(Lifecycle::Finished(ReportBody::Reply("done".into())));
         }
     }
     app.finish();
@@ -424,7 +426,7 @@ fn agents_keeps_the_path_to_live_and_shown_workers() {
     assert_eq!(picker_labels(world).len(), 3);
     world
         .entity_mut(leaf)
-        .insert(Lifecycle::Finished("done".into()));
+        .insert(Lifecycle::Finished(ReportBody::Reply("done".into())));
     app.update();
     assert_eq!(picker_labels(app.world_mut()).len(), 1);
     let turn = app.world_mut().spawn(TurnOf(leaf)).id();

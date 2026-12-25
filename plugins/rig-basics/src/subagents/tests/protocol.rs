@@ -313,7 +313,9 @@ fn a_report_wakes_the_loop_under_the_askers_effect() {
     }));
     world
         .entity_mut(child)
-        .insert(Lifecycle::Finished("Checked.".to_owned()));
+        .insert(Lifecycle::Finished(ReportBody::Reply(
+            "Checked.".to_owned(),
+        )));
     world.flush();
     let mut reports = world.query_filtered::<(&ForAgent, &Effect), With<Report>>();
     let report = reports.iter(world).find(|(of, _)| of.0 == lead);

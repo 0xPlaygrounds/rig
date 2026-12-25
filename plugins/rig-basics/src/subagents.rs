@@ -270,10 +270,22 @@ pub enum Lifecycle {
     /// One agent whose report can carry it on. [`Awaiting`] holds the
     /// full set of outstanding requests. It reports nothing meanwhile.
     WaitingOn(Entity),
-    /// Its turn ended with this answer and nothing it asked is open: the
-    /// answer is its report on every request it owes. A rewrite of the
-    /// session that changes it inserts it again, mapped.
-    Finished(String),
+    /// Its turn ended and nothing it asked is open: this is its report on
+    /// every request it owes. A rewrite of the session that changes it
+    /// inserts it again, mapped.
+    Finished(ReportBody),
+}
+
+/// What a finished subagent reports, which says how the report is delivered.
+#[derive(Reflect, Clone, Debug, PartialEq, Eq)]
+#[reflect(Clone, Debug)]
+pub enum ReportBody {
+    /// Its answer, or why there is none: goes with the asker's next model
+    /// call, or starts a turn of an idle one.
+    Reply(String),
+    /// Why a stop that reached it, not one a plugin ended it alone with, left
+    /// no answer: a note that starts no turn.
+    StopNote(String),
 }
 
 /// On an open `wait` call: the agent it waits for.

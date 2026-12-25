@@ -383,7 +383,7 @@ fn peers_agree_and_each_reports_as_it_is_done() {
     ];
     assert_eq!(reports, expected);
     let finished = |agent| session.app.world().get::<Lifecycle>(agent).cloned();
-    let answer = |text: &str| Some(Lifecycle::Finished(text.to_owned()));
+    let answer = |text: &str| Some(Lifecycle::Finished(ReportBody::Reply(text.to_owned())));
     assert_eq!(finished(a), answer("We agreed on Lumen."));
     assert_eq!(finished(b), answer("Lumen is good."));
     // The proposer's brief named its peer, and the project's section was in
@@ -660,7 +660,7 @@ fn stopping_an_idle_parent_stops_its_subagents_and_their_reports_start_nothing()
     for child in [a, b] {
         assert!(world.get::<ActiveTurn>(child).is_none(), "stopped");
         let finished = world.get::<Lifecycle>(child);
-        let stopped = matches!(finished, Some(Lifecycle::Finished(text))
+        let stopped = matches!(finished, Some(Lifecycle::Finished(ReportBody::StopNote(text)))
             if text.starts_with("Stopped: the user stopped the subagent before it answered. \
                                  It may have partly run"));
         assert!(stopped, "{finished:?}");
@@ -702,7 +702,9 @@ fn a_plugins_stop_that_reaches_a_subagent_ends_it_early_and_its_report_starts_no
     session.app.world_mut().trigger(stop);
     session.advance();
     let world = session.app.world();
-    assert!(world.get::<lifecycle::StoppedEarly>(child).is_some());
+    let finished = world.get::<Lifecycle>(child);
+    let noted = matches!(finished, Some(Lifecycle::Finished(ReportBody::StopNote(_))));
+    assert!(noted, "{finished:?}");
     let reports = session.to(parent);
     let modes: Vec<_> = reports
         .iter()
