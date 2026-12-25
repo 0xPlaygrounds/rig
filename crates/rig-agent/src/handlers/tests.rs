@@ -6,7 +6,6 @@ use rig_core::{
     effect::{Answered, EffectKind, FamilyDescriptor, HandlerDescriptor, HandlerKey},
     error::ErrorKind,
     serve::{Dispatch, RecordBuffer, Reply, Serve},
-    streaming::Relayed,
 };
 
 use super::Handlers;
@@ -18,11 +17,8 @@ fn note(payload: serde_json::Value) -> EffectKind {
     }
 }
 
-fn completion(stream: bool) -> EffectKind {
-    EffectKind::Completion {
-        request: CompletionRequest::new("hi").into(),
-        stream,
-    }
+fn request() -> Arc<CompletionRequest> {
+    CompletionRequest::new("hi").into()
 }
 
 fn descriptor(key: &str, family: FamilyDescriptor) -> HandlerDescriptor {
@@ -125,10 +121,7 @@ async fn a_missing_key_answers_handler_unavailable_and_records_nothing() {
         unary.err().map(|report| report.kind),
         Some(ErrorKind::HandlerUnavailable)
     );
-    let streamed: Vec<_> = handlers
-        .dispatch_stream(&key, completion(true))
-        .collect()
-        .await;
+    let streamed: Vec<_> = handlers.dispatch_stream(&key, request()).collect().await;
     assert!(matches!(
         streamed.as_slice(),
         [Err(report)] if report.kind == ErrorKind::HandlerUnavailable
@@ -168,7 +161,7 @@ fn a_registration_keeps_the_family_of_its_key() {
 #[tokio::test]
 async fn a_stream_cut_short_ends_truncated() {
     let handlers = Handlers::default();
-    let mut stream = handlers.dispatch_stream(&HandlerKey::from("cut"), completion(true));
+    let mut stream = handlers.dispatch_stream(&HandlerKey::from("cut"), request());
     // Lookup must see a registration made after the initial yield.
     {
         let mut next = tokio_test::task::spawn(stream.next());
@@ -181,11 +174,6 @@ async fn a_stream_cut_short_ends_truncated() {
         items.as_slice(),
         [Err(report)] if report.kind == rig_core::serve::stream_truncated().kind
     ));
-    let unary: Vec<Result<Relayed, _>> = handlers
-        .dispatch_stream(&HandlerKey::from("cut"), completion(false))
-        .collect()
-        .await;
-    assert!(matches!(unary.as_slice(), [Err(report)] if report.kind == ErrorKind::Request));
 }
 
 #[tokio::test]
@@ -195,7 +183,13 @@ async fn dropping_a_dispatch_cancels_it_and_records_the_cancellation() {
     let records = RecordBuffer::new();
     handlers.record_to(records.clone());
 
-    let mut pending = Box::pin(handlers.dispatch(&HandlerKey::from("cut"), completion(false)));
+    let mut pending = Box::pin(handlers.dispatch(
+        &HandlerKey::from("cut"),
+        EffectKind::Completion {
+            request: request(),
+            stream: false,
+        },
+    ));
     // The first poll yields, so the dispatches made beside it begin first.
     assert!(futures::poll!(pending.as_mut()).is_pending());
     assert_eq!(records.in_flight(), 0);

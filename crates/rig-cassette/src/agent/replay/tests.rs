@@ -60,7 +60,7 @@ async fn stored_float_calls_replay_with_their_native_items() {
         .expect("register");
     let recorder = EffectLogRecorder::new();
     handlers.record_to(recorder.clone());
-    within(handlers.dispatch(&HandlerKey::from("model"), completion_kind(false)))
+    within(handlers.dispatch(&HandlerKey::from("model"), completion_kind()))
         .await
         .expect("record completion");
     let mut log = recorder.take();
@@ -69,7 +69,7 @@ async fn stored_float_calls_replay_with_their_native_items() {
             .expect("load log");
         let replay = Handlers::default();
         super::register_all(&log, &replay).expect("register replay");
-        let answer = within(replay.dispatch(&HandlerKey::from("model"), completion_kind(false)))
+        let answer = within(replay.dispatch(&HandlerKey::from("model"), completion_kind()))
             .await
             .expect("replay completion");
         let Answered::Completion(response) = answer else {
@@ -127,7 +127,7 @@ async fn kept_stream_replay_preserves_every_error_item_and_its_position() {
         handlers.record_to(recorder.clone());
         let live = within(
             handlers
-                .dispatch_stream(&key, completion_kind(true))
+                .dispatch_stream(&key, completion_request())
                 .collect::<Vec<_>>(),
         )
         .await;
@@ -138,7 +138,7 @@ async fn kept_stream_replay_preserves_every_error_item_and_its_position() {
         super::register_all(&log, &handlers).unwrap();
         let replay = within(
             handlers
-                .dispatch_stream(&key, completion_kind(true))
+                .dispatch_stream(&key, completion_request())
                 .collect::<Vec<_>>(),
         )
         .await;
@@ -188,7 +188,7 @@ async fn replayed_model_handle_retains_live_capabilities_and_model_identity() {
     handlers.record_to(recorder.clone());
     let live_model: Handle<CompletionRequest> =
         handlers.handle(&HandlerKey::from("model")).unwrap();
-    within(handlers.dispatch(&HandlerKey::from("model"), completion_kind(false)))
+    within(handlers.dispatch(&HandlerKey::from("model"), completion_kind()))
         .await
         .unwrap();
     let log: EffectLog =
@@ -205,7 +205,7 @@ async fn replayed_model_handle_retains_live_capabilities_and_model_identity() {
             .composes_native_output_with_tools
     );
     assert!(
-        within(handlers.dispatch(&HandlerKey::from("model"), completion_kind(false)))
+        within(handlers.dispatch(&HandlerKey::from("model"), completion_kind()))
             .await
             .is_ok()
     );
@@ -293,10 +293,14 @@ fn custom(payload: serde_json::Value) -> EffectKind {
     }
 }
 
-fn completion_kind(stream: bool) -> EffectKind {
+fn completion_request() -> Arc<CompletionRequest> {
+    CompletionRequest::from(vec![Message::user("hi")]).into()
+}
+
+fn completion_kind() -> EffectKind {
     EffectKind::Completion {
-        request: CompletionRequest::from(vec![Message::user("hi")]).into(),
-        stream,
+        request: completion_request(),
+        stream: false,
     }
 }
 
@@ -490,7 +494,7 @@ async fn recorder_captures_every_dispatch_and_the_replayer_answers_from_it() {
         .expect("served");
         let events: Vec<_> = within(
             handlers
-                .dispatch_stream(&HandlerKey::from("model"), completion_kind(true))
+                .dispatch_stream(&HandlerKey::from("model"), completion_request())
                 .collect(),
         )
         .await;
@@ -541,7 +545,7 @@ async fn recorder_captures_every_dispatch_and_the_replayer_answers_from_it() {
     // response.
     let items: Vec<_> = within(
         handlers
-            .dispatch_stream(&HandlerKey::from("model"), completion_kind(true))
+            .dispatch_stream(&HandlerKey::from("model"), completion_request())
             .collect(),
     )
     .await;
@@ -659,7 +663,7 @@ async fn a_stream_that_ends_without_final_is_reported_and_recorded() {
     let handlers = Handlers::default();
     handlers.register("cut", CutShort).expect("register");
     handlers.record_to(recorder.clone());
-    let mut stream = handlers.dispatch_stream(&HandlerKey::from("cut"), completion_kind(true));
+    let mut stream = handlers.dispatch_stream(&HandlerKey::from("cut"), completion_request());
     let mut items = Vec::new();
     while let Some(item) = within(stream.next()).await {
         items.push(item);
@@ -697,7 +701,7 @@ async fn the_tap_records_what_the_consumer_receives() {
         .register("wrong", WrongFamilyAnswer)
         .expect("register");
     handlers.record_to(recorder.clone());
-    let mut stream = handlers.dispatch_stream(&HandlerKey::from("wrong"), completion_kind(true));
+    let mut stream = handlers.dispatch_stream(&HandlerKey::from("wrong"), completion_request());
     let mut items = Vec::new();
     while let Some(item) = within(stream.next()).await {
         items.push(item);
@@ -784,8 +788,7 @@ async fn a_stream_recorded_verbatim_replays_its_own_events() {
             )
             .expect("register");
         handlers.record_to(recorder.clone());
-        let mut stream =
-            handlers.dispatch_stream(&HandlerKey::from("model"), completion_kind(true));
+        let mut stream = handlers.dispatch_stream(&HandlerKey::from("model"), completion_request());
         let mut seen = 0;
         while let Some(item) = within(stream.next()).await {
             item.expect("clean");
@@ -821,8 +824,7 @@ async fn a_stream_recorded_verbatim_replays_its_own_events() {
     let replay = |log: EffectLog| async move {
         let handlers = Handlers::default();
         super::register_all(&log, &handlers).expect("fresh keys");
-        let mut stream =
-            handlers.dispatch_stream(&HandlerKey::from("model"), completion_kind(true));
+        let mut stream = handlers.dispatch_stream(&HandlerKey::from("model"), completion_request());
         let mut items = Vec::new();
         while let Some(item) = within(stream.next()).await {
             items.push(item.expect("clean"));
@@ -904,7 +906,7 @@ async fn a_dispatch_cancelled_in_flight_is_recorded_as_cancelled_and_replays_as_
     assert_eq!(recorder.in_flight(), 0);
     // Stream: the same, through a key described as a completion handler.
     let mut stream =
-        handlers.dispatch_stream(&HandlerKey::from("held-stream"), completion_kind(true));
+        handlers.dispatch_stream(&HandlerKey::from("held-stream"), completion_request());
     assert!(stream.poll_next_unpin(&mut cx).is_pending());
     assert!(stream.poll_next_unpin(&mut cx).is_pending());
     assert_eq!(recorder.in_flight(), 1);
@@ -931,7 +933,7 @@ async fn a_dispatch_cancelled_in_flight_is_recorded_as_cancelled_and_replays_as_
         .expect_err("replayed as the recorded failure");
     assert_eq!(report.kind, ErrorKind::Cancelled, "{report:?}");
     let mut stream =
-        handlers.dispatch_stream(&HandlerKey::from("held-stream"), completion_kind(true));
+        handlers.dispatch_stream(&HandlerKey::from("held-stream"), completion_request());
     let report = within(stream.next())
         .await
         .expect("terminal item")
@@ -1008,7 +1010,7 @@ async fn a_streamed_error_record_replays_its_events_and_then_its_error() {
         )
         .expect("register");
     handlers.record_to(recorder.clone());
-    let mut stream = handlers.dispatch_stream(&HandlerKey::from("model"), completion_kind(true));
+    let mut stream = handlers.dispatch_stream(&HandlerKey::from("model"), completion_request());
     while let Some(item) = within(stream.next()).await {
         item.expect("clean");
     }
@@ -1021,7 +1023,7 @@ async fn a_streamed_error_record_replays_its_events_and_then_its_error() {
 
     let handlers = Handlers::default();
     super::register_all(&log, &handlers).expect("fresh keys");
-    let mut stream = handlers.dispatch_stream(&HandlerKey::from("model"), completion_kind(true));
+    let mut stream = handlers.dispatch_stream(&HandlerKey::from("model"), completion_request());
     let origin = within(stream.next()).await.expect("the stream's origin");
     assert!(matches!(origin, Ok(Relayed::Origin(_))), "{origin:?}");
     let replayed = within(stream.next()).await.expect("the recorded event");
@@ -1144,9 +1146,7 @@ async fn a_record_names_the_dispatch_it_was_made_from() {
 /// through a translation.
 #[test]
 fn a_log_recorded_before_typed_streams_does_not_decode() {
-    let EffectKind::Completion { request, .. } = completion_kind(true) else {
-        panic!("a completion kind");
-    };
+    let request = completion_request();
     let events: serde_json::Value = serde_json::from_str(LEGACY_EVENTS).expect("legacy events");
     let outcome: serde_json::Value = serde_json::from_str(LEGACY_OUTCOME).expect("legacy outcome");
     let log = serde_json::from_value::<EffectLog>(json!({

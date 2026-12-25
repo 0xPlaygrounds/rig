@@ -132,15 +132,20 @@ impl CompletionScope {
             );
         }
         let handlers = &runner.config.handlers;
-        let (id, key, kind) = (scope.id, model.key().clone(), scope.kind.clone());
-        let reply = if streams {
+        let (id, key) = (scope.id, model.key().clone());
+        let reply = if let EffectKind::Completion {
+            request,
+            stream: true,
+        } = &scope.kind
+        {
             chat_span.in_scope(|| {
-                let events = handlers.serve_stream(id, key, kind, None);
+                let events = handlers.serve_stream(id, key, request.clone());
                 let stream = Streamed::<Completion>::relay(model.label().to_string(), events);
                 CompletionReply::Streaming(stream)
             })
         } else {
-            let call = chat_span.in_scope(|| handlers.serve(id, key, kind, Beside::default()));
+            let call = chat_span
+                .in_scope(|| handlers.serve(id, key, scope.kind.clone(), Beside::default()));
             CompletionReply::Unary(call.await)
         };
         let attempt = Self {
