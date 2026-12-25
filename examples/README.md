@@ -34,6 +34,7 @@ Most examples expect provider API keys in the environment (e.g. `OPENAI_API_KEY`
 | `agent_with_loaders` (bin of `agent`) | Demonstrates loading real example files into agent context. |
 | `agent_with_memory` | Demonstrates Rig-managed conversation memory with an in-memory backend; `-- --stream` streams each prompt. |
 | `agent_with_retry_hook` (bin of `agent`) | Shows a response-retry hook with corrective feedback and a per-run retry limit, within the run's model-call budget. |
+| `agent_with_timotheia` | Read-only Rig tools for Timotheia (agent-to-agent settlement): signed proof of use, open paid tasks and agreement status. `cargo run -p agent_with_timotheia -- --demo` runs the tools without an API key. |
 | `agent_with_tools_otel` | Agent multi-turn with tools, but with a tracing subscriber that sends all logs/traces to an OTel collector; `-- --stream` streams the answer. |
 | `agent_with_tools` | Demonstrates registering runtime-defined tools on an agent. |
 | `agent` | Demonstrates the smallest useful agent setup with OpenAI. |

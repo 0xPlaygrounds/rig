@@ -384,6 +384,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent_with_timotheia"
+version = "0.48.0-rc.3"
+dependencies = [
+ "anyhow",
+ "reqwest 0.13.5",
+ "rig",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "agent_with_tools"
 version = "0.48.0-rc.3"
 dependencies = [
