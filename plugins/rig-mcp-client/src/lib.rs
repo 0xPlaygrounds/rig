@@ -223,21 +223,6 @@ pub struct McpServer {
     pub written: Value,
 }
 
-/// Where a server is.
-#[derive(Reflect, Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum McpState {
-    #[default]
-    Connecting,
-    Connected,
-    Retrying,
-    /// An [`McpHold`] keeps it from running.
-    Held,
-    /// `"disabled": true` in its file.
-    Disabled,
-    /// Its object does not describe a server; `last_error` says why.
-    Invalid,
-}
-
 /// While a server's entity carries it, the server does not run: one
 /// spawned with it, or given it before it starts, waits, and one given it
 /// while it runs stops. Removing it starts the server. `/mcp` shows the
@@ -247,16 +232,27 @@ pub enum McpState {
 pub struct McpHold(pub String);
 
 /// A server's state, for `/mcp` and views.
-#[derive(Component, Reflect, Clone, Debug, Default)]
+#[derive(Component, Reflect, Clone, Debug, PartialEq, Eq)]
 #[reflect(Component, Clone, Debug, Default)]
-pub struct McpStatus {
-    pub state: McpState,
-    /// How many tools it offers.
-    pub tools: usize,
-    /// Why it was last lost, failed to connect, or is invalid.
-    pub last_error: Option<String>,
-    /// The process of a stdio server, while it runs.
-    pub pid: Option<u32>,
+pub enum McpStatus {
+    /// A stdio server has a PID once its process starts.
+    Connecting { pid: Option<u32> },
+    /// The stdio process, if any, and the number of tools offered.
+    Connected { pid: Option<u32>, tools: usize },
+    /// Why the last attempt failed or the server was lost.
+    Retrying(String),
+    /// An [`McpHold`] keeps it from running.
+    Held,
+    /// `"disabled": true` in its file.
+    Disabled,
+    /// Why the server cannot start.
+    Invalid(String),
+}
+
+impl Default for McpStatus {
+    fn default() -> Self {
+        Self::Connecting { pid: None }
+    }
 }
 
 /// A tool of the server it names. Its `ToolDef` carries the server's
@@ -272,8 +268,7 @@ pub struct McpTools(Vec<Entity>);
 
 /// What a server's connection task tells the app.
 enum ServerEvent {
-    Connecting,
-    Started(u32),
+    Connecting(Option<u32>),
     /// Only the first list installs a new connection.
     Listed(Option<McpConnection>, Vec<McpDefinition>),
     /// A list after the first failed, saying why.
@@ -436,7 +431,7 @@ impl Connect<'_> {
             scope: configured.scope,
             written: configured.written,
         };
-        let (state, last_error) = match configured.spec {
+        let status = match configured.spec {
             Ok(Some(spec)) if self.runtime.is_some() => {
                 let entity = commands
                     .spawn((label, McpStatus::default(), server, Reach(spec)))
@@ -445,30 +440,22 @@ impl Connect<'_> {
                 commands.queue(move |world: &mut World| start(world, entity));
                 return Ok(());
             }
-            Ok(None) => (McpState::Disabled, None),
-            Err(why) => (McpState::Invalid, Some(why)),
+            Ok(None) => McpStatus::Disabled,
+            Err(why) => McpStatus::Invalid(why),
             Ok(Some(_)) => {
                 let why = "MCP is off: rig has no tokio runtime.".to_owned();
                 if server.scope != Scope::Client {
                     return Err(why);
                 }
-                (McpState::Invalid, Some(why))
+                McpStatus::Invalid(why)
             }
         };
-        let failure = last_error
-            .as_ref()
-            .filter(|_| server.scope == Scope::Client)
-            .cloned();
-        commands.spawn((
-            label,
-            server,
-            McpStatus {
-                state,
-                last_error,
-                ..McpStatus::default()
-            },
-        ));
-        failure.map_or(Ok(()), Err)
+        let result = match &status {
+            McpStatus::Invalid(why) if server.scope == Scope::Client => Err(why.clone()),
+            _ => Ok(()),
+        };
+        commands.spawn((label, server, status));
+        result
     }
 }
 
@@ -524,10 +511,7 @@ fn hold(
     let Ok(mut status) = servers.get_mut(added.entity) else {
         return;
     };
-    *status = McpStatus {
-        state: McpState::Held,
-        ..McpStatus::default()
-    };
+    *status = McpStatus::Held;
     commands
         .entity(added.entity)
         .remove::<(Running, McpLink, Starting)>()
@@ -620,7 +604,7 @@ struct Start {
 async fn supervise(name: String, start: Start, first: Duration, outbox: &Outbox) {
     let mut wait = first;
     loop {
-        outbox.send(ServerEvent::Connecting).await;
+        outbox.send(ServerEvent::Connecting(None)).await;
         let lost = match start.run(outbox).await {
             Ok(()) => {
                 wait = first;
@@ -781,7 +765,7 @@ impl Start {
                     .groups
                     .spawn(launched)
                     .map_err(|error| format!("could not start `{command}`: {error}"))?;
-                outbox.send(ServerEvent::Started(child.id())).await;
+                outbox.send(ServerEvent::Connecting(Some(child.id()))).await;
                 let pipes = (child.take_stdout(), child.take_stdin());
                 let (Some(stdout), Some(stdin)) = pipes else {
                     return Err(format!("`{command}` has no pipes"));
@@ -932,13 +916,15 @@ fn apply_event(
     };
     let name = &spec.name;
     match &mut event.0 {
-        ServerEvent::Connecting => status.state = McpState::Connecting,
-        ServerEvent::Started(pid) => status.pid = Some(*pid),
+        ServerEvent::Connecting(pid) => *status = McpStatus::Connecting { pid: *pid },
         ServerEvent::Listed(connection, tools) => {
             let first = connection.is_some();
             if let Some(connection) = connection.take() {
+                let McpStatus::Connecting { pid } = *status else {
+                    return;
+                };
                 commands.entity(server).insert(McpLink(connection));
-                status.state = McpState::Connected;
+                *status = McpStatus::Connected { pid, tools: 0 };
             }
             let tools = std::mem::take(tools);
             commands.queue(move |world: &mut World| register(world, server, tools, first));
@@ -948,8 +934,8 @@ fn apply_event(
             }
         }
         ServerEvent::Lost(why) => {
-            let text = match (status.state, starting) {
-                (McpState::Connected, _) => Some(format!(
+            let text = match (&*status, starting) {
+                (McpStatus::Connected { .. }, _) => Some(format!(
                     "MCP server `{name}` was lost: {why}; reconnecting."
                 )),
                 (_, true) => Some(format!("MCP server `{name}` could not connect: {why}.")),
@@ -958,11 +944,7 @@ fn apply_event(
             if let Some(text) = text {
                 notices.write(Notice::warn(None, text));
             }
-            *status = McpStatus {
-                state: McpState::Retrying,
-                last_error: Some(std::mem::take(why)),
-                ..McpStatus::default()
-            };
+            *status = McpStatus::Retrying(std::mem::take(why));
             commands
                 .entity(server)
                 .remove::<(McpLink, Starting)>()
@@ -1064,8 +1046,10 @@ fn register(world: &mut World, server: Entity, tools: Vec<McpDefinition>, connec
         }
         count += 1;
     }
-    if let Some(mut status) = world.get_mut::<McpStatus>(server) {
-        status.tools = count;
+    if let Some(McpStatus::Connected { tools, .. }) =
+        world.get_mut::<McpStatus>(server).as_deref_mut()
+    {
+        *tools = count;
     }
     if connected {
         let tools = if count == 1 { "tool" } else { "tools" };
@@ -1171,17 +1155,16 @@ impl Servers<'_, '_> {
             .iter()
             .map(|(_, server, status, held)| {
                 let name = &server.name;
-                let error = status.last_error.as_deref().unwrap_or("none");
-                let state = match status.state {
-                    McpState::Connecting => "connecting".to_owned(),
-                    McpState::Connected => {
-                        let tools = if status.tools == 1 { "tool" } else { "tools" };
-                        format!("connected, {} {tools}", status.tools)
+                let state = match status {
+                    McpStatus::Connecting { .. } => "connecting".to_owned(),
+                    McpStatus::Connected { tools, .. } => {
+                        let unit = if *tools == 1 { "tool" } else { "tools" };
+                        format!("connected, {tools} {unit}")
                     }
-                    McpState::Retrying => format!("retrying; last error: {error}"),
-                    McpState::Held => held.map_or("held", |McpHold(why)| why).to_owned(),
-                    McpState::Disabled => "disabled in its mcp.json".to_owned(),
-                    McpState::Invalid => format!("invalid: {error}"),
+                    McpStatus::Retrying(error) => format!("retrying; last error: {error}"),
+                    McpStatus::Held => held.map_or("held", |McpHold(why)| why).to_owned(),
+                    McpStatus::Disabled => "disabled in its mcp.json".to_owned(),
+                    McpStatus::Invalid(error) => format!("invalid: {error}"),
                 };
                 format!("{name} ({}): {state}", server.scope)
             })
