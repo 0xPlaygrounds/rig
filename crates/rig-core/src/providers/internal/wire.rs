@@ -70,7 +70,7 @@ fn marker_name(map: &Map<String, Value>) -> String {
     map.keys().map(String::as_str).collect::<Vec<_>>().join(",")
 }
 
-/// Single-pass [`classify_tagged_frame`] into a [`Value`].
+/// Classify a JSON object by its top-level string tag in one pass.
 pub(crate) fn classify_tagged_value(
     data: &str,
     tag: &str,
@@ -80,7 +80,7 @@ pub(crate) fn classify_tagged_value(
     classify_tagged_or_markers_value(data, tag, is_known_event_type, &[], false, initial_cap)
 }
 
-/// Single-pass [`classify_chat_completions_frame`] into a [`Value`].
+/// Recognize chat chunks by `object` or `choices`, rejecting duplicate discriminators.
 pub(crate) fn classify_chat_completions_value(data: &str) -> WireEvent<Value> {
     classify_object(data, FrameMap(&["object", "choices"], 8), true, |map| {
         let object = map.get("object").and_then(Value::as_str);
@@ -145,24 +145,6 @@ pub(crate) fn classify_tagged_or_markers_value(
     })
 }
 
-/// Classify JSON by its top-level `tag` string.
-/// Unknown strings and non-object JSON produce `Unknown`. Known, missing, or
-/// nonstring tags require typed decoding. Invalid JSON, duplicate tags, and
-/// failed typed decoding produce `Corrupt`.
-pub fn classify_tagged_frame<T: DeserializeOwned>(
-    data: &str,
-    tag: &str,
-    is_known_event_type: impl Fn(&str) -> bool,
-) -> WireEvent<T> {
-    classify_or_untagged(
-        data,
-        tag,
-        is_known_event_type,
-        std::convert::identity,
-        |data| classify_untyped_line(data.as_bytes()),
-    )
-}
-
 /// A frame classified as unknown, its payload kept for raw passthrough.
 fn unknown<T>(data: &str, name: impl FnOnce(&Value) -> String) -> WireEvent<T> {
     match serde_json::from_str::<Value>(data) {
@@ -172,26 +154,6 @@ fn unknown<T>(data: &str, name: impl FnOnce(&Value) -> String) -> WireEvent<T> {
         },
         Err(error) => WireEvent::Corrupt(error),
     }
-}
-
-/// Classify one chat-completions SSE frame (OpenAI-compatible chat wire).
-///
-/// The chat wire has no `type` discriminator, so recognizability substitutes:
-/// a frame saying `"object": "chat.completion.chunk"` or carrying `choices`
-/// is a chunk and must pass the full typed decode (failure is `Corrupt`);
-/// valid JSON that is neither is `Unknown`. A frame carrying `object` or
-/// `choices` more than once is `Corrupt` outright (same duplicate-key policy
-/// as [`classify_tagged_frame`]).
-pub fn classify_chat_completions_frame<T: DeserializeOwned>(data: &str) -> WireEvent<T> {
-    classify_object(data, Scan(&["object", "choices"]), true, |found| {
-        let object = text(found.first().copied().flatten());
-        let has_choices = found.get(1).is_some_and(Option::is_some);
-        if object.as_deref() == Some("chat.completion.chunk") || has_choices {
-            classify_untyped_line(data.as_bytes())
-        } else {
-            unknown(data, |_| object.unwrap_or_default().into_owned())
-        }
-    })
 }
 
 /// Classify JSON by the presence of any top-level `marker_keys`.
@@ -276,7 +238,7 @@ pub fn classify_reply_or_message_envelope<T: DeserializeOwned>(
     )
 }
 
-/// [`classify_tagged_frame`] for a wire whose events carry `tag`, mapped by
+/// Classify events carrying `tag`, mapped by
 /// `tagged`, falling back to `untagged` for an object without the tag (a
 /// unary body), which is never parsed as an event first. A tagged frame that
 /// fails its typed decode stays corrupt rather than passing for the

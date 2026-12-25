@@ -158,9 +158,14 @@ impl Decoder<Completion> for EchoDecoder {
     type Event = Frame;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<Self::Event> {
-        crate::providers::internal::wire::classify_tagged_frame(&frame.as_str(), "type", |kind| {
-            matches!(kind, "message" | "delta" | "stop" | "tool" | "error")
-        })
+        use crate::providers::internal::wire::{classify_or_untagged, classify_untyped_line};
+        classify_or_untagged(
+            &frame.as_str(),
+            "type",
+            |kind| matches!(kind, "message" | "delta" | "stop" | "tool" | "error"),
+            std::convert::identity,
+            |data| classify_untyped_line(data.as_bytes()),
+        )
     }
 
     fn decode(
