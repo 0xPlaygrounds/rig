@@ -214,7 +214,18 @@ fn losing_a_command_cannot_redirect_tab_or_an_exact_paste() {
 #[test]
 fn pasted_words_and_absolute_paths_do_not_offer_help() {
     let (mut app, _) = command_screen(80, 20);
-    app.add_command("logs", "Read /var/log", record_command);
+    app.add_command("logs", "Read /var/log and //x", record_command);
+    for draft in ["/ lighthouse", "//x", "/logs lighthouse", "/lighthouse\nline"] {
+        crate::tests::edit(&mut app, |editor| {
+            editor.set(draft);
+            if let Some(end) = draft.find('\n') {
+                editor.set_cursor(end);
+            }
+        });
+        app.update();
+        assert!(!open(&app), "{draft}");
+    }
+    press(&mut app, "ctrl+c");
     paste(&mut app, "/lighthouse");
     assert!(!open(&app));
     press(&mut app, "ctrl+c");
@@ -222,6 +233,31 @@ fn pasted_words_and_absolute_paths_do_not_offer_help() {
     assert!(!open(&app));
     press(&mut app, "enter");
     assert_eq!(app.world().resource::<Delivered>().0, ["/var/log"]);
+}
+
+#[test]
+fn help_does_not_take_history_keys_or_follow_another_agents_draft() {
+    let (mut app, agent) = command_screen(80, 20);
+    app.init_resource::<crate::AgentPositions>();
+    let other = spawn_root(app.world_mut(), ()).id();
+    app.update();
+    app.world_mut()
+        .resource_mut::<crate::PromptHistory>()
+        .seed(["/lighthouse".to_owned()]);
+    type_text(&mut app, "/light");
+    assert!(open(&app));
+    press(&mut app, "ctrl+p");
+    assert_eq!(typed_text(&app), "/lighthouse");
+    assert!(!open(&app));
+    press(&mut app, "ctrl+n");
+    assert_eq!(typed_text(&app), "/light");
+    app.world_mut().trigger(crate::ShowAgent { entity: other });
+    press(&mut app, "tab");
+    assert!(typed_text(&app).is_empty());
+    app.world_mut().trigger(crate::ShowAgent { entity: agent });
+    app.update();
+    assert_eq!(typed_text(&app), "/light");
+    assert!(app.world().resource::<CommandTrace>().ran.is_empty());
 }
 
 #[test]

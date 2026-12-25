@@ -4,6 +4,7 @@ on:
     paths:
       - .github/workflows/window.yaml
       - plugins/rig-tui/**
+      - crates/rig-ecs/src/commands.rs
       - crates/rig-harness/src/host/**
       - crates/rig-harness-protocol/src/**
       - crates/rig-cli/src/**
@@ -12,12 +13,10 @@ permissions:
 jobs:
   wayland:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
-      # TEMPORARY depth: the merge commit and its base, for the control below.
       - uses: actions/checkout@v5
         with:
-          fetch-depth: 2
           persist-credentials: false
       - uses: ./.github/actions/rust-setup
       - name: Install headless compositor and software graphics
@@ -25,8 +24,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y sway wtype tmux jq grim mesa-vulkan-drivers libwayland-dev libxkbcommon-dev
       - run: cargo build --locked -p rig-tui --features window --example window_smoke
-      - name: Type into a native window without a TTY
-        timeout-minutes: 2
+      - name: Exercise the native window and compare command discovery with a PTY
+        timeout-minutes: 4
         run: |
           set -eu
           export XDG_RUNTIME_DIR=$(mktemp -d) RIG_HOME=$(mktemp -d)
@@ -57,37 +56,10 @@ jobs:
           echo 'Keys sent, waiting for editor'
           wait "$app"
           grep -Fx 'Window editor received hello' window.log
-      - name: Keep the candidate binary
-        run: cp target/debug/examples/window_smoke "$RUNNER_TEMP/search-candidate"
-      - name: Search commands in a real terminal
-        timeout-minutes: 3
-        run: bash plugins/rig-tui/examples/command_search_smoke.sh pty candidate "$RUNNER_TEMP/search-candidate"
-      - name: Search commands in a native window
-        if: ${{ !cancelled() && hashFiles('target/debug/examples/window_smoke') != '' }}
-        timeout-minutes: 3
-        run: bash plugins/rig-tui/examples/command_search_smoke.sh window candidate "$RUNNER_TEMP/search-candidate"
+          bash plugins/rig-tui/examples/command_search_smoke.sh target/debug/examples/window_smoke
       - uses: actions/upload-artifact@v6
         if: ${{ !cancelled() }}
         with:
           name: isolated-command-search
-          path: ${{ runner.temp }}/help-matches.png
+          path: ${{ runner.temp }}/help-*.png
           retention-days: 3
-      # TEMPORARY, this branch only: the base has no help search until this
-      # merges. Remove both steps, and the depth above, after the first pass.
-      # A separate Cargo target prevents reuse of the candidate library.
-      - name: Build the same fixture on the base
-        if: ${{ !cancelled() && github.head_ref == 'feat/command-help-search' }}
-        run: |
-          set -euo pipefail
-          base=$RUNNER_TEMP/search-base-source
-          mkdir "$base"
-          git rev-parse --verify 'HEAD^1'
-          git archive 'HEAD^1' | tar -x -C "$base"
-          cp plugins/rig-tui/examples/window_smoke.rs "$base/plugins/rig-tui/examples/window_smoke.rs"
-          cd "$base"
-          cargo build --target-dir "$base/target" --locked -p rig-tui --features window --example window_smoke
-          cp target/debug/examples/window_smoke "$RUNNER_TEMP/search-base"
-      - name: Compare with the base in a real terminal
-        if: ${{ !cancelled() && github.head_ref == 'feat/command-help-search' }}
-        timeout-minutes: 3
-        run: bash plugins/rig-tui/examples/command_search_smoke.sh pty base "$RUNNER_TEMP/search-base"
