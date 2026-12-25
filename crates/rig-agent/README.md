@@ -106,6 +106,8 @@ proof; binding either a typed or untyped key checks the current descriptor's
 family. A handler dispatches nested work through `Handlers::serving(&dispatch)`,
 whose dispatches are recorded as children of the one it serves.
 
+Use `RegisteredTool::from(tool).layered(interceptor)` to keep the tool's
+annotations, provenance and liveness probe when adding an interceptor.
 Handler layers intercept requests and outcomes, but recording observes the
 innermost handler. A denial produces no handler record; an outcome replacement
 leaves the original handler answer in the log. Suspended approval retains the

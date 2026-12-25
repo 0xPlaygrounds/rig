@@ -1,7 +1,7 @@
 //! A tool bound to a handler and its dispatch key.
 
 use crate::serve::adapters::ToolAdapter;
-use crate::serve::{ErasedHandler, Serve};
+use crate::serve::{ErasedHandler, Intercept, Serve};
 use crate::{
     completion::ToolDefinition,
     effect::{EffectKind, Family, FamilyDescriptor, Key, ToolCallRequest, ToolEmbeddingDescriptor},
@@ -61,6 +61,8 @@ impl RegisteredTool {
     }
 
     /// Register a handler under its descriptor's key.
+    /// The descriptor omits annotations, provenance and liveness. To add an
+    /// interceptor to an existing registration, use [`Self::layered`].
     /// Returns `HandlerUnavailable` if the descriptor is not tool-family.
     pub fn from_handler(handler: impl Serve + 'static) -> Result<Self, ErrorReport> {
         let descriptor = handler.descriptor();
@@ -114,6 +116,13 @@ impl RegisteredTool {
     /// `tool:<name>` (a registry that pins generations does this).
     pub fn with_key(mut self, key: Key<ToolCallRequest>) -> Self {
         self.key = key;
+        self
+    }
+
+    /// Wrap the handler with [`ErasedHandler::layered`], keeping the tool's
+    /// definition, dispatch key, embedding and liveness probe.
+    pub fn layered(mut self, intercept: impl Intercept) -> Self {
+        self.handler = self.handler.layered(intercept);
         self
     }
 
