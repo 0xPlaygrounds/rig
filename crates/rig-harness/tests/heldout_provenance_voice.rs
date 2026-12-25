@@ -299,11 +299,19 @@ fn h5_pending_physical_confirm_survives_and_rejects_swapped_attestation() {
     );
 
     // Legitimate PhysicalFront::answer on ask_valid approves eff_valid with physical provenance.
+    // Read Attestation right after flush(), before update() settles and despawns the Ask.
     {
         let mut commands = app.world_mut().commands();
         overlay_front.answer(&mut commands, ask_valid, Answer::choice(ALLOW));
     }
     app.world_mut().flush();
+
+    let stored_att = app.world().get::<Attestation>(ask_valid);
+    assert!(
+        stored_att.is_some_and(|att| att.verifies(ask_valid) && att.surface() == Surface::Overlay),
+        "ask_valid must carry a verifying Overlay Attestation immediately after flush"
+    );
+
     app.update();
     app.update();
 
@@ -311,11 +319,6 @@ fn h5_pending_physical_confirm_survives_and_rejects_swapped_attestation() {
     assert!(
         approved.is_some_and(|a| a.is_physical()),
         "valid PhysicalFront::answer must grant physical Approved"
-    );
-    let stored_att = app.world().get::<Attestation>(ask_valid);
-    assert!(
-        stored_att.is_some_and(|att| att.verifies(ask_valid) && att.surface() == Surface::Overlay),
-        "ask_valid must carry a verifying Overlay Attestation"
     );
 }
 
