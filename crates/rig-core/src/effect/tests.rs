@@ -445,7 +445,7 @@ fn descriptor(key: &str, family: FamilyDescriptor) -> HandlerDescriptor {
 /// and what serves it instead.
 #[test]
 fn a_row_is_checked_against_a_handler_table_and_names_its_first_gap() {
-    let row: EffectRow = [
+    let row: BTreeMap<_, _> = [
         (
             HandlerKey::from("a/model:default"),
             EffectFamily::Completion,
@@ -473,10 +473,8 @@ fn a_row_is_checked_against_a_handler_table_and_names_its_first_gap() {
         ),
         descriptor("host/note", FamilyDescriptor::Custom { kind: "n".into() }),
     ];
-    assert_eq!(row.is_subset_of(&served), Ok(()));
-    let gap = row
-        .is_subset_of(&served[..1])
-        .expect_err("the tool is not served");
+    assert_eq!(check_row(&row, &served), Ok(()));
+    let gap = check_row(&row, &served[..1]).expect_err("the tool is not served");
     let tool = HandlerKey::from("a/tool:add#0");
     assert_eq!(
         gap,
@@ -488,9 +486,7 @@ fn a_row_is_checked_against_a_handler_table_and_names_its_first_gap() {
     assert_eq!(gap.key(), &tool);
     assert_eq!(gap.to_string(), "`a/tool:add#0` (tool_call) is missing");
     let wrong = vec![descriptor("a/model:default", FamilyDescriptor::Retrieve {})];
-    let gap = row
-        .is_subset_of(&wrong)
-        .expect_err("served as another family");
+    let gap = check_row(&row, &wrong).expect_err("served as another family");
     assert_eq!(
         gap,
         RowDiff::Family {
@@ -505,7 +501,7 @@ fn a_row_is_checked_against_a_handler_table_and_names_its_first_gap() {
     );
     let missing_first = vec![descriptor("a/tool:add#0", FamilyDescriptor::Retrieve {})];
     assert_eq!(
-        row.is_subset_of(&missing_first)
+        check_row(&row, &missing_first)
             .expect_err("earlier missing key precedes later family mismatch"),
         RowDiff::Missing {
             key: HandlerKey::from("a/model:default"),
@@ -518,19 +514,22 @@ fn a_row_is_checked_against_a_handler_table_and_names_its_first_gap() {
 /// both name as different families, in key order.
 #[test]
 fn a_row_diff_names_every_difference() {
-    let this: EffectRow = [
+    let this: BTreeMap<_, _> = [
         (HandlerKey::from("a"), EffectFamily::Completion),
         (HandlerKey::from("b"), EffectFamily::Tool),
     ]
     .into_iter()
     .collect();
-    let other: EffectRow = [
+    let other: BTreeMap<_, _> = [
         (HandlerKey::from("b"), EffectFamily::Retrieve),
         (HandlerKey::from("c"), EffectFamily::Retrieve),
     ]
     .into_iter()
     .collect();
-    let diffs: Vec<String> = this.diff(&other).iter().map(ToString::to_string).collect();
+    let diffs: Vec<String> = diff_rows(&this, &other)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
     assert_eq!(
         diffs,
         [
@@ -539,7 +538,7 @@ fn a_row_diff_names_every_difference() {
             "`c` (retrieve) is extra",
         ]
     );
-    assert!(this.diff(&this).is_empty());
+    assert!(diff_rows(&this, &this).is_empty());
     let wire = serde_json::to_value(&this).expect("serializes");
     assert_eq!(wire, json!({ "a": "completion", "b": "tool" }));
 }

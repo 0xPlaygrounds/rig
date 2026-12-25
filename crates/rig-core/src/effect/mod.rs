@@ -3,14 +3,15 @@
 //! the exchange. Host-defined operations use [`CustomEffect`].
 //!
 //! ```
-//! use rig_core::effect::{EffectFamily, EffectRow, model_key};
+//! use std::collections::BTreeMap;
+//! use rig_core::effect::{EffectFamily, model_key};
 //!
-//! let mut row = EffectRow::new();
+//! let mut row = BTreeMap::new();
 //! row.insert(model_key("primary"), EffectFamily::Completion);
 //! assert_eq!(row.len(), 1);
 //! ```
 
-use std::{borrow::Cow, fmt, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, fmt, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 
@@ -886,12 +887,6 @@ impl Disposition {
     }
 }
 
-/// Required handler keys and their effect families, ordered by key.
-/// [`Self::is_subset_of`] validates the requirements against handler descriptors.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct EffectRow(std::collections::BTreeMap<HandlerKey, EffectFamily>);
-
 /// One difference between two rows, or between a required row and a set of
 /// served handlers (`this` is needed, `other` is served).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -942,121 +937,52 @@ impl std::fmt::Display for RowDiff {
     }
 }
 
-impl EffectRow {
-    /// An empty row.
-    pub fn new() -> Self {
-        Self::default()
-    }
+/// Validates that every key is served with the required family, returning
+/// the first [`RowDiff::Missing`] or [`RowDiff::Family`] in key order.
+/// Uses the first descriptor matching each key.
+pub fn check_row(
+    row: &BTreeMap<HandlerKey, EffectFamily>,
+    handlers: &[HandlerDescriptor],
+) -> Result<(), RowDiff> {
+    let lookup = |key: &HandlerKey| {
+        let handler = handlers.iter().find(|entry| &entry.key == key)?;
+        Some(handler.family.family())
+    };
+    gaps(row, lookup).next().map_or(Ok(()), Err)
+}
 
-    /// Name `key` as `family`; a key already named is re-named.
-    pub fn insert(&mut self, key: HandlerKey, family: EffectFamily) -> Option<EffectFamily> {
-        self.0.insert(key, family)
-    }
-
-    /// Name `key` as `family` unless the row already names it.
-    pub fn insert_if_absent(&mut self, key: HandlerKey, family: EffectFamily) {
-        self.0.entry(key).or_insert(family);
-    }
-
-    /// Remove `key` from the row; the family it named, if it was there.
-    pub fn remove(&mut self, key: &HandlerKey) -> Option<EffectFamily> {
-        self.0.remove(key)
-    }
-
-    /// The family the row names `key` as.
-    pub fn get(&self, key: &HandlerKey) -> Option<&EffectFamily> {
-        self.0.get(key)
-    }
-
-    /// Whether the row names `key`.
-    pub fn contains_key(&self, key: &HandlerKey) -> bool {
-        self.0.contains_key(key)
-    }
-
-    /// The keys, in order.
-    pub fn keys(&self) -> impl Iterator<Item = &HandlerKey> {
-        self.0.keys()
-    }
-
-    /// The entries, in key order.
-    pub fn iter(&self) -> impl Iterator<Item = (&HandlerKey, &EffectFamily)> {
-        self.0.iter()
-    }
-
-    /// How many keys the row names.
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    /// Whether the row names no key.
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Validates that every key is served with the required family, returning
-    /// the first [`RowDiff::Missing`] or [`RowDiff::Family`] in key order.
-    /// Uses the first descriptor matching each key.
-    pub fn is_subset_of(&self, handlers: &[HandlerDescriptor]) -> Result<(), RowDiff> {
-        let lookup = |key: &HandlerKey| {
-            let handler = handlers.iter().find(|entry| &entry.key == key)?;
-            Some(handler.family.family())
-        };
-        self.gaps(lookup).next().map_or(Ok(()), Err)
-    }
-
-    fn gaps(
-        &self,
-        lookup: impl Fn(&HandlerKey) -> Option<EffectFamily>,
-    ) -> impl Iterator<Item = RowDiff> {
-        self.0.iter().filter_map(move |(key, &this)| {
-            let other = lookup(key);
-            if other == Some(this) {
-                return None;
-            }
-            let key = key.clone();
-            Some(match other {
-                Some(other) => RowDiff::Family { key, this, other },
-                None => RowDiff::Missing { key, family: this },
-            })
+fn gaps(
+    row: &BTreeMap<HandlerKey, EffectFamily>,
+    lookup: impl Fn(&HandlerKey) -> Option<EffectFamily>,
+) -> impl Iterator<Item = RowDiff> {
+    row.iter().filter_map(move |(key, &this)| {
+        let other = lookup(key);
+        if other == Some(this) {
+            return None;
+        }
+        let key = key.clone();
+        Some(match other {
+            Some(other) => RowDiff::Family { key, this, other },
+            None => RowDiff::Missing { key, family: this },
         })
-    }
-
-    /// Returns missing and mismatched entries in this row's key order, followed
-    /// by extra entries in the other row's key order.
-    pub fn diff(&self, other: &EffectRow) -> Vec<RowDiff> {
-        let ours = self.gaps(|key| other.get(key).copied());
-        let extra = (other.0.iter())
-            .filter(|(key, _)| !self.0.contains_key(*key))
-            .map(|(key, &family)| RowDiff::Extra {
-                key: key.clone(),
-                family,
-            });
-        ours.chain(extra).collect()
-    }
+    })
 }
 
-impl FromIterator<(HandlerKey, EffectFamily)> for EffectRow {
-    fn from_iter<I: IntoIterator<Item = (HandlerKey, EffectFamily)>>(iter: I) -> Self {
-        Self(iter.into_iter().collect())
-    }
-}
-
-impl<'a> IntoIterator for &'a EffectRow {
-    type Item = (&'a HandlerKey, &'a EffectFamily);
-    type IntoIter = std::collections::btree_map::Iter<'a, HandlerKey, EffectFamily>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.iter()
-    }
-}
-
-impl IntoIterator for EffectRow {
-    type Item = (HandlerKey, EffectFamily);
-    type IntoIter = std::collections::btree_map::IntoIter<HandlerKey, EffectFamily>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.into_iter()
-    }
+/// Returns missing and mismatched entries in the key order of `row`, followed
+/// by extra entries in the key order of `other`.
+pub fn diff_rows(
+    row: &BTreeMap<HandlerKey, EffectFamily>,
+    other: &BTreeMap<HandlerKey, EffectFamily>,
+) -> Vec<RowDiff> {
+    let ours = gaps(row, |key| other.get(key).copied());
+    let extra = other
+        .iter()
+        .filter(|(key, _)| !row.contains_key(*key))
+        .map(|(key, &family)| RowDiff::Extra {
+            key: key.clone(),
+            family,
+        });
+    ours.chain(extra).collect()
 }
 
 // The protocol crosses threads and serializes on every target.
@@ -1078,7 +1004,7 @@ const _: fn() = || {
     assert_wire::<RetrievedDocuments>();
     assert_wire::<EffectRecord>();
     assert_wire::<Decider>();
-    assert_wire::<EffectRow>();
+    assert_wire::<BTreeMap<HandlerKey, EffectFamily>>();
     assert_wire::<StreamRecord>();
 };
 

@@ -15,6 +15,7 @@
 
 use crate::effect_log::EffectLog;
 use rig_agent::Agent;
+use rig_core::effect::{check_row, diff_rows};
 use rig_core::error::{ErrorKind, ErrorReport};
 
 pub mod replay;
@@ -91,16 +92,16 @@ impl AgentReplayExt for Agent {
             }
         }
         let mine = self.required_row();
-        mine.is_subset_of(&log.header.handlers).map_err(|gap| {
+        check_row(&mine, &log.header.handlers).map_err(|gap| {
             unavailable(format!(
                 "this agent needs a handler the log never served: {gap}"
             ))
         })?;
-        let diffs = log.header.required.diff(&mine);
+        let diffs = diff_rows(&log.header.required, &mine);
         if !diffs.is_empty() {
             let diffs: Vec<String> = diffs.iter().map(ToString::to_string).collect();
             return Err(unavailable(format!(
-                "the log was recorded by a program requiring {:?}, this agent requires {mine:?}: {}",
+                "the log was recorded by a program requiring EffectRow({:?}), this agent requires EffectRow({mine:?}): {}",
                 log.header.required,
                 diffs.join("; ")
             )));

@@ -12,7 +12,7 @@
 //! assert!(registry.snapshot().is_empty());
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{
     Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
     atomic::{AtomicU64, Ordering},
@@ -24,7 +24,7 @@ use rig_core::error::{ErrorKind, ErrorReport, ProviderError};
 use rig_core::serve::{ErasedHandler, adapters::RetrieveAdapter};
 use rig_core::{
     effect::{
-        Answered, EffectFamily, EffectKind, EffectRow, Family, HandlerKey, Key, RetrieveQuery,
+        Answered, EffectFamily, EffectKind, Family, HandlerKey, Key, RetrieveQuery,
         RetrievedDocuments, ToolCallRequest,
     },
     vector_store::{VectorSearchRequest, VectorStoreIndex, request::DynamicSearchFilter},
@@ -332,7 +332,7 @@ impl ToolServerHandle {
     }
 
     /// Include retrieval-only tools as well as the always-exposed ones.
-    pub(crate) fn add_required_keys(&self, row: &mut EffectRow) {
+    pub(crate) fn add_required_keys(&self, row: &mut BTreeMap<HandlerKey, EffectFamily>) {
         self.with_registry(|state| {
             for (_, tool) in state.toolset.iter() {
                 row.insert(tool.key().raw().clone(), EffectFamily::Tool);

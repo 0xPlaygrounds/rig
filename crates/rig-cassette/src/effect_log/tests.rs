@@ -1149,7 +1149,8 @@ fn a_continuation_that_does_not_follow_its_checkpoint_is_refused_by_name() {
 /// and a log of one program carries no `programs` field at all.
 #[test]
 fn every_programs_requirements_are_replayed_and_checked() {
-    use rig_core::effect::{EffectFamily, EffectRow, FamilyDescriptor, HandlerDescriptor};
+    use rig_core::effect::{EffectFamily, FamilyDescriptor, HandlerDescriptor};
+    use std::collections::BTreeMap;
     let bare = serde_json::to_value(LogHeader::default()).expect("serializes");
     assert!(
         bare.get("programs").is_none(),
@@ -1157,9 +1158,11 @@ fn every_programs_requirements_are_replayed_and_checked() {
     );
     let recorder = EffectLogRecorder::new();
     for (scope, keys) in [("one", ["shared", "first"]), ("two", ["shared", "second"])] {
-        let mut required = EffectRow::new();
+        let mut required = BTreeMap::new();
         for key in keys {
-            required.insert_if_absent(HandlerKey::from(key), EffectFamily::Retrieve);
+            required
+                .entry(HandlerKey::from(key))
+                .or_insert(EffectFamily::Retrieve);
         }
         recorder.set_program_identity(
             scope,
@@ -1200,8 +1203,10 @@ fn every_programs_requirements_are_replayed_and_checked() {
         "replay refused: scope `two` requires `second` but its recorded descriptor is missing"
     );
     let mut conflicting = log;
-    let mut required = EffectRow::new();
-    required.insert_if_absent(HandlerKey::from("shared"), EffectFamily::Completion);
+    let mut required = BTreeMap::new();
+    required
+        .entry(HandlerKey::from("shared"))
+        .or_insert(EffectFamily::Completion);
     conflicting.header.programs.insert(
         "three".into(),
         ProgramIdentity {

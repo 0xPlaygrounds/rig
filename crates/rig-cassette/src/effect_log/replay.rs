@@ -73,7 +73,7 @@ enum ReplayQueue {
     ById(BTreeMap<EffectId, EffectRecord>),
 }
 
-fn required_rows(log: &EffectLog) -> impl Iterator<Item = &rig_core::effect::EffectRow> {
+fn required_rows(log: &EffectLog) -> impl Iterator<Item = &BTreeMap<HandlerKey, EffectFamily>> {
     std::iter::once(&log.header.required).chain(
         log.header
             .programs
@@ -285,7 +285,7 @@ impl EffectLogReplayer {
         let mut families = BTreeMap::new();
         let rows = std::iter::once(&log.header.signature).chain(required_rows(log));
         let entries = rows
-            .flat_map(|row| row.into_iter().map(|(key, family)| (key, *family)))
+            .flat_map(|row| row.iter().map(|(key, family)| (key, *family)))
             .chain(
                 log.header
                     .handlers
