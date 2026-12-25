@@ -49,11 +49,12 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::completion::ToolDefinition;
-use crate::driver::Transport;
+use crate::driver::{Transport, http_transport};
 use crate::error::ProviderError;
 use crate::http_client::{self, HttpClientExt, MultipartForm, NoBody, Request, RequestBody};
 use crate::link::{Close, Lane, Ordered, Protocol};
 use crate::session::{LinkSession, Machine, Tx};
+use crate::wire::Body;
 
 /// The lanes of a live session. Frames of one lane keep their order. A
 /// frame of [`Control`](Self::Control) that is ready goes before queued
@@ -195,210 +196,24 @@ impl Offer {
     }
 }
 
-/// Opaque HTTP request body whose [`std::fmt::Debug`] never prints its bytes.
-///
-/// Used by live control-plane builders whose JSON payloads can carry SIP
-/// credentials or session instructions so formatting the surrounding
-/// [`http::Request`] cannot leak secrets into logs.
-#[derive(Clone, Eq, PartialEq)]
-pub struct RedactedBytes(Bytes);
-
-impl RedactedBytes {
-    /// Wrap raw body bytes with redacted `Debug` formatting.
-    #[must_use]
-    pub fn new(bytes: Bytes) -> Self {
-        Self(bytes)
-    }
-
-    /// Borrow the underlying bytes explicitly (for transport handoff or tests).
-    #[must_use]
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
-
-    /// Consume the wrapper and recover the underlying [`Bytes`].
-    #[must_use]
-    pub fn into_bytes(self) -> Bytes {
-        self.0
-    }
-
-    /// Byte length of the wrapped payload.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    /// Whether the wrapped payload is empty.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
-impl std::fmt::Debug for RedactedBytes {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "<redacted {} bytes>", self.0.len())
-    }
-}
-
-/// Scrubbed HTTP error classification for live HTTP control-plane operations.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LiveApiErrorClass {
-    /// HTTP 401 or 403.
-    Auth,
-    /// HTTP 404.
-    NotFound,
-    /// HTTP 409.
-    Conflict,
-    /// HTTP 429.
-    RateLimit,
-    /// Other 4xx status.
-    InvalidRequest,
-    /// 5xx server failure.
-    Server,
-    /// Non-2xx status outside 4xx/5xx.
-    Other,
-}
-
-impl LiveApiErrorClass {
-    /// Classify an HTTP status code into a scrubbed [`LiveApiErrorClass`].
-    #[must_use]
-    pub const fn from_status(status: http::StatusCode) -> Self {
-        match status.as_u16() {
-            401 | 403 => Self::Auth,
-            404 => Self::NotFound,
-            409 => Self::Conflict,
-            429 => Self::RateLimit,
-            400..=499 => Self::InvalidRequest,
-            500..=599 => Self::Server,
-            _ => Self::Other,
-        }
-    }
-}
-
-/// Scrubbed error returned by single-attempt live HTTP control-plane calls and
-/// response decoders.
-///
-/// Neither [`std::fmt::Display`] nor [`std::fmt::Debug`] ever includes raw
-/// HTTP response body text or credentials.
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum LiveApiError {
-    /// Provider rejected the request with a non-2xx HTTP status.
-    Http {
-        /// HTTP status code returned by the provider.
-        status: http::StatusCode,
-    },
-    /// Response body failed JSON or schema decoding.
-    Decode {
-        /// Short static decode failure category (never includes payload text).
-        category: &'static str,
-    },
-    /// Transport-level failure before a valid HTTP reply was received.
-    Transport {
-        /// Whether the transport marked the error retryable.
-        retryable: bool,
-    },
-}
-
-impl LiveApiError {
-    /// Construct a scrubbed HTTP refusal error from `status`.
-    #[must_use]
-    pub const fn from_status(status: http::StatusCode) -> Self {
-        Self::Http { status }
-    }
-
-    /// Scrubbed HTTP error class when this is [`Self::Http`].
-    #[must_use]
-    pub const fn class(&self) -> Option<LiveApiErrorClass> {
-        match self {
-            Self::Http { status } => Some(LiveApiErrorClass::from_status(*status)),
-            Self::Decode { .. } | Self::Transport { .. } => None,
-        }
-    }
-}
-
-impl std::fmt::Debug for LiveApiError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Http { status } => f
-                .debug_struct("LiveApiError::Http")
-                .field("status", &status.as_u16())
-                .field("class", &LiveApiErrorClass::from_status(*status))
-                .finish(),
-            Self::Decode { category } => f
-                .debug_struct("LiveApiError::Decode")
-                .field("category", category)
-                .finish(),
-            Self::Transport { retryable } => f
-                .debug_struct("LiveApiError::Transport")
-                .field("retryable", retryable)
-                .finish(),
-        }
-    }
-}
-
-impl std::fmt::Display for LiveApiError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Http { status } => {
-                write!(
-                    f,
-                    "live API refused request with HTTP {} ({:?})",
-                    status.as_u16(),
-                    LiveApiErrorClass::from_status(*status),
-                )
-            }
-            Self::Decode { category } => write!(f, "live API response decode failed: {category}"),
-            Self::Transport { retryable } => {
-                write!(f, "live API transport failed (retryable={retryable})")
-            }
-        }
-    }
-}
-
-impl std::error::Error for LiveApiError {}
-
-fn map_live_http_error(err: http_client::Error) -> LiveApiError {
-    match err.non_success_status() {
-        Some(status) => LiveApiError::from_status(status),
-        None => LiveApiError::Transport {
-            retryable: err.is_transient(),
-        },
-    }
-}
-
-/// Send one `Request<RedactedBytes>` at most once through `http` without
-/// following redirects or retrying, returning its raw HTTP status and body.
-///
-/// Control-plane operations (such as SIP call creation or transfer) are not
-/// safe to retry or redirect automatically, so this helper enforces
-/// [`http_client::NoRedirects`] on the outgoing request, executes one attempt,
-/// and scrubs any transport-level error body into [`LiveApiError`].
-pub async fn send_bytes_once<H: HttpClientExt>(
+/// Send one live control request without following redirects. Only a 2xx
+/// reply returns its body. Even a retryable error does not make call creation
+/// or transfer safe to repeat: the call may already have been placed.
+pub async fn send_once<H: HttpClientExt>(
     http: &H,
-    request: Request<RedactedBytes>,
-) -> Result<(http::StatusCode, Bytes), LiveApiError> {
-    execute_once(http, request.map(|b| RequestBody::Bytes(b.into_bytes()))).await
-}
-
-/// Send one `Request<NoBody>` at most once through `http` without following
-/// redirects or retrying, returning its raw HTTP status and body.
-pub async fn send_empty_once<H: HttpClientExt>(
-    http: &H,
-    request: Request<NoBody>,
-) -> Result<(http::StatusCode, Bytes), LiveApiError> {
-    execute_once(http, request.map(|NoBody| RequestBody::Bytes(Bytes::new()))).await
-}
-
-async fn execute_once<H: HttpClientExt>(
-    http: &H,
-    mut request: Request<RequestBody>,
-) -> Result<(http::StatusCode, Bytes), LiveApiError> {
+    mut request: Request<Body>,
+) -> Result<Bytes, ProviderError> {
     request.extensions_mut().insert(http_client::NoRedirects);
-    let response = http.send(request).await.map_err(map_live_http_error)?;
-    let (parts, body) = response.into_parts();
-    let bytes = body.read_all().await.map_err(map_live_http_error)?;
-    Ok((parts.status, bytes))
+    async {
+        let response = http.send(request.map(Body::into_request)).await?;
+        let response = http_client::reject_non_success(response).await?;
+        response.into_body().read_all().await
+    }
+    .await
+    .map_err(|error| match ProviderError::from_transport_error(error) {
+        ProviderError::ProviderResponse(reply) => ProviderError::ProviderResponse(reply.scrubbed()),
+        other => ProviderError::Http(http_transport::scrubbed(other.failure_class()).into()),
+    })
 }
 
 /// The events on one WebSocket, with audio inside them. Its dial is the

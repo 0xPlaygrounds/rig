@@ -3,10 +3,9 @@
 //! forks, and recordings).
 //!
 //! Each builder produces one authenticated HTTP request and leaves sending to
-//! the caller's transport. [`send_bytes_once`] and [`send_empty_once`] execute
-//! at most one attempt without retrying (an uncertain SIP creation or transfer
-//! can already have placed a call). Error `Display` and `Debug` values carry
-//! only the HTTP status and scrubbed error class, never response bodies.
+//! the caller's transport. [`send_once`] rejects non-2xx replies without
+//! exposing their bodies. Call creation and transfer are not safe to retry,
+//! even when the error is transient.
 //!
 //! ```no_run
 //! use rig_core::providers::openai::OpenAIConfig;
@@ -23,20 +22,16 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use bytes::Bytes;
-use http::StatusCode;
 use serde_json::{Map, Value, json};
 
 use super::OpenAIConfig;
 use super::gpt_live::{validate_live_segment, webrtc_transport};
-use crate::error::EncodeError;
-use crate::http_client::{NoBody, NoRedirects, Request};
+use crate::error::{EncodeError, ProviderError};
+use crate::http_client::{NoRedirects, Request};
 use crate::json_utils::remove_preserving_order;
-pub use crate::live::{
-    LiveApiError, LiveApiErrorClass, RedactedBytes, VoiceId, send_bytes_once, send_empty_once,
-};
+pub use crate::live::{VoiceId, send_once};
 use crate::providers::internal::{object, set_fields};
-use crate::wire::Secret;
+use crate::wire::{Body, Secret};
 
 /// SIP authentication credentials.
 ///
@@ -204,25 +199,19 @@ fn non_empty_str(value: Option<&Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn reply_object(status: StatusCode, body: &[u8]) -> Result<Map<String, Value>, LiveApiError> {
-    decode_ack_reply(status)?;
-    let parsed: Value = serde_json::from_slice(body).map_err(|_| LiveApiError::Decode {
-        category: "invalid_json",
-    })?;
+fn reply_object(body: &[u8]) -> Result<Map<String, Value>, ProviderError> {
+    let parsed: Value =
+        serde_json::from_slice(body).map_err(|_| ProviderError::Response("invalid_json".into()))?;
     match parsed {
         Value::Object(map) => Ok(map),
-        _ => Err(LiveApiError::Decode {
-            category: "expected_object",
-        }),
+        _ => Err(ProviderError::Response("expected_object".into())),
     }
 }
 
-/// Decode a media-session creation reply (rejecting non-2xx with scrubbed status).
-pub fn decode_media_session(
-    status: StatusCode,
-    body: &[u8],
-) -> Result<MediaSessionReply, LiveApiError> {
-    let ForkReply { session_id, extra } = decode_fork_reply(status, body)?;
+/// Decode a media-session creation reply.
+/// `body` must come from a 2xx reply, as returned by [`send_once`].
+pub fn decode_media_session(body: &[u8]) -> Result<MediaSessionReply, ProviderError> {
+    let ForkReply { session_id, extra } = decode_fork_reply(body)?;
     let status_str = non_empty_str(extra.get("status"))
         .or_else(|| non_empty_str(extra.get("session").and_then(|s| s.get("status"))));
     let sdp = non_empty_str(extra.get("transport").and_then(|t| t.get("sdp")));
@@ -234,24 +223,21 @@ pub fn decode_media_session(
     })
 }
 
-/// Decode a fork reply (rejecting non-2xx with scrubbed status).
-pub fn decode_fork_reply(status: StatusCode, body: &[u8]) -> Result<ForkReply, LiveApiError> {
-    let map = reply_object(status, body)?;
+/// Decode a fork reply.
+/// `body` must come from a 2xx reply, as returned by [`send_once`].
+pub fn decode_fork_reply(body: &[u8]) -> Result<ForkReply, ProviderError> {
+    let map = reply_object(body)?;
     let session_id = non_empty_str(map.get("session").and_then(|s| s.get("id")))
         .or_else(|| non_empty_str(map.get("id")))
-        .ok_or(LiveApiError::Decode {
-            category: "missing_session_id",
-        })?;
+        .ok_or_else(|| ProviderError::Response("missing_session_id".into()))?;
     let extra = map.into_iter().collect();
     Ok(ForkReply { session_id, extra })
 }
 
-/// Decode a recording reply (rejecting non-2xx with scrubbed status).
-pub fn decode_recording_reply(
-    status: StatusCode,
-    body: &[u8],
-) -> Result<RecordingReply, LiveApiError> {
-    let mut map = reply_object(status, body)?;
+/// Decode a recording reply.
+/// `body` must come from a 2xx reply, as returned by [`send_once`].
+pub fn decode_recording_reply(body: &[u8]) -> Result<RecordingReply, ProviderError> {
+    let mut map = reply_object(body)?;
     let mut take = |key: &str| remove_preserving_order(&mut map, key);
     let session_id = non_empty_str(take("session_id").as_ref());
     let url = non_empty_str(take("url").as_ref())
@@ -266,16 +252,6 @@ pub fn decode_recording_reply(
     })
 }
 
-/// Check an empty/acknowledged control-plane reply (for SIP accept/reject,
-/// refer, or hangup).
-pub fn decode_ack_reply(status: StatusCode) -> Result<(), LiveApiError> {
-    if status.is_success() {
-        Ok(())
-    } else {
-        Err(LiveApiError::from_status(status))
-    }
-}
-
 impl OpenAIConfig {
     fn live_request(&self, method: http::Method, path: &str) -> http::request::Builder {
         Request::builder()
@@ -284,25 +260,22 @@ impl OpenAIConfig {
             .extension(NoRedirects)
     }
 
-    fn live_post(&self, path: &str, body: Value) -> Result<Request<RedactedBytes>, EncodeError> {
+    fn live_post(&self, path: &str, body: Value) -> Result<Request<Body>, EncodeError> {
         let builder = self
             .live_request(http::Method::POST, path)
             .header(http::header::CONTENT_TYPE, "application/json");
-        let bytes = RedactedBytes::new(Bytes::from(serde_json::to_vec(&body)?));
+        let bytes = Body::Bytes(serde_json::to_vec(&body)?);
         Ok(self.headers_in_session(builder, None).body(bytes)?)
     }
 
-    fn live_empty(&self, method: http::Method, path: &str) -> Result<Request<NoBody>, EncodeError> {
+    fn live_empty(&self, method: http::Method, path: &str) -> Result<Request<Body>, EncodeError> {
         let builder = self.live_request(method, path);
-        Ok(self.headers_in_session(builder, None).body(NoBody)?)
+        Ok(self.headers_in_session(builder, None).body(Body::empty())?)
     }
 
     /// Build a single-attempt `POST /live/sessions` request creating a media
     /// session (SIP or WebRTC).
-    pub fn live_media_session(
-        &self,
-        config: &MediaSession,
-    ) -> Result<Request<RedactedBytes>, EncodeError> {
+    pub fn live_media_session(&self, config: &MediaSession) -> Result<Request<Body>, EncodeError> {
         if !config.session.is_object() {
             return Err(EncodeError::request(
                 "live media session payload must be a JSON object",
@@ -369,7 +342,7 @@ impl OpenAIConfig {
         &self,
         call: &str,
         session: &Value,
-    ) -> Result<Request<RedactedBytes>, EncodeError> {
+    ) -> Result<Request<Body>, EncodeError> {
         validate_live_segment("call", call)?;
         if !session.is_object() {
             return Err(EncodeError::request(
@@ -382,11 +355,7 @@ impl OpenAIConfig {
 
     /// Build a single-attempt `POST /live/calls/{call}/reject` request
     /// rejecting an incoming SIP call with SIP response `status` (`400..=699`).
-    pub fn live_sip_reject(
-        &self,
-        call: &str,
-        status: u16,
-    ) -> Result<Request<RedactedBytes>, EncodeError> {
+    pub fn live_sip_reject(&self, call: &str, status: u16) -> Result<Request<Body>, EncodeError> {
         validate_live_segment("call", call)?;
         if !(400..=699).contains(&status) {
             return Err(EncodeError::request(
@@ -399,11 +368,7 @@ impl OpenAIConfig {
 
     /// Build a single-attempt `POST /live/sessions/{session}/refer` request
     /// transferring an active call to `target`.
-    pub fn live_refer(
-        &self,
-        session: &str,
-        target: &str,
-    ) -> Result<Request<RedactedBytes>, EncodeError> {
+    pub fn live_refer(&self, session: &str, target: &str) -> Result<Request<Body>, EncodeError> {
         validate_live_segment("session", session)?;
         if target.trim().is_empty() {
             return Err(EncodeError::request("SIP refer target must not be empty"));
@@ -414,7 +379,7 @@ impl OpenAIConfig {
 
     /// Build a single-attempt `POST /live/sessions/{session}/hangup` request
     /// hanging up an active live session.
-    pub fn live_hangup(&self, session: &str) -> Result<Request<NoBody>, EncodeError> {
+    pub fn live_hangup(&self, session: &str) -> Result<Request<Body>, EncodeError> {
         validate_live_segment("session", session)?;
         self.live_empty(http::Method::POST, &format!("sessions/{session}/hangup"))
     }
@@ -426,7 +391,7 @@ impl OpenAIConfig {
         &self,
         session: &str,
         overrides: &ForkOverrides,
-    ) -> Result<Request<RedactedBytes>, EncodeError> {
+    ) -> Result<Request<Body>, EncodeError> {
         validate_live_segment("session", session)?;
         let mut body = set_fields([
             ("store", Some(Value::Bool(overrides.store.unwrap_or(false)))),
@@ -460,7 +425,7 @@ impl OpenAIConfig {
 
     /// Build a single-attempt `GET /live/sessions/{session}/recording` request
     /// reading metadata or URL for a stored session recording.
-    pub fn live_recording(&self, session: &str) -> Result<Request<NoBody>, EncodeError> {
+    pub fn live_recording(&self, session: &str) -> Result<Request<Body>, EncodeError> {
         validate_live_segment("session", session)?;
         self.live_empty(http::Method::GET, &format!("sessions/{session}/recording"))
     }
