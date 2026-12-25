@@ -965,7 +965,12 @@ impl ModelSpec {
 
     /// The `(short, long)` prompt-cache tier descriptions for this model:
     /// each carries a human label and optional exact [`Duration`] alias.
-    fn cache_tiers(&self) -> (CacheTier, CacheTier) {
+    fn cache_tiers(
+        &self,
+    ) -> (
+        Option<(Option<Duration>, &'static str)>,
+        Option<(Option<Duration>, &'static str)>,
+    ) {
         const FIVE_M: Option<Duration> = Some(Duration::from_secs(300));
         const THIRTY_M: Option<Duration> = Some(Duration::from_secs(1800));
         const ONE_H: Option<Duration> = Some(Duration::from_secs(3600));
@@ -1610,9 +1615,6 @@ fn read(text: &str) -> Option<Option<Reasoning>> {
     };
     Some(Some(reasoning))
 }
-
-/// A prompt-cache tier's optional exact [`Duration`] alias and display label.
-type CacheTier = Option<(Option<Duration>, &'static str)>;
 
 /// A prompt-cache setting a model does not take, and the ones it does.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]

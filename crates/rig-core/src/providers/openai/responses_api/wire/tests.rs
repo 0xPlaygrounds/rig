@@ -662,6 +662,11 @@ fn gpt_6_2_and_later_keep_system_messages_in_leading_developer_input_items() {
     // Raw caller input follows the leading developer prompt on GPT-6.2+, and blank
     // system messages are skipped.
     let raw = OpenAIConfig::with_key(&OPENAI, "key").responses("gpt-6.2-sol");
+    let prior = json!({
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "prior"}],
+    });
     let body = prepared_body_of(
         &raw,
         turn(vec![
@@ -669,9 +674,7 @@ fn gpt_6_2_and_later_keep_system_messages_in_leading_developer_input_items() {
             Message::system("Leading rule."),
             Message::user("hi"),
         ])
-        .additional_params(json!({
-            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "prior"}]}]
-        })),
+        .opt(crate::providers::openai::extension::INPUT, vec![prior]),
     );
     assert_eq!(body.get("instructions"), None, "{body}");
     assert_eq!(

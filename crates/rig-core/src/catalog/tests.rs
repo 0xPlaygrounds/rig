@@ -2470,8 +2470,16 @@ fn agent_and_subagent_default_cache_and_parsing_follow_model_capabilities() {
     // Anthropic (including Haiku 5.5): root defaults to 1h (Long), subagent to 5m (Short).
     for id in ["claude-sonnet-4-6", "claude-haiku-5-5"] {
         let claude = spec(catalog, "anthropic", id);
-        assert_eq!(claude.agent_cache(false), Some(CacheRetention::Long), "{id}");
-        assert_eq!(claude.agent_cache(true), Some(CacheRetention::Short), "{id}");
+        assert_eq!(
+            claude.agent_cache(false),
+            Some(CacheRetention::Long),
+            "{id}"
+        );
+        assert_eq!(
+            claude.agent_cache(true),
+            Some(CacheRetention::Short),
+            "{id}"
+        );
         assert_eq!(
             claude.cache_ttl_label(CacheRetention::Short),
             Some("5m"),
