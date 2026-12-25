@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt as _;
-use rig_cassette::http::recorded_statuses_and_bodies;
+use rig_cassette::http::recorded_exchanges;
 use rig_core::DynModel;
 use rig_core::completion::{
     AssistantContent, AssistantMessage, CompletionRequest, CompletionResponse, Message,
@@ -180,10 +180,10 @@ fn events(body: &str) -> Vec<&str> {
 pub fn long_reply(family: &str, deltas: usize) -> String {
     let (provider, scenario, is_delta) = recording(family);
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/cassettes");
-    let bodies = recorded_statuses_and_bodies(&root, provider, scenario);
-    let body = bodies
+    let exchanges = recorded_exchanges(&root, provider, scenario);
+    let body = exchanges
         .into_iter()
-        .map(|(_, body)| body)
+        .map(|exchange| exchange.response_body)
         .find(|body| events(body).iter().any(|event| is_delta(event)));
     let Some(body) = body else {
         eprintln!("{provider}/{scenario} has no streamed text");

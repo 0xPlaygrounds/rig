@@ -177,18 +177,24 @@ async fn send_without_binding(
     send_raw(&uri, &without_beta(headers), &body).await
 }
 
-/// The recorded request bodies, statuses and replies of `scenario` under
-/// `root`.
-fn recorded(root: &Path, scenario: &str) -> (Vec<Value>, Vec<(u16, Value)>) {
-    let bodies = rig_cassette::http::recorded_interaction_bodies(root, "anthropic", scenario)
+struct RecordedTurn {
+    request: Value,
+    headers: Vec<(String, String)>,
+    status: u16,
+    reply: Value,
+}
+
+/// The recorded exchanges of `scenario` under `root`, with JSON bodies decoded.
+fn recorded(root: &Path, scenario: &str) -> Vec<RecordedTurn> {
+    rig_cassette::http::recorded_exchanges(root, "anthropic", scenario)
         .into_iter()
-        .map(|(request, _)| serde_json::from_str(&request).expect("a JSON request body"))
-        .collect();
-    let replies = rig_cassette::http::recorded_statuses_and_bodies(root, "anthropic", scenario)
-        .into_iter()
-        .map(|(status, body)| (status, serde_json::from_str(&body).unwrap_or(Value::Null)))
-        .collect();
-    (bodies, replies)
+        .map(|exchange| RecordedTurn {
+            request: serde_json::from_str(&exchange.request_body).expect("a JSON request body"),
+            headers: exchange.request_headers,
+            status: exchange.status,
+            reply: serde_json::from_str(&exchange.response_body).unwrap_or(Value::Null),
+        })
+        .collect()
 }
 
 fn tool_names(body: &Value) -> Vec<&str> {
@@ -204,62 +210,63 @@ fn tool_names(body: &Value) -> Vec<&str> {
 /// says, the second request carries the binding and its beta and sends the
 /// first reply's content back exactly, and Anthropic accepts it.
 fn assert_dropped(root: &Path, scenario: &str, changed: impl Fn(&Value, &Value) -> bool) {
-    let (bodies, replies) = recorded(root, scenario);
-    assert_eq!(bodies.len(), 2, "{scenario}: two turns are recorded");
+    let turns = recorded(root, scenario);
+    assert_eq!(turns.len(), 2, "{scenario}: two turns are recorded");
     assert!(
-        changed(&bodies[0], &bodies[1]),
+        changed(&turns[0].request, &turns[1].request),
         "{scenario}: the context changes"
     );
     assert_eq!(
-        bodies[1]["thinking"]["block_binding"]["prefix_mismatch_behavior"], "drop_block",
+        turns[1].request["thinking"]["block_binding"]["prefix_mismatch_behavior"], "drop_block",
         "{scenario}: the second request asks Anthropic to drop a mismatched block"
     );
     assert_eq!(
-        bodies[1]["messages"][1]["content"], replies[0].1["content"],
+        turns[1].request["messages"][1]["content"], turns[0].reply["content"],
         "{scenario}: the first reply's content goes back exactly as received"
     );
-    let headers = rig_cassette::http::recorded_request_header_pairs(root, "anthropic", scenario);
     assert!(
-        headers[1]
+        turns[1]
+            .headers
             .iter()
             .any(|(name, value)| name == "anthropic-beta" && value.contains(BETA)),
         "{scenario}: the second request carries the binding beta"
     );
-    assert_eq!(replies[1].0, 200, "{scenario}: Anthropic accepts it");
+    assert_eq!(turns[1].status, 200, "{scenario}: Anthropic accepts it");
 }
 
 /// The assertions for a counterfactual cell: the second request is the
 /// first reply verbatim with no binding, and Anthropic refuses it naming
 /// `reason`.
-fn assert_refused(root: &Path, scenario: &str, reason: &str) {
-    let (bodies, replies) = recorded(root, scenario);
-    assert_eq!(bodies.len(), 2, "{scenario}: two requests are recorded");
+fn assert_refused(root: &Path, scenario: &str, reason: &str) -> Vec<RecordedTurn> {
+    let turns = recorded(root, scenario);
+    assert_eq!(turns.len(), 2, "{scenario}: two requests are recorded");
     assert!(
-        bodies[1]["thinking"].get("block_binding").is_none(),
+        turns[1].request["thinking"].get("block_binding").is_none(),
         "{scenario}: the second request carries no binding"
     );
     assert_eq!(
-        bodies[1]["messages"][1]["content"], replies[0].1["content"],
+        turns[1].request["messages"][1]["content"], turns[0].reply["content"],
         "{scenario}: the first reply's content goes back exactly as received"
     );
-    let headers = rig_cassette::http::recorded_request_header_pairs(root, "anthropic", scenario);
     assert!(
-        !headers[1]
+        !turns[1]
+            .headers
             .iter()
             .any(|(name, value)| name == "anthropic-beta" && value.contains(BETA)),
         "{scenario}: the second request carries no binding beta"
     );
     assert_eq!(
-        replies[1].0, 400,
+        turns[1].status, 400,
         "{scenario}: the mismatched binding is refused"
     );
-    let message = replies[1].1["error"]["message"]
+    let message = turns[1].reply["error"]["message"]
         .as_str()
         .unwrap_or_default();
     assert!(
         message.contains(reason) && message.contains(BETA) && message.contains("drop_block"),
         "{scenario}: the refusal names {reason:?}, the beta and drop_block: {message}"
     );
+    turns
 }
 
 fn tools_differ(first: &Value, second: &Value) -> bool {
@@ -301,10 +308,9 @@ async fn changed_tools_without_drop_block() {
             send_without_binding(&models, CLAUDE_OPUS_5_5, request).await;
         },
         |root, scenario| {
-            assert_refused(root, scenario, "`tools` list");
-            let (bodies, _) = recorded(root, scenario);
+            let turns = assert_refused(root, scenario, "`tools` list");
             assert!(
-                tools_differ(&bodies[0], &bodies[1]),
+                tools_differ(&turns[0].request, &turns[1].request),
                 "{scenario}: the tools change"
             );
         },
@@ -345,10 +351,9 @@ async fn changed_system_without_drop_block() {
             send_without_binding(&models, CLAUDE_OPUS_5_5, request).await;
         },
         |root, scenario| {
-            assert_refused(root, scenario, "system");
-            let (bodies, _) = recorded(root, scenario);
+            let turns = assert_refused(root, scenario, "system");
             assert!(
-                system_differs(&bodies[0], &bodies[1]),
+                system_differs(&turns[0].request, &turns[1].request),
                 "{scenario}: the system prompt changes"
             );
         },
@@ -377,14 +382,17 @@ async fn between_tools_after_tool_change() {
             send_raw(&uri, &headers, &verbatim).await;
         },
         |root, scenario| {
-            let (bodies, replies) = recorded(root, scenario);
-            assert_eq!(bodies.len(), 3, "{scenario}: three requests are recorded");
+            let turns = recorded(root, scenario);
+            assert_eq!(turns.len(), 3, "{scenario}: three requests are recorded");
             assert!(
-                tools_differ(&bodies[0], &bodies[1]),
+                tools_differ(&turns[0].request, &turns[1].request),
                 "{scenario}: the tools change"
             );
-            assert_eq!(bodies[1]["thinking"], json!({"type": "between_tools"}));
-            let rig_turn = &bodies[1]["messages"][1]["content"];
+            assert_eq!(
+                turns[1].request["thinking"],
+                json!({"type": "between_tools"})
+            );
+            let rig_turn = &turns[1].request["messages"][1]["content"];
             assert!(
                 rig_turn
                     .as_array()
@@ -393,13 +401,19 @@ async fn between_tools_after_tool_change() {
                     .all(|block| block["type"] != "thinking"),
                 "{scenario}: Rig sends the turn made under other tools as text: {rig_turn}"
             );
-            assert_eq!(replies[1].0, 200, "{scenario}: Rig's request is accepted");
-            assert_eq!(bodies[2]["messages"][1]["content"], replies[0].1["content"]);
             assert_eq!(
-                replies[2].0, 400,
+                turns[1].status, 200,
+                "{scenario}: Rig's request is accepted"
+            );
+            assert_eq!(
+                turns[2].request["messages"][1]["content"],
+                turns[0].reply["content"]
+            );
+            assert_eq!(
+                turns[2].status, 400,
                 "{scenario}: the signed thinking verbatim is refused"
             );
-            let message = replies[2].1["error"]["message"]
+            let message = turns[2].reply["error"]["message"]
                 .as_str()
                 .unwrap_or_default();
             assert!(
