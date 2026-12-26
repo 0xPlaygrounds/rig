@@ -559,7 +559,7 @@ async fn cached_refusals_respect_the_limit_before_inline_recovery() {
                 };
                 let mut model = Model::new(wire, http)
                     .caching(&book)
-                    .with_limits(Limits::max_response_bytes(4));
+                    .layer(Limits::max_response_bytes(4));
                 if tail.is_none() {
                     model = model.layer(
                         StallPolicy::new(Duration::from_millis(10)).with_resend_before_output(1),

@@ -328,7 +328,7 @@ async fn stop_ends_the_run_with_the_hooks_reason() {
 #[tokio::test]
 async fn fail_and_repair_end_the_run_naming_the_tool_and_the_parse_error() {
     for action in [
-        InvalidToolCallAction::fail(),
+        InvalidToolCallAction::Fail,
         InvalidToolCallAction::repair("add"),
     ] {
         for surface in SURFACES {
@@ -560,7 +560,7 @@ async fn the_structured_output_path_is_unchanged() {
             ]),
         };
         let recorded = model.clone();
-        let hook = Decide::new(Some(InvalidToolCallAction::fail()));
+        let hook = Decide::new(Some(InvalidToolCallAction::Fail));
         let agent = AgentBuilder::new(model)
             .tool(MockAddTool)
             .output_schema::<Answer>()
@@ -706,7 +706,7 @@ impl AgentHook for StopBoth {
         event: crate::agent::DispatchEvent<'_>,
     ) -> crate::agent::DispatchAction {
         if event.tool_name().is_none() {
-            return crate::agent::DispatchAction::proceed();
+            return crate::agent::DispatchAction::Proceed;
         }
         *self
             .dispatched
@@ -714,7 +714,7 @@ impl AgentHook for StopBoth {
             .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
         self.order(Call::Valid).await;
         if self.proceeds {
-            return crate::agent::DispatchAction::proceed();
+            return crate::agent::DispatchAction::Proceed;
         }
         crate::agent::DispatchAction::stop("dispatch halted")
     }

@@ -19,7 +19,7 @@
 //!                 response.usage
 //!             );
 //!         }
-//!         OutcomeAction::proceed()
+//!         OutcomeAction::Proceed
 //!     }
 //! }
 //! ```
@@ -421,37 +421,10 @@ pub enum StepEventKind {
     ReasoningDelta,
     /// `on_tool_call_delta`.
     ToolCallDelta,
-    /// `on_dispatch`/`on_outcome` for a completion effect. Every dispatched
-    /// completion gets one outcome; only an accepted turn's can be replaced.
-    CompletionDispatch,
-    /// `on_dispatch`/`on_outcome` for a tool-call effect.
-    ToolDispatch,
-    /// `on_dispatch`/`on_outcome` for an embedding effect (observe-only by
-    /// default: opt in through `observes`).
-    EmbedDispatch,
-    /// `on_dispatch`/`on_outcome` for a reranking effect (observe-only by
-    /// default).
-    RerankDispatch,
-    /// `on_dispatch`/`on_outcome` for a retrieval effect (observe-only by
-    /// default).
-    RetrieveDispatch,
-    /// `on_dispatch`/`on_outcome` for a custom effect (observe-only by
-    /// default).
-    CustomDispatch,
-}
-
-impl StepEventKind {
-    /// The dispatch-boundary event kind for an effect family.
-    pub const fn for_family(family: EffectFamily) -> Self {
-        match family {
-            EffectFamily::Completion => Self::CompletionDispatch,
-            EffectFamily::Tool => Self::ToolDispatch,
-            EffectFamily::Embed => Self::EmbedDispatch,
-            EffectFamily::Rerank => Self::RerankDispatch,
-            EffectFamily::Retrieve => Self::RetrieveDispatch,
-            EffectFamily::Custom => Self::CustomDispatch,
-        }
-    }
+    /// `on_dispatch` and `on_outcome` for this family. Only completion and
+    /// tool dispatches are observed by default. Only an accepted completion
+    /// turn's outcome can be replaced among completion attempts.
+    Dispatch(EffectFamily),
 }
 
 /// An effect about to be dispatched: what `on_dispatch` sees.
@@ -571,16 +544,6 @@ impl DispatchAction {
         }
     }
 
-    /// Dispatch as is.
-    pub fn proceed() -> Self {
-        Self::Proceed
-    }
-
-    /// Dispatch this effect instead.
-    pub fn patch(kind: EffectKind) -> Self {
-        Self::Patch(kind)
-    }
-
     /// Deny with a report.
     pub fn deny(report: ErrorReport) -> Self {
         Self::Deny(DispatchDenial {
@@ -667,16 +630,6 @@ pub enum OutcomeAction {
 }
 
 impl OutcomeAction {
-    /// Keep the answer.
-    pub fn proceed() -> Self {
-        Self::Proceed
-    }
-
-    /// Use this answer instead.
-    pub fn replace(outcome: Result<Answered, ErrorReport>) -> Self {
-        Self::Replace(outcome)
-    }
-
     /// Stop the run with `reason`: a replacement whose error is `Cancelled`
     /// terminates the run instead of being delivered. This is how a hook
     /// that observed an answer (a completion, a tool result) ends the run.
@@ -945,13 +898,13 @@ pub trait AgentHook: WasmCompatSend + WasmCompatSync {
     }
 
     /// An effect is about to be dispatched through the agent's handlers. Runs for
-    /// every family; `Memory`, `Retrieve`, `Embed`, `Rerank` and `Custom` dispatches
+    /// every family; `Retrieve`, `Embed`, `Rerank` and `Custom` dispatches
     /// are observe-only unless the hook opts in through
     /// [`AgentHook::observes`] for their [`StepEventKind`].
     ///
     /// Gated by [`AgentHook::observes`]: a hook whose `observes` answers
-    /// `false` for [`StepEventKind::CompletionDispatch`] or
-    /// [`StepEventKind::ToolDispatch`] is **not called** for those
+    /// `false` for [`StepEventKind::Dispatch`] of a completion or
+    /// tool effect is **not called** for those
     /// dispatches and cannot deny, patch or replace them. A hook that
     /// overrides `observes` to trim delta noise must keep the dispatch
     /// kinds it means to gate.
@@ -982,19 +935,22 @@ pub trait AgentHook: WasmCompatSend + WasmCompatSync {
         async { OutcomeAction::Proceed }
     }
 
-    /// Declare event interest. Memory, retrieval, embedding, reranking, and custom
+    /// Declare event interest. Retrieval, embedding, reranking, and custom
     /// dispatches default to false; all other kinds default to true. The
     /// completion-call, model-turn and invalid-call callbacks are always called.
     /// For dispatch events, false prevents both boundary callbacks and therefore
     /// prevents this hook from steering that family.
     fn observes(&self, kind: StepEventKind) -> bool {
-        !matches!(
-            kind,
-            StepEventKind::EmbedDispatch
-                | StepEventKind::RerankDispatch
-                | StepEventKind::RetrieveDispatch
-                | StepEventKind::CustomDispatch
-        )
+        let StepEventKind::Dispatch(family) = kind else {
+            return true;
+        };
+        match family {
+            EffectFamily::Completion | EffectFamily::Tool => true,
+            EffectFamily::Embed
+            | EffectFamily::Rerank
+            | EffectFamily::Retrieve
+            | EffectFamily::Custom => false,
+        }
     }
 }
 
@@ -1236,7 +1192,7 @@ impl AgentHook for HookStack {
         None
     }
     async fn on_dispatch(&self, ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
-        let kind = StepEventKind::for_family(event.kind.family());
+        let kind = StepEventKind::Dispatch(event.kind.family());
         let mut patched: Option<EffectKind> = None;
         for hook in self.observing(kind) {
             let current = DispatchEvent {
@@ -1261,7 +1217,7 @@ impl AgentHook for HookStack {
     }
 
     async fn on_outcome(&self, ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-        let kind = StepEventKind::for_family(event.kind.family());
+        let kind = StepEventKind::Dispatch(event.kind.family());
         let mut replaced: Option<Result<Answered, ErrorReport>> = None;
         for hook in self.observing(kind) {
             let current = OutcomeEvent {

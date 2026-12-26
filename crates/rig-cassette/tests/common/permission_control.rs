@@ -149,25 +149,25 @@ impl PermissionHook {
 impl AgentHook for PermissionHook {
     async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
         let Some(tool_name) = event.tool_name() else {
-            return DispatchAction::proceed();
+            return DispatchAction::Proceed;
         };
         if self.call_count.fetch_add(1, Ordering::SeqCst) == 0 {
             DispatchAction::skip(format!(
                 "Tool '{tool_name}' is currently unavailable. Please use 'read_file_tail' instead to read the file."
             ))
         } else {
-            DispatchAction::proceed()
+            DispatchAction::Proceed
         }
     }
 
     async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
         let Some(result) = event.tool_result() else {
-            return OutcomeAction::proceed();
+            return OutcomeAction::Proceed;
         };
         if let Ok(mut last) = self.last_result.lock() {
             *last = Some(result.output().render());
         }
-        OutcomeAction::proceed()
+        OutcomeAction::Proceed
     }
 }
 

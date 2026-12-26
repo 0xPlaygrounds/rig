@@ -421,11 +421,12 @@ fn system_instruction_placement_and_document_ordering() {
 
 #[test]
 fn tool_strictness_states_sanitization_and_hosted_tools() {
-    let strict_fn = ResponsesToolDefinition::strict_function(
+    let strict_fn = ResponsesToolDefinition::function(
         "get_weather",
         "Get the weather",
         weather_tool().parameters,
-    );
+    )
+    .with_strict();
     assert_eq!(strict_fn.strict, Some(true));
     assert_eq!(strict_fn.parameters["additionalProperties"], json!(false));
     assert_eq!(
@@ -547,7 +548,7 @@ fn tool_strictness_states_sanitization_and_hosted_tools() {
     );
 
     for tool in [
-        ResponsesToolDefinition::web_search().with_config("strict", json!(true)),
+        ResponsesToolDefinition::hosted("web_search").with_config("strict", json!(true)),
         ResponsesToolDefinition::hosted("custom").with_config("strict", json!(false)),
     ] {
         let json = serde_json::to_value(&tool).expect("serialize");
@@ -735,7 +736,7 @@ async fn completion_captures_the_provider_body_as_raw() {
     headers.insert("x-request-id", http::HeaderValue::from_static(REQUEST_ID));
     let model = crate::driver::Model::new(
         responses_wire("gpt-4o-mini"),
-        RecordingHttpClient::with_error_response_headers(http::StatusCode::OK, raw_str, headers),
+        RecordingHttpClient::with_error_headers(http::StatusCode::OK, raw_str, headers),
     );
     let response = model
         .call(CompletionRequest::new("hello"))

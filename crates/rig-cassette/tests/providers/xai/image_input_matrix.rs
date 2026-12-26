@@ -21,7 +21,7 @@ async fn generated_image_as_user_content() {
                     .with_base_url(responses.config.base_url),
                 responses.http,
             )
-            .image_generation(xai::image_generation::GROK_IMAGINE_IMAGE);
+            .image_generation(xai::GROK_IMAGINE_IMAGE);
             let bytes = image_inputs::generate(&generator, None, None).await;
             image_inputs::as_user_content(
                 &client.completion(xai::GROK_4),
@@ -48,7 +48,7 @@ async fn generated_image_as_tool_result() {
                     .with_base_url(responses.config.base_url),
                 responses.http,
             )
-            .image_generation(xai::image_generation::GROK_IMAGINE_IMAGE);
+            .image_generation(xai::GROK_IMAGINE_IMAGE);
             let bytes = image_inputs::generate(&generator, None, None).await;
             image_inputs::as_tool_result(
                 &client.completion(xai::GROK_4),

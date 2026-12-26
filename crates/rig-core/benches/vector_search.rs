@@ -157,10 +157,8 @@ fn lsh(bencher: Bencher, n: usize) {
         InMemoryVectorStore::from_documents(documents.clone()),
         queries.clone(),
     );
-    let store = InMemoryVectorStore::builder()
-        .index_strategy(LSH)
-        .documents(documents)
-        .build();
+    let mut store = InMemoryVectorStore::default().index_strategy(LSH);
+    store.add_documents(documents);
     let approximate = index(store, queries);
     let found: usize = (0..QUERIES)
         .map(|i| {

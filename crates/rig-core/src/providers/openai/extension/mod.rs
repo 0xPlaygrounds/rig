@@ -21,23 +21,21 @@
 //! # let _ = request;
 //! ```
 
-use crate::completion::{
-    MapOptionKey, OptionKey, OptionSchema, ProviderExtension, SHARED, Schema, Supports,
-};
+use crate::completion::{MapOptionKey, OptionKey, ProviderExtension, SHARED, Schema};
 
 pub mod chat;
 pub mod responses;
 
 pub use chat::{
     AUDIO, ApproximateLocation, AudioFormat, AudioOutput, CompletionTokensDetails,
-    FREQUENCY_PENALTY, LOGIT_BIAS, LOGPROBS, MODALITIES, Modality, OpenAiChat, PREDICTION,
-    PRESENCE_PENALTY, Prediction, PromptTokensDetails, SearchContextSize, UserLocation,
-    WEB_SEARCH_OPTIONS, WebSearchOptions,
+    FREQUENCY_PENALTY, LOGIT_BIAS, LOGPROBS, MODALITIES, Modality, PREDICTION, PRESENCE_PENALTY,
+    Prediction, PromptTokensDetails, SearchContextSize, UserLocation, WEB_SEARCH_OPTIONS,
+    WebSearchOptions,
 };
 pub use responses::{
     ACCESS_PROGRAMS, AccessPrograms, BACKGROUND, CONTEXT_MANAGEMENT, CONVERSATION,
     ContextManagement, CyberAccess, INCLUDE, INPUT, Include, ItemPhase, MAX_TOOL_CALLS,
-    OpenAiResponses, PROMPT_CACHE_COMPARISON, REASONING_CONTEXT, REASONING_MODE, REASONING_SUMMARY,
+    PROMPT_CACHE_COMPARISON, REASONING_CONTEXT, REASONING_MODE, REASONING_SUMMARY,
     ReasoningContext, ReasoningMode, ReasoningSummary, TRUNCATION, Truncation,
 };
 
@@ -47,6 +45,11 @@ crate::completion::provider_options::provider_extension! {
     OpenAiExt = crate::providers::openai::PROVIDER_NAME;
     /// The keys both OpenAI routes take at the top level of the body.
     KEYS: OpenAiShared = SHARED;
+    /// The keys only Chat Completions takes
+    /// (<https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create>).
+    CHAT: OpenAiChat = CHAT_API;
+    /// The keys only OpenAI's Responses route sends.
+    RESPONSE_KEYS: OpenAiResponses = RESPONSES_API;
     /// The reply fields both OpenAI routes return. Azure reads them on both
     /// as well.
     REPLY: OpenAiReply = SHARED;
@@ -57,24 +60,6 @@ crate::completion::provider_options::provider_extension! {
 
 pub(crate) const CHAT_API: &str = "openai.chat";
 pub(crate) const RESPONSES_API: &str = "openai.responses";
-
-const CHAT: Schema<OpenAiChat> = Schema::new(OpenAiChat(()));
-
-impl Supports<OpenAiChat> for OpenAiExt {
-    const SECTION: &'static str = CHAT_API;
-}
-
-impl OptionSchema for OpenAiChat {
-    type Provider = OpenAiExt;
-}
-
-impl Supports<OpenAiResponses> for OpenAiExt {
-    const SECTION: &'static str = RESPONSES_API;
-}
-
-impl OptionSchema for OpenAiResponses {
-    type Provider = OpenAiExt;
-}
 
 /// `store`: whether the provider keeps the response. On Responses, `false`
 /// also sends prior reasoning with its ciphertext instead of by reference.

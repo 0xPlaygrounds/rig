@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::policy::{PreparedCall, open_planned};
-use super::{Exchange, Fallback, Limits, Model, RequestLayer, RequestPlan, Transport};
+use super::{Exchange, Model, RequestLayer, RequestPlan, Transport};
 use crate::error::ProviderError;
 use crate::session::Clock;
 use crate::streaming::Streamed;
@@ -112,17 +112,11 @@ impl<Op: Operation> DynModel<Op> {
     /// Compose a [`RequestLayer`] ([`PermitPool`](super::PermitPool),
     /// [`Deadline`](super::Deadline), [`RetryPolicy`](super::RetryPolicy),
     /// [`StallPolicy`](super::StallPolicy), [`Hedge`](super::Hedge),
-    /// [`Fallback`], or [`Limits`]) onto this model.
+    /// [`super::Fallback`], or [`super::Limits`]) onto this model.
     #[must_use]
     pub fn layer(mut self, layer: impl RequestLayer<Op>) -> Self {
         layer.apply(&mut self.plan);
         self
-    }
-
-    /// Apply response [`Limits`] (such as `max_response_bytes`) to this model.
-    #[must_use]
-    pub fn with_limits(self, limits: Limits) -> Self {
-        self.layer(limits)
     }
 
     /// Replace the [`Clock`] used by request layers and stream stall
@@ -131,13 +125,6 @@ impl<Op: Operation> DynModel<Op> {
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
-    }
-
-    /// Compose this model with ordered fallback models using the default
-    /// [`Fallback`] policy.
-    #[must_use]
-    pub fn with_fallbacks(self, fallbacks: impl IntoIterator<Item = impl Into<Self>>) -> Self {
-        self.layer(Fallback::to(fallbacks))
     }
 
     /// Read the compiled [`RequestPlan`] attached to this model.

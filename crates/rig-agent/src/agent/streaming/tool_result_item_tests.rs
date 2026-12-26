@@ -214,7 +214,7 @@ async fn items_carry_the_output_the_hooks_accepted() {
                 if ev.tool_name() == Some("object") {
                     DispatchAction::skip("blocked by policy")
                 } else {
-                    DispatchAction::proceed()
+                    DispatchAction::Proceed
                 }
             }))
             .add_hook(FnHook::on_outcome(|_, ev| {
@@ -222,11 +222,11 @@ async fn items_carry_the_output_the_hooks_accepted() {
                     .tool_result()
                     .is_some_and(|r| r.output().as_json() == Some(&json!(["a", "b"])))
                 {
-                    OutcomeAction::replace(Ok(Answered::ToolResult {
+                    OutcomeAction::Replace(Ok(Answered::ToolResult {
                         result: ToolResult::success(ToolOutput::json(json!(["z"]))),
                     }))
                 } else {
-                    OutcomeAction::proceed()
+                    OutcomeAction::Proceed
                 }
             }))
             .stream(),
@@ -259,7 +259,7 @@ async fn an_item_reported_before_a_sibling_ends_the_run_stays_reported() {
                 if ev.tool_name() == Some("object") {
                     DispatchAction::stop("stop the run")
                 } else {
-                    DispatchAction::proceed()
+                    DispatchAction::Proceed
                 }
             }))
             .stream(),
@@ -292,7 +292,7 @@ async fn a_call_running_when_a_sibling_ends_the_run_still_reports_its_output() {
                         release.notify_one();
                         DispatchAction::stop("stop the run")
                     } else {
-                        DispatchAction::proceed()
+                        DispatchAction::Proceed
                     }
                 }))
                 .stream(),

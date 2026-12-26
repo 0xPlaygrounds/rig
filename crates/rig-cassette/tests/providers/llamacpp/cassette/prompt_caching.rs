@@ -228,11 +228,11 @@ async fn agent_loop_does_not_move_its_own_prefix() {
             .expect("llamacpp agent cache probe should complete");
 
         assert!(
-            response.completion_calls().len() >= 2,
+            response.completion_calls.len() >= 2,
             "[llamacpp] agent loop: the run made {} completion calls; a tool \
              round-trip is at least two, so the model never called the tool and \
              the prefix never grew",
-            response.completion_calls().len()
+            response.completion_calls.len()
         );
     })
     .await;

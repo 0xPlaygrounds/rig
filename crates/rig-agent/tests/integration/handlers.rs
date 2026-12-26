@@ -131,12 +131,12 @@ impl AgentHook for Boundary {
             .push((event.id.as_u64(), event.kind.family()));
         match event.kind {
             EffectKind::ToolCall { name, .. } if name == "slow" => {
-                DispatchAction::patch(EffectKind::ToolCall {
+                DispatchAction::Patch(EffectKind::ToolCall {
                     name: name.clone(),
                     args: json!({"delay_ms": 0, "tag": "patched"}).to_string(),
                 })
             }
-            _ => DispatchAction::proceed(),
+            _ => DispatchAction::Proceed,
         }
     }
 
@@ -145,7 +145,7 @@ impl AgentHook for Boundary {
             .lock()
             .expect("lock")
             .push((event.id.as_u64(), event.outcome.is_ok()));
-        OutcomeAction::proceed()
+        OutcomeAction::Proceed
     }
 }
 
@@ -193,7 +193,7 @@ impl AgentHook for CancelCompletion {
     async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
         match event.kind {
             EffectKind::Completion { .. } => DispatchAction::stop("halt before the model"),
-            _ => DispatchAction::proceed(),
+            _ => DispatchAction::Proceed,
         }
     }
 }
@@ -539,12 +539,12 @@ struct ReplaceAnswer;
 impl AgentHook for ReplaceAnswer {
     async fn on_outcome(&self, ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
         let Some(response) = event.completion() else {
-            return OutcomeAction::proceed();
+            return OutcomeAction::Proceed;
         };
         assert!(ctx.is_streaming(), "this test streams");
         let mut replaced = response.clone();
         replaced.choice = vec![rig_core::message::AssistantContent::text("replaced")];
-        OutcomeAction::replace(Ok(rig_core::effect::Answered::Completion(replaced.into())))
+        OutcomeAction::Replace(Ok(rig_core::effect::Answered::Completion(replaced.into())))
     }
 }
 
@@ -916,7 +916,7 @@ async fn run_streamed(
     }
     let response = final_response.expect("a final response");
     let results = response
-        .messages()
+        .messages
         .iter()
         .filter_map(|message| match message {
             rig_core::message::Message::User { content } => Some(content.iter()),

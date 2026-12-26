@@ -85,7 +85,7 @@ async fn tool_call_rewrites_chain_in_registration_order() {
         let seen = seen.clone();
         FnHook::on_dispatch(move |_, event| {
             let Some(args) = event.tool_args() else {
-                return DispatchAction::proceed();
+                return DispatchAction::Proceed;
             };
             seen.lock().unwrap().push(args.to_string());
             DispatchAction::rewrite_tool_args(event.kind, replacement.clone())
@@ -129,7 +129,7 @@ impl rig_core::tool::ContextValue for RequestMetadata {
 impl AgentHook for ResultRewriter {
     async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
         let Some(result) = event.tool_result() else {
-            return OutcomeAction::proceed();
+            return OutcomeAction::Proceed;
         };
         self.seen.lock().unwrap().push((
             result.output().render(),
@@ -326,12 +326,12 @@ fn unit_hook_observes_no_event_kind() {
         StepEventKind::TextDelta,
         StepEventKind::ReasoningDelta,
         StepEventKind::ToolCallDelta,
-        StepEventKind::CompletionDispatch,
-        StepEventKind::ToolDispatch,
-        StepEventKind::EmbedDispatch,
-        StepEventKind::RerankDispatch,
-        StepEventKind::RetrieveDispatch,
-        StepEventKind::CustomDispatch,
+        StepEventKind::Dispatch(EffectFamily::Completion),
+        StepEventKind::Dispatch(EffectFamily::Tool),
+        StepEventKind::Dispatch(EffectFamily::Embed),
+        StepEventKind::Dispatch(EffectFamily::Rerank),
+        StepEventKind::Dispatch(EffectFamily::Retrieve),
+        StepEventKind::Dispatch(EffectFamily::Custom),
     ] {
         assert!(!<() as AgentHook>::observes(&(), kind));
     }
@@ -396,7 +396,7 @@ fn hook_context_reports_identity_and_turn() {
 fn rewrite_hook(v: Value) -> impl AgentHook + 'static {
     FnHook::on_dispatch(move |_, ev| {
         if ev.tool_name().is_none() {
-            DispatchAction::proceed()
+            DispatchAction::Proceed
         } else {
             DispatchAction::rewrite_tool_args(ev.kind, v.clone())
         }
@@ -405,7 +405,7 @@ fn rewrite_hook(v: Value) -> impl AgentHook + 'static {
 fn skip_hook() -> impl AgentHook + 'static {
     FnHook::on_dispatch(|_, ev| {
         if ev.tool_name().is_none() {
-            DispatchAction::proceed()
+            DispatchAction::Proceed
         } else {
             DispatchAction::skip("denied")
         }
@@ -414,7 +414,7 @@ fn skip_hook() -> impl AgentHook + 'static {
 fn count_dispatch(calls: Arc<AtomicUsize>) -> impl AgentHook + 'static {
     FnHook::on_dispatch(move |_, ev| {
         if ev.tool_name().is_none() {
-            return DispatchAction::proceed();
+            return DispatchAction::Proceed;
         }
         calls.fetch_add(1, Ordering::Relaxed);
         DispatchAction::skip("called")
@@ -430,7 +430,7 @@ async fn outer_rewrite_threads_into_nested_stack() {
         if let Some(args) = ev.tool_args() {
             seen_hook.lock().unwrap().push(args.to_string());
         }
-        DispatchAction::proceed()
+        DispatchAction::Proceed
     }));
     inner.push(skip_hook());
     let mut outer = HookStack::new();

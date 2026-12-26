@@ -578,12 +578,12 @@ pub struct Notes {
 impl Notes {
     /// How many notes it holds.
     pub fn len(&self) -> usize {
-        self.index.len()
+        self.index.store.len()
     }
 
     /// Whether it holds none.
     pub fn is_empty(&self) -> bool {
-        self.index.is_empty()
+        self.index.store.is_empty()
     }
 }
 

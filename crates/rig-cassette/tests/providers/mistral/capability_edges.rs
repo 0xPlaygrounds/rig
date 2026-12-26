@@ -29,7 +29,7 @@ async fn one_request_over_mistrals_batch_cap_is_rejected() -> Result<()> {
     with_mistral_cassette_result(
         "capability_edges/one_request_over_mistrals_batch_cap_is_rejected",
         |client| async move {
-            let model = client.embedding(mistral::embedding::MISTRAL_EMBED, None);
+            let model = client.embedding(mistral::MISTRAL_EMBED, None);
             // Straight through the model, bypassing the builder's chunking, so
             // the cell pins Mistral's own cap rather than rig's arithmetic.
             let error = model

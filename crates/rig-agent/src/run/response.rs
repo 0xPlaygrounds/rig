@@ -125,30 +125,6 @@ impl PromptResponse {
         AssistantContent::concat_text(&self.content)
     }
 
-    /// Aggregated token usage across the whole run.
-    pub fn usage(&self) -> Usage {
-        self.usage
-    }
-
-    /// The run's transcript (see the [field](Self::messages)).
-    pub fn messages(&self) -> &[Message] {
-        &self.messages
-    }
-
-    /// The structured assistant content for the final turn (see the
-    /// [field](Self::content)).
-    pub fn content(&self) -> &[AssistantContent] {
-        &self.content
-    }
-
-    /// Returns successfully completed completion requests made by this agent run.
-    ///
-    /// An entry whose counters are all `None` means the provider reported no
-    /// usage metrics for that request.
-    pub fn completion_calls(&self) -> &[CompletionCall] {
-        &self.completion_calls
-    }
-
     /// Number of completion requests this agent run made.
     pub fn requests(&self) -> usize {
         self.completion_calls.len()

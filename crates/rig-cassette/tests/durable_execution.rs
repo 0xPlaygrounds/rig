@@ -378,12 +378,12 @@ impl rig_agent::agent::AgentHook for PatchesTag {
     ) -> rig_agent::agent::DispatchAction {
         match event.kind {
             rig_core::effect::EffectKind::ToolCall { name, .. } if name == "tag" => {
-                rig_agent::agent::DispatchAction::patch(rig_core::effect::EffectKind::ToolCall {
+                rig_agent::agent::DispatchAction::Patch(rig_core::effect::EffectKind::ToolCall {
                     name: name.clone(),
                     args: json!({"tag": "patched"}).to_string(),
                 })
             }
-            _ => rig_agent::agent::DispatchAction::proceed(),
+            _ => rig_agent::agent::DispatchAction::Proceed,
         }
     }
 }

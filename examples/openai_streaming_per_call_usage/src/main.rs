@@ -1,7 +1,7 @@
 //! Inspects per-completion-call usage in a streamed agent run that calls a tool.
 //!
-//! `response.usage()` sums every completion call, which suits total cost but not
-//! the final context size. The last entry of `response.completion_calls()` carries
+//! `response.usage` sums every completion call, which suits total cost but not
+//! the final context size. The last entry of `response.completion_calls` carries
 //! that call's `input_tokens` when usage is reported.
 //!
 //! Requires `OPENAI_API_KEY`. `OPENAI_BASE_URL` and `OPENAI_MODEL` point it at an
@@ -163,9 +163,9 @@ async fn main() -> Result<()> {
     let response = final_response.ok_or_else(|| anyhow!("stream ended without final response"))?;
 
     println!("\n\nfinal response: {}", response.output());
-    print_usage("aggregate agent usage", response.usage());
+    print_usage("aggregate agent usage", response.usage);
 
-    if let Some(final_completion_call) = response.completion_calls().last().cloned() {
+    if let Some(final_completion_call) = response.completion_calls.last().cloned() {
         let usage = final_completion_call.usage;
         if usage.is_reported() {
             print_usage("final completion call usage", usage);

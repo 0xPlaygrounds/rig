@@ -1639,7 +1639,7 @@ impl rig_agent::agent::AgentHook for IdentityProbe {
                 .expect("response identities")
                 .push(response.identity());
         }
-        rig_agent::agent::OutcomeAction::proceed()
+        rig_agent::agent::OutcomeAction::Proceed
     }
 
     async fn on_model_turn_finished(

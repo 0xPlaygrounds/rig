@@ -17,9 +17,6 @@ use super::Source;
 
 #[derive(Error, Debug)]
 pub enum FileLoaderError {
-    #[error("Invalid glob pattern: {0}")]
-    InvalidGlobPattern(String),
-
     #[error("IO error: {0}")]
     IoError(#[from] std::io::Error),
 

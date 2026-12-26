@@ -203,7 +203,7 @@ fn an_event_timeout_still_allows_close_without_a_tokio_runtime() {
 
         let mut session = match bound
             .responses_websocket()
-            .event_timeout(Duration::from_millis(50))
+            .event_timeout(Some(Duration::from_millis(50)))
             .connect()
             .await
         {

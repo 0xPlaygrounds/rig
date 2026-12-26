@@ -62,14 +62,6 @@ impl PromptResponse {
 }
 
 impl<T> TypedPromptResponse<T> {
-    /// Returns successfully completed completion requests made by this agent run.
-    ///
-    /// An entry whose counters are all `None` means the provider reported no
-    /// usage metrics for that request.
-    pub fn completion_calls(&self) -> &[CompletionCall] {
-        &self.completion_calls
-    }
-
     /// Number of completion requests this agent run made.
     pub fn requests(&self) -> usize {
         self.completion_calls.len()

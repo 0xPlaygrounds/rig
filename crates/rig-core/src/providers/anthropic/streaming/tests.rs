@@ -596,7 +596,7 @@ mod terminal_emission {
         headers.insert("request-id", http::HeaderValue::from_static("req_stream"));
         let bound = crate::driver::Model::new(
             wire(super::CLAUDE_SONNET_4_6),
-            crate::test_utils::NonSuccessStreamingClient {
+            crate::test_utils::MockHttpResponse {
                 status: http::StatusCode::OK,
                 headers,
                 body: sse(&[MESSAGE_START, TEXT_START, TEXT_DELTA, OVERLOADED]),

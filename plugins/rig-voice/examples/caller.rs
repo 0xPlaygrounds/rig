@@ -4,8 +4,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use rig_harness::rig_core::completion::ToolDefinition;
+use rig_harness::rig_core::now_ms;
 use rig_voice::engine::{Config, Down, Provider, Source, Up, spawn_until};
-use rig_voice::trace::{Trace, now_ms};
+use rig_voice::trace::Trace;
 use serde_json::{Value, json};
 
 const USAGE: &str =

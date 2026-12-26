@@ -274,7 +274,7 @@ where
                 rig_core::http_client::HeaderValue::from_static("1"),
             );
         }
-        MockHttpResponse::ErrorResponseWithHeaders(
+        MockHttpResponse::new(
             rig_core::http_client::StatusCode::from_u16(status).expect("a status"),
             recorded.body(),
             headers,

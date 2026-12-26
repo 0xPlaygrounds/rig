@@ -5,7 +5,7 @@ use super::*;
 use crate::error::{ErrorKind, ProviderError};
 use crate::http_client::multipart::PartContent;
 use crate::providers::doubleword::QWEN3_EMBEDDING_8B;
-use crate::providers::mistral::embedding::{CODESTRAL_EMBED, MISTRAL_EMBED};
+use crate::providers::mistral::{CODESTRAL_EMBED, MISTRAL_EMBED};
 use crate::providers::openai::embedding::TEXT_EMBEDDING_ADA_002;
 use crate::providers::openai::wire::{
     AZURE, DOUBLEWORD, Dialect, LLAMACPP, MISTRAL, OPENAI, OpenAIConfig, TOGETHER,

@@ -374,15 +374,6 @@ impl ToolServerHandle {
         Ok(definitions.into_values().collect())
     }
 
-    /// Return registered retrieval index keys in registration order.
-    pub fn retrieval_keys(&self) -> Vec<HandlerKey> {
-        self.state()
-            .retrieval_indexes
-            .iter()
-            .map(|index| index.key.clone())
-            .collect()
-    }
-
     /// Build one `TopNIds` effect per retrieval index for the supplied prompt.
     /// Returns no effects without a prompt; pass returned IDs to
     /// [`Self::snapshot_with_dynamic`] after dispatch.

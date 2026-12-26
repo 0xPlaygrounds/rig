@@ -8,12 +8,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json, value::RawValue};
 
 use super::types::{
-    ClientPermissions, ContextChannel, DecisionItem, DecisionItemPart, DecisionItemRole,
-    DecisionSource, Delegation, Patch, Permissions, ResponsesBackend, SessionPatch,
-    SessionSnapshot, TransportEvent,
+    ClientPermissions, ContextChannel, DecisionItem, DecisionSource, Delegation, Patch,
+    Permissions, ResponsesBackend, SessionPatch, SessionSnapshot, TransportEvent,
 };
 use crate::completion::{Reasoning, ToolDefinition};
-use crate::decision::{DecisionResponse, DecisionSources, Question};
+use crate::decision::{DecisionPart, DecisionResponse, DecisionSources, Question};
 use crate::live::{
     AudioFormat, AudioRoute, ContextFill, HistoryItem, LiveError, LiveSetup, LiveUsage, LiveWire,
     OptObj, OptStr, OptU64, SetupError, VoiceId, contains_token, extra_overrides, merged,
@@ -23,7 +22,9 @@ use crate::message::{ToolChoice, ToolName};
 use crate::providers::internal::{object, set_fields};
 use crate::providers::openai::decisions::{Members, decode_response, encode_questions};
 use crate::providers::openai::encode_audio_format;
-use crate::providers::openai::realtime::{ParsedProviderError, ResponseItem, parse_provider_error};
+use crate::providers::openai::realtime::{
+    MessageRole, ParsedProviderError, ResponseItem, parse_provider_error,
+};
 use crate::providers::openai::responses_api::ResponsesToolDefinition;
 use crate::providers::openai::wire::{ObjectId, Route};
 
@@ -168,10 +169,10 @@ pub(super) fn startup_session<W: LiveWire>(
                 "type": "message", "role": "developer", "content": vec![Route::Responses.text_part(text.clone())]
             }),
             HistoryItem::Person(text) => {
-                frontend.push(message(DecisionItemRole::User, text.clone()));
+                frontend.push(message(MessageRole::User, text.clone()));
             }
             HistoryItem::Assistant(text) => {
-                frontend.push(message(DecisionItemRole::Assistant, text.clone()));
+                frontend.push(message(MessageRole::Assistant, text.clone()));
             }
             HistoryItem::ToolCall {
                 id,
@@ -398,15 +399,15 @@ fn encode_delegation(setup: &LiveSetup, config: &GptConfig) -> Result<Option<Val
     }
 }
 
-fn text_part(role: DecisionItemRole, text: String) -> Value {
+fn text_part(role: MessageRole, text: String) -> Value {
     match role {
-        DecisionItemRole::System | DecisionItemRole::User => Route::Responses.text_part(text),
-        DecisionItemRole::Assistant => object! {"type": "output_text", "text": text},
+        MessageRole::System | MessageRole::User => Route::Responses.text_part(text),
+        MessageRole::Assistant => object! {"type": "output_text", "text": text},
     }
 }
 
-fn message(role: DecisionItemRole, text: String) -> Value {
-    object! {"type": "message", "role": role.as_str(), "content": vec![text_part(role, text)]}
+fn message(role: MessageRole, text: String) -> Value {
+    object! {"type": "message", "role": json!(role), "content": vec![text_part(role, text)]}
 }
 
 // An invalid outer echo must not look absent and allow a nested id to win.
@@ -564,9 +565,9 @@ pub(super) fn encode_decision_item(item: DecisionItem) -> Result<Value, LiveErro
     let mut parts = Vec::with_capacity(item.content.len());
     for part in item.content {
         parts.push(match part {
-            DecisionItemPart::Text(text) => text_part(item.role, text),
-            DecisionItemPart::Image { url, detail } => {
-                if item.role == DecisionItemRole::Assistant {
+            DecisionPart::Text(text) => text_part(item.role, text),
+            DecisionPart::Image { url, detail } => {
+                if item.role == MessageRole::Assistant {
                     let why = "assistant decision items support text parts only";
                     return Err(invalid("assistant+image", why).into());
                 }
@@ -586,7 +587,7 @@ pub(super) fn encode_decision_item(item: DecisionItem) -> Result<Value, LiveErro
         "type": "decision.item.create",
         "item": object! {
             "type": "message",
-            "role": item.role.as_str(),
+            "role": json!(item.role),
             "content": Value::Array(parts),
         },
     })

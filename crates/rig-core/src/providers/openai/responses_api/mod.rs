@@ -723,18 +723,6 @@ impl ResponsesToolDefinition {
         }
     }
 
-    /// Creates a strict function tool definition.
-    ///
-    /// The schema is sanitized to OpenAI's strict subset (`additionalProperties: false`
-    /// added and every property forced into `required`).
-    pub fn strict_function(
-        name: impl Into<String>,
-        description: impl Into<String>,
-        parameters: serde_json::Value,
-    ) -> Self {
-        Self::function(name, description, parameters).with_strict()
-    }
-
     /// Apply a three-state [`Strictness`](completion::Strictness) setting to
     /// this function tool. Hosted tools are returned unchanged.
     pub fn with_strictness(mut self, strictness: completion::Strictness) -> Self {
@@ -755,7 +743,7 @@ impl ResponsesToolDefinition {
         self.with_strictness(completion::Strictness::On)
     }
 
-    /// Creates a hosted tool definition for an arbitrary hosted tool type.
+    /// Creates a hosted tool definition for a type such as `web_search`, `file_search`, or `computer_use`.
     pub fn hosted(kind: impl Into<String>) -> Self {
         Self {
             kind: kind.into(),
@@ -765,21 +753,6 @@ impl ResponsesToolDefinition {
             description: String::new(),
             config: Map::new(),
         }
-    }
-
-    /// Creates a hosted `web_search` tool definition.
-    pub fn web_search() -> Self {
-        Self::hosted("web_search")
-    }
-
-    /// Creates a hosted `file_search` tool definition.
-    pub fn file_search() -> Self {
-        Self::hosted("file_search")
-    }
-
-    /// Creates a hosted `computer_use` tool definition.
-    pub fn computer_use() -> Self {
-        Self::hosted("computer_use")
     }
 
     /// Adds hosted-tool configuration fields.

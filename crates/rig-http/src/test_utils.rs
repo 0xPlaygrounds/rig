@@ -17,7 +17,7 @@ use crate::{
 /// The reply a double gives when it has none scripted: the request reached a
 /// transport that has no answer for it.
 fn not_implemented() -> MockHttpResponse {
-    MockHttpResponse::ErrorResponse(http::StatusCode::NOT_IMPLEMENTED, Bytes::new())
+    MockHttpResponse::error(http::StatusCode::NOT_IMPLEMENTED, "")
 }
 
 /// `mutex`'s value, also after a panic poisoned it.
@@ -68,26 +68,34 @@ pub struct CapturedHttpRequest {
     pub body: Bytes,
 }
 
-/// Response scripted for [`RecordingHttpClient`].
-#[derive(Clone, Debug)]
-pub enum MockHttpResponse {
-    /// Return this body with a successful HTTP status and no headers.
-    Success(Bytes),
-    /// Return this body with a successful HTTP status and these headers —
-    /// the reply whose `Content-Type` decides how it may be framed.
-    SuccessWithHeaders(Bytes, http::HeaderMap),
-    /// Return an HTTP response with the given (typically non-success) status
-    /// and body.
-    ErrorResponse(http::StatusCode, Bytes),
-    /// Return an HTTP response with the given (typically non-success) status,
-    /// body, and response headers.
-    ErrorResponseWithHeaders(http::StatusCode, Bytes, http::HeaderMap),
+/// A fixed HTTP reply. Used alone as a client, it does not record requests.
+/// The default is an empty 200 response.
+#[derive(Clone, Debug, Default)]
+pub struct MockHttpResponse {
+    /// HTTP status returned verbatim.
+    pub status: http::StatusCode,
+    /// Response headers, including any repeated values.
+    pub headers: http::HeaderMap,
+    /// The complete response body.
+    pub body: Bytes,
 }
 
 impl MockHttpResponse {
+    /// Return `body` with the given status and headers.
+    pub fn new(status: http::StatusCode, body: Bytes, headers: http::HeaderMap) -> Self {
+        Self {
+            status,
+            headers,
+            body,
+        }
+    }
+
     /// Create a successful response from bytes.
     pub fn success(body: impl Into<Bytes>) -> Self {
-        Self::Success(body.into())
+        Self {
+            body: body.into(),
+            ..Self::default()
+        }
     }
 
     /// Create a successful response carrying `content_type`.
@@ -97,7 +105,7 @@ impl MockHttpResponse {
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_static(content_type),
         );
-        Self::SuccessWithHeaders(body.into(), headers)
+        Self::new(http::StatusCode::OK, body.into(), headers)
     }
 
     /// Create a non-success reply with no headers of interest.
@@ -111,30 +119,21 @@ impl MockHttpResponse {
         message: impl Into<String>,
         headers: http::HeaderMap,
     ) -> Self {
-        Self::ErrorResponseWithHeaders(status, message.into().into(), headers)
+        Self::new(status, message.into().into(), headers)
     }
-}
 
-impl MockHttpResponse {
-    /// This reply as a response whose body is one chunk.
     fn into_response(self) -> Result<Response<ResponseBody>, Error> {
-        let (status, body, headers) = match self {
-            Self::Success(body) => (http::StatusCode::OK, body, None),
-            Self::SuccessWithHeaders(body, headers) => (http::StatusCode::OK, body, Some(headers)),
-            Self::ErrorResponse(status, body) => (status, body, None),
-            Self::ErrorResponseWithHeaders(status, body, headers) => (status, body, Some(headers)),
-        };
-        reply(
-            status,
-            headers.unwrap_or_default(),
-            ResponseBody::Complete(body),
-        )
+        reply(self.status, self.headers, ResponseBody::Complete(self.body))
     }
 }
 
-impl Default for MockHttpResponse {
-    fn default() -> Self {
-        Self::Success(Bytes::new())
+impl HttpClientExt for MockHttpResponse {
+    fn send(
+        &self,
+        _req: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
+        future::ready(self.clone().into_response())
     }
 }
 
@@ -148,7 +147,7 @@ pub struct RecordingHttpClient {
 
 impl RecordingHttpClient {
     /// A client that answers every unary request with `response`.
-    fn scripted(response: MockHttpResponse) -> Self {
+    pub fn scripted(response: MockHttpResponse) -> Self {
         Self {
             requests: Arc::default(),
             response: Arc::new(Mutex::new(response)),
@@ -174,20 +173,6 @@ impl RecordingHttpClient {
     ) -> Self {
         Self::scripted(MockHttpResponse::error_with_headers(
             status, message, headers,
-        ))
-    }
-
-    /// Create a client that answers every request with a non-success reply
-    /// carrying `headers` and the byte body `body`.
-    pub fn with_error_response_headers(
-        status: http::StatusCode,
-        body: impl Into<Bytes>,
-        headers: http::HeaderMap,
-    ) -> Self {
-        Self::scripted(MockHttpResponse::ErrorResponseWithHeaders(
-            status,
-            body.into(),
-            headers,
         ))
     }
 
@@ -322,63 +307,6 @@ impl HttpClientExt for PacedStreamingClient {
             });
         let byte_stream = futures::StreamExt::chain(byte_stream, futures::stream::pending());
         future::ready(event_stream(ResponseBody::stream(byte_stream)))
-    }
-}
-
-/// An [`HttpClientExt`] implementation that answers every request with a
-/// non-success status and body and no headers.
-#[derive(Debug, Clone)]
-pub struct HttpErrorStreamingClient {
-    pub status: http::StatusCode,
-    pub body: String,
-}
-
-impl HttpErrorStreamingClient {
-    /// Create a client that answers with the given status and body.
-    pub fn new(status: http::StatusCode, body: impl Into<String>) -> Self {
-        Self {
-            status,
-            body: body.into(),
-        }
-    }
-}
-
-impl Default for HttpErrorStreamingClient {
-    /// The completion-model client bound requires `H: Default`; this lets the
-    /// streaming error client back a real model in tests.
-    fn default() -> Self {
-        Self::new(http::StatusCode::INTERNAL_SERVER_ERROR, String::new())
-    }
-}
-
-impl HttpClientExt for HttpErrorStreamingClient {
-    fn send(
-        &self,
-        _req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
-    {
-        let body = ResponseBody::Complete(self.body.clone().into());
-        future::ready(reply(self.status, http::HeaderMap::new(), body))
-    }
-}
-
-/// An [`HttpClientExt`] that answers every request with a non-success reply
-/// carrying `headers`.
-#[derive(Debug, Clone)]
-pub struct NonSuccessStreamingClient {
-    pub status: http::StatusCode,
-    pub headers: http::HeaderMap,
-    pub body: Bytes,
-}
-
-impl HttpClientExt for NonSuccessStreamingClient {
-    fn send(
-        &self,
-        _req: Request<RequestBody>,
-    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
-    {
-        let body = ResponseBody::Complete(self.body.clone());
-        future::ready(reply(self.status, self.headers.clone(), body))
     }
 }
 

@@ -296,7 +296,7 @@ impl AgentHook for CancelOnToolCall {
         event: DispatchEvent<'_>,
     ) -> DispatchAction {
         if event.tool_name().is_none() {
-            return DispatchAction::proceed();
+            return DispatchAction::Proceed;
         }
         DispatchAction::stop("cancelled by test hook")
     }

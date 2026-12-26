@@ -150,13 +150,6 @@ impl ToolSet {
         self.tools.is_empty()
     }
 
-    /// Names advertised on every request.
-    pub fn always_exposed_names(&self) -> impl Iterator<Item = &str> {
-        self.tools
-            .iter()
-            .filter_map(|(name, registration)| registration.always_exposed.then_some(name.as_ref()))
-    }
-
     /// The always-exposed registrations as a catalog.
     pub fn catalog(&self) -> ToolCatalog {
         ToolCatalog::from_registered(self.advertised([], Clone::clone))

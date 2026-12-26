@@ -24,7 +24,7 @@ fn golden_agent(model: Model<MockScript, MockRuntime>) -> Agent {
         .tool(MockAddTool)
         .tool(MockSubtractTool)
         .output_schema_raw(
-            serde_json::from_value(json!({
+            serde_json::from_value::<schemars::Schema>(json!({
                 "type": "object",
                 "properties": {"answer": {"type": "integer"}},
                 "required": ["answer"]

@@ -10,9 +10,9 @@ use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rig_harness::rig_core::live::{LinkObservation, LinkObserver};
+use rig_harness::rig_core::now_ms;
 use serde_json::{Value, json};
 
 /// A handle on the trace's file, or on nothing when tracing is off.
@@ -28,12 +28,6 @@ fn cut(text: &str) -> &str {
         Some((at, _)) => text.get(..at).unwrap_or_default(),
         None => text,
     }
-}
-
-/// Now, in milliseconds since the Unix epoch.
-pub fn now_ms() -> u64 {
-    let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
 }
 
 impl Trace {

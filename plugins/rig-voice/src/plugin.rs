@@ -20,7 +20,7 @@ use crate::engine::{self, Config, Down, Handle, Provider, Source, Up};
 use crate::log::{self, Kind, PanelState, VoiceLog};
 use crate::roster::{self, Seats};
 use crate::tools::{self, Guard};
-use crate::trace::{self, Trace};
+use crate::trace::Trace;
 
 /// Voice control of rig through a live model: `[voice]` in settings.toml.
 #[derive(Default)]
@@ -403,7 +403,7 @@ fn reconcile(world: &mut World) {
         _ => Trace::default(),
     };
     let record = voice_dir.filter(|_| settings.record);
-    let record = record.map(|dir| dir.join(format!("mic-{}.wav", trace::now_ms())));
+    let record = record.map(|dir| dir.join(format!("mic-{}.wav", rig_harness::rig_core::now_ms())));
     let model = model
         .clone()
         .unwrap_or_else(|| provider.default_model().to_owned());

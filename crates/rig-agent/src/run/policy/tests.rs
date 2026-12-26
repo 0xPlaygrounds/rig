@@ -4,7 +4,7 @@ use super::*;
 #[test]
 fn decision_types_round_trip_through_serde() {
     for action in [
-        InvalidToolCallAction::fail(),
+        InvalidToolCallAction::Fail,
         InvalidToolCallAction::retry("try add"),
         InvalidToolCallAction::repair("add"),
         InvalidToolCallAction::skip("nope"),

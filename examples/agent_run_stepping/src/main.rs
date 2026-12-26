@@ -75,7 +75,7 @@ impl AgentHook for ToolLoggerHook {
         if let (Some(name), Some(args)) = (event.tool_name(), event.tool_args()) {
             println!("[hook] tool call: {name}({args})");
         }
-        DispatchAction::proceed()
+        DispatchAction::Proceed
     }
 }
 
@@ -130,7 +130,7 @@ async fn main() -> Result<()> {
                     eprintln!("model called unknown tool `{}`", context.tool_name);
                     // Preserve the agent loop's default fail-fast behavior; a
                     // driver could instead retry, repair, or skip here.
-                    outcome = run.resolve_invalid_tool_call(InvalidToolCallAction::fail())?;
+                    outcome = run.resolve_invalid_tool_call(InvalidToolCallAction::Fail)?;
                 }
             }
             AgentRunStep::CallTools { .. } => {

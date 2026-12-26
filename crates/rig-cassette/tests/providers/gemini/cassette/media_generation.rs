@@ -8,7 +8,7 @@ use rig::providers::gemini::audio_generation::{
     AudioFormat, GEMINI_3_8_FLASH_LITE_TTS, GEMINI_3_8_FLASH_TTS, Script, Turn, format_of,
 };
 use rig::providers::gemini::image_generation::{
-    GEMINI_3_1_FLASH_IMAGE, ImageOptions, ImagePart, parts_of,
+    GEMINI_3_1_FLASH_IMAGE, ImageConfig, ImagePart, parts_of,
 };
 
 use super::super::support::{recorded_request_bodies, with_gemini_cassette};
@@ -36,10 +36,9 @@ async fn gemini_3_image_with_reference_size_and_text() {
                 ..Image::default()
             })
             .additional_params(
-                ImageOptions::new()
+                ImageConfig::new()
                     .image_size(ImageSize::FiveTwelve)
-                    .with_text()
-                    .params(),
+                    .params_with_text(),
             );
             let response = client
                 .image_generation(GEMINI_3_1_FLASH_IMAGE)

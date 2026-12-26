@@ -616,12 +616,6 @@ where
         self.erase().layer(layer)
     }
 
-    /// Apply response [`Limits`] (such as `max_response_bytes`) to this model.
-    #[must_use]
-    pub fn with_limits(self, limits: Limits) -> DynModel<W::Op> {
-        self.erase().with_limits(limits)
-    }
-
     /// Replace the [`Clock`] used by request layers and stream stall
     /// timers (for example with a deterministic test clock).
     #[must_use]
