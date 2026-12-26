@@ -11,7 +11,7 @@ use rig_harness::rig_tools::process::{Process, Spawn};
 use rig_harness_test_support::scratch_dir;
 use serde_json::{Value, json};
 
-use crate::desktop::{SIZE, list, lock, quote};
+use crate::desktop::{Desktop, Drawn, Picture, SIZE, list, lock, quote};
 use crate::input::chord;
 use crate::tool::{Slot, act, enlarge, unchanged};
 
@@ -94,17 +94,12 @@ fn a_desktop_is_worked_on_and_leaves_nothing_behind() {
     // Without a program it opens empty, and its first picture already has the background.
     let empty = done(&slot, json!({"action": "open"}));
     assert!(empty.contains("Windows: none"), "{empty:.300}");
-    let first = slot
-        .running()
-        .and_then(|desktop| desktop.picture().ok())
-        .unwrap_or_default();
-    let blue = first
-        .pixels
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .filter(|pixel| pixel.starts_with(&[0x4a, 0x30, 0x20]));
-    assert!(blue.count() > 1_000_000, "the background is not drawn yet");
+    let first = slot.running().and_then(|desktop| desktop.picture().ok());
+    assert!(
+        is_blue(&first.unwrap_or_default()),
+        "no background yet, or in the wrong colours"
+    );
+    println!("drawn by {:?}", slot.running().map(|desktop| desktop.drawn));
 
     let opened = done(&slot, json!({"action": "open", "argv": ["foot"]}));
     assert!(
@@ -254,6 +249,26 @@ open(file + ".part", "w").write(f"{took} {heard!r}"); os.rename(file + ".part", 
     until("every process to end", || (inside(&dir) == 0).then_some(()));
     until("the folder to go", || (!dir.exists()).then_some(()));
     fs::remove_dir_all(&scratch).ok();
+}
+
+/// Whether it shows the background, in its colour.
+fn is_blue(picture: &Picture) -> bool {
+    let pixels = picture.pixels.as_chunks::<4>().0.iter();
+    pixels
+        .filter(|pixel| **pixel == [0x4a, 0x30, 0x20, 255])
+        .count()
+        > 1_000_000
+}
+
+#[test]
+fn the_processor_draws_where_no_graphics_card_does() {
+    if !installed() {
+        println!("skipped: needs a virtual desktop's programs");
+        return;
+    }
+    let desktop = Desktop::start_on(&[Drawn::Cpu], || {});
+    let shown = desktop.and_then(|desktop| Ok((desktop.drawn, desktop.settled(0)?)));
+    assert!(shown.is_ok_and(|(drawn, picture)| drawn == Drawn::Cpu && is_blue(&picture)));
 }
 
 #[test]

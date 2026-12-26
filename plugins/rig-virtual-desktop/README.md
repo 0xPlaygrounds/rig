@@ -25,6 +25,9 @@ It needs Linux with `sway`, `dbus-run-session`, and `unshare` and `setpriv` (uti
 namespaces for everyone; Ubuntu allows those with
 `sysctl kernel.apparmor_restrict_unprivileged_userns=0`.
 
+The graphics card draws the desktop and the programs on it. Where there is none, or it gives no picture,
+the processor does, which is slow for 3D; `open` tells the agent which.
+
 ## What it is and is not
 
 Everything on a desktop is in a process space of its own that ends with it, and with Rig, however Rig ends.

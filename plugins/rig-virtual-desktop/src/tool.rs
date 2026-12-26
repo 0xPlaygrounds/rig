@@ -16,7 +16,7 @@ use rig_harness::rig_core::tool::ToolOutput;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::desktop::{Desktop, Picture, SIZE, lock};
+use crate::desktop::{Desktop, Drawn, Picture, SIZE, lock};
 use crate::input::{Button, chord};
 
 /// The tool's name.
@@ -281,12 +281,18 @@ pub fn act(slot: &Slot, args: &DesktopArgs, wake: Option<Wake>) -> Result<ToolOu
     }
     // One whose compositor died is replaced.
     let mut running = slot.running();
+    let mut by = "";
     if args.action == Act::Open
         && running
             .as_ref()
             .is_none_or(|desktop| desktop.picture().is_err())
     {
-        running = Some(Arc::new(Desktop::start(wake)?));
+        let desktop = Arc::new(Desktop::start(wake)?);
+        by = match desktop.drawn {
+            Drawn::Gpu => ", drawn by the graphics card",
+            Drawn::Cpu => ", drawn by the processor, so 3D is slow",
+        };
+        running = Some(desktop);
         lock(&slot.0.desktop).clone_from(&running);
     }
     let desktop = running.ok_or("no desktop is running; `open` one first")?;
@@ -336,7 +342,7 @@ pub fn act(slot: &Slot, args: &DesktopArgs, wake: Option<Wake>) -> Result<ToolOu
             (picture.pixels.to_vec(), SIZE)
         }
     };
-    let mut said = format!("{}x{}{note}. Windows:", SIZE[0], SIZE[1]);
+    let mut said = format!("{}x{}{by}{note}. Windows:", SIZE[0], SIZE[1]);
     let windows = desktop.windows()?;
     if windows.is_empty() {
         said.push_str(" none");

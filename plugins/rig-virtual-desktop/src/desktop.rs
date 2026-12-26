@@ -12,7 +12,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,7 +26,7 @@ use wayland_client::protocol::{
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols_wlr::screencopy::v1::client::{
-    zwlr_screencopy_frame_v1::{Event as FrameEvent, ZwlrScreencopyFrameV1},
+    zwlr_screencopy_frame_v1::{Event as FrameEvent, Flags, ZwlrScreencopyFrameV1},
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
 };
 
@@ -68,11 +68,33 @@ pub struct Picture {
     at: Option<Instant>,
 }
 
+/// What draws a desktop and what is on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Drawn {
+    /// The graphics card.
+    Gpu,
+    /// The processor, which every machine can.
+    Cpu,
+}
+
 /// What the thread that follows the screen shares.
 #[derive(Default)]
 struct Screen {
     picture: Mutex<(Picture, Option<String>)>,
     changed: Condvar,
+}
+
+impl Screen {
+    fn show(&self, pixels: Vec<u8>) {
+        let mut state = lock(&self.picture);
+        state.0 = Picture {
+            pixels: Arc::new(pixels),
+            count: state.0.count + 1,
+            at: Some(Instant::now()),
+        };
+        drop(state);
+        self.changed.notify_all();
+    }
 }
 
 pub struct Desktop {
@@ -82,11 +104,22 @@ pub struct Desktop {
     /// The mouse and the keyboard, plugged in as long as the desktop runs.
     pub input: Mutex<Input>,
     programs: AtomicU32,
+    /// What draws it.
+    pub drawn: Drawn,
 }
 
 impl Desktop {
-    /// Starts one. `wake` is called for each new picture.
+    /// Starts one, drawn by the graphics card, or by the processor where that does not work. `wake`
+    /// is called for each new picture.
     pub fn start(wake: impl Fn() + Send + 'static) -> Result<Self, String> {
+        Self::start_on(&[Drawn::Gpu, Drawn::Cpu], wake)
+    }
+
+    /// Starts one drawn by the first of `choices` that shows a picture.
+    pub fn start_on(
+        choices: &'static [Drawn],
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<Self, String> {
         static NUMBER: AtomicU32 = AtomicU32::new(0);
         let runtime = std::env::var_os("XDG_RUNTIME_DIR");
         let runtime = runtime.map_or_else(std::env::temp_dir, PathBuf::from);
@@ -100,16 +133,26 @@ impl Desktop {
         thread::Builder::new()
             .name("virtual-desktop".to_owned())
             .spawn(move || {
-                let over = live(&theirs, &ready, &shared, wake).err();
+                let mut why = String::new();
+                for drawn in choices {
+                    match begin(&theirs, *drawn) {
+                        Ok((process, socket, eye, first)) => {
+                            shared.show(first);
+                            ready.send(Ok((process.group(), socket, *drawn))).ok();
+                            why = watch(eye, &shared, &wake);
+                            break;
+                        }
+                        Err(failed) => why = failed,
+                    }
+                }
                 fs::remove_dir_all(&theirs).ok();
-                let why = over.unwrap_or_default();
                 ready.send(Err(why.clone())).ok();
                 lock(&shared.picture).1 = Some(why);
                 shared.changed.notify_all();
             })
             .map_err(text)?;
-        let (group, socket) = started
-            .recv_timeout(START * 2)
+        let (group, socket, drawn) = started
+            .recv_timeout(START * 3)
             .map_err(|_| "the desktop did not start in time".to_owned())??;
         let input = Input::connect(&socket, &dir).inspect_err(|_| group.kill())?;
         Ok(Self {
@@ -118,6 +161,7 @@ impl Desktop {
             screen,
             input: Mutex::new(input),
             programs: AtomicU32::new(0),
+            drawn,
         })
     }
 
@@ -304,7 +348,7 @@ pub fn list(node: &Value, found: &mut Vec<Window>) {
 }
 
 /// The command that runs the compositor.
-fn compositor(dir: &Path) -> Result<Command, String> {
+fn compositor(dir: &Path, drawn: Drawn) -> Result<Command, String> {
     let [width, height] = SIZE;
     let config = dir.join("sway.cfg");
     let ready = dir.join("ready");
@@ -348,70 +392,82 @@ fn compositor(dir: &Path) -> Result<Command, String> {
         .env("SWAYSOCK", dir.join("sway.sock"))
         .env("WLR_BACKENDS", "headless")
         .env("WLR_LIBINPUT_NO_DEVICES", "1")
-        .env("WLR_RENDERER", "pixman")
         .env("XDG_SESSION_TYPE", "wayland")
         .env("XDG_CURRENT_DESKTOP", "sway")
         .env("MOZ_ENABLE_WAYLAND", "1")
         .env("GDK_BACKEND", "wayland")
         .env("QT_QPA_PLATFORM", "wayland")
         .env("ELECTRON_OZONE_PLATFORM_HINT", "wayland")
-        // Graphics cards cannot present to a compositor that draws in software.
-        .env("VK_LOADER_DRIVERS_SELECT", "*lvp*")
         .stdin(Stdio::null())
         .stdout(log.try_clone().map_err(text)?)
         .stderr(log);
+    match drawn {
+        // Refused by itself where only software would stand in for a graphics card.
+        Drawn::Gpu => command.env("WLR_RENDERER", "gles2"),
+        // Programs cannot show what a graphics card drew on a desktop the processor draws.
+        Drawn::Cpu => command
+            .env("WLR_RENDERER", "pixman")
+            .env("VK_LOADER_DRIVERS_SELECT", "*lvp*"),
+    };
     Ok(command)
 }
 
-/// Runs the compositor in `dir` and follows its screen until it ends. Says through `ready` how to
-/// reach it, once.
-fn live(
-    dir: &Path,
-    ready: &Sender<Result<(Group, PathBuf), String>>,
-    screen: &Screen,
-    wake: impl Fn(),
-) -> Result<(), String> {
+/// Starts the compositor in `dir`, emptied first, and waits for its first picture: only then is it
+/// known to work.
+fn begin(dir: &Path, drawn: Drawn) -> Result<(Process, PathBuf, Eye, Vec<u8>), String> {
+    fs::remove_dir_all(dir).ok();
     fs::DirBuilder::new()
         .mode(0o700)
         .create(dir)
         .map_err(text)?;
-    let mut process =
-        Process::start_with_stdio(compositor(dir)?).map_err(|why| match why.kind() {
-            ErrorKind::NotFound => "`setpriv` is not installed (util-linux)".to_owned(),
-            _ => why.to_string(),
-        })?;
-    let begun = Instant::now();
+    let started = Process::start_with_stdio(compositor(dir, drawn)?);
+    let mut process = started.map_err(|why| match why.kind() {
+        ErrorKind::NotFound => "`setpriv` is not installed (util-linux)".to_owned(),
+        _ => why.to_string(),
+    })?;
+    // One that hangs is ended, which ends every wait for it here. Returning drops `_begun`.
+    let (_begun, begins) = channel::<()>();
+    let group = process.group();
+    let watchdog = move || {
+        if begins.recv_timeout(START) == Err(RecvTimeoutError::Timeout) {
+            group.kill();
+        }
+    };
+    thread::Builder::new().spawn(watchdog).map_err(text)?;
+    let failed = |why: String| {
+        let log = fs::read_to_string(dir.join("sway.log")).unwrap_or_default();
+        let last: Vec<&str> = log.lines().rev().take(5).collect();
+        let last: Vec<&str> = last.into_iter().rev().collect();
+        format!(
+            "the desktop did not start ({why}); it needs sway, dbus-run-session and unprivileged \
+             user namespaces:\n{}",
+            last.join("\n")
+        )
+    };
     let display = loop {
         if let Ok(display) = fs::read_to_string(dir.join("ready")) {
             break display.trim().to_owned();
         }
-        if process.try_wait().map_err(text)?.is_some() || begun.elapsed() > START {
-            let log = fs::read_to_string(dir.join("sway.log")).unwrap_or_default();
-            let last: Vec<&str> = log.lines().rev().take(5).collect();
-            let last: Vec<&str> = last.into_iter().rev().collect();
-            return Err(format!(
-                "the desktop did not start; it needs sway, dbus-run-session and unprivileged user \
-                 namespaces:\n{}",
-                last.join("\n")
-            ));
+        if let Some(status) = process.try_wait().map_err(text)? {
+            return Err(failed(status.to_string()));
         }
         thread::sleep(Duration::from_millis(5));
     };
     let socket = dir.join(display);
-    let mut eye = Eye::connect(&socket, dir)?;
-    ready.send(Ok((process.group(), socket))).ok();
+    let mut eye = Eye::connect(&socket, dir).map_err(failed)?;
+    let first = eye.next().map_err(failed)?;
+    Ok((process, socket, eye, first))
+}
+
+/// Follows the screen until the desktop ends; why it did.
+fn watch(mut eye: Eye, screen: &Screen, wake: &impl Fn()) -> String {
     loop {
-        let pixels = Arc::new(eye.next()?);
-        let mut state = lock(&screen.picture);
-        state.0 = Picture {
-            pixels,
-            count: state.0.count + 1,
-            at: Some(Instant::now()),
-        };
-        drop(state);
-        screen.changed.notify_all();
         wake();
         thread::sleep(FRAME);
+        match eye.next() {
+            Ok(pixels) => screen.show(pixels),
+            Err(why) => return why,
+        }
     }
 }
 
@@ -441,6 +497,7 @@ struct Eye {
 struct Seen {
     layout: Option<(WEnum<wl_shm::Format>, u32, u32, u32)>,
     listed: bool,
+    upside_down: bool,
     copied: Option<bool>,
 }
 
@@ -467,6 +524,7 @@ impl Eye {
 
     /// The screen, once it changed since the last call; the first time, at once.
     fn next(&mut self) -> Result<Vec<u8>, String> {
+        use wl_shm::Format as F;
         let handle = self.queue.handle();
         self.seen = Seen::default();
         let frame = self.copier.capture_output(1, &self.output, &handle, ());
@@ -478,7 +536,10 @@ impl Eye {
         };
         if [width, height] != SIZE
             || stride != width * 4
-            || !matches!(format, wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888)
+            || !matches!(
+                format,
+                F::Argb8888 | F::Xrgb8888 | F::Abgr8888 | F::Xbgr8888
+            )
         {
             return Err(format!(
                 "an unexpected picture: {width}x{height} {format:?}"
@@ -508,12 +569,19 @@ impl Eye {
         }
         let mut pixels = vec![0; bytes as usize];
         self.memory.read_exact_at(&mut pixels, 0).map_err(text)?;
-        // The fourth byte means nothing in one of the formats.
-        pixels
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .for_each(|pixel| pixel[3] = 255);
+        // Graphics cards give red first.
+        let swapped = matches!(format, F::Abgr8888 | F::Xbgr8888);
+        for [first, _, third, alpha] in pixels.as_chunks_mut::<4>().0 {
+            if swapped {
+                std::mem::swap(first, third);
+            }
+            // It means nothing in some of the formats.
+            *alpha = 255;
+        }
+        if self.seen.upside_down {
+            let rows = pixels.chunks(stride as usize).rev();
+            pixels = rows.flatten().copied().collect();
+        }
         Ok(pixels)
     }
 }
@@ -549,6 +617,9 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for Seen {
                 seen.layout = Some((format, width, height, stride));
             }
             FrameEvent::BufferDone => seen.listed = true,
+            FrameEvent::Flags {
+                flags: WEnum::Value(flags),
+            } => seen.upside_down = flags.contains(Flags::YInvert),
             FrameEvent::Ready { .. } => seen.copied = Some(true),
             FrameEvent::Failed => seen.copied = Some(false),
             _ => {}
