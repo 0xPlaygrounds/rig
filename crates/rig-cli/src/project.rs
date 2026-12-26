@@ -544,6 +544,14 @@ fn manifest(
         if !listed.insert(extra.krate.as_str()) {
             continue;
         }
+        let name = extra.krate.replace('_', "-");
+        if name == "rig-harness" || built_ins.contains_key(&name) {
+            return Err(format!(
+                "Rename extra crate `{}` because the agent already uses `{name}`.",
+                extra.krate
+            )
+            .into());
+        }
         let from = match &extra.source {
             Source::Path(path) => {
                 if let Some(problem) = foreign_rig_crate(extra, source) {

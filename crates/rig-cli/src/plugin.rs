@@ -805,11 +805,17 @@ fn validate_name(name: &str, source: &RigSource) -> Result<(), Box<dyn Error>> {
         )
         .into());
     }
+    let package = name.replace('_', "-");
     let rig_crate = match source {
-        RigSource::Local(checkout) => crate_dir(checkout, name).is_some(),
+        RigSource::Local(checkout) => crate_dir(checkout, &package).is_some(),
         RigSource::Registry => false,
     };
-    if rig_crate || CORE_CRATES.contains(&name) || name == PACKAGE || name.starts_with("bevy") {
+    if rig_crate
+        || BUILT_IN.iter().any(|plugin| plugin.krate == package)
+        || CORE_CRATES.contains(&package.as_str())
+        || package == PACKAGE
+        || name.starts_with("bevy")
+    {
         return Err(format!("`{name}` is a crate of the agent itself; pick another name").into());
     }
     Ok(())

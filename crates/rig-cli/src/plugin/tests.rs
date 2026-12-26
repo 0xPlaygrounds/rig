@@ -188,8 +188,17 @@ fn names_are_lowercase_crate_names_not_the_agents_own() {
     // A plugin crate of the checkout this launcher is built in.
     let checkout =
         RigSource::Local(std::path::absolute(super::super::project::CHECKOUT).unwrap_or_default());
-    assert!(validate_name("rig-tui", &checkout).is_err());
-    assert!(validate_name("rig-tui", registry).is_ok());
+    for source in [registry, &checkout] {
+        for name in [
+            "rig-tui",
+            "rig_tui",
+            "rig-plugins",
+            "rig_plugins",
+            "rig_harness",
+        ] {
+            assert!(validate_name(name, source).is_err(), "{name}");
+        }
+    }
 }
 
 #[test]

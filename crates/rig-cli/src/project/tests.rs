@@ -53,6 +53,33 @@ fn the_core_crates_are_rig_harness_and_its_rig_dependencies() {
 }
 
 #[test]
+fn extras_can_share_a_crate_but_not_an_active_builtin() {
+    let home = Home::at("/home/rig");
+    for source in [RigSource::Registry, RigSource::Local(checkout())] {
+        for name in ["rig-plugins", "rig_plugins", "rig-harness", "rig_harness"] {
+            let extras = ["One", "Two"].map(|ty| Extra {
+                plugin: format!("{}::{ty}", name.replace('-', "_")),
+                krate: name.to_owned(),
+                source: Source::Version("1".to_owned()),
+            });
+            let mut plugins = only(&extras);
+            if name.ends_with("plugins") {
+                let (text, _) = need_ok!(manifest(&home, &plugins, &source));
+                assert_eq!(text.matches(&format!("\n{name} = {{ version")).count(), 1);
+            }
+            plugins
+                .on
+                .push("rig_plugins::watch::WatchPlugin".to_owned());
+            let refusal = need!(manifest(&home, &plugins, &source).err()).to_string();
+            assert!(
+                refusal.contains(name) && refusal.contains("Rename"),
+                "{refusal}"
+            );
+        }
+    }
+}
+
+#[test]
 fn plugin_features_match_their_manifests() {
     let root = checkout();
     for plugin in BUILT_IN {
