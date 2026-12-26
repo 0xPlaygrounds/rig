@@ -177,6 +177,13 @@ func display() -> String {
     let texts = app("com.apple.calculator")?.1.filter { role($0) == "AXStaticText" } ?? []
     return texts.map { words($0)[3] }.joined(separator: " | ").filter { $0.isASCII }
 }
+// Clear of the Dock: on macOS 26 its last row opens behind it.
+if let window = app("com.apple.calculator")?.1.first {
+    var corner = CGPoint(x: 300, y: 120)
+    let moved = AXUIElementSetAttributeValue(window, "AXPosition" as CFString, AXValueCreate(.cgPoint, &corner)!)
+    wait(1)
+    say("     calculator moved: \(moved == .success), now \(frame(window) ?? .zero)")
+}
 if let (_, elements) = app("com.apple.calculator") { dump("calculator", elements) }
 let keys = [["One", "1"], ["Seven", "7"], ["Multiply", "multiply", "×"], ["Two", "2"], ["Three", "3"], ["Equals", "equals", "="]]
 var missing: [String] = []

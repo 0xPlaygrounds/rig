@@ -18,6 +18,7 @@ jobs:
         run: swiftc -swift-version 5 experiments/macos-computer/probe.swift -o "$RUNNER_TEMP/probe"
       - name: Use the Mac
         timeout-minutes: 6
+        shell: bash # with pipefail, so that a failed check fails the job
         run: |
           mkdir -p "$RUNNER_TEMP/seen"
           "$RUNNER_TEMP/probe" "$RUNNER_TEMP/seen" 2>&1 | tee "$RUNNER_TEMP/seen/log.txt"
