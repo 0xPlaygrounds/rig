@@ -388,6 +388,7 @@ fn hear(
         return;
     };
     let open = shown.0.beside == Beside::Line;
+    let mut moved = false;
     for event in events.read() {
         match event {
             WindowEvent::MouseButtonInput(button) if button.window == entity => {
@@ -410,6 +411,7 @@ fn hear(
                     told.write(Did::Called);
                 }
             }
+            WindowEvent::CursorMoved(to) if to.window == entity => moved = true,
             WindowEvent::CursorEntered(entered) if entered.window == entity => {
                 log.say(format!("entered {:?}", mouse.0));
             }
@@ -464,7 +466,8 @@ fn hear(
         }
     }
     let scale = window.scale_factor();
-    if let (Some((from, _)), Some(at)) = (line.grabbed, window.cursor_position()) {
+    // Where the mouse is in her window is from before she was moved, until it moves again.
+    if moved && let (Some((from, _)), Some(at)) = (line.grabbed, window.cursor_position()) {
         let by = at - from;
         line.travelled |= by.length() > 4.0;
         if line.travelled
