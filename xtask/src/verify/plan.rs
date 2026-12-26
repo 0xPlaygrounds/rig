@@ -130,11 +130,12 @@ fn facade_path(path: &str) -> bool {
 
 /// What a non-scoped check builds, by package and features: it runs when
 /// one of them compiles a changed package. `None` for a check with no rule.
-fn builds(id: &str) -> Option<Vec<(String, Features)>> {
+/// A package with no feature request builds without default features.
+fn builds(id: &str) -> Option<Vec<(String, Option<Features>)>> {
     let with = |names: &[&str], features: &Features| {
         names
             .iter()
-            .map(|n| ((*n).to_owned(), features.clone()))
+            .map(|n| ((*n).to_owned(), Some(features.clone())))
             .collect::<Vec<_>>()
     };
     let all = Features::All;
@@ -166,7 +167,7 @@ fn builds(id: &str) -> Option<Vec<(String, Features)>> {
             let mut out = with(&["rig-cassette", "rig-test-support"], &all);
             out.push((
                 "rig".to_owned(),
-                Features::Default(BTreeSet::from(["bedrock".to_owned()])),
+                Some(Features::Default(BTreeSet::from(["bedrock".to_owned()]))),
             ));
             out
         }
@@ -183,7 +184,7 @@ fn builds(id: &str) -> Option<Vec<(String, Features)>> {
             ],
             &default,
         ),
-        "holder-process-tests" => with(&["rig-workspaces"], &default),
+        "holder-process-tests" => vec![("rig-workspaces".to_owned(), None)],
         "process-tests" => with(
             &[
                 "rig-tools",
@@ -215,7 +216,7 @@ fn builds(id: &str) -> Option<Vec<(String, Features)>> {
             } else {
                 default
             };
-            vec![(package.to_owned(), features)]
+            vec![(package.to_owned(), Some(features))]
         }
     })
 }
@@ -392,7 +393,7 @@ pub(crate) fn plan(
         let hit = builds.iter().any(|(package, features)| {
             graph.index(package).is_some_and(|p| {
                 graph
-                    .resolve(p, features, true)
+                    .resolve_build(p, features.as_ref(), true)
                     .keys()
                     .any(|live| touched.contains(live))
             })

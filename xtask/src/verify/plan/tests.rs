@@ -304,6 +304,7 @@ fn holder_process_tests_run_on_macos_beside_the_normal_linux_suite() {
         assert!(packages(&plan, "tests").contains_key("rig-workspaces"));
         assert!(!plan.contains_key("process-tests"));
     }
+    assert!(!planned(&["plugins/rig-tui/src/lib.rs"]).contains_key(id));
     assert!(!planned(&["crates/rig-cli/src/run.rs"]).contains_key(id));
     assert!(!planned(&["crates/rig-stores/src/qdrant/mod.rs"]).contains_key(id));
 }
