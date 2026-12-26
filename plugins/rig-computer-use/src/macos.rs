@@ -29,6 +29,10 @@ pub use hands::Hands;
 pub use sign::Sign;
 pub use windows::Windows;
 
+use raw_window_handle::{
+    DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
+};
+
 use crate::person::Person;
 
 /// Whether the ear never hears an agent's own input: each event of it carries [`MARK`].
@@ -107,10 +111,26 @@ impl Host {
     pub fn show_on(&self, _: &mut Command) {}
 }
 
-/// Whether this runs in someone's session at the screen. Elsewhere, as over SSH, AppKit ends a program
-/// that asks for a window.
-pub fn shows_windows() -> bool {
-    objc2_core_graphics::CGSessionCopyCurrentDictionary().is_some()
+/// What to ask a graphics card about: nothing here, since every one draws on every screen.
+#[derive(Debug)]
+pub enum Canvas {}
+
+/// None unless this runs in someone's session at the screen. Elsewhere, as over SSH, AppKit ends a
+/// program that asks for a window.
+pub fn canvas() -> Option<Option<Canvas>> {
+    objc2_core_graphics::CGSessionCopyCurrentDictionary().map(|_| None)
+}
+
+impl HasWindowHandle for Canvas {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        match *self {}
+    }
+}
+
+impl HasDisplayHandle for Canvas {
+    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        match *self {}
+    }
 }
 
 /// The main screen's place and size, in points.
