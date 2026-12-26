@@ -104,6 +104,10 @@ mod unix {
                 });
             }
 
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "the holder owns and reaps the PTY session leader, not an agent call"
+            )]
             let child = cmd.spawn()?;
             // Drop the command (and its slave fd clones) immediately so the
             // holder keeps no open slave descriptors.

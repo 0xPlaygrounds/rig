@@ -1,5 +1,6 @@
 //! Full-duplex socket pressure and shutdown races.
 #![cfg(unix)]
+#![allow(clippy::disallowed_methods, reason = "test fixtures")]
 
 use std::fs;
 use std::io::{self, Read as _};

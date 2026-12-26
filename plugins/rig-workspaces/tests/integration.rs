@@ -4,6 +4,7 @@
 //! full-screen program to verify same-size reattach repaints.
 
 #![cfg(unix)]
+#![allow(clippy::disallowed_methods, reason = "test fixtures")]
 
 use std::fs;
 use std::io::{self, Read as _, Write as _};

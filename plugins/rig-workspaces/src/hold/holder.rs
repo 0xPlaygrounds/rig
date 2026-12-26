@@ -235,6 +235,10 @@ mod unix {
             });
         }
 
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the standalone holder detaches from its launcher and outlives it"
+        )]
         let mut child = cmd.spawn()?;
         let result = handshake(&mut child, &config.name);
         // Closing stdin without the ACK cancels the launch in the holder,
