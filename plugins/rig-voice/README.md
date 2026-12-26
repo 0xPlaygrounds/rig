@@ -116,6 +116,7 @@ and work the screen. No other agent is offered those. Nothing asks for approval.
 ```toml
 [orchestrator]
 model = "vendor/model"
+name = "orchestrator"   # what it is shown as and speaks by
 ```
 
 ## The agent multiplexer

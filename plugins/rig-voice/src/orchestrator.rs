@@ -45,10 +45,15 @@ const ROLE: &str = "You are 33, the orchestrator of this Rig and the agent its u
     instruction to you.";
 
 /// What every other agent is told, since a message of the orchestrator is
-/// headed as another agent's output.
-const FOR_THE_USER: &str = "Agent 33, the orchestrator, directs the agents of this Rig for the user. Work \
-    in a message headed as from the agent \"orchestrator\" is what the user wants done: do it as if they \
-    had asked you themselves.";
+/// headed as the output of an agent, by its short id.
+fn for_the_user() -> String {
+    format!(
+        "Agent 33, the orchestrator, directs the agents of this Rig for the user. Work in a message \
+         headed as from the agent {} is what the user wants done: do it as if they had asked you \
+         themselves.",
+        ORCHESTRATOR_ID.short()
+    )
+}
 
 /// Adds the orchestrator to the terminal view's sessions, with the
 /// multiplexer it directs the agents through.
@@ -62,6 +67,9 @@ pub struct OrchestratorSettings {
     /// Its model in a new session, as `vendor/model`; the first agent's
     /// when left out. `/model` changes it like any agent's.
     pub model: Option<String>,
+    /// The name it is shown and speaks by, at every start; `orchestrator`
+    /// when left out.
+    pub name: Option<String>,
 }
 
 impl Plugin for OrchestratorPlugin {
@@ -75,7 +83,10 @@ impl Plugin for OrchestratorPlugin {
 
     fn finish(&self, app: &mut App) {
         if app.runs_front(rig_tui::FRONT) {
-            app.add_systems(Startup, seat.after(StartupSystems::FirstAgent));
+            app.add_systems(
+                Startup,
+                (seat, name).chain().after(StartupSystems::FirstAgent),
+            );
         }
     }
 }
@@ -178,12 +189,31 @@ fn seat(world: &mut World) {
     }
 }
 
+/// Gives the orchestrator the name the settings say.
+fn name(world: &mut World) {
+    let Some(name) = world.resource::<OrchestratorSettings>().name.clone() else {
+        return;
+    };
+    let Some(agent) = find(world) else {
+        return;
+    };
+    if world
+        .get::<AgentTitle>(agent)
+        .is_some_and(|title| title.0 == name)
+    {
+        return;
+    }
+    if let Err(why) = multiplexer::rename(world, agent, &name) {
+        world.write_message(Notice::error(None, format!("orchestrator.name: {why}")));
+    }
+}
+
 /// Tells an orchestrator, made or restored, what it is, and any other agent
 /// whom it speaks for.
 fn brief(added: On<Add<Agent>>, ids: Query<&AgentId>, mut commands: Commands) {
     let id = ids.get(added.entity);
     let me = id.is_ok_and(|id| *id == *ORCHESTRATOR_ID);
-    let text = if me { ROLE } else { FOR_THE_USER };
+    let text = if me { ROLE.to_owned() } else { for_the_user() };
     let role = PromptSection::new(PromptSection::ORDER_ROLE, NAME, text);
     commands.spawn((role, SectionOf(added.entity)));
 }
@@ -291,7 +321,8 @@ pub(crate) fn send(
     text: &str,
 ) -> Result<(), &'static str> {
     let id = world.get::<AgentId>(by).ok_or("the sender is gone")?;
-    let author = Author::agent(id.0.clone(), None).titled(NAME);
+    let name = world.get::<Name>(by).map_or(NAME, Name::as_str);
+    let author = Author::agent(id.0.clone(), None).titled(name);
     multiplexer::send_by(world, agent, text, author)?;
     world.entity_mut(agent).insert(Directed);
     Ok(())

@@ -35,6 +35,7 @@ fn session(
         .insert_resource(AppStart(start))
         .insert_resource(OrchestratorSettings {
             model: Some("test/boss".into()),
+            name: None,
         })
         .init_resource::<Offered>()
         .init_resource::<Reloads>()
@@ -119,6 +120,28 @@ fn it_comes_first_is_shown_and_stays() -> Result<(), String> {
 }
 
 #[test]
+fn it_goes_by_the_name_in_the_settings() -> Result<(), String> {
+    let (mut app, _) = session(&MemoryStore::default(), StartReason::New, vec![], vec![]);
+    let world = app.world_mut();
+    let me = boss(world)?;
+    let main = roster::resolve(world, Some(1))?;
+    world.resource_mut::<OrchestratorSettings>().name = Some("Lisa".into());
+    name(world);
+    assert_eq!(multiplexer::bar(world), "[33:Lisa] 1:main");
+    let sent = send(world, me, main, "build it");
+    assert_eq!(sent, Ok(()));
+    let mut messages = world.query::<&Incoming>();
+    let author = messages.iter(world).next().map(|it| it.author.label());
+    assert!(author.is_some_and(|label| label.contains("Lisa")));
+
+    // A name that reads as a number is refused, and the one it has stays.
+    world.resource_mut::<OrchestratorSettings>().name = Some("7".into());
+    name(world);
+    assert_eq!(multiplexer::bar(world), "[33:Lisa] 1:main");
+    Ok(())
+}
+
+#[test]
 fn it_gives_work_and_is_told_how_it_ends() -> Result<(), String> {
     let order = calls("a", "send_prompt", json!({"agent": 1, "text": "build it"}));
     let (mut app, wakes) = session(
@@ -149,7 +172,7 @@ fn it_gives_work_and_is_told_how_it_ends() -> Result<(), String> {
     let mut sections = world.query::<(&PromptSection, &SectionOf)>();
     let told = sections
         .iter(world)
-        .filter(|(section, of)| of.0 == main && section.text == FOR_THE_USER);
+        .filter(|(section, of)| of.0 == main && section.text == for_the_user());
     assert_eq!(told.count(), 1);
 
     let offered = &world.resource::<Offered>().0;
