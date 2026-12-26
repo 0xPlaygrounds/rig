@@ -1,0 +1,29 @@
+name: macOS computer experiment
+on:
+  push:
+    branches: [experiment/macos-computer]
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build
+        run: swiftc -swift-version 5 experiments/macos-computer/probe.swift -o "$RUNNER_TEMP/probe"
+      - name: Use the Mac
+        timeout-minutes: 6
+        run: |
+          mkdir -p "$RUNNER_TEMP/seen"
+          "$RUNNER_TEMP/probe" "$RUNNER_TEMP/seen" 2>&1 | tee "$RUNNER_TEMP/seen/log.txt"
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: seen-${{ matrix.os }}
+          path: ${{ runner.temp }}/seen
+          retention-days: 7
