@@ -1018,6 +1018,21 @@ where
     }
 }
 
+/// A whole reply that must reach the parser without UTF-8 conversion.
+pub(crate) struct ByteDecoder<T>(pub(crate) fn(Vec<u8>) -> Result<T, ProviderError>);
+
+impl<Op: Operation> Decoder<Op> for ByteDecoder<Op::End> {
+    type Event = Vec<u8>;
+
+    fn classify(&self, frame: WireFrame) -> WireEvent<Self::Event> {
+        WireEvent::Known(frame.into_bytes())
+    }
+
+    fn decode(&mut self, body: Vec<u8>, out: Out<'_, Op>) -> Result<Flow, ProviderError> {
+        Ok(out.end((self.0)(body)?))
+    }
+}
+
 /// The decoder of a reply that is one document: `classify` reads the
 /// document, and `end` makes it the operation's end.
 pub struct DocumentDecoder<Op: Operation, Event> {

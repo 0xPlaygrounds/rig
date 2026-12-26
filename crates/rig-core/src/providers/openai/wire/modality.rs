@@ -28,8 +28,8 @@ use crate::providers::openai::embedding::{
 use crate::providers::openai::transcription::TranscriptionResponse;
 use crate::transcription::{AUDIO_CONTAINERS, TranscriptionRequest};
 use crate::wire::{
-    Body, Capabilities, Decoder, Descriptor, DocumentDecoder, Encoded, Flow, Framing, Mode, Out,
-    Reader, Wire, WireEvent, WireFrame,
+    Body, ByteDecoder, Capabilities, Decoder, Descriptor, DocumentDecoder, Encoded, Flow, Framing,
+    Mode, Out, Reader, Wire, WireEvent, WireFrame,
 };
 
 use super::OpenAIConfig;
@@ -821,17 +821,6 @@ impl Images {
     }
 }
 
-/// The image-generation decoder.
-///
-/// Carries the dialect's [`ImageBody`] because the request shape names the
-/// reply shape: most of this family answers with a JSON envelope, and
-/// Hugging Face's router answers with the image bytes themselves.
-#[derive(Default)]
-pub struct ImagesDecoder {
-    /// Which reply shape this dialect answers with.
-    body: ImageBody,
-}
-
 /// One generated image, as every dialect on this wire returns it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImageDatum {
@@ -886,56 +875,6 @@ impl ImagesReply {
             .map(|image| image.b64_json.as_str())
             .or_else(|| self.images.first().map(ImagesReplyImage::base64))
             .filter(|encoded| !encoded.is_empty())
-    }
-}
-
-/// Generated images in a decoded JSON envelope or as raw bytes.
-#[derive(Debug, Clone)]
-pub enum ImagesEvent {
-    /// A JSON envelope, as OpenAI, xAI and Hyperbolic answer.
-    Json(ImagesReply),
-    /// The image bytes themselves, with no envelope at all.
-    Raw(Vec<u8>),
-    /// A MiniMax reply body, decoded once its status envelope is checked.
-    MiniMax(Vec<u8>),
-}
-
-impl Decoder<ImageGeneration> for ImagesDecoder {
-    type Event = ImagesEvent;
-
-    fn classify(&self, frame: WireFrame) -> WireEvent<Self::Event> {
-        match self.body {
-            // Preserve raw image bytes even when framing recognized valid UTF-8.
-            ImageBody::HuggingFace => WireEvent::Known(ImagesEvent::Raw(frame.into_bytes())),
-            ImageBody::MiniMax => WireEvent::Known(ImagesEvent::MiniMax(frame.into_bytes())),
-            ImageBody::OpenAi | ImageBody::Xai | ImageBody::Hyperbolic | ImageBody::Venice => {
-                classify_untyped_line(frame.as_str().as_bytes()).map(ImagesEvent::Json)
-            }
-        }
-    }
-
-    fn decode(
-        &mut self,
-        event: Self::Event,
-        out: Out<'_, ImageGeneration>,
-    ) -> Result<Flow, ProviderError> {
-        let reply = match event {
-            // The image is already the payload, and the reply is not a
-            // document, so `raw` stays null rather than restating the bytes.
-            ImagesEvent::Raw(image) => {
-                return Ok(out.end(ImageGenerationResponse::new(image)));
-            }
-            ImagesEvent::MiniMax(body) => {
-                let reply: minimax::image_generation::ImageGenerationReply =
-                    minimax::decode_reply(&body)?;
-                return Ok(out.end(reply.into_response()?));
-            }
-            ImagesEvent::Json(reply) => reply,
-        };
-        let Some(encoded) = reply.first_base64() else {
-            return Err(ProviderError::Response("missing image data".to_owned()));
-        };
-        Ok(out.end(ImageGenerationResponse::new(decode_base64(encoded)?)))
     }
 }
 
@@ -1010,9 +949,25 @@ impl Wire for Images {
     }
 
     fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
-        Reader::free(ImagesDecoder {
-            body: self.provider.dialect.quirks.image_body,
-        })
+        match self.provider.dialect.quirks.image_body {
+            ImageBody::HuggingFace => {
+                Reader::free(ByteDecoder(|image| Ok(ImageGenerationResponse::new(image))))
+            }
+            ImageBody::MiniMax => Reader::free(ByteDecoder(|body| {
+                minimax::decode_reply::<minimax::ImageGenerationReply>(&body)?.into_response()
+            })),
+            ImageBody::OpenAi | ImageBody::Xai | ImageBody::Hyperbolic | ImageBody::Venice => {
+                Reader::free(DocumentDecoder::new(
+                    |text| classify_untyped_line(text.as_bytes()),
+                    |reply: ImagesReply| {
+                        let Some(encoded) = reply.first_base64() else {
+                            return Err(ProviderError::Response("missing image data".to_owned()));
+                        };
+                        Ok(ImageGenerationResponse::new(decode_base64(encoded)?))
+                    },
+                ))
+            }
+        }
     }
 }
 
