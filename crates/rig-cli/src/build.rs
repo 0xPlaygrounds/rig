@@ -792,7 +792,9 @@ pub fn hold(from: &Path, to: &Path) -> std::io::Result<()> {
 /// launcher holds ([`locks::builds`]), is a copy of.
 fn prune_described(home: &Home) {
     let entries = |dir: PathBuf| fs::read_dir(dir).into_iter().flatten().flatten();
-    let held = entries(home.runs()).map(|run| locks::builds(&RunDir::at(run.path())));
+    let held = entries(home.runs())
+        .flat_map(|run| entries(locks::builds(&RunDir::at(run.path()))))
+        .map(|build| build.path());
     let kept: BTreeSet<_> = std::iter::once(home.bin())
         .chain(held)
         .flat_map(entries)

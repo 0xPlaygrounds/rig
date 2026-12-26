@@ -54,8 +54,8 @@ pub fn hold_run(home: &Home) -> Result<Run, Box<dyn Error>> {
     Ok(Run { dir, _lock: lock })
 }
 
-/// The directory of the builds the launcher of `run` holds, each a file
-/// of its own that no other launcher claims or replaces.
+/// The directory of the builds the launcher of `run` holds, each a file in
+/// a directory of its own that no other launcher claims or replaces.
 pub fn builds(run: &RunDir) -> PathBuf {
     run.path().join("builds")
 }
