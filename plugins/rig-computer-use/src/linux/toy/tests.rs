@@ -542,6 +542,8 @@ fn drags(desktop: &Desktop, rig: &Child) -> [u32; 2] {
 
 /// Takes her to a second screen of another scale, where she is whole, and unplugs that one.
 fn to_another_screen(desktop: &Desktop, rig: &Child) {
+    // Without a place of its own, the first would move to the right of the second.
+    rig.sway(&["output", "HEADLESS-1", "position", "0", "0"]);
     rig.sway(&["create_output"]);
     let second = [
         "output",
@@ -682,18 +684,25 @@ fn her_window_needs_no_winit() {
 
     let came = rig.after(|| rig.click([x, y]), &["focused true"]);
     assert!(came.contains("down Left 468,28"), "{came}");
-    rig.after(
-        || {
-            rig.types("hi");
-            rig.presses("Return");
-        },
-        &["wrote hi\n", "focused false"],
-    );
-    rig.sway(&["output", "*", "power", "off"]);
-    let frames = rig.frames("busy");
-    println!("{frames} frames in 3 s with the screen asleep, drawn in the app's own loop");
-    assert!(frames >= 20);
-    rig.sway(&["output", "*", "power", "on"]);
+    // Asleep right as the line closes, again and again: a picture is then on its way.
+    for round in 0..10 {
+        if round > 0 {
+            rig.after(|| rig.click([x, y]), &["focused true"]);
+        }
+        rig.after(
+            || {
+                rig.types("hi");
+                rig.presses("Return");
+            },
+            &["wrote hi\n", "focused false"],
+        );
+        rig.sway(&["output", "*", "power", "off"]);
+        let asleep = rig.frames("busy");
+        rig.sway(&["output", "*", "power", "on"]);
+        println!("{asleep} frames in 3 s with the screen asleep, in the app's own loop");
+        assert!(asleep >= 20);
+        rig.after(|| rig.order("cost"), &["cost"]);
+    }
     rests(&rig);
     rig.after(|| rig.order("exit"), &["ended"]);
 }

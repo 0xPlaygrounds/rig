@@ -192,7 +192,10 @@ impl Plugin for Stand {
             .add_systems(PostUpdate, (draw, note_editor).in_set(ToySystems::Body))
             .add_systems(
                 Last,
-                move |her: Query<(), (With<FoxWindow>, Added<bevy::window::RawHandleWrapper>)>,
+                move |her: Query<
+                    (),
+                    (With<FoxWindow>, Changed<bevy::window::RawHandleWrapper>),
+                >,
                       on: Query<&OnMonitor, With<FoxWindow>>,
                       monitors: Query<&Monitor>,
                       mut placed: Local<usize>,
