@@ -287,14 +287,15 @@ fn the_processor_draws_where_no_graphics_card_does() {
     assert!(shown.is_ok_and(|(drawn, picture)| drawn == Drawn::Cpu && is_blue(&picture)));
 }
 
-/// A window's place on the desktop, below its tab.
-fn frame(desktop: &Desktop, named: &str) -> [u32; 2] {
-    fn find(node: &Value, named: &str) -> Option<[u64; 2]> {
+/// A window's place on the desktop, below its tab, and its size.
+fn frame(desktop: &Desktop, named: &str) -> [u32; 4] {
+    fn find(node: &Value, named: &str) -> Option<[u64; 4]> {
         let is = |name: &Value| name.as_str().is_some_and(|name| name.contains(named));
         if node.get("pid").is_some() && node.get("name").is_some_and(is) {
             let side = |of: &str, side: &str| node.get(of)?.get(side)?.as_u64();
             let at = |way: &str| Some(side("rect", way)? + side("window_rect", way)?);
-            return Some([at("x")?, at("y")?]);
+            let [wide, high] = ["width", "height"].map(|way| side("window_rect", way));
+            return Some([at("x")?, at("y")?, wide?, high?]);
         }
         let children = node.get("nodes").and_then(Value::as_array);
         children
@@ -343,11 +344,13 @@ impl<'a> Program<'a> {
 
     /// Where a part of it is on the desktop, and its size.
     pub fn part(&self, name: &str) -> [u32; 4] {
-        let [left, top] = frame(self.desktop, &self.title);
+        let [left, top, wide, high] = frame(self.desktop, &self.title);
         let [x, y, width, height] = until(name, || {
             let places = format!("{}.places", self.file.display());
             let places: Value = serde_json::from_str(&fs::read_to_string(places).ok()?).ok()?;
-            serde_json::from_value::<[u32; 4]>(places.get(name)?.clone()).ok()
+            let of = |name| serde_json::from_value::<[u32; 4]>(places.get(name)?.clone()).ok();
+            // Its parts are elsewhere for a moment, while it is not yet as large as it was made.
+            of(name).filter(|_| of("window") == Some([0, 0, wide, high]))
         });
         [left + x, top + y, width, height]
     }
