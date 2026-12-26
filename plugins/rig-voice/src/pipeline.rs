@@ -20,7 +20,6 @@ use rig_harness::prelude::*;
 use rig_harness::rig_core::Model;
 use rig_harness::rig_core::audio_generation::{AudioEncoding, AudioGenerationRequest};
 use rig_harness::rig_core::http_client::{DynHttpClient, Uri};
-use rig_harness::rig_core::providers::openai::transcription::WHISPER_1;
 use rig_harness::rig_core::providers::openai::wire::{Auth, Speech, Transcriptions};
 use rig_harness::rig_core::providers::openai::{GPT_4O_MINI_TTS, OpenAI, OpenAIConfig};
 use rig_harness::rig_core::streaming::Item;
@@ -35,6 +34,10 @@ use crate::sentences::sentences;
 
 /// Its name among the providers.
 const NAME: &str = "pipeline";
+/// OpenAI's model that hears, unless another is named.
+const TRANSCRIBER: &str = "gpt-4o-transcribe";
+/// The sentences said of a reply that is not spoken: more than it has.
+const SILENT: usize = usize::MAX;
 
 /// `[voice.stt]`: the speech-to-text service.
 #[derive(Deserialize, Clone, Debug, Default)]
@@ -43,7 +46,7 @@ pub struct SttSettings {
     /// Where its OpenAI audio endpoints are, such as
     /// `http://localhost:8000/v1`. OpenAI when left out.
     pub base_url: Option<String>,
-    /// Default `whisper-1`; needed with another server.
+    /// Default `gpt-4o-transcribe`; needed with another server.
     pub model: Option<String>,
     /// The environment variable that holds its key. OpenAI's key is the
     /// saved one when left out, and another server is sent none.
@@ -141,9 +144,9 @@ pub(crate) struct Pipeline {
     /// Whether the key was last pressed to record.
     recording: bool,
     mute: bool,
-    /// The turn whose answer is spoken.
-    aloud: Option<Entity>,
-    /// Its model call that streams, the text so far and the sentences said.
+    /// Whether the user's last message to 33 was spoken.
+    aloud: bool,
+    /// 33's model call that streams, the text so far and the sentences said.
     reply: Option<(Entity, String, usize)>,
 }
 
@@ -171,7 +174,9 @@ impl Pipeline {
     }
 
     fn hush(&mut self) {
-        (self.aloud, self.reply) = (None, None);
+        if let Some((.., said)) = &mut self.reply {
+            *said = SILENT;
+        }
         self.send(Down::Hush);
     }
 
@@ -216,7 +221,7 @@ pub(crate) fn open(world: &mut World, me: Entity, settings: &VoiceSettings) -> R
     let worker = Worker {
         stt: hears
             .client
-            .transcription(hears.or("model", &stt.model, WHISPER_1)?),
+            .transcription(hears.or("model", &stt.model, TRANSCRIBER)?),
         tts: speaks
             .client
             .audio_generation(speaks.or("model", &tts.model, GPT_4O_MINI_TTS)?),
@@ -253,8 +258,20 @@ pub(crate) fn open(world: &mut World, me: Entity, settings: &VoiceSettings) -> R
 
 /// Closes it: what is recorded, transcribed or said is dropped.
 pub(crate) fn close(world: &mut World) {
-    let pipeline = std::mem::take(&mut *world.resource_mut::<Pipeline>());
-    if let Some(line) = pipeline.line {
+    let pipeline = world.resource::<Pipeline>();
+    if !pipeline.is_open() && !pipeline.recording {
+        return;
+    }
+    let mut pipeline = world.resource_mut::<Pipeline>();
+    let aloud = pipeline.aloud;
+    let closed = std::mem::replace(
+        &mut *pipeline,
+        Pipeline {
+            aloud,
+            ..Pipeline::default()
+        },
+    );
+    if let Some(line) = closed.line {
         world.despawn(line.section);
     }
 }
@@ -364,50 +381,57 @@ fn hear(world: &mut World, text: &str) {
     }
 }
 
-/// Speaks the turn a spoken message goes into, from there on.
+/// Whether `agent` is 33.
+fn is_33(ids: &Query<&AgentId>, agent: Entity) -> bool {
+    ids.get(agent)
+        .is_ok_and(|id| *id == *crate::roster::ORCHESTRATOR_ID)
+}
+
+/// 33's answers are spoken from a message the user spoke to one they typed.
 fn on_delivered(
     delivered: On<Add<DeliveredIn>>,
-    spoken: Query<&DeliveredIn, With<Spoken>>,
+    messages: Query<(&Incoming, &ForAgent, Has<Spoken>)>,
+    ids: Query<&AgentId>,
     mut pipeline: ResMut<Pipeline>,
 ) {
-    if let Ok(&DeliveredIn(turn)) = spoken.get(delivered.entity)
-        && !pipeline.recording
-        && !pipeline.mute
+    if let Ok((message, to, spoken)) = messages.get(delivered.entity)
+        && message.author.kind == AuthorKind::User
+        && is_33(&ids, to.0)
     {
-        pipeline.aloud = Some(turn);
+        pipeline.aloud = spoken;
     }
 }
 
 /// Stopping 33 stops the speech, which may outlast its turn.
 fn on_stop(stop: On<StopTurn>, ids: Query<&AgentId>, mut pipeline: ResMut<Pipeline>) {
-    let agent = ids.get(stop.event_target());
-    if agent.is_ok_and(|id| *id == *crate::roster::ORCHESTRATOR_ID) {
+    if is_33(&ids, stop.event_target()) {
         pipeline.hush();
     }
 }
 
-/// Has each sentence of the spoken turn said once it is whole. Read from the
-/// deltas: a reply that ends has no `Partial` left.
+/// Has each sentence of 33's replies said once it is whole. Whether a reply
+/// is spoken is settled as it begins. Read from the deltas: a reply that ends
+/// has no `Partial` left.
 fn read_aloud(
     mut deltas: MessageReader<StreamDelta>,
-    calls: Query<(&CallOf, Has<Settled>), With<TurnCall>>,
+    calls: Query<(&ForAgent, Has<Settled>), With<TurnCall>>,
+    ids: Query<&AgentId>,
     mut pipeline: ResMut<Pipeline>,
 ) {
     for StreamDelta { effect, event, .. } in deltas.read() {
-        let turn = calls.get(*effect).ok().map(|(of, _)| of.0);
-        if turn.is_none() || turn != pipeline.aloud {
+        let ours = calls.get(*effect).is_ok_and(|(of, _)| is_33(&ids, of.0));
+        if !ours || !pipeline.is_open() {
             continue;
         }
-        if pipeline
-            .reply
-            .as_ref()
-            .is_some_and(|(call, ..)| call != effect)
-        {
+        let other = |(call, ..): &(Entity, String, usize)| call != effect;
+        if pipeline.reply.as_ref().is_some_and(other) {
             say(&mut pipeline, true);
         }
+        let speak = pipeline.aloud && !pipeline.mute && !pipeline.recording;
+        let said = if speak { 0 } else { SILENT };
         let (_, text, _) = pipeline
             .reply
-            .get_or_insert_with(|| (*effect, String::new(), 0));
+            .get_or_insert_with(|| (*effect, String::new(), said));
         match event {
             StreamEvent::Start {
                 kind: PartKind::Text,
@@ -475,7 +499,7 @@ impl Worker {
             UnboundedSender<String>,
             LocalBoxFuture<'static, Result<(), String>>,
         )>;
-        // After a failure the rest of the answer is not tried.
+        // After a failure nothing is said until the next recording.
         let mut failed = false;
         let mut told = Doing::Nothing;
         loop {

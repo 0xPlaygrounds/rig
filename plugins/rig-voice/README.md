@@ -68,9 +68,9 @@ streams.
   at most 5 minutes. `/voice off` drops a recording.
 - The status line shows `● rec`, `transcribing …` and `speaking`, or `voice` when
   it waits for you.
-- Only answers to what you said are spoken, not those to what you typed or to
-  news from other agents. A spoken message sent while 33 works has the rest of
-  that turn spoken. Code blocks, tables and links' addresses are skipped.
+- 33's answers are spoken from when you speak to it until you type to it, those
+  to news of work it gave other agents too. One that begins while you record is
+  not. Code blocks, tables and links' addresses are skipped.
 - The interrupt key, with 33 on screen, stops the speech too.
 
 Both services speak OpenAI's audio endpoints, `/audio/transcriptions` and
@@ -81,7 +81,7 @@ tables they are OpenAI's, with the key saved by `/login openai` or in
 | | `[voice.stt]` | `[voice.tts]` |
 | --- | --- | --- |
 | `base_url` | OpenAI | OpenAI |
-| `model` | `whisper-1` | `gpt-4o-mini-tts` |
+| `model` | `gpt-4o-transcribe` | `gpt-4o-mini-tts` |
 | `voice` | | `marin` |
 | `key_env` | | |
 

@@ -78,13 +78,16 @@ fn talk(name: &str, heard: &'static str, stt: Value, tts: Value) -> Talk {
     models
         .0
         .wrap_http(move |_| DynHttpClient::new(http.clone()));
-    let (microphone, speaker) = (Arc::new(Mutex::new(Shared::default())), Arc::default());
-    if let Ok(mut microphone) = microphone.lock() {
-        microphone.samples.extend([1000; 4800]);
-    }
+    let speaker = Arc::default();
     let played = Arc::clone(&speaker);
     app.insert_resource(Devices {
-        microphone: Arc::new(move || Ok(Device::pretend(48_000, &microphone))),
+        microphone: Arc::new(move || {
+            let shared = Arc::new(Mutex::new(Shared::default()));
+            if let Ok(mut shared) = shared.lock() {
+                shared.samples.extend([1000; 4800]);
+            }
+            Ok(Device::pretend(48_000, &shared))
+        }),
         speaker: Arc::new(move || Ok(Device::pretend(48_000, &played))),
     })
     .insert_resource(Live::default())
@@ -219,7 +222,10 @@ fn what_is_heard_is_the_users_message_and_the_answer_is_spoken() {
     assert_eq!(*heard, format!("{OPENAI}/audio/transcriptions"));
     assert_eq!(*said, format!("{OPENAI}/audio/speech"));
     assert_eq!((key.as_deref(), other.as_deref()), (Some(KEY), Some(KEY)));
-    assert!(wav.contains("whisper-1") && wav.contains("RIFF"), "{wav}");
+    assert!(
+        wav.contains("gpt-4o-transcribe") && wav.contains("RIFF"),
+        "{wav}"
+    );
     for part in ["gpt-4o-mini-tts", "marin", "\"pcm\""] {
         assert!(body.contains(part), "{body}");
     }
@@ -293,6 +299,41 @@ fn a_typed_message_is_answered_but_not_spoken() {
     // The next answer is spoken, and nothing was before it.
     talk.speak();
     talk.says(&["typed again"]);
+}
+
+#[test]
+fn news_is_spoken_until_the_user_types() {
+    let mut talk = talk("pipeline-news", "have it built", json!({}), json!({}));
+    talk.speak();
+    talk.says(&["typed answer"]);
+    let work = json!({"agent": 1, "text": "build it"});
+    call(talk.app.world_mut(), "send_prompt", &work);
+    talk.says(&["typed answer", "typed again"]);
+    assert!(talk.said().contains("compiled cleanly"), "{}", talk.said());
+
+    let typed = Deliver::new(talk.me, "typed words", DeliveryMode::Steer);
+    talk.app.world_mut().trigger(typed);
+    let me = talk.me;
+    talk.until(|world| {
+        let said = tools::conversation(world, me);
+        said.iter().any(|(_, text)| text.contains("typed third"))
+    });
+    // Speaking turns it on again, and the typed one's answer was not said.
+    talk.speak();
+    talk.says(&["typed answer", "typed again", "typed last"]);
+}
+
+#[test]
+fn an_interrupt_leaves_the_next_answer_spoken() {
+    let mut talk = talk("pipeline-next", "how is it", json!({}), json!({}));
+    talk.speak();
+    talk.says(&["typed answer"]);
+    let me = talk.me;
+    talk.app.world_mut().trigger(StopTurn::new(me));
+    let news = Deliver::new(me, "agent news", DeliveryMode::Steer);
+    let news = news.with_author(Author::plugin(orchestrator::NAME));
+    talk.app.world_mut().trigger(news);
+    talk.says(&["typed answer", "typed again"]);
 }
 
 #[test]
