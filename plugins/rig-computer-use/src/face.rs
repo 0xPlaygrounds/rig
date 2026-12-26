@@ -305,6 +305,7 @@ pub fn add(app: &mut App, host: Host) {
         .configure_sets(Last, ToySystems::System)
         .add_observer(said_elsewhere)
         .add_observer(say_answer)
+        .add_systems(PostStartup, say_alone)
         .add_systems(First, let_through)
         .add_systems(
             Update,
@@ -317,6 +318,14 @@ pub fn add(app: &mut App, host: Host) {
 /// Agent 33, if there is one.
 fn orchestrator(agents: &Query<(Entity, &AgentId), With<Agent>>) -> Option<Entity> {
     ORCHESTRATOR_ID.find_in(agents.iter())
+}
+
+/// Says why there is no fox in a Rig without agent 33.
+fn say_alone(agents: Query<(Entity, &AgentId), With<Agent>>, mut notices: MessageWriter<Notice>) {
+    if orchestrator(&agents).is_none() {
+        let why = "There is no fox without agent 33, which the plugin rig_voice::VoicePlugin adds.";
+        notices.write(Notice::warn(None, why));
+    }
 }
 
 /// She is there as long as agent 33 is, where Rig draws windows. Of several Rigs, one has her.

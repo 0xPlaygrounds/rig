@@ -3,15 +3,8 @@
 //! that see and direct every agent, run any slash command and work the
 //! screen. It is told when work it gave ends or asks a question, and carries
 //! on after a rebuild it asked for.
-//!
-//! ```no_run
-//! use rig_harness::prelude::*;
-//!
-//! App::new().add_plugins(rig_voice::OrchestratorPlugin);
-//! ```
 
 use rig_harness::prelude::*;
-use rig_harness::rig_ecs::StartupSystems;
 use rig_harness::rig_ecs::session_log::Never;
 use rig_harness::rig_ecs::spawn::spawn;
 use serde_json::Value;
@@ -51,11 +44,6 @@ const FOR_THE_USER: &str = "Agent 33, the orchestrator, directs the agents of th
     in a message headed as from the agent \"orchestrator\" is what the user wants done: do it as if they \
     had asked you themselves.";
 
-/// Adds the orchestrator to the terminal view's sessions, with the
-/// multiplexer it directs the agents through.
-#[derive(Default)]
-pub struct OrchestratorPlugin;
-
 /// `[orchestrator]` of `RIG_HOME/settings.toml`.
 #[derive(Resource, serde::Deserialize, Clone, Debug, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -63,22 +51,6 @@ pub struct OrchestratorSettings {
     /// Its model in a new session, as `vendor/model`; the first agent's
     /// when left out. `/model` changes it like any agent's.
     pub model: Option<String>,
-}
-
-impl Plugin for OrchestratorPlugin {
-    fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<crate::MultiplexerPlugin>() {
-            app.add_plugins(crate::MultiplexerPlugin);
-        }
-        app.add_setting::<OrchestratorSettings>("orchestrator");
-        install(app);
-    }
-
-    fn finish(&self, app: &mut App) {
-        if app.runs_front(rig_tui::FRONT) {
-            app.add_systems(Startup, seat.after(StartupSystems::FirstAgent));
-        }
-    }
 }
 
 /// What works for an orchestrator that is there, in any front.
@@ -149,7 +121,7 @@ pub(crate) fn find(world: &mut World) -> Option<Entity> {
 
 /// Makes the orchestrator in a session that has none, and shows it when the
 /// session is new.
-fn seat(world: &mut World) {
+pub(crate) fn seat(world: &mut World) {
     if find(world).is_some() {
         return;
     }

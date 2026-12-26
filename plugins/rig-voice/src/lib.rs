@@ -19,6 +19,6 @@ pub use pipeline::{SttSettings, TtsSettings};
 pub use plugin::{VoicePlugin, VoiceSettings, VoiceWanted};
 
 pub mod multiplexer;
-pub mod orchestrator;
+mod orchestrator;
 pub use multiplexer::MultiplexerPlugin;
-pub use orchestrator::OrchestratorPlugin;
+pub use orchestrator::OrchestratorSettings;
