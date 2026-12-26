@@ -31,7 +31,6 @@ fn session(store: &MemoryStore, fresh: bool) -> (App, Receiver<()>) {
     ))
     .init_resource::<Live>()
     .init_resource::<VoiceLog>()
-    .init_resource::<Guard>()
     .add_observer(tell_turn_end)
     .add_systems(Update, tell_changes.after(CurrentAgentSystems));
     roster::install(&mut app);
@@ -253,12 +252,10 @@ fn invalid_closed_and_missing_addresses_never_redirect() -> Result<(), String> {
 }
 
 #[test]
-fn one_agent_defaults_and_guard() -> Result<(), String> {
+fn one_agent_defaults() -> Result<(), String> {
     let (mut app, wakes) = session(&MemoryStore::default(), true);
     let world = app.world_mut();
     let main = roster::resolve(world, None)?;
-    let refuse = tools::call(world, "run_command", &json!({"line":"/resume"}));
-    assert!(refuse.contains("spoken yes"));
     let q = world.spawn((Ask::yes_no("go?"), ForAgent(main))).id();
     tools::call(world, "answer_question", &json!({"choice":"yes"}));
     assert!(world.get::<Decision>(q).is_some_and(Decision::is_decided));

@@ -496,7 +496,7 @@ fn a_command_that_cannot_be_done_says_why_in_the_bar_until_the_next_key() {
 }
 
 #[test]
-fn the_corner_asks_for_a_name_a_choice_and_a_yes() -> Result<(), String> {
+fn the_corner_asks_for_a_name_and_a_choice_and_closes_at_once() -> Result<(), String> {
     let mut app = screen(90, 30);
     let main = roster::resolve(app.world_mut(), Some(1))?;
 
@@ -559,22 +559,13 @@ fn the_corner_asks_for_a_name_a_choice_and_a_yes() -> Result<(), String> {
     assert_eq!(rows_with(&drawn, "  reviewer").len(), 1, "{drawn:?}");
     key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
 
-    // x asks before it closes; n keeps the agent.
+    // x closes the agent on screen, and nothing asks first.
     prefix(&mut app);
     typed(&mut app, "]");
     assert_eq!(roster::selected(app.world()), Some(api));
     prefix(&mut app);
     typed(&mut app, "x");
-    let drawn = rows(&mut app);
-    assert_eq!(
-        rows_with(&drawn, "Close agent 2 (billing)?").len(),
-        1,
-        "{drawn:?}"
-    );
-    typed(&mut app, "n");
-    assert_eq!(multiplexer::roots(app.world_mut()).len(), 2);
-    prefix(&mut app);
-    typed(&mut app, "xy");
+    assert_eq!(mode(&app), None);
     assert_eq!(multiplexer::roots(app.world_mut()).len(), 1);
     assert_eq!(roster::selected(app.world()), Some(main));
     let drawn = rows(&mut app);
@@ -602,7 +593,7 @@ fn a_corner_too_tall_for_the_screen_keeps_the_selected_row_and_marks_the_rest() 
     assert_eq!(rows_with(&drawn, "reload rig").len(), 1, "{drawn:?}");
     // The same rule without a screen: every height keeps the selected row.
     let lines: Vec<_> = (0..30)
-        .map(|n| (format!("row {n}"), menu::Look::Plain))
+        .map(|n| (format!("row {n}"), menu::Look::Hint))
         .collect();
     for height in 1..12 {
         for selected in [1, 15, 29] {
@@ -639,8 +630,8 @@ fn every_action_alone_is_a_word_of_the_command() -> Result<(), String> {
     let world = app.world_mut();
     run_chosen(main, "agent prev").apply(world);
     assert_eq!(roster::selected(world), Some(main));
-    // One that asks first has nowhere to ask here: nothing happens.
     run_chosen(main, "agent close").apply(world);
-    assert_eq!(multiplexer::roots(world).len(), 2);
+    assert_eq!(multiplexer::roots(world).len(), 1);
+    assert_eq!(roster::selected(world), Some(api));
     Ok(())
 }

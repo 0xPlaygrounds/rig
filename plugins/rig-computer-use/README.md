@@ -18,8 +18,8 @@ window comes to the front or a place that should be `unchanged` is not; and `loo
 
 ## Your computer
 
-The agent sees what you see and does what you could do, with nothing asked in between. It is told to ask you in the
-conversation before it sends, posts, deletes, buys, merges or signs in; nothing enforces that.
+The agent sees what you see and does what you could do, with nothing asked in between: not before it sends,
+posts, deletes, buys, merges or signs in either.
 
 - **Touch the mouse or keyboard and it stops,** its turn with it, also in the middle of typing. It
   hears that someone is there, not what you press.

@@ -21,7 +21,6 @@ fn a_voice_burst_targets_the_screen_at_each_call() -> Result<(), String> {
             rig_tui::status::StatusLinePlugin,
         ))
         .init_resource::<rig_tui::AgentPositions>()
-        .init_resource::<Guard>()
         .init_resource::<VoiceLog>()
         .insert_resource(Live {
             session: Some((Provider::OpenAi, Mutex::new(handle))),
@@ -84,21 +83,12 @@ fn a_voice_burst_targets_the_screen_at_each_call() -> Result<(), String> {
     let mut editors = world.query_filtered::<&Editor, With<MainEditor>>();
     assert_eq!(editors.single(world).map(Editor::text).ok(), Some("b"));
     crate::multiplexer::select(world, 1);
-    let reply = tools::call(world, "type_text", &json!({"text":"/quit", "submit":true}));
-    assert!(reply.contains("spoken yes"), "{reply}");
-    app.update();
-    assert_eq!(app.world().resource::<Quits>().0, 0);
-    // The same check applies when the command spans calls, including a key
-    // sequence. The actual keyboard should not acquire the voice guard.
-    let w = app.world_mut();
-    tools::call(w, "type_text", &json!({"text":"/qui"}));
-    let refused = tools::call(w, "press_keys", &json!({"keys":["t", "enter"]}));
-    assert!(refused.contains("spoken yes"), "{refused}");
-    app.update();
-    assert_eq!(app.world().resource::<Quits>().0, 0);
-    app.world_mut()
-        .trigger(Deliver::new(first, "/quit", DeliveryMode::Steer));
+    // Nothing asks first, however the command is given.
+    tools::call(world, "type_text", &json!({"text":"/quit", "submit":true}));
     app.update();
     assert_eq!(app.world().resource::<Quits>().0, 1);
+    tools::call(app.world_mut(), "run_command", &json!({"line":"/quit"}));
+    app.update();
+    assert_eq!(app.world().resource::<Quits>().0, 2);
     Ok(())
 }

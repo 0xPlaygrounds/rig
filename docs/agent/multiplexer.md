@@ -23,7 +23,7 @@ The levels are a terminal multiplexer's. A **tab** is a top-level agent: one you
 
 ## Close an agent
 
-- Press **Ctrl+B x** or **F9**, or run `/agent close`, to close the agent on screen. It asks first: `y` closes it, `n` or Esc cancels. Use `/agent close 2` to address an agent directly, even in the background.
+- Press **Ctrl+B x** or **F9**, or run `/agent close`, to close the agent on screen. Nothing asks first. The orchestrator, agent 33, stays open. Use `/agent close 2` to address an agent directly, even in the background.
 - Say **“Close agent two.”** The operator calls `close_agent` with the explicit number. This is not `stop_turn`, `/quit` or deletion of the session.
 - A number identifies a top-level agent. Closing it retires the whole idle tree, including finished workers. If you are viewing a sub-agent, the agent it belongs to is the one closed, not just that sub-agent. `/agents --all` lists retained agents, not retired ones.
 - A refusal leaves the tree and focus intact. Resolve outstanding questions, send or clear drafts, and wait for pending work or explicitly stop it before retrying. Closing never implies permission to stop work. The last agent stays open.

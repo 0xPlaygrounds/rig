@@ -1,0 +1,30 @@
+# rig-voice is outside the workspace, so ci.yaml does not build it.
+name: Voice
+on:
+  pull_request:
+    paths:
+      - .github/workflows/voice.yaml
+      - plugins/rig-voice/**
+      - plugins/rig-tui/**
+      - plugins/rig-workspaces/**
+      - crates/rig-ecs/**
+      - crates/rig-harness/**
+      - test-support/rig-harness-test-support/**
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          alsa: "true"
+      - run: cargo test --manifest-path plugins/rig-voice/Cargo.toml --all-targets --no-fail-fast

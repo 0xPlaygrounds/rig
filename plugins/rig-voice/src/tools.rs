@@ -14,104 +14,6 @@ use rig_tui::{
 use serde_json::{Value, json};
 use std::borrow::Cow;
 
-/// The slash commands that end or replace the session, or change what rig
-/// is, each with the words a question about it would hold. Each needs the
-/// person's spoken yes.
-const GUARDED: [(&str, &[&str]); 5] = [
-    ("quit", QUIT_WORDS),
-    ("new", &["new"]),
-    ("resume", &["resume"]),
-    ("update", &["update"]),
-    ("logout", &["log out", "logout", "sign out"]),
-];
-const QUIT_WORDS: &[&str] = &["quit", "exit", "close", "leave"];
-
-/// What decides whether a guarded action has the person's yes. It goes
-/// ahead only after the person spoke in answer to a question about it:
-/// either rig refused the same call before, which tells the model to ask,
-/// or the model asked by itself in words that name the action.
-#[derive(Resource, Default)]
-pub struct Guard {
-    /// The action rig refused, and whether the person has spoken since.
-    pending: Option<String>,
-    spoke: bool,
-    /// What the model said since the person last spoke, and what it had
-    /// said just before they did, in lower case.
-    saying: String,
-    answered: String,
-}
-
-impl Guard {
-    /// The person said something.
-    pub fn heard(&mut self) {
-        self.spoke = self.pending.is_some();
-        self.answered = std::mem::take(&mut self.saying);
-    }
-
-    /// The model said something.
-    pub fn said(&mut self, text: &str) {
-        self.saying.push_str(&text.to_lowercase());
-        self.saying.push(' ');
-    }
-
-    /// Whether `action` may go ahead. Otherwise it now waits for the
-    /// person's answer.
-    fn allows(&mut self, action: &str, words: &[&str]) -> bool {
-        let refused_before = self.pending.as_deref() == Some(action) && self.spoke;
-        let asked = words.iter().any(|word| self.answered.contains(word));
-        if refused_before || asked {
-            *self = Self::default();
-            return true;
-        }
-        self.pending = Some(action.to_owned());
-        self.spoke = false;
-        false
-    }
-}
-
-/// Present only while the operator is dispatching a synchronous key batch.
-/// Check the actual command assembled in the editor, not just the last paste.
-#[derive(Resource, Default)]
-pub(super) struct VoiceInput(Option<String>);
-
-fn command_refusal(guard: &mut Guard, line: &str) -> Option<String> {
-    let command = line.split_whitespace().next()?;
-    let (_, words) = GUARDED.iter().find(|(name, _)| *name == command)?;
-    (!guard.allows(&format!("/{line}"), words)).then(|| refusal(&format!("/{command}")))
-}
-
-pub(super) fn guard_typed(
-    added: On<Add<Incoming>>,
-    active: Option<ResMut<VoiceInput>>,
-    guard: Option<ResMut<Guard>>,
-    mut messages: Query<(&Incoming, &mut Decision)>,
-) {
-    if let (Some(mut input), Some(mut guard)) = (active, guard)
-        && let Ok((message, mut decision)) = messages.get_mut(added.entity)
-        && let Some(line) = message.command()
-        && let Some(why) = command_refusal(&mut guard, line.trim())
-    {
-        decision.decide(Decider::plugin("rig-voice"), Outcome::custom("refused"));
-        input.0 = Some(why);
-    }
-}
-
-fn screen_input(world: &mut World, batch: InputBatch) -> Result<(), String> {
-    world.insert_resource(VoiceInput::default());
-    let result = dispatch_input(world, batch);
-    if let Some(VoiceInput(Some(why))) = world.remove_resource::<VoiceInput>() {
-        return Err(why);
-    }
-    result.map_err(str::to_owned)
-}
-
-fn refusal(what: &str) -> String {
-    format!(
-        "Not done: {what} ends or replaces the session, so it needs the person's spoken yes. Ask \
-        them now, in a few words. Only if they then clearly say yes, make this same call again."
-    )
-}
-
 pub fn definitions() -> Vec<ToolDefinition> {
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
         let schema = json!({"type": "object", "properties": properties, "required": required});
@@ -124,6 +26,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
     let text = |about: &str| json!({"type": "string", "description": about});
     let agent =
         json!({"type": "integer", "description": "Agent number, as in list_agents."});
+    let sub_agent = text("One of that agent's sub-agents instead, by name or id.");
     [
         tool("list_agents", "Show selected agent, last send_prompt recipient, work, sub-agents and questions.", json!({}), &[]),
         tool("new_agent", "Create without switching. Copy settings from agent 1 (or the oldest surviving agent), not the selection.", json!({
@@ -132,23 +35,26 @@ pub fn definitions() -> Vec<ToolDefinition> {
         tool("switch_agent", "Show and select this agent, keeping all work and this voice session.", json!({"agent": agent}), &["agent"]),
         tool("close_agent", "Close the explicitly requested idle agent and its sub-agents, keeping saved history. Never stop work or quit Rig to close one.", json!({"agent": agent}), &["agent"]),
         tool("rename_agent", "Give this agent a new name. Its number, work and history stay.", json!({"agent": agent, "name": text("The new name.")}), &["agent", "name"]),
-        tool("agent_status", "What this agent (default selected) is doing: task, tools, text, sub-agents and questions.", json!({"agent": agent}), &[]),
+        tool("agent_status", "What this agent (default selected) is doing: task, tools, text, sub-agents and questions.", json!({"agent": agent, "sub_agent": sub_agent}), &[]),
         tool(
             "stop_turn",
             "Only for an explicit request to stop this agent's work. Never for silence or a pause in conversation.",
-            json!({"agent": agent}),
+            json!({"agent": agent, "sub_agent": sub_agent}),
             &["agent"],
         ),
         tool(
             "send_prompt",
             "Send work to the intended agent. Reports the recipient and the selection separately.",
-            json!({"agent": agent, "text": text("The message.")}),
+            json!({"agent": agent, "sub_agent": sub_agent, "text": text("The message.")}),
             &["agent", "text"],
         ),
         tool(
             "run_command",
             "Run a requested Rig slash command. Quit, new, resume, update and logout require explicit requests, never goodbyes.",
-            json!({"line": text("The command line without its slash, such as `reload`, `plugins`, `model xai/grok-4`.")}),
+            json!({
+                "line": text("The command line without its slash, such as `reload`, `plugins`, `model xai/grok-4`."),
+                "agent": {"type": "integer", "description": "The agent it runs for, when it is for a certain one, such as `compact`."},
+            }),
             &["line"],
         ),
         tool("list_commands", "List every slash command rig has, each with its help.", json!({}), &[]),
@@ -157,6 +63,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
             "Read the session's conversation between the user and the coding agent: its latest messages, or those that mention a text. A long message is cut and says how many characters it has; read the rest of it with `message` and `from`.",
             json!({
                 "agent": agent,
+                "sub_agent": sub_agent,
                 "last": {"type": "integer", "description": "How many of the latest messages to read; 6 if left out."},
                 "search": text("Only messages that contain this text, whatever its case."),
                 "message": {"type": "integer", "description": "Read this one message, by the number in brackets a list shows, up to 6000 characters a call."},
@@ -338,9 +245,15 @@ pub fn conversation(world: &World, agent: Entity) -> Vec<(Cow<'static, str>, Str
     said.filter(|(_, text)| !text.trim().is_empty()).collect()
 }
 
-/// Resolve a number once, at the action boundary. Only screen tools use the
-/// shown entity itself, which may be a child.
+/// A call of the live voice model, which acts as the person.
 pub fn call(world: &mut World, name: &str, arguments: &Value) -> String {
+    call_by(world, None, name, arguments)
+}
+
+/// A call of the agent `by`, else of the person's voice. Resolve a number
+/// once, at the action boundary. Only screen tools use the shown entity
+/// itself, which may be a child.
+pub fn call_by(world: &mut World, by: Option<Entity>, name: &str, arguments: &Value) -> String {
     let number = match arguments.get("agent") {
         Some(value) => match value.as_u64().and_then(|n| usize::try_from(n).ok()) {
             Some(n) => Some(n),
@@ -367,7 +280,9 @@ pub fn call(world: &mut World, name: &str, arguments: &Value) -> String {
             };
             match roster::close(world, number) {
                 Ok(result) => {
-                    crate::plugin::switch_reported(world);
+                    if by.is_none() {
+                        crate::plugin::switch_reported(world);
+                    }
                     result
                 }
                 Err(why) => why,
@@ -382,12 +297,14 @@ pub fn call(world: &mut World, name: &str, arguments: &Value) -> String {
         }
         "switch_agent" => match roster::switch(world, number.unwrap_or_default()) {
             Ok(result) => {
-                crate::plugin::switch_reported(world);
+                if by.is_none() {
+                    crate::plugin::switch_reported(world);
+                }
                 result
             }
             Err(why) => why,
         },
-        "answer_question" => answer_question(world, arguments),
+        "answer_question" => answer_question(world, by, arguments),
         "send_prompt" | "stop_turn" | "read_conversation" | "agent_status" => {
             if name == "stop_turn" && number.is_none() {
                 return format!(
@@ -402,14 +319,29 @@ pub fn call(world: &mut World, name: &str, arguments: &Value) -> String {
                 Ok(agent) => agent,
                 Err(why) => return why,
             };
-            let who = roster::label(world, agent).unwrap_or_default();
+            let wanted = arguments.get("sub_agent").and_then(Value::as_str);
+            let agent = match wanted.map(str::trim).filter(|wanted| !wanted.is_empty()) {
+                Some(wanted) => match roster::sub_agent(world, agent, wanted) {
+                    Ok(agent) => agent,
+                    Err(why) => return why,
+                },
+                None => agent,
+            };
+            if by == Some(agent) && matches!(name, "send_prompt" | "stop_turn") {
+                return "That agent is you.".into();
+            }
+            let who = roster::who(world, agent);
             let result = if name == "send_prompt" {
                 let prompt = arguments
                     .get("text")
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .trim();
-                if let Err(why) = crate::multiplexer::send(world, agent, prompt) {
+                let sent = match by {
+                    Some(by) => crate::orchestrator::send(world, by, agent, prompt),
+                    None => crate::multiplexer::send(world, agent, prompt),
+                };
+                if let Err(why) = sent {
                     format!("Not sent to {who}: {why}.")
                 } else {
                     world.insert_resource(roster::LastSent(who.clone()));
@@ -423,14 +355,25 @@ pub fn call(world: &mut World, name: &str, arguments: &Value) -> String {
             } else {
                 format!("For {who}: {}", act(world, agent, name, arguments))
             };
-            with_selection(world, Some(agent), result)
+            with_selection(world, crate::multiplexer::root(world, agent), result)
         }
         _ => {
-            let Some(agent) = world.resource::<ShownAgent>().0 else {
+            let runs = name == "run_command";
+            let agent = match (number, by) {
+                (Some(_), _) if runs => match roster::resolve(world, number) {
+                    Ok(agent) => Some(agent),
+                    Err(why) => return why,
+                },
+                (None, Some(by)) if runs => Some(by),
+                _ => world.resource::<ShownAgent>().0,
+            };
+            let Some(agent) = agent else {
                 return "No agent is shown.".into();
             };
             let result = act(world, agent, name, arguments);
-            if matches!(name, "look" | "type_text" | "press_keys" | "run_command") {
+            if runs {
+                format!("{result} {}", roster::selection(world))
+            } else if matches!(name, "look" | "type_text" | "press_keys") {
                 format!("On screen. {} {result}", roster::selection(world))
             } else {
                 result
@@ -456,7 +399,7 @@ fn act(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> Strin
     };
     match name {
         "stop_turn" => {
-            if !crate::multiplexer::busy_roots(world).contains(&agent) {
+            if !crate::multiplexer::busy(world, agent) {
                 return "The agent was not working: there was nothing to stop.".to_owned();
             }
             world.trigger(StopTurn::new(agent));
@@ -466,9 +409,6 @@ fn act(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> Strin
             let line = text("line").trim().trim_start_matches('/').to_owned();
             if line.is_empty() {
                 return "No command line was given.".to_owned();
-            }
-            if let Some(why) = command_refusal(&mut world.resource_mut::<Guard>(), &line) {
-                return why;
             }
             let mut cursor = world.resource::<Messages<Notice>>().get_cursor_current();
             run_chosen(agent, line.clone()).apply(world);
@@ -549,7 +489,7 @@ fn act(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> Strin
                 text: value.to_owned(),
                 submit,
             };
-            match screen_input(world, batch) {
+            match dispatch_input(world, batch) {
                 Ok(()) => "Typed.".to_owned(),
                 Err(why) => format!("Input not completed: {why}"),
             }
@@ -565,13 +505,8 @@ fn act(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> Strin
                     Err(_) => unknown.push(name),
                 }
             }
-            // Ctrl+D on an empty input quits rig.
-            let quits = keys.iter().any(|press| *press == KeyPress::ctrl('d'));
-            if quits && !world.resource_mut::<Guard>().allows("ctrl+d", QUIT_WORDS) {
-                return refusal("Ctrl+D");
-            }
             let pressed = keys.len();
-            if let Err(why) = screen_input(world, InputBatch::Keys(keys)) {
+            if let Err(why) = dispatch_input(world, InputBatch::Keys(keys)) {
                 return format!("Input not completed: {why}");
             }
             match unknown.is_empty() {
@@ -587,7 +522,7 @@ fn act(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> Strin
     }
 }
 
-fn answer_question(world: &mut World, arguments: &Value) -> String {
+fn answer_question(world: &mut World, by: Option<Entity>, arguments: &Value) -> String {
     let open = roster::questions(world);
     let question = match arguments.get("question") {
         Some(value) => open.iter().find(|q| Some(q.id.as_str()) == value.as_str()),
@@ -604,7 +539,11 @@ fn answer_question(world: &mut World, arguments: &Value) -> String {
             choices.join("\n")
         );
     };
-    let result = decide(world, q.entity, arguments);
+    let decider = match by {
+        Some(_) => Decider::plugin(crate::orchestrator::NAME),
+        None => Decider::Person,
+    };
+    let result = decide(world, q.entity, decider, arguments);
     with_selection(
         world,
         q.root,
@@ -612,7 +551,7 @@ fn answer_question(world: &mut World, arguments: &Value) -> String {
     )
 }
 
-fn decide(world: &mut World, entity: Entity, arguments: &Value) -> String {
+fn decide(world: &mut World, entity: Entity, by: Decider, arguments: &Value) -> String {
     let Some(ask) = world.get::<Ask>(entity) else {
         return "The question closed.".into();
     };
@@ -651,7 +590,7 @@ fn decide(world: &mut World, entity: Entity, arguments: &Value) -> String {
     }
     let decided = world
         .get_mut::<Decision>(entity)
-        .is_some_and(|mut decision| decision.decide(Decider::Person, answer.outcome()));
+        .is_some_and(|mut decision| decision.decide(by, answer.outcome()));
     match decided {
         true => "Answered.".to_owned(),
         false => "The question was already answered.".to_owned(),

@@ -19,7 +19,7 @@ use serde_json::Value;
 use crate::engine::{self, Config, Down, Handle, Provider, Source, Up};
 use crate::log::{self, Kind, PanelState, VoiceLog};
 use crate::roster::{self, Seats};
-use crate::tools::{self, Guard};
+use crate::tools;
 use crate::trace::{self, Trace};
 
 /// Voice control of rig through a live model: `[voice]` in settings.toml.
@@ -223,10 +223,9 @@ impl Plugin for VoicePlugin {
     fn build(&self, app: &mut App) {
         app.add_setting::<VoiceSettings>("voice")
             .register_type::<VoiceWanted>()
-            .register_type::<VoiceTuning>()
-            .add_observer(tools::guard_typed);
-        if !app.is_plugin_added::<crate::MultiplexerPlugin>() {
-            app.add_plugins(crate::MultiplexerPlugin);
+            .register_type::<VoiceTuning>();
+        if !app.is_plugin_added::<crate::OrchestratorPlugin>() {
+            app.add_plugins(crate::OrchestratorPlugin);
         }
     }
 
@@ -261,7 +260,6 @@ impl Plugin for VoicePlugin {
             .init_resource::<Live>()
             .init_resource::<VoiceLog>()
             .init_resource::<PanelState>()
-            .init_resource::<Guard>()
             .init_resource::<AppStatus>()
             .add_status_part(&ITEM, "Voice: the microphone")
             .add_command(
@@ -511,7 +509,6 @@ fn pump(world: &mut World) {
                     .resource::<Live>()
                     .trace
                     .record("heard", serde_json::json!({"text": text}));
-                world.resource_mut::<Guard>().heard();
                 world.resource_mut::<VoiceLog>().push(Kind::Heard, text);
             }
             Up::Said(text) => {
@@ -519,7 +516,6 @@ fn pump(world: &mut World) {
                     .resource::<Live>()
                     .trace
                     .record("said", serde_json::json!({"text": text}));
-                world.resource_mut::<Guard>().said(&text);
                 world.resource_mut::<VoiceLog>().push(Kind::Said, text);
             }
             Up::ClaimCheck(text) => {
@@ -831,8 +827,7 @@ fn instructions(more: Option<&str>, briefing: &str) -> String {
         “cancel that” or “stop agent two”. Never quit to stop work.\n\
         - Use run_command for Rig slash commands; list_commands if unsure. Quit, new session, \
         resume, update or logout ONLY if explicitly requested about Rig itself. Goodbyes, \
-        “checking out” and “I'm done” are not requests. If Rig asks for spoken confirmation, \
-        ask briefly; repeat the call only after a clear yes.\n\
+        “checking out” and “I'm done” are not requests.\n\
         - After send_prompt do not wait, look or try again: you are told when the agent's turn \
         ends. If something fails, say so and stop; never reload, retry or change settings on \
         your own.\n\

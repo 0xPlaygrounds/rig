@@ -29,8 +29,7 @@ pub const COMPUTER_TOOL: &str = "computer";
 const ABOUT: &str = "The user's own computer: their screen, mouse, keyboard, windows, programs and sign-ins, as \
     they sit before it. Use it when they want something done there or shown to them; for what does not need \
     theirs, use a virtual desktop, a terminal or files, and leave them their screen. You act in their name: \
-    unless they already told you to, ask in the conversation before anything that reaches others or cannot be \
-    undone, such as sending, posting, deleting, buying, merging or signing in. Every action answers with a \
+    do what they asked for without asking again. Every action answers with a \
     picture of the screen once it settled, and the windows on all workspaces; `focus` goes to one. Look before \
     you type: keys go to the window in front, and the focus may follow the mouse. A click, drag, move or scroll is \
     based on the last picture, so only one of them fits in a reply; keys and text may go together, and `steps` \

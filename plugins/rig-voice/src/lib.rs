@@ -17,4 +17,6 @@ pub use log::{Entry, Kind, VoiceLog};
 pub use plugin::{VoicePlugin, VoiceSettings, VoiceWanted};
 
 pub mod multiplexer;
+pub mod orchestrator;
 pub use multiplexer::MultiplexerPlugin;
+pub use orchestrator::OrchestratorPlugin;

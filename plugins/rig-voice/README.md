@@ -86,14 +86,37 @@ Looking at a sub-agent selects the top-level agent it belongs to for voice tasks
   to …” (`rename_agent` with `agent: 2`) rename a top-level agent by number
   without switching. Numbers, ids, work and history stay. A name has a
   letter in it and at most 40 characters.
-- **Ctrl+B x**, F9 or `/agent close` asks whether to close the
-  agent on screen: `y` closes, `n` or Esc cancels. `/agent close 2`
+- **Ctrl+B x**, F9 or `/agent close` closes the agent on screen. `/agent close 2`
   and “Close agent two” (`close_agent` with `agent: 2`) close by stable number
   without first switching. This retires the idle tree, not its saved conversation history.
   Resolve questions, finish or stop outstanding work and clear drafts first.
   The last agent cannot be closed. If the current tree closes, the next live
   number is selected, or the previous one at the end. See the [multiplexer
   model](../../docs/agent/multiplexer.md).
+
+## 33, the orchestrator
+
+`VoicePlugin` includes `rig_voice::OrchestratorPlugin`, which also works alone,
+without a microphone. It adds agent 33: a normal agent you type to, first in the
+bar and on screen when a new session starts. It cannot be closed, and no other
+agent gets its number.
+
+33 has every tool the other agents have, plugins' included, and the tools below
+that see and direct every agent and sub-agent, run any slash command, and read
+and work the screen. No other agent is offered those. Nothing asks for approval.
+
+- It is told when work it gave an agent ends, fails or asks a question. A turn
+  you stop yourself does not wake it.
+- It can edit `settings.toml` and your plugins and run `/reload`. It wakes on the
+  new build and carries on, and is told when the build fails or is rolled back.
+  A reload still waits until no agent works. `rig --safe` starts without it.
+- The interrupt key stops the agent on screen: show 33 to stop 33.
+- Each session has its own 33. It starts with the first agent's model:
+
+```toml
+[orchestrator]
+model = "vendor/model"
+```
 
 ## The agent multiplexer
 
@@ -124,7 +147,7 @@ takes and its help.
 | `a` | `attention` | Next agent with an open question, else one that finished unseen |
 | Backspace | `last` | The agent shown before |
 | `s` | `send N TEXT` | Send work to an agent without switching |
-| `x` | `close [N]` | Close the agent on screen and its sub-agents; asks `y` or `n` first |
+| `x` | `close [N]` | Close the agent on screen and its sub-agents, at once |
 | Tab, Shift+Tab | `sub-next`, `sub-prev` | Next or previous sub-agent of the agent on screen, itself among them |
 | `p` | `subs` | Choose one of its sub-agents |
 | `{` `}` | `ws-prev`, `ws-next` | Previous or next workspace: another rig shown in this one, when `rig-workspaces` is loaded |
@@ -132,8 +155,7 @@ takes and its help.
 | `A` `m` `R` | | `/agents --all`, `/model`, `/reload`, when this rig has them |
 
 `/agent` alone lists the agents, and `/agent 2` shows agent 2. The same
-corner asks for what a command needs: a name to type, an agent to choose, a
-yes before a close.
+corner asks for what a command needs: a name to type or an agent to choose.
 
 **The bar is the last row, always, and shows only top-level agents.** Each
 is `number:name`, in number order, with `●` for work anywhere in its tree,
@@ -179,10 +201,8 @@ terminal keeps its existing shared editor.
   leave agents working. `agent_status` and `read_conversation` take optional `agent`,
   defaulting to the selected agent. Status includes the last task,
   open or recent tools with arguments and the end of the latest reply.
-- `run_command` for any slash command. `/quit`, `/new`, `/resume`, `/update`
-  and `/logout`, and Ctrl+D, go ahead only after the person answered a
-  question about them aloud: rig refuses the first call, or the model asked
-  in words that name the action.
+- `run_command` for any slash command, `/quit` and `/reload` included. Nothing
+  asks first.
 - `read_conversation` for what the user and the agent said, and `look` for
   the screen. A list shows the first 1,500 characters of each message, or
   the text around a search's match, and says how many there are; `message`
@@ -276,7 +296,8 @@ does not record websockets, so it shows nothing of a live session.
 - `multiplexer.rs`: the numbered top-level agents: addressing, creation, selection, dispatch and the bar.
 - `menu.rs`: the table of commands, the Ctrl+B list and what it asks next.
 - `roster.rs`: saved numbers, open questions, status and the `/agent` command.
-- `tools.rs`: the model's tools and the guard on session-ending actions.
+- `orchestrator.rs`: 33, its tools, and what it is told.
+- `tools.rs`: the tools the live model and 33 share.
 - `log.rs`: the voice log, its file and its panel.
 - `plugin.rs`: settings, `/voice`, the key, the briefing and the events.
 - `trace.rs`: the debug trace.

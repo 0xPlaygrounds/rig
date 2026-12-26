@@ -2,7 +2,7 @@
 //! them and the keys that move between them. A sub-agent belongs to the
 //! agent that started it and is never in the bar. No microphone or model
 //! connection is required.
-use crate::roster::Seats;
+use crate::roster::{ORCHESTRATOR_SEAT, Seats};
 use rig_harness::prelude::*;
 use rig_harness::rig_ecs::session_log::SessionLog;
 use rig_harness::rig_ecs::spawn::spawn;
@@ -71,7 +71,10 @@ pub fn create(
     name: &str,
     model: &str,
 ) -> Result<Entity, String> {
-    let Some((_, main)) = roots(world).first().copied() else {
+    // The orchestrator's settings are its own, unless it is the only agent.
+    let live = roots(world);
+    let main = live.iter().find(|(number, _)| *number != ORCHESTRATOR_SEAT);
+    let Some(&(_, main)) = main.or(live.first()) else {
         return Err("No agent to copy.".into());
     };
     let dir = if directory.is_empty() {
@@ -102,8 +105,13 @@ pub fn create(
     if !name.is_empty() {
         world.entity_mut(agent).insert(AgentTitle(name.into()));
     }
-    // Initial components and saved resources alone don't start an unused
-    // log. Record creation even on empty roots, without a model message.
+    keep_unused(world);
+    Ok(agent)
+}
+
+/// Initial components and saved resources alone don't start an unused log.
+/// Record creation even on empty roots, without a model message.
+pub(crate) fn keep_unused(world: &mut World) {
     for (_, entity) in roots(world) {
         if let Some(mut log) = world.get_mut::<Conversation>(entity)
             && log.messages().is_empty()
@@ -116,7 +124,6 @@ pub fn create(
             ));
         }
     }
-    Ok(agent)
 }
 
 /// The longest name an agent can be given.
@@ -299,17 +306,16 @@ pub fn cycle_sub(world: &mut World, forward: bool) -> Result<Entity, String> {
 /// Retire an idle numbered root, including its completed descendants. The
 /// address remains reserved; history stays in the session's agent logs.
 pub fn close(world: &mut World, number: usize) -> Result<(), String> {
+    if number == ORCHESTRATOR_SEAT {
+        return Err("The orchestrator stays open.".into());
+    }
     let live = roots(world);
-    let agent = live
-        .iter()
-        .find(|(n, _)| *n == number)
-        .map(|(_, e)| *e)
-        .ok_or_else(|| crate::roster::unknown(world, number))?;
-    let Some(&(next, _)) = live
-        .iter()
-        .find(|(n, _)| *n > number)
-        .or_else(|| live.iter().rev().find(|(n, _)| *n < number))
-    else {
+    let at = live.iter().position(|(n, _)| *n == number);
+    let at = at.ok_or_else(|| crate::roster::unknown(world, number))?;
+    let agent = live.get(at).map(|(_, agent)| *agent);
+    let agent = agent.ok_or_else(|| crate::roster::unknown(world, number))?;
+    let left = at.checked_sub(1).and_then(|at| live.get(at));
+    let Some(&(next, _)) = live.get(at + 1).or(left) else {
         return Err(
             "Cannot close the last agent. Create another agent first, or use /quit to leave Rig."
                 .into(),
@@ -368,10 +374,21 @@ pub fn close(world: &mut World, number: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Send literal work without changing the view or interpreting slash commands.
+/// Send the person's literal work without changing the view or interpreting
+/// slash commands.
 pub fn send(world: &mut World, agent: Entity, text: &str) -> Result<(), &'static str> {
-    if root(world, agent) != Some(agent) {
-        return Err("not a top-level agent");
+    send_by(world, agent, text, Author::user())
+}
+
+/// Send `author`'s literal work, as [`send`] does the person's.
+pub(crate) fn send_by(
+    world: &mut World,
+    agent: Entity,
+    text: &str,
+    author: Author,
+) -> Result<(), &'static str> {
+    if world.get::<Agent>(agent).is_none() {
+        return Err("that agent is gone");
     }
     if text.trim().is_empty() {
         return Err("no text was given");
@@ -384,7 +401,8 @@ pub fn send(world: &mut World, agent: Entity, text: &str) -> Result<(), &'static
     }) {
         return Err("answer the open question with answer_question first");
     }
-    world.trigger(Deliver::new(agent, text, DeliveryMode::Steer).literal());
+    let work = Deliver::new(agent, text, DeliveryMode::Steer);
+    world.trigger(work.with_author(author).literal());
     Ok(())
 }
 
@@ -519,6 +537,13 @@ pub(crate) fn busy_roots(world: &mut World) -> std::collections::HashSet<Entity>
         .chain(drains.iter(world).filter_map(Draining::agent))
         .filter_map(|agent| root(world, agent))
         .collect()
+}
+
+/// Whether `agent` or one below it works. A cancelled handler that still
+/// drains counts for a top-level agent.
+pub(crate) fn busy(world: &mut World, agent: Entity) -> bool {
+    let works = |a: &Entity| world.get::<ActiveTurn>(*a).is_some() || background(world, *a);
+    tree(world, agent).iter().any(works) || busy_roots(world).contains(&agent)
 }
 
 /// One entry of the bar: a top-level agent.
