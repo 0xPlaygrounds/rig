@@ -43,7 +43,8 @@ App::new().add_plugins(rig_plugins::mcp_client::McpPlugin);
    to the list of its `compile_error!`.
 4. Give it a line in `built_in_plugins!` (`crates/rig-harness-protocol/src/config.rs`),
    whose name and branch then stay for good, and list it in `settings_names.txt` beside it.
-   When the name is not the type's path, the plugin's `Plugin::name` returns it.
+   When the name is not the type's path, the line says where the type is.
+   Leave `Plugin::name` alone: `App::is_plugin_added` would not find the plugin.
 5. Add its feature to `test-support/rig-defaults-test-support/Cargo.toml`.
 
 CI builds each feature alone (`guard-each-feature`), checks that a feature

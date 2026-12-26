@@ -463,11 +463,6 @@ impl Linear {
 }
 
 impl Plugin for LinearPlugin {
-    /// Its name in `settings.toml`.
-    fn name(&self) -> &str {
-        "rig_linear::LinearPlugin"
-    }
-
     fn build(&self, app: &mut App) {
         app.add_flag(
             Flag::new(

@@ -51,11 +51,6 @@ pub struct TrafficSettings {
 struct Traffic(Arc<OnceLock<TrafficLog>>);
 
 impl Plugin for TrafficPlugin {
-    /// Its name in `settings.toml`.
-    fn name(&self) -> &str {
-        "rig_traffic::TrafficPlugin"
-    }
-
     fn build(&self, app: &mut App) {
         app.add_flag(Flag::new(
             FLAG,

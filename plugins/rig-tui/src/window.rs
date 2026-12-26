@@ -94,10 +94,6 @@ enum WindowSystems {
 pub(crate) struct Selected;
 
 impl Plugin for WindowPlugin {
-    fn name(&self) -> &str {
-        "rig_tui::WindowPlugin"
-    }
-
     fn build(&self, app: &mut App) {
         app.add_front(
             Front::new(crate::FRONT)

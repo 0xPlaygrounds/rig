@@ -87,7 +87,8 @@ macro_rules! stages_ordered_test {
 /// );
 /// ```
 pub fn assert_stages_ordered_replacing<R: Plugin, M>(plugins: impl Plugins<M>) {
-    let replaced = std::any::type_name::<R>();
+    let path = std::any::type_name::<R>();
+    let replaced = rig_harness::harness_protocol::config::settings_name(path);
     let app = assert_ordered(replaced, plugins);
     assert!(
         !app.is_plugin_added::<R>(),

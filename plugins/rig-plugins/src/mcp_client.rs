@@ -79,11 +79,6 @@ const MAX_RETRY: Duration = Duration::from_secs(60);
 pub struct McpPlugin;
 
 impl Plugin for McpPlugin {
-    /// Its name in `settings.toml`.
-    fn name(&self) -> &str {
-        "rig_mcp_client::McpPlugin"
-    }
-
     fn build(&self, app: &mut App) {
         app.ensure_plugin(McpCorePlugin);
         app.insert_resource(Files);

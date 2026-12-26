@@ -34,11 +34,6 @@ const FILE: &str = "mcp/approvals.json";
 pub struct McpApprovalPlugin;
 
 impl Plugin for McpApprovalPlugin {
-    /// Its name in `settings.toml`.
-    fn name(&self) -> &str {
-        "rig_mcp_client::approval::McpApprovalPlugin"
-    }
-
     fn build(&self, _app: &mut App) {}
 
     /// Asks once every plugin is built, so [`McpPlugin`] may be added after.

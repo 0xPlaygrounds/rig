@@ -64,11 +64,6 @@ const DESCRIPTION: &str = "Wait for facts of files without the user: after your 
 pub struct WatchPlugin;
 
 impl Plugin for WatchPlugin {
-    /// Its name in `settings.toml`.
-    fn name(&self) -> &str {
-        "rig_watch::WatchPlugin"
-    }
-
     fn build(&self, app: &mut App) {
         // Arming reads no file, and the looks come later, so the call waits
         // for no other, such as a build left running in the background.

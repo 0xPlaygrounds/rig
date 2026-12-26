@@ -72,7 +72,7 @@ pub mod title;
 mod transcript;
 mod view;
 #[cfg(feature = "window")]
-mod window;
+pub mod window;
 pub use rig_markdown::wrap;
 #[cfg(feature = "window")]
 pub use window::WindowPlugin;

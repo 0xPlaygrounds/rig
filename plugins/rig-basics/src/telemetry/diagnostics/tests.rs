@@ -85,7 +85,8 @@ fn a_warning_names_the_plugin_of_the_innermost_module() {
         ("rig_basics::traffic", Some("rig_traffic::TrafficPlugin")),
         ("rig_basics", Some("rig_basics::BasicCommandsPlugin")),
         ("rig_tui::fold", Some("rig_fold::FoldPlugin")),
-        ("rig_tui::view", None),
+        ("rig_tui::view", Some("rig_tui::TuiPlugin")),
+        ("rig_tui::window", Some("rig_tui::WindowPlugin")),
         (
             "rig_plugins::linear::send",
             Some("rig_linear::LinearPlugin"),

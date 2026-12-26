@@ -164,7 +164,8 @@ fn answered(
 
 /// Each plugin of the default list, enabled or not, is named by the path
 /// its entry gives, so the name `/plugins` and inspect show is the one
-/// `rig plugin disable` takes.
+/// `rig plugin disable` takes. Added again, each is found by its type
+/// (`App::is_plugin_added`), as other plugins look for it, and not added.
 #[test]
 fn each_listed_plugin_is_named_by_its_entry() {
     let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("named-by-entry");
@@ -177,6 +178,7 @@ fn each_listed_plugin_is_named_by_its_entry() {
         .add_plugins((HeadlessPlugins, RigHarnessPlugins));
     for (_, add) in DEFAULTS.iter().chain(OPTIONAL) {
         add(&mut app);
+        add(&mut app);
     }
     // The session plugin sends panics to the session's log.
     drop(std::panic::take_hook());
@@ -188,7 +190,7 @@ fn each_listed_plugin_is_named_by_its_entry() {
         .collect();
     let unnamed: Vec<&str> = (DEFAULTS.iter().chain(OPTIONAL))
         .map(|(path, _)| *path)
-        .filter(|path| !names.iter().any(|name| name == path))
+        .filter(|path| names.iter().filter(|name| name == path).count() != 1)
         .collect();
     assert!(unnamed.is_empty(), "{unnamed:?} run as {names:?}");
 }

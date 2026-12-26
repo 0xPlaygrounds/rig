@@ -34,12 +34,13 @@ use toml_edit::{Array, DocumentMut, Item, TableLike, Value};
 pub struct BuiltIn {
     /// Its name in `settings.toml`, such as `rig_tui::TuiPlugin`. People
     /// have it in their files, so it stays when the plugin moves; the
-    /// running plugin's `Plugin::name` is the same.
+    /// running plugin's entity has it as its `Name` ([`settings_name`]).
     pub plugin: &'static str,
     /// The branch of the plugin tree it is in, such as `rig-tui`, which
     /// `off` takes; it stays as the name does.
     pub krate: &'static str,
-    /// Its type's path in Rust, [`BuiltIn::plugin`] unless it moved.
+    /// Its type's path in Rust, through the module that defines it, as
+    /// `std::any::type_name` has it: [`BuiltIn::plugin`] unless it moved.
     pub path: &'static str,
     /// The Cargo package it is built from, [`BuiltIn::krate`] unless it
     /// moved.
@@ -240,7 +241,7 @@ interactive terminal.";
                 "The terminal view, the front of a run on an interactive terminal. Without it the \
 agent answers -p or what is piped in, and says so when started on a terminal.";
             off rig_tui::WindowPlugin
-                = rig_tui::WindowPlugin in "rig-tui" ["window"],
+                = rig_tui::window::WindowPlugin in "rig-tui" ["window"],
                 "rig-tui", "Window view", ["linux"], None,
                 "The terminal view in a window of its own: the same screen, keys and plugins. \
 With it, `rig` on a terminal of a graphical desktop opens the window, `rig --window` \
@@ -383,6 +384,16 @@ built_in_plugins!(built_in_table);
 /// The built-in plugin `plugin` names.
 pub fn built_in(plugin: &str) -> Option<&'static BuiltIn> {
     BUILT_IN.iter().find(|built_in| built_in.plugin == plugin)
+}
+
+/// What `settings.toml` calls the plugin whose type's path is `path`: the
+/// name in [`BUILT_IN`] of one of rig's own, else the path. A plugin does not
+/// override Bevy's `Plugin::name` for it, which would hide the plugin from
+/// `App::is_plugin_added`.
+pub fn settings_name(path: &str) -> &str {
+    (BUILT_IN.iter())
+        .find(|built_in| built_in.path == path)
+        .map_or(path, |built_in| built_in.plugin)
 }
 
 /// What goes when the plugin `plugin` is left out, if its absence takes

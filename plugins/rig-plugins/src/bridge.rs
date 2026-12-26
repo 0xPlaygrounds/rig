@@ -100,11 +100,6 @@ mod plugin {
     }
 
     impl Plugin for BridgePlugin {
-        /// Its name in `settings.toml`.
-        fn name(&self) -> &str {
-            "rig_bridge::BridgePlugin"
-        }
-
         fn build(&self, app: &mut App) {
             app.add_setting::<BridgeSettings>("bridge");
         }

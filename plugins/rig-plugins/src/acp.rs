@@ -51,11 +51,6 @@ impl LineLimit {
 pub struct AcpPlugin;
 
 impl Plugin for AcpPlugin {
-    /// Its name in `settings.toml`.
-    fn name(&self) -> &str {
-        "rig_acp::AcpPlugin"
-    }
-
     fn build(&self, app: &mut App) {
         app.ensure_plugin(McpCorePlugin);
         app.ensure_plugin(RunPlugin);

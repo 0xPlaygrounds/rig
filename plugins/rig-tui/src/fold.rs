@@ -114,11 +114,6 @@ impl Unfolded {
 struct FoldKey;
 
 impl Plugin for FoldPlugin {
-    /// Its name in `settings.toml`.
-    fn name(&self) -> &str {
-        "rig_fold::FoldPlugin"
-    }
-
     /// Reads `[fold]`, which settings allow only in `build`.
     fn build(&self, app: &mut App) {
         app.add_setting::<FoldSettings>("fold");

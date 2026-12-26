@@ -46,11 +46,6 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub struct HiddenDesktopWaylandPlugin;
 
 impl rig_harness::prelude::Plugin for HiddenDesktopWaylandPlugin {
-    /// Its name in `settings.toml`.
-    fn name(&self) -> &str {
-        "rig_hidden_desktop_wayland::HiddenDesktopWaylandPlugin"
-    }
-
     fn build(&self, app: &mut rig_harness::prelude::App) {
         #[cfg(target_os = "linux")]
         plugin::build(app);
