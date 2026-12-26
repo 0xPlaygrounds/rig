@@ -95,10 +95,13 @@ pub(super) enum Features {
     Default(BTreeSet<String>),
 }
 
-/// A package-wide change, or just the modules selected by the named features.
-pub(super) type Changes = BTreeMap<usize, Features>;
-
-pub(super) fn sees_change(live: &BTreeMap<usize, BTreeSet<String>>, changed: &Changes) -> bool {
+/// Whether a build of `live`, packages with their enabled features, compiles
+/// a changed package. `changed` holds all of a package, or only the modules
+/// of the features it names.
+pub(super) fn sees_change(
+    live: &BTreeMap<usize, BTreeSet<String>>,
+    changed: &BTreeMap<usize, Features>,
+) -> bool {
     live.iter().any(|(p, enabled)| match changed.get(p) {
         Some(Features::All) => true,
         Some(Features::Default(modules)) => !enabled.is_disjoint(modules),
@@ -290,7 +293,7 @@ impl Graph {
 
     /// Every package whose own code (all features, no tests) compiles one of
     /// `changed`: the packages a change can break.
-    pub(super) fn dependents(&self, changed: &Changes) -> BTreeSet<usize> {
+    pub(super) fn dependents(&self, changed: &BTreeMap<usize, Features>) -> BTreeSet<usize> {
         (0..self.packages.len())
             .filter(|&p| sees_change(&self.resolve(p, &Features::All, false), changed))
             .collect()
@@ -304,7 +307,7 @@ impl Graph {
     pub(super) fn observing(
         &self,
         package: usize,
-        changed: &Changes,
+        changed: &BTreeMap<usize, Features>,
         dependents: &BTreeSet<usize>,
     ) -> Option<Features> {
         if let Some(features) = changed.get(&package) {

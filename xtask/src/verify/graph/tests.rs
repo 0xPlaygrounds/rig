@@ -60,7 +60,7 @@ fn graph() -> Graph {
 
 fn observers(changed: &[&str]) -> BTreeMap<String, Features> {
     let g = graph();
-    let changed: Changes = changed
+    let changed: BTreeMap<usize, Features> = changed
         .iter()
         .filter_map(|n| g.index(n).map(|p| (p, Features::All)))
         .collect();
@@ -103,7 +103,7 @@ fn a_module_change_only_reaches_consumers_that_enable_it() {
     let graph = Graph::from_metadata(&metadata);
     assert!(graph.is_ok());
     if let Ok(g) = graph {
-        let changed = Changes::from([(0, with(&["one"]))]);
+        let changed = BTreeMap::from([(0, with(&["one"]))]);
         let dependents = g.dependents(&changed);
         assert_eq!(dependents, BTreeSet::from([0, 1, 3]));
         assert_eq!(g.observing(1, &changed, &dependents), Some(with(&[])));

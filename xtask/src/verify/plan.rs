@@ -13,7 +13,7 @@
 use super::{
     Error,
     checks::{Check, EACH_FEATURE},
-    graph::{Changes, Features, Graph, sees_change},
+    graph::{Features, Graph, sees_change},
     invalid,
 };
 mod lockfile;
@@ -306,7 +306,8 @@ pub(crate) fn plan(
             changed.insert(owner);
         }
     }
-    let mut changes: Changes = changed.iter().map(|&p| (p, Features::All)).collect();
+    let mut changes: BTreeMap<usize, Features> =
+        changed.iter().map(|&p| (p, Features::All)).collect();
     // A shared input, manifest or dependency change overrides a module selection.
     if !modules.is_empty()
         && let Some(stores) = graph.index("rig-stores")
