@@ -25,8 +25,8 @@ use bevy::render::RenderPlugin;
 use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 use bevy::ui::{BackgroundColor, Node, PositionType, UiTargetCamera, px};
 use bevy::window::{
-    CompositeAlphaMode, CursorOptions, ExitCondition, PresentMode, PrimaryWindow, Window,
-    WindowEvent, WindowPosition, WindowRef,
+    CompositeAlphaMode, CursorOptions, ExitCondition, Monitor, OnMonitor, PresentMode,
+    PrimaryWindow, Window, WindowEvent, WindowPosition, WindowRef,
 };
 use rig_harness::harness_protocol::Invocation;
 use rig_harness::prelude::*;
@@ -187,6 +187,8 @@ impl Plugin for Stand {
             .add_systems(
                 Last,
                 move |her: Query<(), (With<FoxWindow>, Added<bevy::window::RawHandleWrapper>)>,
+                      on: Query<&OnMonitor, With<FoxWindow>>,
+                      monitors: Query<&Monitor>,
                       mut placed: Local<usize>,
                       mut log: ResMut<Log>| {
                     // The second frame after is the first with a picture.
@@ -196,6 +198,15 @@ impl Plugin for Stand {
                         *placed += 1;
                         if *placed == 4 {
                             *placed = 0;
+                            let on = on.iter().next();
+                            let on = on.and_then(|on| monitors.get(on.0).ok());
+                            let on = on.map(|on| {
+                                let size = on.physical_size();
+                                let name = on.name.as_deref().unwrap_or_default();
+                                let at = on.physical_position;
+                                format!("{name} {size} at {at} by {}", on.scale_factor)
+                            });
+                            log.say(format!("on {}", on.unwrap_or_default()));
                             log.say(format!("placed {}", so_far(begun)));
                         }
                     }
@@ -373,7 +384,12 @@ fn hear(
                 let at = window.cursor_position().unwrap_or_default();
                 let down = button.state.is_pressed();
                 let way = if down { "down" } else { "up" };
-                log.say(format!("{way} {:?} {:.0},{:.0}", button.button, at.x, at.y));
+                let of = button.button;
+                let all = mouse.0.unwrap_or_default();
+                log.say(format!(
+                    "{way} {of:?} {:.0},{:.0} of all {:.0},{:.0}",
+                    at.x, at.y, all.x, all.y
+                ));
                 if down {
                     let WindowPosition::At(place) = window.position else {
                         continue;

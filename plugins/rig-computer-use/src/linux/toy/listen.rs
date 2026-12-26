@@ -371,7 +371,7 @@ impl Listener {
     /// The keys go elsewhere.
     fn blur(&mut self) {
         self.again = None;
-        self.up(|..| true);
+        self.up(|_, _| true);
         if std::mem::take(&mut self.focused) {
             self.say(Told::Focused(false));
         }
