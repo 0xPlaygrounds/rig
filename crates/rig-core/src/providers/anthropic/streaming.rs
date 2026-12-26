@@ -250,15 +250,11 @@ fn citation_of(citation: &Value) -> Option<WireCitation> {
         _ => return None,
     };
     let mut source = Source::new(location);
-    if let Some(title) = citation
+    source.title = citation
         .str("document_title")
         .or_else(|| citation.str("title"))
-    {
-        source = source.title(title);
-    }
-    if let Some(cited) = citation.str("cited_text") {
-        source = source.cited_text(cited);
-    }
+        .map(str::to_owned);
+    source.cited_text = citation.str("cited_text").map(str::to_owned);
     Some(WireCitation::new(None, vec![source]))
 }
 

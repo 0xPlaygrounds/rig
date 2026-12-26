@@ -435,9 +435,7 @@ fn annotation_citation(annotation: &Value) -> Option<WireCitation> {
         _ => return None,
     };
     let mut source = Source::new(location);
-    if let Some(title) = title {
-        source = source.title(title);
-    }
+    source.title = title;
     // Proto3 JSON leaves out a zero start.
     let span = annotation.u64("end_index").map(|end| {
         WireSpan::new(

@@ -431,15 +431,14 @@ fn citation_of(citation: &Value) -> Option<WireCitation> {
             let id = source.str("id")?.to_owned();
             match source.str("type") {
                 Some("document") => {
-                    let cited = Source::new(SourceLocation::Document {
+                    let mut cited = Source::new(SourceLocation::Document {
                         index: None,
                         id: Some(id),
                         within: None,
                     });
-                    Some(match source.at("/document/title").and_then(Value::as_str) {
-                        Some(title) => cited.title(title),
-                        None => cited,
-                    })
+                    let title = source.at("/document/title").and_then(Value::as_str);
+                    cited.title = title.map(str::to_owned);
+                    Some(cited)
                 }
                 Some("tool") => Some(Source::new(SourceLocation::ToolOutput { id })),
                 _ => None,

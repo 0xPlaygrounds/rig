@@ -396,11 +396,9 @@ fn source_of(annotation: &Value) -> Option<Source> {
         },
         _ => return None,
     };
-    let source = Source::new(location);
-    Some(match text("title") {
-        Some(title) => source.title(title),
-        None => source,
-    })
+    let mut source = Source::new(location);
+    source.title = text("title");
+    Some(source)
 }
 
 /// The OpenAI Responses wire's decoder: one state machine for the SSE
