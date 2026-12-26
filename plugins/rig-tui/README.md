@@ -24,7 +24,9 @@ then run `rig --window` or `rig --terminal`. The two use the same session
 home, `TuiKeys` schedule, panel layout and frame composition. Bindings and
 panels need no window-specific code. The window draws in JetBrains Mono,
 which it carries, with the system's fonts for what that lacks. Ctrl+Shift+V or Shift+Insert pastes
-text in the window. Ctrl+V keeps its image binding on both backends.
+text in the window. Ctrl+V keeps its image binding on both backends. On a
+Mac Cmd+V pastes too, and Option types characters instead of being Alt, but
+with the arrows, Enter, Backspace and Delete.
 `TerminalWrite` sends terminal escape
 sequences only to a terminal. A window started without a terminal cannot
 supply one to an interactive `RunInTerminal` program.
