@@ -125,7 +125,6 @@ mod mac {
             resizable: false,
             has_shadow: false,
             focused: false,
-            ime_enabled: true,
             ..Default::default()
         };
         let window = commands
@@ -174,7 +173,7 @@ mod mac {
         mut shown: ResMut<Shown>,
         own: Query<Entity, With<PrimaryWindow>>,
         hers: Query<Entity, With<Hers>>,
-        mut windows: Query<&mut Window>,
+        mut windows: Query<(&mut Window, Has<FoxWindow>)>,
         mut exits: MessageWriter<AppExit>,
         mut commands: Commands,
         mut frames: Local<u32>,
@@ -189,7 +188,9 @@ mod mac {
                 "hears" => shown.0.hears = true,
                 "frames" => println!("frames {}", std::mem::take(&mut *frames)),
                 "minimize" => {
-                    if let Ok(mut own) = own.single().and_then(|own| windows.get_mut(own)) {
+                    if let Some((mut own, _)) =
+                        own.single().ok().and_then(|own| windows.get_mut(own).ok())
+                    {
                         own.set_minimized(true);
                     }
                 }
@@ -201,6 +202,13 @@ mod mac {
                 }
             }
             println!("did {line}");
+        }
+        // As her body does: Bevy takes it only from a window that is there already.
+        let line = shown.0.beside == Beside::Line;
+        for (mut window, hers) in &mut windows {
+            if hers && window.ime_enabled != line {
+                window.ime_enabled = line;
+            }
         }
     }
 

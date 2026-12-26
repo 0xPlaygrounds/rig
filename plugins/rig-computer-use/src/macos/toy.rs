@@ -1,11 +1,11 @@
-//! The fox's window on macOS: winit's own, made a panel that never makes Rig the active program.
+//! The fox's window on macOS: winit's own, as a panel that never makes Rig the active program.
 //!
 //! Winit and Bevy give it its surface, its input and its input methods. AppKit does here what they
 //! lack: whom the keys and the mouse go to, what she is above, and her key.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::ptr::{NonNull, null_mut};
+use std::ptr::{NonNull, null, null_mut};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -14,19 +14,16 @@ use bevy::window::{PrimaryWindow, RawHandleWrapper, Window, WindowPosition};
 use bevy::winit::{EventLoopProxy, EventLoopProxyWrapper, WinitUserEvent};
 use bevy_ecs::system::NonSendMarker;
 use block2::RcBlock;
+use objc2::ffi::{class_replaceMethod, method_getTypeEncoding};
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2::{ClassType, MainThreadMarker, define_class, msg_send, sel};
+use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
+use objc2::{MainThreadMarker, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventMask, NSEventModifierFlags,
-    NSEventType, NSPanel, NSScreen, NSView, NSWindow, NSWindowCollectionBehavior,
-    NSWindowStyleMask,
+    NSEventType, NSScreen, NSView, NSWindow, NSWindowCollectionBehavior,
 };
 use objc2_core_graphics::{CGDisplayBounds, CGEventSource, CGEventSourceStateID, CGMainDisplayID};
-use objc2_foundation::{
-    NSKeyValueObservingOptions, NSObject, NSObjectNSKeyValueObserverRegistration, NSPoint, NSRect,
-    ns_string,
-};
+use objc2_foundation::{NSPoint, NSRect, ns_string};
 use raw_window_handle::RawWindowHandle;
 use rig_harness::prelude::*;
 
@@ -39,28 +36,29 @@ const LEVEL: isize = 1000;
 const FRAME: Duration = Duration::from_millis(33);
 
 thread_local! {
+    /// Her window, which is only compared with.
+    static HERS: Cell<*const AnyObject> = const { Cell::new(null()) };
     /// Whether her window may have the keys. AppKit asks at every click.
     static WRITES: Cell<bool> = const { Cell::new(false) };
 }
 
-define_class!(
-    // SAFETY: `NSPanel` asks nothing of its subclasses. This one has no fields and no `Drop`.
-    #[unsafe(super(NSPanel))]
-    #[name = "RigFoxPanel"]
-    struct FoxPanel;
+fn is_hers(window: &AnyObject) -> bool {
+    std::ptr::eq(window, HERS.get())
+}
 
-    impl FoxPanel {
-        #[unsafe(method(canBecomeKeyWindow))]
-        fn can_become_key_window(&self) -> bool {
-            WRITES.get()
-        }
+/// Every other window of winit's may have the keys, as winit has it.
+extern "C-unwind" fn can_become_key(window: &AnyObject, _: Sel) -> Bool {
+    Bool::new(!is_hers(window) || WRITES.get())
+}
 
-        #[unsafe(method(canBecomeMainWindow))]
-        fn can_become_main_window(&self) -> bool {
-            false
-        }
-    }
-);
+extern "C-unwind" fn can_become_main(window: &AnyObject, _: Sel) -> Bool {
+    Bool::new(!is_hers(window))
+}
+
+/// What a panel says of itself that has the keys while another program is the active one.
+extern "C-unwind" fn activates_nothing(window: &AnyObject, _: Sel) -> Bool {
+    Bool::new(is_hers(window))
+}
 
 /// Has the window of [`FoxWindow`] do on macOS what `toy` says.
 pub fn add(app: &mut App) {
@@ -137,7 +135,9 @@ impl Reach {
         let from_top = frame.origin.y + frame.size.height - mouse.y;
         let at = DVec2::new(mouse.x - frame.origin.x, from_top).as_vec2();
         let hears = solid.iter().any(|solid| solid.contains(at));
-        self.window.setIgnoresMouseEvents(!hears);
+        if self.window.ignoresMouseEvents() == hears {
+            self.window.setIgnoresMouseEvents(!hears);
+        }
     }
 }
 
@@ -148,6 +148,7 @@ impl Drop for Panel {
             unsafe { NSEvent::removeMonitor(monitor) };
         }
         WRITES.set(false);
+        HERS.set(null());
     }
 }
 
@@ -200,42 +201,41 @@ fn native(handle: &RawHandleWrapper) -> Option<Retained<NSWindow>> {
     view.window()
 }
 
-/// Whether the window is a panel now.
+/// Has her window behave as a panel that activates nothing; whether it does.
+///
+/// Winit makes ordinary windows. AppKit takes the style of such a panel from no other class than
+/// `NSPanel`, and changing the class of a window that is observed ends Rig as it closes. So winit's
+/// class answers for her window as a panel does.
 fn become_panel(window: &NSWindow) -> bool {
-    let object: &AnyObject = window;
-    let Some(delegate) = window.delegate() else {
+    let Some(class) = AnyClass::get(c"WinitWindow") else {
         return false;
     };
-    let delegate: &AnyObject = delegate.as_ref();
-    let Some(observer) = delegate.downcast_ref::<NSObject>() else {
+    let Some(known) = class.instance_method(sel!(canBecomeKeyWindow)) else {
         return false;
     };
-    // Whoever observes a window changes its class too, so winit's observer steps aside for this.
-    let name = ns_string!("effectiveAppearance");
-    // SAFETY: winit's delegate observes this since it made the window, with these options.
-    unsafe { window.removeObserver_forKeyPath(observer, name) };
-    let same = object.class().instance_size() == FoxPanel::class().instance_size();
-    if same {
-        // SAFETY: both classes are an `NSWindow` without fields of their own, as their equal size
-        // shows. Winit calls only `NSWindow`'s methods on it, which a panel has too, and the two it
-        // overrides itself are the two that `FoxPanel` does.
-        unsafe { AnyObject::set_class(object, FoxPanel::class()) };
-    }
-    let options = NSKeyValueObservingOptions::New | NSKeyValueObservingOptions::Old;
-    // SAFETY: as winit does it. The delegate takes no context, and removes itself as it goes.
-    unsafe {
-        window.addObserver_forKeyPath_options_context(observer, name, options, null_mut());
-    }
-    if !same {
+    let prevents = sel!(_setPreventsActivation:);
+    if !class.responds_to(sel!(_isNonactivatingPanel)) || !class.responds_to(prevents) {
         return false;
     }
-    window.setStyleMask(NSWindowStyleMask::NonactivatingPanel);
-    // A panel tells the window server at its making that a click on it activates nothing, and not when
-    // it becomes one. AppKit has no other way to say so later.
-    if object.class().responds_to(sel!(_setPreventsActivation:)) {
-        // SAFETY: AppKit's own method, which takes a `BOOL` and gives nothing.
-        let () = unsafe { msg_send![window, _setPreventsActivation: true] };
+    HERS.set(std::ptr::from_ref(window).cast());
+    let answers: [(Sel, extern "C-unwind" fn(&AnyObject, Sel) -> Bool); 3] = [
+        (sel!(canBecomeKeyWindow), can_become_key),
+        (sel!(canBecomeMainWindow), can_become_main),
+        (sel!(_isNonactivatingPanel), activates_nothing),
+    ];
+    for (name, answer) in answers {
+        // SAFETY: all three take nothing and give a `BOOL`, as `known` does, whose types they get.
+        unsafe {
+            let answer =
+                std::mem::transmute::<extern "C-unwind" fn(&AnyObject, Sel) -> Bool, Imp>(answer);
+            let class = std::ptr::from_ref(class).cast_mut();
+            class_replaceMethod(class, name, answer, method_getTypeEncoding(known));
+        }
     }
+    // The window server is told this only as a panel is made, and else a click brings Rig to the
+    // front, on macOS 15 and 26.
+    // SAFETY: it takes a `BOOL` and gives nothing.
+    let () = unsafe { msg_send![window, _setPreventsActivation: true] };
     window.makeFirstResponder(window.contentView().as_deref().map(|view| view.as_ref()));
     window.setLevel(LEVEL);
     window.setHidesOnDeactivate(false);
@@ -344,7 +344,7 @@ fn obey(shown: Res<Shown>, solid: Query<&Solid, With<FoxWindow>>, mut toy: NonSe
         window.makeKeyWindow();
         tell_held(window);
     } else {
-        give_back(window, panel.before.take().filter(|_| app.isActive()));
+        give_back(window, panel.before.take());
     }
 }
 

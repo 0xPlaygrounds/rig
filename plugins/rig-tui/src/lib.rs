@@ -98,7 +98,7 @@ use rig_harness::prelude::{
 };
 
 #[cfg(feature = "window")]
-pub use bevy_terminal_ratatui::prelude::{RatatuiTerminal, TerminalRenderConfig};
+pub use bevy_terminal_ratatui::prelude::{RatatuiTerminal, TerminalRenderConfig, TerminalSizing};
 pub use complete::{Candidate, Completion, CompletionKind, CompletionSource, CompletionTrigger};
 pub use crossterm;
 pub use editor::{Editor, MainEditor};

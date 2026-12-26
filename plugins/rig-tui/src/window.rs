@@ -699,6 +699,11 @@ pub(crate) struct Device {
     button: Option<MouseButton>,
     wheel: f32,
     size: Option<Size>,
+    /// The modifier keys down, for a window whose modifiers nothing else tells.
+    sides: Vec<(
+        bevy::input::keyboard::KeyCode,
+        winit::keyboard::ModifiersState,
+    )>,
 }
 
 impl Device {
@@ -713,7 +718,12 @@ impl Device {
             Key::Super => Held::SUPER,
             _ => return,
         };
-        self.state.set(held, key.state.is_pressed());
+        // There are two of each.
+        self.sides.retain(|(side, _)| *side != key.key_code);
+        if key.state.is_pressed() {
+            self.sides.push((key.key_code, held));
+        }
+        self.state = self.sides.iter().map(|(_, held)| *held).collect();
     }
 
     /// Whether any key is down.
@@ -741,6 +751,7 @@ impl Device {
             send(Event::Key(release));
         }
         self.state = Default::default();
+        self.sides.clear();
         self.button = None;
         self.pointer = None;
         self.wheel = 0.0;

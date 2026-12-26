@@ -4,11 +4,14 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType};
+use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
+use rig_harness::rig_tools::process::Process;
 use rig_harness_test_support::scratch_dir;
 
 use super::super::agent::{camera, fox, keep, run};
@@ -16,10 +19,11 @@ use super::super::until;
 use super::{SCREEN, window};
 use crate::input::{Button, Input, chord};
 use crate::screen::{lock, shown_size};
+use crate::system::windows::in_front as window_in_front;
 use crate::system::{Hands, Host};
 
 struct Panel {
-    child: Child,
+    child: Process,
     tell: ChildStdin,
     said: Arc<Mutex<Vec<String>>>,
     /// How much of what it said was read.
@@ -27,23 +31,19 @@ struct Panel {
 }
 
 impl Panel {
-    fn start(args: &[&str]) -> Self {
+    fn start(args: &[&str]) -> Option<Self> {
         let test = std::env::current_exe().unwrap_or_default();
         let built = test.parent().and_then(Path::parent).unwrap_or(&test);
-        let started = Command::new(built.join("examples/panel"))
+        let mut command = Command::new(built.join("examples/panel"));
+        command
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .spawn();
-        assert!(started.is_ok(), "{:?}", started.err());
-        let Ok(mut child) = started else {
-            unreachable!()
-        };
-        let ends = child.stdin.take().zip(child.stdout.take());
-        assert!(ends.is_some());
-        let Some((tell, out)) = ends else {
-            unreachable!()
-        };
+            .stderr(Stdio::inherit());
+        let mut child = Process::start_with_stdio(command).ok()?;
+        let id = child.id();
+        thread::spawn(move || time_in_the_dock(id));
+        let (tell, out) = child.take_stdin().zip(child.take_stdout())?;
         let said = Arc::<Mutex<Vec<String>>>::default();
         let keeps = said.clone();
         thread::spawn(move || {
@@ -52,12 +52,18 @@ impl Panel {
                 lock(&keeps).push(line);
             }
         });
-        Self {
+        // Bevy and its renderer take a while.
+        let begun = Instant::now();
+        while !has(&lock(&said), "at At") && begun.elapsed() < Duration::from_secs(60) {
+            thread::sleep(PAUSE);
+        }
+        println!("she is there after {:?}", begun.elapsed());
+        Some(Self {
             child,
             tell,
             said,
             read: 0,
-        }
+        })
     }
 
     /// Has it do `what`, in a frame of its own.
@@ -93,17 +99,31 @@ impl Panel {
         assert!(ended.success(), "{ended}");
     }
 
+    /// Has it end by Ctrl+C.
+    fn ends_by_ctrl_c(mut self) {
+        let id = self.child.id().to_string();
+        run(&Host, "/bin/kill", &["-INT", &id]);
+        let ended = until("its end", || self.child.try_wait().ok().flatten());
+        assert_eq!(ended.code(), Some(130), "{ended}");
+    }
+
     fn cpu(&self) -> String {
         let id = self.child.id().to_string();
-        run(&Host, "/bin/ps", &["-o", "cputime=", "-p", &id])
+        let time = run(&Host, "/bin/ps", &["-o", "cputime=", "-p", &id]);
+        time.trim().to_owned()
     }
 }
 
 impl Drop for Panel {
     fn drop(&mut self) {
         self.child.kill().ok();
-        self.child.wait().ok();
     }
+}
+
+/// What kind of program the system takes it for.
+fn kind(id: u32) -> String {
+    let script = format!("lsappinfo info -only ApplicationType $(lsappinfo find pid={id})");
+    run(&Host, "/bin/sh", &["-c", &script]).trim().to_owned()
 }
 
 /// How long a program is one of the Dock's as it starts, as the system tells.
@@ -111,18 +131,53 @@ fn time_in_the_dock(id: u32) {
     let begun = Instant::now();
     let mut kinds: Vec<(String, Duration)> = Vec::new();
     while begun.elapsed() < Duration::from_secs(12) {
-        let script = format!("lsappinfo info -only ApplicationType -app pid={id}");
-        let kind = run(&Host, "/bin/sh", &["-c", &script]).trim().to_owned();
+        let kind = kind(id);
         if kinds.last().is_none_or(|(last, _)| *last != kind) {
             kinds.push((kind, begun.elapsed()));
         }
     }
     println!("what the system calls the program, and since when: {kinds:?}");
-    let last = kinds.last().map(|(kind, _)| kind.as_str());
-    assert!(
-        last.is_some_and(|kind| kind.contains("UIElement")),
-        "{kinds:?}"
-    );
+}
+
+/// For how long the program shows no window in the second from now, and in how many looks.
+fn time_off_the_screen(id: u32) -> (Duration, u32) {
+    let shows = || {
+        let list = CGWindowListCopyWindowInfo(CGWindowListOption::OptionOnScreenOnly, 0)?;
+        // SAFETY: it is documented to hold dictionaries with strings for keys.
+        let list =
+            unsafe { CFRetained::cast_unchecked::<CFArray<CFDictionary<CFString, CFType>>>(list) };
+        let owner = CFString::from_static_str("kCGWindowOwnerPID");
+        Some(list.iter().any(|window| {
+            let owner = window
+                .get(&owner)
+                .and_then(|pid| pid.downcast::<CFNumber>().ok());
+            owner.and_then(|pid| pid.as_i64()) == Some(i64::from(id))
+        }))
+    };
+    let begun = Instant::now();
+    let (mut gone, mut looks, mut last) = (Duration::ZERO, 0, begun);
+    while begun.elapsed() < Duration::from_secs(1) {
+        let there = shows();
+        let now = Instant::now();
+        if there == Some(false) {
+            gone += now - last;
+        }
+        (looks, last) = (looks + 1, now);
+    }
+    (gone, looks)
+}
+
+/// The reports the system wrote of programs that crashed.
+fn crashes() -> Vec<String> {
+    // It writes them a moment after.
+    thread::sleep(Duration::from_secs(3));
+    let home = std::env::var_os("HOME").unwrap_or_default();
+    let reports = fs::read_dir(Path::new(&home).join("Library/Logs/DiagnosticReports"));
+    let reports = reports.into_iter().flatten().flatten();
+    let names = reports.map(|report| report.file_name().to_string_lossy().into_owned());
+    let mut names: Vec<String> = names.filter(|name| name.contains("panel")).collect();
+    names.sort();
+    names
 }
 
 /// The program whose menus the system shows.
@@ -169,10 +224,7 @@ fn the_foxs_window_never_makes_rig_the_active_program() {
         return;
     }
     let _alone = lock(&SCREEN);
-    Command::new("/usr/bin/killall")
-        .args(["-KILL", "TextEdit"])
-        .output()
-        .ok();
+    run(&Host, "/bin/sh", &["-c", "killall -KILL TextEdit || true"]);
     let scratch = scratch_dir("panel");
     let note = scratch.join("panel.txt");
     assert!(fs::write(&note, "").is_ok());
@@ -215,19 +267,21 @@ fn the_foxs_window_never_makes_rig_the_active_program() {
         );
     };
 
+    let crashed_before = crashes();
+
     // She is there at rest, from the start.
-    let mut panel = Panel::start(&[]);
-    time_in_the_dock(panel.child.id());
-    let see = |what: &str| until(what, || fox(&camera(&Host)));
-    let at = {
-        let begun = Instant::now();
-        while fox(&camera(&Host)).is_none() && begun.elapsed() < Duration::from_secs(40) {
-            thread::sleep(PAUSE);
-        }
-        see("the fox")
+    let panel = Panel::start(&[]);
+    assert!(panel.is_some());
+    let Some(mut panel) = panel else {
+        return;
     };
+    let panel_id = panel.child.id();
+    let see = |what: &str| until(what, || fox(&camera(&Host)));
+    let at = see("the fox");
     keep("30-panel-at-rest.png", &camera(&Host));
     still("as she appears");
+    let kind = kind(panel.child.id());
+    assert!(kind.contains("UIElement"), "not in the Dock: {kind}");
     types("one");
     saves("one");
 
@@ -255,7 +309,8 @@ fn the_foxs_window_never_makes_rig_the_active_program() {
     still("after a click");
     types("two");
     saves("onetwo");
-    let to = [at[0] - 200, at[1] - 150];
+    // Where `fox` looks for her.
+    let to = [at[0] - 150, at[1] - 150];
     assert_eq!(lock(&input).drag(at, to), Ok(()));
     panel.says("dragged");
     still("after a drag");
@@ -282,10 +337,16 @@ fn the_foxs_window_never_makes_rig_the_active_program() {
     let said = panel.says("fox commit");
     assert!(has(&said, "fox commit é"), "{said:?}");
     keep("32-panel-line.png", &camera(&Host));
-    panel.does("close");
-    panel.says("fox focused false");
-    // At once: the keys are back where they were.
-    types("three");
+    let gone = thread::scope(|scope| {
+        let gone = scope.spawn(|| time_off_the_screen(panel_id));
+        thread::sleep(Duration::from_millis(100));
+        panel.does("close");
+        panel.says("fox focused false");
+        // At once: the keys are back where they were.
+        types("three");
+        gone.join().ok()
+    });
+    println!("as the line closes, she is off the screen for {gone:?}");
     saves("onetwothree");
     still("once the line is closed");
     assert_eq!(typed(&panel.rest()), "");
@@ -322,15 +383,21 @@ fn the_foxs_window_never_makes_rig_the_active_program() {
     types("four");
     saves("onetwothreefour");
 
-    // A click beside her, within her window, reaches the editor: over its end, on its text.
+    // A click beside her, within her window, reaches the editor.
+    println!("the editor is at {:?}", editor.frame);
     let end = [
-        (editor.frame.origin.x + 200.0) as u32,
-        (editor.frame.origin.y + 60.0) as u32,
+        (editor.frame.origin.x + editor.frame.size.width - 60.0) as u32,
+        (editor.frame.origin.y + editor.frame.size.height - 45.0) as u32,
     ];
+    let beside = [there[0], end[1]];
+    assert!(
+        there[0] - end[0] < 460 && there[0] - end[0] > 40,
+        "{there:?} {end:?}"
+    );
     hover(there);
-    assert_eq!(lock(&input).drag(there, [end[0] + 100, end[1]]), Ok(()));
+    assert_eq!(lock(&input).drag(there, beside), Ok(()));
     panel.says("dragged");
-    see("her over the editor");
+    see("her beside the editor");
     presses("cmd+up");
     hover(end);
     click(end);
@@ -354,23 +421,42 @@ fn the_foxs_window_never_makes_rig_the_active_program() {
     presses("ctrl+cmd+f");
     thread::sleep(Duration::from_secs(2));
 
-    // Closed with the line open, made again, and ended as Rig ends.
+    // Closed with the line open, and made and used again, twice.
+    let mut text = fs::read_to_string(&note).unwrap_or_default();
+    for _ in 0..2 {
+        panel.does("line");
+        panel.says("fox focused true");
+        panel.does("away");
+        until("her to go", || fox(&camera(&Host)).is_none().then_some(()));
+        types("6");
+        text.push('6');
+        saves(&text);
+        thread::sleep(PAUSE);
+        still("once she is closed");
+        panel.does("close");
+        panel.does("back");
+        hover(see("her again"));
+        click(see("her again"));
+        panel.says("clicked");
+        still("after a click on her again");
+        writes(&mut panel, "again");
+        panel.does("close");
+        panel.says("fox focused false");
+    }
+    panel.ends();
+    let panel = Panel::start(&[]);
+    assert!(panel.is_some());
+    let Some(mut panel) = panel else {
+        return;
+    };
+    see("her for the last time");
     panel.does("line");
     panel.says("fox focused true");
-    panel.does("away");
-    until("her to go", || fox(&camera(&Host)).is_none().then_some(()));
-    types("6");
-    saves("onetwothreefour!56");
-    still("once she is closed");
-    panel.does("close");
-    panel.does("back");
-    hover(see("her again"));
-    click(see("her again"));
-    panel.says("clicked");
-    still("after a click on her again");
-    panel.ends();
+    panel.ends_by_ctrl_c();
+    assert_eq!(crashes(), crashed_before, "no crash report was written");
 
     beside_rigs_own(&see, &hover, &click, &types);
+    assert_eq!(crashes(), crashed_before, "no crash report was written");
     run(&Host, "/usr/bin/killall", &["-KILL", "TextEdit"]);
     fs::remove_dir_all(&scratch).ok();
 }
@@ -383,7 +469,17 @@ fn beside_rigs_own(
     click: &dyn Fn([u32; 2]),
     types: &dyn Fn(&str),
 ) {
-    let mut panel = Panel::start(&["own"]);
+    let panel = Panel::start(&["own"]);
+    assert!(panel.is_some());
+    let Some(mut panel) = panel else {
+        return;
+    };
+    // Bevy asks for it to be the active program, which macOS may refuse.
+    thread::sleep(Duration::from_secs(1));
+    if in_front() != "panel" {
+        println!("in front is {}", in_front());
+        click([40, 150]);
+    }
     panel.says("own focused true");
     let at = see("the fox beside Rig's own window");
     keep("35-panel-beside-own.png", &camera(&Host));
@@ -405,15 +501,15 @@ fn beside_rigs_own(
     until("the editor in front", || {
         (in_front() == "TextEdit").then_some(())
     });
-    let front = || super::all().first().map(|window| window.id);
-    let before = front();
+    let before = window_in_front();
     click(at);
     panel.says("clicked");
     panel.does("line");
     panel.says("fox focused true");
     panel.does("close");
     panel.says("fox focused false");
-    assert_eq!((in_front().as_str(), front()), ("TextEdit", before));
+    assert_eq!(in_front(), "TextEdit");
+    assert_eq!(window_in_front(), before);
     panel.does("minimize");
     thread::sleep(Duration::from_secs(1));
     see("her with Rig's own window minimized");

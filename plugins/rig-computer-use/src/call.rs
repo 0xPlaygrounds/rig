@@ -1,5 +1,6 @@
 //! The calls of a desktop's tool: what they share of an agent's desk, and answering them.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bevy_tasks::IoTaskPool;
@@ -19,6 +20,8 @@ struct Inner<T> {
     /// Held only to read or replace it, so it is watched while a call acts.
     place: Mutex<Option<Arc<T>>>,
     seen: Mutex<Option<Seen>>,
+    /// The turn it was for is over. Set while `place` is held.
+    ended: AtomicBool,
     /// The call that last pointed at something.
     pointed: Mutex<Option<CallRef>>,
 }
@@ -34,6 +37,7 @@ impl<T> Default for Hold<T> {
         Self(Arc::new(Inner {
             turn: Mutex::default(),
             place: Mutex::default(),
+            ended: AtomicBool::new(false),
             seen: Mutex::default(),
             pointed: Mutex::default(),
         }))
@@ -49,6 +53,28 @@ impl<T: Place> Hold<T> {
     /// Puts another in its place, or none, and gives the one there was.
     pub fn replace(&self, place: Option<Arc<T>>) -> Option<Arc<T>> {
         std::mem::replace(&mut *lock(&self.0.place), place)
+    }
+
+    /// Puts one in its place, unless the turn it is for is over; whether it did.
+    pub fn install(&self, place: Arc<T>) -> bool {
+        let mut there = lock(&self.0.place);
+        let open = !self.has_ended();
+        if open {
+            *there = Some(place);
+        }
+        open
+    }
+
+    /// The turn is over: a call that still goes on puts nothing in its place any more. Gives the one
+    /// there was.
+    pub fn end(&self) -> Option<Arc<T>> {
+        let mut there = lock(&self.0.place);
+        self.0.ended.store(true, Ordering::Relaxed);
+        there.take()
+    }
+
+    pub fn has_ended(&self) -> bool {
+        self.0.ended.load(Ordering::Relaxed)
     }
 
     /// Waits for the agent's other calls.

@@ -6,10 +6,11 @@ use std::sync::{Arc, Mutex};
 
 use bevy::DefaultPlugins;
 use bevy::app::{PluginGroup, PluginsState, TaskPoolPlugin};
+use bevy::asset::Handle;
 use bevy::camera::ImageRenderTarget;
 use bevy::diagnostic::FrameCountPlugin;
 use bevy::render::RenderPlugin;
-use bevy::render::gpu_readback::{ReadbackComplete, ReadbackOnce};
+use bevy::render::gpu_readback::{Readback, ReadbackComplete};
 use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 use bevy::render::render_resource::TextureUsages;
 use bevy::render::settings::{WgpuSettings, WgpuSettingsPriority};
@@ -116,16 +117,22 @@ impl Drawn {
     fn read(&mut self) -> Vec<u8> {
         let read = Arc::new(Mutex::new(None));
         let kept = read.clone();
-        self.app
+        let reader = self
+            .app
             .world_mut()
-            .spawn(ReadbackOnce::texture(self.target.clone()))
+            .spawn(Readback::texture(self.target.clone()))
             .observe(move |done: On<ReadbackComplete>| {
-                *lock(&kept) = Some(done.data.clone());
-            });
+                lock(&kept).get_or_insert_with(|| done.data.clone());
+            })
+            .id();
         for _ in 0..500 {
             self.frames(1);
             if let Some(pixels) = lock(&read).take() {
-                return pixels;
+                self.app.world_mut().despawn(reader);
+                // Each row is as long as the graphics card copies them.
+                let row = self.size.x as usize * 4;
+                let rows = pixels.chunks_exact(row.next_multiple_of(256));
+                return rows.flat_map(|all| all.iter().take(row).copied()).collect();
             }
         }
         Vec::new()
@@ -153,6 +160,8 @@ fn she_looks_like_a_fox_in_every_mood() {
     }
     let long = "Done, Zoë: you are unsubscribed from this newsletter, and from the two others they \
                 send. Anything else?";
+    // Told once every sheet is kept to look at.
+    let mut wrong = Vec::new();
     for scale in [1.0, 1.5, 2.0] {
         let mut fox = Drawn::new(scale);
         // The graphics card's programs are made meanwhile.
@@ -163,10 +172,17 @@ fn she_looks_like_a_fox_in_every_mood() {
         let mut seen = |fox: &mut Drawn, what: &str| {
             let pixels = fox.read();
             assert_eq!(pixels.len(), width * fox.size.y as usize * 4, "{what}");
-            let fur = |pixel: &&[u8; 4]| **pixel == [58, 112, 226, 255];
-            let fur = pixels.as_chunks::<4>().0.iter().filter(fur).count();
-            let dots = fur as f32 / (scale * 2.0).round().powi(2);
-            assert!((60.0..140.0).contains(&dots), "{what}: {dots} of fur");
+            // Only where her head is: the box beside her has an edge of the same colour.
+            let within = |at: usize| {
+                let x = (at % width) as f32 / scale;
+                (head().min.x..head().max.x).contains(&x)
+            };
+            let pixel = pixels.as_chunks::<4>().0.iter().enumerate();
+            let fur = pixel.filter(|(at, pixel)| within(*at) && **pixel == [58, 112, 226, 255]);
+            let dots = fur.count() as f32 / (scale * 2.0).round().powi(2);
+            if !(60.0..140.0).contains(&dots) {
+                wrong.push(format!("{what} at scale {scale}: {dots} of fur"));
+            }
             sheet.extend(before_a_desktop(&pixels, width));
         };
         for mood in Mood::ALL {
@@ -180,14 +196,15 @@ fn she_looks_like_a_fox_in_every_mood() {
         seen(&mut fox, "an empty line");
         for c in "Unsubscribe me from ça, Zoë".chars() {
             let text = c.to_string();
-            fox.app.world_mut().write_message(KeyboardInput {
+            let input = KeyboardInput {
                 key_code: KeyCode::KeyQ,
                 logical_key: Key::Character(text.as_str().into()),
                 state: ButtonState::Pressed,
                 text: Some(text.as_str().into()),
                 repeat: false,
                 window: fox.window,
-            });
+            };
+            fox.app.world_mut().write_message(WindowEvent::from(input));
         }
         fox.frames(5);
         seen(&mut fox, "a line");
@@ -207,4 +224,5 @@ fn she_looks_like_a_fox_in_every_mood() {
             assert!(std::fs::write(folder.join(name), sheet).is_ok());
         }
     }
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
