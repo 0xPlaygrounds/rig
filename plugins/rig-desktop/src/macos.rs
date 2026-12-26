@@ -82,7 +82,7 @@ impl Host {
     }
 
     pub fn hands(&self, _: &Path) -> Result<Hands, String> {
-        Ok(Hands::default())
+        Ok(Hands::new())
     }
 
     pub fn windows(&self) -> Result<Windows, String> {

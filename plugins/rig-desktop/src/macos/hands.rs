@@ -99,7 +99,6 @@ const FLAGS: [(u32, u32, CGEventFlags); 4] = [
     (125, 64, CGEventFlags::MaskCommand),
 ];
 
-#[derive(Default)]
 pub struct Hands {
     at: CGPoint,
     /// Which mouse button is down.
@@ -109,6 +108,14 @@ pub struct Hands {
 }
 
 impl Hands {
+    pub fn new() -> Self {
+        Self {
+            at: CGPoint::ZERO,
+            pressed: None,
+            flags: CGEventFlags::empty(),
+        }
+    }
+
     /// Sends `event` with the modifiers held, whatever the person's keyboard says.
     fn post(&self, event: Option<CFRetained<CGEvent>>) -> Result<(), String> {
         let event = event.ok_or("macOS made no event")?;
