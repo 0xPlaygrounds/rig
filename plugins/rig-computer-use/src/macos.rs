@@ -112,8 +112,7 @@ impl Host {
 }
 
 /// What to ask a graphics card about: nothing here, since every one draws on every screen.
-#[derive(Debug)]
-pub enum Canvas {}
+pub struct Canvas;
 
 /// None unless this runs in someone's session at the screen. Elsewhere, as over SSH, AppKit ends a
 /// program that asks for a window.
@@ -123,13 +122,13 @@ pub fn canvas() -> Option<Option<Canvas>> {
 
 impl HasWindowHandle for Canvas {
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-        match *self {}
+        Err(HandleError::NotSupported)
     }
 }
 
 impl HasDisplayHandle for Canvas {
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
-        match *self {}
+        Err(HandleError::NotSupported)
     }
 }
 
