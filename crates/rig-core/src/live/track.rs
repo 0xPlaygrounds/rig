@@ -103,13 +103,6 @@ impl InputTrack {
         }
     }
 
-    /// Configure [`Self::stale_after`].
-    #[must_use]
-    pub const fn with_stale_after(mut self, stale_after: Option<Duration>) -> Self {
-        self.stale_after = stale_after;
-        self
-    }
-
     /// Configure [`Self::backlog_report`].
     #[must_use]
     pub const fn with_backlog_report(mut self, report: Option<Duration>) -> Self {
