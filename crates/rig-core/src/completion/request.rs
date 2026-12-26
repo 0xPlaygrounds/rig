@@ -12,12 +12,8 @@
 use super::message::{
     AssistantContent, AssistantMessage, CallId, DocumentMediaType, Origin, StopReason, ToolCall,
 };
-use super::options::{
-    CacheMode, CacheRetention, GenerationOptions, OnUnsupported, Reasoning, ServiceTier, Verbosity,
-};
-use super::provider_options::{
-    ExtraKey, IntoOpt, KeyTarget, MapOptionKey, OptionKey, ProviderOptions, read_extra,
-};
+use super::options::{CacheMode, GenerationOptions};
+use super::provider_options::{ExtraKey, KeyTarget, ProviderOptions, read_extra};
 use crate::error::ProviderError;
 use crate::json_utils::remove_preserving_order;
 use crate::message::ToolChoice;
@@ -1841,23 +1837,7 @@ impl CompletionRequest {
         self
     }
 
-    /// Set the reasoning level or budget in [`Self::options`](field@Self::options), as
-    /// [`GenerationOptions::reasoning`](GenerationOptions::reasoning) does,
-    /// keeping its other fields. See
-    /// [`Self::options`](method@Self::options) for the order of calls.
-    pub fn reasoning(mut self, reasoning: impl Into<Reasoning>) -> Self {
-        self.options = self.options.reasoning(reasoning);
-        self
-    }
-
-    /// Set the cache retention in [`Self::options`](field@Self::options), as
-    /// [`GenerationOptions::cache`](GenerationOptions::cache) does,
-    /// keeping its other fields. See
-    /// [`Self::options`](method@Self::options) for the order of calls.
-    pub fn cache(mut self, cache: CacheRetention) -> Self {
-        self.options = self.options.cache(cache);
-        self
-    }
+    crate::__option_setters!(self => self.options);
 
     /// Set the prompt-cache mode in [`Self::options`](field@Self::options), as
     /// [`GenerationOptions::cache_mode`](GenerationOptions::cache_mode) does,
@@ -1865,52 +1845,6 @@ impl CompletionRequest {
     /// [`Self::options`](method@Self::options) for the order of calls.
     pub fn cache_mode(mut self, mode: CacheMode) -> Self {
         self.options = self.options.cache_mode(mode);
-        self
-    }
-
-    /// Set the service tier in [`Self::options`](field@Self::options), as
-    /// [`GenerationOptions::service_tier`](GenerationOptions::service_tier) does,
-    /// keeping its other fields. See
-    /// [`Self::options`](method@Self::options) for the order of calls.
-    pub fn service_tier(mut self, tier: ServiceTier) -> Self {
-        self.options = self.options.service_tier(tier);
-        self
-    }
-
-    /// Set the answer verbosity in [`Self::options`](field@Self::options), as
-    /// [`GenerationOptions::verbosity`](GenerationOptions::verbosity) does,
-    /// keeping its other fields. See
-    /// [`Self::options`](method@Self::options) for the order of calls.
-    pub fn verbosity(mut self, verbosity: Verbosity) -> Self {
-        self.options = self.options.verbosity(verbosity);
-        self
-    }
-
-    /// Set whether the model may call several tools in one turn in
-    /// [`Self::options`](field@Self::options), as
-    /// [`GenerationOptions::parallel_tool_calls`] does, keeping its other
-    /// fields. See
-    /// [`Self::options`](method@Self::options) for the order of calls.
-    pub fn parallel_tool_calls(mut self, parallel: bool) -> Self {
-        self.options = self.options.parallel_tool_calls(parallel);
-        self
-    }
-
-    /// Set the nucleus sampling probability mass in [`Self::options`](field@Self::options), as
-    /// [`GenerationOptions::top_p`](GenerationOptions::top_p) does,
-    /// keeping its other fields. See
-    /// [`Self::options`](method@Self::options) for the order of calls.
-    pub fn top_p(mut self, top_p: f64) -> Self {
-        self.options = self.options.top_p(top_p);
-        self
-    }
-
-    /// Set the sampling seed in [`Self::options`](field@Self::options), as
-    /// [`GenerationOptions::seed`](GenerationOptions::seed) does,
-    /// keeping its other fields. See
-    /// [`Self::options`](method@Self::options) for the order of calls.
-    pub fn seed(mut self, seed: u64) -> Self {
-        self.options = self.options.seed(seed);
         self
     }
 
@@ -1923,28 +1857,11 @@ impl CompletionRequest {
         self
     }
 
-    /// Set what happens to an option the wire or model cannot honour in
-    /// [`Self::options`](field@Self::options), as
-    /// [`GenerationOptions::on_unsupported`] does, keeping its other fields. See
-    /// [`Self::options`](method@Self::options) for the order of calls.
-    pub fn on_unsupported(mut self, policy: OnUnsupported) -> Self {
-        self.options = self.options.on_unsupported(policy);
-        self
-    }
-
     /// Replace the typed per-provider options.
     ///
     /// Calls apply in order: this replaces every entry, so a value set by an
     /// earlier [`Self::opt`] is lost, and a later [`Self::opt`] sets its
     /// value on top.
-    pub fn provider_options(mut self, options: ProviderOptions) -> Self {
-        self.provider_options = options;
-        self
-    }
-
-    /// Set the typed provider option `key` to `value`
-    /// ([`ProviderOptions::set`]). An unbound key sets its schema's own
-    /// provider; `key.on::<P>()` sets provider `P`.
     ///
     /// ```
     /// use rig_core::completion::CompletionRequest;
@@ -1956,33 +1873,12 @@ impl CompletionRequest {
     ///     .opt(openai::LOGPROBS.on::<AzureExt>(), true);
     /// assert!(request.provider_options.contains::<AzureExt>());
     /// ```
-    pub fn opt<V>(mut self, key: OptionKey<impl KeyTarget, V>, value: impl IntoOpt<V>) -> Self {
-        self.provider_options = self.provider_options.set(key, value);
+    pub fn provider_options(mut self, options: ProviderOptions) -> Self {
+        self.provider_options = options;
         self
     }
 
-    /// Append `item` to the typed list option `key`
-    /// ([`ProviderOptions::push`]).
-    pub fn push_opt<T>(
-        mut self,
-        key: OptionKey<impl KeyTarget, Vec<T>>,
-        item: impl IntoOpt<T>,
-    ) -> Self {
-        self.provider_options = self.provider_options.push(key, item);
-        self
-    }
-
-    /// Set entry `name` of the typed map option `key` to `value`
-    /// ([`ProviderOptions::insert`]).
-    pub fn insert_opt<K: ToString, V: Serialize>(
-        mut self,
-        key: MapOptionKey<impl KeyTarget, K, V>,
-        name: impl IntoOpt<K>,
-        value: impl IntoOpt<V>,
-    ) -> Self {
-        self.provider_options = self.provider_options.insert(key, name, value);
-        self
-    }
+    crate::__provider_option_setters!(self => self.provider_options);
 
     /// The input messages telemetry records: the conversation with the
     /// documents inserted after any leading system messages.
