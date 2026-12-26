@@ -106,13 +106,14 @@ impl<'a> Child<'a> {
         assert!(fs::write(&new, what).is_ok() && fs::rename(new, self.dir.join("order")).is_ok());
     }
 
-    /// How many frames it does in three seconds, with ten asked for in each.
-    fn frames(&self) -> usize {
+    /// How many frames it does in three seconds while it is `busy`, which asks for ten a second, or
+    /// has a `stream` of what is new.
+    fn frames(&self, how: &str) -> usize {
         let count = || {
             let read = fs::read_to_string(self.dir.join("frames")).unwrap_or_default();
             read.parse::<usize>().unwrap_or_default()
         };
-        self.order("busy");
+        self.order(how);
         sleep(Duration::from_millis(500));
         let before = count();
         sleep(Duration::from_secs(3));
@@ -316,7 +317,7 @@ fn her_window_in_rig_is_above_all_others_and_no_window_of_the_desktop() {
             .any(|window| window.title == note.title && window.focused)
             .then_some(())
     });
-    let frames = rig.frames();
+    let frames = rig.frames("busy");
     println!("{frames} frames in 3 s with Rig's window on another workspace");
     assert!(frames >= 20);
 
@@ -328,7 +329,7 @@ fn her_window_in_rig_is_above_all_others_and_no_window_of_the_desktop() {
 
     // Asleep.
     rig.sway(&["output", "*", "power", "off"]);
-    let frames = rig.frames();
+    let frames = rig.frames("busy");
     println!("{frames} frames in 3 s with every screen asleep");
     assert!(frames >= 20);
     rig.sway(&["output", "*", "power", "on"]);
@@ -549,6 +550,33 @@ fn rests(rig: &Child) {
     assert!(after - before <= 1, "the thread that listens is busy");
 }
 
+/// Also without her: what an agent does must not wait for someone to look.
+#[test]
+fn rig_goes_on_while_its_window_is_out_of_sight() {
+    let Some(desktop) = desktop() else {
+        return;
+    };
+    for kind in ["fifo", "alone"] {
+        let rig = Child::start(&desktop, kind);
+        rig.after(|| {}, &["ready"]);
+        until("Rig's window", || (rig.windows() == ["rig"]).then_some(()));
+        sleep(Duration::from_secs(1));
+        let seen = [rig.frames("busy"), rig.frames("stream")];
+        rig.sway(&["workspace", "2"]);
+        let hidden = rig.frames("busy");
+        println!(
+            "{kind}: {seen:?} frames in 3 s in sight, busy and with a stream, {hidden} out of it"
+        );
+        rig.sway(&["workspace", "1"]);
+        rig.after(|| rig.order("exit"), &["ended"]);
+        until("it to go", || rig.windows().is_empty().then_some(()));
+        if kind == "alone" {
+            assert!(hidden >= 20);
+            assert!(seen[1] <= 190, "no more often than the screen shows it");
+        }
+    }
+}
+
 #[test]
 fn her_window_needs_no_winit() {
     let Some(desktop) = desktop() else {
@@ -584,7 +612,7 @@ fn her_window_needs_no_winit() {
         &["wrote hi\n", "focused false"],
     );
     rig.sway(&["output", "*", "power", "off"]);
-    let frames = rig.frames();
+    let frames = rig.frames("busy");
     println!("{frames} frames in 3 s with the screen asleep, drawn in the app's own loop");
     assert!(frames >= 20);
     rig.sway(&["output", "*", "power", "on"]);

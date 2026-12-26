@@ -1,6 +1,8 @@
 //! Native device for the shared TUI. Install the runner only after front selection.
 
 use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 
 use bevy::app::PluginGroup;
 use bevy::asset::Assets;
@@ -21,6 +23,8 @@ use bevy::render::{
 use bevy::text::Font;
 use bevy::ui::UiSystems;
 use bevy::window::{ExitCondition, PresentMode, PrimaryWindow, WindowRef};
+#[cfg(target_os = "linux")]
+use bevy::window::{Monitor, OnMonitor};
 use bevy::winit::{
     EventLoopProxyWrapper, RawWinitWindowEvent, UpdateMode, WINIT_WINDOWS, WinitSettings,
     WinitUserEvent, converters,
@@ -173,6 +177,8 @@ fn install(app: &mut App) {
         .add_systems(PreUpdate, read.in_set(WindowSystems::Read))
         .configure_sets(PostUpdate, TuiSystems::Render.before(TerminalSystems::Sync))
         .add_systems(Last, (copy, next_frame).after(bevy_app::OnAppExitSystems));
+    #[cfg(target_os = "linux")]
+    app.add_systems(First, pace);
     add_surface_systems(app);
 }
 
@@ -640,6 +646,25 @@ fn sync_ime(
     if (window.ime_position - pos).length_squared() > 1e-4 {
         window.ime_position = pos;
     }
+}
+
+/// Keeps frames as far apart as the screen shows them, since on Linux drawing does not wait for it. A
+/// frame that comes later than that is not held up.
+#[cfg(target_os = "linux")]
+fn pace(
+    window: Option<Single<&OnMonitor, With<PrimaryWindow>>>,
+    monitors: Query<&Monitor>,
+    mut last: Local<Option<Instant>>,
+) {
+    let monitor = window.and_then(|on| monitors.get(on.0).ok());
+    let rate = monitor.and_then(|monitor| monitor.refresh_rate_millihertz);
+    // Not every screen has a rate.
+    let rate = rate.filter(|rate| *rate >= 30_000).unwrap_or(60_000);
+    let frame = Duration::from_secs(1_000) / rate;
+    if let Some(rest) = last.and_then(|last| frame.checked_sub(last.elapsed())) {
+        std::thread::sleep(rest);
+    }
+    *last = Some(Instant::now());
 }
 
 /// Paces winit's reactive wake interval with the harness [`NextFrame`] clock.
