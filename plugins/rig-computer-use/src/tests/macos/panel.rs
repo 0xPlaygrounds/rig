@@ -19,6 +19,7 @@ use super::super::until;
 use super::{SCREEN, window};
 use crate::input::{Button, Input, chord};
 use crate::screen::{lock, shown_size};
+use crate::system::windows::in_front as window_in_front;
 use crate::system::{Hands, Host};
 
 struct Panel {
@@ -103,8 +104,7 @@ impl Panel {
         let id = self.child.id().to_string();
         run(&Host, "/bin/kill", &["-INT", &id]);
         let ended = until("its end", || self.child.try_wait().ok().flatten());
-        println!("interrupted, it ended with {ended}");
-        assert!(ended.success(), "{ended}");
+        assert_eq!(ended.code(), Some(130), "{ended}");
     }
 
     fn cpu(&self) -> String {
@@ -474,6 +474,12 @@ fn beside_rigs_own(
     let Some(mut panel) = panel else {
         return;
     };
+    // Bevy asks for it to be the active program, which macOS may refuse.
+    thread::sleep(Duration::from_secs(1));
+    if in_front() != "panel" {
+        println!("in front is {}", in_front());
+        click([40, 150]);
+    }
     panel.says("own focused true");
     let at = see("the fox beside Rig's own window");
     keep("35-panel-beside-own.png", &camera(&Host));
@@ -495,15 +501,15 @@ fn beside_rigs_own(
     until("the editor in front", || {
         (in_front() == "TextEdit").then_some(())
     });
-    let front = || super::all().first().map(|window| window.id);
-    let before = front();
+    let before = window_in_front();
     click(at);
     panel.says("clicked");
     panel.does("line");
     panel.says("fox focused true");
     panel.does("close");
     panel.says("fox focused false");
-    assert_eq!((in_front().as_str(), front()), ("TextEdit", before));
+    assert_eq!(in_front(), "TextEdit");
+    assert_eq!(window_in_front(), before);
     panel.does("minimize");
     thread::sleep(Duration::from_secs(1));
     see("her with Rig's own window minimized");
