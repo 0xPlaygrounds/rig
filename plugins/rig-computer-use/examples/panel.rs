@@ -40,6 +40,7 @@ mod mac {
         BackgroundColor, Camera, Camera2d, ClearColorConfig, Color, DefaultPlugins, Node,
         PluginGroup, PositionType, px,
     };
+    use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
     use bevy::ui::UiTargetCamera;
     use bevy::window::{
         CompositeAlphaMode, ExitCondition, Ime, PresentMode, PrimaryWindow, Window, WindowFocused,
@@ -71,7 +72,7 @@ mod mac {
         };
         let mode = UpdateMode::reactive_low_power(Duration::from_secs(1));
         let mut app = App::new();
-        app.add_plugins(DefaultPlugins.set(WindowPlugin {
+        let window = WindowPlugin {
             primary_window: own.then(|| Window {
                 title: "own".to_owned(),
                 resolution: (300, 200).into(),
@@ -81,7 +82,13 @@ mod mac {
             exit_condition: ExitCondition::DontExit,
             close_when_requested: true,
             ..Default::default()
-        }))
+        };
+        // As in Rig. That thread could hold the last of a window as the app ends, which a Mac lets go of
+        // only on the main one, and both would wait for ever.
+        let plugins = DefaultPlugins
+            .set(window)
+            .disable::<PipelinedRenderingPlugin>();
+        app.add_plugins(plugins)
         .insert_resource(WinitSettings {
             focused_mode: mode,
             unfocused_mode: mode,

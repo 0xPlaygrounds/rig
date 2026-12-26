@@ -81,7 +81,8 @@ fn install(app: &mut App) {
     let plugins = rig_harness::windowed(DefaultPlugins.set(window).set(render))
         // The terminal view's own restores the terminal.
         .disable::<PanicHandlerPlugin>()
-        // She is too little to draw for a thread and a world of its own.
+        // She is too little to draw for a thread and a world of its own. On a Mac that thread could also
+        // hold the last of her window as Rig ends, and both would wait for ever.
         .disable::<PipelinedRenderingPlugin>();
     // Her surface is not winit's here, so Rig's own loop goes on.
     #[cfg(target_os = "linux")]
