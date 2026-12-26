@@ -68,6 +68,7 @@ fn the_harness_and_each_bundle_select_the_merged_features() {
         let plugin = planned(&[&format!("plugins/{package}/src/{module}")]);
         for plan in [&harness, &plugin] {
             assert_eq!(packages(plan, "tests").get(package), Some(&Features::All));
+            assert_eq!(packages(plan, "clippy").get(package), Some(&Features::All));
             assert_eq!(plan.get("guard-each-feature"), Some(&Scope::Full));
         }
     }

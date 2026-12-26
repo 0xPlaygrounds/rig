@@ -82,17 +82,6 @@ pub(crate) const EACH_FEATURE: &[(&str, &[&str])] = &[
         ],
     ),
 ];
-pub(crate) fn harness_clippy(packages: &[&str]) -> [Step; 2] {
-    let step = |mode| {
-        let mut args = vec!["clippy", "--locked", mode];
-        for package in packages.iter().copied().chain([CORPUS_PACKAGES]) {
-            args.extend(["-p", package]);
-        }
-        args.extend(["--", "-D", "warnings"]);
-        cargo(&args)
-    };
-    [step("--all-targets"), step("--no-default-features")]
-}
 fn guard_step(package: &str, module: &str) -> Step {
     let filter = format!("test(/^{module}/)");
     cargo(&[
@@ -781,12 +770,7 @@ pub(crate) fn job(id: &str) -> &'static str {
 
 /// The steps of a package-scoped check (`plan::SCOPED`) over `packages`,
 /// given as `-p`/`--features` arguments; `names` are the selected packages.
-pub(crate) fn scoped(
-    id: &str,
-    packages: &[String],
-    names: &[&str],
-    harness_packages: &[&str],
-) -> Vec<Step> {
+pub(crate) fn scoped(id: &str, packages: &[String], names: &[&str]) -> Vec<Step> {
     let with = |head: &[&str], tail: &[&str]| {
         let mut args: Vec<&str> = head.to_vec();
         args.extend(packages.iter().map(String::as_str));
@@ -816,26 +800,9 @@ pub(crate) fn scoped(
         "docs" => {
             vec![with(&["doc", "--locked", "--no-deps"], &[]).env("RUSTDOCFLAGS", "-D warnings")]
         }
-        _ => {
-            let mut steps = vec![with(
-                &["clippy", "--locked", "--all-targets"],
-                &["--", "-D", "warnings"],
-            )];
-            // The rig agent's plugins also build without the terminal view.
-            let prefix = CORPUS_PACKAGES.trim_end_matches('*');
-            let harness: Vec<&str> = names
-                .iter()
-                .copied()
-                .filter(|n| harness_packages.contains(n) || n.starts_with(prefix))
-                .flat_map(|n| ["-p", n])
-                .collect();
-            if !harness.is_empty() {
-                let mut args = vec!["clippy", "--locked", "--no-default-features"];
-                args.extend(harness);
-                args.extend(["--", "-D", "warnings"]);
-                steps.push(cargo(&args));
-            }
-            steps
-        }
+        _ => vec![with(
+            &["clippy", "--locked", "--all-targets"],
+            &["--", "-D", "warnings"],
+        )],
     }
 }

@@ -88,6 +88,8 @@ failed job's ID. A truncated log is not evidence that later errors are absent.
   other package with its default features plus each feature that brings in a
   package depending on a changed one, or adds features to a changed package.
   Dev-dependencies count for a package's own tests only, never transitively.
+  Clippy enables every feature of each selected plugin bundle in `EACH_FEATURE`
+  for both the all-targets and the headless pass.
 - `tests` never compiles a vector store (`plan::STORES`): it drops every
   feature that brings one in, and leaves out the examples that declare no
   test, which Clippy compiles instead. The stores' own tests run with the

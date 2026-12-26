@@ -127,26 +127,45 @@ fn full_covers_workspace_and_example_targets() {
     .map(str::to_owned)
     .chain(plugins.keys().cloned())
     .collect();
-    for flag in ["--all-targets", "--no-default-features"] {
-        let harness = clippy.steps.iter().find(|s| {
-            s.args.iter().any(|arg| arg == flag)
-                && pairs(&s.args, "-p").contains(checks::CORPUS_PACKAGES)
-        });
-        let selected = pairs(&harness.unwrap().args, "-p");
-        assert_eq!(selected, expected_harness, "Clippy {flag}");
-    }
     let scoped = BTreeMap::from([("clippy".to_owned(), plan::Scope::Packages(plugins.clone()))]);
     let scoped = resolve(root, &graph, &all, &scoped, |id| id == "clippy").unwrap();
-    let without_defaults = scoped
+    let expected_plugins: BTreeSet<_> = plugins.keys().cloned().collect();
+    let bundles: BTreeSet<_> = graph
+        .packages
         .iter()
-        .flat_map(|c| &c.steps)
-        .find(|s| s.args.iter().any(|arg| arg == "--no-default-features"))
-        .unwrap();
-    assert!(
-        plugins
-            .keys()
-            .eq(pairs(&without_defaults.args, "-p").iter())
-    );
+        .filter(|p| {
+            plugins.contains_key(&p.name)
+                && checks::EACH_FEATURE.iter().any(|&(name, _)| name == p.name)
+        })
+        .flat_map(|p| {
+            p.feature_names()
+                .map(move |feature| format!("{}/{feature}", p.name))
+        })
+        .collect();
+    assert!(bundles.contains("rig-mcp-client/acp"));
+    assert!(bundles.contains("rig-workflow/linear"));
+    assert!(bundles.contains("rig-plugins/watch"));
+    for (check, expected) in [
+        (clippy, &expected_harness),
+        (scoped.first().unwrap(), &expected_plugins),
+    ] {
+        for flag in ["--all-targets", "--no-default-features"] {
+            let step = check
+                .steps
+                .iter()
+                .find(|s| {
+                    s.args.iter().any(|arg| arg == flag)
+                        && pairs(&s.args, "-p").contains("rig-plugins")
+                })
+                .unwrap();
+            assert_eq!(&pairs(&step.args, "-p"), expected, "Clippy {flag}");
+            let features = pairs(&step.args, "--features");
+            assert!(bundles.is_subset(&features), "Clippy {flag}: {features:?}");
+            if flag == "--no-default-features" {
+                assert!(!features.contains("rig-basics/tui"));
+            }
+        }
+    }
     let examples = clippy.steps.iter().find(|s| {
         s.args.iter().any(|arg| arg == "--all-features") && s.args.iter().any(|arg| arg == "-p")
     });
