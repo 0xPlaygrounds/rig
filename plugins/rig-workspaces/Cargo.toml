@@ -7,6 +7,7 @@ license = "MIT"
 readme = "README.md"
 description = "An optional rig-harness plugin: view and drive another Rig process in a terminal pane over local or linked sockets."
 repository = "https://github.com/0xPlaygrounds/rig"
+publish = false
 
 [lints]
 workspace = true

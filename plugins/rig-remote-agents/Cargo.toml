@@ -7,6 +7,7 @@ license = "MIT"
 readme = "README.md"
 description = "Ask agents in another running Rig for a report over the local link daemon."
 repository = "https://github.com/0xPlaygrounds/rig"
+publish = false
 
 [lints]
 workspace = true
