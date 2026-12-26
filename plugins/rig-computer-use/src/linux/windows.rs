@@ -2,9 +2,8 @@
 
 use std::path::Path;
 
-use wayland_client::globals::GlobalListContents;
-use wayland_client::protocol::{wl_registry::WlRegistry, wl_seat::WlSeat};
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
+use wayland_client::protocol::wl_seat::WlSeat;
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noop};
 use wayland_protocols_wlr::foreign_toplevel::v1::client::{
     zwlr_foreign_toplevel_handle_v1::{Event, State, ZwlrForeignToplevelHandleV1},
     zwlr_foreign_toplevel_manager_v1::{
@@ -12,8 +11,9 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::{
     },
 };
 
-use crate::act::Window;
-use crate::screen::{connect, text};
+use super::connect;
+use crate::desk::Window;
+use crate::screen::text;
 
 pub struct Windows {
     queue: EventQueue<Open>,
@@ -118,16 +118,6 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for Open {
     }
 }
 
-impl Dispatch<WlRegistry, GlobalListContents> for Open {
-    fn event(
-        _: &mut Self,
-        _: &WlRegistry,
-        _: <WlRegistry as Proxy>::Event,
-        _: &GlobalListContents,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
+ignore_registry!(Open);
 
 delegate_noop!(Open: ignore WlSeat);

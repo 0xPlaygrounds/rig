@@ -5,21 +5,19 @@
 //! left however Rig ends.
 
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use std::sync::mpsc::{RecvTimeoutError, channel};
-use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rig_harness::rig_tools::process::{Group, Process, Spawn};
-use serde_json::Value;
 
-use crate::act::{Place, Window};
-use crate::input::Input;
-use crate::screen::{Eye, START, Screen, folder, make, text};
+use crate::desk::{Desk, Place};
+use crate::screen::{START, Screen, first, folder, follow, make, text};
+use crate::system::{Eye, Host};
 
 /// The desktop's width and height.
 pub const SIZE: [u32; 2] = [1280, 800];
@@ -48,15 +46,8 @@ pub enum Drawn {
 }
 
 pub struct Desktop {
-    dir: PathBuf,
+    desk: Desk,
     group: Group,
-    screen: Arc<Screen>,
-    /// The mouse and the keyboard, plugged in as long as the desktop runs.
-    input: Mutex<Input>,
-    /// The compositor's socket.
-    #[cfg(test)]
-    pub socket: PathBuf,
-    programs: AtomicU32,
     /// What draws it.
     pub drawn: Drawn,
 }
@@ -76,7 +67,7 @@ impl Desktop {
         let dir = folder("virtual-desktop");
         let screen = Arc::new(Screen::default());
         let (ready, started) = channel();
-        let (theirs, shared) = (dir.clone(), screen.clone());
+        let (theirs, shared) = (dir.clone(), Arc::downgrade(&screen));
         // The desktop ends with the thread that starts it, so this one stays until then.
         thread::Builder::new()
             .name("virtual-desktop".to_owned())
@@ -84,43 +75,36 @@ impl Desktop {
                 let mut why = String::new();
                 for drawn in choices {
                     match begin(&theirs, *drawn) {
-                        Ok((process, socket, eye, first)) => {
-                            shared.show(first, SIZE);
-                            ready.send(Ok((process.group(), socket, *drawn))).ok();
-                            why = shared.follow(eye, FRAME, || {
-                                wake();
-                                true
-                            });
+                        Ok((process, host, eye, first)) => {
+                            if let Some(screen) = shared.upgrade() {
+                                screen.show(first, SIZE);
+                            }
+                            ready.send(Ok((process.group(), host, *drawn))).ok();
+                            follow(&shared, eye, FRAME, wake);
+                            drop(process);
                             break;
                         }
                         Err(failed) => why = failed,
                     }
                 }
                 fs::remove_dir_all(&theirs).ok();
-                ready.send(Err(why.clone())).ok();
-                shared.end(why);
+                ready.send(Err(why)).ok();
             })
             .map_err(text)?;
-        let (group, socket, drawn) = started
+        let (group, host, drawn) = started
             .recv_timeout(START * 3)
             .map_err(|_| "the desktop did not start in time".to_owned())??;
-        let input = Input::connect(Some(&socket), dir.join("keymap"), SIZE, None);
-        let input = input.inspect_err(|_| group.kill())?;
-        Ok(Self {
-            dir,
-            group,
-            screen,
-            input: Mutex::new(input),
-            #[cfg(test)]
-            socket,
-            programs: AtomicU32::new(0),
-            drawn,
-        })
+        let desk = Desk::new(host, dir, screen, None);
+        let desk = desk.inspect_err(|_| group.kill())?;
+        Ok(Self { desk, group, drawn })
     }
 
     fn sway(&self, args: &[&str]) -> Result<String, String> {
         let mut command = Command::new("swaymsg");
-        command.arg("-s").arg(self.dir.join("sway.sock")).args(args);
+        command
+            .arg("-s")
+            .arg(self.desk.dir.join("sway.sock"))
+            .args(args);
         let output = Process::start(command, Spawn::default())
             .and_then(|swaymsg| swaymsg.output(Some(Duration::from_secs(5))))
             .map_err(|why| format!("swaymsg: {why}"))?;
@@ -132,30 +116,20 @@ impl Desktop {
             Err(format!("sway refused: {} {}", said.trim(), why.trim()))
         }
     }
-
-    #[cfg(test)]
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
 }
 
 impl Place for Desktop {
-    fn screen(&self) -> &Screen {
-        &self.screen
+    fn desk(&self) -> &Desk {
+        &self.desk
     }
 
-    fn input(&self) -> &Mutex<Input> {
-        &self.input
-    }
-
-    /// Starts `argv` on the desktop, and returns once there is a new window. Without one, says so once
-    /// the program ended or `limit` passed.
-    fn open(&self, argv: &[String], limit: Duration) -> Result<Option<String>, String> {
-        let number = self.programs.fetch_add(1, Ordering::Relaxed);
-        let script = self.dir.join(format!("program-{number}"));
-        let log = self.dir.join(format!("program-{number}.log"));
+    fn start(
+        &self,
+        argv: &[String],
+        log: PathBuf,
+    ) -> Result<Box<dyn FnMut() -> Result<Option<Result<(), String>>, String>>, String> {
+        let (script, ended) = (log.with_extension("sh"), log.with_extension("ended"));
         let words: Vec<String> = argv.iter().map(|word| quote(word)).collect();
-        let ended = self.dir.join(format!("program-{number}.ended"));
         let line = format!(
             "{} >'{}' 2>&1\necho $? >'{2}.new' && mv '{2}.new' '{2}'\n",
             words.join(" "),
@@ -163,53 +137,15 @@ impl Place for Desktop {
             ended.display()
         );
         fs::write(&script, line).map_err(text)?;
-        let before = self.windows()?.len();
         // sway starts it, so it is in the desktop's process space.
         self.sway(&["exec", "sh", &script.to_string_lossy()])?;
-        let since = Instant::now();
-        let has_window = || Ok::<_, String>(self.windows()?.len() > before);
-        let mut status = None;
-        while since.elapsed() < limit && status.is_none() {
-            // Read before the windows are counted, so one it opened before it ended counts.
-            status = fs::read_to_string(&ended).ok();
-            if has_window()? {
-                return Ok(None);
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-        let mut said = String::new();
-        if let Ok(log) = File::open(&log) {
-            log.take(4_000).read_to_string(&mut said).ok();
-        }
-        let said = match said.trim() {
-            "" => String::new(),
-            said => format!(". It said: {said}"),
-        };
-        Ok(Some(match status.as_deref().map(str::trim) {
-            // As a browser does that gives the address to one already open.
-            Some("0") => {
-                format!("it ended well without a window of its own, so look at the open ones{said}")
-            }
-            Some(status) => format!("it failed with status {status}{said}"),
-            None => format!(
-                "it runs, but opened no window in {} s{said}",
-                limit.as_secs()
-            ),
+        Ok(Box::new(move || {
+            let status = fs::read_to_string(&ended).ok();
+            Ok(status.map(|status| match status.trim() {
+                "0" => Ok(()),
+                status => Err(format!("status {status}")),
+            }))
         }))
-    }
-
-    /// The open windows, in the order they are in sway's tree.
-    fn windows(&self) -> Result<Vec<Window>, String> {
-        let tree = self.sway(&["-t", "get_tree", "-r"])?;
-        let tree: Value = serde_json::from_str(&tree).map_err(text)?;
-        let mut found = Vec::new();
-        list(&tree, &mut found);
-        Ok(found)
-    }
-
-    /// Brings a window to the front.
-    fn focus(&self, id: u64) -> Result<(), String> {
-        self.sway(&[&format!("[con_id={id}]"), "focus"]).map(drop)
     }
 }
 
@@ -223,32 +159,6 @@ impl Drop for Desktop {
 /// `word` as a shell reads it back.
 pub fn quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', r"'\''"))
-}
-
-pub fn list(node: &Value, found: &mut Vec<Window>) {
-    let text = |key: &str| {
-        node.get(key)
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned()
-    };
-    if node.get("pid").is_some()
-        && let Some(id) = node.get("id").and_then(Value::as_u64)
-    {
-        found.push(Window {
-            id,
-            app: text("app_id"),
-            title: text("name"),
-            focused: node.get("focused").and_then(Value::as_bool) == Some(true),
-        });
-    }
-    for key in ["nodes", "floating_nodes"] {
-        let children = node.get(key).and_then(Value::as_array);
-        children
-            .into_iter()
-            .flatten()
-            .for_each(|child| list(child, found));
-    }
 }
 
 /// The command that runs the compositor.
@@ -318,7 +228,7 @@ fn compositor(dir: &Path, drawn: Drawn) -> Result<Command, String> {
 
 /// Starts the compositor in `dir`, emptied first, and waits for its first picture: only then is it
 /// known to work.
-fn begin(dir: &Path, drawn: Drawn) -> Result<(Process, PathBuf, Eye, Vec<u8>), String> {
+fn begin(dir: &Path, drawn: Drawn) -> Result<(Process, Host, Eye, Vec<u8>), String> {
     make(dir)?;
     let started = Process::start_with_stdio(compositor(dir, drawn)?);
     let mut process = started.map_err(|why| match why.kind() {
@@ -354,10 +264,11 @@ fn begin(dir: &Path, drawn: Drawn) -> Result<(Process, PathBuf, Eye, Vec<u8>), S
         thread::sleep(Duration::from_millis(5));
     };
     let socket = dir.join(display);
-    let mut eye = Eye::connect(Some(&socket), dir).map_err(failed)?;
-    let (first, size) = eye.next().map_err(failed)?;
+    let host = Host::at(&socket);
+    let mut eye = host.eye(dir).map_err(failed)?;
+    let (first, size) = first(&mut eye).map_err(failed)?;
     if size != SIZE {
         return Err(failed(format!("its picture is {size:?}")));
     }
-    Ok((process, socket, eye, first))
+    Ok((process, host, eye, first))
 }

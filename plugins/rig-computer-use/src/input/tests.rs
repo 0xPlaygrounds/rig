@@ -15,6 +15,11 @@ fn chords_are_read_as_people_write_them() {
     assert_eq!(chord("ctrl++"), chord("ctrl+plus"));
     assert_eq!(chord("+"), held(&[42, 13], 1));
     assert_eq!(chord("ctrl+L"), chord("ctrl+l"), "the key, not the capital");
+    assert_eq!(
+        chord("cmd+option+c"),
+        chord("super+alt+c"),
+        "as Macs say it"
+    );
     assert_eq!(chord("L"), held(&[42, 38], 1));
     assert_eq!(chord("?"), held(&[42, 53], 1));
     // Modifiers by themselves, and keys that are none, to hold.
@@ -23,18 +28,4 @@ fn chords_are_read_as_people_write_them() {
     for wrong in ["", "ctrl+", "hyper+x", "nokey", "ctrl++x"] {
         assert!(chord(wrong).is_err(), "{wrong}");
     }
-}
-
-#[test]
-fn characters_no_keyboard_has_get_a_key() {
-    assert_eq!(typed('平'), None);
-    let map = String::from_utf8_lossy(&keymap(&['é', '平', '🦊'])).into_owned();
-    for line in [
-        "<FK13> { [ U00E9 ] }",
-        "<FK14> { [ U5E73 ] }",
-        "<FK15> { [ U1F98A ] }",
-    ] {
-        assert!(map.contains(line), "{map}");
-    }
-    assert!(map.ends_with('\0'));
 }
