@@ -14858,6 +14858,7 @@ dependencies = [
  "crossterm",
  "fontique",
  "libc",
+ "percent-encoding",
  "ratatui",
  "rig-core",
  "rig-ecs",

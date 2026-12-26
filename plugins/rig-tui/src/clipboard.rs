@@ -1,5 +1,6 @@
 //! The view's clipboard.
 
+use std::borrow::Cow;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
@@ -290,34 +291,11 @@ fn image_file(part: &str) -> Option<PathBuf> {
 /// machine cannot read.
 fn local_url_path(url: &str) -> Option<String> {
     let path = url.strip_prefix("localhost").unwrap_or(url);
-    path.starts_with('/')
-        .then(|| percent_decoded(path))
-        .flatten()
-}
-
-/// `text` with each `%` and two hex digits replaced by the byte they
-/// name; `None` when the bytes are not UTF-8.
-fn percent_decoded(text: &str) -> Option<String> {
-    let mut bytes = Vec::with_capacity(text.len());
-    let mut rest = text.as_bytes();
-    while let Some((&byte, after)) = rest.split_first() {
-        let hex = after
-            .get(..2)
-            .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
-            .and_then(|hex| std::str::from_utf8(hex).ok())
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-        match (byte, hex) {
-            (b'%', Some(decoded)) => {
-                bytes.push(decoded);
-                rest = after.get(2..).unwrap_or_default();
-            }
-            _ => {
-                bytes.push(byte);
-                rest = after;
-            }
-        }
-    }
-    String::from_utf8(bytes).ok()
+    path.strip_prefix('/')?;
+    percent_encoding::percent_decode_str(path)
+        .decode_utf8()
+        .ok()
+        .map(Cow::into_owned)
 }
 
 #[cfg(test)]
