@@ -1,19 +1,23 @@
 [package]
 name = "rig-virtual-desktop"
 version.workspace = true
-publish = false
 edition.workspace = true
 rust-version.workspace = true
 license = "MIT"
 readme = "README.md"
+# The CI demo uses checkout-only rig-harness-test-support.
+exclude = ["/examples"]
 description = "An optional Linux rig-harness plugin: an agent works on a virtual desktop of its own, and you watch it live in Rig's window."
 repository = "https://github.com/0xPlaygrounds/rig"
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
 
 [lints]
 workspace = true
 
 [dependencies]
-rig-harness = { path = "../../crates/rig-harness", default-features = false }
+rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.3", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 base64 = { workspace = true }
@@ -21,8 +25,8 @@ bevy = { workspace = true, features = ["bevy_asset", "bevy_image", "bevy_render"
 bevy_ecs = { workspace = true }
 bevy_tasks = { workspace = true }
 png = "0.18"
-rig-harness = { path = "../../crates/rig-harness" }
-rig-tui = { path = "../rig-tui", features = ["window"] }
+rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.3" }
+rig-tui = { path = "../rig-tui", version = "0.48.0-rc.3", features = ["window"] }
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

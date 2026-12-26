@@ -612,7 +612,7 @@ fn packages(metadata: &Value) -> Result<BTreeMap<String, Package>, String> {
         if !published
             && !matches!(
                 name.as_str(),
-                "rig-hold" | "rig-workspaces" | "rig-remote-agents" | "rig-virtual-desktop"
+                "rig-hold" | "rig-workspaces" | "rig-remote-agents"
             )
         {
             continue;

@@ -4,7 +4,14 @@
 live beside the terminal in Rig's window (`rig --window`). The agent opens programs and browsers there and
 uses them with a mouse and keyboard that are not yours.
 
-This plugin is checkout-only. From the matching Rig checkout, run:
+On Linux, install from [crates.io](https://crates.io/crates/rig-virtual-desktop)
+using the release that matches your Rig installation:
+
+```sh
+rig plugin add rig_virtual_desktop::VirtualDesktopPlugin --crate rig-virtual-desktop --version '=0.48.0-rc.3'
+```
+
+Or, from the matching [Rig checkout](https://github.com/0xPlaygrounds/rig), run:
 
 ```sh
 export RIG_SOURCE="$PWD"
