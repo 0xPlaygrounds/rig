@@ -705,12 +705,11 @@ fn the_generated_program_leaves_out_a_branch_turned_off() {
     assert!(!main.contains("rig_basics::"), "{main}");
 }
 
-/// Only a build with the window view on, and the terminal view it shows,
-/// asks rig-tui for its `window` feature, so no other build compiles the
-/// window and renderer crates.
+/// The generated manifest requests `window` directly only for the window
+/// view with the terminal view it shows.
 #[cfg(target_os = "linux")]
 #[test]
-fn only_the_window_view_builds_rig_tuis_window_feature() {
+fn only_the_window_view_requests_rig_tuis_window_feature_directly() {
     let source = RigSource::Local(checkout());
     let home = Home::at("/home/rig");
     let feature = "features = [\"window\"]";

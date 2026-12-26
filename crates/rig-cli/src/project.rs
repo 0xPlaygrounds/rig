@@ -22,8 +22,8 @@ use super::{LONG_VERSION, VERSION};
 /// The other plugins of its crate are parts of it.
 const TUI: &str = "rig_tui::TuiPlugin";
 
-/// The window view, whose plugin alone needs rig-tui's `window` feature:
-/// the window, renderer and font crates build only with it.
+/// The window view requests rig-tui's `window` feature directly. The virtual
+/// desktop also enables it through its own dependency on rig-tui.
 const WINDOW: &str = "rig_tui::WindowPlugin";
 
 /// Bundled plugins use their module's feature. The window view is the

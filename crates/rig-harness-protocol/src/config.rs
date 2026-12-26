@@ -226,7 +226,7 @@ agent answers -p or what is piped in, and says so when started on a terminal.";
                 "The terminal view in a window of its own: the same screen, keys and plugins. \
 With it, `rig` on a terminal of a graphical desktop opens the window, `rig --window` \
 opens it without a terminal, and `rig --terminal` stays in the terminal. Needs the \
-terminal view; builds the window and GPU stack only when on.";
+terminal view. The virtual desktop also builds the window and GPU stack.";
             on rig_tui::status::StatusLinePlugin, "rig-tui", "Status line", [], None,
                 "The status line under the input: the model, what the agent is doing, what the \
 session spends. Off, that row stays empty. [status] hide in settings.toml names the \
