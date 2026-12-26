@@ -808,11 +808,24 @@ fn validate_name(name: &str, source: &RigSource) -> Result<(), Box<dyn Error>> {
         )
         .into());
     }
+    let normalized = name.replace('_', "-");
     let rig_crate = match source {
-        RigSource::Local(checkout) => crate_dir(checkout, name).is_some(),
-        RigSource::Registry => false,
+        RigSource::Local(checkout) => {
+            crate_dir(checkout, name).is_some()
+                || BUILT_IN.iter().any(|it| {
+                    it.krate.replace('_', "-") == normalized
+                        || it.package.replace('_', "-") == normalized
+                })
+        }
+        RigSource::Registry => normalized == "rig-plugins",
     };
-    if rig_crate || CORE_CRATES.contains(&name) || name == PACKAGE || name.starts_with("bevy") {
+    if rig_crate
+        || CORE_CRATES
+            .iter()
+            .any(|krate| krate.replace('_', "-") == normalized)
+        || normalized == PACKAGE
+        || name.starts_with("bevy")
+    {
         return Err(format!("`{name}` is a crate of the agent itself; pick another name").into());
     }
     Ok(())

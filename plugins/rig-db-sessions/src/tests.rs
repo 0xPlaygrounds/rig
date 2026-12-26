@@ -492,6 +492,7 @@ fn app_with(home: &Home, toml: &str) -> App {
 fn the_plugin_changes_nothing_unconfigured_and_connects_only_when_a_store_opens() {
     let home = scratch_home("rig-db-sessions-plugin");
     let app = app_with(&home, "");
+    assert!(app.is_plugin_added::<DbSessionsPlugin>());
     assert!(!app.world().contains_resource::<StoreOpener>());
     assert!(!app.world().contains_resource::<DbSessionsSettings>());
 

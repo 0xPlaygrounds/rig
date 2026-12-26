@@ -562,3 +562,41 @@ fn only_the_window_view_builds_rig_tuis_window_feature() {
     );
     assert!(!main.contains("rig_tui::"), "{main}");
 }
+
+#[test]
+fn headless_build_without_traffic_still_patches_basics_dependencies() {
+    let source = RigSource::Local(checkout());
+    let home = Home::at("/home/rig");
+    let plugins = home_with(&format!(
+        "[plugins]\ndisable = [\"{TUI}\", \"rig_traffic::TrafficPlugin\"]\n"
+    ));
+    assert!(plugins.is_ok(), "{plugins:?}");
+    let plugins = plugins.unwrap_or_default();
+    let (manifest, used) = manifest(&home, &plugins, &source).unwrap_or_default();
+    assert!(!manifest.contains("\nrig-tui = "), "{manifest}");
+    assert!(!manifest.contains("\nrig-plugins = "), "{manifest}");
+    for expected in ["rig-basics", "rig-markdown", "rig-reqwest", "rig-cassette"] {
+        assert!(used.contains(expected), "missing {expected} in {used:?}");
+        assert!(
+            manifest.contains(&format!("\n{expected} = {{ path = ")),
+            "missing patch for {expected}:\n{manifest}"
+        );
+    }
+}
+
+#[test]
+fn extra_plugin_colliding_with_active_built_in_package_is_refused() {
+    let home = Home::at("/home/rig");
+    for krate in ["rig-plugins", "rig_plugins"] {
+        let plugins = home_with(&format!(
+            "[[plugins.extra]]\ncrate = \"{krate}\"\nversion = \"0.1\"\nplugin = \"custom::MyPlugin\"\n"
+        ));
+        assert!(plugins.is_ok(), "{plugins:?}");
+        let plugins = plugins.unwrap_or_default();
+        let err = manifest(&home, &plugins, &RigSource::Registry).err();
+        assert!(
+            err.is_some_and(|e| e.to_string().contains("collides with a built-in package")),
+            "{krate}: expected collision error"
+        );
+    }
+}

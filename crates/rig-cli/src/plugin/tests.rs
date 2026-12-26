@@ -190,6 +190,11 @@ fn names_are_lowercase_crate_names_not_the_agents_own() {
         RigSource::Local(std::path::absolute(super::super::project::CHECKOUT).unwrap_or_default());
     assert!(validate_name("rig-tui", &checkout).is_err());
     assert!(validate_name("rig-tui", registry).is_ok());
+    assert!(validate_name("rig-plugins", &checkout).is_err());
+    assert!(validate_name("rig-plugins", registry).is_err());
+    assert!(validate_name("rig_plugins", registry).is_err());
+    assert!(validate_name("rig-linear", &checkout).is_err());
+    assert!(validate_name("rig-traffic", &checkout).is_err());
 }
 
 #[test]

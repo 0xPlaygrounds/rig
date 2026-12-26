@@ -477,6 +477,8 @@ fn merged_path_features(package: &super::graph::Package, rel: &str) -> Option<Ve
             features.push("acp".to_owned());
         } else if feature == "hidden-desktop-wayland" {
             features.push("bridge".to_owned());
+        } else if feature == "bridge" {
+            features.push("hidden-desktop-wayland".to_owned());
         }
     }
     Some(features)

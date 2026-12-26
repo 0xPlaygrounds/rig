@@ -66,6 +66,29 @@ macro_rules! off_by_default {
 const OPTIONAL: &[(&str, fn(&mut App))] =
     rig_harness::harness_protocol::built_in_plugins!(off_by_default);
 
+/// `(settings_name, |app| app.is_plugin_added::<T>())` for every built-in
+/// plugin except the database sessions plugin.
+macro_rules! is_added_checks {
+    (@keep [$($kept:tt)*]) => { &[$($kept)*] };
+    (@keep [$($kept:tt)*] $state:ident rig_db_sessions::DbSessionsPlugin => $tfirst:ident $(:: $trest:ident)*,
+        $krate:literal, $package:literal, [$($feat:literal),*], $name:literal,
+        [$($os:literal),*], $essential:expr, $about:literal; $($more:tt)*) => {
+        is_added_checks!(@keep [$($kept)*] $($more)*)
+    };
+    (@keep [$($kept:tt)*] $state:ident $first:ident $(:: $rest:ident)* => $tfirst:ident $(:: $trest:ident)*,
+        $krate:literal, $package:literal, [$($feat:literal),*], $name:literal,
+        [$($os:literal),*], $essential:expr, $about:literal; $($more:tt)*) => {
+        is_added_checks!(@keep [$($kept)* (
+            concat!(stringify!($first) $(, "::", stringify!($rest))*),
+            |app: &App| app.is_plugin_added::<$tfirst $(:: $trest)*>(),
+        ),] $($more)*)
+    };
+    ($($entries:tt)*) => { is_added_checks!(@keep [] $($entries)*) };
+}
+
+const ADDED_CHECKS: &[(&str, fn(&App) -> bool)] =
+    rig_harness::harness_protocol::built_in_plugins!(is_added_checks);
+
 /// The case that adds every [`OPTIONAL`] plugin to the defaults.
 const WITH_EVERY: &str = "with every optional plugin";
 
@@ -191,6 +214,14 @@ fn each_listed_plugin_is_named_by_its_entry() {
         .filter(|path| !names.iter().any(|name| name == path))
         .collect();
     assert!(unnamed.is_empty(), "{unnamed:?} run as {names:?}");
+    let not_added: Vec<&str> = ADDED_CHECKS
+        .iter()
+        .filter_map(|(path, added)| (!added(&app)).then_some(*path))
+        .collect();
+    assert!(
+        not_added.is_empty(),
+        "plugins missing from App::is_plugin_added: {not_added:?}"
+    );
 }
 
 #[test]

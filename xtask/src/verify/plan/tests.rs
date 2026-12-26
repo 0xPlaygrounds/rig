@@ -585,19 +585,25 @@ fn merged_rig_plugins_narrows_by_module_and_fails_closed_on_shared_files() {
     );
     assert!(mcp.contains_key("native-only-rig-plugins-acp"), "{mcp:?}");
 
-    // Joint bridge + wayland test pulls both features.
-    let wayland = planned(&["plugins/rig-plugins/src/hidden_desktop_wayland/plugin.rs"]);
-    assert_eq!(
-        packages(&wayland, "tests").get("rig-plugins"),
-        Some(&Features::Default(BTreeSet::from([
-            "bridge".to_owned(),
-            "hidden-desktop-wayland".to_owned(),
-        ])))
-    );
-    assert!(
-        wayland.contains_key("native-only-rig-plugins-bridge"),
-        "{wayland:?}"
-    );
+    // Joint bridge + wayland test pulls both features in either direction.
+    for joint_file in [
+        "plugins/rig-plugins/src/hidden_desktop_wayland/plugin.rs",
+        "plugins/rig-plugins/src/bridge/session.rs",
+    ] {
+        let plan = planned(&[joint_file]);
+        assert_eq!(
+            packages(&plan, "tests").get("rig-plugins"),
+            Some(&Features::Default(BTreeSet::from([
+                "bridge".to_owned(),
+                "hidden-desktop-wayland".to_owned(),
+            ]))),
+            "{joint_file}"
+        );
+        assert!(
+            plan.contains_key("native-only-rig-plugins-bridge"),
+            "{joint_file}: {plan:?}"
+        );
+    }
 
     // Shared root source or manifest fails closed to all features.
     for shared_file in [

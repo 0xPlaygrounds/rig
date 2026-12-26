@@ -211,8 +211,9 @@ fn rig_crates(
             continue;
         };
         used.insert(name.clone());
+        let first = !seen.contains_key(&name);
         let entry = seen.entry(name).or_default();
-        let mut changed = false;
+        let mut changed = first;
         if default_features && !entry.0 {
             entry.0 = true;
             changed = true;
@@ -676,10 +677,26 @@ fn manifest(
         }
         text.push_str(&format!("{name} = {{ {from} }}\n"));
     }
-    let mut listed = BTreeSet::new();
+    let mut listed: BTreeSet<String> = ["rig-harness"]
+        .into_iter()
+        .chain(built_ins.keys().copied())
+        .map(|name| name.replace('_', "-"))
+        .collect();
     for extra in plugins.extras_on() {
+        let normalized = extra.krate.replace('_', "-");
+        if normalized == "rig-harness"
+            || built_ins
+                .keys()
+                .any(|name| name.replace('_', "-") == normalized)
+        {
+            return Err(format!(
+                "extra plugin `{}` uses crate `{}`, which collides with a built-in package",
+                extra.plugin, extra.krate
+            )
+            .into());
+        }
         // A crate with several plugins is one dependency.
-        if !listed.insert(extra.krate.as_str()) {
+        if !listed.insert(normalized) {
             continue;
         }
         let from = match &extra.source {
