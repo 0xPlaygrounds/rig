@@ -574,16 +574,23 @@ fn take_over(world: &mut World) {
         })
         .collect();
     taken.sort_unstable_by_key(|(id, ..)| *id);
+    // Told as one: each note is answered, and what comes with a message, such
+    // as the window it was written in, is no message of its own.
+    let several = taken.len() > 1;
+    let mut told = Vec::new();
     for (_, message, author, text) in taken {
         if let Some(mut decision) = world.get_mut::<Decision>(message) {
             decision.decide(Decider::plugin("rig-voice"), Outcome::custom("spoken"));
         }
-        let told = match author.kind {
+        told.push(match author.kind {
+            AuthorKind::User if several => format!("{FROM_USER} {text}"),
             AuthorKind::User => text.clone(),
             _ => format!("{FROM_RIG} {}", headed(&author, &text)),
-        };
-        send(world, Down::Note(told));
+        });
         keep(world, entry(author, &text));
+    }
+    if !told.is_empty() {
+        send(world, Down::Note(told.join("\n\n")));
     }
 }
 
@@ -688,6 +695,9 @@ fn pump(world: &mut World) {
 
 /// What a note to the model starts with, so it is not taken for speech.
 pub(crate) const FROM_RIG: &str = "[From rig, not spoken by the person]";
+
+/// What the user's own words start with in a note that holds more.
+const FROM_USER: &str = "[Typed by the user]";
 
 /// Tells the listening model of a selection that changed other than by its
 /// own call, so it knows which agent "this" is.

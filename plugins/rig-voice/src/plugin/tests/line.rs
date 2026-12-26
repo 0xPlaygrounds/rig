@@ -102,11 +102,14 @@ fn what_is_typed_or_told_to_33_is_said_on_the_line() -> Result<(), String> {
     app.update();
     let world = app.world();
     let told = notes(world);
-    assert_eq!(told.len(), 2, "{told:?}");
-    assert_eq!(told.first().map(String::as_str), Some("typed words"));
+    // As one note, since each is answered, and each part says whose it is.
+    assert_eq!(told.len(), 1, "{told:?}");
+    let parts: Vec<&str> = told.iter().flat_map(|note| note.split("\n\n")).collect();
+    assert_eq!(parts.first(), Some(&"[Typed by the user] typed words"));
     assert!(
-        told.get(1)
-            .is_some_and(|note| note.starts_with(FROM_RIG) && note.ends_with("\nagent news")),
+        parts
+            .get(1)
+            .is_some_and(|part| part.starts_with(FROM_RIG) && part.ends_with("\nagent news")),
         "{told:?}"
     );
     assert!(world.get::<ActiveTurn>(me).is_none());
@@ -114,6 +117,12 @@ fn what_is_typed_or_told_to_33_is_said_on_the_line() -> Result<(), String> {
     let (first, second) = (text.find("User: typed words"), text.find("agent news"));
     assert!(first.zip(second).is_some_and(|(a, b)| a < b), "{text}");
     assert!(!text.contains("typed answer"), "{text}");
+
+    let alone = Deliver::new(me, "one more", DeliveryMode::Steer);
+    app.world_mut().trigger(alone);
+    app.update();
+    app.update();
+    assert_eq!(notes(app.world()), ["one more"]);
     Ok(())
 }
 
