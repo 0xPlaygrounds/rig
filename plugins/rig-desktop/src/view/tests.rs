@@ -1,4 +1,5 @@
 use super::*;
+use crate::screen::Screen;
 
 #[test]
 fn the_picture_keeps_its_shape_and_leaves_room_for_the_terminal() {
@@ -21,4 +22,20 @@ fn the_picture_keeps_its_shape_and_leaves_room_for_the_terminal() {
             "{width}x{height}: {left} left"
         );
     }
+}
+
+#[test]
+fn another_agents_picture_is_another_one_with_the_same_count() {
+    let [mine, theirs] = [1, 2].map(|shade| {
+        let screen = Screen::default();
+        screen.show(vec![shade; 4], [1, 1]);
+        screen.picture().unwrap_or_default()
+    });
+    assert_eq!((mine.count, theirs.count), (1, 1));
+    let live = Live {
+        image: Handle::default(),
+        pixels: mine.pixels.clone(),
+    };
+    assert!(live.shows(&mine));
+    assert!(!live.shows(&theirs));
 }
