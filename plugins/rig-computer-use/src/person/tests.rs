@@ -1,10 +1,11 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::*;
 
 /// Someone who let the agent begin.
 fn begun(told_apart: bool) -> Person {
-    let person = Person::new(told_apart);
+    let person = Person::new(told_apart, || {});
     assert!(!person.hear(false), "still putting their hands away");
     person.hear(true);
     assert_eq!(person.greet(Duration::from_secs(5)), Ok(()));
@@ -38,6 +39,28 @@ fn input_while_the_agent_acts_is_theirs_only_where_its_own_is_marked() {
 }
 
 #[test]
+fn a_touch_is_told_once_however_it_is_noticed() {
+    for told_apart in [true, false] {
+        for acting in [true, false] {
+            let told = Arc::new(AtomicU32::new(0));
+            let counts = told.clone();
+            let person = Person::new(told_apart, move || {
+                counts.fetch_add(1, Ordering::Relaxed);
+            });
+            person.hear(true);
+            assert_eq!(person.greet(Duration::from_secs(5)), Ok(()));
+            if acting {
+                assert_eq!(person.begin(), Ok(()));
+            }
+            person.hear(false);
+            person.hear(false);
+            assert!(person.rest().is_err() && person.rest().is_err());
+            assert_eq!(told.load(Ordering::Relaxed), 1);
+        }
+    }
+}
+
+#[test]
 fn letting_go_is_not_a_touch() {
     let person = begun(true);
     person.let_go();
@@ -47,7 +70,7 @@ fn letting_go_is_not_a_touch() {
 
 #[test]
 fn someone_busy_is_not_interrupted() {
-    let person = Arc::new(Person::new(true));
+    let person = Arc::new(Person::new(true, || {}));
     let busy = Arc::downgrade(&person);
     let typing = thread::spawn(move || {
         while let Some(person) = busy.upgrade() {

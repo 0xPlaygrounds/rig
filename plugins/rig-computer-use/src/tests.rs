@@ -1,5 +1,6 @@
 //! What every system shares, and in `linux` and `macos` the real thing on each.
 
+mod agent;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]

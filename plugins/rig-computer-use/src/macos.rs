@@ -94,12 +94,8 @@ impl Host {
         Ok(Windows)
     }
 
-    pub fn ear(
-        &self,
-        person: Arc<Person>,
-        taken: impl Fn() + Send + 'static,
-    ) -> Result<Ear, String> {
-        Ear::listen(person, taken)
+    pub fn ear(&self, person: Arc<Person>) -> Result<Ear, String> {
+        Ear::listen(person)
     }
 
     pub fn sign(&self, dir: &Path) -> Result<Sign, String> {

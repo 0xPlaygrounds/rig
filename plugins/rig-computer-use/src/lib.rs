@@ -70,7 +70,7 @@ pub struct ComputerPlugin;
 impl Plugin for ComputerPlugin {
     fn build(&self, app: &mut App) {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        computer::add(app);
+        computer::add(app, system::Host::own());
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = app;
     }

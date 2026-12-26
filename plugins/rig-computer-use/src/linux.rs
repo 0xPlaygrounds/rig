@@ -69,12 +69,8 @@ impl Host {
         Windows::connect(self.0.as_deref())
     }
 
-    pub fn ear(
-        &self,
-        person: Arc<Person>,
-        taken: impl Fn() + Send + 'static,
-    ) -> Result<Ear, String> {
-        Ear::listen(self.0.as_deref(), person, taken)
+    pub fn ear(&self, person: Arc<Person>) -> Result<Ear, String> {
+        Ear::listen(self.0.as_deref(), person)
     }
 
     pub fn sign(&self, dir: &Path) -> Result<Sign, String> {

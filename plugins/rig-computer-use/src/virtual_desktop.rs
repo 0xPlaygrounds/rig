@@ -119,7 +119,7 @@ impl Desktop {
         })
     }
 
-    fn sway(&self, args: &[&str]) -> Result<String, String> {
+    pub fn sway(&self, args: &[&str]) -> Result<String, String> {
         let mut command = Command::new("swaymsg");
         command.arg("-s").arg(self.dir.join("sway.sock")).args(args);
         let output = Process::start(command, Spawn::default())

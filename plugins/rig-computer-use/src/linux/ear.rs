@@ -29,13 +29,8 @@ pub struct Ear {
 }
 
 impl Ear {
-    /// Listens to the compositor at `socket`, or else the person's own, for `person`. `taken` is
-    /// called when they take their computer back.
-    pub fn listen(
-        socket: Option<&Path>,
-        person: Arc<Person>,
-        taken: impl Fn() + Send + 'static,
-    ) -> Result<Self, String> {
+    /// Listens to the compositor at `socket`, or else the person's own, for `person`.
+    pub fn listen(socket: Option<&Path>, person: Arc<Person>) -> Result<Self, String> {
         let (globals, mut queue) = connect::<Listener>(socket)?;
         let handle = queue.handle();
         let seat: WlSeat = globals.bind(&handle, 1..=1, ()).map_err(text)?;
@@ -57,10 +52,7 @@ impl Ear {
         );
         let over = Arc::new(AtomicBool::new(false));
         let ended = over.clone();
-        let mut listener = Listener {
-            person,
-            taken: Box::new(taken),
-        };
+        let mut listener = Listener(person);
         thread::Builder::new()
             .name("computer-person".to_owned())
             .spawn(move || {
@@ -105,10 +97,7 @@ impl wayland_client::backend::ObjectData for Nothing {
     fn destroyed(&self, _: wayland_client::backend::ObjectId) {}
 }
 
-struct Listener {
-    person: Arc<Person>,
-    taken: Box<dyn Fn() + Send>,
-}
+struct Listener(Arc<Person>);
 
 impl Dispatch<ExtIdleNotificationV1, ()> for Listener {
     fn event(
@@ -124,9 +113,7 @@ impl Dispatch<ExtIdleNotificationV1, ()> for Listener {
             Event::Resumed => false,
             _ => return,
         };
-        if listener.person.hear(quiet) {
-            (listener.taken)();
-        }
+        listener.0.hear(quiet);
     }
 }
 

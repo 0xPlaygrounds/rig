@@ -60,7 +60,7 @@ pub struct Computer {
 
 impl Computer {
     /// Takes the computer `host`. `taken` is called when the person takes it back.
-    pub fn take(host: Host, taken: impl Fn() + Send + 'static) -> Result<Self, String> {
+    pub fn take(host: Host, taken: impl Fn() + Send + Sync + 'static) -> Result<Self, String> {
         host.allowed()?;
         let dir = folder("computer");
         let only = File::create(host.shared(&dir).join("rig-computer.lock")).map_err(text)?;
@@ -77,12 +77,12 @@ impl Computer {
 
     fn start(
         host: Host,
-        taken: impl Fn() + Send + 'static,
+        taken: impl Fn() + Send + Sync + 'static,
         dir: PathBuf,
         only: File,
     ) -> Result<Self, String> {
-        let person = Arc::new(Person::new(TOLD_APART));
-        let ear = host.ear(person.clone(), taken)?;
+        let person = Arc::new(Person::new(TOLD_APART, taken));
+        let ear = host.ear(person.clone())?;
         person.greet(Duration::from_secs(5))?;
         // Without one, all else still works.
         let fox = host.sign(&dir).ok();
@@ -254,9 +254,12 @@ impl Hold {
     }
 }
 
-/// The agent that has the computer.
-#[derive(Resource, Default)]
-struct Control(Option<Held>);
+/// The computer, and the agent that has it.
+#[derive(Resource)]
+struct Control {
+    host: Host,
+    held: Option<Held>,
+}
 
 struct Held {
     agent: Entity,
@@ -264,12 +267,13 @@ struct Held {
     pointed: Pointed,
 }
 
-pub fn add(app: &mut App) {
+/// Lets agents have the computer `host`.
+pub fn add(app: &mut App, host: Host) {
     let options = ToolOptions {
         footprint: Some(Touches::Writes(Scope::Anything)),
     };
     let about = format!("{ABOUT}{}", system::ABOUT);
-    app.init_resource::<Control>()
+    app.insert_resource(Control { host, held: None })
         .add_open_tool(COMPUTER_TOOL, &about, options, on_call)
         .add_systems(Update, give_back);
 }
@@ -285,7 +289,10 @@ fn on_call(
 ) {
     let args = called.args.clone();
     let place = places.get(called.call).ok().map(InReply::at);
-    let other = control.0.as_ref().filter(|held| held.agent != called.agent);
+    let other = control
+        .held
+        .as_ref()
+        .filter(|held| held.agent != called.agent);
     let taken = other.map(|held| {
         let name = names.get(held.agent).map_or("another agent", Name::as_str);
         format!(
@@ -293,14 +300,15 @@ fn on_call(
         )
     });
     let refused = taken.or_else(|| {
-        let held = control.0.get_or_insert_with(|| Held {
+        let held = control.held.get_or_insert_with(|| Held {
             agent: called.agent,
             hold: Hold::default(),
             pointed: Pointed::default(),
         });
         held.pointed.refuses(&args, place).map(str::to_owned)
     });
-    let hold = control.0.as_ref().map(|held| held.hold.clone());
+    let host = control.host.clone();
+    let hold = control.held.as_ref().map(|held| held.hold.clone());
     let (None, Some(hold)) = (&refused, hold) else {
         if let Ok(mut decision) = decisions.get_mut(called.call) {
             let why = refused.unwrap_or_default();
@@ -311,8 +319,7 @@ fn on_call(
     let waker = wake.clone();
     let task = async move {
         let taken = move || waker.wake();
-        let work =
-            move || act(&hold, &args, &Host::own(), taken).map_err(ToolExecutionError::other);
+        let work = move || act(&hold, &args, &host, taken).map_err(ToolExecutionError::other);
         match blocking(work).await {
             Ok(output) => ToolResult::success(output),
             Err(error) => ToolResult::failed(error),
@@ -327,7 +334,7 @@ pub fn act(
     hold: &Hold,
     args: &ActArgs,
     host: &Host,
-    taken: impl Fn() + Send + 'static,
+    taken: impl Fn() + Send + Sync + 'static,
 ) -> Result<ToolOutput, String> {
     let _turn = lock(&hold.0.turn);
     if args.action == Act::Close {
@@ -360,7 +367,7 @@ fn give_back(
     mut notices: MessageWriter<Notice>,
     mut commands: Commands,
 ) {
-    let Some(held) = &control.0 else {
+    let Some(held) = &control.held else {
         return;
     };
     let agent = held.agent;
@@ -375,6 +382,6 @@ fn give_back(
     }
     if taken || !turns.contains(agent) {
         held.hold.give_back();
-        control.0 = None;
+        control.held = None;
     }
 }

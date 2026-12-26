@@ -38,10 +38,13 @@ pub struct Person {
     changed: Condvar,
     /// Whether the agent's own input is never heard here.
     told_apart: bool,
+    /// Told when they take their computer back.
+    on_taken: Box<dyn Fn() + Send + Sync>,
 }
 
 impl Person {
-    pub fn new(told_apart: bool) -> Self {
+    /// `on_taken` is called when they take their computer back.
+    pub fn new(told_apart: bool, on_taken: impl Fn() + Send + Sync + 'static) -> Self {
         let heard = Heard {
             quiet: None,
             used: Instant::now(),
@@ -54,7 +57,21 @@ impl Person {
             heard: Mutex::new(heard),
             changed: Condvar::new(),
             told_apart,
+            on_taken: Box::new(on_taken),
         }
+    }
+
+    /// The person has their computer back, if it was not over yet; whether it was not.
+    fn take_back(&self) -> bool {
+        let mut heard = lock(&self.heard);
+        let theirs = !heard.over;
+        heard.over = true;
+        heard.taken |= theirs;
+        drop(heard);
+        if theirs {
+            (self.on_taken)();
+        }
+        theirs
     }
 
     /// Input was used, or else fell `quiet`. Whether the person thereby took their computer back.
@@ -66,14 +83,11 @@ impl Person {
             heard.used = now;
         }
         let own = heard.acting && !self.told_apart;
-        let theirs = !quiet && !own && !heard.greeting && !heard.over;
-        if theirs {
-            heard.over = true;
-            heard.taken = true;
-        }
+        let theirs = !quiet && !own && !heard.greeting;
         drop(heard);
+        let taken = theirs && self.take_back();
         self.changed.notify_all();
-        theirs
+        taken
     }
 
     /// Whether the person took their computer back.
@@ -154,9 +168,7 @@ impl Person {
                     .is_some_and(|at| at + LATE > last + QUIET + LATE / 2)
         };
         if !self.until(QUIET + LATE, quiet) {
-            let mut heard = lock(&self.heard);
-            heard.over = true;
-            heard.taken = true;
+            self.take_back();
         }
         self.check()
     }

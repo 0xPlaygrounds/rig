@@ -37,14 +37,13 @@ pub struct Ear(Arc<AtomicBool>);
 
 struct Listener {
     person: Arc<Person>,
-    taken: Box<dyn Fn() + Send>,
     /// macOS turned the tap off, as it does with one that once took long to answer.
     off: AtomicBool,
 }
 
 impl Ear {
-    /// Listens for `person`. `taken` is called when they take their computer back.
-    pub fn listen(person: Arc<Person>, taken: impl Fn() + Send + 'static) -> Result<Self, String> {
+    /// Listens for `person`.
+    pub fn listen(person: Arc<Person>) -> Result<Self, String> {
         let over = Arc::new(AtomicBool::new(false));
         let ended = over.clone();
         let (ready, started) = channel();
@@ -53,7 +52,6 @@ impl Ear {
             .spawn(move || {
                 let listener = Listener {
                     person,
-                    taken: Box::new(taken),
                     off: AtomicBool::new(false),
                 };
                 let Some(port) = tap(&listener) else {
@@ -122,8 +120,8 @@ unsafe extern "C-unwind" fn heard(
         // SAFETY: the system hands over a valid event for the length of this call.
         let event = unsafe { event.as_ref() };
         let mark = CGEvent::integer_value_field(Some(event), CGEventField::EventSourceUserData);
-        if mark != MARK && listener.person.hear(false) {
-            (listener.taken)();
+        if mark != MARK {
+            listener.person.hear(false);
         }
     } else {
         // The only other kinds there are say that it was turned off.

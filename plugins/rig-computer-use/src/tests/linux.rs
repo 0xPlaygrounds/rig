@@ -1,11 +1,11 @@
 //! A real desktop, where the programs for one are installed. `RIG_DESKTOP=required`
-//! fails without them, as CI's window job does.
+//! fails without them, as CI's window job does, and `RIG_DESKTOP_SEEN` is a folder for pictures of
+//! each step on what stands in for the person's computer.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use rig_harness::prelude::Wake;
@@ -13,9 +13,9 @@ use rig_harness::rig_tools::process::{Process, Spawn};
 use rig_harness_test_support::scratch_dir;
 use serde_json::{Value, json};
 
+use super::agent::{Agent, camera, fox, glows, in_rig, run, sees_as_in, touches};
 use super::until;
-use crate::act::{ActArgs, Place};
-use crate::computer::{self, Hold};
+use crate::act::{Place, unchanged};
 use crate::fox::Mood;
 use crate::input::chord;
 use crate::screen::{Picture, lock};
@@ -30,16 +30,23 @@ fn installed() -> bool {
         let found = Process::start(which, Spawn::default()).and_then(|which| which.output(None));
         found.is_ok_and(|found| found.status.success())
     };
+    let gtk = "import gi; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk";
+    let mut python = Command::new("python3");
+    python.args(["-c", gtk]);
+    let ran = Process::start(python, Spawn::default()).and_then(|ran| ran.output(None));
+    let gtk = ran.is_ok_and(|ran| ran.status.success());
     let all = [
         "sway",
         "foot",
-        "python3",
+        "grim",
+        "wtype",
         "dbus-run-session",
         "unshare",
         "setpriv",
     ]
     .into_iter()
-    .all(has);
+    .all(has)
+        && gtk;
     let required = std::env::var_os("RIG_DESKTOP").is_some();
     assert!(
         all || !required,
@@ -286,11 +293,90 @@ fn windows_are_found_wherever_they_are_in_the_tree() {
     );
 }
 
-/// A virtual desktop stands in for the person's computer, and its own mouse for the person's hand.
+/// A window's place on the desktop, below its tab.
+fn frame(desktop: &Desktop, named: &str) -> [u32; 2] {
+    fn find(node: &Value, named: &str) -> Option<[u64; 2]> {
+        let is = |name: &Value| name.as_str().is_some_and(|name| name.contains(named));
+        if node.get("pid").is_some() && node.get("name").is_some_and(is) {
+            let side = |of: &str, side: &str| node.get(of)?.get(side)?.as_u64();
+            let at = |way: &str| Some(side("rect", way)? + side("window_rect", way)?);
+            return Some([at("x")?, at("y")?]);
+        }
+        let children = node.get("nodes").and_then(Value::as_array);
+        children
+            .into_iter()
+            .flatten()
+            .find_map(|child| find(child, named))
+    }
+    until(named, || {
+        let tree = desktop.sway(&["-t", "get_tree", "-r"]).ok()?;
+        let tree = serde_json::from_str(&tree).ok()?;
+        find(&tree, named).map(|at| at.map(|side| side as u32))
+    })
+}
+
+/// One of the programs in `programs.py`, on the desktop.
+struct Program<'a> {
+    desktop: &'a Desktop,
+    title: String,
+    file: PathBuf,
+}
+
+impl<'a> Program<'a> {
+    fn new(desktop: &'a Desktop, kind: &str, file: &Path) -> Self {
+        assert!(fs::write(file, "").is_ok());
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        Self {
+            desktop,
+            title: format!("{kind} {name}"),
+            file: file.to_owned(),
+        }
+    }
+
+    fn argv(&self) -> [String; 4] {
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/src/tests/programs.py");
+        let kind = self.title.split(' ').next().unwrap_or_default();
+        let file = self.file.to_string_lossy().into_owned();
+        [
+            "python3".to_owned(),
+            script.to_owned(),
+            kind.to_owned(),
+            file,
+        ]
+    }
+
+    /// Where a part of it is on the desktop, and its size.
+    fn part(&self, name: &str) -> [u32; 4] {
+        let [left, top] = frame(self.desktop, &self.title);
+        let [x, y, width, height] = until(name, || {
+            let places = format!("{}.places", self.file.display());
+            let places: Value = serde_json::from_str(&fs::read_to_string(places).ok()?).ok()?;
+            serde_json::from_value::<[u32; 4]>(places.get(name)?.clone()).ok()
+        });
+        [left + x, top + y, width, height]
+    }
+
+    fn middle(&self, name: &str) -> [u32; 2] {
+        let [x, y, width, height] = self.part(name);
+        [x + width / 2, y + height / 2]
+    }
+
+    /// Waits until its file holds `expected`.
+    fn holds(&self, expected: &str) {
+        let begun = Instant::now();
+        let read = || fs::read_to_string(&self.file).unwrap_or_default();
+        while read() != expected && begun.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(read(), expected);
+    }
+}
+
+/// A virtual desktop stands in for the person's computer, and its own mouse and keyboard for theirs.
 #[test]
-fn the_persons_computer_is_used_until_they_touch_it() {
+fn a_linux_computer_is_used_until_someone_touches_it() {
     if !installed() {
-        println!("skipped: needs a virtual desktop's programs");
+        println!("skipped: needs a virtual desktop's programs, GTK 3 for Python, grim and wtype");
         return;
     }
     let started = Desktop::start(|| {});
@@ -298,134 +384,195 @@ fn the_persons_computer_is_used_until_they_touch_it() {
     let Ok(desktop) = started else {
         return;
     };
-    let told = Arc::new(AtomicBool::new(false));
-    let does = |hold: &Hold, args: Value| {
-        let args: ActArgs = serde_json::from_value(args).map_err(|why| why.to_string())?;
-        let told = told.clone();
-        let taken = move || told.store(true, Ordering::Relaxed);
-        let done = computer::act(hold, &args, &Host::at(&desktop.socket), taken);
-        done.map(|output| output.render())
-    };
-    let done = |hold: &Hold, args: Value| {
-        let answer = does(hold, args);
-        assert!(answer.is_ok(), "{answer:?}");
-        answer.unwrap_or_default()
-    };
-    let fox = |mood: Mood| {
-        let shown = desktop.screen().picture().unwrap_or_default();
-        let corner = [SIZE[0] - 36 - 28, SIZE[1] - 36 - 28, 56, 56];
-        let rows = crate::screen::rows(&shown.pixels, SIZE[0], corner);
-        // By the glow just above its head: its strongest colour.
-        let glow = rows
-            .skip(18)
-            .take(2)
-            .flat_map(|row| row.iter().skip(26).take(4));
-        let sum = glow.fold([0_u32; 3], |[b, g, r], pixel| {
-            [
-                b + u32::from(pixel[0]),
-                g + u32::from(pixel[1]),
-                r + u32::from(pixel[2]),
-            ]
-        });
-        let [blue, _, red] = sum;
-        match mood {
-            Mood::Stopped | Mood::Acting => red > blue * 3 / 2,
-            Mood::Looking | Mood::Thinking => blue > red * 3 / 2,
-        }
-    };
-    let here = || {
-        desktop.screen().picture().is_ok_and(|shown| {
-            // Its fur is on the screen.
-            shown
-                .pixels
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .filter(|pixel| **pixel == [58, 112, 226, 255])
-                .count()
-                > 100
-        })
-    };
+    let host = Host::at(&desktop.socket);
+    let scratch = scratch_dir("computer");
+    let agent = Agent::new(&host);
 
-    let hold = Hold::default();
-    let looked = done(&hold, json!({"action": "look"}));
+    // It sees what another program's screenshot does.
+    let looked = agent.done(json!({"action": "look"}));
     assert!(
         looked.contains("1280x800") && looked.contains("Windows: none"),
         "{looked:.300}"
     );
-    until("the fox", || (here() && fox(Mood::Thinking)).then_some(()));
-    let second = does(&Hold::default(), json!({"action": "look"}))
-        .err()
-        .unwrap_or_default();
+    let fox_at = until("the fox", || {
+        let seen = camera(&host);
+        glows(&seen, Mood::Thinking).then(|| fox(&seen)).flatten()
+    });
+    agent.keep("01-the-fox.png");
+    let theirs = scratch.join("theirs.png");
+    run(&host, "grim", &[&theirs.to_string_lossy()]);
+    sees_as_in(&agent, &theirs);
+    let second = Agent::new(&host).does(json!({"action": "look"})).err();
+    let second = second.unwrap_or_default();
     assert!(
         second.contains("another Rig is using the computer"),
         "{second}"
     );
 
-    // It is worked on as an own one is, also with text longer than is typed at once.
-    let opened = done(&hold, json!({"action": "open", "argv": ["foot"]}));
+    terminal(&agent, &scratch);
+    let note = Program::new(&desktop, "editor", &scratch.join("note.txt"));
+    editor(&agent, &note);
+    let sums = Program::new(&desktop, "calculator", &scratch.join("sums"));
+    agent.done(json!({"action": "open", "argv": sums.argv()}));
+    for name in ["1", "7", "×", "2", "3", "="] {
+        agent.click(sums.middle(name));
+    }
+    agent.keep("05-calculated.png");
+    sums.holds("391");
+
+    // Between windows, by their numbers.
+    let (id, front) = agent.window(&note.title).unwrap_or_default();
+    assert!(id > 0 && !front);
+    agent.done(json!({"action": "focus", "window": id}));
+    assert_eq!(agent.window(&note.title), Some((id, true)));
+    agent.keep("08-back-to-the-editor.png");
+    let gone = agent.does(json!({"action": "focus", "window": 999_999_999_u64}));
+    assert!(gone.is_err_and(|why| why.contains("no window #999999999")));
+    let failed = agent.done(json!({"action": "open", "argv": ["false"]}));
+    assert!(failed.contains("failed with"), "{failed:.300}");
+
+    // Doing nothing for a while, it is not taken for someone.
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!agent.told.load(Ordering::Relaxed), "nobody touched it");
+    let elsewhere = || {
+        run(&host, "wtype", &["-k", "Right"]);
+    };
+    // For as long as a hand is on it: a compositor does not say whose input it was, so one touch in
+    // the middle of the agent's own does not count.
+    let hand = || {
+        for x in 0..40 {
+            assert_eq!(lock(desktop.input()).move_to([300 + x, 300]), Ok(()));
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+    touches(agent, [&elsewhere, &hand], "ctrl+a", &note.file);
+    // The keyboard is heard too.
+    let agent = Agent::new(&host);
+    agent.done(json!({"action": "look"}));
+    let shift = chord("shift").unwrap_or_default();
+    assert_eq!(lock(desktop.input()).press(&shift, 50), Ok(()));
+    until("the key to be noticed", || {
+        agent.told.load(Ordering::Relaxed).then_some(())
+    });
+    drop(agent);
+
+    let second = Program::new(&desktop, "editor", &scratch.join("second.txt"));
+    let argv = second.argv();
+    let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+    in_rig(&host, &argv, [&second.title, "ctrl+s"], &second.file, &hand);
+
+    // Clicks go through the fox, to the calculator's + below it.
+    let agent = Agent::new(&host);
+    let (id, _) = agent.window(&sums.title).unwrap_or_default();
+    agent.done(json!({"action": "focus", "window": id}));
+    let [x, y, width, height] = sums.part("+");
+    let [across, down] = fox_at;
+    assert!(
+        (x..x + width).contains(&across) && (y..y + height).contains(&down),
+        "the + is at {:?} and the fox at {fox_at:?}",
+        sums.part("+")
+    );
+    agent.click(sums.middle("C"));
+    agent.keep("10-over-the-plus.png");
+    agent.click(sums.middle("5"));
+    agent.click(fox_at);
+    agent.click(sums.middle("6"));
+    agent.click(sums.middle("="));
+    agent.keep("11-clicked-through-the-fox.png");
+    sums.holds("11");
+    fs::remove_dir_all(&scratch).ok();
+}
+
+/// Text longer than is typed at once reaches a shell whole.
+fn terminal(agent: &Agent, scratch: &Path) {
+    let opened = agent.done(json!({"action": "open", "argv": ["foot"]}));
     assert!(
         opened.contains("foot") && opened.contains("in front"),
         "{opened:.300}"
     );
-    let scratch = scratch_dir("computer");
     let file = scratch.join("typed").to_string_lossy().into_owned();
     let written = "One hundred characters, more or less, so that it takes a rest or two — ça va, 平均, 🦊 and done.";
     let line = format!("printf %s {} >{}\n", quote(written), quote(&file));
-    done(&hold, json!({"action": "type", "text": line}));
+    agent.type_text(&line);
     let typed = until("the typed text", || {
         fs::read_to_string(&file)
             .ok()
             .filter(|text| !text.is_empty())
     });
     assert_eq!(typed, written);
-    done(
-        &hold,
-        json!({"action": "key", "keys": "shift", "hold_ms": 900}),
-    );
-    let missing = done(&hold, json!({"action": "open", "argv": ["false"]}));
-    assert!(missing.contains("failed with"), "{missing:.300}");
+    agent.done(json!({"action": "key", "keys": "shift", "hold_ms": 900}));
+}
 
-    // The person moves the mouse while the agent thinks.
-    assert!(
-        !told.load(Ordering::Relaxed),
-        "the agent's own input was taken for theirs"
-    );
-    std::thread::sleep(Duration::from_millis(600));
-    assert!(!told.load(Ordering::Relaxed), "nobody touched anything");
-    let nudge = |x: u32| assert_eq!(lock(desktop.input()).move_to([x, 300]), Ok(()));
-    nudge(300);
-    until("the touch to be noticed", || {
-        told.load(Ordering::Relaxed).then_some(())
-    });
-    let after = does(&hold, json!({"action": "key", "keys": "x"}))
-        .err()
-        .unwrap_or_default();
-    assert!(after.contains("the user touched the mouse"), "{after}");
-    done(&hold, json!({"action": "close"}));
-    until("the fox to turn red", || fox(Mood::Stopped).then_some(()));
-    until("the fox to go", || (!here()).then_some(()));
+/// Typing, shortcuts, clicks, a drag and scrolling, by what the editor saves.
+fn editor(agent: &Agent, note: &Program) {
+    let opened = agent.done(json!({"action": "open", "argv": note.argv()}));
+    assert!(opened.contains(&note.title), "{opened:.500}");
+    let saves = |expected: &str| {
+        agent.keys("ctrl+s");
+        note.holds(expected);
+    };
+    let written = "Zephyr typed this through a keyboard of its own: ça va, 平均, 🦊 ~100% {it's} \"fine\".\n\tAnd a second line, with a tab before it.";
+    agent.type_text(written);
+    agent.keep("02-typed.png");
+    saves(written);
 
-    // Asked again, an agent may have it again; and they stop it in the middle of a long act.
-    let hold = Hold::default();
-    let long = json!({"action": "type", "text": "x".repeat(3_000)});
-    let begun = Instant::now();
-    let stopped = std::thread::scope(|scope| {
-        let typing = scope.spawn(|| does(&hold, long));
-        std::thread::sleep(Duration::from_millis(1_500));
-        for x in 0..40 {
-            nudge(300 + x);
-            std::thread::sleep(Duration::from_millis(30));
-        }
-        typing.join().ok()
-    });
-    let why = stopped.and_then(Result::err).unwrap_or_default();
-    assert!(why.contains("the user touched the mouse"), "{why}");
-    assert!(
-        begun.elapsed() < Duration::from_secs(4),
-        "it went on for {:?}",
-        begun.elapsed()
+    let [x, y, width, height] = note.part("text");
+    // Twice on its first word, then typed over.
+    let word = [x + 20, y + 10];
+    agent.done(json!({"action": "click", "at": word, "clicks": 2}));
+    agent.type_text("Fox");
+    saves(&written.replacen("Zephyr", "Fox", 1));
+    // Dragged over from before the first letter to below the last line, then typed over.
+    let below = [x + width / 2, y + height / 2];
+    agent.done(json!({"action": "drag", "at": [x + 1, y + 10], "to": below}));
+    agent.keep("03-dragged-over.png");
+    agent.type_text("dragged over");
+    saves("dragged over");
+    // From the start to a click with Shift: all of it.
+    agent.keys("ctrl+Home");
+    agent.done(json!({"action": "click", "at": below, "hold": "shift"}));
+    agent.type_text("replaced");
+    saves("replaced");
+    agent.keys("ctrl+a");
+    agent.done(json!({"action": "key", "keys": "delete", "hold_ms": 700}));
+    saves("");
+    let steps = json!([
+        {"action": "type", "text": "one"},
+        {"action": "key", "keys": "Return"},
+        {"action": "type", "text": "TWO"},
+    ]);
+    let did = agent.done(json!({"action": "steps", "steps": steps}));
+    assert!(did.contains("did all 3 steps"), "{did:.300}");
+    saves("one\nTWO");
+
+    // Many lines, scrolled up from the last.
+    let lines: Vec<String> = (1..=120).map(|line| format!("line {line}\n")).collect();
+    agent.keys("ctrl+a");
+    agent.type_text(&lines.concat());
+    let look = || {
+        let computer = agent.hold.computer();
+        let seen = computer.and_then(|computer| computer.screen().settled(0).ok());
+        seen.unwrap_or_default().shown()
+    };
+    let (then, size) = look();
+    let text = [x, y + height / 4, 90, height / 2];
+    let far = [[0, 0]; 2];
+    agent.done(json!({"action": "scroll", "at": below, "amount": -10}));
+    let (now, _) = look();
+    assert_eq!(
+        unchanged([&then, &now], size, text, far),
+        Ok(false),
+        "scrolled up"
     );
-    done(&hold, json!({"action": "close"}));
-    fs::remove_dir_all(&scratch).ok();
+    agent.keep("04-scrolled-up.png");
+    agent.done(json!({"action": "scroll", "at": below, "amount": 50}));
+    let (now, _) = look();
+    assert_eq!(
+        unchanged([&then, &now], size, text, far),
+        Ok(true),
+        "back down"
+    );
+    saves(&lines.concat());
+    let zoomed = agent.done(json!({"action": "look", "region": [x, y, 160, 100]}));
+    assert!(zoomed.contains("8 times as large"), "{zoomed:.300}");
 }
