@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use bevy::DefaultPlugins;
 use bevy::app::{PluginGroup, PluginsState, TaskPoolPlugin};
+use bevy::asset::Handle;
 use bevy::camera::ImageRenderTarget;
 use bevy::diagnostic::FrameCountPlugin;
 use bevy::render::RenderPlugin;

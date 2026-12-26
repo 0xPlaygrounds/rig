@@ -8,14 +8,14 @@ use bevy::input::InputPlugin;
 use bevy::input::keyboard::{Key, KeyCode, KeyboardInput};
 use bevy::math::UVec2;
 use bevy::mesh::MeshPlugin;
-use bevy::prelude::MinimalPlugins;
+use bevy::prelude::{ComputedNode, MinimalPlugins, UiGlobalTransform};
 use bevy::text::TextPlugin;
 use bevy::time::TimeUpdateStrategy;
 use bevy::ui::UiPlugin;
 use bevy::window::{Ime, PrimaryWindow, WindowResolution};
 
 use rig_tui::crossterm::event::KeyCode as code;
-use rig_tui::{InputAction, KeyBinding, KeyPress, KeyScope, TuiSurfacePlugin};
+use rig_tui::{InputAction, KeyBinding, KeyPress, KeyScope, RatatuiTerminal, TuiSurfacePlugin};
 
 use super::*;
 use crate::fox::{Look, picture};
@@ -111,7 +111,6 @@ impl Fox {
         .add_message::<bevy_picking::backend::PointerHits>()
         .init_asset::<Image>()
         .init_asset::<TextureAtlasLayout>()
-        .add_message::<CursorMoved>()
         .add_message::<Ime>()
         .add_message::<Did>()
         .insert_resource(TimeUpdateStrategy::ManualDuration(FRAME))
@@ -151,14 +150,11 @@ impl Fox {
         self.frames(1);
     }
 
-    fn goes(&mut self, position: Vec2) {
-        let window = self.window;
-        self.app.world_mut().write_message(CursorMoved {
-            window,
-            position,
-            delta: None,
-        });
-        self.frames(1);
+    /// Has the mouse at this place in her window.
+    fn goes(&mut self, at: Vec2) {
+        if let Some(mut window) = self.app.world_mut().get_mut::<Window>(self.window) {
+            window.set_cursor_position(Some(at));
+        }
     }
 
     fn button(&mut self, state: ButtonState) {
@@ -240,19 +236,13 @@ impl Fox {
 #[test]
 fn a_click_calls_her_and_a_drag_carries_her() {
     let on_her = head().center();
-    for (scale, mouse) in [(1.0, false), (2.0, false), (1.5, true)] {
+    for scale in [1.0, 1.5, 2.0] {
         let mut fox = Fox::new(scale);
         let start = fox.place().unwrap_or_default();
         let point = |fox: &mut Fox, by: Vec2| {
-            if mouse {
-                let at = start.as_vec2() + (on_her + by) * scale;
-                fox.app.world_mut().resource_mut::<Mouse>().0 = Some(at);
-                fox.frames(1);
-            } else {
-                // Where it is in her window, which goes with it.
-                let gone = fox.place().unwrap_or_default() - start;
-                fox.goes(on_her + by - gone.as_vec2() / scale);
-            }
+            let at = start.as_vec2() + (on_her + by) * scale;
+            fox.app.world_mut().resource_mut::<Mouse>().0 = Some(at);
+            fox.frames(1);
         };
         fox.goes(on_her);
         point(&mut fox, Vec2::ZERO);
@@ -406,12 +396,12 @@ fn all_of_her_goes_with_her_window() {
 #[test]
 fn the_line_is_where_there_is_room() {
     let wide = SCREEN as f32;
-    assert_eq!(side(wide - 40.0, wide), (false, WIDEST), "lower right");
+    assert_eq!(side(wide - 24.0, wide), (false, WIDEST), "lower right");
     assert_eq!(side(wide / 2.0, wide), (false, WIDEST), "in the middle");
-    assert_eq!(side(8.0, wide), (true, WIDEST), "lower left");
+    assert_eq!(side(24.0, wide), (true, WIDEST), "lower left");
     assert_eq!(side(300.0, wide), (true, WIDEST));
     assert_eq!(side(-10.0, wide), (true, WIDEST), "half off the screen");
-    let (right, room) = side(300.0, 600.0);
+    let (right, room) = side(316.0, 600.0);
     assert!(!right && room == 296.0, "a small screen: {room}");
 
     for (scale, x, right) in [(1.0, 1400, false), (1.0, -440, true), (2.0, -880, true)] {
@@ -462,11 +452,9 @@ fn she_looks_at_the_mouse_and_moves_with_her_mood() {
     assert_eq!(towards(Vec2::new(-900.0, 20.0)), IVec2::new(-1, 0));
     assert_eq!(towards(Vec2::new(300.0, -300.0)), IVec2::new(1, -1));
     for mood in Mood::ALL {
-        let (_, every) = pose(mood, Duration::ZERO);
-        let poses = (0..100).map(|i| pose(mood, FRAME * 20 * i).0);
-        let mut poses: Vec<Pose> = poses.collect();
-        poses.dedup();
-        assert_eq!(poses.len() > 1, every.is_some(), "{mood:?}");
+        let (every, steps) = steps(mood);
+        let still = steps.iter().all(|step| Some(step) == steps.first());
+        assert_eq!(still, every == 0, "{mood:?}");
     }
 }
 
@@ -476,7 +464,9 @@ fn her_parts_make_up_her_head() {
     let corner = |dots: usize| (SIDE - dots * 4) / 2;
     for mood in Mood::ALL {
         let whole = picture(mood);
-        let parts = [Part::Ears, Part::Face, Part::Eyes(mood)].map(part);
+        let all = parts();
+        let parts = [Part::Ears, Part::Face, Part::Eyes(mood)];
+        let parts = parts.map(|part| all.get(part.row() * wide * high * 4..).unwrap_or_default());
         for (x, y) in (0..high).flat_map(|y| (0..wide).map(move |x| (x, y))) {
             let at = (y * wide + x) * 4;
             let over = parts.iter().rev().filter_map(|part| part.get(at..at + 4));

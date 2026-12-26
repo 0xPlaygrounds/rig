@@ -136,48 +136,77 @@ pub enum Part {
     Ears,
     /// All but the ears, without eyes.
     Face,
-    Eyes(Mood),
     /// Her eyes in a blink.
     Shut,
+    Eyes(Mood),
 }
 
-/// A part of her head as red, green, blue and alpha, one pixel for each of its own.
-pub fn part(part: Part) -> Vec<u8> {
-    let ears = 4;
-    let pixel = |x: usize, y: usize| {
+impl Part {
+    const ALL: [Self; 8] = {
+        let [a, b, c, d, e] = Mood::ALL;
+        let [a, b, c, d, e] = [
+            Self::Eyes(a),
+            Self::Eyes(b),
+            Self::Eyes(c),
+            Self::Eyes(d),
+            Self::Eyes(e),
+        ];
+        [Self::Ears, Self::Face, Self::Shut, a, b, c, d, e]
+    };
+
+    /// Which it is from the top of [`parts`].
+    pub fn row(self) -> usize {
+        Self::ALL.iter().position(|part| *part == self).unwrap_or(0)
+    }
+
+    /// The colour of its pixel at `x` and `y`.
+    fn colour(self, x: usize, y: usize) -> Option<[u8; 3]> {
+        const EARS: usize = 4;
         let eye = HEAD.get(y)?.as_bytes().get(x)? == &b'e';
-        match part {
-            Part::Ears if y < ears => colour(x, y, |_, _| FUR),
-            Part::Face if y + 1 >= ears => colour(x, y, |_, _| FUR),
-            Part::Eyes(mood) if eye => Some(mood.eye(x, y)),
-            Part::Shut if eye => Some(Mood::Thinking.eye(x, y)),
+        match self {
+            Self::Ears if y < EARS => colour(x, y, |_, _| FUR),
+            Self::Face if y + 1 >= EARS => colour(x, y, |_, _| FUR),
+            Self::Eyes(mood) if eye => Some(mood.eye(x, y)),
+            Self::Shut if eye => Some(Mood::Thinking.eye(x, y)),
             _ => None,
         }
-    };
-    let [wide, high] = DOTS;
-    let all = (0..high).flat_map(|y| (0..wide).map(move |x| (x, y)));
-    all.flat_map(|(x, y)| pixel(x, y).map_or([0; 4], |[red, green, blue]| [red, green, blue, 255]))
-        .collect()
+    }
 }
 
-/// A mood's glow, [`SIDE`] pixels a side, as red, green, blue and alpha.
+/// The parts of her head one below another, one pixel for each of its own, as red, green, blue and
+/// alpha.
+pub fn parts() -> Vec<u8> {
+    let [wide, high] = DOTS;
+    let mut pixels = Vec::with_capacity(Part::ALL.len() * wide * high * 4);
+    for part in Part::ALL {
+        for (y, x) in (0..high).flat_map(|y| (0..wide).map(move |x| (y, x))) {
+            let pixel = part.colour(x, y);
+            pixels.extend(pixel.map_or([0; 4], |[red, green, blue]| [red, green, blue, 255]));
+        }
+    }
+    pixels
+}
+
+/// The glows of [`Mood::ALL`] one below another, each [`SIDE`] pixels a side, as red, green, blue and
+/// alpha.
 ///
 /// Bevy multiplies colour by alpha in linear light, and the screen adds it to what is behind as it is
 /// stored. The colours here are such that the two together give the glow as it is meant.
-pub fn glow(mood: Mood) -> Vec<u8> {
-    let [red, green, blue, strength] = mood.glow();
+pub fn glows() -> Vec<u8> {
     let middle = (SIDE - 1) as f32 / 2.0;
-    let all = (0..SIDE).flat_map(|y| (0..SIDE).map(move |x| [x, y]));
-    all.flat_map(|at| {
-        let alpha = shine(at.map(|at| at as f32 - middle)) * strength;
-        let part = |part: f32| {
-            let light = linear(part / 255.0 * alpha) / alpha.max(f32::EPSILON);
-            (stored(light) * 255.0).round() as u8
-        };
-        let alpha = (alpha * 255.0).round() as u8;
-        [part(red), part(green), part(blue), alpha]
-    })
-    .collect()
+    let mut pixels = Vec::with_capacity(Mood::ALL.len() * SIDE * SIDE * 4);
+    for [red, green, blue, strength] in Mood::ALL.map(Mood::glow) {
+        for at in (0..SIDE).flat_map(|y| (0..SIDE).map(move |x| [x, y])) {
+            let alpha = shine(at.map(|at| at as f32 - middle)) * strength;
+            let part = |part: f32| {
+                let light = linear(part / 255.0 * alpha) / alpha.max(f32::EPSILON);
+                (stored(light) * 255.0).round() as u8
+            };
+            let all = (alpha * 255.0).round() as u8;
+            pixels.extend([part(red), part(green), part(blue), all]);
+        }
+    }
+    pixels
 }
 
 /// The light of an sRGB value, and the value of a light.
