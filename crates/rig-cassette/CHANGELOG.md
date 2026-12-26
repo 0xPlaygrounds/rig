@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.48.0-rc.4](https://github.com/0xPlaygrounds/rig/compare/rig-cassette-v0.48.0-rc.3...rig-cassette-v0.48.0-rc.4) - 2026-12-26
+
+### Added
+
+- *(catalog)* [**breaking**] refresh from models.dev (Claude Opus 5.6, Claude Sonnet 5.6, Gemini Helium) ([#3808](https://github.com/0xPlaygrounds/rig/pull/3808)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Fixed
+
+- *(live)* hold tool results through long speech and report Gemini voiceActivity ([#3876](https://github.com/0xPlaygrounds/rig/pull/3876)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(live)* [**breaking**] rules every live voice call keeps, a search for calls that break them, and the bugs they led to ([#3865](https://github.com/0xPlaygrounds/rig/pull/3865)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(chatgpt)* send the output schema ([#3858](https://github.com/0xPlaygrounds/rig/pull/3858)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] preserve typed decisions and live reply and receipt ownership ([#3792](https://github.com/0xPlaygrounds/rig/pull/3792)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] preserve tool images, session continuity and atomic saves without leaking diagnostics ([#3791](https://github.com/0xPlaygrounds/rig/pull/3791)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3791
+- [**breaking**] stabilize RC4 persistence, tool values and provider protocols ([#3789](https://github.com/0xPlaygrounds/rig/pull/3789)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3789
+
+### Other
+
+- [**breaking**] group optional plugins and vector stores into feature-gated crates ([#3890](https://github.com/0xPlaygrounds/rig/pull/3890)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3890
+- [**breaking**] one owner for each fact, and types that cannot hold the wrong state ([#3887](https://github.com/0xPlaygrounds/rig/pull/3887)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3887
+- one owner for each duplicated fact, and 32 bug fixes ([#3856](https://github.com/0xPlaygrounds/rig/pull/3856)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3856
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
 ## [0.48.0-rc.3](https://github.com/0xPlaygrounds/rig/compare/rig-cassette-v0.48.0-rc.2...rig-cassette-v0.48.0-rc.3) - 2026-12-21
 
 ### Other

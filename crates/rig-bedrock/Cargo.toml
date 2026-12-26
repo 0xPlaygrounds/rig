@@ -21,7 +21,7 @@ aws-smithy-types = { workspace = true, features = ["http-body-1-x"] }
 base64 = { workspace = true }
 bytes = { workspace = true }
 http-body = { workspace = true }
-rig-core = { path = "../rig-core", version = "0.48.0-rc.3", default-features = false }
+rig-core = { path = "../rig-core", version = "0.48.0-rc.4", default-features = false }
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
@@ -35,8 +35,8 @@ anyhow = { workspace = true }
 futures = { workspace = true }
 # Harness signal: rig-core's sequence laws panic (not just log) in this
 # crate's own tests.
-rig-derive = { path = "../rig-derive", version = "0.48.0-rc.3" }
-rig-core = { path = "../rig-core", version = "0.48.0-rc.3", default-features = false, features = ["test-utils"] }
+rig-derive = { path = "../rig-derive", version = "0.48.0-rc.4" }
+rig-core = { path = "../rig-core", version = "0.48.0-rc.4", default-features = false, features = ["test-utils"] }
 rig-agent.workspace = true
 divan = { workspace = true }
 tracing-subscriber = { workspace = true }

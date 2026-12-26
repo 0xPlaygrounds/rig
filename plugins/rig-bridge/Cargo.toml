@@ -20,7 +20,7 @@ bevy_app = { workspace = true }
 bevy_ecs = { workspace = true }
 # The stream of notifications a harness holds open.
 futures = { workspace = true }
-rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.3" }
+rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.4" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt", "net", "process", "sync", "time", "io-util", "macros"] }

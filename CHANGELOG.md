@@ -102,6 +102,42 @@ your PR description.## [0.47.1](https://github.com/0xPlaygrounds/rig/compare/v0.
 
 * [gold-silver-copper](https://github.com/gold-silver-copper)
 * [marieaurore123](https://github.com/marieaurore123)
+## [0.48.0-rc.4](https://github.com/0xPlaygrounds/rig/compare/v0.48.0-rc.3...v0.48.0-rc.4) - 2026-12-26
+
+### Added
+
+- *(rig-desktop)* [**breaking**] the user's own computer in an agent's hands ([#3894](https://github.com/0xPlaygrounds/rig/pull/3894)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-virtual-desktop)* a desktop for each agent, watched live in Rig's window ([#3892](https://github.com/0xPlaygrounds/rig/pull/3892)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-tui)* the window ships JetBrains Mono ([#3886](https://github.com/0xPlaygrounds/rig/pull/3886)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(tui)* find slash commands by their help text ([#3882](https://github.com/0xPlaygrounds/rig/pull/3882)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(cache)* prompt-cache retention defaults, /cache command, and GPT-6.2+ developer system placement ([#3874](https://github.com/0xPlaygrounds/rig/pull/3874)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(tui)* present the shared Rig screen in a native Bevy window ([#3872](https://github.com/0xPlaygrounds/rig/pull/3872)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] options to notice a cut or stalled stream ([#3863](https://github.com/0xPlaygrounds/rig/pull/3863)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(catalog)* [**breaking**] refresh from models.dev (Claude Opus 5.6, Claude Sonnet 5.6, Gemini Helium) ([#3808](https://github.com/0xPlaygrounds/rig/pull/3808)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-bridge)* discover Claude Code models during initialization ([#3801](https://github.com/0xPlaygrounds/rig/pull/3801)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Fixed
+
+- *(rig-desktop)* show the desktop of the agent switched to ([#3895](https://github.com/0xPlaygrounds/rig/pull/3895)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(live)* hold tool results through long speech and report Gemini voiceActivity ([#3876](https://github.com/0xPlaygrounds/rig/pull/3876)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(tui)* keep the sticky prompt visible across compaction ([#3877](https://github.com/0xPlaygrounds/rig/pull/3877)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(live)* [**breaking**] rules every live voice call keeps, a search for calls that break them, and the bugs they led to ([#3865](https://github.com/0xPlaygrounds/rig/pull/3865)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] a refused GPT Live command keeps the session, and a guessed end of speech says so ([#3862](https://github.com/0xPlaygrounds/rig/pull/3862)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(chatgpt)* send the output schema ([#3858](https://github.com/0xPlaygrounds/rig/pull/3858)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] preserve typed decisions and live reply and receipt ownership ([#3792](https://github.com/0xPlaygrounds/rig/pull/3792)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] preserve tool images, session continuity and atomic saves without leaking diagnostics ([#3791](https://github.com/0xPlaygrounds/rig/pull/3791)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3791
+- [**breaking**] stabilize RC4 persistence, tool values and provider protocols ([#3789](https://github.com/0xPlaygrounds/rig/pull/3789)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3789
+
+### Other
+
+- [**breaking**] group optional plugins and vector stores into feature-gated crates ([#3890](https://github.com/0xPlaygrounds/rig/pull/3890)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3890
+- [**breaking**] rig-virtual-desktop takes the place of rig-hidden-desktop-wayland ([#3893](https://github.com/0xPlaygrounds/rig/pull/3893)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3893
+- [**breaking**] one owner for each fact, and types that cannot hold the wrong state ([#3887](https://github.com/0xPlaygrounds/rig/pull/3887)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3887
+- one owner for each duplicated fact, and 32 bug fixes ([#3856](https://github.com/0xPlaygrounds/rig/pull/3856)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3856
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
 
 ## [0.48.0-rc.2](https://github.com/0xPlaygrounds/rig/compare/v0.48.0-rc.1...v0.48.0-rc.2) - 2026-12-13
 

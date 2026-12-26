@@ -60,11 +60,11 @@ bevy_log = { workspace = true, optional = true }
 bevy_reflect = { workspace = true, optional = true }
 chrono = { workspace = true, features = ["clock"], optional = true }
 hmac = { workspace = true, optional = true }
-rig-basics = { path = "../rig-basics", version = "0.48.0-rc.3", default-features = false, optional = true }
+rig-basics = { path = "../rig-basics", version = "0.48.0-rc.4", default-features = false, optional = true }
 rig-core = { workspace = true, optional = true }
-rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.3", optional = true }
+rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.4", optional = true }
 rig-reqwest = { workspace = true, optional = true }
-rig-tools = { path = "../../crates/rig-tools", version = "0.48.0-rc.3", optional = true }
+rig-tools = { path = "../../crates/rig-tools", version = "0.48.0-rc.4", optional = true }
 schemars = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true, optional = true }

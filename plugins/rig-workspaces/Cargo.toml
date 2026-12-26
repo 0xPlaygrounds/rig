@@ -35,9 +35,9 @@ async-channel = { workspace = true, optional = true }
 bevy_ecs = { workspace = true, optional = true }
 bevy_log = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
-rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.3", optional = true }
-rig-http = { path = "../../crates/rig-http", version = "0.48.0-rc.3", features = ["tokio"], optional = true }
-rig-tui = { path = "../rig-tui", version = "0.48.0-rc.3", optional = true }
+rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.4", optional = true }
+rig-http = { path = "../../crates/rig-http", version = "0.48.0-rc.4", features = ["tokio"], optional = true }
+rig-tui = { path = "../rig-tui", version = "0.48.0-rc.4", optional = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"], optional = true }
