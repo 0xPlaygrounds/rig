@@ -90,15 +90,31 @@ impl<'a> Child<'a> {
             }
             sleep(Duration::from_millis(20));
         }
-        let said = fs::read_to_string(self.dir.join("said")).unwrap_or_default();
+        self.stuck();
         let log = self.log();
         let since = log.get(before..).unwrap_or_default();
-        assert_eq!(
-            format!("{wanted:?}"),
-            since,
-            "waited in vain; it said:\n{said}"
-        );
+        assert_eq!(format!("{wanted:?}"), since, "waited in vain");
         String::new()
+    }
+
+    /// Prints what it said, and what each of its threads does.
+    fn stuck(&self) {
+        let said = fs::read_to_string(self.dir.join("said")).unwrap_or_default();
+        println!("it said:\n{said}\nand logged:\n{}", self.log());
+        let dir = format!("RIG_TOY_DIR={}\0", self.dir.display());
+        for process in fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let env = fs::read(process.path().join("environ")).unwrap_or_default();
+            if !String::from_utf8_lossy(&env).contains(&dir) {
+                continue;
+            }
+            let id = process.file_name().to_string_lossy().into_owned();
+            let ran = std::process::Command::new("sudo")
+                .args(["-n", "timeout", "60", "gdb", "-batch", "-p", &id])
+                .args(["-ex", "thread apply all backtrace 30"])
+                .output();
+            let ran = ran.map(|ran| String::from_utf8_lossy(&ran.stdout).into_owned());
+            println!("the threads of {id}: {}", ran.unwrap_or_default());
+        }
     }
 
     /// Has it do `what`.
@@ -112,10 +128,19 @@ impl<'a> Child<'a> {
     fn frames(&self, how: &str) -> usize {
         let file = self.dir.join("frames");
         let count = || {
-            until("a count", || {
-                fs::read_to_string(&file).ok()?.parse::<usize>().ok()
-            })
+            for _ in 0..500 {
+                let read = fs::read_to_string(&file).unwrap_or_default();
+                if let Ok(count) = read.parse::<usize>() {
+                    return count;
+                }
+                sleep(Duration::from_millis(20));
+            }
+            self.stuck();
+            assert_eq!(how, "", "it does no frame at all");
+            0
         };
+        // Not one of the time before.
+        fs::remove_file(&file).ok();
         self.order(how);
         sleep(Duration::from_millis(500));
         let before = count();
@@ -539,7 +564,7 @@ fn to_another_screen(desktop: &Desktop, rig: &Child) {
     let Ok(mut real) = real else {
         return;
     };
-    assert_eq!(lock(&desktop.desk().input).move_to([640, 400]), Ok(()));
+    // Where the last drag left it, on her but not at her middle.
     let down = |real: &mut Real| {
         rig.after(|| real.button(ButtonState::Pressed), &["down"]);
     };
@@ -547,11 +572,11 @@ fn to_another_screen(desktop: &Desktop, rig: &Child) {
     // Far past the edge and back: she is where the mouse is.
     real.goes([0, -900]);
     real.goes([0, 300]);
-    rig.is_at("HEADLESS-1", [640, 300], "33-after-the-edge.png");
+    rig.is_at("HEADLESS-1", [640, 315], "33-after-the-edge.png");
     // The second one is 800 by 560 of the shared pixels, and has more of its own.
-    real.goes([1_040, -20]);
+    real.goes([1_040, -35]);
     let came = rig.after(|| real.button(ButtonState::Released), &["up", "placed"]);
-    assert!(came.contains("of all 1680,280\n"), "all of the way: {came}");
+    assert!(came.contains("of all 1690,265\n"), "all of the way: {came}");
     assert!(came.contains("scale 1.25"), "{came}");
     assert!(came.contains("on HEADLESS-2 [1000, 700]"), "{came}");
     rig.is_at("HEADLESS-2", [500, 350], "34-on-another-screen.png");
@@ -572,7 +597,7 @@ fn to_another_screen(desktop: &Desktop, rig: &Child) {
             real.button(ButtonState::Pressed);
             real.button(ButtonState::Released);
         },
-        &["down Left 468,28", "up", "focused true"],
+        &["down Left 478,13", "up", "focused true"],
     );
     assert!(!came.contains("placed"), "{came}");
     rig.after(|| rig.presses("escape"), &["focused false"]);
