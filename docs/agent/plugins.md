@@ -21,7 +21,7 @@ one Bevy `PluginGroup`. So turning a plugin on or off, or changing an
 `extra` crate, rebuilds the agent at the next start or `/reload`. Cargo
 rebuilds the generated crate and any packages whose features changed,
 including their dependents. For example, turning on the watch tool rebuilds
-`rig-plugins`, not `rig-issues`.
+`rig-plugins`, not `rig-linear`.
 
 Only your `settings.toml` says which plugins run. `/reload` and anything
 else a session starts run the same home's build, as the settings are then.
@@ -306,8 +306,8 @@ the details.
 | [`rig-computer-use`](../../plugins/rig-computer-use) | `rig_computer_use::VirtualDesktopPlugin` | The `virtual_desktop` tool and `/virtual-desktop` (Linux). Each agent opens and uses GUI programs and browsers on a desktop of its own, shown live beside the terminal in `rig --window`. |
 | [`rig-computer-use`](../../plugins/rig-computer-use) | `rig_computer_use::ComputerPlugin` | The `computer` tool (Linux). An agent sees your own screen and uses your mouse, keyboard, windows and sign-ins, one at a time and only until you touch the mouse or keyboard. |
 | [`rig-plugins/inspect`](../../plugins/rig-plugins/inspect.md) | `rig_plugins::inspect::InspectPlugin` | The `inspect` tool, with which the agent reads its own Bevy world, read-only. |
-| [`rig-issues/linear`](../../plugins/rig-issues/linear.md) | `rig_issues::linear::LinearPlugin` | Shows a run on a Linear issue as an agent session: its plan, notes, tool calls and result. The people watching can write to the agent or stop it from the session, through the Linear webhooks a port of the run takes, and `--linear-claim` delegates the issue to the app and starts it. It sends nothing without a token and `--linear-issue` or `--linear-session`. Its guide lists the secrets, settings, plan file and the webhooks it takes. |
-| [`rig-issues/devlog`](../../plugins/rig-issues/devlog.md) | `rig_issues::devlog::DevlogPlugin` | Persists cross-session devlogs and ordered task checklists under an out-of-band Git ref (`refs/rig/devlog/<ISSUE>` by default) plus uncommitted edits as Git WIP commits under `refs/rig/devlog-wip/<ISSUE>`, restoring saved branches and WIP changes onto clean checkouts on resume and syncing with `SessionPlan` and `SessionLink`. Its guide lists the `[devlog]` settings and `RIG_DEVLOG_*` environment variables. |
+| [`rig-linear/linear`](../../plugins/rig-linear/linear.md) | `rig_linear::linear::LinearPlugin` | Shows a run on a Linear issue as an agent session: its plan, notes, tool calls and result. The people watching can write to the agent or stop it from the session, through the Linear webhooks a port of the run takes, and `--linear-claim` delegates the issue to the app and starts it. It sends nothing without a token and `--linear-issue` or `--linear-session`. Its guide lists the secrets, settings, plan file and the webhooks it takes. |
+| [`rig-linear/devlog`](../../plugins/rig-linear/devlog.md) | `rig_linear::devlog::DevlogPlugin` | Persists cross-session devlogs and ordered task checklists under an out-of-band Git ref (`refs/rig/devlog/<ISSUE>` by default) plus uncommitted edits as Git WIP commits under `refs/rig/devlog-wip/<ISSUE>`, restoring saved branches and WIP changes onto clean checkouts on resume and syncing with `SessionPlan` and `SessionLink`. Its guide lists the `[devlog]` settings and `RIG_DEVLOG_*` environment variables. |
 | [`rig-plugins/fold`](../../plugins/rig-plugins/fold.md) | `rig_plugins::fold::FoldPlugin` | [Folded output](terminal.md#folded-output) in the terminal view. |
 | [`rig-plugins/traffic`](../../plugins/rig-plugins/traffic.md) | On by default | Optionally records provider HTTP exchanges in the session's `traffic.jsonl`. Its guide covers `--traffic-log`, persistent settings, transport coverage, and joining traffic with the separately enabled effect log. |
 

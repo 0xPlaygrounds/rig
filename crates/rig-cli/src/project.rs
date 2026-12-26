@@ -30,7 +30,7 @@ const WINDOW: &str = "rig_tui::WindowPlugin";
 /// one feature-gated plugin at a crate root.
 fn feature(plugin: &BuiltIn) -> Option<String> {
     match (plugin.krate, area(plugin.plugin)) {
-        ("rig-plugins" | "rig-issues", Some(module)) => Some(module.replace('_', "-")),
+        ("rig-plugins" | "rig-linear", Some(module)) => Some(module.replace('_', "-")),
         ("rig-mcp-client", Some("acp")) => Some("acp".to_owned()),
         _ if plugin.plugin == WINDOW => Some("window".to_owned()),
         _ => None,

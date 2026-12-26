@@ -14311,7 +14311,7 @@ dependencies = [
  "rig-ecs",
  "rig-harness",
  "rig-harness-test-support",
- "rig-issues",
+ "rig-linear",
  "rig-mcp-client",
  "rig-plugins",
  "rig-tui",
@@ -14480,7 +14480,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "rig-issues"
+name = "rig-lancedb"
+version = "0.48.0-rc.3"
+dependencies = [
+ "anyhow",
+ "arrow-array",
+ "arrow-json",
+ "assert_fs",
+ "futures",
+ "httpmock",
+ "lancedb",
+ "rig-agent",
+ "rig-core",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "rig-linear"
 version = "0.48.0-rc.3"
 dependencies = [
  "async-channel",
@@ -14503,24 +14521,6 @@ dependencies = [
  "tokio",
  "toml",
  "url",
-]
-
-[[package]]
-name = "rig-lancedb"
-version = "0.48.0-rc.3"
-dependencies = [
- "anyhow",
- "arrow-array",
- "arrow-json",
- "assert_fs",
- "futures",
- "httpmock",
- "lancedb",
- "rig-agent",
- "rig-core",
- "serde",
- "serde_json",
- "tokio",
 ]
 
 [[package]]

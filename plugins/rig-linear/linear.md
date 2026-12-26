@@ -1,6 +1,6 @@
 # LinearPlugin
 
-`rig_issues::linear::LinearPlugin` shows a rig run on a Linear issue as an
+`rig_linear::linear::LinearPlugin` shows a rig run on a Linear issue as an
 [agent session](https://linear.app/developers/agents), so the people watching
 the issue see the agent's plan, notes, tool calls and result, and can write to
 the agent or stop it from the session: their prompts reach the run as Linear's
@@ -9,7 +9,7 @@ webhooks, which whatever receives them forwards to a port the run opens.
 The launcher lists it off. Turn it on with:
 
 ```sh
-rig plugin enable rig_issues::linear::LinearPlugin
+rig plugin enable rig_linear::linear::LinearPlugin
 ```
 
 On, it does nothing and sends nothing unless it has both a token and a
@@ -137,7 +137,7 @@ At startup it creates the session (or reads the existing one), prints its
 link on stderr, posts the thought "Working on it." (naming the main agent's model when
 known, as `Working on it (<model>).`) at once, so the session never sits
 pending, sends the plan with every step pending, claims the issue
-when asked, and publishes the link as a `rig_issues::linear::SessionLink`. The agent's system prompt gets a
+when asked, and publishes the link as a `rig_linear::linear::SessionLink`. The agent's system prompt gets a
 `linear` section: the run is shown on the issue, the harness posts its
 result, so it posts no comment of its own, and it ends the run with
 `report_outcome`.

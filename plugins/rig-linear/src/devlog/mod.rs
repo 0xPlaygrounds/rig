@@ -11,7 +11,7 @@
 //!
 //! ```no_run
 //! use rig_harness::prelude::*;
-//! use rig_issues::devlog::DevlogPlugin;
+//! use rig_linear::devlog::DevlogPlugin;
 //!
 //! let mut app = App::new();
 //! app.add_plugins(DevlogPlugin);
