@@ -392,6 +392,9 @@ pub struct Realtime<W = LiveSocket> {
     item_errors: Receipts<Option<String>>,
     /// Server event ids, including the update that made the session ready.
     updates: VecDeque<String>,
+    /// A frame that could not be read was skipped, and no reply began since: it may have
+    /// been the start of one.
+    skipped: bool,
     /// The provider cancels a reply the person speaks over, by the setup as sent.
     interrupts: bool,
     /// The provider answers the person unasked, by the setup as sent.
@@ -523,6 +526,7 @@ impl<W: LiveWire> Realtime<W> {
             pending_language_updates: Receipts::default(),
             item_errors: Receipts::default(),
             updates: VecDeque::new(),
+            skipped: false,
             interrupts: false,
             answers: false,
             floor: Floor::default(),
@@ -1276,10 +1280,20 @@ impl<W: LiveWire> Realtime<W> {
             }
         };
         let event = parse_object::<RealtimeFrame<'_>>(&frame);
+        self.skipped |= event.is_err();
         let Some(Some(event)) = readable(&self.options, frame.len(), event, out)? else {
             return Ok(ControlFlow::Continue(()));
         };
         let response_id = event.response_id.as_str();
+        self.skipped &= event.kind.as_str() != "response.created";
+        let of = event.response.0.as_ref().map(|of| of.id.as_str());
+        let named = of.unwrap_or(response_id);
+        if self.skipped && !named.is_empty() && self.replies.of(named).is_none() {
+            // Its start was skipped: it begins as if that came now.
+            let start = json!({"type": "response.created", "response": {"id": named}});
+            let start = Input::Frame(LiveLane::Control, start.to_string());
+            let _continues = self.advance(now, start, out)?;
+        }
         let (reply, mode) = self.replies.output(response_id).unzip();
         let text_only = mode.unwrap_or(self.text_only);
         // The item an event names, where it names one.

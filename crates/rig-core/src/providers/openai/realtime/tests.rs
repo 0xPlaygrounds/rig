@@ -1935,6 +1935,63 @@ fn identical_words_need_different_playback_and_usage_belongs_to_one_reply() {
     assert_eq!(machine.reply_usage(1), None);
 }
 
+/// A session that skips what it cannot read goes on also where that was the start of a
+/// reply. No recording holds such a frame.
+#[test]
+fn a_reply_whose_start_was_skipped_begins_at_its_next_frame() {
+    let options = LiveOptions {
+        skip_unreadable: true,
+        ..LiveOptions::default()
+    };
+    let skip = |bench: &mut Bench<Realtime>| {
+        let frame = r#"{"type":"response.created","response":"#.to_owned();
+        let frame = crate::link::Recv::Frame(LiveLane::Control, frame);
+        bench.link.script().inbound.push_back(frame);
+        let _turned = bench.turn();
+    };
+    let asked = || {
+        let machine = Realtime::new(setup()).with_terminal_calls();
+        let mut bench = open_ready(machine.with_options(options.clone()));
+        bench.say("hello");
+        skip(&mut bench);
+        assert!(matches!(
+            bench.told().as_slice(),
+            [LiveEvent::Error(LiveError::Unreadable { .. })]
+        ));
+        bench
+    };
+    let next = ["conversation.item.create", "response.create"];
+
+    let mut bench = asked();
+    bench.feed("delta:a:480 call:a:c1 ok:a");
+    let told = bench.told();
+    assert_eq!(told.first(), Some(&LiveEvent::ReplyStarted { reply: 1 }));
+    assert_eq!(audio(&told), [(1, 0, 480)]);
+    let called = |event: &LiveEvent| matches!(event, LiveEvent::ToolCall { reply: 1, .. });
+    assert_eq!(count(&told, called), 1);
+    assert_eq!(told.last(), Some(&reply_end(1, false)));
+    bench.answer(1, "c1");
+    bench.assert_kinds(3, &next);
+
+    // Where its end is all that is left of it, what waits still goes.
+    let mut bench = asked();
+    bench.say("and then");
+    bench.assert_kinds(3, &[]);
+    bench.feed("ok:a");
+    bench.assert_kinds(3, &next);
+
+    // A skipped frame brings back no reply that is known.
+    let mut bench = open_ready(Realtime::new(setup()).with_options(options.clone()));
+    bench.feed("created:a delta:a:480");
+    bench.cut(1, 0);
+    bench.feed("cancel:a");
+    bench.told();
+    skip(&mut bench);
+    bench.told();
+    bench.feed("delta:a:480 cancel:a");
+    assert_eq!(bench.told(), []);
+}
+
 #[test]
 fn a_repeated_member_nobody_asked_for_cannot_end_the_session() {
     for frame in [
