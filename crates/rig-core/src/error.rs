@@ -580,7 +580,7 @@ pub enum ProviderError {
 
 /// What a session's link could not do.
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LinkError {
     /// A send was refused by a limit of the session. A send that would open
     /// a lane met the lane limit: the lanes held and the lane ends not
@@ -594,6 +594,9 @@ pub enum LinkError {
     /// `bytes` are the unsent reliable frames the session held before the
     /// send, whichever limit refused.
     #[non_exhaustive]
+    #[error(
+        "a send on the lane {lane} was refused by a limit of the session: the lanes it holds and the lane ends not handed over yet leave no room for a new lane, or the frame would exceed the reliable frame or byte limit; the session holds {frames} unsent reliable frames ({bytes} bytes)"
+    )]
     Full {
         lane: String,
         frames: usize,
@@ -603,25 +606,30 @@ pub enum LinkError {
     /// or reset, or the peer stopped: `by` says which. A finish counts from
     /// its call, before the edge is handed it.
     #[non_exhaustive]
+    #[error("a send on the lane {lane} was refused: {by}")]
     Ended { lane: String, by: EndedBy },
     /// A call on a half the lane does not have at this endpoint: a send, a
     /// finish or a reset on a lane only the peer sends on, a stop on a lane
     /// only this side sends on.
     #[non_exhaustive]
+    #[error("the lane {lane} has no half that goes that way here")]
     WrongWay { lane: String },
     /// A finish, a reset or a stop of a half that is not open: it never
     /// opened, or it is already over.
     #[non_exhaustive]
+    #[error("the half of the lane {lane} to end is not open")]
     NotOpen { lane: String },
     /// A lane with queued reliable frames had none of its frames taken by
     /// the edge for `idle`. Retryable.
     #[non_exhaustive]
+    #[error("the lane {lane} took none of its queued frames for {}s", .idle.as_secs_f64())]
     Stuck {
         lane: String,
         idle: std::time::Duration,
     },
     /// `close` did not settle in this long. The link was aborted. The peer
     /// may already have received a close status or a finish.
+    #[error("the link's close did not settle in {}s and it was aborted", .0.as_secs_f64())]
     CloseTimedOut(std::time::Duration),
     /// The link cannot do what was asked: `what` names it. An edge says so,
     /// and the session itself for what no edge of that link could take: a
@@ -629,6 +637,7 @@ pub enum LinkError {
     /// a link that was dropped unsettled, or that never opened with
     /// something owed.
     #[non_exhaustive]
+    #[error("the link cannot do this{}: {what}", on_lane(.lane.as_deref()))]
     Unsupported {
         lane: Option<String>,
         what: &'static str,
@@ -637,13 +646,16 @@ pub enum LinkError {
 
 /// What ended the sending half of a lane that a send was refused on.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum EndedBy {
     /// This side finished it.
+    #[error("this side finished it")]
     Finished,
     /// This side reset it.
+    #[error("this side reset it")]
     Reset,
     /// The peer stopped it.
+    #[error("the peer stopped it")]
     PeerStopped,
 }
 
@@ -660,50 +672,9 @@ impl LinkError {
     }
 }
 
-impl fmt::Display for LinkError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Full {
-                lane,
-                frames,
-                bytes,
-            } => write!(
-                f,
-                "a send on the lane {lane} was refused by a limit of the session: the lanes it holds and the lane ends not handed over yet leave no room for a new lane, or the frame would exceed the reliable frame or byte limit; the session holds {frames} unsent reliable frames ({bytes} bytes)"
-            ),
-            Self::Ended { lane, by } => {
-                let by = match by {
-                    EndedBy::Finished => "this side finished it",
-                    EndedBy::Reset => "this side reset it",
-                    EndedBy::PeerStopped => "the peer stopped it",
-                };
-                write!(f, "a send on the lane {lane} was refused: {by}")
-            }
-            Self::WrongWay { lane } => {
-                write!(f, "the lane {lane} has no half that goes that way here")
-            }
-            Self::NotOpen { lane } => {
-                write!(f, "the half of the lane {lane} to end is not open")
-            }
-            Self::Stuck { lane, idle } => write!(
-                f,
-                "the lane {lane} took none of its queued frames for {}s",
-                idle.as_secs_f64()
-            ),
-            Self::CloseTimedOut(waited) => write!(
-                f,
-                "the link's close did not settle in {}s and it was aborted",
-                waited.as_secs_f64()
-            ),
-            Self::Unsupported {
-                lane: Some(lane),
-                what,
-            } => {
-                write!(f, "the link cannot do this on the lane {lane}: {what}")
-            }
-            Self::Unsupported { lane: None, what } => write!(f, "the link cannot do this: {what}"),
-        }
-    }
+fn on_lane(lane: Option<&str>) -> String {
+    lane.map(|lane| format!(" on the lane {lane}"))
+        .unwrap_or_default()
 }
 
 impl From<LinkError> for ProviderError {
