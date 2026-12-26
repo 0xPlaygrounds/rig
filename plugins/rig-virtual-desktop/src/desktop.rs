@@ -130,8 +130,8 @@ impl Desktop {
         }
     }
 
-    /// The picture once the screen answered what was done after picture `since`: it changed, then
-    /// held still for a moment. What never holds still, such as a video, is not waited for long.
+    /// The picture once the screen answered what was just done, begun after picture `since`: it changed,
+    /// then held still for a moment, counted from now, since letting go of a key may change it too. What never holds still, such as a video, is not waited for long.
     pub fn settled(&self, since: u64) -> Result<Picture, String> {
         const ANSWER: Duration = Duration::from_millis(800);
         const STILL: Duration = Duration::from_millis(200);
@@ -143,7 +143,7 @@ impl Desktop {
                 return Err(format!("the desktop is gone: {why}"));
             }
             let until = match state.0.at {
-                Some(at) if state.0.count > since => (at + STILL).min(begun + MOST),
+                Some(at) if state.0.count > since => (at.max(begun) + STILL).min(begun + MOST),
                 // The first picture is worth the wait: without it there is nothing to show.
                 _ if state.0.count == 0 => begun + START,
                 _ => begun + ANSWER,
@@ -157,21 +157,31 @@ impl Desktop {
         }
     }
 
-    /// Starts `argv` on the desktop, and returns once it has a new window or `limit` passed; then
-    /// with the end of what it printed.
+    /// Starts `argv` on the desktop, and returns once there is a new window. Without one, says so once
+    /// the program ended or `limit` passed.
     pub fn open(&self, argv: &[String], limit: Duration) -> Result<Option<String>, String> {
         let number = self.programs.fetch_add(1, Ordering::Relaxed);
         let script = self.dir.join(format!("program-{number}"));
         let log = self.dir.join(format!("program-{number}.log"));
         let words: Vec<String> = argv.iter().map(|word| quote(word)).collect();
-        let line = format!("exec {} >'{}' 2>&1\n", words.join(" "), log.display());
+        let ended = self.dir.join(format!("program-{number}.ended"));
+        let line = format!(
+            "{} >'{}' 2>&1\necho $? >'{2}.new' && mv '{2}.new' '{2}'\n",
+            words.join(" "),
+            log.display(),
+            ended.display()
+        );
         fs::write(&script, line).map_err(text)?;
         let before = self.windows()?.len();
         // sway starts it, so it is in the desktop's process space.
         self.sway(&["exec", "sh", &script.to_string_lossy()])?;
         let since = Instant::now();
-        while since.elapsed() < limit {
-            if self.windows()?.len() > before {
+        let has_window = || Ok::<_, String>(self.windows()?.len() > before);
+        let mut status = None;
+        while since.elapsed() < limit && status.is_none() {
+            // Read before the windows are counted, so one it opened before it ended counts.
+            status = fs::read_to_string(&ended).ok();
+            if has_window()? {
                 return Ok(None);
             }
             thread::sleep(Duration::from_millis(50));
@@ -180,7 +190,21 @@ impl Desktop {
         if let Ok(log) = File::open(&log) {
             log.take(4_000).read_to_string(&mut said).ok();
         }
-        Ok(Some(said.trim().to_owned()))
+        let said = match said.trim() {
+            "" => String::new(),
+            said => format!(" It said: {said}"),
+        };
+        Ok(Some(match status.as_deref().map(str::trim) {
+            // As a browser does that gives the address to one already open.
+            Some("0") => format!(
+                "it ended well without a window of its own, so look at the open ones.{said}"
+            ),
+            Some(status) => format!("it failed with status {status}.{said}"),
+            None => format!(
+                "it runs, but opened no window in {} s.{said}",
+                limit.as_secs()
+            ),
+        }))
     }
 
     /// The open windows, in the order they are in sway's tree.

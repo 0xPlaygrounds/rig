@@ -11,7 +11,8 @@ use rig_harness::rig_tools::process::{Process, Spawn};
 use rig_harness_test_support::scratch_dir;
 use serde_json::{Value, json};
 
-use crate::desktop::{SIZE, list, quote};
+use crate::desktop::{SIZE, list, lock, quote};
+use crate::input::chord;
 use crate::tool::{Slot, act, enlarge, unchanged};
 
 fn installed() -> bool {
@@ -154,6 +155,22 @@ open(file + ".part", "w").write(f"{took} {heard!r}"); os.rename(file + ".part", 
     assert!(what.contains("[<16;"), "{what}");
     let (_, what) = hears(mouse, click);
     assert!(what.contains("[<0;"), "Ctrl is still down: {what}");
+    // Also when what was done with it failed.
+    let desktop = slot.running();
+    let failed = desktop.zip(chord("ctrl").ok()).map(|(desktop, ctrl)| {
+        lock(&desktop.input).holding(&ctrl, |_| Err::<(), _>("planned".to_owned()))
+    });
+    assert_eq!(failed, Some(Err("planned".to_owned())));
+    let (_, what) = hears(mouse, json!({"action": "click", "at": [640, 400]}));
+    assert!(
+        what.contains("[<0;"),
+        "Ctrl is still down after a failure: {what}"
+    );
+    let long = does(
+        &slot,
+        json!({"action": "key", "keys": "w", "hold_ms": 6000}),
+    );
+    assert!(long.is_err_and(|why| why.contains("`hold_ms` is 6000, not 1 to 5000")));
     // A key is down long enough for a game to see it, and as long as asked.
     let keys = [r"\x1b[>11u", r"\x1b[<u", "119;1:3u"];
     for (args, least, most) in [
@@ -210,7 +227,7 @@ open(file + ".part", "w").write(f"{took} {heard!r}"); os.rename(file + ".part", 
         json!({"action": "open", "argv": ["no-such-program"]}),
     );
     assert!(
-        failed.contains("no new window") && failed.contains("not found"),
+        failed.contains("failed with status 127") && failed.contains("not found"),
         "{failed:.300}"
     );
 

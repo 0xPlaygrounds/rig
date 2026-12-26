@@ -1,5 +1,7 @@
 //! `computer`: what an agent does on its desktop. Each act answers with the screen as it settled.
 
+use std::fmt::Display;
+use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -88,8 +90,8 @@ pub struct ComputerArgs {
     pub text: Option<String>,
     /// For `key`: such as `ctrl+l`, `Return` or, for two at once, `w+d`.
     pub keys: Option<String>,
-    /// For `key`: how long it is down, 1 to 5000 (default 50). For `type`: each character, at most 100
-    /// (default 0).
+    /// For `key`: how long it is down, 1 to 5000 (default 50). For `type`: each character, 0 to 100
+    /// (default 0, which games miss: give them 50).
     pub hold_ms: Option<u64>,
     /// For `click`, `drag`, `move` and `scroll`: keys held down meanwhile, such as `ctrl` or `space`.
     pub hold: Option<String>,
@@ -241,7 +243,8 @@ fn on_computer(
         }
     };
     let running = Running::answering(IoTaskPool::get(), &wake, task);
-    commands.entity(called.call).insert(running);
+    // A nudge would send the agent on before it saw what it did.
+    commands.entity(called.call).insert((running, Foreground));
 }
 
 fn needed<T>(value: Option<T>, name: &str) -> Result<T, String> {
@@ -293,9 +296,9 @@ pub fn act(slot: &Slot, args: &ComputerArgs, wake: Option<Wake>) -> Result<ToolO
         Act::Open => {
             let argv = needed(args.argv.as_ref().filter(|argv| !argv.is_empty()), "argv")?;
             if let Some(said) = desktop.open(argv, Duration::from_secs(10))? {
-                note = format!("; no new window in 10 s. The program said: {said:?}");
+                note = format!("; {said}");
             }
-            wait(args.wait_ms);
+            wait(args.wait_ms)?;
         }
         Act::Steps => {
             let steps = args.steps.as_deref().unwrap_or_default();
@@ -303,11 +306,11 @@ pub fn act(slot: &Slot, args: &ComputerArgs, wake: Option<Wake>) -> Result<ToolO
                 return Err("`steps` takes 1 to 5 of them".to_owned());
             }
             note = follow(&desktop, steps, lock(&slot.0.seen).as_ref())?;
-            wait(args.wait_ms);
+            wait(args.wait_ms)?;
         }
         _ => {
             perform(&desktop, &args.step())?;
-            wait(args.wait_ms);
+            wait(args.wait_ms)?;
         }
     }
     let picture = desktop.settled(if args.action == Act::Look { 0 } else { since })?;
@@ -348,8 +351,26 @@ pub fn act(slot: &Slot, args: &ComputerArgs, wake: Option<Wake>) -> Result<ToolO
     .map_err(|why| why.to_string())
 }
 
-fn wait(ms: Option<u64>) {
-    thread::sleep(Duration::from_millis(ms.unwrap_or(0).min(10_000)));
+fn wait(ms: Option<u64>) -> Result<(), String> {
+    let ms = within(ms, 0, 0..=10_000, "wait_ms")?;
+    thread::sleep(Duration::from_millis(ms));
+    Ok(())
+}
+
+/// `value` or `usual`, refused outside `range` rather than quietly changed.
+fn within<T: PartialOrd + Display>(
+    value: Option<T>,
+    usual: T,
+    range: RangeInclusive<T>,
+    name: &str,
+) -> Result<T, String> {
+    let value = value.unwrap_or(usual);
+    if range.contains(&value) {
+        Ok(value)
+    } else {
+        let (least, most) = (range.start(), range.end());
+        Err(format!("`{name}` is {value}, not {least} to {most}"))
+    }
 }
 
 /// Does `steps` until one should not or cannot be done; what became of them. `seen` is what the
@@ -385,10 +406,9 @@ fn follow(
             }
         }
         let since = desktop.picture()?.count;
-        if let Err(why) = perform(desktop, step) {
+        if let Err(why) = perform(desktop, step).and_then(|()| wait(step.wait_ms)) {
             return stopped(&why);
         }
-        wait(step.wait_ms);
         if step.action != Act::Look {
             desktop.settled(since)?;
         }
@@ -417,7 +437,7 @@ fn perform(desktop: &Desktop, step: &Step) -> Result<(), String> {
                 ButtonName::Right => Button::Right,
                 ButtonName::Middle => Button::Middle,
             };
-            let times = step.clicks.unwrap_or(1).clamp(1, 3);
+            let times = within(step.clicks, 1, 1..=3, "clicks")?;
             input.holding(&held, |input| input.click(at, button, times))
         }
         Act::Move => {
@@ -430,17 +450,17 @@ fn perform(desktop: &Desktop, step: &Step) -> Result<(), String> {
         }
         Act::Scroll => {
             let at = place(step.at, "at")?;
-            let notches = step.amount.unwrap_or(3).clamp(-50, 50);
+            let notches = within(step.amount, 3, -50..=50, "amount")?;
             input.holding(&held, |input| input.scroll(at, notches))
         }
         Act::Type => {
             let text = needed(step.text.as_deref(), "text")?;
-            input.type_text(text, step.hold_ms.unwrap_or(0).min(100))
+            input.type_text(text, within(step.hold_ms, 0, 0..=100, "hold_ms")?)
         }
         Act::Key => {
             let keys = chord(needed(step.keys.as_deref(), "keys")?)?;
             // Three frames of a game, so that it sees the key down.
-            input.press(&keys, step.hold_ms.unwrap_or(50).clamp(1, 5_000))
+            input.press(&keys, within(step.hold_ms, 50, 1..=5_000, "hold_ms")?)
         }
         Act::Focus => desktop.focus(needed(step.window, "window")?),
         Act::Open | Act::Close | Act::Steps => Err("that is no step".to_owned()),
