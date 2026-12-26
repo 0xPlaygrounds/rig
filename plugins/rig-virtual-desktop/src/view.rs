@@ -10,7 +10,7 @@ use rig_harness::prelude::*;
 use rig_tui::WindowPlugin;
 
 use crate::desktop::{Picture, SIZE};
-use crate::tool::Computer;
+use crate::tool::AgentDesktop;
 
 /// Whether the person wants to see it.
 #[derive(Resource)]
@@ -30,7 +30,7 @@ struct Live {
 pub fn add(app: &mut App) {
     app.insert_resource(Wanted(true))
         .add_command(
-            "computer",
+            "virtual-desktop",
             "Show or hide the agent's virtual desktop, live beside the terminal in Rig's window",
             toggle,
         )
@@ -90,7 +90,7 @@ fn follow(
     images: Option<ResMut<Assets<Image>>>,
     wanted: Res<Wanted>,
     looked_at: Option<Res<ShownAgent>>,
-    computers: Query<&Computer>,
+    desktops: Query<&AgentDesktop>,
     mut split: Query<(Entity, &mut Node), With<Split>>,
     mut live: Query<(&mut Live, &mut Node), Without<Split>>,
     mut commands: Commands,
@@ -99,8 +99,8 @@ fn follow(
         return;
     };
     let agent = looked_at.and_then(|agent| agent.0).filter(|_| wanted.0);
-    let computer = agent.and_then(|agent| computers.get(agent).ok());
-    let desktop = computer.and_then(|computer| computer.slot.running());
+    let theirs = agent.and_then(|agent| desktops.get(agent).ok());
+    let desktop = theirs.and_then(|theirs| theirs.slot.running());
     let picture = desktop.and_then(|desktop| desktop.picture().ok());
     let Some(picture) = picture.filter(|picture| picture.count > 0) else {
         return split

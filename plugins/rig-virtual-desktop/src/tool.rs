@@ -1,4 +1,4 @@
-//! `computer`: what an agent does on its desktop. Each act answers with the screen as it settled.
+//! `virtual_desktop`: what an agent does on its desktop. Each act answers with the screen as it settled.
 
 use std::fmt::Display;
 use std::ops::RangeInclusive;
@@ -20,7 +20,7 @@ use crate::desktop::{Desktop, Picture, SIZE, lock};
 use crate::input::{Button, chord};
 
 /// The tool's name.
-pub const COMPUTER_TOOL: &str = "computer";
+pub const VIRTUAL_DESKTOP_TOOL: &str = "virtual_desktop";
 
 const ABOUT: &str = "A virtual desktop of your own, 1280x800, for graphical programs and web browsers. It is \
     separate from the user's screen, mouse, keyboard, clipboard and browser; they can watch it. `open` starts it. \
@@ -31,7 +31,7 @@ const ABOUT: &str = "A virtual desktop of your own, 1280x800, for graphical prog
     loading, `look` again with `wait_ms` rather than doing it twice. Programs have an empty home folder but see the \
     user's files, so give whole paths.";
 
-/// What `computer` does.
+/// What `virtual_desktop` does.
 #[derive(Deserialize, JsonSchema, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Act {
@@ -68,10 +68,10 @@ pub enum ButtonName {
     Middle,
 }
 
-/// Arguments of `computer`.
+/// Arguments of `virtual_desktop`.
 #[derive(Deserialize, JsonSchema, Debug, Clone)]
 #[serde(deny_unknown_fields)]
-pub struct ComputerArgs {
+pub struct DesktopArgs {
     /// What to do.
     pub action: Act,
     /// For `open`: a program and its arguments, such as `["firefox", "https://example.org"]`. No shell. Left
@@ -127,7 +127,7 @@ pub struct Step {
     pub unchanged: Option<[u32; 4]>,
 }
 
-impl ComputerArgs {
+impl DesktopArgs {
     /// Its own act, as a step.
     fn step(&self) -> Step {
         let args = self.clone();
@@ -185,7 +185,7 @@ impl Slot {
 
 /// An agent's desktop. It ends with the agent.
 #[derive(Component, Default)]
-pub struct Computer {
+pub struct AgentDesktop {
     pub slot: Slot,
     /// The reply that last pointed at something.
     pointed: Option<CallRef>,
@@ -196,13 +196,13 @@ pub fn add(app: &mut App) {
         // In the order the reply has them: text goes where the click before it put the focus.
         footprint: Some(Touches::Writes(Scope::Anything)),
     };
-    app.add_open_tool(COMPUTER_TOOL, ABOUT, options, on_computer);
+    app.add_open_tool(VIRTUAL_DESKTOP_TOOL, ABOUT, options, on_call);
 }
 
-fn on_computer(
-    called: On<ToolCalled<ComputerArgs>>,
+fn on_call(
+    called: On<ToolCalled<DesktopArgs>>,
     places: Query<&InReply>,
-    mut computers: Query<&mut Computer>,
+    mut desktops: Query<&mut AgentDesktop>,
     wake: Res<Wake>,
     windows: Query<(), With<PrimaryWindow>>,
     mut decisions: Query<&mut Decision>,
@@ -210,12 +210,12 @@ fn on_computer(
 ) {
     let args = called.args.clone();
     let place = places.get(called.call).ok().map(InReply::at);
-    let mut fresh = Computer::default();
-    let mut existing = computers.get_mut(called.agent).ok();
-    let computer = existing.as_deref_mut().unwrap_or(&mut fresh);
+    let mut fresh = AgentDesktop::default();
+    let mut existing = desktops.get_mut(called.agent).ok();
+    let theirs = existing.as_deref_mut().unwrap_or(&mut fresh);
     if args.points() {
         let same = |a: CallRef, b: CallRef| a.reply == b.reply && a.index != b.index;
-        if let (Some(last), Some(now)) = (computer.pointed, place)
+        if let (Some(last), Some(now)) = (theirs.pointed, place)
             && same(last, now)
         {
             if let Ok(mut decision) = decisions.get_mut(called.call) {
@@ -228,9 +228,9 @@ fn on_computer(
             }
             return;
         }
-        computer.pointed = place;
+        theirs.pointed = place;
     }
-    let slot = computer.slot.clone();
+    let slot = theirs.slot.clone();
     if existing.is_none() {
         commands.entity(called.agent).insert(fresh);
     }
@@ -266,7 +266,7 @@ fn place(at: Option<[u32; 2]>, name: &str) -> Result<[u32; 2], String> {
 }
 
 /// Carries out one call. `wake` is woken for each new picture.
-pub fn act(slot: &Slot, args: &ComputerArgs, wake: Option<Wake>) -> Result<ToolOutput, String> {
+pub fn act(slot: &Slot, args: &DesktopArgs, wake: Option<Wake>) -> Result<ToolOutput, String> {
     let _turn = lock(&slot.0.turn);
     let wake = move || wake.iter().for_each(Wake::wake);
     if args.action == Act::Close {

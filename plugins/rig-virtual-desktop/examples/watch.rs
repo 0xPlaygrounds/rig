@@ -7,19 +7,19 @@ fn main() -> rig_harness::prelude::AppExit {
     use rig_harness::prelude::*;
     use rig_harness_test_support::{calls, connect, first_agent, reply};
     use rig_tui::{TuiPlugin, WindowPlugin};
-    use rig_virtual_desktop::{COMPUTER_TOOL, VirtualDesktopPlugin};
+    use rig_virtual_desktop::{VIRTUAL_DESKTOP_TOOL, VirtualDesktopPlugin};
     use serde_json::json;
 
     let line = "for c in 1 2 3 4 5 6; do printf \"\\033[4${c}m %60s \\033[0m\\n\" \"line $c\"; sleep .3; done\n";
     let model = Model::from_stream_turns([
         calls(
             "a",
-            COMPUTER_TOOL,
+            VIRTUAL_DESKTOP_TOOL,
             json!({"action": "open", "argv": ["foot"]}),
         ),
         calls(
             "b",
-            COMPUTER_TOOL,
+            VIRTUAL_DESKTOP_TOOL,
             json!({"action": "type", "text": line, "wait_ms": 2000}),
         ),
         reply("I ran it on my own desktop. *You* can see it **live** beside this text."),

@@ -2,7 +2,7 @@
 //!
 //! - `desktop` runs one: a compositor without a screen, with everything on it in a process space
 //!   of its own, a mouse and a keyboard, and a thread that follows the picture.
-//! - `tool` is what the agent gets: `computer`.
+//! - `tool` is what the agent gets: `virtual_desktop`.
 //! - `view` is what the person gets: the picture, beside the terminal.
 //!
 //! On other systems than Linux it adds nothing.
@@ -19,9 +19,9 @@ mod tool;
 mod view;
 
 #[cfg(target_os = "linux")]
-pub use tool::COMPUTER_TOOL;
+pub use tool::VIRTUAL_DESKTOP_TOOL;
 
-/// The `computer` tool and the live view.
+/// The `virtual_desktop` tool and the live view.
 #[derive(Default)]
 pub struct VirtualDesktopPlugin;
 
