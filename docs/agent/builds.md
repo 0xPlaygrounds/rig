@@ -58,15 +58,6 @@ A headless run does not pick up a new launcher
   format is refused, unchanged ([Sessions](sessions.md#other-versions)).
 - **0.46.0 has no `rig update`.** Reinstall it by hand, as in
   [Install and run](../agent.md#install-and-run).
-- **0.46.0 settings.** It kept the plugin list in `RIG_HOME/plugins.toml`
-  and the saved model in `RIG_HOME/defaults.json`. This version reads
-  neither. Each start warns, for the plugin list until `settings.toml` has
-  `[plugins]` and for the model until it has `[model]`, and prints the
-  `rig plugin` commands and `[model]` lines that move them into
-  `settings.toml`
-  ([Plugins](plugins.md#settingstoml)). The
-  [0.46 → 0.47 migration guide](../../MIGRATING.md#046--047) lists every
-  step.
 
 ## Reload
 

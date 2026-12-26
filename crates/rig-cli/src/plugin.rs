@@ -92,9 +92,6 @@ pub fn run(launch: &Launch, args: &[&str]) -> Result<ExitCode, Box<dyn Error>> {
         print!("{USAGE}");
         return Ok(ExitCode::SUCCESS);
     }
-    for warning in super::legacy::warnings(home) {
-        eprintln!("warning: {warning}");
-    }
     match args {
         ["new", name] => new(home, name, source),
         ["add", type_path, flags @ ..] => add(home, type_path, flags, source),
