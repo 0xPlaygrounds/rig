@@ -92,16 +92,12 @@ pub use rig_cassette as cassette;
 /// rig-core keeps only the message-model invariants (`rig::conversation::pairing`).
 #[cfg(feature = "agent")]
 #[cfg_attr(docsrs, doc(cfg(feature = "agent")))]
-pub mod run {
-    pub use rig_agent::run::*;
-}
+pub use rig_agent::run;
 
 /// Classic agent orchestration and lifecycle APIs.
 #[cfg(feature = "agent")]
 #[cfg_attr(docsrs, doc(cfg(feature = "agent")))]
-pub mod agent {
-    pub use rig_agent::agent::*;
-}
+pub use rig_agent::agent;
 
 /// Low-level completion contracts plus the classic runtime's errors.
 pub mod completion {
@@ -113,16 +109,12 @@ pub mod completion {
 /// Classic typed extraction.
 #[cfg(feature = "agent")]
 #[cfg_attr(docsrs, doc(cfg(feature = "agent")))]
-pub mod extractor {
-    pub use rig_agent::extractor::*;
-}
+pub use rig_agent::extractor;
 
 /// Classic runtime integrations.
 #[cfg(feature = "agent")]
 #[cfg_attr(docsrs, doc(cfg(feature = "agent")))]
-pub mod integrations {
-    pub use rig_agent::integrations::*;
-}
+pub use rig_agent::integrations;
 
 /// Common portable imports plus additive classic-runtime conveniences.
 pub mod prelude {
@@ -163,9 +155,9 @@ pub mod tool {
     /// MCP tool support from `rig-rmcp`, which supports native targets only.
     #[cfg(all(feature = "rmcp", not(target_family = "wasm")))]
     #[cfg_attr(docsrs, doc(cfg(feature = "rmcp")))]
-    pub mod rmcp {
-        pub use rig_rmcp::*;
-    }
+    #[doc(inline)]
+    pub use rig_rmcp as rmcp;
+
     /// The live registry, layered over the contracts above.
     #[cfg(feature = "agent")]
     #[cfg_attr(docsrs, doc(cfg(feature = "agent")))]
@@ -175,9 +167,7 @@ pub mod tool {
 /// rig-agent's helpers for tests of code built on it.
 #[cfg(all(feature = "agent", any(test, feature = "test-utils")))]
 #[cfg_attr(docsrs, doc(cfg(feature = "test-utils")))]
-pub mod test_utils {
-    pub use rig_agent::test_utils::*;
-}
+pub use rig_agent::test_utils;
 
 #[cfg(feature = "derive")]
 #[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
@@ -195,63 +185,46 @@ pub use rig_memory as memory;
 
 /// Declares one feature-gated facade module per companion, each row giving
 /// the module, its source path, and the features enabling it.
-///
-/// The single-feature arm is separate so rustdoc renders "Available on crate
-/// feature `x` only" rather than a one-element `any`.
 macro_rules! companion_modules {
-    () => {};
-    (
+    ($(
         $(#[doc = $doc:literal])*
-        $module:ident = $krate:ident $(::$item:ident)? [$feature:literal];
-        $($rest:tt)*
-    ) => {
-        $(#[doc = $doc])*
-        #[cfg(feature = $feature)]
-        #[cfg_attr(docsrs, doc(cfg(feature = $feature)))]
-        pub mod $module {
-            pub use $krate $(::$item)?::*;
-        }
-        companion_modules! { $($rest)* }
-    };
-    (
-        $(#[doc = $doc:literal])*
-        $module:ident = $krate:ident $(::$item:ident)? [$($feature:literal),+ $(,)?];
-        $($rest:tt)*
-    ) => {
-        $(#[doc = $doc])*
-        #[cfg(any($(feature = $feature),+))]
-        #[cfg_attr(docsrs, doc(cfg(any($(feature = $feature),+))))]
-        pub mod $module {
-            pub use $krate $(::$item)?::*;
-        }
-        companion_modules! { $($rest)* }
+        $module:ident = $krate:ident $(::$item:ident)? [$gate:meta];
+    )*) => {
+        $(
+            $(#[doc = $doc])*
+            #[cfg($gate)]
+            #[cfg_attr(docsrs, doc(cfg($gate)))]
+            pub mod $module {
+                pub use $krate $(::$item)?::*;
+            }
+        )*
     };
 }
 
 companion_modules! {
     /// Typed TypeSafe Jev judgments for routing and rubric evaluation.
-    typesafeai = rig_typesafeai ["typesafeai"];
-    bedrock = rig_bedrock ["bedrock"];
+    typesafeai = rig_typesafeai [feature = "typesafeai"];
+    bedrock = rig_bedrock [feature = "bedrock"];
     /// Local CPU inference with validated Llama/SmolLM2 and native tool-capable Qwen3 models,
     /// and YOLOv8 pose estimation.
-    candle = rig_candle ["candle"];
-    fastembed = rig_fastembed [
-        "fastembed",
-        "fastembed-hf-hub",
-        "fastembed-ort-download-binaries",
-    ];
-    gemini_grpc = rig_gemini_grpc ["gemini-grpc"];
-    helixdb = rig_vector_stores::helixdb ["helixdb"];
-    lancedb = rig_lancedb ["lancedb"];
-    milvus = rig_vector_stores::milvus ["milvus"];
-    mongodb = rig_vector_stores::mongodb ["mongodb"];
-    neo4j = rig_vector_stores::neo4j ["neo4j"];
-    postgres = rig_postgres ["postgres"];
-    qdrant = rig_vector_stores::qdrant ["qdrant"];
-    s3vectors = rig_vector_stores::s3vectors ["s3vectors"];
-    scylladb = rig_vector_stores::scylladb ["scylladb"];
-    sqlite = rig_sqlite ["sqlite"];
-    surrealdb = rig_surrealdb ["surrealdb"];
-    vectorize = rig_vector_stores::vectorize ["vectorize"];
-    vertexai = rig_vertexai ["vertexai"];
+    candle = rig_candle [feature = "candle"];
+    fastembed = rig_fastembed [any(
+        feature = "fastembed",
+        feature = "fastembed-hf-hub",
+        feature = "fastembed-ort-download-binaries",
+    )];
+    gemini_grpc = rig_gemini_grpc [feature = "gemini-grpc"];
+    helixdb = rig_vector_stores::helixdb [feature = "helixdb"];
+    lancedb = rig_lancedb [feature = "lancedb"];
+    milvus = rig_vector_stores::milvus [feature = "milvus"];
+    mongodb = rig_vector_stores::mongodb [feature = "mongodb"];
+    neo4j = rig_vector_stores::neo4j [feature = "neo4j"];
+    postgres = rig_postgres [feature = "postgres"];
+    qdrant = rig_vector_stores::qdrant [feature = "qdrant"];
+    s3vectors = rig_vector_stores::s3vectors [feature = "s3vectors"];
+    scylladb = rig_vector_stores::scylladb [feature = "scylladb"];
+    sqlite = rig_sqlite [feature = "sqlite"];
+    surrealdb = rig_surrealdb [feature = "surrealdb"];
+    vectorize = rig_vector_stores::vectorize [feature = "vectorize"];
+    vertexai = rig_vertexai [feature = "vertexai"];
 }
