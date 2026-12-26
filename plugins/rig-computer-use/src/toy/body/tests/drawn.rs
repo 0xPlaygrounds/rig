@@ -19,8 +19,7 @@ use bevy::window::{ExitCondition, WindowPlugin};
 use bevy::winit::WinitPlugin;
 
 use super::*;
-use crate::act::png;
-use crate::screen::lock;
+use crate::screen::{lock, png};
 
 struct Drawn {
     app: App,
