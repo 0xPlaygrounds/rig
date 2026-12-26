@@ -15,14 +15,14 @@ There's a few different ways you can run HelixDB:
 ## How to run the example
 Before running the example, you will need to ensure that you are running an instance of HelixDB which you can do with `helix dockerdev run`.
 
-Once done, you will then need to deploy your queries/schema. **The queries/schema in the `examples/helixdb-cfg` folder are a required minimum to be use this integration.** `rig-stores` also additionally provides a way to get a manual handle on the client yourself so that you can invoke your own queries should you need to.
+Deploy the [required queries and schema](../../examples/helixdb-cfg/db).
+From `crates/rig-stores`, run:
 
-Assuming `rig-stores` is your current working directory, to deploy a minimum viable configuration for HelixDB (with `rig-stores`) you will need to `cd` into the `examples/helixdb-cfg` folder and then run the following:
 ```bash
-helix push dev
+(cd examples/helixdb-cfg && helix push dev)
 ```
 
-This will then deploy the queries/schema into your instance.
+Use `HelixDBVectorStore::client()` to run your own queries.
 
 To run the example, add your OpenAI API key as an environment variable:
 ```bash

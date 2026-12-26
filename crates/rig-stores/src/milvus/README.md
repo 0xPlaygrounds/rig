@@ -14,7 +14,7 @@ There's a couple of different ways you can run Milvus:
 - [Using the Zilliz cloud offering](https://zilliz.com/cloud)
   - Using the cloud offering you can manage your Milvus instance through their web UI.
 
-Before creating a collection that is compliant with `rig-stores`, ensure you set up your Milvus related environment variables:
+Set these variables before creating the Milvus collection:
 ```bash
 export MILVUS_DATABASE_NAME=
 export MILVUS_COLLECTION_NAME=
@@ -89,5 +89,5 @@ export MILVUS_BASE_URL=
 
 Finally, use the following command below to run the example:
 ```bash
-cargo run --example vector_search_milvus --features milvus,rustls
+cargo run -p rig-stores --example vector_search_milvus --features milvus,rustls
 ```

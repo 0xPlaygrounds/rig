@@ -4,7 +4,9 @@ Vector store implementation for [ScyllaDB](https://www.scylladb.com/). This inte
 
 ## Usage
 
-```rust
+Enable `scylladb` on `rig-stores` and `reqwest` on `rig-core` for OpenAI.
+
+```rust,no_run
 use rig_core::{
     Embed,
     providers::openai,
@@ -23,10 +25,10 @@ struct Document {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Create ScyllaDB session
     let session = create_session("127.0.0.1:9042").await?;
-    
+
     // OpenAI's embedding model
     let model = openai::OpenAI::from_env()?.embedding(openai::TEXT_EMBEDDING_ADA_002, None);
-    
+
     // Create vector store
     let vector_store = ScyllaDbVectorStore::new(
         model,
@@ -35,18 +37,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "documents",    // table
         1536,          // embedding dimensions
     ).await?;
-    
+
     // Query the store
     let req = VectorSearchRequest::new("search query", 5);
     let results = vector_store.top_n::<Document>(req).await?;
-    
+
     for result in results {
         println!(
             "Score: {}, ID: {}, Document: {:?}",
             result.score, result.id, result.document
         );
     }
-    
+
     Ok(())
 }
 ```
@@ -58,4 +60,4 @@ See the [`/examples`](../../examples) folder for usage examples.
 - Uses application-level cosine similarity search (similar to SQLite and SurrealDB implementations)
 - Suitable for small to medium datasets (< 100k vectors)
 - Provides ScyllaDB's operational benefits: high availability, horizontal scaling, low latency
-- Future-ready for ScyllaDB's native vector search capabilities 
+- Future-ready for ScyllaDB's native vector search capabilities
