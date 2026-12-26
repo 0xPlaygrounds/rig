@@ -48,14 +48,15 @@ fn letting_go_is_not_a_touch() {
 #[test]
 fn someone_busy_is_not_interrupted() {
     let person = Arc::new(Person::new(true));
-    let busy = person.clone();
+    let busy = Arc::downgrade(&person);
     let typing = thread::spawn(move || {
-        for _ in 0..40 {
-            busy.hear(false);
-            thread::sleep(Duration::from_millis(20));
+        while let Some(person) = busy.upgrade() {
+            person.hear(false);
+            thread::yield_now();
         }
     });
     assert!(person.greet(Duration::from_millis(400)).is_err());
+    drop(person);
     assert!(typing.join().is_ok());
 }
 

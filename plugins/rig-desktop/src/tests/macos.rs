@@ -431,7 +431,7 @@ fn calculator(agent: &Agent, fox: [u32; 2]) {
     find("7");
     // Clear of the Dock.
     let frame = window("Calculator").frame;
-    let from = within(frame, frame.size.width * 0.6, 12.0);
+    let from = within(frame, frame.size.width * 0.4, 12.0);
     agent.done(json!({"action": "drag", "at": from, "to": [420, 130]}));
     for name in ["1", "7", "Multiply", "2", "3", "Equals"] {
         agent.click(find(name));
@@ -444,29 +444,29 @@ fn calculator(agent: &Agent, fox: [u32; 2]) {
     };
     assert_eq!(shows(), "391");
 
-    // Its 8 under the fox.
+    // Its 9 under the fox, held by a place that stays on the screen.
     agent.keys("escape");
-    let (eight, frame) = (find("8"), window("Calculator").frame);
-    let from = within(frame, frame.size.width * 0.6, 12.0);
+    let (nine, frame) = (find("9"), window("Calculator").frame);
+    let from = within(frame, frame.size.width * 0.4, 12.0);
     let along = |side: usize| {
-        let (from, eight, fox) = match side {
-            0 => (from[0], eight[0], fox[0]),
-            _ => (from[1], eight[1], fox[1]),
+        let (from, nine, fox) = match side {
+            0 => (from[0], nine[0], fox[0]),
+            _ => (from[1], nine[1], fox[1]),
         };
-        from + fox - eight
+        from + fox - nine
     };
     agent.done(json!({"action": "drag", "at": from, "to": [along(0), along(1)]}));
-    let eight = find("8");
+    let nine = find("9");
     let near = (SIDE / SCALE / 4) as u32;
     assert!(
-        eight[0].abs_diff(fox[0]) < near && eight[1].abs_diff(fox[1]) < near,
-        "the 8 is at {eight:?} and the fox at {fox:?}, {MARGIN} from the corner"
+        nine[0].abs_diff(fox[0]) < near && nine[1].abs_diff(fox[1]) < near,
+        "the 9 is at {nine:?} and the fox at {fox:?}, {MARGIN} from the corner"
     );
     agent.keep("06-under-the-fox.png");
-    agent.click(eight);
-    agent.click(eight);
+    agent.click(nine);
+    agent.click(nine);
     agent.keep("07-clicked-through-the-fox.png");
-    assert_eq!(shows(), "88");
+    assert_eq!(shows(), "99");
 }
 
 /// Someone else's input ends it: while it thinks, and in the middle of an act.
