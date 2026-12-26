@@ -6,8 +6,8 @@
 use std::fs::{self, File, TryLockError};
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -18,13 +18,16 @@ use rig_harness::rig_tools::process::Process;
 use crate::act::{Act, ActArgs};
 use crate::call::{self, Hold};
 use crate::desk::{Desk, Place};
+use crate::face::{Fox, Resident, Worn};
 use crate::fox::Mood;
 use crate::person::Person;
-use crate::screen::{Screen, first, folder, follow, lock, make, text};
-use crate::system::{self, Ear, Host, Sign, TOLD_APART};
+use crate::screen::{Screen, first, folder, follow, make, text};
+use crate::system::{self, Ear, Host, TOLD_APART};
 
 /// The tool's name.
 pub const COMPUTER_TOOL: &str = "computer";
+/// The file that whoever has the computer has locked.
+pub const LOCK: &str = "rig-computer.lock";
 
 const ABOUT: &str = "The user's own computer: their screen, mouse, keyboard, windows, programs and sign-ins, as \
     they sit before it. Use it when they want something done there or shown to them; for what does not need \
@@ -44,24 +47,29 @@ const FRAME: Duration = Duration::from_millis(80);
 pub struct Computer {
     desk: Desk,
     pub person: Arc<Person>,
-    fox: Mutex<Option<Sign>>,
+    fox: Option<Worn>,
     _ear: Ear,
     /// Held against every other Rig.
     _only: File,
 }
 
 impl Computer {
-    /// Takes the computer `host`. `taken` is called when the person takes it back.
-    pub fn take(host: Host, taken: impl Fn() + Send + Sync + 'static) -> Result<Self, String> {
+    /// Takes the computer `host`, shown by `fox` if she is there and else by one of its own. `taken`
+    /// is called when the person takes it back.
+    pub fn take(
+        host: Host,
+        fox: Option<Arc<Fox>>,
+        taken: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, String> {
         host.allowed()?;
         let dir = folder("computer");
-        let only = File::create(host.shared(&dir).join("rig-computer.lock")).map_err(text)?;
+        let only = File::create(host.shared(&dir).join(LOCK)).map_err(text)?;
         only.try_lock().map_err(|why| match why {
             TryLockError::WouldBlock => "an agent in another Rig is using the computer".to_owned(),
             TryLockError::Error(why) => why.to_string(),
         })?;
         make(&dir)?;
-        let made = Self::start(host, taken, dir.clone(), only);
+        let made = Self::start(host, fox, taken, dir.clone(), only);
         made.inspect_err(|_| {
             fs::remove_dir_all(&dir).ok();
         })
@@ -69,15 +77,19 @@ impl Computer {
 
     fn start(
         host: Host,
+        fox: Option<Arc<Fox>>,
         taken: impl Fn() + Send + Sync + 'static,
         dir: PathBuf,
         only: File,
     ) -> Result<Self, String> {
         let person = Arc::new(Person::new(TOLD_APART, taken));
         let ear = host.ear(person.clone())?;
+        // Before the person is listened to: the line they finish to the fox is no touch. Without a fox,
+        // all else still works.
+        let fox = fox.filter(|fox| fox.is_there());
+        let fox = fox.or_else(|| Fox::visit(&host).ok());
+        let fox = fox.map(Worn::new).transpose()?;
         person.greet(Duration::from_secs(5))?;
-        // Without one, all else still works.
-        let fox = host.sign(&dir).ok();
         let mut eye = host.eye(&dir)?;
         let (shown, size) = first(&mut eye)?;
         let screen = Arc::new(Screen::default());
@@ -90,14 +102,14 @@ impl Computer {
         Ok(Self {
             desk: Desk::new(host, dir, screen, Some(person.clone()))?,
             person,
-            fox: Mutex::new(fox),
+            fox,
             _ear: ear,
             _only: only,
         })
     }
 
     fn show(&self, mood: Mood) {
-        if let Some(fox) = &mut *lock(&self.fox) {
+        if let Some(fox) = &self.fox {
             fox.show(mood);
         }
     }
@@ -185,9 +197,16 @@ impl Hold<Computer> {
 
 /// The computer, and the agent that has it.
 #[derive(Resource)]
-struct Control {
+pub struct Control {
     host: Host,
     held: Option<(Entity, Hold<Computer>)>,
+}
+
+impl Control {
+    /// The agent that has the computer.
+    pub fn holder(&self) -> Option<Entity> {
+        self.held.as_ref().map(|(agent, _)| *agent)
+    }
 }
 
 /// Lets agents have the computer `host`.
@@ -203,6 +222,7 @@ fn on_call(
     places: Query<&InReply>,
     names: Query<&Name>,
     mut control: ResMut<Control>,
+    resident: Option<Res<Resident>>,
     wake: Res<Wake>,
     mut decisions: Query<&mut Decision>,
     mut commands: Commands,
@@ -224,7 +244,8 @@ fn on_call(
         return call::refuse(&mut decisions, called.call, why);
     }
     let (hold, args, waker) = (hold.clone(), called.args.clone(), wake.clone());
-    let work = move || act(&hold, &args, &host, move || waker.wake());
+    let fox = resident.and_then(|resident| resident.fox.clone());
+    let work = move || act(&hold, &args, &host, fox, move || waker.wake());
     call::run(&mut commands, called.call, &wake, work);
 }
 
@@ -233,6 +254,7 @@ pub fn act(
     hold: &Hold<Computer>,
     args: &ActArgs,
     host: &Host,
+    fox: Option<Arc<Fox>>,
     taken: impl Fn() + Send + Sync + 'static,
 ) -> Result<ToolOutput, String> {
     let _turn = hold.turn();
@@ -243,7 +265,7 @@ pub fn act(
     let computer = match hold.place() {
         Some(computer) => computer,
         None => {
-            let computer = Arc::new(Computer::take(host.clone(), taken)?);
+            let computer = Arc::new(Computer::take(host.clone(), fox, taken)?);
             hold.replace(Some(computer.clone()));
             computer
         }

@@ -14279,6 +14279,7 @@ dependencies = [
  "objc2-core-video",
  "objc2-foundation 0.3.2",
  "objc2-screen-capture-kit",
+ "parley",
  "png",
  "rig-core",
  "rig-harness",
@@ -14287,10 +14288,13 @@ dependencies = [
  "schemars 1.2.1",
  "serde",
  "serde_json",
+ "swash",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-misc",
  "wayland-protocols-wlr",
+ "wayland-scanner",
+ "xkbcommon-dl",
 ]
 
 [[package]]

@@ -10,6 +10,7 @@ pub mod windows;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use objc2_application_services::AXIsProcessTrusted;
@@ -28,6 +29,7 @@ pub use hands::Hands;
 pub use sign::Sign;
 pub use windows::Windows;
 
+use crate::face::Event;
 use crate::person::Person;
 
 /// Whether the ear never hears an agent's own input: each event of it carries [`MARK`].
@@ -98,8 +100,8 @@ impl Host {
         Ear::listen(person)
     }
 
-    pub fn sign(&self, dir: &Path) -> Result<Sign, String> {
-        Sign::appear(dir)
+    pub fn sign(&self, dir: &Path, tell: Sender<Event>) -> Result<Sign, String> {
+        Sign::appear(dir, tell)
     }
 
     /// Has `command` show its windows there, as all do.

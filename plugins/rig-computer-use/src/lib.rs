@@ -1,7 +1,9 @@
 //! Desktops for agents: one of their own, and the person's.
 //!
 //! - `computer`: the person's own computer, on Linux and macOS. `person` decides when they want it
-//!   back, and `fox` is what shows them that an agent has it.
+//!   back.
+//! - `face`: the fox in the corner, who shows that an agent has it and hands agent 33 what the person
+//!   writes to her. `fox` is what she looks like.
 //! - `virtual_desktop` and `tool`, on Linux: a desktop without a screen for each agent, with
 //!   everything on it in a process space of its own. `view` shows it live in Rig's window.
 //! - Shared by both: `call`, a tool's calls; `act`, what an agent can do and how it is answered; and
@@ -9,7 +11,7 @@
 //!   is on one.
 //! - `system` is what only the system can do, `linux` or `macos`, each with the same parts: an `Eye`
 //!   sees, `Hands` point and type, an `Ear` hears that someone uses the computer, a `Sign` shows the
-//!   fox, and `Windows` lists them.
+//!   fox and what is written to her, and `Windows` lists them.
 //!
 //! On other systems it adds nothing.
 
@@ -21,6 +23,8 @@ mod call;
 mod computer;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod desk;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod face;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod fox;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -76,6 +80,27 @@ impl Plugin for ComputerPlugin {
     fn build(&self, app: &mut App) {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         computer::add(app, system::Host::own());
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = app;
+    }
+}
+
+/// The fox in the corner, on Linux and macOS: a click or a key opens one line to agent 33, the
+/// orchestrator, and its answer shows beside her. In a run with the terminal view.
+#[derive(Default)]
+pub struct FoxPlugin;
+
+impl Plugin for FoxPlugin {
+    fn build(&self, _: &mut App) {}
+
+    fn finish(&self, app: &mut App) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use rig_harness::prelude::AppCliExt as _;
+            if app.runs_front(rig_tui::FRONT) {
+                face::add(app, system::Host::own());
+            }
+        }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = app;
     }

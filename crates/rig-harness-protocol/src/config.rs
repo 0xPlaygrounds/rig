@@ -226,7 +226,7 @@ agent answers -p or what is piped in, and says so when started on a terminal.";
                 "The terminal view in a window of its own: the same screen, keys and plugins. \
 With it, `rig` on a terminal of a graphical desktop opens the window, `rig --window` \
 opens it without a terminal, and `rig --terminal` stays in the terminal. Needs the \
-terminal view. Either rig-computer-use plugin also builds the window and GPU stack.";
+terminal view. Any rig-computer-use plugin also builds the window and GPU stack.";
             on rig_tui::status::StatusLinePlugin, "rig-tui", "Status line", [], None,
                 "The status line under the input: the model, what the agent is doing, what the \
 session spends. Off, that row stays empty. [status] hide in settings.toml names the \
@@ -304,6 +304,11 @@ and uses GUI programs and browsers apart from your own screen, live beside the t
                 "The user's own computer: the computer tool, with which one agent at a time sees \
 their screen and uses their mouse, keyboard, windows and sign-ins, until they touch the mouse or \
 keyboard. A small fox in the corner shows it.";
+            off rig_computer_use::FoxPlugin,
+                "rig-computer-use", "The fox", ["linux", "macos"], None,
+                "A small fox in the corner of the screen for agent 33, the orchestrator: click her in \
+any application to write it one line, sent with the window you were in, and its answer shows \
+beside her. Needs rig_voice::OrchestratorPlugin and the terminal view.";
         }
     };
 }

@@ -1,12 +1,16 @@
 //! What every system shares, and in `linux` and `macos` the real thing on each.
 
 mod agent;
+mod fox;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 
 use std::time::{Duration, Instant};
+
+#[cfg(target_os = "linux")]
+pub use agent::keep;
 
 use crate::act::unchanged;
 use crate::fox::{Mood, picture};

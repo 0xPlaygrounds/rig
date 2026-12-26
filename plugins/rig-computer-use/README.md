@@ -1,6 +1,6 @@
 # rig-computer-use
 
-Two optional plugins that let agents use graphical programs:
+Optional plugins that let agents use graphical programs, and [a fox](#the-fox) who calls agent 33:
 
 | | `virtual_desktop` | `computer` |
 |---|---|---|
@@ -39,6 +39,28 @@ It uses the first monitor, and works on:
   it type into a password field, macOS hides keys from every other program, so touch the mouse to stop it there.
   Shortcuts go by the places of keys on a US keyboard: on another layout, `cmd+a` may be another letter's. Text
   comes out right on all.
+
+## The fox
+
+`rig plugin enable rig_computer_use::FoxPlugin` keeps the fox in the corner for agent 33, the orchestrator of
+`rig_voice::OrchestratorPlugin`, while Rig runs in its terminal view or window. Of several Rigs, one has her.
+
+In a browser or any other application, call her and one line opens: `33 ›`. Enter sends it to agent 33 as your
+own message, Escape closes it, and your application has the keys again. Agent 33 is also told the application and
+title of the window you were in, so "unsubscribe me from this" is enough. With `ComputerPlugin` it can then use
+that window; it may begin at once, and a later touch of yours stops it as ever.
+
+Its answer shows beside her as one line for a few seconds; the whole is in its conversation. So do its questions,
+and the line answers one that takes text. What you ask agent 33 in Rig itself is answered only there. While an
+agent has your computer she is its fox, with its number below her if it is not 33.
+
+To call her, click her, or use a key:
+
+- **Hyprland:** choose one: `bind = SUPER, space, global, rig:33`. Other compositors have no such way yet.
+- **macOS:** Control+Option+Command+Space. She needs no permission of her own.
+
+On Linux your keyboard layout, dead keys and Compose work, input methods such as fcitx do not, and Backspace is
+all there is to edit with. On macOS it is a text field of the system's, with input methods and paste.
 
 ## A virtual desktop
 

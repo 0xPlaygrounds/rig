@@ -49,7 +49,7 @@ impl Agent {
         let args: ActArgs = serde_json::from_value(args).map_err(|why| why.to_string())?;
         let told = self.told.clone();
         let taken = move || told.store(true, Ordering::Relaxed);
-        let done = computer::act(&self.hold, &args, &self.host, taken);
+        let done = computer::act(&self.hold, &args, &self.host, None, taken);
         done.map(|output| output.render())
     }
 
@@ -149,6 +149,7 @@ pub fn glows(picture: &Picture, mood: Mood) -> bool {
     match mood {
         Mood::Stopped | Mood::Acting => red > blue * 3 / 2,
         Mood::Looking | Mood::Thinking => blue > red * 5 / 4,
+        Mood::Resting => false,
     }
 }
 

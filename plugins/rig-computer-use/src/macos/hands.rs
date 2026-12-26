@@ -105,6 +105,8 @@ pub struct Hands {
     pressed: Option<Button>,
     /// The modifiers held down.
     flags: CGEventFlags,
+    /// Whose they are.
+    mark: i64,
 }
 
 impl Hands {
@@ -113,6 +115,16 @@ impl Hands {
             at: CGPoint::ZERO,
             pressed: None,
             flags: CGEventFlags::empty(),
+            mark: MARK,
+        }
+    }
+
+    /// A person's.
+    #[cfg(test)]
+    pub fn theirs() -> Self {
+        Self {
+            mark: 0,
+            ..Self::new()
         }
     }
 
@@ -132,7 +144,7 @@ impl Hands {
         let event = event.ok_or("macOS made no event")?;
         let event = Some(&*event);
         CGEvent::set_flags(event, self.flags | kind);
-        CGEvent::set_integer_value_field(event, CGEventField::EventSourceUserData, MARK);
+        CGEvent::set_integer_value_field(event, CGEventField::EventSourceUserData, self.mark);
         CGEvent::post(CGEventTapLocation::HIDEventTap, event);
         Ok(())
     }

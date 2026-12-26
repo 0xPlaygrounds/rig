@@ -1,4 +1,5 @@
-//! The fox in the corner while an agent has the person's computer. Its glow says what it does.
+//! The fox in the corner: what she looks like. While an agent has the person's computer, her glow says
+//! what it does.
 
 /// Its head. `K` is the outline, `R` fur, `P` the inside of an ear, `W` the white of the face, `n`
 /// the nose and `e` an eye.
@@ -24,10 +25,43 @@ pub const SIDE: usize = 112;
 pub const SCALE: usize = 2;
 /// How far from the corner, in logical pixels.
 pub const MARGIN: usize = 8;
+/// Where in the picture her head is, in logical pixels: from the left and the top, then its size.
+pub const HEAD_AT: [usize; 4] = {
+    let (wide, high) = (16 * DOT, HEAD.len() * DOT);
+    [
+        (SIDE - wide) / 2 / SCALE,
+        (SIDE - high) / 2 / SCALE,
+        wide / SCALE,
+        high / SCALE,
+    ]
+};
+
+/// All there is to see of her.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Look {
+    pub mood: Mood,
+    /// Whether a click on her opens the line. Else clicks go through her.
+    pub hears: bool,
+    /// The number of the agent that has the computer, when it is not hers.
+    pub number: Option<usize>,
+    pub beside: Beside,
+}
+
+/// What is beside her.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Beside {
+    Nothing,
+    /// The line to type in, which has the keys.
+    Line,
+    /// A line said, cut to fit.
+    Said(String),
+}
 
 /// What the agent is doing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mood {
+    /// No agent has the computer.
+    Resting,
     /// Waiting for the screen to settle.
     Looking,
     /// Using the mouse or keyboard.
@@ -40,11 +74,18 @@ pub enum Mood {
 
 impl Mood {
     #[cfg(any(test, target_os = "macos"))]
-    pub const ALL: [Self; 4] = [Self::Looking, Self::Acting, Self::Thinking, Self::Stopped];
+    pub const ALL: [Self; 5] = [
+        Self::Resting,
+        Self::Looking,
+        Self::Acting,
+        Self::Thinking,
+        Self::Stopped,
+    ];
 
     /// Its glow: red, green, blue and strength.
     fn glow(self) -> [f32; 4] {
         match self {
+            Self::Resting => [0.0; 4],
             Self::Looking => [120.0, 200.0, 255.0, 0.75],
             Self::Acting => [255.0, 150.0, 40.0, 0.95],
             Self::Thinking => [150.0, 130.0, 255.0, 0.45],
@@ -57,7 +98,9 @@ impl Mood {
         const DARK: [u8; 3] = [30, 16, 12];
         match self {
             Self::Thinking if y == 6 => FUR,
-            Self::Looking | Self::Stopped if y == 6 && (x == 4 || x == 10) => [255; 3],
+            Self::Resting | Self::Looking | Self::Stopped if y == 6 && (x == 4 || x == 10) => {
+                [255; 3]
+            }
             _ => DARK,
         }
     }

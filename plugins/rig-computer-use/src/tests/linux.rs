@@ -13,11 +13,13 @@ use rig_harness::rig_tools::process::{Process, Spawn};
 use rig_harness_test_support::scratch_dir;
 use serde_json::{Value, json};
 
-use super::agent::{Agent, camera, fox, glows, in_rig, run, sees_as_in, touches};
+use super::agent::{Agent, camera, fox, glows, in_rig, keep, run, sees_as_in, touches};
+use super::fox::{Person, calls_33};
 use super::until;
 use crate::act::unchanged;
 use crate::call::Hold;
-use crate::desk::Place;
+use crate::desk::{Place, open};
+use crate::face::Fox;
 use crate::fox::Mood;
 use crate::input::chord;
 use crate::screen::{Picture, lock};
@@ -466,6 +468,54 @@ fn a_linux_computer_is_used_until_someone_touches_it() {
     agent.click(sums.middle("="));
     agent.keep("11-clicked-through-the-fox.png");
     sums.holds("11");
+    fs::remove_dir_all(&scratch).ok();
+}
+
+/// As on the computer above, but for agent 33.
+#[test]
+fn agent_33_is_written_to_through_the_fox() {
+    if !installed() {
+        println!("skipped: needs a virtual desktop's programs, GTK 3 for Python, grim and wtype");
+        return;
+    }
+    let started = Desktop::start(|| {});
+    assert!(started.is_ok(), "{:?}", started.err());
+    let Ok(desktop) = started else {
+        return;
+    };
+    let host = desktop.desk().host.clone();
+    let scratch = scratch_dir("fox");
+    let note = Program::new(&desktop, "editor", &scratch.join("note.txt"));
+    assert_eq!(open(&desktop, &note.argv()), Ok(None));
+    note.part("text");
+    let person = Person {
+        input: &desktop.desk().input,
+        title: &note.title,
+        file: &note.file,
+        save: "ctrl+s",
+        key: None,
+    };
+    let hand = || {
+        for x in 0..40 {
+            assert_eq!(lock(person.input).move_to([300 + x, 300]), Ok(()));
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+    calls_33(&host, &person, &hand);
+
+    // A click beside her, where the line would be, reaches the window below.
+    let sums = Program::new(&desktop, "calculator", &scratch.join("sums"));
+    assert_eq!(open(&desktop, &sums.argv()), Ok(None));
+    let fox = Fox::stay(&host, |_| {});
+    until("the fox", || super::agent::fox(&camera(&host)));
+    let [x, y, width, height] = sums.part("+");
+    person.click([x + 40, y + height - 36]);
+    sums.holds("+");
+    person.click([x + width - 36, y + height - 36]);
+    std::thread::sleep(Duration::from_millis(500));
+    sums.holds("+");
+    keep("24-over-the-plus.png", &camera(&host));
+    drop(fox);
     fs::remove_dir_all(&scratch).ok();
 }
 

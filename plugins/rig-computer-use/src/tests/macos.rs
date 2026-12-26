@@ -4,6 +4,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,12 +17,15 @@ use rig_harness_test_support::scratch_dir;
 use serde_json::json;
 
 use super::agent::{Agent, camera, fox, glows, in_rig, run, sees_as_in, touches};
+use super::fox::{Person, calls_33};
 use super::until;
 use crate::act::unchanged;
 use crate::desk::Place;
 use crate::fox::{MARGIN, Mood, SCALE, SIDE};
+use crate::input::Input;
+use crate::screen::shown_size;
 use crate::system::windows::{Info, all};
-use crate::system::{Element, Host};
+use crate::system::{Element, Hands, Host};
 
 const NOTE: &str = "note.txt";
 
@@ -148,6 +152,22 @@ fn a_mac_is_used_until_someone_touches_it() {
         "/usr/bin/killall",
         &["-KILL", "TextEdit", "Calculator"],
     );
+    let third = scratch.join("third.txt");
+    assert!(fs::write(&third, "").is_ok());
+    let file = third.to_string_lossy();
+    run(&Host, "/usr/bin/open", &["-a", "TextEdit", &file]);
+    window("third.txt");
+    thread::sleep(Duration::from_secs(2));
+    let size = shown_size(camera(&Host).size);
+    let person = Person {
+        input: &Mutex::new(Input::new(Hands::theirs(), size, None)),
+        title: "third.txt",
+        file: &third,
+        save: "cmd+s",
+        key: Some("ctrl+alt+cmd+space"),
+    };
+    calls_33(&Host, &person, &nudge);
+    run(&Host, "/usr/bin/killall", &["-KILL", "TextEdit"]);
     fs::remove_dir_all(&scratch).ok();
 }
 
