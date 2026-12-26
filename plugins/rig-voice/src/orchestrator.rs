@@ -251,8 +251,8 @@ fn answer_calls(world: &mut World) {
     let me = find(world);
     let mut asked = world.query_filtered::<Entity, With<Asked>>();
     let calls: Vec<Entity> = asked.iter(world).collect();
-    for call in calls {
-        let taken = world.get_entity_mut(call).ok();
+    for asking in calls {
+        let taken = world.get_entity_mut(asking).ok();
         let Some(asked) = taken.and_then(|mut call| call.take::<Asked>()) else {
             continue;
         };
@@ -264,7 +264,7 @@ fn answer_calls(world: &mut World) {
                 "Only the orchestrator has this tool.",
             ))
         };
-        if let Some(mut decision) = world.get_mut::<Decision>(call) {
+        if let Some(mut decision) = world.get_mut::<Decision>(asking) {
             decision.decide(Decider::plugin(NAME), result);
         }
     }
