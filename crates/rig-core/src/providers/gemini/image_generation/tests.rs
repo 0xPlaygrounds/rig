@@ -77,11 +77,10 @@ fn request_body_allows_additional_params_to_override_image_config() {
 fn image_options_set_size_ratio_and_text() {
     let mut request = image_generation_request("a banana");
     request.additional_params = Some(
-        ImageOptions::new()
+        ImageConfig::new()
             .image_size(ImageSize::FiveTwelve)
             .aspect_ratio("21:9")
-            .with_text()
-            .params(),
+            .params_with_text(),
     );
     let body = create_request_body(request).expect("the body builds");
     assert_eq!(
@@ -92,7 +91,7 @@ fn image_options_set_size_ratio_and_text() {
         })
     );
     assert_eq!(
-        ImageOptions::new().image_size(ImageSize::FourK).params(),
+        ImageConfig::new().image_size(ImageSize::FourK).params(),
         json!({"generationConfig": {"imageConfig": {"imageSize": "4K"}}}),
         "without text, the modalities stay the wire's own"
     );
