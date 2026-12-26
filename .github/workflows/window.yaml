@@ -4,7 +4,7 @@ on:
     paths:
       - .github/workflows/window.yaml
       - plugins/rig-tui/**
-      - plugins/rig-desktop/**
+      - plugins/rig-computer-use/**
       - crates/rig-ecs/src/commands.rs
       - crates/rig-harness/src/host/**
       - crates/rig-harness-protocol/src/**
@@ -67,15 +67,15 @@ jobs:
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           export XDG_RUNTIME_DIR=$(mktemp -d)
-          cargo test --locked -p rig-desktop -- --nocapture
+          cargo test --locked -p rig-computer-use -- --nocapture
       - name: Watch one live in the window
         if: ${{ !cancelled() }}
         timeout-minutes: 10
         env:
           LANG: C.UTF-8
         run: |
-          cargo build --locked -p rig-desktop --example watch
-          bash plugins/rig-desktop/examples/watch.sh target/debug/examples/watch "$RUNNER_TEMP/desktop"
+          cargo build --locked -p rig-computer-use --example watch
+          bash plugins/rig-computer-use/examples/watch.sh target/debug/examples/watch "$RUNNER_TEMP/desktop"
       - uses: actions/upload-artifact@v6
         if: ${{ !cancelled() }}
         with:

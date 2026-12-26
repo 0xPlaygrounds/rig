@@ -29,7 +29,7 @@
 //! tool results use sorted object keys, and parsed floats can differ in their
 //! low bits. Cargo unifies features: `rig-cassette` with `traffic` (including
 //! `rig-plugins` with `traffic`) enables both. `rig-mcp-client` and the
-//! `mongodb` feature of `rig-stores` (through BSON) enable `preserve_order`.
+//! `mongodb` feature of `rig-vector-stores` (through BSON) enable `preserve_order`.
 //! Rig has no forwarding feature for either setting.
 
 pub use rig_core::*;
@@ -241,17 +241,17 @@ companion_modules! {
         "fastembed-ort-download-binaries",
     ];
     gemini_grpc = rig_gemini_grpc ["gemini-grpc"];
-    helixdb = rig_stores::helixdb ["helixdb"];
+    helixdb = rig_vector_stores::helixdb ["helixdb"];
     lancedb = rig_lancedb ["lancedb"];
-    milvus = rig_stores::milvus ["milvus"];
-    mongodb = rig_stores::mongodb ["mongodb"];
-    neo4j = rig_stores::neo4j ["neo4j"];
+    milvus = rig_vector_stores::milvus ["milvus"];
+    mongodb = rig_vector_stores::mongodb ["mongodb"];
+    neo4j = rig_vector_stores::neo4j ["neo4j"];
     postgres = rig_postgres ["postgres"];
-    qdrant = rig_stores::qdrant ["qdrant"];
-    s3vectors = rig_stores::s3vectors ["s3vectors"];
-    scylladb = rig_stores::scylladb ["scylladb"];
+    qdrant = rig_vector_stores::qdrant ["qdrant"];
+    s3vectors = rig_vector_stores::s3vectors ["s3vectors"];
+    scylladb = rig_vector_stores::scylladb ["scylladb"];
     sqlite = rig_sqlite ["sqlite"];
     surrealdb = rig_surrealdb ["surrealdb"];
-    vectorize = rig_stores::vectorize ["vectorize"];
+    vectorize = rig_vector_stores::vectorize ["vectorize"];
     vertexai = rig_vertexai ["vertexai"];
 }

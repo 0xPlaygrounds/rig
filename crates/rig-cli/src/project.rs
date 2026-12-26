@@ -23,14 +23,14 @@ use super::{LONG_VERSION, VERSION};
 const TUI: &str = "rig_tui::TuiPlugin";
 
 /// The window view requests rig-tui's `window` feature directly. Both desktop
-/// plugins enable it through rig-desktop's dependency on rig-tui.
+/// plugins enable it through rig-computer-use's dependency on rig-tui.
 const WINDOW: &str = "rig_tui::WindowPlugin";
 
 /// Bundled plugins use their module's feature. The window view is the
 /// one feature-gated plugin at a crate root.
 fn feature(plugin: &BuiltIn) -> Option<String> {
     match (plugin.krate, area(plugin.plugin)) {
-        ("rig-plugins" | "rig-workflow", Some(module)) => Some(module.replace('_', "-")),
+        ("rig-plugins" | "rig-issues", Some(module)) => Some(module.replace('_', "-")),
         ("rig-mcp-client", Some("acp")) => Some("acp".to_owned()),
         _ if plugin.plugin == WINDOW => Some("window".to_owned()),
         _ => None,

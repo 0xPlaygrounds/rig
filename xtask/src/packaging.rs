@@ -287,7 +287,7 @@ fn features_name_their_own_dependencies(
                 if edge.contains("?/")
                     || matches!(
                         (name, feature.as_str(), edge.as_str()),
-                        ("rig-stores", "default", "rustls")
+                        ("rig-vector-stores", "default", "rustls")
                             | ("rig-workspaces", "default", "plugin")
                     )
                 {
