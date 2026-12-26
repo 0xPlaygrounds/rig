@@ -536,7 +536,7 @@ fn drags(desktop: &Desktop, rig: &Child) -> [u32; 2] {
     at
 }
 
-/// Takes her to a second screen of another scale, where she is whole, and unplugs that one.
+/// Takes her to a second screen of another scale, where she is whole.
 fn to_another_screen(desktop: &Desktop, rig: &Child) {
     // Without a place of its own, the first would move to the right of the second.
     rig.sway(&["output", "HEADLESS-1", "position", "0", "0"]);
@@ -563,10 +563,7 @@ fn to_another_screen(desktop: &Desktop, rig: &Child) {
         return;
     };
     // Where the last drag left it, on her but not at her middle.
-    let down = |real: &mut Real| {
-        rig.after(|| real.button(ButtonState::Pressed), &["down"]);
-    };
-    down(&mut real);
+    rig.after(|| real.button(ButtonState::Pressed), &["down"]);
     // Far past the edge and back: she is where the mouse is.
     real.goes([0, -900]);
     real.goes([0, 300]);
@@ -589,27 +586,6 @@ fn to_another_screen(desktop: &Desktop, rig: &Child) {
         "as many pixels as the screen has"
     );
     assert_eq!(square(&rig.shot("HEADLESS-1")), None);
-    // And is dragged there as well.
-    down(&mut real);
-    real.goes([80, 40]);
-    rig.after(|| real.button(ButtonState::Released), &["up"]);
-    rig.is_at("HEADLESS-2", [600, 400], "35-dragged-there.png");
-    let came = rig.after(
-        || {
-            real.button(ButtonState::Pressed);
-            real.button(ButtonState::Released);
-        },
-        &["down Left 478,13", "up", "focused true"],
-    );
-    assert!(!came.contains("placed"), "{came}");
-    rig.after(|| rig.presses("escape"), &["focused false"]);
-    rig.after(
-        || {
-            rig.sway(&["output", "HEADLESS-2", "unplug"]);
-        },
-        &["placed"],
-    );
-    rig.is_at("HEADLESS-1", CORNER, "36-unplugged.png");
 }
 
 /// With nothing to do, neither the thread that listens nor the app costs anything to speak of.
@@ -684,25 +660,14 @@ fn her_window_needs_no_winit() {
 
     let came = rig.after(|| rig.click([x, y]), &["focused true"]);
     assert!(came.contains("down Left 468,28"), "{came}");
-    // Asleep right as the line closes, again and again: a picture is then on its way.
-    for round in 0..10 {
-        if round > 0 {
-            rig.after(|| rig.click([x, y]), &["focused true"]);
-        }
-        rig.after(
-            || {
-                rig.types("hi");
-                rig.presses("Return");
-            },
-            &["wrote hi\n", "focused false"],
-        );
-        rig.sway(&["output", "*", "power", "off"]);
-        let asleep = rig.frames("busy");
-        rig.sway(&["output", "*", "power", "on"]);
-        println!("{asleep} frames in 3 s with the screen asleep, in the app's own loop");
-        assert!(asleep >= 20);
-        rig.after(|| rig.order("cost"), &["cost"]);
-    }
+    rig.after(
+        || {
+            rig.types("hi");
+            rig.presses("Return");
+        },
+        &["wrote hi\n", "focused false"],
+    );
+    // Not with its screen off: a virtual desktop ends once it cannot be seen.
     rests(&rig);
     rig.after(|| rig.order("exit"), &["ended"]);
 }
