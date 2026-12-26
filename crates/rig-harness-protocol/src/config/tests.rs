@@ -535,14 +535,14 @@ fn a_branch_in_a_plugin_list_is_told_it_goes_in_off() {
 }
 
 #[test]
-fn old_plugin_name_is_refused_as_unknown() {
-    const OLD: &str = "rig_watch::WatchPlugin";
-    let text = format!("[plugins]\nenable = [\"{OLD}\"]\n");
+fn unknown_plugin_name_is_refused() {
+    const UNKNOWN: &str = "no_such_plugin::NoSuchPlugin";
+    let text = format!("[plugins]\nenable = [\"{UNKNOWN}\"]\n");
     let refused = (plugins(&file("/h/settings.toml", &text)).err())
         .map(|why| why.to_string())
         .unwrap_or_default();
     assert!(
-        refused.contains(&format!("unknown plugin `{OLD}` in `enable`")),
+        refused.contains(&format!("unknown plugin `{UNKNOWN}` in `enable`")),
         "{refused}"
     );
 }

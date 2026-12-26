@@ -4,7 +4,7 @@ Real servers and clients rig was run against, by hand, with the version and
 date of the last run. Run the matrix again at each release and update the
 rows. The automated check of the streamable HTTP transport is the loopback
 test `a_streamable_http_server_connects_lists_answers_and_changes_its_tools`
-in `src/tests.rs`.
+in `src/mcp_client/tests.rs`.
 
 Each run used a disposable home (`HOME`, `XDG_*`, `RIG_HOME`) with
 `rig_plugins::mcp_client::McpPlugin` and `rig_plugins::acp::AcpPlugin` on, and a scripted

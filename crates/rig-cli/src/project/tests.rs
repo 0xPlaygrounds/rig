@@ -4,7 +4,7 @@
 )]
 
 use crate::LONG_VERSION;
-use crate::test_support::{TempDir, TempHome, manifest_at};
+use crate::test_support::{TempDir, TempHome, manifest_at, need_ok};
 use rig_harness_protocol::config::SettingsFile;
 
 use super::*;
@@ -91,7 +91,7 @@ fn a_home_without_plugins_builds_exactly_rigs_defaults() {
         assert!(used.contains(name), "{name} is used");
     }
     assert!(
-        !used.contains("rig-fold") && !used.contains("rig-rmcp") && !used.contains("rig-agent"),
+        !used.contains("rig-rmcp") && !used.contains("rig-agent"),
         "{used:?}"
     );
     // No SQL driver in the default agent: the session stores come only
@@ -291,11 +291,7 @@ fn off_branches_stay_isolated_across_merged_plugins() {
 
 #[test]
 fn every_rig_plugins_builtin_derives_a_declared_feature() {
-    let manifest = Manifest::read(&checkout().join("plugins/rig-plugins"));
-    assert!(manifest.is_ok(), "{manifest:?}");
-    let Ok(manifest) = manifest else {
-        return;
-    };
+    let manifest = need_ok!(Manifest::read(&checkout().join("plugins/rig-plugins")));
     let table = manifest
         .document
         .get("features")

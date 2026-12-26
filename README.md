@@ -62,12 +62,13 @@ The [agent guide](docs/agent.md) covers the rest, and the
 [plugin guide](crates/rig-harness/PLUGINS.md) shows how to write a plugin.
 
 Already paying for another coding agent? The optional
-[`rig-bridge`](plugins/rig-plugins) plugin uses Claude Code, Codex, Grok
-Build, Antigravity, Muse or Copilot CLI as a model provider, with that
-program's own sign-in and no API key. Rig keeps the conversation and tools.
+[`rig_plugins::bridge::BridgePlugin`](plugins/rig-plugins/docs/bridge.md)
+plugin uses Claude Code, Codex, Grok Build, Antigravity, Muse or Copilot CLI
+as a model provider, with that program's own sign-in and no API key. Rig keeps
+the conversation and tools.
 
 ```bash
-rig plugin enable rig_bridge::BridgePlugin
+rig plugin enable rig_plugins::bridge::BridgePlugin
 rig --model claude-code/claude-opus-5-5
 ```
 
