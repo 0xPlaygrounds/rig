@@ -166,7 +166,7 @@ fn a_mac_is_used_until_someone_touches_it() {
         save: "cmd+s",
         key: Some("ctrl+alt+cmd+space"),
     };
-    calls_33(&Host, &person, &nudge);
+    calls_33(&Host, &person, &scratch.join("told"), &nudge);
     run(&Host, "/usr/bin/killall", &["-KILL", "TextEdit"]);
     fs::remove_dir_all(&scratch).ok();
 }
