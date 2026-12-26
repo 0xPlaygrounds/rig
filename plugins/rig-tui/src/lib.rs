@@ -64,6 +64,8 @@ mod screen;
 mod selection;
 pub mod status;
 pub mod sticky;
+#[cfg(feature = "window")]
+mod surface;
 mod terminal;
 mod theme;
 pub mod title;
@@ -95,6 +97,8 @@ use rig_harness::prelude::{
     Answerer, AppCliExt, AppKeepsExt, AppPluginExt, Front, RigHome, ShownAgent,
 };
 
+#[cfg(feature = "window")]
+pub use bevy_terminal_ratatui::prelude::{RatatuiTerminal, TerminalRenderConfig};
 pub use complete::{Candidate, Completion, CompletionKind, CompletionSource, CompletionTrigger};
 pub use crossterm;
 pub use editor::{Editor, MainEditor};
@@ -105,8 +109,8 @@ pub use input::{
     PrepareInput, TuiKeys, cancel_key_sequence, dispatch_input, refresh_input,
 };
 pub use keys::{
-    AppKeyBindingsExt, InputAction, KeyBinding, KeyFocus, KeyPress, KeyPressed, KeyScope, Keys,
-    run_command,
+    AppKeyBindingsExt, EditorKeys, InputAction, KeyBinding, KeyFocus, KeyPress, KeyPressed,
+    KeyScope, Keys, run_command,
 };
 pub use pane::{MainPane, PaneKeys, TranscriptPane, TranscriptSource};
 pub use panel::{
@@ -124,6 +128,8 @@ pub use screen::DefaultScreenPlugin;
 pub use status::{
     AppStatus, AppStatusPartsExt, Side, StatusItem, StatusItems, StatusLine, StatusSystems, Tone,
 };
+#[cfg(feature = "window")]
+pub use surface::{SurfaceEvents, TuiSurface, TuiSurfacePlugin};
 pub use terminal::{
     CopyToClipboard, RunInTerminal, TerminalExit, TerminalFocus, TerminalWrite, TuiTestScreen,
 };

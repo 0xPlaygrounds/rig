@@ -179,3 +179,26 @@ fn drop_question_is_a_no_op_when_not_answering() {
     editor.down(&history);
     assert_eq!(editor.text(), "keep me");
 }
+
+#[test]
+fn one_row_keeps_the_cursor_in_sight() {
+    let mut editor = Editor::default();
+    let row = |editor: &Editor, width| {
+        let (row, column) = editor.row(width);
+        (row.to_string(), column)
+    };
+    assert_eq!(row(&editor, 8), (String::new(), 0));
+    editor.set("one two three");
+    assert_eq!(row(&editor, 20), ("one two three".to_owned(), 13));
+    assert_eq!(row(&editor, 8), ("o three".to_owned(), 7));
+    editor.home();
+    assert_eq!(row(&editor, 8), ("one two ".to_owned(), 0));
+    // Two columns each, never cut in half.
+    editor.set("平均平均");
+    assert_eq!(row(&editor, 4), ("均".to_owned(), 2));
+    editor.set("a\tb\ne\u{301}");
+    assert_eq!(row(&editor, 9), ("a b e\u{301}".to_owned(), 5));
+    for width in 0..4 {
+        assert!(row(&editor, width).1 <= width);
+    }
+}

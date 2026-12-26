@@ -614,6 +614,44 @@ impl Editor {
     }
 }
 
+impl Editor {
+    /// Its text in one row of `width` columns, scrolled just so far that the cursor shows, and the
+    /// column the cursor is in. A control character shows as a space per byte.
+    pub fn row(&self, width: u16) -> (Line<'static>, u16) {
+        let width = usize::from(width).max(1);
+        let mut shown = String::with_capacity(self.text.len());
+        for ch in self.text.chars() {
+            if ch.is_control() {
+                shown.extend(std::iter::repeat_n(' ', ch.len_utf8()));
+            } else {
+                shown.push(ch);
+            }
+        }
+        let (before, after) = shown.split_at_checked(self.cursor).unwrap_or((&shown, ""));
+        let mut column = 0;
+        let mut start = before.len();
+        // The cursor has a column of its own.
+        for (at, grapheme) in before.grapheme_indices(true).rev() {
+            let wide = grapheme.width();
+            if column + wide >= width {
+                break;
+            }
+            column += wide;
+            start = at;
+        }
+        let mut row = before.get(start..).unwrap_or_default().to_owned();
+        let mut left = width - column;
+        for grapheme in after.graphemes(true) {
+            let Some(rest) = left.checked_sub(grapheme.width()) else {
+                break;
+            };
+            left = rest;
+            row.push_str(grapheme);
+        }
+        (Line::from(row), u16::try_from(column).unwrap_or(u16::MAX))
+    }
+}
+
 /// `text` with each `\r\n` or lone `\r` as a `\n`.
 fn newlines(text: String) -> String {
     match text.contains('\r') {
