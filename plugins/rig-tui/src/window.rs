@@ -20,7 +20,7 @@ use bevy::render::{
 };
 use bevy::text::Font;
 use bevy::ui::UiSystems;
-use bevy::window::{ExitCondition, PrimaryWindow, WindowRef};
+use bevy::window::{ExitCondition, PresentMode, PrimaryWindow, WindowRef};
 use bevy::winit::{
     EventLoopProxyWrapper, RawWinitWindowEvent, UpdateMode, WINIT_WINDOWS, WinitSettings,
     WinitUserEvent, converters,
@@ -128,6 +128,9 @@ fn install(app: &mut App) {
         primary_window: Some(Window {
             title: "rig".into(),
             ime_enabled: true,
+            // On Wayland, waiting for the screen would stop Rig and its agents while the window is out
+            // of sight. A frame is made only when there is something new.
+            present_mode: PresentMode::AutoNoVsync,
             ..Default::default()
         }),
         // Another plugin's window beside it does not keep Rig running.

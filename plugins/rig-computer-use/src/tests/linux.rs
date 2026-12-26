@@ -73,11 +73,12 @@ fn done(hold: &Hold<Desktop>, args: Value) -> String {
 
 /// How many processes were started for the desktop in `dir`.
 fn inside(dir: &Path) -> usize {
-    let dir = dir.to_string_lossy();
+    // Its own, not that of the tenth.
+    let dir = format!("{}/", dir.display());
     let running = fs::read_dir("/proc").into_iter().flatten().flatten();
     let environment = running.filter_map(|process| fs::read(process.path().join("environ")).ok());
     environment
-        .filter(|env| String::from_utf8_lossy(env).contains(&*dir))
+        .filter(|env| String::from_utf8_lossy(env).contains(&dir))
         .count()
 }
 
