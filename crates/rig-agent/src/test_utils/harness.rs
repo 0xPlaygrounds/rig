@@ -6,6 +6,7 @@ use std::future::Future;
 
 use futures::{Stream, StreamExt};
 use rig_core::completion::ModelRef;
+use rig_core::effect::EffectFamily;
 use rig_core::message::{AssistantContent, Message, ToolCall, ToolResult};
 use rig_core::streaming::{Item, StreamEvent};
 use rig_core::wasm_compat::{WasmCompatSend, WasmCompatSync};
@@ -23,10 +24,12 @@ use crate::run::response::CompletionCall;
 fn default_observes(kind: StepEventKind) -> bool {
     !matches!(
         kind,
-        StepEventKind::EmbedDispatch
-            | StepEventKind::RerankDispatch
-            | StepEventKind::RetrieveDispatch
-            | StepEventKind::CustomDispatch
+        StepEventKind::Dispatch(
+            EffectFamily::Embed
+                | EffectFamily::Rerank
+                | EffectFamily::Retrieve
+                | EffectFamily::Custom
+        )
     )
 }
 

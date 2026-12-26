@@ -326,12 +326,12 @@ fn unit_hook_observes_no_event_kind() {
         StepEventKind::TextDelta,
         StepEventKind::ReasoningDelta,
         StepEventKind::ToolCallDelta,
-        StepEventKind::CompletionDispatch,
-        StepEventKind::ToolDispatch,
-        StepEventKind::EmbedDispatch,
-        StepEventKind::RerankDispatch,
-        StepEventKind::RetrieveDispatch,
-        StepEventKind::CustomDispatch,
+        StepEventKind::Dispatch(EffectFamily::Completion),
+        StepEventKind::Dispatch(EffectFamily::Tool),
+        StepEventKind::Dispatch(EffectFamily::Embed),
+        StepEventKind::Dispatch(EffectFamily::Rerank),
+        StepEventKind::Dispatch(EffectFamily::Retrieve),
+        StepEventKind::Dispatch(EffectFamily::Custom),
     ] {
         assert!(!<() as AgentHook>::observes(&(), kind));
     }

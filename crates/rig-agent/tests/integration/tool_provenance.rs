@@ -132,7 +132,7 @@ struct ProvenanceHook {
 
 impl AgentHook for ProvenanceHook {
     fn observes(&self, kind: StepEventKind) -> bool {
-        kind == StepEventKind::ToolDispatch
+        kind == StepEventKind::Dispatch(rig_core::effect::EffectFamily::Tool)
     }
 
     async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
