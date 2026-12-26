@@ -14736,25 +14736,18 @@ dependencies = [
  "rig-derive",
  "rig-fastembed",
  "rig-gemini-grpc",
- "rig-helixdb",
  "rig-history-conformance",
  "rig-http",
  "rig-lancedb",
  "rig-memory",
- "rig-milvus",
- "rig-mongodb",
- "rig-neo4j",
  "rig-postgres",
- "rig-qdrant",
  "rig-reqwest",
  "rig-rmcp",
- "rig-s3vectors",
- "rig-scylladb",
  "rig-sqlite",
+ "rig-stores",
  "rig-surrealdb",
  "rig-test-support",
  "rig-typesafeai",
- "rig-vectorize",
  "rig-vertexai",
  "rig-webrtc",
  "schemars 1.2.1",
@@ -15168,20 +15161,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rig-helixdb"
-version = "0.48.0-rc.3"
-dependencies = [
- "anyhow",
- "httpmock",
- "reqwest 0.13.5",
- "rig-core",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
 name = "rig-history-conformance"
 version = "0.0.0"
 dependencies = [
@@ -15295,56 +15274,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rig-milvus"
-version = "0.48.0-rc.3"
-dependencies = [
- "anyhow",
- "reqwest 0.13.5",
- "rig-core",
- "rig-reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "rig-mongodb"
-version = "0.48.0-rc.3"
-dependencies = [
- "anyhow",
- "futures",
- "httpmock",
- "mongodb",
- "rig-core",
- "serde",
- "serde_json",
- "testcontainers",
- "tokio",
- "tokio-test",
- "tracing",
-]
-
-[[package]]
-name = "rig-neo4j"
-version = "0.48.0-rc.3"
-dependencies = [
- "anyhow",
- "futures",
- "httpmock",
- "neo4rs",
- "rig-core",
- "serde",
- "serde_json",
- "term_size",
- "testcontainers",
- "textwrap",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "rig-plugins"
 version = "0.48.0-rc.3"
 dependencies = [
@@ -15408,21 +15337,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rig-qdrant"
-version = "0.48.0-rc.3"
-dependencies = [
- "anyhow",
- "httpmock",
- "qdrant-client",
- "rig-core",
- "serde",
- "serde_json",
- "testcontainers",
- "tokio",
- "uuid",
-]
-
-[[package]]
 name = "rig-remote-agents"
 version = "0.48.0-rc.3"
 dependencies = [
@@ -15467,40 +15381,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
-]
-
-[[package]]
-name = "rig-s3vectors"
-version = "0.48.0-rc.3"
-dependencies = [
- "anyhow",
- "aws-config",
- "aws-sdk-s3vectors",
- "aws-smithy-types",
- "rig-core",
- "serde",
- "serde_json",
- "tokio",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "rig-scylladb"
-version = "0.48.0-rc.3"
-dependencies = [
- "anyhow",
- "chrono",
- "httpmock",
- "rig-core",
- "scylla",
- "serde",
- "serde_json",
- "testcontainers",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]
@@ -15549,6 +15429,35 @@ dependencies = [
  "tokio-rusqlite",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "rig-stores"
+version = "0.48.0-rc.3"
+dependencies = [
+ "anyhow",
+ "aws-config",
+ "aws-sdk-s3vectors",
+ "aws-smithy-types",
+ "chrono",
+ "futures",
+ "httpmock",
+ "mongodb",
+ "neo4rs",
+ "qdrant-client",
+ "reqwest 0.13.5",
+ "rig-core",
+ "rig-reqwest",
+ "scylla",
+ "serde",
+ "serde_json",
+ "term_size",
+ "textwrap",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -15657,21 +15566,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
-]
-
-[[package]]
-name = "rig-vectorize"
-version = "0.48.0-rc.3"
-dependencies = [
- "anyhow",
- "reqwest 0.13.5",
- "rig-core",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "uuid",
 ]
 
 [[package]]

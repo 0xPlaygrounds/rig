@@ -1,0 +1,177 @@
+[package]
+name = "rig-stores"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+readme = "README.md"
+description = "Optional vector store integrations for Rig."
+repository = "https://github.com/0xPlaygrounds/rig"
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = []
+rustls = ["reqwest?/rustls"]
+native-tls = ["reqwest?/native-tls"]
+helixdb = [
+    "dep:reqwest",
+    "dep:rig-core",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:thiserror",
+    "reqwest/json",
+    "serde/derive",
+]
+milvus = [
+    "dep:reqwest",
+    "dep:rig-core",
+    "dep:rig-reqwest",
+    "dep:serde",
+    "dep:serde_json",
+    "reqwest/json",
+    "serde/derive",
+    "serde_json/raw_value",
+]
+mongodb = [
+    "dep:futures",
+    "dep:mongodb",
+    "dep:rig-core",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:tracing",
+    "serde/derive",
+]
+neo4j = [
+    "dep:futures",
+    "dep:neo4rs",
+    "dep:rig-core",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:tracing",
+    "serde/derive",
+]
+qdrant = [
+    "dep:qdrant-client",
+    "dep:rig-core",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:uuid",
+    "serde/derive",
+    "uuid/v4",
+]
+s3vectors = [
+    "aws-sdk-s3vectors/default-https-client",
+    "aws-sdk-s3vectors/rt-tokio",
+    "aws-smithy-types/serde-deserialize",
+    "aws-smithy-types/serde-serialize",
+    "dep:aws-sdk-s3vectors",
+    "dep:aws-smithy-types",
+    "dep:rig-core",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:uuid",
+    "rig-core/derive",
+    "serde/derive",
+    "uuid/v4",
+]
+scylladb = [
+    "chrono/serde",
+    "dep:chrono",
+    "dep:rig-core",
+    "dep:scylla",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:uuid",
+    "rig-core/derive",
+    "serde/derive",
+    "uuid/serde",
+    "uuid/v4",
+]
+vectorize = [
+    "dep:reqwest",
+    "dep:rig-core",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:thiserror",
+    "dep:tracing",
+    "dep:uuid",
+    "reqwest/json",
+    "reqwest/query",
+    "serde/derive",
+    "uuid/v4",
+]
+
+[dependencies]
+# Omit the legacy Hyper 0.14 connector from the SDK defaults.
+aws-sdk-s3vectors = { version = "1.1.0", default-features = false, optional = true }
+aws-smithy-types = { workspace = true, optional = true }
+chrono = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
+mongodb = { workspace = true, optional = true }
+neo4rs = { workspace = true, optional = true }
+qdrant-client = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+rig-core = { path = "../rig-core", version = "0.48.0-rc.3", default-features = false, optional = true }
+rig-reqwest = { path = "../rig-reqwest", version = "0.48.0-rc.3", default-features = false, optional = true }
+scylla = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+
+[dev-dependencies]
+anyhow.workspace = true
+aws-config = { workspace = true, features = ["behavior-version-latest"] }
+httpmock.workspace = true
+rig-core = { path = "../rig-core", version = "0.48.0-rc.3", features = ["reqwest", "test-utils"] }
+term_size.workspace = true
+textwrap.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+
+[[example]]
+name = "vector_search_helixdb"
+required-features = ["helixdb", "rig-core/derive"]
+
+[[example]]
+name = "vector_search_milvus"
+required-features = ["milvus", "rig-core/derive"]
+
+[[example]]
+name = "vector_search_mongodb"
+required-features = ["mongodb", "rig-core/derive"]
+
+[[example]]
+name = "vector_search_movies_add_embeddings"
+required-features = ["neo4j", "rig-core/derive"]
+
+[[example]]
+name = "vector_search_movies_consume"
+required-features = ["neo4j", "rig-core/derive"]
+
+[[example]]
+name = "vector_search_simple"
+required-features = ["neo4j", "rig-core/derive"]
+
+[[example]]
+name = "qdrant_vector_search"
+required-features = ["qdrant", "rig-core/derive"]
+
+[[example]]
+name = "s3vectors_vector_search"
+required-features = ["s3vectors", "rig-core/derive"]
+
+[[example]]
+name = "scylladb_vector_search"
+required-features = ["scylladb", "rig-core/derive"]
+
+[[example]]
+name = "vectorize_vector_search"
+required-features = ["vectorize", "rig-core/derive"]

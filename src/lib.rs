@@ -28,7 +28,7 @@
 //! those features, schema properties and JSON text in prompts, embeddings and
 //! tool results use sorted object keys, and parsed floats can differ in their
 //! low bits. Cargo unifies features: `rig-cassette` with `traffic` (including
-//! rig-basics' `traffic`) enables both; rig-plugins' `mcp-client` and `rig-mongodb`
+//! rig-basics' `traffic`) enables both; rig-plugins' `mcp-client` and rig-stores' `mongodb`
 //! through BSON enable `preserve_order`. Rig has no forwarding feature for either setting.
 
 pub use rig_core::*;
@@ -240,17 +240,41 @@ companion_modules! {
         "fastembed-ort-download-binaries",
     ];
     gemini_grpc = rig_gemini_grpc ["gemini-grpc"];
-    helixdb = rig_helixdb ["helixdb"];
     lancedb = rig_lancedb ["lancedb"];
-    milvus = rig_milvus ["milvus"];
-    mongodb = rig_mongodb ["mongodb"];
-    neo4j = rig_neo4j ["neo4j"];
     postgres = rig_postgres ["postgres"];
-    qdrant = rig_qdrant ["qdrant"];
-    s3vectors = rig_s3vectors ["s3vectors"];
-    scylladb = rig_scylladb ["scylladb"];
     sqlite = rig_sqlite ["sqlite"];
     surrealdb = rig_surrealdb ["surrealdb"];
-    vectorize = rig_vectorize ["vectorize"];
     vertexai = rig_vertexai ["vertexai"];
 }
+
+#[cfg(feature = "helixdb")]
+#[cfg_attr(docsrs, doc(cfg(feature = "helixdb")))]
+pub use rig_stores::helixdb;
+
+#[cfg(feature = "milvus")]
+#[cfg_attr(docsrs, doc(cfg(feature = "milvus")))]
+pub use rig_stores::milvus;
+
+#[cfg(feature = "mongodb")]
+#[cfg_attr(docsrs, doc(cfg(feature = "mongodb")))]
+pub use rig_stores::mongodb;
+
+#[cfg(feature = "neo4j")]
+#[cfg_attr(docsrs, doc(cfg(feature = "neo4j")))]
+pub use rig_stores::neo4j;
+
+#[cfg(feature = "qdrant")]
+#[cfg_attr(docsrs, doc(cfg(feature = "qdrant")))]
+pub use rig_stores::qdrant;
+
+#[cfg(feature = "s3vectors")]
+#[cfg_attr(docsrs, doc(cfg(feature = "s3vectors")))]
+pub use rig_stores::s3vectors;
+
+#[cfg(feature = "scylladb")]
+#[cfg_attr(docsrs, doc(cfg(feature = "scylladb")))]
+pub use rig_stores::scylladb;
+
+#[cfg(feature = "vectorize")]
+#[cfg_attr(docsrs, doc(cfg(feature = "vectorize")))]
+pub use rig_stores::vectorize;
