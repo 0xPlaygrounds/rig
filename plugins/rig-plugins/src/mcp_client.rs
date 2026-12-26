@@ -829,7 +829,7 @@ fn credential(name: &str) -> bool {
 /// header: a refusal then means that token, not a missing OAuth sign-in.
 fn unreached(error: ClientInitializeError, credential: bool) -> String {
     const HEADER_TOKEN: &str = "A server that takes a token in a header works: see \
-                                \"Servers: `mcp.json`\" in the rig-mcp-client README";
+                                \"Servers: `mcp.json`\" in the rig-plugins mcp-client guide";
     const CLOSED: &str = "it closed the connection before it answered";
     let refused = || "it refused the token in its `headers` (HTTP 401)".to_owned();
     if error.is_authorization_required() {
@@ -1179,7 +1179,7 @@ impl Servers<'_, '_> {
                 format!("{name} ({scope}): does not run; the client's of that name does")
             }));
         } else if lines.is_empty() {
-            return "No MCP servers: rig reads no mcp.json with rig_mcp_client::McpPlugin off."
+            return "No MCP servers: rig reads no mcp.json with rig_plugins::mcp_client::McpPlugin off."
                 .to_owned();
         }
         lines.sort();
@@ -1286,8 +1286,9 @@ fn mcp_command(
     let done = match words.next() {
         None => Ok(servers.list()),
         Some(verb @ ("add" | "remove")) if servers.files.is_none() => Err(format!(
-            "/mcp {verb} changes an mcp.json, which rig reads only with rig_mcp_client::McpPlugin \
-             on: rig plugin enable rig_mcp_client::McpPlugin"
+            "/mcp {verb} changes an mcp.json, which rig reads only with \
+             rig_plugins::mcp_client::McpPlugin on: rig plugin enable \
+             rig_plugins::mcp_client::McpPlugin"
         )),
         Some("add") => servers.add(words),
         Some("remove") => servers.remove(words),

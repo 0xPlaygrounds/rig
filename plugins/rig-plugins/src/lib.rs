@@ -42,7 +42,7 @@ pub mod linear;
 pub mod mcp_client;
 
 #[cfg(all(target_family = "wasm", feature = "mcp-client", not(feature = "acp")))]
-compile_error!("rig-mcp-client runs MCP servers: it needs a native target");
+compile_error!("rig-plugins' `mcp-client` feature runs MCP servers: it needs a native target");
 
 #[cfg(all(feature = "traffic", not(target_family = "wasm")))]
 pub mod traffic;

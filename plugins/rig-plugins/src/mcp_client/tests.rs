@@ -283,7 +283,7 @@ fn app_with<P: Plugin + Default>(
     }
     app.add_plugins((ServicesPlugin, AgentPlugin, SessionLogPlugin));
     // As the agent loads it, with the entity its tools are attributed to.
-    rig_harness::load::<P>(&mut app, "rig-mcp-client", "path plugins/rig-mcp-client");
+    rig_harness::load::<P>(&mut app, "rig-plugins", "path plugins/rig-plugins");
     collect::<Notice>(&mut app);
     collect::<Recalled>(&mut app);
     (app, wakes)
@@ -1215,7 +1215,7 @@ fn a_client_server_is_taken_as_given_and_no_file_is_read_without_the_plugin() {
     assert!(literal.exists() && !mine.exists());
     assert_eq!(scope(app.world_mut(), "files"), Some(Scope::Client));
     // The tool is the crate's, as with McpPlugin, so a plugin filter such as
-    // tool search's `plugins = ["rig-mcp-client"]` finds it.
+    // tool search's `plugins = ["rig-plugins"]` finds it.
     let world = app.world_mut();
     let package = world
         .query::<(&ToolDef, &ProvidedBy)>()
@@ -1223,7 +1223,7 @@ fn a_client_server_is_taken_as_given_and_no_file_is_read_without_the_plugin() {
         .find(|(def, _)| def.0.name.as_str() == "files__add")
         .and_then(|(_, by)| world.get::<PluginSource>(by.0))
         .map(|source| source.package.clone());
-    assert_eq!(package.as_deref(), Some("rig-mcp-client"));
+    assert_eq!(package.as_deref(), Some("rig-plugins"));
     let agent = rig_harness_test_support::first_agent(app.world_mut());
     let agent = agent.unwrap_or(Entity::PLACEHOLDER);
     mcp(&mut app, agent, "");
@@ -1774,20 +1774,20 @@ fn a_server_that_refuses_its_client_says_why_in_plain_words() {
         told,
         [
             "MCP server `bare` could not connect: it needs a token (HTTP 401). A server that \
-             takes a token in a header works: see \"Servers: `mcp.json`\" in the rig-mcp-client \
-             README.",
+             takes a token in a header works: see \"Servers: `mcp.json`\" in the rig-plugins \
+             mcp-client guide.",
             "MCP server `barekeyed` could not connect: it refused the token in its `headers` \
              (HTTP 401).",
             "MCP server `conf` could not connect: it asks for a sign-in (OAuth), which rig \
                  does not support. A server that takes a token in a header works: see \"Servers: \
-                 `mcp.json`\" in the rig-mcp-client README.",
+                 `mcp.json`\" in the rig-plugins mcp-client guide.",
             "MCP server `garbled` could not connect: its answer was not MCP JSON (expected \
              value at line 1 column 1: <html>oops</html>).",
             "MCP server `keyed` could not connect: it refused the token in its `headers` \
                  (HTTP 401).",
             "MCP server `readonly` could not connect: it asks for a sign-in (OAuth), which rig \
              does not support. A server that takes a token in a header works: see \"Servers: \
-             `mcp.json`\" in the rig-mcp-client README.",
+             `mcp.json`\" in the rig-plugins mcp-client guide.",
             "MCP server `scoped` could not connect: the token in its `headers` lacks a \
                  permission it needs (HTTP 403, insufficient scope).",
         ],

@@ -38,17 +38,17 @@ fn home_with(text: &str) -> std::result::Result<Plugins, rig_harness_protocol::c
 
 /// How the generated program adds `plugin`.
 fn added(plugin: &str) -> String {
-    let type_path = built_in(plugin).map_or(plugin, |it| it.type_path);
-    format!(".add(rig_harness::Loaded::<{type_path}>::new(")
+    format!(".add(rig_harness::Loaded::<{plugin}>::new(")
 }
 
 #[test]
 fn the_core_crates_are_rig_harness_and_its_rig_dependencies() {
-    let mut core: BTreeSet<String> = dependencies(&checkout().join("crates/rig-harness"))
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|name| name == "rig" || name.starts_with("rig-"))
-        .collect();
+    let mut core: BTreeSet<String> =
+        dependencies(&checkout().join("crates/rig-harness"), &BTreeSet::new())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|name| name == "rig" || name.starts_with("rig-"))
+            .collect();
     core.insert("rig-harness".to_owned());
     assert_eq!(core, CORE_CRATES.map(str::to_owned).into());
 }
@@ -139,7 +139,7 @@ fn enabling_database_sessions_builds_the_sql_stores() {
 
 #[test]
 fn enable_and_disable_change_the_programs_plugin_group() {
-    const FOLD: &str = "rig_fold::FoldPlugin";
+    const FOLD: &str = "rig_plugins::fold::FoldPlugin";
     const SKILLS: &str = "rig_basics::skills::SkillsPlugin";
     let source = RigSource::Registry;
     let home = Home::at("/home/rig");
@@ -250,20 +250,19 @@ fn off_branches_stay_isolated_across_merged_plugins() {
     let source = RigSource::Local(checkout);
     let home = Home::at("/home/rig");
 
-    // `off = ["rig-mcp-client"]` must not disable ACP, and ACP must not turn
-    // on the `mcp-client` feature while still patching its active `rig-rmcp`
-    // dependency.
-    let acp_only =
-        home_with("[plugins]\noff = [\"rig-mcp-client\"]\nenable = [\"rig_acp::AcpPlugin\"]\n")
-            .unwrap_or_default();
+    // `off = ["rig-plugins/mcp_client"]` must not disable ACP, and ACP must
+    // not turn on `mcp-client` while still patching its active `rig-rmcp` dep.
+    let acp_only = home_with(
+        "[plugins]\noff = [\"rig-plugins/mcp_client\"]\nenable = [\"rig_plugins::acp::AcpPlugin\"]\n",
+    )
+    .unwrap_or_default();
     let main = main_rs(&home, &acp_only, &source);
-    assert!(main.contains(&added("rig_acp::AcpPlugin")), "{main}");
     assert!(
-        main.contains(".named(\"rig_acp::AcpPlugin\")"),
-        "settings name preserved: {main}"
+        main.contains(&added("rig_plugins::acp::AcpPlugin")),
+        "{main}"
     );
     assert!(
-        !main.contains(&added("rig_mcp_client::McpPlugin")),
+        !main.contains(&added("rig_plugins::mcp_client::McpPlugin")),
         "{main}"
     );
     let (manifest, used) = manifest(&home, &acp_only, &source).unwrap_or_default();
@@ -273,12 +272,15 @@ fn off_branches_stay_isolated_across_merged_plugins() {
     );
     assert!(used.contains("rig-rmcp"), "active dep patched: {used:?}");
 
-    // `off = ["rig-tui"]` must not disable fold when fold is turned on.
+    // `off = ["rig-tui"]` must not disable fold (which belongs to `rig-plugins/fold`).
     let fold_without_tui =
-        home_with("[plugins]\noff = [\"rig-tui\"]\nenable = [\"rig_fold::FoldPlugin\"]\n")
+        home_with("[plugins]\noff = [\"rig-tui\"]\nenable = [\"rig_plugins::fold::FoldPlugin\"]\n")
             .unwrap_or_default();
     let main = main_rs(&home, &fold_without_tui, &source);
-    assert!(main.contains(&added("rig_fold::FoldPlugin")), "{main}");
+    assert!(
+        main.contains(&added("rig_plugins::fold::FoldPlugin")),
+        "{main}"
+    );
     let (manifest, used) = super::manifest(&home, &fold_without_tui, &source).unwrap_or_default();
     assert!(manifest.contains("\"fold\""), "{manifest}");
     assert!(
@@ -288,10 +290,35 @@ fn off_branches_stay_isolated_across_merged_plugins() {
 }
 
 #[test]
+fn every_rig_plugins_builtin_derives_a_declared_feature() {
+    let manifest = Manifest::read(&checkout().join("plugins/rig-plugins"));
+    assert!(manifest.is_ok(), "{manifest:?}");
+    let Ok(manifest) = manifest else {
+        return;
+    };
+    let table = manifest
+        .document
+        .get("features")
+        .and_then(Item::as_table_like);
+    assert!(table.is_some(), "rig-plugins has a [features] table");
+    let Some(table) = table else {
+        return;
+    };
+    for it in BUILT_IN.iter().filter(|it| it.krate == "rig-plugins") {
+        let feat = area(it.plugin).map(|module| module.replace('_', "-"));
+        assert!(
+            feat.as_deref().is_some_and(|name| table.contains_key(name)),
+            "{}: derived feature {feat:?} missing from plugins/rig-plugins/Cargo.toml",
+            it.plugin
+        );
+    }
+}
+
+#[test]
 fn a_crate_of_another_rig_checkout_by_path_is_refused() {
     let checkout = checkout();
     let acp = extra(
-        "rig_acp::AcpPlugin",
+        "rig_plugins::acp::AcpPlugin",
         "rig-plugins",
         checkout.join("plugins/rig-plugins"),
     );
@@ -568,7 +595,7 @@ fn headless_build_without_traffic_still_patches_basics_dependencies() {
     let source = RigSource::Local(checkout());
     let home = Home::at("/home/rig");
     let plugins = home_with(&format!(
-        "[plugins]\ndisable = [\"{TUI}\", \"rig_traffic::TrafficPlugin\"]\n"
+        "[plugins]\ndisable = [\"{TUI}\", \"rig_plugins::traffic::TrafficPlugin\"]\n"
     ));
     assert!(plugins.is_ok(), "{plugins:?}");
     let plugins = plugins.unwrap_or_default();

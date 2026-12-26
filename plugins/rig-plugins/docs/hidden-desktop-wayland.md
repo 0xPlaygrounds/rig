@@ -1,15 +1,15 @@
 # rig-hidden-desktop-wayland
 
-`rig_hidden_desktop_wayland::HiddenDesktopWaylandPlugin` lets the rig agent
+`rig_plugins::hidden_desktop_wayland::HiddenDesktopWaylandPlugin` lets the rig agent
 launch, see, and drive graphical applications and browsers on an isolated,
 invisible headless Wayland desktop on Linux without disturbing the user's real
 display, focus, clipboard, or browser profile. It is off by default. Turn it on
-with `rig plugin enable rig_hidden_desktop_wayland::HiddenDesktopWaylandPlugin`,
+with `rig plugin enable rig_plugins::hidden_desktop_wayland::HiddenDesktopWaylandPlugin`,
 in `/plugins`, or in `$RIG_HOME/settings.toml`:
 
 ```toml
 [plugins]
-enable = ["rig_hidden_desktop_wayland::HiddenDesktopWaylandPlugin"]
+enable = ["rig_plugins::hidden_desktop_wayland::HiddenDesktopWaylandPlugin"]
 ```
 
 ## What it adds

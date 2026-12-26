@@ -2,7 +2,7 @@
 //! ACP v1 on stdin and stdout, so an editor such as Zed uses rig's models
 //! and sign-in, tools, sessions and slash commands. Each session runs in a
 //! rig process of its own, in its directory; the MCP servers the editor
-//! names go through rig-mcp-client for that session only.
+//! names go through `mcp_client` for that session only.
 //!
 //! ```no_run
 //! use rig_harness::prelude::*;
@@ -11,7 +11,7 @@
 //! ```
 
 #[cfg(target_family = "wasm")]
-compile_error!("rig-acp runs sessions as processes: it needs a native target");
+compile_error!("rig-plugins' `acp` feature runs sessions as processes: it needs a native target");
 
 #[cfg(not(target_family = "wasm"))]
 mod reply;

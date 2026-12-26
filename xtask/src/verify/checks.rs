@@ -736,12 +736,12 @@ pub(super) fn all() -> Vec<Check> {
         (
             "rig-plugins",
             "acp",
-            "rig-acp runs sessions as processes: it needs a native target",
+            "rig-plugins' `acp` feature runs sessions as processes: it needs a native target",
         ),
         (
             "rig-plugins",
             "bridge",
-            "rig-bridge runs other agents' programs: it needs a native target",
+            "rig-plugins' `bridge` feature runs other agents' programs: it needs a native target",
         ),
     ] {
         let id = if features.is_empty() {

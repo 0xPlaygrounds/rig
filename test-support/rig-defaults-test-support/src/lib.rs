@@ -15,21 +15,14 @@ pub use rig_harness as __rig_harness;
 /// lists as `on`, from its entries.
 macro_rules! on_by_default {
     (@keep [$($kept:tt)*]) => { &[$($kept)*] };
-    (@keep [$($kept:tt)*] on $first:ident $(:: $rest:ident)* => $tfirst:ident $(:: $trest:ident)*,
-        $krate:literal, $package:literal, [$($feat:literal),*], $name:literal,
+    (@keep [$($kept:tt)*] on $first:ident $(:: $rest:ident)*, $krate:literal, $name:literal,
         [$($os:literal),*], $essential:expr, $about:literal; $($more:tt)*) => {
         on_by_default!(@keep [$($kept)* (
             concat!(stringify!($first) $(, "::", stringify!($rest))*),
-            |app: &mut App| rig_harness::load_named::<$tfirst $(:: $trest)*>(
-                app,
-                concat!(stringify!($first) $(, "::", stringify!($rest))*),
-                $krate,
-                "",
-            ),
+            |app: &mut App| rig_harness::load::<$first $(:: $rest)*>(app, $krate, ""),
         ),] $($more)*)
     };
-    (@keep [$($kept:tt)*] off $first:ident $(:: $rest:ident)* => $tfirst:ident $(:: $trest:ident)*,
-        $krate:literal, $package:literal, [$($feat:literal),*], $name:literal,
+    (@keep [$($kept:tt)*] off $first:ident $(:: $rest:ident)*, $krate:literal, $name:literal,
         [$($os:literal),*], $essential:expr, $about:literal; $($more:tt)*) => {
         on_by_default!(@keep [$($kept)*] $($more)*)
     };
@@ -87,11 +80,7 @@ macro_rules! stages_ordered_test {
 /// ```
 pub fn assert_stages_ordered_replacing<R: Plugin, M>(plugins: impl Plugins<M>) {
     let replaced = std::any::type_name::<R>();
-    let left_out = rig_harness::harness_protocol::config::BUILT_IN
-        .iter()
-        .find(|it| it.type_path == replaced || it.plugin == replaced)
-        .map_or(replaced, |it| it.plugin);
-    let app = assert_ordered(left_out, plugins);
+    let app = assert_ordered(replaced, plugins);
     assert!(
         !app.is_plugin_added::<R>(),
         "a default plugin adds {replaced} back"

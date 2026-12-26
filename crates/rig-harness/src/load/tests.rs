@@ -5,7 +5,7 @@ use bevy_ecs::prelude::*;
 use bevy_reflect::prelude::*;
 use rig_ecs::session_log::ReflectSaved;
 
-use super::{AppKeepsExt, Keeps, Loaded, PluginEntity, PluginSource, ProvidedBy, load, load_named};
+use super::{AppKeepsExt, Keeps, Loaded, PluginEntity, PluginSource, ProvidedBy, load};
 
 /// Spawns a named entity in `build`, one in `finish`, and one at startup
 /// that it attributes itself.
@@ -372,24 +372,4 @@ fn a_plugin_group_adds_each_plugin_with_its_entity_and_source() {
     };
     assert_eq!(by("finished"), Some(spawner));
     assert_eq!(by("other's"), Some(other));
-}
-
-#[test]
-fn a_named_plugin_keeps_its_settings_name_and_deduplicates_by_type() {
-    let mut app = App::new();
-    app.add_plugins(Loaded::<Other>::new("rig-other", "version 1").named("rig_other::OtherPlugin"));
-    // Second load with the same Rust type is a no-op, not a duplicate panic.
-    load_named::<Other>(&mut app, "rig_other::OtherPlugin", "rig-other", "version 1");
-    assert!(app.is_plugin_added::<Other>());
-    let entity = app.world().resource::<PluginEntity<Other>>().entity();
-    assert_eq!(
-        app.world().get::<Name>(entity).map(Name::as_str),
-        Some("rig_other::OtherPlugin")
-    );
-    assert_eq!(
-        app.world()
-            .get::<PluginSource>(entity)
-            .map(|s| (s.package.as_str(), s.source.as_str())),
-        Some(("rig-other", "version 1"))
-    );
 }

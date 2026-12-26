@@ -1,6 +1,6 @@
 # rig-acp
 
-`rig_acp::AcpPlugin` adds `rig acp`, which serves the
+`rig_plugins::acp::AcpPlugin` adds `rig acp`, which serves the
 [Agent Client Protocol](https://agentclientprotocol.com) (ACP) on stdin and
 stdout. An ACP client, such as an editor, then uses rig: its models with
 your sign-in, its tools and plugins, its sessions and its slash commands.
@@ -10,7 +10,7 @@ your sign-in, its tools and plugins, its sessions and its slash commands.
 It is off by default. Turn it on, and the next start builds it:
 
 ```sh
-rig plugin enable rig_acp::AcpPlugin
+rig plugin enable rig_plugins::acp::AcpPlugin
 ```
 
 Sign in with `rig` first (`/login` in the terminal view): the client gets the
@@ -80,7 +80,7 @@ to use a new one.
   session opens once each one connected or failed (at most
   `[mcp] connect_timeout_secs`); one that fails is reported and fails
   nothing else. Your own `mcp.json` servers join only when
-  `rig_mcp_client::McpPlugin` is on. An editor's server takes its name over
+  `rig_plugins::mcp_client::McpPlugin` is on. An editor's server takes its name over
   yours and the project's for that session, which `/mcp` and a notice show.
   SSE servers are not supported.
 - **Notices:** what rig tells you (an MCP server that failed, a command's

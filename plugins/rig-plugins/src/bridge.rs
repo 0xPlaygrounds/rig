@@ -17,7 +17,9 @@
 //! ```
 
 #[cfg(target_family = "wasm")]
-compile_error!("rig-bridge runs other agents' programs: it needs a native target");
+compile_error!(
+    "rig-plugins' `bridge` feature runs other agents' programs: it needs a native target"
+);
 
 #[cfg(not(target_family = "wasm"))]
 mod acp;

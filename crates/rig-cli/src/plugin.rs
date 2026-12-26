@@ -810,13 +810,7 @@ fn validate_name(name: &str, source: &RigSource) -> Result<(), Box<dyn Error>> {
     }
     let normalized = name.replace('_', "-");
     let rig_crate = match source {
-        RigSource::Local(checkout) => {
-            crate_dir(checkout, name).is_some()
-                || BUILT_IN.iter().any(|it| {
-                    it.krate.replace('_', "-") == normalized
-                        || it.package.replace('_', "-") == normalized
-                })
-        }
+        RigSource::Local(checkout) => crate_dir(checkout, &normalized).is_some(),
         RigSource::Registry => normalized == "rig-plugins",
     };
     if rig_crate

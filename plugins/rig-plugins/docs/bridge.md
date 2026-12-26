@@ -3,7 +3,7 @@
 Other coding agents' programs as model providers (`BridgePlugin`), an optional
 plugin of the
 [rig coding agent](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-harness),
-off by default (`rig plugin enable rig_bridge::BridgePlugin` turns it on). Each
+off by default (`rig plugin enable rig_plugins::bridge::BridgePlugin` turns it on). Each
 installed program's models are listed under a vendor of its own and answer
 with the program's own sign-in, so a subscription you use in that program
 works in rig without an API key:
@@ -18,7 +18,7 @@ works in rig without an API key:
 | `copilot-cli/` | GitHub Copilot CLI (`copilot`) | Agent Client Protocol, `copilot --acp` | what Copilot's `session/new` advertises |
 
 ```bash
-rig plugin enable rig_bridge::BridgePlugin
+rig plugin enable rig_plugins::bridge::BridgePlugin
 rig --model claude-code/claude-opus-5-5
 ```
 

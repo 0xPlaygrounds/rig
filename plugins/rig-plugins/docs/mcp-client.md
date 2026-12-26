@@ -1,6 +1,6 @@
 # rig-mcp-client
 
-`rig_mcp_client::McpPlugin` gives the rig agent the tools of MCP servers.
+`rig_plugins::mcp_client::McpPlugin` gives the rig agent the tools of MCP servers.
 Each server's tools are offered to the model as `<server>__<tool>`, with the
 server's descriptions, schemas and annotations. They stay in sync with the
 server's list and go away when the server does. A server that is lost is
@@ -11,7 +11,7 @@ connected again, waiting 1 s, then twice as long each time, up to a minute.
 It is off by default. Turn it on with:
 
 ```sh
-rig plugin enable rig_mcp_client::McpPlugin
+rig plugin enable rig_plugins::mcp_client::McpPlugin
 ```
 
 or in `/plugins`; the next start or `/reload` builds the agent with it. With it on and
@@ -86,7 +86,7 @@ Rig trusts a project's `.rig/mcp.json` as it trusts the rest of the
 project. To be asked first, turn on the approval plugin, off by default:
 
 ```sh
-rig plugin enable rig_mcp_client::approval::McpApprovalPlugin
+rig plugin enable rig_plugins::mcp_client::approval::McpApprovalPlugin
 ```
 
 With it on, a server of the project's file does not start until you approve
@@ -118,7 +118,7 @@ holds it before it starts. This is all `McpApprovalPlugin` uses:
 
 ```rust
 use rig_harness::prelude::*;
-use rig_mcp_client::{McpHold, McpServer};
+use rig_plugins::mcp_client::{McpHold, McpServer};
 
 fn plugin(app: &mut App) {
     app.add_observer(
@@ -142,7 +142,7 @@ session, in code:
 
 ```rust
 use rig_harness::prelude::*;
-use rig_mcp_client::{AddMcpServer, McpCorePlugin, ServerSpec};
+use rig_plugins::mcp_client::{AddMcpServer, McpCorePlugin, ServerSpec};
 
 fn plugin(app: &mut App) {
     app.ensure_plugin(McpCorePlugin);

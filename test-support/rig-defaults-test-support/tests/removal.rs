@@ -22,8 +22,8 @@ use rig_core::test_utils::MockStreamEvent;
 use rig_defaults_test_support::DEFAULTS;
 use rig_ecs::session_log::SessionRestored;
 use rig_harness::harness_protocol::Invocation;
+use rig_harness::load;
 use rig_harness::prelude::*;
-use rig_harness::{load, load_named};
 use rig_harness_test_support::connect;
 
 /// The plugin a child process leaves out.
@@ -35,26 +35,18 @@ const LEAVE_OUT: &str = "RIG_TEST_LEAVE_OUT";
 /// SQL stores this crate's test run leaves out.
 macro_rules! off_by_default {
     (@keep [$($kept:tt)*]) => { &[$($kept)*] };
-    (@keep [$($kept:tt)*] off rig_db_sessions::DbSessionsPlugin => $tfirst:ident $(:: $trest:ident)*,
-        $krate:literal, $package:literal, [$($feat:literal),*], $name:literal,
+    (@keep [$($kept:tt)*] off rig_db_sessions::DbSessionsPlugin, $krate:literal, $name:literal,
         [$($os:literal),*], $essential:expr, $about:literal; $($more:tt)*) => {
         off_by_default!(@keep [$($kept)*] $($more)*)
     };
-    (@keep [$($kept:tt)*] off $first:ident $(:: $rest:ident)* => $tfirst:ident $(:: $trest:ident)*,
-        $krate:literal, $package:literal, [$($feat:literal),*], $name:literal,
+    (@keep [$($kept:tt)*] off $first:ident $(:: $rest:ident)*, $krate:literal, $name:literal,
         [$($os:literal),*], $essential:expr, $about:literal; $($more:tt)*) => {
         off_by_default!(@keep [$($kept)* (
             concat!(stringify!($first) $(, "::", stringify!($rest))*),
-            |app: &mut App| load_named::<$tfirst $(:: $trest)*>(
-                app,
-                concat!(stringify!($first) $(, "::", stringify!($rest))*),
-                $krate,
-                "",
-            ),
+            |app: &mut App| load::<$first $(:: $rest)*>(app, $krate, ""),
         ),] $($more)*)
     };
-    (@keep [$($kept:tt)*] on $first:ident $(:: $rest:ident)* => $tfirst:ident $(:: $trest:ident)*,
-        $krate:literal, $package:literal, [$($feat:literal),*], $name:literal,
+    (@keep [$($kept:tt)*] on $first:ident $(:: $rest:ident)*, $krate:literal, $name:literal,
         [$($os:literal),*], $essential:expr, $about:literal; $($more:tt)*) => {
         off_by_default!(@keep [$($kept)*] $($more)*)
     };
@@ -65,29 +57,6 @@ macro_rules! off_by_default {
 /// sessions plugin.
 const OPTIONAL: &[(&str, fn(&mut App))] =
     rig_harness::harness_protocol::built_in_plugins!(off_by_default);
-
-/// `(settings_name, |app| app.is_plugin_added::<T>())` for every built-in
-/// plugin except the database sessions plugin.
-macro_rules! is_added_checks {
-    (@keep [$($kept:tt)*]) => { &[$($kept)*] };
-    (@keep [$($kept:tt)*] $state:ident rig_db_sessions::DbSessionsPlugin => $tfirst:ident $(:: $trest:ident)*,
-        $krate:literal, $package:literal, [$($feat:literal),*], $name:literal,
-        [$($os:literal),*], $essential:expr, $about:literal; $($more:tt)*) => {
-        is_added_checks!(@keep [$($kept)*] $($more)*)
-    };
-    (@keep [$($kept:tt)*] $state:ident $first:ident $(:: $rest:ident)* => $tfirst:ident $(:: $trest:ident)*,
-        $krate:literal, $package:literal, [$($feat:literal),*], $name:literal,
-        [$($os:literal),*], $essential:expr, $about:literal; $($more:tt)*) => {
-        is_added_checks!(@keep [$($kept)* (
-            concat!(stringify!($first) $(, "::", stringify!($rest))*),
-            |app: &App| app.is_plugin_added::<$tfirst $(:: $trest)*>(),
-        ),] $($more)*)
-    };
-    ($($entries:tt)*) => { is_added_checks!(@keep [] $($entries)*) };
-}
-
-const ADDED_CHECKS: &[(&str, fn(&App) -> bool)] =
-    rig_harness::harness_protocol::built_in_plugins!(is_added_checks);
 
 /// The case that adds every [`OPTIONAL`] plugin to the defaults.
 const WITH_EVERY: &str = "with every optional plugin";
@@ -214,16 +183,6 @@ fn each_listed_plugin_is_named_by_its_entry() {
         .filter(|path| !names.iter().any(|name| name == path))
         .collect();
     assert!(unnamed.is_empty(), "{unnamed:?} run as {names:?}");
-    // `is_plugin_added` looks up `type_name`, which `WindowPlugin::name()` overrides.
-    let not_added: Vec<&str> = ADDED_CHECKS
-        .iter()
-        .filter(|(path, _)| *path != "rig_tui::WindowPlugin")
-        .filter_map(|(path, added)| (!added(&app)).then_some(*path))
-        .collect();
-    assert!(
-        not_added.is_empty(),
-        "plugins missing from App::is_plugin_added: {not_added:?}"
-    );
 }
 
 #[test]
