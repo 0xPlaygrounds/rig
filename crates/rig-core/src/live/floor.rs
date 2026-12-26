@@ -65,6 +65,11 @@ impl Floor {
         self.0.is_none()
     }
 
+    /// Whether they stopped, and nothing answers yet.
+    pub(crate) fn is_asked(&self) -> bool {
+        matches!(self.0, Some(Turn::Asked(_)))
+    }
+
     /// When the wait for the person or the model is over, whatever comes.
     pub(crate) fn until(&self) -> Option<Duration> {
         match self.0? {

@@ -38,7 +38,8 @@ pub enum CallClosed {
     /// The provider withdrew the call or settled it through another route.
     Withdrawn,
     /// Local tracking reached its limit, as where eight replies waited for results when
-    /// the next one began, and this call was of the oldest.
+    /// the next one began, and this call was of the oldest that ended as
+    /// [`ReplyStatus::Other`], or else of the oldest.
     Evicted,
     /// The app asked to close the session. The call closes at the request,
     /// before the provider confirms the shutdown.
@@ -164,12 +165,14 @@ pub struct ReplyUsage {
 
 #[derive(Default)]
 pub(crate) struct Reply {
-    number: u64,
+    pub(crate) number: u64,
     /// The provider's name for it, where it gave one.
     key: Option<String>,
     text_only: bool,
     usage: Option<ReplyUsage>,
     ended: bool,
+    /// It ended neither completed nor cut.
+    failed: bool,
     /// Playback may be cut before or after generation ends.
     heard: Option<Duration>,
     parts: Vec<Part>,
@@ -247,9 +250,9 @@ fn too_many(what: &str) -> ProviderError {
 /// ended with no call waiting, or else of the oldest that ended with only
 /// backend calls outstanding. Those calls stay tracked under their reply's
 /// number, up to `KEPT * CALLS` of them. Where there is no such reply,
-/// [`Replies::make_room`] closes the calls of the oldest that ended. Where none
-/// ended, or a reply makes a thirty-third call, the session fails. So does a call whose
-/// id an outstanding call of the other kind holds.
+/// [`Replies::make_room`] closes the calls of one that ended. Where none ended, or a
+/// reply makes a thirty-third call, the session fails. So does a call whose id an
+/// outstanding call of the other kind holds.
 pub(crate) struct Replies {
     pub(crate) format: AudioFormat,
     count: u64,
@@ -499,6 +502,7 @@ impl Replies {
         } else {
             (status, why)
         };
+        current.failed = matches!(status, ReplyStatus::Other(_));
         Some(LiveEvent::ReplyEnded { reply, status, why })
     }
 
@@ -507,6 +511,12 @@ impl Replies {
         self.kept
             .iter()
             .any(|kept| kept.number == reply && kept.pending().next().is_some())
+    }
+
+    /// Whether `reply` goes on, or made a call whose result this side has not given.
+    pub(crate) fn awaits(&self, reply: u64) -> bool {
+        let awaits = |kept: &Reply| kept.number == reply && (!kept.ended || kept.awaits());
+        self.kept.iter().any(awaits)
     }
 
     /// A provider interruption applies to the whole reply as received so far.
@@ -808,8 +818,8 @@ impl Replies {
         Ok(())
     }
 
-    /// Where the next reply would find no room, close the calls of the oldest one that
-    /// ended, which the application did not answer.
+    /// Where the next reply would find no room, close the calls of an ended one, which the
+    /// application did not answer: the oldest that failed, or else the oldest.
     pub(crate) fn make_room<W: LiveWire, E>(
         &mut self,
         out: &mut Tx<W, LiveEvent<E>>,
@@ -821,7 +831,8 @@ impl Replies {
         if self.kept.len() < KEPT || self.kept.iter().any(settled) {
             return Ok(());
         }
-        match self.kept.iter().find(|reply| reply.ended) {
+        let ended = self.kept.iter().filter(|reply| reply.ended);
+        match ended.min_by_key(|reply| !reply.failed) {
             Some(oldest) => self.retire(oldest.number, CallClosed::Evicted, out),
             None => Ok(()),
         }

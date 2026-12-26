@@ -612,7 +612,8 @@ pub struct LiveOptions {
     pub close_wait: Duration,
     /// Skip a frame that is not JSON, and audio that is not base64, and tell
     /// it as [`LiveError::Unreadable`]. By default either ends the session.
-    /// What the skipped frame said is lost, such as the end of a reply.
+    /// What the skipped frame said is lost, such as the end of a reply. An OpenAI Realtime
+    /// reply whose start was skipped begins at its next frame.
     pub skip_unreadable: bool,
 }
 
