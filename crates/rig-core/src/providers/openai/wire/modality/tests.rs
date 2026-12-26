@@ -854,7 +854,7 @@ fn a_rerank_request_is_the_jina_shape() {
 /// The width a dialect's own table documents, and the field suppression that
 /// comes with it.
 ///
-/// `ndims()` is what a vector store sizes its index from. `rig_stores::neo4j`
+/// `ndims()` is what a vector store sizes its index from. `rig_vector_stores::neo4j`
 /// validates and creates its index from it. `rig-sqlite` sizes its table
 /// from it. A model absent from every table reports 0 and builds an
 /// index that cannot hold its own vectors. Doubleword's only embedding model

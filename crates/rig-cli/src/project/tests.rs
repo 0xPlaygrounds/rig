@@ -129,7 +129,7 @@ fn a_home_without_plugins_builds_exactly_rigs_defaults() {
     for name in ["rig-memory", "rig-reqwest", "rig-tui", "rig-basics"] {
         assert!(used.contains(name), "{name} is used");
     }
-    assert!(!used.contains("rig-workflow") && !used.contains("rig-agent"));
+    assert!(!used.contains("rig-issues") && !used.contains("rig-agent"));
     // No SQL driver in the default agent: the session stores come only
     // with rig-db-sessions.
     for sql in ["rig-db-sessions", "rig-sqlite", "rig-postgres"] {
@@ -256,7 +256,7 @@ fn areas_share_a_dependency_but_not_registrations() {
     let home = Home::at("/home/rig");
     let plugins = home_with(
         r#"[plugins]
-enable = ["rig_mcp_client::acp::AcpPlugin", "rig_plugins::watch::WatchPlugin", "rig_plugins::fold::FoldPlugin", "rig_workflow::linear::LinearPlugin", "rig_workflow::devlog::DevlogPlugin"]
+enable = ["rig_mcp_client::acp::AcpPlugin", "rig_plugins::watch::WatchPlugin", "rig_plugins::fold::FoldPlugin", "rig_issues::linear::LinearPlugin", "rig_issues::devlog::DevlogPlugin"]
 off = ["rig-tui", "rig-plugins/traffic"]"#,
     );
     assert!(plugins.is_ok(), "{plugins:?}");
@@ -276,7 +276,7 @@ off = ["rig-tui", "rig-plugins/traffic"]"#,
             .unwrap_or_default();
         for (package, features) in [
             ("rig-plugins", r#"["fold", "watch"]"#),
-            ("rig-workflow", r#"["devlog", "linear"]"#),
+            ("rig-issues", r#"["devlog", "linear"]"#),
             ("rig-mcp-client", r#"["acp"]"#),
         ] {
             let mut lines = deps
@@ -295,14 +295,14 @@ off = ["rig-tui", "rig-plugins/traffic"]"#,
 #[test]
 fn desktop_plugins_share_one_featureless_dependency_and_patch_the_window() {
     let home = Home::at("/home/rig");
-    let desktop = "rig_desktop::VirtualDesktopPlugin";
-    let computer = "rig_desktop::ComputerPlugin";
+    let desktop = "rig_computer_use::VirtualDesktopPlugin";
+    let computer = "rig_computer_use::ComputerPlugin";
     let plugins = Plugins {
         on: vec![desktop.to_owned(), computer.to_owned()],
         ..Plugins::default()
     };
     let local = RigSource::Local(checkout());
-    let path = quoted_path(&checkout().join("plugins/rig-desktop"));
+    let path = quoted_path(&checkout().join("plugins/rig-computer-use"));
     for (source, from) in [
         (RigSource::Registry, format!("version = \"={VERSION}\"")),
         (local, format!("path = {path}")),
@@ -310,16 +310,16 @@ fn desktop_plugins_share_one_featureless_dependency_and_patch_the_window() {
         let (text, _) = need_ok!(manifest(&home, &plugins, &source));
         let (deps, patches) = text.split_once("[patch.crates-io]").unwrap_or((&text, ""));
         assert!(
-            deps.contains(&format!("\nrig-desktop = {{ {from} }}\n")),
+            deps.contains(&format!("\nrig-computer-use = {{ {from} }}\n")),
             "{text}"
         );
-        assert_eq!(deps.matches("\nrig-desktop = ").count(), 1, "{text}");
+        assert_eq!(deps.matches("\nrig-computer-use = ").count(), 1, "{text}");
         let main = main_rs(&home, &plugins, &source);
         for plugin in [desktop, computer] {
             assert!(main.contains(&added(plugin)), "{main}");
         }
         if matches!(source, RigSource::Local(_)) {
-            for name in ["rig-desktop", "rig-tui", "rig-harness"] {
+            for name in ["rig-computer-use", "rig-tui", "rig-harness"] {
                 assert!(
                     patches.contains(&format!("\n{name} = {{ path = ")),
                     "{text}"
@@ -344,11 +344,7 @@ fn the_checkout_patches_only_the_rig_dependencies_of_active_features() {
         ("rig_plugins::fold::FoldPlugin", "rig-tui", "rig-cassette"),
         ("rig_plugins::watch::WatchPlugin", "rig-plugins", "rig-tui"),
         ("rig_mcp_client::acp::AcpPlugin", "rig-basics", "rig-tui"),
-        (
-            "rig_workflow::linear::LinearPlugin",
-            "rig-reqwest",
-            "rig-tui",
-        ),
+        ("rig_issues::linear::LinearPlugin", "rig-reqwest", "rig-tui"),
     ] {
         let plugins = Plugins {
             on: vec![name.to_owned()],
@@ -372,7 +368,7 @@ fn checkout_patches_include_workspace_and_member_features_of_a_path_extra() {
 members = ["extra"]
 [workspace.dependencies]
 rig-plugins = { version = "1", default-features = false, features = ["traffic"] }
-workflow = { package = "rig-workflow", version = "1", features = ["linear"] }
+workflow = { package = "rig-issues", version = "1", features = ["linear"] }
 "#,
     );
     let member = root.join("extra");
@@ -392,7 +388,7 @@ workflow = { workspace = true, optional = true }
     );
     assert!(
         inherited
-            .get("rig-workflow")
+            .get("rig-issues")
             .is_some_and(|features| features.contains("linear"))
     );
     let plugins = only(&[extra("extra::Plugin", "extra", member)]);
@@ -404,7 +400,7 @@ workflow = { workspace = true, optional = true }
             "{text}"
         );
     }
-    assert!(!used.contains("rig-workflow"));
+    assert!(!used.contains("rig-issues"));
 }
 
 #[test]

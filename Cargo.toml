@@ -452,7 +452,7 @@ rig-lancedb = { path = "crates/rig-lancedb", version = "0.48.0-rc.3", optional =
 rig-memory = { path = "crates/rig-memory", version = "0.48.0-rc.3", optional = true, default-features = false }
 rig-derive = { path = "crates/rig-derive", version = "0.48.0-rc.3", optional = true }
 rig-postgres = { path = "crates/rig-postgres", version = "0.48.0-rc.3", optional = true, default-features = false }
-rig-stores = { path = "crates/rig-stores", version = "0.48.0-rc.3", optional = true, default-features = false }
+rig-vector-stores = { path = "crates/rig-vector-stores", version = "0.48.0-rc.3", optional = true, default-features = false }
 rig-sqlite = { path = "crates/rig-sqlite", version = "0.48.0-rc.3", optional = true, default-features = false }
 rig-surrealdb = { path = "crates/rig-surrealdb", version = "0.48.0-rc.3", optional = true, default-features = false }
 rig-vertexai = { path = "crates/rig-vertexai", version = "0.48.0-rc.3", optional = true, default-features = false }
@@ -517,20 +517,20 @@ fastembed = [
 fastembed-hf-hub = ["dep:rig-fastembed", "rig-fastembed/hf-hub"]
 fastembed-ort-download-binaries = ["dep:rig-fastembed", "rig-fastembed/ort-download-binaries"]
 gemini-grpc = ["dep:rig-gemini-grpc"]
-helixdb = ["dep:rig-stores", "rig-stores/helixdb"]
+helixdb = ["dep:rig-vector-stores", "rig-vector-stores/helixdb"]
 lancedb = ["dep:rig-lancedb"]
 # With `sqlite` or `postgres`, also their rig-memory session stores.
 memory = ["dep:rig-memory", "rig-postgres?/memory", "rig-sqlite?/memory"]
-milvus = ["dep:rig-stores", "rig-stores/milvus"]
-mongodb = ["dep:rig-stores", "rig-stores/mongodb"]
-neo4j = ["dep:rig-stores", "rig-stores/neo4j"]
+milvus = ["dep:rig-vector-stores", "rig-vector-stores/milvus"]
+mongodb = ["dep:rig-vector-stores", "rig-vector-stores/mongodb"]
+neo4j = ["dep:rig-vector-stores", "rig-vector-stores/neo4j"]
 postgres = ["dep:rig-postgres"]
-qdrant = ["dep:rig-stores", "rig-stores/qdrant"]
-s3vectors = ["dep:rig-stores", "rig-stores/s3vectors"]
-scylladb = ["dep:rig-stores", "rig-stores/scylladb"]
+qdrant = ["dep:rig-vector-stores", "rig-vector-stores/qdrant"]
+s3vectors = ["dep:rig-vector-stores", "rig-vector-stores/s3vectors"]
+scylladb = ["dep:rig-vector-stores", "rig-vector-stores/scylladb"]
 sqlite = ["dep:rig-sqlite"]
 surrealdb = ["dep:rig-surrealdb"]
-vectorize = ["dep:rig-stores", "rig-stores/vectorize"]
+vectorize = ["dep:rig-vector-stores", "rig-vector-stores/vectorize"]
 vertexai = ["dep:rig-vertexai"]
 derive = ["dep:rig-derive", "rig-core/derive", "rig-agent?/derive"]
 pdf = ["rig-core/pdf"]
@@ -556,13 +556,13 @@ rustls = [
   "rig-core/rustls",
   "rig-reqwest?/rustls",
   "rig-fastembed?/hf-hub-rustls-tls",
-  "rig-stores?/rustls",
+  "rig-vector-stores?/rustls",
 ]
 native-tls = [
   "rig-core/native-tls",
   "rig-reqwest?/native-tls",
   "rig-fastembed?/hf-hub-native-tls",
-  "rig-stores?/native-tls",
+  "rig-vector-stores?/native-tls",
 ]
 reqwest-middleware = ["reqwest", "rig-reqwest/reqwest-middleware"]
 reqwest-middleware-rustls = ["reqwest", "rig-reqwest/reqwest-middleware-rustls"]

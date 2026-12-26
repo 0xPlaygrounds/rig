@@ -1,0 +1,128 @@
+[package]
+name = "rig-vector-stores"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+readme = "README.md"
+description = "Feature-gated vector stores for Rig"
+repository = "https://github.com/0xPlaygrounds/rig"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true
+
+[dependencies]
+rig-core = { path = "../rig-core", version = "0.48.0-rc.3", default-features = false, optional = true }
+rig-reqwest = { path = "../rig-reqwest", version = "0.48.0-rc.3", default-features = false, optional = true }
+# Disable the generated defaults because they include AWS's legacy Hyper 0.14 connector.
+aws-sdk-s3vectors = { version = "1.1.0", default-features = false, optional = true, features = [
+  "default-https-client",
+  "rt-tokio",
+] }
+aws-smithy-types = { workspace = true, optional = true, features = ["serde-deserialize", "serde-serialize"] }
+chrono = { workspace = true, optional = true, features = ["serde"] }
+futures = { workspace = true, optional = true }
+mongodb = { workspace = true, optional = true }
+neo4rs = { workspace = true, optional = true }
+qdrant-client = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true, features = ["json"] }
+scylla = { workspace = true, optional = true }
+serde = { workspace = true, optional = true, features = ["derive"] }
+serde_json = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true, features = ["v4"] }
+
+[dev-dependencies]
+rig-core = { path = "../rig-core", version = "0.48.0-rc.3", features = ["reqwest", "test-utils"] }
+anyhow = { workspace = true }
+aws-config = { workspace = true, features = ["behavior-version-latest"] }
+httpmock = { workspace = true }
+term_size = { workspace = true }
+textwrap = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+
+[features]
+# Only HelixDB, Milvus and Vectorize use reqwest directly. TLS alone must
+# not select an HTTP client or a store.
+default = ["rustls"]
+rustls = ["reqwest?/rustls"]
+native-tls = ["reqwest?/native-tls"]
+helixdb = [
+  "dep:rig-core", "dep:serde", "dep:serde_json",
+  "dep:reqwest", "dep:thiserror",
+]
+milvus = [
+  "dep:rig-core", "dep:serde", "dep:serde_json",
+  "dep:reqwest", "dep:rig-reqwest", "serde_json/raw_value",
+]
+mongodb = [
+  "dep:rig-core", "dep:serde", "dep:serde_json",
+  "dep:futures", "dep:mongodb", "dep:tracing",
+]
+neo4j = [
+  "dep:rig-core", "dep:serde", "dep:serde_json",
+  "dep:futures", "dep:neo4rs", "dep:tracing",
+]
+qdrant = [
+  "dep:rig-core", "dep:serde", "dep:serde_json",
+  "dep:qdrant-client", "dep:uuid",
+]
+s3vectors = [
+  "dep:rig-core", "dep:serde", "dep:serde_json",
+  "dep:aws-sdk-s3vectors", "dep:aws-smithy-types", "dep:uuid", "rig-core/derive",
+]
+scylladb = [
+  "dep:rig-core", "dep:serde", "dep:serde_json",
+  "dep:chrono", "dep:scylla", "dep:uuid", "rig-core/derive", "uuid/serde",
+]
+vectorize = [
+  "dep:rig-core", "dep:serde", "dep:serde_json",
+  "dep:reqwest", "dep:thiserror", "dep:tracing", "dep:uuid", "reqwest/query",
+]
+
+[[example]]
+name = "vector_search_helixdb"
+required-features = ["helixdb"]
+
+[[example]]
+name = "vector_search_milvus"
+required-features = ["milvus"]
+
+[[example]]
+name = "vector_search_mongodb"
+required-features = ["mongodb"]
+
+[[example]]
+name = "vector_search_simple"
+required-features = ["neo4j"]
+
+[[example]]
+name = "vector_search_movies_add_embeddings"
+required-features = ["neo4j"]
+
+[[example]]
+name = "vector_search_movies_consume"
+required-features = ["neo4j"]
+
+[[example]]
+name = "qdrant_vector_search"
+required-features = ["qdrant"]
+
+[[example]]
+name = "s3vectors_vector_search"
+required-features = ["s3vectors"]
+
+[[example]]
+name = "scylladb_vector_search"
+required-features = ["scylladb"]
+
+[[example]]
+name = "vectorize_vector_search"
+required-features = ["vectorize"]

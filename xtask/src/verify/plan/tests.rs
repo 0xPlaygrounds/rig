@@ -62,7 +62,7 @@ fn the_harness_and_each_bundle_select_the_merged_features() {
     let harness = planned(&["crates/rig-harness/src/lib.rs"]);
     for (package, module) in [
         ("rig-plugins", "watch/mod.rs"),
-        ("rig-workflow", "linear/mod.rs"),
+        ("rig-issues", "linear/mod.rs"),
         ("rig-workspaces", "plugin/mod.rs"),
         ("rig-mcp-client", "acp.rs"),
     ] {
@@ -81,16 +81,16 @@ fn the_harness_and_each_bundle_select_the_merged_features() {
 
 #[test]
 fn a_store_change_runs_the_store_and_its_docker_suite_in_the_service_check() {
-    let plan = planned(&["crates/rig-stores/src/qdrant/mod.rs"]);
+    let plan = planned(&["crates/rig-vector-stores/src/qdrant/mod.rs"]);
     let services = packages(&plan, "service-tests");
-    assert_eq!(services.get("rig-stores"), Some(&with(&["qdrant"])));
+    assert_eq!(services.get("rig-vector-stores"), Some(&with(&["qdrant"])));
     assert_eq!(services.get("rig-service-tests"), Some(&with(&["qdrant"])));
     assert_eq!(services.len(), 2, "{services:?}");
     // A store change beside a launcher change keeps the facade's default
     // tests, and alone runs them too (over-selected), without the store.
     let both = planned(&[
         "crates/rig-cli/src/run.rs",
-        "crates/rig-stores/src/qdrant/mod.rs",
+        "crates/rig-vector-stores/src/qdrant/mod.rs",
     ]);
     assert_eq!(packages(&both, "tests").get("rig"), Some(&with(&[])));
     let tests = BTreeMap::from([("rig".to_owned(), with(&[]))]);
@@ -122,9 +122,9 @@ fn single_store_edits_select_their_own_suites_and_doctests() {
         "scylladb",
         "vectorize",
     ] {
-        let plan = planned(&[&format!("crates/rig-stores/src/{module}/tests.rs")]);
+        let plan = planned(&[&format!("crates/rig-vector-stores/src/{module}/tests.rs")]);
         let services = packages(&plan, "service-tests");
-        assert_eq!(services.get("rig-stores"), Some(&with(&[module])));
+        assert_eq!(services.get("rig-vector-stores"), Some(&with(&[module])));
         let suite = !matches!(module, "helixdb" | "milvus" | "s3vectors");
         assert_eq!(
             services.get("rig-service-tests").cloned(),
@@ -138,14 +138,14 @@ fn single_store_edits_select_their_own_suites_and_doctests() {
 #[test]
 fn shared_and_mixed_store_edits_keep_all_merged_stores() {
     for other in [
-        "crates/rig-stores/src/lib.rs",
-        "crates/rig-stores/Cargo.toml",
-        "crates/rig-stores/src/neo4j/mod.rs",
+        "crates/rig-vector-stores/src/lib.rs",
+        "crates/rig-vector-stores/Cargo.toml",
+        "crates/rig-vector-stores/src/neo4j/mod.rs",
         "crates/rig-core/src/lib.rs",
     ] {
-        let plan = planned(&["crates/rig-stores/src/qdrant/mod.rs", other]);
+        let plan = planned(&["crates/rig-vector-stores/src/qdrant/mod.rs", other]);
         let services = packages(&plan, "service-tests");
-        assert_eq!(services.get("rig-stores"), Some(&Features::All));
+        assert_eq!(services.get("rig-vector-stores"), Some(&Features::All));
         assert!(
             matches!(services.get("rig-service-tests"), Some(Features::Default(features)) if features.contains("qdrant") && features.contains("neo4j")),
             "{services:?}"
@@ -192,7 +192,7 @@ fn documentation_outside_the_packages_runs_only_the_tree_guards() {
 
 #[test]
 fn a_member_manifest_runs_the_floors_and_the_compile_guards() {
-    let plan = planned(&["crates/rig-stores/Cargo.toml"]);
+    let plan = planned(&["crates/rig-vector-stores/Cargo.toml"]);
     for id in [
         "dependency-floors",
         "guard-facade-features",
@@ -209,7 +209,7 @@ fn a_file_read_from_another_package_runs_the_readers_own_tests_only() {
     let tests = packages(&plan, "tests");
     assert_eq!(tests.get("rig-core"), Some(&Features::All));
     assert_eq!(tests.get("rig-cassette"), Some(&Features::All));
-    assert!(!tests.contains_key("rig-stores"), "{tests:?}");
+    assert!(!tests.contains_key("rig-vector-stores"), "{tests:?}");
 }
 
 #[test]
@@ -217,7 +217,7 @@ fn the_kernel_alone_runs_its_own_checks() {
     let kernel = planned(&["crates/rig-ecs/src/lib.rs"]);
     assert!(kernel.contains_key("kernel-only"));
     assert!(!kernel.contains_key("core-all"));
-    assert!(!planned(&["crates/rig-stores/src/qdrant/mod.rs"]).contains_key("kernel-only"));
+    assert!(!planned(&["crates/rig-vector-stores/src/qdrant/mod.rs"]).contains_key("kernel-only"));
 }
 
 /// The browser build of a wasm example runs when its package changes.
@@ -226,7 +226,8 @@ fn the_browser_builds_run_for_their_packages() {
     let candle = planned(&["examples/candle_wasm_chat/src/lib.rs"]);
     assert!(candle.contains_key("wasm-candle_wasm_chat"));
     assert!(
-        !planned(&["crates/rig-stores/src/qdrant/mod.rs"]).contains_key("wasm-candle_wasm_chat")
+        !planned(&["crates/rig-vector-stores/src/qdrant/mod.rs"])
+            .contains_key("wasm-candle_wasm_chat")
     );
 }
 
@@ -253,7 +254,7 @@ fn a_core_change_runs_the_isolated_graphs_and_every_store() {
         panic!("the service suite runs with its store features");
     };
     let services = packages(&plan, "service-tests");
-    assert_eq!(services.get("rig-stores"), Some(&Features::All));
+    assert_eq!(services.get("rig-vector-stores"), Some(&Features::All));
     for store in STORES {
         assert!(services.contains_key(store), "{store}: {services:?}");
     }
@@ -288,7 +289,9 @@ fn a_change_no_store_observes_skips_the_service_suite() {
 #[test]
 fn a_launcher_change_runs_the_process_tests() {
     assert!(planned(&["crates/rig-cli/src/run.rs"]).contains_key("process-tests"));
-    assert!(!planned(&["crates/rig-stores/src/qdrant/mod.rs"]).contains_key("process-tests"));
+    assert!(
+        !planned(&["crates/rig-vector-stores/src/qdrant/mod.rs"]).contains_key("process-tests")
+    );
 }
 
 #[test]
@@ -306,12 +309,12 @@ fn holder_process_tests_run_on_macos_beside_the_normal_linux_suite() {
     }
     assert!(!planned(&["plugins/rig-tui/src/lib.rs"]).contains_key(id));
     assert!(!planned(&["crates/rig-cli/src/run.rs"]).contains_key(id));
-    assert!(!planned(&["crates/rig-stores/src/qdrant/mod.rs"]).contains_key(id));
+    assert!(!planned(&["crates/rig-vector-stores/src/qdrant/mod.rs"]).contains_key(id));
 }
 
 #[test]
 fn the_plan_round_trips_through_its_ci_encoding() {
-    let plan = planned(&["crates/rig-stores/src/qdrant/mod.rs"]);
+    let plan = planned(&["crates/rig-vector-stores/src/qdrant/mod.rs"]);
     assert_eq!(decode(&encode(&plan)).unwrap(), plan);
 }
 
@@ -624,7 +627,7 @@ fn a_facade_or_cassette_test_run_is_split_in_three_shards() {
     assert_eq!(Shards::of(&tests_of("rig-cassette")), Shards::Three);
     assert_eq!(Shards::of(&full(&checks::all())), Shards::Three);
     assert_eq!(Shards::of(&BTreeMap::new()), Shards::One);
-    let plugin = planned(&["plugins/rig-workflow/src/linear/mod.rs"]);
+    let plugin = planned(&["plugins/rig-issues/src/linear/mod.rs"]);
     assert!(plugin.contains_key("tests"), "{plugin:?}");
     assert_eq!(Shards::of(&plugin), Shards::One);
     assert_eq!(Shards::Three.names(), ["1/3", "2/3", "3/3"]);
