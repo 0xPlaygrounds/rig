@@ -460,7 +460,8 @@ fn screens_are(world: &mut World, toy: &mut Toy, screens: Vec<Screen>, her: Opti
     let mut ours = world.query_filtered::<Entity, With<Ours>>();
     for monitor in ours.iter(world).collect::<Vec<_>>() {
         // Else her window would go with it.
-        world.entity_mut(monitor).remove::<HasWindows>().despawn();
+        world.entity_mut(monitor).remove::<HasWindows>();
+        world.despawn(monitor);
     }
     let mut known = world.query::<&Monitor>();
     let known: Vec<Option<String>> = known.iter(world).map(|one| one.name.clone()).collect();
