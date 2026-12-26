@@ -296,6 +296,30 @@ fn it_reaches_sub_agents_and_hears_their_questions_once() -> Result<(), String> 
 }
 
 #[test]
+fn a_command_runs_for_33_unless_an_agent_is_named() -> Result<(), String> {
+    #[derive(Resource, Default)]
+    struct Ran(Vec<Entity>);
+    let (mut app, _) = session(&MemoryStore::default(), StartReason::New, vec![], vec![]);
+    app.init_resource::<Ran>().add_command(
+        "mark",
+        "test",
+        |args: In<CommandArgs>, mut ran: ResMut<Ran>| ran.0.push(args.agent),
+    );
+    let world = app.world_mut();
+    let me = boss(world)?;
+    let api = multiplexer::create(world, "", "api", "")?;
+    // The agent on screen is not taken for the one meant.
+    multiplexer::select(world, 1);
+    let mine = tools::call(world, me, "run_command", &json!({"line": "mark"}));
+    assert!(mine.contains("for agent 33 ("), "{mine}");
+    let named = json!({"line": "mark", "agent": 2});
+    let named = tools::call(world, me, "run_command", &named);
+    assert!(named.contains("for agent 2 (api)"), "{named}");
+    assert_eq!(world.resource::<Ran>().0, [me, api]);
+    Ok(())
+}
+
+#[test]
 fn only_a_rebuild_is_carried_on_from() {
     let asks = |line: &str| rebuilds(&json!({ "line": line }));
     assert_eq!(asks("/reload"), Some(true));

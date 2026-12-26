@@ -53,7 +53,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
             "Run a requested Rig slash command. Quit, new, resume, update and logout require explicit requests, never goodbyes.",
             json!({
                 "line": text("The command line without its slash, such as `reload`, `plugins`, `model xai/grok-4`."),
-                "agent": {"type": "integer", "description": "The agent it runs for, when it is for a certain one, such as `compact`."},
+                "agent": {"type": "integer", "description": "The agent it runs for; left out, you, agent 33. A command about an agent, such as `compact` or `model`, needs its number: the one on screen when the user says “this”."},
             }),
             &["line"],
         ),
@@ -380,6 +380,7 @@ fn act(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> Strin
             if line.is_empty() {
                 return "No command line was given.".to_owned();
             }
+            let who = roster::who(world, agent);
             let mut cursor = world.resource::<Messages<Notice>>().get_cursor_current();
             run_chosen(agent, line.clone()).apply(world);
             let notices = world.resource::<Messages<Notice>>();
@@ -388,7 +389,7 @@ fn act(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> Strin
                 true => "rig said nothing yet".to_owned(),
                 false => format!("rig said: {}", tail(&said.join(" | "), 1500)),
             };
-            format!("Ran /{line}; {said}. Call look to see what it opened or changed.")
+            format!("Ran /{line} for {who}; {said}. Call look to see what it opened or changed.")
         }
         "list_commands" => {
             let mut commands = world.query::<(&Name, &SlashCommand)>();
