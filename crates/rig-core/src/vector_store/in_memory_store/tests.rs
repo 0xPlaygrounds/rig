@@ -602,7 +602,7 @@ async fn top_n_excludes_non_finite_similarity() {
 
 /// On a small clustered set, scoring only the LSH candidates finds the same
 /// top results as scoring every document, while scoring fewer of them. The
-/// strategy is set after the documents, so the builder indexes them then.
+/// strategy is set after the documents, so the store indexes them then.
 #[test]
 fn lsh_finds_the_exact_top_results_on_a_small_set() -> anyhow::Result<()> {
     use crate::vector_store::IndexStrategy;
@@ -630,17 +630,16 @@ fn lsh_finds_the_exact_top_results_on_a_small_set() -> anyhow::Result<()> {
         })
         .collect();
     let exact = InMemoryVectorStore::from_documents_with_ids(documents.clone());
-    let approximate = InMemoryVectorStore::builder()
-        .documents_with_ids(documents)
-        .index_strategy(IndexStrategy::LSH {
+    let approximate = InMemoryVectorStore::from_documents_with_ids(documents).index_strategy(
+        IndexStrategy::LSH {
             num_tables: 4,
             num_hyperplanes: 6,
-        })
-        .build();
+        },
+    );
     let lsh = approximate
         .lsh
         .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("the builder made no LSH index"))?;
+        .ok_or_else(|| anyhow::anyhow!("the store made no LSH index"))?;
 
     let ids =
         |store: &InMemoryVectorStore<String>, query: &Embedding| -> anyhow::Result<Vec<String>> {
@@ -669,28 +668,26 @@ async fn lsh_with_zero_tables_scores_every_document() -> anyhow::Result<()> {
     use crate::vector_store::request::VectorSearchRequest;
     use crate::vector_store::{IndexStrategy, VectorStoreIndex};
 
-    let index = InMemoryVectorStore::builder()
-        .index_strategy(IndexStrategy::LSH {
-            num_tables: 0,
-            num_hyperplanes: 8,
-        })
-        .documents_with_ids(["a", "b", "c", "d"].into_iter().enumerate().map(|(i, id)| {
-            // Spread directions, which real hyperplanes would split into
-            // different buckets.
-            let vec = (0..10)
-                .map(|j| if (i + j) % 4 == 0 { 1.0 } else { -0.5 })
-                .collect();
-            (
-                id,
-                id.to_string(),
-                vec![Embedding {
-                    document: id.to_string(),
-                    vec,
-                }],
-            )
-        }))
-        .build()
-        .index(MockEmbeddings::model());
+    let mut store = InMemoryVectorStore::default().index_strategy(IndexStrategy::LSH {
+        num_tables: 0,
+        num_hyperplanes: 8,
+    });
+    store.add_documents_with_ids(["a", "b", "c", "d"].into_iter().enumerate().map(|(i, id)| {
+        // Spread directions, which real hyperplanes would split into
+        // different buckets.
+        let vec = (0..10)
+            .map(|j| if (i + j) % 4 == 0 { 1.0 } else { -0.5 })
+            .collect();
+        (
+            id,
+            id.to_string(),
+            vec![Embedding {
+                document: id.to_string(),
+                vec,
+            }],
+        )
+    }));
+    let index = store.index(MockEmbeddings::model());
     let request = VectorSearchRequest::new("q", 10);
     let ids: Vec<String> = index
         .top_n_ids(request)
