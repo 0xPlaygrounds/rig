@@ -12,7 +12,7 @@ repository = "https://github.com/0xPlaygrounds/rig"
 workspace = true
 
 [features]
-window = ["dep:bevy_terminal_ratatui", "dep:bevy", "dep:winit", "dep:fontique"]
+window = ["dep:bevy_terminal_ratatui", "dep:bevy", "dep:winit", "dep:fontique", "dep:objc2", "dep:objc2-app-kit"]
 
 [[example]]
 name = "window_smoke"
@@ -78,6 +78,10 @@ two-face = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 # The terminal view sends stray stdout and stderr to the session log.
 libc = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", optional = true }
+objc2-app-kit = { version = "0.3.2", optional = true, default-features = false, features = ["std", "NSApplication", "NSResponder"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fontique = { version = "0.11", optional = true, default-features = false, features = ["fontconfig-dlopen"] }

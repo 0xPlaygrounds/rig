@@ -30,6 +30,7 @@ use crate::system::windows::{Info, all};
 use crate::system::{Element, Hands, Host};
 
 mod panel;
+mod window;
 
 const NOTE: &str = "note.txt";
 /// Held by the test that uses the screen.
@@ -174,7 +175,7 @@ fn a_mac_is_used_until_someone_touches_it() {
         key: Some("ctrl+alt+cmd+space"),
     };
     let told = scratch.join("told");
-    let rig = in_a_terminal(&scratch, &[format!("RIG_FOX_TOLD={}", told.display())]);
+    let rig = in_a_terminal(&scratch, &[format!("RIG_FOX_TOLD={}", told.display())], "");
     calls_33(&Host, &person, ("mac", &told), &nudge);
     // Its terminal goes, and she with it.
     assert!(rig.is_some_and(|mut rig| rig.kill().is_ok()));
@@ -183,7 +184,7 @@ fn a_mac_is_used_until_someone_touches_it() {
     fs::remove_dir_all(&scratch).ok();
 }
 
-/// Rig in a terminal, with her and without.
+/// Rig in a terminal and in its own window, with her and without.
 #[test]
 fn what_the_fox_costs() {
     if std::env::var_os("RIG_DESKTOP").is_none() {
@@ -191,16 +192,19 @@ fn what_the_fox_costs() {
         return;
     }
     let _screen = lock(&SCREEN);
-    for (kind, fox) in [
-        ("a terminal alone", false),
-        ("a terminal and the fox", true),
+    for (kind, window, fox) in [
+        ("a terminal alone", false, false),
+        ("a terminal and the fox", false, true),
+        ("a window alone", true, false),
+        ("a window and the fox", true, true),
     ] {
         let scratch = scratch_dir("costs");
         let rig = Mutex::new(None);
         let start = |keeps: &[String]| {
             let mut keeps = keeps.to_vec();
             keeps.extend((!fox).then(|| "RIG_NO_FOX=1".to_owned()));
-            *lock(&rig) = in_a_terminal(&scratch, &keeps);
+            let shows = if window { "--window" } else { "" };
+            *lock(&rig) = in_a_terminal(&scratch, &keeps, shows);
         };
         let pid = || {
             let example = example();
@@ -217,10 +221,10 @@ fn what_the_fox_costs() {
     }
 }
 
-/// The example in a terminal, as Rig runs on a Mac.
-fn in_a_terminal(scratch: &Path, keeps: &[String]) -> Option<Process> {
+/// The example with `args`, started in a terminal as Rig is on a Mac.
+fn in_a_terminal(scratch: &Path, keeps: &[String], args: &str) -> Option<Process> {
     let line = format!(
-        "stty rows 40 cols 120; RIG_HOME='{}' {} exec '{}'",
+        "stty rows 40 cols 120; RIG_HOME='{}' {} exec '{}' {args}",
         scratch.join("home").display(),
         keeps.join(" "),
         example().display()

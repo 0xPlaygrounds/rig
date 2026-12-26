@@ -502,7 +502,9 @@ pub(crate) fn keys(world: &mut World) {
                 None
             }
             _ => {
-                let plain = !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+                let plain = !modifiers.intersects(
+                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                );
                 match code {
                     KeyCode::Backspace => {
                         typed.pop();

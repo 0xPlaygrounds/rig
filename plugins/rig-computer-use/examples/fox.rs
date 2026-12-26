@@ -1,5 +1,6 @@
 //! Rig with a scripted agent 33 and its fox, for the tests to use as a person does: `fox --window`, or
-//! in a terminal. It keeps what agent 33 was told and did in the file `RIG_FOX_TOLD`, as JSON.
+//! in a terminal. It keeps what agent 33 was told and did, what is in Rig's input and why Rig ends in the
+//! file `RIG_FOX_TOLD`, as JSON.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() -> rig_harness::prelude::AppExit {
@@ -35,7 +36,6 @@ fn main() -> rig_harness::prelude::AppExit {
         RosterPlugin,
         rig_tui::TuiPlugin,
     ));
-    #[cfg(target_os = "linux")]
     app.add_plugins(rig_tui::WindowPlugin);
     // Without her, to compare what she costs.
     if std::env::var_os("RIG_NO_FOX").is_none() {
@@ -65,13 +65,25 @@ fn main() -> rig_harness::prelude::AppExit {
             |agents: Query<(&AgentId, &Conversation)>,
              ended: Res<Ended>,
              outputs: Res<ToolOutputs>,
+             input: Query<&rig_tui::Editor, With<rig_tui::MainEditor>>,
+             size: Res<rig_tui::TerminalSize>,
+             ends: Option<Res<ExitReason>>,
              mut before: Local<String>| {
                 let mut agents = agents.iter();
                 let agent = agents.find(|(id, _)| **id == *ORCHESTRATOR_ID);
                 let said = agent.into_iter().flat_map(|(_, all)| all.entries());
                 let said: Vec<String> = said.filter_map(|entry| entry.message.rag_text()).collect();
                 let ended: Vec<String> = ended.0.iter().map(|end| format!("{end:?}")).collect();
-                let now = json!({"said": said, "ended": ended, "outputs": outputs.0}).to_string();
+                let input: String = input.iter().map(|input| input.text()).collect();
+                let now = json!({
+                    "said": said,
+                    "ended": ended,
+                    "outputs": outputs.0,
+                    "input": input,
+                    "columns": size.0.width,
+                    "ends": ends.map(|ends| format!("{ends:?}")),
+                })
+                .to_string();
                 let Some(told) = std::env::var_os("RIG_FOX_TOLD").map(PathBuf::from) else {
                     return;
                 };

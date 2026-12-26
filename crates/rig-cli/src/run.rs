@@ -44,7 +44,7 @@ use std::time::Duration;
 
 use rig_harness_protocol::end::AgentEnd;
 use rig_harness_protocol::fs;
-use rig_harness_protocol::launch::{AbsPath, Agent, Carry, Display, Launch, Purpose};
+use rig_harness_protocol::launch::{AbsPath, Agent, Carry, Launch, Purpose};
 use rig_harness_protocol::{
     AgentDescription, DescribedSecret, Home, Invocation, REFUSED_EXIT_CODE, RunDir,
     SIGNAL_EXIT_CODE, SessionDir, SessionId, SessionLock, Stamp, StartReason, TERMINAL_OPTION,
@@ -211,11 +211,11 @@ pub fn run(
     };
     let seat = Seat {
         terminal,
-        display: launch.display.is_some(),
+        display: cfg!(target_os = "macos") || launch.display.is_some(),
         keeps_terminal: report.keeps_terminal(args),
     };
     let window = match window(report, &invocation, seat)
-        .and_then(|choice| reachable(choice, launch.display.as_ref()))
+        .and_then(|choice| reachable(choice, || shows_windows(launch)))
     {
         Ok(window) => window,
         Err(why) => {
@@ -254,7 +254,7 @@ pub fn run(
 struct Seat {
     /// Whether stdin is a terminal.
     terminal: bool,
-    /// Whether the environment names a graphical display.
+    /// Whether the environment names a graphical display. A Mac needs no name for its own.
     display: bool,
     /// Whether the command line holds [`TERMINAL_OPTION`].
     keeps_terminal: bool,
@@ -349,20 +349,43 @@ fn build_args(invocation: &Invocation, report: &AgentDescription, terminal: bool
     }
 }
 
-/// Check a local socket only for a run that would open a window. A stale
-/// desktop environment must not take a bare terminal run down with winit.
-fn reachable(choice: Window, display: Option<&Display>) -> Result<Window, String> {
-    if choice == Window::No || display.is_none_or(display_available) {
+/// Asks whether the desktop `shows` windows only for a run that would open
+/// one. A stale desktop environment must not take a bare terminal run down
+/// with winit.
+fn reachable(choice: Window, shows: impl FnOnce() -> bool) -> Result<Window, String> {
+    if choice == Window::No || shows() {
         return Ok(choice);
     }
+    let why = if cfg!(target_os = "macos") {
+        "--window opens on the Mac's own screen, and this run is not at it, as over SSH. Run \
+         `rig --terminal` on a terminal."
+    } else {
+        "--window cannot reach the graphical display. Check WAYLAND_DISPLAY, XDG_RUNTIME_DIR and DISPLAY, or run `rig --terminal` on a terminal."
+    };
     match choice {
-        Window::Asked => Err("--window cannot reach the graphical display. Check WAYLAND_DISPLAY, XDG_RUNTIME_DIR and DISPLAY, or run `rig --terminal` on a terminal.".into()),
+        Window::Asked => Err(why.into()),
         _ => Ok(Window::No),
     }
 }
 
+/// Whether a window can open on the desktop this runs on.
+#[cfg(not(target_os = "macos"))]
+fn shows_windows(launch: &Launch) -> bool {
+    launch.display.as_ref().is_none_or(display_available)
+}
+
+/// Whether this runs in someone's session at the Mac's screen. Over SSH a window would open there too,
+/// far from who asked for it. A Mac's `DISPLAY` is of another desktop.
+#[cfg(target_os = "macos")]
+fn shows_windows(launch: &Launch) -> bool {
+    let mut session = launch.build_child(Purpose::Launchctl);
+    let session = session.arg("managername").output();
+    session.is_ok_and(|session| session.stdout.trim_ascii() == b"Aqua")
+}
+
 #[cfg(target_os = "linux")]
-fn display_available(display: &Display) -> bool {
+fn display_available(display: &rig_harness_protocol::launch::Display) -> bool {
+    use rig_harness_protocol::launch::Display;
     use socket2::{Domain, SockAddr, Socket, Type};
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 
@@ -411,8 +434,8 @@ fn display_available(display: &Display) -> bool {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn display_available(_: &Display) -> bool {
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn display_available(_: &rig_harness_protocol::launch::Display) -> bool {
     false
 }
 

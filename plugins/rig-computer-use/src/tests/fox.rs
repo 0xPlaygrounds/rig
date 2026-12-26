@@ -77,10 +77,10 @@ impl Person<'_> {
 }
 
 /// What agent 33 was told and did, as the example keeps it.
-struct Told<'a>(&'a Path);
+pub struct Told<'a>(pub &'a Path);
 
 impl Told<'_> {
-    fn read(&self) -> Value {
+    pub fn read(&self) -> Value {
         let text = fs::read_to_string(self.0).unwrap_or_default();
         serde_json::from_str(&text).unwrap_or_default()
     }

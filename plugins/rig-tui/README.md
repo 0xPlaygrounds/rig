@@ -18,7 +18,7 @@ When no command name matches a leading slash and a word, the editor looks
 in the help text registered with `add_command`. Tab inserts the selected
 command. Enter in a help list still submits the original line.
 
-On Linux the optional `WindowPlugin` (`window` feature) presents the same
+On Linux and macOS the optional `WindowPlugin` (`window` feature) presents the same
 screen in a native window. Enable it with `rig plugin enable rig_tui::WindowPlugin`,
 then run `rig --window` or `rig --terminal`. The two use the same session
 home, `TuiKeys` schedule, panel layout and frame composition. Bindings and

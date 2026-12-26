@@ -217,6 +217,8 @@ pub enum Purpose<'a> {
     Rebuild,
     /// `stty`, on the launcher's terminal.
     Stty,
+    /// `launchctl`, for the session of a Mac the launcher runs in.
+    Launchctl,
 }
 
 /// The graphical display inherited by the agent, in winit's preference order.
@@ -443,6 +445,7 @@ impl Launch {
                 command
             }
             Purpose::Stty => self.bare("stty"),
+            Purpose::Launchctl => self.bare("launchctl"),
         }
     }
 

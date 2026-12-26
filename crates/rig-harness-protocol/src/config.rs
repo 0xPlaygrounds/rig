@@ -222,7 +222,7 @@ interactive terminal.";
                 Some("the terminal view, leaving only -p and piped prompts"),
                 "The terminal view, the front of a run on an interactive terminal. Without it the \
 agent answers -p or what is piped in, and says so when started on a terminal.";
-            off rig_tui::WindowPlugin, "rig-tui", "Window view", ["linux"], None,
+            off rig_tui::WindowPlugin, "rig-tui", "Window view", ["linux", "macos"], None,
                 "The terminal view in a window of its own: the same screen, keys and plugins. \
 With it, `rig` on a terminal of a graphical desktop opens the window, `rig --window` \
 opens it without a terminal, and `rig --terminal` stays in the terminal. Needs the \

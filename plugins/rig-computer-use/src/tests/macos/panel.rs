@@ -100,20 +100,10 @@ impl Panel {
         new
     }
 
-    /// Waits for its end, and else says where each of its threads is.
-    fn end(&mut self) -> ExitStatus {
-        let ended = self.child.wait_for(Duration::from_secs(8));
-        if ended.is_ok_and(|ended| ended.is_none()) {
-            let id = self.child.id().to_string();
-            println!("{}", run(&Host, "/usr/bin/sample", &[&id, "1", "-mayDie"]));
-        }
-        until("its end", || self.child.try_wait().ok().flatten())
-    }
-
     /// Has it end by itself.
     fn ends(mut self) {
         self.does("quit");
-        let ended = self.end();
+        let ended = end(&mut self.child);
         assert!(ended.success(), "{ended}");
     }
 
@@ -121,7 +111,7 @@ impl Panel {
     fn ends_by_ctrl_c(mut self) {
         let id = self.child.id().to_string();
         run(&Host, "/bin/kill", &["-INT", &id]);
-        let ended = self.end();
+        let ended = end(&mut self.child);
         assert_eq!(ended.code(), Some(130), "{ended}");
     }
 
@@ -138,8 +128,18 @@ impl Drop for Panel {
     }
 }
 
+/// Waits for its end, and else says where each of its threads is.
+pub fn end(child: &mut Process) -> ExitStatus {
+    let ended = child.wait_for(Duration::from_secs(8));
+    if ended.is_ok_and(|ended| ended.is_none()) {
+        let id = child.id().to_string();
+        println!("{}", run(&Host, "/usr/bin/sample", &[&id, "1", "-mayDie"]));
+    }
+    until("its end", || child.try_wait().ok().flatten())
+}
+
 /// What kind of program the system takes it for.
-fn kind(id: u32) -> String {
+pub fn kind(id: u32) -> String {
     let script = format!("lsappinfo info -only ApplicationType $(lsappinfo find pid={id})");
     run(&Host, "/bin/sh", &["-c", &script]).trim().to_owned()
 }
@@ -211,7 +211,7 @@ fn menus() -> String {
 }
 
 /// The program that the system says is in front.
-fn in_front() -> String {
+pub fn in_front() -> String {
     let script = "lsappinfo info -only name $(lsappinfo front)";
     let said = run(&Host, "/bin/sh", &["-c", script]);
     said.trim()
@@ -233,12 +233,12 @@ fn typed(lines: &[String]) -> String {
     keys.filter_map(|key| key.strip_suffix("\")")).collect()
 }
 
-const PAUSE: Duration = Duration::from_millis(300);
+pub const PAUSE: Duration = Duration::from_millis(300);
 
 /// A person at work in an editor, for as long as nobody else uses the screen.
-struct Work {
-    input: Mutex<Input>,
-    scratch: PathBuf,
+pub struct Work {
+    pub input: Mutex<Input>,
+    pub scratch: PathBuf,
     note: PathBuf,
     crashed: Vec<String>,
     _alone: MutexGuard<'static, ()>,
@@ -246,7 +246,7 @@ struct Work {
 
 impl Work {
     /// None where the screen is not to be taken over.
-    fn begin(name: &str) -> Option<Self> {
+    pub fn begin(name: &str) -> Option<Self> {
         if std::env::var_os("RIG_DESKTOP").is_none() {
             println!("skipped: it takes over the screen; RIG_DESKTOP=required runs it");
             return None;
@@ -286,26 +286,26 @@ impl Work {
         })
     }
 
-    fn click(&self, at: [u32; 2]) {
+    pub fn click(&self, at: [u32; 2]) {
         assert_eq!(lock(&self.input).click(at, Button::Left, 1), Ok(()));
     }
 
-    fn hover(&self, at: [u32; 2]) {
+    pub fn hover(&self, at: [u32; 2]) {
         assert_eq!(lock(&self.input).move_to(at), Ok(()));
         thread::sleep(PAUSE);
     }
 
-    fn types(&self, text: &str) {
+    pub fn types(&self, text: &str) {
         assert_eq!(lock(&self.input).type_text(text, 20), Ok(()));
     }
 
-    fn presses(&self, keys: &str) {
+    pub fn presses(&self, keys: &str) {
         let keys = chord(keys).unwrap_or_default();
         assert_eq!(lock(&self.input).press(&keys, 50), Ok(()));
     }
 
     /// The editor holds `expected`.
-    fn saves(&self, expected: &str) {
+    pub fn saves(&self, expected: &str) {
         self.presses("cmd+s");
         let read = || fs::read_to_string(&self.note).unwrap_or_default();
         let begun = Instant::now();
@@ -322,7 +322,7 @@ impl Work {
         assert_eq!(now, editor, "in front, and with the menus, {when}");
     }
 
-    fn ends(self) {
+    pub fn ends(self) {
         assert_eq!(crashes(), self.crashed, "no crash report was written");
         run(&Host, "/usr/bin/killall", &["-KILL", "TextEdit"]);
         fs::remove_dir_all(&self.scratch).ok();
@@ -330,7 +330,7 @@ impl Work {
 }
 
 /// Where she is.
-fn see(what: &str) -> [u32; 2] {
+pub fn see(what: &str) -> [u32; 2] {
     until(what, || fox(&camera(&Host)))
 }
 

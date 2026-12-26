@@ -16,13 +16,15 @@ use bevy::prelude::{
     ImageNode, InheritedVisibility, JustifySelf, Node, NodeImageMode, PositionType, UVec2,
     UiGlobalTransform, UiScale, Val, Vec2, Window, px,
 };
+#[cfg(target_os = "macos")]
+use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 use bevy::render::{
     RenderPlugin,
     settings::{WgpuSettings, WgpuSettingsPriority},
 };
 use bevy::text::Font;
 use bevy::ui::UiSystems;
-use bevy::window::{ExitCondition, PresentMode, PrimaryWindow, WindowRef};
+use bevy::window::{ExitCondition, PresentMode, PrimaryWindow, RawHandleWrapper, WindowRef};
 #[cfg(target_os = "linux")]
 use bevy::window::{Monitor, OnMonitor};
 use bevy::winit::{
@@ -49,6 +51,9 @@ use winit::event::{Ime, MouseButton as Button, MouseScrollDelta, WindowEvent};
 
 use crate::surface::{Shipped, TuiSurfacePlugin};
 use crate::{CopyToClipboard, KeyInput, PendingInput, TuiSystems, WindowPlugin, input};
+
+#[cfg(target_os = "macos")]
+mod quit;
 
 impl WindowPlugin {
     /// Returns a marker bundle that hosts the graphical terminal surface inside
@@ -131,7 +136,6 @@ fn install(app: &mut App) {
     let window = bevy::window::WindowPlugin {
         primary_window: Some(Window {
             title: "rig".into(),
-            ime_enabled: true,
             // A Wayland compositor asks for no pictures of a window out of sight, and waiting to be
             // asked stops the whole app, its agents too.
             present_mode: if cfg!(target_os = "linux") {
@@ -156,15 +160,18 @@ fn install(app: &mut App) {
         .into(),
         ..Default::default()
     };
+    let plugins = rig_harness::windowed(DefaultPlugins.set(window).set(render));
+    // On a Mac Rig does not always end while a thread of its own draws: each may wait for the other.
+    #[cfg(target_os = "macos")]
+    let plugins = plugins.disable::<PipelinedRenderingPlugin>();
     app.insert_resource(Selected)
-        .add_plugins(rig_harness::windowed(
-            DefaultPlugins.set(window).set(render),
-        ))
+        .add_plugins(plugins)
         .insert_resource(WinitSettings {
             focused_mode: mode,
             unfocused_mode: mode,
         })
         .add_systems(Startup, warm_up_highlight)
+        .add_systems(Update, compose)
         .configure_sets(
             PreUpdate,
             (
@@ -179,6 +186,8 @@ fn install(app: &mut App) {
         .add_systems(Last, (copy, next_frame).after(bevy_app::OnAppExitSystems));
     #[cfg(target_os = "linux")]
     app.add_systems(First, pace);
+    #[cfg(target_os = "macos")]
+    quit::add(app);
     add_surface_systems(app);
 }
 
@@ -201,6 +210,13 @@ fn add_surface_systems(app: &mut App) {
                 sync_ime.after(UiSystems::PostLayout),
             ),
         );
+}
+
+/// Has input methods write to the window. Bevy takes that only from a window that is there already.
+fn compose(mut windows: Query<&mut Window, (With<PrimaryWindow>, Added<RawHandleWrapper>)>) {
+    for mut window in &mut windows {
+        window.ime_enabled = true;
+    }
 }
 
 fn warm_up_highlight() {
@@ -771,7 +787,14 @@ impl Device {
             });
             return;
         }
-        let mods = self.modifiers();
+        let mut mods = self.modifiers();
+        // Option types on a Mac, such as @ on a German keyboard.
+        if cfg!(target_os = "macos")
+            && mods.difference(KeyModifiers::SHIFT) == KeyModifiers::ALT
+            && matches!(key.logical_key, Key::Character(_) | Key::Space)
+        {
+            mods.remove(KeyModifiers::ALT);
+        }
         let kind = if key.repeat {
             KeyEventKind::Repeat
         } else {
@@ -972,14 +995,16 @@ impl Device {
     }
 }
 
-/// Terminal-emulator paste gestures: `Shift+Insert` and `Ctrl+Shift+V`.
+/// Terminal-emulator paste gestures: `Shift+Insert` and `Ctrl+Shift+V`, and
+/// `Cmd+V` on a Mac.
 /// Plain `Ctrl+V` stays unbound here so Rig's own image/text paste binding runs.
 pub(crate) fn is_paste_gesture(key: &KeyboardInput, modifiers: KeyModifiers) -> bool {
     match &key.logical_key {
         Key::Insert => modifiers == KeyModifiers::SHIFT,
         Key::Character(ch) => {
             ch.eq_ignore_ascii_case("v")
-                && modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+                && (modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+                    || cfg!(target_os = "macos") && modifiers == KeyModifiers::SUPER)
         }
         _ => false,
     }

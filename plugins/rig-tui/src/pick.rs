@@ -819,7 +819,9 @@ pub(crate) fn choice_key(
     shown: &Listing<'_>,
 ) -> Option<Option<Chosen>> {
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
-    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let alt = key
+        .modifiers
+        .intersects(KeyModifiers::ALT | KeyModifiers::SUPER);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     let rows = shown.rows(choosing);
     let last = rows.len().saturating_sub(1);

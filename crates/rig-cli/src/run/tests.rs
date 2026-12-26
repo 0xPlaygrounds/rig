@@ -2629,11 +2629,20 @@ fn a_replacement_launcher_keeps_the_terminal_after_safe_mode() {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn an_unreachable_display_keeps_a_bare_run_on_the_terminal() {
+    for choice in [Window::No, Window::Chosen, Window::Asked] {
+        assert_eq!(reachable(choice, || true), Ok(choice));
+    }
+    assert_eq!(reachable(Window::Chosen, || false), Ok(Window::No));
+    assert_eq!(reachable(Window::No, || false), Ok(Window::No));
+    assert!(reachable(Window::Asked, || false).is_err_and(|why| why.contains("--terminal")));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_display_without_its_socket_shows_no_windows() {
+    use rig_harness_protocol::launch::Display;
     let missing = Display::Wayland(PathBuf::from("/nonexistent/rig-wayland"));
-    assert_eq!(reachable(Window::Chosen, Some(&missing)), Ok(Window::No));
-    assert_eq!(reachable(Window::No, Some(&missing)), Ok(Window::No));
-    assert!(reachable(Window::Asked, Some(&missing)).is_err_and(|why| why.contains("--terminal")));
+    assert!(!display_available(&missing));
 }
