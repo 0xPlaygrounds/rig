@@ -4,7 +4,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -100,10 +100,20 @@ impl Panel {
         new
     }
 
+    /// Waits for its end, and else says where each of its threads is.
+    fn end(&mut self) -> ExitStatus {
+        let ended = self.child.wait_for(Duration::from_secs(8));
+        if ended.is_ok_and(|ended| ended.is_none()) {
+            let id = self.child.id().to_string();
+            println!("{}", run(&Host, "/usr/bin/sample", &[&id, "1", "-mayDie"]));
+        }
+        until("its end", || self.child.try_wait().ok().flatten())
+    }
+
     /// Has it end by itself.
     fn ends(mut self) {
         self.does("quit");
-        let ended = until("its end", || self.child.try_wait().ok().flatten());
+        let ended = self.end();
         assert!(ended.success(), "{ended}");
     }
 
@@ -111,7 +121,7 @@ impl Panel {
     fn ends_by_ctrl_c(mut self) {
         let id = self.child.id().to_string();
         run(&Host, "/bin/kill", &["-INT", &id]);
-        let ended = until("its end", || self.child.try_wait().ok().flatten());
+        let ended = self.end();
         assert_eq!(ended.code(), Some(130), "{ended}");
     }
 
