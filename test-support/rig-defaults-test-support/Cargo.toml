@@ -31,7 +31,7 @@ rig-harness-test-support = { path = "../rig-harness-test-support" }
 # rig-db-sessions builds the SQL stores, which this test run leaves out.
 rig-plugins = { path = "../../plugins/rig-plugins", features = ["fold", "inspect", "watch"] }
 rig-bridge = { path = "../../plugins/rig-bridge" }
-rig-hidden-desktop-wayland = { path = "../../plugins/rig-hidden-desktop-wayland" }
+rig-virtual-desktop = { path = "../../plugins/rig-virtual-desktop" }
 rig-mcp-client = { path = "../../plugins/rig-mcp-client", features = ["acp"] }
 rig-workflow = { path = "../../plugins/rig-workflow", features = ["devlog", "linear"] }
 serde_json = { workspace = true }

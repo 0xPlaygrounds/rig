@@ -14857,7 +14857,6 @@ dependencies = [
  "rig-core",
  "rig-harness",
  "rig-harness-test-support",
- "rig-hidden-desktop-wayland",
  "serde",
  "serde_json",
  "tokio",
@@ -15041,10 +15040,10 @@ dependencies = [
  "rig-ecs",
  "rig-harness",
  "rig-harness-test-support",
- "rig-hidden-desktop-wayland",
  "rig-mcp-client",
  "rig-plugins",
  "rig-tui",
+ "rig-virtual-desktop",
  "rig-workflow",
  "serde_json",
 ]
@@ -15180,29 +15179,6 @@ dependencies = [
  "rig-memory",
  "rig-tui",
  "serde_json",
-]
-
-[[package]]
-name = "rig-hidden-desktop-wayland"
-version = "0.48.0-rc.3"
-dependencies = [
- "base64 0.23.1",
- "bevy_ecs",
- "bevy_tasks",
- "libc",
- "png",
- "rig-basics",
- "rig-core",
- "rig-harness",
- "rig-harness-test-support",
- "schemars 1.2.1",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "uuid",
- "wayland-client",
- "wayland-protocols-wlr",
- "wayland-scanner",
 ]
 
 [[package]]
