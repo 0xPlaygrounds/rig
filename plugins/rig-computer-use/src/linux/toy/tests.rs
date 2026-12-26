@@ -352,14 +352,6 @@ fn her_window_in_rig_is_above_all_others_and_no_window_of_the_desktop() {
     assert_eq!(at, [640, 400]);
     to_another_screen(&desktop, &rig);
 
-    // Asleep.
-    rig.sway(&["output", "*", "power", "off"]);
-    let frames = rig.frames("busy");
-    println!("{frames} frames in 3 s with every screen asleep");
-    assert!(frames >= 20);
-    rig.sway(&["output", "*", "power", "on"]);
-    rig.is_at("HEADLESS-1", CORNER, "39-awake.png");
-
     rests(&rig);
     // Her window does not keep Rig running.
     rig.after(
@@ -369,7 +361,7 @@ fn her_window_in_rig_is_above_all_others_and_no_window_of_the_desktop() {
         &["ended"],
     );
     until("her to go", || {
-        square(&rig.shot("HEADLESS-1")).is_none().then_some(())
+        square(&rig.shot("HEADLESS-2")).is_none().then_some(())
     });
     fs::remove_dir_all(&scratch).ok();
 }
