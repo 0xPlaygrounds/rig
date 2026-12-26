@@ -69,6 +69,7 @@ fn her_window(world: &mut World, scale: f32, at: IVec2) -> Entity {
     let window = Window {
         resolution: WindowResolution::from(size).with_scale_factor_override(scale),
         position: WindowPosition::At(at),
+        focused: false,
         ..Default::default()
     };
     world.spawn((FoxWindow, window, OnMonitor(screen))).id()
@@ -148,6 +149,20 @@ impl Fox {
     fn show(&mut self, look: Look) {
         self.app.world_mut().resource_mut::<Shown>().0 = look;
         self.frames(1);
+    }
+
+    /// Has the system give her the keys, or take them.
+    fn focus(&mut self, focused: bool) {
+        if let Some(mut window) = self.app.world_mut().get_mut::<Window>(self.window) {
+            window.focused = focused;
+        }
+        self.frames(1);
+    }
+
+    /// Opens the line, which has the keys a frame later.
+    fn open(&mut self) {
+        self.show(look(Mood::Resting, Beside::Line));
+        self.focus(true);
     }
 
     /// Has the mouse at this place in her window.
@@ -302,7 +317,7 @@ fn a_line_is_written_when_the_key_that_ends_it_is_up() {
         (Key::Enter, KeyCode::Enter, Some("ça, Zoë".to_owned())),
         (Key::Escape, KeyCode::Escape, None),
     ] {
-        fox.show(look(Mood::Resting, Beside::Line));
+        fox.open();
         fox.types(hers, "ça, Zoë");
         // All in one frame, as a slow one has it.
         fox.key(hers, key.clone(), code, ButtonState::Pressed);
@@ -319,7 +334,7 @@ fn a_line_is_written_when_the_key_that_ends_it_is_up() {
 fn a_key_of_another_window_does_nothing_to_the_line() {
     let mut fox = Fox::new(1.0);
     let (hers, rigs) = (fox.window, fox.rigs);
-    fox.show(look(Mood::Resting, Beside::Line));
+    fox.open();
     fox.types(rigs, "rm");
     fox.types(hers, "hi");
     fox.types(rigs, "x");
@@ -339,16 +354,35 @@ fn a_key_of_another_window_does_nothing_to_the_line() {
 fn a_line_ends_when_the_keys_go_before_its_last_one_is_up() {
     let mut fox = Fox::new(1.0);
     let hers = fox.window;
-    fox.show(look(Mood::Resting, Beside::Line));
+    fox.open();
     fox.types(hers, "hi");
     fox.key(hers, Key::Enter, KeyCode::Enter, ButtonState::Pressed);
     fox.frames(1);
     assert!(fox.told().is_empty());
-    if let Some(mut window) = fox.app.world_mut().get_mut::<Window>(hers) {
-        window.focused = false;
-    }
-    fox.frames(1);
+    fox.focus(false);
     assert_eq!(fox.told(), [Did::Wrote(Some("hi".to_owned()))]);
+}
+
+#[test]
+fn a_line_left_for_another_window_ends_as_with_escape() {
+    let mut fox = Fox::new(1.0);
+    let hers = fox.window;
+    fox.show(look(Mood::Resting, Beside::Line));
+    fox.frames(5);
+    assert!(fox.told().is_empty(), "the keys are still to come");
+    fox.focus(true);
+    fox.types(hers, "hi");
+    fox.frames(5);
+    assert!(fox.told().is_empty());
+    fox.focus(false);
+    fox.frames(5);
+    assert_eq!(fox.told(), [Did::Wrote(None)], "once");
+
+    // The next one is as new.
+    fox.show(look(Mood::Resting, Beside::Nothing));
+    fox.show(look(Mood::Resting, Beside::Line));
+    fox.frames(5);
+    assert!(fox.told().is_empty());
 }
 
 #[test]
@@ -358,6 +392,8 @@ fn she_is_drawn_only_when_there_is_something_new() {
     assert!(!fox.awake(), "nor does she ask for a frame");
     // Until after her first blink: her eyes shut, and open.
     assert_eq!(fox.drawn_in(400), 2, "a blink");
+    fox.open();
+    fox.show(look(Mood::Resting, Beside::Nothing));
     fox.show(look(Mood::Resting, Beside::Line));
     assert!(fox.is_drawn());
     fox.frames(3);
