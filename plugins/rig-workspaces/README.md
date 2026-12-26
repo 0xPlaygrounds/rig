@@ -10,7 +10,7 @@ From crates.io, install the holder without the viewer dependencies, then
 add the plugin to Rig. Use the release matching your Rig installation:
 
 ```sh
-cargo install rig-workspaces --no-default-features
+cargo install rig-workspaces --no-default-features --version '=0.48.0-rc.3'
 rig plugin add rig_workspaces::WorkspacesPlugin --crate rig-workspaces --version '=0.48.0-rc.3'
 ```
 
@@ -83,8 +83,8 @@ For a terminal on another machine, hold an SSH client locally, for example
 
 ## Commands
 
-- `/workspace`: List held terminals and their connection status in the local
-  transcript. If a held terminal covers it, open the picker instead.
+- `/workspace`: List held terminals in the local transcript and mark the one
+  shown. If a held terminal covers the transcript, open the picker instead.
 - `/workspace pick`: Search terminals from the local Rig or a held pane.
   With the multiplexer, `Ctrl+B w` opens the picker from either view. Without
   it, the shortcut works only inside a held pane. Enter switches, Esc cancels
