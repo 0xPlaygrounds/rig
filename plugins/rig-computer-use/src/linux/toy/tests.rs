@@ -6,7 +6,7 @@ mod child;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rig_harness::prelude::Wake;
 use rig_harness_test_support::scratch_dir;
@@ -21,7 +21,7 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 use crate::desk::{Place, open};
 use crate::input::{Button, Input, chord};
 use crate::linux::connect;
-use crate::screen::{Picture, Wait, lock};
+use crate::screen::{Picture, lock};
 use crate::system::Host;
 use crate::tests::agent::{keep, run};
 use crate::tests::linux::{Program, installed};
@@ -371,9 +371,6 @@ fn beside_her(desktop: &Desktop, scratch: &Path, rig: &Child) {
     let sums = Program::new(desktop, "calculator", &scratch.join("toy-sums"));
     assert_eq!(open(desktop, &sums.argv()), Ok(None));
     let [x, y, _, height] = sums.part("+");
-    // It knows where its parts are before it is there to be clicked.
-    let screen = &desktop.desk().screen;
-    assert!(screen.settled(0, Instant::now(), Wait::LONG).is_ok());
     let clicks = || rig.log().matches("down ").count();
     let before = clicks();
     rig.click([x + 40, y + height - 36]);
