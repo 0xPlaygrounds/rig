@@ -6,7 +6,6 @@ use bevy::camera::{CameraUpdateSystems, RenderTargetInfo};
 use bevy::image::TextureAtlasLayout;
 use bevy::input::InputPlugin;
 use bevy::input::keyboard::{Key, KeyCode, KeyboardInput};
-use bevy::input_focus::{FocusedInput, InputDispatchPlugin, InputFocusPlugin};
 use bevy::math::UVec2;
 use bevy::mesh::MeshPlugin;
 use bevy::prelude::MinimalPlugins;
@@ -14,6 +13,9 @@ use bevy::text::TextPlugin;
 use bevy::time::TimeUpdateStrategy;
 use bevy::ui::UiPlugin;
 use bevy::window::{Ime, PrimaryWindow, WindowResolution};
+
+use rig_tui::crossterm::event::KeyCode as code;
+use rig_tui::{InputAction, KeyBinding, KeyPress, KeyScope, TuiSurfacePlugin};
 
 use super::*;
 use crate::fox::{Look, picture};
@@ -34,9 +36,9 @@ fn look(mood: Mood, beside: Beside) -> Look {
     }
 }
 
-/// What she did, all of it, and which of Rig's keys Rig's own window got.
+/// What the person did to her.
 #[derive(Resource, Default)]
-struct Told(Vec<Did>, Vec<Entity>);
+struct Told(Vec<Did>);
 
 /// Has her camera know the size of her window, as Bevy's renderer does.
 fn know_size(windows: Query<&Window>, mut cameras: Query<(&mut Camera, &RenderTarget)>) {
@@ -72,6 +74,17 @@ fn her_window(world: &mut World, scale: f32, at: IVec2) -> Entity {
     world.spawn((FoxWindow, window, OnMonitor(screen))).id()
 }
 
+/// The keys of Rig's input that end a line, as Rig has them.
+fn bind(world: &mut World) {
+    for (key, action) in [
+        (code::Enter, InputAction::Send),
+        (code::Backspace, InputAction::Backspace),
+    ] {
+        let binding = KeyBinding::new(KeyPress::key(key), "").in_scope(KeyScope::Input);
+        world.spawn((binding, action));
+    }
+}
+
 struct Fox {
     app: App,
     window: Entity,
@@ -86,11 +99,10 @@ impl Fox {
             AssetPlugin::default(),
             TextPlugin,
             InputPlugin,
-            InputFocusPlugin,
-            InputDispatchPlugin,
             MeshPlugin,
             VisibilityPlugin,
             UiPlugin,
+            TuiSurfacePlugin,
         ))
         // With the whole workspace UI picking may be on, and wants these.
         .init_resource::<bevy_picking::hover::HoverMap>()
@@ -107,21 +119,18 @@ impl Fox {
         .init_resource::<Told>()
         .add_systems(
             Update,
-            |mut did: MessageReader<Did>, mut told: ResMut<Told>| {
+            (|mut did: MessageReader<Did>, mut told: ResMut<Told>| {
                 told.0.extend(did.read().cloned());
-            },
+            })
+            .in_set(ToySystems::Face),
         )
         .add_systems(PostUpdate, know_size.in_set(CameraUpdateSystems));
         add(&mut app);
         let rigs = app
             .world_mut()
             .spawn((Window::default(), PrimaryWindow))
-            .observe(
-                |key: On<FocusedInput<KeyboardInput>>, mut told: ResMut<Told>| {
-                    told.1.push(key.input.window);
-                },
-            )
             .id();
+        bind(app.world_mut());
         app.update();
         let window = her_window(app.world_mut(), scale, IVec2::new(900, 900));
         let mut fox = Self { app, window, rigs };
@@ -317,63 +326,39 @@ fn a_line_is_written_when_the_key_that_ends_it_is_up() {
 }
 
 #[test]
-fn keys_go_to_the_window_they_were_typed_in() {
+fn a_key_of_another_window_does_nothing_to_the_line() {
     let mut fox = Fox::new(1.0);
     let (hers, rigs) = (fox.window, fox.rigs);
-    let got = |fox: &mut Fox| {
-        let got = std::mem::take(&mut fox.app.world_mut().resource_mut::<Told>().1);
-        got.into_iter().filter(|window| *window == hers).count()
-    };
-    let focus = |fox: &Fox| fox.app.world().resource::<InputFocus>().get();
-    let before = focus(&fox);
     fox.show(look(Mood::Resting, Beside::Line));
-    assert_ne!(focus(&fox), before);
     fox.types(rigs, "rm");
     fox.types(hers, "hi");
     fox.types(rigs, "x");
-    fox.key(rigs, Key::Enter, KeyCode::Enter, ButtonState::Pressed);
-    fox.key(rigs, Key::Enter, KeyCode::Enter, ButtonState::Released);
+    for state in [ButtonState::Pressed, ButtonState::Released] {
+        fox.key(rigs, Key::Enter, KeyCode::Enter, state);
+    }
     fox.frames(1);
-    assert_eq!(fox.app.world().resource::<Told>().1.len(), 8, "Rig's");
-    assert_eq!(got(&mut fox), 0, "and none of hers");
-    assert!(fox.told().is_empty(), "nor was the line ended");
-    fox.key(hers, Key::Enter, KeyCode::Enter, ButtonState::Pressed);
-    fox.key(hers, Key::Enter, KeyCode::Enter, ButtonState::Released);
+    assert!(fox.told().is_empty());
+    for state in [ButtonState::Pressed, ButtonState::Released] {
+        fox.key(hers, Key::Enter, KeyCode::Enter, state);
+    }
     fox.frames(1);
     assert_eq!(fox.told(), [Did::Wrote(Some("hi".to_owned()))]);
-    fox.show(look(Mood::Resting, Beside::Nothing));
-    assert_eq!(focus(&fox), before, "given back");
 }
 
 #[test]
-fn an_input_method_keeps_its_keys() {
+fn a_line_ends_when_the_keys_go_before_its_last_one_is_up() {
     let mut fox = Fox::new(1.0);
-    let window = fox.window;
+    let hers = fox.window;
     fox.show(look(Mood::Resting, Beside::Line));
-    let compose = |fox: &mut Fox, value: &str| {
-        fox.app.world_mut().write_message(Ime::Preedit {
-            window,
-            value: value.to_owned(),
-            cursor: None,
-        });
-    };
-    let enter = |fox: &mut Fox| {
-        for state in [ButtonState::Pressed, ButtonState::Released] {
-            fox.key(window, Key::Enter, KeyCode::Enter, state);
-            fox.frames(1);
-        }
-    };
-    compose(&mut fox, "きつ");
-    enter(&mut fox);
-    assert!(fox.told().is_empty());
-    compose(&mut fox, "");
-    fox.app.world_mut().write_message(Ime::Commit {
-        window,
-        value: "狐".to_owned(),
-    });
+    fox.types(hers, "hi");
+    fox.key(hers, Key::Enter, KeyCode::Enter, ButtonState::Pressed);
     fox.frames(1);
-    enter(&mut fox);
-    assert_eq!(fox.told(), [Did::Wrote(Some("狐".to_owned()))]);
+    assert!(fox.told().is_empty());
+    if let Some(mut window) = fox.app.world_mut().get_mut::<Window>(hers) {
+        window.focused = false;
+    }
+    fox.frames(1);
+    assert_eq!(fox.told(), [Did::Wrote(Some("hi".to_owned()))]);
 }
 
 #[test]
@@ -408,7 +393,6 @@ fn she_is_drawn_only_when_there_is_something_new() {
 #[test]
 fn all_of_her_goes_with_her_window() {
     let mut fox = Fox::new(1.0);
-    let before = fox.app.world().resource::<InputFocus>().get();
     fox.show(look(Mood::Resting, Beside::Line));
     fox.app.world_mut().despawn(fox.window);
     fox.frames(2);
@@ -417,7 +401,6 @@ fn all_of_her_goes_with_her_window() {
         .world_mut()
         .query_filtered::<Entity, Or<(With<Camera>, With<bevy::prelude::Node>)>>();
     assert_eq!(left.iter(fox.app.world()).count(), 0);
-    assert_eq!(fox.app.world().resource::<InputFocus>().get(), before);
 }
 
 #[test]
@@ -439,13 +422,13 @@ fn the_line_is_where_there_is_room() {
         }
         fox.show(look(Mood::Resting, Beside::Line));
         let of_line = fox.body(|world, body| {
-            let node = world.get::<ComputedNode>(body.line)?;
-            let at = world.get::<UiGlobalTransform>(body.line)?.translation;
+            let node = world.get::<ComputedNode>(body.board)?;
+            let at = world.get::<UiGlobalTransform>(body.board)?.translation;
             Some((at.x / scale, node.size().x / scale))
         });
         let (middle, wide) = of_line.flatten().unwrap_or_default();
-        assert_eq!(wide, WIDEST);
-        let beside = head().width() / 2.0 + GAP + WIDEST / 2.0;
+        assert_eq!(wide, f32::from(columns(WIDEST)) * CELL + 2.0 * PAD);
+        let beside = head().width() / 2.0 + GAP + wide / 2.0;
         let beside = if right { beside } else { -beside };
         assert_eq!(middle, WINDOW[0] / 2.0 + beside);
     }
@@ -453,26 +436,24 @@ fn the_line_is_where_there_is_room() {
 
 #[test]
 fn a_long_answer_is_cut_between_characters() {
-    let wide = |text: &str| text.chars().count() as f32;
-    assert_eq!(said::cut("Fertig, Zoë", 11.0, wide), "Fertig, Zoë");
-    assert_eq!(said::cut("Fertig, Zoë", 10.0, wide), "Fertig, Z…");
-    assert_eq!(said::cut("Fertig, Zoë", 9.0, wide), "Fertig,…");
-    assert_eq!(said::cut("狐狐狐", 2.0, wide), "狐…");
-    assert_eq!(said::cut("狐狐狐", 0.0, wide), "");
+    use beside::cut;
+    assert_eq!(cut("Fertig, Zoë", 11), "Fertig, Zoë");
+    assert_eq!(cut("Fertig, Zoë", 10), "Fertig, Z…");
+    assert_eq!(cut("Fertig, Zoë", 9), "Fertig,…");
+    // Two columns each.
+    assert_eq!(cut("狐狐狐", 5), "狐狐…");
+    assert_eq!(cut("狐狐狐", 4), "狐…");
+    assert_eq!(cut("狐狐狐", 1), "…");
 
     let mut fox = Fox::new(1.0);
-    fox.show(look(Mood::Resting, Beside::Said("狐 says ".repeat(40))));
-    let said = fox.body(|world, body| {
-        let text = world.get::<Text>(body.words).map(|text| text.0.clone());
-        let sizes = [body.said, body.words].map(|node| world.get::<ComputedNode>(node));
-        (
-            text,
-            sizes.map(|node| node.map_or(0.0, |node| node.size().x)),
-        )
-    });
-    let (text, [board, words]) = said.unwrap_or_default();
-    assert!(text.is_some_and(|text| text.ends_with('…') && text.len() < 200));
-    assert!(board <= WIDEST && words <= WIDEST - 2.0 * PAD && words > 300.0);
+    for (said, all) in [("狐 says ".repeat(40), false), ("Done.".to_owned(), true)] {
+        fox.show(look(Mood::Resting, Beside::Said(said.clone())));
+        let mut grids = fox.app.world_mut().query::<&RatatuiTerminal>();
+        let grid = grids.iter(fox.app.world()).next();
+        let wide = grid.map_or(0, |grid| grid.grid().size().width);
+        assert_eq!(wide == said.len() as u16, all);
+        assert!(all || (columns(WIDEST) - 1..=columns(WIDEST)).contains(&wide));
+    }
 }
 
 #[test]

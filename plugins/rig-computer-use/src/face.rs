@@ -27,7 +27,7 @@ use crate::screen::{folder, lock};
 use crate::system::Host;
 use crate::toy::{Did, FoxWindow, Shown, ToySystems, WINDOW};
 
-/// How long an answer shows.
+/// How long an answer shows, up to a second more: that often Rig has a frame.
 const SHOWN: Duration = Duration::from_secs(12);
 /// How many characters of an answer or a window's title are of use here.
 const MOST: usize = 300;
@@ -138,7 +138,7 @@ pub struct Face {
     fox: Option<Fox>,
     number: Option<usize>,
     /// The line is about to open, once it is known what is in front.
-    pinning: Option<Task<Option<Window>>>,
+    pinning: Option<Task<Option<Option<Window>>>>,
     /// The line is open, and this window was in front as it opened.
     line: Option<Option<Window>>,
     /// Written, and sent once the keys are back, or at this time.
@@ -342,7 +342,8 @@ fn come_and_go(
     }
 }
 
-/// Whether she is this Rig's from here on.
+/// Whether she is this Rig's from here on. Tried in every frame, of which Rig has one a second at
+/// least, so she goes over to another Rig soon after hers ends.
 fn claim(face: &mut Face) -> bool {
     if face.only.is_none() {
         let shared = face.host.shared(&folder("fox"));

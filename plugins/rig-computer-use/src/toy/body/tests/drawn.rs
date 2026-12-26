@@ -58,7 +58,11 @@ impl Drawn {
         while app.plugins_state() == PluginsState::Adding {
             bevy_tasks::tick_global_task_pools_on_main_thread();
         }
+        if !app.is_plugin_added::<TuiSurfacePlugin>() {
+            app.add_plugins(TuiSurfacePlugin);
+        }
         add(&mut app);
+        bind(app.world_mut());
         app.finish();
         app.cleanup();
 

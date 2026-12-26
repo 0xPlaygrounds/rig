@@ -103,10 +103,16 @@ impl Told<'_> {
     }
 }
 
-/// The person calls agent 33 on `host`, where the example runs and keeps `told`. It uses their
-/// computer, and `hand`, their touch, stops it.
-pub fn calls_33(host: &Host, person: &Person<'_>, told: &Path, hand: &(dyn Fn() + Sync)) {
+/// The person calls agent 33 on `host`, where the example runs and keeps `told`, its pictures named
+/// for this `kind` of run. It uses their computer, and `hand`, their touch, stops it.
+pub fn calls_33(
+    host: &Host,
+    person: &Person<'_>,
+    (kind, told): (&str, &Path),
+    hand: &(dyn Fn() + Sync),
+) {
     let told = Told(told);
+    let keep = |name: &str, picture: &Picture| keep(&format!("{kind}-{name}"), picture);
     let see = |what: &str, wanted: &dyn Fn(&Picture) -> bool| {
         until(what, || Some(camera(host)).filter(|seen| wanted(seen)))
     };
@@ -119,6 +125,9 @@ pub fn calls_33(host: &Host, person: &Person<'_>, told: &Path, hand: &(dyn Fn() 
     }
     let resting = see("the fox", &|seen| fox(seen).is_some());
     keep("20-resting.png", &resting);
+    // She came without taking the keys, and at rest does not have them.
+    person.types("I");
+    person.has("I");
     let at = fox(&resting).unwrap_or_default();
     let open = || {
         person.click(at);
@@ -154,8 +163,8 @@ pub fn calls_33(host: &Host, person: &Person<'_>, told: &Path, hand: &(dyn Fn() 
     keep("22-the-answer.png", &answered);
 
     // The keys are the editor's again, which got none of the line.
-    person.types("mine");
-    person.has("mine");
+    person.types(" go");
+    person.has("I go");
     // It goes by itself.
     thread::sleep(Duration::from_secs(5));
     see("the answer to go", &|seen| {
@@ -177,8 +186,8 @@ pub fn calls_33(host: &Host, person: &Person<'_>, told: &Path, hand: &(dyn Fn() 
     });
     thread::sleep(Duration::from_millis(500));
     assert_eq!((told.ended().len(), told.said().len()), (1, 2));
-    person.types(" too");
-    person.has("mine too");
+    person.types(" on");
+    person.has("I go on");
 
     // It begins right after Enter, and a later touch stops it.
     open();

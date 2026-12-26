@@ -4,10 +4,9 @@
 //! every active camera in every frame, so hers is active only in a frame with something new to see.
 //! What moves her asks for the next frame it needs, and at rest she asks for none.
 //!
-//! `line` is what the person types, and `said` what she says.
+//! `beside` is what is written beside her.
 
-mod line;
-mod said;
+mod beside;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,24 +16,20 @@ use bevy::asset::{Assets, Handle, RenderAssetUsages};
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{ClearColorConfig, RenderTarget};
 use bevy::image::{Image, ImageSampler};
+use bevy::input::ButtonState;
 use bevy::input::mouse::{MouseButton, MouseButtonInput};
-use bevy::input::{ButtonState, InputSystems};
-use bevy::input_focus::InputFocus;
 use bevy::math::{IVec2, Rect, Vec2};
 use bevy::prelude::{
     AlignItems, BackgroundColor, BorderColor, BorderRadius, CalculatedClip, Camera, Camera2d,
-    Color, ComputedNode, Display, ImageNode, JustifyContent, Msaa, Node, NodeImageMode, Overflow,
-    PositionType, Text, TextColor, TextFont, TextLayout, UiGlobalTransform, UiRect, UiTargetCamera,
-    Val, percent, px,
+    Color, ComputedNode, Display, ImageNode, JustifyContent, Msaa, Node, NodeImageMode,
+    PositionType, Text, TextColor, TextFont, UiGlobalTransform, UiRect, UiTargetCamera, Val,
+    percent, px,
 };
 use bevy::render::render_resource::{Extent3d, PipelineCache, TextureDimension, TextureFormat};
 use bevy::render::sync_world::MainEntity;
 use bevy::render::view::ExtractedWindow;
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
-use bevy::text::{
-    EditableText, EditableTextGeneration, FontSize, FontSource, GenericFontFamily, TextCursorStyle,
-    TextLayoutInfo,
-};
+use bevy::text::TextLayoutInfo;
 use bevy::time::{Real, Time};
 use bevy::ui::UiSystems;
 use bevy::window::{
@@ -44,10 +39,10 @@ use bevy::window::{
 use bevy_ecs::prelude::*;
 use bevy_ecs::system::SystemParam;
 use rig_harness::prelude::*;
+use rig_tui::RatatuiTerminal;
 
 use super::{Did, FoxWindow, Mouse, Shown, Solid, ToySystems, WINDOW};
 use crate::fox::{Beside, DOTS, HEAD_AT, Mood, Part, SIDE, glow, part};
-use line::Line;
 
 /// The box beside her: from the window's top, and how high it is.
 const BOX: [f32; 2] = [12.0, 32.0];
@@ -57,13 +52,13 @@ const GAP: f32 = 4.0;
 const PAD: f32 = 12.0;
 /// The widest it can be.
 const WIDEST: f32 = (WINDOW[0] - HEAD_AT[2] as f32) / 2.0 - GAP;
-const TEXT: f32 = 14.0;
+/// How wide a cell of Rig's text is, but for what makes it whole pixels of the screen.
+const CELL: f32 = 11.0;
 const SMALL: f32 = 10.0;
 
 const DARK: Color = Color::srgb_u8(30, 22, 19);
 const EDGE: Color = Color::srgb_u8(226, 112, 58);
 const LIGHT: Color = Color::srgb_u8(255, 241, 220);
-const MARKED: Color = Color::srgb_u8(120, 62, 36);
 
 /// How far the mouse goes, in logical pixels, before a press is a drag.
 const DRAG: f32 = 4.0;
@@ -87,10 +82,7 @@ struct Body {
     ears: Entity,
     eyes: Entity,
     number: Entity,
-    said: Entity,
-    words: Entity,
-    line: Entity,
-    typed: Entity,
+    board: Entity,
     glows: Vec<(Mood, Handle<Image>)>,
     looks: Vec<(Mood, Handle<Image>)>,
     shut: Handle<Image>,
@@ -142,26 +134,25 @@ struct Drawing {
 /// Draws her in the entity with [`FoxWindow`] while there is one.
 pub fn add(app: &mut App) {
     let unfinished = Unfinished::default();
-    app.init_resource::<InputFocus>()
-        .init_resource::<Mouse>()
+    app.init_resource::<Mouse>()
         .insert_resource(unfinished.clone())
         .add_observer(appear)
         .add_observer(leave)
-        .add_observer(line::keep_keys)
         .add_systems(
-            PreUpdate,
-            (be_touched, line::be_typed)
-                .chain()
-                .after(InputSystems)
+            Update,
+            (
+                (be_touched, beside::be_typed)
+                    .chain()
+                    .before(ToySystems::Face),
+                (show, beside::write).chain().after(ToySystems::Face),
+            )
                 .run_if(any_with_component::<Body>),
         )
         .add_systems(
             PostUpdate,
             (
-                (show, line::open, said::say, move_about)
-                    .chain()
-                    .before(UiSystems::Prepare),
-                (line::place, draw)
+                move_about.before(UiSystems::Prepare),
+                (beside::place, draw)
                     .chain()
                     .after(UiSystems::PostLayout)
                     .after(UiSystems::Stack),
@@ -193,19 +184,6 @@ fn image([width, height]: [usize; 2], pixels: Vec<u8>, sampler: ImageSampler) ->
     let mut image = Image::new(size, kind, pixels, format, RenderAssetUsages::RENDER_WORLD);
     image.sampler = sampler;
     image
-}
-
-fn font(size: f32) -> TextFont {
-    // Bevy's own font for a system without any.
-    let font = [
-        FontSource::Generic(GenericFontFamily::SansSerif),
-        FontSource::default(),
-    ];
-    TextFont {
-        font: FontSource::list(font),
-        font_size: FontSize::Px(size),
-        ..Default::default()
-    }
 }
 
 /// Makes all of her once, with each part's place and look to be set as she lives.
@@ -295,76 +273,37 @@ fn appear(
         .id();
     // A child, so that its text is at the middle.
     let digits = commands
-        .spawn((Seen, Text::default(), font(SMALL), TextColor(LIGHT)))
-        .id();
-    commands.entity(number).add_child(digits);
-
-    let board = || {
-        let node = Node {
-            position_type: PositionType::Absolute,
-            display: Display::None,
-            top: px(BOX[0]),
-            height: px(BOX[1]),
-            padding: UiRect::axes(px(PAD - 1.5), px(0)),
-            border: UiRect::all(px(1.5)),
-            border_radius: BorderRadius::MAX,
-            align_items: AlignItems::Center,
-            column_gap: px(6),
-            overflow: Overflow::clip(),
-            ..Default::default()
-        };
-        (Seen, node, BackgroundColor(DARK), BorderColor::all(EDGE))
-    };
-    let words = commands
         .spawn((
             Seen,
             Text::default(),
-            font(TEXT),
+            TextFont::from_font_size(SMALL),
             TextColor(LIGHT),
-            TextLayout::no_wrap(),
         ))
         .id();
-    let said = commands.spawn(board()).add_child(words).id();
-    let who = commands
+    commands.entity(number).add_child(digits);
+
+    let written = commands
+        .spawn((Seen, Node::default(), beside::grid(window)))
+        .id();
+    let board = commands
         .spawn((
             Seen,
-            Text::new("33 ›"),
-            font(TEXT),
-            TextColor(EDGE),
-            TextLayout::no_wrap(),
             Node {
-                flex_shrink: 0.0,
+                position_type: PositionType::Absolute,
+                display: Display::None,
+                top: px(BOX[0]),
+                height: px(BOX[1]),
+                padding: UiRect::axes(px(PAD - 1.5), px(0)),
+                border: UiRect::all(px(1.5)),
+                border_radius: BorderRadius::MAX,
+                align_items: AlignItems::Center,
                 ..Default::default()
             },
+            BackgroundColor(DARK),
+            BorderColor::all(EDGE),
         ))
+        .add_child(written)
         .id();
-    let typed = commands
-        .spawn((
-            Line::default(),
-            EditableText {
-                // It does not blink: that would take a frame each time.
-                cursor_blink_period: Duration::MAX,
-                cursor_width: 0.1,
-                ..Default::default()
-            },
-            TextCursorStyle {
-                color: LIGHT,
-                selection_color: MARKED,
-                unfocused_selection_color: MARKED,
-                ..Default::default()
-            },
-            font(TEXT),
-            TextColor(LIGHT),
-            TextLayout::no_wrap(),
-            Node {
-                flex_grow: 1.0,
-                flex_basis: px(0),
-                min_width: px(0),
-                ..Default::default()
-            },
-        ))
-        .id();
-    let line = commands.spawn(board()).add_children(&[who, typed]).id();
 
     let now = time.elapsed();
     commands
@@ -382,10 +321,7 @@ fn appear(
                 ears,
                 eyes,
                 number: digits,
-                said,
-                words,
-                line,
-                typed,
+                board,
                 glows: glows.into(),
                 looks: looks.into(),
                 shut,
@@ -401,21 +337,12 @@ fn appear(
                 room: WIDEST,
             },
         ))
-        .add_children(&[glow, head, number, said, line]);
+        .add_children(&[glow, head, number, board]);
 }
 
-/// All of her goes with her window, and gives back the input focus.
-fn leave(
-    _: On<Remove<FoxWindow>>,
-    bodies: Query<(Entity, &Body)>,
-    mut lines: Query<&mut Line>,
-    mut focus: ResMut<InputFocus>,
-    mut commands: Commands,
-) {
+/// All of her goes with her window.
+fn leave(_: On<Remove<FoxWindow>>, bodies: Query<(Entity, &Body)>, mut commands: Commands) {
     for (body, parts) in &bodies {
-        if let Ok(mut line) = lines.get_mut(parts.typed) {
-            line.close(parts.typed, &mut focus);
-        }
         commands.entity(parts.camera).despawn();
         commands.entity(body).despawn();
     }
@@ -509,6 +436,11 @@ fn carry(life: &mut Life, window: &mut Mut<Window>, mouse: Option<Vec2>) {
     }
 }
 
+/// How many cells of text the box has at most in this much room.
+fn columns(room: f32) -> u16 {
+    ((room - 2.0 * PAD) / (CELL + 0.5)).max(1.0) as u16
+}
+
 /// The screen she is on.
 #[derive(SystemParam)]
 struct Screen<'w, 's> {
@@ -562,19 +494,13 @@ fn show(
     let (right, room) = place.map_or((false, WIDEST), |(left, wide)| {
         side(left + head().min.x, wide)
     });
-    let open = look.beside == Beside::Line;
-
-    for (board, there, width) in [
-        (body.line, open, px(room)),
-        (body.said, matches!(look.beside, Beside::Said(_)), Val::Auto),
-    ] {
-        let Ok(mut node) = nodes.get_mut(board) else {
-            continue;
-        };
+    life.room = room;
+    if let Ok(mut node) = nodes.get_mut(body.board) {
         let mut new = node.clone();
-        new.display = if there { Display::Flex } else { Display::None };
-        new.width = width;
-        new.max_width = px(room);
+        new.display = match look.beside {
+            Beside::Nothing => Display::None,
+            _ => Display::Flex,
+        };
         let beside = px(WINDOW[0] / 2.0 + HEAD_AT[2] as f32 / 2.0 + GAP);
         (new.left, new.right) = if right {
             (beside, Val::Auto)
@@ -583,26 +509,24 @@ fn show(
         };
         node.set_if_neq(new);
     }
-
     if let Ok(mut number) = texts.get_mut(body.number) {
         let digits = look.number.map(|number| number.to_string());
         number.set_if_neq(Text(digits.unwrap_or_default()));
     }
-
-    life.room = room;
 
     let mut now = Vec::new();
     if look.hears {
         now.push(head());
     }
     let mut over = SystemCursorIcon::Pointer;
-    if open {
+    if look.beside == Beside::Line {
+        let wide = f32::from(columns(room)) * CELL + 2.0 * PAD;
         let left = if right {
             head().max.x + GAP
         } else {
-            head().min.x - GAP - room
+            head().min.x - GAP - wide
         };
-        let line = Rect::new(left, BOX[0], left + room, BOX[0] + BOX[1]);
+        let line = Rect::new(left, BOX[0], left + wide, BOX[0] + BOX[1]);
         if line.contains(life.cursor) {
             over = SystemCursorIcon::Text;
         }
@@ -779,19 +703,7 @@ fn draw(
                 Changed<CalculatedClip>,
                 Changed<ImageNode>,
                 Changed<TextLayoutInfo>,
-            )>,
-        ),
-    >,
-    // Its layout counts as changed in every frame, as Bevy sets the caret each time.
-    typed: Query<
-        (),
-        (
-            With<Line>,
-            Or<(
-                Changed<ComputedNode>,
-                Changed<UiGlobalTransform>,
-                Changed<EditableText>,
-                Changed<EditableTextGeneration>,
+                Changed<RatatuiTerminal>,
             )>,
         ),
     >,
@@ -801,7 +713,7 @@ fn draw(
     mut cameras: Query<&mut Camera>,
 ) {
     let again = unfinished.0.swap(false, Ordering::AcqRel);
-    let new = again || !seen.is_empty() || !typed.is_empty() || !surface.is_empty();
+    let new = again || !seen.is_empty() || !surface.is_empty();
     if let Ok(camera) = cameras.get_mut(body.camera) {
         camera
             .map_unchanged(|camera| &mut camera.is_active)
