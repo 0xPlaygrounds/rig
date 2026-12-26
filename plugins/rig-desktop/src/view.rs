@@ -9,8 +9,10 @@ use bevy::window::{PrimaryWindow, Window};
 use rig_harness::prelude::*;
 use rig_tui::WindowPlugin;
 
-use crate::desktop::{Picture, SIZE};
+use crate::act::Place;
+use crate::screen::Picture;
 use crate::tool::AgentDesktop;
+use crate::virtual_desktop::SIZE;
 
 /// Whether the person wants to see it.
 #[derive(Resource)]
@@ -101,7 +103,7 @@ fn follow(
     let agent = looked_at.and_then(|agent| agent.0).filter(|_| wanted.0);
     let theirs = agent.and_then(|agent| desktops.get(agent).ok());
     let desktop = theirs.and_then(|theirs| theirs.slot.running());
-    let picture = desktop.and_then(|desktop| desktop.picture().ok());
+    let picture = desktop.and_then(|desktop| desktop.screen().picture().ok());
     let Some(picture) = picture.filter(|picture| picture.count > 0) else {
         return split
             .iter()

@@ -7,13 +7,14 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use wayland_client::globals::GlobalListContents;
 use wayland_client::protocol::wl_keyboard::KeymapFormat;
 use wayland_client::protocol::wl_pointer::{Axis, AxisSource, ButtonState};
-use wayland_client::protocol::{wl_registry::WlRegistry, wl_seat::WlSeat};
+use wayland_client::protocol::{wl_output::WlOutput, wl_registry::WlRegistry, wl_seat::WlSeat};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
@@ -24,7 +25,8 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
     zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
 };
 
-use crate::desktop::{SIZE, connect};
+use crate::person::Person;
+use crate::screen::{connect, text};
 
 /// A US keyboard's characters, by row: the first key's code, then plain and with Shift.
 const ROWS: [(u32, &str, &str); 4] = [
@@ -206,7 +208,11 @@ pub struct Input {
     /// The characters on the spare keys, in their order.
     extra: Vec<char>,
     keymap: PathBuf,
+    /// The size of the picture that places are in.
+    size: [u32; 2],
     begun: Instant,
+    /// Whoever sits there, if this is their computer: input ends when they touch theirs.
+    person: Option<Arc<Person>>,
     /// Where the mouse is.
     pub at: [u32; 2],
 }
@@ -216,26 +222,65 @@ fn pause(ms: u64) {
 }
 
 impl Input {
-    pub fn connect(socket: &Path, dir: &Path) -> Result<Self, String> {
-        let text = |why: &dyn std::fmt::Display| why.to_string();
+    /// Plugs them into the compositor at `socket`, or else the person's own. `keymap` is where to
+    /// keep a file.
+    pub fn connect(
+        socket: Option<&Path>,
+        keymap: PathBuf,
+        size: [u32; 2],
+        person: Option<Arc<Person>>,
+    ) -> Result<Self, String> {
         let (globals, queue) = connect::<Deaf>(socket)?;
         let handle = queue.handle();
-        let seat: WlSeat = globals.bind(&handle, 1..=1, ()).map_err(|why| text(&why))?;
-        let mice: ZwlrVirtualPointerManagerV1 =
-            globals.bind(&handle, 1..=1, ()).map_err(|why| text(&why))?;
+        let seat: WlSeat = globals.bind(&handle, 1..=1, ()).map_err(text)?;
+        let output: WlOutput = globals.bind(&handle, 1..=1, ()).map_err(text)?;
+        let mice: ZwlrVirtualPointerManagerV1 = globals.bind(&handle, 1..=2, ()).map_err(text)?;
         let keyboards: ZwpVirtualKeyboardManagerV1 =
-            globals.bind(&handle, 1..=1, ()).map_err(|why| text(&why))?;
+            globals.bind(&handle, 1..=1, ()).map_err(text)?;
+        let mouse = if mice.version() >= 2 {
+            mice.create_virtual_pointer_with_output(Some(&seat), Some(&output), &handle, ())
+        } else {
+            mice.create_virtual_pointer(Some(&seat), &handle, ())
+        };
         let mut input = Self {
-            mouse: mice.create_virtual_pointer(Some(&seat), &handle, ()),
+            mouse,
             keyboard: keyboards.create_virtual_keyboard(&seat, &handle, ()),
             queue,
             extra: Vec::new(),
-            keymap: dir.join("keymap"),
+            keymap,
+            size,
             begun: Instant::now(),
+            person,
             at: [0, 0],
         };
         input.send_keymap()?;
         Ok(input)
+    }
+
+    /// Does `work`, all of it input, and says whether the person let it.
+    pub fn acting<T>(
+        &mut self,
+        work: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let Some(person) = self.person.clone() else {
+            return work(self);
+        };
+        person.begin()?;
+        let done = work(self);
+        let let_be = person.rest();
+        person.end();
+        let_be.and(done)
+    }
+
+    /// Waits for `ms`, or until the person touches something.
+    fn hold_on(&self, ms: u64) -> Result<(), String> {
+        match &self.person {
+            Some(person) => person.wait(Duration::from_millis(ms)),
+            None => {
+                pause(ms);
+                Ok(())
+            }
+        }
     }
 
     fn now(&self) -> u32 {
@@ -262,7 +307,7 @@ impl Input {
     }
 
     pub fn move_to(&mut self, [x, y]: [u32; 2]) -> Result<(), String> {
-        let [width, height] = SIZE;
+        let [width, height] = self.size;
         self.mouse.motion_absolute(self.now(), x, y, width, height);
         self.at = [x, y];
         self.mouse.frame();
@@ -346,15 +391,18 @@ impl Input {
     /// Presses keys for `ms`. A game that looks at the keys once a frame misses a shorter press
     /// than a frame.
     pub fn press(&mut self, held: &Held, ms: u64) -> Result<(), String> {
-        self.holding(held, |_| {
-            pause(ms);
-            Ok(())
-        })
+        self.holding(held, |input| input.hold_on(ms))
     }
 
     /// Types `text`, each key down for `ms`.
     pub fn type_text(&mut self, text: &str, ms: u64) -> Result<(), String> {
-        for c in text.chars() {
+        for (typed_so_far, c) in text.chars().enumerate() {
+            // Long text is typed in parts, for the person to be heard between them.
+            if typed_so_far % 40 == 39
+                && let Some(person) = &self.person
+            {
+                person.rest()?;
+            }
             let stroke = match typed(c) {
                 Some(stroke) => stroke,
                 None => Stroke {
@@ -424,6 +472,7 @@ impl Dispatch<WlRegistry, GlobalListContents> for Deaf {
 }
 
 delegate_noop!(Deaf: ignore WlSeat);
+delegate_noop!(Deaf: ignore WlOutput);
 delegate_noop!(Deaf: ignore ZwlrVirtualPointerManagerV1);
 delegate_noop!(Deaf: ignore ZwlrVirtualPointerV1);
 delegate_noop!(Deaf: ignore ZwpVirtualKeyboardManagerV1);

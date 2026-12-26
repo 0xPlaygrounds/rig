@@ -15066,6 +15066,7 @@ dependencies = [
  "rig-basics",
  "rig-bridge",
  "rig-core",
+ "rig-desktop",
  "rig-devlog",
  "rig-ecs",
  "rig-fold",
@@ -15076,7 +15077,6 @@ dependencies = [
  "rig-mcp-client",
  "rig-traffic",
  "rig-tui",
- "rig-virtual-desktop",
  "rig-watch",
  "serde_json",
 ]
@@ -15099,6 +15099,28 @@ dependencies = [
  "tokio",
  "tracing-subscriber",
  "trybuild",
+]
+
+[[package]]
+name = "rig-desktop"
+version = "0.48.0-rc.3"
+dependencies = [
+ "base64 0.23.1",
+ "bevy",
+ "bevy_ecs",
+ "bevy_tasks",
+ "png",
+ "rig-core",
+ "rig-harness",
+ "rig-harness-test-support",
+ "rig-tui",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-misc",
+ "wayland-protocols-wlr",
 ]
 
 [[package]]
@@ -15811,27 +15833,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "rig-virtual-desktop"
-version = "0.48.0-rc.3"
-dependencies = [
- "base64 0.23.1",
- "bevy",
- "bevy_ecs",
- "bevy_tasks",
- "png",
- "rig-core",
- "rig-harness",
- "rig-harness-test-support",
- "rig-tui",
- "schemars 1.2.1",
- "serde",
- "serde_json",
- "wayland-client",
- "wayland-protocols-misc",
- "wayland-protocols-wlr",
 ]
 
 [[package]]
