@@ -389,7 +389,6 @@ sqlx = { version = "0.9", default-features = false }
 # `surrealdb-core` their requirement accepts.
 surrealdb = "3.3.5"
 syn = "3"
-tempfile = "3"
 term_size = "0.3"
 testcontainers = "0.28.0"
 textwrap = "0.16"
