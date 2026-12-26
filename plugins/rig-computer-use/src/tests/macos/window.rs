@@ -1,6 +1,7 @@
 //! Rig's own window, as `examples/fox.rs --window` opens it, used as any other program's.
 
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
@@ -26,12 +27,13 @@ impl Rig {
     /// Opens it over what is in front, with the fox or without.
     fn open(work: &Work, with_fox: bool) -> Option<Self> {
         let told = work.scratch.join("told");
-        std::fs::remove_file(&told).ok();
+        fs::remove_file(&told).ok();
         let mut command = Command::new(example());
         command
             .arg("--window")
             .env("RIG_HOME", work.scratch.join("home"))
             .env("RIG_FOX_TOLD", &told)
+            .env("RIG_FOX_HOLDS", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
@@ -193,6 +195,63 @@ fn rigs_window_is_used_as_any_other() {
     work.ends();
 }
 
+/// Whether a file under `dir` that is named like this has `text`.
+fn kept(dir: &Path, named: &str, text: &str) -> bool {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                return kept(&path, named, text);
+            }
+            path.to_string_lossy().ends_with(named)
+                && fs::read_to_string(&path).is_ok_and(|kept| kept.contains(text))
+        })
+}
+
+/// In the middle of a turn: its session on disk holds how that ended, which is written last of all, and
+/// the draft.
+#[test]
+fn rigs_window_saves_its_session_as_it_ends() {
+    let Some(work) = Work::begin("saves") else {
+        return;
+    };
+    let sessions = work.scratch.join("home/sessions");
+    for how in ["Cmd+Q", "the Dock", "the red button"] {
+        fs::remove_dir_all(&sessions).ok();
+        let Some(rig) = Rig::open(&work, false) else {
+            return;
+        };
+        work.types("a task");
+        work.presses("Return");
+        until("the task on disk", || {
+            kept(&sessions, ".jsonl", "a task").then_some(())
+        });
+        work.types("a draft");
+        rig.holds("a draft");
+        assert!(!kept(&sessions, ".jsonl", "the run ended"));
+        quits(&work, &rig, how);
+        rig.ends(how);
+        let saved = [
+            kept(&sessions, ".jsonl", "the run ended"),
+            kept(&sessions, "", "a draft"),
+        ];
+        println!("saved by {how}: the turn's end and the draft: {saved:?}");
+        assert_eq!(saved, [true; 2], "{how}");
+    }
+    work.ends();
+}
+
+fn quits(work: &Work, rig: &Rig, how: &str) {
+    match how {
+        "Cmd+Q" => work.presses("cmd+q"),
+        "the Dock" => dock_quits(rig.child.id()),
+        _ => work.click(within(rig.frame(), 14.0, 14.0)),
+    }
+}
+
 /// Each many times, for what happens only at times.
 #[test]
 fn rigs_window_ends_as_rig_does() {
@@ -208,11 +267,7 @@ fn rigs_window_ends_as_rig_does() {
             if time == 0 {
                 work.types("a draft");
             }
-            match how {
-                "Cmd+Q" => work.presses("cmd+q"),
-                "the Dock" => dock_quits(rig.child.id()),
-                _ => work.click(within(rig.frame(), 14.0, 14.0)),
-            }
+            quits(&work, &rig, how);
             rig.ends(how);
         }
     }

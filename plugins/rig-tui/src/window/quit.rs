@@ -6,9 +6,10 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
-use bevy_app::OnAppExitSystems;
+use bevy_app::MainScheduleOrder;
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
+use bevy_ecs::schedule::ScheduleLabel;
 use bevy_ecs::system::NonSendMarker;
 use objc2::ffi::class_addMethod;
 use objc2::rc::Retained;
@@ -29,7 +30,14 @@ static WAKE: OnceLock<Wake> = OnceLock::new();
 #[derive(Resource)]
 struct Before(Retained<NSRunningApplication>);
 
+/// The very end of a frame, once the exit frame has saved the session too.
+#[derive(ScheduleLabel, Debug, Clone, PartialEq, Eq, Hash)]
+struct End;
+
 pub(super) fn add(app: &mut App) {
+    if let Some(mut order) = app.world_mut().get_resource_mut::<MainScheduleOrder>() {
+        order.labels.push(End.intern());
+    }
     if let Some(front) = NSWorkspace::sharedWorkspace().frontmostApplication() {
         app.insert_resource(Before(front));
     }
@@ -42,10 +50,7 @@ pub(super) fn add(app: &mut App) {
                 },
             ),
         )
-        .add_systems(
-            Last,
-            agree.after(OnAppExitSystems).run_if(on_message::<AppExit>),
-        );
+        .add_systems(End, agree.run_if(on_message::<AppExit>));
 }
 
 /// Has winit's delegate answer AppKit, which asks it for its methods as it is set.
@@ -86,8 +91,8 @@ extern "C-unwind" fn should_terminate(_: &AnyObject, _: Sel, _: *mut AnyObject) 
     2
 }
 
-/// Rig has ended all that is its own. It gives the front back, which macOS else gives to a program of its
-/// choice, and lets AppKit go on.
+/// Rig has ended and saved all that is its own. It gives the front back, which macOS else gives to a
+/// program of its choice, and lets AppKit go on, which may end the program at once.
 fn agree(before: Option<Res<Before>>, _: NonSendMarker) {
     let Some(first) = MainThreadMarker::new() else {
         return;

@@ -14,7 +14,8 @@ fn main() -> rig_harness::prelude::AppExit {
     use rig_harness::rig_ecs::spawn::spawn;
     use rig_harness::roster::{ORCHESTRATOR_ID, RosterPlugin};
     use rig_harness_test_support::{
-        Ended, ToolOutputs, calls, connect, first_agent, log_ended, log_tool_outputs, reply,
+        Ended, ToolOutputs, calls, connect, first_agent, hold_turn_calls, log_ended,
+        log_tool_outputs, reply,
     };
     use serde_json::json;
 
@@ -37,6 +38,12 @@ fn main() -> rig_harness::prelude::AppExit {
         rig_tui::TuiPlugin,
     ));
     app.add_plugins(rig_tui::WindowPlugin);
+    // Its first agent never has an answer, and each agent keeps its draft, as with agent 33's voice.
+    let holds = std::env::var_os("RIG_FOX_HOLDS").is_some();
+    if holds {
+        app.init_resource::<rig_tui::AgentPositions>()
+            .add_systems(AgentPass, hold_turn_calls.in_set(Stage::Gate));
+    }
     // Without her, to compare what she costs.
     if std::env::var_os("RIG_NO_FOX").is_none() {
         app.add_plugins(FoxPlugin);
@@ -51,6 +58,12 @@ fn main() -> rig_harness::prelude::AppExit {
                 return;
             }
             *made = true;
+            if holds
+                && let (Some(agent), Some(model)) =
+                    (first_agent(world), connect(&Model::text("Never said.")))
+            {
+                world.entity_mut(agent).insert(model);
+            }
             let spec = AgentSpec {
                 name: "orchestrator".into(),
                 id: Some(ORCHESTRATOR_ID.clone()),
