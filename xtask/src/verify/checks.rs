@@ -65,12 +65,24 @@ pub(crate) const CORPUS_PACKAGES: &str = "corpus-*";
 /// build together, such as `sqlite,memory`. A crate that merges several
 /// optional parts belongs here: with no default features, publishing it
 /// compiles none of them.
-pub(crate) const EACH_FEATURE: &[(&str, &[&str])] = &[("rig-http", &[])];
+pub(crate) const EACH_FEATURE: &[(&str, &[&str])] = &[
+    ("rig-http", &[]),
+    (
+        "rig-plugins",
+        &["acp,mcp-client", "bridge,hidden-desktop-wayland"],
+    ),
+];
 pub(crate) fn harness_clippy(packages: &[&str]) -> [Step; 2] {
     let step = |mode| {
         let mut args = vec!["clippy", "--locked", mode];
         for package in packages.iter().copied().chain([CORPUS_PACKAGES]) {
             args.extend(["-p", package]);
+        }
+        if mode == "--all-targets" && packages.contains(&"rig-plugins") {
+            args.extend([
+                "--features",
+                "rig-plugins/acp,rig-plugins/bridge,rig-plugins/devlog,rig-plugins/fold,rig-plugins/hidden-desktop-wayland,rig-plugins/inspect,rig-plugins/linear,rig-plugins/mcp-client,rig-plugins/traffic,rig-plugins/watch",
+            ]);
         }
         args.extend(["--", "-D", "warnings"]);
         cargo(&args)
@@ -713,19 +725,31 @@ pub(super) fn all() -> Vec<Check> {
             ]),
         ],
     ));
-    for (package, message) in [
-        ("rig-rmcp", "the `rmcp` feature is native-only"),
-        ("rig-webrtc", "rig-webrtc is a native WebRTC edge"),
-        ("vad_marks", "vad_marks uses the native ONNX runtime"),
+    for (package, features, message) in [
+        ("rig-rmcp", "", "the `rmcp` feature is native-only"),
+        ("rig-webrtc", "", "rig-webrtc is a native WebRTC edge"),
+        ("vad_marks", "", "vad_marks uses the native ONNX runtime"),
         (
-            "rig-acp",
+            "rig-plugins",
+            "acp",
             "rig-acp runs sessions as processes: it needs a native target",
         ),
+        (
+            "rig-plugins",
+            "bridge",
+            "rig-bridge runs other agents' programs: it needs a native target",
+        ),
     ] {
-        checks.push(check(
-            &format!("native-only-{package}"),
-            vec![Step::new("@native-only", &[package, message])],
-        ));
+        let id = if features.is_empty() {
+            format!("native-only-{package}")
+        } else {
+            format!("native-only-{package}-{features}")
+        };
+        let mut args = vec![package, message];
+        if !features.is_empty() {
+            args.push(features);
+        }
+        checks.push(check(&id, vec![Step::new("@native-only", &args)]));
     }
     checks
 }

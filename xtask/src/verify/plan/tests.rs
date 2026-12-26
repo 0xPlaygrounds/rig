@@ -539,7 +539,7 @@ fn a_facade_or_cassette_test_run_is_split_in_three_shards() {
     assert_eq!(Shards::of(&tests_of("rig-cassette")), Shards::Three);
     assert_eq!(Shards::of(&full(&checks::all())), Shards::Three);
     assert_eq!(Shards::of(&BTreeMap::new()), Shards::One);
-    let plugin = planned(&["plugins/rig-linear/src/lib.rs"]);
+    let plugin = planned(&["plugins/rig-plugins/src/linear.rs"]);
     assert!(plugin.contains_key("tests"), "{plugin:?}");
     assert_eq!(Shards::of(&plugin), Shards::One);
     assert_eq!(Shards::Three.names(), ["1/3", "2/3", "3/3"]);
@@ -551,5 +551,76 @@ fn a_facade_or_cassette_test_run_is_split_in_three_shards() {
     assert_eq!(
         serde_json::to_string(Shards::One.names()).ok().as_deref(),
         Some(r#"["1/1"]"#)
+    );
+}
+
+#[test]
+fn merged_rig_plugins_narrows_by_module_and_fails_closed_on_shared_files() {
+    let linear = planned(&["plugins/rig-plugins/src/linear/api.rs"]);
+    assert_eq!(
+        packages(&linear, "tests").get("rig-plugins"),
+        Some(&Features::Default(BTreeSet::from(["linear".to_owned()])))
+    );
+    assert!(linear.contains_key("guard-each-feature"), "{linear:?}");
+    assert!(
+        !linear.contains_key("native-only-rig-plugins-acp"),
+        "{linear:?}"
+    );
+    assert!(
+        !linear.contains_key("native-only-rig-plugins-bridge"),
+        "{linear:?}"
+    );
+
+    // Shared `McpCorePlugin` pulls `acp` and its wasm native-only check.
+    let mcp = planned(&["plugins/rig-plugins/src/mcp_client/config.rs"]);
+    assert_eq!(
+        packages(&mcp, "tests").get("rig-plugins"),
+        Some(&Features::Default(BTreeSet::from([
+            "acp".to_owned(),
+            "mcp-client".to_owned(),
+        ])))
+    );
+    assert!(mcp.contains_key("native-only-rig-plugins-acp"), "{mcp:?}");
+
+    // Joint bridge + wayland test pulls both features.
+    let wayland = planned(&["plugins/rig-plugins/src/hidden_desktop_wayland/plugin.rs"]);
+    assert_eq!(
+        packages(&wayland, "tests").get("rig-plugins"),
+        Some(&Features::Default(BTreeSet::from([
+            "bridge".to_owned(),
+            "hidden-desktop-wayland".to_owned(),
+        ])))
+    );
+    assert!(
+        wayland.contains_key("native-only-rig-plugins-bridge"),
+        "{wayland:?}"
+    );
+
+    // Shared root source or manifest fails closed to all features.
+    for shared_file in [
+        "plugins/rig-plugins/src/lib.rs",
+        "plugins/rig-plugins/Cargo.toml",
+    ] {
+        let plan = planned(&[shared_file]);
+        assert_eq!(
+            packages(&plan, "tests").get("rig-plugins"),
+            Some(&Features::All),
+            "{shared_file}"
+        );
+        assert!(
+            plan.contains_key("native-only-rig-plugins-acp"),
+            "{shared_file}"
+        );
+        assert!(
+            plan.contains_key("native-only-rig-plugins-bridge"),
+            "{shared_file}"
+        );
+    }
+
+    // An upstream rig-core change still tests rig-plugins with all features.
+    let core = planned(&["crates/rig-core/src/lib.rs"]);
+    assert_eq!(
+        packages(&core, "tests").get("rig-plugins"),
+        Some(&Features::All)
     );
 }

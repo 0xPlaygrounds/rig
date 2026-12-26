@@ -231,35 +231,35 @@ impl Graph {
         state.enabled
     }
 
-    /// Every package whose own code (all features, no tests) compiles one of
-    /// `changed`: the packages a change can break.
-    pub(super) fn dependents(&self, changed: &BTreeSet<usize>) -> BTreeSet<usize> {
-        (0..self.packages.len())
-            .filter(|&p| {
-                self.resolve(p, &Features::All, false)
-                    .keys()
-                    .any(|live| changed.contains(live))
-            })
-            .collect()
+    /// Whether `resolved` compiles any package in `changed` under an affected
+    /// feature set.
+    pub(super) fn hits(
+        resolved: &BTreeMap<usize, BTreeSet<String>>,
+        changed: &BTreeMap<usize, Features>,
+    ) -> bool {
+        resolved.iter().any(|(p, live)| match changed.get(p) {
+            None => false,
+            Some(Features::All) => true,
+            Some(Features::Default(narrow)) => !live.is_disjoint(narrow),
+        })
     }
 
-    /// How `package`'s tests must run to observe `changed`, given the
-    /// packages that depend on it (`dependents`): every feature when it is
-    /// itself changed; else its default features plus each feature that
-    /// brings in a dependent or adds features to a changed package; `None`
-    /// when no feature lets its tests observe the change.
+    /// How `package`'s tests must run to observe `changed`: the affected
+    /// features when `package` is itself changed; else its default features
+    /// plus each feature that brings in a changed or affected package, or adds
+    /// an affected feature to a changed package; `None` when no feature lets
+    /// its tests observe the change.
     pub(super) fn observing(
         &self,
         package: usize,
-        changed: &BTreeSet<usize>,
-        dependents: &BTreeSet<usize>,
+        changed: &BTreeMap<usize, Features>,
     ) -> Option<Features> {
-        if changed.contains(&package) {
-            return Some(Features::All);
+        if let Some(features) = changed.get(&package) {
+            return Some(features.clone());
         }
         let none = BTreeSet::new();
         let base = self.resolve(package, &Features::Default(none), true);
-        let sees_base = base.keys().any(|p| changed.contains(p));
+        let sees_base = Self::hits(&base, changed);
         let mut extra = BTreeSet::new();
         for f in self.packages.get(package)?.feature_names() {
             let with = self.resolve(
@@ -267,9 +267,22 @@ impl Graph {
                 &Features::Default(BTreeSet::from([f.to_owned()])),
                 true,
             );
-            let observes = with.iter().any(|(p, features)| match base.get(p) {
-                None => dependents.contains(p),
-                Some(before) => changed.contains(p) && features != before,
+            let observes = with.iter().any(|(q, q_features)| match changed.get(q) {
+                Some(Features::All) => match base.get(q) {
+                    None => true,
+                    Some(before) => q_features != before,
+                },
+                Some(Features::Default(narrow)) => match base.get(q) {
+                    None => !q_features.is_disjoint(narrow),
+                    Some(before) => q_features.difference(before).any(|f| narrow.contains(f)),
+                },
+                None => match base.get(q) {
+                    None => Self::hits(
+                        &self.resolve(*q, &Features::Default(q_features.clone()), false),
+                        changed,
+                    ),
+                    Some(_) => false,
+                },
             });
             if observes {
                 extra.insert(f.to_owned());

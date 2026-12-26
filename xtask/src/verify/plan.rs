@@ -177,15 +177,24 @@ fn builds(id: &str) -> Option<Vec<(String, Features)>> {
         "guard-macro-hygiene" => with(&["rig-core"], &default),
         "guard-dependency-rename" => with(&["rig-derive"], &default),
         _ => {
-            let package = id
-                .strip_prefix("wasm-")
-                .or_else(|| id.strip_prefix("native-only-"))?;
-            let features = if ["rig-core", "rig-http"].contains(&package) {
-                all
+            if let Some(rest) = id.strip_prefix("native-only-") {
+                if let Some(feature) = rest.strip_prefix("rig-plugins-") {
+                    vec![(
+                        "rig-plugins".to_owned(),
+                        Features::Default(BTreeSet::from([feature.to_owned()])),
+                    )]
+                } else {
+                    vec![(rest.to_owned(), default)]
+                }
             } else {
-                default
-            };
-            vec![(package.to_owned(), features)]
+                let package = id.strip_prefix("wasm-")?;
+                let features = if ["rig-core", "rig-http"].contains(&package) {
+                    all
+                } else {
+                    default
+                };
+                vec![(package.to_owned(), features)]
+            }
         }
     })
 }
@@ -249,6 +258,7 @@ pub(crate) fn plan(
     }
     let reads = graph.reads(root, files);
     let mut changed = BTreeSet::new();
+    let mut unnarrowable = BTreeSet::new();
     let mut readers = BTreeSet::new();
     let mut manifests = false;
     let lock_changed = paths.contains("Cargo.lock");
@@ -271,6 +281,7 @@ pub(crate) fn plan(
             }
         }
     }
+    unnarrowable.extend(changed.iter().copied());
     let mut fixture = false;
     for path in paths {
         if matches!(path.as_str(), "Cargo.lock" | "Cargo.toml") || inert(path) {
@@ -282,6 +293,7 @@ pub(crate) fn plan(
         {
             if read.embedded {
                 changed.insert(read.package);
+                unnarrowable.insert(read.package);
             } else {
                 readers.insert(read.package);
             }
@@ -304,17 +316,31 @@ pub(crate) fn plan(
         };
         changed.insert(owner);
     }
-    let dependents = graph.dependents(&changed);
+    let changed_features: BTreeMap<usize, Features> = changed
+        .iter()
+        .map(|&p| {
+            let features =
+                narrow_merged_features(root, graph, paths, p, &changed, &readers, &unnarrowable);
+            (p, features)
+        })
+        .collect();
     let mut tests = BTreeMap::new();
     for p in 0..graph.packages.len() {
         let features = if readers.contains(&p) {
             Some(Features::All)
         } else {
             // A feature of a merged crate need bring in no workspace
-            // package, so `observing` cannot tell which ones see the change.
-            graph.observing(p, &changed, &dependents).map(|features| {
+            // package, so `observing` cannot tell which ones see an upstream
+            // change: fall back to all features when an upstream changed, but
+            // keep safe path-narrowed features when only the crate's own
+            // isolated module files changed.
+            graph.observing(p, &changed_features).map(|features| {
                 let merged = EACH_FEATURE.iter().any(|(name, _)| *name == graph.name(p));
-                if merged { Features::All } else { features }
+                if merged && !changed_features.contains_key(&p) {
+                    Features::All
+                } else {
+                    features
+                }
             })
         };
         if let Some(features) = features {
@@ -328,7 +354,10 @@ pub(crate) fn plan(
         name(&changed),
         name(&readers)
     ));
-    let touched: BTreeSet<usize> = changed.union(&readers).copied().collect();
+    let mut touched_features = changed_features.clone();
+    for &reader in &readers {
+        touched_features.insert(reader, Features::All);
+    }
     let mut out = BTreeMap::new();
     for check in all {
         let id = check.id.as_str();
@@ -359,18 +388,105 @@ pub(crate) fn plan(
             continue;
         };
         let hit = builds.iter().any(|(package, features)| {
-            graph.index(package).is_some_and(|p| {
-                graph
-                    .resolve(p, features, true)
-                    .keys()
-                    .any(|live| touched.contains(live))
-            })
+            graph
+                .index(package)
+                .is_some_and(|p| Graph::hits(&graph.resolve(p, features, true), &touched_features))
         });
         if hit {
             out.insert(id.to_owned(), Scope::Full);
         }
     }
     Ok((out, why))
+}
+
+/// Conservatively narrows a changed merged crate (`EACH_FEATURE`) to only the
+/// features whose own module files changed. Any manifest, lockfile, shared
+/// source (`src/lib.rs`), reader, upstream dependency or unrecognized path
+/// fails closed to [`Features::All`].
+fn narrow_merged_features(
+    root: &Path,
+    graph: &Graph,
+    paths: &BTreeSet<String>,
+    package_index: usize,
+    changed: &BTreeSet<usize>,
+    readers: &BTreeSet<usize>,
+    unnarrowable: &BTreeSet<usize>,
+) -> Features {
+    let Some(package) = graph.packages.get(package_index) else {
+        return Features::All;
+    };
+    let merged = EACH_FEATURE
+        .iter()
+        .any(|(name, _)| *name == package.name.as_str());
+    if !merged || unnarrowable.contains(&package_index) || readers.contains(&package_index) {
+        return Features::All;
+    }
+    if graph
+        .resolve(package_index, &Features::All, true)
+        .keys()
+        .any(|&dep| dep != package_index && changed.contains(&dep))
+    {
+        return Features::All;
+    }
+    let Ok(pkg_rel) = package.dir.strip_prefix(root) else {
+        return Features::All;
+    };
+    let mut selected = BTreeSet::new();
+    let mut matched_any = false;
+    for path in paths {
+        if matches!(path.as_str(), "Cargo.lock" | "Cargo.toml") || inert(path) {
+            continue;
+        }
+        if graph.owner(root, path) != Some(package_index) {
+            continue;
+        }
+        matched_any = true;
+        let Ok(rel) = Path::new(path).strip_prefix(pkg_rel) else {
+            return Features::All;
+        };
+        let Some(rel) = rel.to_str() else {
+            return Features::All;
+        };
+        let Some(features) = merged_path_features(package, rel) else {
+            return Features::All;
+        };
+        selected.extend(features);
+    }
+    if matched_any && !selected.is_empty() {
+        Features::Default(selected)
+    } else {
+        Features::All
+    }
+}
+
+/// Maps a package-relative path of a merged crate to the feature(s) that
+/// compile it; `None` fails closed to all features.
+fn merged_path_features(package: &super::graph::Package, rel: &str) -> Option<Vec<String>> {
+    if package.name == "rig-plugins" && rel.starts_with("protocols/") {
+        return Some(vec![
+            "hidden-desktop-wayland".to_owned(),
+            "bridge".to_owned(),
+        ]);
+    }
+    let after_src = rel.strip_prefix("src/")?;
+    if after_src == "lib.rs" {
+        return None;
+    }
+    let head = after_src.split('/').next()?;
+    let module = head.strip_suffix(".rs").unwrap_or(head);
+    let feature = module.replace('_', "-");
+    if !package.feature_names().any(|f| f == feature) {
+        return None;
+    }
+    let mut features = vec![feature.clone()];
+    if package.name == "rig-plugins" {
+        if feature == "mcp-client" {
+            features.push("acp".to_owned());
+        } else if feature == "hidden-desktop-wayland" {
+            features.push("bridge".to_owned());
+        }
+    }
+    Some(features)
 }
 
 /// The packages a scoped check runs over, from the observing test set (in

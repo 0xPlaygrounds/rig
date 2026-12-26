@@ -60,13 +60,12 @@ fn graph() -> Graph {
 
 fn observers(changed: &[&str]) -> BTreeMap<String, Features> {
     let g = graph();
-    let changed: BTreeSet<usize> = changed.iter().map(|n| g.index(n).unwrap()).collect();
-    let dependents = g.dependents(&changed);
+    let changed: BTreeMap<usize, Features> = changed
+        .iter()
+        .map(|n| (g.index(n).unwrap(), Features::All))
+        .collect();
     (0..g.packages.len())
-        .filter_map(|p| {
-            g.observing(p, &changed, &dependents)
-                .map(|f| (g.name(p).to_owned(), f))
-        })
+        .filter_map(|p| g.observing(p, &changed).map(|f| (g.name(p).to_owned(), f)))
         .collect()
 }
 
