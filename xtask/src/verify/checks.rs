@@ -83,6 +83,10 @@ pub(crate) const EACH_FEATURE: &[(&str, &[&str])] = &[
         ],
     ),
 ];
+/// The voice plugin's manifest: a workspace of its own, built as a plugin
+/// copied out of the checkout is, so no workspace command reaches it.
+const VOICE: &str = "plugins/rig-voice/Cargo.toml";
+
 fn guard_step(package: &str, module: &str) -> Step {
     let filter = format!("test(/^{module}/)");
     cargo(&[
@@ -116,7 +120,13 @@ fn check(id: &str, steps: Vec<Step>) -> Check {
 }
 pub(super) fn all() -> Vec<Check> {
     let mut checks = vec![
-        check("fmt", vec![cargo(&["fmt", "--all", "--", "--check"])]),
+        check(
+            "fmt",
+            vec![
+                cargo(&["fmt", "--all", "--", "--check"]),
+                cargo(&["fmt", "--manifest-path", VOICE, "--", "--check"]),
+            ],
+        ),
         check(
             "source-guards",
             vec![
@@ -436,6 +446,25 @@ pub(super) fn all() -> Vec<Check> {
                 ]),
             ],
         ),
+        // Clippy's defaults and `plugins/clippy.toml`, not the workspace lints.
+        // The examples need a sound device or a key: they compile here and
+        // run nowhere in CI.
+        check("guard-voice", {
+            let voice = |head: &[&str], tail: &[&str]| {
+                let mut args = head.to_vec();
+                args.extend(["--manifest-path", VOICE, "--target-dir", "target/voice"]);
+                args.extend(tail);
+                cargo(&args)
+            };
+            vec![
+                Step::new("@copy", &["Cargo.lock", "plugins/rig-voice/Cargo.lock"]),
+                voice(&["clippy"], &["--all-targets", "--", "-D", "warnings"]),
+                voice(
+                    &["nextest", "run"],
+                    &["--retries", "2", "--no-tests", "fail"],
+                ),
+            ]
+        }),
         guard(
             "guard-middleware-features",
             "rig-reqwest",

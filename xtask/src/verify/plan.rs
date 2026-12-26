@@ -7,9 +7,9 @@
 //! check runs when a package it builds compiles a changed one. A shared input
 //! (toolchain, Cargo or nextest configuration, xtask, CI, scripts) or a path
 //! no rule knows runs every check in full. The root manifest is compared by
-//! table; test-support members use normal ownership, and the standalone
-//! arbitrary-precision fixture selects its compile guard (and, for its
-//! manifest, the manifest checks).
+//! table; test-support members use normal ownership, and a crate that is a
+//! workspace of its own ([`STANDALONE`]) selects the check that builds it
+//! (and, for its manifest, the manifest checks).
 use super::{
     Error,
     checks::{Check, EACH_FEATURE},
@@ -66,6 +66,15 @@ pub(crate) const STORES: [&str; 7] = [
     "rig-sqlite",
     "rig-surrealdb",
     "rig-vector-stores",
+];
+
+/// The crates outside the workspace, each with the check that builds it.
+const STANDALONE: [(&str, &str); 2] = [
+    (
+        "test-support/rig-arbitrary-precision/",
+        "guard-arbitrary-precision",
+    ),
+    ("plugins/rig-voice/", "guard-voice"),
 ];
 
 /// Only a change confined to one store module can narrow the merged
@@ -199,6 +208,16 @@ fn builds(id: &str) -> Option<Vec<(String, Option<Features>)>> {
             &["rig-core", "rig-memory", "rig-cassette", "rig-typesafeai"],
             &default,
         ),
+        "guard-voice" => with(
+            &[
+                "rig-harness",
+                "rig-tui",
+                "rig-http",
+                "rig-workspaces",
+                "rig-harness-test-support",
+            ],
+            &default,
+        ),
         "guard-each-feature" => {
             let packages: Vec<&str> = EACH_FEATURE.iter().map(|(package, _)| *package).collect();
             with(&packages, &all)
@@ -302,7 +321,7 @@ pub(crate) fn plan(
             }
         }
     }
-    let mut fixture = false;
+    let mut standalone = BTreeSet::new();
     for path in paths {
         if matches!(path.as_str(), "Cargo.lock" | "Cargo.toml") || inert(path) {
             continue;
@@ -326,8 +345,8 @@ pub(crate) fn plan(
         });
         manifests |= path.ends_with("/Cargo.toml");
         let Some(owner) = owner else {
-            if path.starts_with("test-support/rig-arbitrary-precision/") {
-                fixture = true;
+            if let Some((_, check)) = STANDALONE.iter().find(|(dir, _)| path.starts_with(dir)) {
+                standalone.insert(*check);
                 continue;
             }
             why.push(format!("{path} belongs to no package: every check in full"));
@@ -377,7 +396,7 @@ pub(crate) fn plan(
         }
         if (manifests && manifest_check(id))
             || (lock_changed && id == "dependency-floors")
-            || (fixture && id == "guard-arbitrary-precision")
+            || standalone.contains(id)
         {
             out.insert(id.to_owned(), Scope::Full);
             continue;

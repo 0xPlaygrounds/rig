@@ -6,7 +6,8 @@ model; the model operates rig with a few general tools and speaks its answers.
 
 **Status: working prototype, in development.** It is not yet a member of the
 rig workspace: it builds as a user plugin, outside the workspace lints and
-lockfile.
+lockfile. CI formats, lints and tests it on its own (`cargo xtask verify
+--check guard-voice`).
 
 ## Use
 
