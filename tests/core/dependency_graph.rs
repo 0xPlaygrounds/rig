@@ -102,6 +102,12 @@ const GRAPHS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "rig",
+        "--no-default-features --features vectorize,rustls",
+        "native-tls rig-reqwest qdrant-client mongodb neo4rs aws-sdk-s3vectors scylla",
+        "rig-stores reqwest rustls",
+    ),
+    (
+        "rig",
         "--no-default-features --features vectorize,native-tls",
         "rustls rig-reqwest qdrant-client mongodb neo4rs aws-sdk-s3vectors scylla",
         "rig-stores reqwest native-tls",

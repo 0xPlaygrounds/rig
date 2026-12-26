@@ -256,15 +256,32 @@ fn internal(root: &Path, target: &Path, step: &Step) -> Result<(), Error> {
     }
 }
 /// A successful build does not catch a sibling feature leaking a driver.
-fn plugin_dependencies(root: &Path, package: &str, features: &str) -> Result<(), Error> {
-    let forbidden: &[&str] = match (package, features) {
-        ("rig-plugins" | "rig-workflow", "") => &["rig-harness"],
-        ("rig-plugins", "traffic") => &["rig-tui", "bevy_remote"],
-        ("rig-plugins", "fold") => &["rig-cassette", "bevy_remote"],
-        ("rig-plugins", "watch") => &["rig-cassette", "rig-tui", "bevy_remote"],
-        ("rig-plugins", "inspect") => &["rig-cassette", "rig-tui"],
-        ("rig-workflow", "devlog") => &["axum", "hmac"],
-        ("rig-mcp-client", "") => &["agent-client-protocol", "rig-basics"],
+fn isolated_dependencies(root: &Path, package: &str, features: &str) -> Result<(), Error> {
+    let owners: &[(&str, &[&str])] = match package {
+        "rig-plugins" => &[
+            ("rig-harness", &["fold", "watch", "inspect", "traffic"]),
+            ("rig-tui", &["fold"]),
+            ("rig-cassette", &["traffic"]),
+            ("bevy_remote", &["inspect"]),
+        ],
+        "rig-workflow" => &[
+            ("rig-harness", &["devlog", "linear"]),
+            ("axum", &["linear"]),
+            ("hmac", &["linear"]),
+        ],
+        "rig-mcp-client" => &[
+            ("agent-client-protocol", &["acp"]),
+            ("rig-basics", &["acp"]),
+        ],
+        "rig-stores" => &[
+            ("mongodb", &["mongodb"]),
+            ("neo4rs", &["neo4j"]),
+            ("qdrant-client", &["qdrant"]),
+            ("aws-sdk-s3vectors", &["s3vectors"]),
+            ("scylla", &["scylladb"]),
+            ("reqwest", &["helixdb", "milvus", "vectorize"]),
+            ("rig-reqwest", &["milvus"]),
+        ],
         _ => return Ok(()),
     };
     let mut args = vec![
@@ -282,14 +299,18 @@ fn plugin_dependencies(root: &Path, package: &str, features: &str) -> Result<(),
         args.extend(["--features", features]);
     }
     let tree = output(root, "cargo", &args)?;
-    if let Some(dep) = tree
-        .lines()
-        .filter_map(|l| l.split_whitespace().next())
-        .find(|name| forbidden.contains(name))
-    {
-        return Err(invalid(format!(
-            "{package} [{features}] must not enable {dep}"
-        )));
+    for &(driver, allowed) in owners {
+        if !features
+            .split(',')
+            .any(|feature| allowed.contains(&feature))
+            && tree
+                .lines()
+                .any(|line| line.split_whitespace().next() == Some(driver))
+        {
+            return Err(invalid(format!(
+                "{package} [{features}] must not enable {driver}"
+            )));
+        }
     }
     Ok(())
 }
@@ -323,7 +344,7 @@ fn each_feature(root: &Path, target: &Path, package: &str, sets: &[String]) -> R
         );
         if !passed {
             failed.push(format!("[{features}]"));
-        } else if let Err(error) = plugin_dependencies(root, package, features) {
+        } else if let Err(error) = isolated_dependencies(root, package, features) {
             failed.push(error.to_string());
         }
     }
