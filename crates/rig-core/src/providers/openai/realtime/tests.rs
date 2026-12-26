@@ -2154,16 +2154,35 @@ fn a_turn_the_provider_refused_to_answer_is_asked_for_again_when_its_reply_ends(
         bench.assert_kinds(1, &turn);
         bench
     };
-    for end in ["ok:a", "done:a:failed"] {
-        let mut bench = refused();
-        bench.feed(end);
-        bench.assert_kinds(3, &again);
-        // What waits for the answer to them does not stand before it.
-        bench.feed("created:b");
-        bench.assert_kinds(4, &[]);
-        bench.feed("ok:b");
-        bench.assert_kinds(4, &result);
-    }
+    let mut bench = refused();
+    bench.feed("done:a:failed");
+    bench.assert_kinds(3, &again);
+    // What waits for the answer to them does not stand before it.
+    bench.feed("created:b");
+    bench.assert_kinds(4, &[]);
+    bench.feed("ok:b");
+    bench.assert_kinds(4, &result);
+
+    // One request answers them and the results of the reply that was in the way.
+    let mut bench = refused();
+    bench.feed("call:a:c2 ok:a");
+    bench.assert_kinds(3, &[]);
+    bench.answer(1, "c2");
+    let both = [
+        "conversation.item.create",
+        "conversation.item.create",
+        "response.create",
+    ];
+    bench.assert_kinds(3, &both);
+    bench.feed("created:b ok:b");
+    bench.assert_kinds(6, &[]);
+
+    // They do not wait for a slow tool.
+    let mut bench = refused();
+    bench.feed("call:a:c2 ok:a");
+    bench.clock.advance(Duration::from_secs(5));
+    let _turned = bench.turn();
+    bench.assert_kinds(3, &result);
 
     // They speak on: the end of that turn asks for the answer.
     let mut bench = refused();

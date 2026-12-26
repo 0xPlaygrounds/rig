@@ -227,6 +227,8 @@ struct RealtimePeer<const PRESSED: bool> {
     ended: bool,
     /// The client knows that a request was refused, and of no response since.
     refused: bool,
+    /// The calls of the latest response the client knows of.
+    made: Vec<String>,
     /// Sound has gone out for the current response.
     sounded: bool,
     /// An un-sounded reply interrupted before audio went out, to answer once quiet.
@@ -398,6 +400,10 @@ impl<const PRESSED: bool> Peer for RealtimePeer<PRESSED> {
             "input_audio_buffer.speech_stopped" => *turn = Turn::Asked(now),
             "response.created" => {
                 (self.generates, self.refused, *turn) = (true, false, Turn::Free);
+                self.made.clear();
+            }
+            "response.function_call_arguments.done" => {
+                self.made.push(text(event, "/call_id").to_owned());
             }
             "response.done" => self.generates = false,
             "error" => self.refused |= text(event, "/error/code") == ACTIVE,
@@ -411,8 +417,14 @@ impl<const PRESSED: bool> Peer for RealtimePeer<PRESSED> {
         let result = is(frame, "conversation.item.create");
         let ended = std::mem::replace(&mut self.ended, is(frame, "input_audio_buffer.commit"));
         let create = is(frame, "response.create") && !ended;
-        // Nobody but the client asks for the answer to a turn it ended.
-        let again = PRESSED && create && self.refused && matches!(self.common.turn, Turn::Asked(_));
+        // Nobody but the client asks for the answer to a turn it ended. It may answer the
+        // calls of the response that was in the way with the same request.
+        let told = self
+            .made
+            .iter()
+            .any(|call| call == text(frame, "/item/call_id"));
+        let asked = matches!(self.common.turn, Turn::Asked(_));
+        let again = PRESSED && (create || told) && self.refused && asked;
         let swallowed = self.common.turn.swallows(self.common.now) && !again;
         if (result || create) && (self.generates || swallowed) {
             let what = if result {

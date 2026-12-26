@@ -413,6 +413,9 @@ pub struct Realtime<W = LiveSocket> {
     /// The provider refused to begin a reply during one of its own: it is to be asked
     /// again. A response that begins before that answers what it was for.
     owes: bool,
+    /// The reply during which the provider refused to answer the person, where it completed
+    /// with calls: their results go before the answer is asked for again.
+    refused_in: Option<u64>,
     /// What the person wrote and the provider was not told yet, with the ids it goes
     /// under.
     written: Vec<(Option<String>, String)>,
@@ -530,6 +533,7 @@ impl<W: LiveWire> Realtime<W> {
             truncations: BTreeMap::new(),
             generating: None,
             owes: false,
+            refused_in: None,
             written: Vec::new(),
             asked: false,
             reply_timeout: None,
@@ -901,16 +905,22 @@ impl<W: LiveWire> Realtime<W> {
     /// person none: what comes during another stands before what that one says, and the
     /// model then takes it as dealt with. A reply to a result is asked for once none of
     /// its reply's calls is left. The answer to a turn the app ended is asked for again
-    /// where the provider refused it: it does not wait for itself.
+    /// where the provider refused it: it does not wait for itself, but for the results of
+    /// the reply that was in the way.
     fn answer(&mut self, out: &mut Tx<W, LiveEvent>) -> Result<(), ProviderError> {
         // It would refuse a second request too.
         if self.generating.is_some() || self.asked {
             return Ok(());
         }
         if self.floor.is_free() {
-            self.give(out)?;
+            self.give(None, out)?;
         } else if !(self.manual && self.floor.is_asked()) {
             return Ok(());
+        } else if let Some(reply) = self.refused_in {
+            if self.replies.awaits(reply) {
+                return Ok(());
+            }
+            self.give(Some(reply), out)?;
         }
         if std::mem::take(&mut self.owes) {
             send(out, signal("response.create"))?;
@@ -919,9 +929,12 @@ impl<W: LiveWire> Realtime<W> {
         Ok(())
     }
 
-    /// Put in the conversation what waited for the provider and the person.
-    fn give(&mut self, out: &mut Tx<W, LiveEvent>) -> Result<(), ProviderError> {
-        for (reply, call, output) in self.replies.due(Reply::has_ended) {
+    /// Put in the conversation what waited for the provider and the person, or the results
+    /// of one reply `only`.
+    fn give(&mut self, only: Option<u64>, out: &mut Tx<W, LiveEvent>) -> Result<(), ProviderError> {
+        let mut due = self.replies.due(Reply::has_ended);
+        due.retain(|(reply, ..)| only.is_none_or(|only| only == *reply));
+        for (reply, call, output) in due {
             let of = |(_, asked): &(_, &Option<String>)| asked.as_deref() == Some(&*call);
             let command = self.item_errors.pending().rev().find(of);
             let event_id = command.map(|(command, _)| format!("{}-{command}", self.ids.prefix()));
@@ -930,6 +943,9 @@ impl<W: LiveWire> Realtime<W> {
             send(out, ConversationCreate { event_id, item })?;
             self.replies.queued(&call, out)?;
             self.owes |= !self.replies.has_waiting_calls(reply);
+        }
+        if only.is_some() {
+            return Ok(());
         }
         for (event_id, said) in self.written.drain(..) {
             let (event_id, item) = (event_id.as_deref(), ResponseItem::user(said));
@@ -1324,7 +1340,7 @@ impl<W: LiveWire> Realtime<W> {
                     return Ok(ControlFlow::Continue(()));
                 };
                 (self.generating, self.asked) = (Some(response.id.as_str().to_owned()), false);
-                self.owes = false;
+                (self.owes, self.refused_in) = (false, None);
                 self.floor.answers();
                 let text_only = self.text_mode(response.output_modalities.as_ref());
                 if self.replies.of(response.id.as_str()).is_none() {
@@ -1452,6 +1468,10 @@ impl<W: LiveWire> Realtime<W> {
                             out.emit(called)?;
                         }
                     }
+                }
+                let completed = status == ReplyStatus::Completed;
+                if self.owes && completed && self.replies.has_waiting_calls(reply) {
+                    self.refused_in = Some(reply);
                 }
                 // What the provider still plays of it is the reply's: it ends when that stops.
                 match &mut self.playing {

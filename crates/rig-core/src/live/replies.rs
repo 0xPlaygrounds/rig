@@ -513,6 +513,12 @@ impl Replies {
             .any(|kept| kept.number == reply && kept.pending().next().is_some())
     }
 
+    /// Whether `reply` goes on, or made a call whose result this side has not given.
+    pub(crate) fn awaits(&self, reply: u64) -> bool {
+        let awaits = |kept: &Reply| kept.number == reply && (!kept.ended || kept.awaits());
+        self.kept.iter().any(awaits)
+    }
+
     /// A provider interruption applies to the whole reply as received so far.
     pub(crate) fn interrupt<W: LiveWire, E>(
         &mut self,
