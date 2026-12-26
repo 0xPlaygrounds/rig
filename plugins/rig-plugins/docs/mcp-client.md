@@ -137,7 +137,7 @@ the approval plugin's `/mcp-approve`.
 ## Servers a client names
 
 A front for a client of rig's, such as `rig acp` for an editor
-([rig-acp](https://github.com/0xPlaygrounds/rig/tree/main/plugins/rig-acp)), hands rig the MCP servers the client names for the
+([rig-acp](acp.md)), hands rig the MCP servers the client names for the
 session, in code:
 
 ```rust

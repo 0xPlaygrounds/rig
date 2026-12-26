@@ -214,8 +214,10 @@ fn each_listed_plugin_is_named_by_its_entry() {
         .filter(|path| !names.iter().any(|name| name == path))
         .collect();
     assert!(unnamed.is_empty(), "{unnamed:?} run as {names:?}");
+    // `is_plugin_added` looks up `type_name`, which `WindowPlugin::name()` overrides.
     let not_added: Vec<&str> = ADDED_CHECKS
         .iter()
+        .filter(|(path, _)| *path != "rig_tui::WindowPlugin")
         .filter_map(|(path, added)| (!added(&app)).then_some(*path))
         .collect();
     assert!(
