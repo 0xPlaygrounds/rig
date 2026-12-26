@@ -28,10 +28,10 @@ async fn runner_driven_multi_turn_streaming_loop() {
             let agent =
                 rig::AgentBuilder::new(client.completion(gemini::completion::GEMINI_2_5_FLASH))
                     .preamble("You must use tools to answer arithmetic prompts.")
-                    .tool(Add::new(add_calls.clone()))
-                    .tool(Subtract::new(subtract_calls.clone()))
-                    .tool(Multiply::new(multiply_calls.clone()))
-                    .tool(Divide::new(divide_calls.clone()))
+                    .tool(Counted(Add, add_calls.clone()))
+                    .tool(Counted(Subtract, subtract_calls.clone()))
+                    .tool(Counted(Multiply, multiply_calls.clone()))
+                    .tool(Counted(Divide, divide_calls.clone()))
                     .build();
 
             let mut stream = agent
@@ -85,126 +85,69 @@ struct OperationArgs {
 #[error("Math error")]
 struct MathError;
 
-struct Add {
-    call_count: Arc<AtomicUsize>,
+/// One arithmetic operation the model can call.
+trait Operation: Send + Sync {
+    const NAME: &'static str;
+    const DESCRIPTION: &'static str;
+
+    fn apply(&self, x: i32, y: i32) -> i32;
 }
 
-impl Add {
-    fn new(call_count: Arc<AtomicUsize>) -> Self {
-        Self { call_count }
-    }
-}
+struct Add;
 
-impl Tool for Add {
+impl Operation for Add {
     const NAME: &'static str = "add";
-    type Error = MathError;
-    type Args = OperationArgs;
-    type Output = i32;
+    const DESCRIPTION: &'static str = "Add x and y together";
 
-    fn description(&self) -> String {
-        "Add x and y together".to_string()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::to_value(schema_for!(OperationArgs)).expect("schema should serialize")
-    }
-
-    async fn call(
-        &self,
-        _context: &mut rig::tool::ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        self.call_count.fetch_add(1, Ordering::SeqCst);
-        Ok(args.x + args.y)
+    fn apply(&self, x: i32, y: i32) -> i32 {
+        x + y
     }
 }
 
-struct Subtract {
-    call_count: Arc<AtomicUsize>,
-}
+struct Subtract;
 
-impl Subtract {
-    fn new(call_count: Arc<AtomicUsize>) -> Self {
-        Self { call_count }
-    }
-}
-
-impl Tool for Subtract {
+impl Operation for Subtract {
     const NAME: &'static str = "subtract";
-    type Error = MathError;
-    type Args = OperationArgs;
-    type Output = i32;
+    const DESCRIPTION: &'static str = "Subtract y from x (i.e.: x - y)";
 
-    fn description(&self) -> String {
-        "Subtract y from x (i.e.: x - y)".to_string()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::to_value(schema_for!(OperationArgs)).expect("schema should serialize")
-    }
-
-    async fn call(
-        &self,
-        _context: &mut rig::tool::ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        self.call_count.fetch_add(1, Ordering::SeqCst);
-        Ok(args.x - args.y)
+    fn apply(&self, x: i32, y: i32) -> i32 {
+        x - y
     }
 }
 
-struct Multiply {
-    call_count: Arc<AtomicUsize>,
-}
+struct Multiply;
 
-impl Multiply {
-    fn new(call_count: Arc<AtomicUsize>) -> Self {
-        Self { call_count }
-    }
-}
-
-impl Tool for Multiply {
+impl Operation for Multiply {
     const NAME: &'static str = "multiply";
-    type Error = MathError;
-    type Args = OperationArgs;
-    type Output = i32;
+    const DESCRIPTION: &'static str = "Compute the product of x and y (i.e.: x * y)";
 
-    fn description(&self) -> String {
-        "Compute the product of x and y (i.e.: x * y)".to_string()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::to_value(schema_for!(OperationArgs)).expect("schema should serialize")
-    }
-
-    async fn call(
-        &self,
-        _context: &mut rig::tool::ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        self.call_count.fetch_add(1, Ordering::SeqCst);
-        Ok(args.x * args.y)
+    fn apply(&self, x: i32, y: i32) -> i32 {
+        x * y
     }
 }
 
-struct Divide {
-    call_count: Arc<AtomicUsize>,
-}
+struct Divide;
 
-impl Divide {
-    fn new(call_count: Arc<AtomicUsize>) -> Self {
-        Self { call_count }
-    }
-}
-
-impl Tool for Divide {
+impl Operation for Divide {
     const NAME: &'static str = "divide";
+    const DESCRIPTION: &'static str = "Compute the quotient of x and y.";
+
+    fn apply(&self, x: i32, y: i32) -> i32 {
+        x / y
+    }
+}
+
+/// An operation as a tool that counts its calls.
+struct Counted<O>(O, Arc<AtomicUsize>);
+
+impl<O: Operation> Tool for Counted<O> {
+    const NAME: &'static str = O::NAME;
     type Error = MathError;
     type Args = OperationArgs;
     type Output = i32;
 
     fn description(&self) -> String {
-        "Compute the quotient of x and y.".to_string()
+        O::DESCRIPTION.to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -216,7 +159,8 @@ impl Tool for Divide {
         _context: &mut rig::tool::ToolContext,
         args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
-        self.call_count.fetch_add(1, Ordering::SeqCst);
-        Ok(args.x / args.y)
+        let Self(operation, calls) = self;
+        calls.fetch_add(1, Ordering::SeqCst);
+        Ok(operation.apply(args.x, args.y))
     }
 }
