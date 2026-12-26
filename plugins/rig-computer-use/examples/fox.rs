@@ -84,6 +84,12 @@ fn main() -> rig_harness::prelude::AppExit {
                 }
             },
         );
+    // Fails once she is there and this file is, for what a failure leaves of the terminal.
+    if let Some(file) = std::env::var_os("RIG_FOX_FAILS").map(PathBuf::from) {
+        app.add_systems(Update, move || {
+            assert!(!file.exists(), "a failure that was asked for");
+        });
+    }
     // How soon Rig has its first frame, and the longest it keeps from another while it starts, which is
     // what the person feels. For ten seconds only: asking for frames keeps it awake.
     if let Some(file) = std::env::var_os("RIG_FOX_STALLS").map(PathBuf::from) {
@@ -98,6 +104,7 @@ fn main() -> rig_harness::prelude::AppExit {
             let (first, wake, file) = (begun.elapsed(), wake.clone(), file.clone());
             std::thread::spawn(move || {
                 let (since, mut longest) = (Instant::now(), Duration::ZERO);
+                let mut stalls = Vec::new();
                 while since.elapsed() < Duration::from_secs(10) {
                     frames.try_iter().for_each(drop);
                     let asked = Instant::now();
@@ -105,10 +112,17 @@ fn main() -> rig_harness::prelude::AppExit {
                     if frames.recv().is_err() {
                         return;
                     }
-                    longest = longest.max(asked.elapsed());
+                    let took = asked.elapsed();
+                    longest = longest.max(took);
+                    if took > Duration::from_millis(40) {
+                        stalls.push(format!("{took:.0?} at {:.0?}", begun.elapsed()));
+                    }
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                let told = format!("first frame {first:.0?}, longest stall {longest:.0?}");
+                let told = format!(
+                    "first frame {first:.0?}, longest stall {longest:.0?} of {}",
+                    stalls.join(", ")
+                );
                 std::fs::write(file, told).ok();
             });
         });

@@ -40,10 +40,12 @@ pub struct Text {
 
 /// The grid, in her colours.
 pub fn grid(window: Entity) -> impl Bundle {
-    let mut config = TerminalRenderConfig::default();
-    config.sizing = TerminalSizing::FromFont {
-        font_size: TEXT,
-        line_height: 1.0,
+    let mut config = TerminalRenderConfig {
+        sizing: TerminalSizing::FromFont {
+            font_size: TEXT,
+            line_height: 1.0,
+        },
+        ..TerminalRenderConfig::default()
     };
     config.theme.background = DARK;
     config.theme.foreground = LIGHT;

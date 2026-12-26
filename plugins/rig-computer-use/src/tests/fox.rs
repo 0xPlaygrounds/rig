@@ -250,6 +250,11 @@ pub fn costs(
         }
         thread::sleep(Duration::from_millis(100));
     }
+    // What Rig's log has of it.
+    let home = stalls.with_file_name("home");
+    let finds = format!("grep -rhoE 'fox: .*' '{}' || true", home.display());
+    let logs = run(host, "sh", &["-c", &finds]);
+    println!("start of {kind}: {logs}");
     let pid = pid().unwrap_or_default();
     thread::sleep(Duration::from_secs(3));
     let (before, memory) = used(host, pid);
