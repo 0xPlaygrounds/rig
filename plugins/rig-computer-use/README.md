@@ -23,7 +23,7 @@ posts, deletes, buys, merges or signs in either.
 
 - **Touch the mouse or keyboard and it stops,** its turn with it, also in the middle of typing. It
   hears that someone is there, not what you press.
-- **A small fox in the corner** shows that an agent has your computer: blue while it looks, orange while it acts,
+- **A small fox** shows that an agent has your computer, [your own](#the-fox) or one in the corner: blue while it looks, orange while it acts,
   violet while it thinks, and red when you stopped it. Clicks go through it.
 - **One agent has it at a time,** until its turn ends. Others are told who, those in another Rig too.
 - Whatever is on your screen goes to the model. Close what it should not see.
@@ -42,8 +42,8 @@ It uses the first monitor, and works on:
 
 ## The fox
 
-`rig plugin enable rig_computer_use::FoxPlugin` keeps the fox in the corner for agent 33, the orchestrator of
-`rig_voice::OrchestratorPlugin`, while Rig runs in its terminal view or window. Of several Rigs, one has her.
+`rig plugin enable rig_computer_use::FoxPlugin` keeps a small fox on your desktop for agent 33, the orchestrator of
+`rig_voice::OrchestratorPlugin`, while Rig runs, in its own window or in a terminal. Of several Rigs, one has her.
 
 In a browser or any other application, call her and one line opens: `33 ›`. Enter sends it to agent 33 as your
 own message, Escape closes it, and your application has the keys again. Agent 33 is also told the application and
@@ -54,13 +54,18 @@ Its answer shows beside her as one line for a few seconds; the whole is in its c
 and the line answers one that takes text. What you ask agent 33 in Rig itself is answered only there. While an
 agent has your computer she is its fox, with its number below her if it is not 33.
 
-To call her, click her, or use a key:
+Drag her where you like: she stays there until Rig ends, and never takes the keys but for the open line. To call
+her, click her, or use a key:
 
 - **Hyprland:** choose one: `bind = SUPER, space, global, rig:33`. Other compositors have no such way yet.
 - **macOS:** Control+Option+Command+Space. She needs no permission of her own.
 
-On Linux your keyboard layout, dead keys and Compose work, and the editing keys of Rig's own input. There is no
-paste yet, and input methods such as fcitx do not work. On macOS it is a text field of the system's, with input methods and paste.
+The line has the keys of Rig's own input, your bindings included, and Ctrl+V or Cmd+V pastes. On Linux, dead keys
+and Compose work and input methods such as fcitx do not; on macOS they do.
+
+She is a window of Rig's own app, drawn by Bevy. Beside Rig's window she costs next to nothing; a run in a terminal
+loads a renderer for her. Where there is no graphics card, no desktop, as over SSH, or on Linux a compositor without
+wlr's layer shell, such as GNOME's, there is no fox, and Rig runs as without the plugin.
 
 ## A virtual desktop
 

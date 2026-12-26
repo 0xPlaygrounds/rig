@@ -4,7 +4,7 @@
 //! person touches the mouse or keyboard.
 
 use std::fs::{self, File, TryLockError};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
@@ -26,8 +26,7 @@ use crate::system::{self, Ear, Host, Sign, TOLD_APART};
 
 /// The tool's name.
 pub const COMPUTER_TOOL: &str = "computer";
-/// The file that whoever has the computer has locked.
-pub const LOCK: &str = "rig-computer.lock";
+const STOPPED: &str = "the turn was stopped before it had the computer";
 
 const ABOUT: &str = "The user's own computer: their screen, mouse, keyboard, windows, programs and sign-ins, as \
     they sit before it. Use it when they want something done there or shown to them; for what does not need \
@@ -58,26 +57,26 @@ pub struct Computer {
     fox: Shows,
     _ear: Ear,
     /// Held against every other Rig.
-    _only: File,
+    only: Mutex<Option<File>>,
 }
 
 impl Computer {
-    /// Takes the computer `host`, shown by agent 33's `fox` if there is one. `taken` is called when the
-    /// person takes it back.
+    /// Takes the computer `host`, shown by agent 33's `fox` if there is one. Gives up once `stopped`
+    /// holds. `taken` is called when the person takes it back.
     pub fn take(
         host: Host,
         fox: Option<Fox>,
+        stopped: &dyn Fn() -> bool,
         taken: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
         host.allowed()?;
+        // First of all: the line the person finishes to the fox is no touch, and holds the lock.
+        let hers = fox.map(|fox| fox.take(stopped)).transpose()?;
         let dir = folder("computer");
-        let only = File::create(host.shared(&dir).join(LOCK)).map_err(text)?;
-        only.try_lock().map_err(|why| match why {
-            TryLockError::WouldBlock => "an agent in another Rig is using the computer".to_owned(),
-            TryLockError::Error(why) => why.to_string(),
-        })?;
+        let only = lock_out(&host.shared(&dir))?
+            .ok_or("an agent or the user in another Rig is using the computer")?;
         make(&dir)?;
-        let made = Self::start(host, fox, taken, dir.clone(), only);
+        let made = Self::start(host, hers, taken, dir.clone(), only);
         made.inspect_err(|_| {
             fs::remove_dir_all(&dir).ok();
         })
@@ -85,15 +84,13 @@ impl Computer {
 
     fn start(
         host: Host,
-        fox: Option<Fox>,
+        hers: Option<Worn>,
         taken: impl Fn() + Send + Sync + 'static,
         dir: PathBuf,
         only: File,
     ) -> Result<Self, String> {
         let person = Arc::new(Person::new(TOLD_APART, taken));
         let ear = host.ear(person.clone())?;
-        // Before the person is listened to: the line they finish to the fox is no touch.
-        let hers = fox.map(Fox::take).transpose()?;
         person.greet(Duration::from_secs(5))?;
         let fox = match hers {
             Some(hers) => Shows::Hers(hers),
@@ -113,7 +110,7 @@ impl Computer {
             person,
             fox,
             _ear: ear,
-            _only: only,
+            only: Mutex::new(Some(only)),
         })
     }
 
@@ -175,6 +172,16 @@ impl Place for Computer {
     }
 }
 
+/// Locks every other Rig out of the computer, by a file in `shared`. None if one has it.
+pub fn lock_out(shared: &Path) -> Result<Option<File>, String> {
+    let only = File::create(shared.join("rig-computer.lock")).map_err(text)?;
+    match only.try_lock() {
+        Ok(()) => Ok(Some(only)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(why)) => Err(why.to_string()),
+    }
+}
+
 /// Lets go of a process, which is the person's from here on and outlives the agent; how it ends.
 pub fn release(mut process: Process) -> Receiver<ExitStatus> {
     process.release();
@@ -192,20 +199,20 @@ pub fn release(mut process: Process) -> Receiver<ExitStatus> {
     ended
 }
 
-impl Hold<Computer> {
-    /// Gives it back, whatever is still being done with it.
-    fn give_back(&self) {
-        let Some(computer) = self.replace(None) else {
-            return;
-        };
-        computer.person.let_go();
-        if computer.person.has_taken() {
-            // Long enough to see that it stopped.
-            thread::spawn(move || {
-                computer.show(Mood::Stopped);
-                thread::sleep(Duration::from_millis(1_200));
-            });
-        }
+/// Gives a computer back, whatever is still being done with it.
+fn give_up(computer: Option<Arc<Computer>>) {
+    let Some(computer) = computer else {
+        return;
+    };
+    computer.person.let_go();
+    if computer.person.has_taken() {
+        // The person may write to the fox at once, or another agent have it.
+        lock(&computer.only).take();
+        // Long enough to see that it stopped.
+        thread::spawn(move || {
+            computer.show(Mood::Stopped);
+            thread::sleep(Duration::from_millis(1_200));
+        });
     }
 }
 
@@ -273,14 +280,17 @@ pub fn act(
 ) -> Result<ToolOutput, String> {
     let _turn = hold.turn();
     if args.action == Act::Close {
-        hold.give_back();
+        give_up(hold.replace(None));
         return Ok(ToolOutput::text("The user has their computer back."));
     }
     let computer = match hold.place() {
         Some(computer) => computer,
         None => {
-            let computer = Arc::new(Computer::take(host.clone(), fox, taken)?);
-            hold.replace(Some(computer.clone()));
+            let stopped = || hold.has_ended();
+            let computer = Arc::new(Computer::take(host.clone(), fox, &stopped, taken)?);
+            if !hold.install(computer.clone()) {
+                return Err(STOPPED.to_owned());
+            }
             computer
         }
     };
@@ -315,7 +325,7 @@ fn give_back(
         notices.write(Notice::warn(agent, said));
     }
     if taken || !turns.contains(agent) {
-        hold.give_back();
+        give_up(hold.end());
         control.held = None;
     }
 }
