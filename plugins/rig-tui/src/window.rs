@@ -42,19 +42,7 @@ use rig_harness::{
 };
 use winit::event::{Ime, MouseButton as Button, MouseScrollDelta, WindowEvent};
 
-use crate::{CopyToClipboard, KeyInput, PendingInput, TuiSystems, input};
-
-/// Presents the shared Rig TUI screen in a direct `bevy_terminal_ratatui`
-/// graphical window.
-///
-/// Enable alongside [`crate::TuiPlugin`] and use [`rig_harness::run()`] so
-/// `--window` installs the graphical runner only for the interactive front.
-///
-/// By default the terminal fills and centers inside the primary window's camera
-/// viewport. Any plugin may host the same surface inside a constrained Bevy UI
-/// container by adding [`WindowPlugin::surface_slot`] to a UI [`Node`].
-#[derive(Default)]
-pub struct WindowPlugin;
+use crate::{CopyToClipboard, KeyInput, PendingInput, TuiSystems, WindowPlugin, input};
 
 impl WindowPlugin {
     /// Returns a marker bundle that hosts the graphical terminal surface inside
@@ -94,10 +82,6 @@ enum WindowSystems {
 pub(crate) struct Selected;
 
 impl Plugin for WindowPlugin {
-    fn name(&self) -> &str {
-        "rig_tui::WindowPlugin"
-    }
-
     fn build(&self, app: &mut App) {
         app.add_front(
             Front::new(crate::FRONT)

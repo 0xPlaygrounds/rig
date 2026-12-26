@@ -72,8 +72,19 @@ mod view;
 #[cfg(feature = "window")]
 mod window;
 pub use rig_markdown::wrap;
+
+/// Presents the shared Rig TUI screen in a direct `bevy_terminal_ratatui`
+/// graphical window.
+///
+/// Enable alongside [`crate::TuiPlugin`] and use [`rig_harness::run()`] so
+/// `--window` installs the graphical runner only for the interactive front.
+///
+/// By default the terminal fills and centers inside the primary window's camera
+/// viewport. Any plugin may host the same surface inside a constrained Bevy UI
+/// container by adding [`WindowPlugin::surface_slot`] to a UI [`bevy::prelude::Node`].
 #[cfg(feature = "window")]
-pub use window::WindowPlugin;
+#[derive(Default)]
+pub struct WindowPlugin;
 
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
