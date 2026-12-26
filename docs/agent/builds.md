@@ -74,10 +74,11 @@ A headless run does not pick up a new launcher
 plugin crate changed, and restarts it on the same session.
 
 The agent holds only the plugins that are on, so turning one on or off
-rebuilds it. Only the generated crate compiles again, and a plugin's own
-crate the first time it is on. Turning the terminal view on or off also
-rebuilds `rig-basics` and what depends on it, since it changes that crate's
-`tui` feature.
+rebuilds it. The generated crate compiles again, and the plugin's package
+when it is new to the build or its features change. The optional plugins of
+`rig-plugins` are one package, so turning one on compiles those that are on
+again. `rig-basics`, and what depends on it, compiles again when the
+terminal view, the traffic log or the watch tool is turned on or off.
 
 - Typed while a turn runs, it waits until no turn runs. `/reload cancel`
   drops it.

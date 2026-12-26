@@ -100,7 +100,9 @@ usage details or prices leave a partial estimate; previously saved estimates
 are not retroactively recalculated.
 
 `settings.toml` names a plugin by its type's path through the module that
-defines it, the one path the type has, which `/plugins` and inspect show too:
+defines it, the one path the type has, which `/plugins` and inspect show too
+(`traffic` and `watch` keep the names they had in crates of their own,
+`rig_traffic::TrafficPlugin` and `rig_watch::WatchPlugin`):
 
 ```toml
 [plugins]

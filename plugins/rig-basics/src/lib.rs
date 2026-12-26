@@ -11,8 +11,8 @@
 //! session front.
 //!
 //! The feature `basics`, which the default `tui` turns on, builds all of
-//! them. [`traffic`] and [`watch`] each have a feature and a settings
-//! branch of their own, so either also builds without the rest.
+//! them. [`traffic`] and [`watch`] each have a feature, a settings name and
+//! a branch of their own, so either also builds without the rest.
 
 #[cfg(feature = "basics")]
 pub mod activity;

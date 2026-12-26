@@ -304,6 +304,9 @@ module under its crate in its type path:
 `rig_basics::BasicCommandsPlugin`, directly under the crate root, is in none.
 Nothing declares an area, so plugins that belong together go in one module.
 
+rig's own plugins keep the name and branch they have in `settings.toml` when
+they move, so for those the crate and path here may differ from Rust's.
+
 `[plugins] off = ["rig-basics/sessions"]` turns a crate or an area off: the
 agent loads none of its plugins, whatever their own choice in `enable` and
 `disable`. What an author needs to know of it:

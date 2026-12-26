@@ -18,10 +18,9 @@ or replaced. `rig plugin list` lists them, and the
 
 The agent is built with exactly the plugins that are on, which it adds as
 one Bevy `PluginGroup`. So turning a plugin on or off, or changing an
-`extra` crate, rebuilds the agent at the next start or `/reload`. Only the
-generated crate compiles again, and a plugin's own crate the first time it
-is on. Turning the terminal view on or off also rebuilds `rig-basics` and
-what depends on it.
+`extra` crate, rebuilds the agent at the next start or `/reload`. The
+generated crate compiles again, and the plugin's package when it is new to
+the build or its features change; [Reload](builds.md#reload) says when that is.
 
 Only your `settings.toml` says which plugins run. `/reload` and anything
 else a session starts run the same home's build, as the settings are then.
@@ -60,13 +59,16 @@ plugin = "hello::HelloPlugin"     # implements Plugin + Default
 
 The plugins form a tree.
 
-- Each crate is a branch, such as `rig-tui`.
-- Each area in a crate is a branch too. An area is the module under the
-  crate's root in a plugin's type path, so
-  `rig_basics::sessions::forks::ForksPlugin` is in `rig-basics/sessions`.
-- A plugin at a crate's root, such as `rig_basics::BasicCommandsPlugin`, is
+- Each plugin's name starts with its branch, such as `rig-tui` for
+  `rig_tui::TuiPlugin`. The branch of one of your extras is its crate.
+- Each area in a branch is a branch too. An area is the second part of a
+  longer name, so `rig_basics::sessions::forks::ForksPlugin` is in
+  `rig-basics/sessions`.
+- A plugin with no such part, such as `rig_basics::BasicCommandsPlugin`, is
   in no area.
-- Moving a plugin to another module changes its area.
+- The names and branches of rig's own plugins stay when a plugin moves to
+  another crate: `rig_mcp_client::McpPlugin` is in the branch
+  `rig-mcp-client` and built from the crate `rig-plugins`.
 
 A plugin runs when its own choice is on and no branch in `off` holds it.
 Its own choice is rig's default, then `disable`, then `enable`.
@@ -187,7 +189,7 @@ With `--build` it also builds the agent with its plugins in
 ## Plugins in the agent
 
 `/plugins` reads `settings.toml` itself and opens at once as a folded tree:
-the crates at the top, rig-basics' areas under it (such as `sessions` and
+the main branches at the top, rig-basics' areas under it (such as `sessions` and
 `coding_tools`), and each plugin by a short name, such as "Terminal view".
 Your extras come last, by crate. A crate or an area of one plugin is that
 plugin's row, unless `off` names it.
@@ -214,7 +216,7 @@ plugin's row, unless `off` names it.
 
 The pane beside the list shows more about the highlighted row:
 
-- **For a plugin:** its area, crate, type path (what `settings.toml` and
+- **For a plugin:** its area, branch, name (what `settings.toml` and
   `rig plugin enable` take), default, state in `settings.toml`, whether it
   runs now, what an essential one takes away when off, and what it adds.
 - **For a branch:** the state its tick box shows, what Enter does there, an
