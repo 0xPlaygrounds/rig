@@ -64,11 +64,11 @@ bevy_reflect = { workspace = true, optional = true }
 bevy_remote = { workspace = true, optional = true }
 bevy_tasks = { workspace = true, optional = true }
 chrono = { workspace = true, features = ["clock"], optional = true }
-rig-cassette = { path = "../../crates/rig-cassette", version = "0.48.0-rc.3", features = ["traffic"], optional = true }
-rig-ecs = { path = "../../crates/rig-ecs", version = "0.48.0-rc.3", optional = true }
-rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.3", optional = true }
-rig-memory = { path = "../../crates/rig-memory", version = "0.48.0-rc.3", optional = true }
-rig-tui = { path = "../rig-tui", version = "0.48.0-rc.3", optional = true }
+rig-cassette = { path = "../../crates/rig-cassette", version = "0.48.0-rc.4", features = ["traffic"], optional = true }
+rig-ecs = { path = "../../crates/rig-ecs", version = "0.48.0-rc.4", optional = true }
+rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.4", optional = true }
+rig-memory = { path = "../../crates/rig-memory", version = "0.48.0-rc.4", optional = true }
+rig-tui = { path = "../rig-tui", version = "0.48.0-rc.4", optional = true }
 schemars = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true, optional = true }

@@ -19,7 +19,7 @@ fs = []
 test-utils = []
 
 [dependencies]
-rig-core = { path = "../rig-core", version = "0.48.0-rc.3", default-features = false }
+rig-core = { path = "../rig-core", version = "0.48.0-rc.4", default-features = false }
 base64 = { workspace = true }
 memchr = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
