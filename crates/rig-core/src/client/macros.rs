@@ -72,69 +72,71 @@ macro_rules! http_client {
 
 pub(crate) use http_client;
 
-/// Declare a vendor's by-name constructors for the OpenAI-shaped `$dialect`:
-/// `$from_env` and `$new`, each an [`OpenAI`](crate::providers::openai::OpenAI)
-/// client on the shared reqwest client.
-macro_rules! openai_vendor {
+/// Declare a vendor's by-name constructors, each building a client on the
+/// shared reqwest client:
+///
+/// - `vendor!(path::to::DIALECT, "Name")` is `from_env` and `new`, building an
+///   [`OpenAI`](crate::providers::openai::OpenAI) client on that dialect.
+/// - `vendor!(@both DIALECT, "Name")` is those two on the OpenAI-shaped
+///   `DIALECT`, and `anthropic_from_env` and `anthropic_new`, building an
+///   [`Anthropic`](crate::providers::anthropic::Anthropic) client on the
+///   Messages-format dialect of the same name. Four more names, in that order,
+///   replace the functions' own.
+///
+/// `@one` is the single implementation: the two functions for one client.
+macro_rules! vendor {
     ($dialect:path, $name:literal) => {
-        $crate::client::macros::openai_vendor!($dialect, $name, from_env, new);
+        $crate::client::macros::vendor!(
+            @one openai OpenAI OpenAIConfig "",
+            $dialect, $name, from_env, new
+        );
     };
-    ($dialect:path, $name:literal, $from_env:ident, $new:ident) => {
+    (@both $dialect:ident, $name:literal) => {
+        $crate::client::macros::vendor!(
+            @both $dialect, $name, from_env, new, anthropic_from_env, anthropic_new
+        );
+    };
+    (
+        @both $dialect:ident, $name:literal,
+        $from_env:ident, $new:ident, $anthropic_from_env:ident, $anthropic_new:ident
+    ) => {
+        // `crate` and not `$crate`: the path is also the docs' link text.
+        $crate::client::macros::vendor!(
+            @one openai OpenAI OpenAIConfig "",
+            crate::providers::openai::wire::$dialect, $name, $from_env, $new
+        );
+        $crate::client::macros::vendor!(
+            @one anthropic Anthropic AnthropicConfig "'s Messages-format endpoint",
+            crate::providers::anthropic::wire::$dialect, $name, $anthropic_from_env, $anthropic_new
+        );
+    };
+    (
+        @one $module:ident $client:ident $config:ident $endpoint:literal,
+        $dialect:path, $name:literal, $from_env:ident, $new:ident
+    ) => {
         #[doc = concat!(
-                                                    $name,
-                                                    " from the environment variables [`",
-                                                    stringify!($dialect),
-                                                    "`] names, on the shared reqwest client."
-                                                )]
+            $name,
+            $endpoint,
+            " from the environment variables [`",
+            stringify!($dialect),
+            "`] names, on the shared reqwest client."
+        )]
         #[cfg(feature = "reqwest")]
         #[cfg_attr(docsrs, doc(cfg(feature = "reqwest")))]
         pub fn $from_env()
-        -> Result<$crate::providers::openai::OpenAI, $crate::client::env::EnvError> {
-            Ok($crate::providers::openai::OpenAIConfig::from_env_with(&$dialect)?.client())
+        -> Result<$crate::providers::$module::$client, $crate::client::env::EnvError> {
+            Ok($crate::providers::$module::$config::from_env_with(&$dialect)?.client())
         }
 
-        #[doc = concat!($name, " with `api_key`, on the shared reqwest client.")]
-        #[cfg(feature = "reqwest")]
-        #[cfg_attr(docsrs, doc(cfg(feature = "reqwest")))]
-        pub fn $new(api_key: impl Into<$crate::wire::Secret>) -> $crate::providers::openai::OpenAI {
-            $crate::providers::openai::OpenAIConfig::with_key(&$dialect, api_key).client()
-        }
-    };
-}
-
-pub(crate) use openai_vendor;
-
-/// Declare a vendor's by-name constructors for the Anthropic-format
-/// `$dialect`: `$from_env` and `$new`, each an
-/// [`Anthropic`](crate::providers::anthropic::Anthropic) client on the
-/// shared reqwest client.
-macro_rules! anthropic_vendor {
-    ($dialect:path, $name:literal, $from_env:ident, $new:ident) => {
-        #[doc = concat!(
-                    $name,
-                    "'s Messages-format endpoint from the environment variables [`",
-                    stringify!($dialect),
-                    "`] names, on the shared reqwest client."
-                )]
-        #[cfg(feature = "reqwest")]
-        #[cfg_attr(docsrs, doc(cfg(feature = "reqwest")))]
-        pub fn $from_env()
-        -> Result<$crate::providers::anthropic::Anthropic, $crate::client::env::EnvError> {
-            Ok($crate::providers::anthropic::AnthropicConfig::from_env_with(&$dialect)?.client())
-        }
-
-        #[doc = concat!(
-                    $name,
-                    "'s Messages-format endpoint with `api_key`, on the shared reqwest client."
-                )]
+        #[doc = concat!($name, $endpoint, " with `api_key`, on the shared reqwest client.")]
         #[cfg(feature = "reqwest")]
         #[cfg_attr(docsrs, doc(cfg(feature = "reqwest")))]
         pub fn $new(
             api_key: impl Into<$crate::wire::Secret>,
-        ) -> $crate::providers::anthropic::Anthropic {
-            $crate::providers::anthropic::AnthropicConfig::with_key(&$dialect, api_key).client()
+        ) -> $crate::providers::$module::$client {
+            $crate::providers::$module::$config::with_key(&$dialect, api_key).client()
         }
     };
 }
 
-pub(crate) use anthropic_vendor;
+pub(crate) use vendor;

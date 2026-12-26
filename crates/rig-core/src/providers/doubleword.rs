@@ -45,4 +45,4 @@ pub const QWEN3_EMBEDDING_8B: &str = "Qwen/Qwen3-Embedding-8B";
 /// the typed provider-options key.
 pub const PROVIDER_NAME: &str = "doubleword";
 
-crate::client::macros::openai_vendor!(crate::providers::openai::wire::DOUBLEWORD, "Doubleword");
+crate::client::macros::vendor!(crate::providers::openai::wire::DOUBLEWORD, "Doubleword");

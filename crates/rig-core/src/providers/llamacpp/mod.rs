@@ -20,4 +20,4 @@ pub use completion::LLAMA_CPP;
 /// the typed provider-options key.
 pub const PROVIDER_NAME: &str = "llamacpp";
 
-crate::client::macros::openai_vendor!(crate::providers::openai::wire::LLAMACPP, "llama.cpp");
+crate::client::macros::vendor!(crate::providers::openai::wire::LLAMACPP, "llama.cpp");

@@ -39,4 +39,4 @@ pub use transcription::{
 /// the typed provider-options key.
 pub const PROVIDER_NAME: &str = "openrouter";
 
-crate::client::macros::openai_vendor!(crate::providers::openai::wire::OPENROUTER, "OpenRouter");
+crate::client::macros::vendor!(crate::providers::openai::wire::OPENROUTER, "OpenRouter");

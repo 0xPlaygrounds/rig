@@ -50,4 +50,4 @@ pub use image_generation_models::*;
 /// the typed provider-options key.
 pub const PROVIDER_NAME: &str = "huggingface";
 
-crate::client::macros::openai_vendor!(crate::providers::openai::wire::HUGGINGFACE, "Hugging Face");
+crate::client::macros::vendor!(crate::providers::openai::wire::HUGGINGFACE, "Hugging Face");

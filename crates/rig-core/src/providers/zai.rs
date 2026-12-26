@@ -55,10 +55,4 @@ pub mod extension;
 /// the typed provider-options key.
 pub const PROVIDER_NAME: &str = "zai";
 
-crate::client::macros::openai_vendor!(crate::providers::openai::wire::ZAI, "Z.AI");
-crate::client::macros::anthropic_vendor!(
-    crate::providers::anthropic::wire::ZAI,
-    "Z.AI",
-    anthropic_from_env,
-    anthropic_new
-);
+crate::client::macros::vendor!(@both ZAI, "Z.AI");

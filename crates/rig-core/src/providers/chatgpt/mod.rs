@@ -73,7 +73,7 @@ pub const DIALECT: Dialect = Dialect {
     ..Dialect::gateway(PROVIDER_NAME, CHATGPT_API_BASE_URL, "CHATGPT_ACCESS_TOKEN")
 };
 
-crate::client::macros::openai_vendor!(DIALECT, "ChatGPT");
+crate::client::macros::vendor!(DIALECT, "ChatGPT");
 
 /// The model a completion `request` sends in place of its connected one,
 /// when it names one, as this dialect's wire resolves it: a raw `model`

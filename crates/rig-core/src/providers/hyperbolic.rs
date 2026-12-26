@@ -51,4 +51,4 @@ pub const SD1_5_CONTROLNET: &str = "SD1.5-ControlNet";
 /// the typed provider-options key.
 pub const PROVIDER_NAME: &str = "hyperbolic";
 
-crate::client::macros::openai_vendor!(crate::providers::openai::wire::HYPERBOLIC, "Hyperbolic");
+crate::client::macros::vendor!(crate::providers::openai::wire::HYPERBOLIC, "Hyperbolic");
