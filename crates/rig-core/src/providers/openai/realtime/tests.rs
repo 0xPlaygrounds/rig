@@ -1812,6 +1812,40 @@ fn terminal_calls_join_deltas_without_a_second_tool_round() {
     assert_eq!(peer.count_sent("conversation.item.create"), 2);
 }
 
+/// The provider's recordings name every call, so the frame without a name is written here.
+#[test]
+fn a_call_its_argument_event_leaves_unnamed_is_named_by_the_final_report() {
+    let unnamed = || {
+        json!({"type":"response.function_call_arguments.done","response_id":"a",
+            "call_id":"c1","arguments":"{}"})
+    };
+    let done = || {
+        json!({"type":"response.done","response":{"id":"a","status":"completed","output":[
+            {"type":"function_call","call_id":"c1","name":"get_weather","arguments":"{}"}
+        ]}})
+    };
+    let names = |peer: &mut Bench<Realtime>| {
+        let called = |event| match event {
+            LiveEvent::ToolCall { name, .. } => Some(name),
+            _ => None,
+        };
+        let told = peer.told().into_iter();
+        told.filter_map(called).collect::<Vec<_>>()
+    };
+    let mut peer = open_ready(Realtime::new(setup()).manual_turns().with_terminal_calls());
+    peer.feed("created:a");
+    peer.read([unnamed(), done()]);
+    assert_eq!(names(&mut peer), ["get_weather"]);
+    peer.answer(1, "c1");
+    assert_eq!(peer.count_sent("conversation.item.create"), 1);
+
+    // Where no report is read, the call is still told: the model waits for a result.
+    let mut peer = ready(false);
+    peer.feed("created:a");
+    peer.read([unnamed(), done()]);
+    assert_eq!(names(&mut peer), [""]);
+}
+
 #[test]
 fn identical_words_need_different_playback_and_usage_belongs_to_one_reply() {
     let mut peer = ready(true);

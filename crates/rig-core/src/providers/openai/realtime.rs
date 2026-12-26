@@ -548,7 +548,9 @@ impl<W: LiveWire> Realtime<W> {
     }
 
     /// Also announce complete function calls reported only in `response.done`.
-    /// Calls already announced from argument events are not repeated. Disabled by default.
+    /// Calls already announced from argument events are not repeated. An argument event that
+    /// names no tool announces nothing then: its call is taken from that report. Disabled by
+    /// default.
     #[must_use]
     pub fn with_terminal_calls(mut self) -> Self {
         self.terminal_calls = true;
@@ -1370,10 +1372,14 @@ impl<W: LiveWire> Realtime<W> {
                 mirror = text_only || done;
             }
             "response.function_call_arguments.done" => {
-                let (call, name) = (event.call_id.as_str(), Caller::Client(event.name.as_str()));
+                let (call, name) = (event.call_id.as_str(), event.name.as_str());
                 let arguments = event.arguments.into_owned();
+                // A call is announced once: one without a name waits for the final report.
                 if let Some(reply) = reply
-                    && let Some(called) = self.replies.announce(reply, call, name, arguments)?
+                    && !(self.terminal_calls && name.is_empty())
+                    && let Some(called) =
+                        self.replies
+                            .announce(reply, call, Caller::Client(name), arguments)?
                 {
                     out.emit(called)?;
                 }
