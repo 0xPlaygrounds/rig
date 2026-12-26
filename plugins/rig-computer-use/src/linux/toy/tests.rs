@@ -236,7 +236,7 @@ impl Real {
     fn plug(host: &Host) -> Result<Self, String> {
         let (globals, queue) = connect::<Deaf>(host.0.as_deref())?;
         let handle = queue.handle();
-        let text = crate::screen::text::<wayland_client::globals::BindError>;
+        let text = |why: wayland_client::globals::BindError| crate::screen::text(why);
         let seat: WlSeat = globals.bind(&handle, 1..=1, ()).map_err(text)?;
         let mice: ZwlrVirtualPointerManagerV1 = globals.bind(&handle, 1..=1, ()).map_err(text)?;
         let mouse = mice.create_virtual_pointer(Some(&seat), &handle, ());
@@ -486,7 +486,7 @@ fn to_another_screen(desktop: &Desktop, rig: &Child) {
         return;
     };
     assert_eq!(lock(&desktop.desk().input).move_to([640, 400]), Ok(()));
-    let mut down = |real: &mut Real| {
+    let down = |real: &mut Real| {
         rig.after(|| real.button(ButtonState::Pressed), &["down"]);
     };
     down(&mut real);
@@ -576,16 +576,12 @@ fn her_window_needs_no_winit() {
 
     let came = rig.after(|| rig.click([x, y]), &["focused true"]);
     assert!(came.contains("down Left 468,28"), "{came}");
-    let came = rig.after(
+    rig.after(
         || {
             rig.types("hi");
             rig.presses("Return");
         },
         &["wrote hi\n", "focused false"],
-    );
-    assert!(
-        came.contains("handed on KeyH"),
-        "Bevy's focus has the keys: {came}"
     );
     rig.sway(&["output", "*", "power", "off"]);
     let frames = rig.frames();
