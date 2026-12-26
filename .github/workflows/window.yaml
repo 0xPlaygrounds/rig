@@ -1,4 +1,4 @@
-name: Native window
+name: Native window and desktop
 on:
   pull_request:
     paths:
@@ -88,3 +88,45 @@ jobs:
           name: isolated-command-search
           path: ${{ runner.temp }}/help-*.png
           retention-days: 3
+  # GitHub's Macs let a job see the screen and use the mouse and keyboard.
+  macos:
+    name: macOS desktop (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          components: clippy
+      - run: cargo test --locked -p rig-computer-use --no-run
+      # What is typed must be what is saved.
+      - name: Turn autocorrection off
+        run: |
+          for what in SpellingCorrection Capitalization PeriodSubstitution InlinePrediction; do
+            defaults write -g "NSAutomatic${what}Enabled" -bool false
+          done
+      - name: Use a real Mac
+        timeout-minutes: 10
+        env:
+          RIG_DESKTOP: required
+          RIG_DESKTOP_SEEN: ${{ runner.temp }}/seen
+        run: |
+          mkdir -p "$RIG_DESKTOP_SEEN"
+          cargo test --locked -p rig-computer-use -- --nocapture
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --locked -p rig-computer-use --all-targets -- -D warnings
+      - name: Picture the screen as it was left
+        if: ${{ !cancelled() }}
+        run: mkdir -p "$RUNNER_TEMP/seen" && screencapture -x "$RUNNER_TEMP/seen/99-as-left.png"
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: ${{ matrix.os }}-desktop
+          path: ${{ runner.temp }}/seen
+          retention-days: 7

@@ -1,27 +1,34 @@
 //! Desktops for agents: one of their own, and the person's.
 //!
-//! - `virtual_desktop` and `tool`: a desktop without a screen for each agent, with everything on it
-//!   in a process space of its own. `view` shows it live in Rig's window.
-//! - `computer`: the person's own computer. `person` notices when they want it back, and `fox` shows
-//!   them that an agent has it.
+//! - `computer`: the person's own computer, on Linux and macOS. `person` decides when they want it
+//!   back, and `fox` is what shows them that an agent has it.
+//! - `virtual_desktop` and `tool`, on Linux: a desktop without a screen for each agent, with
+//!   everything on it in a process space of its own. `view` shows it live in Rig's window.
 //! - Shared by both: `act`, what an agent can do and how it is answered; `input`, a mouse and a
 //!   keyboard; and `screen`, following what is on one.
+//! - `system` is what only the system can do, `linux` or `macos`, each with the same parts: an `Eye`
+//!   sees, `Hands` point and type, an `Ear` hears that someone uses the computer, a `Sign` shows the
+//!   fox, and `Windows` lists them.
 //!
-//! On other systems than Linux it adds nothing.
+//! On other systems it adds nothing.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod act;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod computer;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod fox;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod input;
 #[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod person;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod screen;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;
 #[cfg(target_os = "linux")]
 mod tool;
@@ -29,16 +36,18 @@ mod tool;
 mod view;
 #[cfg(target_os = "linux")]
 mod virtual_desktop;
-#[cfg(target_os = "linux")]
-mod windows;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use computer::COMPUTER_TOOL;
+#[cfg(target_os = "linux")]
+use linux as system;
+#[cfg(target_os = "macos")]
+use macos as system;
 use rig_harness::prelude::{App, Plugin};
 #[cfg(target_os = "linux")]
 pub use tool::VIRTUAL_DESKTOP_TOOL;
 
-/// The `virtual_desktop` tool and its live view.
+/// The `virtual_desktop` tool and its live view, on Linux.
 #[derive(Default)]
 pub struct VirtualDesktopPlugin;
 
@@ -54,15 +63,15 @@ impl Plugin for VirtualDesktopPlugin {
     }
 }
 
-/// The `computer` tool: the person's own screen, mouse and keyboard.
+/// The `computer` tool: the person's own screen, mouse and keyboard, on Linux and macOS.
 #[derive(Default)]
 pub struct ComputerPlugin;
 
 impl Plugin for ComputerPlugin {
     fn build(&self, app: &mut App) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         computer::add(app);
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = app;
     }
 }
