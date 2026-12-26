@@ -446,7 +446,7 @@ fn hear(
                 log.say(format!("size {} {}", size.width, size.height));
             }
             WindowEvent::WindowFocused(focus) if focus.window == entity => {
-                assert_eq!(window.focused, focus.focused);
+                // Several may come at once, of which the window has the last.
                 log.say(format!("focused {}", focus.focused));
             }
             WindowEvent::KeyboardInput(key) if key.window == entity => {
