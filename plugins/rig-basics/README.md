@@ -60,7 +60,7 @@ rig-harness's public API. Each plugin is its own name in `[plugins]` of
   `/team` shows a live, read-only team overview. Esc returns to chat.
   `/team inspect` follows dependencies, open calls and retained message metadata.
   Each worker can use a different
-  model. See [quota fallback](../../docs/agent/tools.md#choosing-models-and-handling-exhausted-quota)
+  model. See [quota fallback](https://github.com/0xPlaygrounds/rig/blob/main/docs/agent/tools.md#choosing-models-and-handling-exhausted-quota)
   for explicit opt-in routes.
 
 In TUI, print and JSON runs, `--tools=read,write` limits that run to those

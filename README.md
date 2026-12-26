@@ -23,9 +23,9 @@
 <p align="center">
   <a href="https://rig.rs/docs">Guides</a> ·
   <a href="https://docs.rs/rig">API reference</a> ·
-  <a href="examples">Examples</a> ·
-  <a href="docs/agent.md">Agent guide</a> ·
-  <a href="crates/rig-harness/PLUGINS.md">Plugin guide</a>
+  <a href="https://github.com/0xPlaygrounds/rig/blob/main/examples/README.md">Examples</a> ·
+  <a href="https://github.com/0xPlaygrounds/rig/blob/main/docs/agent.md">Agent guide</a> ·
+  <a href="https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-harness/PLUGINS.md">Plugin guide</a>
 </p>
 
 ## The coding agent
@@ -54,15 +54,15 @@ It runs on Linux and macOS with Rust 1.97.1 or newer.
 - `rig --json` stays running for a script or another agent to drive: one
   request per line on stdin, one event per line on stdout, until stdin
   closes. `rig help-agents` prints the whole protocol.
-- Optional [native subagents](docs/agent/tools.md#subagents) work in the same
+- Optional [native subagents](https://github.com/0xPlaygrounds/rig/blob/main/docs/agent/tools.md#subagents) work in the same
   session. Assign each an existing worktree with `task`'s `cwd` and use
   `/agents` to see what it is doing or send it a follow-up.
 
-The [agent guide](docs/agent.md) covers the rest, and the
-[plugin guide](crates/rig-harness/PLUGINS.md) shows how to write a plugin.
+The [agent guide](https://github.com/0xPlaygrounds/rig/blob/main/docs/agent.md) covers the rest, and the
+[plugin guide](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-harness/PLUGINS.md) shows how to write a plugin.
 
 Already paying for another coding agent? The optional
-[`rig-bridge`](plugins/rig-bridge) plugin uses Claude Code, Codex, Grok
+[`rig-bridge`](https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-bridge/README.md) plugin uses Claude Code, Codex, Grok
 Build, Antigravity, Muse or Copilot CLI as a model provider, with that
 program's own sign-in and no API key. Rig keeps the conversation and tools.
 
@@ -129,11 +129,11 @@ and the tool stay as they are.
 
 - Prepare documents with `EmbeddingBatch::new(documents)?`. Extraction errors are local and send no requests. Use `batch.in_memory_index(model).await?` for a searchable index with automatic IDs or `batch.in_memory_index_with_id(model, |doc| doc.id.clone()).await?` for custom IDs. Both reuse the model for queries. For separate document and query models or another store, get the vectors with `batch.embed(model).await?`.
 - A dozen vector stores behind one interface. Pass `rig::vector_store::VectorSearchRequest::new("guide", 5)` to `top_n_ids` for the five nearest matches.
-- `.tool(...)` queues typed tools, runtime callbacks or existing registrations. The builder registers them at `.build()` or `.prompt(...)`. [`DynamicTool::typed`](examples/agent_with_tools/src/main.rs) derives the parameter schema from the callback argument.
+- `.tool(...)` queues typed tools, runtime callbacks or existing registrations. The builder registers them at `.build()` or `.prompt(...)`. [`DynamicTool::typed`](https://github.com/0xPlaygrounds/rig/blob/main/examples/agent_with_tools/src/main.rs) derives the parameter schema from the callback argument.
 - Import `rig::ModelExt` for direct `model.ask(input).await?` and `model.extract::<T>(input).await?` without an agent. Use `model.instruct(system).prompt(input).await?` for one agent run or `model.instruct(system).build()` for reuse. Use `.prompt(input).stream()` for tool events and retry boundaries.
-- Use `model.drive(&mut run, &spec, &definitions).await?` for [externally answered tool calls](crates/rig-agent/README.md#the-run-protocol). A definition advertises work without granting the model a local executor. A call marked as cut off never gets an execution ticket, even when its arguments parse.
-- Use `model.chat()` or `builder.build_chat()` for [local chat](crates/rig-agent/README.md#local-chat) across text, typed and streamed prompts. Explicit history takes precedence over automatic memory.
-- Use `.max_turns(n)` on either the builder or a prompt. [Shared settings](crates/rig-agent/README.md#reusable-settings) let one policy configure either stage.
+- Use `model.drive(&mut run, &spec, &definitions).await?` for [externally answered tool calls](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-agent/README.md#the-run-protocol). A definition advertises work without granting the model a local executor. A call marked as cut off never gets an execution ticket, even when its arguments parse.
+- Use `model.chat()` or `builder.build_chat()` for [local chat](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-agent/README.md#local-chat) across text, typed and streamed prompts. Explicit history takes precedence over automatic memory.
+- Use `.max_turns(n)` on either the builder or a prompt. [Shared settings](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-agent/README.md#reusable-settings) let one policy configure either stage.
 - Agents with tools, streaming and typed hooks. `rig::tool::Review` lets a supervisor answer once before a deadline, even when the agent is paused.
 - Completion, embedding, transcription, audio and image models. Build media requests directly, for example `rig::image_generation::ImageGenerationRequest::new("A lake").width(512).height(512)`.
 - `Streamed::partial()` keeps the latest usage published to an interrupted completion stream. Uncommitted attempts stay private. `Streamed::finish_with_omitted_retry_delay` reports when the driver skipped a retry because its delay would reach or exceed the total deadline.
@@ -144,24 +144,24 @@ and the tool stay as they are.
 Integrations such as vector stores, local models and saved conversations are
 Cargo features, for example `cargo add rig --features memory,fastembed`.
 [docs.rs lists every feature](https://docs.rs/crate/rig/latest/features).
-For Qdrant and other vector stores, see [rig-stores](crates/rig-stores).
-For scoped SQLite or PostgreSQL sessions, see [rig-memory](crates/rig-memory)
-and the [rig-ecs persistence guide](crates/rig-ecs#rig-ecs).
+For Qdrant and other vector stores, see [rig-stores](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-stores/README.md).
+For scoped SQLite or PostgreSQL sessions, see [rig-memory](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-memory/README.md)
+and the [rig-ecs persistence guide](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-ecs/README.md#rig-ecs).
 
 On native targets, `websocket` exposes `rig::tungstenite::TungsteniteClient`
 with rustls. `websocket-native-tls` adds native TLS alongside rustls. For
 websockets without reqwest or with native TLS alone, use
-[rig-http](crates/rig-http#native-websockets) directly.
+[rig-http](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-http/README.md#native-websockets) directly.
 
 ## Community
 
 Ask questions on [Discord](https://discord.gg/playgrounds).
-[CONTRIBUTING.md](CONTRIBUTING.md) says how to contribute, and
+[CONTRIBUTING.md](https://github.com/0xPlaygrounds/rig/blob/main/CONTRIBUTING.md) says how to contribute, and
 [awesome-rig](https://github.com/0xPlaygrounds/awesome-rig) lists projects
 built on Rig.
 
-Rig is pre-1.0, so releases break APIs. The [changelog](CHANGELOG.md) and
-[migration notes](MIGRATING.md) say what changed. Rig is MIT licensed.
+Rig is pre-1.0, so releases break APIs. The [changelog](https://github.com/0xPlaygrounds/rig/blob/main/CHANGELOG.md) and
+[migration notes](https://github.com/0xPlaygrounds/rig/blob/main/MIGRATING.md) say what changed. Rig is MIT licensed.
 
 <p align="center">
 <a href="https://playgrounds.network/"><img src="img/built-by-playgrounds.svg" alt="Built by Playgrounds" width="30%"></a>

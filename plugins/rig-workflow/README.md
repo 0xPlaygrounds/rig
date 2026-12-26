@@ -7,7 +7,7 @@ Use the Rust path in `settings.toml` and `rig plugin enable`.
 
 | Feature and guide | Rust path |
 | --- | --- |
-| [`devlog`](devlog.md) | `rig_workflow::devlog::DevlogPlugin` |
-| [`linear`](linear.md) | `rig_workflow::linear::LinearPlugin` |
+| [`devlog`](https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-workflow/devlog.md) | `rig_workflow::devlog::DevlogPlugin` |
+| [`linear`](https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-workflow/linear.md) | `rig_workflow::linear::LinearPlugin` |
 
-See [Adding a plugin](../rig-plugins/README.md#adding-a-plugin).
+See [Adding a plugin](https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-plugins/README.md#adding-a-plugin).

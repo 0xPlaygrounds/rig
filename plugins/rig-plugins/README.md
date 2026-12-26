@@ -7,10 +7,10 @@ Use the Rust path in `settings.toml` and `rig plugin enable`.
 
 | Feature and guide | Rust path |
 | --- | --- |
-| [`fold`](fold.md) | `rig_plugins::fold::FoldPlugin` |
-| [`inspect`](inspect.md) | `rig_plugins::inspect::InspectPlugin` |
-| [`traffic`](traffic.md) | `rig_plugins::traffic::TrafficPlugin` |
-| [`watch`](watch.md) | `rig_plugins::watch::WatchPlugin` |
+| [`fold`](https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-plugins/fold.md) | `rig_plugins::fold::FoldPlugin` |
+| [`inspect`](https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-plugins/inspect.md) | `rig_plugins::inspect::InspectPlugin` |
+| [`traffic`](https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-plugins/traffic.md) | `rig_plugins::traffic::TrafficPlugin` |
+| [`watch`](https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-plugins/watch.md) | `rig_plugins::watch::WatchPlugin` |
 
 ## Adding a plugin
 

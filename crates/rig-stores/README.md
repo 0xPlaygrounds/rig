@@ -18,14 +18,14 @@ select `native-tls`. Other stores use their database clients' TLS settings.
 
 | Setup | Feature and module | Example |
 | --- | --- | --- |
-| [HelixDB](docs/helixdb.md) | `helixdb` | `vector_search_helixdb` |
-| [Milvus](docs/milvus.md) | `milvus` | `vector_search_milvus` |
-| [MongoDB](docs/mongodb.md) | `mongodb` | `vector_search_mongodb` |
-| [Neo4j](docs/neo4j.md) | `neo4j` | `vector_search_simple` |
-| [Qdrant](docs/qdrant.md) | `qdrant` | `qdrant_vector_search` |
-| [AWS S3Vectors](docs/s3vectors.md) | `s3vectors` | `s3vectors_vector_search` |
-| [ScyllaDB](docs/scylladb.md) | `scylladb` | `scylladb_vector_search` |
-| [Cloudflare Vectorize](docs/vectorize.md) | `vectorize` | `vectorize_vector_search` |
+| [HelixDB](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-stores/docs/helixdb.md) | `helixdb` | `vector_search_helixdb` |
+| [Milvus](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-stores/docs/milvus.md) | `milvus` | `vector_search_milvus` |
+| [MongoDB](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-stores/docs/mongodb.md) | `mongodb` | `vector_search_mongodb` |
+| [Neo4j](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-stores/docs/neo4j.md) | `neo4j` | `vector_search_simple` |
+| [Qdrant](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-stores/docs/qdrant.md) | `qdrant` | `qdrant_vector_search` |
+| [AWS S3Vectors](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-stores/docs/s3vectors.md) | `s3vectors` | `s3vectors_vector_search` |
+| [ScyllaDB](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-stores/docs/scylladb.md) | `scylladb` | `scylladb_vector_search` |
+| [Cloudflare Vectorize](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-stores/docs/vectorize.md) | `vectorize` | `vectorize_vector_search` |
 
 After setting up the service and credentials, run an example from a Rig checkout:
 

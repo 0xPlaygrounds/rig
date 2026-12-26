@@ -6,7 +6,7 @@ server's descriptions, schemas and annotations. They stay in sync with the
 server's list and go away when the server does. A server that is lost is
 connected again, waiting 1 s, then twice as long each time, up to a minute.
 
-The optional [`acp` feature](ACP.md) provides `rig_mcp_client::acp::AcpPlugin`
+The optional [`acp` feature](https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-mcp-client/ACP.md) provides `rig_mcp_client::acp::AcpPlugin`
 for editors. Both protocols require a native target. The ACP and MCP plugins
 are enabled independently.
 
@@ -81,7 +81,7 @@ is refused.
 Rig offers MCP protocol version `2025-11-25`, the newest released one, and
 speaks an older one when a server asks for it.
 
-[INTEROP.md](INTEROP.md) lists the servers rig was run against, with their
+[INTEROP.md](https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-mcp-client/INTEROP.md) lists the servers rig was run against, with their
 versions and the date.
 
 ## Asking before a project's server starts
@@ -140,7 +140,7 @@ the approval plugin's `/mcp-approve`.
 
 ## Servers a client names
 
-A front for a client of rig's, such as [`rig acp`](ACP.md) for an editor,
+A front for a client of rig's, such as [`rig acp`](https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-mcp-client/ACP.md) for an editor,
 hands rig the MCP servers the client names for the session, in code:
 
 ```rust
@@ -255,4 +255,4 @@ only the failures, but every notice for a `/command` prompt.
 A server that says it offers no tools (only resources or prompts, say)
 connects with none. Resources and prompts of MCP servers are not offered.
 
-See [Adding a plugin](../rig-plugins/README.md#adding-a-plugin).
+See [Adding a plugin](https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-plugins/README.md#adding-a-plugin).
