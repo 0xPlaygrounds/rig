@@ -9,9 +9,6 @@ mod macos;
 
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "linux")]
-pub use agent::keep;
-
 use crate::act::unchanged;
 use crate::fox::{Mood, picture};
 use crate::screen::{Picture, shown_size};

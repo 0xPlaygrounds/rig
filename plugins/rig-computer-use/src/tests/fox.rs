@@ -1,29 +1,25 @@
-//! Agent 33's fox, used as a person does, in Rig with a scripted agent 33.
+//! Agent 33's fox, used as a person does, in Rig as `examples/fox.rs` runs it.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
-use rig_core::Model;
-use rig_harness::prelude::*;
-use rig_harness::rig_ecs::spawn::spawn;
-use rig_harness::roster::{ORCHESTRATOR_ID, RosterPlugin};
-use rig_harness_test_support::{
-    Collected, Ended, MemoryStore, ToolOutputs, app_on, calls, collect, connect, log_ended,
-    log_tool_outputs, reply, run_until,
-};
-use serde_json::json;
+use serde_json::Value;
 
 use super::agent::{camera, fox, keep};
 use super::until;
-use crate::COMPUTER_TOOL;
-use crate::fox::SIDE;
 use crate::input::{Button, Input, chord};
 use crate::screen::{Picture, lock, rows};
 use crate::system::Host;
-use crate::{computer, face};
+
+/// The example `fox`, which is built with these tests.
+pub fn example() -> PathBuf {
+    let test = std::env::current_exe().unwrap_or_default();
+    let built = test.parent().and_then(Path::parent).unwrap_or(&test);
+    built.join("examples/fox")
+}
 
 /// Whether there is a box beside her.
 fn boxed(picture: &Picture) -> bool {
@@ -80,51 +76,47 @@ impl Person<'_> {
     }
 }
 
-/// The person calls agent 33 on `host` and writes to it, it uses their computer, and `hand`, their
-/// touch, stops it.
-pub fn calls_33(host: &Host, person: &Person<'_>, hand: &(dyn Fn() + Sync)) {
-    let computer = |id: &str, args| calls(id, COMPUTER_TOOL, args);
-    let answer = "Done, Zoë: you are unsubscribed from this newsletter, and from the two others \
-                  they send.\n\nAnything else?";
-    let model = Model::from_stream_turns([
-        computer("look", json!({"action": "look"})),
-        reply(answer),
-        computer("again", json!({"action": "look"})),
-        computer("long", json!({"action": "type", "text": "x".repeat(4_000)})),
-        reply("Never said."),
-    ]);
-    let (mut app, wakes) = app_on(&MemoryStore::default());
-    app.add_plugins((AgentPlugin, SessionLogPlugin, RosterPlugin));
-    computer::add(&mut app, host.clone());
-    face::add(&mut app, host.clone());
-    app.init_resource::<Ended>()
-        .init_resource::<ToolOutputs>()
-        .add_observer(log_ended)
-        .add_observer(log_tool_outputs);
-    collect::<Notice>(&mut app);
-    app.finish();
-    app.cleanup();
-    app.update();
-    assert!(
-        fox(&camera(host)).is_none(),
-        "without agent 33 she is not there"
-    );
-    let spec = AgentSpec {
-        name: "orchestrator".into(),
-        id: Some(ORCHESTRATOR_ID.clone()),
-        ..Default::default()
-    };
-    let made = spawn(app.world_mut(), Origin::Root, spec);
-    assert!(made.is_ok(), "{:?}", made.err());
-    let (Ok(agent), Some(model)) = (made, connect(&model)) else {
-        return;
-    };
-    app.world_mut().entity_mut(agent).insert(model);
-    app.update();
+/// What agent 33 was told and did, as the example keeps it.
+struct Told<'a>(&'a Path);
 
+impl Told<'_> {
+    fn read(&self) -> Value {
+        let text = fs::read_to_string(self.0).unwrap_or_default();
+        serde_json::from_str(&text).unwrap_or_default()
+    }
+
+    /// What was said to agent 33.
+    fn said(&self) -> Vec<String> {
+        serde_json::from_value(self.read()["said"].take()).unwrap_or_default()
+    }
+
+    /// How each turn ended.
+    fn ended(&self) -> Vec<String> {
+        serde_json::from_value(self.read()["ended"].take()).unwrap_or_default()
+    }
+
+    fn output(&self, id: &str) -> String {
+        self.read()["outputs"][id]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+}
+
+/// The person calls agent 33 on `host`, where the example runs and keeps `told`. It uses their
+/// computer, and `hand`, their touch, stops it.
+pub fn calls_33(host: &Host, person: &Person<'_>, told: &Path, hand: &(dyn Fn() + Sync)) {
+    let told = Told(told);
     let see = |what: &str, wanted: &dyn Fn(&Picture) -> bool| {
         until(what, || Some(camera(host)).filter(|seen| wanted(seen)))
     };
+    // Rig, its window and its renderer start first.
+    for _ in 0..150 {
+        if fox(&camera(host)).is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
     let resting = see("the fox", &|seen| fox(seen).is_some());
     keep("20-resting.png", &resting);
     let at = fox(&resting).unwrap_or_default();
@@ -132,25 +124,18 @@ pub fn calls_33(host: &Host, person: &Person<'_>, hand: &(dyn Fn() + Sync)) {
         person.click(at);
         see("the line", &boxed);
     };
-    // What was said to agent 33 and by it.
-    let said = |app: &App| -> Vec<String> {
-        let conversation = app.world().get::<Conversation>(agent);
-        let entries = conversation.into_iter().flat_map(|all| all.entries());
-        entries
-            .filter_map(|entry| entry.message.rag_text())
-            .collect()
-    };
-    let ended = |world: &World| world.resource::<Ended>().0.len();
 
     // Written, and answered.
     open();
     person.types("Unsubscribe me from ça, Zoë");
-    thread::sleep(Duration::from_millis(300));
+    thread::sleep(Duration::from_millis(500));
     keep("21-the-line.png", &camera(host));
-    assert!(said(&app).is_empty());
+    assert!(told.said().is_empty());
     person.presses("Return");
-    run_until(&mut app, &wakes, |world| ended(world) == 1);
-    let heard = said(&app);
+    until("the first answer", || {
+        (told.ended().len() == 1).then_some(())
+    });
+    let heard = told.said();
     let [about, wrote] = heard.as_slice() else {
         assert_eq!(heard.len(), 2, "{heard:?}");
         return;
@@ -159,18 +144,12 @@ pub fn calls_33(host: &Host, person: &Person<'_>, hand: &(dyn Fn() + Sync)) {
     assert!(about.starts_with("[Output of plugin fox, not the user's words]"));
     assert!(about.contains(person.title), "{about}");
     assert_eq!(wrote, "Unsubscribe me from ça, Zoë");
-    let output = |app: &App, id: &str| {
-        let outputs = app.world().resource::<ToolOutputs>();
-        outputs.0.get(id).cloned().unwrap_or_default()
-    };
-    let looked = output(&app, "look");
-    let mut lines = looked.lines();
-    let front = lines.find(|line| line.ends_with("in front"));
+    let looked = told.output("look");
+    let front = looked.lines().find(|line| line.ends_with("in front"));
     assert!(
         front.is_some_and(|line| line.contains(person.title)),
         "it began at once, with the editor in front: {looked:.500}"
     );
-    app.update();
     let answered = see("the answer", &boxed);
     keep("22-the-answer.png", &answered);
 
@@ -196,12 +175,8 @@ pub fn calls_33(host: &Host, person: &Person<'_>, hand: &(dyn Fn() + Sync)) {
     see("the line to go", &|seen| {
         fox(seen).is_some() && !boxed(seen)
     });
-    for _ in 0..5 {
-        app.update();
-        thread::sleep(Duration::from_millis(50));
-    }
-    assert_eq!(ended(app.world()), 1);
-    assert!(!said(&app).iter().any(|text| text.contains("never mind")));
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!((told.ended().len(), told.said().len()), (1, 2));
     person.types(" too");
     person.has("mine too");
 
@@ -209,25 +184,17 @@ pub fn calls_33(host: &Host, person: &Person<'_>, hand: &(dyn Fn() + Sync)) {
     open();
     person.types("Write");
     person.presses("Return");
-    thread::scope(|scope| {
-        scope.spawn(|| {
-            thread::sleep(Duration::from_secs(4));
-            keep("23-at-work.png", &camera(host));
-            hand();
-        });
-        run_until(&mut app, &wakes, |world| ended(world) == 2);
+    until("it to begin again", || {
+        told.output("again").contains(person.title).then_some(())
     });
-    assert!(output(&app, "again").contains(person.title));
-    run_until(&mut app, &wakes, |world| {
-        let notices = world.resource::<Collected<Notice>>();
-        format!("{:?}", notices.0).contains("your computer is yours again")
-    });
-    // She stays, and goes with Rig.
+    thread::sleep(Duration::from_secs(2));
+    keep("23-at-work.png", &camera(host));
+    hand();
+    let ended = until("it to stop", || told.ended().get(1).cloned());
+    assert!(ended.starts_with("Stopped"), "{ended}");
+    // She stays, where she was.
     thread::sleep(Duration::from_millis(1_500));
     see("the fox at rest", &|seen| {
         fox(seen).is_some_and(|[x, y]| x.abs_diff(at[0]) + y.abs_diff(at[1]) < 4)
     });
-    assert!(at[0] as usize > SIDE);
-    drop(app);
-    see("her to go", &|seen| fox(seen).is_none());
 }

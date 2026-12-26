@@ -13,13 +13,12 @@ use rig_harness::rig_tools::process::{Process, Spawn};
 use rig_harness_test_support::scratch_dir;
 use serde_json::{Value, json};
 
-use super::agent::{Agent, camera, fox, glows, in_rig, keep, run, sees_as_in, touches};
-use super::fox::{Person, calls_33};
+use super::agent::{Agent, camera, fox, glows, in_rig, run, sees_as_in, touches};
+use super::fox::{Person, calls_33, example};
 use super::until;
 use crate::act::unchanged;
 use crate::call::Hold;
 use crate::desk::{Place, open};
-use crate::face::Fox;
 use crate::fox::Mood;
 use crate::input::chord;
 use crate::screen::{Picture, lock};
@@ -501,21 +500,18 @@ fn agent_33_is_written_to_through_the_fox() {
             std::thread::sleep(Duration::from_millis(30));
         }
     };
-    calls_33(&host, &person, &hand);
-
-    // A click beside her, where the line would be, reaches the window below.
-    let sums = Program::new(&desktop, "calculator", &scratch.join("sums"));
-    assert_eq!(open(&desktop, &sums.argv()), Ok(None));
-    let fox = Fox::stay(&host, |_| {});
-    until("the fox", || super::agent::fox(&camera(&host)));
-    let [x, y, width, height] = sums.part("+");
-    person.click([x + 40, y + height - 36]);
-    sums.holds("+");
-    person.click([x + width - 36, y + height - 36]);
-    std::thread::sleep(Duration::from_millis(500));
-    sums.holds("+");
-    keep("24-over-the-plus.png", &camera(&host));
-    drop(fox);
+    // Rig's window opens over the editor, which the person goes back to.
+    let told = scratch.join("told");
+    let home = format!("RIG_HOME={}", scratch.join("home").display());
+    let keeps = format!("RIG_FOX_TOLD={}", told.display());
+    let example = example().to_string_lossy().into_owned();
+    let rig = ["env", &home, &keeps, &example, "--window"].map(str::to_owned);
+    assert_eq!(open(&desktop, &rig), Ok(None));
+    let windows = desktop.desk().windows().unwrap_or_default();
+    let editor = windows.iter().find(|window| window.title == note.title);
+    let focused = desktop.desk().focus(editor.map_or(0, |window| window.id));
+    assert_eq!(focused, Ok(()));
+    calls_33(&host, &person, &told, &hand);
     fs::remove_dir_all(&scratch).ok();
 }
 

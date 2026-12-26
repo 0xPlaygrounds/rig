@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use bevy::app::PluginGroup;
 use bevy::asset::Assets;
+use bevy::camera::RenderTarget;
 use bevy::color::Alpha;
 use bevy::input::InputSystems as BevyInputSystems;
 use bevy::input::keyboard::{Key, KeyboardInput};
@@ -19,7 +20,7 @@ use bevy::render::{
 };
 use bevy::text::Font;
 use bevy::ui::UiSystems;
-use bevy::window::PrimaryWindow;
+use bevy::window::{ExitCondition, PrimaryWindow, WindowRef};
 use bevy::winit::{
     EventLoopProxyWrapper, RawWinitWindowEvent, UpdateMode, WINIT_WINDOWS, WinitSettings,
     WinitUserEvent, converters,
@@ -128,6 +129,8 @@ fn install(app: &mut App) {
             ime_enabled: true,
             ..Default::default()
         }),
+        // Another plugin's window beside it does not keep Rig running.
+        exit_condition: ExitCondition::OnPrimaryClosed,
         ..Default::default()
     };
     let mode = UpdateMode::reactive_low_power(Duration::from_secs(1));
@@ -358,6 +361,17 @@ fn viewport_rect(window: &Window, camera: Option<&Camera>) -> (UVec2, UVec2) {
         .unwrap_or((UVec2::ZERO, window.physical_size()))
 }
 
+/// The camera of Rig's own window. Another plugin's window has its own.
+fn own_camera<'a>(
+    cameras: &'a Query<(&Camera, &RenderTarget), With<Camera2d>>,
+) -> Option<&'a Camera> {
+    let mut own = cameras
+        .iter()
+        .filter(|(_, target)| matches!(target, RenderTarget::Window(WindowRef::Primary)))
+        .map(|(camera, _)| camera);
+    own.next().filter(|_| own.next().is_none())
+}
+
 fn active_slot<'a>(
     slots: &'a Query<(Entity, &ComputedNode), With<TerminalSlot>>,
 ) -> Option<&'a ComputedNode> {
@@ -451,7 +465,7 @@ fn attach_surface(
 fn fit(
     window: Option<Single<&Window, With<PrimaryWindow>>>,
     ui_scale: Option<Res<UiScale>>,
-    camera: Query<&Camera, With<Camera2d>>,
+    cameras: Query<(&Camera, &RenderTarget), With<Camera2d>>,
     slots: Query<(Entity, &ComputedNode), With<TerminalSlot>>,
     screen: Option<
         Single<(
@@ -474,7 +488,7 @@ fn fit(
     let Some(grid) = fitted_grid(
         &window,
         ui_scale.as_deref(),
-        camera.single().ok(),
+        own_camera(&cameras),
         slot,
         texture,
     ) else {
@@ -495,7 +509,7 @@ fn fit(
 fn present(
     window: Option<Single<&Window, With<PrimaryWindow>>>,
     ui_scale: Option<Res<UiScale>>,
-    camera: Query<&Camera, With<Camera2d>>,
+    cameras: Query<(&Camera, &RenderTarget), With<Camera2d>>,
     slots: Query<(Entity, &ComputedNode), With<TerminalSlot>>,
     added_slots: Query<(), Added<TerminalSlot>>,
     screen: Option<Single<(&TerminalTexture, &WindowScreen)>>,
@@ -506,7 +520,7 @@ fn present(
         return;
     };
     let (mut node, image) = view.into_inner();
-    let camera = camera.single().ok();
+    let camera = own_camera(&cameras);
     let slot = active_slot(&slots);
     let viewport_non_empty = window
         .as_deref()
@@ -576,7 +590,7 @@ fn present(
 fn sync_ime(
     window: Option<Single<&mut Window, With<PrimaryWindow>>>,
     ui_scale: Option<Res<UiScale>>,
-    camera: Query<&Camera, With<Camera2d>>,
+    cameras: Query<(&Camera, &RenderTarget), With<Camera2d>>,
     slots: Query<(Entity, &ComputedNode), With<TerminalSlot>>,
     changed_slots: Query<(), (With<TerminalSlot>, Changed<ComputedNode>)>,
     screen: Option<Single<(&RatatuiTerminal, &TerminalTexture, &WindowScreen)>>,
@@ -588,7 +602,7 @@ fn sync_ime(
     };
     let mut window = window.into_inner();
     let (terminal, texture, marker) = *screen;
-    let camera = camera.single().ok();
+    let camera = own_camera(&cameras);
     if !changed_slots.is_empty()
         && let Some(wake) = wake.as_deref()
     {
@@ -1033,7 +1047,7 @@ fn read(
     primary: Option<Single<(Entity, &Window), With<PrimaryWindow>>>,
     screen: Option<Single<(&RatatuiTerminal, &TerminalTexture, &WindowScreen)>>,
     view: Option<Single<TerminalViewLayout, With<TerminalView>>>,
-    camera: Query<&Camera, With<Camera2d>>,
+    cameras: Query<(&Camera, &RenderTarget), With<Camera2d>>,
 ) {
     let (Some(mut pending), Some(primary), Some(screen)) = (pending, primary, screen) else {
         return;
@@ -1054,7 +1068,7 @@ fn read(
             texture,
             marker,
             view,
-            camera.single().ok(),
+            own_camera(&cameras),
         )
     });
     let physical_cell_height = texture

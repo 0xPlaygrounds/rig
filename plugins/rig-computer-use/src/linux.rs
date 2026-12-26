@@ -26,7 +26,6 @@ mod ear;
 mod eye;
 mod hands;
 mod keys;
-mod paint;
 mod shortcuts;
 mod sign;
 mod windows;
@@ -35,7 +34,6 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
@@ -48,7 +46,6 @@ pub use hands::Hands;
 pub use sign::Sign;
 pub use windows::Windows;
 
-use crate::face::Event;
 use crate::person::Person;
 use crate::screen::text;
 
@@ -100,8 +97,8 @@ impl Host {
         Ear::listen(self.0.as_deref(), person)
     }
 
-    pub fn sign(&self, dir: &Path, tell: Sender<Event>) -> Result<Sign, String> {
-        Sign::appear(self.0.as_deref(), dir, tell)
+    pub fn sign(&self, dir: &Path) -> Result<Sign, String> {
+        Sign::appear(self.0.as_deref(), dir)
     }
 
     /// Has `command` show its windows there.

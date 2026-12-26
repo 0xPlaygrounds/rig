@@ -6,8 +6,8 @@
 use std::fs::{self, File, TryLockError};
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -18,11 +18,11 @@ use rig_harness::rig_tools::process::Process;
 use crate::act::{Act, ActArgs};
 use crate::call::{self, Hold};
 use crate::desk::{Desk, Place};
-use crate::face::{Fox, Resident, Worn};
+use crate::face::{Face, Fox, Worn};
 use crate::fox::Mood;
 use crate::person::Person;
-use crate::screen::{Screen, first, folder, follow, make, text};
-use crate::system::{self, Ear, Host, TOLD_APART};
+use crate::screen::{Screen, first, folder, follow, lock, make, text};
+use crate::system::{self, Ear, Host, Sign, TOLD_APART};
 
 /// The tool's name.
 pub const COMPUTER_TOOL: &str = "computer";
@@ -43,22 +43,30 @@ const ABOUT: &str = "The user's own computer: their screen, mouse, keyboard, win
 /// How often a picture is taken at most: this screen is large, and often moves somewhere.
 const FRAME: Duration = Duration::from_millis(80);
 
+/// The fox that shows an agent has the computer.
+enum Shows {
+    /// Agent 33's, who is there anyway.
+    Hers(Worn),
+    /// One of its own, where Rig draws no windows. Without one, all else still works.
+    Own(Mutex<Option<Sign>>),
+}
+
 /// The person's computer in an agent's hands. Dropped, it is theirs again.
 pub struct Computer {
     desk: Desk,
     pub person: Arc<Person>,
-    fox: Option<Worn>,
+    fox: Shows,
     _ear: Ear,
     /// Held against every other Rig.
     _only: File,
 }
 
 impl Computer {
-    /// Takes the computer `host`, shown by `fox` if she is there and else by one of its own. `taken`
-    /// is called when the person takes it back.
+    /// Takes the computer `host`, shown by agent 33's `fox` if there is one. `taken` is called when the
+    /// person takes it back.
     pub fn take(
         host: Host,
-        fox: Option<Arc<Fox>>,
+        fox: Option<Fox>,
         taken: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
         host.allowed()?;
@@ -77,19 +85,20 @@ impl Computer {
 
     fn start(
         host: Host,
-        fox: Option<Arc<Fox>>,
+        fox: Option<Fox>,
         taken: impl Fn() + Send + Sync + 'static,
         dir: PathBuf,
         only: File,
     ) -> Result<Self, String> {
         let person = Arc::new(Person::new(TOLD_APART, taken));
         let ear = host.ear(person.clone())?;
-        // Before the person is listened to: the line they finish to the fox is no touch. Without a fox,
-        // all else still works.
-        let fox = fox.filter(|fox| fox.is_there());
-        let fox = fox.or_else(|| Fox::visit(&host).ok());
-        let fox = fox.map(Worn::new).transpose()?;
+        // Before the person is listened to: the line they finish to the fox is no touch.
+        let hers = fox.map(Fox::take).transpose()?;
         person.greet(Duration::from_secs(5))?;
+        let fox = match hers {
+            Some(hers) => Shows::Hers(hers),
+            None => Shows::Own(Mutex::new(host.sign(&dir).ok())),
+        };
         let mut eye = host.eye(&dir)?;
         let (shown, size) = first(&mut eye)?;
         let screen = Arc::new(Screen::default());
@@ -109,8 +118,13 @@ impl Computer {
     }
 
     fn show(&self, mood: Mood) {
-        if let Some(fox) = &self.fox {
-            fox.show(mood);
+        match &self.fox {
+            Shows::Hers(fox) => fox.show(mood),
+            Shows::Own(fox) => {
+                if let Some(fox) = &mut *lock(fox) {
+                    fox.show(mood);
+                }
+            }
         }
     }
 }
@@ -222,7 +236,7 @@ fn on_call(
     places: Query<&InReply>,
     names: Query<&Name>,
     mut control: ResMut<Control>,
-    resident: Option<Res<Resident>>,
+    face: Option<Res<Face>>,
     wake: Res<Wake>,
     mut decisions: Query<&mut Decision>,
     mut commands: Commands,
@@ -244,7 +258,7 @@ fn on_call(
         return call::refuse(&mut decisions, called.call, why);
     }
     let (hold, args, waker) = (hold.clone(), called.args.clone(), wake.clone());
-    let fox = resident.and_then(|resident| resident.fox.clone());
+    let fox = face.and_then(|face| face.fox());
     let work = move || act(&hold, &args, &host, fox, move || waker.wake());
     call::run(&mut commands, called.call, &wake, work);
 }
@@ -254,7 +268,7 @@ pub fn act(
     hold: &Hold<Computer>,
     args: &ActArgs,
     host: &Host,
-    fox: Option<Arc<Fox>>,
+    fox: Option<Fox>,
     taken: impl Fn() + Send + Sync + 'static,
 ) -> Result<ToolOutput, String> {
     let _turn = hold.turn();
