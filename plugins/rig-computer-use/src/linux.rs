@@ -28,6 +28,7 @@ mod hands;
 mod keys;
 mod shortcuts;
 mod sign;
+pub mod toy;
 mod windows;
 
 use std::os::unix::net::UnixStream;

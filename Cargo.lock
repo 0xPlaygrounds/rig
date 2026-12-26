@@ -14299,6 +14299,7 @@ dependencies = [
  "wayland-protocols-wlr",
  "wayland-scanner",
  "wgpu",
+ "winit",
  "xkbcommon-dl",
 ]
 

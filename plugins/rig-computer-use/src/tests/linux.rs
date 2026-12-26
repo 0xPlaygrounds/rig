@@ -25,7 +25,7 @@ use crate::screen::{Picture, lock};
 use crate::tool::act;
 use crate::virtual_desktop::{Desktop, Drawn, SIZE, quote};
 
-fn installed() -> bool {
+pub fn installed() -> bool {
     let has = |program: &str| {
         let mut which = Command::new("sh");
         which.args(["-c", &format!("command -v {program}")]);
@@ -303,14 +303,14 @@ fn frame(desktop: &Desktop, named: &str) -> [u32; 2] {
 }
 
 /// One of the programs in `programs.py`, on the desktop.
-struct Program<'a> {
+pub struct Program<'a> {
     desktop: &'a Desktop,
-    title: String,
+    pub title: String,
     file: PathBuf,
 }
 
 impl<'a> Program<'a> {
-    fn new(desktop: &'a Desktop, kind: &str, file: &Path) -> Self {
+    pub fn new(desktop: &'a Desktop, kind: &str, file: &Path) -> Self {
         assert!(fs::write(file, "").is_ok());
         let name = file.file_name().unwrap_or_default().to_string_lossy();
         Self {
@@ -320,7 +320,7 @@ impl<'a> Program<'a> {
         }
     }
 
-    fn argv(&self) -> [String; 4] {
+    pub fn argv(&self) -> [String; 4] {
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/src/tests/programs.py");
         let kind = self.title.split(' ').next().unwrap_or_default();
         let file = self.file.to_string_lossy().into_owned();
@@ -333,7 +333,7 @@ impl<'a> Program<'a> {
     }
 
     /// Where a part of it is on the desktop, and its size.
-    fn part(&self, name: &str) -> [u32; 4] {
+    pub fn part(&self, name: &str) -> [u32; 4] {
         let [left, top] = frame(self.desktop, &self.title);
         let [x, y, width, height] = until(name, || {
             let places = format!("{}.places", self.file.display());
@@ -343,13 +343,13 @@ impl<'a> Program<'a> {
         [left + x, top + y, width, height]
     }
 
-    fn middle(&self, name: &str) -> [u32; 2] {
+    pub fn middle(&self, name: &str) -> [u32; 2] {
         let [x, y, width, height] = self.part(name);
         [x + width / 2, y + height / 2]
     }
 
     /// Waits until its file holds `expected`.
-    fn holds(&self, expected: &str) {
+    pub fn holds(&self, expected: &str) {
         let begun = Instant::now();
         let read = || fs::read_to_string(&self.file).unwrap_or_default();
         while read() != expected && begun.elapsed() < Duration::from_secs(5) {
