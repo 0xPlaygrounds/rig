@@ -331,7 +331,29 @@ fn resolve(
         if check.id == "clippy" && scope == plan::Scope::Full {
             check.steps = warmed_clippy_steps(graph, &harness_packages, &check.steps, None);
         } else if let plan::Scope::Packages(packages) = &scope {
-            if check.id == "clippy" && is_broad_clippy(packages) {
+            if check.id == "guard-each-feature" {
+                check.steps.retain_mut(|step| {
+                    let Some(features) = step.args.first().and_then(|name| packages.get(name))
+                    else {
+                        return false;
+                    };
+                    if let graph::Features::Default(modules) = features {
+                        // Keep the package name and only combinations exercising a changed module.
+                        let sets = step
+                            .args
+                            .iter()
+                            .skip(1)
+                            .filter(|set| set.split(',').any(|f| modules.contains(f)))
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        step.program = "@feature-sets".into();
+                        step.args.truncate(1);
+                        step.args.extend(modules.iter().cloned());
+                        step.args.extend(sets);
+                    }
+                    true
+                });
+            } else if check.id == "clippy" && is_broad_clippy(packages) {
                 check.steps =
                     warmed_clippy_steps(graph, &harness_packages, &check.steps, Some(packages));
             } else {

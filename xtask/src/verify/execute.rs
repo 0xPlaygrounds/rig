@@ -196,12 +196,16 @@ fn internal(root: &Path, target: &Path, step: &Step) -> Result<(), Error> {
             }
             Ok(())
         }
-        "@each-feature" => {
+        "@each-feature" | "@feature-sets" => {
             let (package, sets) = step
                 .args
                 .split_first()
                 .ok_or_else(|| invalid("each-feature package missing"))?;
-            each_feature(root, target, package, sets)
+            if step.program == "@feature-sets" {
+                feature_sets(root, target, package, sets.iter().map(String::as_str))
+            } else {
+                each_feature(root, target, package, sets)
+            }
         }
         "@native-only" => {
             // A native-only crate on wasm must fail with exactly its one
@@ -259,8 +263,18 @@ fn each_feature(root: &Path, target: &Path, package: &str, sets: &[String]) -> R
         &["metadata", "--locked", "--no-deps", "--format-version", "1"],
     )?)?;
     let features = features_of(&metadata, package)?;
+    let selections = std::iter::once("").chain(features.iter().chain(sets).map(String::as_str));
+    feature_sets(root, target, package, selections)
+}
+
+fn feature_sets<'a>(
+    root: &Path,
+    target: &Path,
+    package: &str,
+    selections: impl Iterator<Item = &'a str>,
+) -> Result<(), Error> {
     let mut failed = Vec::new();
-    for features in std::iter::once("").chain(features.iter().chain(sets).map(String::as_str)) {
+    for features in selections {
         let mut args = vec!["check", "--locked", "-p", package, "--no-default-features"];
         if !features.is_empty() {
             args.extend(["--features", features]);

@@ -13,7 +13,7 @@
 use super::{
     Error,
     checks::{Check, EACH_FEATURE},
-    graph::{Features, Graph},
+    graph::{Changes, Features, Graph, sees_change},
     invalid,
 };
 mod lockfile;
@@ -58,21 +58,14 @@ pub(crate) const OWN_CHECK: [&str; 4] = [
 /// Their unit tests run beside the Docker suites (`service-tests`), which
 /// compile them anyway, and the main test run compiles none of them: it
 /// leaves out every feature that brings one in.
-pub(crate) const STORES: [&str; 14] = [
+pub(crate) const STORES: [&str; 7] = [
     "rig-db-sessions",
     "rig-fastembed",
-    "rig-helixdb",
     "rig-lancedb",
-    "rig-milvus",
-    "rig-mongodb",
-    "rig-neo4j",
     "rig-postgres",
-    "rig-qdrant",
-    "rig-s3vectors",
-    "rig-scylladb",
     "rig-sqlite",
+    "rig-stores",
     "rig-surrealdb",
-    "rig-vectorize",
 ];
 
 /// Inputs every check reads; a change to one runs the full plan.
@@ -271,6 +264,7 @@ pub(crate) fn plan(
             }
         }
     }
+    let mut modules = BTreeSet::new();
     let mut fixture = false;
     for path in paths {
         if matches!(path.as_str(), "Cargo.lock" | "Cargo.toml") || inert(path) {
@@ -302,9 +296,34 @@ pub(crate) fn plan(
             why.push(format!("{path} belongs to no package: every check in full"));
             return Ok((full(all), why));
         };
-        changed.insert(owner);
+        if let Some(store) = graph
+            .packages
+            .get(owner)
+            .and_then(|p| p.store_feature(&root.join(path)))
+        {
+            modules.insert(store);
+        } else {
+            changed.insert(owner);
+        }
     }
-    let dependents = graph.dependents(&changed);
+    let mut changes: Changes = changed.iter().map(|&p| (p, Features::All)).collect();
+    // A shared input, manifest or dependency change overrides a module selection.
+    if !modules.is_empty()
+        && let Some(stores) = graph.index("rig-stores")
+    {
+        changed.insert(stores);
+        let wide = readers.contains(&stores)
+            || sees_change(&graph.resolve(stores, &Features::All, true), &changes);
+        changes.insert(
+            stores,
+            if wide {
+                Features::All
+            } else {
+                Features::Default(modules)
+            },
+        );
+    }
+    let dependents = graph.dependents(&changes);
     let mut tests = BTreeMap::new();
     for p in 0..graph.packages.len() {
         let features = if readers.contains(&p) {
@@ -312,9 +331,13 @@ pub(crate) fn plan(
         } else {
             // A feature of a merged crate need bring in no workspace
             // package, so `observing` cannot tell which ones see the change.
-            graph.observing(p, &changed, &dependents).map(|features| {
+            graph.observing(p, &changes, &dependents).map(|features| {
                 let merged = EACH_FEATURE.iter().any(|(name, _)| *name == graph.name(p));
-                if merged { Features::All } else { features }
+                if merged && !changes.contains_key(&p) {
+                    Features::All
+                } else {
+                    features
+                }
             })
         };
         if let Some(features) = features {
@@ -328,7 +351,8 @@ pub(crate) fn plan(
         name(&changed),
         name(&readers)
     ));
-    let touched: BTreeSet<usize> = changed.union(&readers).copied().collect();
+    let mut touched = changes;
+    touched.extend(readers.into_iter().map(|p| (p, Features::All)));
     let mut out = BTreeMap::new();
     for check in all {
         let id = check.id.as_str();
@@ -358,15 +382,35 @@ pub(crate) fn plan(
             out.insert(id.to_owned(), Scope::Full);
             continue;
         };
-        let hit = builds.iter().any(|(package, features)| {
-            graph.index(package).is_some_and(|p| {
-                graph
-                    .resolve(p, features, true)
-                    .keys()
-                    .any(|live| touched.contains(live))
-            })
-        });
-        if hit {
+        let hit = |package: &str, features: &Features| {
+            graph
+                .index(package)
+                .is_some_and(|p| sees_change(&graph.resolve(p, features, true), &touched))
+        };
+        if id == "guard-each-feature" {
+            // The other merged crates retain their shared guard. A store
+            // change alone only builds that store and its TLS combinations.
+            let others = builds
+                .iter()
+                .any(|(name, features)| name != "rig-stores" && hit(name, features));
+            let selected: BTreeMap<_, _> = builds
+                .into_iter()
+                .filter(|(name, features)| {
+                    if name == "rig-stores" {
+                        hit(name, features)
+                    } else {
+                        others
+                    }
+                })
+                .map(|(name, all)| {
+                    let features = tests.get(&name).cloned().unwrap_or(all);
+                    (name, features)
+                })
+                .collect();
+            if !selected.is_empty() {
+                out.insert(id.to_owned(), Scope::Packages(selected));
+            }
+        } else if builds.iter().any(|(name, features)| hit(name, features)) {
             out.insert(id.to_owned(), Scope::Full);
         }
     }
@@ -404,6 +448,8 @@ pub(crate) fn scoped(
                 "tests" | "doctests" => {
                     return main_run(graph, name, features).map(|f| (name.clone(), f));
                 }
+                // Intra-doc links can name modules outside the changed set.
+                "docs" if name == "rig-stores" => return Some((name.clone(), Features::All)),
                 "docs" => lib(name) && name.as_str() != "rig-service-tests",
                 _ => true,
             };

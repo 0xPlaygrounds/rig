@@ -67,6 +67,17 @@ pub(crate) const CORPUS_PACKAGES: &str = "corpus-*";
 /// compiles none of them.
 pub(crate) const EACH_FEATURE: &[(&str, &[&str])] = &[
     ("rig-http", &[]),
+    (
+        "rig-stores",
+        &[
+            "helixdb,rustls",
+            "helixdb,native-tls",
+            "milvus,rustls",
+            "milvus,native-tls",
+            "vectorize,rustls",
+            "vectorize,native-tls",
+        ],
+    ),
     ("rig-basics", &["basics,traffic,watch"]),
     (
         "rig-plugins",

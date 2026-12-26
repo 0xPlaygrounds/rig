@@ -60,7 +60,10 @@ fn graph() -> Graph {
 
 fn observers(changed: &[&str]) -> BTreeMap<String, Features> {
     let g = graph();
-    let changed: BTreeSet<usize> = changed.iter().map(|n| g.index(n).unwrap()).collect();
+    let changed: Changes = changed
+        .iter()
+        .filter_map(|n| g.index(n).map(|p| (p, Features::All)))
+        .collect();
     let dependents = g.dependents(&changed);
     (0..g.packages.len())
         .filter_map(|p| {
@@ -87,6 +90,29 @@ fn a_leaf_change_reaches_only_the_features_that_observe_it() {
     .map(|(n, f)| (n.to_owned(), f))
     .collect();
     assert_eq!(seen, expected);
+}
+
+#[test]
+fn a_module_change_only_reaches_consumers_that_enable_it() {
+    let metadata = json!({"packages": [
+        package("stores", vec![], json!({"one": [], "two": []})),
+        package("first", vec![dep("stores", None, false, &["one"])], json!({})),
+        package("second", vec![dep("stores", None, false, &["two"])], json!({})),
+        package("both", vec![dep("stores", None, false, &["two"])], json!({"extra": ["stores/one"]})),
+    ]});
+    let graph = Graph::from_metadata(&metadata);
+    assert!(graph.is_ok());
+    if let Ok(g) = graph {
+        let changed = Changes::from([(0, with(&["one"]))]);
+        let dependents = g.dependents(&changed);
+        assert_eq!(dependents, BTreeSet::from([0, 1, 3]));
+        assert_eq!(g.observing(1, &changed, &dependents), Some(with(&[])));
+        assert_eq!(g.observing(2, &changed, &dependents), None);
+        assert_eq!(
+            g.observing(3, &changed, &dependents),
+            Some(with(&["extra"]))
+        );
+    }
 }
 
 #[test]

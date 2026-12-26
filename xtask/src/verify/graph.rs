@@ -43,9 +43,34 @@ pub(super) struct Package {
     pub(super) default_member: bool,
     features: BTreeMap<String, Vec<String>>,
     deps: Vec<Dep>,
+    examples: BTreeMap<PathBuf, Vec<String>>,
 }
 
 impl Package {
+    /// A single store owns its module tree and examples requiring its feature.
+    /// Anything shared or unclear belongs to the whole package.
+    pub(super) fn store_feature(&self, path: &Path) -> Option<String> {
+        if self.name != "rig-stores" {
+            return None;
+        }
+        let module = |name: &str| {
+            self.features.contains_key(name) && self.dir.join(format!("src/{name}.rs")).is_file()
+        };
+        if let Ok(source) = path.strip_prefix(self.dir.join("src")) {
+            let mut parts = source.iter();
+            let first = parts.next()?.to_str()?;
+            let name = if parts.next().is_some() {
+                first
+            } else {
+                first.strip_suffix(".rs")?
+            };
+            return module(name).then(|| name.to_owned());
+        }
+        let mut stores = self.examples.get(path)?.iter().filter(|f| module(f));
+        let store = stores.next()?;
+        stores.next().is_none().then(|| store.clone())
+    }
+
     /// Every feature the package declares, `default` excluded. Cargo
     /// metadata lists an optional dependency's implicit feature too.
     pub(super) fn feature_names(&self) -> impl Iterator<Item = &str> {
@@ -68,6 +93,17 @@ pub(super) enum Features {
     All,
     /// Its default features plus these.
     Default(BTreeSet<String>),
+}
+
+/// A package-wide change, or just the modules selected by the named features.
+pub(super) type Changes = BTreeMap<usize, Features>;
+
+pub(super) fn sees_change(live: &BTreeMap<usize, BTreeSet<String>>, changed: &Changes) -> bool {
+    live.iter().any(|(p, enabled)| match changed.get(p) {
+        Some(Features::All) => true,
+        Some(Features::Default(modules)) => !enabled.is_disjoint(modules),
+        None => false,
+    })
 }
 
 impl Graph {
@@ -158,7 +194,28 @@ impl Graph {
                 && !lib
                 && !has_target(&["test"])
                 && !declares_tests(dir);
+            let examples = p["targets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|t| {
+                    t["kind"]
+                        .as_array()
+                        .is_some_and(|k| k.iter().any(|v| v == "example"))
+                })
+                .filter_map(|t| {
+                    let path = PathBuf::from(t["src_path"].as_str()?);
+                    let required = t["required-features"]
+                        .as_array()?
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect();
+                    Some((path, required))
+                })
+                .collect();
             packages.push(Package {
+                examples,
                 name,
                 dir: dir.clone(),
                 lib,
@@ -233,33 +290,30 @@ impl Graph {
 
     /// Every package whose own code (all features, no tests) compiles one of
     /// `changed`: the packages a change can break.
-    pub(super) fn dependents(&self, changed: &BTreeSet<usize>) -> BTreeSet<usize> {
+    pub(super) fn dependents(&self, changed: &Changes) -> BTreeSet<usize> {
         (0..self.packages.len())
-            .filter(|&p| {
-                self.resolve(p, &Features::All, false)
-                    .keys()
-                    .any(|live| changed.contains(live))
-            })
+            .filter(|&p| sees_change(&self.resolve(p, &Features::All, false), changed))
             .collect()
     }
 
     /// How `package`'s tests must run to observe `changed`, given the
-    /// packages that depend on it (`dependents`): every feature when it is
-    /// itself changed; else its default features plus each feature that
+    /// packages that depend on it (`dependents`): its own changed features
+    /// when it is itself changed; else its default features plus each feature that
     /// brings in a dependent or adds features to a changed package; `None`
     /// when no feature lets its tests observe the change.
     pub(super) fn observing(
         &self,
         package: usize,
-        changed: &BTreeSet<usize>,
+        changed: &Changes,
         dependents: &BTreeSet<usize>,
     ) -> Option<Features> {
-        if changed.contains(&package) {
-            return Some(Features::All);
+        if let Some(features) = changed.get(&package) {
+            return Some(features.clone());
         }
         let none = BTreeSet::new();
         let base = self.resolve(package, &Features::Default(none), true);
-        let sees_base = base.keys().any(|p| changed.contains(p));
+        let sees_base = sees_change(&base, changed);
+        let feature_scoped = changed.values().any(|f| matches!(f, Features::Default(_)));
         let mut extra = BTreeSet::new();
         for f in self.packages.get(package)?.feature_names() {
             let with = self.resolve(
@@ -267,9 +321,21 @@ impl Graph {
                 &Features::Default(BTreeSet::from([f.to_owned()])),
                 true,
             );
-            let observes = with.iter().any(|(p, features)| match base.get(p) {
-                None => dependents.contains(p),
-                Some(before) => changed.contains(p) && features != before,
+            // A newly reached dependency might build a different module of
+            // the same crate. Compare what this feature actually turns on.
+            if feature_scoped && !sees_change(&with, changed) {
+                continue;
+            }
+            let observes = with.iter().any(|(p, features)| {
+                if let Some(Features::Default(modules)) = changed.get(p) {
+                    return features
+                        .intersection(modules)
+                        .any(|module| !base.get(p).is_some_and(|before| before.contains(module)));
+                }
+                match base.get(p) {
+                    None => dependents.contains(p),
+                    Some(before) => changed.contains_key(p) && features != before,
+                }
             });
             if observes {
                 extra.insert(f.to_owned());
