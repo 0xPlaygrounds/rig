@@ -280,6 +280,50 @@ fn the_checkout_patches_only_the_rig_dependencies_of_active_features() {
 }
 
 #[test]
+fn checkout_patches_include_workspace_and_member_features_of_a_path_extra() {
+    let root = TempDir::new("rig-path-deps", "inherited");
+    manifest_at(
+        &root,
+        r#"[workspace]
+members = ["extra"]
+[workspace.dependencies]
+rig-plugins = { version = "1", default-features = false, features = ["traffic"] }
+workflow = { package = "rig-workflow", version = "1", features = ["linear"] }
+"#,
+    );
+    let member = root.join("extra");
+    manifest_at(
+        &member,
+        r#"[package]
+name = "extra"
+[dependencies]
+rig-plugins = { workspace = true, features = ["fold"] }
+workflow = { workspace = true, optional = true }
+"#,
+    );
+    let inherited = dependencies(&member, ["workflow".to_owned()].into()).unwrap_or_default();
+    assert_eq!(
+        inherited.get("rig-plugins"),
+        Some(&BTreeSet::from(["fold".to_owned(), "traffic".to_owned()]))
+    );
+    assert!(
+        inherited
+            .get("rig-workflow")
+            .is_some_and(|features| features.contains("linear"))
+    );
+    let plugins = only(&[extra("extra::Plugin", "extra", member)]);
+    let source = RigSource::Local(checkout());
+    let (text, used) = manifest(&Home::at("/home/rig"), &plugins, &source).unwrap_or_default();
+    for name in ["rig-plugins", "rig-cassette", "rig-tui"] {
+        assert!(
+            used.contains(name) && text.contains(&format!("\n{name} = {{ path = ")),
+            "{text}"
+        );
+    }
+    assert!(!used.contains("rig-workflow"));
+}
+
+#[test]
 fn a_path_plugin_gets_the_rig_crates_it_depends_on() {
     let checkout = checkout();
     // A crate outside rig that depends on what rig-tui depends on.

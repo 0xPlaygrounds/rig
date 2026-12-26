@@ -1204,7 +1204,7 @@ fn bevy_pins<'a>(
     let mut directories = Vec::new();
     let mut pins = Vec::new();
     let mut visit = |manifest: &Manifest| {
-        manifest.visit_dependencies(&KINDS, |origin, table, key, item| {
+        manifest.visit_dependencies(&KINDS, |origin, table, key, item, _| {
             let pin = origin.refused(table, key, item, bevy);
             // Crates of one workspace inherit the same line.
             pins.extend(pin.filter(|pin| !pins.contains(pin)));

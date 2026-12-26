@@ -208,20 +208,21 @@ impl Manifest {
         self.item(keys)?.as_str().map(str::to_owned)
     }
 
-    /// Visits each dependency where its source and version are written.
+    /// Visits each dependency where its source and version are written,
+    /// together with the member's declaration when it inherits the dependency.
     pub fn visit_dependencies(
         &self,
         kinds: &[&str],
-        mut visit: impl FnMut(&Self, &str, &str, &Item),
+        mut visit: impl FnMut(&Self, &str, &str, &Item, Option<&Item>),
     ) {
         let workspace = std::cell::LazyCell::new(|| self.workspace());
         self.dependencies(kinds, |table, key, item| {
             if item.get("workspace").and_then(Item::as_bool) != Some(true) {
-                visit(self, table, key, item);
+                visit(self, table, key, item, None);
             } else if let Some(workspace) = workspace.as_ref()
-                && let Some(item) = workspace.item(&["workspace", "dependencies", key])
+                && let Some(base) = workspace.item(&["workspace", "dependencies", key])
             {
-                visit(workspace, "workspace.dependencies", key, item);
+                visit(workspace, "workspace.dependencies", key, base, Some(item));
             }
         });
     }
@@ -229,7 +230,7 @@ impl Manifest {
     /// Visit named path dependencies depth first. The caller decides which
     /// packages are new, by package name or directory. Cargo reports unreadable ones.
     pub fn walk(&self, kinds: &[&str], new: &mut dyn FnMut(String, PathBuf, &Manifest) -> bool) {
-        self.visit_dependencies(kinds, |origin, _, _, item| {
+        self.visit_dependencies(kinds, |origin, _, _, item, _| {
             let Some(path) = item.get("path").and_then(Item::as_str) else {
                 return;
             };
@@ -310,12 +311,13 @@ fn dependencies(
         }
     }
     let mut packages = BTreeMap::<String, BTreeSet<String>>::new();
-    manifest.dependencies(&["dependencies"], |_, key, item| {
+    manifest.visit_dependencies(&["dependencies"], |_, _, key, item, member| {
         let name = item.get("package").and_then(Item::as_str).unwrap_or(key);
         if name != "rig" && !name.starts_with("rig-") {
             return;
         }
-        let mut active = item.get("optional").and_then(Item::as_bool) != Some(true)
+        let local = member.unwrap_or(item);
+        let mut active = local.get("optional").and_then(Item::as_bool) != Some(true)
             || enabled.contains(key)
             || enabled.contains(&format!("dep:{key}"));
         let mut features = BTreeSet::new();
@@ -326,11 +328,15 @@ fn dependencies(
             }
         }
         if active {
-            if item.get("default-features").and_then(Item::as_bool) != Some(false) {
+            if item.get("default-features").and_then(Item::as_bool) != Some(false)
+                || local.get("default-features").and_then(Item::as_bool) == Some(true)
+            {
                 features.insert("default".to_owned());
             }
-            if let Some(list) = item.get("features").and_then(Item::as_array) {
-                features.extend(list.iter().filter_map(Value::as_str).map(str::to_owned));
+            for declaration in std::iter::once(item).chain(member) {
+                if let Some(list) = declaration.get("features").and_then(Item::as_array) {
+                    features.extend(list.iter().filter_map(Value::as_str).map(str::to_owned));
+                }
             }
             packages
                 .entry(name.to_owned())
