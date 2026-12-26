@@ -18,7 +18,7 @@ rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.3", defa
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 base64 = { workspace = true }
-bevy = { workspace = true, features = ["bevy_asset", "bevy_clipboard", "bevy_image", "bevy_input_focus", "bevy_render", "bevy_text", "bevy_ui", "bevy_ui_render", "bevy_window", "keyboard", "mouse"] }
+bevy = { workspace = true, features = ["bevy_asset", "bevy_image", "bevy_render", "bevy_text", "bevy_ui", "bevy_ui_render", "bevy_window", "keyboard", "mouse"] }
 bevy_ecs = { workspace = true }
 bevy_log = { workspace = true }
 bevy_tasks = { workspace = true }
