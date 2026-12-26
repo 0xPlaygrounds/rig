@@ -322,6 +322,10 @@ pub fn status(world: &mut World, agent: Entity) -> String {
                 .filter_map(UserContent::as_text)
                 .collect::<Vec<_>>()
                 .join(" ");
+            // What the orchestrator sent has a line above it that names it.
+            let work = sent.and_then(|_| text.split_once('\n'));
+            let work = work.map(|(_, work)| work.to_owned());
+            let text = work.unwrap_or(text);
             (!text.is_empty()).then_some(text)
         });
         if let Some(task) = task {

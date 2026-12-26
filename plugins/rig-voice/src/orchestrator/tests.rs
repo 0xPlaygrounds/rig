@@ -3,7 +3,8 @@ use rig_harness::ask::AskPlugin;
 use rig_harness::rig_core::Model;
 use rig_harness::rig_core::test_utils::MockStreamEvent;
 use rig_harness_test_support::{
-    MemoryStore, app_on, calls, reply, run_until, scripted_models, start_call,
+    MemoryStore, ToolOutputs, app_on, calls, log_tool_outputs, reply, run_until, scripted_models,
+    start_call,
 };
 use serde_json::json;
 use std::sync::mpsc::Receiver;
@@ -144,6 +145,13 @@ fn it_gives_work_and_is_told_how_it_ends() -> Result<(), String> {
     let status = roster::status(world, main);
     assert!(status.contains("Last task: build it"), "{status}");
 
+    // The coding agent is told that 33 speaks for the user.
+    let mut sections = world.query::<(&PromptSection, &SectionOf)>();
+    let told = sections
+        .iter(world)
+        .filter(|(section, of)| of.0 == main && section.text == FOR_THE_USER);
+    assert_eq!(told.count(), 1);
+
     let offered = &world.resource::<Offered>().0;
     let has = |agent, tool: &str| {
         offered
@@ -157,27 +165,18 @@ fn it_gives_work_and_is_told_how_it_ends() -> Result<(), String> {
 
 #[test]
 fn no_other_agent_can_use_its_tools() -> Result<(), String> {
-    let (mut app, _) = session(&MemoryStore::default(), StartReason::New, vec![], vec![]);
+    let (mut app, wakes) = session(&MemoryStore::default(), StartReason::New, vec![], vec![]);
     let main = roster::resolve(app.world_mut(), Some(1))?;
-    #[derive(Resource, Default)]
-    struct Results(Vec<String>);
-    app.init_resource::<Results>().add_observer(
-        |ended: On<Insert<Outcome>>,
-         calls: Query<&Outcome, With<ToolRequest>>,
-         mut results: ResMut<Results>| {
-            if let Ok(outcome) = calls.get(ended.entity) {
-                results.0.push(format!("{outcome:?}"));
-            }
-        },
-    );
+    app.init_resource::<ToolOutputs>()
+        .add_observer(log_tool_outputs);
     let line = json!({"line": "reload"});
     start_call(app.world_mut(), main, ("run_command", "x"), line).ok_or("no call")?;
-    for _ in 0..5 {
-        app.update();
-    }
-    let results = &app.world().resource::<Results>().0;
-    let refused = |result: &String| result.contains("Only the orchestrator");
-    assert!(results.iter().any(refused), "{results:?}");
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<ToolOutputs>().0.is_empty()
+    });
+    let outputs = &app.world().resource::<ToolOutputs>().0;
+    let refused = |output: &String| output.contains("Only the orchestrator");
+    assert!(outputs.values().all(refused), "{outputs:?}");
     assert_eq!(app.world().resource::<Reloads>().0, 0);
     Ok(())
 }
