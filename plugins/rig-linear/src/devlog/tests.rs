@@ -599,6 +599,8 @@ fn multi_run_pause_and_resume_restores_branch_wip_commit_plan_and_devlog_link() 
     git(&clone1, &["commit", "-m", "feat: add a"]);
     git(&clone1, &["push", "-u", "origin", "eng-3262-test"]);
 
+    let saved_head = git(&clone1, &["rev-parse", "HEAD"]);
+
     // Point `origin` URL at GitHub while locally mapping it back to `bare` so `blob_url` resolves
     // deterministically without network access.
     git(
@@ -674,8 +676,10 @@ fn multi_run_pause_and_resume_restores_branch_wip_commit_plan_and_devlog_link() 
     );
     assert!(add_dec.error().is_none());
 
-    // Stage an unrelated marker edit in caller's index to confirm save_wip_commit uses a temp
-    // index and does not clobber the real index.
+    // Staging one edit must survive WIP capture without staging the other edits.
+    write_file(&clone1.join("marker.txt"), "already staged\n");
+    git(&clone1, &["add", "marker.txt"]);
+    let staged = git(&clone1, &["write-tree"]);
     write_file(&clone1.join("src_a.rs"), "pub fn a() -> i32 { 2 }\n");
     write_file(&clone1.join("wip_helper.rs"), "pub fn helper() {}\n");
     write_file(&clone1.join("assets/logo.bin"), b"\x00\x01\x02binary-wip");
@@ -712,6 +716,7 @@ fn multi_run_pause_and_resume_restores_branch_wip_commit_plan_and_devlog_link() 
     app1.world_mut().write_message(AppExit::Success);
     app1.update();
 
+    assert_eq!(git(&clone1, &["write-tree"]), staged);
     let links1 = &app1
         .world()
         .resource::<CloseObservation>()
@@ -721,11 +726,7 @@ fn multi_run_pause_and_resume_restores_branch_wip_commit_plan_and_devlog_link() 
     assert!(links1.first().is_some_and(|l| {
         l.1.starts_with("https://github.com/0xPlaygrounds/rig/blob/")
     }));
-    assert!(
-        run_git_raw(&bare, &["show-ref", "--verify", "--quiet", &wip_ref])
-            .is_ok_and(|out| out.status.success()),
-        "WIP ref must be pushed on NeedsInput pause"
-    );
+    let published_wip = git(&bare, &["rev-parse", "--verify", &wip_ref]);
 
     // Run 2: starts in a fresh detached clone on origin/main.
     let (_, clone2, _) = setup_origin_and_clone(root.path(), "run2");
@@ -768,15 +769,29 @@ fn multi_run_pause_and_resume_restores_branch_wip_commit_plan_and_devlog_link() 
         "restored WIP changes must sit unstaged in the working tree"
     );
 
-    let plan2 = app2.world().resource::<SessionPlan>();
-    assert_eq!(plan2.0.len(), 3);
+    assert_eq!(read_file(&clone2.join("marker.txt")), "already staged\n");
+    let state = &app2.world().resource::<DevlogRuntime>().state;
+    assert_eq!(git(&clone2, &["rev-parse", "HEAD"]), saved_head);
+    assert_eq!(state.head.as_deref(), Some(saved_head.trim()));
     assert_eq!(
-        plan2.0.first().map(|p| p.status),
-        Some(PlanStatus::Completed)
+        state.runs.last().and_then(|run| run.wip_commit.as_deref()),
+        Some(published_wip.trim())
     );
     assert_eq!(
-        plan2.0.get(1).map(|p| p.status),
-        Some(PlanStatus::InProgress)
+        state.tasks.get(1).and_then(|task| task.notes.as_deref()),
+        Some("Needs DB choice")
+    );
+    let plan = app2.world().resource::<SessionPlan>();
+    assert_eq!(
+        plan.0
+            .iter()
+            .map(|item| (item.content.as_str(), item.status))
+            .collect::<Vec<_>>(),
+        [
+            ("T1: Inspect failure", PlanStatus::Completed),
+            ("T2: Implement fix", PlanStatus::InProgress),
+            ("T3: Add regression test", PlanStatus::Pending),
+        ]
     );
 
     let sections: Vec<String> = app2
@@ -881,13 +896,7 @@ fn wip_commit_cherry_picks_cleanly_onto_moved_head() {
         },
         None,
     );
-    app1.insert_resource(ReportedOutcome {
-        status: OutcomeKind::NeedsInput,
-        summary: "Paused on file_a.".into(),
-        options: Vec::new(),
-    });
-    app1.world_mut().write_message(AppExit::Success);
-    app1.update();
+    pause_run(&mut app1, "Paused on file_a.");
 
     let (_, mover, _) = setup_origin_and_clone(root.path(), "mover");
     write_file(&mover.join("file_b.rs"), "pub fn b() -> i32 { 42 }\n");
@@ -941,13 +950,7 @@ fn wip_conflict_leaves_clean_tree_aborts_cherry_pick_adds_note_and_preserves_wip
         },
         None,
     );
-    app1.insert_resource(ReportedOutcome {
-        status: OutcomeKind::NeedsInput,
-        summary: "Paused.".into(),
-        options: Vec::new(),
-    });
-    app1.world_mut().write_message(AppExit::Success);
-    app1.update();
+    pause_run(&mut app1, "Paused.");
 
     let saved_wip_sha = git(&bare, &["rev-parse", &wip_ref]).trim().to_owned();
 
@@ -1008,13 +1011,10 @@ fn wip_conflict_leaves_clean_tree_aborts_cherry_pick_adds_note_and_preserves_wip
     );
 
     write_file(&clone2.join("new-after-conflict.rs"), "pub fn extra() {}\n");
-    app2.insert_resource(ReportedOutcome {
-        status: OutcomeKind::NeedsInput,
-        summary: "Paused with new edits before resolving earlier WIP.".into(),
-        options: Vec::new(),
-    });
-    app2.world_mut().write_message(AppExit::Success);
-    app2.update();
+    pause_run(
+        &mut app2,
+        "Paused with new edits before resolving earlier WIP.",
+    );
 
     assert_eq!(
         git(&bare, &["rev-parse", &wip_ref]).trim(),
@@ -1085,13 +1085,7 @@ fn wip_commit_skips_sensitive_and_secret_files_and_keeps_binary_files() {
     };
     let secrets = Secrets::from_iter([("custom", custom_secret)]);
     let (mut app, _) = build_app(settings, Some(secrets));
-    app.insert_resource(ReportedOutcome {
-        status: OutcomeKind::NeedsInput,
-        summary: format!("Paused with token {custom_secret}."),
-        options: Vec::new(),
-    });
-    app.world_mut().write_message(AppExit::Success);
-    app.update();
+    pause_run(&mut app, &format!("Paused with token {custom_secret}."));
 
     let loaded =
         GitStore::new(bare.clone(), ref_name.clone(), None).load_from_ref(&Launcher::default());
@@ -1110,7 +1104,7 @@ fn wip_commit_skips_sensitive_and_secret_files_and_keeps_binary_files() {
     assert!(!wip_sha.is_empty(), "expected WIP commit SHA on RunEntry");
 
     let skipped = run.map(|r| r.wip_skipped_files.clone()).unwrap_or_default();
-    for expected in [
+    let excluded = [
         ".env",
         ".env.local",
         "leak.txt",
@@ -1119,7 +1113,8 @@ fn wip_commit_skips_sensitive_and_secret_files_and_keeps_binary_files() {
         "tls/priv.key",
         "tls/creds.p12",
         "tls/bundle.pfx",
-    ] {
+    ];
+    for expected in excluded {
         assert!(
             skipped.iter().any(|p| p == expected),
             "expected `{expected}` in wip_skipped_files: {skipped:?}"
@@ -1129,16 +1124,7 @@ fn wip_commit_skips_sensitive_and_secret_files_and_keeps_binary_files() {
     let tree_files = git(&bare, &["ls-tree", "-r", "--name-only", wip_sha]);
     assert!(tree_files.lines().any(|line| line == "ok.rs"));
     assert!(tree_files.lines().any(|line| line == "blob.bin"));
-    for blocked in [
-        ".env",
-        ".env.local",
-        "leak.txt",
-        "secret.bin",
-        "tls/cert.pem",
-        "tls/priv.key",
-        "tls/creds.p12",
-        "tls/bundle.pfx",
-    ] {
+    for blocked in excluded {
         assert!(
             !tree_files.lines().any(|line| line == blocked),
             "sensitive/secret file `{blocked}` leaked into WIP tree:\n{tree_files}"
@@ -1180,13 +1166,7 @@ fn dirty_checkout_skips_restore_and_preserves_existing_wip_ref_on_exit() {
         },
         None,
     );
-    app1.insert_resource(ReportedOutcome {
-        status: OutcomeKind::NeedsInput,
-        summary: "Saved first WIP.".into(),
-        options: Vec::new(),
-    });
-    app1.world_mut().write_message(AppExit::Success);
-    app1.update();
+    pause_run(&mut app1, "Saved first WIP.");
 
     let saved_wip_sha = git(&bare, &["rev-parse", &wip_ref]).trim().to_owned();
 
@@ -1214,13 +1194,7 @@ fn dirty_checkout_skips_restore_and_preserves_existing_wip_ref_on_exit() {
     );
     assert_eq!(read_file(&clone2.join("README.md")), "# repo\n");
 
-    app2.insert_resource(ReportedOutcome {
-        status: OutcomeKind::NeedsInput,
-        summary: "Exiting dirty checkout.".into(),
-        options: Vec::new(),
-    });
-    app2.world_mut().write_message(AppExit::Success);
-    app2.update();
+    pause_run(&mut app2, "Exiting dirty checkout.");
 
     assert_eq!(
         git(&bare, &["rev-parse", &wip_ref]).trim(),
