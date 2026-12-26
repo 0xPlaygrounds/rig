@@ -79,14 +79,6 @@ pub fn recorded_json_response(provider: &str, scenario: &str) -> serde_json::Val
     json_body(&exchange.response_body, provider, scenario, "response")
 }
 
-/// Read recorded lowercase request-header pairs in wire order.
-pub fn recorded_request_header_pairs(provider: &str, scenario: &str) -> Vec<Vec<(String, String)>> {
-    recorded_exchanges(provider, scenario)
-        .into_iter()
-        .map(|exchange| exchange.request_headers)
-        .collect()
-}
-
 /// Read recorded lowercase response-header pairs in wire order.
 pub fn recorded_response_header_pairs(
     provider: &str,
