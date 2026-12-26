@@ -31,13 +31,13 @@ const STOPPED: &str = "the turn was stopped before it had the computer";
 const ABOUT: &str = "The user's own computer: their screen, mouse, keyboard, windows, programs and sign-ins, as \
     they sit before it. Use it when they want something done there or shown to them; for what does not need \
     theirs, use a virtual desktop, a terminal or files, and leave them their screen. You act in their name: \
-    do what they asked for without asking again. Every action answers with a \
+    do what they asked for without asking again. Except for `close`, actions return a \
     picture of the screen once it settled, and the windows on all workspaces; `focus` goes to one. Look before \
     you type: keys go to the window in front, and the focus may follow the mouse. A click, drag, move or scroll is \
     based on the last picture, so only one of them fits in a reply; keys and text may go together, and `steps` \
     runs up to ten acts whose places you can already tell. When they touch the mouse or keyboard your turn ends. You \
-    have it until your turn ends; `close` gives it back sooner. One agent has it at a time. The small fox in the \
-    corner is yours, not something on their screen.";
+    have it until your turn ends. `close` only releases control. It never shuts down a virtual desktop. \
+    One agent has it at a time. The small fox in the corner is yours, not something on their screen.";
 
 /// How often a picture is taken at most: this screen is large, and often moves somewhere.
 const FRAME: Duration = Duration::from_millis(80);
@@ -134,6 +134,10 @@ impl Drop for Computer {
 }
 
 impl Place for Computer {
+    fn tool_name(&self) -> &'static str {
+        COMPUTER_TOOL
+    }
+
     fn desk(&self) -> &Desk {
         &self.desk
     }
@@ -281,7 +285,9 @@ pub fn act(
     let _turn = hold.turn();
     if args.action == Act::Close {
         give_up(hold.replace(None));
-        return Ok(ToolOutput::text("The user has their computer back."));
+        return Ok(ToolOutput::text(
+            "computer: released control of the user's computer. Virtual desktops are unaffected.",
+        ));
     }
     let computer = match hold.place() {
         Some(computer) => computer,

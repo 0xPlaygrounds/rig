@@ -1330,6 +1330,32 @@ fn a_result_waits_for_the_answer_to_what_the_person_asked_meanwhile() {
         done(),
     ]);
     assert_eq!(results(&bench), 0);
+
+    // A call that crosses the start of speech frees nobody. No recording holds one.
+    let speaks = || {
+        let mut bench = ready();
+        bench.read([starts(), tool_call_msg("c1"), done()]);
+        bench.control(result(1, "c1"));
+        assert_eq!(results(&bench), 0);
+        bench
+    };
+    let mut bench = speaks();
+    bench.read([stops(), says()]);
+    assert_eq!(results(&bench), 0);
+    bench.read([done()]);
+    assert_eq!(results(&bench), 1);
+    let mut bench = called();
+    bench.read([starts()]);
+    bench.control(result(1, "c1"));
+    bench.read([tool_call_msg("c2")]);
+    assert_eq!(results(&bench), 0, "nor the result of an earlier one");
+
+    // A stop that is never told holds it no longer than any other.
+    let mut bench = speaks();
+    pass(&mut bench, second * 119);
+    assert_eq!(results(&bench), 0);
+    pass(&mut bench, second);
+    assert_eq!(results(&bench), 1);
 }
 
 /// A model that is told one of two results speaks of both.

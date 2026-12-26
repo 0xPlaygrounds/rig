@@ -51,7 +51,7 @@ pub enum Act {
     Focus,
     /// Do `steps` one after the other, for when the later ones do not depend on what the first show.
     Steps,
-    /// End the virtual desktop and every program on it.
+    /// `computer`: release control only. `virtual_desktop`: end the desktop and all its programs.
     Close,
 }
 
@@ -261,7 +261,8 @@ pub fn answer(
             answer
         }
     };
-    let mut said = format!("{width}x{height}{by}{note}. Windows:");
+    let tool = place.tool_name();
+    let mut said = format!("{tool}: {width}x{height}{by}{note}. Windows:");
     let windows = desk.windows()?;
     if windows.is_empty() {
         said.push_str(" none");
