@@ -249,7 +249,6 @@ jobs:
           RIG_CI_PLAN: ${{ needs.plan.outputs.plan }}
       # Every other run replays. These two record from a server the test
       # starts itself, so they need no key, and overwrite only this checkout.
-      # The features are the last corpus run's, so nothing builds again.
       - name: Record from a local server
         env:
           RIG_PROVIDER_TEST_MODE: record

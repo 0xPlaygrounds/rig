@@ -743,7 +743,7 @@ impl ResponsesToolDefinition {
         self.with_strictness(completion::Strictness::On)
     }
 
-    /// Creates a hosted tool definition for a type such as `web_search`, `file_search`, or `computer_use`.
+    /// Creates a hosted tool definition for an arbitrary hosted tool type.
     pub fn hosted(kind: impl Into<String>) -> Self {
         Self {
             kind: kind.into(),
@@ -753,6 +753,21 @@ impl ResponsesToolDefinition {
             description: String::new(),
             config: Map::new(),
         }
+    }
+
+    /// Creates a hosted `web_search` tool definition.
+    pub fn web_search() -> Self {
+        Self::hosted("web_search")
+    }
+
+    /// Creates a hosted `file_search` tool definition.
+    pub fn file_search() -> Self {
+        Self::hosted("file_search")
+    }
+
+    /// Creates a hosted `computer_use` tool definition.
+    pub fn computer_use() -> Self {
+        Self::hosted("computer_use")
     }
 
     /// Adds hosted-tool configuration fields.

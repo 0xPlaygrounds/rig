@@ -548,7 +548,7 @@ fn tool_strictness_states_sanitization_and_hosted_tools() {
     );
 
     for tool in [
-        ResponsesToolDefinition::hosted("web_search").with_config("strict", json!(true)),
+        ResponsesToolDefinition::web_search().with_config("strict", json!(true)),
         ResponsesToolDefinition::hosted("custom").with_config("strict", json!(false)),
     ] {
         let json = serde_json::to_value(&tool).expect("serialize");

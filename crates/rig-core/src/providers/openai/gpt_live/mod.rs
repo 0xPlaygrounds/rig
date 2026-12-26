@@ -407,6 +407,17 @@ impl GptLive {
         }
     }
 
+    /// Validate `setup` and construct a WebSocket [`GptLive`] machine.
+    ///
+    /// # Errors
+    /// Returns [`SetupError`] when `setup` fails pre-connect validation for a
+    /// WebSocket session.
+    pub fn try_new(setup: LiveSetup) -> Result<Self, SetupError> {
+        let machine = Self::new(setup);
+        machine.validate_setup()?;
+        Ok(machine)
+    }
+
     /// Validate `setup` and construct a WebRTC data-channel [`GptLive`] machine
     /// together with the session object for [`OpenAIConfig::live_offer`].
     /// The machine sends no `session.start`. `heard` is the format the app
