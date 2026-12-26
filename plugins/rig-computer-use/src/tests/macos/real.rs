@@ -67,6 +67,7 @@ fn the_real_rig() {
         (!["TextEdit", "Terminal"].contains(&in_front().as_str())).then_some(())
     });
     println!("in front: {}", in_front());
+    assert_eq!(in_front(), "rig");
     let at = long("the fox", 60, || fox(&camera(&Host)));
     thread::sleep(Duration::from_secs(2));
     shot("61-real-window.png");
@@ -135,6 +136,7 @@ fn the_real_rig() {
     thread::sleep(Duration::from_secs(3));
     println!("in front after the reload: {}", in_front());
     shot("68-reloaded.png");
+    assert_eq!(in_front(), "rig");
     if ["TextEdit", "Terminal"].contains(&in_front().as_str()) {
         println!("NOT IN FRONT after the reload");
         work.click(within(next.frame, next.frame.size.width / 2.0, 12.0));

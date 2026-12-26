@@ -35,9 +35,9 @@ jobs:
       - run: bash .github/real/setup.sh
       - run: cargo test --locked -p rig-computer-use --lib --no-run && cargo build --locked -p rig-computer-use --example fox --example panel
       - timeout-minutes: 8
-        continue-on-error: true
         run: cargo test --locked -p rig-computer-use --lib rigs_window_is_used -- --nocapture
-      - run: bash .github/real/ssh.sh
+      - if: ${{ !cancelled() }}
+        run: bash .github/real/ssh.sh
         timeout-minutes: 7
       - if: ${{ !cancelled() }}
         timeout-minutes: 15
