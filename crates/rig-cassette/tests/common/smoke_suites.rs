@@ -912,9 +912,9 @@ pub(crate) async fn run_cache_agent_loop_probe(
         .await
         .unwrap_or_else(|e| panic!("{provider} agent cache probe should complete: {e}"));
     assert!(
-        response.completion_calls().len() >= 2,
+        response.completion_calls.len() >= 2,
         "[{provider}] agent loop: expected at least 2 completion calls, got {}",
-        response.completion_calls().len()
+        response.completion_calls.len()
     );
 }
 

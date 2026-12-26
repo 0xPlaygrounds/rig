@@ -201,9 +201,7 @@ impl WorkspaceStreamObservation {
             self.reasoning_text,
             self.completion_calls,
             self.final_response_text(),
-            self.final_response
-                .as_ref()
-                .map(rig::run::PromptResponse::usage)
+            self.final_response.as_ref().map(|response| response.usage)
         )
     }
 }

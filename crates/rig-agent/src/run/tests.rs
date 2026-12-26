@@ -289,7 +289,7 @@ fn terminal_ownership_does_not_change_the_receipt_or_checkpoint() {
     let mut restored: AgentRun = serde_json::from_value(saved).expect("reload");
     for run in [&mut checkpoint, &mut restored] {
         assert!(run.is_done());
-        assert_eq!(run.completion_calls(), expected.completion_calls());
+        assert_eq!(run.completion_calls(), expected.completion_calls.as_slice());
         assert_eq!(run.full_history(), expected.messages);
         assert_eq!(
             serde_json::to_value(expect_done(run)).expect("repeat"),

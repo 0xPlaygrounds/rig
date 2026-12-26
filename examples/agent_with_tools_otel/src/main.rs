@@ -164,7 +164,7 @@ async fn main() -> Result<(), anyhow::Error> {
     if std::env::args().any(|arg| arg == "--stream") {
         let mut stream = calculator_agent.prompt("Calculate 2 - 5").stream();
         let res = stream_to_stdout(&mut stream).await?;
-        println!("Token usage response: {usage:?}", usage = res.usage());
+        println!("Token usage response: {usage:?}", usage = res.usage);
     } else {
         println!(
             "OpenAI Calculator Agent: {}",

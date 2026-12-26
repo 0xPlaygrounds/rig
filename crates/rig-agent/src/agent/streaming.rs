@@ -427,7 +427,7 @@ pub enum StreamToStdoutError {
 ///
 /// Streaming metadata events, such as `MultiTurnStreamItem::CompletionCall`,
 /// are not printed; metadata is returned on the [`PromptResponse`] via
-/// accessors such as [`PromptResponse::completion_calls`]. A model-turn retry
+/// fields such as [`PromptResponse::completion_calls`]. A model-turn retry
 /// prints a visible boundary because text already written to stdout cannot be
 /// retracted. Fails with the run's error as soon as the stream yields it, a
 /// stdout write failure, or [`StreamToStdoutError::Incomplete`] when the

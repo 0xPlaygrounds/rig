@@ -131,7 +131,7 @@ async fn collect_concurrent_tool_observation(
             Ok(MultiTurnStreamItem::FinalResponse(response)) => {
                 observation.final_response_text = Some(response.output().to_owned());
                 observation.got_final_response = true;
-                let history = response.messages();
+                let history = response.messages.as_slice();
                 observation.history_tool_results =
                     tool_result_names_in_history(history, &tool_names_by_id);
                 observation.last_history_tool_result_message =

@@ -1658,7 +1658,7 @@ async fn duplicate_call_ids_keep_their_own_results_when_settling_out_of_order() 
     .expect("the resumed run completes");
 
     let answers: Vec<String> = response
-        .messages()
+        .messages
         .iter()
         .flat_map(|message| match message {
             Message::User { content } => content.clone(),
@@ -1701,7 +1701,7 @@ async fn a_resumed_call_to_an_unregistered_tool_lists_the_registered_ones() {
         .expect("the resumed run completes");
 
     let texts: Vec<String> = response
-        .messages()
+        .messages
         .iter()
         .flat_map(|message| match message {
             Message::User { content } => content.clone(),
@@ -1784,7 +1784,7 @@ async fn stream_preserves_history_order_under_out_of_order_completion() {
     .await
     .expect("streamed tools must run concurrently, not deadlock on the first call");
 
-    let messages = final_response.messages().to_vec();
+    let messages = final_response.messages;
     // History stays in call order (tc1 then tc2), even though tc2 finished first.
     assert_eq!(
         tool_result_ids(&messages),
@@ -1835,7 +1835,7 @@ async fn stream_emits_tool_results_in_call_order_after_batch_settles_under_concu
         .collect();
     assert_eq!(streamed_result_ids, ["tc1", "tc2"]);
     assert_eq!(
-        tool_result_ids(cap.expect_final().messages()),
+        tool_result_ids(&cap.expect_final().messages),
         ["tc1", "tc2"]
     );
 }
@@ -2086,7 +2086,7 @@ async fn stream_hook_skip_surfaces_result_without_execution_commit() {
         "the skip result is still surfaced to the consumer"
     );
     assert!(tool_result_text_in_history(
-        cap.expect_final().messages(),
+        &cap.expect_final().messages,
         "blocked by policy"
     ));
 }
@@ -3152,7 +3152,7 @@ async fn history_patch_changes_sent_messages_not_transcript_on_both_surfaces() {
             has_sentinel(&probe.requests()[0].chat_history),
             "streaming={streaming}"
         );
-        assert!(!has_sentinel(response.messages()), "streaming={streaming}");
+        assert!(!has_sentinel(&response.messages), "streaming={streaming}");
     }
 }
 
@@ -4668,7 +4668,7 @@ async fn resume_of_a_part_answered_batch_runs_only_the_unanswered_call() {
     assert_eq!(response.output(), "done");
     assert_eq!(calls.load(SeqCst), 1, "only tc2 runs after the handoff");
     let results = response
-        .messages()
+        .messages
         .iter()
         .find_map(|message| match message {
             Message::User { content }

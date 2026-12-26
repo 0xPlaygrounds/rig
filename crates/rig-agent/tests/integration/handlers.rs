@@ -916,7 +916,7 @@ async fn run_streamed(
     }
     let response = final_response.expect("a final response");
     let results = response
-        .messages()
+        .messages
         .iter()
         .filter_map(|message| match message {
             rig_core::message::Message::User { content } => Some(content.iter()),

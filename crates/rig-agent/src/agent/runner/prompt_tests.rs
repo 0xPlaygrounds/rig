@@ -150,7 +150,7 @@ fn prompt_response_serializes_completion_calls_with_missing_usage() {
     let response: PromptResponse =
         serde_json::from_value(value).expect("deserialize prompt response");
     assert_eq!(
-        response.completion_calls(),
+        response.completion_calls.as_slice(),
         &[
             CompletionCall::new(0, Usage::default(), json!({"id": "resp_0"})),
             CompletionCall::new(1, reported_usage, json!({"id": "resp_1"}))
@@ -279,7 +279,7 @@ fn prompt_response_roundtrip_preserves_structured_content() {
     // Compare parts directly to sidestep the `Text::additional_params` serde
     // round-trip asymmetry.
     assert!(matches!(
-        round.content(),
+        round.content.as_slice(),
         [AssistantContent::Reasoning(_), AssistantContent::Text(a), AssistantContent::Text(b)]
             if a.text == "visible " && b.text == "text"
     ));
@@ -304,9 +304,9 @@ fn prompt_response_serialize_and_deserialize_agree_on_wire_shape() {
     let round: PromptResponse =
         serde_json::from_value(from_response).expect("deserialize response");
     assert_eq!(round.output(), "hi");
-    assert_eq!(round.usage(), usage(1, 2));
+    assert_eq!(round.usage, usage(1, 2));
     assert_eq!(
-        round.completion_calls(),
+        round.completion_calls.as_slice(),
         &[CompletionCall::new(0, usage(1, 2), json!({}))]
     );
 
@@ -317,7 +317,7 @@ fn prompt_response_serialize_and_deserialize_agree_on_wire_shape() {
         .expect("serialize bare response");
     assert!(bare.get("completion_calls").is_none());
     let round: PromptResponse = serde_json::from_value(bare).expect("deserialize keyless response");
-    assert!(round.completion_calls().is_empty());
+    assert!(round.completion_calls.is_empty());
 }
 
 #[tokio::test]
@@ -346,7 +346,7 @@ async fn typed_prompt_response_preserves_completion_calls() {
     );
     assert_eq!(response.usage, call_usage);
     assert_eq!(
-        response.completion_calls(),
+        response.completion_calls.as_slice(),
         &[CompletionCall::new(0, call_usage, raw)]
     );
     assert_eq!(
@@ -616,7 +616,7 @@ async fn prompt_request_stops_cleanly_on_empty_terminal_turn() {
     assert!(response.output().is_empty());
     assert_eq!(response.usage, usage(2, 2));
     assert_eq!(
-        response.completion_calls(),
+        response.completion_calls.as_slice(),
         &[
             CompletionCall::new(0, call_usage, first_raw),
             CompletionCall::new(1, call_usage, second_raw)

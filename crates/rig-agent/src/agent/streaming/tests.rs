@@ -68,8 +68,8 @@ async fn resuming_before_or_after_done_streams_the_accepted_blocks_without_infer
             panic!("a finished turn should only yield its receipt");
         };
         assert!(stream.next().await.is_none());
-        assert_eq!(answer.content(), choice);
-        assert_eq!(answer.usage(), usage);
+        assert_eq!(answer.content.as_slice(), choice);
+        assert_eq!(answer.usage, usage);
         assert_eq!(answer.requests(), 1);
     }
     assert_eq!(model.request_count(), 0);
@@ -89,14 +89,14 @@ async fn a_live_ignored_call_collapses_prose_only_in_the_stream_receipt() {
         .unhandled_invalid_tool_call(crate::run::UnhandledInvalidToolCall::Ignore)
         .stream();
     let answer = drive_to_final_response(stream).await;
-    let Some(Message::Assistant(turn)) = answer.messages().last() else {
+    let Some(Message::Assistant(turn)) = answer.messages.last() else {
         panic!("missing assistant turn");
     };
     let [_, reasoning @ AssistantContent::Reasoning(_), _] = turn.content.as_slice() else {
         panic!("expected separate prose around reasoning");
     };
     assert_eq!(
-        answer.content(),
+        answer.content.as_slice(),
         [reasoning.clone(), AssistantContent::text("one two")]
     );
 }
@@ -165,7 +165,7 @@ async fn stream_to_stdout_returns_the_final_response() {
         .expect("the run succeeds");
 
     assert_eq!(response.output(), "done");
-    assert_eq!(response.messages().len(), 2);
+    assert_eq!(response.messages.len(), 2);
 }
 
 #[tokio::test]
@@ -1184,8 +1184,8 @@ async fn assert_mixed_invalid_turn_recovery(is_delta: bool, is_retry: bool) {
         assert_eq!(cap.completion_calls, expected);
         let resp = cap.expect_final();
         assert_eq!(resp.output(), reply_text);
-        assert_eq!(resp.completion_calls(), expected);
-        assert_eq!(resp.usage().total_tokens, Some(10));
+        assert_eq!(resp.completion_calls.as_slice(), expected);
+        assert_eq!(resp.usage.total_tokens, Some(10));
     } else {
         let skipped = cap
             .tool_results
@@ -2264,7 +2264,7 @@ async fn test_span_context_isolation() -> anyhow::Result<()> {
 /// history is provided via `.history(..)`.
 ///
 /// This verifies that:
-/// 1. PromptResponse.messages() returns Some when a starting history was provided
+/// 1. `PromptResponse::messages` records the run when a starting history was provided
 /// 2. The history contains both the user prompt and assistant response
 #[tokio::test]
 #[ignore = "This requires an API key"]
@@ -2296,8 +2296,7 @@ async fn test_chat_history_in_final_response() -> anyhow::Result<()> {
     let history = cap
         .final_response
         .ok_or_else(|| anyhow::anyhow!("final response should include history"))?
-        .messages()
-        .to_vec();
+        .messages;
 
     // Should contain at least the user message
     anyhow::ensure!(
@@ -2874,7 +2873,7 @@ async fn collect_streamed_tool_ledger(
     for res in &cap.tool_results {
         ledger.streamed_results.insert(res.call.clone());
     }
-    for msg in cap.expect_final().messages() {
+    for msg in &cap.expect_final().messages {
         match msg {
             Message::User { content } => {
                 for item in content {
