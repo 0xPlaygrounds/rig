@@ -116,16 +116,22 @@ impl Hands {
         }
     }
 
-    /// Sends `event` with the modifiers held, whatever the person's keyboard says.
+    /// Sends `event` with the modifiers held.
     fn post(&self, event: Option<CFRetained<CGEvent>>) -> Result<(), String> {
+        self.post_with(event, CGEventFlags::empty())
+    }
+
+    /// Sends `event` with the modifiers held and what `kind` says of its key, and nothing of what a
+    /// new event has from those before it: after an arrow, whose events say Fn, Cmd+S would be
+    /// Fn+Cmd+S, which saves nothing.
+    fn post_with(
+        &self,
+        event: Option<CFRetained<CGEvent>>,
+        kind: CGEventFlags,
+    ) -> Result<(), String> {
         let event = event.ok_or("macOS made no event")?;
         let event = Some(&*event);
-        let all = FLAGS
-            .iter()
-            .fold(CGEventFlags::empty(), |all, (.., flag)| all | *flag);
-        // The rest says what kind of key it is.
-        let flags = CGEvent::flags(event).difference(all) | self.flags;
-        CGEvent::set_flags(event, flags);
+        CGEvent::set_flags(event, self.flags | kind);
         CGEvent::set_integer_value_field(event, CGEventField::EventSourceUserData, MARK);
         CGEvent::post(CGEventTapLocation::HIDEventTap, event);
         Ok(())
@@ -215,7 +221,7 @@ impl Hands {
                 );
             }
         }
-        self.post(event)
+        self.post_with(event, kind(key))
     }
 
     pub fn hold(&mut self, Held { keys, .. }: &Held) -> Result<(), String> {
@@ -252,6 +258,17 @@ impl Hands {
 /// What an event for `c` must say it types: Return and Tab are known by their keys.
 fn says(c: char) -> Option<char> {
     (!matches!(c, '\n' | '\t')).then_some(c)
+}
+
+/// What a Mac's keyboard says of each press of `key`, by Linux's code.
+fn kind(key: u32) -> CGEventFlags {
+    match key {
+        // The arrows.
+        103 | 105 | 106 | 108 => CGEventFlags::MaskSecondaryFn | CGEventFlags::MaskNumericPad,
+        // F1 to F12, and those between the letters and the number pad.
+        59..=68 | 87 | 88 | 102..=111 => CGEventFlags::MaskSecondaryFn,
+        _ => CGEventFlags::empty(),
+    }
 }
 
 fn code(key: u32) -> Option<u16> {

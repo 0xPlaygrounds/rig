@@ -105,7 +105,7 @@ jobs:
         with:
           components: clippy
       - run: cargo test --locked -p rig-desktop --no-run
-      # Its bubble takes the next shortcut for itself.
+      # What is typed must be what is saved.
       - name: Turn autocorrection off
         run: |
           for what in SpellingCorrection Capitalization PeriodSubstitution InlinePrediction; do
