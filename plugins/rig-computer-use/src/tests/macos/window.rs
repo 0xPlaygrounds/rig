@@ -91,9 +91,13 @@ impl Rig {
         let ended = end(&mut self.child);
         assert!(ended.success(), "{how}: {ended}");
         assert_eq!(self.told("ends"), "Quit", "{how}");
-        until("the editor in front", || {
-            (in_front() == "TextEdit").then_some(())
-        });
+        for _ in 0..50 {
+            if in_front() == "TextEdit" {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(in_front(), "TextEdit", "in front after {how}");
     }
 }
 

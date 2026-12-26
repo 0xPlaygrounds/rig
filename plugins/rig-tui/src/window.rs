@@ -25,7 +25,8 @@ use bevy::render::{
 use bevy::text::Font;
 use bevy::ui::UiSystems;
 use bevy::window::{
-    ExitCondition, PresentMode, PrimaryWindow, RawHandleWrapper, WindowRef, WindowTheme,
+    ExitCondition, PresentMode, PrimaryWindow, RawHandleWrapper, WindowCloseRequested, WindowRef,
+    WindowTheme,
 };
 #[cfg(target_os = "linux")]
 use bevy::window::{Monitor, OnMonitor};
@@ -47,7 +48,7 @@ use ratatui::layout::Size;
 use rig_ecs::tasks::Wake;
 use rig_harness::{
     harness_protocol::WINDOW_FLAG,
-    prelude::{AppCliExt, Front, Invoked},
+    prelude::{AppCliExt, Exit, ExitReason, Front, Invoked},
 };
 use winit::event::{Ime, MouseButton as Button, MouseScrollDelta, WindowEvent};
 
@@ -149,8 +150,9 @@ fn install(app: &mut App) {
             },
             ..Default::default()
         }),
-        // Another plugin's window beside it does not keep Rig running.
-        exit_condition: ExitCondition::OnPrimaryClosed,
+        // `closed` ends Rig in its own way.
+        exit_condition: ExitCondition::DontExit,
+        close_when_requested: false,
         ..Default::default()
     };
     let mode = UpdateMode::reactive_low_power(Duration::from_secs(1));
@@ -175,7 +177,7 @@ fn install(app: &mut App) {
             unfocused_mode: mode,
         })
         .add_systems(Startup, warm_up_highlight)
-        .add_systems(Update, compose)
+        .add_systems(Update, (compose, closed))
         .configure_sets(
             PreUpdate,
             (
@@ -220,6 +222,17 @@ fn add_surface_systems(app: &mut App) {
 fn compose(mut windows: Query<&mut Window, (With<PrimaryWindow>, Added<RawHandleWrapper>)>) {
     for mut window in &mut windows {
         window.ime_enabled = true;
+    }
+}
+
+/// Closing Rig's window is `/quit`.
+fn closed(
+    mut asked: MessageReader<WindowCloseRequested>,
+    own: Query<(), With<PrimaryWindow>>,
+    mut commands: Commands,
+) {
+    if asked.read().any(|asked| own.contains(asked.window)) {
+        commands.trigger(Exit(ExitReason::Quit));
     }
 }
 
