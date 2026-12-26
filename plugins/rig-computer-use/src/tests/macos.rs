@@ -4,6 +4,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -17,7 +18,7 @@ use rig_harness_test_support::scratch_dir;
 use serde_json::json;
 
 use super::agent::{Agent, camera, fox, glows, in_rig, run, sees_as_in, touches};
-use super::fox::{Person, calls_33};
+use super::fox::{Person, calls_33, example};
 use super::until;
 use crate::act::unchanged;
 use crate::desk::Place;
@@ -171,9 +172,31 @@ fn a_mac_is_used_until_someone_touches_it() {
         save: "cmd+s",
         key: Some("ctrl+alt+cmd+space"),
     };
-    calls_33(&Host, &person, &scratch.join("told"), &nudge);
+    let told = scratch.join("told");
+    let rig = in_a_terminal(&scratch, &told);
+    calls_33(&Host, &person, ("mac", &told), &nudge);
+    // Its terminal goes, and she with it.
+    assert!(rig.is_some_and(|mut rig| rig.kill().is_ok() && rig.wait().is_ok()));
+    until("her to go", || fox(&camera(&Host)).is_none().then_some(()));
     run(&Host, "/usr/bin/killall", &["-KILL", "TextEdit"]);
     fs::remove_dir_all(&scratch).ok();
+}
+
+/// The example in a terminal, as Rig runs on a Mac.
+fn in_a_terminal(scratch: &Path, told: &Path) -> Option<Child> {
+    let line = format!(
+        "stty rows 40 cols 120; RIG_HOME='{}' RIG_FOX_TOLD='{}' exec '{}'",
+        scratch.join("home").display(),
+        told.display(),
+        example().display()
+    );
+    let started = Command::new("/usr/bin/script")
+        .args(["-q", "/dev/null", "/bin/sh", "-c", &line])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn();
+    assert!(started.is_ok(), "{:?}", started.err());
+    started.ok()
 }
 
 /// Typing, shortcuts, clicks, a drag and scrolling, by what TextEdit saves.

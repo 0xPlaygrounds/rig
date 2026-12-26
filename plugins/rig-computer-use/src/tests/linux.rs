@@ -25,7 +25,7 @@ use crate::screen::{Picture, lock};
 use crate::tool::act;
 use crate::virtual_desktop::{Desktop, Drawn, SIZE, quote};
 
-fn installed() -> bool {
+pub fn installed() -> bool {
     let has = |program: &str| {
         let mut which = Command::new("sh");
         which.args(["-c", &format!("command -v {program}")]);
@@ -303,14 +303,14 @@ fn frame(desktop: &Desktop, named: &str) -> [u32; 2] {
 }
 
 /// One of the programs in `programs.py`, on the desktop.
-struct Program<'a> {
+pub struct Program<'a> {
     desktop: &'a Desktop,
-    title: String,
+    pub title: String,
     file: PathBuf,
 }
 
 impl<'a> Program<'a> {
-    fn new(desktop: &'a Desktop, kind: &str, file: &Path) -> Self {
+    pub fn new(desktop: &'a Desktop, kind: &str, file: &Path) -> Self {
         assert!(fs::write(file, "").is_ok());
         let name = file.file_name().unwrap_or_default().to_string_lossy();
         Self {
@@ -320,7 +320,7 @@ impl<'a> Program<'a> {
         }
     }
 
-    fn argv(&self) -> [String; 4] {
+    pub fn argv(&self) -> [String; 4] {
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/src/tests/programs.py");
         let kind = self.title.split(' ').next().unwrap_or_default();
         let file = self.file.to_string_lossy().into_owned();
@@ -333,7 +333,7 @@ impl<'a> Program<'a> {
     }
 
     /// Where a part of it is on the desktop, and its size.
-    fn part(&self, name: &str) -> [u32; 4] {
+    pub fn part(&self, name: &str) -> [u32; 4] {
         let [left, top] = frame(self.desktop, &self.title);
         let [x, y, width, height] = until(name, || {
             let places = format!("{}.places", self.file.display());
@@ -343,13 +343,13 @@ impl<'a> Program<'a> {
         [left + x, top + y, width, height]
     }
 
-    fn middle(&self, name: &str) -> [u32; 2] {
+    pub fn middle(&self, name: &str) -> [u32; 2] {
         let [x, y, width, height] = self.part(name);
         [x + width / 2, y + height / 2]
     }
 
     /// Waits until its file holds `expected`.
-    fn holds(&self, expected: &str) {
+    pub fn holds(&self, expected: &str) {
         let begun = Instant::now();
         let read = || fs::read_to_string(&self.file).unwrap_or_default();
         while read() != expected && begun.elapsed() < Duration::from_secs(5) {
@@ -470,9 +470,22 @@ fn a_linux_computer_is_used_until_someone_touches_it() {
     fs::remove_dir_all(&scratch).ok();
 }
 
-/// As on the computer above, but for agent 33.
+/// In Rig's own window, which is then behind the editor.
 #[test]
 fn agent_33_is_written_to_through_the_fox() {
+    fox_of("window", &|example| vec![example, "--window".to_owned()]);
+}
+
+/// In a terminal, where Rig has no window but hers.
+#[test]
+fn agent_33_is_written_to_from_a_terminals_fox() {
+    fox_of("terminal", &|example| {
+        vec!["foot".to_owned(), "-e".to_owned(), example]
+    });
+}
+
+/// As on the computer above, but for agent 33, with Rig as `start` starts the example.
+fn fox_of(kind: &str, start: &dyn Fn(String) -> Vec<String>) {
     if !installed() {
         println!("skipped: needs a virtual desktop's programs, GTK 3 for Python, grim and wtype");
         return;
@@ -483,7 +496,7 @@ fn agent_33_is_written_to_through_the_fox() {
         return;
     };
     let host = desktop.desk().host.clone();
-    let scratch = scratch_dir("fox");
+    let scratch = scratch_dir(&format!("fox-{kind}"));
     let note = Program::new(&desktop, "editor", &scratch.join("note.txt"));
     assert_eq!(open(&desktop, &note.argv()), Ok(None));
     note.part("text");
@@ -505,13 +518,14 @@ fn agent_33_is_written_to_through_the_fox() {
     let home = format!("RIG_HOME={}", scratch.join("home").display());
     let keeps = format!("RIG_FOX_TOLD={}", told.display());
     let example = example().to_string_lossy().into_owned();
-    let rig = ["env", &home, &keeps, &example, "--window"].map(str::to_owned);
+    let mut rig = vec!["env".to_owned(), home, keeps];
+    rig.extend(start(example));
     assert_eq!(open(&desktop, &rig), Ok(None));
     let windows = desktop.desk().windows().unwrap_or_default();
     let editor = windows.iter().find(|window| window.title == note.title);
     let focused = desktop.desk().focus(editor.map_or(0, |window| window.id));
     assert_eq!(focused, Ok(()));
-    calls_33(&host, &person, &told, &hand);
+    calls_33(&host, &person, (kind, &told), &hand);
     fs::remove_dir_all(&scratch).ok();
 }
 

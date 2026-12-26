@@ -1,16 +1,19 @@
 //! The fox's window on macOS without Rig, a coloured square in her place, for the tests to use as a
 //! person does. It takes commands as lines, and writes what it hears as lines.
 
+// As in the crate, where they are found.
 #[cfg(target_os = "macos")]
-#[path = "../src/fox.rs"]
+#[path = "../src"]
 #[allow(dead_code)]
-mod fox;
+mod src {
+    pub mod fox;
+    pub mod macos {
+        pub mod toy;
+    }
+    pub mod toy;
+}
 #[cfg(target_os = "macos")]
-#[path = "../src/macos/toy.rs"]
-mod system;
-#[cfg(target_os = "macos")]
-#[path = "../src/toy.rs"]
-mod toy;
+use src::{fox, macos::toy as system, toy};
 
 #[cfg(not(target_os = "macos"))]
 fn main() {}

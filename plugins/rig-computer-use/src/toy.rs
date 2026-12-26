@@ -7,6 +7,8 @@
 //!
 //! Each part knows the others only by the types here.
 
+pub mod body;
+
 use bevy_ecs::prelude::*;
 
 use crate::fox::Look;

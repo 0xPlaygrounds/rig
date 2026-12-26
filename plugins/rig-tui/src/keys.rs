@@ -30,13 +30,14 @@ use bevy_app::App;
 use bevy_ecs::entity_disabling::Disabled;
 use bevy_ecs::prelude::*;
 use bevy_ecs::query::Allow;
-use bevy_ecs::system::IntoObserverSystem;
+use bevy_ecs::system::{IntoObserverSystem, SystemParam};
 use bevy_log::warn;
 use bevy_reflect::prelude::*;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use rig_ecs::commands::run_chosen;
 use rig_harness::prelude::{Notice, NoticeLevel};
 
+use super::editor::Editor;
 use super::view::{Notices, TuiView};
 
 /// One key with its modifiers, as the terminal reports it. A character
@@ -569,6 +570,69 @@ pub enum InputAction {
     AnswerInline(u8),
     /// Closes the question shown beside the work, refused.
     DismissInline,
+}
+
+impl InputAction {
+    /// Does it to `editor`, if all it does is edit; whether it does.
+    pub(crate) fn edit(self, editor: &mut Editor) -> bool {
+        match self {
+            Self::Clear => editor.clear(),
+            Self::NewLine => editor.insert_char('\n'),
+            Self::LineStart => editor.home(),
+            Self::LineEnd => editor.end(),
+            Self::Left => editor.left(),
+            Self::Right => editor.right(),
+            Self::WordLeft => editor.word_left(),
+            Self::WordRight => editor.word_right(),
+            Self::Backspace => editor.backspace(),
+            Self::Delete => editor.delete(),
+            Self::DeleteWordBefore => editor.delete_word_before(),
+            Self::DeleteWordAfter => editor.delete_word_after(),
+            Self::DeleteToLineStart => editor.delete_to_line_start(),
+            Self::DeleteToLineEnd => editor.delete_to_line_end(),
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// The keys of Rig's input, the user's own bindings included, for a line of a plugin's that is no
+/// part of the terminal view. Nothing it does reaches Rig's input or screen.
+#[derive(SystemParam)]
+pub struct EditorKeys<'w, 's> {
+    bindings: Query<'w, 's, (Entity, &'static KeyBinding, &'static InputAction)>,
+}
+
+impl EditorKeys<'_, '_> {
+    /// Edits `editor`, which has one row, as `event` asks. Gives back what is no edit, such as
+    /// [`InputAction::Send`], for the caller to do or to leave.
+    pub fn edit(&self, editor: &mut Editor, event: &Event) -> Option<InputAction> {
+        let press = match event {
+            Event::Paste(text) => {
+                editor.insert(&text.trim().replace(char::is_control, " "));
+                return None;
+            }
+            Event::Key(key) if key.kind != KeyEventKind::Release => KeyPress::of(key),
+            _ => return None,
+        };
+        let input = self.bindings.iter();
+        let input = input.filter(|(_, binding, _)| binding.scope == KeyScope::Input);
+        let input = input.map(|(entity, binding, _)| (entity, binding));
+        match lookup(input, &[press], KeyScope::Input) {
+            Found::Binding(entity) => {
+                let (.., action) = self.bindings.get(entity).ok()?;
+                let edits = *action != InputAction::NewLine && action.edit(editor);
+                return (!edits).then_some(*action);
+            }
+            Found::Partial => {}
+            Found::Nothing => {
+                if let Some(character) = press.typed() {
+                    editor.insert_char(character);
+                }
+            }
+        }
+        None
+    }
 }
 
 /// On the bindings of the keys that answer a question shown beside the

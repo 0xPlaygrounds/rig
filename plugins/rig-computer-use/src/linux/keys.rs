@@ -3,12 +3,14 @@
 
 use std::ffi::{CString, c_char};
 
-use rig_tui::Editor;
+use bevy::input::keyboard::{Key, NativeKey};
 use xkbcommon_dl::{
-    XKB_MOD_NAME_ALT, XKB_MOD_NAME_CTRL, XkbCommon, XkbCommonCompose, keysyms,
-    xkb_compose_compile_flags::XKB_COMPOSE_COMPILE_NO_FLAGS, xkb_compose_state,
+    XKB_MOD_NAME_ALT, XKB_MOD_NAME_CTRL, XKB_MOD_NAME_LOGO, XKB_MOD_NAME_SHIFT, XkbCommon,
+    XkbCommonCompose, keysyms, xkb_compose_compile_flags::XKB_COMPOSE_COMPILE_NO_FLAGS,
+    xkb_compose_feed_result as Feed, xkb_compose_state,
     xkb_compose_state_flags::XKB_COMPOSE_STATE_NO_FLAGS, xkb_compose_status as Status,
-    xkb_context_flags::XKB_CONTEXT_NO_FLAGS, xkb_keymap_compile_flags::XKB_KEYMAP_COMPILE_NO_FLAGS,
+    xkb_context_flags::XKB_CONTEXT_NO_FLAGS, xkb_keymap,
+    xkb_keymap_compile_flags::XKB_KEYMAP_COMPILE_NO_FLAGS,
     xkb_keymap_format::XKB_KEYMAP_FORMAT_TEXT_V1, xkb_state, xkb_state_component,
     xkbcommon_compose_option, xkbcommon_option,
 };
@@ -16,6 +18,7 @@ use xkbcommon_dl::{
 /// A keyboard with the layout and the modifiers the compositor told of.
 pub struct Keys {
     xkb: &'static XkbCommon,
+    map: *mut xkb_keymap,
     state: *mut xkb_state,
     compose: Option<(&'static XkbCommonCompose, *mut xkb_compose_state)>,
 }
@@ -49,7 +52,6 @@ impl Keys {
             let mut state = std::ptr::null_mut();
             if !map.is_null() {
                 state = (xkb.xkb_state_new)(map);
-                (xkb.xkb_keymap_unref)(map);
             }
             let compose = xkbcommon_compose_option().and_then(|compose| {
                 let table = (compose.xkb_compose_table_new_from_locale)(
@@ -67,6 +69,7 @@ impl Keys {
             (xkb.xkb_context_unref)(context);
             let keys = Self {
                 xkb,
+                map,
                 state,
                 compose,
             };
@@ -82,79 +85,108 @@ impl Keys {
         };
     }
 
-    /// Whether the modifier `name`, which ends with a zero, is held.
-    fn holds(&self, name: &'static [u8]) -> bool {
-        let effective = xkb_state_component::XKB_STATE_MODS_EFFECTIVE;
-        // SAFETY: the state is valid as long as this is, and the name ends with a zero.
-        unsafe {
-            (self.xkb.xkb_state_mod_name_is_active)(self.state, name.as_ptr().cast(), effective) > 0
-        }
-    }
-
-    /// Presses `key`, by Linux's code, which edits `line` as Rig's own input does. If it ends the
-    /// line, whether that sends it.
-    pub fn press(&mut self, key: u32, line: &mut Editor) -> Option<bool> {
-        // X counts from 8.
-        let key = key + 8;
-        // SAFETY: the state is valid as long as this is, and any number may be asked for.
-        let sym = unsafe { (self.xkb.xkb_state_key_get_one_sym)(self.state, key) };
-        let (ctrl, alt) = (self.holds(XKB_MOD_NAME_CTRL), self.holds(XKB_MOD_NAME_ALT));
-        match (sym, ctrl, alt) {
-            (keysyms::Return | keysyms::KP_Enter, ..) => return Some(true),
-            (keysyms::Escape, ..) => return Some(false),
-            (keysyms::BackSpace, false, false) => line.backspace(),
-            (keysyms::BackSpace, ..) | (keysyms::w, true, _) => line.delete_word_before(),
-            (keysyms::Delete, false, false) => line.delete(),
-            (keysyms::Delete, ..) | (keysyms::d, _, true) => line.delete_word_after(),
-            (keysyms::Left, false, false) | (keysyms::b, true, _) => line.left(),
-            (keysyms::Left, ..) | (keysyms::b, _, true) => line.word_left(),
-            (keysyms::Right, false, false) | (keysyms::f, true, _) => line.right(),
-            (keysyms::Right, ..) | (keysyms::f, _, true) => line.word_right(),
-            (keysyms::Home, ..) | (keysyms::a, true, _) => line.home(),
-            (keysyms::End, ..) | (keysyms::e, true, _) => line.end(),
-            (keysyms::u, true, _) => line.delete_to_line_start(),
-            (keysyms::k, true, _) => line.delete_to_line_end(),
-            (_, false, false) => line.insert(&self.types(key, sym)),
-            _ => {}
-        }
-        None
-    }
-
-    /// The text of a key, which may be none.
-    fn types(&mut self, key: u32, sym: u32) -> String {
-        if let Some((compose, state)) = self.compose {
-            // SAFETY: as above.
-            let status = unsafe {
-                (compose.xkb_compose_state_feed)(state, sym);
-                (compose.xkb_compose_state_get_status)(state)
-            };
-            match status {
-                Status::XKB_COMPOSE_NOTHING => {}
-                Status::XKB_COMPOSE_COMPOSED => {
-                    return told(|into, size| {
-                        // SAFETY: it writes at most `size` bytes.
-                        unsafe { (compose.xkb_compose_state_get_utf8)(state, into, size) }
-                    });
-                }
-                Status::XKB_COMPOSE_COMPOSING | Status::XKB_COMPOSE_CANCELLED => {
-                    return String::new();
-                }
-            }
-        }
-        told(|into, size| {
-            // SAFETY: it writes at most `size` bytes.
-            unsafe { (self.xkb.xkb_state_key_get_utf8)(self.state, key, into, size) }
+    /// Which of Shift, Control, Alt and Super are held down, in this order.
+    pub fn modifiers(&self) -> [bool; 4] {
+        let names = [
+            XKB_MOD_NAME_SHIFT,
+            XKB_MOD_NAME_CTRL,
+            XKB_MOD_NAME_ALT,
+            XKB_MOD_NAME_LOGO,
+        ];
+        // SAFETY: the state is valid as long as this is, and each name ends with a zero.
+        names.map(|name| unsafe {
+            let held = xkb_state_component::XKB_STATE_MODS_DEPRESSED;
+            (self.xkb.xkb_state_mod_name_is_active)(self.state, name.as_ptr().cast(), held) > 0
         })
+    }
+
+    /// What `key`, by Linux's code, is on this layout, and the text it types, as winit gives both:
+    /// Ctrl does not change the text. A dead key counts once it is `fresh`ly pressed.
+    pub fn read(&mut self, key: u32, fresh: bool) -> (Key, Option<String>) {
+        // SAFETY: the state is valid as long as this is, and any number may be asked for. X counts
+        // from 8.
+        let sym = unsafe { (self.xkb.xkb_state_key_get_one_sym)(self.state, key + 8) };
+        let composed = if fresh {
+            self.compose(sym)
+        } else {
+            Status::XKB_COMPOSE_NOTHING
+        };
+        let text = match (composed, self.compose) {
+            (Status::XKB_COMPOSE_NOTHING, _) => told(|into, size| {
+                // SAFETY: it writes at most `size` bytes.
+                unsafe { (self.xkb.xkb_keysym_to_utf8)(sym, into, size) }
+            }),
+            (Status::XKB_COMPOSE_COMPOSED, Some((compose, state))) => told(|into, size| {
+                // SAFETY: as above, and the state is valid as long as this is.
+                unsafe { (compose.xkb_compose_state_get_utf8)(state, into, size) }
+            }),
+            _ => None,
+        };
+        let key = named(sym).unwrap_or_else(|| match &text {
+            _ if composed == Status::XKB_COMPOSE_COMPOSING => Key::Dead(None),
+            Some(text) => Key::Character(text.as_str().into()),
+            None => Key::Unidentified(NativeKey::Xkb(sym)),
+        });
+        (key, text)
+    }
+
+    /// Takes `sym` into what dead keys and Compose put together.
+    fn compose(&self, sym: u32) -> Status {
+        let Some((compose, state)) = self.compose else {
+            return Status::XKB_COMPOSE_NOTHING;
+        };
+        // SAFETY: the state is valid as long as this is.
+        unsafe {
+            if (compose.xkb_compose_state_feed)(state, sym) == Feed::XKB_COMPOSE_FEED_IGNORED {
+                // A modifier, in the middle of it.
+                return Status::XKB_COMPOSE_NOTHING;
+            }
+            (compose.xkb_compose_state_get_status)(state)
+        }
+    }
+
+    /// Whether `key` types again and again while it is held.
+    pub fn repeats(&self, key: u32) -> bool {
+        // SAFETY: the keymap is valid as long as this is, and any number may be asked for.
+        unsafe { (self.xkb.xkb_keymap_key_repeats)(self.map, key + 8) > 0 }
     }
 }
 
-/// The text `tell` writes, but for control characters, such as Tab.
-fn told(tell: impl FnOnce(*mut c_char, usize) -> i32) -> String {
+/// The keys that have a name of their own, which are those a line knows.
+fn named(sym: u32) -> Option<Key> {
+    Some(match sym {
+        keysyms::Return | keysyms::KP_Enter => Key::Enter,
+        keysyms::Escape => Key::Escape,
+        keysyms::BackSpace => Key::Backspace,
+        keysyms::Delete | keysyms::KP_Delete => Key::Delete,
+        keysyms::Insert | keysyms::KP_Insert => Key::Insert,
+        keysyms::Tab | keysyms::ISO_Left_Tab => Key::Tab,
+        keysyms::space => Key::Space,
+        keysyms::Left | keysyms::KP_Left => Key::ArrowLeft,
+        keysyms::Right | keysyms::KP_Right => Key::ArrowRight,
+        keysyms::Up | keysyms::KP_Up => Key::ArrowUp,
+        keysyms::Down | keysyms::KP_Down => Key::ArrowDown,
+        keysyms::Home | keysyms::KP_Home => Key::Home,
+        keysyms::End | keysyms::KP_End => Key::End,
+        keysyms::Page_Up | keysyms::KP_Page_Up => Key::PageUp,
+        keysyms::Page_Down | keysyms::KP_Page_Down => Key::PageDown,
+        keysyms::Shift_L | keysyms::Shift_R => Key::Shift,
+        keysyms::Control_L | keysyms::Control_R => Key::Control,
+        keysyms::Alt_L | keysyms::Alt_R => Key::Alt,
+        keysyms::Super_L | keysyms::Super_R => Key::Super,
+        keysyms::ISO_Level3_Shift => Key::AltGraph,
+        keysyms::Caps_Lock => Key::CapsLock,
+        _ => return None,
+    })
+}
+
+/// The text `tell` writes, which ends with a zero.
+fn told(tell: impl FnOnce(*mut c_char, usize) -> i32) -> Option<String> {
     let mut bytes = [0_u8; 64];
-    let long = tell(bytes.as_mut_ptr().cast(), bytes.len());
-    let long = usize::try_from(long).unwrap_or_default();
-    let text = String::from_utf8_lossy(bytes.get(..long).unwrap_or_default());
-    text.chars().filter(|c| !c.is_control()).collect()
+    tell(bytes.as_mut_ptr().cast(), bytes.len());
+    let text = bytes.split(|byte| *byte == 0).next()?;
+    let text = String::from_utf8_lossy(text).into_owned();
+    (!text.is_empty()).then_some(text)
 }
 
 impl Drop for Keys {
@@ -162,6 +194,7 @@ impl Drop for Keys {
         // SAFETY: each was made in `new`, and nothing else has them.
         unsafe {
             (self.xkb.xkb_state_unref)(self.state);
+            (self.xkb.xkb_keymap_unref)(self.map);
             if let Some((compose, state)) = self.compose {
                 (compose.xkb_compose_state_unref)(state);
             }
