@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::person::Person;
 use crate::system::Hands;
@@ -176,6 +176,8 @@ pub struct Input {
     person: Option<Arc<Person>>,
     /// Where the mouse is.
     pub at: [u32; 2],
+    /// When it last did something.
+    pub done: Instant,
 }
 
 pub fn pause(ms: u64) {
@@ -189,6 +191,7 @@ impl Input {
             size,
             person,
             at: [0, 0],
+            done: Instant::now(),
         }
     }
 
@@ -198,10 +201,13 @@ impl Input {
         work: impl FnOnce(&mut Self) -> Result<T, String>,
     ) -> Result<T, String> {
         let Some(person) = self.person.clone() else {
-            return work(self);
+            let done = work(self);
+            self.done = Instant::now();
+            return done;
         };
         person.begin()?;
         let done = work(self);
+        self.done = Instant::now();
         let let_be = person.rest();
         person.end();
         let_be.and(done)

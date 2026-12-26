@@ -6,6 +6,7 @@ mod fox;
 pub mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+mod settling;
 
 use std::time::{Duration, Instant};
 

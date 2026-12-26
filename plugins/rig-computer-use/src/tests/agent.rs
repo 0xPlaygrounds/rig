@@ -19,12 +19,12 @@ use serde_json::{Value, json};
 
 use super::until;
 use crate::COMPUTER_TOOL;
-use crate::act::{ActArgs, png};
+use crate::act::ActArgs;
 use crate::call::Hold;
 use crate::computer::{self, Computer};
 use crate::desk::Place;
 use crate::fox::Mood;
-use crate::screen::{Picture, first, folder, make, rows, shown_size};
+use crate::screen::{Picture, Wait, first, folder, make, png, rows, shown_size};
 use crate::system::Host;
 
 /// An agent's use of a computer.
@@ -76,7 +76,13 @@ impl Agent {
     /// Keeps what it sees now.
     pub fn keep(&self, name: &str) {
         let shown = self.hold.place();
-        let shown = shown.and_then(|computer| computer.desk().screen.settled(0).ok());
+        let shown = shown.and_then(|computer| {
+            computer
+                .desk()
+                .screen
+                .settled(0, Instant::now(), Wait::SHORT)
+                .ok()
+        });
         assert!(shown.is_some(), "no picture for {name}");
         keep(name, &shown.unwrap_or_default());
     }

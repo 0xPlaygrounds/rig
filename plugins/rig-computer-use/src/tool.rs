@@ -18,7 +18,7 @@ const ABOUT: &str = "A virtual desktop of your own, 1280x800, for graphical prog
     separate from the user's screen, mouse, keyboard, clipboard and browser; they can watch it. `open` starts it. \
     Every action answers with a picture of the screen once it settled, and the open windows. Windows are tabs: \
     `focus` one to see it. A click, drag, move or scroll is based on the last picture, so only one of them fits in \
-    a reply; keys and text may go together, and `steps` runs a few acts whose places you can already tell. Press \
+    a reply; keys and text may go together, and `steps` runs up to ten acts whose places you can already tell. Press \
     what you see, not what you remember. If something is still \
     loading, `look` again with `wait_ms` rather than doing it twice. Programs have an empty home folder but see the \
     user's files, so give whole paths.";

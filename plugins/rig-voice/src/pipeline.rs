@@ -1,0 +1,660 @@
+//! Talking to 33 with no live model, as the provider `pipeline`: what is
+//! recorded between two presses of the voice key is transcribed and sent to
+//! 33 as the user's message, 33's own model answers it in a normal turn, and
+//! the answer is spoken a sentence at a time as it streams.
+//!
+//! The devices and both services are worked on one thread of their own, which
+//! runs while voice is on ([`Down`] in, [`Up`] out). A device is open only
+//! while it records or plays.
+
+use std::collections::VecDeque;
+use std::future::pending;
+use std::path::Path;
+use std::sync::{Arc, Mutex, mpsc};
+
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use futures::future::LocalBoxFuture;
+use futures::stream::FuturesOrdered;
+use futures::{FutureExt, StreamExt};
+use rig_harness::prelude::*;
+use rig_harness::rig_core::Model;
+use rig_harness::rig_core::audio_generation::{AudioEncoding, AudioGenerationRequest};
+use rig_harness::rig_core::http_client::{DynHttpClient, Uri};
+use rig_harness::rig_core::providers::openai::wire::{Auth, Speech, Transcriptions};
+use rig_harness::rig_core::providers::openai::{GPT_4O_MINI_TTS, OpenAI, OpenAIConfig};
+use rig_harness::rig_core::streaming::Item;
+use rig_harness::rig_core::transcription::TranscriptionRequest;
+use serde::Deserialize;
+
+use crate::audio::{self, Device};
+use crate::engine::Provider;
+use crate::orchestrator;
+use crate::plugin::{VoiceSettings, VoiceWanted, api_key, report};
+use crate::sentences::sentences;
+
+/// Its name among the providers.
+const NAME: &str = "pipeline";
+/// OpenAI's model that hears, unless another is named.
+const TRANSCRIBER: &str = "gpt-4o-transcribe";
+/// The sentences said of a reply that is not spoken: more than it has.
+const SILENT: usize = usize::MAX;
+
+/// `[voice.stt]`: the speech-to-text service.
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct SttSettings {
+    /// Where its OpenAI audio endpoints are, such as
+    /// `http://localhost:8000/v1`. OpenAI when left out.
+    pub base_url: Option<String>,
+    /// Default `gpt-4o-transcribe`; needed with another server.
+    pub model: Option<String>,
+    /// The environment variable that holds its key. OpenAI's key is the
+    /// saved one when left out, and another server is sent none.
+    pub key_env: Option<String>,
+}
+
+/// `[voice.tts]`: the text-to-speech service.
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct TtsSettings {
+    /// As [`SttSettings::base_url`].
+    pub base_url: Option<String>,
+    /// Default `gpt-4o-mini-tts`; needed with another server.
+    pub model: Option<String>,
+    /// Default `marin`; needed with another server.
+    pub voice: Option<String>,
+    /// As [`SttSettings::key_env`].
+    pub key_env: Option<String>,
+}
+
+/// The rate of what is uploaded, and of the raw audio the endpoint answers.
+const RATE: u32 = 24_000;
+/// 10 ms at [`RATE`], in bytes: whole samples at the rates speakers have.
+const BLOCK: usize = 480;
+/// How often the microphone is read and the speaker asked if it is done.
+const POLL: Duration = Duration::from_millis(50);
+/// What the speaker's own buffer may still hold once its queue is empty.
+const TAIL: Duration = Duration::from_millis(200);
+/// How long a service may send nothing.
+const PATIENCE: Duration = Duration::from_secs(60);
+/// The most that is recorded at once, in seconds: under the 25 MB OpenAI takes.
+const LONGEST: usize = 300;
+
+const MANNERS: &str = "Voice is on: the user may speak to you, and your answers are read aloud. \
+    Answer briefly, in plain sentences, with what matters first. Code blocks, tables and links are \
+    not read. What they said was transcribed, so a word may be misheard.";
+
+/// The [`NAME`] when `name` is it.
+pub(crate) fn named(name: &str) -> Option<&'static str> {
+    name.eq_ignore_ascii_case(NAME).then_some(NAME)
+}
+
+/// Whether this is the provider to use.
+pub(crate) fn chosen(wanted: &VoiceWanted, settings: &VoiceSettings) -> bool {
+    let provider = wanted.provider.as_deref().or(settings.provider.as_deref());
+    provider.and_then(named).is_some()
+}
+
+/// What the thread is at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Doing {
+    #[default]
+    Nothing,
+    Recording,
+    Transcribing,
+    Speaking,
+}
+
+enum Down {
+    /// The number of this recording.
+    Record(u32),
+    Transcribe,
+    Say(String),
+    Hush,
+}
+
+enum Up {
+    Doing(Doing),
+    Heard(String),
+    /// The microphone does not record, in the recording of this number.
+    Deaf(u32, String),
+    Problem(String),
+}
+
+/// How the devices are opened; a test has its own.
+#[derive(Resource, Clone)]
+pub(crate) struct Devices {
+    pub(crate) microphone: Arc<dyn Fn() -> Result<Device, String> + Send + Sync>,
+    pub(crate) speaker: Arc<dyn Fn() -> Result<Device, String> + Send + Sync>,
+}
+
+impl Default for Devices {
+    fn default() -> Self {
+        Self {
+            microphone: Arc::new(audio::microphone),
+            speaker: Arc::new(audio::speaker),
+        }
+    }
+}
+
+/// The running pipeline, if voice is on with it. Its thread ends with `line`.
+#[derive(Resource, Default)]
+pub(crate) struct Pipeline {
+    line: Option<Line>,
+    pub(crate) doing: Doing,
+    /// Whether the key was last pressed to record.
+    recording: bool,
+    /// How often it was, which tells a late failure from one of now.
+    records: u32,
+    mute: bool,
+    /// Whether the user's last message to 33 was spoken.
+    aloud: bool,
+    /// 33's model call that streams, the text so far and the sentences said.
+    reply: Option<(Entity, String, usize)>,
+}
+
+struct Line {
+    down: UnboundedSender<Down>,
+    up: Mutex<mpsc::Receiver<Up>>,
+    /// What 33 is told while voice is on.
+    section: Entity,
+}
+
+impl Pipeline {
+    pub(crate) fn is_open(&self) -> bool {
+        self.line.is_some()
+    }
+
+    /// The voice key: starts to record, or ends it and sends what was said.
+    pub(crate) fn press(&mut self) {
+        self.recording = !self.recording;
+        if self.recording {
+            self.hush();
+            self.records += 1;
+            self.send(Down::Record(self.records));
+        } else {
+            self.send(Down::Transcribe);
+        }
+    }
+
+    fn hush(&mut self) {
+        if let Some((.., said)) = &mut self.reply {
+            *said = SILENT;
+        }
+        self.send(Down::Hush);
+    }
+
+    fn send(&self, down: Down) {
+        if let Some(line) = &self.line {
+            let _ = line.down.unbounded_send(down);
+        }
+    }
+}
+
+/// On a message that was spoken.
+#[derive(Component)]
+struct Spoken;
+
+pub(crate) fn install(app: &mut App) {
+    app.init_resource::<Pipeline>()
+        .init_resource::<Devices>()
+        .add_observer(on_delivered)
+        .add_observer(on_stop)
+        .add_observer(on_retry)
+        .add_systems(Update, pump.before(AgentLoop))
+        .add_systems(PostUpdate, read_aloud);
+}
+
+/// Opens the pipeline to 33, `me`, unless it is open.
+///
+/// # Errors
+/// Names the setting that cannot be used.
+pub(crate) fn open(world: &mut World, me: Entity, settings: &VoiceSettings) -> Result<(), String> {
+    if world.resource::<Pipeline>().is_open() {
+        return Ok(());
+    }
+    let http = world.get_resource::<Models>();
+    let http = http.and_then(|models| models.0.transport().shared());
+    let http = http.ok_or("this build of rig has no HTTP client")?;
+    let home = world.resource::<RigHome>().0.root();
+    let (stt, tts) = (&settings.stt, &settings.tts);
+    let hears = Service::new("voice.stt", &stt.base_url, &stt.key_env, home, &http)?;
+    let speaks = Service::new("voice.tts", &tts.base_url, &tts.key_env, home, &http)?;
+    let voice = Provider::OpenAi.default_voice();
+    let (up, ups) = mpsc::channel();
+    let wake = world.resource::<Wake>().clone();
+    let worker = Worker {
+        stt: hears
+            .client
+            .transcription(hears.or("model", &stt.model, TRANSCRIBER)?),
+        tts: speaks
+            .client
+            .audio_generation(speaks.or("model", &tts.model, GPT_4O_MINI_TTS)?),
+        voice: speaks.or("voice", &tts.voice, voice)?,
+        hears: hears.named("speech to text"),
+        speaks: speaks.named("text to speech"),
+        devices: world.resource::<Devices>().clone(),
+        tell: Box::new(move |event| {
+            let _ = up.send(event);
+            wake.wake();
+        }),
+    };
+    let runtime = rig_http::runtime::handle().map_err(|error| error.to_string())?;
+    let (down, downs) = unbounded();
+    std::thread::Builder::new()
+        .name("rig-voice".to_owned())
+        .spawn(move || runtime.block_on(worker.run(downs)))
+        .map_err(|error| error.to_string())?;
+    let section = PromptSection::new(PromptSection::ORDER_ENVIRONMENT, "voice", MANNERS);
+    let section = world.spawn((section, SectionOf(me))).id();
+    let mut pipeline = world.resource_mut::<Pipeline>();
+    pipeline.mute = settings.mute;
+    pipeline.line = Some(Line {
+        down,
+        up: Mutex::new(ups),
+        section,
+    });
+    // The key that turned voice on also starts to record.
+    if pipeline.recording {
+        pipeline.send(Down::Record(pipeline.records));
+    }
+    Ok(())
+}
+
+/// Closes it: what is recorded, transcribed or said is dropped.
+pub(crate) fn close(world: &mut World) {
+    let pipeline = world.resource::<Pipeline>();
+    if !pipeline.is_open() && !pipeline.recording {
+        return;
+    }
+    let mut pipeline = world.resource_mut::<Pipeline>();
+    let aloud = pipeline.aloud;
+    let closed = std::mem::replace(
+        &mut *pipeline,
+        Pipeline {
+            aloud,
+            ..Pipeline::default()
+        },
+    );
+    if let Some(line) = closed.line {
+        world.despawn(line.section);
+    }
+}
+
+/// One of the two services, as its table of the settings says.
+struct Service {
+    table: &'static str,
+    client: OpenAI,
+    openai: bool,
+}
+
+impl Service {
+    fn new(
+        table: &'static str,
+        base_url: &Option<String>,
+        key_env: &Option<String>,
+        home: &Path,
+        http: &DynHttpClient,
+    ) -> Result<Self, String> {
+        let mut config = OpenAIConfig::new("");
+        if let Some(url) = base_url {
+            config = config.with_base_url(url);
+        }
+        let url = &config.base_url;
+        let uri = url.parse::<Uri>().ok();
+        let host = uri.as_ref().and_then(Uri::host).unwrap_or_default();
+        let scheme = uri.as_ref().and_then(Uri::scheme_str);
+        if host.is_empty() || !matches!(scheme, Some("http" | "https")) {
+            return Err(format!(
+                "{table}.base_url: `{url}` is no http:// or https:// address"
+            ));
+        }
+        let port = uri.as_ref().and_then(Uri::port_u16).unwrap_or(443);
+        let openai =
+            scheme == Some("https") && port == 443 && host.eq_ignore_ascii_case("api.openai.com");
+        // The user's OpenAI key goes to OpenAI alone.
+        let key = match key_env {
+            Some(name) => {
+                std::env::var(name).map_err(|_| format!("{table}.key_env: {name} is not set"))?
+            }
+            None if openai => api_key(home, Provider::OpenAi)?,
+            None => String::new(),
+        };
+        config.api_key = key.into();
+        config.auth = Auth::OptionalBearer;
+        let client = config.connect(http.clone());
+        Ok(Self {
+            table,
+            client,
+            openai,
+        })
+    }
+
+    /// `what` it does, and where, for a failure.
+    fn named(&self, what: &str) -> String {
+        format!(
+            "{what} ([{}] at {})",
+            self.table,
+            self.client.config().base_url
+        )
+    }
+
+    /// The setting `name`, or OpenAI's `default` with OpenAI.
+    fn or(&self, name: &str, set: &Option<String>, default: &str) -> Result<String, String> {
+        let default = self.openai.then(|| default.to_owned());
+        set.clone().or(default).ok_or_else(|| {
+            let (table, url) = (self.table, &self.client.config().base_url);
+            format!("{table}.{name} is not set: name one that {url} has")
+        })
+    }
+}
+
+/// Takes what the thread tells.
+fn pump(world: &mut World) {
+    let pipeline = world.resource::<Pipeline>();
+    let Some(line) = &pipeline.line else {
+        return;
+    };
+    let ups: Vec<Up> = line
+        .up
+        .lock()
+        .map(|up| up.try_iter().collect())
+        .unwrap_or_default();
+    for up in ups {
+        match up {
+            Up::Doing(doing) => world.resource_mut::<Pipeline>().doing = doing,
+            Up::Heard(text) => hear(world, text.trim()),
+            Up::Deaf(number, why) => {
+                let mut pipeline = world.resource_mut::<Pipeline>();
+                pipeline.recording &= pipeline.records != number;
+                report(world, &why);
+            }
+            Up::Problem(why) => report(world, &why),
+        }
+    }
+}
+
+/// Sends 33 what was heard, as the user's own message.
+fn hear(world: &mut World, text: &str) {
+    if text.is_empty() {
+        let agent = world.resource::<ShownAgent>().0;
+        world.write_message(Notice::info(agent, "Voice: heard nothing."));
+    } else if let Some(me) = orchestrator::find(world) {
+        // Not a slash command, whatever was heard.
+        let mut message = Incoming::new(text, DeliveryMode::Steer);
+        message.literal = true;
+        world.spawn((message, ForAgent(me), Spoken));
+    }
+}
+
+/// Whether `agent` is 33.
+fn is_33(ids: &Query<&AgentId>, agent: Entity) -> bool {
+    ids.get(agent)
+        .is_ok_and(|id| *id == *crate::roster::ORCHESTRATOR_ID)
+}
+
+/// 33's answers are spoken from a message the user spoke to one they typed.
+fn on_delivered(
+    delivered: On<Add<DeliveredIn>>,
+    messages: Query<(&Incoming, &ForAgent, Has<Spoken>)>,
+    ids: Query<&AgentId>,
+    mut pipeline: ResMut<Pipeline>,
+) {
+    if let Ok((message, to, spoken)) = messages.get(delivered.entity)
+        && message.author.kind == AuthorKind::User
+        && is_33(&ids, to.0)
+    {
+        pipeline.aloud = spoken;
+    }
+}
+
+/// Stopping 33 stops the speech, which may outlast its turn.
+fn on_stop(stop: On<StopTurn>, ids: Query<&AgentId>, mut pipeline: ResMut<Pipeline>) {
+    if is_33(&ids, stop.event_target()) {
+        pipeline.hush();
+    }
+}
+
+/// A reply that failed is made anew: what of it was not said is dropped.
+fn on_retry(retried: On<Add<SupersededBy>>, mut pipeline: ResMut<Pipeline>) {
+    let failed = |(call, ..): &mut (Entity, String, usize)| *call == retried.entity;
+    pipeline.reply.take_if(failed);
+}
+
+/// Has each sentence of 33's replies said once it is whole. Whether a reply
+/// is spoken is settled as it begins. Read from the deltas: a reply that ends
+/// has no `Partial` left.
+fn read_aloud(
+    mut deltas: MessageReader<StreamDelta>,
+    calls: Query<(&ForAgent, Has<Settled>), (With<TurnCall>, Without<SupersededBy>)>,
+    ids: Query<&AgentId>,
+    mut pipeline: ResMut<Pipeline>,
+) {
+    for StreamDelta { effect, event, .. } in deltas.read() {
+        let ours = calls.get(*effect).is_ok_and(|(of, _)| is_33(&ids, of.0));
+        if !ours || !pipeline.is_open() {
+            continue;
+        }
+        let other = |(call, ..): &(Entity, String, usize)| call != effect;
+        if pipeline.reply.as_ref().is_some_and(other) {
+            say(&mut pipeline, true);
+        }
+        let speak = pipeline.aloud && !pipeline.mute && !pipeline.recording;
+        let said = if speak { 0 } else { SILENT };
+        let (_, text, _) = pipeline
+            .reply
+            .get_or_insert_with(|| (*effect, String::new(), said));
+        match event {
+            StreamEvent::Start {
+                kind: PartKind::Text,
+                ..
+            } => text.push('\n'),
+            StreamEvent::Text { text: more, .. } => text.push_str(more),
+            _ => {}
+        }
+    }
+    let Some((call, ..)) = &pipeline.reply else {
+        return;
+    };
+    let done = calls.get(*call).map_or(true, |(_, settled)| settled);
+    say(&mut pipeline, done);
+}
+
+/// Has the sentences of the reply said that were not yet.
+fn say(pipeline: &mut Pipeline, done: bool) {
+    let Some((call, text, said)) = pipeline.reply.take() else {
+        return;
+    };
+    let whole = sentences(&text, done);
+    let count = said.max(whole.len());
+    for sentence in whole.into_iter().skip(said) {
+        pipeline.send(Down::Say(sentence));
+    }
+    pipeline.reply = (!done).then_some((call, text, count));
+}
+
+struct Worker {
+    stt: Model<Transcriptions>,
+    tts: Model<Speech>,
+    voice: String,
+    /// The two services, for a failure.
+    hears: String,
+    speaks: String,
+    devices: Devices,
+    tell: Box<dyn Fn(Up) + Send>,
+}
+
+struct Recording {
+    number: u32,
+    /// Closed once [`LONGEST`] is recorded.
+    microphone: Option<Device>,
+    samples: Vec<i16>,
+    rate: u32,
+}
+
+impl Recording {
+    /// Takes what the microphone holds.
+    fn take(&mut self) -> Result<(), String> {
+        if let Some(microphone) = &self.microphone {
+            self.samples.extend(microphone.take(usize::MAX)?);
+        }
+        Ok(())
+    }
+}
+
+impl Worker {
+    /// Works until the other side is dropped.
+    async fn run(self, mut downs: UnboundedReceiver<Down>) {
+        let mut recording = None::<Recording>;
+        let mut heard = FuturesOrdered::<LocalBoxFuture<'static, Result<String, String>>>::new();
+        // The speech that sounds, and where its next sentences go.
+        let mut speech = None::<(
+            UnboundedSender<String>,
+            LocalBoxFuture<'static, Result<(), String>>,
+        )>;
+        // After a failure nothing is said until the next recording.
+        let mut failed = false;
+        let mut told = Doing::Nothing;
+        loop {
+            let doing = match (&recording, heard.is_empty(), &speech) {
+                (Some(_), ..) => Doing::Recording,
+                (_, false, _) => Doing::Transcribing,
+                (.., Some(_)) => Doing::Speaking,
+                _ => Doing::Nothing,
+            };
+            if std::mem::replace(&mut told, doing) != doing {
+                (self.tell)(Up::Doing(doing));
+            }
+            let sounding = async {
+                match &mut speech {
+                    Some((_, speech)) => speech.await,
+                    None => pending().await,
+                }
+            };
+            tokio::select! {
+                down = downs.next() => match down {
+                    None => return,
+                    Some(Down::Record(number)) => {
+                        (speech, failed) = (None, false);
+                        match (self.devices.microphone)() {
+                            Ok(microphone) => recording = Some(Recording {
+                                number,
+                                rate: microphone.rate,
+                                microphone: Some(microphone),
+                                samples: Vec::new(),
+                            }),
+                            Err(why) => (self.tell)(Up::Deaf(number, format!("cannot record: {why}"))),
+                        }
+                    }
+                    Some(Down::Transcribe) => if let Some(mut recording) = recording.take() {
+                        // What it took before a failure is still sent.
+                        let _ = recording.take();
+                        let samples = audio::resample(&recording.samples, recording.rate, RATE);
+                        if samples.is_empty() {
+                            (self.tell)(Up::Heard(String::new()));
+                            continue;
+                        }
+                        let request = TranscriptionRequest::new(audio::wav(&samples, RATE))
+                            .filename("speech.wav".to_owned())
+                            .content_type("audio/wav");
+                        let (call, hears) = (self.stt.call(request), self.hears.clone());
+                        heard.push_back(async move {
+                            match tokio::time::timeout(PATIENCE, call).await {
+                                Ok(answer) => answer
+                                    .map(|answer| answer.text)
+                                    .map_err(|error| failure(&hears, &error)),
+                                Err(_) => Err(failure(&hears, &"no answer in a minute")),
+                            }
+                        }.boxed_local());
+                    },
+                    Some(Down::Say(text)) => if !failed {
+                        let (say, _) = speech.get_or_insert_with(|| {
+                            let (say, texts) = unbounded();
+                            let (tts, voice) = (self.tts.clone(), self.voice.clone());
+                            let (speaks, open) = (self.speaks.clone(), self.devices.speaker.clone());
+                            (say, speak(tts, voice, speaks, open, texts).boxed_local())
+                        });
+                        let _ = say.unbounded_send(text);
+                    },
+                    Some(Down::Hush) => speech = None,
+                },
+                Some(text) = heard.next(), if !heard.is_empty() => {
+                    (self.tell)(text.map_or_else(Up::Problem, Up::Heard));
+                }
+                spoken = sounding => {
+                    speech = None;
+                    if let Err(why) = spoken {
+                        failed = true;
+                        (self.tell)(Up::Problem(why));
+                    }
+                }
+                () = tokio::time::sleep(POLL), if recording.is_some() => {
+                    let Some(now) = &mut recording else { continue };
+                    if let Err(why) = now.take() {
+                        let number = now.number;
+                        recording = None;
+                        (self.tell)(Up::Deaf(number, why));
+                    } else if now.samples.len() > LONGEST * now.rate as usize
+                        && now.microphone.take().is_some()
+                    {
+                        let why = "5 minutes are recorded and the microphone is closed: press the key to send them";
+                        (self.tell)(Up::Problem(why.to_owned()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// How the failure of `service` is reported.
+fn failure(service: &str, why: &dyn std::fmt::Display) -> String {
+    format!("{service} failed: {why}. Check that table and that its server runs")
+}
+
+/// Says `texts` in order until none is left and the speaker is silent. The
+/// next one's audio is asked for as soon as the last one's came, which is
+/// while it still plays. Dropping this silences it.
+async fn speak(
+    tts: Model<Speech>,
+    voice: String,
+    service: String,
+    open: Arc<dyn Fn() -> Result<Device, String> + Send + Sync>,
+    mut texts: UnboundedReceiver<String>,
+) -> Result<(), String> {
+    let failed = |why: &dyn std::fmt::Display| failure(&service, why);
+    let speaker = open().map_err(|why| format!("cannot speak: {why}"))?;
+    let play = |pcm: &[u8]| {
+        let samples = pcm.chunks_exact(2).filter_map(|pair| pair.try_into().ok());
+        let samples: Vec<_> = samples.map(i16::from_le_bytes).collect();
+        speaker.give(audio::resample(&samples, RATE, speaker.rate))
+    };
+    let mut silent = false;
+    loop {
+        if let Some(Some(text)) = texts.next().now_or_never() {
+            silent = false;
+            let request = AudioGenerationRequest::new(text, &voice).format(AudioEncoding::Pcm);
+            let mut audio = tts.stream(request).map_err(|error| failed(&error))?;
+            let mut held = VecDeque::<u8>::new();
+            loop {
+                let next = tokio::time::timeout(PATIENCE, audio.next()).await;
+                let Some(item) = next.map_err(|_| failed(&"no audio for a minute"))? else {
+                    break;
+                };
+                if let Item::Event(bytes) = item.map_err(|error| failed(&error))? {
+                    held.extend(bytes);
+                    let whole = held.len() - held.len() % BLOCK;
+                    play(&held.drain(..whole).collect::<Vec<_>>())?;
+                }
+            }
+            play(held.make_contiguous())?;
+        } else if speaker.held() > 0 {
+            silent = false;
+            tokio::time::sleep(POLL).await;
+        } else if silent {
+            return Ok(());
+        } else {
+            silent = true;
+            tokio::time::sleep(TAIL).await;
+        }
+    }
+}

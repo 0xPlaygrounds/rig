@@ -33,7 +33,8 @@ const ROLE: &str = "You are 33, the orchestrator of this Rig and the agent its u
     - Give coding and other long work to the numbered agents with `send_prompt`, or to one you make \
     with `new_agent`, so you stay free to talk. Do small things yourself. Then end your turn: you \
     are told when that work ends or asks something. Never wait or poll for it.\n\
-    - `run_command` runs any slash command, and `list_commands` lists them. `type_text` and \
+    - `run_command` runs any slash command, and `list_commands` lists them. It runs for you unless \
+    you give an agent's number: “compact this” means the agent on screen. `type_text` and \
     `press_keys` work what a command opens on the screen.\n\
     - You can change Rig: edit `settings.toml` and the plugins in RIG_HOME, then run `reload`. The \
     rebuild starts once no agent works, you included, so end your turn. You are woken on the new \
@@ -81,7 +82,7 @@ impl Plugin for OrchestratorPlugin {
 }
 
 /// What works for an orchestrator that is there, in any front.
-fn install(app: &mut App) {
+pub(crate) fn install(app: &mut App) {
     app.register_type::<Directed>()
         .register_type::<Resuming>()
         .init_resource::<Resuming>()
@@ -141,7 +142,7 @@ pub(crate) struct Directed;
 struct Resuming(bool);
 
 /// The live orchestrator.
-fn find(world: &mut World) -> Option<Entity> {
+pub(crate) fn find(world: &mut World) -> Option<Entity> {
     let mut agents = world.query_filtered::<(Entity, &AgentId), With<Agent>>();
     ORCHESTRATOR_ID.find_in(agents.iter(world))
 }
@@ -179,13 +180,26 @@ fn seat(world: &mut World) {
 }
 
 /// Tells an orchestrator, made or restored, what it is, and any other agent
-/// whom it speaks for.
-fn brief(added: On<Add<Agent>>, ids: Query<&AgentId>, mut commands: Commands) {
-    let id = ids.get(added.entity);
-    let me = id.is_ok_and(|id| *id == *ORCHESTRATOR_ID);
-    let text = if me { ROLE } else { FOR_THE_USER };
-    let role = PromptSection::new(PromptSection::ORDER_ROLE, NAME, text);
-    commands.spawn((role, SectionOf(added.entity)));
+/// beside it whom it speaks for.
+fn brief(
+    added: On<Add<Agent>>,
+    agents: Query<(Entity, &AgentId), With<Agent>>,
+    mut commands: Commands,
+) {
+    let Some(me) = ORCHESTRATOR_ID.find_in(&agents) else {
+        return;
+    };
+    let mut tell = |agent, text: String| {
+        let section = PromptSection::new(PromptSection::ORDER_ROLE, NAME, text);
+        commands.spawn((section, SectionOf(agent)));
+    };
+    if added.entity != me {
+        return tell(added.entity, FOR_THE_USER.to_owned());
+    }
+    tell(me, ROLE.to_owned());
+    for (other, _) in agents.iter().filter(|(agent, _)| *agent != me) {
+        tell(other, FOR_THE_USER.to_owned());
+    }
 }
 
 /// Once the orchestrator is used, a restart keeps the agents nobody has
@@ -242,7 +256,7 @@ fn on_call(called: On<ToolCalled<Value>>, mut commands: Commands) {
 
 /// Does what the calls ask, where voice's are done.
 fn answer_calls(world: &mut World) {
-    // As for voice: the screen the rest of a terminal frame is for stays.
+    // As for a call: the screen the rest of a terminal frame is for stays.
     let typed = world.get_resource::<rig_tui::PendingInput>();
     if typed.is_some_and(|input| !input.0.is_empty()) {
         world.resource::<Wake>().wake();
@@ -251,28 +265,37 @@ fn answer_calls(world: &mut World) {
     let me = find(world);
     let mut asked = world.query_filtered::<Entity, With<Asked>>();
     let calls: Vec<Entity> = asked.iter(world).collect();
-    for call in calls {
-        let taken = world.get_entity_mut(call).ok();
+    for asking in calls {
+        let taken = world.get_entity_mut(asking).ok();
         let Some(asked) = taken.and_then(|mut call| call.take::<Asked>()) else {
             continue;
         };
         let result = if me == Some(asked.agent) {
-            let rebuild = (asked.name == "run_command").then(|| rebuilds(&asked.arguments));
-            if let Some(asks) = rebuild.flatten() {
-                world.resource_mut::<Resuming>().0 = asks;
-            }
-            let said = tools::call_by(world, me, &asked.name, &asked.arguments);
+            let said = call(world, asked.agent, &asked.name, &asked.arguments);
             ToolResult::success(said.into())
         } else {
             ToolResult::failed(ToolExecutionError::other(
-                "Only the orchestrator has this tool.",
+                "Only the orchestrator has this tool. Do not call it again.",
             ))
         };
-        if let Some(mut decision) = world.get_mut::<Decision>(call) {
+        if let Some(mut decision) = world.get_mut::<Decision>(asking) {
             decision.decide(Decider::plugin(NAME), result);
         }
     }
     world.resource::<Wake>().wake();
+}
+
+/// Does a call of the orchestrator `me`, typed or spoken to. One that asks
+/// for a rebuild has it carry on after the restart.
+pub(crate) fn call(world: &mut World, me: Entity, name: &str, arguments: &Value) -> String {
+    let rebuild = (name == "run_command").then(|| rebuilds(arguments));
+    let Some(asks) = rebuild.flatten() else {
+        return tools::call(world, me, name, arguments);
+    };
+    world.resource_mut::<Resuming>().0 = asks;
+    // Its own whatever agent it names: who asked is told when it fails.
+    let line = arguments.get("line").cloned().unwrap_or_default();
+    tools::call(world, me, name, &serde_json::json!({ "line": line }))
 }
 
 /// Whether a `run_command` call asks for a rebuild, or takes one back;
