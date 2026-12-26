@@ -13,7 +13,7 @@ pub(super) fn run(root: &Path, plan: &[Check]) -> Result<(), Error> {
     for check in plan {
         for step in &check.steps {
             match (step.program.as_str(), step.args.first().map(String::as_str)) {
-                ("cargo", first) => {
+                ("cargo" | "@each-feature", first) => {
                     probes.insert(("cargo", vec!["--version"]));
                     probes.insert(("rustc", vec!["--version"]));
                     if let Some(tool @ ("fmt" | "clippy" | "nextest")) = first {
@@ -36,6 +36,7 @@ pub(super) fn run(root: &Path, plan: &[Check]) -> Result<(), Error> {
             "tests",
             "service-tests",
             "dependency-floors",
+            "guard-each-feature",
         ]
         .contains(&check.id.as_str())
         {

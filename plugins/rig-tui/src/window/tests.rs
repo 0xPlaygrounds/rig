@@ -54,14 +54,6 @@ fn sync_camera_targets(
     }
 }
 
-/// Uses Bevy's embedded default monospace font in headless tests so tests do
-/// not depend on system font discovery.
-fn use_embedded_font(mut configs: Query<&mut TerminalRenderConfig, With<WindowScreen>>) {
-    for mut config in &mut configs {
-        config.font = FontFaces::regular(FontSource::default());
-    }
-}
-
 /// Builds a headless Bevy app running the real `UiPlugin`, `RatatuiPlugin`, and
 /// `window.rs` surface systems without opening a window or touching a GPU.
 fn headless_surface_app(width: u32, height: u32) -> App {
@@ -84,8 +76,7 @@ fn headless_surface_app(width: u32, height: u32) -> App {
     .add_message::<bevy_picking::backend::PointerHits>()
     .init_asset::<Image>()
     .init_asset::<TextureAtlasLayout>()
-    .add_systems(PostUpdate, sync_camera_targets.in_set(CameraUpdateSystems))
-    .add_systems(Startup, use_embedded_font.after(setup_surface));
+    .add_systems(PostUpdate, sync_camera_targets.in_set(CameraUpdateSystems));
     add_surface_systems(&mut app);
     app.world_mut().spawn((
         Window {

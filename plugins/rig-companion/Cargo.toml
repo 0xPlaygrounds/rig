@@ -25,13 +25,9 @@ rig-core = { path = "../../crates/rig-core" }
 rig-ecs = { path = "../../crates/rig-ecs" }
 rig-harness = { path = "../../crates/rig-harness" }
 rig-harness-protocol = { path = "../../crates/rig-harness-protocol" }
-rig-hidden-desktop-wayland = { path = "../../plugins/rig-hidden-desktop-wayland" }
-rig-hold = { path = "../../crates/rig-hold" }
 rig-http = { path = "../../crates/rig-http" }
 rig-markdown = { path = "../../crates/rig-markdown" }
 rig-memory = { path = "../../crates/rig-memory" }
 rig-reqwest = { path = "../../crates/rig-reqwest" }
 rig-tools = { path = "../../crates/rig-tools" }
-rig-traffic = { path = "../../plugins/rig-traffic" }
 rig-tui = { path = "../../plugins/rig-tui" }
-rig-watch = { path = "../../plugins/rig-watch" }

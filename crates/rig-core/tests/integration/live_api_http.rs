@@ -3,6 +3,7 @@
 //! `store: false`), recording read, single-attempt no-retry semantics on 500,
 //! and scrubbed error `Display`/`Debug`.
 
+use rig_core::error::FailureClass;
 use rig_core::wasm_compat::WasmCompatSend;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -13,9 +14,8 @@ use http::{Response, StatusCode};
 use rig_core::http_client::{self, Error, HttpClientExt, Request, RequestBody, ResponseBody};
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::providers::openai::live_api::{
-    ForkOverrides, LiveApiError, LiveApiErrorClass, MediaSession, MediaTransport, SipCredentials,
-    decode_ack_reply, decode_fork_reply, decode_media_session, decode_recording_reply,
-    send_bytes_once, send_empty_once,
+    ForkOverrides, MediaSession, MediaTransport, SipCredentials, decode_fork_reply,
+    decode_media_session, decode_recording_reply, send_once,
 };
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
 use serde_json::json;
@@ -103,56 +103,52 @@ async fn all_seven_live_http_operations_round_trip_once_against_http_fake() -> R
             extra: None,
         },
     })?;
-    let (status, body) = send_bytes_once(&http, req).await?;
-    let media = decode_media_session(status, &body)?;
+    let body = send_once(&http, req).await?;
+    let media = decode_media_session(&body)?;
     ensure!(media.session_id == "live_1");
 
     // 2. live_sip_accept
     let req = cfg.live_sip_accept("call_9", &json!({"model": "gpt-live-1.1"}))?;
-    let (status, _) = send_bytes_once(&http, req).await?;
-    decode_ack_reply(status)?;
+    send_once(&http, req).await?;
 
     // 3. live_sip_reject
     let req = cfg.live_sip_reject("call_9", 486)?;
-    let (status, _) = send_bytes_once(&http, req).await?;
-    decode_ack_reply(status)?;
+    send_once(&http, req).await?;
 
     // 4. live_refer
     let req = cfg.live_refer("live_1", "sip:desk@clinic.example")?;
-    let (status, _) = send_bytes_once(&http, req).await?;
-    decode_ack_reply(status)?;
+    send_once(&http, req).await?;
 
     // 5. live_hangup
     let req = cfg.live_hangup("live_1")?;
-    let (status, _) = send_empty_once(&http, req).await?;
-    decode_ack_reply(status)?;
+    send_once(&http, req).await?;
 
     // 6. live_fork
     let req = cfg.live_fork("live_1", &ForkOverrides::default())?;
-    let (status, body) = send_bytes_once(&http, req).await?;
-    let forked = decode_fork_reply(status, &body)?;
+    let body = send_once(&http, req).await?;
+    let forked = decode_fork_reply(&body)?;
     ensure!(forked.session_id == "live_2");
 
     // 7. live_recording
     let req = cfg.live_recording("live_1")?;
-    let (status, body) = send_empty_once(&http, req).await?;
-    let rec = decode_recording_reply(status, &body)?;
+    let body = send_once(&http, req).await?;
+    let rec = decode_recording_reply(&body)?;
     ensure!(rec.url.as_deref() == Some("https://cdn.example/live_1.wav"));
 
     // 8. 500 refusal once, zero retries, scrubbed error Display & Debug
     let req = cfg.live_hangup("live_1")?;
-    let (status, body) = send_empty_once(&http, req).await?;
-    let err = decode_fork_reply(status, &body)
+    let err = send_once(&http, req)
+        .await
         .err()
         .ok_or_else(|| anyhow::anyhow!("expected 500 refusal"))?;
-    ensure!(
-        err == LiveApiError::Http {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-        }
-    );
-    ensure!(err.class() == Some(LiveApiErrorClass::Server));
+    ensure!(err.provider_response_status() == Some(StatusCode::INTERNAL_SERVER_ERROR));
+    ensure!(err.failure_class() == FailureClass::Overloaded);
+    ensure!(err.is_retryable());
     ensure!(!format!("{err}").contains("secret-backend-body-424242"));
     ensure!(!format!("{err:?}").contains("secret-backend-body-424242"));
+    for source in anyhow::Error::new(err).chain() {
+        ensure!(!format!("{source} {source:?}").contains("secret-backend-body-424242"));
+    }
 
     let recorded = fake.finish().await?;
     ensure!(
@@ -205,15 +201,12 @@ async fn live_http_requests_never_follow_redirects_and_scrub_transport_status_bo
         },
     })?;
     let http = rig_reqwest::shared();
-    let (status, _) = send_bytes_once(&http, req).await?;
-    ensure!(
-        status == StatusCode::TEMPORARY_REDIRECT,
-        "expected raw 307 status without following redirect, got {status}"
-    );
-    ensure!(
-        decode_media_session(status, b"").is_err(),
-        "307 must fail media session decoding"
-    );
+    let err = send_once(&http, req)
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("307 must fail media session creation"))?;
+    ensure!(err.provider_response_status() == Some(StatusCode::TEMPORARY_REDIRECT));
+    ensure!(!err.is_retryable());
     ensure!(
         target_hits.load(Ordering::SeqCst) == 0,
         "redirect target must receive ZERO requests"
@@ -238,18 +231,18 @@ async fn live_http_requests_never_follow_redirects_and_scrub_transport_status_bo
     }
 
     let req = cfg.live_hangup("live_1")?;
-    let err = send_empty_once(&FailingStatusHttp, req)
+    let err = send_once(&FailingStatusHttp, req)
         .await
         .err()
         .ok_or_else(|| anyhow::anyhow!("expected scrubbed error"))?;
-    ensure!(
-        err == LiveApiError::Http {
-            status: StatusCode::BAD_GATEWAY,
-        }
-    );
-    ensure!(err.class() == Some(LiveApiErrorClass::Server));
+    ensure!(err.provider_response_status() == Some(StatusCode::BAD_GATEWAY));
+    ensure!(err.failure_class() == FailureClass::Overloaded);
+    ensure!(err.is_retryable());
     ensure!(!format!("{err}").contains("SECRET_TRANSPORT_BODY_999"));
     ensure!(!format!("{err:?}").contains("SECRET_TRANSPORT_BODY_999"));
+    for source in anyhow::Error::new(err).chain() {
+        ensure!(!format!("{source} {source:?}").contains("SECRET_TRANSPORT_BODY_999"));
+    }
 
     Ok(())
 }

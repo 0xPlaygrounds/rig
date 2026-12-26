@@ -27,7 +27,7 @@ pub use net::{Socket, Udp};
 pub use stack::Counters;
 pub use voice::{Hush, Microphone, Speaker};
 
-use peer::{Peer, Shared, Time};
+use peer::{Peer, Shared};
 use stack::{Stack, State};
 
 /// What the caller's exchange gives back for an offer. An id that is not
@@ -37,7 +37,7 @@ pub use rig_core::live::Answer;
 /// One peer connection to be: its socket, its clock, and what its offer names.
 pub struct WebRtc {
     socket: Box<dyn Socket>,
-    time: Box<dyn Time>,
+    time: Box<dyn Clock>,
     codecs: Vec<Codec>,
     label: String,
     unread: (usize, usize),
@@ -47,7 +47,7 @@ impl WebRtc {
     /// A connection over `socket` whose timer is `clock`'s: give it the
     /// clock its sessions are turned with. It offers both laws of G.711,
     /// and a data channel with an empty label.
-    pub fn new(socket: impl Socket, clock: impl Clock + Send + 'static) -> Self {
+    pub fn new(socket: impl Socket, clock: impl Clock + 'static) -> Self {
         Self {
             socket: Box::new(socket),
             time: Box::new(clock),

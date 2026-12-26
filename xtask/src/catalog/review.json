@@ -122,6 +122,16 @@
           "prefill": true
         }
       },
+      "claude-haiku-5-5": {
+        "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+        "rig": {
+          "cache": [
+            "none",
+            "short",
+            "long"
+          ]
+        }
+      },
       "claude-opus-4-0": {
         "source": "https://platform.claude.com/docs/en/about-claude/pricing crates/rig-cassette/fixtures/cassettes/anthropic/models/list_models_smoke.yaml https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/claude-prompting-best-practices#migrating-away-from-prefilled-responses",
         "name": "Claude Opus 4",

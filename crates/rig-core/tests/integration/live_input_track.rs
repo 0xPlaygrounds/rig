@@ -16,7 +16,7 @@ use bytes::Bytes;
 use rig_core::link::socket::Sockets;
 use rig_core::live::{
     AudioFormat, InputTrack, LinkObservation, LinkObserver, LiveControl, LiveError, LiveEvent,
-    LiveMedia, LiveSetup, MIC_STALE, ObserverOptions, Pacing, Voice,
+    LiveMachine, LiveMedia, LiveSetup, MIC_STALE, ObserverOptions, Pacing,
 };
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::providers::openai::gpt_live::GptLive;
@@ -33,11 +33,11 @@ impl SessionClock for FakeClock {
         self.0.now()
     }
 
-    fn wait_until(&self, at: Duration) -> impl std::future::Future<Output = ()> + Send + 'static {
+    fn wait_until(&self, at: Duration) -> rig_core::wasm_compat::WasmBoxedFuture<'static, ()> {
         let clock = self.0.clone();
-        async move {
+        Box::pin(async move {
             clock.reach(at).await;
-        }
+        })
     }
 }
 

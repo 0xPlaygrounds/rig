@@ -64,7 +64,7 @@ use std::io::{self, BufRead};
 use std::sync::{Arc, OnceLock};
 
 use rig_core::completion::{CompletionRequest, Message, ToolDefinition};
-use rig_core::effect::{EffectId, EffectKind, EffectRecord, EffectRow};
+use rig_core::effect::{EffectFamily, EffectId, EffectKind, EffectRecord, HandlerKey};
 use rig_core::json_utils::{from_value, json_len, remove_preserving_order};
 use rig_memory::Files;
 use serde::{Deserialize, Serialize};
@@ -1044,10 +1044,10 @@ pub fn read_outcomes_from(lines: impl BufRead) -> io::Result<Vec<EffectRecord>> 
 fn merge(into: &mut LogHeader, header: LogHeader) {
     into.describe(header.handlers);
     for (key, family) in header.signature {
-        into.signature.insert_if_absent(key, family);
+        into.signature.entry(key).or_insert(family);
     }
     for (key, family) in header.required {
-        into.required.insert_if_absent(key, family);
+        into.required.entry(key).or_insert(family);
     }
     // A header with no errors cannot revoke an earlier record's error frames.
     for (id, errors) in header.stream_errors {
@@ -1067,9 +1067,10 @@ fn merge(into: &mut LogHeader, header: LogHeader) {
 /// What a header line must state for a reader that merged `merged` to
 /// merge `header`: the parts of `header` that [`merge`] would change.
 fn delta(merged: &LogHeader, header: &LogHeader) -> LogHeader {
-    let unknown = |row: &EffectRow, known: &EffectRow| -> EffectRow {
+    let unknown = |row: &BTreeMap<HandlerKey, EffectFamily>,
+                   known: &BTreeMap<HandlerKey, EffectFamily>| {
         row.iter()
-            .filter(|(key, _)| !known.contains_key(key))
+            .filter(|(key, _)| !known.contains_key(*key))
             .map(|(key, family)| (key.clone(), *family))
             .collect()
     };

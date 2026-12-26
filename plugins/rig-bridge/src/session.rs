@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -892,70 +892,6 @@ fn split(messages: &[Arc<Message>]) -> (String, Vec<Arc<Message>>) {
         }
     }
     (system, history)
-}
-
-/// A probe's private directory, removed with it.
-pub(crate) struct Dir(PathBuf);
-
-impl Dir {
-    pub(crate) fn create(root: &Path) -> std::io::Result<Self> {
-        Ok(Self(saved::private_dir(root)?))
-    }
-
-    pub(crate) fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Removes leftover `rig-bridge-<pid>-*` directories whose owning process is
-/// no longer alive.
-pub(crate) fn reap_stale_dirs(root: &Path) {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return;
-    };
-    let me = std::process::id();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(pid) = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(saved::bridge_pid)
-        else {
-            continue;
-        };
-        if pid == me || process_alive(pid) {
-            continue;
-        }
-        let _ = std::fs::remove_dir_all(&path);
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn process_alive(pid: u32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn process_alive(pid: u32) -> bool {
-    std::process::Command::new("/bin/kill")
-        .env_clear()
-        .args(["-0", &pid.to_string()])
-        .output()
-        .map_or(true, |output| {
-            output.status.success()
-                || String::from_utf8_lossy(&output.stderr).contains("Operation not permitted")
-        })
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) fn process_alive(_pid: u32) -> bool {
-    true
 }
 
 /// Whether a warm session's failure before any output may be its own stale

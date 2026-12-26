@@ -201,6 +201,16 @@ impl Graph {
         features: &Features,
         tests: bool,
     ) -> BTreeMap<usize, BTreeSet<String>> {
+        self.resolve_build(root, Some(features), tests)
+    }
+
+    /// A build with no root features (`--no-default-features`) passes `None`.
+    pub(super) fn resolve_build(
+        &self,
+        root: usize,
+        features: Option<&Features>,
+        tests: bool,
+    ) -> BTreeMap<usize, BTreeSet<String>> {
         let mut state = Resolve {
             graph: self,
             root,
@@ -211,14 +221,15 @@ impl Graph {
         };
         state.queue.push_back(Event::Visit(root));
         match features {
-            Features::All => {
+            None => {}
+            Some(Features::All) => {
                 if let Some(package) = self.packages.get(root) {
                     for f in package.features.keys() {
                         state.queue.push_back(Event::Feature(root, f.clone()));
                     }
                 }
             }
-            Features::Default(extra) => {
+            Some(Features::Default(extra)) => {
                 state
                     .queue
                     .push_back(Event::Feature(root, "default".into()));

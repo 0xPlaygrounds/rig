@@ -105,40 +105,21 @@ fn every_reader_uses_the_supplied_repository_or_downstream_root() {
             root.join("example/nested/unary.yaml")
         );
         assert_eq!(
-            recorded_interaction_bodies(&root, "example", "nested/unary"),
-            vec![(r#"{"input":"hello"}"#.into(), r#"{"answer":"ok"}"#.into())]
+            recorded_exchanges(&root, "example", "nested/unary"),
+            vec![RecordedExchange {
+                method: "POST".into(),
+                path: "/v1/answer".into(),
+                query: Vec::new(),
+                request_headers: vec![("content-type".into(), "application/json".into())],
+                request_body: r#"{"input":"hello"}"#.into(),
+                status: 200,
+                response_headers: vec![("x-request-id".into(), "req_REDACTED_1".into())],
+                response_body: r#"{"answer":"ok"}"#.into(),
+            }]
         );
         assert_eq!(
-            recorded_json_request(&root, "example", "nested/unary"),
-            json!({"input":"hello"})
-        );
-        assert_eq!(
-            recorded_json_response(&root, "example", "nested/unary"),
-            json!({"answer":"ok"})
-        );
-        assert_eq!(
-            recorded_request_header_pairs(&root, "example", "nested/unary"),
-            vec![vec![("content-type".into(), "application/json".into())]]
-        );
-        assert_eq!(
-            recorded_request_paths(&root, "example", "nested/unary"),
-            vec!["/v1/answer"]
-        );
-        assert_eq!(
-            recorded_statuses_and_bodies(&root, "example", "nested/unary"),
-            vec![(200, r#"{"answer":"ok"}"#.into())]
-        );
-        assert_eq!(
-            recorded_sse_json_frames(&root, "example", "nested/stream"),
-            vec![json!({"answer":"ok"})]
-        );
-        assert_eq!(
-            recorded_response_header_pairs(&root, "example", "nested/unary"),
-            vec![vec![("x-request-id".into(), "req_REDACTED_1".into())]]
-        );
-        assert_eq!(
-            recorded_json_turn(&root, "example", "nested/unary"),
-            (json!({"input":"hello"}), json!({"answer":"ok"}))
+            recorded_exchanges(&root, "example", "nested/stream")[0].response_body,
+            "data: {\"answer\":\"ok\"}\n\ndata: [DONE]\n\n"
         );
     }
 }
@@ -152,6 +133,9 @@ const DUPLICATE_RESPONSE_HEADERS: &str = "\
 when:
   path: /v1/answer
   method: POST
+  query_param:
+    - name: ApiVersion
+      value: '2026-01'
   body: '{}'
 then:
   status: 200
@@ -167,10 +151,10 @@ then:
 when:
   path: /v1/answer
   method: POST
-  body: '{}'
 then:
-  status: 200
-  body: '{}'
+  status: 204
+  body: AQI=
+  body_encoding: base64
 ";
 
 fn write_raw_fixture(root: &Path, scenario: &str, contents: &str) {
@@ -180,20 +164,38 @@ fn write_raw_fixture(root: &Path, scenario: &str, contents: &str) {
 }
 
 #[test]
-fn recorded_response_headers_keep_duplicates_order_and_empty_interactions() {
+fn recorded_exchanges_keep_headers_query_case_base64_and_absent_bodies() {
     let scratch = assert_fs::TempDir::new().expect("temporary fixtures");
     let root = scratch.path().join("cassettes");
     write_raw_fixture(&root, "headers/response", DUPLICATE_RESPONSE_HEADERS);
 
     assert_eq!(
-        recorded_response_header_pairs(&root, "example", "headers/response"),
+        recorded_exchanges(&root, "example", "headers/response"),
         vec![
-            vec![
-                ("set-cookie".to_string(), "a=1".to_string()),
-                ("set-cookie".to_string(), "b=2".to_string()),
-                ("x-request-id".to_string(), "req_REDACTED_1".to_string()),
-            ],
-            Vec::new(),
+            RecordedExchange {
+                method: "POST".into(),
+                path: "/v1/answer".into(),
+                query: vec![("ApiVersion".into(), "2026-01".into())],
+                request_headers: Vec::new(),
+                request_body: "{}".into(),
+                status: 200,
+                response_headers: vec![
+                    ("set-cookie".into(), "a=1".into()),
+                    ("set-cookie".into(), "b=2".into()),
+                    ("x-request-id".into(), "req_REDACTED_1".into()),
+                ],
+                response_body: "{}".into(),
+            },
+            RecordedExchange {
+                method: "POST".into(),
+                path: "/v1/answer".into(),
+                query: Vec::new(),
+                request_headers: Vec::new(),
+                request_body: String::new(),
+                status: 204,
+                response_headers: Vec::new(),
+                response_body: "AQI=".into(),
+            },
         ]
     );
 }
@@ -209,7 +211,16 @@ fn a_malformed_fixture_names_its_path_instead_of_reading_as_headerless() {
         "then:\n  status: not-a-number\n",
     );
 
-    let _ = recorded_response_header_pairs(&root, "example", "headers/malformed");
+    let _ = recorded_exchanges(&root, "example", "headers/malformed");
+}
+
+#[test]
+#[should_panic(expected = "missing.yaml should be readable")]
+fn a_missing_fixture_names_its_path() {
+    let scratch = assert_fs::TempDir::new().expect("temporary fixtures");
+    let root = scratch.path().join("cassettes");
+
+    let _ = recorded_exchanges(&root, "example", "missing");
 }
 
 #[tokio::test]

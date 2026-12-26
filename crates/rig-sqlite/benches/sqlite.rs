@@ -14,7 +14,7 @@ use rig_core::vector_store::VectorStoreIndex;
 use rig_core::vector_store::request::VectorSearchRequest;
 use rig_memory::AsyncStore;
 use rig_sqlite::{
-    Column, ColumnValue, SqliteDistanceMetric, SqliteSearchFilter, SqliteSessionStore,
+    Binding, Column, SqliteDistanceMetric, SqliteSearchFilter, SqliteSessionStore,
     SqliteVectorIndex, SqliteVectorStore, SqliteVectorStoreTable,
 };
 use rusqlite::ffi::{sqlite3, sqlite3_api_routines, sqlite3_auto_extension};
@@ -63,25 +63,16 @@ impl SqliteVectorStoreTable for BenchDoc {
         "bench_docs"
     }
 
-    fn schema() -> Vec<Column> {
+    fn schema() -> Vec<Binding<Self>> {
         vec![
-            Column::new("id", "TEXT PRIMARY KEY"),
-            Column::new("category", "TEXT").indexed(),
-            Column::new("bucket", "INTEGER").indexed(),
-            Column::new("content", "TEXT"),
-        ]
-    }
-
-    fn id(&self) -> String {
-        self.id.clone()
-    }
-
-    fn column_values(&self) -> Vec<(&'static str, Box<dyn ColumnValue>)> {
-        vec![
-            ("id", Box::new(self.id.clone())),
-            ("category", Box::new(self.category.clone())),
-            ("bucket", Box::new(self.bucket)),
-            ("content", Box::new(self.content.clone())),
+            Column::new("id", "TEXT PRIMARY KEY").bind(|row: &Self| row.id.clone()),
+            Column::new("category", "TEXT")
+                .indexed()
+                .bind(|row: &Self| row.category.clone()),
+            Column::new("bucket", "INTEGER")
+                .indexed()
+                .bind(|row: &Self| row.bucket),
+            Column::new("content", "TEXT").bind(|row: &Self| row.content.clone()),
         ]
     }
 }

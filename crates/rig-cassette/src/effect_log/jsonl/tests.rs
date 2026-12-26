@@ -177,7 +177,7 @@ fn program_identities_are_stated_once_and_read_back_merged() {
     let path = dir.path().join("effects.jsonl");
     let mut writer = writer_at(&path);
     let program = |policy| ProgramIdentity {
-        required: rig_core::effect::EffectRow::new(),
+        required: Default::default(),
         policy,
     };
     let mut first = EffectLog::from_records(vec![record(1, "model")]);

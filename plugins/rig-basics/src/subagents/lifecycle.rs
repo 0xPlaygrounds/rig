@@ -8,7 +8,8 @@ use rig_core::tool::feedback::not_finished;
 
 use super::tools::{MESSAGE, PEER_ROLE, SUBAGENT_ROLE, WAIT};
 use super::{
-    AwaitedBy, Awaiting, Awaits, Environment, Lifecycle, ORIGIN, Peers, Report, Subtask, answered,
+    AwaitedBy, Awaiting, Awaits, Environment, Lifecycle, ORIGIN, Peers, Report, ReportBody,
+    Subtask, answered,
 };
 use rig_ecs::StopTurnsOnExit;
 use rig_ecs::turn::{BackgroundResult, BackgroundWork};
@@ -37,10 +38,7 @@ pub(super) fn add(app: &mut App) {
          spawned: Query<(), With<Subtask>>,
          mut commands: Commands| {
             if spawned.contains(started.entity) {
-                commands
-                    .entity(started.entity)
-                    .remove::<StoppedEarly>()
-                    .insert(Lifecycle::Working);
+                commands.entity(started.entity).insert(Lifecycle::Working);
             }
         },
     )
@@ -373,11 +371,6 @@ fn role(agent: Entity, after: i32, tag: &'static str, text: &str) -> impl Bundle
     (Name::new(tag), section, SectionOf(agent))
 }
 
-/// On a [`Lifecycle::Finished`] subagent a stop reached, not one a plugin
-/// ended alone: its report is a note that starts no turn.
-#[derive(Component)]
-pub(super) struct StoppedEarly;
-
 /// A result was lost after the turn's latest model request was built.
 /// An answer to that request cannot report the unfinished work as done.
 #[derive(Component)]
@@ -428,18 +421,15 @@ fn stop_background_workers(
     }
 }
 
-fn stopped_result() -> impl Bundle {
+fn stopped_result() -> Lifecycle {
     let why = "the last result did not resume the waiting agent";
     let stopped = not_finished(why, true, &Touches::Independent);
-    (
-        Lifecycle::Finished(format!("{stopped} {NO_ANSWER}")),
-        StoppedEarly,
-    )
+    Lifecycle::Finished(ReportBody::StopNote(format!("{stopped} {NO_ANSWER}")))
 }
 
 /// A subagent stays working until its background calls return, then waits
-/// for any outstanding reports. One a stop reached is [`StoppedEarly`]
-/// and waits on no one.
+/// for any outstanding reports. One a stop reached reports a
+/// [`ReportBody::StopNote`] and waits on no one.
 fn step_on_turn_end(
     settled: On<Add<Settled>>,
     turns: Query<(&TurnOutcome, &ForAgent, Has<Restored>, Has<LostResult>)>,
@@ -459,37 +449,38 @@ fn step_on_turn_end(
     if !early && agents.park(agent, lost && matches!(outcome, TurnOutcome::Answered(_))) {
         return;
     }
-    let step = Lifecycle::Finished(finished(conversation).0);
-    agents
-        .commands
-        .entity(agent)
-        .insert_if(StoppedEarly, || early)
-        .insert(step);
+    let step = ended(finished(conversation).0, early);
+    agents.commands.entity(agent).insert(step);
+}
+
+/// The last step of a subagent that reports `text`, as a note when `stopped`.
+fn ended(text: String, stopped: bool) -> Lifecycle {
+    Lifecycle::Finished(match stopped {
+        true => ReportBody::StopNote(text),
+        false => ReportBody::Reply(text),
+    })
 }
 
 /// One report per asker, naming the newest request it covers. A stopped
 /// worker sends a note that starts no turn.
-fn report_when_finished(
-    inserted: On<Insert<Lifecycle>>,
-    early: Query<(), With<StoppedEarly>>,
-    mut agents: Agents,
-) {
+fn report_when_finished(inserted: On<Insert<Lifecycle>>, mut agents: Agents) {
     let agent = inserted.entity;
     let Ok(sender) = agents.agents.get(agent) else {
         return;
     };
-    let Some(Lifecycle::Finished(text)) = sender.lifecycle else {
+    let Some(Lifecycle::Finished(body)) = sender.lifecycle else {
         return;
     };
     let mut from = Author::agent(sender.id.clone(), None);
     if let Some(title) = sender.title.filter(|_| sender.subtask) {
         from = from.titled(title.0.clone());
     }
-    let mode = if early.contains(agent) {
-        from.kind = AuthorKind::Plugin(ORIGIN.to_owned());
-        DeliveryMode::Inform
-    } else {
-        DeliveryMode::Steer
+    let (text, mode) = match body {
+        ReportBody::Reply(text) => (text, DeliveryMode::Steer),
+        ReportBody::StopNote(text) => {
+            from.kind = AuthorKind::Plugin(ORIGIN.to_owned());
+            (text, DeliveryMode::Inform)
+        }
     };
     for asker in &agents.agents {
         let Some(last) = agents.last(asker.entity, sender.id) else {
@@ -634,9 +625,7 @@ fn report_after_restore(
         let waiting = ledgers.get(agent).is_ok_and(|(_, a)| !a.0.is_empty());
         if owing.contains(&agent) && !waiting {
             let (text, stopped) = finished(conversation);
-            let mut agent = commands.entity(agent);
-            agent.insert_if(StoppedEarly, || stopped);
-            agent.insert(Lifecycle::Finished(text));
+            commands.entity(agent).insert(ended(text, stopped));
         }
     }
 }

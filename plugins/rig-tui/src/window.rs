@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use bevy::app::PluginGroup;
+use bevy::asset::Assets;
 use bevy::color::Alpha;
 use bevy::input::InputSystems as BevyInputSystems;
 use bevy::input::keyboard::{Key, KeyboardInput};
@@ -16,6 +17,7 @@ use bevy::render::{
     RenderPlugin,
     settings::{WgpuSettings, WgpuSettingsPriority},
 };
+use bevy::text::Font;
 use bevy::ui::UiSystems;
 use bevy::window::PrimaryWindow;
 use bevy::winit::{
@@ -40,19 +42,7 @@ use rig_harness::{
 };
 use winit::event::{Ime, MouseButton as Button, MouseScrollDelta, WindowEvent};
 
-use crate::{CopyToClipboard, KeyInput, PendingInput, TuiSystems, input};
-
-/// Presents the shared Rig TUI screen in a direct `bevy_terminal_ratatui`
-/// graphical window.
-///
-/// Enable alongside [`crate::TuiPlugin`] and use [`rig_harness::run()`] so
-/// `--window` installs the graphical runner only for the interactive front.
-///
-/// By default the terminal fills and centers inside the primary window's camera
-/// viewport. Any plugin may host the same surface inside a constrained Bevy UI
-/// container by adding [`WindowPlugin::surface_slot`] to a UI [`Node`].
-#[derive(Default)]
-pub struct WindowPlugin;
+use crate::{CopyToClipboard, KeyInput, PendingInput, TuiSystems, WindowPlugin, input};
 
 impl WindowPlugin {
     /// Returns a marker bundle that hosts the graphical terminal surface inside
@@ -92,10 +82,6 @@ enum WindowSystems {
 pub(crate) struct Selected;
 
 impl Plugin for WindowPlugin {
-    fn name(&self) -> &str {
-        "rig_tui::WindowPlugin"
-    }
-
     fn build(&self, app: &mut App) {
         app.add_front(
             Front::new(crate::FRONT)
@@ -204,10 +190,22 @@ fn warm_up_highlight() {
     crate::highlight::warm_up(std::thread::Builder::new());
 }
 
+/// JetBrains Mono, so the window has real bold and italics on every machine.
+/// The system's fonts supply what it lacks.
+fn shipped_font(fonts: &mut Assets<Font>) -> FontFaces {
+    let mut add = |bytes: &[u8]| FontSource::from(fonts.add(Font::from_bytes(bytes.to_vec())));
+    FontFaces {
+        bold: Some(add(include_bytes!("../fonts/JetBrainsMono-Bold.ttf"))),
+        italic: Some(add(include_bytes!("../fonts/JetBrainsMono-Italic.ttf"))),
+        bold_italic: Some(add(include_bytes!("../fonts/JetBrainsMono-BoldItalic.ttf"))),
+        ..FontFaces::regular(add(include_bytes!("../fonts/JetBrainsMono-Regular.ttf")))
+    }
+}
+
 /// Spawns the window's camera, terminal entity, and presentation UI node.
-fn setup_surface(mut commands: Commands) {
+fn setup_surface(mut commands: Commands, mut fonts: ResMut<Assets<Font>>) {
     let config = TerminalRenderConfig {
-        font: FontFaces::regular(FontSource::monospace()),
+        font: shipped_font(&mut fonts),
         ..Default::default()
     };
     commands.insert_resource(ClearColor(config.theme.background));

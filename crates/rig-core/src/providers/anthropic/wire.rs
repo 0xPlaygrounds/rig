@@ -17,7 +17,7 @@ use crate::completion::{CompletionRequest, ProviderCapabilities};
 use crate::error::EncodeError;
 use crate::operation::Completion;
 use crate::providers::internal::{credential_header, named_dialect};
-use crate::wire::{Body, Capabilities, Descriptor, Encoded, Framing, Mode, Secret, Wire};
+use crate::wire::{Body, Capabilities, Descriptor, Encoded, Framing, Mode, Reader, Secret, Wire};
 use serde::{Deserialize, Serialize};
 
 use super::completion::{
@@ -703,8 +703,6 @@ impl Wire for Messages {
     type Op = Completion;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Decoder = MessagesDecoder;
-    type Reassembler = super::streaming::document::Message;
 
     /// Constrained output decoding does not suppress strict tool calls. A
     /// dialect that reads no output format leaves the output to the agent's
@@ -746,8 +744,11 @@ impl Wire for Messages {
         })
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        MessagesDecoder::new(self.provider.dialect.quirks)
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::new(
+            MessagesDecoder::new(self.provider.dialect.quirks),
+            super::streaming::document::Message::default,
+        )
     }
 }
 
@@ -759,12 +760,12 @@ impl crate::completion::ReplayTarget for Messages {
     }
 
     /// The dialect's [`Quirks::option_policy`].
-    fn map_options(
+    fn map_option(
         &self,
         request: &CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        (self.provider.dialect.quirks.option_policy.0)(self, request, fields)
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        (self.provider.dialect.quirks.option_policy.0)(self, request, option)
     }
 
     /// Anthropic's and Ollama's own rules, each for its dialect only:

@@ -2,19 +2,22 @@
 //! sends, and how the choice is connected. The catalog and how its models
 //! are reached are rig-core's [`Connector`].
 
-use std::fmt::Display;
+use std::fmt::{Debug, Display};
 use std::sync::Arc;
 
+use bevy_ecs::component::Immutable;
 use bevy_ecs::prelude::*;
 use bevy_reflect::prelude::*;
-use rig_core::catalog::{Connector, ModelSpec};
-use rig_core::completion::{CompletionRequest, Reasoning, UnsupportedOption};
+use rig_core::catalog::{Connector, ModelSpec, UnknownCache, UnknownReasoning};
+use rig_core::completion::{
+    CacheRetention, CompletionRequest, GenerationOptions, Reasoning, UnsupportedOption,
+};
 use rig_core::effect::EffectKind;
 use rig_core::providers::registry::ConnectError;
 use rig_core::serve::Serve;
 use serde::{Deserialize, Serialize};
 
-use super::agent::{ActiveTurn, Agent, Notice};
+use super::agent::{ActiveTurn, Agent, Notice, SpawnedBy};
 use super::effects::Handler;
 use super::session_log::ReflectSaved;
 
@@ -202,6 +205,15 @@ pub struct ReportedWindow {
 #[reflect(opaque, Component, Saved, Default, Clone, Serialize, Deserialize)]
 pub struct ReasoningSetting(pub Option<Reasoning>);
 
+/// The prompt-cache setting sent with each request, or `None` for the
+/// agent's default policy. It never changes in place. Saved with the session.
+#[derive(
+    Component, Reflect, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[component(immutable)]
+#[reflect(opaque, Component, Saved, Default, Clone, Serialize, Deserialize)]
+pub struct CacheSetting(pub Option<CacheRetention>);
+
 /// Who made a model or reasoning choice, which says whether it outlives
 /// the run.
 #[derive(Reflect, Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,19 +239,80 @@ pub struct SetModel {
     pub kind: ChoiceKind,
 }
 
-/// Choose the agent's reasoning setting; `None` is the provider default.
+/// A setting of an agent sent with each request, which its model may refuse:
+/// [`ReasoningSetting`] or [`CacheSetting`]. The default leaves it to the
+/// provider or the agent, and stays even on a model that refuses it.
+pub trait ModelSetting:
+    Component<Mutability = Immutable> + Copy + Default + PartialEq + Debug
+{
+    /// What notices call the setting.
+    const LABEL: &'static str;
+
+    /// Why a text is no setting of a model.
+    type Unknown: std::error::Error;
+
+    /// The setting `text` names for `spec`.
+    ///
+    /// # Errors
+    ///
+    /// The settings `spec` takes, when `text` names none of them.
+    fn parse(spec: &ModelSpec, text: &str) -> Result<Self, Self::Unknown>;
+
+    /// Why the connected model cannot take the setting, or `None` when it can.
+    fn refusal(self, connection: &Connection) -> Option<UnsupportedOption>;
+
+    /// The setting as notices show it, on `spec` and an agent that is a
+    /// `subagent` or not.
+    fn label(self, spec: &ModelSpec, subagent: bool) -> String;
+}
+
+impl ModelSetting for ReasoningSetting {
+    const LABEL: &'static str = "Reasoning";
+    type Unknown = UnknownReasoning;
+
+    fn parse(spec: &ModelSpec, text: &str) -> Result<Self, UnknownReasoning> {
+        spec.reasoning.parse(text).map(Self)
+    }
+
+    fn refusal(self, connection: &Connection) -> Option<UnsupportedOption> {
+        connection.refuses(self.0)
+    }
+
+    fn label(self, spec: &ModelSpec, _: bool) -> String {
+        spec.reasoning.name_of(self.0)
+    }
+}
+
+impl ModelSetting for CacheSetting {
+    const LABEL: &'static str = "Cache";
+    type Unknown = UnknownCache;
+
+    fn parse(spec: &ModelSpec, text: &str) -> Result<Self, UnknownCache> {
+        spec.parse_cache(text).map(Self)
+    }
+
+    fn refusal(self, connection: &Connection) -> Option<UnsupportedOption> {
+        connection.refuses_cache(self.0)
+    }
+
+    fn label(self, spec: &ModelSpec, subagent: bool) -> String {
+        spec.cache_label_of(self.0, subagent)
+    }
+}
+
+/// Choose the agent's [`ModelSetting`] `S`.
 #[derive(EntityEvent, Reflect, Clone, Debug)]
 #[reflect(Event, Clone, Debug)]
-pub struct SetReasoning {
+pub struct SetSetting<S: ModelSetting> {
     /// The agent.
     pub entity: Entity,
     /// The setting.
-    pub effort: ReasoningSetting,
+    pub setting: S,
     /// Who chose it.
     pub kind: ChoiceKind,
 }
 
-/// A [`SetModel`] or [`SetReasoning`] the agent took: the new value is on
+/// A [`SetModel`] or [`SetSetting`] the agent took: the new value is on
 /// it. A refused one triggers nothing.
 #[derive(EntityEvent, Clone, Debug)]
 pub struct ChoiceTaken {
@@ -247,7 +320,7 @@ pub struct ChoiceTaken {
     pub entity: Entity,
     /// Who chose it.
     pub kind: ChoiceKind,
-    /// The model chosen, or `None` for a reasoning setting.
+    /// The model chosen, or `None` for a [`ModelSetting`].
     pub model: Option<ModelChoice>,
 }
 
@@ -355,7 +428,7 @@ fn refuse(commands: &mut Commands, world: &World, agent: Entity, why: (&str, &Co
 
 /// `effort`, set on the model `from`, for the model `to`: by the name
 /// `from` gives it, so a budget `from` calls `high` is `to`'s `high`. Kept
-/// as it is when `to` takes no setting by that name; [`check_effort`] then
+/// as it is when `to` takes no setting by that name; [`check_setting`] then
 /// resets it out loud.
 pub(crate) fn carried(
     from: &ModelSpec,
@@ -400,7 +473,7 @@ impl Connection {
             commands.write_message(Notice::info(agent, text));
         }
         let mut agent = commands.entity(agent);
-        // One insert, so `check_effort` never sees an old setting with a new model.
+        // One insert, so `check_setting` never sees an old setting with a new model.
         match (choice, previous) {
             (Some((model, effort)), Some(old)) => {
                 let effort = carried(&old.spec, effort, spec);
@@ -412,11 +485,10 @@ impl Connection {
         .remove::<ModelRefused>();
     }
 
-    /// Why this model cannot take `effort`: its catalog entry refuses it
-    /// ([`ModelSpec::validate`]), or its route does, as the handler's check
-    /// says with nothing sent. `None` when it takes it.
-    pub(crate) fn refuses(&self, effort: Option<Reasoning>) -> Option<UnsupportedOption> {
-        let options = self.spec.default_options(effort);
+    /// Why this model cannot take `options` for `option`: its catalog entry
+    /// refuses it ([`ModelSpec::validate`]), or its route does, as the
+    /// handler's check says with nothing sent.
+    fn refusal(&self, options: GenerationOptions, option: &str) -> Option<UnsupportedOption> {
         if let Err(refusal) = self.spec.validate(&options) {
             return Some(refusal);
         }
@@ -424,10 +496,25 @@ impl Connection {
             request: CompletionRequest::new("").options(options).into(),
             stream: true,
         };
-        let refused = self.handler.0.check(&kind);
-        refused
+        self.handler
+            .0
+            .check(&kind)
             .into_iter()
-            .find(|refusal| refusal.option == "reasoning")
+            .find(|refusal| refusal.option == option)
+    }
+
+    /// Why this model cannot take `effort`: its catalog entry refuses it
+    /// ([`ModelSpec::validate`]), or its route does, as the handler's check
+    /// says with nothing sent. `None` when it takes it.
+    pub(crate) fn refuses(&self, effort: Option<Reasoning>) -> Option<UnsupportedOption> {
+        self.refusal(self.spec.default_options(effort), "reasoning")
+    }
+
+    /// Why this model cannot take `cache`: its catalog entry refuses it
+    /// ([`ModelSpec::validate`]), or its route does, as the handler's check
+    /// says with nothing sent. `None` when it takes it or `cache` is `None`.
+    pub(crate) fn refuses_cache(&self, cache: Option<CacheRetention>) -> Option<UnsupportedOption> {
+        self.refusal(GenerationOptions::default().cache(cache?), "cache")
     }
 }
 
@@ -456,36 +543,39 @@ pub(crate) fn restore_window(
     }
 }
 
-/// Resets a reasoning setting the agent's model does not take, whichever
-/// of the two was inserted last, with a warning.
-pub(crate) fn check_effort(
-    inserted: On<Insert<(Connection, ReasoningSetting)>>,
-    agents: Query<(&Connection, &ReasoningSetting)>,
+/// Resets a setting the agent's model does not take, whichever of the two
+/// was inserted last, with a warning. The default stays: there is nothing to
+/// reset it to.
+pub(crate) fn check_setting<S: ModelSetting>(
+    inserted: On<Insert<(Connection, S)>>,
+    agents: Query<(&Connection, &S)>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
     let agent = inserted.entity;
-    let Ok((connection, effort)) = agents.get(agent) else {
+    let Ok((connection, &setting)) = agents.get(agent) else {
         return;
     };
-    if let Some(refusal) = connection.refuses(effort.0) {
-        commands.entity(agent).insert(ReasoningSetting(None));
+    if setting != S::default()
+        && let Some(refusal) = setting.refusal(connection)
+    {
+        commands.entity(agent).insert(S::default());
         notices.write(Notice::warn(
             agent,
-            format!("Reasoning reset to default: {refusal}."),
+            format!("{} reset to default: {refusal}.", S::LABEL),
         ));
     }
 }
 
-/// Sets the agent's reasoning setting after checking it against the model,
-/// and says it was [`ChoiceTaken`].
-pub(crate) fn on_set_reasoning(
-    set: On<SetReasoning>,
-    agents: Query<(Option<&Connection>, Has<ActiveTurn>), With<Agent>>,
+/// Sets the agent's setting after checking it against the model, and says
+/// it was [`ChoiceTaken`].
+pub(crate) fn on_set_setting<S: ModelSetting>(
+    set: On<SetSetting<S>>,
+    agents: Query<(Option<&Connection>, Has<ActiveTurn>, Has<SpawnedBy>), With<Agent>>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
-    let Ok((connection, busy)) = agents.get(set.entity) else {
+    let Ok((connection, busy, subagent)) = agents.get(set.entity) else {
         return;
     };
     if busy {
@@ -496,21 +586,16 @@ pub(crate) fn on_set_reasoning(
         notices.write(Notice::no_model(set.entity));
         return;
     };
-    match connection.refuses(set.effort.0) {
+    match set.setting.refusal(connection) {
         None => {
-            commands.entity(set.entity).insert(set.effort);
+            commands.entity(set.entity).insert(set.setting);
             commands.trigger(ChoiceTaken {
                 entity: set.entity,
                 kind: set.kind,
                 model: None,
             });
-            notices.write(Notice::info(
-                set.entity,
-                format!(
-                    "Reasoning: {}.",
-                    connection.spec.reasoning.name_of(set.effort.0)
-                ),
-            ));
+            let label = set.setting.label(&connection.spec, subagent);
+            notices.write(Notice::info(set.entity, format!("{}: {label}.", S::LABEL)));
         }
         Some(refusal) => {
             notices.write(Notice::error(set.entity, format!("{refusal}.")));

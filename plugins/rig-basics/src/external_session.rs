@@ -1,5 +1,5 @@
 //! Shared components, resources and schedule sets through which companion
-//! plugins coordinate with an external session front such as `rig-linear`.
+//! plugins coordinate with an external session front such as `rig-workflow/linear`.
 //!
 //! A plugin spawns [`SessionLink`] entities to attach external links, writes
 //! [`SessionPlan`] to mirror live task progress, and reads [`ExternalSession`]
@@ -54,17 +54,17 @@ impl SessionLink {
 }
 
 /// Where a step of [`SessionPlan`] stands.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanStatus {
     /// Not started yet.
     #[default]
     Pending,
-    /// Currently being worked on.
+    /// Currently in progress.
     InProgress,
-    /// Finished.
+    /// Completed.
     Completed,
-    /// Dropped or stopped before finishing.
+    /// Dropped or no longer applicable.
     Canceled,
 }
 
@@ -132,7 +132,7 @@ pub struct ExternalSession {
 /// the systems that flush final session updates, links and close requests to
 /// an external session on exit.
 ///
-/// An active external-session front (such as `rig-linear`) configures this set
+/// An active external-session front (such as `rig-workflow/linear`) configures this set
 /// in `Last` after [`RecordRedactSystems`](crate::redact::RecordRedactSystems);
 /// when no front is active, the set stays empty and ordering
 /// `.before(SessionCloseSystems)` is a no-op. The order holds only for writers

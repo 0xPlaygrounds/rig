@@ -43,7 +43,10 @@ macro_rules! off_by_default {
         [$($os:literal),*], $essential:expr, $about:literal; $($more:tt)*) => {
         off_by_default!(@keep [$($kept)* (
             concat!(stringify!($first) $(, "::", stringify!($rest))*),
-            |app: &mut App| load::<$first $(:: $rest)*>(app, $krate, ""),
+            |app: &mut App| {
+                load::<$first $(:: $rest)*>(app, $krate, "");
+                assert!(app.is_plugin_added::<$first $(:: $rest)*>());
+            },
         ),] $($more)*)
     };
     (@keep [$($kept:tt)*] on $first:ident $(:: $rest:ident)*, $krate:literal, $name:literal,

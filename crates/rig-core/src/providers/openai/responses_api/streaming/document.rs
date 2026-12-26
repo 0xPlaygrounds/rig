@@ -77,8 +77,6 @@ impl Response {
     }
 }
 
-impl crate::wire::document::Serves<crate::operation::Completion> for Response {}
-
 impl Reassemble<ResponsesEvent> for Response {
     fn absorb(&mut self, event: &ResponsesEvent) {
         match event {

@@ -4,11 +4,12 @@
 
 use serde_json::{Value, json};
 
-use super::super::Chat;
+use super::super::{Chat, ChatDecoder};
+use super::ChatCompletion;
 use crate::providers::openai::wire::{
     DEEPSEEK, Dialect, MIRA, OPENAI, OPENROUTER, OpenAIConfig, PERPLEXITY,
 };
-use crate::wire::{Wire, WireFrame};
+use crate::wire::WireFrame;
 
 fn chat(dialect: &'static Dialect) -> Chat {
     OpenAIConfig::new("key").with_dialect(dialect).chat("model")
@@ -22,7 +23,11 @@ fn rebuilt(wire: &Chat, frames: &[Value]) -> Value {
             other => other.to_string(),
         })
     });
-    crate::wire::document::rebuild(&wire.decoder(), wire.reassembler(), frames)
+    crate::wire::document::rebuild(
+        &ChatDecoder::new(wire.provider.dialect.quirks),
+        ChatCompletion::default(),
+        frames,
+    )
 }
 
 /// A chunk of reply `chatcmpl-1` whose one choice carries `delta`, with

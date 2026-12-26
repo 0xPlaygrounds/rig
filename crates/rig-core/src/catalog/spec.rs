@@ -2,6 +2,7 @@
 //! [`GenerationOptions`].
 
 use std::ops::RangeInclusive;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -962,6 +963,144 @@ impl ModelSpec {
         }
     }
 
+    /// The `(short, long)` prompt-cache tier descriptions for this model:
+    /// each carries a human label and optional exact [`Duration`] alias.
+    fn cache_tiers(
+        &self,
+    ) -> (
+        Option<(Option<Duration>, &'static str)>,
+        Option<(Option<Duration>, &'static str)>,
+    ) {
+        const FIVE_M: Option<Duration> = Some(Duration::from_secs(300));
+        const THIRTY_M: Option<Duration> = Some(Duration::from_secs(1800));
+        const ONE_H: Option<Duration> = Some(Duration::from_secs(3600));
+        const TWELVE_H: Option<Duration> = Some(Duration::from_secs(43_200));
+        const ONE_D: Option<Duration> = Some(Duration::from_secs(86_400));
+
+        let vendor = self.provider.vendor();
+        if vendor == "chatgpt" {
+            return (None, Some((ONE_D, "24h")));
+        }
+        if self.compat.prompt_cache_options {
+            return (Some((THIRTY_M, "30m")), Some((TWELVE_H, "12h")));
+        }
+        match vendor {
+            "anthropic" | "aws_bedrock" | "vertexai" | "opencode" | "opencode-go"
+            | "openrouter" | "moonshot" => (Some((FIVE_M, "5m")), Some((ONE_H, "1h"))),
+            "openai" | "azure.openai" => (Some((None, "in_memory")), Some((ONE_D, "24h"))),
+            "venice" | "copilot" => (None, Some((ONE_D, "24h"))),
+            "minimax" => (Some((FIVE_M, "5m")), None),
+            _ => (None, None),
+        }
+    }
+
+    /// The human-readable prompt-cache lifetime for `retention` on this model,
+    /// such as `"5m"`, `"30m"`, `"1h"`, `"12h"` or `"24h"`, when known.
+    pub fn cache_ttl_label(&self, retention: CacheRetention) -> Option<&'static str> {
+        let (short, long) = self.cache_tiers();
+        match retention {
+            CacheRetention::Short => short.map(|(_, label)| label),
+            CacheRetention::Long => long.map(|(_, label)| label),
+            _ => None,
+        }
+    }
+
+    /// The prompt-cache retention a coding agent picks by default for this
+    /// model. When `brief` is false (a root agent), prefers `Short` when the
+    /// short tier already lasts 30 minutes or more (`prompt_cache_options`,
+    /// GPT-5.6 and later), else `Long` when supported, else `Short`. When
+    /// `brief` is true (a short-lived subagent), prefers `Short` over `Long`.
+    pub fn agent_cache(&self, brief: bool) -> Option<CacheRetention> {
+        let order = if brief || self.compat.prompt_cache_options {
+            [CacheRetention::Short, CacheRetention::Long]
+        } else {
+            [CacheRetention::Long, CacheRetention::Short]
+        };
+        order
+            .into_iter()
+            .find(|tier| self.caching.retention.contains(tier))
+    }
+
+    /// The prompt-cache settings this model takes, for a picker: `None`
+    /// (`default`) first, then each supported retention in `off`, `short`,
+    /// `long` order.
+    pub fn cache_choices(&self) -> Vec<Option<CacheRetention>> {
+        let mut choices = vec![None];
+        for tier in [
+            CacheRetention::None,
+            CacheRetention::Short,
+            CacheRetention::Long,
+        ] {
+            if self.caching.retention.contains(&tier) {
+                choices.push(Some(tier));
+            }
+        }
+        choices
+    }
+
+    /// The prompt-cache setting `text` names for this model (`None` for the
+    /// agent default): `default`/`auto`, `off`/`none`, `short`, `long`, or an
+    /// exact duration matching this model's `short` or `long` tier (such as
+    /// `5m`, `30m`, `1h`, `12h` or `24h`).
+    ///
+    /// # Errors
+    ///
+    /// [`UnknownCache`] with the settings this model takes when `text` is not
+    /// one of them.
+    pub fn parse_cache(&self, text: &str) -> Result<Option<CacheRetention>, UnknownCache> {
+        let unknown = || UnknownCache {
+            name: text.trim().to_owned(),
+            choices: self
+                .cache_choices()
+                .into_iter()
+                .map(|choice| self.cache_label_of(choice, false))
+                .collect(),
+        };
+        let (short, long) = self.cache_tiers();
+        let parsed = match parse_cache_word(text).ok_or_else(unknown)? {
+            None => return Ok(None),
+            Some(CacheRetention::For(duration)) => {
+                if short.is_some_and(|(d, _)| d == Some(duration)) {
+                    CacheRetention::Short
+                } else if long.is_some_and(|(d, _)| d == Some(duration)) {
+                    CacheRetention::Long
+                } else {
+                    return Err(unknown());
+                }
+            }
+            Some(tier) => tier,
+        };
+        if self.caching.refusal(&parsed).is_none() {
+            Ok(Some(parsed))
+        } else {
+            Err(unknown())
+        }
+    }
+
+    /// The text [`Self::parse_cache`] reads back for `setting` on this model.
+    pub fn cache_name_of(&self, setting: Option<CacheRetention>) -> String {
+        match setting {
+            None => "default".to_owned(),
+            Some(CacheRetention::None) => "off".to_owned(),
+            Some(CacheRetention::Short) => "short".to_owned(),
+            Some(CacheRetention::Long) => "long".to_owned(),
+            Some(CacheRetention::For(duration)) => CacheRetention::format_ttl(duration)
+                .unwrap_or_else(|_| format!("{}s", duration.as_secs())),
+        }
+    }
+
+    /// Human-readable display label for `setting` on this model, including the
+    /// resolved lifetime when known (such as `"default (1h)"` or `"long (1h)"`).
+    /// Pass `brief = true` for short-lived subagents.
+    pub fn cache_label_of(&self, setting: Option<CacheRetention>, brief: bool) -> String {
+        let name = self.cache_name_of(setting);
+        let resolved = setting.or_else(|| self.agent_cache(brief));
+        match resolved.and_then(|retention| self.cache_ttl_label(retention)) {
+            Some(ttl) => format!("{name} ({ttl})"),
+            None => name,
+        }
+    }
+
     /// This spec addressing model `id`. When `display_name` still equals the
     /// previous id, it updates to `id` as well.
     pub fn with_id(mut self, id: impl Into<String>) -> Self {
@@ -1477,7 +1616,49 @@ fn read(text: &str) -> Option<Option<Reasoning>> {
     Some(Some(reasoning))
 }
 
+/// A prompt-cache setting a model does not take, and the ones it does.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the cache settings are {}, not `{name}`", choices.join(", "))]
+pub struct UnknownCache {
+    /// The text asked for.
+    pub name: String,
+    /// The labels of the model's [`ModelSpec::cache_choices`].
+    pub choices: Vec<String>,
+}
+
+/// Parses a model-independent cache word (`default`/`auto`, `off`/`none`,
+/// `short`, `long`, or a positive duration such as `"5m"`, `"1h"`, `"1d"`).
+fn parse_cache_word(text: &str) -> Option<Option<CacheRetention>> {
+    let word = text.trim().to_ascii_lowercase();
+    match word.as_str() {
+        "default" | "auto" => Some(None),
+        "off" | "none" => Some(Some(CacheRetention::None)),
+        "short" => Some(Some(CacheRetention::Short)),
+        "long" => Some(Some(CacheRetention::Long)),
+        _ => {
+            let (digits, unit) = word
+                .strip_suffix('s')
+                .map(|digits| (digits, 1u64))
+                .or_else(|| word.strip_suffix('m').map(|digits| (digits, 60u64)))
+                .or_else(|| word.strip_suffix('h').map(|digits| (digits, 3600u64)))
+                .or_else(|| word.strip_suffix('d').map(|digits| (digits, 86_400u64)))?;
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let secs = digits.parse::<u64>().ok()?.checked_mul(unit)?;
+            (secs > 0).then(|| Some(CacheRetention::For(Duration::from_secs(secs))))
+        }
+    }
+}
+
 impl CacheSupport {
+    /// Whether `text` could name a cache setting on some model: `default`,
+    /// `auto`, `off`, `none`, `short`, `long`, or a positive duration such as
+    /// `5m` or `1h`.
+    pub fn reads(text: &str) -> bool {
+        parse_cache_word(text).is_some()
+    }
+
     /// Why the model cannot honour `cache`, or `None` when it can or the
     /// catalog does not know.
     pub fn refusal(&self, cache: &CacheRetention) -> Option<String> {

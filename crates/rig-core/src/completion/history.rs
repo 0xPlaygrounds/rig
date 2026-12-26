@@ -6,7 +6,7 @@
 //! ```
 //! use rig_core::completion::CompletionRequest;
 //! use rig_core::completion::history::{Accepts, ReplayTarget, adapt};
-//! use rig_core::completion::options::{Mapping, OptionFields, OptionMap};
+//! use rig_core::completion::options::{Mapping, SetOption};
 //! use rig_core::message::{Api, Message};
 //!
 //! #[derive(Debug)]
@@ -25,34 +25,18 @@
 //!     fn accepts(&self, _model: &str) -> Accepts {
 //!         Accepts::ALL
 //!     }
-//!     fn map_options(&self, _request: &CompletionRequest, fields: OptionFields<'_>) -> OptionMap {
-//!         let OptionFields {
-//!             reasoning,
-//!             cache,
-//!             cache_mode,
-//!             service_tier,
-//!             verbosity,
-//!             parallel_tool_calls,
-//!             top_p,
-//!             seed,
-//!             stop,
-//!             cache_key,
-//!         } = fields;
-//!         let none = |set: bool| match set {
-//!             true => Mapping::unsupported("the example takes no options"),
-//!             false => Mapping::Nothing,
-//!         };
-//!         OptionMap {
-//!             reasoning: none(reasoning.is_some()),
-//!             cache: none(cache.is_some()),
-//!             cache_mode: none(cache_mode.is_some()),
-//!             service_tier: none(service_tier.is_some()),
-//!             verbosity: none(verbosity.is_some()),
-//!             parallel_tool_calls: none(parallel_tool_calls.is_some()),
-//!             top_p: none(top_p.is_some()),
-//!             seed: none(seed.is_some()),
-//!             stop: none(!stop.is_empty()),
-//!             cache_key: Mapping::unrouted(cache_key),
+//!     fn map_option(&self, _request: &CompletionRequest, option: SetOption<'_>) -> Mapping {
+//!         match option {
+//!             SetOption::Reasoning(_)
+//!             | SetOption::Cache(_)
+//!             | SetOption::CacheMode(_)
+//!             | SetOption::ServiceTier(_)
+//!             | SetOption::Verbosity(_)
+//!             | SetOption::ParallelToolCalls(_)
+//!             | SetOption::Seed(_)
+//!             | SetOption::Stop(_) => Mapping::unsupported("the example has no such field"),
+//!             SetOption::TopP(top_p) => Mapping::Send(serde_json::json!({ "top_p": top_p })),
+//!             SetOption::CacheKey(_) => Mapping::unrouted(),
 //!         }
 //!     }
 //! }
@@ -190,20 +174,17 @@ pub trait ReplayTarget: std::fmt::Debug + WasmCompatSync {
     /// [`adapt`] downgrades everything else, so the encoder never sees it.
     fn accepts(&self, model: &str) -> Accepts;
 
-    /// How this wire answers each option of `request`, whose resolved model
-    /// and typed fields an answer may depend on. No default: every
-    /// completion wire writes one, destructuring `fields` with no `..`, so a
-    /// new option fails to compile until the wire answers for it. An unset
-    /// option answers `Mapping::Nothing`, so wrap each answer in
-    /// `Mapping::of` (`Mapping::of_stop` for `stop`), as in
-    /// `seed: Mapping::of(seed, |_| Mapping::unsupported("no such field"))`;
-    /// any other answer for an unset option fails every request.
-    /// `Completion::prepare` reports each refusal before the wire encodes.
-    fn map_options(
+    /// How this wire answers `option`, which `request` sets. The answer may
+    /// depend on the request's resolved model and typed fields, its other
+    /// `options` included. No default: every completion wire matches
+    /// `option` with no catch-all arm, so a new option fails to compile
+    /// until the wire answers for it. `Completion::prepare` reports each
+    /// refusal before the wire encodes.
+    fn map_option(
         &self,
         request: &crate::completion::CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap;
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping;
 
     /// The fields of `fields` this wire cannot send for `request`, each a
     /// top-level body key with the reason. `fields` is the provider options

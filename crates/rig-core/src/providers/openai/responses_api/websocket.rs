@@ -25,7 +25,7 @@ use crate::providers::openai::responses_api::wire::Responses;
 use crate::session::{Clock, Input, LinkSession, Machine, Tx};
 use crate::streaming::{Item, StreamEvent};
 use crate::wire::reply::Note;
-use crate::wire::{Call, Decoder, Flow, Mode, Operation, Out, Wire, WireEvent};
+use crate::wire::{Call, Decoder, Flow, Mode, Operation, Out, Reader, Wire, WireEvent};
 use crate::ws_client::{ConnectOptions, WebSocketClientExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -396,7 +396,7 @@ impl Decoder<Completion, WireEvent<ResponsesEvent>> for SocketDecoder {
 
 /// One turn's reply machine, with what it emitted.
 struct Folding {
-    reply: Box<Reply<Completion, WireEvent<ResponsesEvent>, SocketDecoder, document::Response>>,
+    reply: Box<Reply<Completion, WireEvent<ResponsesEvent>>>,
     out: Tx<Downlink<WireEvent<ResponsesEvent>>, Result<Item<StreamEvent>, ProviderError>>,
 }
 
@@ -614,8 +614,10 @@ impl Machine for ResponsesTurns {
                 out.send(Sole, create.payload)?;
                 let reply = Reply::new(
                     create.fold,
-                    SocketDecoder(self.wire.decoder()),
-                    Some(self.wire.reassembler()),
+                    Reader::new(
+                        SocketDecoder(ResponsesDecoder::new()),
+                        document::Response::default,
+                    ),
                 );
                 let mut flight = ResponsesReply {
                     folding: Ok(Folding {
@@ -947,7 +949,7 @@ fn provider_error_from_event(error: &ResponsesWebSocketErrorEvent) -> ProviderEr
 }
 
 /// A malformed event fails the session. A valid event can still fail just
-/// the reply. Keep the full classified frame for the document reassembler.
+/// the reply. Keep the full classified frame for the reply's document.
 fn parse_server_event(
     payload: &str,
 ) -> Result<

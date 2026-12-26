@@ -1599,7 +1599,8 @@ fn another_models_tool_history_renders_for_a_plain_protocol()
 fn options_become_generation_overrides() -> Result<(), CandleError> {
     use rig_core::completion::ReplayTarget as _;
     use rig_core::completion::{
-        CacheRetention, GenerationOptions, Reasoning, ServiceTier, options::Mapping,
+        CacheRetention, Reasoning, ServiceTier,
+        options::{Mapping, SetOption},
     };
 
     let mut options_request = request(vec![Message::user("hello")])
@@ -1613,30 +1614,25 @@ fn options_become_generation_overrides() -> Result<(), CandleError> {
     // `additional_params` is above the mapped options.
     assert_eq!(generation.seed, 3);
 
-    let answers = |options: GenerationOptions| {
-        let request = request(vec![Message::user("hello")]).options(options);
-        scripted().map_options(&request, request.options.fields())
+    let answer = |option| {
+        let request = request(vec![Message::user("hello")]);
+        scripted().map_option(&request, option)
     };
     assert!(matches!(
-        answers(GenerationOptions::default().reasoning(Reasoning::Off)).reasoning,
+        answer(SetOption::Reasoning(&Reasoning::Off)),
         Mapping::Omit(_)
     ));
-    assert!(matches!(
-        answers(GenerationOptions::default().cache(CacheRetention::Short)).cache,
-        Mapping::Unsupported(_)
-    ));
-    assert!(matches!(
-        answers(GenerationOptions::default().service_tier(ServiceTier::Auto)).service_tier,
-        Mapping::Unsupported(_)
-    ));
-    assert!(matches!(
-        answers(GenerationOptions::default().stop(["END"])).stop,
-        Mapping::Unsupported(_)
-    ));
-    assert!(matches!(
-        answers(GenerationOptions::default().top_p(1.5)).top_p,
-        Mapping::Unsupported(_)
-    ));
+    for option in [
+        SetOption::Cache(&CacheRetention::Short),
+        SetOption::ServiceTier(&ServiceTier::Auto),
+        SetOption::Stop(&["END".to_owned()]),
+        SetOption::TopP(1.5),
+    ] {
+        assert!(
+            matches!(answer(option), Mapping::Unsupported(_)),
+            "{option:?}"
+        );
+    }
     Ok(())
 }
 

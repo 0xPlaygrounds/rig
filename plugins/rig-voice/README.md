@@ -270,7 +270,7 @@ does not record websockets, so it shows nothing of a live session.
 ## How it is built
 
 - `engine.rs`: one live session on its own thread, generic over rig-core's
-  `Voice` machines. It gates the microphone by loudness, closes it while the
+  `LiveMachine<Link = LiveSocket>` machines. It gates the microphone by loudness, closes it while the
   speaker sounds, plays replies, hands tool calls to its holder, and passes
   notes to the model once it is silent.
 - `multiplexer.rs`: the numbered top-level agents: addressing, creation, selection, dispatch and the bar.

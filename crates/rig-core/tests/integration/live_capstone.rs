@@ -45,11 +45,11 @@ impl SessionClock for FakeClock {
         self.0.now()
     }
 
-    fn wait_until(&self, at: Duration) -> impl std::future::Future<Output = ()> + Send + 'static {
+    fn wait_until(&self, at: Duration) -> rig_core::wasm_compat::WasmBoxedFuture<'static, ()> {
         let clock = self.0.clone();
-        async move {
+        Box::pin(async move {
             clock.reach(at).await;
-        }
+        })
     }
 }
 

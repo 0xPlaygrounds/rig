@@ -28,8 +28,9 @@
 //! those features, schema properties and JSON text in prompts, embeddings and
 //! tool results use sorted object keys, and parsed floats can differ in their
 //! low bits. Cargo unifies features: `rig-cassette` with `traffic` (including
-//! `rig-traffic`) enables both; `rig-mcp-client` and `rig-mongodb`
-//! through BSON enable `preserve_order`. Rig has no forwarding feature for either setting.
+//! `rig-plugins` with `traffic`) enables both. `rig-mcp-client` and the
+//! `mongodb` feature of `rig-stores` (through BSON) enable `preserve_order`.
+//! Rig has no forwarding feature for either setting.
 
 pub use rig_core::*;
 
@@ -192,8 +193,8 @@ pub use rig_core::conversation;
 #[cfg_attr(docsrs, doc(cfg(feature = "memory")))]
 pub use rig_memory as memory;
 
-/// Declares one feature-gated facade module per companion crate, each row giving
-/// the module, its crate, and the features enabling it.
+/// Declares one feature-gated facade module per companion, each row giving
+/// the module, its source path, and the features enabling it.
 ///
 /// The single-feature arm is separate so rustdoc renders "Available on crate
 /// feature `x` only" rather than a one-element `any`.
@@ -201,27 +202,27 @@ macro_rules! companion_modules {
     () => {};
     (
         $(#[doc = $doc:literal])*
-        $module:ident = $krate:ident [$feature:literal];
+        $module:ident = $krate:ident $(::$item:ident)? [$feature:literal];
         $($rest:tt)*
     ) => {
         $(#[doc = $doc])*
         #[cfg(feature = $feature)]
         #[cfg_attr(docsrs, doc(cfg(feature = $feature)))]
         pub mod $module {
-            pub use $krate::*;
+            pub use $krate $(::$item)?::*;
         }
         companion_modules! { $($rest)* }
     };
     (
         $(#[doc = $doc:literal])*
-        $module:ident = $krate:ident [$($feature:literal),+ $(,)?];
+        $module:ident = $krate:ident $(::$item:ident)? [$($feature:literal),+ $(,)?];
         $($rest:tt)*
     ) => {
         $(#[doc = $doc])*
         #[cfg(any($(feature = $feature),+))]
         #[cfg_attr(docsrs, doc(cfg(any($(feature = $feature),+))))]
         pub mod $module {
-            pub use $krate::*;
+            pub use $krate $(::$item)?::*;
         }
         companion_modules! { $($rest)* }
     };
@@ -240,17 +241,17 @@ companion_modules! {
         "fastembed-ort-download-binaries",
     ];
     gemini_grpc = rig_gemini_grpc ["gemini-grpc"];
-    helixdb = rig_helixdb ["helixdb"];
+    helixdb = rig_stores::helixdb ["helixdb"];
     lancedb = rig_lancedb ["lancedb"];
-    milvus = rig_milvus ["milvus"];
-    mongodb = rig_mongodb ["mongodb"];
-    neo4j = rig_neo4j ["neo4j"];
+    milvus = rig_stores::milvus ["milvus"];
+    mongodb = rig_stores::mongodb ["mongodb"];
+    neo4j = rig_stores::neo4j ["neo4j"];
     postgres = rig_postgres ["postgres"];
-    qdrant = rig_qdrant ["qdrant"];
-    s3vectors = rig_s3vectors ["s3vectors"];
-    scylladb = rig_scylladb ["scylladb"];
+    qdrant = rig_stores::qdrant ["qdrant"];
+    s3vectors = rig_stores::s3vectors ["s3vectors"];
+    scylladb = rig_stores::scylladb ["scylladb"];
     sqlite = rig_sqlite ["sqlite"];
     surrealdb = rig_surrealdb ["surrealdb"];
-    vectorize = rig_vectorize ["vectorize"];
+    vectorize = rig_stores::vectorize ["vectorize"];
     vertexai = rig_vertexai ["vertexai"];
 }

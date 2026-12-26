@@ -30,7 +30,7 @@ use crate::json_utils::Lenient;
 use crate::message::{DocumentSourceKind, Image, MimeType};
 use crate::operation::ImageGeneration;
 use crate::providers::internal::{object, set_fields};
-use crate::wire::{Body, Descriptor, DocumentDecoder, Encoded, Mode, Wire};
+use crate::wire::{Body, Descriptor, DocumentDecoder, Encoded, Mode, Reader, Wire};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use serde_json::{Value, json};
@@ -278,7 +278,7 @@ pub struct Images {
 }
 
 impl Wire for Images {
-    crate::wire::unreassembled!(ImageGeneration, document: Value);
+    crate::wire::http_wire!(ImageGeneration);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(super::PROVIDER_NAME).model(super::bare_model(&self.model))
@@ -291,8 +291,11 @@ impl Wire for Images {
 
     /// The first non-thought image; missing image data and invalid base64
     /// are response errors.
-    fn decoder(&self) -> Self::Decoder {
-        DocumentDecoder::new(super::completion::classify_reply, |reply| image_of(&reply))
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(DocumentDecoder::new(
+            super::completion::classify_reply,
+            |reply| image_of(&reply),
+        ))
     }
 }
 

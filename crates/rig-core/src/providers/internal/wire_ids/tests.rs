@@ -9,12 +9,12 @@ use crate::message::{Api, ToolCall, ToolFunction, ToolResult, UserContent};
 struct Target;
 
 impl ReplayTarget for Target {
-    fn map_options(
+    fn map_option(
         &self,
         _request: &crate::completion::CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        crate::test_utils::refuse_options(fields)
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        crate::test_utils::refuse_options(option)
     }
 
     fn api(&self) -> Api {

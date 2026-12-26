@@ -157,9 +157,8 @@ impl std::error::Error for Explained {}
 
 /// Writes the agent project with the plugins `settings.toml` turns on,
 /// checks its Bevy version, builds it, and stages the binary as
-/// `staging` says, after putting back lock files an older launcher's
-/// stopped safe build kept ([`recover_kept_locks`]). The build's output
-/// goes to [`Home::build_log`], and to stderr as `output` says.
+/// `staging` says. The build's output goes to [`Home::build_log`], and
+/// to stderr as `output` says.
 pub fn compile(
     launch: &Launch,
     staging: Staging<'_>,
@@ -171,18 +170,6 @@ pub fn compile(
     log.headers.extend(header.map(str::to_owned));
     if let Err(why) = check_distinct_projects(home) {
         return Err(log.fail(FailedAt::Build, &*why));
-    }
-    if let Err(why) = recover_kept_locks(home) {
-        let error: Box<dyn std::error::Error> =
-            format!("the lock files an older safe build kept could not be put back: {why}").into();
-        return Err(log.fail(FailedAt::Build, &*error));
-    }
-    for leftover in ["kept-locks.old", "kept-locks.tmp"] {
-        if let Err(why) = fs::optional(fs::remove_dir_all(home.root().join(leftover))) {
-            let warning = format!("warning: could not remove {leftover}: {why}");
-            let _ = writeln!(std::io::stderr(), "{warning}");
-            log.record(&warning);
-        }
     }
     let wanted = (|| -> Result<_, Box<dyn Error>> {
         let plugins = config::chosen(home)?;
@@ -332,7 +319,7 @@ pub fn compile_safe(launch: &Launch, output: BuildOutput) -> std::result::Result
 }
 
 /// Rejects aliased or dangling `project/` and `safe-project/` symlinks
-/// before recovery or generation touches either path.
+/// before generation touches either path.
 fn check_distinct_projects(home: &Home) -> Result<(), Box<dyn Error>> {
     let project_dir = home.project();
     let safe_dir = project::safe_project(home);
@@ -367,37 +354,6 @@ fn check_distinct_projects(home: &Home) -> Result<(), Box<dyn Error>> {
         )
         .into());
     }
-    Ok(())
-}
-
-/// Puts back the lock files a safe build of an older launcher, which built
-/// in [`Home::project`], kept in `kept-locks` and was stopped before it put
-/// them back, then retires `kept-locks` to `kept-locks.old` before cleanup.
-/// Present entries replace destination files whole; absent entries remove
-/// stale lock files so an empty backup from a new home leaves none behind.
-fn recover_kept_locks(home: &Home) -> Result<(), Box<dyn Error>> {
-    let kept = home.root().join("kept-locks");
-    let Some(meta) = fs::optional(fs::symlink_metadata(&kept))? else {
-        return Ok(());
-    };
-    if !meta.is_dir() {
-        return Err(format!("{} is not a directory", kept.display()).into());
-    }
-    let project = home.project();
-    for name in ["Cargo.lock", "Cargo.lock.seed"] {
-        let from = kept.join(name);
-        let to = project.join(name);
-        if fs::optional(fs::symlink_metadata(&from))?.is_some() {
-            let bytes = fs::read(&from)?;
-            fs::create_dir_all(&project)?;
-            fs::replace(&to, &bytes)?;
-        } else {
-            fs::optional(fs::remove_file(&to))?;
-        }
-    }
-    let old = home.root().join("kept-locks.old");
-    fs::optional(fs::remove_dir_all(&old))?;
-    fs::rename(&kept, &old)?;
     Ok(())
 }
 
@@ -1248,7 +1204,7 @@ fn bevy_pins<'a>(
     let mut directories = Vec::new();
     let mut pins = Vec::new();
     let mut visit = |manifest: &Manifest| {
-        manifest.visit_dependencies(&KINDS, |origin, table, key, item| {
+        manifest.visit_dependencies(&KINDS, |origin, table, key, item, _| {
             let pin = origin.refused(table, key, item, bevy);
             // Crates of one workspace inherit the same line.
             pins.extend(pin.filter(|pin| !pins.contains(pin)));

@@ -1,4 +1,4 @@
-//! Integration tests for rig-vectorize.
+//! Integration tests for `rig::vectorize`.
 //!
 //! These tests require a real Cloudflare Vectorize index and valid credentials.
 //!

@@ -45,8 +45,8 @@ use crate::live::{
     Activity, AudioFormat, CallClosed, Caller, CommandId, CommandIds, CutSupport, ErrorClass,
     Floor, HistoryItem, InlineList, LiveCapabilities, LiveControl, LiveError, LiveEvent, LiveInput,
     LiveLane, LiveLimits, LiveMachine, LiveMedia, LiveOptions, LiveSetup, LiveSocket, OptBool,
-    OptObj, OptStr, OptU64, RawFrame, Replies, ReplyStatus, SetupError, Stop, Voice, VoiceId,
-    decode, encode_audio_frame, merged, parse_object, readable, send, send_mic_frame, text,
+    OptObj, OptStr, OptU64, RawFrame, Replies, ReplyStatus, SetupError, Stop, VoiceId, decode,
+    encode_audio_frame, merged, parse_object, readable, send, send_mic_frame, text,
     validate_extra_object, validate_tools,
 };
 #[cfg(test)]
@@ -254,6 +254,8 @@ pub struct GeminiLive {
     last_activity: Option<Duration>,
     /// What the person said, which models from 3.8 on tell of (`voiceActivity`).
     floor: Floor,
+    /// Whether `voiceActivity` has reported the person speaking without ending yet.
+    person_speaking: bool,
     /// The results that wait to be sent and are for calls of another connection. Those of
     /// this one wait in its replies.
     resumed: Vec<String>,
@@ -278,6 +280,7 @@ impl GeminiLive {
             pre_roll_buf: VecDeque::new(),
             last_activity: None,
             floor: Floor::default(),
+            person_speaking: false,
             resumed: Vec::new(),
             model: String::new(),
             replies: Replies::new(AudioFormat::PCM_24K),
@@ -920,6 +923,14 @@ impl LiveMachine for GeminiLive {
         }
     }
 
+    fn input_format(&self) -> AudioFormat {
+        AudioFormat::PCM_16K
+    }
+
+    fn output_format(&self) -> AudioFormat {
+        AudioFormat::PCM_24K
+    }
+
     fn validate_setup(&self) -> Result<(), SetupError> {
         validate_gemini_live_setup(&self.setup)?;
         if let Some(recovery) = self.phase.pending_recovery() {
@@ -1001,20 +1012,6 @@ fn validate_gemini_live_setup(setup: &LiveSetup) -> Result<(), SetupError> {
         }
     }
     Ok(())
-}
-
-impl Voice for GeminiLive {
-    fn validate(setup: &LiveSetup) -> Result<(), SetupError> {
-        validate_gemini_live_setup(setup)
-    }
-
-    fn input_format(&self) -> AudioFormat {
-        AudioFormat::PCM_16K
-    }
-
-    fn output_format(&self) -> AudioFormat {
-        AudioFormat::PCM_24K
-    }
 }
 
 impl Machine for GeminiLive {
@@ -1297,15 +1294,26 @@ impl GeminiLive {
             out.emit(LiveEvent::Native(GeminiLiveEvent::GoAway { time_left }))?;
         }
 
-        // It is no event of the session, so where they are asked for it is told as raw.
         match event
             .voice_activity
             .0
             .as_ref()
             .map(|voice| voice.kind.as_str())
         {
-            Some("ACTIVITY_START") => self.floor.speaks(now),
-            Some("ACTIVITY_END") => self.floor.stopped(now),
+            Some("ACTIVITY_START") => {
+                recognized = true;
+                self.floor.speaks(now);
+                if !self.person_speaking {
+                    self.person_speaking = true;
+                    out.emit(LiveEvent::PersonStarted { item: None })?;
+                }
+            }
+            Some("ACTIVITY_END") => {
+                recognized = true;
+                self.floor.stopped(now);
+                self.person_speaking = false;
+                out.emit(LiveEvent::PersonStopped)?;
+            }
             _ => {}
         }
 
@@ -1442,7 +1450,7 @@ impl GeminiLive {
             );
         }
         // The provider heard the person over its reply and stopped it.
-        if content.interrupted.0 {
+        if content.interrupted.0 && !self.person_speaking {
             out.emit(LiveEvent::PersonStarted { item: None })?;
         }
         if content.generation_complete.0 {

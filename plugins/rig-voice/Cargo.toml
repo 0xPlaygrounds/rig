@@ -25,7 +25,7 @@ futures = "0.3"
 
 [dev-dependencies]
 rig-basics = { version = "0.48.0-rc.3", default-features = false }
-rig-workspaces = { path = "../rig-workspaces" }
+rig-workspaces = { path = "../rig-workspaces", features = ["plugin"] }
 rig-harness-test-support = { path = "../../test-support/rig-harness-test-support", default-features = false }
 
 # Built on its own (the examples), this crate takes rig from this checkout.

@@ -16,11 +16,12 @@ use http::{Request, Response, StatusCode};
 use rig_core::ProviderError;
 use rig_core::completion::CompletionRequest;
 use rig_core::decision::{DecisionRequest, Question};
-use rig_core::driver::{Backoff, Deadline, Hedge, PermitPool, PolicyClock, RetryPolicy};
+use rig_core::driver::{Backoff, Deadline, Hedge, PermitPool, RetryPolicy};
 use rig_core::error::FailureClass;
 use rig_core::http_client::{DynHttpClient, Error, HttpClientExt, RequestBody, ResponseBody};
 use rig_core::observer::{AttemptMeta, Observation, Observed, Observer, observing};
 use rig_core::providers::openai::OpenAIConfig;
+use rig_core::session::Clock;
 use rig_core::wasm_compat::{WasmBoxedFuture, WasmCompatSend};
 
 #[derive(Clone, Default)]
@@ -60,7 +61,7 @@ impl ManualClock {
     }
 }
 
-impl PolicyClock for ManualClock {
+impl Clock for ManualClock {
     fn system_time(&self) -> std::time::SystemTime {
         std::time::UNIX_EPOCH + self.now()
     }
@@ -69,7 +70,7 @@ impl PolicyClock for ManualClock {
         self.inner.lock().map(|st| st.now).unwrap_or_default()
     }
 
-    fn sleep_until(&self, at: Duration) -> WasmBoxedFuture<'static, ()> {
+    fn wait_until(&self, at: Duration) -> WasmBoxedFuture<'static, ()> {
         let inner = Arc::clone(&self.inner);
         Box::pin(std::future::poll_fn(move |cx| {
             let Ok(mut st) = inner.lock() else {
@@ -149,7 +150,7 @@ impl HttpClientExt for ClockedHttp {
                     .header("content-type", "application/json")
                     .body(ResponseBody::Complete(body))?),
                 ScriptStep::RateLimited { delay, retry_after } => {
-                    clock.sleep_until(sent_at.saturating_add(delay)).await;
+                    clock.wait_until(sent_at.saturating_add(delay)).await;
                     let body = Bytes::from_static(b"private: try again in 9s");
                     Ok(Response::builder()
                         .status(StatusCode::TOO_MANY_REQUESTS)
@@ -162,7 +163,7 @@ impl HttpClientExt for ClockedHttp {
                     body,
                 } => {
                     let due = sent_at.saturating_add(delay);
-                    clock.sleep_until(due).await;
+                    clock.wait_until(due).await;
                     Ok(Response::builder()
                         .status(status)
                         .header("content-type", "application/json")
@@ -963,12 +964,12 @@ async fn spurious_early_timer_rearms_deadline_and_hedge() -> Result<()> {
         }
     }
 
-    impl PolicyClock for EarlyOnceClock {
+    impl Clock for EarlyOnceClock {
         fn now(&self) -> Duration {
             self.inner.now()
         }
 
-        fn sleep_until(&self, at: Duration) -> WasmBoxedFuture<'static, ()> {
+        fn wait_until(&self, at: Duration) -> WasmBoxedFuture<'static, ()> {
             let early = self.early_fires.fetch_add(1, Ordering::SeqCst) == 0;
             let now = self.inner.now();
             let actual = if early && at > now {
@@ -976,7 +977,7 @@ async fn spurious_early_timer_rearms_deadline_and_hedge() -> Result<()> {
             } else {
                 at
             };
-            self.inner.sleep_until(actual)
+            self.inner.wait_until(actual)
         }
     }
 

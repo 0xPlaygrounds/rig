@@ -1211,7 +1211,7 @@ async fn a_historical_image_edit_is_not_an_authorized_elision() {
     assert!(first.is_some());
     for edit in [
         image("BBBB"),
-        ToolResultContent::text("[earlier hidden-desktop screenshot omitted to save context]"),
+        ToolResultContent::text("[earlier screenshot omitted to save context]"),
     ] {
         let mut changed = history(edit);
         changed.extend([turn(first.as_ref()), Message::user("compare")]);
@@ -1276,176 +1276,6 @@ async fn acp_prompt_limit_counts_the_wire_array_including_images_and_escapes() {
     }
 }
 
-#[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread")]
-async fn desktop_retention_does_not_restart_an_open_screen_batch() {
-    use crate::harness::Part;
-    use crate::test_support::need;
-    use rig_core::serve::ErasedHandler;
-    use rig_core::tool::ToolOutput;
-    use rig_harness::prelude::*;
-    use rig_harness_test_support::{
-        Ended, MemoryStore, app_on, connect, deliver, log_ended, run_until,
-    };
-    use rig_hidden_desktop_wayland::{HiddenDesktopWaylandPlugin, SCREEN_TOOL};
-
-    let observed = Arc::new(Mutex::new(Vec::new()));
-    let captured = observed.clone();
-    let (_, model, starts) = fn_model(
-        Vendor::Antigravity,
-        false,
-        move |ctx, mut prompts, events| {
-            let captured = captured.clone();
-            async move {
-                if ctx.run != 0 {
-                    let _ = prompts.recv().await;
-                    send_reply(&events, "restarted");
-                    return;
-                }
-                let _ = prompts.recv().await;
-                let _ = post(&ctx.url, &ctx.token, &read_call(0, "image.png")).await;
-                send_reply(&events, "got receipt");
-                // This peer takes the user steer as a queued prompt.
-                let _ = prompts.recv().await;
-                send_reply(&events, "ready");
-                let Some(prompt) = prompts.recv().await else {
-                    return;
-                };
-                lock_or_recover(&captured).push(json!(prompt.parts));
-                for id in 1..=4 {
-                    let req = request(
-                        id,
-                        "tools/call",
-                        json!({"name":SCREEN_TOOL, "arguments":{"action":"screenshot"}}),
-                    );
-                    let (_, reply) = post(&ctx.url, &ctx.token, &req).await.unwrap_or_default();
-                    lock_or_recover(&captured).push(
-                        reply
-                            .pointer("/result/content")
-                            .cloned()
-                            .unwrap_or_default(),
-                    );
-                }
-                send_reply(&events, "done");
-            }
-        },
-    );
-    #[derive(Resource, Default)]
-    struct Pending(Option<Entity>);
-    let (mut app, wakes) = app_on(&MemoryStore::default());
-    app.add_plugins((AgentPlugin, SessionLogPlugin, HiddenDesktopWaylandPlugin))
-        .init_resource::<Pending>()
-        .add_open_tool(
-            "read",
-            "Read an image",
-            ToolOptions::default(),
-            |called: On<ToolCalled<Value>>, mut read: ResMut<Pending>| read.0 = Some(called.call),
-        )
-        .init_resource::<Ended>()
-        .add_observer(log_ended)
-        .add_systems(
-            AgentPass,
-            (|mut tools: Query<(&ToolRequest, &mut Decision), (Added<Admitted>, ToolCalls)>| {
-                for (tool, mut decision) in &mut tools {
-                    if tool.call.function.name.as_str() != SCREEN_TOOL {
-                        continue;
-                    }
-                    let image = ToolResultContent::image_base64(
-                        "SHOT".to_owned(),
-                        Some(ImageMediaType::PNG),
-                        None,
-                    );
-                    if let Ok(output) = ToolOutput::content(vec![image]) {
-                        decision.decide(Decider::plugin("synthetic"), ToolResult::success(output));
-                    }
-                }
-            })
-            .in_set(Stage::Gate),
-        );
-    app.finish();
-    app.update();
-    let world = app.world_mut();
-    let agent = world
-        .query_filtered::<Entity, With<Agent>>()
-        .single(world)
-        .unwrap_or(Entity::PLACEHOLDER);
-    let mock = rig_core::Model::from_stream_turns([rig_harness_test_support::reply("done")]);
-    let mut connection = need!(connect(&mock));
-    Arc::make_mut(&mut connection.spec).input.image = true;
-    let stateless = connection.clone();
-    connection.handler.0 =
-        ErasedHandler::new(Arc::new(model)).map_stream("identity", |_| |event| vec![event]);
-    world.entity_mut(agent).insert(connection);
-    world.trigger(Deliver::new(agent, "read", DeliveryMode::Queue));
-    run_until(&mut app, &wakes, |w| w.resource::<Pending>().0.is_some());
-    deliver(
-        &mut app,
-        &wakes,
-        Deliver::new(agent, "continue", DeliveryMode::Steer),
-    );
-    let read = need!(app.world().resource::<Pending>().0);
-    assert!(app.world().get::<Detached>(read).is_some());
-    let image = ToolResultContent::image_base64("DATA".to_owned(), Some(ImageMediaType::PNG), None);
-    let output = need_ok!(ToolOutput::content(vec![image]));
-    assert!(
-        app.world_mut()
-            .get_mut::<Decision>(read)
-            .is_some_and(|mut decision| {
-                decision.decide(Decider::plugin("synthetic"), ToolResult::success(output))
-            })
-    );
-    run_until(&mut app, &wakes, |w| w.resource::<Ended>().0.len() == 2);
-    assert_eq!(
-        starts.load(Ordering::SeqCst),
-        1,
-        "fourth screenshot must continue the open call"
-    );
-    let observed = lock_or_recover(&observed);
-    assert_eq!(observed.len(), 5, "{observed:?}");
-    assert_eq!(
-        observed.first().and_then(|v| v.pointer("/1/data")),
-        Some(&json!("DATA")),
-        "{observed:?}"
-    );
-    assert!(
-        observed
-            .first()
-            .and_then(|v| v.pointer("/0/text"))
-            .and_then(Value::as_str)
-            .is_some_and(|text| text.contains("Background call") && !text.contains("DATA"))
-    );
-    for result in observed.iter().skip(1) {
-        assert_eq!(result.pointer("/0/data"), Some(&json!("SHOT")), "{result}");
-    }
-    drop(observed);
-    // The same history just before the final answer: only the active
-    // attachment and last unanswered screenshot belong in a cold replay.
-    let messages = need!(app.world().get::<Conversation>(agent)).messages();
-    let (_, history) = need!(messages.split_last());
-    let cold = opening(history);
-    let images = cold
-        .iter()
-        .filter_map(|part| match part {
-            Part::Image { data, .. } => Some(data.as_str()),
-            Part::Text { text } => {
-                assert!(!text.contains("DATA") && !text.contains("SHOT"));
-                None
-            }
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(images, ["DATA", "SHOT"]);
-    // The same catalog entry routed to a stateless handler still elides.
-    app.world_mut().entity_mut(agent).insert(stateless);
-    deliver(
-        &mut app,
-        &wakes,
-        Deliver::new(agent, "compare", DeliveryMode::Queue),
-    );
-    let sent = serde_json::to_string(&mock.requests()).unwrap_or_default();
-    assert_eq!(sent.matches("SHOT").count(), 3);
-    assert_eq!(sent.matches("DATA").count(), 1);
-}
-
 #[tokio::test]
 async fn projecting_a_cold_refusal_does_not_consume_a_warm_session() {
     let limit = json!([{"type":"text", "text":"界".repeat(4)}])
@@ -1479,7 +1309,7 @@ async fn projecting_a_cold_refusal_does_not_consume_a_warm_session() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cold_opening_respects_harness_opening_prompt_bytes_cap() {
-    let antigravity = crate::acp::Acp(Arc::new(crate::antigravity::Antigravity));
+    let antigravity = crate::antigravity::Antigravity;
     assert_eq!(
         antigravity.opening_prompt_bytes(),
         Some(crate::antigravity::OPENING_PROMPT_BYTES)

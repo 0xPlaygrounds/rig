@@ -918,7 +918,10 @@ fn declared_capabilities_match_live_machines() {
     let mut rt_bad_history = base_setup("gpt-realtime-mini");
     rt_bad_history.history = vec![HistoryItem::Person("seeded".into())];
     assert_eq!(
-        Realtime::validate(&rt_bad_history).err().map(|e| e.field),
+        Realtime::new(rt_bad_history)
+            .validate_setup()
+            .err()
+            .map(|e| e.field),
         Some("history")
     );
 
@@ -942,7 +945,8 @@ fn declared_capabilities_match_live_machines() {
 
     let gm_empty_prefix = base_setup("models/");
     assert_eq!(
-        GeminiLive::validate(&gm_empty_prefix)
+        GeminiLive::new(gm_empty_prefix)
+            .validate_setup()
             .err()
             .map(|e| e.field),
         Some("model")

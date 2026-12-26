@@ -259,3 +259,87 @@ fn the_call_that_came_last_is_given_its_own_result_first() {
     }
     assert_eq!(caller.next(ms(500)), Some(Act::Close));
 }
+
+#[test]
+fn noise_plays_without_telling_the_laws_that_the_person_asked() {
+    use rig_core::kit::call::{Fact, Person};
+    let steps = vec![
+        Step::Noise {
+            clip: clip(200),
+            marked: false,
+        },
+        Step::Close,
+    ];
+    let mut caller = Caller::new(steps);
+    caller.told(ms(0), ready());
+    assert_eq!(caller.next(ms(0)), Some(Act::Noise { marked: false }));
+    assert!(!caller.speaks());
+    assert!(caller.making_noise());
+    assert!(!caller.marks_speech());
+    assert!(caller.microphone(ms(100)).is_some());
+    assert!(caller.microphone(ms(200)).is_some());
+    assert!(caller.microphone(ms(300)).is_none());
+    assert!(!caller.making_noise());
+    let asked = caller
+        .timeline
+        .0
+        .iter()
+        .any(|(_, fact)| matches!(fact, Fact::Person(Person::Speaks | Person::Asked)));
+    assert!(!asked, "noise asks nothing");
+    assert_eq!(caller.next(ms(300)), Some(Act::Close));
+}
+
+#[test]
+fn return_late_skips_withdrawn_call_and_keeps_earlier_answer_words() {
+    let words = |reply, text: &str| LiveEvent::Said {
+        reply,
+        item: None,
+        content_index: None,
+        text: text.into(),
+        done: false,
+    };
+    // Open call: ReturnLate keeps words already spoken for the second question.
+    let steps = vec![
+        Step::Say(clip(100)),
+        Step::Called { again: None },
+        Step::Say(clip(100)),
+        Step::ReturnLate("18".into()),
+        Step::Told(&["12", "twelve"]),
+        Step::Close,
+    ];
+    let mut caller = asked(steps);
+    caller.told(ms(500), LiveEvent::ReplyStarted { reply: 1 });
+    caller.told(ms(500), called(1));
+    assert_eq!(caller.next(ms(600)), Some(Act::Speaks));
+    let _ = caller.microphone(ms(700));
+    let _ = caller.microphone(ms(800));
+    caller.told(ms(900), LiveEvent::ReplyStarted { reply: 2 });
+    caller.told(ms(900), words(2, "Seven plus five is twelve."));
+    assert!(matches!(caller.next(ms(1_000)), Some(Act::Return { .. })));
+    assert_eq!(caller.next(ms(1_000)), Some(Act::Close));
+
+    // Withdrawn call: ReturnLate skips sending and moves on.
+    let steps = vec![
+        Step::Say(clip(100)),
+        Step::Called { again: None },
+        Step::Pause(ms(200)),
+        Step::ReturnLate("18".into()),
+        Step::Close,
+    ];
+    let mut caller = asked(steps);
+    caller.told(ms(500), LiveEvent::ReplyStarted { reply: 1 });
+    caller.told(ms(500), called(1));
+    assert_eq!(caller.next(ms(500)), None);
+    caller.told(
+        ms(600),
+        LiveEvent::ToolCallEnded {
+            reply: 1,
+            call: "c".into(),
+            end: rig_core::live::CallEnd::Closed {
+                why: rig_core::live::CallClosed::Withdrawn,
+                unsent: false,
+            },
+        },
+    );
+    assert_eq!(caller.next(ms(700)), Some(Act::Close));
+}

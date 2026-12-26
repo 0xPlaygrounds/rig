@@ -1,3 +1,5 @@
+use rig_core::catalog::ModelSpec;
+use rig_core::completion::options::Mapping;
 use rig_core::completion::{
     CacheRetention, CompletionRequest, Effort, GenerationOptions, Message, Reasoning,
 };
@@ -129,6 +131,48 @@ fn checkpoints_follow_the_cache_retention() {
     );
 }
 
+#[test]
+fn checkpoints_accept_exact_five_minute_and_one_hour_durations() {
+    use std::time::Duration;
+
+    let request = |cache| {
+        CompletionRequest::from(vec![Message::system("Be brief."), Message::user("hi")])
+            .cache(cache)
+    };
+    let five_m = sent(
+        ANTHROPIC_CLAUDE_SONNET_5,
+        request(CacheRetention::For(Duration::from_secs(300))),
+    )
+    .expect("5m");
+    assert_eq!(
+        five_m.pointer("/system/1"),
+        Some(&json!({"cachePoint": {"type": "default"}}))
+    );
+    let one_h = sent(
+        ANTHROPIC_CLAUDE_SONNET_5,
+        request(CacheRetention::For(Duration::from_secs(3600))),
+    )
+    .expect("1h");
+    assert_eq!(
+        one_h.pointer("/system/1"),
+        Some(&json!({"cachePoint": {"type": "default", "ttl": "1h"}}))
+    );
+    assert_eq!(
+        refused(sent(
+            ANTHROPIC_CLAUDE_SONNET_5,
+            request(CacheRetention::For(Duration::from_secs(600))),
+        )),
+        Some("cache")
+    );
+    assert_eq!(
+        refused(sent(
+            "us.anthropic.claude-3-7-sonnet-20250219-v1:0",
+            request(CacheRetention::For(Duration::from_secs(3600))),
+        )),
+        Some("cache")
+    );
+}
+
 /// A Claude model the catalog says does not reason (an override can say
 /// so) is answered by the shared rule: `Off` sends no thinking, and an
 /// effort or budget is refused because the model does not reason.
@@ -163,4 +207,139 @@ fn a_claude_model_that_does_not_reason_is_answered_by_the_shared_rule() {
             other => panic!("expected a refusal of {reasoning:?}, got {other:?}"),
         }
     }
+}
+
+fn check_claude(spec: Option<&ModelSpec>, setting: Reasoning, cap: Option<u64>, expected: Mapping) {
+    assert_eq!(
+        super::claude_reasoning(spec, &setting, cap),
+        expected,
+        "{spec:?} {setting:?} max_tokens={cap:?}"
+    );
+}
+
+#[test]
+fn converse_claude_reasoning_by_catalog_facts() -> anyhow::Result<()> {
+    use Mapping::{Omit, Send};
+    use rig_core::catalog::ReasoningSupport;
+    use rig_core::providers::registry::ProviderId;
+
+    let provider = ProviderId::catalog("aws_bedrock").ok_or_else(|| anyhow::anyhow!("Bedrock"))?;
+    let mut spec = ModelSpec::new(provider, "claude");
+    let sent = |fields: Value| Send(json!({"additionalModelRequestFields": fields}));
+    let no_effort = Mapping::unsupported("this model takes a thinking budget, not an effort level");
+    let no_budget = Mapping::unsupported("this model takes an effort level, not a thinking budget");
+    let omitted = Omit("thinking is off unless the request asks for it");
+    let off = Reasoning::Off;
+    let low = Reasoning::Effort(Effort::Low);
+    let budget = Reasoning::Budget { tokens: 1024 };
+    let enabled = sent(json!({"thinking":{"type":"enabled","budget_tokens":1024}}));
+    check_claude(
+        None,
+        off,
+        None,
+        sent(json!({"thinking":{"type":"disabled"}})),
+    );
+    check_claude(None, low, None, no_effort.clone());
+    check_claude(None, budget, None, enabled.clone());
+
+    check_claude(Some(&spec), off, None, Omit("the model does not reason"));
+    for setting in [Effort::Minimal.into(), low, Effort::Max.into(), budget] {
+        check_claude(
+            Some(&spec),
+            setting,
+            None,
+            Mapping::unsupported("the model does not reason"),
+        );
+    }
+    spec.reasoning = ReasoningSupport::Unknown { default: None };
+    check_claude(Some(&spec), off, None, omitted.clone());
+    check_claude(Some(&spec), low, None, no_effort.clone());
+    check_claude(Some(&spec), budget, Some(1025), enabled.clone());
+
+    spec.reasoning = ReasoningSupport::Listed {
+        levels: vec![],
+        budget: Some(1024..=4096),
+        can_disable: false,
+        default: None,
+    };
+    check_claude(
+        Some(&spec),
+        off,
+        None,
+        Mapping::unsupported("thinking cannot be disabled on this model"),
+    );
+    check_claude(Some(&spec), low, None, no_effort);
+    check_claude(
+        Some(&spec),
+        Reasoning::Budget { tokens: 1023 },
+        Some(1023),
+        Mapping::unsupported("a thinking budget must be at least 1024 tokens"),
+    );
+    for cap in [1023, 1024] {
+        check_claude(
+            Some(&spec),
+            budget,
+            Some(cap),
+            Mapping::unsupported("a thinking budget must be below `max_tokens`"),
+        );
+    }
+    check_claude(Some(&spec), budget, Some(1025), enabled);
+
+    spec.reasoning = ReasoningSupport::Listed {
+        levels: vec![Effort::High],
+        budget: None,
+        can_disable: true,
+        default: None,
+    };
+    check_claude(
+        Some(&spec),
+        Reasoning::Budget { tokens: 1 },
+        None,
+        no_budget,
+    );
+    check_claude(Some(&spec), off, None, omitted);
+    check_claude(
+        Some(&spec),
+        low,
+        None,
+        sent(json!({"output_config":{"effort":"low"}})),
+    );
+    spec.compat.adaptive_thinking = true;
+    spec.compat.thinking_off = Some("off".into());
+    check_claude(
+        Some(&spec),
+        off,
+        None,
+        sent(json!({"thinking":{"type":"off"}})),
+    );
+    for effort in [Effort::Low, Effort::Medium, Effort::High] {
+        check_claude(
+            Some(&spec),
+            effort.into(),
+            None,
+            sent(json!({
+                "thinking":{"type":"adaptive"}, "output_config":{"effort":effort.as_str()}
+            })),
+        );
+    }
+    for entry in [None, Some(&spec)] {
+        check_claude(
+            entry,
+            Effort::Minimal.into(),
+            None,
+            Mapping::unsupported("no Bedrock model lists a `minimal` effort level"),
+        );
+        for effort in [Effort::XHigh, Effort::Max] {
+            check_claude(
+                entry,
+                effort.into(),
+                None,
+                Mapping::unsupported(format!(
+                    "unverified for aws_bedrock: which Claude models take `{}` on Bedrock",
+                    effort.as_str()
+                )),
+            );
+        }
+    }
+    Ok(())
 }

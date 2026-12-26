@@ -17,8 +17,6 @@ use std::time::{Duration, SystemTime};
 use rig_harness::rig_core::tool::content_hash;
 use serde::{Deserialize, Serialize};
 
-use crate::session::process_alive;
-
 #[cfg(test)]
 mod tests;
 
@@ -31,27 +29,31 @@ const LOCK: &str = "rig.lock";
 /// Prefix of a session's directory, before the process that made it.
 const PREFIX: &str = "rig-bridge-";
 
-/// Creates `root` (mode `0700` on Unix) and a fresh `rig-bridge-<pid>-<id>`
-/// child directory inside it.
-pub(crate) fn private_dir(root: &Path) -> std::io::Result<PathBuf> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(root)?;
-    let path = root.join(format!(
-        "{PREFIX}{}-{}",
-        std::process::id(),
-        uuid::Uuid::new_v4().simple()
-    ));
-    builder.recursive(false);
-    builder.create(&path)?;
-    Ok(path)
+/// The owning process id of a `rig-bridge-<pid>-*` directory name.
+fn bridge_pid(name: &str) -> Option<u32> {
+    name.strip_prefix(PREFIX)?.split_once('-')?.0.parse().ok()
 }
 
-/// The owning process id of a `rig-bridge-<pid>-*` directory name.
-pub(crate) fn bridge_pid(name: &str) -> Option<u32> {
-    name.strip_prefix(PREFIX)?.split_once('-')?.0.parse().ok()
+#[cfg(target_os = "linux")]
+fn process_alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[cfg(target_os = "macos")]
+fn process_alive(pid: u32) -> bool {
+    std::process::Command::new("/bin/kill")
+        .env_clear()
+        .args(["-0", &pid.to_string()])
+        .output()
+        .map_or(true, |output| {
+            output.status.success()
+                || String::from_utf8_lossy(&output.stderr).contains("Operation not permitted")
+        })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn process_alive(_pid: u32) -> bool {
+    true
 }
 
 /// How long an unused saved session is kept before startup pruning removes it.
@@ -60,28 +62,45 @@ const MAX_AGE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 /// How many saved sessions are kept at most on startup; older ones go first.
 const MAX_KEPT: usize = 100;
 
-/// A session's directory: the program's working directory, with the files
-/// it is pointed at and what it saves of the conversation. One session
-/// works in it at a time, of whichever Rig process: it holds a lock on a
-/// file there for as long as it lives, which the system lets go of when
+/// A session's or a probe's directory: the program's working directory, with
+/// the files it is pointed at and what it saves of the conversation. One
+/// session works in it at a time, of whichever Rig process: it holds a lock
+/// on a file there for as long as it lives, which the system lets go of when
 /// the process ends, however it ends. The directory is removed with the
 /// session unless it was [kept](Self::keep).
 pub(crate) struct SessionDir {
     path: PathBuf,
     kept: bool,
-    _lock: File,
+    lock: Option<File>,
 }
 
 impl SessionDir {
-    /// A new, empty directory under `root`.
+    /// A new directory under `root`, which is created if missing. Both are
+    /// private to the user (mode `0700` on Unix).
     pub(crate) fn create(root: &Path) -> std::io::Result<Self> {
-        let path = private_dir(root)?;
-        let lock = locked(&path).ok_or_else(|| std::io::Error::other("it is in use"))?;
-        Ok(Self {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(root)?;
+        let path = root.join(format!(
+            "{PREFIX}{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        builder.recursive(false);
+        builder.create(&path)?;
+        // Made before it is locked, so that a failure to lock removes it.
+        let mut dir = Self {
             path,
             kept: false,
-            _lock: lock,
-        })
+            lock: None,
+        };
+        dir.lock = locked(&dir.path);
+        if dir.lock.is_none() {
+            return Err(std::io::Error::other("it cannot be locked"));
+        }
+        Ok(dir)
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -112,6 +131,10 @@ impl SessionDir {
 impl Drop for SessionDir {
     fn drop(&mut self) {
         if !self.kept {
+            // Windows may not remove a directory with a file open in it. No
+            // process resumes one without a record, or reaps it while this
+            // one lives.
+            self.lock = None;
             let _ = std::fs::remove_dir_all(&self.path);
         }
     }
@@ -190,7 +213,7 @@ pub(crate) fn find<T>(
             let dir = SessionDir {
                 path,
                 kept: true,
-                _lock: lock,
+                lock: Some(lock),
             };
             return Some((dir, name, next));
         }

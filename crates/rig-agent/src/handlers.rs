@@ -390,14 +390,13 @@ impl Handlers {
         self.serve(self.mint_id(), key.clone(), kind, beside)
     }
 
-    /// Dispatch a streaming effect to the handler under `key`. A unary kind
-    /// yields one request error without reaching a handler.
+    /// Dispatch a streaming completion to the handler under `key`.
     pub fn dispatch_stream(
         &self,
         key: &HandlerKey,
-        kind: EffectKind,
+        request: Arc<CompletionRequest>,
     ) -> WasmBoxedStream<'static, Result<Relayed, ErrorReport>> {
-        self.serve_stream(self.mint_id(), key.clone(), kind, None)
+        self.serve_stream(self.mint_id(), key.clone(), request)
     }
 
     /// Serve `kind` as the effect `id`, in the returned future. A panic in
@@ -425,36 +424,24 @@ impl Handlers {
         .instrument(tracing::Span::current())
     }
 
-    /// Serve the streaming `kind` as the effect `id`, on `handler` when
-    /// given, else on the one under `key`. A stream that ends before its
-    /// response or error ends with `stream_truncated`.
+    /// Serve a streaming completion under `key`. A stream that ends before
+    /// its response or error ends with `stream_truncated`.
     pub(crate) fn serve_stream(
         &self,
         id: EffectId,
         key: HandlerKey,
-        kind: EffectKind,
-        handler: Option<ErasedHandler>,
+        request: Arc<CompletionRequest>,
     ) -> WasmBoxedStream<'static, Result<Relayed, ErrorReport>> {
-        if !kind.streams() {
-            let report = ErrorReport::new(
-                ErrorKind::Request,
-                format!(
-                    "invalid dispatch: `{}` is a unary effect and cannot be dispatched as a stream",
-                    kind.name()
-                ),
-            );
-            return Box::pin(futures::stream::iter([Err(report)]));
-        }
         let handlers = self.clone();
         let opening = async move {
             yield_once().await;
-            let beside = Beside {
-                handler,
-                ..Beside::default()
+            let kind = EffectKind::Completion {
+                request,
+                stream: true,
             };
             let OpenedDispatch {
                 handler, dispatch, ..
-            } = handlers.open(id, &key, &kind, beside)?;
+            } = handlers.open(id, &key, &kind, Beside::default())?;
             drop(handlers);
             drop(key);
             let mut stream = handler.handle(kind, dispatch).await.into_stream().fuse();
@@ -724,11 +711,7 @@ impl Handle<CompletionRequest> {
 
     /// A streamed completion, folded by the returned stream.
     pub fn stream(&self, request: CompletionRequest) -> Streamed<Completion> {
-        let kind = EffectKind::Completion {
-            request: request.into(),
-            stream: true,
-        };
-        let events = self.handlers.dispatch_stream(self.key(), kind);
+        let events = self.handlers.dispatch_stream(self.key(), request.into());
         Streamed::<Completion>::relay(self.label().to_string(), events)
     }
 }

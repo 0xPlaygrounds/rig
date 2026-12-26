@@ -78,6 +78,15 @@ impl Custom<'_> {
     }
 }
 
+/// A Responses `input` message item carrying system or developer text.
+fn system_item(role: &str, text: &str) -> Value {
+    json!({
+        "type": "message",
+        "role": role,
+        "content": [{"type": "input_text", "text": text}],
+    })
+}
+
 /// The input items of `history` for `target`, which addresses `model`. A
 /// turn the target model produced keeps its provider items (the adapter
 /// cleared the rest): a current item verbatim with its call id spelled, an
@@ -95,6 +104,7 @@ fn input(
     model: &str,
     custom: &mut Custom<'_>,
     stateless: bool,
+    (placement, system_role): (SystemInstructionsPlacement, &str),
     points: &[completion::CachePoint],
 ) -> Result<Vec<Value>, EncodeError> {
     use completion::CachePoint::{Messages, System, SystemPrefix, Within};
@@ -115,10 +125,10 @@ fn input(
     let responses = &target.provider.dialect.quirks.responses;
     // Leading instructions, if lifted, have no earlier input to mark.
     // When all instructions lift, a later one must be skipped as well.
-    let all = target.system_instructions == SystemInstructionsPlacement::AllInstructions;
+    let all = placement == SystemInstructionsPlacement::AllInstructions;
     let mark_prefix = |items: &mut [Value]| {
         for item in items.iter_mut().rev() {
-            if all && item.str("role") == Some(responses.system_role) {
+            if all && item.str("role") == Some(system_role) {
                 continue;
             }
             if mark(item) {
@@ -138,11 +148,11 @@ fn input(
         };
         let count = match &**message {
             Message::System { content } => {
-                items.push(json!({
-                    "type": "message",
-                    "role": responses.system_role,
-                    "content": [{"type": "input_text", "text": content}],
-                }));
+                if placement != SystemInstructionsPlacement::InputSystemMessages
+                    || !content.trim().is_empty()
+                {
+                    items.push(system_item(system_role, content));
+                }
                 if turns == 0 && prefixes.contains(&(position + 1)) {
                     mark_prefix(&mut items);
                 }
@@ -420,25 +430,25 @@ impl wire::Responses {
             } else {
                 &[]
             };
+        let (placement, system_role, developer_system) = self.system_placement(&model, codex);
         let mut items = input(
             &request.chat_history,
             self,
             &model,
             &mut custom,
             stateless,
+            (placement, system_role),
             points,
         )?;
         drop(custom);
-        let system = |item: &Value| {
-            item.str("role") == Some(self.provider.dialect.quirks.responses.system_role)
-        };
+        let system = |item: &Value| item.str("role") == Some(system_role);
         let leading = items.iter().take_while(|item| system(item)).count();
         let keep_prefix = points.iter().any(|point| {
             matches!(point, completion::CachePoint::SystemPrefix(n) if (1..=leading).contains(n))
         });
         // A marked prefix needs its parts, and a system-only request must
         // retain some input. Never lift caller-supplied items.
-        let end = match self.system_instructions {
+        let end = match placement {
             SystemInstructionsPlacement::AllInstructions if keep_prefix => {
                 return Err(EncodeError::request(
                     "CachePoint::SystemPrefix cannot be placed when \
@@ -471,8 +481,30 @@ impl wire::Responses {
             }
         }
         if !caller.is_empty() {
-            caller.extend(items);
-            items = caller;
+            if developer_system && leading > 0 {
+                let tail = items.split_off(leading);
+                items.extend(caller);
+                items.extend(tail);
+            } else {
+                caller.extend(items);
+                items = caller;
+            }
+        }
+        if developer_system
+            && let Some(gateway) = self.provider.instructions.as_deref()
+            && !gateway.trim().is_empty()
+            && Some(gateway) != self.provider.dialect.quirks.default_instructions
+        {
+            let carried = items.first().is_some_and(|item| {
+                item.str("role") == Some("developer")
+                    && item
+                        .at("/content/0/text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| text.contains(gateway))
+            });
+            if !carried {
+                items.insert(0, system_item("developer", gateway));
+            }
         }
         if items.is_empty() {
             return Err(EncodeError::request(if empty {
@@ -483,12 +515,16 @@ impl wire::Responses {
             }));
         }
         // A gateway's own instructions go ahead of the caller's, once.
-        let instructions = match &self.provider.instructions {
-            Some(gateway) if lifted.is_empty() => Some(gateway.clone()),
-            Some(gateway) if !lifted.contains(gateway.as_str()) => {
-                Some(format!("{gateway}\n\n{lifted}"))
+        let instructions = if developer_system {
+            None
+        } else {
+            match &self.provider.instructions {
+                Some(gateway) if lifted.is_empty() => Some(gateway.clone()),
+                Some(gateway) if !lifted.contains(gateway.as_str()) => {
+                    Some(format!("{gateway}\n\n{lifted}"))
+                }
+                _ => (!lifted.is_empty()).then_some(lifted),
             }
-            _ => (!lifted.is_empty()).then_some(lifted),
         };
         let functions = request.tools.iter().map(|tool| {
             ResponsesToolDefinition::function(
@@ -553,6 +589,31 @@ impl wire::Responses {
     fn marks_cache_points(&self, model: &str) -> bool {
         self.provider.dialect.name == super::wire::OPENAI.name
             && super::options::caches_by_options(&self.facts, model)
+    }
+
+    /// Effective `(placement, system_role, developer_system)` for `model`.
+    /// GPT-6.2 and later on OpenAI Responses and ChatGPT Codex keep system
+    /// prompts in leading `developer` input items (and omit top-level
+    /// `instructions`), unless placement was overridden explicitly.
+    fn system_placement(
+        &self,
+        model: &str,
+        codex: bool,
+    ) -> (SystemInstructionsPlacement, &'static str, bool) {
+        let default = self.provider.dialect.quirks.responses;
+        let developer_system = (codex || self.provider.dialect.name == super::wire::OPENAI.name)
+            && self.provider.system_instructions.is_none()
+            && self.system_instructions == default.system_instructions
+            && super::options::gpt_version(model).is_some_and(|version| version >= (6, 2));
+        if developer_system {
+            (
+                SystemInstructionsPlacement::InputSystemMessages,
+                "developer",
+                true,
+            )
+        } else {
+            (self.system_instructions, default.system_role, false)
+        }
     }
 }
 

@@ -31,11 +31,11 @@ impl SessionClock for FakeClock {
         self.0.now()
     }
 
-    fn wait_until(&self, at: Duration) -> impl std::future::Future<Output = ()> + Send + 'static {
+    fn wait_until(&self, at: Duration) -> rig_core::wasm_compat::WasmBoxedFuture<'static, ()> {
         let clock = self.0.clone();
-        async move {
+        Box::pin(async move {
             clock.reach(at).await;
-        }
+        })
     }
 }
 
@@ -462,6 +462,12 @@ async fn observer_structural_audio_filter_scrubbed_startup_failures_and_open_pha
         fn capabilities(&self) -> rig_core::live::LiveCapabilities {
             rig_core::live::LiveCapabilities::default()
         }
+        fn input_format(&self) -> rig_core::live::AudioFormat {
+            rig_core::live::AudioFormat::PCM_16K
+        }
+        fn output_format(&self) -> rig_core::live::AudioFormat {
+            rig_core::live::AudioFormat::PCM_24K
+        }
         fn is_audio_wire_frame(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
             rig_core::providers::gemini::live::GeminiLive::is_audio_wire_frame(obj)
         }
@@ -596,6 +602,12 @@ async fn observer_structural_audio_filter_scrubbed_startup_failures_and_open_pha
         }
         fn capabilities(&self) -> rig_core::live::LiveCapabilities {
             rig_core::live::LiveCapabilities::default()
+        }
+        fn input_format(&self) -> rig_core::live::AudioFormat {
+            rig_core::live::AudioFormat::PCM_16K
+        }
+        fn output_format(&self) -> rig_core::live::AudioFormat {
+            rig_core::live::AudioFormat::PCM_24K
         }
         fn is_audio_wire_frame(_: &serde_json::Map<String, serde_json::Value>) -> bool {
             false

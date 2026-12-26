@@ -67,9 +67,9 @@ use crate::live::{
     CutSupport, ErrorClass, Floor, InlineList, LanguageTag, LiveCapabilities, LiveChannel,
     LiveControl, LiveError, LiveEvent, LiveInput, LiveLane, LiveMachine, LiveMedia, LiveOptions,
     LiveSetup, LiveSideband, LiveSocket, LiveWire, Offer, OptObj, OptStr, OptU64, RawFrame,
-    Receipt, Receipts, Replies, Reply, ReplyStatus, SetupError, Stop, Voice, VoiceId,
-    contains_token, decode, encode_audio_frame, extra_overrides, merged, parse_object, readable,
-    repeated_bounded, send, send_mic_frame, validate_extra_object, validate_tools,
+    Receipt, Receipts, Replies, Reply, ReplyStatus, SetupError, Stop, VoiceId, contains_token,
+    decode, encode_audio_frame, extra_overrides, merged, parse_object, readable, repeated_bounded,
+    send, send_mic_frame, validate_extra_object, validate_tools,
 };
 #[cfg(test)]
 use crate::live::{ReplyEndReason, encode, text};
@@ -365,7 +365,7 @@ impl OpenAIConfig {
 /// of a socket or a call's offer; a sideband refuses it. On a socket
 /// [`LiveEvent::Ready`] reports the formats the provider's first
 /// `session.updated` names, and the machine takes each one it reads as its
-/// own: [`Voice::input_format`] and [`Voice::output_format`] say which it
+/// own: [`LiveMachine::input_format`] and [`LiveMachine::output_format`] say which it
 /// uses. No reply audio is taken before then. Transcripts carry the
 /// provider's item and part, and the speech start of an item among the
 /// latest 64 that started is not told again. The machine also ignores
@@ -1112,6 +1112,14 @@ impl<W: LiveWire> LiveMachine for Realtime<W> {
         }
     }
 
+    fn input_format(&self) -> AudioFormat {
+        self.input_format
+    }
+
+    fn output_format(&self) -> AudioFormat {
+        self.replies.format
+    }
+
     fn validate_setup(&self) -> Result<(), SetupError> {
         if let Some(setup) = &self.setup {
             self.validate_wire(setup)?;
@@ -1163,20 +1171,6 @@ fn validate_realtime_setup(setup: &LiveSetup) -> Result<(), SetupError> {
         return Err(SetupError::new("extra", "audio.input.transcription", why));
     }
     Ok(())
-}
-
-impl Voice for Realtime {
-    fn validate(setup: &LiveSetup) -> Result<(), SetupError> {
-        validate_realtime_setup(setup)
-    }
-
-    fn input_format(&self) -> AudioFormat {
-        self.input_format
-    }
-
-    fn output_format(&self) -> AudioFormat {
-        self.replies.format
-    }
 }
 
 impl<W: LiveWire> Machine for Realtime<W> {

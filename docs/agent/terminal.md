@@ -49,6 +49,13 @@ A leading `/` completes command names. `@` completes the paths of the shown
 agent's working directory, skipping what `.gitignore` leaves out. Tab or
 Enter takes the selected one.
 
+Can't remember a command name? Type `/` and a word from its description.
+When no name matches, **Help matches** lists commands whose help contains
+that text, ignoring case. For example, type `/earlier`, select `/resume`
+with the arrow keys, then press Tab to put `/resume ` in the editor. Press
+Enter to open the session picker. In a help list, **only Tab completes**:
+Enter submits what you typed, and Esc closes the list without changing it.
+
 - A paste opens no list on its last word unless that word already names the
   selected item, so Enter sends it as pasted, or only closes its quote.
 - A path that a space or trailing punctuation would cut is inserted quoted,
@@ -70,7 +77,7 @@ picked from a list or run by a key only shows the reason.
 While nothing is typed, the input's top row shows the keys and its bottom
 row shows the status line:
 
-- the model and the reasoning setting,
+- the model, the reasoning setting and the prompt-cache retention,
 - what the agent is doing, and for how long
   ([If rig seems stuck](context.md#if-rig-seems-stuck)),
 - the shown agent's tokens: uncached input, output
@@ -97,9 +104,9 @@ hide = ["cost", "cache"]
 ```
 
 The parts rig draws are `session`, `title` (a subagent's name), `model`,
-`reasoning`, `status` (what the agent is doing), `subagents`, `others`
-(other agents at work), `turn` (what the running turn spent), `reload`,
-`copied`, `tokens`, `cache`, `cost`, `budget` and `context`.
+`reasoning`, `cache_retention`, `status` (what the agent is doing),
+`subagents`, `others` (other agents at work), `turn` (what the running turn
+spent), `reload`, `copied`, `tokens`, `cache`, `cost`, `budget` and `context`.
 
 - Another plugin's parts are hidden by their names in the same way. A name
   nothing draws does nothing.
@@ -227,13 +234,13 @@ instead, as one whose diff passes 256 KiB always does.
 
 ### Folded output
 
-The optional [`rig_fold::FoldPlugin`](../../plugins/rig-fold) folds each
+The optional [`rig_plugins::fold::FoldPlugin`](../../plugins/rig-plugins/fold.md) folds each
 finished call to its header, its first lines (`[fold] head`, 4), a line
 counting those left out, and its last lines (`[fold] tail`, 8). It is off by
 default:
 
 ```bash
-rig plugin enable rig_fold::FoldPlugin
+rig plugin enable rig_plugins::fold::FoldPlugin
 ```
 
 - Ctrl+O (`[fold] key`) shows the call selected with Alt+Up whole, or every

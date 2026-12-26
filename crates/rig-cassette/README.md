@@ -103,7 +103,7 @@ native-only and intentionally opts into both JSON features listed above.
 
 
 Pass a fixture root containing provider directories to `ProviderCassette::start`,
-`start_via(RecordVia::Direct, ..)`, `cassette_path` and every `recorded_*` reader:
+`start_via(RecordVia::Direct, ..)`, `cassette_path` and `recorded_exchanges`:
 
 ```text
 <fixture-root>/anthropic/completion.yaml
@@ -469,7 +469,7 @@ and prose require eight bytes.
 defines the live recorder and its JSON-line format. The scrubber's `Traffic`
 purpose keeps every response header but credentials and keeps timestamps as
 sent; the `Cassette` purpose keeps the fixture rules. The coding agent's
-[`rig-traffic` plugin](../../plugins/rig-traffic) documents session recording.
+[`rig-plugins/traffic` plugin](https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-plugins/traffic.md) documents session recording.
 
 A traffic line writes a JSON request body against an earlier one by top-level
 field (`request.after`, `request.keep`). The effect log's delta lines look

@@ -47,7 +47,7 @@ cargo install --locked --force --path .
 | --- | --- |
 | [Models and sign-in](agent/models.md) | `/model`, `/effort`, `/login`, API keys, the ChatGPT plan, local servers |
 | [The terminal view](agent/terminal.md) | Typing, keys, the status line, steering a running turn, attachments, copying |
-| [Held terminals](../plugins/rig-workspaces/README.md#try-it-on-one-machine) | Open a local or linked terminal, detach and reconnect without a model |
+| [Held terminals](../plugins/rig-workspaces/README.md#try-it-on-one-machine) | Open a held terminal, detach and reconnect without a model |
 | [Sessions](agent/sessions.md) | Resuming, naming, forks and rewind, redaction, what survives a quit or a crash |
 | [Context](agent/context.md) | The project, `AGENTS.md`, skills, compaction, retries, what to do when rig seems stuck |
 | [Tools and subagents](agent/tools.md) | The default tools, background jobs, remote hosts, subagents |

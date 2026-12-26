@@ -5,8 +5,9 @@
 //! Converse fields or checkpoints the base builder places.
 
 use rig_core::catalog::{ModelSpec, Sampling};
-use rig_core::completion::options::{Mapping, OptionFields, OptionMap};
+use rig_core::completion::options::{Mapping, SetOption};
 use rig_core::completion::{CacheRetention, CompletionRequest, Effort, Reasoning, ServiceTier};
+use rig_core::providers::anthropic;
 use serde_json::json;
 
 use crate::completion::Family;
@@ -29,34 +30,15 @@ fn claude_reasoning(
     reasoning: &Reasoning,
     max_tokens: Option<u64>,
 ) -> Mapping {
-    if spec.is_some_and(|spec| !spec.reasoning.supported()) {
-        return Mapping::does_not_reason(reasoning);
-    }
-    match reasoning {
-        Reasoning::Off => match spec {
-            Some(spec) if spec.reasoning.can_disable() == Some(false) => {
-                Mapping::unsupported("thinking cannot be disabled on this model")
-            }
-            Some(spec) if !spec.compat.adaptive_thinking => {
-                Mapping::Omit("thinking is off unless the request asks for it")
-            }
-            // A model the catalog does not list may think by default: it
-            // gets the newest models' shape.
-            _ => {
-                let off = spec
-                    .and_then(|spec| spec.compat.thinking_off.as_deref())
-                    .unwrap_or("disabled");
-                model_fields(json!({"thinking": {"type": off}}))
-            }
-        },
+    let mapping = match reasoning {
+        _ if spec.is_some_and(|spec| !spec.reasoning.supported()) => {
+            return Mapping::does_not_reason(reasoning);
+        }
+        // Any nonempty list enables all three verified levels on Converse.
         Reasoning::Effort(effort @ (Effort::Low | Effort::Medium | Effort::High)) => match spec {
-            Some(spec) if takes_effort(spec) && !spec.compat.adaptive_thinking => {
-                model_fields(json!({"output_config": {"effort": effort.as_str()}}))
+            Some(spec) if matches!(spec.reasoning.levels(), Some([_, ..])) => {
+                anthropic::claude_effort(Some(spec), *effort)
             }
-            Some(spec) if takes_effort(spec) => model_fields(json!({
-                "thinking": {"type": "adaptive"},
-                "output_config": {"effort": effort.as_str()},
-            })),
             _ => Mapping::unsupported("this model takes a thinking budget, not an effort level"),
         },
         Reasoning::Effort(Effort::Minimal) => {
@@ -66,33 +48,21 @@ fn claude_reasoning(
             "unverified for aws_bedrock: which Claude models take `{}` on Bedrock",
             effort.as_str()
         )),
-        Reasoning::Budget { tokens } => match spec {
-            // Known levels with no budget: the catalog says it takes none.
-            Some(spec)
-                if spec.reasoning.levels().is_some() && spec.reasoning.budget().is_none() =>
-            {
-                Mapping::unsupported("this model takes an effort level, not a thinking budget")
-            }
-            _ if *tokens < 1024 => {
-                Mapping::unsupported("a thinking budget must be at least 1024 tokens")
-            }
-            _ if max_tokens.is_some_and(|cap| u64::from(*tokens) >= cap) => {
-                Mapping::unsupported("a thinking budget must be below `max_tokens`")
-            }
-            _ => model_fields(json!({
-                "thinking": {"type": "enabled", "budget_tokens": tokens},
-            })),
-        },
+        Reasoning::Off | Reasoning::Budget { .. } => {
+            anthropic::claude_reasoning(spec, reasoning, max_tokens)
+        }
         _ => Mapping::unsupported(NO_FORM),
+    };
+    match mapping {
+        Mapping::Send(_)
+            if matches!(reasoning, Reasoning::Off)
+                && spec.is_some_and(|spec| !spec.compat.adaptive_thinking) =>
+        {
+            Mapping::Omit("thinking is off unless the request asks for it")
+        }
+        Mapping::Send(fields) => model_fields(fields),
+        other => other,
     }
-}
-
-/// Whether the model `spec` describes lists effort levels. A model whose
-/// levels the catalog does not know is answered as one it does not list.
-fn takes_effort(spec: &ModelSpec) -> bool {
-    spec.reasoning
-        .levels()
-        .is_some_and(|levels| !levels.is_empty())
 }
 
 /// The answer for a setting a later rig adds that this crate has no form
@@ -124,26 +94,14 @@ fn nova_reasoning(request: &CompletionRequest, reasoning: &Reasoning) -> Mapping
     }
 }
 
-/// How Converse answers `fields` for `request` to `model`, of `family`.
+/// How Converse answers `option` for `request` to `model`, of `family`.
 pub(crate) fn converse(
     wire: &crate::completion::Converse,
     family: Family,
     model: &str,
     request: &CompletionRequest,
-    fields: OptionFields<'_>,
-) -> OptionMap {
-    let OptionFields {
-        reasoning,
-        cache,
-        cache_mode,
-        service_tier,
-        verbosity,
-        parallel_tool_calls,
-        top_p,
-        seed,
-        stop,
-        cache_key,
-    } = fields;
+    option: SetOption<'_>,
+) -> Mapping {
     let spec = (family == Family::Claude)
         .then(|| wire.spec(model))
         .flatten();
@@ -152,51 +110,49 @@ pub(crate) fn converse(
     let short_ttl_only = ["claude-3-7", "claude-3-5-sonnet-20241022-v2"]
         .iter()
         .any(|id| model.contains(id));
-    OptionMap {
-        reasoning: Mapping::of(reasoning, |reasoning| match family {
+    match option {
+        SetOption::Reasoning(reasoning) => match family {
             Family::Claude => claude_reasoning(spec, reasoning, request.max_tokens),
             Family::Nova if nova_2(model) => nova_reasoning(request, reasoning),
             _ if always_reasons => {
                 Mapping::unsupported("this model always reasons and takes no setting")
             }
             _ => Mapping::does_not_reason(reasoning),
-        }),
-        cache: Mapping::of(cache, |cache| match cache {
-            CacheRetention::None => Mapping::Omit("no cache checkpoint is placed"),
-            _ if !caches => Mapping::unsupported("this model has no explicit prompt caching"),
-            CacheRetention::Long if short_ttl_only => {
-                Mapping::unsupported("this model takes five minute checkpoints only")
+        },
+        SetOption::Cache(cache) => {
+            let five_m = Some(std::time::Duration::from_secs(300));
+            let one_h = std::time::Duration::from_secs(3600);
+            match cache.tiered(five_m, one_h) {
+                CacheRetention::None => Mapping::Omit("no cache checkpoint is placed"),
+                _ if !caches => Mapping::unsupported("this model has no explicit prompt caching"),
+                CacheRetention::Long if short_ttl_only => {
+                    Mapping::unsupported("this model takes five minute checkpoints only")
+                }
+                CacheRetention::Short | CacheRetention::Long => Mapping::Place,
+                _ => Mapping::unsupported(NO_FORM),
             }
-            CacheRetention::Short | CacheRetention::Long => Mapping::Place,
-            _ => Mapping::unsupported(NO_FORM),
-        }),
-        cache_mode: Mapping::no_cache_mode(cache_mode),
-        service_tier: Mapping::of(service_tier, |tier| match tier {
+        }
+        SetOption::CacheMode(_) => Mapping::no_cache_mode(),
+        SetOption::ServiceTier(tier) => match tier {
             ServiceTier::Auto => Mapping::Omit("Bedrock picks the tier unless one is named"),
             ServiceTier::Default => Mapping::Send(json!({"serviceTier": {"type": "default"}})),
             ServiceTier::Flex => Mapping::Send(json!({"serviceTier": {"type": "flex"}})),
             ServiceTier::Priority => Mapping::Send(json!({"serviceTier": {"type": "priority"}})),
             _ => Mapping::unsupported(NO_FORM),
-        }),
-        verbosity: Mapping::of(verbosity, |_| {
-            Mapping::unsupported("Converse has no verbosity setting")
-        }),
-        parallel_tool_calls: Mapping::of(parallel_tool_calls, |_| {
+        },
+        SetOption::Verbosity(_) => Mapping::unsupported("Converse has no verbosity setting"),
+        SetOption::ParallelToolCalls(_) => {
             Mapping::unsupported("Converse's `toolConfig` has no parallel tool call switch")
-        }),
-        top_p: Mapping::of(top_p, |top_p| match spec.and_then(|spec| spec.sampling) {
+        }
+        SetOption::TopP(top_p) => match spec.and_then(|spec| spec.sampling) {
             Some(Sampling::Never) => {
                 Mapping::unsupported("this Claude model does not take `top_p`")
             }
             _ => Mapping::Send(json!({"inferenceConfig": {"topP": top_p}})),
-        }),
-        seed: Mapping::of(seed, |_| {
-            Mapping::unsupported("Converse's `inferenceConfig` has no seed")
-        }),
-        stop: Mapping::of_stop(stop, |stop| {
-            Mapping::Send(json!({"inferenceConfig": {"stopSequences": stop}}))
-        }),
-        cache_key: Mapping::unrouted(cache_key),
+        },
+        SetOption::Seed(_) => Mapping::unsupported("Converse's `inferenceConfig` has no seed"),
+        SetOption::Stop(stop) => Mapping::Send(json!({"inferenceConfig": {"stopSequences": stop}})),
+        SetOption::CacheKey(_) => Mapping::unrouted(),
     }
 }
 

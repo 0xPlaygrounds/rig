@@ -54,9 +54,8 @@ pub const USAGE: &str =
                          own choice, which `enable` of the branch brings back.
                          `disable` also takes out a name nothing provides.
                          The agent holds only the plugins on, so the next
-                         start, or /reload, rebuilds it: only the generated
-                         crate compiles again, and a plugin's own crate the
-                         first time it is on.
+                         start, or /reload, rebuilds it. Plugins sharing a
+                         crate rebuild together when its features change.
   rig plugin new <name>  Make a plugin crate in RIG_HOME/plugins/<name> and add
                          it to [[plugins.extra]]; the next start, or /reload,
                          builds it.
@@ -91,9 +90,6 @@ pub fn run(launch: &Launch, args: &[&str]) -> Result<ExitCode, Box<dyn Error>> {
     if args.iter().any(|arg| matches!(*arg, "--help" | "-h")) {
         print!("{USAGE}");
         return Ok(ExitCode::SUCCESS);
-    }
-    for warning in super::legacy::warnings(home) {
-        eprintln!("warning: {warning}");
     }
     match args {
         ["new", name] => new(home, name, source),
@@ -808,11 +804,17 @@ fn validate_name(name: &str, source: &RigSource) -> Result<(), Box<dyn Error>> {
         )
         .into());
     }
+    let package = name.replace('_', "-");
     let rig_crate = match source {
-        RigSource::Local(checkout) => crate_dir(checkout, name).is_some(),
+        RigSource::Local(checkout) => crate_dir(checkout, &package).is_some(),
         RigSource::Registry => false,
     };
-    if rig_crate || CORE_CRATES.contains(&name) || name == PACKAGE || name.starts_with("bevy") {
+    if rig_crate
+        || BUILT_IN.iter().any(|plugin| plugin.krate == package)
+        || CORE_CRATES.contains(&package.as_str())
+        || package == PACKAGE
+        || name.starts_with("bevy")
+    {
         return Err(format!("`{name}` is a crate of the agent itself; pick another name").into());
     }
     Ok(())
@@ -903,6 +905,7 @@ fn check(home: &Home, source: Option<&Path>) -> Result<(), Box<dyn Error>> {
         .filter_map(|extra| check_plugin(extra, &source))
         .collect();
     if problems.is_empty() {
+        super::project::manifest(home, &chosen, &source)?;
         println!(
             "{}: {} plugins on, all valid; `rig plugin check --build` builds the agent with \
              them and checks how their agent-loop systems are ordered.",

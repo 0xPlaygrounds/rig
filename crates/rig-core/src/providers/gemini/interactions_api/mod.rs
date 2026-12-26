@@ -23,7 +23,7 @@ use crate::message::{
 use crate::providers::internal::wire_ids::WireIds;
 use crate::providers::internal::{chat, object, set_fields};
 use crate::telemetry::GenAiOperation;
-use crate::wire::{Descriptor, Mode};
+use crate::wire::{Descriptor, Mode, Reader};
 
 /// Streaming helpers for the Interactions API.
 pub mod streaming;
@@ -204,8 +204,6 @@ impl crate::wire::Wire for Interactions {
     type Op = crate::operation::Completion;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Decoder = streaming::InteractionsDecoder;
-    type Reassembler = streaming::document::Interaction;
 
     fn describe(&self) -> Descriptor<'_> {
         interactions_descriptor(&self.facts, self).model(super::bare_model(&self.model))
@@ -230,20 +228,23 @@ impl crate::wire::Wire for Interactions {
         Ok(crate::wire::Encoded::new(request, framing))
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        streaming::InteractionsDecoder::default()
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::new(
+            streaming::InteractionsDecoder::default(),
+            streaming::document::Interaction::default,
+        )
     }
 }
 
 impl ReplayTarget for Interactions {
     /// Section 6.4 of the typed-options design, for Interactions.
-    fn map_options(
+    fn map_option(
         &self,
         _request: &CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
         let model = super::bare_model(&self.model);
-        super::options::Api::Interactions.options(&self.facts, model, fields)
+        super::options::Api::Interactions.option(&self.facts, model, option)
     }
 
     interactions_replay_common!();
@@ -327,8 +328,6 @@ impl crate::wire::Wire for InteractionResume {
     type Op = crate::operation::Completion;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Decoder = streaming::InteractionsDecoder;
-    type Reassembler = streaming::document::Interaction;
 
     /// The interaction names its own model; this wire addresses no model id.
     /// The decoder reports the model the interaction names, which the turn's
@@ -338,9 +337,9 @@ impl crate::wire::Wire for InteractionResume {
     }
 
     /// Reads an existing interaction, so the request carries no body: what
-    /// to read is the wire's own data. A request that sets options,
-    /// provider options or `additional_params` is refused, since nothing
-    /// would send them.
+    /// to read is the wire's own data. A request that sets provider options,
+    /// `additional_params` or any option but `cache_key` is refused, since
+    /// nothing would send them.
     fn encode(
         &self,
         request: CompletionRequest,
@@ -397,21 +396,24 @@ impl crate::wire::Wire for InteractionResume {
         Ok(crate::wire::Encoded::new(request, framing))
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        streaming::InteractionsDecoder::resuming(self.interaction_id.as_str())
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::new(
+            streaming::InteractionsDecoder::resuming(self.interaction_id.as_str()),
+            streaming::document::Interaction::default,
+        )
     }
 }
 
 impl ReplayTarget for InteractionResume {
     /// A resumed interaction is read, not created, so every set option is
-    /// refused.
-    fn map_options(
+    /// refused but `cache_key`, a routing hint, which is omitted.
+    fn map_option(
         &self,
         _request: &CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
         crate::providers::internal::refuse_all(
-            fields,
+            option,
             "a resumed interaction is read, not created; its options were fixed when it was \
              created",
         )

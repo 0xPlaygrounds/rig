@@ -1,0 +1,293 @@
+// Filter-shape assertions should fail loudly rather than handle conversion errors.
+#![cfg_attr(test, allow(clippy::expect_used))]
+//! AWS S3Vectors vector store for Rig.
+//!
+//! [`S3VectorsVectorStore`] queries an S3Vectors index through a caller-supplied
+//! AWS SDK client, narrowed by [`S3SearchFilter`] filter documents. The `rig`
+//! facade re-exports this module as `rig::s3vectors` under the `s3vectors`
+//! feature.
+
+use aws_sdk_s3vectors::{
+    Client,
+    types::{PutInputVector, VectorData},
+};
+use aws_smithy_types::{Document, Number};
+use rig_core::{
+    vector_store::{
+        InsertDocuments, ProjectedIndex, SearchProjection, VectorStoreError,
+        request::{DynamicSearchFilter, Filter, FilterError, SearchFilter, VectorSearchRequest},
+    },
+    wasm_compat::WasmCompatSend,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use uuid::Uuid;
+
+/// Metadata written for each stored vector, wrapping the document alongside the
+/// text it was embedded from.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CreateRecord {
+    document: serde_json::Value,
+    embedded_text: String,
+}
+
+/// S3Vectors metadata filter, built as an SDK document.
+#[derive(Clone, Debug)]
+pub struct S3SearchFilter(aws_smithy_types::Document);
+
+impl SearchFilter for S3SearchFilter {
+    type Value = aws_smithy_types::Document;
+
+    fn eq(key: impl AsRef<str>, value: Self::Value) -> Self {
+        Self(field(key.as_ref(), field("$eq", value)))
+    }
+
+    fn gt(key: impl AsRef<str>, value: Self::Value) -> Self {
+        Self(field(key.as_ref(), field("$gt", value)))
+    }
+
+    fn lt(key: impl AsRef<str>, value: Self::Value) -> Self {
+        Self(field(key.as_ref(), field("$lt", value)))
+    }
+
+    fn and(self, rhs: Self) -> Self {
+        Self(field("$and", Document::Array(vec![self.0, rhs.0])))
+    }
+
+    fn or(self, rhs: Self) -> Self {
+        Self(field("$or", Document::Array(vec![self.0, rhs.0])))
+    }
+}
+
+fn field(key: impl Into<String>, value: Document) -> Document {
+    Document::Object(HashMap::from([(key.into(), value)]))
+}
+
+impl DynamicSearchFilter for S3SearchFilter {
+    fn from_dynamic_filter(filter: Filter<serde_json::Value>) -> Result<Self, FilterError> {
+        Ok(filter.interpret_with(json_value_to_document))
+    }
+}
+
+impl S3SearchFilter {
+    pub fn inner(&self) -> &aws_smithy_types::Document {
+        &self.0
+    }
+
+    pub fn into_inner(self) -> aws_smithy_types::Document {
+        self.0
+    }
+
+    pub fn gte(key: impl Into<String>, value: <Self as SearchFilter>::Value) -> Self {
+        Self(field(key, field("$gte", value)))
+    }
+
+    pub fn lte(key: impl Into<String>, value: <Self as SearchFilter>::Value) -> Self {
+        Self(field(key, field("$lte", value)))
+    }
+
+    /// Matches records carrying `key`, rendered as `{"$exists": {key: true}}`.
+    pub fn exists(key: impl Into<String>) -> Self {
+        Self(field("$exists", field(key, Document::Bool(true))))
+    }
+
+    pub fn not(self) -> Self {
+        Self(field("$not", self.0))
+    }
+}
+
+/// Vector store backed by an S3Vectors index.
+///
+/// Queries are embedded with the same model that populated the index, so
+/// results are meaningless under another model.
+pub struct S3VectorsVectorStore {
+    embedding_model: rig_core::DynModel<rig_core::operation::Embedding>,
+    client: Client,
+    bucket_name: String,
+    index_name: String,
+}
+
+impl S3VectorsVectorStore {
+    pub fn new(
+        embedding_model: impl Into<rig_core::DynModel<rig_core::operation::Embedding>>,
+        client: aws_sdk_s3vectors::Client,
+        bucket_name: &str,
+        index_name: &str,
+    ) -> Self {
+        Self {
+            embedding_model: embedding_model.into(),
+            client,
+            bucket_name: bucket_name.to_string(),
+            index_name: index_name.to_string(),
+        }
+    }
+
+    pub fn bucket_name(&self) -> &str {
+        &self.bucket_name
+    }
+
+    pub fn index_name(&self) -> &str {
+        &self.index_name
+    }
+
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+}
+
+impl InsertDocuments for S3VectorsVectorStore {
+    async fn insert_documents<Doc: serde::Serialize + rig_core::Embed + WasmCompatSend>(
+        &self,
+        documents: Vec<(Doc, Vec<rig_core::embeddings::Embedding>)>,
+    ) -> Result<(), rig_core::vector_store::VectorStoreError> {
+        let docs: Vec<PutInputVector> =
+            rig_core::vector_store::flatten_embedded(documents, |json_value, y| {
+                let document = CreateRecord {
+                    document: json_value.clone(),
+                    embedded_text: y.document,
+                };
+                let document =
+                    serde_json::to_value(&document).map_err(VectorStoreError::JsonError)?;
+                let document = json_value_to_document(document);
+                let vec = y.vec.into_iter().map(|item| item as f32).collect();
+                PutInputVector::builder()
+                    .metadata(document)
+                    .data(VectorData::Float32(vec))
+                    .key(Uuid::new_v4())
+                    .build()
+                    .map_err(VectorStoreError::datastore)
+            })?;
+
+        self.client
+            .put_vectors()
+            .vector_bucket_name(self.bucket_name())
+            .set_vectors(Some(docs))
+            .set_index_name(Some(self.index_name.clone()))
+            .send()
+            .await
+            .map_err(VectorStoreError::datastore)?;
+
+        Ok(())
+    }
+}
+
+/// Converts a JSON value into an SDK document. Numbers outside every supported
+/// representation become null.
+fn json_value_to_document(value: Value) -> Document {
+    match value {
+        Value::Null => Document::Null,
+        Value::Bool(b) => Document::Bool(b),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Document::Number(Number::NegInt(i))
+            } else if let Some(u) = n.as_u64() {
+                Document::Number(Number::PosInt(u))
+            } else if let Some(f) = n.as_f64() {
+                Document::Number(Number::Float(f))
+            } else {
+                Document::Null
+            }
+        }
+        Value::String(s) => Document::String(s),
+        Value::Array(arr) => Document::Array(arr.into_iter().map(json_value_to_document).collect()),
+        Value::Object(obj) => Document::Object(
+            obj.into_iter()
+                .map(|(k, v)| (k, json_value_to_document(v)))
+                .collect(),
+        ),
+    }
+}
+
+/// Converts an SDK document into JSON, rendering non-finite floats as strings.
+fn document_to_json_value(value: Document) -> Value {
+    match value {
+        Document::Null => Value::Null,
+        Document::Bool(b) => Value::Bool(b),
+        Document::Number(n) => match n {
+            Number::Float(f) => serde_json::Number::from_f64(f)
+                .map_or_else(|| Value::String(f.to_string()), Value::Number),
+            Number::NegInt(i) => Value::from(i),
+            Number::PosInt(u) => Value::from(u),
+        },
+        Document::String(s) => Value::String(s),
+        Document::Array(arr) => Value::Array(arr.into_iter().map(document_to_json_value).collect()),
+        Document::Object(obj) => Value::Object(
+            obj.into_iter()
+                .map(|(k, v)| (k, document_to_json_value(v)))
+                .collect(),
+        ),
+    }
+}
+
+/// Whether a match at `distance` is as close as `threshold` asks.
+fn reaches(distance: f64, threshold: Option<f64>) -> bool {
+    threshold.is_none_or(|farthest| distance <= farthest)
+}
+
+impl ProjectedIndex for S3VectorsVectorStore {
+    type Filter = S3SearchFilter;
+
+    /// Returns matches scored by distance and keyed by vector key. The document
+    /// is the stored [`CreateRecord`] metadata wrapper. A request threshold is
+    /// the largest distance a match may have, as smaller is closer. Errors when a hit carries no
+    /// metadata or it does not deserialize into the requested type.
+    async fn search<P: SearchProjection>(
+        &self,
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<P>, VectorStoreError> {
+        let limit =
+            i32::try_from(req.samples()).map_err(|_| VectorStoreError::SamplesOutOfRange {
+                requested: req.samples(),
+                max: i32::MAX as u64,
+            })?;
+        let threshold = req.threshold();
+        let embedding = req.embed_f32(&self.embedding_model).await?;
+        let mut query_builder = self
+            .client
+            .query_vectors()
+            .query_vector(VectorData::Float32(embedding))
+            .top_k(limit)
+            .return_distance(true)
+            .vector_bucket_name(self.bucket_name())
+            .index_name(self.index_name());
+
+        if P::WITH_DOCUMENT {
+            query_builder = query_builder.return_metadata(true);
+        }
+
+        if let Some(filter) = req.into_filter() {
+            query_builder = query_builder.filter(filter.into_inner());
+        }
+
+        let query = query_builder
+            .send()
+            .await
+            .map_err(VectorStoreError::datastore)?;
+
+        // Validate the response before decoding any metadata.
+        let mut hits = Vec::new();
+        for vector in query.vectors {
+            let distance = vector.distance.ok_or_else(|| {
+                VectorStoreError::DatastoreError("S3Vectors response missing distance".into())
+            })? as f64;
+            if reaches(distance, threshold) {
+                hits.push((distance, vector));
+            }
+        }
+        hits.into_iter()
+            .map(|(distance, vector)| {
+                P::project_json(distance, vector.key, || {
+                    vector.metadata.map(document_to_json_value).ok_or_else(|| {
+                        VectorStoreError::DatastoreError(
+                            "S3Vectors response missing metadata".into(),
+                        )
+                    })
+                })
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests;

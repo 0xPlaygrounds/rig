@@ -19,7 +19,7 @@ use rig_harness::rig_memory::Files;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{McpHold, McpPlugin, McpServer, McpState, McpStatus, Scope};
+use crate::mcp::{McpHold, McpPlugin, McpServer, McpStatus, Scope};
 
 #[cfg(test)]
 mod tests;
@@ -200,7 +200,7 @@ fn hold_unapproved(
         return;
     };
     if server.scope != Scope::Project
-        || matches!(status.state, McpState::Disabled | McpState::Invalid)
+        || matches!(status, McpStatus::Disabled | McpStatus::Invalid(_))
     {
         return;
     }

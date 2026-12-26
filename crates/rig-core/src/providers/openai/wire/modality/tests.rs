@@ -154,7 +154,12 @@ fn embedding_decoder_is_stateless_across_classify_and_direct_decode() {
     use crate::wire::{Decoder, WireEvent, WireFrame};
 
     let wire = OpenAIConfig::new("sk-test").embedding("text-embedding-3-small", None);
-    let mut decoder = wire.decoder();
+    let fresh_decoder = || EmbeddingsDecoder {
+        requires_usage: wire.provider.dialect.quirks.embedding.requires_usage,
+        provider: wire.provider.dialect.name,
+        model: wire.model.clone(),
+    };
+    let mut decoder = fresh_decoder();
 
     let desc = crate::wire::Descriptor::new("openai");
     let decode_one = |decoder: &mut EmbeddingsDecoder, event: CompatibleEmbeddingResponse| {
@@ -189,7 +194,7 @@ fn embedding_decoder_is_stateless_across_classify_and_direct_decode() {
     }
 
     // Fresh decoder decoding a directly constructed event enforces permutation order and rejects duplicates.
-    let mut fresh = wire.decoder();
+    let mut fresh = fresh_decoder();
     let direct = CompatibleEmbeddingResponse {
         object: "list".to_owned(),
         data: vec![
@@ -244,7 +249,7 @@ fn embedding_decoder_is_stateless_across_classify_and_direct_decode() {
         }
     }
 
-    let mut dup_decoder = wire.decoder();
+    let mut dup_decoder = fresh_decoder();
     let duplicate = CompatibleEmbeddingResponse {
         object: "list".to_owned(),
         data: vec![
@@ -849,9 +854,9 @@ fn a_rerank_request_is_the_jina_shape() {
 /// The width a dialect's own table documents, and the field suppression that
 /// comes with it.
 ///
-/// `ndims()` is what a vector store sizes its index from — `rig-neo4j`
-/// validates and creates its index from it, `rig-sqlite` sizes its table
-/// from it — so a model absent from every table reports 0 and builds an
+/// `ndims()` is what a vector store sizes its index from. `rig_stores::neo4j`
+/// validates and creates its index from it. `rig-sqlite` sizes its table
+/// from it. A model absent from every table reports 0 and builds an
 /// index that cannot hold its own vectors. Doubleword's only embedding model
 /// is absent from OpenAI's `text-embedding-*` table, which is why the
 /// dialect has to carry its own.

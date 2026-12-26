@@ -304,7 +304,7 @@ async fn vertex_regional_predict_embeddings_and_dimension_guards() -> Result<()>
         client_west4
             .predict_embedding(GEMINI_EMBEDDING_001)
             .with_dimensions(1536)
-            .with_task_type(VertexEmbeddingTaskType::RetrievalDocument)
+            .with_task_type(VertexEmbeddingTaskType::RETRIEVAL_DOCUMENT)
             .with_auto_truncate(true),
     );
     let doc_reply = doc_model
@@ -329,7 +329,7 @@ async fn vertex_regional_predict_embeddings_and_dimension_guards() -> Result<()>
         client_central1
             .predict_embedding(GEMINI_EMBEDDING_001)
             .with_dimensions(768)
-            .with_task_type(VertexEmbeddingTaskType::RetrievalQuery)
+            .with_task_type(VertexEmbeddingTaskType::RETRIEVAL_QUERY)
             .with_auto_truncate(true),
     );
     let query_reply = query_model

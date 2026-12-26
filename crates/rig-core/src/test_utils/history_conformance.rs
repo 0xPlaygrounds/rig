@@ -34,7 +34,7 @@ pub fn cut<W: Wire<Op = Completion>>(
     let describe = wire.describe();
     let request = CompletionRequest::new("restate");
     let fold = Completion::fold(&request, &mut Call::new(&describe, mode));
-    let mut reply = crate::driver::Reply::new(fold, wire.decoder(), Some(wire.reassembler()));
+    let mut reply = crate::driver::Reply::new(fold, wire.decoder());
     let mut emitted = crate::session::Tx::default();
     let mut failure = None;
     for frame in frames {

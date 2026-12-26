@@ -22,7 +22,6 @@
 //! ```
 
 mod build;
-mod legacy;
 mod locks;
 mod plugin;
 mod project;
@@ -73,9 +72,9 @@ stdin; `rig help-agents` says how.
   rig build              Regenerate the agent project, build it, and stage the
                          new binary for the next start. The agent holds only
                          the plugins [plugins] in RIG_HOME/settings.toml turns
-                         on, so turning one on or off rebuilds it: only the
-                         generated crate compiles again, and a plugin's own
-                         crate the first time it is on.
+                         on. Turning a plugin on or off rebuilds the agent.
+                         Plugins sharing a crate rebuild together when its
+                         features change.
   rig update             Reinstall rig with `cargo install --force`, from
                          crates.io, or from the checkout it was installed
                          from as it is now, then build the agent with it.

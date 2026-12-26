@@ -1398,7 +1398,7 @@ fn pre_connect_validation_refuses_bad_setups_without_dialing() {
         (bad_voice.clone(), "voice", "marin"),
         (bad_tool, "tools", "bad"),
     ] {
-        assert_setup_err(GptLive::validate(&case), field, Some(val));
+        assert_setup_err(GptLive::new(case).validate_setup(), field, Some(val));
     }
     assert_eq!(
         GptLive::new(setup(false))
@@ -1507,7 +1507,7 @@ fn setup_validation_blocks_fail_open_extra_bypass_and_secret_leaks() {
 
     let mut untyped_tool = setup(false);
     untyped_tool.tools = vec![tool_def("enum_only", "missing type", json!({"enum": [1]}))];
-    assert_setup_err(GptLive::validate(&untyped_tool), "tools", None);
+    assert_setup_err(GptLive::new(untyped_tool).validate_setup(), "tools", None);
 
     for hist in [
         vec![HistoryItem::Backend(Value::Null)],
@@ -1542,7 +1542,8 @@ fn setup_validation_blocks_fail_open_extra_bypass_and_secret_leaks() {
     let secret = "sk-proj-1234567890abcdefghijklmnopqrstuvwxyz123456";
     let mut leaked_voice = setup(false);
     leaked_voice.voice = Some(VoiceId::custom(secret));
-    let rendered = GptLive::validate(&leaked_voice)
+    let rendered = GptLive::new(leaked_voice)
+        .validate_setup()
         .expect_err("voice error")
         .to_string();
     assert!(
@@ -5297,5 +5298,12 @@ fn a_result_waits_for_the_answer_where_the_app_marks_speech() {
     assert_eq!(given(&bench), 1);
     let mut bench = called(&[Activity::Started]);
     mark(&mut bench, Activity::Stopped);
+    assert_eq!(given(&bench), 1);
+
+    // Speech longer than 30 seconds still holds a result; a lost stop still releases it.
+    let mut bench = called(&[Activity::Started]);
+    pass(&mut bench, 45);
+    assert_eq!(given(&bench), 0);
+    pass(&mut bench, 75);
     assert_eq!(given(&bench), 1);
 }

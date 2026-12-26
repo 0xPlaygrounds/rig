@@ -1,5 +1,5 @@
-//! The `/model` and `/effort` pickers, which any front that shows pickers
-//! shows.
+//! The `/model`, `/effort` and `/cache` pickers, which any front that shows
+//! pickers shows.
 
 use rig_harness::prelude::*;
 use rig_harness::rig_core::catalog::{Connector, ModelSpec, ModelStatus};
@@ -165,16 +165,33 @@ pub(super) fn relist(
     }
 }
 
-/// Lets the user pick one of the reasoning settings of `spec`.
-pub(super) fn pick_effort(agent: Entity, spec: &ModelSpec, commands: &mut Commands) {
-    let title = format!("Reasoning for {}", spec.display_name);
-    commands.spawn(Picker {
-        items: spec
-            .reasoning
-            .choices()
-            .into_iter()
-            .map(|choice| PickItem::new(choice.label(), format!("effort {}", choice.name)))
-            .collect(),
-        ..Picker::new(title).for_agent(agent)
-    });
+/// A [`ModelSetting`] the user picks with a command of its own.
+pub(super) trait PickSetting: ModelSetting {
+    /// The settings `spec` takes, each running the command that sets it.
+    fn picker(spec: &ModelSpec, subagent: bool) -> Picker;
+}
+
+impl PickSetting for ReasoningSetting {
+    fn picker(spec: &ModelSpec, _: bool) -> Picker {
+        let choices = spec.reasoning.choices().into_iter();
+        Picker {
+            items: choices
+                .map(|choice| PickItem::new(choice.label(), format!("effort {}", choice.name)))
+                .collect(),
+            ..Picker::new(format!("Reasoning for {}", spec.display_name))
+        }
+    }
+}
+
+impl PickSetting for CacheSetting {
+    fn picker(spec: &ModelSpec, subagent: bool) -> Picker {
+        let item = |choice| {
+            let command = format!("cache {}", spec.cache_name_of(choice));
+            PickItem::new(spec.cache_label_of(choice, subagent), command)
+        };
+        Picker {
+            items: spec.cache_choices().into_iter().map(item).collect(),
+            ..Picker::new(format!("Cache retention for {}", spec.display_name))
+        }
+    }
 }

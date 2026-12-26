@@ -40,7 +40,7 @@ fn without_mcp_servers_it_adds_nothing() {
     let mut app = App::new();
     app.add_plugins(McpApprovalPlugin);
     app.finish();
-    assert!(!app.is_plugin_added::<crate::McpCorePlugin>());
+    assert!(!app.is_plugin_added::<crate::mcp::McpCorePlugin>());
     let world = app.world_mut();
     let mut names = world.query::<&Name>();
     assert!(

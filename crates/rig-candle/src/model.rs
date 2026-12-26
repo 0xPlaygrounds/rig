@@ -23,7 +23,7 @@ use rig_core::message::AssistantContent;
 #[cfg(test)]
 use rig_core::message::{Message, UserContent};
 use rig_core::operation::{Block, Completion, Finish};
-use rig_core::wire::{Flow, Mode, Out, WireEvent};
+use rig_core::wire::{Flow, Mode, Out, Reader, WireEvent};
 #[cfg(test)]
 use tokenizers::Tokenizer;
 
@@ -314,8 +314,6 @@ impl rig_core::wire::Wire for Generation {
     type Op = rig_core::operation::Completion;
     type Payload = CandleRequest;
     type Frame = CandleFrame;
-    type Decoder = CandleAdapter;
-    type Reassembler = CandleDocument;
 
     fn describe(&self) -> rig_core::wire::Descriptor<'_> {
         rig_core::wire::Descriptor::new(crate::types::PROVIDER_NAME)
@@ -350,8 +348,8 @@ impl rig_core::wire::Wire for Generation {
         Ok(CandleRequest { request, params })
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        CandleAdapter
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::new(CandleAdapter, CandleDocument::default)
     }
 }
 
@@ -359,55 +357,39 @@ impl rig_core::completion::ReplayTarget for Generation {
     /// A local generation's settings: `top_p` and `seed` are generation
     /// overrides; thinking is off in every prompt protocol's default
     /// rendering, and nothing is cached across requests.
-    fn map_options(
+    fn map_option(
         &self,
         _request: &CompletionRequest,
-        fields: rig_core::completion::options::OptionFields<'_>,
-    ) -> rig_core::completion::options::OptionMap {
-        use rig_core::completion::options::{Mapping, OptionFields, OptionMap};
+        option: rig_core::completion::options::SetOption<'_>,
+    ) -> rig_core::completion::options::Mapping {
+        use rig_core::completion::options::{Mapping, SetOption};
         use rig_core::completion::{CacheRetention, Reasoning};
-        let OptionFields {
-            reasoning,
-            cache,
-            cache_mode,
-            service_tier,
-            verbosity,
-            parallel_tool_calls,
-            top_p,
-            seed,
-            stop,
-            cache_key,
-        } = fields;
         const LOCAL: &str = "a local generation has no such setting";
-        OptionMap {
-            reasoning: Mapping::of(reasoning, |reasoning| match reasoning {
+        match option {
+            SetOption::Reasoning(reasoning) => match reasoning {
                 Reasoning::Off => Mapping::Omit(
                     "Qwen3 renders its no-thinking mode by default; other models do not reason",
                 ),
                 _ => Mapping::unsupported("a local model takes no reasoning level or budget"),
-            }),
-            cache: Mapping::of(cache, |cache| match cache {
+            },
+            SetOption::Cache(cache) => match cache {
                 CacheRetention::None => Mapping::Omit("nothing is cached across requests"),
                 _ => Mapping::unsupported("a local generation keeps no prompt cache"),
-            }),
-            cache_mode: Mapping::no_cache_mode(cache_mode),
-            service_tier: Mapping::of(service_tier, |_| Mapping::unsupported(LOCAL)),
-            verbosity: Mapping::of(verbosity, |_| Mapping::unsupported(LOCAL)),
-            parallel_tool_calls: Mapping::of(parallel_tool_calls, |_| Mapping::unsupported(LOCAL)),
-            top_p: Mapping::of(top_p, |top_p| {
+            },
+            SetOption::CacheMode(_) => Mapping::no_cache_mode(),
+            SetOption::ServiceTier(_)
+            | SetOption::Verbosity(_)
+            | SetOption::ParallelToolCalls(_) => Mapping::unsupported(LOCAL),
+            SetOption::TopP(top_p) => {
                 if crate::generation::valid_top_p(top_p) {
                     Mapping::Send(serde_json::json!({ "top_p": top_p }))
                 } else {
                     Mapping::unsupported("`top_p` must be in (0, 1]")
                 }
-            }),
-            seed: Mapping::of(seed, |seed| {
-                Mapping::Send(serde_json::json!({ "seed": seed }))
-            }),
-            stop: Mapping::of_stop(stop, |_| {
-                Mapping::unsupported("local generation stops only on end tokens")
-            }),
-            cache_key: Mapping::unrouted(cache_key),
+            }
+            SetOption::Seed(seed) => Mapping::Send(serde_json::json!({ "seed": seed })),
+            SetOption::Stop(_) => Mapping::unsupported("local generation stops only on end tokens"),
+            SetOption::CacheKey(_) => Mapping::unrouted(),
         }
     }
 
@@ -453,8 +435,6 @@ impl rig_core::completion::ReplayTarget for Generation {
 /// unary reply's is.
 #[derive(Debug, Default)]
 pub struct CandleDocument(Option<serde_json::Value>);
-
-impl rig_core::wire::document::Serves<rig_core::operation::Completion> for CandleDocument {}
 
 impl rig_core::wire::document::Reassemble<CandleFrame> for CandleDocument {
     fn absorb(&mut self, frame: &CandleFrame) {

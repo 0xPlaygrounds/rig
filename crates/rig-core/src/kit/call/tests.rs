@@ -356,9 +356,25 @@ fn a_result_that_waits_for_something_is_not_stuck() {
     let two = vec![call("c"), call("d"), ended.clone(), given.clone()];
     let other = [answered(), two, vec![left(90_000)]].concat();
     assert!(broken_at(other).is_empty());
-    let speaks = vec![(30_000, Fact::Person(Person::Speaks)), left(69_000)];
+    let speaks = vec![(30_000, Fact::Person(Person::Speaks)), left(120_000)];
     let one = vec![call("c"), ended, given];
     assert!(broken_at([answered(), one, speaks].concat()).is_empty());
+
+    // A provider that detects a pause mid-utterance and answers early does not break answers-once.
+    let split = vec![
+        (1_000, Fact::Person(Person::Speaks)),
+        (1_100, Told(LiveEvent::PersonStarted { item: None })),
+        (5_000, Told(LiveEvent::PersonStopped)),
+        (5_100, Told(LiveEvent::ReplyStarted { reply: 2 })),
+        (5_200, Told(self::ended(2, ReplyStatus::Cut))),
+        (8_000, Fact::Person(Person::Asked)),
+        (8_200, Told(LiveEvent::ReplyStarted { reply: 3 })),
+        (8_300, Told(self::ended(3, ReplyStatus::Completed))),
+    ];
+    let mut call = answered();
+    call.push((500, Told(self::ended(1, ReplyStatus::Completed))));
+    call.extend(split);
+    assert!(broken_at(call).is_empty());
 }
 
 /// The mistakes that only show in what the person heard, and when.
@@ -442,7 +458,7 @@ fn heard_mistakes() -> Vec<(&'static str, &'static str, Vec<(u64, Fact)>)> {
                 arguments: String::new(),
             };
             let given = (600, Ask(id(1), Asked::ToolResult(1, "c".into())));
-            and(vec![(500, Told(tool)), completed, given, left(40_700)])
+            and(vec![(500, Told(tool)), completed, given, left(130_700)])
         }),
     ]
 }

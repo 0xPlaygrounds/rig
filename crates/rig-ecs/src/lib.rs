@@ -77,8 +77,8 @@ pub mod prelude {
         MessageRecord, Recalled, Unsent,
     };
     pub use crate::model::{
-        ChoiceKind, ChoiceTaken, ConnectWording, Connection, ModelChoice, ModelRefused, Models,
-        ReasoningSetting, SetModel, SetReasoning,
+        CacheSetting, ChoiceKind, ChoiceTaken, ConnectWording, Connection, ModelChoice,
+        ModelRefused, ModelSetting, Models, ReasoningSetting, SetModel, SetSetting,
     };
     pub use crate::nudge::{Foreground, Nudge, NudgePlugin};
     pub use crate::prompt::{AgentSections, PromptSection, SectionOf};
@@ -243,6 +243,8 @@ impl Plugin for AgentPlugin {
         }
         app.register_type::<fork::ForkBase>()
             .register_type::<model::ReportedWindow>()
+            .register_type::<model::SetSetting<model::ReasoningSetting>>()
+            .register_type::<model::SetSetting<model::CacheSetting>>()
             .init_resource::<effects::Effects>()
             .init_resource::<SessionLog>()
             .init_resource::<spawn::PendingIds>()
@@ -301,8 +303,10 @@ impl Plugin for AgentPlugin {
             .add_observer(model::on_set_model)
             .add_observer(model::connect)
             .add_observer(model::restore_window)
-            .add_observer(model::check_effort)
-            .add_observer(model::on_set_reasoning);
+            .add_observer(model::check_setting::<model::ReasoningSetting>)
+            .add_observer(model::on_set_setting::<model::ReasoningSetting>)
+            .add_observer(model::check_setting::<model::CacheSetting>)
+            .add_observer(model::on_set_setting::<model::CacheSetting>);
         stage::build(app);
     }
 }

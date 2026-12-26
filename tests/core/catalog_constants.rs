@@ -72,14 +72,14 @@ const MODULES: [(&str, &str); 26] = [
 /// The item-level macros this guard has read, whose expansions define no
 /// public string constant that names a model: the two vendor-constructor
 /// macros (functions only), `provider_extension!` (only provider and section
-/// names), `unreassembled!` (associated types), `interactions_replay_common!` (methods
+/// names), `http_wire!` (associated types), `interactions_replay_common!` (methods
 /// only), rig-gemini-grpc's `rest_messages!` (each message's protobuf
 /// `NAME`) and `tonic::include_proto!` (the generated protobuf types, whose
 /// only strings are service and message names). Any other macro call at item
 /// level in a scanned module fails the guard.
 const KNOWN_MACROS: [&str; 7] = [
     "provider_extension",
-    "unreassembled",
+    "http_wire",
     "openai_vendor",
     "anthropic_vendor",
     "interactions_replay_common",

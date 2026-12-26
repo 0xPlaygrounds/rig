@@ -86,7 +86,7 @@ macro_rules! modality_operation {
             $state:ty, |$input:ident, $call:ident| $seed:expr)
     ) => {
         $(#[$doc])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
         pub struct $op;
 
         impl Operation for $op {

@@ -13,7 +13,6 @@
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
-use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
@@ -26,6 +25,7 @@ use rig_core::ProviderError;
 use rig_core::kit::Manual;
 use rig_core::link::{Close, Lane, LaneEvent, Ordered, Protocol, Sole};
 use rig_core::session::{Clock, Input, LinkSession, Machine, Tx};
+use rig_core::wasm_compat::WasmBoxedFuture;
 use rig_webrtc::{
     Answer, Audio, Codec, Connection, Counters, Heard, Published, Sent, Socket, Subscribed, WebRtc,
 };
@@ -303,15 +303,15 @@ impl Clock for Time {
         self.0.now()
     }
 
-    fn wait_until(&self, at: Duration) -> impl Future<Output = ()> + Send + 'static {
-        let (mut timer, waiting) = (Box::pin(self.0.wait_until(at)), self.1.clone());
-        std::future::poll_fn(move |cx| {
+    fn wait_until(&self, at: Duration) -> WasmBoxedFuture<'static, ()> {
+        let (mut timer, waiting) = (self.0.wait_until(at), self.1.clone());
+        Box::pin(std::future::poll_fn(move |cx| {
             let polled = timer.as_mut().poll(cx);
             if polled.is_pending() {
                 waiting.lock().unwrap().push((at, cx.waker().clone()));
             }
             polled
-        })
+        }))
     }
 }
 

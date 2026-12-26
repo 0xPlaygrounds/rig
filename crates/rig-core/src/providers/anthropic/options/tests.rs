@@ -671,3 +671,46 @@ fn fast_mode_is_offered_where_the_catalog_lists_it() {
         assert_eq!(refused(&bound), !offered(&spec));
     }
 }
+
+#[test]
+fn cache_retention_accepts_exact_five_minute_and_one_hour_durations() {
+    use std::time::Duration;
+
+    let w = wire(CLAUDE_SONNET_5);
+    let five_m = unary_ok(
+        &w,
+        request(opts().cache(CacheRetention::For(Duration::from_secs(300)))),
+    );
+    assert_eq!(
+        five_m.get("cache_control"),
+        Some(&json!({"type": "ephemeral"}))
+    );
+
+    let one_h = unary_ok(
+        &w,
+        request(opts().cache(CacheRetention::For(Duration::from_secs(3600)))),
+    );
+    assert_eq!(
+        one_h.get("cache_control"),
+        Some(&json!({"type": "ephemeral", "ttl": "1h"}))
+    );
+
+    assert_eq!(
+        refused(unary(
+            &w,
+            request(opts().cache(CacheRetention::For(Duration::from_secs(600)))),
+        )),
+        "cache"
+    );
+
+    // OpenCode gateways map cache control for Claude models that list caching.
+    let opencode = gateway(
+        &crate::providers::anthropic::wire::OPENCODE,
+        "claude-haiku-5-5",
+    );
+    let oc_1h = unary_ok(&opencode, request(opts().cache(CacheRetention::Long)));
+    assert_eq!(
+        oc_1h.get("cache_control"),
+        Some(&json!({"type": "ephemeral", "ttl": "1h"}))
+    );
+}

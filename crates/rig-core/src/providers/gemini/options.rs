@@ -6,7 +6,7 @@
 use serde_json::json;
 
 use crate::catalog::{ModelFacts, ReasoningSupport};
-use crate::completion::options::{Mapping, OptionFields, OptionMap};
+use crate::completion::options::{Mapping, SetOption};
 use crate::completion::{CacheRetention, Effort, Reasoning, ServiceTier};
 use crate::providers::internal::object;
 
@@ -178,20 +178,13 @@ impl Api {
         }
     }
 
-    /// Map each set field to the wire spelling or a reason not to send it.
-    pub(super) fn options(
-        self,
-        facts: &ModelFacts,
-        model: &str,
-        fields: OptionFields<'_>,
-    ) -> OptionMap {
+    /// Map a set option to the wire spelling or a reason not to send it.
+    pub(super) fn option(self, facts: &ModelFacts, model: &str, option: SetOption<'_>) -> Mapping {
         use Api::{GenerateContent, Interactions};
         const NO_FIELD: &str = "the Interactions API has no such field";
-        OptionMap {
-            reasoning: Mapping::of(fields.reasoning, |reasoning| {
-                self.reasoning(thinking(facts, model), reasoning)
-            }),
-            cache: Mapping::of(fields.cache, |cache| match cache {
+        match option {
+            SetOption::Reasoning(reasoning) => self.reasoning(thinking(facts, model), reasoning),
+            SetOption::Cache(cache) => match cache {
                 CacheRetention::Short => Mapping::Omit("Gemini caches prompts implicitly"),
                 _ if matches!(self, Interactions) => {
                     Mapping::unsupported("the Interactions API has no cache control")
@@ -202,9 +195,9 @@ impl Api {
                 CacheRetention::Long | CacheRetention::For(_) => Mapping::unsupported(
                     "explicit caching is a `cachedContents` resource, not a request field",
                 ),
-            }),
-            cache_mode: Mapping::no_cache_mode(fields.cache_mode),
-            service_tier: Mapping::of(fields.service_tier, |tier| {
+            },
+            SetOption::CacheMode(_) => Mapping::no_cache_mode(),
+            SetOption::ServiceTier(tier) => {
                 let name = match tier {
                     ServiceTier::Auto => return Mapping::Omit("the standard tier is the default"),
                     ServiceTier::Default => "standard",
@@ -224,45 +217,36 @@ impl Api {
                         "Vertex AI selects this tier by request headers its SDK transport cannot set",
                     ),
                 }
+            }
+            SetOption::Verbosity(_) => Mapping::unsupported(match self {
+                GenerateContent(_) => "Gemini has no verbosity setting",
+                Interactions => NO_FIELD,
             }),
-            verbosity: Mapping::refuse(
-                fields.verbosity,
-                match self {
-                    GenerateContent(_) => "Gemini has no verbosity setting",
+            SetOption::ParallelToolCalls(parallel) => match parallel {
+                true => Mapping::Omit("parallel function calls are the default"),
+                false => Mapping::unsupported(match self {
+                    GenerateContent(_) => "Gemini cannot turn parallel function calls off",
                     Interactions => NO_FIELD,
-                },
-            ),
-            parallel_tool_calls: Mapping::of(
-                fields.parallel_tool_calls,
-                |parallel| match parallel {
-                    true => Mapping::Omit("parallel function calls are the default"),
-                    false => Mapping::unsupported(match self {
-                        GenerateContent(_) => "Gemini cannot turn parallel function calls off",
-                        Interactions => NO_FIELD,
-                    }),
-                },
-            ),
-            top_p: match self {
-                GenerateContent(_) => {
-                    Mapping::of(fields.top_p, |top_p| self.config(json!({"topP": top_p})))
-                }
-                Interactions => Mapping::refuse(
-                    fields.top_p,
+                }),
+            },
+            SetOption::TopP(top_p) => match self {
+                GenerateContent(_) => self.config(json!({"topP": top_p})),
+                Interactions => Mapping::unsupported(
                     "unverified for the Interactions API, which no longer lists it",
                 ),
             },
-            seed: Mapping::of(fields.seed, |seed| match i32::try_from(seed) {
+            SetOption::Seed(seed) => match i32::try_from(seed) {
                 Ok(seed) => self.config(json!({"seed": seed})),
                 Err(_) => Mapping::unsupported("Gemini's seed is a 32-bit integer"),
-            }),
-            stop: Mapping::of_stop(fields.stop, |stop| match stop.len() {
+            },
+            SetOption::Stop(stop) => match stop.len() {
                 0..=5 => self.config(match self {
                     GenerateContent(_) => json!({"stopSequences": stop}),
                     Interactions => json!({"stop_sequences": stop}),
                 }),
                 _ => Mapping::unsupported("Gemini takes at most 5 stop sequences"),
-            }),
-            cache_key: Mapping::unrouted(fields.cache_key),
+            },
+            SetOption::CacheKey(_) => Mapping::unrouted(),
         }
     }
 }

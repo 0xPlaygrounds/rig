@@ -44,7 +44,7 @@ use network::{Multiples, YoloV8Pose};
 /// Each frame is one event, in frame order, and the runtime ends the reply
 /// once every frame was estimated. A reply that ends before every frame was
 /// answered fails the call rather than returning a shorter track.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PoseEstimation;
 
 impl Operation for PoseEstimation {

@@ -29,7 +29,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Router, routing::any};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use futures::stream;
-use rig_core::http_client::{self, DynHttpClient};
+use rig_core::http_client::DynHttpClient;
 use rig_core::redact;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1295,15 +1295,6 @@ struct CassetteInteraction {
     then: CassetteResponse,
 }
 
-impl CassetteInteraction {
-    fn into_bodies(self) -> (String, String) {
-        (
-            self.when.body.unwrap_or_default(),
-            self.then.body.unwrap_or_default(),
-        )
-    }
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct CassetteRequest {
     path: String,
@@ -2239,14 +2230,40 @@ pub fn cassette_path(cassette_root: &Path, provider: &str, scenario: &str) -> Pa
     path
 }
 
-/// Parse one scenario's interactions in wire order, panicking with the fixture
-/// path if reading or deserialization fails.
+/// One recorded HTTP exchange from a YAML cassette, in wire order.
+///
+/// Header names are lowercased and duplicates are preserved; query parameter
+/// names keep their recorded case. Absent bodies are empty strings and base64
+/// bodies remain encoded.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecordedExchange {
+    /// HTTP method of the recorded request.
+    pub method: String,
+    /// Request path without query string.
+    pub path: String,
+    /// Request query parameters in wire order.
+    pub query: Vec<(String, String)>,
+    /// Request headers in wire order with lowercased names.
+    pub request_headers: Vec<(String, String)>,
+    /// Recorded request body, or empty when absent. Base64 bodies remain encoded.
+    pub request_body: String,
+    /// HTTP status code of the recorded response.
+    pub status: u16,
+    /// Response headers in wire order with lowercased names.
+    pub response_headers: Vec<(String, String)>,
+    /// Recorded response body, or empty when absent. Base64 bodies remain encoded.
+    pub response_body: String,
+}
+
+/// Read every recorded exchange of a scenario's YAML cassette in wire order.
+///
+/// Panics naming the fixture path if the cassette cannot be read or parsed.
 #[allow(clippy::panic)]
-fn cassette_interactions(
+pub fn recorded_exchanges(
     cassette_root: &Path,
     provider: &str,
     scenario: &str,
-) -> impl Iterator<Item = CassetteInteraction> {
+) -> Vec<RecordedExchange> {
     let path = cassette_path(cassette_root, provider, scenario);
     let contents = fs::read_to_string(&path).unwrap_or_else(|error| {
         panic!(
@@ -2254,167 +2271,29 @@ fn cassette_interactions(
             path.display()
         )
     });
-
-    parse_cassette_interactions(&path, &contents).into_iter()
-}
-
-/// Project pairs in wire order, normalizing header names but not query keys.
-fn pairs(values: Vec<NameValue>, headers: bool) -> Vec<(String, String)> {
-    values
+    let pairs = |values: Vec<NameValue>, lowercase: bool| {
+        values
+            .into_iter()
+            .map(|mut pair| {
+                if lowercase {
+                    pair.name.make_ascii_lowercase();
+                }
+                (pair.name, pair.value)
+            })
+            .collect()
+    };
+    parse_cassette_interactions(&path, &contents)
         .into_iter()
-        .map(|mut pair| {
-            if headers {
-                pair.name.make_ascii_lowercase();
-            }
-            (pair.name, pair.value)
+        .map(|CassetteInteraction { when, then }| RecordedExchange {
+            method: when.method,
+            path: when.path,
+            query: pairs(when.query_param, false),
+            request_headers: pairs(when.header, true),
+            request_body: when.body.unwrap_or_default(),
+            status: then.status,
+            response_headers: pairs(then.header, true),
+            response_body: then.body.unwrap_or_default(),
         })
-        .collect()
-}
-
-/// Return recorded request and response body strings in wire order, using empty
-/// strings for absent bodies. Base64 bodies remain encoded.
-/// Panics if the fixture cannot be read or parsed.
-pub fn recorded_interaction_bodies(
-    cassette_root: &Path,
-    provider: &str,
-    scenario: &str,
-) -> Vec<(String, String)> {
-    cassette_interactions(cassette_root, provider, scenario)
-        .map(CassetteInteraction::into_bodies)
-        .collect()
-}
-
-/// Return recorded request and response bodies parsed as JSON in wire order.
-/// Panics if the fixture or a body cannot be parsed.
-pub fn recorded_json_turns(
-    cassette_root: &Path,
-    provider: &str,
-    scenario: &str,
-) -> Vec<(Value, Value)> {
-    cassette_interactions(cassette_root, provider, scenario)
-        .map(CassetteInteraction::into_bodies)
-        .map(|(request, response)| {
-            (
-                json_body(&request, provider, scenario, "request"),
-                json_body(&response, provider, scenario, "response"),
-            )
-        })
-        .collect()
-}
-
-/// The first recorded request and response bodies, as
-/// [`recorded_interaction_bodies`] reads them.
-#[allow(clippy::panic)]
-fn first_bodies(cassette_root: &Path, provider: &str, scenario: &str) -> (String, String) {
-    cassette_interactions(cassette_root, provider, scenario)
-        .map(CassetteInteraction::into_bodies)
-        .next()
-        .unwrap_or_else(|| panic!("cassette {provider}/{scenario} should contain an interaction"))
-}
-
-/// `body`, the recorded `what` of `provider/scenario`, as JSON.
-#[allow(clippy::panic)]
-fn json_body(body: &str, provider: &str, scenario: &str, what: &str) -> Value {
-    serde_json::from_str(body).unwrap_or_else(|error| {
-        panic!("cassette {provider}/{scenario} {what} should be JSON: {error}")
-    })
-}
-
-/// Return a single recorded request and response as JSON.
-/// Panics if the fixture is unreadable, has invalid JSON, or has other than one turn.
-pub fn recorded_json_turn(cassette_root: &Path, provider: &str, scenario: &str) -> (Value, Value) {
-    let mut turns = recorded_json_turns(cassette_root, provider, scenario);
-    assert_eq!(
-        turns.len(),
-        1,
-        "cassette {provider}/{scenario} should hold a single completion turn"
-    );
-    turns.remove(0)
-}
-
-/// Return the first recorded request body as JSON.
-/// Panics for an unreadable, malformed, or empty fixture or invalid JSON body.
-pub fn recorded_json_request(cassette_root: &Path, provider: &str, scenario: &str) -> Value {
-    let (request, _) = first_bodies(cassette_root, provider, scenario);
-    json_body(&request, provider, scenario, "request")
-}
-
-/// Return the first recorded response body as JSON.
-/// Panics for an unreadable, malformed, or empty fixture or invalid JSON body.
-pub fn recorded_json_response(cassette_root: &Path, provider: &str, scenario: &str) -> Value {
-    let (_, response) = first_bodies(cassette_root, provider, scenario);
-    json_body(&response, provider, scenario, "response")
-}
-
-/// Return recorded request headers in wire order with lowercased names,
-/// preserving duplicates. Panics if the fixture cannot be read or parsed.
-pub fn recorded_request_header_pairs(
-    cassette_root: &Path,
-    provider: &str,
-    scenario: &str,
-) -> Vec<Vec<(String, String)>> {
-    cassette_interactions(cassette_root, provider, scenario)
-        .map(|interaction| pairs(interaction.when.header, true))
-        .collect()
-}
-
-/// Return recorded response headers in wire order with lowercased names,
-/// preserving duplicates. Panics if the fixture cannot be read or parsed.
-pub fn recorded_response_header_pairs(
-    cassette_root: &Path,
-    provider: &str,
-    scenario: &str,
-) -> Vec<Vec<(String, String)>> {
-    cassette_interactions(cassette_root, provider, scenario)
-        .map(|interaction| pairs(interaction.then.header, true))
-        .collect()
-}
-
-/// Return each recorded request's query parameters in wire order.
-/// Panics if the fixture cannot be read or parsed.
-pub fn recorded_request_query_pairs(
-    cassette_root: &Path,
-    provider: &str,
-    scenario: &str,
-) -> Vec<Vec<(String, String)>> {
-    cassette_interactions(cassette_root, provider, scenario)
-        .map(|interaction| pairs(interaction.when.query_param, false))
-        .collect()
-}
-
-/// Return recorded request paths in wire order.
-/// Panics if the fixture cannot be read or parsed.
-pub fn recorded_request_paths(cassette_root: &Path, provider: &str, scenario: &str) -> Vec<String> {
-    cassette_interactions(cassette_root, provider, scenario)
-        .map(|interaction| interaction.when.path)
-        .collect()
-}
-
-/// Return recorded `(status, body)` pairs in wire order, using an empty string
-/// for absent bodies. Panics if the fixture cannot be read or parsed.
-pub fn recorded_statuses_and_bodies(
-    cassette_root: &Path,
-    provider: &str,
-    scenario: &str,
-) -> Vec<(u16, String)> {
-    cassette_interactions(cassette_root, provider, scenario)
-        .map(|CassetteInteraction { then, .. }| (then.status, then.body.unwrap_or_default()))
-        .collect()
-}
-
-/// Return JSON `data:` frames from the first recorded response, excluding `[DONE]`.
-/// Panics for an unreadable, malformed, or empty fixture or invalid JSON frame.
-pub fn recorded_sse_json_frames(
-    cassette_root: &Path,
-    provider: &str,
-    scenario: &str,
-) -> Vec<Value> {
-    let (_, response) = first_bodies(cassette_root, provider, scenario);
-    let frames = http_client::framing::Framing::Sse.split(response.as_bytes());
-    let payloads = frames.iter().map(|frame| frame.as_str());
-    payloads
-        .filter(|payload| payload != "[DONE]")
-        .map(|payload| json_body(&payload, provider, scenario, "SSE frame"))
         .collect()
 }
 

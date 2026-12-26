@@ -3,6 +3,14 @@ use std::convert::Infallible;
 use rig::tool::{Tool, ToolContext, ToolEmbedding};
 use serde::{Deserialize, Serialize};
 
+// Keep the public store paths covered even for stores with no service suite.
+#[cfg(feature = "all_root")]
+pub use rig::{
+    helixdb::HelixDBVectorStore, milvus::MilvusVectorStore, mongodb::MongoDbVectorIndex,
+    neo4j::Neo4jClient, qdrant::QdrantVectorStore, s3vectors::S3VectorsVectorStore,
+    scylladb::ScyllaDbVectorStore, vectorize::VectorizeVectorStore,
+};
+
 #[derive(Deserialize)]
 struct Arguments {
     value: String,

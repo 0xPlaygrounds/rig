@@ -36,7 +36,7 @@ use crate::wire::{
 };
 
 /// Generating an assistant turn, unary or streamed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Completion;
 
 impl Operation for Completion {

@@ -11,7 +11,7 @@
 use crate::error::EncodeError;
 use crate::model::{ModelInfo, ModelList};
 use crate::operation::ModelListing;
-use crate::wire::{Body, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire};
+use crate::wire::{Body, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Reader, Wire};
 use serde::{Deserialize, Serialize};
 
 use super::{OllamaConfig, PROVIDER_NAME};
@@ -46,7 +46,7 @@ pub struct Models {
 }
 
 impl Wire for Models {
-    crate::wire::unreassembled!(ModelListing, document: ListModelsResponse);
+    crate::wire::http_wire!(ModelListing);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME)
@@ -62,15 +62,15 @@ impl Wire for Models {
 
     /// Decodes `GET /api/tags`. The daemon answers with every installed model at
     /// once, so there is no cursor to follow.
-    fn decoder(&self) -> Self::Decoder {
-        DocumentDecoder::new(
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(DocumentDecoder::new(
             |body| crate::providers::internal::wire::classify_marker_keyed_frame(body, &["models"]),
-            |reply| {
+            |reply: ListModelsResponse| {
                 Ok(ModelList::new(
                     reply.models.into_iter().map(ModelInfo::from).collect(),
                 ))
             },
-        )
+        ))
     }
 }
 

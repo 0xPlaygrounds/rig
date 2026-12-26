@@ -11,7 +11,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use serde::Deserialize;
 use serde_json::Value;
 
 /// A failed attempt on a paid wire costs at least this much.
@@ -48,26 +47,6 @@ pub(crate) fn is_image_call(path: &str) -> bool {
     path.contains("/images/")
         || path.contains("/image/generate")
         || (path.contains(":generateContent") && path.contains("image"))
-}
-
-#[derive(Deserialize)]
-struct Interaction {
-    when: Request,
-    then: Response,
-}
-
-#[derive(Deserialize)]
-struct Request {
-    #[serde(default)]
-    path: String,
-    #[serde(default)]
-    body: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct Response {
-    #[serde(default)]
-    body: Option<String>,
 }
 
 /// Input and output tokens a reply reports, from the last frame that
@@ -144,10 +123,8 @@ pub(crate) fn usage(body: &str) -> Option<(u64, u64)> {
 
 /// What recording `contents` (a cassette) cost on `provider`, and how many of
 /// its replies reported no usage.
-pub(crate) fn cassette_cost(provider: &str, contents: &str) -> (f64, usize) {
-    let interactions: Vec<Interaction> = serde_yaml::Deserializer::from_str(contents)
-        .filter_map(|document| Interaction::deserialize(document).ok())
-        .collect();
+fn cassette_cost(provider: &str, contents: &str) -> std::io::Result<(f64, usize)> {
+    let interactions = super::shapes::interactions(contents)?;
     let (input_price, output_price) = prices(provider);
     let (mut input, mut output, mut images, mut unknown) = (0_u64, 0_u64, 0_u64, 0_usize);
     for interaction in &interactions {
@@ -183,12 +160,12 @@ pub(crate) fn cassette_cost(provider: &str, contents: &str) -> (f64, usize) {
         } else {
             images as f64 * IMAGE_PRICE
         };
-    (cost, unknown)
+    Ok((cost, unknown))
 }
 
 /// Spend per provider from the ledger text, pricing each attempt's fixtures
-/// from `fixture_root`.
-pub(crate) fn spend(ledger: &str, fixture_root: &Path) -> (BTreeMap<String, f64>, usize) {
+/// from `fixture_root`. Sidecars and removed fixtures add nothing to the attempt.
+fn spend(ledger: &str, fixture_root: &Path) -> std::io::Result<(BTreeMap<String, f64>, usize)> {
     // One entry per attempt: its result row, or its `started` row alone.
     let mut attempts: Vec<((String, String), [String; 3])> = Vec::new();
     for line in ledger.lines().skip(1) {
@@ -220,19 +197,31 @@ pub(crate) fn spend(ledger: &str, fixture_root: &Path) -> (BTreeMap<String, f64>
     for (_, [provider, fixtures, exit]) in &attempts {
         let provider = provider.as_str();
         let mut cost = 0.0;
-        for fixture in fixtures.split(';').filter(|fixture| !fixture.is_empty()) {
-            if let Ok(contents) = std::fs::read_to_string(fixture_root.join(fixture)) {
-                let (fixture_cost, unknown) = cassette_cost(provider, &contents);
-                cost += fixture_cost;
-                unknown_total += unknown;
-            }
+        for fixture in fixtures
+            .split(';')
+            .filter(|fixture| fixture.ends_with(".yaml"))
+        {
+            let path = fixture_root.join(fixture);
+            let contents = match std::fs::read_to_string(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    continue;
+                }
+                result => result,
+            };
+            let (fixture_cost, unknown) = contents
+                .and_then(|text| cassette_cost(provider, &text))
+                .map_err(|error| {
+                    std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+                })?;
+            cost += fixture_cost;
+            unknown_total += unknown;
         }
         if exit != "0" && !LOCAL.contains(&provider) {
             cost = cost.max(FAILED_ATTEMPT_FLOOR);
         }
         *per_provider.entry(provider.to_owned()).or_default() += cost;
     }
-    (per_provider, unknown_total)
+    Ok((per_provider, unknown_total))
 }
 
 /// A dollar amount given to `flag`.
@@ -260,7 +249,8 @@ pub(crate) fn run(root: &Path, args: &[String]) -> Result<(), String> {
     let (per_provider, unknown) = spend(
         &ledger,
         &root.join("crates/rig-cassette/fixtures/cassettes"),
-    );
+    )
+    .map_err(|error| error.to_string())?;
     let total: f64 = per_provider.values().sum();
     for (provider, cost) in &per_provider {
         println!("{provider}\t${cost:.4}");

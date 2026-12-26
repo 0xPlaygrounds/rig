@@ -8,7 +8,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
-use rig_core::effect::{EffectId, EffectKind, EffectRecord, EffectRow, HandlerDescriptor};
+use rig_core::effect::{
+    EffectFamily, EffectId, EffectKind, EffectRecord, HandlerDescriptor, HandlerKey,
+};
 use rig_core::error::{ErrorKind, ErrorReport};
 use rig_core::json_utils::to_canonical_string;
 use serde::{Deserialize, Serialize};
@@ -38,7 +40,7 @@ pub struct LogHeader {
     pub handlers: Vec<HandlerDescriptor>,
     /// The effect signature: which keys the run performed effects on, and
     /// of which family, derived from the trace.
-    pub signature: EffectRow,
+    pub signature: BTreeMap<HandlerKey, EffectFamily>,
     /// Ordered hook type names, with nested stacks flattened.
     /// Replay requires the same stack because hooks execute again.
     pub hooks: Vec<String>,
@@ -47,7 +49,7 @@ pub struct LogHeader {
     /// family it needs. A replay checks this row against
     /// what the log's handlers serve, not only against what happened to be
     /// dispatched.
-    pub required: EffectRow,
+    pub required: BTreeMap<HandlerKey, EffectFamily>,
     /// Required effects and policy hashes per `EffectRecord::scope`, for a
     /// log several programs write into. A single agent's log uses
     /// `run_spec` and `required` instead, and has no `programs` field.
@@ -61,7 +63,7 @@ pub struct LogHeader {
 #[serde(deny_unknown_fields)]
 pub struct ProgramIdentity {
     /// Every key the program could dispatch to, with the family it needs.
-    pub required: EffectRow,
+    pub required: BTreeMap<HandlerKey, EffectFamily>,
     /// [`stable_hash`] of the program's policy. Replay never compares it:
     /// the host compares it with its program's own before it replays.
     pub policy: u64,
@@ -96,7 +98,7 @@ impl LogHeader {
     /// is named.
     pub fn sign(&mut self, record: &EffectRecord) {
         let family = record.kind.family();
-        self.signature.insert_if_absent(record.key.clone(), family);
+        self.signature.entry(record.key.clone()).or_insert(family);
     }
 }
 

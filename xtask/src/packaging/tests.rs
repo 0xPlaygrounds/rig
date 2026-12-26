@@ -140,3 +140,64 @@ fn the_workspace_has_one_rig_binary_in_the_root_package() {
         Vec::<String>::new()
     );
 }
+
+#[test]
+fn a_bundle_rejects_unused_drivers_unconditional_drivers_and_sibling_features() {
+    let manifest = crate::workspace_root().join("plugins/rig-plugins/Cargo.toml");
+    let check = |optional: bool, edges: &[&str]| {
+        let metadata = json!({"packages": [{
+            "name": "rig-plugins",
+            "manifest_path": manifest,
+            "dependencies": [
+                {"name": "rig-tui", "optional": optional, "target": "cfg(unix)"},
+                {"name": "rig-tui", "kind": "dev", "optional": false}
+            ],
+            "features": {"fold": if optional { vec!["dep:rig-tui"] } else { vec![] }, "watch": edges}
+        }]});
+        super::features_name_their_own_dependencies(&super::packages(&metadata)?)
+    };
+    assert_eq!(check(true, &[]), Ok(vec![]));
+    assert_eq!(
+        check(true, &["dep:rig-tui"]),
+        Ok(vec![
+            "rig-plugins/watch: module does not use `dep:rig-tui`".into()
+        ])
+    );
+    assert_eq!(
+        check(false, &[]),
+        Ok(vec!["rig-plugins: `rig-tui` must be optional".into()])
+    );
+    assert_eq!(
+        check(true, &["fold"]),
+        Ok(vec!["rig-plugins/watch: module does not use `fold`".into()])
+    );
+}
+
+#[test]
+fn module_dependencies_need_a_crate_path_or_derive() {
+    let sources = ["// settings.toml uses url::Url
+let url = http_url::parse(x);"
+        .to_owned()];
+    assert!(!super::uses(&sources, "url"));
+    assert!(!super::uses(&sources, "toml"));
+    assert!(super::uses(&sources, "http-url"));
+    assert!(super::uses(&["#[derive(Resource)]".to_owned()], "bevy_ecs"));
+}
+
+#[test]
+fn the_holder_must_not_require_viewer_dependencies() {
+    let manifest = crate::workspace_root().join("plugins/rig-workspaces/Cargo.toml");
+    let metadata = json!({"packages": [{
+        "name": "rig-workspaces", "manifest_path": manifest,
+        "features": {"default": ["plugin"], "plugin": ["dep:rig-tui"]},
+        "dependencies": [{"name": "libc", "optional": false}, {"name": "rig-harness", "optional": false}]
+    }]});
+    let failures = super::packages(&metadata)
+        .and_then(|packages| super::features_name_their_own_dependencies(&packages));
+    assert_eq!(
+        failures,
+        Ok(vec![
+            "rig-workspaces: `rig-harness` must be optional".into()
+        ])
+    );
+}

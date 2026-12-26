@@ -304,7 +304,7 @@ mod no_silent_drop {
     }
 
     /// Bedrock Converse builds an SDK request, not request bytes, so only
-    /// its required `ReplayTarget::map_options` and the driver's `prepare`
+    /// its required `ReplayTarget::map_option` and the driver's `prepare`
     /// stand between a set option and a silent drop. `prepare` refuses the
     /// option before the wire's `encode` runs.
     #[test]
@@ -340,8 +340,7 @@ mod option_matrix {
     //! A golden of the option mapping table: each option set alone on each wire gives
     //! exactly the body delta or the refusal its cell names. `omit` passes
     //! only where the cell says "omit", because any other cell expects a
-    //! change or an error; a wire that answers `Mapping::Nothing` for a set
-    //! option fails with a non-`UnsupportedOption` error.
+    //! change or an error.
     //!
     //! Encode-only. The rows cover every completion wire and dialect in
     //! rig-core and Bedrock, `InteractionResume` included; Vertex AI, gRPC

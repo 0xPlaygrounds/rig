@@ -60,8 +60,9 @@ serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 ```
 
 Cargo unifies features across dependencies. `rig-cassette` with `traffic`
-(and therefore `rig-traffic`) still enables both features.
-`rig-mcp-client` and `rig-mongodb` through BSON still enable `preserve_order`. These are
+(and therefore the `traffic` feature of `rig-plugins`) still enables both features.
+`rig-mcp-client` and the `mongodb` feature of `rig-stores` (through BSON)
+still enable `preserve_order`. These are
 application-level serde_json choices; Rig has no forwarding feature.
 
 Native calls with float arguments store a projection baseline beside their
@@ -156,10 +157,8 @@ and call `store.index(query_model)`.
 Backends that can share a query between full and ID-only searches can implement
 `ProjectedIndex`. Select fields with `SearchProjection::WITH_DOCUMENT` and pass
 the document decoder to `SearchProjection::project`. ID searches skip it.
-When wire rows differ, match `SearchProjection::COLUMNS` to select the row
-and return the corresponding result vector without copying it. Implement
-`VectorStoreIndex` directly if decoded documents must survive across awaits.
-`ProjectedIndex` accepts even non-`Send` documents on native targets.
+Implement `VectorStoreIndex` directly if decoded documents must survive across
+awaits. `ProjectedIndex` accepts even non-`Send` documents on native targets.
 
 Pass `VectorSearchRequest::new("guide", 5)` to `top_n` or `top_n_ids`.
 For several queries with the same filter, keep a
@@ -167,23 +166,25 @@ For several queries with the same filter, keep a
 call `template.clone().with_query(text)`. The index accepts only requests
 with both the query and sample count supplied.
 
-Vector stores are available as separate companion-crates and as feature-gated modules on the root `rig` facade:
+Vector stores are available as feature-gated modules on the root `rig` facade.
+With `rig-core`, use the companion crates directly. For `rig-stores`, select
+the feature with the same name as the module, for example `qdrant`:
 
-```toml
-rig = { version = "0.47.0", features = ["lancedb", "fastembed"] }
+```sh
+cargo add rig-stores --features qdrant
 ```
 
-- MongoDB: [`rig-mongodb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-mongodb)
+- MongoDB: [`rig_stores::mongodb`](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-stores/docs/mongodb.md)
 - LanceDB: [`rig-lancedb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-lancedb)
-- Neo4j: [`rig-neo4j`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-neo4j)
-- Qdrant: [`rig-qdrant`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-qdrant)
+- Neo4j: [`rig_stores::neo4j`](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-stores/docs/neo4j.md)
+- Qdrant: [`rig_stores::qdrant`](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-stores/docs/qdrant.md)
 - SQLite: [`rig-sqlite`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-sqlite)
 - SurrealDB: [`rig-surrealdb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-surrealdb)
-- Milvus: [`rig-milvus`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-milvus)
-- ScyllaDB: [`rig-scylladb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-scylladb)
-- AWS S3Vectors: [`rig-s3vectors`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-s3vectors)
-- HelixDB: [`rig-helixdb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-helixdb)
-- Cloudflare Vectorize: [`rig-vectorize`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-vectorize)
+- Milvus: [`rig_stores::milvus`](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-stores/docs/milvus.md)
+- ScyllaDB: [`rig_stores::scylladb`](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-stores/docs/scylladb.md)
+- AWS S3Vectors: [`rig_stores::s3vectors`](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-stores/docs/s3vectors.md)
+- HelixDB: [`rig_stores::helixdb`](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-stores/docs/helixdb.md)
+- Cloudflare Vectorize: [`rig_stores::vectorize`](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-stores/docs/vectorize.md)
 
 The following providers are available as separate companion-crates:
 
@@ -235,9 +236,9 @@ A crate outside Rig adds an operation and serves it with its own wire and
 decoder over HTTP, or with `driver::Local` and a transport of its own for an
 in-process runtime.
 
-Each wire encodes requests without transport access and creates a fresh decoder
-for each reply. The decoder names its classified event type, and the wire's
-reassembler consumes that same type. Buffered and streaming replies use the
+Each wire encodes requests without transport access and creates a fresh `Reader`
+for each reply: its decoder, and the document that decoder's classified events
+rebuild. Buffered and streaming replies use the
 same classifier and event mapping. A buffered response with a distinct shape
 is another classified event, not a separate normalization path. The driver owns framing and asynchronous I/O;
 decoders can be exercised directly with frames without opening a connection.
@@ -378,7 +379,7 @@ text, cuts, tool results, and close via
 `LinkSession::media` / `LinkSession::control`) and reads `LiveEvent` (what was
 heard and said, a reply's audio as `AudioChunk`s placed in their reply, tool
 calls, command receipts, how each reply ended, the provider's errors). Each
-provider is one machine that, on a wire with audio in its events, implements `Voice`:
+provider is one `LiveMachine` (`LiveMachine<Link = LiveSocket>` for event-carried audio):
 `providers::openai::realtime::Realtime`, `providers::openai::gpt_live::GptLive`
 and `providers::gemini::live::GeminiLive`. A `LinkSession` runs a machine on a
 link; `link::socket::Sockets` opens one over a WebSocket backend, and the

@@ -493,7 +493,7 @@ fn name_refuses_the_name_of_a_session_another_rig_runs_unsaved() {
     let home = home("unique-unsaved-name");
     let (other, dir) = need_ok!(home.new_session());
     assert!(dir.set_name(Some("alpha")).is_ok());
-    let held = dir.hold().ok().flatten();
+    let held = dir.hold_existing().ok().flatten();
     assert!(held.is_some(), "the other rig runs it");
     let (mut app, agent) = need!(running_agent(&home, "1-1"));
     run_cmd(&mut app, agent, "name alpha");

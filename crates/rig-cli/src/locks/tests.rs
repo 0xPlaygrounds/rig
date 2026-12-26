@@ -13,17 +13,12 @@ use rig_harness_protocol::SessionId;
 #[test]
 fn the_sweep_removes_the_unsaved_sessions_of_gone_launchers() {
     let home = TempHome::new("rig-sweep", "unsaved");
-    let session = || -> Result<(SessionId, File), Box<dyn Error>> {
-        let (id, _) = home.new_session()?;
-        let lock = home.session(&id).hold()?.ok_or("held elsewhere")?;
-        Ok((id, lock))
-    };
-    let (killed, lock) = need_ok!(session());
+    let (killed, lock) = need_ok!(home.claim_new_session());
     drop(lock);
-    let (saved, lock) = need_ok!(session());
+    let (saved, lock) = need_ok!(home.claim_new_session());
     need_ok!(home.session(&saved).mark_saved());
     drop(lock);
-    let (running, _held) = need_ok!(session());
+    let (running, _held) = need_ok!(home.claim_new_session());
     let (forking, _) = need_ok!(home.new_session());
     sweep(&home);
     assert_eq!(
@@ -111,10 +106,8 @@ fn the_sweep_goes_on_past_a_run_directory_it_cannot_remove() {
     let locked = stuck.path().join("locked");
     need_ok!(fs::create_dir_all(&locked));
     need_ok!(fs::write(locked.join("file"), "x"));
-    let (killed, _) = need_ok!(home.new_session());
-    drop(crate::test_support::need!(need_ok!(
-        home.session(&killed).hold()
-    )));
+    let (killed, lock) = need_ok!(home.claim_new_session());
+    drop(lock);
     need_ok!(std::fs::set_permissions(
         &locked,
         std::fs::Permissions::from_mode(0o555)
@@ -139,9 +132,9 @@ fn the_sweep_goes_on_past_a_run_directory_it_cannot_remove() {
 #[test]
 fn the_sweep_holds_a_sessions_lock_and_never_makes_one() {
     let home = TempHome::new("rig-sweep", "locked");
-    let (killed, _, lock) = need_ok!(home.claim_new_session());
+    let (killed, lock) = need_ok!(home.claim_new_session());
     drop(lock);
-    let (running, _, _held) = need_ok!(home.claim_new_session());
+    let (running, _held) = need_ok!(home.claim_new_session());
     let (writing, written) = need_ok!(home.new_session());
     need_ok!(fs::write(written.path().join("part"), "x"));
     let detached = SessionId::generate();

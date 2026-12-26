@@ -30,12 +30,12 @@ struct Target {
 }
 
 impl ReplayTarget for Target {
-    fn map_options(
+    fn map_option(
         &self,
         _request: &crate::completion::CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        crate::test_utils::refuse_options(fields)
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        crate::test_utils::refuse_options(option)
     }
 
     fn api(&self) -> Api {
@@ -167,12 +167,12 @@ fn another_model_replays_canonical_fields_only() {
 struct ReadsReasoning;
 
 impl ReplayTarget for ReadsReasoning {
-    fn map_options(
+    fn map_option(
         &self,
         _request: &crate::completion::CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        crate::test_utils::refuse_options(fields)
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        crate::test_utils::refuse_options(option)
     }
 
     fn api(&self) -> Api {
@@ -221,12 +221,12 @@ fn foreign_reasoning_stays_reasoning_only_when_asked_and_read() {
 struct InlineOnly;
 
 impl ReplayTarget for InlineOnly {
-    fn map_options(
+    fn map_option(
         &self,
         _request: &crate::completion::CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        crate::test_utils::refuse_options(fields)
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        crate::test_utils::refuse_options(option)
     }
 
     fn api(&self) -> Api {
@@ -411,12 +411,12 @@ struct Narrow {
 }
 
 impl ReplayTarget for Narrow {
-    fn map_options(
+    fn map_option(
         &self,
         _request: &crate::completion::CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        crate::test_utils::refuse_options(fields)
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        crate::test_utils::refuse_options(option)
     }
 
     fn api(&self) -> Api {
@@ -632,12 +632,12 @@ fn a_store_that_reorders_keys_keeps_the_native() {
 struct Slotted;
 
 impl ReplayTarget for Slotted {
-    fn map_options(
+    fn map_option(
         &self,
         _request: &crate::completion::CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        crate::test_utils::refuse_options(fields)
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        crate::test_utils::refuse_options(option)
     }
 
     fn api(&self) -> Api {
@@ -753,12 +753,12 @@ fn results_split_by_a_system_message_answer_their_calls() {
 struct Paired;
 
 impl ReplayTarget for Paired {
-    fn map_options(
+    fn map_option(
         &self,
         _request: &crate::completion::CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        crate::test_utils::refuse_options(fields)
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        crate::test_utils::refuse_options(option)
     }
 
     fn api(&self) -> Api {
@@ -865,12 +865,12 @@ fn a_hosted_use_pairs_with_its_result_in_a_later_turn() {
 struct UserFirst;
 
 impl ReplayTarget for UserFirst {
-    fn map_options(
+    fn map_option(
         &self,
         _request: &crate::completion::CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        crate::test_utils::refuse_options(fields)
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        crate::test_utils::refuse_options(option)
     }
 
     fn api(&self) -> Api {
@@ -948,12 +948,12 @@ fn the_context_is_the_same_before_and_after_adapt() {
 struct LeadingSystemOnly;
 
 impl ReplayTarget for LeadingSystemOnly {
-    fn map_options(
+    fn map_option(
         &self,
         _request: &crate::completion::CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        crate::test_utils::refuse_options(fields)
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        crate::test_utils::refuse_options(option)
     }
 
     fn api(&self) -> Api {
@@ -1266,12 +1266,12 @@ fn an_assistant_image_is_typed_or_becomes_a_placeholder() {
 struct Alternating;
 
 impl ReplayTarget for Alternating {
-    fn map_options(
+    fn map_option(
         &self,
         _request: &crate::completion::CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        crate::test_utils::refuse_options(fields)
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        crate::test_utils::refuse_options(option)
     }
 
     fn api(&self) -> Api {

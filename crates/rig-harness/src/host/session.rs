@@ -24,7 +24,7 @@ use bevy_log::tracing_subscriber::{Registry, fmt};
 use bevy_log::{BoxedFmtLayer, BoxedLayer, error, warn};
 use bevy_reflect::Reflect;
 use crossbeam_channel::{Receiver, Sender};
-use rig_harness_protocol::{Home, SessionDir, SessionId, StartReason};
+use rig_harness_protocol::{Home, SessionDir, SessionId, SessionLock, StartReason};
 
 use rig_core::completion::Message;
 use rig_core::conversation::Author;
@@ -528,7 +528,7 @@ fn relist(stores: &StoreOpener, store: &dyn Store, session: &Session) {
 /// delete of it:
 /// refused for the running session (`running`), a session that is not
 /// there and one another rig runs.
-fn hold_stopped(running: &SessionDir, dir: &SessionDir) -> Result<File, String> {
+fn hold_stopped(running: &SessionDir, dir: &SessionDir) -> Result<SessionLock, String> {
     if dir.path() == running.path() {
         return Err("it is this session".to_owned());
     }
@@ -655,10 +655,10 @@ fn delete_session(
     let home = RigHome::resolve(home.as_deref());
     let session = home.session(&delete.0);
     let done = hold_stopped(&paths, &session).and_then(|lock| {
-        session
+        lock.dir()
             .mark_deleting()
             .map_err(|failure| failure.to_string())?;
-        finish_delete(&session, lock, &stores).map_err(|failure| failure.to_string())
+        finish_delete(lock, &stores).map_err(|failure| failure.to_string())
     });
     match done {
         Ok(()) => {
@@ -673,23 +673,19 @@ fn delete_session(
     }
 }
 
-/// Removes `session`, marked deleting while its launcher
-/// lock is held: destroys everything its store holds, then removes its
-/// directory as [`SessionDir::remove_locked`] does, detached to a private
+/// Removes the session `lock` holds, marked deleting while it is
+/// held: destroys everything its store holds, then removes its
+/// directory as [`SessionLock::remove`] does, detached to a private
 /// trash path while still locked. Running it again after a crash
 /// finishes it. A session in the layout before `rig-session/2` has nothing
 /// outside it.
-fn finish_delete(
-    session: &SessionDir,
-    lock: File,
-    stores: &StoreOpener,
-) -> Result<(), SessionError> {
-    match stores.open(session) {
+fn finish_delete(lock: SessionLock, stores: &StoreOpener) -> Result<(), SessionError> {
+    match stores.open(lock.dir()) {
         Ok(store) => store.destroy()?,
         Err(SessionError::OldLayout) => {}
         Err(failure) => return Err(failure),
     }
-    session.remove_locked(lock)?;
+    lock.remove()?;
     Ok(())
 }
 
@@ -713,7 +709,7 @@ fn recover_delete(
         // Another rig may have finished the delete before we acquired the lock.
         && session.is_deleting()
     {
-        finish_delete(session, lock, stores)?;
+        finish_delete(lock, stores)?;
         return Ok(session.id());
     }
     Ok(None)

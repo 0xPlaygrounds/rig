@@ -28,7 +28,9 @@ use rig_core::audio_generation::{AudioEncoding, AudioGenerationRequest, AudioGen
 use rig_core::driver::{Exchange, Opening, Transport};
 use rig_core::error::{EncodeError, ProviderError};
 use rig_core::operation::AudioGeneration;
-use rig_core::wire::{Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire, WireFrame};
+use rig_core::wire::{
+    Descriptor, DocumentDecoder, Encoded, Framing, Mode, Reader, Wire, WireFrame,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -175,8 +177,6 @@ impl Wire for GoogleTts {
     type Op = AudioGeneration;
     type Payload = Encoded;
     type Frame = WireFrame;
-    type Decoder = DocumentDecoder<AudioGeneration, SynthesizeResponse>;
-    type Reassembler = rig_core::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME).model(self.model.as_deref())
@@ -236,8 +236,8 @@ impl Wire for GoogleTts {
         post_json(uri, &body, Framing::Whole)
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        DocumentDecoder::json(|reply| {
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(DocumentDecoder::json(|reply: SynthesizeResponse| {
             let bytes = BASE64_STANDARD
                 .decode(reply.audio_content.trim())
                 .map_err(|err| {
@@ -251,7 +251,7 @@ impl Wire for GoogleTts {
                 ));
             }
             Ok(AudioGenerationResponse::new(bytes))
-        })
+        }))
     }
 }
 

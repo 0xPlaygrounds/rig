@@ -12,7 +12,9 @@ use crate::error::{EncodeError, ProviderError};
 use crate::operation::{Embedding, ImageEmbedding};
 use crate::providers::internal::wire::classify_reply_or_message_envelope;
 use crate::providers::internal::{credential_header, object};
-use crate::wire::{Body, Capabilities, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire};
+use crate::wire::{
+    Body, Capabilities, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Reader, Wire,
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 
@@ -115,7 +117,7 @@ impl Embeddings {
 }
 
 impl Wire for Embeddings {
-    crate::wire::unreassembled!(Embedding, document: Result<EmbeddingResponse, String>);
+    crate::wire::http_wire!(Embedding);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME)
@@ -133,10 +135,10 @@ impl Wire for Embeddings {
     }
 
     /// The vectors, or the error envelope Cohere can answer a **200** with.
-    fn decoder(&self) -> Self::Decoder {
-        DocumentDecoder::new(
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(DocumentDecoder::new(
             |body| classify_reply_or_message_envelope(body, "embeddings"),
-            |reply| {
+            |reply: Result<EmbeddingResponse, String>| {
                 let reply = reply.map_err(ProviderError::from_provider_body)?;
                 // Cohere's `/v1/embed` reply names no model.
                 Ok(crate::embeddings::EmbeddingResponse {
@@ -145,7 +147,7 @@ impl Wire for Embeddings {
                     ..crate::embeddings::EmbeddingResponse::from_vectors(reply.embeddings)
                 })
             },
-        )
+        ))
     }
 }
 
@@ -160,7 +162,7 @@ pub struct ImageEmbeddings {
 }
 
 impl Wire for ImageEmbeddings {
-    crate::wire::unreassembled!(ImageEmbedding, document: Result<ImageEmbeddingResponse, String>);
+    crate::wire::http_wire!(ImageEmbedding);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME)
@@ -189,10 +191,10 @@ impl Wire for ImageEmbeddings {
     }
 
     /// The vector, or the error envelope Cohere can answer a **200** with.
-    fn decoder(&self) -> Self::Decoder {
-        DocumentDecoder::new(
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(DocumentDecoder::new(
             |body| classify_reply_or_message_envelope(body, "embeddings"),
-            |reply| {
+            |reply: Result<ImageEmbeddingResponse, String>| {
                 let reply = reply.map_err(ProviderError::from_provider_body)?;
                 // Each request carries one image, so any other vector count is invalid.
                 if reply.embeddings.values.len() != 1 {
@@ -209,7 +211,7 @@ impl Wire for ImageEmbeddings {
                     ..crate::embeddings::EmbeddingResponse::from_vectors(reply.embeddings.values)
                 })
             },
-        )
+        ))
     }
 }
 

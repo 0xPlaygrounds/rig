@@ -51,9 +51,9 @@ mod tui;
 
 /// Gives the agent the user talks to the model `--model` names, or no
 /// model when the catalog lists none by that name, else the [`FirstPick`]
-/// when it has none, and adds `/model` and `/effort`, each a picker
+/// when it has none, and adds `/model`, `/effort` and `/cache`, each a picker
 /// without arguments; with the `tui` feature, each agent's status line
-/// shows its model and reasoning setting.
+/// shows its model, reasoning and cache retention settings.
 #[derive(Default)]
 pub struct ModelsPlugin;
 
@@ -68,7 +68,12 @@ impl Plugin for ModelsPlugin {
         .add_command(
             "effort",
             "Pick the reasoning setting, or set it with /effort <level> or /effort <n> tokens",
-            effort,
+            set::<ReasoningSetting>,
+        )
+        .add_command(
+            "cache",
+            "Pick the prompt-cache retention, or set it with /cache <default|off|short|long|duration>",
+            set::<CacheSetting>,
         )
         .init_resource::<TypedChoices>()
         .add_systems(First, choose_invoked_model);
@@ -411,19 +416,17 @@ fn model(
     });
 }
 
-/// `/effort <setting>` sets the agent's reasoning setting, as its model
-/// reads the text ([`ReasoningSupport::parse`]); without arguments, a
+/// `/effort <setting>` or `/cache <setting>` sets the agent's setting `S`, as
+/// its model reads the text ([`ModelSetting::parse`]); without arguments, a
 /// picker lets the user pick one. Refused without a model.
-///
-/// [`ReasoningSupport::parse`]: rig_harness::rig_core::catalog::ReasoningSupport::parse
-fn effort(
+fn set<S: pick::PickSetting>(
     In(args): In<CommandArgs>,
-    agents: Query<&Connection>,
+    agents: Query<(&Connection, Has<SpawnedBy>)>,
     typed: Res<TypedChoices>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
-    let Ok(Connection { spec, .. }) = agents.get(args.agent) else {
+    let Ok((Connection { spec, .. }, subagent)) = agents.get(args.agent) else {
         notices.write(Notice::error(
             args.agent,
             "Pick a model first: /model <vendor/model>.",
@@ -431,17 +434,15 @@ fn effort(
         return;
     };
     if args.args.is_empty() {
-        pick::pick_effort(args.agent, spec, &mut commands);
+        commands.spawn(S::picker(spec, subagent).for_agent(args.agent));
         return;
     }
-    match spec.reasoning.parse(&args.args) {
-        Ok(reasoning) => {
-            commands.trigger(SetReasoning {
-                entity: args.agent,
-                effort: ReasoningSetting(reasoning),
-                kind: typed.0,
-            });
-        }
+    match S::parse(spec, &args.args) {
+        Ok(setting) => commands.trigger(SetSetting {
+            entity: args.agent,
+            setting,
+            kind: typed.0,
+        }),
         Err(why) => {
             let why = format!("{}: {why}.", spec.display_name);
             notices.write(Notice::error(args.agent, why));

@@ -119,7 +119,7 @@ fn clean(text: &str) -> String {
 
 fn refresh(
     open: Single<(Entity, &mut Overview)>,
-    questions: Query<&rig_tui::PickerInput>,
+    editors: Query<&rig_tui::Editor>,
     mut commands: Commands,
     sources: Sources,
     details: Query<(Option<&AgentTitle>, Option<&Activity>), With<Agent>>,
@@ -127,7 +127,7 @@ fn refresh(
 ) {
     let (panel, mut open) = open.into_inner();
     // The answer editor is under this panel, unlike the modal choices above it.
-    if questions.iter().any(rig_tui::PickerInput::in_input) {
+    if editors.iter().any(|editor| editor.answering().is_some()) {
         commands.entity(panel).try_despawn();
         return;
     }

@@ -27,9 +27,6 @@ tokio = { workspace = true, features = ["rt", "net", "process", "sync", "time", 
 # A session's bearer token and directory name.
 uuid = { workspace = true, features = ["v4"] }
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-rig-hidden-desktop-wayland = { path = "../rig-hidden-desktop-wayland" }
-
 [dev-dependencies]
 rig-core = { workspace = true, features = ["test-utils"] }
 rig-harness-test-support = { path = "../../test-support/rig-harness-test-support", default-features = false }

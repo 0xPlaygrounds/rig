@@ -15,7 +15,7 @@ use crate::model::ModelList;
 use crate::wire::{Call, Free, Operation, Wire};
 
 /// Lists provider models, one page per call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ModelListing;
 
 impl Operation for ModelListing {

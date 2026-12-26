@@ -216,12 +216,12 @@ fn detector_marks_drive_live_utterances_and_emit_person_said() {
         fn wait_until(
             &self,
             deadline: Duration,
-        ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        ) -> rig_core::wasm_compat::WasmBoxedFuture<'static, ()> {
             let cell = std::sync::Arc::clone(&self.0);
-            async move {
+            Box::pin(async move {
                 let target = u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX);
                 cell.fetch_max(target, std::sync::atomic::Ordering::SeqCst);
-            }
+            })
         }
     }
     let clock = ManualClock(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)));

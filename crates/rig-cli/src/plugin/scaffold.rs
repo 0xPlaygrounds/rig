@@ -3,7 +3,7 @@
 //! The plugin guide, rig-harness's `PLUGINS.md` (its `plugin_guide` docs),
 //! explains the basics and links a working example of each extension point.
 //! Every name it uses comes from `rig_harness::prelude` or the crate an example
-//! names; the optional `inspect` tool (crate `rig-inspect`) lists the rest.
+//! names; the optional `inspect` tool (`rig-plugins` with `inspect`) lists the rest.
 
 use rig_harness::prelude::*;
 

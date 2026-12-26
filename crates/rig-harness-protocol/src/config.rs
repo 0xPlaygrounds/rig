@@ -156,7 +156,7 @@ picker.";
                 "Summarizing a conversation near the context window, and /compact.";
             on rig_basics::telemetry::usage::UsagePlugin, "rig-basics", "Usage", [], None,
                 "What model calls cost, and /usage.";
-            on rig_traffic::TrafficPlugin, "rig-traffic", "Traffic log", [], None,
+            on rig_plugins::traffic::TrafficPlugin, "rig-plugins", "Traffic log", [], None,
                 "Records nothing until --traffic-log or [traffic] log = true; then provider HTTP \
 in traffic.jsonl.";
             on rig_basics::activity::ActivityPlugin, "rig-basics", "Activity", [], None,
@@ -211,7 +211,7 @@ asks whether to rebuild the agent now or at the next start.";
             on rig_basics::welcome::WelcomePlugin, "rig-basics", "Welcome", [], None,
                 "The welcome at the top of the transcript: rig's mark, its version, the model and \
 the project's directory. Never sent to the model.";
-            off rig_inspect::InspectPlugin, "rig-inspect", "Inspect tool", [], None,
+            off rig_plugins::inspect::InspectPlugin, "rig-plugins", "Inspect tool", [], None,
                 "The inspect tool, with which the agent reads its own running world through Bevy \
 Remote.";
             on rig_basics::print::PrintPlugin, "rig-basics", "Print mode", [], None,
@@ -226,7 +226,7 @@ agent answers -p or what is piped in, and says so when started on a terminal.";
                 "The terminal view in a window of its own: the same screen, keys and plugins. \
 With it, `rig` on a terminal of a graphical desktop opens the window, `rig --window` \
 opens it without a terminal, and `rig --terminal` stays in the terminal. Needs the \
-terminal view; builds the window and GPU stack only when on.";
+terminal view. Either rig-desktop plugin also builds the window and GPU stack.";
             on rig_tui::status::StatusLinePlugin, "rig-tui", "Status line", [], None,
                 "The status line under the input: the model, what the agent is doing, what the \
 session spends. Off, that row stays empty. [status] hide in settings.toml names the \
@@ -242,7 +242,7 @@ mark_nonce_env names the variable holding the shell's mark nonce.";
             on rig_tui::sticky::StickyPromptPlugin, "rig-tui", "Sticky prompt", [], None,
                 "Pins the most recent user message scrolled above the top of the transcript \
 over its top row, and hides it whenever that message is visible on screen.";
-            off rig_fold::FoldPlugin, "rig-fold", "Folded output", [], None,
+            off rig_plugins::fold::FoldPlugin, "rig-plugins", "Folded output", [], None,
                 "Folded tool output in the terminal view: a finished call shows its first and last \
 lines, and Ctrl+O ([fold] key) shows the selected call, or every call, whole. Off, \
 every call is drawn whole.";
@@ -259,7 +259,7 @@ session's effects.jsonl.";
             off rig_basics::telemetry::diagnostics::DiagnosticsPlugin, "rig-basics",
                 "Diagnostics", [], None,
                 "The warnings and errors the agent logs, kept as data for the inspect tool.";
-            off rig_mcp_client::McpPlugin, "rig-mcp-client", "MCP servers", [], None,
+            off rig_mcp_client::mcp::McpPlugin, "rig-mcp-client", "MCP servers", [], None,
                 "MCP servers: those of RIG_HOME/mcp.json and the project's .rig/mcp.json, their \
 tools as <server>__<tool>, and /mcp.";
             // Off: rig trusts a project's MCP servers as it trusts its other files.
@@ -267,15 +267,15 @@ tools as <server>__<tool>, and /mcp.";
                 "MCP approval", [], None,
                 "With McpPlugin on, asks before a server of the project's .rig/mcp.json starts, \
 and again once its entry changes: /mcp approve and /mcp deny.";
-            off rig_acp::AcpPlugin, "rig-acp", "Editor protocol (ACP)", [], None,
+            off rig_mcp_client::acp::AcpPlugin, "rig-mcp-client", "Editor protocol (ACP)", [], None,
                 "ACP: `rig acp` serves the Agent Client Protocol on stdin and stdout, so an editor \
 such as Zed uses rig, each session in a process of its own, with the MCP servers \
 the editor names, and /mcp.";
-            off rig_linear::LinearPlugin, "rig-linear", "Linear agent session", [], None,
+            off rig_workflow::linear::LinearPlugin, "rig-workflow", "Linear agent session", [], None,
                 "Linear: with a token and --linear-issue or --linear-session, shows the run on \
 the issue as an agent session (its plan, notes, tool calls and result), with the \
 report_outcome tool. Without both it sends nothing.";
-            off rig_devlog::DevlogPlugin, "rig-devlog", "Cross-session devlog", [], None,
+            off rig_workflow::devlog::DevlogPlugin, "rig-workflow", "Cross-session devlog", [], None,
                 "Devlog: persists devlog.md and state.json under an out-of-band Git ref \
 (refs/rig/devlog/<ISSUE> by default) with uncommitted WIP commits on sibling -wip refs, \
 restoring them on resume and syncing SessionPlan.";
@@ -285,7 +285,7 @@ restoring them on resume and syncing SessionPlan.";
 and `copilot-cli/*` models answered by the `claude`, `grok`, `agy`, `codex`, `muse` and `copilot` \
 programs with their own sign-ins, each run for inference alone: none of its tools, instructions \
 or memory, and rig's tools over MCP.";
-            off rig_watch::WatchPlugin, "rig-watch", "rig-watch", [], None,
+            off rig_plugins::watch::WatchPlugin, "rig-plugins", "File watches", [], None,
                 "The watch tool and /watch: the agent says which files it waits on (one there, \
 gone, or holding a text) and is woken with a message when one changes, and every few minutes \
 while none does, until it says it is done.";
@@ -294,11 +294,15 @@ while none does, until it says it is done.";
                 "Sessions kept in a SQLite file or a Postgres database, named with --session-db or \
 [db_sessions] in settings.toml (a password only through a secret, PGPASSWORD or ~/.pgpass). \
 Nothing changes until one is named.";
-            off rig_hidden_desktop_wayland::HiddenDesktopWaylandPlugin,
-                "rig-hidden-desktop-wayland", "rig-hidden-desktop-wayland", ["linux"], None,
-                "Hidden Wayland desktop: the desktop and screen tools and /desktop, running GUI \
-apps and disposable Firefox profiles on an isolated headless Wayland compositor (sway) with \
-persistent virtual input, inline PNG screenshots, isolated clipboard, and crash-safe teardown.";
+            off rig_desktop::VirtualDesktopPlugin,
+                "rig-desktop", "Virtual desktop", ["linux"], None,
+                "A virtual desktop for each agent: the virtual_desktop tool, with which it opens \
+and uses GUI programs and browsers apart from your own screen, live beside the terminal in rig \
+--window, and /virtual-desktop, which hides or shows it.";
+            off rig_desktop::ComputerPlugin, "rig-desktop", "Your computer", ["linux"], None,
+                "The user's own computer: the computer tool, with which one agent at a time sees \
+their screen and uses their mouse, keyboard, windows and sign-ins, until they touch the mouse or \
+keyboard. A small fox in the corner shows it.";
         }
     };
 }
@@ -587,21 +591,6 @@ fn is_branch(branch: &str, extras: &[Extra]) -> bool {
     catalog(extras).any(|(krate, plugin, _)| holds(branch, krate, plugin))
 }
 
-/// Plugins of rig's that have a new type path, as (old, new): a settings
-/// file naming the old one is refused naming the new one.
-const RENAMED: &[(&str, &str)] = &[(
-    "rig_basics::sessions::agents::AgentsPlugin",
-    "rig_basics::sessions::forks::ForksPlugin",
-)];
-
-/// The type path that `plugin`, a plugin of rig's in an earlier version,
-/// has now, when it has a new one.
-pub fn renamed(plugin: &str) -> Option<&'static str> {
-    (RENAMED.iter())
-        .find(|(old, _)| *old == plugin)
-        .map(|(_, now)| *now)
-}
-
 /// The plugins the home's settings file `home` turns on, over
 /// [`BUILT_IN`]'s defaults: its `disable`, then its `enable`, then those
 /// its `off` branches hold turned off.
@@ -706,11 +695,6 @@ fn choices<'a>(
             let problem = if is_branch(plugin, &chosen.extra) {
                 format!(
                     "`{plugin}` in `{list}` is a branch, and branches go in [plugins] off: {fix}"
-                )
-            } else if let Some(now) = renamed(plugin) {
-                format!(
-                    "unknown plugin `{plugin}` in `{list}`, now `{now}`: {fix}, then \
-                     `rig plugin {list} {now}` sets the new one"
                 )
             } else if list == "enable" && extra_path(plugin).is_ok() {
                 format!(
@@ -1016,22 +1000,6 @@ pub fn edit<T, E: From<Error>>(
     path: &Path,
     change: impl FnOnce(&mut SettingsFile) -> Result<(bool, T), E>,
 ) -> Result<(bool, T), E> {
-    edit_with_lock(path, true, change)
-}
-
-/// Like [`edit`], but fails immediately if another edit holds the lock.
-pub fn try_edit<T, E: From<Error>>(
-    path: &Path,
-    change: impl FnOnce(&mut SettingsFile) -> Result<(bool, T), E>,
-) -> Result<(bool, T), E> {
-    edit_with_lock(path, false, change)
-}
-
-fn edit_with_lock<T, E: From<Error>>(
-    path: &Path,
-    wait: bool,
-    change: impl FnOnce(&mut SettingsFile) -> Result<(bool, T), E>,
-) -> Result<(bool, T), E> {
     let target = linked(path)?;
     let (directory, name) = match (target.parent(), target.file_name()) {
         (Some(directory), Some(name)) => (directory, name.to_string_lossy()),
@@ -1045,13 +1013,8 @@ fn edit_with_lock<T, E: From<Error>>(
     }
     let lock_path = directory.join(format!(".{name}.lock"));
     let lock = crate::lock_file(&lock_path, true).map_err(Error::io)?;
-    if wait {
-        lock.lock()
-            .map_err(|failure| Error::Io(format!("lock {}: {failure}", lock_path.display())))?;
-    } else {
-        lock.try_lock()
-            .map_err(|failure| Error::Io(format!("lock {}: {failure}", lock_path.display())))?;
-    }
+    lock.lock()
+        .map_err(|failure| Error::Io(format!("lock {}: {failure}", lock_path.display())))?;
     let mut file = SettingsFile::read(&target)?;
     file.path = path.to_path_buf();
     let (changed, value) = change(&mut file)?;

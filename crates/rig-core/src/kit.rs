@@ -29,7 +29,7 @@ use crate::driver::Opened;
 use crate::error::{LinkError, ProviderError};
 use crate::link::{Close, DatagramLink, End, Lane, Link, LinkMode, Outgoing, Protocol, Recv, Sent};
 use crate::session::Clock;
-use crate::wasm_compat::WasmCompatSend;
+use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend};
 
 /// What a memory link is scripted to do, and what it was handed.
 pub struct Script<P: Protocol> {
@@ -406,10 +406,10 @@ impl Clock for Manual {
     }
 
     /// Ready when polled at or after `at`: a test polls again after it moved the clock.
-    fn wait_until(&self, at: Duration) -> impl Future<Output = ()> + WasmCompatSend + 'static {
+    fn wait_until(&self, at: Duration) -> WasmBoxedFuture<'static, ()> {
         let at = Arc::new(at);
         self.held().push(at.clone());
-        Timer(self.clone(), at)
+        Box::pin(Timer(self.clone(), at))
     }
 }
 

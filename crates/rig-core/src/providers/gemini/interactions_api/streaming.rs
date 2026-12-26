@@ -17,7 +17,6 @@ use super::super::take_string;
 use crate::completion::{FinishReason, Usage, token_sum};
 use crate::error::ProviderError;
 use crate::json_utils::Lenient;
-use crate::json_utils::remove_preserving_order;
 use crate::message::{
     DocumentRange, DocumentSourceKind, Image, ImageMediaType, MimeType, Source, SourceLocation,
 };
@@ -76,34 +75,8 @@ impl StreamCursor {
 }
 
 /// A decoded frame, verbatim: the decoder reads the fields it needs.
-pub enum InteractionsEvent {
-    /// One `event_type`-tagged streaming event.
-    Sse(SseEvent),
-    /// The whole interaction resource, as the unary reply delivers it.
-    Whole(Map<String, Value>),
-}
-
-/// A streaming event: its tag, and its other fields verbatim.
 #[derive(Debug)]
-pub struct SseEvent {
-    /// The event's `event_type`.
-    pub event_type: String,
-    /// Every other field.
-    pub fields: Map<String, Value>,
-}
-
-/// Read as one object whose `event_type` is taken out, rather than through
-/// `#[serde(flatten)]`, which buffers every field before building the map.
-impl<'de> serde::Deserialize<'de> for SseEvent {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut fields = Map::deserialize(deserializer)?;
-        match remove_preserving_order(&mut fields, "event_type") {
-            Some(Value::String(event_type)) => Ok(Self { event_type, fields }),
-            Some(_) => Err(serde::de::Error::custom("`event_type` is not a string")),
-            None => Err(serde::de::Error::missing_field("event_type")),
-        }
-    }
-}
+pub struct InteractionsEvent(pub(crate) Value);
 
 /// The Gemini Interactions wire's decoder. Steps decode in step order: a
 /// thought, a call and any other step is one block, and a model output is
@@ -552,44 +525,31 @@ impl Decoder<Completion> for InteractionsDecoder {
     /// its marker keys when it carries no tag. A tagged frame never passes
     /// for a whole resource.
     fn classify(&self, frame: WireFrame) -> WireEvent<InteractionsEvent> {
-        wire::classify_or_untagged(
+        wire::classify_tagged_or_markers_value(
             &frame.as_str(),
             "event_type",
             |tag| KNOWN_EVENT_TYPES.contains(&tag),
-            InteractionsEvent::Sse,
-            |data| {
-                wire::classify_marker_keyed_map(data, INTERACTION_MARKER_KEYS, 0)
-                    .map(InteractionsEvent::Whole)
-            },
+            INTERACTION_MARKER_KEYS,
+            true,
+            4,
         )
+        .map(InteractionsEvent)
     }
 
     fn decode(
         &mut self,
-        event: InteractionsEvent,
+        InteractionsEvent(mut event): InteractionsEvent,
         mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
-        let SseEvent {
-            event_type,
-            fields: event,
-        } = match event {
-            InteractionsEvent::Sse(event) => event,
-            InteractionsEvent::Whole(interaction) => {
-                let mut interaction = Value::Object(interaction);
-                for (index, step) in chat::take_array(&mut interaction, "steps").enumerate() {
-                    Open::start(index, step, &mut out)?.stop(index, &mut out)?;
-                }
-                return self.complete(interaction, out);
+        let Some(event_type) = event.str("event_type").map(str::to_owned) else {
+            for (index, step) in chat::take_array(&mut event, "steps").enumerate() {
+                Open::start(index, step, &mut out)?.stop(index, &mut out)?;
             }
+            return self.complete(event, out);
         };
         if event_type == "error" {
-            let mut body = event;
-            body.insert("event_type".to_owned(), Value::from(event_type));
-            return Err(ProviderError::from_provider_body(
-                Value::Object(body).to_string(),
-            ));
+            return Err(ProviderError::from_provider_body(event.to_string()));
         }
-        let mut event = Value::Object(event);
         let index = |event: &Value| {
             event
                 .u64("index")

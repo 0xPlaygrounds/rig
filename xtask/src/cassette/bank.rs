@@ -28,7 +28,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::shapes::{self, Exchange, NameValue, hash};
+use super::shapes::{self, Exchange, NameValue};
+use crate::support::hash;
 
 const CASSETTES: &str = "crates/rig-cassette/fixtures/cassettes";
 /// The bank's directory, relative to the workspace root.

@@ -494,6 +494,54 @@ pub enum Change {
     },
 }
 
+impl Change {
+    /// Edits a stored record in place, recording no change to a live
+    /// conversation. Each visitor reports whether it changed its value.
+    /// Pushes and splices visit each message then its facts, even if empty.
+    /// A reset visits all messages, then nonempty facts, then saved asides.
+    /// Messages shared with another value are copied before visiting.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first visitor error. Discard the partially edited record.
+    pub fn edit_stored<E>(
+        &mut self,
+        mut message: impl FnMut(&mut Message) -> Result<bool, E>,
+        mut facts: impl FnMut(&mut ResultFacts) -> Result<bool, E>,
+        mut aside: impl FnMut(&mut Aside) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        let mut changed = false;
+        match self {
+            Self::Push { entries } | Self::Splice { with: entries, .. } => {
+                for entry in entries {
+                    changed |= message(Arc::make_mut(&mut entry.message))?;
+                    changed |= facts(&mut entry.facts)?;
+                }
+            }
+            Self::Reset { state } => {
+                for value in &mut state.messages {
+                    changed |= message(Arc::make_mut(value))?;
+                }
+                for meta in &mut state.meta {
+                    if !meta.facts.is_empty() {
+                        changed |= facts(&mut meta.facts)?;
+                    }
+                }
+                for (_, value) in &mut state.asides {
+                    if value.saved {
+                        changed |= aside(value)?;
+                    }
+                }
+            }
+            Self::Aside {
+                aside: Some(value), ..
+            } => changed = aside(value)?,
+            Self::Aside { aside: None, .. } | Self::Halt { .. } => {}
+        }
+        Ok(changed)
+    }
+}
+
 /// A change as kept in the outbox and saved: who made it and when.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ChangeRecord {

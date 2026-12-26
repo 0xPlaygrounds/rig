@@ -118,13 +118,29 @@ async fn stream_function_call_arguments() {
             );
         },
         |root, scenario| {
-            let request = rig_cassette::http::recorded_json_request(root, "gemini", scenario);
+            let exchanges = rig_cassette::http::recorded_exchanges(root, "gemini", scenario);
+            let exchange = exchanges
+                .first()
+                .unwrap_or_else(|| panic!("cassette gemini/{scenario} should contain an exchange"));
+            let request: Value = serde_json::from_str(&exchange.request_body).unwrap_or_else(
+                |error| panic!("cassette gemini/{scenario} request should be JSON: {error}"),
+            );
             assert_eq!(
                 request["toolConfig"]["functionCallingConfig"]["streamFunctionCallArguments"],
                 true,
                 "the recorded request asks for streamed arguments: {request}"
             );
-            let frames = rig_cassette::http::recorded_sse_json_frames(root, "gemini", scenario);
+            let frames: Vec<Value> = rig_core::http_client::framing::Framing::Sse
+                .split(exchange.response_body.as_bytes())
+                .iter()
+                .map(|frame| frame.as_str())
+                .filter(|payload| payload != "[DONE]")
+                .map(|payload| {
+                    serde_json::from_str(&payload).unwrap_or_else(|error| {
+                        panic!("cassette gemini/{scenario} SSE frame should be JSON: {error}")
+                    })
+                })
+                .collect();
             let text = serde_json::to_string(&frames).expect("frames serialize");
             assert!(
                 !text.contains("partialArgs") && !text.contains("willContinue"),

@@ -38,34 +38,44 @@ pub(crate) fn set_fields<const N: usize>(
         .collect()
 }
 
-/// Every option refused for `reason`.
+/// `option` refused for `reason`, but for a cache key, which is unrouted.
 pub(crate) fn refuse_all(
-    fields: crate::completion::options::OptionFields<'_>,
+    option: crate::completion::options::SetOption<'_>,
     reason: &str,
-) -> crate::completion::options::OptionMap {
-    use crate::completion::options::{Mapping, OptionMap};
-    let refuse = |set: bool| match set {
-        true => Mapping::unsupported(reason),
-        false => Mapping::Nothing,
-    };
-    OptionMap {
-        reasoning: refuse(fields.reasoning.is_some()),
-        cache: refuse(fields.cache.is_some()),
-        cache_mode: refuse(fields.cache_mode.is_some()),
-        service_tier: refuse(fields.service_tier.is_some()),
-        verbosity: refuse(fields.verbosity.is_some()),
-        parallel_tool_calls: refuse(fields.parallel_tool_calls.is_some()),
-        top_p: refuse(fields.top_p.is_some()),
-        seed: refuse(fields.seed.is_some()),
-        stop: refuse(!fields.stop.is_empty()),
-        cache_key: Mapping::unrouted(fields.cache_key),
+) -> crate::completion::options::Mapping {
+    use crate::completion::options::{Mapping, SetOption};
+    match option {
+        SetOption::Reasoning(_)
+        | SetOption::Cache(_)
+        | SetOption::CacheMode(_)
+        | SetOption::ServiceTier(_)
+        | SetOption::Verbosity(_)
+        | SetOption::ParallelToolCalls(_)
+        | SetOption::TopP(_)
+        | SetOption::Seed(_)
+        | SetOption::Stop(_) => Mapping::unsupported(reason),
+        SetOption::CacheKey(_) => Mapping::unrouted(),
     }
 }
 
-/// The session id a dialect's session header carries: the request's cache
-/// key, so one conversation's requests share it, or a fresh id without one.
-pub(crate) fn session_id(cache_key: Option<&str>) -> String {
-    cache_key.map_or_else(crate::id::generate, str::to_owned)
+/// Generate a 21-character URL-safe random identifier for transport headers.
+/// Not cryptographically secure; collisions are possible.
+fn transport_id() -> String {
+    const ALPHABET: &[u8; 64] = b"_-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const LEN: usize = 21;
+    std::iter::repeat_with(|| {
+        let idx = fastrand::usize(..ALPHABET.len());
+        ALPHABET.get(idx).copied().unwrap_or(b'_') as char
+    })
+    .take(LEN)
+    .collect()
+}
+
+/// The id a transport header carries: the request's cache key, so one
+/// conversation's requests share it, or a fresh id without one. The only way
+/// to a random id, which must never reach a request body or a record.
+pub(in crate::providers) fn session_id(cache_key: Option<&str>) -> String {
+    cache_key.map_or_else(transport_id, str::to_owned)
 }
 
 /// `builder` with the credential header `name: value`, marked sensitive so
@@ -84,7 +94,9 @@ pub(crate) fn credential_header(
 
 /// [`session_id`] for `request`. The cache key is a routing hint, which a
 /// header carries outside the option mapping.
-pub(crate) fn request_session_id(request: &crate::completion::CompletionRequest) -> String {
+pub(in crate::providers) fn request_session_id(
+    request: &crate::completion::CompletionRequest,
+) -> String {
     session_id(request.options.cache_key.as_deref())
 }
 
@@ -135,3 +147,6 @@ pub(crate) fn with_query_pairs(path: &str, pairs: &[(&str, &str)]) -> String {
         .finish();
     format!("{path}?{query}")
 }
+
+#[cfg(test)]
+mod tests;

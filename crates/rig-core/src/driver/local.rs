@@ -22,13 +22,12 @@
 //! let wire = Local::<Completion>::new("scripted");
 //! ```
 
-use std::fmt;
 use std::marker::PhantomData;
 
 use crate::error::{EncodeError, ProviderError};
 use crate::streaming::UnknownPayload;
 use crate::wire::{
-    Capabilities, Decoder, Descriptor, Flow, Free, Mode, Operation, Out, Wire, WireEvent,
+    Capabilities, Decoder, Descriptor, Flow, Free, Mode, Operation, Out, Reader, Wire, WireEvent,
 };
 
 /// A wire whose payload is the request and whose frames are the reply's
@@ -38,6 +37,7 @@ use crate::wire::{
 /// takes the request and delivers the reply's [`Step`]s, ending with the
 /// operation's end. A runtime that stops without it leaves the reply
 /// truncated. A failure that ends the reply is the transport's own `Err`.
+#[derive(Clone, Debug)]
 pub struct Local<Op> {
     name: String,
     id: Option<String>,
@@ -80,33 +80,10 @@ impl<Op: Operation<Emit = Free>> Local<Op> {
     }
 }
 
-impl<Op> Clone for Local<Op> {
-    fn clone(&self) -> Self {
-        Self {
-            name: self.name.clone(),
-            id: self.id.clone(),
-            capabilities: self.capabilities,
-            op: PhantomData,
-        }
-    }
-}
-
-impl<Op> fmt::Debug for Local<Op> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Local")
-            .field("name", &self.name)
-            .field("id", &self.id)
-            .field("capabilities", &self.capabilities)
-            .finish()
-    }
-}
-
 impl<Op: Operation<Emit = Free>> Wire for Local<Op> {
     type Op = Op;
     type Payload = Op::Request;
     type Frame = Step<Op>;
-    type Decoder = Steps;
-    type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(&self.name)
@@ -118,8 +95,8 @@ impl<Op: Operation<Emit = Free>> Wire for Local<Op> {
         Ok(request)
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        Steps
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(Steps)
     }
 }
 

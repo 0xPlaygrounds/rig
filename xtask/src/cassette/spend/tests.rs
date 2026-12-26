@@ -52,22 +52,22 @@ fn a_cassette_costs_its_usage_or_its_bound() {
         "{}",
         r#"{"usage":{"prompt_tokens":1000000,"completion_tokens":0}}"#,
     );
-    let (cost, unknown) = cassette_cost("openai", &known);
+    let (cost, unknown) = cassette_cost("openai", &known).unwrap();
     assert!((cost - 2.5).abs() < 1e-9, "{cost}");
     assert_eq!(unknown, 0);
 
     // No usage: the request at three bytes a token plus the whole budget.
     let bounded = cassette(r#"{"max_tokens":1000000}"#, "{}");
-    let (cost, unknown) = cassette_cost("openai", &bounded);
+    let (cost, unknown) = cassette_cost("openai", &bounded).unwrap();
     assert!(cost >= 10.0, "{cost}");
     assert_eq!(unknown, 1);
 
-    assert_eq!(cassette_cost("llamacpp", &bounded).0, 0.0);
+    assert_eq!(cassette_cost("llamacpp", &bounded).unwrap().0, 0.0);
 
     // Image routes report no tokens and are priced per image.
     let image =
         "when:\n  path: /api/v1/image/generate\n  body: '{}'\nthen:\n  status: 200\n  body: '{}'\n";
-    assert!(cassette_cost("venice", image).0 >= 0.05);
+    assert!(cassette_cost("venice", image).unwrap().0 >= 0.05);
     assert!(is_image_call(
         "/v1beta/models/gemini-2.5-flash-image:generateContent"
     ));
@@ -89,18 +89,20 @@ fn failed_attempts_cost_at_least_the_floor_and_unrun_ones_nothing() {
         ),
     )
     .expect("fixture");
+    std::fs::write(dir.join("groq/cheap.clock.json"), r#"{"readings":[]}"#).unwrap();
+    std::fs::write(dir.join("groq/cheap.requests.json"), "[]").unwrap();
     let ledger = format!(
         "{}\n\
          groq\tgroq/cheap.yaml\tgroq::cheap\t1\tstarted\t-\n\
          groq\tgroq/cheap.yaml\tgroq::cheap\t1\t1\tfailed\n\
          groq\tgroq/cheap.yaml\tgroq::cheap\t2\tstarted\t-\n\
-         groq\tgroq/cheap.yaml\tgroq::cheap\t2\t0\trecorded\n\
+         groq\tgroq/cheap.yaml;groq/cheap.clock.json;groq/cheap.requests.json;groq/removed.yaml\tgroq::cheap\t2\t0\trecorded\n\
          groq\tgroq/cheap.yaml\tgroq::interrupted\t1\tstarted\t-\n\
          groq\tgroq/cheap.yaml\t-\t0\tskipped\towner unknown\n\
          ollama\tollama/missing.yaml\tollama::x\t1\t1\tfailed\n",
         super::super::record::LEDGER_HEADER
     );
-    let (per_provider, _) = spend(&ledger, &dir);
+    let (per_provider, _) = spend(&ledger, &dir).unwrap();
     let groq = per_provider["groq"];
     // One failed and one interrupted attempt at the floor, one recorded at cost.
     assert!(
@@ -108,7 +110,19 @@ fn failed_attempts_cost_at_least_the_floor_and_unrun_ones_nothing() {
         "{groq}"
     );
     assert_eq!(per_provider["ollama"], 0.0);
-    let _ = std::fs::remove_dir_all(&dir);
+    let fixture = dir.join("groq/cheap.yaml");
+    for invalid in [
+        "then: [",
+        "when: {}\nthen: {body_encoding: base64, body: 'a*'}",
+    ] {
+        std::fs::write(&fixture, format!("{}---\n{invalid}", cassette("{}", "{}"))).unwrap();
+        assert!(spend(&ledger, &dir).is_err_and(|error| error.to_string().contains("cheap.yaml")));
+    }
+    std::fs::remove_file(fixture).unwrap();
+    let (removed, unknown) = spend(&ledger, &dir).unwrap();
+    assert_eq!(removed["groq"], 2.0 * FAILED_ATTEMPT_FLOOR);
+    assert_eq!(unknown, 0);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

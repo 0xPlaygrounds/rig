@@ -15,7 +15,9 @@ use serde_json::json;
 use crate::embeddings;
 use crate::error::EncodeError;
 use crate::providers::internal::wire::classify_marker_keyed_frame;
-use crate::wire::{Body, Capabilities, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire};
+use crate::wire::{
+    Body, Capabilities, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Reader, Wire,
+};
 
 /// `gemini-embedding-001` embedding model (3072 dimensions by default)
 pub const EMBEDDING_001: &str = "gemini-embedding-001";
@@ -66,10 +68,7 @@ impl Embeddings {
 }
 
 impl Wire for Embeddings {
-    crate::wire::unreassembled!(
-        crate::operation::Embedding,
-        DocumentDecoder<Self::Op, gemini_api_types::EmbeddingResponse>,
-    );
+    crate::wire::http_wire!(crate::operation::Embedding);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(super::PROVIDER_NAME)
@@ -120,10 +119,10 @@ impl Wire for Embeddings {
         Ok(Encoded::new(request, Framing::Whole))
     }
 
-    fn decoder(&self) -> Self::Decoder {
-        DocumentDecoder::new(
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(DocumentDecoder::new(
             |body| classify_marker_keyed_frame(body, &["embeddings"]),
-            |reply| {
+            |reply: gemini_api_types::EmbeddingResponse| {
                 let vectors = reply
                     .embeddings
                     .into_iter()
@@ -131,7 +130,7 @@ impl Wire for Embeddings {
                 // Gemini supplies no usage or response id; the driver attaches the raw body.
                 Ok(embeddings::EmbeddingResponse::from_vectors(vectors))
             },
-        )
+        ))
     }
 }
 

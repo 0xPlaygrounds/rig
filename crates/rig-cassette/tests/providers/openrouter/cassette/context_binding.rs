@@ -85,17 +85,18 @@ async fn two_turns(client: OpenAiModels, route: &'static str) {
 /// goes back exactly as received, both replies are served by `served`, the
 /// pinned route, and OpenRouter accepts the second.
 fn assert_recorded(root: &std::path::Path, scenario: &str, served: &str) {
-    let bodies: Vec<Value> =
-        rig_cassette::http::recorded_interaction_bodies(root, "openrouter", scenario)
+    let turns: Vec<(Value, u16, Value)> =
+        rig_cassette::http::recorded_exchanges(root, "openrouter", scenario)
             .into_iter()
-            .map(|(request, _)| serde_json::from_str(&request).expect("a JSON request body"))
+            .map(|exchange| {
+                (
+                    serde_json::from_str(&exchange.request_body).expect("a JSON request body"),
+                    exchange.status,
+                    serde_json::from_str(&exchange.response_body).unwrap_or(Value::Null),
+                )
+            })
             .collect();
-    let replies: Vec<(u16, Value)> =
-        rig_cassette::http::recorded_statuses_and_bodies(root, "openrouter", scenario)
-            .into_iter()
-            .map(|(status, body)| (status, serde_json::from_str(&body).unwrap_or(Value::Null)))
-            .collect();
-    assert_eq!(bodies.len(), 2, "{scenario}: two turns are recorded");
+    assert_eq!(turns.len(), 2, "{scenario}: two turns are recorded");
     let names = |body: &Value| -> Vec<String> {
         body["tools"]
             .as_array()
@@ -105,17 +106,17 @@ fn assert_recorded(root: &std::path::Path, scenario: &str, served: &str) {
             .collect()
     };
     assert_ne!(
-        names(&bodies[0]),
-        names(&bodies[1]),
+        names(&turns[0].0),
+        names(&turns[1].0),
         "{scenario}: the tools change"
     );
-    let assistant = bodies[1]["messages"]
+    let assistant = turns[1].0["messages"]
         .as_array()
         .into_iter()
         .flatten()
         .find(|message| message["role"] == "assistant")
         .expect("the replayed assistant turn");
-    let first = &replies[0].1["choices"][0]["message"]["reasoning_details"];
+    let first = &turns[0].2["choices"][0]["message"]["reasoning_details"];
     assert!(
         first
             .as_array()
@@ -128,7 +129,7 @@ fn assert_recorded(root: &std::path::Path, scenario: &str, served: &str) {
         &assistant["reasoning_details"], first,
         "{scenario}: the signed reasoning goes back exactly as received"
     );
-    for (status, reply) in &replies {
+    for (_, status, reply) in &turns {
         assert_eq!(*status, 200, "{scenario}: OpenRouter accepts every turn");
         assert_eq!(
             reply["provider"], served,

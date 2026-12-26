@@ -70,6 +70,7 @@ pub struct TeamFact {
     pub evidence: Evidence,
 }
 
+#[cfg(any(test, feature = "tui"))]
 impl TeamFact {
     #[cfg(any(feature = "tui", test))]
     pub(crate) const DECLARED_INPUT: &str = "declared input";

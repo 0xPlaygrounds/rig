@@ -3,18 +3,17 @@
 //! for `rig --safe`). It holds exactly the
 //! plugins `RIG_HOME/settings.toml` turns on, added as one `PluginGroup`,
 //! so turning a plugin on or off rewrites it and the next start rebuilds
-//! the agent: only this crate compiles again, and a plugin's own crate the
-//! first time it is on. Each file is written
+//! the agent and any packages whose features changed. Each file is written
 //! only when its contents change, so cargo's fingerprints stay valid, and
 //! each names the launcher version, so a new launcher rebuilds the agent.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
 use rig_harness_protocol::Home;
 use rig_harness_protocol::config::toml_edit::{Document, Item, Value};
-use rig_harness_protocol::config::{BUILT_IN, Extra, Plugins, Source, built_in};
+use rig_harness_protocol::config::{BUILT_IN, BuiltIn, Extra, Plugins, Source, area, built_in};
 use rig_harness_protocol::fs;
 
 use super::{LONG_VERSION, VERSION};
@@ -23,9 +22,20 @@ use super::{LONG_VERSION, VERSION};
 /// The other plugins of its crate are parts of it.
 const TUI: &str = "rig_tui::TuiPlugin";
 
-/// The window view, whose plugin alone needs rig-tui's `window` feature:
-/// the window, renderer and font crates build only with it.
+/// The window view requests rig-tui's `window` feature directly. Both desktop
+/// plugins enable it through rig-desktop's dependency on rig-tui.
 const WINDOW: &str = "rig_tui::WindowPlugin";
+
+/// Bundled plugins use their module's feature. The window view is the
+/// one feature-gated plugin at a crate root.
+fn feature(plugin: &BuiltIn) -> Option<String> {
+    match (plugin.krate, area(plugin.plugin)) {
+        ("rig-plugins" | "rig-workflow", Some(module)) => Some(module.replace('_', "-")),
+        ("rig-mcp-client", Some("acp")) => Some("acp".to_owned()),
+        _ if plugin.plugin == WINDOW => Some("window".to_owned()),
+        _ => None,
+    }
+}
 
 /// The generated package's name, and so its binary's.
 pub const PACKAGE: &str = "rig-harness-agent";
@@ -35,15 +45,13 @@ pub const PACKAGE: &str = "rig-harness-agent";
 pub(super) const CHECKOUT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 /// The dependencies and registrations share the same terminal-view gate.
-fn built(plugins: &Plugins) -> impl Iterator<Item = (&str, &str, Option<&Source>)> {
+fn built(plugins: &Plugins) -> impl Iterator<Item = &'static BuiltIn> + '_ {
     let view = plugins.on.iter().any(|plugin| plugin == TUI);
-    plugins.on.iter().filter_map(move |plugin| {
-        if let Some(it) = built_in(plugin) {
-            return (view || it.krate != "rig-tui").then_some((it.plugin, it.krate, None));
-        }
-        let extra = plugins.extra.iter().find(|extra| extra.plugin == *plugin)?;
-        Some((plugin.as_str(), extra.krate.as_str(), Some(&extra.source)))
-    })
+    plugins
+        .on
+        .iter()
+        .filter_map(|name| built_in(name))
+        .filter(move |it| view || it.krate != "rig-tui")
 }
 
 /// rig's own plugins that are on by default and build on this target, with
@@ -150,28 +158,33 @@ pub fn crate_dir(checkout: &Path, name: &str) -> Option<PathBuf> {
 /// Without a checkout, [`CORE_CRATES`] and the crates of rig's plugins on.
 /// Fails when one of those crates' `Cargo.toml` cannot be read.
 fn rig_crates(
-    built_ins: BTreeSet<&str>,
+    built_ins: BTreeMap<String, BTreeSet<String>>,
     plugins: &Plugins,
     source: &RigSource,
 ) -> Result<BTreeSet<String>, Box<dyn Error>> {
     let mut used: BTreeSet<String> = CORE_CRATES.map(str::to_owned).into();
-    let on = built_ins.into_iter().map(str::to_owned);
     let RigSource::Local(checkout) = source else {
-        used.extend(on);
+        used.extend(built_ins.into_keys());
         return Ok(used);
     };
-    let mut pending: Vec<String> = on.collect();
+    let mut pending: Vec<_> = built_ins.into_iter().collect();
     for extra in plugins.extras_on() {
         if let Source::Path(directory) = &extra.source {
-            pending.extend(dependencies(directory)?);
+            pending.extend(dependencies(directory, ["default".to_owned()].into())?);
         }
     }
-    while let Some(name) = pending.pop() {
+    let mut seen = BTreeMap::<String, BTreeSet<String>>::new();
+    while let Some((name, features)) = pending.pop() {
         let Some(directory) = crate_dir(checkout, &name) else {
             continue;
         };
-        if used.insert(name) && directory.starts_with(checkout.join("plugins")) {
-            pending.extend(dependencies(&directory)?);
+        let enabled = seen.entry(name.clone()).or_default();
+        if !used.insert(name) && features.is_subset(enabled) {
+            continue;
+        }
+        enabled.extend(features);
+        if directory.starts_with(checkout.join("plugins")) {
+            pending.extend(dependencies(&directory, enabled.clone())?);
         }
     }
     Ok(used)
@@ -206,20 +219,21 @@ impl Manifest {
         self.item(keys)?.as_str().map(str::to_owned)
     }
 
-    /// Visits each dependency where its source and version are written.
+    /// Visits each dependency where its source and version are written,
+    /// together with the member's declaration when it inherits the dependency.
     pub fn visit_dependencies(
         &self,
         kinds: &[&str],
-        mut visit: impl FnMut(&Self, &str, &str, &Item),
+        mut visit: impl FnMut(&Self, &str, &str, &Item, Option<&Item>),
     ) {
         let workspace = std::cell::LazyCell::new(|| self.workspace());
         self.dependencies(kinds, |table, key, item| {
             if item.get("workspace").and_then(Item::as_bool) != Some(true) {
-                visit(self, table, key, item);
+                visit(self, table, key, item, None);
             } else if let Some(workspace) = workspace.as_ref()
-                && let Some(item) = workspace.item(&["workspace", "dependencies", key])
+                && let Some(base) = workspace.item(&["workspace", "dependencies", key])
             {
-                visit(workspace, "workspace.dependencies", key, item);
+                visit(workspace, "workspace.dependencies", key, base, Some(item));
             }
         });
     }
@@ -227,7 +241,7 @@ impl Manifest {
     /// Visit named path dependencies depth first. The caller decides which
     /// packages are new, by package name or directory. Cargo reports unreadable ones.
     pub fn walk(&self, kinds: &[&str], new: &mut dyn FnMut(String, PathBuf, &Manifest) -> bool) {
-        self.visit_dependencies(kinds, |origin, _, _, item| {
+        self.visit_dependencies(kinds, |origin, _, _, item, _| {
             let Some(path) = item.get("path").and_then(Item::as_str) else {
                 return;
             };
@@ -287,18 +301,61 @@ fn quoted_key(key: &str) -> String {
     }
 }
 
-/// The names of the dependencies the crate in `directory` always has: the
-/// keys of its `[dependencies]` tables, its target-specific ones included,
-/// without the optional ones.
-fn dependencies(directory: &Path) -> Result<Vec<String>, Box<dyn Error>> {
+/// Follow the plugin's feature edges before Cargo sees the patch table.
+/// A weak `dep?/feature` forwards a feature but never pulls in the dependency.
+fn dependencies(
+    directory: &Path,
+    mut enabled: BTreeSet<String>,
+) -> Result<BTreeMap<String, BTreeSet<String>>, Box<dyn Error>> {
     let manifest = Manifest::read(directory)?;
-    let mut names = Vec::new();
-    manifest.dependencies(&["dependencies"], |_, name, item| {
-        if item.get("optional").and_then(Item::as_bool) != Some(true) {
-            names.push(name.to_owned());
+    let mut pending: Vec<_> = enabled.iter().cloned().collect();
+    while let Some(feature) = pending.pop() {
+        if let Some(edges) = manifest
+            .item(&["features", &feature])
+            .and_then(Item::as_array)
+        {
+            for edge in edges.iter().filter_map(Value::as_str) {
+                if enabled.insert(edge.to_owned()) {
+                    pending.push(edge.to_owned());
+                }
+            }
+        }
+    }
+    let mut packages = BTreeMap::<String, BTreeSet<String>>::new();
+    manifest.visit_dependencies(&["dependencies"], |_, _, key, item, member| {
+        let name = item.get("package").and_then(Item::as_str).unwrap_or(key);
+        if name != "rig" && !name.starts_with("rig-") {
+            return;
+        }
+        let local = member.unwrap_or(item);
+        let mut active = local.get("optional").and_then(Item::as_bool) != Some(true)
+            || enabled.contains(key)
+            || enabled.contains(&format!("dep:{key}"));
+        let mut features = BTreeSet::new();
+        for (dep, feature) in enabled.iter().filter_map(|edge| edge.split_once('/')) {
+            if dep.trim_end_matches('?') == key {
+                active |= dep == key;
+                features.insert(feature.to_owned());
+            }
+        }
+        if active {
+            if item.get("default-features").and_then(Item::as_bool) != Some(false)
+                || local.get("default-features").and_then(Item::as_bool) == Some(true)
+            {
+                features.insert("default".to_owned());
+            }
+            for declaration in std::iter::once(item).chain(member) {
+                if let Some(list) = declaration.get("features").and_then(Item::as_array) {
+                    features.extend(list.iter().filter_map(Value::as_str).map(str::to_owned));
+                }
+            }
+            packages
+                .entry(name.to_owned())
+                .or_default()
+                .extend(features);
         }
     });
-    Ok(names)
+    Ok(packages)
 }
 
 /// What is wrong with `extra` when it is a crate of a rig checkout listed
@@ -431,7 +488,7 @@ pub(super) fn generate(
     Ok(used)
 }
 
-fn manifest(
+pub(super) fn manifest(
     home: &Home,
     plugins: &Plugins,
     source: &RigSource,
@@ -452,22 +509,32 @@ fn manifest(
          [dependencies]\n",
         home.settings()
     );
-    let built_ins: BTreeSet<_> = built(plugins)
-        .filter_map(|(_, krate, extra)| extra.is_none().then_some(krate))
-        .collect();
-    // Built only with the terminal view, as every plugin of rig-tui is.
-    let window = built(plugins).any(|(plugin, _, _)| plugin == WINDOW);
-    for name in ["rig-harness"].into_iter().chain(built_ins.iter().copied()) {
+    let mut built_ins = BTreeMap::<String, BTreeSet<String>>::new();
+    for plugin in built(plugins) {
+        built_ins
+            .entry(plugin.krate.to_owned())
+            .or_default()
+            .extend(feature(plugin));
+    }
+    // Fold can depend on rig-tui without registering the terminal view.
+    if built_ins.contains_key("rig-tui")
+        && let Some(basics) = built_ins.get_mut("rig-basics")
+    {
+        basics.insert("tui".to_owned());
+    }
+    let harness = rig_source(source, "rig-harness")?;
+    text.push_str(&format!("rig-harness = {{ {harness} }}\n"));
+    for (name, features) in &mut built_ins {
         let mut from = rig_source(source, name)?;
-        if name == "rig-tui" && window {
-            from.push_str(", features = [\"window\"]");
-        }
-        // Only terminal builds need tool renderers.
         if name == "rig-basics" {
             from.push_str(", default-features = false");
-            if built_ins.contains("rig-tui") {
-                from.push_str(", features = [\"tui\"]");
-            }
+        }
+        if !features.is_empty() {
+            let list: Vec<_> = features.iter().collect();
+            from.push_str(&format!(", features = {list:?}"));
+        }
+        if name != "rig-basics" {
+            features.insert("default".to_owned());
         }
         text.push_str(&format!("{name} = {{ {from} }}\n"));
     }
@@ -476,6 +543,14 @@ fn manifest(
         // A crate with several plugins is one dependency.
         if !listed.insert(extra.krate.as_str()) {
             continue;
+        }
+        let name = extra.krate.replace('_', "-");
+        if name == "rig-harness" || built_ins.contains_key(&name) {
+            return Err(format!(
+                "Rename extra crate `{}` because the agent already uses `{name}`.",
+                extra.krate
+            )
+            .into());
         }
         let from = match &extra.source {
             Source::Path(path) => {
@@ -609,11 +684,16 @@ fn main_rs(home: &Home, plugins: &Plugins, source: &RigSource) -> String {
                  rig_harness::PluginGroupBuilder::start::<Self>()\n",
         home.settings(),
     );
-    for (plugin, krate, extra) in built(plugins) {
-        let from = extra.map_or_else(|| rig_origin(source, krate), Source::to_string);
+    let mut register = |plugin: &str, krate: &str, from: String| {
         text.push_str(&format!(
             "            .add(rig_harness::Loaded::<{plugin}>::new({krate:?}, {from:?}))\n"
         ));
+    };
+    for it in built(plugins) {
+        register(it.plugin, it.krate, rig_origin(source, it.krate));
+    }
+    for extra in plugins.extras_on() {
+        register(&extra.plugin, &extra.krate, extra.source.to_string());
     }
     text.push_str("    }\n}\n");
     text

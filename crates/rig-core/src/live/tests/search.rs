@@ -12,13 +12,14 @@ use crate::providers::gemini::live::{GeminiCall, GeminiLive, GeminiLiveControl, 
 use crate::providers::openai::{gpt_live::GptLive, realtime::Realtime};
 use serde_json::json;
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 
 /// Both a step of the clock and the time a frame takes to reach the provider.
 const TICK: Duration = Duration::from_millis(100);
 /// How long nothing answers what the person said before a result may go anyway.
 const COUGH: Duration = Duration::from_secs(5);
 /// How long a call goes on once nobody does anything more.
-const SETTLES: u32 = 700;
+const SETTLES: u32 = 900;
 
 /// What Realtime says to the cancel of a response that is over.
 const NOT_ACTIVE: &str = "response_cancel_not_active";
@@ -27,9 +28,9 @@ const NOT_ACTIVE: &str = "response_cancel_not_active";
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Op {
     /// The person says something for as many ticks. The answer calls as many tools.
-    Speak(u8, u8),
-    /// The provider takes a noise for speech, and answers nothing.
-    Cough,
+    Speak(u16, u8),
+    /// The provider takes a noise for speech, and either answers it or ignores it.
+    Cough(bool),
     /// The person writes. The answer calls as many tools.
     Write(u8),
     /// The application gives one of the results that wait.
@@ -53,8 +54,15 @@ fn ops(seed: u64) -> Vec<Op> {
     for _ in 0..many {
         let mut byte = |below| u8::try_from(draw(below)).unwrap_or_default();
         ops.push(match byte(16) {
-            0..=3 => Op::Speak(1 + byte(30), byte(4).saturating_sub(1)),
-            4 => Op::Cough,
+            0..=3 => {
+                let ticks = if byte(12) == 0 {
+                    310 + u16::from(byte(140))
+                } else {
+                    1 + u16::from(byte(30))
+                };
+                Op::Speak(ticks, byte(4).saturating_sub(1))
+            }
+            4 => Op::Cough(byte(2) == 0),
             5 | 6 => Op::Write(byte(3)),
             7..=9 => Op::Give(byte(8)),
             10 => Op::Batch(byte(8)),
@@ -194,8 +202,14 @@ fn setup(model: &str) -> LiveSetup {
     }
 }
 
-fn sound() -> String {
-    encode(&[1; 4_800])
+fn sound() -> &'static str {
+    static SOUND: OnceLock<String> = OnceLock::new();
+    SOUND.get_or_init(|| encode(&[1; 4_800]))
+}
+
+fn silence() -> &'static str {
+    static SILENCE: OnceLock<String> = OnceLock::new();
+    SILENCE.get_or_init(|| encode(&[0; 4_800]))
 }
 
 fn is(event: &Value, kind: &str) -> bool {
@@ -209,10 +223,16 @@ struct RealtimePeer<const PRESSED: bool> {
     generates: bool,
     /// The client ended the person's turn, and asks for the answer next.
     ended: bool,
+    /// Sound has gone out for the current response.
+    sounded: bool,
+    /// An un-sounded reply interrupted before audio went out, to answer once quiet.
+    interrupted: Option<u8>,
 }
 
 impl<const PRESSED: bool> RealtimePeer<PRESSED> {
     fn respond(&mut self) {
+        self.sounded = false;
+        self.interrupted = None;
         let id = self.common.answers();
         self.common
             .says
@@ -220,6 +240,7 @@ impl<const PRESSED: bool> RealtimePeer<PRESSED> {
     }
 
     fn ends(&mut self, status: &str) {
+        self.sounded = false;
         if let Some(answer) = self.common.answer.take() {
             self.common.says.push(json!({"type": "response.done",
                 "response": {"id": answer.id, "status": status}}));
@@ -269,16 +290,27 @@ impl<const PRESSED: bool> Peer for RealtimePeer<PRESSED> {
             self.common
                 .says
                 .push(json!({"type": "input_audio_buffer.speech_started", "item_id": item}));
+            if let Some(answer) = &self.common.answer
+                && !self.sounded
+            {
+                self.interrupted = Some(answer.calls);
+            }
             self.ends("cancelled");
             return;
         }
         self.common
             .says
             .push(json!({"type": "input_audio_buffer.speech_stopped"}));
+        let resumed = self.interrupted.take();
         if let Some(calls) = asked {
             self.item(&json!({"type": "message", "role": "user",
                 "content": [{"type": "input_audio"}]}));
             self.common.asked.push(("the person".into(), calls));
+            self.respond();
+        } else if let Some(calls) = resumed
+            && self.common.answer.is_none()
+        {
+            self.common.asked.push(("a question".into(), calls));
             self.respond();
         }
     }
@@ -335,6 +367,7 @@ impl<const PRESSED: bool> Peer for RealtimePeer<PRESSED> {
             answer.waits -= 1;
         } else if answer.sounds > 0 {
             answer.sounds -= 1;
+            self.sounded = true;
             // It speaks faster than it is heard.
             for _ in 0..3 {
                 self.common.says.push(
@@ -639,7 +672,7 @@ impl Peer for GptLivePeer {
         if breath {
             self.breath = None;
         }
-        let delta = encode(&[u8::from(speaks || breath); 4_800]);
+        let delta = if speaks || breath { sound() } else { silence() };
         self.common
             .says
             .push(json!({"type": "session.output_audio.delta", "delta": delta}));
@@ -653,7 +686,7 @@ impl Peer for GptLivePeer {
         if !is(event, "session.output_audio.delta") {
             return;
         }
-        let speaks = text(event, "/delta") != encode(&[0; 4_800]);
+        let speaks = text(event, "/delta") != silence();
         self.quiet = if speaks { 0 } else { self.quiet + 1 };
         match self.common.turn {
             Turn::Asked(_) if speaks && self.says => self.common.turn = Turn::Answered,
@@ -679,8 +712,8 @@ struct World<P: Peer> {
     calls: Vec<Asks>,
     playback: Playback,
     replies: Vec<(u64, Duration)>,
-    /// Until when the person speaks, and what for.
-    speech: Option<(Duration, Option<u8>)>,
+    /// Until when the person speaks, whether it is the person or a noise, and what for.
+    speech: Option<(Duration, bool, Option<u8>)>,
     /// The tools that answers to what is written call.
     writes: u8,
     over: bool,
@@ -770,8 +803,8 @@ where
         let now = self.now();
         self.peer.common().now = now;
         self.peer.common().turn.passes(now);
-        if let Some((_, asked)) = self.speech.take_if(|(until, _)| now >= *until) {
-            self.speaks(false, asked);
+        if let Some((_, person, asked)) = self.speech.take_if(|(until, ..)| now >= *until) {
+            self.speaks(false, person, asked);
         }
         while let Some((_, frame, calls)) = self.up.pop_front_if(|(due, ..)| *due <= now) {
             self.peer.takes(&frame, calls);
@@ -799,29 +832,27 @@ where
         }
     }
 
-    fn speaks(&mut self, speaks: bool, asked: Option<u8>) {
-        let (now, person) = (
-            self.now(),
-            if speaks {
+    fn speaks(&mut self, starts: bool, person: bool, asked: Option<u8>) {
+        let now = self.now();
+        // A noise asks for nothing.
+        if person {
+            let what = if starts {
                 Person::Speaks
             } else {
                 Person::Asked
-            },
-        );
-        // A noise asks for nothing.
-        if speaks || asked.is_some() {
-            self.bench.call.call.person(now, person);
+            };
+            self.bench.call.call.person(now, what);
         }
-        self.peer.common().speaks = speaks;
-        self.peer.hears(speaks, asked);
+        self.peer.common().speaks = starts;
+        self.peer.hears(starts, asked);
         if P::DEAF || P::PRESSED {
-            let mark = if speaks {
+            let mark = if starts {
                 Activity::Started
             } else {
                 Activity::Ended
             };
             self.bench.media(LiveMedia::Activity(mark));
-            if let Some(calls) = asked.filter(|_| P::PRESSED) {
+            if let Some(calls) = asked.filter(|_| P::PRESSED && person) {
                 self.writes = calls;
                 self.bench.media(LiveMedia::EndOfSpeech);
             }
@@ -845,12 +876,13 @@ where
         };
         match op {
             Op::Speak(ticks, calls) if self.speech.is_none() => {
-                self.speech = Some((now + TICK * u32::from(ticks), Some(calls)));
-                self.speaks(true, None);
+                self.speech = Some((now + TICK * u32::from(ticks), true, Some(calls)));
+                self.speaks(true, true, None);
             }
-            Op::Cough if self.speech.is_none() => {
-                self.speech = Some((now + TICK * 3, None));
-                self.speaks(true, None);
+            Op::Cough(answered) if self.speech.is_none() => {
+                let asked = (answered && !P::PRESSED).then_some(0);
+                self.speech = Some((now + TICK * 3, false, asked));
+                self.speaks(true, false, None);
             }
             Op::Write(calls) if P::TEXT => {
                 self.writes = calls;
@@ -921,7 +953,7 @@ where
                 }
                 self.collect();
             }
-            Op::Speak(..) | Op::Cough | Op::Write(_) => {}
+            Op::Speak(..) | Op::Cough(_) | Op::Write(_) => {}
         }
     }
 
@@ -1025,6 +1057,7 @@ fn shrink(mut ops: Vec<Op>, fails: impl Fn(&[Op]) -> bool) -> Vec<Op> {
                 Op::Pass(ticks) if ticks > 1 => Op::Pass(ticks / 2),
                 Op::Speak(ticks, calls) if ticks > 1 => Op::Speak(ticks / 2, calls),
                 Op::Speak(ticks, calls) if calls > 0 => Op::Speak(ticks, calls - 1),
+                Op::Cough(true) => Op::Cough(false),
                 Op::Write(calls) if calls > 0 => Op::Write(calls - 1),
                 _ => break,
             };
@@ -1099,8 +1132,8 @@ fn gpt_live_keeps_every_law_in_calls_nobody_thought_of() {
 /// Calls that once went wrong, the shortest of each.
 #[test]
 fn calls_that_once_failed_keep_every_law() {
-    use Op::{Batch, Cut, Give, Pass, Speak, Write};
-    let realtime: [&[Op]; 4] = [
+    use Op::{Batch, Cough, Cut, Give, Pass, Speak, Write};
+    let realtime: [&[Op]; 5] = [
         // A cut that comes as the next reply begins is not that one's.
         &[Speak(1, 0), Pass(11), Cut, Speak(1, 0)],
         // Text written during a reply, which the answer to the next question leaves out.
@@ -1109,8 +1142,10 @@ fn calls_that_once_failed_keep_every_law() {
         &[Speak(19, 2), Pass(19), Write(0), Pass(5), Speak(1, 0)],
         // Two texts at once: a reply to the first does not answer the second.
         &[Write(0), Write(0)],
+        // Speech longer than 30 seconds while a tool result waits.
+        &[Speak(3, 1), Pass(12), Speak(350, 0), Pass(50), Give(0)],
     ];
-    let gemini: [&[Op]; 2] = [
+    let gemini: [&[Op]; 4] = [
         // One result of an earlier reply waits for a tool that never ends.
         &[
             Speak(1, 2),
@@ -1122,11 +1157,20 @@ fn calls_that_once_failed_keep_every_law() {
         ],
         // The app sends one of two results on its own while the person speaks.
         &[Speak(1, 2), Pass(12), Speak(9, 0), Pass(2), Batch(0)],
+        // Speech longer than 30 seconds while a tool result waits.
+        &[Speak(3, 1), Pass(12), Speak(350, 0), Pass(50), Give(0)],
+        // A noise the provider takes for speech and answers while a tool waits.
+        &[Speak(1, 1), Pass(12), Cough(true)],
+    ];
+    let gpt_live: [&[Op]; 1] = [
+        // Speech longer than 30 seconds while a tool result waits.
+        &[Speak(3, 1), Pass(12), Speak(350, 0), Pass(50), Give(0)],
     ];
     let realtime = realtime.map(|ops| (ops, play::<RealtimePeer<false>>(ops)));
     let gemini = gemini.map(|ops| (ops, play::<GeminiPeer>(ops)));
+    let gpt_live = gpt_live.map(|ops| (ops, play::<GptLivePeer>(ops)));
     let mut report = String::new();
-    for (ops, why) in realtime.into_iter().chain(gemini) {
+    for (ops, why) in realtime.into_iter().chain(gemini).chain(gpt_live) {
         if let Some(why) = why {
             let _ = writeln!(report, "{ops:?}\n  {why}");
         }

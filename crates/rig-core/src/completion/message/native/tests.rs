@@ -388,24 +388,12 @@ fn context_fingerprint_ignores_host_annotations_and_matches_value_encoding() {
         fn accepts(&self, _model: &str) -> crate::completion::Accepts {
             crate::completion::Accepts::ALL
         }
-        fn map_options(
+        fn map_option(
             &self,
             _request: &CompletionRequest,
-            _fields: crate::completion::options::OptionFields<'_>,
-        ) -> crate::completion::options::OptionMap {
-            use crate::completion::options::{Mapping, OptionMap};
-            OptionMap {
-                reasoning: Mapping::Omit("test"),
-                cache: Mapping::Omit("test"),
-                cache_mode: Mapping::Omit("test"),
-                service_tier: Mapping::Omit("test"),
-                verbosity: Mapping::Omit("test"),
-                parallel_tool_calls: Mapping::Omit("test"),
-                top_p: Mapping::Omit("test"),
-                seed: Mapping::Omit("test"),
-                stop: Mapping::Omit("test"),
-                cache_key: Mapping::Omit("test"),
-            }
+            _option: crate::completion::options::SetOption<'_>,
+        ) -> crate::completion::options::Mapping {
+            crate::completion::options::Mapping::Omit("test")
         }
         fn later_system(&self, _model: &str) -> LaterSystem {
             LaterSystem::Leading

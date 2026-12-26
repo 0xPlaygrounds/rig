@@ -83,6 +83,9 @@ fn a_rewrite_maps_every_value_in_place_keeping_each_records_stamp() {
     writer.save_value(SESSION, "theme", Some(json!("dark")), false);
     let mut other = Conversation::from_messages([Message::user("plain")]);
     writer.save("other", &mut other);
+    let mut plain = Conversation::from_messages([Message::user("unchanged reset")]);
+    let reset = writer.save("other", &mut plain);
+    assert!(matches!(reset.as_slice(), [only] if matches!(only.change, Change::Reset { .. })));
     let mut replaced = Conversation::from_messages([Message::user("a reset with sk-1")]);
     let reset = writer.save("other", &mut replaced);
     assert!(matches!(reset.as_slice(), [only] if matches!(only.change, Change::Reset { .. })));
@@ -212,6 +215,61 @@ fn a_rewrite_maps_every_value_in_place_keeping_each_records_stamp() {
         main.agent("main").map(|agent| agent.rewrites.len()),
         Some(2)
     );
+}
+
+/// Shortening text can invalidate a citation. Check the bytes, since a
+/// later read would silently drop an invalid span even if it was written.
+#[test]
+fn a_reset_keeps_only_citations_that_still_fit() {
+    use crate::format::{Out, Stamp, parse, write};
+    use rig_core::message::{Citation, Text};
+
+    let stamp = Stamp {
+        n: 1,
+        seq: 1,
+        t: 42,
+    };
+    let line = |text| {
+        let mut state = Conversation::new();
+        state.dated(42, |state| {
+            state.push(Message::User {
+                content: vec![UserContent::Text(text)],
+            })
+        });
+        let change = Change::Reset {
+            state: Box::new(state),
+        };
+        let mut bytes = Vec::new();
+        write(&mut bytes, stamp, None, Out::Change(&change)).expect("written");
+        bytes
+    };
+    let text = Text::new("Dock Seven");
+    let mut citation = Citation::new([]);
+    citation.span = Some(text.span(5..10).expect("the span of Seven"));
+    let original = line(text.with_citations([citation]));
+    let (_, body) = parse(&original).expect("a reset");
+    let shorten = Messages(|message: &mut Message| {
+        if let Message::User { content } = message
+            && let Some(UserContent::Text(text)) = content.first_mut()
+        {
+            text.text.truncate(4);
+            return true;
+        }
+        false
+    });
+    let mut bytes = Vec::new();
+    assert!(
+        super::map_record(
+            "main",
+            stamp,
+            body,
+            &shorten,
+            &MemoryStore::default(),
+            &mut bytes
+        )
+        .expect("rewritten")
+    );
+    assert_eq!(bytes, line(Text::new("Dock")));
 }
 
 fn text_of(message: &Message) -> String {

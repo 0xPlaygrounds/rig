@@ -47,8 +47,8 @@ use rig_harness_protocol::fs;
 use rig_harness_protocol::launch::{AbsPath, Agent, Carry, Display, Launch, Purpose};
 use rig_harness_protocol::{
     AgentDescription, DescribedSecret, Home, Invocation, REFUSED_EXIT_CODE, RunDir,
-    SIGNAL_EXIT_CODE, SessionDir, SessionId, Stamp, StartReason, TERMINAL_OPTION, WINDOW_FLAG,
-    secret_variable,
+    SIGNAL_EXIT_CODE, SessionDir, SessionId, SessionLock, Stamp, StartReason, TERMINAL_OPTION,
+    WINDOW_FLAG, secret_variable,
 };
 
 use super::build::{self, BuildFailure, BuildOutput, FailedAt, Staging};
@@ -484,7 +484,6 @@ fn run_agent(
         (true, false) => Mode::Prompt,
         (true, true) => Mode::Command,
     };
-    let legacy = super::legacy::warnings(home);
     loop {
         let args = build_args(&invocation, &running.current.description, launch.terminal);
         // The launch keeps answers across restarts, including a re-exec.
@@ -509,13 +508,9 @@ fn run_agent(
             }
         }
         run.clear_messages()?;
-        // Only the first start of a claim runs elsewhere than it was, and
-        // only the run's starts until one is ready warn of a 0.46 home.
+        // Only the first start of a claim runs elsewhere than it was.
         launch.carry.warnings.clear();
         launch.carry.warnings.extend(claimed.moved.iter().cloned());
-        if !launch.carry.warned {
-            launch.carry.warnings.extend_from_slice(&legacy);
-        }
         launch.carry.session = Some(claimed.id.clone());
         let reason = *launch.carry.reason.get_or_insert(claimed.reason);
         let mut command = launch.agent(&Agent {
@@ -564,10 +559,7 @@ fn run_agent(
                 watch.pass_on(&mut child);
                 exited = child.try_wait()?;
             }
-            if !started && run.heard_ready() {
-                started = true;
-                launch.carry.warned = true;
-            }
+            started = started || run.heard_ready();
             let promoted = if started {
                 promote(home, &mut running.current)
             } else {
@@ -644,7 +636,6 @@ fn run_agent(
                         StartReason::Reloaded
                     }),
                     left: switched.then_some(session),
-                    warned: launch.carry.warned,
                     notice,
                     ..Carry::default()
                 };
@@ -1111,7 +1102,8 @@ struct Claimed {
     pending_directory: bool,
     /// Why it runs elsewhere than the directory it saved, which is gone.
     moved: Option<String>,
-    lock: Option<File>,
+    /// Taken only by its drop, which gives the lock up.
+    lock: Option<SessionLock>,
 }
 
 impl Claimed {
@@ -1122,7 +1114,7 @@ impl Claimed {
         if self.pending_directory
             && let (Some(directory), Some(lock)) = (&self.directory, &self.lock)
         {
-            self.session.set_working_directory_locked(lock, directory)?;
+            fs::optional(lock.set_working_directory(directory))?;
             self.pending_directory = false;
         }
         Ok(())
@@ -1149,7 +1141,7 @@ impl Claimed {
 impl Drop for Claimed {
     fn drop(&mut self) {
         if let Some(lock) = self.lock.take() {
-            self.session.discard_unsaved_locked(lock).ok();
+            lock.discard_unsaved().ok();
         }
     }
 }
@@ -1162,7 +1154,7 @@ fn claim(
     start: Start,
     here: Option<&Path>,
 ) -> Result<(Claimed, Option<String>), Box<dyn Error>> {
-    let (id, session, lock, reason) = match start {
+    let (id, lock, reason) = match start {
         Start::Resume(id) => {
             let session = home.session(&id);
             let missing = || format!("session {id} has no saved conversation");
@@ -1175,16 +1167,15 @@ fn claim(
             if !session.is_saved() || session.is_deleting() {
                 return Err(missing().into());
             }
-            (id, session, lock, StartReason::Resumed)
+            (id, lock, StartReason::Resumed)
         }
         Start::New => {
-            let (id, session, lock) = home.claim_new_session()?;
-            let lock = lock.ok_or_else(|| format!("session {id} is already running"))?;
-            (id, session, lock, StartReason::New)
+            let (id, lock) = home.claim_new_session()?;
+            (id, lock, StartReason::New)
         }
     };
     let mut claimed = Claimed {
-        session,
+        session: lock.dir().clone(),
         id,
         reason,
         directory: None,
@@ -1192,14 +1183,15 @@ fn claim(
         moved: None,
         lock: Some(lock),
     };
-    let session = &claimed.session;
-    let saved = session.saved_directory()?;
+    let saved = claimed.session.saved_directory()?;
     if saved.as_ref().is_some_and(|dir| dir.is_dir()) {
         claimed.directory = saved;
     } else if let Some(here) = here {
         claimed.directory = Some(here.to_path_buf());
         if reason == StartReason::New {
-            session.set_working_directory(here)?;
+            if let Some(lock) = &claimed.lock {
+                lock.set_working_directory(here)?;
+            }
         } else {
             // A resumed session keeps its saved directory until the agent starts.
             claimed.pending_directory = true;

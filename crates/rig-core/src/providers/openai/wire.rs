@@ -31,7 +31,7 @@ pub(super) mod route;
 
 use auth::default_user_agent;
 pub use auth::{Auth, AuthAlternative, CallerIdentity, Identity};
-pub use chat::Chat;
+pub use chat::{Chat, ChatDecoder};
 pub use dialects::*;
 pub use modality::{
     AcceptedWidths, DimensionsField, EmbeddingQuirks, Embeddings, EmbeddingsDecoder, ImageBody,
@@ -39,7 +39,7 @@ pub use modality::{
     ModelsDecoder, ModelsReply, Rerank, RerankQuirks, RerankReply, RerankResultEntry, RerankUsage,
     Speech, SpeechBody, SpeechDecoder, TranscriptionBody, Transcriptions, Verify, VerifyDecoder,
 };
-pub use route::{OpenAiDecoder, OpenAiEvent, OpenAiReassembler, OpenAiWire, Route};
+pub use route::{OpenAiWire, Route};
 
 pub(super) use modality::json_post_to;
 pub(crate) use modality::{encoded, json_post};

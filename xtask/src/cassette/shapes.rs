@@ -18,10 +18,14 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
 
+use base64::Engine as _;
+use base64::prelude::{BASE64_STANDARD, BASE64_STANDARD_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::support::files_under;
+use crate::support::{files_under, hash};
+
+const EVENT_STREAM: &str = "application/vnd.amazon.eventstream";
 
 /// Keys whose string values request facts and reply shapes keep: bounded
 /// enums that select an encoder or decoder branch.
@@ -151,10 +155,23 @@ pub(crate) fn corpus(cassettes: &Path) -> Result<Vec<Fixture>, String> {
     Ok(fixtures)
 }
 
-fn interactions(text: &str) -> Result<Vec<Interaction>, serde_yaml::Error> {
-    serde_yaml::Deserializer::from_str(text)
+pub(super) fn interactions(text: &str) -> std::io::Result<Vec<Interaction>> {
+    use std::io::{Error, ErrorKind::InvalidData};
+    let interactions = serde_yaml::Deserializer::from_str(text)
         .map(Interaction::deserialize)
-        .collect()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| Error::new(InvalidData, error))?;
+    for interaction in &interactions {
+        for exchange in [&interaction.when, &interaction.then] {
+            if (exchange.is_base64() || exchange.content_type().starts_with(EVENT_STREAM))
+                && let Some(body) = &exchange.body
+                && decode_base64(body).is_none()
+            {
+                return Err(Error::new(InvalidData, "invalid base64 body"));
+            }
+        }
+    }
+    Ok(interactions)
 }
 
 /// `path` with model names and resource ids replaced by placeholders.
@@ -291,7 +308,7 @@ pub(crate) fn reply_shape(reply: &Exchange) -> String {
     let content_type = reply.content_type();
     let framed = if body.is_empty() {
         "empty".to_owned()
-    } else if content_type.starts_with("application/vnd.amazon.eventstream") {
+    } else if content_type.starts_with(EVENT_STREAM) {
         match decode_base64(body).and_then(|bytes| event_stream(&bytes)) {
             Some(events) => format!("eventstream{}", set(events)),
             None => "binary".to_owned(),
@@ -389,11 +406,7 @@ fn event_messages(bytes: &[u8]) -> Option<Vec<(String, &[u8])>> {
         let message = rest.get(..total)?;
         let headers = message.get(12..12 + headers_len)?;
         let payload = message.get(12 + headers_len..total.checked_sub(4)?)?;
-        let name = event_headers(headers)?
-            .into_iter()
-            .find(|(key, _)| key == ":event-type" || key == ":exception-type")
-            .map_or_else(String::new, |(_, value)| value);
-        messages.push((name, payload));
+        messages.push((event_name(headers)?, payload));
         rest = rest.get(total..)?;
     }
     Some(messages)
@@ -408,7 +421,7 @@ pub(crate) fn reply_documents(reply: &Exchange) -> Vec<Value> {
     if body.is_empty() {
         return Vec::new();
     }
-    if content_type.starts_with("application/vnd.amazon.eventstream") {
+    if content_type.starts_with(EVENT_STREAM) {
         let bytes = decode_base64(body).unwrap_or_default();
         return event_messages(&bytes)
             .unwrap_or_default()
@@ -436,9 +449,9 @@ pub(crate) fn reply_documents(reply: &Exchange) -> Vec<Value> {
     serde_json::from_str(body).into_iter().collect()
 }
 
-/// The string-valued headers of one event-stream message.
-fn event_headers(mut bytes: &[u8]) -> Option<Vec<(String, String)>> {
-    let mut headers = Vec::new();
+/// First event or exception name, validating the remaining headers too.
+fn event_name(mut bytes: &[u8]) -> Option<String> {
+    let mut event = None;
     while !bytes.is_empty() {
         let name_len = usize::from(*bytes.first()?);
         let name = std::str::from_utf8(bytes.get(1..1 + name_len)?).ok()?;
@@ -456,8 +469,9 @@ fn event_headers(mut bytes: &[u8]) -> Option<Vec<(String, String)>> {
             6 | 7 => {
                 let len = usize::from(u16::from_be_bytes(bytes.get(0..2)?.try_into().ok()?));
                 let value = bytes.get(2..2 + len)?;
-                if kind == 7 {
-                    headers.push((name.to_owned(), String::from_utf8_lossy(value).into_owned()));
+                if kind == 7 && event.is_none() && matches!(name, ":event-type" | ":exception-type")
+                {
+                    event = Some(String::from_utf8_lossy(value).into_owned());
                 }
                 bytes = bytes.get(2 + len..)?;
                 continue;
@@ -466,32 +480,18 @@ fn event_headers(mut bytes: &[u8]) -> Option<Vec<(String, String)>> {
         };
         bytes = bytes.get(fixed..)?;
     }
-    Some(headers)
+    Some(event.unwrap_or_default())
 }
 
 /// Standard base64 with optional padding; `None` on any other byte.
-pub(crate) fn decode_base64(text: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(text.len() / 4 * 3);
-    let mut buffer = 0u32;
-    let mut bits = 0;
-    for byte in text.bytes().filter(|byte| !byte.is_ascii_whitespace()) {
-        let value = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => break,
-            _ => return None,
-        };
-        buffer = (buffer << 6) | u32::from(value);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(u8::try_from((buffer >> bits) & 0xff).ok()?);
-        }
-    }
-    Some(out)
+fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    let compact: String = text.split_ascii_whitespace().collect();
+    let engine = if compact.ends_with('=') {
+        &BASE64_STANDARD
+    } else {
+        &BASE64_STANDARD_NO_PAD
+    };
+    engine.decode(compact).ok()
 }
 
 /// The skeleton of `value`: object keys sorted, scalars reduced to their
@@ -539,15 +539,4 @@ fn write_skeleton(out: &mut String, value: &Value, keep: &[&str]) {
 fn set(items: impl IntoIterator<Item = String>) -> String {
     let items: BTreeSet<String> = items.into_iter().collect();
     format!("[{}]", items.into_iter().collect::<Vec<_>>().join("|"))
-}
-
-/// 64-bit FNV-1a of `text`, as 16 hex digits: stable across platforms and
-/// releases, unlike the standard library's hasher.
-pub(crate) fn hash(text: &str) -> String {
-    let mut state: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in text.bytes() {
-        state ^= u64::from(byte);
-        state = state.wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("{state:016x}")
 }
