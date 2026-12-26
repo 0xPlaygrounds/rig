@@ -2199,12 +2199,9 @@ fn a_failed_turn_keeps_the_results_of_the_reply_before_it() {
 }
 
 /// A user's text beside a result the kept reply is owed, where a made-up
-/// result puts it, still comes back; the result stays. So does a message
-/// shaped like notes on cleared outputs with no owed result beside it.
+/// result puts it, still comes back; the result stays.
 #[test]
 fn a_failed_turn_gives_back_a_users_text_beside_a_result() {
-    const NOTES_SHAPED: &str = "<cleared-output-notes>\nNotes on the tool outputs above, written \
-         before they were cleared:\nx\n</cleared-output-notes>";
     let (asked, result, mut beside) = need!(look_call_and_result());
     beside.push(UserContent::text("and also this"));
     let read_it = Message::user("read it");
@@ -2212,35 +2209,10 @@ fn a_failed_turn_gives_back_a_users_text_beside_a_result() {
         read_it.clone(),
         asked.clone(),
         Message::User { content: beside },
-        Message::user(NOTES_SHAPED),
     ];
     let held = [read_it, asked, result];
     let (recalled, said) = fail_with_history(initial, true);
-    assert_eq!(recalled, [format!("and also this\n\n{NOTES_SHAPED}\n\ngo")]);
-    assert_eq!(said, held);
-}
-
-/// Notes an earlier version wrote beside cleared outputs, in their whole shape, stay with the
-/// owed result they sit beside when a turn fails; a user's text that only starts like them comes
-/// back as the user's.
-#[test]
-fn a_failed_turn_keeps_legacy_notes_with_their_result_and_gives_back_a_lookalike() {
-    const NOTES: &str = "<cleared-output-notes>\nNotes on the tool outputs above, written \
-         before they were cleared:\nx\n</cleared-output-notes>";
-    const LOOKALIKE: &str = "<cleared-output-notes> explain this tag";
-    let (asked, _, mut kept) = need!(look_call_and_result());
-    kept.push(UserContent::text(NOTES));
-    let mut beside = kept.clone();
-    beside.push(UserContent::text(LOOKALIKE));
-    let read_it = Message::user("read it");
-    let initial = [
-        read_it.clone(),
-        asked.clone(),
-        Message::User { content: beside },
-    ];
-    let held = [read_it, asked, Message::User { content: kept }];
-    let (recalled, said) = fail_with_history(initial, true);
-    assert_eq!(recalled, [format!("{LOOKALIKE}\n\ngo")]);
+    assert_eq!(recalled, ["and also this\n\ngo"]);
     assert_eq!(said, held);
 }
 

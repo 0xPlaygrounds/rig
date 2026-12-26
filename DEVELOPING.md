@@ -88,9 +88,8 @@ failed job's ID. A truncated log is not evidence that later errors are absent.
   other package with its default features plus each feature that brings in a
   package depending on a changed one, or adds features to a changed package.
   Dev-dependencies count for a package's own tests only, never transitively.
-- For `rig-stores`, a change under `src/<store>/`, to `src/<store>.rs`,
-  or to an example requiring one store selects that feature and the
-  consumers that enable it. Several stores select their union. Shared or
+- For `rig-stores`, a change under `src/<store>/` or to `src/<store>.rs`
+  selects that feature and the consumers that enable it. Several stores select their union. Shared or
   unknown files and changes to dependencies select every store. `docs`
   keeps all store features so links between public items resolve.
 - `tests` never compiles a vector store (`plan::STORES`): it drops every

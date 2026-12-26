@@ -383,36 +383,20 @@ pub(crate) fn plan(
             out.insert(id.to_owned(), Scope::Full);
             continue;
         };
-        let hit = |package: &str, features: &Features| {
-            graph
-                .index(package)
-                .is_some_and(|p| sees_change(&graph.resolve(p, features, true), &touched))
-        };
-        if id == "guard-each-feature" {
-            // The other merged crates retain their shared guard. A store
-            // change alone only builds that store and its TLS combinations.
-            let others = builds
-                .iter()
-                .any(|(name, features)| name != "rig-stores" && hit(name, features));
-            let selected: BTreeMap<_, _> = builds
-                .into_iter()
-                .filter(|(name, features)| {
-                    if name == "rig-stores" {
-                        hit(name, features)
-                    } else {
-                        others
-                    }
-                })
-                .map(|(name, all)| {
-                    let features = tests.get(&name).cloned().unwrap_or(all);
-                    (name, features)
-                })
-                .collect();
-            if !selected.is_empty() {
-                out.insert(id.to_owned(), Scope::Packages(selected));
-            }
-        } else if builds.iter().any(|(name, features)| hit(name, features)) {
-            out.insert(id.to_owned(), Scope::Full);
+        let hits: BTreeMap<String, Features> = builds
+            .into_iter()
+            .filter(|(package, features)| {
+                (graph.index(package))
+                    .is_some_and(|p| sees_change(&graph.resolve(p, features, true), &touched))
+            })
+            .collect();
+        if !hits.is_empty() {
+            // Each merged crate is checked apart from the others.
+            let scope = match id {
+                "guard-each-feature" => Scope::Packages(hits),
+                _ => Scope::Full,
+            };
+            out.insert(id.to_owned(), scope);
         }
     }
     Ok((out, why))

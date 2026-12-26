@@ -43,32 +43,17 @@ pub(super) struct Package {
     pub(super) default_member: bool,
     features: BTreeMap<String, Vec<String>>,
     deps: Vec<Dep>,
-    examples: BTreeMap<PathBuf, Vec<String>>,
 }
 
 impl Package {
-    /// A single store owns its module tree and examples requiring its feature.
-    /// Anything shared or unclear belongs to the whole package.
+    /// The store of rig-stores whose module holds `path`; `None` for what
+    /// the stores share.
     pub(super) fn store_feature(&self, path: &Path) -> Option<String> {
-        if self.name != "rig-stores" {
-            return None;
-        }
-        let module = |name: &str| {
-            self.features.contains_key(name) && self.dir.join(format!("src/{name}.rs")).is_file()
-        };
-        if let Ok(source) = path.strip_prefix(self.dir.join("src")) {
-            let mut parts = source.iter();
-            let first = parts.next()?.to_str()?;
-            let name = if parts.next().is_some() {
-                first
-            } else {
-                first.strip_suffix(".rs")?
-            };
-            return module(name).then(|| name.to_owned());
-        }
-        let mut stores = self.examples.get(path)?.iter().filter(|f| module(f));
-        let store = stores.next()?;
-        stores.next().is_none().then(|| store.clone())
+        let source = path.strip_prefix(self.dir.join("src")).ok()?;
+        let module = source.iter().next()?.to_str()?.trim_end_matches(".rs");
+        // A store brings dependencies; `rustls` and `default` do not.
+        let store = (self.features.get(module)?.iter()).any(|item| item.starts_with("dep:"));
+        (self.name == "rig-stores" && store).then(|| module.to_owned())
     }
 
     /// Every feature the package declares, `default` excluded. Cargo
@@ -197,28 +182,7 @@ impl Graph {
                 && !lib
                 && !has_target(&["test"])
                 && !declares_tests(dir);
-            let examples = p["targets"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|t| {
-                    t["kind"]
-                        .as_array()
-                        .is_some_and(|k| k.iter().any(|v| v == "example"))
-                })
-                .filter_map(|t| {
-                    let path = PathBuf::from(t["src_path"].as_str()?);
-                    let required = t["required-features"]
-                        .as_array()?
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect();
-                    Some((path, required))
-                })
-                .collect();
             packages.push(Package {
-                examples,
                 name,
                 dir: dir.clone(),
                 lib,

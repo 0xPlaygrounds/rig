@@ -457,18 +457,17 @@ fn way_on(taken: bool) -> &'static str {
     }
 }
 
-/// Takes the users' messages no model answered out of `conversation`, in
-/// one splice, and returns the text of each of the local user's own
+/// Takes the users' messages no model answered out of `conversation`, in one
+/// splice, and returns the text of each of the local user's own
 /// ([`EntryRef::is_users_own`](rig_core::conversation::EntryRef::is_users_own))
 /// that has one, in the order they were sent; `None` when no message was
-/// taken. They follow the last reply that counts, or the note that the
-/// user stopped a request; failed replies among them go too, and the
-/// results that reply asked for stay, wherever they are, with any notes an
-/// earlier version wrote on cleared outputs beside them. A titled user's message, such as a chat bridge's or a skill's,
-/// goes without coming back; an agent's or a plugin's keeps its place. A
-/// text is what the conversation holds, after Prepare, its text blocks
-/// joined; what is not text, such as an image or a file attached, does
-/// not come back.
+/// taken. They follow the last reply that counts, or the note that the user
+/// stopped a request; failed replies among them go too, and the results that
+/// reply asked for stay, wherever they are. A titled user's message, such as a
+/// chat bridge's or a skill's, goes without coming back; an agent's or a
+/// plugin's keeps its place. A text is what the conversation holds, after
+/// Prepare, its text blocks joined; what is not text, such as an image or a
+/// file attached, does not come back.
 fn take_unanswered(conversation: &mut Conversation) -> Option<Vec<String>> {
     // A reply that failed, or that the token limit cut off before it
     // answered, which a restored session may hold.
@@ -504,17 +503,12 @@ fn take_unanswered(conversation: &mut Conversation) -> Option<Vec<String>> {
             continue;
         };
         let is_owed = |item: &UserContent| matches!(item, UserContent::ToolResult(result) if owed.contains(&&result.call));
-        // A text is notes only beside a result that stays; any other is asked.
-        let holds_owed = content.iter().any(is_owed);
         let mut results = Vec::new();
         let mut text = Vec::new();
         for item in content {
             match item {
                 UserContent::ToolResult(_) if is_owed(item) => results.push(item.clone()),
                 UserContent::ToolResult(_) => {}
-                UserContent::Text(t) if holds_owed && is_output_notes(&t.text) => {
-                    results.push(item.clone());
-                }
                 _ => {
                     taken = true;
                     if let UserContent::Text(t) = item
@@ -540,16 +534,6 @@ fn take_unanswered(conversation: &mut Conversation) -> Option<Vec<String>> {
         conversation.restore(from.., kept, Author::rig());
     }
     taken.then_some(texts)
-}
-
-/// Whether `text` holds the notes an earlier version wrote beside tool outputs it cleared, in
-/// the shape it wrote them, which a session saved then may still have: they stay with their
-/// results.
-fn is_output_notes(text: &str) -> bool {
-    text.starts_with(
-        "<cleared-output-notes>\nNotes on the tool outputs above, written before they were \
-         cleared:\n",
-    ) && text.ends_with("\n</cleared-output-notes>")
 }
 
 /// Stops the agent's running turn at once, and, unless the stop is

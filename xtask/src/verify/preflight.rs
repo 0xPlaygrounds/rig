@@ -21,7 +21,7 @@ pub(super) fn run(root: &Path, plan: &[Check]) -> Result<(), Error> {
                     }
                 }
                 ("@native-only", _) => wasm = true,
-                ("@each-feature" | "@feature-sets", _) => {
+                ("@each-feature", _) => {
                     probes.insert(("cargo", vec!["--version"]));
                     probes.insert(("rustc", vec!["--version"]));
                     probes.insert(("protoc", vec!["--version"]));

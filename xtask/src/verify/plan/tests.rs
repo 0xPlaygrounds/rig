@@ -70,10 +70,9 @@ fn a_store_change_runs_the_store_and_its_docker_suite_in_the_service_check() {
         packages(&plan, "docs").get("rig-stores"),
         Some(&Features::All)
     );
-    assert_eq!(
-        packages(&plan, "guard-each-feature").get("rig-stores"),
-        Some(&with(&["qdrant"]))
-    );
+    // Its features and their TLS are built alone, and no other crate's.
+    let guarded = BTreeMap::from([("rig-stores".to_owned(), Features::All)]);
+    assert_eq!(packages(&plan, "guard-each-feature"), &guarded);
     assert_eq!(services.get("rig-service-tests"), Some(&with(&["qdrant"])));
     assert_eq!(services.len(), 2, "{services:?}");
     // A store change beside a launcher change keeps the facade's default
@@ -101,10 +100,10 @@ fn a_store_change_runs_the_store_and_its_docker_suite_in_the_service_check() {
 }
 
 #[test]
-fn store_submodules_and_examples_select_the_union_of_their_features() {
+fn store_submodules_select_the_union_of_their_features() {
     let plan = planned(&[
         "crates/rig-stores/src/qdrant/filter/tests.rs",
-        "crates/rig-stores/examples/vector_search_movies_consume.rs",
+        "crates/rig-stores/src/neo4j/vector_index.rs",
     ]);
     let both = with(&["neo4j", "qdrant"]);
     for package in ["rig-stores", "rig-service-tests", "rig"] {
@@ -125,25 +124,17 @@ fn a_store_without_a_suite_does_not_run_other_suites() {
 }
 
 #[test]
-fn the_store_feature_guard_keeps_its_tls_combinations() {
+fn a_store_change_checks_the_features_of_its_crate_alone() {
     let plan = planned(&["crates/rig-stores/src/helixdb.rs"]);
     let (graph, _) = checkout();
     let checks = crate::verify::resolve(&root(), graph, &checks::all(), &plan, |id| {
         id == "guard-each-feature"
     });
-    let steps = checks.map(|checks| checks.into_iter().flat_map(|c| c.steps).collect::<Vec<_>>());
-    assert_eq!(
-        steps.ok(),
-        Some(vec![checks::Step::new(
-            "@feature-sets",
-            &[
-                "rig-stores",
-                "helixdb",
-                "helixdb,rustls",
-                "helixdb,native-tls"
-            ]
-        )])
-    );
+    let steps: Vec<_> = (checks.ok().into_iter().flatten())
+        .flat_map(|check| check.steps)
+        .collect();
+    let sets = |step: &checks::Step| step.args.contains(&"helixdb,native-tls".to_owned());
+    assert!(matches!(steps.as_slice(), [one] if sets(one)), "{steps:?}");
 }
 
 #[test]
@@ -153,6 +144,8 @@ fn shared_or_unknown_store_inputs_override_a_narrow_selection() {
         "crates/rig-stores/Cargo.toml",
         "crates/rig-stores/tests/integration/main.rs",
         "crates/rig-stores/src/unknown.rs",
+        "crates/rig-stores/src/rustls.rs",
+        "crates/rig-stores/examples/qdrant_vector_search.rs",
         "crates/rig-core/src/lib.rs",
     ] {
         let plan = planned(&[path, "crates/rig-stores/src/mongodb.rs"]);

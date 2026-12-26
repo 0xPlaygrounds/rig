@@ -569,7 +569,8 @@ fn an_extras_plugin_crate_brings_the_crates_of_the_features_it_names() {
     manifest_at(
         &root,
         "[package]\nname = \"mine\"\n[dependencies]\n\
-         rig-plugins = { version = \"0.48\", features = [\"mcp-client\"] }\n",
+         rig-plugins = { version = \"0.48\", features = [\"mcp-client\"], optional = true }\n\
+         [features]\ndefault = [\"mcp\"]\nmcp = [\"dep:rig-plugins\"]\n",
     );
     let mine = [extra("mine::Mine", "mine", root.to_path_buf())];
     let (_, used) = manifest(

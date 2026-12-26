@@ -172,7 +172,7 @@ fn rig_crates(
     let mut pending: Vec<_> = on.collect();
     for extra in plugins.extras_on() {
         if let Source::Path(directory) = &extra.source {
-            pending.extend(dependencies(directory, &BTreeSet::new())?);
+            pending.extend(dependencies(directory, &["default".to_owned()].into())?);
         }
     }
     let mut built: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();

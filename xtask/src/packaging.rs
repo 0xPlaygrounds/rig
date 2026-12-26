@@ -564,21 +564,14 @@ impl Package {
     /// its tests; none when it has no module.
     fn module_sources(&self, feature: &str) -> Result<Vec<String>, String> {
         let module = self.root.join("src").join(feature.replace('-', "_"));
-        let mut files = Vec::new();
+        let mut files = vec![module.with_extension("rs")];
         if module.is_dir() {
-            files = crate::support::files_under(&module, Some("rs"))?;
+            files.extend(crate::support::files_under(&module, Some("rs"))?);
         }
-        files.push(module.with_extension("rs"));
-        files
-            .iter()
+        let test = |file: &Path| file.iter().any(|it| it == "tests" || it == "tests.rs");
+        (files.iter())
             .filter(|file| file.is_file())
-            .filter(|file| {
-                let inside = file.strip_prefix(&self.root).unwrap_or(file);
-                !(inside.components()).any(|part| {
-                    let part = part.as_os_str();
-                    part == "tests" || part == "tests.rs"
-                })
-            })
+            .filter(|file| !test(file.strip_prefix(&self.root).unwrap_or(file)))
             .map(|file| read(file))
             .collect()
     }

@@ -192,8 +192,8 @@ pub use rig_core::conversation;
 #[cfg_attr(docsrs, doc(cfg(feature = "memory")))]
 pub use rig_memory as memory;
 
-/// Declares one feature-gated facade module per companion crate, each row giving
-/// the module, its crate, and the features enabling it.
+/// Declares one feature-gated facade module per companion crate or store, each row
+/// giving the module, what it re-exports, and the features enabling it.
 ///
 /// The single-feature arm is separate so rustdoc renders "Available on crate
 /// feature `x` only" rather than a one-element `any`.
@@ -201,27 +201,27 @@ macro_rules! companion_modules {
     () => {};
     (
         $(#[doc = $doc:literal])*
-        $module:ident = $krate:ident [$feature:literal];
+        $module:ident = $($krate:ident)::+ [$feature:literal];
         $($rest:tt)*
     ) => {
         $(#[doc = $doc])*
         #[cfg(feature = $feature)]
         #[cfg_attr(docsrs, doc(cfg(feature = $feature)))]
         pub mod $module {
-            pub use $krate::*;
+            pub use $($krate)::+::*;
         }
         companion_modules! { $($rest)* }
     };
     (
         $(#[doc = $doc:literal])*
-        $module:ident = $krate:ident [$($feature:literal),+ $(,)?];
+        $module:ident = $($krate:ident)::+ [$($feature:literal),+ $(,)?];
         $($rest:tt)*
     ) => {
         $(#[doc = $doc])*
         #[cfg(any($(feature = $feature),+))]
         #[cfg_attr(docsrs, doc(cfg(any($(feature = $feature),+))))]
         pub mod $module {
-            pub use $krate::*;
+            pub use $($krate)::+::*;
         }
         companion_modules! { $($rest)* }
     };
@@ -240,41 +240,17 @@ companion_modules! {
         "fastembed-ort-download-binaries",
     ];
     gemini_grpc = rig_gemini_grpc ["gemini-grpc"];
+    helixdb = rig_stores::helixdb ["helixdb"];
     lancedb = rig_lancedb ["lancedb"];
+    milvus = rig_stores::milvus ["milvus"];
+    mongodb = rig_stores::mongodb ["mongodb"];
+    neo4j = rig_stores::neo4j ["neo4j"];
     postgres = rig_postgres ["postgres"];
+    qdrant = rig_stores::qdrant ["qdrant"];
+    s3vectors = rig_stores::s3vectors ["s3vectors"];
+    scylladb = rig_stores::scylladb ["scylladb"];
     sqlite = rig_sqlite ["sqlite"];
     surrealdb = rig_surrealdb ["surrealdb"];
+    vectorize = rig_stores::vectorize ["vectorize"];
     vertexai = rig_vertexai ["vertexai"];
 }
-
-#[cfg(feature = "helixdb")]
-#[cfg_attr(docsrs, doc(cfg(feature = "helixdb")))]
-pub use rig_stores::helixdb;
-
-#[cfg(feature = "milvus")]
-#[cfg_attr(docsrs, doc(cfg(feature = "milvus")))]
-pub use rig_stores::milvus;
-
-#[cfg(feature = "mongodb")]
-#[cfg_attr(docsrs, doc(cfg(feature = "mongodb")))]
-pub use rig_stores::mongodb;
-
-#[cfg(feature = "neo4j")]
-#[cfg_attr(docsrs, doc(cfg(feature = "neo4j")))]
-pub use rig_stores::neo4j;
-
-#[cfg(feature = "qdrant")]
-#[cfg_attr(docsrs, doc(cfg(feature = "qdrant")))]
-pub use rig_stores::qdrant;
-
-#[cfg(feature = "s3vectors")]
-#[cfg_attr(docsrs, doc(cfg(feature = "s3vectors")))]
-pub use rig_stores::s3vectors;
-
-#[cfg(feature = "scylladb")]
-#[cfg_attr(docsrs, doc(cfg(feature = "scylladb")))]
-pub use rig_stores::scylladb;
-
-#[cfg(feature = "vectorize")]
-#[cfg_attr(docsrs, doc(cfg(feature = "vectorize")))]
-pub use rig_stores::vectorize;
