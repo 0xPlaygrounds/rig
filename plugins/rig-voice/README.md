@@ -183,10 +183,9 @@ Looking at a sub-agent selects the top-level agent it belongs to for voice tasks
 
 ## 33, the orchestrator
 
-`VoicePlugin` needs `rig_voice::OrchestratorPlugin` and includes it; it also works
-alone, without a microphone. It adds agent 33: a normal agent you type to, first in the
-bar and on screen when a new session starts. It cannot be closed, and no other
-agent gets its number.
+`VoicePlugin` adds agent 33: a normal agent you type to, first in the bar and on
+screen when a new session starts. It cannot be closed, and no other agent gets
+its number. The microphone stays closed until you open it.
 
 33 has every tool the other agents have, plugins' included, and the tools below
 that see and direct every agent and sub-agent, run any slash command, and read

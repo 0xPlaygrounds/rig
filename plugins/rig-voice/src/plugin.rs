@@ -10,6 +10,7 @@ use std::sync::Mutex;
 
 use rig_harness::prelude::*;
 use rig_harness::rig_core::completion;
+use rig_harness::rig_ecs::StartupSystems;
 use rig_harness::rig_ecs::session_log::ReflectSaved;
 use rig_tui::{
     AppKeyBindingsExt, AppKeyHintsExt, AppStatus, AppStatusPartsExt, FRONT, KeyBinding, KeyHint,
@@ -211,15 +212,21 @@ impl Plugin for VoicePlugin {
             .register_type::<VoiceWanted>()
             .register_type::<VoiceTuning>()
             .register_type::<Unwritten>();
-        if !app.is_plugin_added::<crate::OrchestratorPlugin>() {
-            app.add_plugins(crate::OrchestratorPlugin);
+        if !app.is_plugin_added::<crate::MultiplexerPlugin>() {
+            app.add_plugins(crate::MultiplexerPlugin);
         }
+        app.add_setting::<orchestrator::OrchestratorSettings>("orchestrator");
+        orchestrator::install(app);
     }
 
     fn finish(&self, app: &mut App) {
         if !app.runs_front(FRONT) {
             return;
         }
+        app.add_systems(
+            Startup,
+            orchestrator::seat.after(StartupSystems::FirstAgent),
+        );
         let settings = app.world().resource::<VoiceSettings>().clone();
         let key = settings.key.as_deref().unwrap_or(DEFAULT_KEY);
         let keys = key.parse::<Keys>();

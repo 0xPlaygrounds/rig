@@ -308,7 +308,7 @@ keyboard. A small fox in the corner shows it.";
                 "rig-computer-use", "The fox", ["linux", "macos"], None,
                 "A small fox on your desktop for agent 33, the orchestrator: click her in any application to \
 write it one line, sent with the window you were in, and its answer shows beside her. Needs \
-rig_voice::OrchestratorPlugin and the terminal view, and draws with the GPU.";
+agent 33, which rig_voice::VoicePlugin adds, and the terminal view, and draws with the GPU.";
         }
     };
 }

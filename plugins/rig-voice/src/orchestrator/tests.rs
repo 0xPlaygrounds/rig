@@ -2,6 +2,7 @@ use super::*;
 use rig_harness::ask::AskPlugin;
 use rig_harness::rig_core::Model;
 use rig_harness::rig_core::test_utils::MockStreamEvent;
+use rig_harness::rig_ecs::StartupSystems;
 use rig_harness_test_support::{
     MemoryStore, ToolOutputs, app_on, calls, log_tool_outputs, reply, run_until, scripted_models,
     start_call,
