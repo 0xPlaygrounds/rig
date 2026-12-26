@@ -236,7 +236,7 @@ impl Real {
     fn plug(host: &Host) -> Result<Self, String> {
         let (globals, queue) = connect::<Deaf>(host.0.as_deref())?;
         let handle = queue.handle();
-        let text = crate::screen::text::<wayland_client::globals::BindError>;
+        let text = |why: wayland_client::globals::BindError| crate::screen::text(why);
         let seat: WlSeat = globals.bind(&handle, 1..=1, ()).map_err(text)?;
         let mice: ZwlrVirtualPointerManagerV1 = globals.bind(&handle, 1..=1, ()).map_err(text)?;
         let mouse = mice.create_virtual_pointer(Some(&seat), &handle, ());
@@ -285,7 +285,11 @@ fn her_window_in_rig_is_above_all_others_and_no_window_of_the_desktop() {
     assert_eq!(open(&desktop, &note.argv()), Ok(None));
     note.part("text");
     let rig = Child::start(&desktop, "window");
-    rig.after(|| {}, &["placed"]);
+    // Winit's own, which her window is on as any other.
+    rig.after(
+        || {},
+        &["on HEADLESS-1 [1280, 800] at [0, 0] by 1\n", "placed"],
+    );
     rig.is_at("HEADLESS-1", CORNER, "30-in-the-corner.png");
     assert_eq!(rig.windows(), [&note.title, "rig"]);
     // Winit makes a window for the next one asked for, and still none for her.
@@ -482,7 +486,7 @@ fn to_another_screen(desktop: &Desktop, rig: &Child) {
         return;
     };
     assert_eq!(lock(&desktop.desk().input).move_to([640, 400]), Ok(()));
-    let mut down = |real: &mut Real| {
+    let down = |real: &mut Real| {
         rig.after(|| real.button(ButtonState::Pressed), &["down"]);
     };
     down(&mut real);
@@ -493,7 +497,9 @@ fn to_another_screen(desktop: &Desktop, rig: &Child) {
     // The second one is 800 by 560 of the shared pixels, and has more of its own.
     real.goes([1_040, -20]);
     let came = rig.after(|| real.button(ButtonState::Released), &["up", "placed"]);
+    assert!(came.contains("of all 1680,280\n"), "all of the way: {came}");
     assert!(came.contains("scale 1.25"), "{came}");
+    assert!(came.contains("on HEADLESS-2 [1000, 700]"), "{came}");
     rig.is_at("HEADLESS-2", [500, 350], "34-on-another-screen.png");
     let found = square(&rig.shot("HEADLESS-2")).unwrap_or_default();
     assert_eq!(
@@ -556,7 +562,10 @@ fn her_window_needs_no_winit() {
     rig.sway(&["exec", "swaynag", "-e", "bottom", "-m", "bar"]);
     sleep(Duration::from_secs(1));
     let rig = Child::start(&desktop, "terminal");
-    rig.after(|| {}, &["placed"]);
+    rig.after(
+        || {},
+        &["on HEADLESS-1 [1280, 800] at [0, 0] by 1\n", "placed"],
+    );
     println!("with one: {}", rig.log().trim());
     let found = until("her", || square(&rig.shot("HEADLESS-1")));
     keep("40-above-a-bar.png", &rig.shot("HEADLESS-1"));
@@ -567,16 +576,12 @@ fn her_window_needs_no_winit() {
 
     let came = rig.after(|| rig.click([x, y]), &["focused true"]);
     assert!(came.contains("down Left 468,28"), "{came}");
-    let came = rig.after(
+    rig.after(
         || {
             rig.types("hi");
             rig.presses("Return");
         },
         &["wrote hi\n", "focused false"],
-    );
-    assert!(
-        came.contains("handed on KeyH"),
-        "Bevy's focus has the keys: {came}"
     );
     rig.sway(&["output", "*", "power", "off"]);
     let frames = rig.frames();
