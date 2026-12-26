@@ -7,9 +7,10 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::completion::{Reasoning, ServiceTier, ToolDefinition, Verbosity};
-use crate::decision::{DecisionResponse, Question};
+use crate::decision::{DecisionPart, DecisionResponse, Question};
 use crate::live::{CommandId, LiveError, SetupError, VoiceId};
-use crate::message::{ImageDetail, ToolChoice};
+use crate::message::ToolChoice;
+use crate::providers::openai::realtime::MessageRole;
 
 /// Minimum and validated backend output-token cap (`>= 16`).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -193,77 +194,40 @@ pub enum DecisionSource {
     },
 }
 
-/// Role of a [`DecisionItem`] added to decision context.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DecisionItemRole {
-    /// System context or instructions for subsequent decisions.
-    System,
-    /// User / caller context for subsequent decisions.
-    User,
-    /// Assistant context for subsequent decisions.
-    Assistant,
-}
-
-impl DecisionItemRole {
-    /// Wire role name expected by OpenAI GPT Live (`"system"`, `"user"`, `"assistant"`).
-    #[must_use]
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::System => "system",
-            Self::User => "user",
-            Self::Assistant => "assistant",
-        }
-    }
-}
-
-/// One content part inside a [`DecisionItem`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum DecisionItemPart {
-    /// Plain text content.
-    Text(String),
-    /// Image content by URL or data URI with optional detail level.
-    Image {
-        /// Image URL or data URI.
-        url: String,
-        /// Optional vision detail level.
-        detail: Option<ImageDetail>,
-    },
-}
-
 /// A typed context item added to a GPT Live session's decision context without
 /// triggering a decision or speech.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DecisionItem {
     /// Message role for the context item.
-    pub role: DecisionItemRole,
+    pub role: MessageRole,
     /// Ordered text or image parts.
-    pub content: Vec<DecisionItemPart>,
+    pub content: Vec<DecisionPart>,
 }
 
 impl DecisionItem {
-    fn text(role: DecisionItemRole, text: impl Into<String>) -> Self {
+    fn text(role: MessageRole, text: impl Into<String>) -> Self {
         Self {
             role,
-            content: vec![DecisionItemPart::Text(text.into())],
+            content: vec![DecisionPart::Text(text.into())],
         }
     }
 
     /// Construct a single-text user decision context item.
     #[must_use]
     pub fn user(text: impl Into<String>) -> Self {
-        Self::text(DecisionItemRole::User, text)
+        Self::text(MessageRole::User, text)
     }
 
     /// Construct a single-text system decision context item.
     #[must_use]
     pub fn system(text: impl Into<String>) -> Self {
-        Self::text(DecisionItemRole::System, text)
+        Self::text(MessageRole::System, text)
     }
 
     /// Construct a single-text assistant decision context item.
     #[must_use]
     pub fn assistant(text: impl Into<String>) -> Self {
-        Self::text(DecisionItemRole::Assistant, text)
+        Self::text(MessageRole::Assistant, text)
     }
 }
 

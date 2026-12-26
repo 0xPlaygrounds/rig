@@ -170,7 +170,7 @@ impl DecisionMessage {
 }
 
 /// One part of a [`DecisionMessage`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecisionPart {
     /// Plain text.
     Text(String),

@@ -75,10 +75,9 @@ use crate::session::{Input, Machine, Tx};
 
 mod types;
 pub use types::{
-    BackendEvent, ClientPermissions, ContextChannel, DecisionItem, DecisionItemPart,
-    DecisionItemRole, DecisionSource, Delegation, DelegationTarget, GptLiveControl, GptLiveEvent,
-    OutputTokens, Patch, Permissions, ResponsesBackend, SessionPatch, SessionSnapshot,
-    TransportEvent,
+    BackendEvent, ClientPermissions, ContextChannel, DecisionItem, DecisionSource, Delegation,
+    DelegationTarget, GptLiveControl, GptLiveEvent, OutputTokens, Patch, Permissions,
+    ResponsesBackend, SessionPatch, SessionSnapshot, TransportEvent,
 };
 
 /// Default audio format of a GPT Live WebSocket session: PCM at 24 kHz.
@@ -406,17 +405,6 @@ impl GptLive {
             started_id: Some(session),
             ..Self::primary()
         }
-    }
-
-    /// Validate `setup` and construct a WebSocket [`GptLive`] machine.
-    ///
-    /// # Errors
-    /// Returns [`SetupError`] when `setup` fails pre-connect validation for a
-    /// WebSocket session.
-    pub fn try_new(setup: LiveSetup) -> Result<Self, SetupError> {
-        let machine = Self::new(setup);
-        machine.validate_setup()?;
-        Ok(machine)
     }
 
     /// Validate `setup` and construct a WebRTC data-channel [`GptLive`] machine
