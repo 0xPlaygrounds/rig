@@ -9,7 +9,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -19,14 +19,13 @@ use bevy::camera::{Camera, Camera2d, ClearColorConfig, RenderTarget};
 use bevy::color::Color;
 use bevy::input::ButtonState;
 use bevy::input::keyboard::{Key, KeyboardInput};
-use bevy::input_focus::FocusedInput;
 use bevy::math::{IVec2, Rect, Vec2};
 use bevy::render::RenderPlugin;
 use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 use bevy::ui::{BackgroundColor, Node, PositionType, UiTargetCamera, px};
 use bevy::window::{
-    CompositeAlphaMode, CursorOptions, ExitCondition, PresentMode, PrimaryWindow, Window,
-    WindowEvent, WindowPosition, WindowRef,
+    CompositeAlphaMode, CursorOptions, ExitCondition, Monitor, OnMonitor, PresentMode,
+    PrimaryWindow, Window, WindowEvent, WindowPosition, WindowRef,
 };
 use rig_harness::harness_protocol::Invocation;
 use rig_harness::prelude::*;
@@ -48,11 +47,16 @@ static BEFORE_LIBTEST: extern "C" fn() = {
             return;
         };
         let mut app = match &*kind.to_string_lossy() {
-            "window" => rig(),
+            "window" | "alone" | "fifo" => rig(),
             kind => plain(kind == "terminal"),
         };
         let mut last = log.try_clone().ok();
-        app.add_plugins(Stand { log, dir, begun });
+        app.add_plugins(Stand {
+            kind: kind.to_string_lossy().into_owned(),
+            log,
+            dir,
+            begun,
+        });
         let exit = rig_harness::run(app);
         if let Some(log) = &mut last {
             writeln!(log, "ended {exit:?}").ok();
@@ -106,6 +110,7 @@ fn plain(draws: bool) -> App {
 
 /// Stands in for what she looks like and does, and writes all down.
 struct Stand {
+    kind: String,
     log: File,
     dir: PathBuf,
     begun: Instant,
@@ -116,7 +121,8 @@ struct Log {
     file: File,
     dir: PathBuf,
     frames: Arc<AtomicUsize>,
-    busy: Arc<AtomicBool>,
+    /// How many milliseconds apart it is woken, if at all.
+    busy: Arc<AtomicU64>,
 }
 
 impl Log {
@@ -164,7 +170,12 @@ impl Plugin for Stand {
             watch(&log, wake.clone());
         })
         .add_systems(First, obey);
-        if !app.is_plugin_added::<RenderPlugin>() {
+        if self.kind == "fifo" {
+            app.add_systems(PreStartup, |mut window: Single<&mut Window>| {
+                window.present_mode = PresentMode::Fifo;
+            });
+        }
+        if !matches!(self.kind.as_str(), "window" | "terminal") {
             return;
         }
         let resting = Look {
@@ -176,17 +187,14 @@ impl Plugin for Stand {
         app.insert_resource(Shown(resting))
             .add_message::<Did>()
             .init_resource::<Line>()
-            .add_observer(
-                |key: On<FocusedInput<KeyboardInput>>, mut log: ResMut<Log>| {
-                    log.say(format!("handed on {:?}", key.input.key_code));
-                },
-            )
             .add_systems(Startup, appear)
             .add_systems(Update, (hear, answer).chain().in_set(ToySystems::Face))
             .add_systems(PostUpdate, (draw, note_editor).in_set(ToySystems::Body))
             .add_systems(
                 Last,
                 move |her: Query<(), (With<FoxWindow>, Added<bevy::window::RawHandleWrapper>)>,
+                      on: Query<&OnMonitor, With<FoxWindow>>,
+                      monitors: Query<&Monitor>,
                       mut placed: Local<usize>,
                       mut log: ResMut<Log>| {
                     // The second frame after is the first with a picture.
@@ -196,6 +204,15 @@ impl Plugin for Stand {
                         *placed += 1;
                         if *placed == 4 {
                             *placed = 0;
+                            let on = on.iter().next();
+                            let on = on.and_then(|on| monitors.get(on.0).ok());
+                            let on = on.map(|on| {
+                                let size = on.physical_size();
+                                let name = on.name.as_deref().unwrap_or_default();
+                                let at = on.physical_position;
+                                format!("{name} {size} at {at} by {}", on.scale_factor)
+                            });
+                            log.say(format!("on {}", on.unwrap_or_default()));
                             log.say(format!("placed {}", so_far(begun)));
                         }
                     }
@@ -211,8 +228,9 @@ fn watch(log: &Log, wake: Wake) {
     let (frames, busy) = (log.frames.clone(), log.busy.clone());
     thread::spawn(move || {
         loop {
-            thread::sleep(Duration::from_millis(100));
-            let busy = busy.load(Ordering::Relaxed);
+            let apart = busy.load(Ordering::Relaxed);
+            let busy = apart > 0;
+            thread::sleep(Duration::from_millis(if busy { apart } else { 100 }));
             if busy {
                 fs::write(&count, frames.load(Ordering::Relaxed).to_string()).ok();
             }
@@ -259,7 +277,9 @@ fn obey(
     };
     fs::remove_file(order).ok();
     match what.as_str() {
-        "busy" | "idle" => log.busy.store(what == "busy", Ordering::Relaxed),
+        "idle" => log.busy.store(0, Ordering::Relaxed),
+        "busy" => log.busy.store(100, Ordering::Relaxed),
+        "stream" => log.busy.store(1, Ordering::Relaxed),
         "cost" => {
             let ([all, listens], frames) = (ran(), log.frames.load(Ordering::Relaxed));
             log.say(format!(
@@ -275,6 +295,7 @@ fn obey(
         "window" => {
             commands.spawn(Window {
                 title: "second".to_owned(),
+                present_mode: PresentMode::Mailbox,
                 ..Window::default()
             });
         }
@@ -373,7 +394,12 @@ fn hear(
                 let at = window.cursor_position().unwrap_or_default();
                 let down = button.state.is_pressed();
                 let way = if down { "down" } else { "up" };
-                log.say(format!("{way} {:?} {:.0},{:.0}", button.button, at.x, at.y));
+                let of = button.button;
+                let all = mouse.0.unwrap_or_default();
+                log.say(format!(
+                    "{way} {of:?} {:.0},{:.0} of all {:.0},{:.0}",
+                    at.x, at.y, all.x, all.y
+                ));
                 if down {
                     let WindowPosition::At(place) = window.position else {
                         continue;

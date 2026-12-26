@@ -106,13 +106,14 @@ impl<'a> Child<'a> {
         assert!(fs::write(&new, what).is_ok() && fs::rename(new, self.dir.join("order")).is_ok());
     }
 
-    /// How many frames it does in three seconds, with ten asked for in each.
-    fn frames(&self) -> usize {
+    /// How many frames it does in three seconds while it is `busy`, which asks for ten a second, or
+    /// has a `stream` of what is new.
+    fn frames(&self, how: &str) -> usize {
         let count = || {
             let read = fs::read_to_string(self.dir.join("frames")).unwrap_or_default();
             read.parse::<usize>().unwrap_or_default()
         };
-        self.order("busy");
+        self.order(how);
         sleep(Duration::from_millis(500));
         let before = count();
         sleep(Duration::from_secs(3));
@@ -236,7 +237,7 @@ impl Real {
     fn plug(host: &Host) -> Result<Self, String> {
         let (globals, queue) = connect::<Deaf>(host.0.as_deref())?;
         let handle = queue.handle();
-        let text = crate::screen::text::<wayland_client::globals::BindError>;
+        let text = |why: wayland_client::globals::BindError| crate::screen::text(why);
         let seat: WlSeat = globals.bind(&handle, 1..=1, ()).map_err(text)?;
         let mice: ZwlrVirtualPointerManagerV1 = globals.bind(&handle, 1..=1, ()).map_err(text)?;
         let mouse = mice.create_virtual_pointer(Some(&seat), &handle, ());
@@ -285,7 +286,11 @@ fn her_window_in_rig_is_above_all_others_and_no_window_of_the_desktop() {
     assert_eq!(open(&desktop, &note.argv()), Ok(None));
     note.part("text");
     let rig = Child::start(&desktop, "window");
-    rig.after(|| {}, &["placed"]);
+    // Winit's own, which her window is on as any other.
+    rig.after(
+        || {},
+        &["on HEADLESS-1 [1280, 800] at [0, 0] by 1\n", "placed"],
+    );
     rig.is_at("HEADLESS-1", CORNER, "30-in-the-corner.png");
     assert_eq!(rig.windows(), [&note.title, "rig"]);
     // Winit makes a window for the next one asked for, and still none for her.
@@ -312,7 +317,7 @@ fn her_window_in_rig_is_above_all_others_and_no_window_of_the_desktop() {
             .any(|window| window.title == note.title && window.focused)
             .then_some(())
     });
-    let frames = rig.frames();
+    let frames = rig.frames("busy");
     println!("{frames} frames in 3 s with Rig's window on another workspace");
     assert!(frames >= 20);
 
@@ -324,7 +329,7 @@ fn her_window_in_rig_is_above_all_others_and_no_window_of_the_desktop() {
 
     // Asleep.
     rig.sway(&["output", "*", "power", "off"]);
-    let frames = rig.frames();
+    let frames = rig.frames("busy");
     println!("{frames} frames in 3 s with every screen asleep");
     assert!(frames >= 20);
     rig.sway(&["output", "*", "power", "on"]);
@@ -482,7 +487,7 @@ fn to_another_screen(desktop: &Desktop, rig: &Child) {
         return;
     };
     assert_eq!(lock(&desktop.desk().input).move_to([640, 400]), Ok(()));
-    let mut down = |real: &mut Real| {
+    let down = |real: &mut Real| {
         rig.after(|| real.button(ButtonState::Pressed), &["down"]);
     };
     down(&mut real);
@@ -493,7 +498,9 @@ fn to_another_screen(desktop: &Desktop, rig: &Child) {
     // The second one is 800 by 560 of the shared pixels, and has more of its own.
     real.goes([1_040, -20]);
     let came = rig.after(|| real.button(ButtonState::Released), &["up", "placed"]);
+    assert!(came.contains("of all 1680,280\n"), "all of the way: {came}");
     assert!(came.contains("scale 1.25"), "{came}");
+    assert!(came.contains("on HEADLESS-2 [1000, 700]"), "{came}");
     rig.is_at("HEADLESS-2", [500, 350], "34-on-another-screen.png");
     let found = square(&rig.shot("HEADLESS-2")).unwrap_or_default();
     assert_eq!(
@@ -543,6 +550,33 @@ fn rests(rig: &Child) {
     assert!(after - before <= 1, "the thread that listens is busy");
 }
 
+/// Also without her: what an agent does must not wait for someone to look.
+#[test]
+fn rig_goes_on_while_its_window_is_out_of_sight() {
+    let Some(desktop) = desktop() else {
+        return;
+    };
+    for kind in ["fifo", "alone"] {
+        let rig = Child::start(&desktop, kind);
+        rig.after(|| {}, &["ready"]);
+        until("Rig's window", || (rig.windows() == ["rig"]).then_some(()));
+        sleep(Duration::from_secs(1));
+        let seen = [rig.frames("busy"), rig.frames("stream")];
+        rig.sway(&["workspace", "2"]);
+        let hidden = rig.frames("busy");
+        println!(
+            "{kind}: {seen:?} frames in 3 s in sight, busy and with a stream, {hidden} out of it"
+        );
+        rig.sway(&["workspace", "1"]);
+        rig.after(|| rig.order("exit"), &["ended"]);
+        until("it to go", || rig.windows().is_empty().then_some(()));
+        if kind == "alone" {
+            assert!(hidden >= 20);
+            assert!(seen[1] <= 190, "no more often than the screen shows it");
+        }
+    }
+}
+
 #[test]
 fn her_window_needs_no_winit() {
     let Some(desktop) = desktop() else {
@@ -553,10 +587,13 @@ fn her_window_needs_no_winit() {
     rig.after(|| {}, &["ready"]);
     println!("without a renderer: {}", rig.log().trim());
     rig.after(|| rig.order("exit"), &["ended"]);
-    rig.sway(&["exec", "swaynag", "-e", "bottom", "-m", "bar"]);
+    rig.sway(&["exec swaynag -e bottom -m bar"]);
     sleep(Duration::from_secs(1));
     let rig = Child::start(&desktop, "terminal");
-    rig.after(|| {}, &["placed"]);
+    rig.after(
+        || {},
+        &["on HEADLESS-1 [1280, 800] at [0, 0] by 1\n", "placed"],
+    );
     println!("with one: {}", rig.log().trim());
     let found = until("her", || square(&rig.shot("HEADLESS-1")));
     keep("40-above-a-bar.png", &rig.shot("HEADLESS-1"));
@@ -567,19 +604,15 @@ fn her_window_needs_no_winit() {
 
     let came = rig.after(|| rig.click([x, y]), &["focused true"]);
     assert!(came.contains("down Left 468,28"), "{came}");
-    let came = rig.after(
+    rig.after(
         || {
             rig.types("hi");
             rig.presses("Return");
         },
         &["wrote hi\n", "focused false"],
     );
-    assert!(
-        came.contains("handed on KeyH"),
-        "Bevy's focus has the keys: {came}"
-    );
     rig.sway(&["output", "*", "power", "off"]);
-    let frames = rig.frames();
+    let frames = rig.frames("busy");
     println!("{frames} frames in 3 s with the screen asleep, drawn in the app's own loop");
     assert!(frames >= 20);
     rig.sway(&["output", "*", "power", "on"]);

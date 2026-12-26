@@ -12,13 +12,15 @@ use rig_tui::ratatui::style::{Color, Style};
 use rig_tui::ratatui::text::{Line, Span};
 use rig_tui::{
     Editor, EditorKeys, InputAction, RatatuiTerminal, SurfaceEvents, TerminalRenderConfig,
-    TuiSurface,
+    TerminalSizing, TuiSurface,
 };
 
 use super::{Body, DARK, EDGE, LIGHT, Life, columns};
 use crate::fox::Beside;
 use crate::toy::{Did, FoxWindow, Shown};
 
+/// Whose cells are [`CELL`](super::CELL) wide.
+const TEXT: f32 = 15.0;
 /// Who is written to.
 const WHO: &str = "33 › ";
 
@@ -39,6 +41,10 @@ pub struct Text {
 /// The grid, in her colours.
 pub fn grid(window: Entity) -> impl Bundle {
     let mut config = TerminalRenderConfig::default();
+    config.sizing = TerminalSizing::FromFont {
+        font_size: TEXT,
+        line_height: 1.0,
+    };
     config.theme.background = DARK;
     config.theme.foreground = LIGHT;
     config.cursor.color = LIGHT.with_alpha(0.6);
@@ -52,8 +58,8 @@ pub fn grid(window: Entity) -> impl Bundle {
     )
 }
 
-/// Edits the line with what is typed in her window, and tells how it ends once the key that ends it
-/// is up.
+/// Edits the line with what is typed in her window, and tells how it ends: once the key that ends it
+/// is up, or as with Escape when her window had the keys and loses them.
 pub fn be_typed(
     keys: EditorKeys,
     window: Single<&Window, With<FoxWindow>>,
@@ -89,8 +95,9 @@ pub fn be_typed(
         }
     }
     if left {
-        // Its release may go to another window.
-        over = over.or(text.ending.map(|(_, sends)| sends));
+        // The person went on elsewhere: nobody waits for the rest, nor for a key's release that goes to
+        // another window.
+        over = over.or(Some(text.ending.is_some_and(|(_, sends)| sends)));
     }
     if let Some(sends) = over {
         text.ended = true;
