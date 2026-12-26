@@ -11,9 +11,12 @@ use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use bevy_ecs::system::NonSendMarker;
 use objc2::ffi::class_addMethod;
+use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
 use objc2::{MainThreadMarker, sel};
-use objc2_app_kit::NSApplication;
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationOptions, NSRunningApplication, NSWorkspace,
+};
 use rig_ecs::tasks::Wake;
 use rig_harness::harness_protocol::{SIGNAL_EXIT_CODE, STOP_WAIT};
 use rig_harness::prelude::{Exit, ExitReason};
@@ -22,7 +25,14 @@ use rig_harness::prelude::{Exit, ExitReason};
 static ASKED: AtomicBool = AtomicBool::new(false);
 static WAKE: OnceLock<Wake> = OnceLock::new();
 
+/// The program that was in front as Rig started, such as the terminal it was started from.
+#[derive(Resource)]
+struct Before(Retained<NSRunningApplication>);
+
 pub(super) fn add(app: &mut App) {
+    if let Some(front) = NSWorkspace::sharedWorkspace().frontmostApplication() {
+        app.insert_resource(Before(front));
+    }
     app.add_systems(Startup, answer)
         .add_systems(
             First,
@@ -76,9 +86,18 @@ extern "C-unwind" fn should_terminate(_: &AnyObject, _: Sel, _: *mut AnyObject) 
     2
 }
 
-/// Rig has ended all that is its own.
-fn agree(_: NonSendMarker) {
-    if let Some(first) = MainThreadMarker::new() {
-        NSApplication::sharedApplication(first).replyToApplicationShouldTerminate(true);
+/// Rig has ended all that is its own. It gives the front back, which macOS else gives to a program of its
+/// choice, and lets AppKit go on.
+fn agree(before: Option<Res<Before>>, _: NonSendMarker) {
+    let Some(first) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(first);
+    if let Some(before) = before.filter(|_| app.isActive()) {
+        app.yieldActivationToApplication(&before.0);
+        let rig = NSRunningApplication::currentApplication();
+        let options = NSApplicationActivationOptions::empty();
+        before.0.activateFromApplication_options(&rig, options);
     }
+    app.replyToApplicationShouldTerminate(true);
 }
