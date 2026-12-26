@@ -128,7 +128,7 @@ impl Drawn {
     }
 }
 
-/// `pixels` as a screen shows them: the left half before a light desktop, the right before a dark one.
+/// `pixels` as a screen shows them, before a desktop of light and dark squares.
 fn before_a_desktop(pixels: &[u8], width: usize) -> Vec<u8> {
     let pixels = pixels.as_chunks::<4>().0.iter().enumerate();
     pixels
