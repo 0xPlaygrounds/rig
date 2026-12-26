@@ -39,8 +39,8 @@ use frame::Seen;
 const BOX: [f32; 2] = [12.0, 32.0];
 /// Between it and her head.
 const GAP: f32 = 4.0;
-/// Its edge, and from its end to its text, the edge included.
-const RIM: f32 = 1.5;
+/// Its edge, as wide as one of her own pixels, and from its end to its text, the edge included.
+const RIM: f32 = 2.0;
 const PAD: f32 = 12.0;
 /// The widest it can be.
 const WIDEST: f32 = (WINDOW[0] - HEAD_AT[2] as f32) / 2.0 - GAP;

@@ -218,7 +218,11 @@ fn what_the_fox_costs() {
 }
 
 /// The example in a terminal, as Rig runs on a Mac.
+<<<<<<< HEAD
 fn in_a_terminal(scratch: &Path, keeps: &[String]) -> Option<Process> {
+=======
+fn in_a_terminal(scratch: &Path, told: &Path) -> Option<Process> {
+>>>>>>> origin/feat/fox-bevy-macos
     let line = format!(
         "stty rows 40 cols 120; RIG_HOME='{}' {} exec '{}'",
         scratch.join("home").display(),

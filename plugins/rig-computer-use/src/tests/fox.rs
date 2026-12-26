@@ -110,6 +110,19 @@ impl Told<'_> {
     }
 }
 
+/// Prints what Rig logged in the folder `home`.
+fn tell_logs(home: &Path) {
+    for entry in fs::read_dir(home).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            tell_logs(&path);
+        } else if path.extension().is_some_and(|end| end == "log") {
+            let log = fs::read_to_string(&path).unwrap_or_default();
+            println!("{}:\n{log:.20000}", path.display());
+        }
+    }
+}
+
 /// The person calls agent 33 on `host`, where the example runs and keeps `told`, its pictures named
 /// for this `kind` of run. It uses their computer, and `hand`, their touch, stops it.
 pub fn calls_33(
@@ -129,6 +142,10 @@ pub fn calls_33(
             break;
         }
         thread::sleep(Duration::from_millis(200));
+    }
+    if fox(&camera(host)).is_none() {
+        keep("19-without-her.png", &camera(host));
+        tell_logs(told.0.with_file_name("home").as_path());
     }
     let resting = see("the fox", &|seen| fox(seen).is_some());
     keep("20-resting.png", &resting);
