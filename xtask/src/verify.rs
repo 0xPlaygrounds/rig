@@ -34,6 +34,7 @@ impl From<String> for Error {
 fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())
 }
+pub(crate) use checks::EACH_FEATURE;
 use checks::{Check, Step};
 
 /// The jobs only CI runs: the Docker suites and the macOS runner.

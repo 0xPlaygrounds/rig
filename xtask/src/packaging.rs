@@ -2,8 +2,9 @@
 //!
 //! Checks properties no build catches: that the facade tarball ships only its
 //! own source and registry documents rather than the workspace root, that every
-//! declared dependency is actually used, that the facade feature guard lists
-//! every facade feature, that docs.rs documents every facade feature not
+//! declared dependency is used by the package or module enabling it, that
+//! the facade feature guard lists every facade feature, that docs.rs
+//! documents every facade feature not
 //! excluded here with a reason, and that the root package alone has a `rig`
 //! binary.
 //!
@@ -110,6 +111,7 @@ pub(crate) fn check(workspace: &Path) -> Result<(), String> {
     failures.extend(facade_ships_only_its_source(workspace)?);
     failures.extend(packages_stay_under_the_ceiling(workspace, &packages)?);
     failures.extend(dependencies_are_used(&packages)?);
+    failures.extend(features_name_their_own_dependencies(&packages)?);
     failures.extend(facade_guard_covers_every_feature(workspace, &packages)?);
     failures.extend(docs_rs_documents_every_feature(&metadata, &packages)?);
     failures.extend(one_package_owns_the_rig_binary(&metadata));
@@ -252,6 +254,61 @@ fn dependencies_are_used(packages: &BTreeMap<String, Package>) -> Result<Vec<Str
     Ok(failures)
 }
 
+/// A standalone build catches missing dependencies, not ones borrowed from
+/// siblings. Check normal dependencies even behind a target gate. rig-http
+/// layers transports on a runtime rather than bundling independent modules.
+fn features_name_their_own_dependencies(
+    packages: &BTreeMap<String, Package>,
+) -> Result<Vec<String>, String> {
+    let mut failures = Vec::new();
+    for &(name, _) in crate::verify::EACH_FEATURE {
+        let Some(package) = packages.get(name) else {
+            continue;
+        };
+        if name == "rig-http" {
+            continue;
+        }
+        // ACP also hosts MCP servers, so the MCP core is always compiled.
+        let mut baseline = Vec::new();
+        if name == "rig-mcp-client" {
+            for module in ["mcp", "approval", "config"] {
+                baseline.extend(package.module_sources(module)?);
+            }
+        }
+        for dep in &package.required {
+            if !uses(&baseline, dep) {
+                failures.push(format!("{name}: `{dep}` must be optional"));
+            }
+        }
+        for (feature, edges) in &package.features {
+            let sources = package.module_sources(feature)?;
+            for edge in edges {
+                // Weak TLS forwarding doesn't activate a driver. The default
+                // feature may select the TLS policy but not a module.
+                if edge.contains("?/")
+                    || (name == "rig-stores" && feature == "default" && edge == "rustls")
+                {
+                    continue;
+                }
+                let dep = edge
+                    .strip_prefix("dep:")
+                    .or_else(|| edge.split_once('/').map(|(dep, _)| dep));
+                if !dep.is_some_and(|dep| uses(&sources, dep)) {
+                    failures.push(format!("{name}/{feature}: module does not use `{edge}`"));
+                }
+            }
+        }
+    }
+    Ok(failures)
+}
+
+fn uses(sources: &[String], dependency: &str) -> bool {
+    let identifier = dependency.replace('-', "_");
+    sources
+        .iter()
+        .any(|source| names(source, &identifier) || derives_into(source, &identifier))
+}
+
 /// 4. The facade additivity fixture enables every root feature.
 fn facade_guard_covers_every_feature(
     workspace: &Path,
@@ -286,7 +343,7 @@ fn facade_guard_covers_every_feature(
     let exempt = ["default"];
     let missing: Vec<&str> = facade
         .features
-        .iter()
+        .keys()
         .map(String::as_str)
         .filter(|feature| !exempt.contains(feature) && !guard.contains(*feature))
         .collect();
@@ -326,7 +383,7 @@ fn docs_rs_documents_every_feature(
         .map(str::to_owned)
         .collect();
     let all_features = field(docs_rs, "all-features").as_bool().unwrap_or(false);
-    let features: BTreeSet<&str> = facade.features.iter().map(String::as_str).collect();
+    let features: BTreeSet<&str> = facade.features.keys().map(String::as_str).collect();
     let excluded: BTreeSet<&str> = DOCS_RS_EXCLUDED.iter().map(|(name, _)| *name).collect();
     Ok(docs_rs_gaps(
         &features,
@@ -474,7 +531,8 @@ fn package_listing(workspace: &Path, name: &str) -> Result<Vec<String>, String> 
 struct Package {
     root: std::path::PathBuf,
     dependencies: Vec<Dependency>,
-    features: BTreeSet<String>,
+    features: BTreeMap<String, Vec<String>>,
+    required: Vec<String>,
 }
 
 struct Dependency {
@@ -506,6 +564,22 @@ impl Package {
             }
         }
         Ok(sources)
+    }
+
+    /// The sources of the module named after `feature` (`-` as `_`), without
+    /// its tests; none when it has no module.
+    fn module_sources(&self, feature: &str) -> Result<Vec<String>, String> {
+        let module = self.root.join("src").join(feature.replace('-', "_"));
+        let mut files = vec![module.with_extension("rs")];
+        if module.is_dir() {
+            files.extend(crate::support::files_under(&module, Some("rs"))?);
+        }
+        let test = |file: &Path| file.iter().any(|it| it == "tests" || it == "tests.rs");
+        (files.iter())
+            .filter(|file| file.is_file())
+            .filter(|file| !test(file.strip_prefix(&self.root).unwrap_or(file)))
+            .map(|file| read(file))
+            .collect()
     }
 }
 
@@ -542,9 +616,19 @@ fn packages(metadata: &Value) -> Result<BTreeMap<String, Package>, String> {
             .as_array()
             .ok_or_else(|| format!("{name} has no dependency list"))?
             .iter()
-            .filter(|dependency| {
-                field(dependency, "kind").is_null() && field(dependency, "target").is_null()
+            .filter(|dep| field(dep, "kind").is_null());
+        let required = dependencies
+            .clone()
+            .filter(|dep| field(dep, "optional").as_bool() == Some(false))
+            .filter_map(|dep| {
+                field(dep, "rename")
+                    .as_str()
+                    .or_else(|| field(dep, "name").as_str())
             })
+            .map(str::to_owned)
+            .collect();
+        let dependencies = dependencies
+            .filter(|dep| field(dep, "target").is_null())
             .map(|dependency| Dependency {
                 name: field(dependency, "name")
                     .as_str()
@@ -553,15 +637,14 @@ fn packages(metadata: &Value) -> Result<BTreeMap<String, Package>, String> {
                 rename: field(dependency, "rename").as_str().map(str::to_owned),
             })
             .collect();
-        let features = field(package, "features")
-            .as_object()
-            .map(|features| features.keys().cloned().collect())
-            .unwrap_or_default();
+        let features = serde_json::from_value(field(package, "features").clone())
+            .map_err(|error| format!("{name}: invalid features: {error}"))?;
         packages.insert(
             name,
             Package {
                 root: manifest.parent().unwrap_or(manifest).to_path_buf(),
                 dependencies,
+                required,
                 features,
             },
         );

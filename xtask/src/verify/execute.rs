@@ -233,57 +233,6 @@ fn normal_tree(root: &Path, selection: &[&str]) -> Result<String, Error> {
     Ok(output(root, "cargo", &args)?)
 }
 
-/// A successful build does not catch a sibling feature leaking a driver.
-fn isolated_dependencies(
-    root: &Path,
-    package: &str,
-    features: &str,
-    selection: &[&str],
-) -> Result<(), Error> {
-    let owners: &[(&str, &[&str])] = match package {
-        "rig-plugins" => &[
-            ("rig-harness", &["fold", "watch", "inspect", "traffic"]),
-            ("rig-tui", &["fold"]),
-            ("rig-cassette", &["traffic"]),
-            ("bevy_remote", &["inspect"]),
-        ],
-        "rig-workflow" => &[
-            ("rig-harness", &["devlog", "linear"]),
-            ("axum", &["linear"]),
-            ("hmac", &["linear"]),
-        ],
-        "rig-mcp-client" => &[
-            ("agent-client-protocol", &["acp"]),
-            ("rig-basics", &["acp"]),
-        ],
-        "rig-stores" => &[
-            ("mongodb", &["mongodb"]),
-            ("neo4rs", &["neo4j"]),
-            ("qdrant-client", &["qdrant"]),
-            ("aws-sdk-s3vectors", &["s3vectors"]),
-            ("scylla", &["scylladb"]),
-            ("reqwest", &["helixdb", "milvus", "vectorize"]),
-            ("rig-reqwest", &["milvus"]),
-        ],
-        _ => return Ok(()),
-    };
-    let tree = normal_tree(root, selection)?;
-    for &(driver, allowed) in owners {
-        if !features
-            .split(',')
-            .any(|feature| allowed.contains(&feature))
-            && tree
-                .lines()
-                .any(|line| line.split_whitespace().next() == Some(driver))
-        {
-            return Err(invalid(format!(
-                "{package} [{features}] must not enable {driver}"
-            )));
-        }
-    }
-    Ok(())
-}
-
 /// `cargo check` of `package`'s library and binaries with no feature, with
 /// each of its features alone and with each of `sets`. Its test targets are
 /// left out, so a dev-dependency cannot supply what a feature forgot.
@@ -295,12 +244,10 @@ fn each_feature(root: &Path, target: &Path, step: &Step, metadata: &Value) -> Re
     let features = features_of(metadata, package)?;
     let mut failed = Vec::new();
     for features in std::iter::once("").chain(features.iter().chain(sets).map(String::as_str)) {
-        let mut selection = vec!["-p", package, "--no-default-features"];
+        let mut args = vec!["check", "--locked", "-p", package, "--no-default-features"];
         if !features.is_empty() {
-            selection.extend(["--features", features]);
+            args.extend(["--features", features]);
         }
-        let mut args = vec!["check", "--locked"];
-        args.extend_from_slice(&selection);
         println!("STEP cargo {}", args.join(" "));
         let start = Instant::now();
         let passed = command(root, &Step::new("cargo", &args), target)
@@ -313,8 +260,6 @@ fn each_feature(root: &Path, target: &Path, step: &Step, metadata: &Value) -> Re
         );
         if !passed {
             failed.push(format!("[{features}]"));
-        } else if let Err(error) = isolated_dependencies(root, package, features, &selection) {
-            failed.push(error.to_string());
         }
     }
     if failed.is_empty() {

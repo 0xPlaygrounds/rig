@@ -140,3 +140,34 @@ fn the_workspace_has_one_rig_binary_in_the_root_package() {
         Vec::<String>::new()
     );
 }
+
+#[test]
+fn a_bundle_rejects_unused_drivers_unconditional_drivers_and_sibling_features() {
+    let manifest = crate::workspace_root().join("plugins/rig-plugins/Cargo.toml");
+    let check = |optional: bool, edges: &[&str]| {
+        let metadata = json!({"packages": [{
+            "name": "rig-plugins",
+            "manifest_path": manifest,
+            "dependencies": [
+                {"name": "rig-tui", "optional": optional, "target": "cfg(unix)"},
+                {"name": "rig-tui", "kind": "dev", "optional": false}
+            ],
+            "features": {"fold": if optional { vec!["dep:rig-tui"] } else { vec![] }, "watch": edges}
+        }]});
+        let packages = super::packages(&metadata).unwrap();
+        super::features_name_their_own_dependencies(&packages).unwrap()
+    };
+    assert!(check(true, &[]).is_empty());
+    assert_eq!(
+        check(true, &["dep:rig-tui"]),
+        ["rig-plugins/watch: module does not use `dep:rig-tui`"]
+    );
+    assert_eq!(
+        check(false, &[]),
+        ["rig-plugins: `rig-tui` must be optional"]
+    );
+    assert_eq!(
+        check(true, &["fold"]),
+        ["rig-plugins/watch: module does not use `fold`"]
+    );
+}
