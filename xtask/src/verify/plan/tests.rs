@@ -58,6 +58,26 @@ fn with(features: &[&str]) -> Features {
 }
 
 #[test]
+fn the_harness_and_each_bundle_select_the_merged_features() {
+    let harness = planned(&["crates/rig-harness/src/lib.rs"]);
+    for (package, module) in [
+        ("rig-plugins", "watch/mod.rs"),
+        ("rig-workflow", "linear/mod.rs"),
+        ("rig-mcp-client", "acp.rs"),
+    ] {
+        let plugin = planned(&[&format!("plugins/{package}/src/{module}")]);
+        for plan in [&harness, &plugin] {
+            assert_eq!(packages(plan, "tests").get(package), Some(&Features::All));
+            assert_eq!(plan.get("guard-each-feature"), Some(&Scope::Full));
+        }
+    }
+    assert_eq!(
+        harness.get("native-only-rig-mcp-client"),
+        Some(&Scope::Full)
+    );
+}
+
+#[test]
 fn a_store_change_runs_the_store_and_its_docker_suite_in_the_service_check() {
     let plan = planned(&["crates/rig-qdrant/src/lib.rs"]);
     let services = packages(&plan, "service-tests");
@@ -539,7 +559,7 @@ fn a_facade_or_cassette_test_run_is_split_in_three_shards() {
     assert_eq!(Shards::of(&tests_of("rig-cassette")), Shards::Three);
     assert_eq!(Shards::of(&full(&checks::all())), Shards::Three);
     assert_eq!(Shards::of(&BTreeMap::new()), Shards::One);
-    let plugin = planned(&["plugins/rig-linear/src/lib.rs"]);
+    let plugin = planned(&["plugins/rig-workflow/src/linear/mod.rs"]);
     assert!(plugin.contains_key("tests"), "{plugin:?}");
     assert_eq!(Shards::of(&plugin), Shards::One);
     assert_eq!(Shards::Three.names(), ["1/3", "2/3", "3/3"]);

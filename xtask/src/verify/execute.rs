@@ -179,8 +179,8 @@ fn internal(root: &Path, target: &Path, step: &Step) -> Result<(), Error> {
                         && !CALLERS.iter().any(|caller| p.starts_with(caller))
                         && !matches!(
                             p.as_str(),
-                            "plugins/rig-devlog/src/model.rs"
-                                | "plugins/rig-linear/src/activity.rs"
+                            "plugins/rig-workflow/src/devlog/model.rs"
+                                | "plugins/rig-workflow/src/linear/activity.rs"
                         )
                 })
             {
@@ -215,7 +215,7 @@ fn internal(root: &Path, target: &Path, step: &Step) -> Result<(), Error> {
                 .args
                 .get(1)
                 .ok_or_else(|| invalid("native-only diagnostic missing"))?;
-            let cargo = Step::new(
+            let mut cargo = Step::new(
                 "cargo",
                 &[
                     "check",
@@ -227,6 +227,11 @@ fn internal(root: &Path, target: &Path, step: &Step) -> Result<(), Error> {
                 ],
             )
             .env("CARGO_TERM_COLOR", "never");
+            if let Some(feature) = step.args.get(2) {
+                cargo
+                    .args
+                    .extend(["--features".to_owned(), feature.clone()]);
+            }
             let result = command(root, &cargo, target).output()?;
             let stderr = String::from_utf8_lossy(&result.stderr);
             let count = stderr

@@ -22,7 +22,7 @@ inputs:
     description: Install the system protoc (required whenever the lance chain builds)
     default: "false"
   alsa:
-    description: Install the ALSA development headers (required whenever rig-inspect builds, as in a workspace build or the rig agent's plugin tests)
+    description: Install the ALSA development headers (required whenever the inspect plugin builds, as in a workspace build or the rig agent's plugin tests)
     default: "false"
 runs:
   using: composite
@@ -87,7 +87,7 @@ runs:
       shell: bash
       run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
-    # rig-inspect builds on bevy_remote, which always pulls
+    # The inspect plugin builds on bevy_remote, which always pulls
     # bevy_dev_tools and with it bevy_audio's `alsa-sys`; the corpus's
     # window front builds on bevy_winit, whose `wayland-sys` needs the
     # Wayland and xkbcommon headers. Their build scripts need the headers

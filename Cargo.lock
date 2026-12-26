@@ -14768,27 +14768,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rig-acp"
-version = "0.48.0-rc.3"
-dependencies = [
- "agent-client-protocol",
- "async-channel",
- "base64 0.23.1",
- "bevy_ecs",
- "bevy_tasks",
- "chrono",
- "futures",
- "rig-basics",
- "rig-core",
- "rig-harness",
- "rig-harness-test-support",
- "rig-mcp-client",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
 name = "rig-agent"
 version = "0.48.0-rc.3"
 dependencies = [
@@ -15063,22 +15042,17 @@ dependencies = [
  "bevy_app",
  "bevy_ecs",
  "bevy_reflect",
- "rig-acp",
  "rig-basics",
  "rig-bridge",
  "rig-core",
- "rig-devlog",
  "rig-ecs",
- "rig-fold",
  "rig-harness",
  "rig-harness-test-support",
  "rig-hidden-desktop-wayland",
- "rig-inspect",
- "rig-linear",
  "rig-mcp-client",
- "rig-traffic",
+ "rig-plugins",
  "rig-tui",
- "rig-watch",
+ "rig-workflow",
  "serde_json",
 ]
 
@@ -15100,23 +15074,6 @@ dependencies = [
  "tokio",
  "tracing-subscriber",
  "trybuild",
-]
-
-[[package]]
-name = "rig-devlog"
-version = "0.48.0-rc.3"
-dependencies = [
- "bevy_ecs",
- "bevy_log",
- "chrono",
- "rig-basics",
- "rig-core",
- "rig-harness",
- "rig-tools",
- "schemars 1.2.1",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -15152,19 +15109,6 @@ dependencies = [
  "rig-core",
  "serde",
  "tokio",
-]
-
-[[package]]
-name = "rig-fold"
-version = "0.48.0-rc.3"
-dependencies = [
- "bevy_ecs",
- "bevy_log",
- "rig-core",
- "rig-harness",
- "rig-tui",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -15324,23 +15268,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rig-inspect"
-version = "0.48.0-rc.3"
-dependencies = [
- "async-channel",
- "bevy_ecs",
- "bevy_reflect",
- "bevy_remote",
- "bevy_tasks",
- "rig-basics",
- "rig-harness",
- "rig-harness-test-support",
- "schemars 1.2.1",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "rig-lancedb"
 version = "0.48.0-rc.3"
 dependencies = [
@@ -15356,30 +15283,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
-]
-
-[[package]]
-name = "rig-linear"
-version = "0.48.0-rc.3"
-dependencies = [
- "async-channel",
- "axum",
- "bevy_ecs",
- "bevy_log",
- "bevy_reflect",
- "hmac 0.13.0",
- "rig-basics",
- "rig-core",
- "rig-harness",
- "rig-reqwest",
- "schemars 1.2.1",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "thiserror 2.0.21",
- "tokio",
- "toml",
- "url",
 ]
 
 [[package]]
@@ -15427,11 +15330,15 @@ dependencies = [
 name = "rig-mcp-client"
 version = "0.48.0-rc.3"
 dependencies = [
+ "agent-client-protocol",
  "async-channel",
  "axum",
+ "base64 0.23.1",
  "bevy_ecs",
  "bevy_reflect",
  "bevy_tasks",
+ "chrono",
+ "futures",
  "http",
  "rig-basics",
  "rig-core",
@@ -15442,6 +15349,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "thiserror 2.0.21",
  "tokio",
 ]
 
@@ -15506,6 +15414,31 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "rig-plugins"
+version = "0.48.0-rc.3"
+dependencies = [
+ "async-channel",
+ "bevy_app",
+ "bevy_ecs",
+ "bevy_log",
+ "bevy_reflect",
+ "bevy_remote",
+ "bevy_tasks",
+ "chrono",
+ "rig-basics",
+ "rig-cassette",
+ "rig-core",
+ "rig-ecs",
+ "rig-harness",
+ "rig-harness-test-support",
+ "rig-memory",
+ "rig-tui",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -15734,24 +15667,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rig-traffic"
-version = "0.48.0-rc.3"
-dependencies = [
- "bevy_app",
- "bevy_ecs",
- "bevy_log",
- "bevy_tasks",
- "rig-cassette",
- "rig-core",
- "rig-ecs",
- "rig-harness",
- "rig-harness-test-support",
- "rig-memory",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "rig-tui"
 version = "0.48.0-rc.3"
 dependencies = [
@@ -15838,21 +15753,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rig-watch"
-version = "0.48.0-rc.3"
-dependencies = [
- "bevy_ecs",
- "bevy_reflect",
- "chrono",
- "rig-core",
- "rig-harness",
- "rig-harness-test-support",
- "schemars 1.2.1",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "rig-webrtc"
 version = "0.48.0-rc.3"
 dependencies = [
@@ -15864,6 +15764,32 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "web-time",
+]
+
+[[package]]
+name = "rig-workflow"
+version = "0.48.0-rc.3"
+dependencies = [
+ "async-channel",
+ "axum",
+ "bevy_ecs",
+ "bevy_log",
+ "bevy_reflect",
+ "chrono",
+ "hmac 0.13.0",
+ "rig-basics",
+ "rig-core",
+ "rig-harness",
+ "rig-reqwest",
+ "rig-tools",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+ "url",
 ]
 
 [[package]]

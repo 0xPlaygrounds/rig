@@ -65,7 +65,12 @@ pub(crate) const CORPUS_PACKAGES: &str = "corpus-*";
 /// build together, such as `sqlite,memory`. A crate that merges several
 /// optional parts belongs here: with no default features, publishing it
 /// compiles none of them.
-pub(crate) const EACH_FEATURE: &[(&str, &[&str])] = &[("rig-http", &[])];
+pub(crate) const EACH_FEATURE: &[(&str, &[&str])] = &[
+    ("rig-http", &[]),
+    ("rig-plugins", &[]),
+    ("rig-workflow", &[]),
+    ("rig-mcp-client", &[]),
+];
 pub(crate) fn harness_clippy(packages: &[&str]) -> [Step; 2] {
     let step = |mode| {
         let mut args = vec!["clippy", "--locked", mode];
@@ -717,16 +722,23 @@ pub(super) fn all() -> Vec<Check> {
         ("rig-rmcp", "the `rmcp` feature is native-only"),
         ("rig-webrtc", "rig-webrtc is a native WebRTC edge"),
         ("vad_marks", "vad_marks uses the native ONNX runtime"),
-        (
-            "rig-acp",
-            "rig-acp runs sessions as processes: it needs a native target",
-        ),
     ] {
         checks.push(check(
             &format!("native-only-{package}"),
             vec![Step::new("@native-only", &[package, message])],
         ));
     }
+    checks.push(check(
+        "native-only-rig-mcp-client",
+        vec![Step::new(
+            "@native-only",
+            &[
+                "rig-mcp-client",
+                "rig-acp runs sessions as processes: it needs a native target",
+                "acp",
+            ],
+        )],
+    ));
     checks
 }
 /// The CI job (a job id in `.github/workflows/ci.yaml`) that runs check `id`.
