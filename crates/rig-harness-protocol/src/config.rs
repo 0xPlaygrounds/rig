@@ -226,7 +226,7 @@ agent answers -p or what is piped in, and says so when started on a terminal.";
                 "The terminal view in a window of its own: the same screen, keys and plugins. \
 With it, `rig` on a terminal of a graphical desktop opens the window, `rig --window` \
 opens it without a terminal, and `rig --terminal` stays in the terminal. Needs the \
-terminal view. Either rig-desktop plugin also builds the window and GPU stack.";
+terminal view. Either rig-computer-use plugin also builds the window and GPU stack.";
             on rig_tui::status::StatusLinePlugin, "rig-tui", "Status line", [], None,
                 "The status line under the input: the model, what the agent is doing, what the \
 session spends. Off, that row stays empty. [status] hide in settings.toml names the \
@@ -271,11 +271,11 @@ and again once its entry changes: /mcp approve and /mcp deny.";
                 "ACP: `rig acp` serves the Agent Client Protocol on stdin and stdout, so an editor \
 such as Zed uses rig, each session in a process of its own, with the MCP servers \
 the editor names, and /mcp.";
-            off rig_workflow::linear::LinearPlugin, "rig-workflow", "Linear agent session", [], None,
+            off rig_issues::linear::LinearPlugin, "rig-issues", "Linear agent session", [], None,
                 "Linear: with a token and --linear-issue or --linear-session, shows the run on \
 the issue as an agent session (its plan, notes, tool calls and result), with the \
 report_outcome tool. Without both it sends nothing.";
-            off rig_workflow::devlog::DevlogPlugin, "rig-workflow", "Cross-session devlog", [], None,
+            off rig_issues::devlog::DevlogPlugin, "rig-issues", "Cross-session devlog", [], None,
                 "Devlog: persists devlog.md and state.json under an out-of-band Git ref \
 (refs/rig/devlog/<ISSUE> by default) with uncommitted WIP commits on sibling -wip refs, \
 restoring them on resume and syncing SessionPlan.";
@@ -294,13 +294,13 @@ while none does, until it says it is done.";
                 "Sessions kept in a SQLite file or a Postgres database, named with --session-db or \
 [db_sessions] in settings.toml (a password only through a secret, PGPASSWORD or ~/.pgpass). \
 Nothing changes until one is named.";
-            off rig_desktop::VirtualDesktopPlugin,
-                "rig-desktop", "Virtual desktop", ["linux"], None,
+            off rig_computer_use::VirtualDesktopPlugin,
+                "rig-computer-use", "Virtual desktop", ["linux"], None,
                 "A virtual desktop for each agent: the virtual_desktop tool, with which it opens \
 and uses GUI programs and browsers apart from your own screen, live beside the terminal in rig \
 --window, and /virtual-desktop, which hides or shows it.";
-            off rig_desktop::ComputerPlugin,
-                "rig-desktop", "Your computer", ["linux", "macos"], None,
+            off rig_computer_use::ComputerPlugin,
+                "rig-computer-use", "Your computer", ["linux", "macos"], None,
                 "The user's own computer: the computer tool, with which one agent at a time sees \
 their screen and uses their mouse, keyboard, windows and sign-ins, until they touch the mouse or \
 keyboard. A small fox in the corner shows it.";

@@ -64,8 +64,8 @@ pub(crate) const STORES: [&str; 7] = [
     "rig-lancedb",
     "rig-postgres",
     "rig-sqlite",
-    "rig-stores",
     "rig-surrealdb",
+    "rig-vector-stores",
 ];
 
 /// Only a change confined to one store module can narrow the merged
@@ -75,12 +75,12 @@ fn narrow_store(graph: &Graph, paths: &BTreeSet<String>, tests: &mut BTreeMap<St
         .packages
         .iter()
         .enumerate()
-        .find(|(_, p)| p.name == "rig-stores")
+        .find(|(_, p)| p.name == "rig-vector-stores")
     else {
         return;
     };
     let Some(module) = package.feature_names().find(|module| {
-        let prefix = format!("crates/rig-stores/src/{module}/");
+        let prefix = format!("crates/rig-vector-stores/src/{module}/");
         !paths.is_empty() && paths.iter().all(|path| path.starts_with(&prefix))
     }) else {
         return;

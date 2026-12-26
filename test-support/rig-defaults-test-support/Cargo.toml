@@ -31,9 +31,9 @@ rig-harness-test-support = { path = "../rig-harness-test-support" }
 # rig-db-sessions builds the SQL stores, which this test run leaves out.
 rig-plugins = { path = "../../plugins/rig-plugins", features = ["fold", "inspect", "watch"] }
 rig-bridge = { path = "../../plugins/rig-bridge" }
-rig-desktop = { path = "../../plugins/rig-desktop" }
+rig-computer-use = { path = "../../plugins/rig-computer-use" }
 rig-mcp-client = { path = "../../plugins/rig-mcp-client", features = ["acp"] }
-rig-workflow = { path = "../../plugins/rig-workflow", features = ["devlog", "linear"] }
+rig-issues = { path = "../../plugins/rig-issues", features = ["devlog", "linear"] }
 serde_json = { workspace = true }
 # Named by the derives of the plugin `rig plugin new` writes.
 bevy_reflect = { workspace = true }

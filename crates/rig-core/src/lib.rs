@@ -26,7 +26,7 @@
 //!
 //! Cargo unifies these features: `rig-cassette` with `traffic` (including
 //! `rig-plugins` with `traffic`) enables both. `rig-mcp-client` and the
-//! `mongodb` feature of `rig-stores` (through BSON) enable `preserve_order`.
+//! `mongodb` feature of `rig-vector-stores` (through BSON) enable `preserve_order`.
 //! Rig has no forwarding feature for either setting.
 //!
 //! ```no_run
