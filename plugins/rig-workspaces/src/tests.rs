@@ -22,16 +22,10 @@ mod integration {
         PanelCanvas, PendingInput, Placement, TuiPanel, TuiPlugin, TuiSystems, TuiTestScreen,
         add_view,
     };
-    use serde_json::json;
 
-    use super::socket::{TIMEOUT, TempHome, accept, need_ok, request};
-    use crate::protocol::{
-        TAG_DATA, TAG_EXIT, TAG_RESIZE, WorkspaceTarget, control_socket_path, services_dir,
-    };
-    use crate::transport::{DISCOVERY_TIMEOUT, DiscoveryUpdate, discover};
-    use crate::{
-        ActiveWorkspace, DiscoveryState, WorkspacePane, WorkspacesPlugin, is_workspace_shown,
-    };
+    use super::socket::{TIMEOUT, TempHome, accept, need_ok};
+    use crate::protocol::{TAG_DATA, TAG_EXIT, TAG_RESIZE, WorkspaceTarget};
+    use crate::{ActiveWorkspace, WorkspacePane, WorkspacesPlugin, is_workspace_shown};
 
     #[derive(Component)]
     struct FakeBar;
@@ -91,21 +85,13 @@ mod integration {
         (app, agent)
     }
 
-    fn remote(tag: &str) -> io::Result<(TempHome, UnixListener, App, Entity)> {
-        let home = TempHome::new(tag);
-        let (app, agent) = test_app(home.path(), "");
-        let listener = UnixListener::bind(control_socket_path(home.path()))?;
-        Ok((home, listener, app, agent))
-    }
-
     fn local(
         tag: &str,
         name: &str,
         settings: &str,
     ) -> io::Result<(TempHome, UnixListener, App, Entity)> {
         let home = TempHome::new(tag);
-        let listener =
-            UnixListener::bind(services_dir(home.path()).join(format!("term-{name}.sock")))?;
+        let listener = UnixListener::bind(home.hold_dir().join(format!("term-{name}.sock")))?;
         let (app, agent) = test_app(home.path(), settings);
         Ok((home, listener, app, agent))
     }
@@ -118,12 +104,6 @@ mod integration {
     }
     fn context(app: &App) -> &rig_tui::InputContext {
         app.world().resource()
-    }
-    fn discovery(app: &App) -> &DiscoveryState {
-        app.world().resource()
-    }
-    fn discovery_done(app: &App) -> bool {
-        discovery(app).in_flight.is_none()
     }
     fn screen(app: &App) -> &TuiTestScreen {
         app.world().resource()
@@ -174,22 +154,6 @@ mod integration {
                 .first()
                 .is_some_and(|row| row.contains(text))
         });
-    }
-
-    fn open(app: &mut App, listener: &UnixListener, name: &str) -> io::Result<UnixStream> {
-        request(
-            || app.update(),
-            listener,
-            json!({"open":{"peer":"box2", "service":format!("term-{name}")}}),
-        )
-    }
-
-    fn pinned_open(app: &mut App, listener: &UnixListener, name: &str) -> io::Result<UnixStream> {
-        request(
-            || app.update(),
-            listener,
-            json!({"open":{"peer":{"alias":"box2","id":"p1"},"service":format!("term-{name}")}}),
-        )
     }
 
     fn write_output_frame(stream: &mut impl Write, data: &[u8]) -> io::Result<()> {
@@ -273,9 +237,9 @@ mod integration {
         expect_resize(&mut stream, 80, 23);
         need_ok!(write_output_frame(
             &mut stream,
-            b"\x1b[2J\x1b[1;1H\x1b[1;38;2;10;200;30mREMOTE-RIG\x1b[0m\x1b[3;5HReady>\x1b[3;11H",
+            b"\x1b[2J\x1b[1;1H\x1b[1;38;2;10;200;30mRIG-HELD\x1b[0m\x1b[3;5HReady>\x1b[3;11H",
         ));
-        wait_for_row(&mut app, "REMOTE-RIG");
+        wait_for_row(&mut app, "RIG-HELD");
 
         let screen = screen(&app);
         let buf = screen.buffer();
@@ -363,11 +327,11 @@ mod integration {
         send_key(&mut app, KeyCode::Up, KeyModifiers::NONE);
         paste(&mut app, "clip".to_owned());
 
-        // Single prefix (Ctrl+B): reaches local binding, NOT forwarded to remote.
+        // Single prefix (Ctrl+B): reaches local binding, NOT forwarded to the holder.
         send_key(&mut app, KeyCode::Char('b'), KeyModifiers::CONTROL);
         assert_eq!(app.world().resource::<PrefixHits>().0, 1);
 
-        // Second prefix (Ctrl+B): forwarded ONCE to remote, NOT delivered to local binding.
+        // Second prefix (Ctrl+B): forwarded ONCE to the holder, NOT delivered to local binding.
         send_key(&mut app, KeyCode::Char('b'), KeyModifiers::CONTROL);
         assert_eq!(app.world().resource::<PrefixHits>().0, 1);
 
@@ -612,28 +576,9 @@ mod integration {
     }
 
     #[test]
-    fn control_sock_open_error_is_reported_and_returns_to_local() {
-        let (_home, listener, mut app, agent) = need_ok!(remote("openerr"));
-        run_command(&mut app, agent, "workspace show box2:main");
-        let mut stream = need_ok!(open(&mut app, &listener, "main"));
-        need_ok!(stream.write_all(b"{\"error\":\"peer box2 is offline\"}\n"));
-        pump_until(&mut app, |app| !is_workspace_shown(app.world()));
-
-        let notices = &app.world().resource::<RecordedNotices>().0;
-        assert!(
-            notices.iter().any(|(level, text)| {
-                *level == NoticeLevel::Error
-                    && text.contains("box2:main")
-                    && text.contains("peer box2 is offline")
-            }),
-            "expected error notice, got {notices:?}"
-        );
-    }
-
-    #[test]
     fn silent_and_missing_servers_never_block_app_update_and_missing_retries() {
         let home = TempHome::new("nonblock");
-        let silent_sock = services_dir(home.path()).join("term-silent.sock");
+        let silent_sock = home.hold_dir().join("term-silent.sock");
         let silent_listener = need_ok!(UnixListener::bind(silent_sock));
         let (mut app, agent) = test_app(home.path(), "");
         run_command(&mut app, agent, "workspace show silent");
@@ -668,7 +613,7 @@ mod integration {
         });
 
         // Now start the server and verify automatic backoff reconnect succeeds.
-        let later_sock = services_dir(home.path()).join("term-later.sock");
+        let later_sock = home.hold_dir().join("term-later.sock");
         let later_listener = need_ok!(UnixListener::bind(later_sock));
         let mut stream = need_ok!(accept(|| app.update(), &later_listener));
         expect_resize(&mut stream, 80, 23);
@@ -681,25 +626,10 @@ mod integration {
     #[test]
     fn listing_cycling_and_invalid_command_errors() {
         let home = TempHome::new("list");
-        let _l1 = need_ok!(UnixListener::bind(
-            services_dir(home.path()).join("term-alpha.sock")
-        ));
-        let _l2 = need_ok!(UnixListener::bind(
-            services_dir(home.path()).join("term-beta.sock")
-        ));
-        let listener = need_ok!(UnixListener::bind(control_socket_path(home.path())));
+        let _l1 = need_ok!(UnixListener::bind(home.hold_dir().join("term-alpha.sock")));
+        let _l2 = need_ok!(UnixListener::bind(home.hold_dir().join("term-beta.sock")));
         let (mut app, agent) = test_app(home.path(), "");
         run_command(&mut app, agent, "workspace");
-        let mut peers = need_ok!(request(|| app.update(), &listener, json!({"peers":{}})));
-        need_ok!(peers.write_all(ONLINE));
-        let mut services = need_ok!(request(
-            || app.update(),
-            &listener,
-            json!({"services":{"peer":{"alias":"box2","id":"p1"}}})
-        ));
-        need_ok!(services.write_all(
-            b"{\"services\":[\"term-main\",\"agents\"],\"id\":\"p1\",\"direct\":true}\n"
-        ));
         pump_until(&mut app, |app| {
             app.world()
                 .resource::<RecordedNotices>()
@@ -707,21 +637,17 @@ mod integration {
                 .iter()
                 .any(|(level, text)| {
                     *level == NoticeLevel::Info
-                        && text.contains("alpha")
-                        && text.contains("beta")
-                        && text.contains("box2:main")
-                        && text.contains("connected")
-                        && text.contains("direct")
+                        && text == "local Rig (shown)\nLocal workspaces:\n  alpha\n  beta"
                 })
         });
 
-        let main = WorkspaceTarget::remote("box2", "main");
         for (command, expected) in [
             ("workspace next", Some(&WorkspaceTarget::local("alpha"))),
             ("workspace next", Some(&WorkspaceTarget::local("beta"))),
-            ("workspace next", Some(&main)),
             ("workspace next", None),
-            ("workspace prev", Some(&main)),
+            ("workspace prev", Some(&WorkspaceTarget::local("beta"))),
+            ("workspace prev", Some(&WorkspaceTarget::local("alpha"))),
+            ("workspace prev", None),
         ] {
             run_command(&mut app, agent, command);
             assert_eq!(active(&app).target(), expected, "{command}");
@@ -729,7 +655,7 @@ mod integration {
 
         // Invalid subcommand and invalid target emit Notice::error naming the offending value.
         run_command(&mut app, agent, "workspace bogus");
-        run_command(&mut app, agent, "workspace show :bad");
+        run_command(&mut app, agent, "workspace show box:bad");
         let notices = &app.world().resource::<RecordedNotices>().0;
         assert!(
             notices
@@ -740,22 +666,9 @@ mod integration {
         assert!(
             notices
                 .iter()
-                .any(|(l, t)| *l == NoticeLevel::Error && t.contains(":bad")),
+                .any(|(l, t)| *l == NoticeLevel::Error && t.contains("box:bad")),
             "{notices:?}"
         );
-    }
-
-    #[test]
-    fn remote_open_switches_from_json_line_to_binary_frames() {
-        let (_home, listener, mut app, agent) = need_ok!(remote("remoteok"));
-        run_command(&mut app, agent, "workspace show box2:work");
-        let mut stream = need_ok!(open(&mut app, &listener, "work"));
-        // The JSON reader may buffer part of the first binary frame.
-        let mut combined = OPEN_OK.to_vec();
-        rig_hold::protocol::encode_data_frame(b"BOX2-HELLO", &mut combined);
-        need_ok!(stream.write_all(&combined));
-        expect_resize(&mut stream, 80, 23);
-        wait_for_row(&mut app, "BOX2-HELLO");
     }
 
     fn refusals(app: &App) -> usize {
@@ -778,23 +691,18 @@ mod integration {
     }
 
     #[test]
-    fn busy_workspace_refuses_a_whole_paste_without_blocking_local_control() {
-        let home = TempHome::new("busy");
-        let (mut app, agent) = test_app(home.path(), "");
-        // Delay open so the transport cannot dequeue any input.
-        let listener = need_ok!(UnixListener::bind(control_socket_path(home.path())));
-        run_command(&mut app, agent, "workspace show box2:busy");
-        let mut first = need_ok!(open(&mut app, &listener, "busy"));
+    fn oversized_paste_refusal_survives_reconnect_without_blocking_local_control() {
+        let (_home, listener, mut app, agent) = need_ok!(local("busy", "busy", ""));
+        run_command(&mut app, agent, "workspace show busy");
+        let mut first = need_ok!(accept(|| app.update(), &listener));
         send_key(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
-        paste(&mut app, "x".repeat(crate::transport::INPUT_BYTES));
+        paste(&mut app, "x".repeat(crate::transport::INPUT_BYTES + 1));
         let refused = |app: &App| {
             let screen = screen(app).rows();
             assert!(screen.first().is_some_and(|s| s.contains("input not sent")));
             assert_eq!(active(app).status(), Some(crate::NOT_SENT));
         };
         assert_eq!(refusals(&app), 1);
-        // A late handshake must drain admitted input without erasing the warning.
-        need_ok!(first.write_all(OPEN_OK));
         pump_until(&mut app, connected);
         expect_resize(&mut first, 80, 23);
         expect_input(&mut first, b"a");
@@ -803,8 +711,7 @@ mod integration {
         app.world_mut()
             .resource_mut::<TuiTestScreen>()
             .resize(96, 32);
-        let mut retry = need_ok!(pinned_open(&mut app, &listener, "busy"));
-        need_ok!(retry.write_all(OPEN_OK));
+        let mut retry = need_ok!(accept(|| app.update(), &listener));
         pump_until(&mut app, connected);
         expect_resize(&mut retry, 96, 31);
         refused(&app);
@@ -816,10 +723,9 @@ mod integration {
         send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(refusals(&app), 1);
         refused(&app);
-        run_command(&mut app, agent, "workspace show box2:busy");
+        run_command(&mut app, agent, "workspace show busy");
         assert_eq!(need_ok!(retry.read(&mut [0])), 0);
-        let mut fresh = need_ok!(pinned_open(&mut app, &listener, "busy"));
-        need_ok!(fresh.write_all(OPEN_OK));
+        let mut fresh = need_ok!(accept(|| app.update(), &listener));
         pump_until(&mut app, connected);
         assert_eq!(active(&app).status(), None);
         expect_resize(&mut fresh, 96, 31);
@@ -873,97 +779,19 @@ mod integration {
     }
 
     #[test]
-    fn a_peer_without_terminals_is_still_a_cold_cycle() {
-        let (_home, listener, mut app, agent) = need_ok!(remote("empty"));
-        run_command(&mut app, agent, "workspace");
-        let mut reply = need_ok!(cold_refresh(&mut app, &listener));
-        need_ok!(reply.write_all(b"{\"services\":[],\"id\":\"p1\",\"direct\":true}\n"));
-        pump_until(&mut app, discovery_done);
-        let refresh = need_ok!(defer_cold_cycle(
-            &mut app,
-            agent,
-            &listener,
-            "workspace next"
-        ));
-        finish_discovery(&mut app, refresh);
-        let _next = need_ok!(pinned_open(&mut app, &listener, "alpha"));
-    }
-
-    #[test]
-    fn cycling_from_an_explicit_remote_waits_for_its_neighbors() {
-        let (_home, listener, mut app, agent) = need_ok!(remote("neighbors"));
-        run_command(&mut app, agent, "workspace show box2:alpha");
-        let mut first = need_ok!(open(&mut app, &listener, "alpha"));
-        need_ok!(first.write_all(OPEN_OK));
-        pump_until(&mut app, connected);
-        run_command(&mut app, agent, "workspace next");
-        let reply = need_ok!(cold_refresh(&mut app, &listener));
-        assert!(is_workspace_shown(app.world()));
-        finish_discovery(&mut app, reply);
-        let _next = need_ok!(pinned_open(&mut app, &listener, "beta"));
-    }
-
-    #[test]
-    fn discovery_does_not_label_a_replacement_peer_as_the_current_terminal() {
-        let (_home, listener, mut app, agent) = need_ok!(remote("replaced"));
-        run_command(&mut app, agent, "workspace show box2:alpha");
-        let mut first = need_ok!(open(&mut app, &listener, "alpha"));
-        need_ok!(first.write_all(b"{\"ok\":true,\"id\":\"previous\"}\n"));
-        pump_until(&mut app, connected);
-        run_command(&mut app, agent, "workspace");
-        let reply = need_ok!(cold_refresh(&mut app, &listener));
-        finish_discovery(&mut app, reply);
-        let world = app.world_mut();
-        let picker = need_ok!(world.query::<&Picker>().single(world));
-        assert!(picker.body.contains("identity changed"));
-        assert!(picker.items.iter().all(|row| !row.label.contains("box2")));
-        run_command(&mut app, agent, "workspace local");
-        // A failed relist is not authorization to forget a previous identity.
-        run_command(&mut app, agent, "workspace");
-        let mut peers = need_ok!(request(|| app.update(), &listener, json!({"peers":{}})));
-        need_ok!(peers.write_all(b"{\"error\":\"unavailable\"}\n"));
-        pump_until(&mut app, discovery_done);
-        run_command(&mut app, agent, "workspace show box2:alpha");
-        let _retry = need_ok!(request(
-            || app.update(),
-            &listener,
-            json!({"open":{"peer":{"alias":"box2","id":"previous"},"service":"term-alpha"}})
-        ));
-    }
-
-    #[test]
-    fn reconnect_never_sends_input_to_a_reassigned_alias() {
-        let (_home, listener, mut app, agent) = need_ok!(remote("repin"));
-        run_command(&mut app, agent, "workspace show box2:old");
-        let mut first = need_ok!(open(&mut app, &listener, "old"));
-        need_ok!(first.write_all(b"{\"ok\":true,\"id\":\"p1\"}\n"));
+    fn unfinished_paste_blocks_enter_after_reconnect() {
+        let (_home, listener, mut app, agent) = need_ok!(local("lost", "lost", ""));
+        run_command(&mut app, agent, "workspace show lost");
+        let mut first = need_ok!(accept(|| app.update(), &listener));
         pump_until(&mut app, connected);
         expect_resize(&mut first, 80, 23);
-        drop(first);
-        let mut retry = need_ok!(request(
-            || app.update(),
-            &listener,
-            json!({"open":{"peer":{"alias":"box2","id":"p1"},"service":"term-old"}})
-        ));
-        // Even a reply claiming success must confirm the selected identity.
-        paste(&mut app, "not for the replacement".into());
-        need_ok!(retry.write_all(b"{\"ok\":true,\"id\":\"p2\"}\n"));
-        pump_until(&mut app, |app| !is_workspace_shown(app.world()));
-        assert_eq!(need_ok!(retry.read(&mut [0])), 0);
-    }
-
-    #[test]
-    fn paste_lost_during_open_blocks_enter_after_reconnect() {
-        let (_home, listener, mut app, agent) = need_ok!(remote("lost"));
-        run_command(&mut app, agent, "workspace show box2:lost");
-        let first = need_ok!(open(&mut app, &listener, "lost"));
-        // The paste is admitted but cannot be written before the open reply.
-        paste(&mut app, "missing text".into());
+        // Disconnect while a paste larger than the socket buffer is in flight.
+        paste(&mut app, "x".repeat(crate::transport::INPUT_BYTES));
+        need_ok!(first.read_exact(&mut [0; 5]));
         assert_ne!(active(&app).status(), Some(crate::NOT_SENT));
         drop(first);
 
-        let mut retry = need_ok!(open(&mut app, &listener, "lost"));
-        need_ok!(retry.write_all(OPEN_OK));
+        let mut retry = need_ok!(accept(|| app.update(), &listener));
         pump_until(&mut app, connected);
         expect_resize(&mut retry, 80, 23);
         assert_eq!(refusals(&app), 1);
@@ -993,238 +821,37 @@ mod integration {
         assert_eq!(need_ok!(second.read(&mut [0])), 0);
     }
 
-    const ONLINE: &[u8] =
-        b"{\"peers\":[{\"alias\":\"box2\",\"id\":\"p1\",\"connected\":true,\"direct\":true}]}\n";
-    const OPEN_OK: &[u8] = b"{\"ok\":true,\"direct\":true,\"id\":\"p1\"}\n";
-
-    // Hold the services reply so the test decides when discovery finishes.
-    fn defer_cold_cycle(
-        app: &mut App,
-        agent: Entity,
-        listener: &UnixListener,
-        command: &str,
-    ) -> io::Result<UnixStream> {
-        run_command(app, agent, command);
-        if active(app).pending_cycle.is_none() || is_workspace_shown(app.world()) {
-            return Err(io::Error::other("expected a deferred workspace cycle"));
-        }
-        cold_refresh(app, listener)
-    }
-
-    fn cold_refresh(app: &mut App, listener: &UnixListener) -> io::Result<UnixStream> {
-        request(|| app.update(), listener, json!({"peers":{}}))?
-            .write_all(b"{\"peers\":[{\"alias\":\"box2\",\"id\":\"p1\",\"connected\":false}]}\n")?;
-        request(
-            || app.update(),
-            listener,
-            json!({"services":{"peer":{"alias":"box2","id":"p1"}}}),
-        )
-    }
-
-    fn finish_discovery(app: &mut App, mut refresh: UnixStream) {
-        need_ok!(refresh.write_all(
-            b"{\"services\":[\"term-beta\",\"term-alpha\"],\"id\":\"p1\",\"direct\":true}\n"
-        ));
-        pump_until(app, discovery_done);
-        let state = discovery(app);
-        assert!(active(app).pending_cycle.is_none() && state.remote.len() == 1);
-    }
-
-    fn cold_picker(home: &Path) -> io::Result<(App, UnixStream, UnixListener, UnixStream)> {
-        let local = UnixListener::bind(services_dir(home).join("term-build.sock"))?;
-        let control = UnixListener::bind(control_socket_path(home))?;
-        let (mut app, agent) = test_app(home, "");
+    fn covered_picker(home: &TempHome) -> io::Result<(App, UnixStream)> {
+        let local = UnixListener::bind(home.hold_dir().join("term-build.sock"))?;
+        let (mut app, agent) = test_app(home.path(), "");
         run_command(&mut app, agent, "workspace show build");
         let mut shell = accept(|| app.update(), &local)?;
         write_output_frame(&mut shell, b"BUILD-OK")?;
         wait_for_row(&mut app, "BUILD-OK");
         run_command(&mut app, agent, "workspace");
-        let refresh = cold_refresh(&mut app, &control)?;
         if context(&app).picking().is_none() {
             return Err(io::Error::other("workspace picker did not take input"));
         }
-        Ok((app, shell, control, refresh))
+        Ok((app, shell))
     }
 
     #[test]
-    fn local_picker_waits_for_fresh_peers_without_consuming_the_draft() {
-        let (_home, control, mut app, agent) = need_ok!(remote("pick-local"));
+    fn local_picker_preserves_the_draft_on_selection_and_cancel() {
+        let (_home, listener, mut app, agent) = need_ok!(local("pick-local", "beta", ""));
         paste(&mut app, "draft".into());
         run_command(&mut app, agent, "workspace pick");
         assert!(context(&app).picking().is_some());
-        let refresh = need_ok!(cold_refresh(&mut app, &control));
         paste(&mut app, "bet".into());
-        assert!(screen_text(&app).contains("Looking for remote terminals"));
-        finish_discovery(&mut app, refresh);
-        assert!(screen_text(&app).contains("box2:beta"));
+        assert!(screen_text(&app).contains("beta"));
         send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        let _remote = need_ok!(pinned_open(&mut app, &control, "beta"));
+        let _shell = need_ok!(accept(|| app.update(), &listener));
         run_command(&mut app, agent, "workspace local");
         assert_main_editor(&mut app, "draft");
 
         run_command(&mut app, agent, "workspace pick");
-        let refresh = need_ok!(cold_refresh(&mut app, &control));
-        assert!(!screen_text(&app).contains("box2:beta"));
         send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-        finish_discovery(&mut app, refresh);
         assert!(context(&app).picking().is_none());
         assert_main_editor(&mut app, "draft");
-    }
-
-    // Let box2 reply first while the alphabetically earlier peer stays silent.
-    fn partial_scan(control: &UnixListener) -> io::Result<UnixStream> {
-        use std::io::{BufRead, BufReader};
-        let mut peers = request(std::thread::yield_now, control, json!({"peers":{}}))?;
-        writeln!(
-            peers,
-            "{}",
-            json!({"peers":[
-                {"alias":"aaa","id":"p0","connected":false},
-                {"alias":"box2","id":"p1","connected":true}
-            ]})
-        )?;
-        let mut slow = None;
-        for _ in 0..2 {
-            let mut stream = accept(std::thread::yield_now, control)?;
-            let mut line = String::new();
-            BufReader::new(&stream).read_line(&mut line)?;
-            let req: serde_json::Value = serde_json::from_str(&line)?;
-            match req.pointer("/services/peer/id").and_then(|v| v.as_str()) {
-                Some("p0") => slow = Some(stream),
-                Some("p1") => stream
-                    .write_all(b"{\"services\":[\"term-beta\"],\"id\":\"p1\",\"direct\":true}\n")?,
-                _ => return Err(io::Error::other("missing pin")),
-            }
-        }
-        slow.ok_or_else(|| io::Error::other("missing slow peer"))
-    }
-
-    #[test]
-    fn discovery_streams_each_peer_as_it_answers_and_stops_when_dropped() {
-        let home = TempHome::new("stream");
-        let control = need_ok!(UnixListener::bind(control_socket_path(home.path())));
-        let rx = discover(home.path().into(), Wake::default());
-        let mut slow = need_ok!(partial_scan(&control));
-        let wait_until = |ready: &dyn Fn() -> bool| {
-            let deadline = Instant::now() + TIMEOUT;
-            while !ready() {
-                assert!(Instant::now() < deadline);
-                std::thread::yield_now();
-            }
-        };
-        let next_alias = || match rx.try_recv() {
-            Ok(DiscoveryUpdate::Peer(entry)) => Some(entry.peer.alias),
-            _ => None,
-        };
-        wait_until(&|| !rx.is_empty());
-        assert_eq!(next_alias().as_deref(), Some("box2"));
-        assert!(rx.is_empty() && !rx.is_closed());
-        need_ok!(slow.write_all(b"{\"services\":[],\"id\":\"p0\",\"direct\":false}\n"));
-        wait_until(&|| rx.is_closed());
-        assert_eq!(next_alias().as_deref(), Some("aaa"));
-        assert!(matches!(rx.try_recv(), Ok(DiscoveryUpdate::Done(None))));
-        assert!(rx.is_empty());
-
-        let rx = discover(home.path().into(), Wake::default());
-        let mut pending = need_ok!(partial_scan(&control));
-        // With the fast peer taken, only the drop can end the scan early: no
-        // update is left to fail to send.
-        wait_until(&|| !rx.is_empty());
-        assert!(matches!(rx.try_recv(), Ok(DiscoveryUpdate::Peer(_))));
-        drop(rx);
-        let dropped = Instant::now();
-        assert_eq!(need_ok!(pending.read(&mut [0])), 0);
-        assert!(dropped.elapsed() < DISCOVERY_TIMEOUT / 2);
-    }
-
-    #[test]
-    fn reopening_a_picker_checks_partial_rows_against_the_newly_visible_terminal() {
-        let (_home, control, mut app, agent) = need_ok!(remote("repick"));
-        run_command(&mut app, agent, "workspace pick");
-        let _slow = need_ok!(partial_scan(&control));
-        pump_until(&mut app, |app| screen_text(app).contains("box2:beta"));
-        send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-        let mut old = need_ok!(
-            discovery(&app)
-                .arrivals()
-                .first()
-                .cloned()
-                .ok_or("missing fast peer")
-        );
-        old.peer.id = "previous".into();
-        old.names = vec!["alpha".into()];
-        app.world_mut()
-            .resource_mut::<DiscoveryState>()
-            .remote
-            .push(old);
-        run_command(&mut app, agent, "workspace next");
-        let _opened = need_ok!(request(
-            || app.update(),
-            &control,
-            json!({"open":{"peer":{"alias":"box2","id":"previous"},"service":"term-alpha"}})
-        ));
-        run_command(&mut app, agent, "workspace pick");
-        assert!(!screen_text(&app).contains("box2:beta"));
-    }
-
-    #[test]
-    fn a_ready_terminal_is_selectable_before_a_slow_peer_and_stays_selected() {
-        for (wait_for_both, interrupt) in [(false, false), (true, false), (false, true)] {
-            let (_home, control, mut app, agent) = need_ok!(remote("partial"));
-            run_command(&mut app, agent, "workspace pick");
-            paste(&mut app, "beta".into());
-            let mut slow = need_ok!(partial_scan(&control));
-            pump_until(&mut app, |app| screen_text(app).contains("box2:beta"));
-            assert!(
-                !discovery_done(&app),
-                "fast terminal waited for slow discovery"
-            );
-            let finish =
-                |app: &mut App, slow: &mut UnixStream| {
-                    need_ok!(slow.write_all(
-                        b"{\"services\":[\"term-beta\"],\"id\":\"p0\",\"direct\":true}\n"
-                    ));
-                    pump_until(app, discovery_done);
-                    assert!(
-                        discovery(app)
-                            .remote
-                            .first()
-                            .is_some_and(|entry| entry.peer.alias == "aaa")
-                    );
-                };
-            let mut old = need_ok!(
-                discovery(&app)
-                    .arrivals()
-                    .first()
-                    .cloned()
-                    .ok_or("missing result")
-            );
-            old.peer.id = "previous".into();
-            old.names.push("omega".into());
-            app.world_mut()
-                .resource_mut::<DiscoveryState>()
-                .remote
-                .push(old);
-            if interrupt {
-                let scan = need_ok!(discovery(&app).in_flight.as_ref().ok_or("no active scan"));
-                scan.updates.close();
-                pump_until(&mut app, discovery_done);
-            }
-            if wait_for_both {
-                finish(&mut app, &mut slow);
-                assert!(screen_text(&app).contains("aaa:beta"));
-            }
-            send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-            let _opened = need_ok!(pinned_open(&mut app, &control, "beta"));
-            if !wait_for_both && !interrupt {
-                // Never use the previous peer's next terminal under the fresh pin.
-                run_command(&mut app, agent, "workspace next");
-                assert!(active(&app).pending_cycle.is_some());
-                finish(&mut app, &mut slow);
-                assert!(!active(&app).is_shown());
-            }
-            assert!(context(&app).picking().is_none());
-        }
     }
 
     #[test]
@@ -1278,34 +905,27 @@ mod integration {
     }
 
     #[test]
-    fn cold_picker_keeps_its_filter_and_opens_the_matching_remote() {
+    fn covered_picker_filters_and_opens_another_terminal() {
         let home = TempHome::new("picker");
-        let (mut app, _shell, control, refresh) = need_ok!(cold_picker(home.path()));
+        let listener = need_ok!(UnixListener::bind(home.hold_dir().join("term-beta.sock")));
+        let (mut app, _shell) = need_ok!(covered_picker(&home));
         paste(&mut app, "bet".into());
-        finish_discovery(&mut app, refresh);
-        pump_until(&mut app, |app| {
-            screen(app)
-                .rows()
-                .iter()
-                .any(|row| row.contains("box2:beta"))
-        });
         let text = screen_text(&app);
         assert!(text.contains("BUILD-OK"), "{text}");
-        assert!(!text.contains("box2:alpha"), "{text}");
+        assert!(text.contains("beta"), "{text}");
         send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        let _remote = need_ok!(pinned_open(&mut app, &control, "beta"));
+        let _next = need_ok!(accept(|| app.update(), &listener));
     }
 
     #[test]
-    fn discovery_cannot_replace_a_selected_local_terminal_that_disappeared() {
+    fn picker_keeps_a_selected_terminal_that_disappeared() {
         let home = TempHome::new("missing");
-        let socket = services_dir(home.path()).join("term-alpha.sock");
+        let socket = home.hold_dir().join("term-alpha.sock");
         let local = need_ok!(UnixListener::bind(&socket));
-        let (mut app, _shell, _control, refresh) = need_ok!(cold_picker(home.path()));
+        let (mut app, _shell) = need_ok!(covered_picker(&home));
         send_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
         drop(local);
         need_ok!(std::fs::remove_file(socket));
-        finish_discovery(&mut app, refresh);
         send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(
             active(&app).target(),
@@ -1315,10 +935,10 @@ mod integration {
     }
 
     #[test]
-    fn explicit_workspace_change_closes_the_picker_before_discovery_finishes() {
+    fn explicit_workspace_change_closes_the_picker() {
         for command in ["workspace show other", "workspace local", "workspace next"] {
             let home = TempHome::new("explicit");
-            let (mut app, _shell, _control, refresh) = need_ok!(cold_picker(home.path()));
+            let (mut app, _shell) = need_ok!(covered_picker(&home));
             let world = app.world_mut();
             let agent = need_ok!(world.query_filtered::<Entity, With<Agent>>().single(world));
             run_chosen(agent, command).apply(world);
@@ -1329,7 +949,6 @@ mod integration {
                     .is_none(),
                 "{command}"
             );
-            finish_discovery(&mut app, refresh);
             app.update();
             assert!(context(&app).picking().is_none());
             let target =
@@ -1339,10 +958,10 @@ mod integration {
     }
 
     #[test]
-    fn late_discovery_does_not_reopen_a_dismissed_or_switched_picker() {
+    fn escape_and_switching_agents_dismiss_the_picker() {
         for switch in [false, true] {
             let home = TempHome::new("dismiss");
-            let (mut app, _shell, _control, refresh) = need_ok!(cold_picker(home.path()));
+            let (mut app, _shell) = need_ok!(covered_picker(&home));
             if switch {
                 let entity = spawn_root(app.world_mut(), ()).id();
                 app.world_mut().trigger(rig_tui::ShowAgent { entity });
@@ -1350,47 +969,10 @@ mod integration {
             } else {
                 send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
             }
-            finish_discovery(&mut app, refresh);
             app.update();
             assert!(context(&app).picking().is_none());
             assert_eq!(is_workspace_shown(app.world()), !switch);
         }
-    }
-
-    #[test]
-    fn cold_next_and_prev_render_first_and_last_remote() {
-        for (command, name) in [("workspace next", "alpha"), ("workspace prev", "beta")] {
-            let (_home, listener, mut app, agent) = need_ok!(remote("coldcycle"));
-            let refresh = need_ok!(defer_cold_cycle(&mut app, agent, &listener, command));
-            finish_discovery(&mut app, refresh);
-            assert_eq!(
-                active(&app).target(),
-                Some(&WorkspaceTarget::remote("box2", name))
-            );
-
-            let mut stream = need_ok!(pinned_open(&mut app, &listener, name));
-            need_ok!(stream.write_all(OPEN_OK));
-            expect_resize(&mut stream, 80, 23);
-            need_ok!(write_output_frame(&mut stream, b"COLD-OK"));
-            wait_for_row(&mut app, "COLD-OK");
-        }
-    }
-
-    #[test]
-    fn explicit_show_cancels_pending_cold_cycle() {
-        let (_home, listener, mut app, agent) = need_ok!(remote("cancelcycle"));
-        let refresh = need_ok!(defer_cold_cycle(
-            &mut app,
-            agent,
-            &listener,
-            "workspace next"
-        ));
-        run_command(&mut app, agent, "workspace show box2:explicit");
-        finish_discovery(&mut app, refresh);
-        assert_eq!(
-            active(&app).target(),
-            Some(&WorkspaceTarget::remote("box2", "explicit"))
-        );
     }
 
     #[test]
@@ -1415,60 +997,6 @@ mod integration {
         assert!(text.contains("proposed answer"), "lost answer: {text}");
     }
 
-    #[track_caller]
-    fn interrupt_cycle(tag: &str, interrupt: impl FnOnce(&mut App)) -> App {
-        let home = TempHome::new(tag);
-        let (mut app, agent) = test_app(home.path(), "");
-        app.world_mut()
-            .trigger(rig_tui::ShowAgent { entity: agent });
-        let result = (|| {
-            let listener = UnixListener::bind(control_socket_path(home.path()))?;
-            let refresh = defer_cold_cycle(&mut app, agent, &listener, "workspace next")?;
-            interrupt(&mut app);
-            app.update();
-            finish_discovery(&mut app, refresh);
-            Ok::<_, io::Error>(())
-        })();
-        assert!(result.is_ok(), "{result:?}");
-        assert!(!is_workspace_shown(app.world()));
-        app
-    }
-
-    #[test]
-    fn a_local_draft_cancels_a_cold_cycle() {
-        let mut app = interrupt_cycle("draft", |app| {
-            push_event(app, Event::Paste("my draft".into()));
-        });
-        paste(&mut app, " continues".into());
-        let text = screen_text(&app);
-        assert!(text.contains("my draft continues"), "{text}");
-    }
-
-    #[test]
-    fn an_inline_question_cancels_a_cold_cycle_even_if_it_disappears() {
-        let _ = interrupt_cycle("askcycle", |app| {
-            let Some(agent) = app.world().resource::<ShownAgent>().0 else {
-                return;
-            };
-            let question = app
-                .world_mut()
-                .spawn((Ask::new("Title?").initial("draft"), ForAgent(agent)))
-                .id();
-            app.update();
-            assert_eq!(context(app).answering(), Some(question));
-            app.world_mut().despawn(question);
-        });
-    }
-
-    #[test]
-    fn switching_agents_cancels_a_cold_cycle() {
-        let _ = interrupt_cycle("switch", |app| {
-            let entity = spawn_root(app.world_mut(), ()).id();
-            app.world_mut().trigger(rig_tui::ShowAgent { entity });
-            assert_eq!(app.world().resource::<ShownAgent>().0, Some(entity));
-        });
-    }
-
     #[test]
     fn selecting_an_agent_releases_the_workspace_before_the_next_paste() {
         let home = TempHome::new("show-agent");
@@ -1485,28 +1013,6 @@ mod integration {
         app.update();
         assert!(!is_workspace_shown(app.world()));
         assert!(screen_text(&app).contains("local draft"));
-    }
-
-    #[test]
-    fn public_show_supersedes_deferred_navigation() {
-        let (home, listener, mut app, agent) = need_ok!(remote("late-show"));
-        let refresh = need_ok!(defer_cold_cycle(
-            &mut app,
-            agent,
-            &listener,
-            "workspace next"
-        ));
-        let target = WorkspaceTarget::local("later");
-        let _local = need_ok!(UnixListener::bind(
-            services_dir(home.path()).join("term-later.sock")
-        ));
-        app.world_mut()
-            .resource_mut::<ActiveWorkspace>()
-            .show(target.clone());
-        app.update();
-        assert_eq!(active(&app).target(), Some(&target));
-        finish_discovery(&mut app, refresh);
-        assert_eq!(active(&app).target(), Some(&target));
     }
 
     #[test]
@@ -1541,12 +1047,12 @@ mod integration {
                 let mut stream = need_ok!(accept(|| app.update(), &listener));
                 expect_resize(&mut stream, 80, 23);
                 pump_until(&mut app, connected);
-                paste(&mut app, "remote".into());
+                paste(&mut app, "held".into());
                 assert_eq!(
                     app.world().get::<Editor>(panel).map(Editor::text),
                     Some("local")
                 );
-                expect_input(&mut stream, b"remote");
+                expect_input(&mut stream, b"held");
             }
             assert!(active(&app).is_shown());
             assert_eq!(
@@ -1559,8 +1065,8 @@ mod integration {
                 // A retry coming due in this frame is not an explicit selection.
                 let mut active = app.world_mut().resource_mut::<ActiveWorkspace>();
                 let pane = need_ok!(active.pane.as_mut().ok_or("missing pane"));
-                pane.link =
-                    crate::Link::Backoff(crate::WakeAt(std::time::UNIX_EPOCH), String::new());
+                pane.connection =
+                    crate::Connection::Backoff(crate::WakeAt(std::time::UNIX_EPOCH), String::new());
                 app.update();
                 assert_eq!(app.world().resource::<rig_tui::KeyFocus>().0, Some(panel));
             }
@@ -1584,9 +1090,7 @@ mod integration {
         for workspace_first in [false, true] {
             for same_batch in [false, true] {
                 let home = TempHome::new("scope");
-                let _listener = need_ok!(UnixListener::bind(
-                    services_dir(home.path()).join("term-t.sock")
-                ));
+                let _listener = need_ok!(UnixListener::bind(home.hold_dir().join("term-t.sock")));
                 let (mut app, _) = test_app_order(home.path(), "", workspace_first);
                 let side = app
                     .world_mut()

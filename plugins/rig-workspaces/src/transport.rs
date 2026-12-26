@@ -1,28 +1,27 @@
 //! One task per session on the harness HTTP runtime. Dropping the session
-//! cancels the handshake, reader and writer together, even under backpressure.
+//! cancels the connection, reader and writer together, even under backpressure.
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use std::time::Duration;
 
 use async_channel::{Receiver, Sender, bounded};
 use rig_harness::rig_ecs::tasks::Wake;
+#[cfg(unix)]
 use rig_hold::encode_data_frame;
 use tokio::sync::{Notify, watch};
 #[cfg(unix)]
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
     time::timeout,
 };
 
-use crate::protocol::{
-    FrameDecoder, MAX_JSON_LINE, OpenReply, PeerInfo, ServerFrame, WorkspaceTarget,
-    control_socket_path, encode_open_request, encode_peers_request, encode_resize,
-    encode_services_request, parse_local_socket_name, parse_open_reply, parse_peers_reply,
-    parse_remote_service_name, parse_services_reply, services_dir,
-};
+use crate::protocol::WorkspaceTarget;
+#[cfg(unix)]
+use crate::protocol::{FrameDecoder, ServerFrame, encode_resize};
 
 #[cfg(test)]
 mod tests;
@@ -33,31 +32,24 @@ pub(super) const CHANNEL_CAPACITY: usize = 256;
 /// Bound input bytes across the pending buffer and any in-flight write.
 pub(super) const INPUT_BYTES: usize = 8 * 1024 * 1024;
 
-/// Maximum wait for a single JSON line from `control.sock`.
-const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Maximum number of concurrent discovery queries and replies applied per frame.
-pub(super) const DISCOVERY_WINDOW: usize = 8;
-
-/// Timeout for listing discovery queries on `control.sock`.
-pub(super) const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum wait for connecting or sending a frame to the holder.
+#[cfg(unix)]
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum bytes read from the socket in one `read()` call.
+#[cfg(unix)]
 const READ_CHUNK: usize = 8192;
 
 /// Events delivered from a background workspace session thread to the main thread.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionEvent {
-    /// Connected to the held terminal (after `control.sock` handshake for remote targets).
-    Connected {
-        /// `true` for local sockets and direct remote links; `false` for relayed links.
-        direct: bool,
-    },
+    /// Connected to the held terminal.
+    Connected,
     /// Ordered terminal bytes. A large frame may span several events.
     Output(Vec<u8>),
     /// The held program exited cleanly with this status (`0x02` frame).
     Exited(i32),
-    /// The target is invalid or the link daemon rejected the `open` request.
+    /// The target is invalid.
     OpenError(String),
     /// The transport failed, closed unexpectedly, or sent an invalid frame.
     Disconnected(String),
@@ -103,6 +95,7 @@ impl Input {
         true
     }
 
+    #[cfg(unix)]
     fn take(&self) -> Vec<u8> {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         pending.in_flight = pending.bytes.len();
@@ -121,15 +114,12 @@ pub struct WorkspaceSession {
 
 impl WorkspaceSession {
     /// Starts connecting without blocking, sending the initial resize first.
-    /// The first successful remote open pins the peer's ID in `binding`; a set
-    /// `binding` refuses any other peer.
     pub fn connect(
         rig_home: PathBuf,
         target: WorkspaceTarget,
         cols: u16,
         rows: u16,
         wake: Wake,
-        binding: Arc<OnceLock<String>>,
     ) -> Self {
         let input = Arc::new(Input::default());
         let keys = input.clone();
@@ -142,8 +132,7 @@ impl WorkspaceSession {
                 Some(handle.spawn(async move {
                     let events = Events(in_tx, wake);
                     let result =
-                        run_session(&rig_home, &target, initial, keys, sizes, &events, &binding)
-                            .await;
+                        run_session(&rig_home, &target, initial, keys, sizes, &events).await;
                     let end = result.unwrap_or_else(|e| SessionEvent::Disconnected(e.to_string()));
                     // The socket halves have been dropped. Even the final notification
                     // waits for space: losing it would prevent automatic reconnect.
@@ -179,7 +168,7 @@ impl WorkspaceSession {
     }
 
     /// After disconnect the writer is gone. Any queued or unfinished write
-    /// leaves the remote editor's contents uncertain, so don't resume typing.
+    /// leaves the held editor's contents uncertain, so don't resume typing.
     pub(super) fn unfinished_input(&self) -> bool {
         let pending = self.input.pending.lock().unwrap_or_else(|e| e.into_inner());
         pending.in_flight != 0 || !pending.bytes.is_empty()
@@ -209,20 +198,9 @@ impl Drop for WorkspaceSession {
     }
 }
 
-/// Discovered terminals for one remote peer.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RemotePeerWorkspaces {
-    /// Peer metadata returned by `{"peers":{}}`.
-    pub peer: PeerInfo,
-    /// Terminal workspace names (without the `term-` prefix), sorted.
-    pub names: Vec<String>,
-    /// Error querying `services` for this peer, if any.
-    pub error: Option<String>,
-}
-
-/// Lists locally held terminals in `$RIG_HOME/link/services/term-*.sock`, sorted.
+/// Lists locally held terminals in `$RIG_HOME/hold/term-*.sock`, sorted.
 pub fn list_local_workspaces(rig_home: &Path) -> Vec<String> {
-    let dir = services_dir(rig_home);
+    let dir = rig_hold::HoldLayout::new(rig_home).hold_dir();
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();
     };
@@ -239,44 +217,12 @@ pub fn list_local_workspaces(rig_home: &Path) -> Vec<String> {
             if entry.file_type().ok()?.is_dir() {
                 return None;
             }
-            parse_local_socket_name(entry.file_name().to_str()?).map(str::to_owned)
+            rig_hold::parse_socket_name(entry.file_name().to_str()?).map(str::to_owned)
         })
         .collect();
     names.sort();
     names.dedup();
     names
-}
-
-/// One step of a remote discovery pass.
-pub(super) enum DiscoveryUpdate {
-    /// A peer that answered or failed, in arrival order.
-    Peer(RemotePeerWorkspaces),
-    /// The end of the pass, with the error that stopped it.
-    Done(Option<String>),
-}
-
-/// Queries `control.sock` under `home` off-thread for peers and their `term-*`
-/// services, waking the app on each update. Dropping the receiver cancels it.
-pub(super) fn discover(home: PathBuf, wake: Wake) -> Receiver<DiscoveryUpdate> {
-    let (tx, rx) = bounded(DISCOVERY_WINDOW);
-    match rig_http::runtime::handle() {
-        Ok(handle) => {
-            handle.spawn(async move {
-                tokio::select! {
-                    _ = tx.closed() => (),
-                    result = discover_remote(&home, &tx, &wake) => {
-                        let _ = tx.send(DiscoveryUpdate::Done(result.err())).await;
-                        wake.wake();
-                    }
-                }
-            });
-        }
-        Err(error) => {
-            let _ = tx.try_send(DiscoveryUpdate::Done(Some(error.to_string())));
-            wake.wake();
-        }
-    }
-    rx
 }
 
 struct Events(Sender<SessionEvent>, Wake);
@@ -300,56 +246,19 @@ async fn run_session(
     keys: Arc<Input>,
     mut sizes: watch::Receiver<(u16, u16)>,
     events: &Events,
-    binding: &OnceLock<String>,
 ) -> io::Result<SessionEvent> {
-    if let Err(error) = target.validate() {
-        return Ok(SessionEvent::OpenError(error.to_string()));
-    }
-    let (mut stream, direct) = match target {
-        WorkspaceTarget::Local { .. } => {
-            let path = target
-                .local_socket_path(home)
-                .ok_or(io::ErrorKind::InvalidInput)?;
-            let socket = timeout(CONTROL_TIMEOUT, UnixStream::connect(&path))
-                .await?
-                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
-            (BufReader::new(socket), true)
-        }
-        WorkspaceTarget::Remote { peer, .. } => {
-            let request = match binding.get() {
-                Some(id) => encode_open_request(
-                    serde_json::json!({"alias":peer,"id":id}),
-                    &target.service_name(),
-                ),
-                None => encode_open_request(peer.as_str(), &target.service_name()),
-            }?;
-            let (line, stream) =
-                control(&control_socket_path(home), &request, CONTROL_TIMEOUT).await?;
-            match parse_open_reply(&line) {
-                Ok(OpenReply::Ok { direct, id }) => {
-                    if binding.get_or_init(|| id.clone()) != &id {
-                        return Ok(SessionEvent::OpenError(
-                            "peer identity changed; list workspaces again".into(),
-                        ));
-                    }
-                    (stream, direct)
-                }
-                Ok(OpenReply::Error(message)) | Err(message) => {
-                    return Ok(SessionEvent::OpenError(message));
-                }
-            }
-        }
+    let Some(path) = target.local_socket_path(home) else {
+        return Ok(SessionEvent::OpenError(format!(
+            "invalid terminal name `{target}`"
+        )));
     };
-    timeout(
-        CONTROL_TIMEOUT,
-        stream.get_mut().write_all(&encode_resize(cols, rows)),
-    )
-    .await??;
-    events.post(SessionEvent::Connected { direct }).await?;
+    let mut stream = timeout(IO_TIMEOUT, UnixStream::connect(&path))
+        .await?
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+    timeout(IO_TIMEOUT, stream.write_all(&encode_resize(cols, rows))).await??;
+    events.post(SessionEvent::Connected).await?;
 
-    // Split the buffered reader, not its inner socket: a coalesced open reply
-    // can already contain the first bytes of terminal output.
-    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (mut reader, mut writer) = stream.split();
     let (failed, mut failure) = tokio::sync::oneshot::channel();
     let read = async {
         use futures::FutureExt as _;
@@ -359,7 +268,7 @@ async fn run_session(
         loop {
             // Never cancel a pending event or a buffered exit. After a write
             // failure, drain only immediately available output. Bound both
-            // short frames and partial reads so a busy peer cannot hide failure.
+            // short frames and partial reads so a busy holder cannot hide failure.
             let next = reader.read(&mut chunk);
             let n = if let Some((error, remaining)) = stopped.take() {
                 if remaining == 0 {
@@ -382,7 +291,7 @@ async fn run_session(
                 }
             };
             if n == 0 {
-                return Err(io::Error::other("connection closed by remote"));
+                return Err(io::Error::other("connection closed by holder"));
             }
             decoder.push(chunk.split_at(n).0);
             while let Some(frame) = decoder.next_server_frame().map_err(io::Error::other)? {
@@ -391,7 +300,7 @@ async fn run_session(
                 }
                 match frame {
                     // The event count also bounds the UI queue to 2 MiB, even
-                    // for peers using frames larger than the holder's reads.
+                    // for frames larger than a single socket read.
                     ServerFrame::Output(bytes) if bytes.len() > READ_CHUNK => {
                         for part in bytes.chunks(READ_CHUNK) {
                             events.post(SessionEvent::Output(part.to_vec())).await?;
@@ -410,7 +319,7 @@ async fn run_session(
                 result = sizes.changed() => {
                     result.map_err(|_| io::ErrorKind::BrokenPipe)?;
                     let (cols, rows) = *sizes.borrow_and_update();
-                    timeout(CONTROL_TIMEOUT, writer.write_all(&encode_resize(cols, rows))).await??;
+                    timeout(IO_TIMEOUT, writer.write_all(&encode_resize(cols, rows))).await??;
                 }
                 _ = keys.ready.notified() => {
                     // Reuse one frame of scratch, not the largest paste so far.
@@ -418,7 +327,7 @@ async fn run_session(
                         encoded.clear();
                         encoded.reserve_exact(5 + part.len());
                         encode_data_frame(part, &mut encoded);
-                        timeout(CONTROL_TIMEOUT, writer.write_all(&encoded)).await??;
+                        timeout(IO_TIMEOUT, writer.write_all(&encoded)).await??;
                     }
                     keys.pending.lock().unwrap_or_else(|e| e.into_inner()).in_flight = 0;
                 }
@@ -443,97 +352,8 @@ async fn run_session(
     _: Arc<Input>,
     _: watch::Receiver<(u16, u16)>,
     _: &Events,
-    _: &OnceLock<String>,
 ) -> io::Result<SessionEvent> {
     Err(io::Error::other(
         "Unix domain sockets are not supported on this platform",
     ))
-}
-
-#[cfg(unix)]
-async fn control(
-    path: &Path,
-    request: &str,
-    limit: Duration,
-) -> io::Result<(String, BufReader<UnixStream>)> {
-    timeout(limit, async {
-        let mut socket = UnixStream::connect(path).await?;
-        socket.write_all(request.as_bytes()).await?;
-        let mut stream = BufReader::new(socket);
-        let mut line = String::new();
-        (&mut stream)
-            .take(MAX_JSON_LINE as u64)
-            .read_line(&mut line)
-            .await?;
-        if !line.ends_with('\n') {
-            return Err(io::Error::other("truncated or oversized control reply"));
-        }
-        Ok((line, stream))
-    })
-    .await?
-}
-
-#[cfg(unix)]
-async fn control_roundtrip(path: &Path, request: &str) -> Result<String, String> {
-    control(path, request, DISCOVERY_TIMEOUT)
-        .await
-        .map(|(line, _)| line)
-        .map_err(|e| e.to_string())
-}
-
-#[cfg(unix)]
-async fn discover_remote(
-    rig_home: &Path,
-    tx: &Sender<DiscoveryUpdate>,
-    wake: &Wake,
-) -> Result<(), String> {
-    let control = control_socket_path(rig_home);
-    if !control.exists() {
-        return Ok(());
-    }
-    let line = control_roundtrip(&control, encode_peers_request()).await?;
-    let peers = parse_peers_reply(&line)?;
-    // A slow dial must neither hide ready terminals nor block the next dial.
-    use futures::{StreamExt, stream};
-    let mut replies = stream::iter(peers)
-        .map(|peer| discover_peer(&control, peer))
-        .buffer_unordered(DISCOVERY_WINDOW);
-    while let Some(peer) = replies.next().await {
-        if tx.send(DiscoveryUpdate::Peer(peer)).await.is_err() {
-            break;
-        }
-        wake.wake();
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-async fn discover_peer(control: &Path, mut peer: PeerInfo) -> RemotePeerWorkspaces {
-    let services = async {
-        let req = encode_services_request(serde_json::json!({"alias":peer.alias,"id":peer.id}))
-            .map_err(|e| e.to_string())?;
-        let line = control_roundtrip(control, &req).await?;
-        parse_services_reply(&line, &mut peer)
-    }
-    .await;
-    let mut names = Vec::new();
-    if let Ok(services) = &services {
-        names.extend(
-            services
-                .iter()
-                .filter_map(|svc| parse_remote_service_name(svc).map(str::to_owned)),
-        );
-        names.sort();
-        names.dedup();
-    }
-    RemotePeerWorkspaces {
-        peer,
-        names,
-        error: services.err(),
-    }
-}
-
-#[cfg(not(unix))]
-async fn discover_remote(_: &Path, _: &Sender<DiscoveryUpdate>, _: &Wake) -> Result<(), String> {
-    Ok(())
 }

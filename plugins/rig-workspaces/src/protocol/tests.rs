@@ -1,4 +1,5 @@
 use super::*;
+use rig_hold::parse_socket_name;
 
 #[test]
 fn decodes_frames_across_arbitrary_chunk_boundaries() {
@@ -78,107 +79,24 @@ fn encodes_input_and_resize_frames() {
 #[test]
 fn parses_targets_and_rejects_invalid_ones() {
     assert_eq!("main".parse(), Ok(WorkspaceTarget::local("main")));
-    assert_eq!(
-        "box2:dev".parse(),
-        Ok(WorkspaceTarget::remote("box2", "dev"))
-    );
-    for invalid in [
-        "", "   ", ":dev", "box2:", "a:b:c", "../evil", "box2/x:y", "a b",
-    ] {
+    for invalid in ["", "   ", "box2:dev", "../evil", "a b"] {
         assert!(
             invalid.parse::<WorkspaceTarget>().is_err(),
             "expected `{invalid}` to fail"
         );
     }
-    assert_eq!(parse_local_socket_name("term-main.sock"), Some("main"));
-    assert_eq!(parse_local_socket_name("other.sock"), None);
-    assert_eq!(parse_local_socket_name("term-.sock"), None);
-    assert_eq!(parse_remote_service_name("term-main"), Some("main"));
-    assert_eq!(parse_remote_service_name("agents"), None);
+    assert_eq!(parse_socket_name("term-main.sock"), Some("main"));
+    assert_eq!(parse_socket_name("other.sock"), None);
+    assert_eq!(parse_socket_name("term-.sock"), None);
 }
 
 #[test]
-fn terminal_names_use_holder_grammar_not_peer_alias_grammar() {
+fn terminal_names_use_holder_grammar() {
     let max = "x".repeat(rig_hold::MAX_NAME_LEN);
     for name in ["-", "Build", "a.b", "é", &max, &format!("{max}x")] {
         let valid = rig_hold::validate_name(name).is_ok();
         let expected = valid.then_some(name);
         assert_eq!(name.parse::<WorkspaceTarget>().is_ok(), valid);
-        assert_eq!(
-            format!("Host_A.test:{name}")
-                .parse::<WorkspaceTarget>()
-                .is_ok(),
-            valid
-        );
-        assert_eq!(
-            parse_local_socket_name(&format!("term-{name}.sock")),
-            expected
-        );
-        assert_eq!(parse_remote_service_name(&format!("term-{name}")), expected);
+        assert_eq!(parse_socket_name(&format!("term-{name}.sock")), expected);
     }
-}
-
-#[test]
-fn peers_sort_by_alias_and_require_unique_aliases_and_ids() {
-    use serde_json::json;
-
-    let line = r#"{"peers":[{"alias":"z","id":"p1"},{"alias":"a","id":"p2"}]}"#;
-    assert!(matches!(
-        parse_peers_reply(line).as_deref(),
-        Ok([a, z]) if a.alias == "a" && a.id == "p2" && z.alias == "z" && z.id == "p1"
-    ));
-    for other in [
-        json!({"alias":"a","id":"p2"}),
-        json!({"alias":"b","id":"p1"}),
-        json!({"alias":"b","id":""}),
-        json!({"alias":"b"}),
-    ] {
-        let line = json!({"peers":[{"alias":"a","id":"p1"},other]}).to_string();
-        assert!(parse_peers_reply(&line).is_err(), "{line}");
-    }
-}
-
-#[test]
-fn only_matching_services_can_replace_stale_path_metadata() {
-    let mut peer = PeerInfo {
-        alias: "box2".into(),
-        id: "p1".into(),
-        connected: true,
-        direct: true,
-    };
-    let original = peer.clone();
-    for line in [
-        r#"{"services":["term-main"],"direct":false}"#,
-        r#"{"services":["term-main"],"direct":false,"id":"p2"}"#,
-    ] {
-        assert!(parse_services_reply(line, &mut peer).is_err(), "{line}");
-        assert_eq!(peer, original);
-    }
-    let line = r#"{"services":["term-main"],"direct":false,"id":"p1"}"#;
-    assert_eq!(
-        parse_services_reply(line, &mut peer),
-        Ok(vec!["term-main".into()])
-    );
-    assert_eq!(
-        peer,
-        PeerInfo {
-            direct: false,
-            ..original
-        }
-    );
-}
-
-#[test]
-fn open_reply_distinguishes_success_and_refusal() {
-    assert_eq!(
-        parse_open_reply("{\"ok\":true,\"direct\":true,\"id\":\"p1\"}"),
-        Ok(OpenReply::Ok {
-            direct: true,
-            id: "p1".into()
-        })
-    );
-    assert_eq!(
-        parse_open_reply("{\"error\":\"no such peer\"}"),
-        Ok(OpenReply::Error("no such peer".to_owned()))
-    );
 }

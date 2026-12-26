@@ -1,12 +1,10 @@
-//! A bounded Unix socket peer for transport and workspace tests.
+//! Bounded Unix socket helpers for transport and workspace tests.
 
-use std::io::{self, BufRead, BufReader};
+use std::io;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-
-use crate::protocol::services_dir;
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -36,13 +34,17 @@ impl TempHome {
         let created = std::fs::create_dir(&path);
         assert!(created.is_ok(), "create {}: {created:?}", path.display());
         let home = Self(path);
-        let services = std::fs::create_dir_all(services_dir(home.path()));
-        assert!(services.is_ok(), "{services:?}");
+        let created = std::fs::create_dir(home.hold_dir());
+        assert!(created.is_ok(), "{created:?}");
         home
     }
 
     pub(crate) fn path(&self) -> &Path {
         &self.0
+    }
+
+    pub(crate) fn hold_dir(&self) -> PathBuf {
+        rig_hold::HoldLayout::new(self.path()).hold_dir()
     }
 }
 
@@ -76,18 +78,4 @@ pub(crate) fn accept(
             Err(e) => return Err(e),
         }
     }
-}
-
-pub(crate) fn request(
-    progress: impl FnMut(),
-    listener: &UnixListener,
-    expected: serde_json::Value,
-) -> io::Result<UnixStream> {
-    let stream = accept(progress, listener)?;
-    let mut line = String::new();
-    BufReader::new(&stream).read_line(&mut line)?;
-    if serde_json::from_str::<serde_json::Value>(&line)? != expected {
-        return Err(io::Error::other(format!("expected {expected}, got {line}")));
-    }
-    Ok(stream)
 }
