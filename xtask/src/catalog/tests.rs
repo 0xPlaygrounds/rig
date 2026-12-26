@@ -1,7 +1,10 @@
 use serde_json::json;
 
 use super::guard::{self, Comparison, Reading, Reasoning};
-use super::{Rows, generate, is_rfc3339_utc, models_dev_rows, pin, read_rows, render, rfc3339};
+use super::{
+    PINNABLE, ROW_KEYS, Rows, generate, is_rfc3339_utc, models_dev_rows, pin, read_rows, render,
+    rfc3339,
+};
 
 /// A row's `rig` facts without the keys it pins.
 fn facts(row: &serde_json::Map<String, serde_json::Value>) -> serde_json::Value {
@@ -347,6 +350,7 @@ fn the_keys_the_review_and_joins_set_are_pinned() {
             "claude-x-1": {
                 "source": "https://example.com/models",
                 "reasoning_options": [{"type": "toggle"}],
+                "canonical_model_id": "anthropic/claude-x-1",
                 "limit": {"output": 128000},
                 "rig": {"adaptive_thinking": true}
             },
@@ -362,7 +366,11 @@ fn the_keys_the_review_and_joins_set_are_pinned() {
     };
     assert_eq!(
         pinned("anthropic", "claude-x-1"),
-        Some(json!(["reasoning_options", "limit.output"])),
+        Some(json!([
+            "canonical_model_id",
+            "reasoning_options",
+            "limit.output"
+        ])),
         "the reviewed keys, and not `source` or `rig`"
     );
     assert_eq!(
@@ -370,6 +378,7 @@ fn the_keys_the_review_and_joins_set_are_pinned() {
         Some(json!([
             "name",
             "family",
+            "canonical_model_id",
             "reasoning",
             "reasoning_options",
             "modalities",
@@ -407,6 +416,22 @@ fn the_keys_the_review_and_joins_set_are_pinned() {
     let mut again = rows.clone();
     pin(&mut again, &read_rows(&review).expect("rows"));
     assert_eq!(again, rows);
+}
+
+/// A row key that cannot be pinned would leave the review's value to a newer
+/// models.dev without a word. `limit` and `cost` pin by part, and `rig` is
+/// rig's own.
+#[test]
+fn every_row_key_can_be_pinned() {
+    for key in ROW_KEYS.iter().filter(|key| **key != "rig") {
+        let part = format!("{key}.");
+        assert!(
+            PINNABLE
+                .iter()
+                .any(|pinnable| pinnable == key || pinnable.starts_with(&part)),
+            "{key} is missing from PINNABLE"
+        );
+    }
 }
 
 /// Sync writes when its data was read in the one form rig-core reads, and
