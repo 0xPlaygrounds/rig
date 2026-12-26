@@ -192,16 +192,16 @@ impl Desktop {
         }
         let said = match said.trim() {
             "" => String::new(),
-            said => format!(" It said: {said}"),
+            said => format!(". It said: {said}"),
         };
         Ok(Some(match status.as_deref().map(str::trim) {
             // As a browser does that gives the address to one already open.
-            Some("0") => format!(
-                "it ended well without a window of its own, so look at the open ones.{said}"
-            ),
-            Some(status) => format!("it failed with status {status}.{said}"),
+            Some("0") => {
+                format!("it ended well without a window of its own, so look at the open ones{said}")
+            }
+            Some(status) => format!("it failed with status {status}{said}"),
             None => format!(
-                "it runs, but opened no window in {} s.{said}",
+                "it runs, but opened no window in {} s{said}",
                 limit.as_secs()
             ),
         }))
