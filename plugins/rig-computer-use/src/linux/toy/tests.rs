@@ -700,8 +700,10 @@ fn where_a_first_click_goes() {
             let sums = Program::new(&desktop, "calculator", &file);
             assert_eq!(open(&desktop, &sums.argv()), Ok(None));
             let first = sums.part("+");
-            let screen = &desktop.desk().screen;
-            assert!(screen.settled(0, Instant::now(), Wait::LONG).is_ok());
+            if late {
+                let screen = &desktop.desk().screen;
+                assert!(screen.settled(0, Instant::now(), Wait::LONG).is_ok());
+            }
             let last = sums.part("+");
             let [x, y, _, height] = if late { last } else { first };
             let at = [x + 40, y + height - 36];

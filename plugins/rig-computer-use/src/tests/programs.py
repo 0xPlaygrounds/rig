@@ -33,7 +33,8 @@ def write(path, text):
 
 
 def tell():
-    places = {}
+    # The window too, by whose size a reader knows whether it has yet the one it was given.
+    places = {"window": [0, 0, window.get_allocated_width(), window.get_allocated_height()]}
     for name, part in parts.items():
         x, y = part.translate_coordinates(window, 0, 0)
         places[name] = [x, y, part.get_allocated_width(), part.get_allocated_height()]
