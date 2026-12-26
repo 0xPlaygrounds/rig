@@ -85,8 +85,6 @@ impl Plugin for WatchPlugin {
 /// What an agent waits on, saved with it.
 #[derive(Component, Reflect, Clone, Debug, Default, PartialEq, Eq)]
 #[reflect(Component, Saved, Default, Clone, Debug)]
-// The key saved sessions hold it under, wherever this module is.
-#[type_path = "rig_watch"]
 pub struct Watching {
     /// Whether the agent is woken at all: from its first watch until `done`.
     pub active: bool,
