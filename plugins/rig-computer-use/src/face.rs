@@ -20,7 +20,7 @@ use crate::computer::{Control, LOCK};
 use crate::desk::Window;
 use crate::fox::{Beside, Look, Mood};
 use crate::screen::{folder, lock, make, text};
-use crate::system::{Host, Sign};
+use crate::system::Host;
 
 /// How long an answer shows.
 const SHOWN: Duration = Duration::from_secs(12);
