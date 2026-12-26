@@ -34,6 +34,7 @@ impl From<String> for Error {
 fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())
 }
+pub(crate) use checks::EACH_FEATURE;
 use checks::{Check, Step};
 
 /// The jobs only CI runs: the Docker suites and the macOS runner.
@@ -337,7 +338,18 @@ fn resolve(
             } else {
                 let args = plan::package_args(graph, packages)?;
                 let names: Vec<&str> = packages.keys().map(String::as_str).collect();
-                check.steps = checks::scoped(&check.id, &args, &names, &harness_packages);
+                check.steps = checks::scoped(&check.id, &args, &names);
+                if check.id == "clippy" {
+                    let harness: Vec<_> = names
+                        .into_iter()
+                        .filter(|name| in_harness(&harness_packages, name))
+                        .collect();
+                    if !harness.is_empty() {
+                        check
+                            .steps
+                            .push(harness_clippy(graph, &harness, "--no-default-features"));
+                    }
+                }
             }
             check.reason = format!("{} packages", packages.len());
         }
@@ -366,6 +378,32 @@ fn is_broad_clippy(packages: &BTreeMap<String, graph::Features>) -> bool {
         .any(|name| packages.contains_key(*name))
 }
 
+fn in_harness(packages: &[&str], name: &str) -> bool {
+    packages.contains(&name) || name.starts_with(checks::CORPUS_PACKAGES.trim_end_matches('*'))
+}
+
+/// Enable every module of each selected plugin bundle without enabling
+/// unrelated features such as `rig-basics/tui` on the headless pass.
+fn harness_clippy(graph: &graph::Graph, packages: &[&str], mode: &str) -> Step {
+    let mut step = Step::new("cargo", &["clippy", "--locked", mode]);
+    for &name in packages {
+        step.args.extend(["-p", name].map(str::to_owned));
+        if checks::EACH_FEATURE
+            .iter()
+            .any(|&(package, _)| package == name)
+            && let Some(p) = graph.packages.iter().find(|p| p.name == name)
+        {
+            for feature in p.feature_names() {
+                step.args
+                    .extend(["--features".into(), format!("{name}/{feature}")]);
+            }
+        }
+    }
+    step.args
+        .extend(["--", "-D", "warnings"].map(str::to_owned));
+    step
+}
+
 /// The exact `clippy` invocations warmed on `main` (`Scope::Full`), filtered to
 /// the warmed groups that intersect `selected` when scoping a broad PR. Keeping
 /// each group's feature unification intact avoids rebuilding cached external
@@ -377,14 +415,16 @@ fn warmed_clippy_steps(
     selected: Option<&BTreeMap<String, graph::Features>>,
 ) -> Vec<Step> {
     let mut steps = default_steps.to_vec();
-    let corpus_prefix = checks::CORPUS_PACKAGES.trim_end_matches('*');
-    let include_harness = selected.is_none_or(|packages| {
-        packages.keys().any(|name| {
-            harness_packages.contains(&name.as_str()) || name.starts_with(corpus_prefix)
-        })
-    });
-    if include_harness {
-        steps.extend(checks::harness_clippy(harness_packages));
+    if selected.is_none_or(|packages| {
+        packages
+            .keys()
+            .any(|name| in_harness(harness_packages, name))
+    }) {
+        let mut harness = harness_packages.to_vec();
+        harness.push(checks::CORPUS_PACKAGES);
+        for mode in ["--all-targets", "--no-default-features"] {
+            steps.push(harness_clippy(graph, &harness, mode));
+        }
     }
     let include_examples = selected.is_none_or(|packages| {
         graph

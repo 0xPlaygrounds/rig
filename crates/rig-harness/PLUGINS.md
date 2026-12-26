@@ -52,7 +52,7 @@ same session; a failed build keeps the running agent. The agent guide's
   lints and tests every one, so they stay current.
 - [`rig-basics`] holds the default plugins: the coding tools, approval,
   compaction, subagents, sessions, models, `--print`.
-- The optional [`rig-inspect`] plugin adds an `inspect` tool that lists the
+- The optional [`rig-plugins/inspect`] plugin adds an `inspect` tool that lists the
   reflected types of the running agent and what each plugin added.
 
 # A slash command
@@ -358,7 +358,7 @@ something happens; copy what you need from it.
 
 [plugin corpus]: https://github.com/0xPlaygrounds/rig/tree/main/corpus
 [`rig-basics`]: https://github.com/0xPlaygrounds/rig/tree/main/plugins/rig-basics
-[`rig-inspect`]: https://github.com/0xPlaygrounds/rig/tree/main/plugins/rig-inspect
+[`rig-plugins/inspect`]: https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-plugins/inspect.md
 [plugins page]: https://github.com/0xPlaygrounds/rig/blob/main/docs/agent/plugins.md
 [what Enter does]: https://github.com/0xPlaygrounds/rig/blob/main/docs/agent/plugins.md#what-enter-does
 [builds page]: https://github.com/0xPlaygrounds/rig/blob/main/docs/agent/builds.md

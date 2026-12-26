@@ -4,11 +4,11 @@ Real servers and clients rig was run against, by hand, with the version and
 date of the last run. Run the matrix again at each release and update the
 rows. The automated check of the streamable HTTP transport is the loopback
 test `a_streamable_http_server_connects_lists_answers_and_changes_its_tools`
-in `src/tests.rs`.
+in `src/mcp/tests.rs`.
 
 Each run used a disposable home (`HOME`, `XDG_*`, `RIG_HOME`) with
-`rig_mcp_client::McpPlugin` and `rig_acp::AcpPlugin` on, and a scripted
-local model (`ollama/qwen3` at `OLLAMA_API_BASE_URL`) that calls the listed
+`rig_mcp_client::mcp::McpPlugin` and `rig_mcp_client::acp::AcpPlugin` on, and a
+scripted local model (`ollama/qwen3` at `OLLAMA_API_BASE_URL`) that calls the listed
 tools in order. `rig -p --json` ran the MCP rows; the terminal view also
 connected the filesystem server over stdio and server-everything over HTTP
 and listed both with `/mcp`.

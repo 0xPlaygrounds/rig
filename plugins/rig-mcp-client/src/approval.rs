@@ -19,7 +19,7 @@ use rig_harness::rig_memory::Files;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{McpHold, McpPlugin, McpServer, McpStatus, Scope};
+use crate::mcp::{McpHold, McpPlugin, McpServer, McpStatus, Scope};
 
 #[cfg(test)]
 mod tests;

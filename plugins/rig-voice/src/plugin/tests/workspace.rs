@@ -8,8 +8,9 @@ use rig_tui::{
     TuiTestScreen,
 };
 use rig_workspaces::{
-    ActiveWorkspace, WorkspacesPlugin,
-    protocol::{TAG_DATA, TAG_RESIZE, control_socket_path, services_dir},
+    WorkspacesPlugin,
+    hold::{HoldLayout, TAG_DATA, TAG_RESIZE},
+    plugin::ActiveWorkspace,
 };
 use std::io::{self, Read};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -41,9 +42,9 @@ fn configured(
         }
     };
     let home = TestHome(home);
-    let dir = services_dir(&home.0);
-    std::fs::create_dir_all(&dir)?;
-    let listener = UnixListener::bind(dir.join("term-shell.sock"))?;
+    let layout = HoldLayout::new(&home.0);
+    layout.ensure_dirs().map_err(io::Error::other)?;
+    let listener = UnixListener::bind(layout.socket_path("shell").map_err(io::Error::other)?)?;
     let (mut app, _) = app_on(&MemoryStore::default());
     app.insert_resource(Invoked::default())
         .insert_resource(Settings::from_toml(settings))
@@ -290,12 +291,9 @@ fn workspace_menu_routes_each_event_before_the_next_draw() {
 }
 
 #[test]
-fn workspace_picker_owns_the_batch_even_while_discovery_waits() -> io::Result<()> {
+fn workspace_picker_owns_the_batch() -> io::Result<()> {
     for workspace_first in [false, true] {
         let (mut app, _, mut stream) = connected(workspace_first, "")?;
-        // Leave the daemon silent: the picker must not wait for a reply.
-        let home = &app.world().resource::<TestHome>().0;
-        let _control = UnixListener::bind(control_socket_path(home))?;
         let search = |text: &str| {
             [
                 ctrl('b'),

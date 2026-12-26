@@ -24,7 +24,7 @@ mod tests;
 const SERVERS: &str = "mcpServers";
 
 /// Where a server is named: which `mcp.json`, or the client's
-/// [`AddMcpServer`](crate::AddMcpServer).
+/// [`AddMcpServer`](crate::mcp::AddMcpServer).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Scope {
     /// `RIG_HOME/mcp.json`, the user's in every project.

@@ -60,8 +60,9 @@ serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 ```
 
 Cargo unifies features across dependencies. `rig-cassette` with `traffic`
-(and therefore `rig-traffic`) still enables both features.
-`rig-mcp-client` and `rig-mongodb` through BSON still enable `preserve_order`. These are
+(and therefore the `traffic` feature of `rig-plugins`) still enables both features.
+`rig-mcp-client` and the `mongodb` feature of `rig-stores` (through BSON)
+still enable `preserve_order`. These are
 application-level serde_json choices; Rig has no forwarding feature.
 
 Native calls with float arguments store a projection baseline beside their
@@ -165,23 +166,25 @@ For several queries with the same filter, keep a
 call `template.clone().with_query(text)`. The index accepts only requests
 with both the query and sample count supplied.
 
-Vector stores are available as separate companion-crates and as feature-gated modules on the root `rig` facade:
+Vector stores are available as feature-gated modules on the root `rig` facade.
+With `rig-core`, use the companion crates directly. For `rig-stores`, select
+the feature with the same name as the module, for example `qdrant`:
 
-```toml
-rig = { version = "0.47.0", features = ["lancedb", "fastembed"] }
+```sh
+cargo add rig-stores --features qdrant
 ```
 
-- MongoDB: [`rig-mongodb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-mongodb)
+- MongoDB: [`rig_stores::mongodb`](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-stores/docs/mongodb.md)
 - LanceDB: [`rig-lancedb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-lancedb)
-- Neo4j: [`rig-neo4j`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-neo4j)
-- Qdrant: [`rig-qdrant`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-qdrant)
+- Neo4j: [`rig_stores::neo4j`](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-stores/docs/neo4j.md)
+- Qdrant: [`rig_stores::qdrant`](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-stores/docs/qdrant.md)
 - SQLite: [`rig-sqlite`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-sqlite)
 - SurrealDB: [`rig-surrealdb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-surrealdb)
-- Milvus: [`rig-milvus`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-milvus)
-- ScyllaDB: [`rig-scylladb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-scylladb)
-- AWS S3Vectors: [`rig-s3vectors`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-s3vectors)
-- HelixDB: [`rig-helixdb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-helixdb)
-- Cloudflare Vectorize: [`rig-vectorize`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-vectorize)
+- Milvus: [`rig_stores::milvus`](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-stores/docs/milvus.md)
+- ScyllaDB: [`rig_stores::scylladb`](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-stores/docs/scylladb.md)
+- AWS S3Vectors: [`rig_stores::s3vectors`](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-stores/docs/s3vectors.md)
+- HelixDB: [`rig_stores::helixdb`](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-stores/docs/helixdb.md)
+- Cloudflare Vectorize: [`rig_stores::vectorize`](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-stores/docs/vectorize.md)
 
 The following providers are available as separate companion-crates:
 

@@ -12,7 +12,7 @@
 //! manifest, the manifest checks).
 use super::{
     Error,
-    checks::Check,
+    checks::{Check, EACH_FEATURE},
     graph::{Features, Graph},
     invalid,
 };
@@ -58,22 +58,52 @@ pub(crate) const OWN_CHECK: [&str; 4] = [
 /// Their unit tests run beside the Docker suites (`service-tests`), which
 /// compile them anyway, and the main test run compiles none of them: it
 /// leaves out every feature that brings one in.
-pub(crate) const STORES: [&str; 14] = [
+pub(crate) const STORES: [&str; 7] = [
     "rig-db-sessions",
     "rig-fastembed",
-    "rig-helixdb",
     "rig-lancedb",
-    "rig-milvus",
-    "rig-mongodb",
-    "rig-neo4j",
     "rig-postgres",
-    "rig-qdrant",
-    "rig-s3vectors",
-    "rig-scylladb",
     "rig-sqlite",
+    "rig-stores",
     "rig-surrealdb",
-    "rig-vectorize",
 ];
+
+/// Only a change confined to one store module can narrow the merged
+/// package. Shared files and changes to dependencies keep the full set.
+fn narrow_store(graph: &Graph, paths: &BTreeSet<String>, tests: &mut BTreeMap<String, Features>) {
+    let Some((stores, package)) = graph
+        .packages
+        .iter()
+        .enumerate()
+        .find(|(_, p)| p.name == "rig-stores")
+    else {
+        return;
+    };
+    let Some(module) = package.feature_names().find(|module| {
+        let prefix = format!("crates/rig-stores/src/{module}/");
+        !paths.is_empty() && paths.iter().all(|path| path.starts_with(&prefix))
+    }) else {
+        return;
+    };
+    tests.insert(
+        package.name.clone(),
+        Features::Default(BTreeSet::from([module.to_owned()])),
+    );
+    // Keep the facade and service features that actually enable this store.
+    for name in ["rig", "rig-service-tests"] {
+        if let Some(package) = graph.index(name)
+            && let Some(Features::Default(extra)) = tests.get_mut(name)
+        {
+            extra.retain(|feature| {
+                let requested = Features::Default(BTreeSet::from([feature.clone()]));
+                graph
+                    .resolve(package, &requested, true)
+                    .get(&stores)
+                    .is_none_or(|enabled| enabled.contains(module))
+            });
+        }
+    }
+}
 
 /// Inputs every check reads; a change to one runs the full plan.
 fn shared(path: &str) -> bool {
@@ -100,11 +130,12 @@ fn facade_path(path: &str) -> bool {
 
 /// What a non-scoped check builds, by package and features: it runs when
 /// one of them compiles a changed package. `None` for a check with no rule.
-fn builds(id: &str) -> Option<Vec<(String, Features)>> {
+/// A package with no feature request builds without default features.
+fn builds(id: &str) -> Option<Vec<(String, Option<Features>)>> {
     let with = |names: &[&str], features: &Features| {
         names
             .iter()
-            .map(|n| ((*n).to_owned(), features.clone()))
+            .map(|n| ((*n).to_owned(), Some(features.clone())))
             .collect::<Vec<_>>()
     };
     let all = Features::All;
@@ -136,7 +167,7 @@ fn builds(id: &str) -> Option<Vec<(String, Features)>> {
             let mut out = with(&["rig-cassette", "rig-test-support"], &all);
             out.push((
                 "rig".to_owned(),
-                Features::Default(BTreeSet::from(["bedrock".to_owned()])),
+                Some(Features::Default(BTreeSet::from(["bedrock".to_owned()]))),
             ));
             out
         }
@@ -153,7 +184,7 @@ fn builds(id: &str) -> Option<Vec<(String, Features)>> {
             ],
             &default,
         ),
-        "holder-process-tests" => with(&["rig-hold"], &default),
+        "holder-process-tests" => vec![("rig-workspaces".to_owned(), None)],
         "process-tests" => with(
             &[
                 "rig-tools",
@@ -168,6 +199,10 @@ fn builds(id: &str) -> Option<Vec<(String, Features)>> {
             &["rig-core", "rig-memory", "rig-cassette", "rig-typesafeai"],
             &default,
         ),
+        "guard-each-feature" => {
+            let packages: Vec<&str> = EACH_FEATURE.iter().map(|(package, _)| *package).collect();
+            with(&packages, &all)
+        }
         "guard-middleware-features" => with(&["rig-reqwest"], &all),
         "guard-agent-stepper" => with(&["rig-agent", "rig-core"], &default),
         "guard-macro-hygiene" => with(&["rig-core"], &default),
@@ -176,12 +211,12 @@ fn builds(id: &str) -> Option<Vec<(String, Features)>> {
             let package = id
                 .strip_prefix("wasm-")
                 .or_else(|| id.strip_prefix("native-only-"))?;
-            let features = if ["rig-core", "rig-http"].contains(&package) {
+            let features = if ["rig-core", "rig-http", "rig-mcp-client"].contains(&package) {
                 all
             } else {
                 default
             };
-            vec![(package.to_owned(), features)]
+            vec![(package.to_owned(), Some(features))]
         }
     })
 }
@@ -306,12 +341,18 @@ pub(crate) fn plan(
         let features = if readers.contains(&p) {
             Some(Features::All)
         } else {
-            graph.observing(p, &changed, &dependents)
+            // A feature of a merged crate need bring in no workspace
+            // package, so `observing` cannot tell which ones see the change.
+            graph.observing(p, &changed, &dependents).map(|features| {
+                let merged = EACH_FEATURE.iter().any(|(name, _)| *name == graph.name(p));
+                if merged { Features::All } else { features }
+            })
         };
         if let Some(features) = features {
             tests.insert(graph.name(p).to_owned(), features);
         }
     }
+    narrow_store(graph, paths, &mut tests);
     let name =
         |set: &BTreeSet<usize>| -> Vec<&str> { set.iter().map(|&p| graph.name(p)).collect() };
     why.push(format!(
@@ -352,7 +393,7 @@ pub(crate) fn plan(
         let hit = builds.iter().any(|(package, features)| {
             graph.index(package).is_some_and(|p| {
                 graph
-                    .resolve(p, features, true)
+                    .resolve_build(p, features.as_ref(), true)
                     .keys()
                     .any(|live| touched.contains(live))
             })

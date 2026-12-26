@@ -482,8 +482,9 @@ fn a_session_is_refused_by_every_store_but_its_own() {
 fn app_with(home: &Home, toml: &str) -> App {
     let mut app = App::new();
     app.insert_resource(RigHome(home.clone()))
-        .insert_resource(Settings::from_toml(toml))
-        .add_plugins(DbSessionsPlugin);
+        .insert_resource(Settings::from_toml(toml));
+    rig_harness::load::<DbSessionsPlugin>(&mut app, "rig-db-sessions", "");
+    assert!(app.is_plugin_added::<DbSessionsPlugin>());
     app.finish();
     app
 }

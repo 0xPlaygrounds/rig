@@ -162,6 +162,15 @@ default-members = [
 ]
 exclude = [
     # Only the generated changelogs remain.
+    "crates/rig-helixdb",
+    "crates/rig-hold",
+    "crates/rig-milvus",
+    "crates/rig-mongodb",
+    "crates/rig-neo4j",
+    "crates/rig-qdrant",
+    "crates/rig-s3vectors",
+    "crates/rig-scylladb",
+    "crates/rig-vectorize",
     "crates/rig-vad",
     "crates/rig-tungstenite",
     # A prototype built as a user plugin, in a workspace of its own for now.
@@ -295,7 +304,6 @@ fastembed = { version = "4.5", default-features = false }
 fastrand = "2"
 futures = "0.3"
 futures-timer = "3"
-getrandom = "0.4"
 glob = "0.3"
 google-cloud-auth = "1"
 # 1.15: `streaming::ResponseStream`.
@@ -309,7 +317,6 @@ google-cloud-aiplatform-v1 = { version = "1.17", default-features = false, featu
     "default-rustls-provider",
     "prediction-service",
 ] }
-hex = "0.4"
 hmac = "0.13"
 http = "1"
 http-body = "1"
@@ -320,7 +327,6 @@ ignore = "0.4.25"
 # Decodes the JPEG frames of rig-candle's pose test and example.
 image = { version = "0.25.10", default-features = false }
 indexmap = "2"
-iroh = { version = "1.7", default-features = false, features = ["tls-ring"] }
 lancedb = { version = "0.30", default-features = false }
 libc = "0.2.186"
 log = "0.4"
@@ -328,7 +334,7 @@ lopdf = { version = "0.44", default-features = false, features = ["rayon"] }
 memchr = "2"
 mime = "0.3"
 mime_guess = "2"
-# 3.4.1: `Client::append_metadata`, which rig-mongodb tags its handshake with.
+# 3.4.1: `Client::append_metadata`, which the MongoDB store tags its handshake with.
 mongodb = "3.4.1"
 neo4rs = "0.8"
 # rig-tools' `Local::watch`: file events instead of polling.
@@ -379,12 +385,10 @@ serde_path_to_error = "0.1"
 sqlite-vec = "0.1"
 # Members name the features they use; the defaults add macros, migrations and `any`.
 sqlx = { version = "0.9", default-features = false }
-subtle = "2.6"
 # At least 3.2.5: earlier releases no longer build against the newest
 # `surrealdb-core` their requirement accepts.
 surrealdb = "3.3.5"
 syn = "3"
-tempfile = "3"
 term_size = "0.3"
 testcontainers = "0.28.0"
 textwrap = "0.16"
@@ -444,20 +448,13 @@ rig-bedrock = { path = "crates/rig-bedrock", version = "0.48.0-rc.3", optional =
 rig-candle = { path = "crates/rig-candle", version = "0.48.0-rc.3", optional = true, default-features = false }
 rig-fastembed = { path = "crates/rig-fastembed", version = "0.48.0-rc.3", optional = true, default-features = false }
 rig-gemini-grpc = { path = "crates/rig-gemini-grpc", version = "0.48.0-rc.3", optional = true, default-features = false }
-rig-helixdb = { path = "crates/rig-helixdb", version = "0.48.0-rc.3", optional = true, default-features = false }
 rig-lancedb = { path = "crates/rig-lancedb", version = "0.48.0-rc.3", optional = true, default-features = false }
 rig-memory = { path = "crates/rig-memory", version = "0.48.0-rc.3", optional = true, default-features = false }
 rig-derive = { path = "crates/rig-derive", version = "0.48.0-rc.3", optional = true }
-rig-milvus = { path = "crates/rig-milvus", version = "0.48.0-rc.3", optional = true, default-features = false }
-rig-mongodb = { path = "crates/rig-mongodb", version = "0.48.0-rc.3", optional = true, default-features = false }
-rig-neo4j = { path = "crates/rig-neo4j", version = "0.48.0-rc.3", optional = true, default-features = false }
 rig-postgres = { path = "crates/rig-postgres", version = "0.48.0-rc.3", optional = true, default-features = false }
-rig-qdrant = { path = "crates/rig-qdrant", version = "0.48.0-rc.3", optional = true, default-features = false }
-rig-s3vectors = { path = "crates/rig-s3vectors", version = "0.48.0-rc.3", optional = true, default-features = false }
-rig-scylladb = { path = "crates/rig-scylladb", version = "0.48.0-rc.3", optional = true, default-features = false }
+rig-stores = { path = "crates/rig-stores", version = "0.48.0-rc.3", optional = true, default-features = false }
 rig-sqlite = { path = "crates/rig-sqlite", version = "0.48.0-rc.3", optional = true, default-features = false }
 rig-surrealdb = { path = "crates/rig-surrealdb", version = "0.48.0-rc.3", optional = true, default-features = false }
-rig-vectorize = { path = "crates/rig-vectorize", version = "0.48.0-rc.3", optional = true, default-features = false }
 rig-vertexai = { path = "crates/rig-vertexai", version = "0.48.0-rc.3", optional = true, default-features = false }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
@@ -520,20 +517,20 @@ fastembed = [
 fastembed-hf-hub = ["dep:rig-fastembed", "rig-fastembed/hf-hub"]
 fastembed-ort-download-binaries = ["dep:rig-fastembed", "rig-fastembed/ort-download-binaries"]
 gemini-grpc = ["dep:rig-gemini-grpc"]
-helixdb = ["dep:rig-helixdb"]
+helixdb = ["dep:rig-stores", "rig-stores/helixdb"]
 lancedb = ["dep:rig-lancedb"]
 # With `sqlite` or `postgres`, also their rig-memory session stores.
 memory = ["dep:rig-memory", "rig-postgres?/memory", "rig-sqlite?/memory"]
-milvus = ["dep:rig-milvus"]
-mongodb = ["dep:rig-mongodb"]
-neo4j = ["dep:rig-neo4j"]
+milvus = ["dep:rig-stores", "rig-stores/milvus"]
+mongodb = ["dep:rig-stores", "rig-stores/mongodb"]
+neo4j = ["dep:rig-stores", "rig-stores/neo4j"]
 postgres = ["dep:rig-postgres"]
-qdrant = ["dep:rig-qdrant"]
-s3vectors = ["dep:rig-s3vectors"]
-scylladb = ["dep:rig-scylladb"]
+qdrant = ["dep:rig-stores", "rig-stores/qdrant"]
+s3vectors = ["dep:rig-stores", "rig-stores/s3vectors"]
+scylladb = ["dep:rig-stores", "rig-stores/scylladb"]
 sqlite = ["dep:rig-sqlite"]
 surrealdb = ["dep:rig-surrealdb"]
-vectorize = ["dep:rig-vectorize"]
+vectorize = ["dep:rig-stores", "rig-stores/vectorize"]
 vertexai = ["dep:rig-vertexai"]
 derive = ["dep:rig-derive", "rig-core/derive", "rig-agent?/derive"]
 pdf = ["rig-core/pdf"]
@@ -552,23 +549,20 @@ websocket-native-tls = ["websocket", "native-tls"]
 # A WebRTC peer connection as links (`rig-webrtc`): a data channel and an
 # audio track each way. Native-only; on wasm it adds nothing.
 webrtc = ["dep:rig-webrtc"]
+# No `rig-lancedb?/..` below: LanceDB's TLS features only turn on rig-core's,
+# which these turn on already, and naming them would put LanceDB in the
+# Cargo.lock of everyone who builds rig.
 rustls = [
   "rig-core/rustls",
   "rig-reqwest?/rustls",
   "rig-fastembed?/hf-hub-rustls-tls",
-  "rig-helixdb?/rustls",
-  "rig-lancedb?/rig-rustls",
-  "rig-milvus?/rustls",
-  "rig-vectorize?/rustls",
+  "rig-stores?/rustls",
 ]
 native-tls = [
   "rig-core/native-tls",
   "rig-reqwest?/native-tls",
   "rig-fastembed?/hf-hub-native-tls",
-  "rig-helixdb?/native-tls",
-  "rig-lancedb?/rig-native-tls",
-  "rig-milvus?/native-tls",
-  "rig-vectorize?/native-tls",
+  "rig-stores?/native-tls",
 ]
 reqwest-middleware = ["reqwest", "rig-reqwest/reqwest-middleware"]
 reqwest-middleware-rustls = ["reqwest", "rig-reqwest/reqwest-middleware-rustls"]

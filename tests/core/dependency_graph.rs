@@ -91,7 +91,27 @@ const GRAPHS: &[(&str, &str, &str, &str)] = &[
         "tokio reqwest rmcp rig-cassette",
         "rig-core rig-agent",
     ),
-    ("rig", "", "rig-cassette", "rig-core rig-agent"),
+    ("rig", "", "rig-cassette rig-stores", "rig-core rig-agent"),
+    // TLS alone selects no store. With Qdrant it still adds no HTTP client.
+    ("rig-stores", "", "rig-core reqwest", ""),
+    (
+        "rig",
+        "--no-default-features --features qdrant,rustls",
+        "reqwest mongodb neo4rs aws-sdk-s3vectors scylla",
+        "rig-stores qdrant-client",
+    ),
+    (
+        "rig",
+        "--no-default-features --features vectorize,rustls",
+        "native-tls rig-reqwest qdrant-client mongodb neo4rs aws-sdk-s3vectors scylla",
+        "rig-stores reqwest rustls",
+    ),
+    (
+        "rig",
+        "--no-default-features --features vectorize,native-tls",
+        "rustls rig-reqwest qdrant-client mongodb neo4rs aws-sdk-s3vectors scylla",
+        "rig-stores reqwest native-tls",
+    ),
     (
         "rig",
         "--no-default-features --features websocket",

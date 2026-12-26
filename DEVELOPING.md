@@ -88,6 +88,8 @@ failed job's ID. A truncated log is not evidence that later errors are absent.
   other package with its default features plus each feature that brings in a
   package depending on a changed one, or adds features to a changed package.
   Dev-dependencies count for a package's own tests only, never transitively.
+  Clippy enables every feature of each selected plugin bundle in `EACH_FEATURE`
+  for both the all-targets and the headless pass.
 - `tests` never compiles a vector store (`plan::STORES`): it drops every
   feature that brings one in, and leaves out the examples that declare no
   test, which Clippy compiles instead. The stores' own tests run with the
@@ -95,6 +97,11 @@ failed job's ID. A truncated log is not evidence that later errors are absent.
   tests in the `stable / services` job, with that store's suite of
   `rig-service-tests` when it has one (surrealdb, milvus, helixdb, s3vectors
   and fastembed have none), and the facade's default tests in `tests`.
+  In `rig-stores`, changes confined to `src/<feature>/` select just that
+  store and the suites enabling it. Keep shared code outside those folders.
+  Edits across modules or to shared files keep the whole package selected.
+  See [Adding a store](crates/rig-stores/README.md#adding-a-store) and
+  [Adding a plugin](plugins/rig-plugins/README.md#adding-a-plugin).
 - `doctests` runs over the packages and features `tests` runs, so the cache
   `stable / test` saves covers it: no store, no store feature, nor
   rig-derive, whose doctests run in `derive`. `cargo test --doc` skips the
@@ -125,7 +132,10 @@ is deliberate.
   skips the service suites and the trybuild cases (`--ignore-default-filter`
   runs them). The nested-Cargo builds are `guard-*` checks: the facade's
   runs its fixture's `cargo check`s directly, and the others are `#[ignore]`d
-  tests their check runs with `--run-ignored only`.
+  tests their check runs with `--run-ignored only`. `guard-each-feature`
+  builds each feature of the packages in `EACH_FEATURE`
+  (`xtask/src/verify/checks.rs`) alone; list a crate there when its optional
+  parts are features.
 - The dev profile keeps line tables for workspace code and no debuginfo for
   dependencies. For a debugger, add `--config 'profile.dev.debug=true' --config
   'profile.dev.package."*".debug=true'`; `CARGO_PROFILE_DEV_DEBUG` alone does

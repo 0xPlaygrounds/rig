@@ -484,7 +484,6 @@ fn run_agent(
         (true, false) => Mode::Prompt,
         (true, true) => Mode::Command,
     };
-    let legacy = super::legacy::warnings(home);
     loop {
         let args = build_args(&invocation, &running.current.description, launch.terminal);
         // The launch keeps answers across restarts, including a re-exec.
@@ -509,13 +508,9 @@ fn run_agent(
             }
         }
         run.clear_messages()?;
-        // Only the first start of a claim runs elsewhere than it was, and
-        // only the run's starts until one is ready warn of a 0.46 home.
+        // Only the first start of a claim runs elsewhere than it was.
         launch.carry.warnings.clear();
         launch.carry.warnings.extend(claimed.moved.iter().cloned());
-        if !launch.carry.warned {
-            launch.carry.warnings.extend_from_slice(&legacy);
-        }
         launch.carry.session = Some(claimed.id.clone());
         let reason = *launch.carry.reason.get_or_insert(claimed.reason);
         let mut command = launch.agent(&Agent {
@@ -564,10 +559,7 @@ fn run_agent(
                 watch.pass_on(&mut child);
                 exited = child.try_wait()?;
             }
-            if !started && run.heard_ready() {
-                started = true;
-                launch.carry.warned = true;
-            }
+            started = started || run.heard_ready();
             let promoted = if started {
                 promote(home, &mut running.current)
             } else {
@@ -644,7 +636,6 @@ fn run_agent(
                         StartReason::Reloaded
                     }),
                     left: switched.then_some(session),
-                    warned: launch.carry.warned,
                     notice,
                     ..Carry::default()
                 };

@@ -60,17 +60,29 @@ pub(crate) const HARNESS_PACKAGES: &[&str] = &[
 /// None is a default member. CI builds, lints and tests them alongside
 /// the harness packages and workspace plugins.
 pub(crate) const CORPUS_PACKAGES: &str = "corpus-*";
-pub(crate) fn harness_clippy(packages: &[&str]) -> [Step; 2] {
-    let step = |mode| {
-        let mut args = vec!["clippy", "--locked", mode];
-        for package in packages.iter().copied().chain([CORPUS_PACKAGES]) {
-            args.extend(["-p", package]);
-        }
-        args.extend(["--", "-D", "warnings"]);
-        cargo(&args)
-    };
-    [step("--all-targets"), step("--no-default-features")]
-}
+/// The packages whose optional features must each build alone
+/// (`guard-each-feature`), and for each the sets of features that must also
+/// build together, such as `sqlite,memory`. A crate that merges several
+/// optional parts belongs here: with no default features, publishing it
+/// compiles none of them.
+pub(crate) const EACH_FEATURE: &[(&str, &[&str])] = &[
+    ("rig-http", &[]),
+    ("rig-plugins", &[]),
+    ("rig-workflow", &[]),
+    ("rig-workspaces", &[]),
+    ("rig-mcp-client", &[]),
+    (
+        "rig-stores",
+        &[
+            "helixdb,rustls",
+            "helixdb,native-tls",
+            "milvus,rustls",
+            "milvus,native-tls",
+            "vectorize,rustls",
+            "vectorize,native-tls",
+        ],
+    ),
+];
 fn guard_step(package: &str, module: &str) -> Step {
     let filter = format!("test(/^{module}/)");
     cargo(&[
@@ -246,7 +258,8 @@ pub(super) fn all() -> Vec<Check> {
                 "run",
                 "--locked",
                 "-p",
-                "rig-hold",
+                "rig-workspaces",
+                "--no-default-features",
                 "--test",
                 "integration",
                 "--test",
@@ -439,6 +452,17 @@ pub(super) fn all() -> Vec<Check> {
                 ),
                 guard_step("rig", "core::agent_run_stepper::"),
             ],
+        ),
+        check(
+            "guard-each-feature",
+            EACH_FEATURE
+                .iter()
+                .map(|(package, sets)| {
+                    let args: Vec<&str> =
+                        [*package].into_iter().chain(sets.iter().copied()).collect();
+                    Step::new("@each-feature", &args)
+                })
+                .collect(),
         ),
         guard("guard-macro-hygiene", "rig-core", "macro_hygiene::"),
         guard(
@@ -700,15 +724,13 @@ pub(super) fn all() -> Vec<Check> {
         ("rig-rmcp", "the `rmcp` feature is native-only"),
         ("rig-webrtc", "rig-webrtc is a native WebRTC edge"),
         ("vad_marks", "vad_marks uses the native ONNX runtime"),
-        (
-            "rig-acp",
-            "rig-acp runs sessions as processes: it needs a native target",
-        ),
+        ("rig-mcp-client", "rig-mcp-client needs a native target"),
     ] {
-        checks.push(check(
-            &format!("native-only-{package}"),
-            vec![Step::new("@native-only", &[package, message])],
-        ));
+        let mut steps = vec![Step::new("@native-only", &[package, message])];
+        if package == "rig-mcp-client" {
+            steps.push(Step::new("@native-only", &[package, message, "acp"]));
+        }
+        checks.push(check(&format!("native-only-{package}"), steps));
     }
     checks
 }
@@ -727,6 +749,7 @@ pub(crate) fn job(id: &str) -> &'static str {
         "kernel-only" => "kernel-only",
         "dependency-floors" => "floors",
         "process-tests" | "holder-process-tests" => "macos",
+        "guard-each-feature" => "features",
         id if id.starts_with("guard-") => "compile-guards",
         _ => "wasm",
     }
@@ -734,12 +757,7 @@ pub(crate) fn job(id: &str) -> &'static str {
 
 /// The steps of a package-scoped check (`plan::SCOPED`) over `packages`,
 /// given as `-p`/`--features` arguments; `names` are the selected packages.
-pub(crate) fn scoped(
-    id: &str,
-    packages: &[String],
-    names: &[&str],
-    harness_packages: &[&str],
-) -> Vec<Step> {
+pub(crate) fn scoped(id: &str, packages: &[String], names: &[&str]) -> Vec<Step> {
     let with = |head: &[&str], tail: &[&str]| {
         let mut args: Vec<&str> = head.to_vec();
         args.extend(packages.iter().map(String::as_str));
@@ -769,26 +787,9 @@ pub(crate) fn scoped(
         "docs" => {
             vec![with(&["doc", "--locked", "--no-deps"], &[]).env("RUSTDOCFLAGS", "-D warnings")]
         }
-        _ => {
-            let mut steps = vec![with(
-                &["clippy", "--locked", "--all-targets"],
-                &["--", "-D", "warnings"],
-            )];
-            // The rig agent's plugins also build without the terminal view.
-            let prefix = CORPUS_PACKAGES.trim_end_matches('*');
-            let harness: Vec<&str> = names
-                .iter()
-                .copied()
-                .filter(|n| harness_packages.contains(n) || n.starts_with(prefix))
-                .flat_map(|n| ["-p", n])
-                .collect();
-            if !harness.is_empty() {
-                let mut args = vec!["clippy", "--locked", "--no-default-features"];
-                args.extend(harness);
-                args.extend(["--", "-D", "warnings"]);
-                steps.push(cargo(&args));
-            }
-            steps
-        }
+        _ => vec![with(
+            &["clippy", "--locked", "--all-targets"],
+            &["--", "-D", "warnings"],
+        )],
     }
 }

@@ -5,6 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 license = "MIT"
 readme = "README.md"
+# The CI demo uses checkout-only rig-harness-test-support.
+exclude = ["/examples"]
 description = "Optional Linux rig-harness plugins: a virtual desktop for each agent, watched live in Rig's window, and the user's own computer in an agent's hands."
 repository = "https://github.com/0xPlaygrounds/rig"
 
