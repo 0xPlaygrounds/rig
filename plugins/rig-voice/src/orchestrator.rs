@@ -194,11 +194,11 @@ fn brief(
         commands.spawn((section, SectionOf(agent)));
     };
     if added.entity != me {
-        return tell(added.entity, for_the_user());
+        return tell(added.entity, FOR_THE_USER.to_owned());
     }
     tell(me, ROLE.to_owned());
     for (other, _) in agents.iter().filter(|(agent, _)| *agent != me) {
-        tell(other, for_the_user());
+        tell(other, FOR_THE_USER.to_owned());
     }
 }
 
