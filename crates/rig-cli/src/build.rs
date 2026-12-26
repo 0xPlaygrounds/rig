@@ -1057,6 +1057,29 @@ pub fn stamp(binary: &Path) -> std::io::Result<String> {
     Ok(format!("{modified} {}\n", metadata.len()))
 }
 
+/// A user extra sharing a bundle's name is not a second copy of Rig's
+/// package. Ignore only the source that the user explicitly requested.
+fn extra_source(plugins: &config::Plugins, name: &str, line: &str) -> bool {
+    if !config::BUILT_IN
+        .iter()
+        .any(|it| it.package == name && it.krate != name)
+    {
+        return false;
+    }
+    let line = line.trim_end_matches(" (*)");
+    plugins
+        .extras_on()
+        .filter(|extra| extra.krate == name)
+        .any(|extra| match &extra.source {
+            config::Source::Path(path) => fs::canonicalize(path)
+                .is_ok_and(|path| line.ends_with(&format!(" ({})", path.display()))),
+            config::Source::Git { url, .. } => {
+                line.contains(&format!(" ({url}#")) || line.contains(&format!(" ({url}?"))
+            }
+            config::Source::Version(_) => false,
+        })
+}
+
 /// Resolves the project's graph and fails, in plain words, when a plugin
 /// pulls in a `bevy_app` or `bevy_ecs` other than [`BEVY_VERSION`] or rig
 /// crates other than the agent's. It runs before anything compiles, as
@@ -1089,7 +1112,7 @@ fn check_bevy(
         let Some((name, version)) = package(line) else {
             continue;
         };
-        if rig_crates.contains(name) {
+        if rig_crates.contains(name) && !extra_source(plugins, name, line) {
             copies
                 .entry(name)
                 .or_default()

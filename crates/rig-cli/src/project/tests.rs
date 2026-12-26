@@ -240,6 +240,56 @@ fn the_checkout_patches_only_the_rig_dependencies_of_active_features() {
 }
 
 #[test]
+fn a_path_plugin_can_share_the_bundles_package_name() {
+    let root = TempDir::created("rig-path-deps", "bundle");
+    manifest_at(
+        &root,
+        r#"[package]
+name = "rig-plugins"
+version = "0.1.0"
+[dependencies]
+rig-workflow = { version = "0.1", features = ["linear"], optional = true }
+rig-tui = { version = "0.1", optional = true }
+[features]
+default = ["extras"]
+extras = ["dep:rig-workflow", "rig-tui?/window"]
+"#,
+    );
+    let mut plugins = only(&[extra(
+        "rig_plugins::MyPlugin",
+        "rig-plugins",
+        root.path().to_owned(),
+    )]);
+    plugins
+        .on
+        .insert(0, "rig_traffic::TrafficPlugin".to_owned());
+    let home = Home::at("/home/rig");
+    for source in [RigSource::Registry, RigSource::Local(checkout())] {
+        let (text, used) = manifest(&home, &plugins, &source).unwrap_or_default();
+        let document = text.parse::<Document<String>>();
+        assert!(document.is_ok(), "{text}");
+        let package = document
+            .as_ref()
+            .ok()
+            .and_then(|doc| doc.get("dependencies"))
+            .and_then(|deps| deps.get("builtin-rig-plugins"))
+            .and_then(|dep| dep.get("package"))
+            .and_then(Item::as_str);
+        assert_eq!(package, Some("rig-plugins"));
+        let main = main_rs(&home, &plugins, &source);
+        assert!(
+            main.contains(&added("builtin_rig_plugins::traffic::TrafficPlugin")),
+            "{main}"
+        );
+        assert!(main.contains(&added("rig_plugins::MyPlugin")), "{main}");
+        if matches!(source, RigSource::Local(_)) {
+            assert!(used.contains("rig-workflow") && used.contains("rig-reqwest"));
+            assert!(!used.contains("rig-tui"));
+        }
+    }
+}
+
+#[test]
 fn a_path_plugin_gets_the_rig_crates_it_depends_on() {
     let checkout = checkout();
     // A crate outside rig that depends on what rig-tui depends on.

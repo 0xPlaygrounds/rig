@@ -12,6 +12,30 @@ use crate::test_support::{
 
 const LAUNCHER: &str = "/opt/rig/bin/rig";
 
+#[test]
+fn a_same_named_extra_exempts_only_its_own_source() {
+    let path = TempDir::created("rig-extra", "package-name");
+    let path = fs::canonicalize(path.path()).unwrap_or_default();
+    let plugin = "rig_plugins::MyPlugin".to_owned();
+    let plugins = config::Plugins {
+        on: vec![plugin.clone(), "rig_traffic::TrafficPlugin".to_owned()],
+        extra: vec![config::Extra {
+            plugin,
+            krate: "rig-plugins".to_owned(),
+            source: config::Source::Path(path.clone()),
+        }],
+        ..config::Plugins::default()
+    };
+    let own = format!("rig-plugins v0.1.0 ({}) (*)", path.display());
+    assert!(extra_source(&plugins, "rig-plugins", &own));
+    assert!(!extra_source(
+        &plugins,
+        "rig-plugins",
+        "rig-plugins v0.1.0 (/other)"
+    ));
+    assert!(!extra_source(&plugins, "rig-plugins", "rig-plugins v0.1.0"));
+}
+
 /// A home whose last build is the shell script `body`, and whose good
 /// build is an older one.
 fn built(name: &str, body: &str) -> TempHome {

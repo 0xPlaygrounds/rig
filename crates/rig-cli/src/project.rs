@@ -364,7 +364,10 @@ pub fn foreign_rig_crate(extra: &Extra, source: &RigSource) -> Option<String> {
     };
     let name = &extra.krate;
     let checkout = checkout.display();
-    let entry = if BUILT_IN.iter().any(|built_in| built_in.package == name) {
+    let entry = if BUILT_IN
+        .iter()
+        .any(|it| it.package == name || it.krate == name)
+    {
         "Its plugins are rig's own: name them in `[plugins] enable` instead, or build"
     } else {
         "rig ships no crate of that name; build"
@@ -471,6 +474,23 @@ pub(super) fn generate(
     Ok(used)
 }
 
+/// A user may already have an extra with the name of a bundled package.
+/// Leave its imports alone and rename our dependency, not the package.
+fn alias(plugins: &Plugins, package: &str) -> Option<String> {
+    let mut key = package.to_owned();
+    loop {
+        let library = key.replace('-', "_");
+        let taken = plugins.extras_on().any(|extra| {
+            extra.krate.replace('-', "_") == library
+                || extra.plugin.split("::").next() == Some(library.as_str())
+        });
+        if !taken {
+            return (key != package).then_some(key);
+        }
+        key.insert_str(0, "builtin-");
+    }
+}
+
 fn manifest(
     home: &Home,
     plugins: &Plugins,
@@ -522,7 +542,12 @@ fn manifest(
         if name != "rig-basics" {
             features.insert("default".to_owned());
         }
-        text.push_str(&format!("{name} = {{ {from} }}\n"));
+        let key = alias(plugins, name);
+        if key.is_some() {
+            from.push_str(&format!(", package = {name:?}"));
+        }
+        let key = key.as_deref().unwrap_or(name);
+        text.push_str(&format!("{key} = {{ {from} }}\n"));
     }
     let mut listed = BTreeSet::new();
     for extra in plugins.extras_on() {
@@ -662,17 +687,27 @@ fn main_rs(home: &Home, plugins: &Plugins, source: &RigSource) -> String {
                  rig_harness::PluginGroupBuilder::start::<Self>()\n",
         home.settings(),
     );
-    let registrations = built(plugins)
-        .map(|it| (it.rust_path, it.package, rig_origin(source, it.package)))
-        .chain(
-            plugins
-                .extras_on()
-                .map(|it| (it.plugin.as_str(), it.krate.as_str(), it.source.to_string())),
-        );
-    for (plugin, krate, from) in registrations {
+    let mut register = |plugin: &str, krate: &str, from: String| {
         text.push_str(&format!(
             "            .add(rig_harness::Loaded::<{plugin}>::new({krate:?}, {from:?}))\n"
         ));
+    };
+    for it in built(plugins) {
+        let from = rig_origin(source, it.package);
+        if let Some(key) = alias(plugins, it.package)
+            && let Some((_, path)) = it.rust_path.split_once("::")
+        {
+            register(
+                &format!("{}::{path}", key.replace('-', "_")),
+                it.package,
+                from,
+            );
+        } else {
+            register(it.rust_path, it.package, from);
+        }
+    }
+    for extra in plugins.extras_on() {
+        register(&extra.plugin, &extra.krate, extra.source.to_string());
     }
     text.push_str("    }\n}\n");
     text
